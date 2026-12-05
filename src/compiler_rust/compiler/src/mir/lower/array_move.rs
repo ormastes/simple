@@ -2329,10 +2329,10 @@ impl ReleaseScan<'_, '_> {
     /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
     /// declared type, with a scalar `v`. The push grows the local's own
     /// buffer in place (or stores the relocated header back into the slot),
-    /// so the slot still holds the only handle. The expression's value is
-    /// the array itself, so a push whose value is used -- any expression
-    /// position, or the last statement of a list outside a loop body (a
-    /// block or function value) -- stays a keeping mention.
+    /// so the slot still holds the only handle. The statement leaves the
+    /// array itself as the list value (`last_expr_value`), which flows out of
+    /// `if` arms and loop bodies into a block value or a function's implicit
+    /// return, so `stmt_list` admits a push only where that value is dead.
     fn statement_push(&mut self, stmt: &HirStmt) -> bool {
         let HirStmt::Expr(e) = stmt else {
             return false;
@@ -2359,41 +2359,36 @@ impl ReleaseScan<'_, '_> {
     }
 
     fn stmts(&mut self, stmts: &[HirStmt]) {
-        self.stmt_list(stmts, true);
+        self.stmt_list(stmts, false, false);
     }
 
-    /// `tail_value`: the list's last statement may be the value of the
-    /// enclosing block, branch or function (false for a loop body, or a
-    /// branch of an `if` that is itself not in value position).
-    fn stmt_list(&mut self, stmts: &[HirStmt], tail_value: bool) {
+    /// Which statement values (`last_expr_value`) are never read. A value
+    /// reaches the next `Expr` statement of its list (every `Expr` arm of
+    /// lowering replaces it) or `return` (which leaves with its own value),
+    /// or else the list end (`end_dead`: that value is never read); a
+    /// `break` / `continue` before either carries it out of the innermost
+    /// loop (`loop_dead`: that loop statement's value is never read).
+    /// Function bodies and block expressions are read.
+    fn stmt_list(&mut self, stmts: &[HirStmt], end_dead: bool, loop_dead: bool) {
         for (i, stmt) in stmts.iter().enumerate() {
-            let value_pos = tail_value && i + 1 == stmts.len();
-            if value_pos {
-                self.stmt(stmt);
+            let rest = &stmts[i + 1..];
+            let reset = rest
+                .iter()
+                .position(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+            let before_reset = &rest[..reset.unwrap_or(rest.len())];
+            let exits_loop = before_reset.iter().any(stmt_has_loop_exit);
+            let dead = (reset.is_some() || end_dead) && (!exits_loop || loop_dead);
+            if dead && self.statement_push(stmt) {
                 continue;
             }
-            if self.statement_push(stmt) {
-                continue;
-            }
-            match stmt {
-                HirStmt::If {
-                    condition,
-                    then_block,
-                    else_block,
-                    ..
-                } => {
-                    self.expr(condition);
-                    self.stmt_list(then_block, false);
-                    if let Some(else_block) = else_block {
-                        self.stmt_list(else_block, false);
-                    }
-                }
-                _ => self.stmt(stmt),
-            }
+            self.stmt(stmt, dead, loop_dead);
         }
     }
 
-    fn stmt(&mut self, stmt: &HirStmt) {
+    /// `dead` / `loop_dead`: see `stmt_list`. An `if` arm's end value is the
+    /// statement's value; a loop body's end value and its exits are the loop
+    /// statement's.
+    fn stmt(&mut self, stmt: &HirStmt, dead: bool, loop_dead: bool) {
         match stmt {
             HirStmt::Let { local_index, value, .. } => {
                 let Some(value) = value else {
@@ -2529,9 +2524,9 @@ impl ReleaseScan<'_, '_> {
                 ..
             } => {
                 self.expr(condition);
-                self.stmts(then_block);
+                self.stmt_list(then_block, dead, loop_dead);
                 if let Some(else_block) = else_block {
-                    self.stmts(else_block);
+                    self.stmt_list(else_block, dead, loop_dead);
                 }
             }
             HirStmt::While {
@@ -2542,9 +2537,9 @@ impl ReleaseScan<'_, '_> {
             } => {
                 self.poison_clauses(invariants);
                 self.expr(condition);
-                self.stmt_list(body, false);
+                self.stmt_list(body, dead, dead);
             }
-            HirStmt::Loop { body, .. } => self.stmt_list(body, false),
+            HirStmt::Loop { body, .. } => self.stmt_list(body, dead, dead),
             HirStmt::Defer { body } => self.stmts(body),
             HirStmt::For {
                 pattern_local,
@@ -2558,7 +2553,7 @@ impl ReleaseScan<'_, '_> {
                     self.bad.insert(*idx);
                 }
                 self.expr(iterable);
-                self.stmt_list(body, false);
+                self.stmt_list(body, dead, dead);
             }
             _ => {
                 for e in stmt_direct_exprs(stmt) {

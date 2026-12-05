@@ -233,6 +233,12 @@ fn releases_var_grown_by_statement_push() {
     releases("", "        var a: [u32] = []\n        a.push(7u32)\n        a.push(a.len() as u32)\n        acc = acc + a.len()\n");
     // A push in a branch of an `if` that is itself a statement.
     releases("", "        var a = [i]\n        if i > 3:\n            a.push(i)\n        acc = acc + a.len()\n");
+    // A `break` carries the value out of the loop, whose value is dead here.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1);
     // The last statement of a loop body is not a value position.
     let mir = lower(
         "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n    a.len()\n",
@@ -248,6 +254,18 @@ fn keeps_var_grown_by_push_when_the_array_escapes() {
     keeps("", "        var a = [i]\n        val b = a.push(1)\n        acc = acc + b.len()\n");
     keeps("", "        var a = [i]\n        a.push(1)\n        g_slot = a\n");
     keeps("", "        var a = [i]\n        a.push(1)\n        acc = acc + keep_global(a)\n");
+    // The push value flows into the implicit return (`last_expr_value`
+    // survives a later `Let` / `Assign`, an `if` merge, a loop body end and
+    // a `break`): a function returning the array must keep it.
+    for src in [
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n    var k = 1\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    if n > 0:\n        a.push(n)\n    var x = 3\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        a.push(i)\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        a.push(i)\n        if i > 2:\n            break\n        i = i + 1\n    var z = 0\n",
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    var i = 0\n    while i < n:\n        i = i + 1\n        if i > 2:\n            a.push(i)\n            break\n        n + 1\n",
+    ] {
+        assert_eq!(frees_in(&lower(src, true), "f"), 0, "{src}");
+    }
     // The push is the function's value.
     let mir = lower("fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(n)\n", true);
     assert_eq!(frees_in(&mir, "f"), 0);

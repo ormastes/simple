@@ -27,6 +27,17 @@ var g_slot: [i64] = [0]
 fn live_arrays() -> i64:
     rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
 
+# Reuses freed blocks with other values, so a read of a wrongly freed buffer
+# shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = [-1, -2, -3, -4]
+        acc = acc + junk[3]
+        k = k + 1
+    acc
+
 # ---- positive ------------------------------------------------------------------
 
 fn p_push_one(x: i64) -> i64:
@@ -138,6 +149,7 @@ describe "seed JIT releases a scalar-array local grown by statement push":
         while i < 1000:
             n_push_then_store(i)
             i = i + 1
+        churn()
         expect(g_slot[0]).to_equal(999)
         expect(g_slot[1]).to_equal(7)
         expect(g_slot.len()).to_equal(2)
@@ -150,19 +162,26 @@ describe "seed JIT releases a scalar-array local grown by statement push":
         while i < 1000:
             rows.push(n_push_returned(i))
             i = i + 1
-        expect(rows[0][1]).to_equal(1)
-        expect(rows[999][0]).to_equal(999)
-        expect(rows[999][1]).to_equal(1000)
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 1000:
+            if rows[j].len() != 2 or rows[j][0] != j or rows[j][1] != j + 1:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
         expect(live_arrays() - before >= 1000).to_equal(true)
 
     it "negative: the push expression's value is used":
         step("Verify: the value alias reads the pushed element")
+        val before = live_arrays()
         var acc = 0
         var i = 0
         while i < 1000:
             acc = acc + n_push_value_used(i)
             i = i + 1
         expect(acc).to_equal(5000)
+        expect(live_arrays() - before >= 1000).to_equal(true)
 
     it "negative: pushed into another array after the push":
         step("Verify: the outer array keeps each inner array")
@@ -171,6 +190,12 @@ describe "seed JIT releases a scalar-array local grown by statement push":
         while i < 100:
             rows = n_push_then_alias(i, rows)
             i = i + 1
+        churn()
         expect(rows.len()).to_equal(100)
-        expect(rows[42][0]).to_equal(42)
-        expect(rows[42][1]).to_equal(1)
+        var bad = 0
+        var j = 0
+        while j < 100:
+            if rows[j].len() != 2 or rows[j][0] != j or rows[j][1] != 1:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
