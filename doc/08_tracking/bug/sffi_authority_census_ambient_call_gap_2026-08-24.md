@@ -68,20 +68,24 @@ What remains open is the architectural half of "Required fix": the authoritative
 
 ---
 
-## Slice 2026-12-05 (sffi-ambient) — VERIFICATION-PENDING (2026-12-05)
+## Slice 2026-12-05 (sffi-ambient) — PARTIAL (specs pass on seed; native & whole-tree open)
 
 `src/compiler/90.tools/sffi_audit/hir_inventory.spl` was aggregate-only. It now
 also emits one `SffiHirCallRow` per resolved raw call (`sffi_hir_call_rows`):
-file/span, displayed name, canonical declared name, provider owner
-(`declaration_owner_v1`, else `defining_module`, else empty = unknown; never the caller), and kind
+file/span, displayed name (preserving aliased bindings via `HirModule.symbols`
+scopes), canonical declared name, provider owner (`declaration_owner_v1`, else
+`defining_module`, else empty = unknown; never the caller), and kind
 (`foreign|aliased|indirect`). Only symbols resolved as extern/raw-callable
 produce rows, so a local pure-Simple `rt_*` function is never foreign
 (criterion 2) and an alias keeps its canonical provider (criterion 3). Cost is
 linear in resolved calls plus declarations, no per-call lookup beyond the
-precomputed dicts (criterion 5). Specs: `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`,
-`test/02_integration/compiler/sffi_hir_call_rows_spec.spl`,
-`test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl` — authored,
-NOT executed (rc73 phase4 binary exited 0 with no output; nativever/simple.exe exits 127 in this shell; no verdict obtained)
-Remaining: driving it over the whole tree and having
-interpreter/JIT/native/dynload/SimpleOS inventories consume the same contract
-ID (criterion 4); see todo row 895. The shell census stays labelled partial.
+precomputed dicts (criterion 5). Specs executed directly via `bin/simple` with
+`SIMPLE_LIB=$PWD/src`:
+- `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: 4 examples, 0 failures
+- `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: 1 example, 0 failures
+- `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2 examples, 0 failures
+
+Remaining: running the 3 specs on a native binary, driving `sffi_hir_call_rows`
+over the whole tree, and having interpreter/JIT/native/dynload/SimpleOS
+inventories consume the same contract ID (criterion 4); see todo row 895. The
+shell census stays labelled partial.

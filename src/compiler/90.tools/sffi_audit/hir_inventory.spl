@@ -50,12 +50,14 @@ class SffiHirInventoryContext:
     rows: [SffiHirCallRow]
     symbol_owner: Dict<i64, text>
     symbol_canonical: Dict<i64, text>
+    symbol_alias: Dict<i64, text>
 
     static fn create(
         extern_symbol_ids: Dict<i64, bool>,
         known_callable_symbol_ids: Dict<i64, bool>,
         symbol_owner: Dict<i64, text>,
-        symbol_canonical: Dict<i64, text>
+        symbol_canonical: Dict<i64, text>,
+        symbol_alias: Dict<i64, text>
     ) -> SffiHirInventoryContext:
         SffiHirInventoryContext(
             extern_symbol_ids: extern_symbol_ids,
@@ -68,7 +70,8 @@ class SffiHirInventoryContext:
             unresolved_prefixed_candidates: 0,
             rows: [],
             symbol_owner: symbol_owner,
-            symbol_canonical: symbol_canonical)
+            symbol_canonical: symbol_canonical,
+            symbol_alias: symbol_alias)
 
 fn sffi_hir_indirect_row(span: Span) -> SffiHirCallRow:
     SffiHirCallRow(
@@ -83,19 +86,22 @@ fn sffi_hir_record_resolved_call(
 ):
     if context.extern_symbol_ids.contains_key(symbol.id):
         val canonical = context.symbol_canonical.get(symbol.id) ?? displayed_name
+        var effective_displayed = displayed_name
+        if effective_displayed == canonical and context.symbol_alias.contains_key(symbol.id):
+            effective_displayed = context.symbol_alias[symbol.id]
         val owner = context.symbol_owner.get(symbol.id) ?? ""
         var row_kind = "foreign"
-        if canonical != displayed_name:
+        if canonical != effective_displayed:
             row_kind = "aliased"
         context.rows.push(SffiHirCallRow(
             file: span.file, start: span.start, end: span.end,
-            symbol_id: symbol.id, displayed: displayed_name,
+            symbol_id: symbol.id, displayed: effective_displayed,
             canonical: canonical, owner: owner,
             kind: row_kind))
         context.raw_call_sites = context.raw_call_sites + 1
         context.called_symbol_ids[symbol.id] = true
         context.resolved_raw_call_sites = context.resolved_raw_call_sites + 1
-        if not sffi_raw_name_has_reserved_prefix(displayed_name):
+        if not sffi_raw_name_has_reserved_prefix(effective_displayed):
             context.aliased_raw_call_sites = context.aliased_raw_call_sites + 1
 
 fn sffi_hir_inventory_visit(
@@ -190,6 +196,23 @@ fn sffi_hir_missing_authority(errors: [SafetyError]) -> i64:
                 missing = missing + 1
     missing
 
+fn sffi_hir_collect_scope_aliases(
+    scope_symbols: Dict<text, i64>,
+    extern_symbol_ids: Dict<i64, bool>,
+    symbol_canonical: Dict<i64, text>,
+    symbol_alias: Dict<i64, text>
+) -> Dict<i64, text>:
+    var out = symbol_alias
+    for entry in scope_symbols:
+        val binding_name = entry[0]
+        val sym_id = entry[1]
+        if extern_symbol_ids.contains_key(sym_id) and not out.contains_key(sym_id):
+            if not binding_name.contains("#") and not binding_name.contains("."):
+                val canon = symbol_canonical.get(sym_id) ?? ""
+                if binding_name != "" and canon != "" and binding_name != canon:
+                    out[sym_id] = binding_name
+    out
+
 fn sffi_hir_build_context(module: HirModule) -> SffiHirInventoryContext:
     var extern_symbol_ids: Dict<i64, bool> = {}
     var known_callable_symbol_ids: Dict<i64, bool> = {}
@@ -217,9 +240,16 @@ fn sffi_hir_build_context(module: HirModule) -> SffiHirInventoryContext:
         symbol_owner[symbol.id.id] = owner
         symbol_canonical[symbol.id.id] = symbol.name
 
+    var symbol_alias: Dict<i64, text> = {}
+    symbol_alias = sffi_hir_collect_scope_aliases(
+        module.symbols.root_scope_symbols, extern_symbol_ids, symbol_canonical, symbol_alias)
+    for scope_entry in module.symbols.scopes:
+        symbol_alias = sffi_hir_collect_scope_aliases(
+            scope_entry[1].symbols, extern_symbol_ids, symbol_canonical, symbol_alias)
+
     val context = SffiHirInventoryContext.create(
         extern_symbol_ids, known_callable_symbol_ids,
-        symbol_owner, symbol_canonical)
+        symbol_owner, symbol_canonical, symbol_alias)
     for function_entry in module.functions:
         # Explicit type argument: `context` is an unannotated call-result
         # local, so C cannot bind from the argument
