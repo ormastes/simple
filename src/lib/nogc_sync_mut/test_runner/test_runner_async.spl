@@ -407,6 +407,42 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
             cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
     ScheduledAsyncTestResultV1(schedule: next, result: policy.adjusted)
 
+fn _collect_dedicated_async_result_v1(run: AsyncTestRun, observed_exit_code: i64,
+        options: TestOptions, deadline_expired: bool = false,
+        receipt_directory: text = "") -> TestFileResult:
+    var result = collect_async_result(run, observed_exit_code, deadline_expired, true)
+    if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
+        if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
+            result.error = "RECEIPT-PERSISTENCE-FAILED: quarantined child captures retained\n" + result.error
+        return result
+    var reap_err = ""
+    if run.pid > 0:
+        if sosix_test_has_owned_completion(run.pid):
+            match result.process_completion:
+                case Some(completion):
+                    if not completion.tree_reaped:
+                        reap_err = "owned Windows child tree is not reaped"
+                case None:
+                    reap_err = "owned Windows child completion evidence is unavailable"
+        elif process_is_running(run.pid):
+            reap_err = "owned child remains running after collection"
+    if reap_err != "":
+        result = _parallel_admission_failure(run.file_path,
+            "SHARED-SCHEDULER-FAILED: " + reap_err, result.duration_ms)
+    if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
+        result.error = "RECEIPT-PERSISTENCE-FAILED: child captures retained\n" + result.error
+        return result
+    val raw_cleanup_eligible = reap_err == "" and result.is_ok()
+    val policy = in_development_decision(run.file_path, options, result)
+    if not persist_in_development_policy(receipt_directory, run.inventory_index, policy):
+        result.error = "RECEIPT-PERSISTENCE-FAILED: suite policy uncommitted; captures retained\n" + result.error
+        return result
+    if raw_cleanup_eligible:
+        cleanup_temp_files(run.stdout_file, run.stderr_file)
+        if run.evidence_file != "":
+            cleanup_temp_files(run.evidence_file, run.evidence_file + ".expectations")
+    policy.adjusted
+
 fn run_tests_parallel_with_monitoring(
     files: [text],
     options: TestOptions,
@@ -523,9 +559,10 @@ fn run_tests_parallel_with_monitoring(
         # Refresh only when a dispatch slot exists. Never block collection on a
         # synchronous observer when the process owner has no spare slot.
         val memory_now = time_now_unix_micros()
-        if not admission_blocked and worker_budget_kib > 0 and schedule.next_pending < files.len() and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
+        if not admission_blocked and worker_budget_kib > 0 and (schedule.next_pending < files.len() or dedicated_failover_queue.len() > 0) and (task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) + dedicated_runs.len()) < dynamic_max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
             var worker_roots: [i64] = []
             for run in active_runs: worker_roots.push(run.pid)
+            for ded_run in dedicated_runs: worker_roots.push(ded_run.pid)
             val charges = sample_worker_memory(worker_roots, memory_reserve_kib)
             memory_known = charges.len() == worker_roots.len()
             memory_charged_kib = 0
@@ -537,14 +574,15 @@ fn run_tests_parallel_with_monitoring(
                 print "  [parallel] Worker RSS sample: roots={worker_roots.len()} known={memory_known} charged_kib={memory_charged_kib} reserve_kib={memory_reserve_kib}"
             memory_next_sample = time_now_unix_micros() + WORKER_MEMORY_SAMPLE_INTERVAL_US
         # Spawn new tests (respecting dynamic_max_workers and resource governor)
-        while not admission_blocked and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and schedule.next_pending < files.len():
-            # Never starve the very first worker (active_runs.len() == 0): system
+        while not admission_blocked and (task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) + dedicated_runs.len()) < dynamic_max_workers and schedule.next_pending < files.len():
+            # Never starve the very first worker (total_active == 0): system
             # load/memory thresholds or transient slot saturation only throttle
             # launching additional concurrent workers once at least 1 is active.
-            if active_runs.len() > 0:
+            val total_active = active_runs.len() + dedicated_runs.len()
+            if total_active > 0:
                 if proc_slot_active() >= proc_slot_max(): break
                 # Check resource governor before spawning
-                if not governor_can_spawn(gov, active_runs.len()):
+                if not governor_can_spawn(gov, total_active):
                     break
 
                 if worker_budget_kib > 0 and (not memory_known or not worker_memory_can_spawn(worker_budget_kib, memory_charged_kib, memory_reserve_kib)):
@@ -580,8 +618,14 @@ fn run_tests_parallel_with_monitoring(
         # Launch crash-isolated dedicated failover processes (1 process = 1 test)
         # without blocking healthy pooled workers.
         while not admission_blocked and dedicated_failover_queue.len() > 0 and (active_runs.len() + dedicated_runs.len()) < dynamic_max_workers:
-            if (active_runs.len() + dedicated_runs.len()) > 0 and proc_slot_active() >= proc_slot_max():
-                break
+            val total_active = active_runs.len() + dedicated_runs.len()
+            if total_active > 0:
+                if proc_slot_active() >= proc_slot_max():
+                    break
+                if not governor_can_spawn(gov, total_active):
+                    break
+                if worker_budget_kib > 0 and (not memory_known or not worker_memory_can_spawn(worker_budget_kib, memory_charged_kib, memory_reserve_kib)):
+                    break
             val retry_idx = dedicated_failover_queue[0]
             var rest_ded: [i64] = []
             var d_pos = 1
@@ -599,6 +643,7 @@ fn run_tests_parallel_with_monitoring(
             ded_run.dedicated_retry = true
             ded_run.attempt = 2
             dedicated_runs.push(ded_run)
+            memory_charged_kib = memory_charged_kib + memory_reserve_kib
             poll_iteration = 0
 
         # Check for timeouts and completions (pooled runs)
@@ -646,16 +691,13 @@ fn run_tests_parallel_with_monitoring(
         var next_ded_runs: [AsyncTestRun] = []
         for ded_run in dedicated_runs:
             val exit_code = poll_tracked_process(ded_run.pid)
-            if exit_code != -2:
-                val ded_result = collect_async_result(ded_run, exit_code, false)
-                val _persisted = persist_collected_result(receipt_directory, ded_result, ded_run.inventory_index, ded_run.pid, exit_code, false, ded_run.stdout_file, ded_run.stderr_file, ded_run.evidence_file)
-                results[ded_run.inventory_index] = Some(ded_result)
-                had_completion = true
-                continue
             val elapsed_ms = (current_time - ded_run.start_time) / 1000
-            if elapsed_ms > ded_run.timeout_ms:
-                val ded_result = collect_async_result(ded_run, -2, true)
-                val _persisted = persist_collected_result(receipt_directory, ded_result, ded_run.inventory_index, ded_run.pid, -2, true, ded_run.stdout_file, ded_run.stderr_file, ded_run.evidence_file)
+            if exit_code != -2 or elapsed_ms > ded_run.timeout_ms:
+                val timed_out = exit_code == -2
+                val ded_result = _collect_dedicated_async_result_v1(ded_run, exit_code, options, timed_out, receipt_directory)
+                if ded_result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or ded_result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:") or ded_result.error.starts_with("SHARED-SCHEDULER-FAILED:"):
+                    admission_blocked = true
+                    admission_reason = ded_result.error
                 results[ded_run.inventory_index] = Some(ded_result)
                 had_completion = true
             else:

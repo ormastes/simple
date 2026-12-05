@@ -25,12 +25,12 @@ with zero per-lookup hash maps:
 
 | Lane Constant | ID | Workload | Default Cap (`workers = W`) |
 |---------------|----|----------|-----------------------------|
-| `FIBER_WORK_IO_FILE` | `0` | Async `FiberIoReactorV1` open/read/close | `max(8, W * 4)` |
+| `FIBER_WORK_IO_FILE` | `0` | Async `FiberIoReactorV1` open/read/close | `max(32, W * 8)` |
 | `FIBER_WORK_IO_CACHE` | `1` | Async local cache / TLDR lookup | `max(16, W * 4)` |
 | `FIBER_WORK_CPU_PARSE` | `2` | Frontend parse (normal files) | `W` |
 | `FIBER_WORK_CPU_LOWER` | `3` | HIR / MIR lowering & codegen dispatch | `W` |
 | `FIBER_WORK_HEAVY` | `4` | Heavy files (`est_bytes >= heavy_threshold_bytes`) | `max(1, W / 2)` |
-| `FIBER_WORK_NET` | `5` | Remote cache / network fetch | `max(4, W * 2)` |
+| `FIBER_WORK_NET` | `5` | Remote cache / network fetch | `max(8, W * 2)` |
 
 Key scheduling properties:
 - **Explicit record updates**: Fixes `BUG-ASYNC-FIBER-RESERVED-NATIVE-20261028`
