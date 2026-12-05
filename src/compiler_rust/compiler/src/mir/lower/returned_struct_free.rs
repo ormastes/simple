@@ -779,8 +779,8 @@ pub(crate) fn compute_fresh_wrapped_array_returns(
 }
 
 /// The mentions of the wrapped-array local `l` that are the argument of a
-/// variant test (`is_some` / `is_none` / `is_ok` / `is_err`): they read the
-/// box, never the payload. Everything else (`unwrap`, a pattern bind, `?`, a
+/// builtin variant test (`is_some` / `is_none` / `is_ok` / `is_err`): they
+/// read the box, never the payload. Everything else (`unwrap`, a pattern bind, `?`, a
 /// bare mention) stays an escape for `local_escapes_except`.
 fn variant_test_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
     fn walk(e: &HirExpr, l: usize, out: &mut HashSet<*const HirExpr>) {
@@ -791,14 +791,16 @@ fn variant_test_exempt(body: &[HirStmt], l: usize) -> HashSet<*const HirExpr> {
             {
                 out.insert(&args[0] as *const HirExpr);
             }
-            // `r.is_some()` stays a `MethodCall` in HIR; on the builtin
-            // `Option`/`Result` (the only wrapper types admitted) lowering
-            // turns it into `rt_is_some` / `rt_is_none` /
-            // `rt_enum_check_variant`, which read the box only.
+            // On a `[S]?` receiver `r.is_some()` / `r.is_none()` stay a
+            // `MethodCall` in HIR; lowering turns them into `rt_is_some` /
+            // `rt_is_none` (never a user fn of that name), which read the box
+            // only. `is_ok` / `is_err` there would bind a user fn that may
+            // retain the box, so they stay escapes (a named `Result` reaches
+            // the `BuiltinCall` arm above).
             HirExprKind::MethodCall {
                 receiver, method, args, ..
             } if args.is_empty()
-                && matches!(method.as_str(), "is_some" | "is_none" | "is_ok" | "is_err")
+                && matches!(method.as_str(), "is_some" | "is_none")
                 && matches!(receiver.kind, HirExprKind::Local(i) if i == l) =>
             {
                 out.insert(&**receiver as *const HirExpr);
