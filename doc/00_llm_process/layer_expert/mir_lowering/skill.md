@@ -1536,6 +1536,40 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   scrutinee, and every Option method except `is_some`/`is_none`/`unwrap`. The
   runtime classifier used to read a present 3 as nil there and decode the
   already-decoded word again.
+
+## 2026-12-05 — presence-bit consumer audit (box only where a value is kept)
+
+- Two rules for an int presence word (`presence_scalar_word_bit(local) >= 0`):
+  - A consumer that keeps an Option VALUE gets the handle, through
+    `presence_optional_value_handle`. That helper boxes only while the
+    local's own HIR type is `Optional`. The `if val` / `while val` binder
+    also has a bit, but it is payload-typed and must stay a plain int; an
+    ungated version boxed `xs.push(v)`. `box_runtime_value`
+    does this first: the word is marked a runtime value, so it used to go into
+    containers unchanged. That one hook covers array literals, `push`, index
+    stores, dict values and generic `T` arguments. Tuple literals and closure
+    captures do not box, so they call `presence_word_as_option_handle` directly.
+  - A consumer that only tests or compares reads the bit and the word, with no
+    runtime call. These are `lower_cond_operand` (`.?` and a bare `if x:`),
+    `lower_scalar_optional_eq_plain` / `_eq_optional` (through
+    `scalar_optional_is_none_v1`), and the `rt_unwrap_or_self` path of
+    `option_scalar_payload_via`, where the word is its own payload.
+    `rt_unwrap_or_trap` still goes through the handle, so absence traps on
+    the bit.
+- An inline `.ok` in a container used to be boxed with `rt_value_int_wide`,
+  as a plain int rather than an Option.
+- Still open:
+  - String interpolation has no defined Option rendering for any `i64?`. A
+    param renders as a tuple pair and the seed interpreter prints
+    `Option::Some(<enum@..>)`, even for nil. So the word is left as is.
+  - `for v in opt` does not lower even for an `i64?` param.
+  - Generic-class method arguments (`Bx<i64?>.put(hit)`) pass the raw word,
+    not the handle. They bypass `lower_method_call_arg`'s typed paths.
+  - Measure consumer changes with a control: lower the same body with
+    `hit: i64?` as a parameter and diff the MIR call and label lists against
+    base. Binder and control lines must stay byte-identical.
+  - Spec: `test/01_unit/compiler/50.mir/presence_word_consumers_spec.spl`.
+
 ## 2026-12-04 — pure-Simple twin, slice 5: owned nested class-literal fields (todo 611)
 
 - A released literal-bound local (`val o = Outer(inner: Pt(..), n: ..)`) also
