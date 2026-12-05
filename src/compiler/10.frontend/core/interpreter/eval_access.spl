@@ -35,6 +35,29 @@ use compiler.core.interpreter.resolve.{resolve_is_fast_local}
 
 # ===== Field Access =====
 
+fn _eval_access_has_variant(variants: text, target: text) -> bool:
+    val vlen: i64 = variants.byte_len()
+    val tlen: i64 = target.byte_len()
+    if tlen == 0 or vlen < tlen:
+        return false
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= vlen:
+        if i == vlen or (variants.byte_at(i) as i64) == 44:
+            if i - start == tlen:
+                var matched = true
+                var j: i64 = 0
+                while j < tlen:
+                    if variants.byte_at(start + j) != target.byte_at(j):
+                        matched = false
+                        break
+                    j = j + 1
+                if matched:
+                    return true
+            start = i + 1
+        i = i + 1
+    false
+
 # Resolve field forms that take precedence over ordinary storage, without
 # evaluating a storage receiver. -2 means the caller must read that receiver.
 # Value places use this same dispatch before classifying a field as writable.
@@ -50,63 +73,62 @@ fn eval_resolve_special_field_read(eid: i64) -> i64:
         if bdd_nil_matcher_receiver(base_eid) >= 0:
             return eval_bdd_nil_matcher(base_eid, field_name)
 
-    # Check for enum variant access: EnumType.Variant (no-arg)
+    # Check for enum variant access: EnumType.Variant (no-arg) or Type.method.
+    # Fast-skip when base_eid already resolved to a local variable slot
+    # (`expr_owner_int >= 0`).
     val base_node2 = expr_get(base_eid)
     val base_tag = base_node2.tag
-    if base_tag == EXPR_IDENT:
+    if base_tag == EXPR_IDENT and expr_owner_int(base_eid) < 0:
         val type_name = base_node2.s_val
+        if type_name == "self":
+            return -2
+        val caller_file = eval_caller_file()
         val namespace_owner = func_module_namespace_lookup(
-            eval_caller_file(), type_name)
+            caller_file, type_name)
         if namespace_owner != "":
             val member_decl = func_resolve_module_member_for_caller(
-                eval_caller_file(), type_name, field_name)
+                caller_file, type_name, field_name)
             if member_decl >= 0:
                 return val_make_function(field_name, member_decl)
             # Preserve enum, static method, and value lookup for this member.
-        val enum_variants = enum_table_lookup_in(eval_caller_file(), type_name)
-        if enum_variants != "":
-            # Only treat as variant if field_name is a known variant
-            val variant_list2 = enum_variants.split(",")
-            var is_variant2 = false
-            for vn2 in variant_list2:
-                if vn2 == field_name:
-                    is_variant2 = true
-                    break
-            if is_variant2:
-                return eval_enum_variant_access(type_name, field_name)
-        # Check for static method reference: Type.method
-        val static_fn = type_name + "__" + field_name
-        val static_decl = func_table_lookup(static_fn)
-        if static_decl >= 0:
-            return val_make_function(static_fn, static_decl)
+        # Enum and static type names are PascalCase; lowercase identifiers
+        # cannot match enum/static type tables (module namespaces checked above).
+        val first_byte: i64 = if type_name.byte_len() > 0: type_name.byte_at(0) as i64 else: 0
+        val is_lower_ascii = first_byte >= 97 and first_byte <= 122
+        if not is_lower_ascii:
+            val enum_variants = enum_table_lookup_in(caller_file, type_name)
+            if enum_variants != "":
+                # Only treat as variant if field_name is a known variant
+                if _eval_access_has_variant(enum_variants, field_name):
+                    return eval_enum_variant_access(type_name, field_name)
+            # Check for static method reference: Type.method
+            val static_fn = type_name + "__" + field_name
+            val static_decl = func_table_lookup(static_fn)
+            if static_decl >= 0:
+                return val_make_function(static_fn, static_decl)
 
         # Try deferred (lazy) modules for Type.field or Enum.Variant
-        val forced_fa = try_force_any_deferred_for(type_name, eval_caller_file())
+        val forced_fa = try_force_any_deferred_for(type_name, caller_file)
         if forced_fa == 1:
             val lazy_namespace_owner = func_module_namespace_lookup(
-                eval_caller_file(), type_name)
+                caller_file, type_name)
             if lazy_namespace_owner != "":
                 val lazy_member_decl = func_resolve_module_member_for_caller(
-                    eval_caller_file(), type_name, field_name)
+                    caller_file, type_name, field_name)
                 if lazy_member_decl >= 0:
                     return val_make_function(field_name, lazy_member_decl)
                 # Preserve non-function lookup after forcing the namespace.
-            # Retry enum variant access
-            val enum_variants3 = enum_table_lookup_in(eval_caller_file(), type_name)
-            if enum_variants3 != "":
-                val variant_list3 = enum_variants3.split(",")
-                var is_variant3 = false
-                for vn3 in variant_list3:
-                    if vn3 == field_name:
-                        is_variant3 = true
-                        break
-                if is_variant3:
-                    return eval_enum_variant_access(type_name, field_name)
-            # Retry static method reference
-            val static_fn2 = type_name + "__" + field_name
-            val static_decl2 = func_table_lookup(static_fn2)
-            if static_decl2 >= 0:
-                return val_make_function(static_fn2, static_decl2)
+            if not is_lower_ascii:
+                # Retry enum variant access
+                val enum_variants3 = enum_table_lookup_in(caller_file, type_name)
+                if enum_variants3 != "":
+                    if _eval_access_has_variant(enum_variants3, field_name):
+                        return eval_enum_variant_access(type_name, field_name)
+                # Retry static method reference
+                val static_fn2 = type_name + "__" + field_name
+                val static_decl2 = func_table_lookup(static_fn2)
+                if static_decl2 >= 0:
+                    return val_make_function(static_fn2, static_decl2)
 
     -2
 
@@ -425,45 +447,45 @@ fn eval_interpolation_segments(value: text) -> [text]:
     var parts: [text] = []
     var seg_start: i64 = 0
     var depth = 0
-    var quote = ""
+    var quote_b: i64 = 0
     var escaped = false
     var i: i64 = 0
     val byte_n: i64 = value.byte_len()
     while i < byte_n:
-        val ch = value.substring(i, i + 1)
-        val next = if i + 1 < byte_n: value.substring(i + 1, i + 2) else: ""
-        if depth == 0 and ch == "{" and next == "{":
+        val b: i64 = value.byte_at(i) as i64
+        val next_b: i64 = if i + 1 < byte_n: value.byte_at(i + 1) as i64 else: 0
+        if depth == 0 and b == 123 and next_b == 123:
             if i > seg_start:
                 parts.push(value.substring(seg_start, i))
             parts.push("{")
             i = i + 1
             seg_start = i + 1
-        elif depth == 0 and ch == "}" and next == "}":
+        elif depth == 0 and b == 125 and next_b == 125:
             if i > seg_start:
                 parts.push(value.substring(seg_start, i))
             parts.push("}")
             i = i + 1
             seg_start = i + 1
-        elif depth == 0 and ch == "{":
+        elif depth == 0 and b == 123:
             if i > seg_start:
                 parts.push(value.substring(seg_start, i))
             segments.push(if parts.len() == 0: "" elif parts.len() == 1: parts[0] else: parts.join(""))
             parts = []
             depth = 1
-            quote = ""
+            quote_b = 0
             escaped = false
-        elif depth > 0 and quote != "":
+        elif depth > 0 and quote_b != 0:
             if escaped:
                 escaped = false
-            elif ch == "\\":
+            elif b == 92:
                 escaped = true
-            elif ch == quote:
-                quote = ""
-        elif depth > 0 and (ch == "\"" or ch == "'"):
-            quote = ch
-        elif depth > 0 and ch == "{":
+            elif b == quote_b:
+                quote_b = 0
+        elif depth > 0 and (b == 34 or b == 39):
+            quote_b = b
+        elif depth > 0 and b == 123:
             depth = depth + 1
-        elif depth > 0 and ch == "}":
+        elif depth > 0 and b == 125:
             depth = depth - 1
             if depth == 0:
                 seg_start = i + 1

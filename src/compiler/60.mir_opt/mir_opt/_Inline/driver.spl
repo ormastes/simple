@@ -134,7 +134,6 @@ impl FunctionInlining:
                     if callee_func.?:
                         val callee = callee_func.unwrap()
                         # Check if callee is worth inlining
-                        val size = self.cost_analyzer.estimate_function_size(callee)
                         val should = self.cost_analyzer.should_inline(callee, self.policy)
                         val is_recursive = self.cost_analyzer.is_recursive(callee)
                         val is_crypto = self.cost_analyzer._is_crypto_primitive(callee.name)
@@ -288,18 +287,16 @@ impl ModuleInliner:
             # left un-inlined stays a correct Call, so capping is safe. This
             # mirrors the seed-side guard in codegen/mir_inline.rs.
             val max_inline_locals = 2048
+            var next_local_id = next_inline_local_id(func, [])
             for block in func.blocks:
                 if generated_locals.len() > max_inline_locals:
                     # Budget exhausted: emit remaining blocks without inlining.
                     optimized_blocks = optimized_blocks.push(block)
                 else:
-                    var caller_with_generated_locals = func
-                    caller_with_generated_locals.locals = func.locals
-                    for local in generated_locals:
-                        caller_with_generated_locals.locals = caller_with_generated_locals.locals.push(local)
-                    val result = self.inline_calls_in_block_with_candidates(
-                        block, caller_with_generated_locals, inline_candidates, inline_candidates_by_name, cost_analyzer
+                    val (result, updated_next_id) = self._inline_calls_in_block_with_next_id(
+                        block, func.name, next_local_id, inline_candidates, inline_candidates_by_name, cost_analyzer
                     )
+                    next_local_id = updated_next_id
                     optimized_blocks = optimized_blocks.push(result.block)
                     if result.did_inline:
                         modified = true
@@ -364,9 +361,24 @@ impl ModuleInliner:
         then falls back to name-based lookup. For matching calls, replaces
         the call with the inlined function body.
         """
+        val start_next_id = next_inline_local_id(caller, [])
+        val (result, _) = self._inline_calls_in_block_with_next_id(
+            block, caller.name, start_next_id, candidates, candidates_by_name, cost_analyzer
+        )
+        result
+
+    me _inline_calls_in_block_with_next_id(
+        block: MirBlock,
+        caller_name: text,
+        next_local_id: i64,
+        candidates: Dict<i64, MirFunction>,
+        candidates_by_name: Dict<text, MirFunction>,
+        cost_analyzer: InlineCostAnalyzer
+    ) -> (InlineResult, i64):
         var new_instructions: [MirInst] = []
         var did_inline = false
         var generated_locals: [MirLocal] = []
+        var cur_next_id = next_local_id
 
         for inst in block.instructions:
             match inst.kind:
@@ -397,7 +409,7 @@ impl ModuleInliner:
                         if val found_callee_name = callee_name:
                             if candidates_by_name.has(found_callee_name):
                                 # Don't inline self
-                                if found_callee_name != caller.name:
+                                if found_callee_name != caller_name:
                                     Some(candidates_by_name[found_callee_name])
                                 else:
                                     None
@@ -408,7 +420,7 @@ impl ModuleInliner:
 
                     if val callee = resolved_callee:
                         # Perform inlining for single-block callees
-                        var inliner = FunctionInliner.new(next_inline_local_id(caller, generated_locals))
+                        var inliner = FunctionInliner.new(cur_next_id)
                         val temp_block = MirBlock(
                             id: block.id, label: block.label,
                             instructions: new_instructions, terminator: block.terminator
@@ -421,6 +433,7 @@ impl ModuleInliner:
                             new_instructions = inlined_blocks[0].instructions
                             for local in inliner.generated_locals:
                                 generated_locals = generated_locals.push(local)
+                            cur_next_id = inliner.next_local_id
                             did_inline = true
                             continue
                     # Not inlineable - keep original instruction
@@ -429,16 +442,16 @@ impl ModuleInliner:
                     new_instructions = new_instructions.push(inst)
 
         if did_inline:
-            InlineResult(
+            (InlineResult(
                 block: MirBlock(
                     id: block.id, label: block.label,
                     instructions: new_instructions, terminator: block.terminator
                 ),
                 did_inline: true,
                 generated_locals: generated_locals
-            )
+            ), cur_next_id)
         else:
-            InlineResult(block: block, did_inline: false, generated_locals: [])
+            (InlineResult(block: block, did_inline: false, generated_locals: []), cur_next_id)
 
     fn extract_func_symbol_id(op: MirOperand) -> i64?:
         """Extract function symbol ID from a Const operand with FuncPtr type."""
