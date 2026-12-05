@@ -715,6 +715,40 @@ separators or `..` and equal comparisons are rejected without publishing.
   beside it is LCD and matches. Cause not established.
   (3) A LEFT-anchored fractional input / submit in a relative parent
   (`left:7.3px` / `12.6px`): 46 px at 1x, 616 at 4x, unchanged.
+- Aligned line inside a flex / grid item, control margin fraction
+  (2026-12-05, review follow-ups of #14450 / #14476 / #14485;
+  flex_item_aligned_line_control_margin_chrome159_spec, red 0/4 -> 4/4):
+  - A block in a flex or grid item, at ANY depth, aligns in the item's
+    exact content box (`_html_draw_ir_block_right_edge_err64`). #14485
+    guarded only a direct item, and dropped the direct grid item that
+    #14476 had right (99.25px track: 90 / 964 px back).
+  - Chrome rounds a flex item's CUMULATIVE edge onto the LayoutUnit grid,
+    it does not floor each width: thirds of 1000 px lie at 333.328125 and
+    666.671875, the middle item is 333.34375 wide. Flooring both (or
+    using exact thirds) leaves one glyph a quarter px off in items 2 and
+    3 (97 px); `_html_draw_ir_lu_round64` of left and of left +
+    `box_frac_w` is 0. The engine lays the `<p>` out 333 px wide in a
+    334 px item, so the width comes from the item, not the block.
+  - Used only when every box between the block and the item has no
+    horizontal margin, padding or border; otherwise the line keeps its
+    whole-px box (the guard the review asked for).
+  - A grid item's right snap rest is recorded as `box_right_edge_err`,
+    as for a block child.
+  - Inline loop: a button's k = 1 width snap takes `atomic_ml_err` also
+    when the box did not move (`margin-left:10.4px;width:80.2px` paints
+    81 px); a form control's origin is `atomic_origin` whatever its own
+    text-align is (`ll ` + `margin-left:10.5px;text-align:center`
+    paints from 20, was 21); the k > 1 text residual keys on that origin
+    (`margin-left:10.3px` input / select at 4x).
+  Probes (inlfu), base 7f38b0fb5e0 -> fix, px at 1x / 4x: flex / grid
+  items 1292 / 9343 -> 0 / 0; controls 252 / 1148 -> 0 / 0.
+  Residuals: (1) the VALUE of a centred text `<input>` is ~0.45 px left
+  of Chrome with no fraction anywhere (244 px at 1x, 3250 at 4x; right:
+  69 / 3427): the value centres its whole-px width in the whole-px
+  content box. (2) Text in an auto-table cell at a fractional column
+  edge (thirds of 1000 px) is off for a plain left-aligned run too
+  (314 / 2147 px with a centred `<p>`), unchanged; a `<p>` in a cell
+  takes the cell's two column edges when they are recorded.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
@@ -836,7 +870,7 @@ separators or `..` and equal comparisons are rejected without publishing.
 - Percent / fractional definite heights, flex-wrap fractions, device row
   share, stretched button label (2026-12-05,
   grid_flex_percent_wrap_share_layout_unit_chrome159_spec, red 0/14 ->
-  14/14). Closes the four residuals of the entry above:
+  14/14, 16/16 after the review round). Closes the four residuals of the entry above:
   - A percent height is exact: `style_with_percent_height` keeps the whole
     px in `height_px` and the 1/64 rest in `Style.height_frac_milli` (a
     used value, never authored, zeroed by `style_with_height`), and
@@ -881,6 +915,22 @@ separators or `..` and equal comparisons are rejected without publishing.
     free space is clamped at 0 (a negative share could hit the -1
     sentinel).
   - The GPU layout adapter fences a percent-height grid too.
+  - Review round (gridres/rv, 1936 / 28688 -> 0 / 0, ACs 15-16): the
+    auto-height row's free space is the exact line minus the item's own
+    LAID-OUT outer size (`flex_item_outer_millis`), never rebuilt from the
+    style (a border-box `height:32px;padding:4px` item beside 60 px sits at
+    14, a `height:10px;min-height:20px` one at 20). Centre / end offsets
+    subtract the item's own height fraction (a 10.5 px item end-aligned in
+    30.5 px starts at 20; wrap lines use `wrap_item_frac`), and at k = 1 a
+    moved fractional item re-snaps its height from its new top. A flex
+    column's definite base keeps its fraction for the growers
+    (`base_frac_sum`), and its cursor takes the px of a child ending half
+    a px or more past its box. `align-content` never falls back to the
+    whole-px share; centre / end go negative when the gap fractions
+    overflow (five 6 px lines, `row-gap:0.75px`, in 32 px start at -0.5).
+    The GPU adapter also fences any percent height, a flex container with
+    a definite height, and `align-items: center | flex-end | end`
+    (gpu_web_layout_flex_height_admission_spec, red 2/4 -> 4/4).
   Probes (gridres), base (b9701455790 + #14449 + #14450) -> fix, px at
   1x / 4x:
 

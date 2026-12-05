@@ -14,7 +14,8 @@ name, so an empty `[]` or an error payload fails.
 
 use std.spec.step
 use std.common.string_core.{char_from_code}
-use app.io.mod (file_write, shell, is_windows_platform)
+use app.io.mod (env_get, file_write, shell, is_windows_platform)
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
 use std.nogc_async_mut.sosix.workaround_host.{workaround_host_mkdir}
 
 describe "simple-mcp tools/call":
@@ -32,14 +33,19 @@ describe "simple-mcp tools/call":
         val cb = char_from_code(125)
         val req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"spec\",\"version\":\"0\"" + cb + cb + cb + "\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"simple_symbols\",\"arguments\":{\"path\":\"build/test-artifacts/mcp_symbols_spec_fixture_tmp.spl\"" + cb + cb + cb + "\n"
         file_write("build/test-artifacts/mcp_symbols_spec_req_tmp.txt", req)
-        val launch = if is_windows_platform():
-            "bin/simple.exe run src/app/mcp/main.spl < build/test-artifacts/mcp_symbols_spec_req_tmp.txt 2>/dev/null"
+        val simple_bin = env_get("SIMPLE_BINARY") ?? ""
+        val use_posix = is_posix_shell_argv(resolve_shell_argv("").0)
+        val launch = if not use_posix:
+            val win_bin = if simple_bin != "": simple_bin.replace("/", "\\") else: "bin\\simple.exe"
+            "{win_bin} run src\\app\\mcp\\main.spl < build\\test-artifacts\\mcp_symbols_spec_req_tmp.txt 2>nul"
         else:
-            "bin/simple run src/app/mcp/main.spl < build/test-artifacts/mcp_symbols_spec_req_tmp.txt 2>/dev/null"
+            val def_bin = if is_windows_platform(): "bin/simple.exe" else: "bin/simple"
+            val posix_bin = if simple_bin != "": simple_bin.replace("\\", "/") else: def_bin
+            "'{posix_bin}' run src/app/mcp/main.spl < build/test-artifacts/mcp_symbols_spec_req_tmp.txt 2>/dev/null"
         val result = shell(launch)
         val output = result.stdout ?? ""
         val exit_code = result.exit_code ?? 1
-        shell("rm -f build/test-artifacts/mcp_symbols_spec_fixture_tmp.spl build/test-artifacts/mcp_symbols_spec_req_tmp.txt")
+        shell(if not use_posix: "del build\\test-artifacts\\mcp_symbols_spec_fixture_tmp.spl build\\test-artifacts\\mcp_symbols_spec_req_tmp.txt" else: "rm -f build/test-artifacts/mcp_symbols_spec_fixture_tmp.spl build/test-artifacts/mcp_symbols_spec_req_tmp.txt")
 
         step("clean exit with a result for the call id")
         expect(exit_code).to_equal(0)

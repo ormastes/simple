@@ -245,6 +245,16 @@ impl<'a> MirLowerer<'a> {
             .any(|t| matches!(registry.get_type_name(t), Some("Result" | "Option")))
     }
 
+    /// A `T?` receiver (registry optional id, e.g. `[S]?`): HIR keeps
+    /// `r.is_some()` a `MethodCall` there. Its presence test is the builtin,
+    /// as in the interpreter; a bare `MethodCallStatic` would bind a user
+    /// top-level `fn is_some` first.
+    fn receiver_is_source_optional(&self, ty: TypeId, local_ty: TypeId) -> bool {
+        self.type_registry.is_some_and(|registry| {
+            registry.optional_inner(ty).is_some() || registry.optional_inner(local_ty).is_some()
+        })
+    }
+
     fn enum_variant_payload_type_for_method_receiver(&self, ty: TypeId, variant_name: &str) -> Option<TypeId> {
         let registry = self.type_registry?;
         match registry.get(ty) {
@@ -469,6 +479,7 @@ impl<'a> MirLowerer<'a> {
                     if self.enum_has_variant_for_method_receiver(receiver.ty, "Some")
                         || self.enum_has_variant_for_method_receiver(effective_ty, "Some")
                         || self.receiver_is_builtin_result_or_option(receiver.ty, Some(effective_ty))
+                        || self.receiver_is_source_optional(receiver.ty, effective_ty)
                     {
                         return self.lower_builtin_call_expr(
                             "rt_is_some",
@@ -481,6 +492,7 @@ impl<'a> MirLowerer<'a> {
                     if self.enum_has_variant_for_method_receiver(receiver.ty, "None")
                         || self.enum_has_variant_for_method_receiver(effective_ty, "None")
                         || self.receiver_is_builtin_result_or_option(receiver.ty, Some(effective_ty))
+                        || self.receiver_is_source_optional(receiver.ty, effective_ty)
                     {
                         return self.lower_builtin_call_expr(
                             "rt_is_none",

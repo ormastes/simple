@@ -198,7 +198,13 @@ the `array_inner` insert disabled; 14 pass), `returned_struct_free.rs` (15),
   only; a parameter's single bare mention in a returned literal moves its entry copy in
   (`rsf_literal_moves_param_v1`); bare `r[i]` and `for e in r` of a primitive array are read-only. Untyped
   flat-HIR primitive elements (`n`, `n + 1`, `not a`) are recognised by `rsf_elem_is_prim_v1`.
-  `array_literal_release_spec` 34/34 (28/34 before); 11 other 50.mir release specs and
+  `r.push(x)` evaluates to the array handle, so a push whose value is used (returned, bound, stored, a
+  tail) hands the array out: `rsf_dropped_push_count_v1` must count every push as dropped (statement,
+  loop-body value, or an `if` / `if`-chain / block arm in either position) or the local is kept.
+  The prim `r[i]` exemption excludes a literal range index (conservative: `rt_slice` copies; a range held
+  in a local still goes through the plain index read), and mode >= 4 registration needs
+  an owned literal.
+  `array_literal_release_spec` 36/36 (28/34 before); 11 other 50.mir release specs and
   `test/02_integration/compiler/if_val_optional_text_array_spec.spl` green. Stage 2 not run.
 
 ## Moved param element is owned again (2026-12-05, `work/seed-param-move-fresh-array-20261205`)

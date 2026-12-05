@@ -7,11 +7,12 @@ use app.io.cli_ops.{cli_current_exe_path}
 use app.test_runner_new.client_arg_shape.{client_flag_consumes_value, client_select_tagged, client_dropped_execution_flags}
 use app.test_runner_new.binary_override.{has_binary_override, binary_override_names}
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_timeout_secs, timeout_value_is_well_formed}
-use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED, daemon_died_verdict_line, daemon_claim_marker_path}
+use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_platform_bypass, daemon_await_response, DAEMON_WAIT_RESPONSE, DAEMON_WAIT_WITHDRAWN, DAEMON_WAIT_DAEMON_DIED, daemon_died_verdict_line, daemon_claim_marker_path, direct_poll_backoff_ms}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
 use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
 use std.test_runner.test_runner_files.{partition_serial_test_files}
 use std.test_runner.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
+use std.nogc_sync_mut.sosix.test_process.{sosix_test_owned_capture}
 use std.test_runner.runner_lifecycle.{spawn_tracked_test_process, poll_tracked_process, wait_tracked_process}
 use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers}
 use std.nogc_sync_mut.io.process_ops.{process_kill_tree, process_is_running}
@@ -635,6 +636,7 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
     var next_idx = 0
     var worst = 0
     var executed = 0
+    var poll_iteration = 0
 
     while next_idx < paths.len() or active_pids.len() > 0:
         while active_pids.len() < workers and next_idx < paths.len():
@@ -645,7 +647,7 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
             if compiler != "":
                 direct_args = direct_args.push("--compiler=" + compiler)
             direct_args = direct_args.push(p)
-            val (out_f, err_f) = create_temp_files(p, initialize: true)
+            val (out_f, err_f) = create_temp_files(p, initialize: not sosix_test_owned_capture())
             val pid = spawn_tracked_test_process(binary, direct_args, out_f, err_f, outer_timeout_ms)
             if pid > 0:
                 active_pids.push(pid)
@@ -655,6 +657,7 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
                 active_starts.push(time_now_unix_micros())
                 active_bounds.push(outer_timeout_ms)
                 next_idx = next_idx + 1
+                poll_iteration = 0
             elif pid == -3:
                 cleanup_temp_files(stdout_file: out_f, stderr_file: err_f)
                 if active_pids.len() == 0:
@@ -663,6 +666,7 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
                     if code != 0 and worst == 0:
                         worst = code
                     next_idx = next_idx + 1
+                    poll_iteration = 0
                 else:
                     break
             else:
@@ -672,6 +676,7 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
                 if code != 0 and worst == 0:
                     worst = code
                 next_idx = next_idx + 1
+                poll_iteration = 0
 
         var next_pids: [i64] = []
         var next_paths: [text] = []
@@ -718,8 +723,11 @@ fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
         active_errs = next_errs
         active_starts = next_starts
         active_bounds = next_bounds
-        if not completed_any and active_pids.len() > 0:
-            thread_sleep(10)
+        if completed_any:
+            poll_iteration = 0
+        elif active_pids.len() > 0:
+            thread_sleep(direct_poll_backoff_ms(poll_iteration))
+            poll_iteration = poll_iteration + 1
     (worst, executed)
 
 # Run one spec file through the light daemon. `seq` disambiguates request ids
@@ -942,132 +950,140 @@ fn main() -> i64:
             if dc_code != 0 and nested_worst == 0:
                 nested_worst = dc_code
         return nested_worst
-    # Daemon-lane timeout only: the light-request protocol clamps to
-    # LIGHT_REQUEST_MAX_TIMEOUT_MS (600s). The direct lane must honor the
-    # full requested --timeout — see long_timeout_bypass below and
-    # doc/08_tracking/bug/
-    # seed_test_runner_kills_child_at_600s_ignoring_timeout_2026-08-02.md.
-    val timeout_ms = light_request_timeout_ms_from_seconds(run.timeout_secs)
-    val long_timeout_bypass = run.timeout_secs * 1000 > timeout_ms
-    val daemon_host = host_os()
-    val daemon_host_bypass = daemon_platform_bypass(daemon_host)
-    # SIMPLE_COVERAGE / SIMPLE_REQUIRE_GPU / binary overrides / env gates /
-    # --compiler / --timeout beyond daemon cap must reach the child directly.
-    # Avoid creating daemon directories or hashing the full environment on
-    # non-daemon platforms (Windows/macOS) or when a static direct-lane bypass
-    # has already been selected.
-    val cov_env = env_get("SIMPLE_COVERAGE") ?? ""
-    val cov_bypass = cov_env != "" and cov_env != "0"
-    val require_gpu_env = env_get("SIMPLE_REQUIRE_GPU") ?? ""
-    val require_gpu_bypass = require_gpu_env != "" and require_gpu_env != "0"
-    val binary_override_bypass = has_binary_override()
-    val env_gate_names = _test_env_gate_names()
-    val env_gate_bypass = env_gate_names != ""
-    val compiler_bypass = client_options.compiler != ""
-    val static_bypass = daemon_host_bypass or cov_bypass or binary_override_bypass or long_timeout_bypass or require_gpu_bypass or env_gate_bypass or compiler_bypass
-    # See doc/08_tracking/bug/test_daemon_freezes_env_binary_override_dead_2026-08-02.md,
-    # light_test_daemon_serializes_concurrent_test_invocations_2026-08-21.md, and
-    # test_invocation_fixed_setup_cost_caps_every_sweep_2026-08-17.md.
-    var caller_environment = TestDaemonEnvironmentIdentityV1(true, "", "bypassed")
-    var invoker = candidate_binary
-    var daemon_binary = ""
-    var daemon_was_alive = false
-    var invoker_bypass = false
-    var environment_bypass = false
-    var backlog_pending = 0
-    var backlog_bypass = false
-    if remaining_requested.len() > 0 and not static_bypass:
-        ensure_dirs()
-        # Capture once for this suite invocation. Hashing is not repeated per spec.
-        # A legacy daemon has no second lock line and therefore fails this check.
-        caller_environment = test_daemon_environment_identity_v1()
-        daemon_binary = daemon_recorded_binary()
-        daemon_was_alive = daemon_lock_alive()
-        invoker_bypass = daemon_was_alive and daemon_binary != invoker
-        environment_bypass = daemon_was_alive and not test_daemon_environment_can_reuse_v1(
-            caller_environment, lock_environment_digest())
-        backlog_pending = if file_exists(LIGHT_REQ_DIR): count_pending_requests(dir_list_or_empty(LIGHT_REQ_DIR)) else: 0
-        backlog_bypass = daemon_backlog_bypass(backlog_pending)
-    var daemon_ok = if remaining_requested.len() == 0 or static_bypass or invoker_bypass or backlog_bypass or environment_bypass or not caller_environment.valid: false else: ensure_daemon()
-    if daemon_ok:
-        val active_daemon_binary = daemon_recorded_binary()
-        if active_daemon_binary == "" or active_daemon_binary != candidate_binary:
-            print "invoking-binary: test daemon identity is unavailable or mismatched; bypassing daemon so {candidate_binary} executes the spec"
-            daemon_ok = false
-        elif not test_daemon_environment_can_reuse_v1(
-                caller_environment, lock_environment_digest()):
-            print "environment-identity: newly started test daemon did not publish the caller environment identity; running directly"
-            daemon_ok = false
-    var binary = ""
-    if remaining_requested.len() > 0 and not daemon_ok:
-        if daemon_host_bypass:
-            print "test-daemon: light daemon requires Linux /proc; running directly on {daemon_host}"
-            if binary_override_bypass:
-                print "binary-override: {binary_override_names()} set; bypassing test daemon so the override reaches the spec"
-        elif compiler_bypass:
-            print "compiler-select: --compiler={client_options.compiler}; bypassing test daemon so the selected compiler executes the spec"
-        elif cov_bypass:
-            print "coverage: SIMPLE_COVERAGE set; bypassing test daemon"
-        elif require_gpu_bypass:
-            print "require-gpu: SIMPLE_REQUIRE_GPU set; bypassing test daemon so the requirement reaches the spec"
-        elif env_gate_bypass:
-            print "test-env-gate: {env_gate_names} set; bypassing test daemon so the gate reaches the spec"
-        elif invoker_bypass:
-            print "invoking-binary: live test daemon runs {daemon_binary} but this process is {invoker}; bypassing daemon so the invoking binary executes the spec"
-        elif environment_bypass or not caller_environment.valid:
-            print "environment-identity: caller environment differs from the live daemon or could not be snapshotted; running directly"
-        elif binary_override_bypass:
-            print "binary-override: {binary_override_names()} set; bypassing test daemon so the override reaches the spec"
-        elif backlog_bypass:
-            print "daemon-backlog: {backlog_pending} request(s) queued on the single-worker test daemon; running directly"
-        elif long_timeout_bypass:
-            print "timeout: --timeout {run.timeout_secs}s exceeds daemon cap; running directly"
-        else:
-            print "WARNING: test daemon unavailable; running directly"
-        binary = candidate_binary
     var worst = pre_worst
     var executed = pre_executed
-    var seq = 0
-    for p in remaining_requested:
-        var code = 0
-        var request_generation = ""
-        var request_environment_digest = ""
+    if remaining_requested.len() > 0:
+        # Daemon-lane timeout only: the light-request protocol clamps to
+        # LIGHT_REQUEST_MAX_TIMEOUT_MS (600s). The direct lane must honor the
+        # full requested --timeout — see long_timeout_bypass below and
+        # doc/08_tracking/bug/
+        # seed_test_runner_kills_child_at_600s_ignoring_timeout_2026-08-02.md.
+        val timeout_ms = light_request_timeout_ms_from_seconds(run.timeout_secs)
+        val long_timeout_bypass = run.timeout_secs * 1000 > timeout_ms
+        val daemon_host = host_os()
+        val daemon_host_bypass = daemon_platform_bypass(daemon_host)
+        # Short-circuit non-Linux platforms (Windows/macOS) before touching
+        # coverage/GPU/env-gate probes or `.build/test_daemon_light`.
+        val binary_override_bypass = has_binary_override()
+        var cov_bypass = false
+        var require_gpu_bypass = false
+        var env_gate_names = ""
+        var env_gate_bypass = false
+        var compiler_bypass = client_options.compiler != ""
+        if not daemon_host_bypass:
+            val cov_env = env_get("SIMPLE_COVERAGE") ?? ""
+            cov_bypass = cov_env != "" and cov_env != "0"
+            val require_gpu_env = env_get("SIMPLE_REQUIRE_GPU") ?? ""
+            require_gpu_bypass = require_gpu_env != "" and require_gpu_env != "0"
+            env_gate_names = _test_env_gate_names()
+            env_gate_bypass = env_gate_names != ""
+        val static_bypass = daemon_host_bypass or cov_bypass or binary_override_bypass or long_timeout_bypass or require_gpu_bypass or env_gate_bypass or compiler_bypass
+        # See doc/08_tracking/bug/test_daemon_freezes_env_binary_override_dead_2026-08-02.md,
+        # light_test_daemon_serializes_concurrent_test_invocations_2026-08-21.md, and
+        # test_invocation_fixed_setup_cost_caps_every_sweep_2026-08-17.md.
+        var caller_environment = TestDaemonEnvironmentIdentityV1(true, "", "bypassed")
+        var invoker = candidate_binary
+        var daemon_binary = ""
+        var daemon_was_alive = false
+        var invoker_bypass = false
+        var environment_bypass = false
+        var backlog_pending = 0
+        var backlog_bypass = false
+        if not static_bypass:
+            ensure_dirs()
+            # Capture once for this suite invocation. Hashing is not repeated per spec.
+            # A legacy daemon has no second lock line and therefore fails this check.
+            caller_environment = test_daemon_environment_identity_v1()
+            daemon_was_alive = daemon_lock_alive()
+            if daemon_was_alive:
+                val recorded = (read_file_text(LIGHT_BINARY)).trim()
+                if recorded != "" and file_exists(recorded):
+                    if val canonical = rt_path_absolute(recorded):
+                        if canonical != "" and file_exists(canonical):
+                            daemon_binary = canonical
+                invoker_bypass = daemon_binary != invoker
+                environment_bypass = not test_daemon_environment_can_reuse_v1(
+                    caller_environment, lock_environment_digest())
+            backlog_pending = if file_exists(LIGHT_REQ_DIR): count_pending_requests(dir_list_or_empty(LIGHT_REQ_DIR)) else: 0
+            backlog_bypass = daemon_backlog_bypass(backlog_pending)
+        var daemon_ok = if static_bypass or invoker_bypass or backlog_bypass or environment_bypass or not caller_environment.valid: false else: ensure_daemon()
         if daemon_ok:
-            # Revalidate every request. A replacement daemon during a
-            # multi-file suite cannot inherit the prior generation's approval.
-            val request_identity = lock_generation_identity()
-            request_generation = request_identity.0
-            request_environment_digest = request_identity.1
-            if not daemon_lock_alive() or not test_daemon_environment_can_reuse_v1(
-                    caller_environment, request_environment_digest):
-                print "environment-identity: daemon changed during suite; running remaining specs directly"
+            val active_daemon_binary = daemon_recorded_binary()
+            if active_daemon_binary == "" or active_daemon_binary != candidate_binary:
+                print "invoking-binary: test daemon identity is unavailable or mismatched; bypassing daemon so {candidate_binary} executes the spec"
                 daemon_ok = false
-                binary = candidate_binary
-        if daemon_ok:
-            # timeout_ms above is computed once from run.timeout_secs (the CLI
-            # default), before any per-file slow_it floor. Re-apply the floor
-            # here per path, or a slow_it-marked spec riding the daemon lane
-            # gets killed by the daemon's own deadline long before the inner
-            # runner's self-extended 600s budget ever matters.
-            val p_timeout_ms = light_request_timeout_ms_from_seconds(effective_timeout_secs(p, run.timeout_secs))
-            code = run_one_via_daemon(p, p_timeout_ms, seq,
-                request_environment_digest, request_generation)
-            if code == LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT:
-                print "environment-identity: daemon generation changed before execution; rerouting directly"
+            elif not test_daemon_environment_can_reuse_v1(
+                    caller_environment, lock_environment_digest()):
+                print "environment-identity: newly started test daemon did not publish the caller environment identity; running directly"
                 daemon_ok = false
-                binary = candidate_binary
+        var binary = ""
+        if not daemon_ok:
+            if daemon_host_bypass:
+                print "test-daemon: light daemon requires Linux /proc; running directly on {daemon_host}"
+                if binary_override_bypass:
+                    print "binary-override: {binary_override_names()} set; bypassing test daemon so the override reaches the spec"
+            elif compiler_bypass:
+                print "compiler-select: --compiler={client_options.compiler}; bypassing test daemon so the selected compiler executes the spec"
+            elif cov_bypass:
+                print "coverage: SIMPLE_COVERAGE set; bypassing test daemon"
+            elif require_gpu_bypass:
+                print "require-gpu: SIMPLE_REQUIRE_GPU set; bypassing test daemon so the requirement reaches the spec"
+            elif env_gate_bypass:
+                print "test-env-gate: {env_gate_names} set; bypassing test daemon so the gate reaches the spec"
+            elif invoker_bypass:
+                print "invoking-binary: live test daemon runs {daemon_binary} but this process is {invoker}; bypassing daemon so the invoking binary executes the spec"
+            elif environment_bypass or not caller_environment.valid:
+                print "environment-identity: caller environment differs from the live daemon or could not be snapshotted; running directly"
+            elif binary_override_bypass:
+                print "binary-override: {binary_override_names()} set; bypassing test daemon so the override reaches the spec"
+            elif backlog_bypass:
+                print "daemon-backlog: {backlog_pending} request(s) queued on the single-worker test daemon; running directly"
+            elif long_timeout_bypass:
+                print "timeout: --timeout {run.timeout_secs}s exceeds daemon cap; running directly"
+            else:
+                print "WARNING: test daemon unavailable; running directly"
+            binary = candidate_binary
+        var seq = 0
+        for p in remaining_requested:
+            var code = 0
+            var request_generation = ""
+            var request_environment_digest = ""
+            if daemon_ok:
+                # Revalidate every request. A replacement daemon during a
+                # multi-file suite cannot inherit the prior generation's approval.
+                val request_identity = lock_generation_identity()
+                request_generation = request_identity.0
+                request_environment_digest = request_identity.1
+                if not daemon_lock_alive() or not test_daemon_environment_can_reuse_v1(
+                        caller_environment, request_environment_digest):
+                    print "environment-identity: daemon changed during suite; running remaining specs directly"
+                    daemon_ok = false
+                    binary = candidate_binary
+            if daemon_ok:
+                # timeout_ms above is computed once from run.timeout_secs (the CLI
+                # default), before any per-file slow_it floor. Re-apply the floor
+                # here per path, or a slow_it-marked spec riding the daemon lane
+                # gets killed by the daemon's own deadline long before the inner
+                # runner's self-extended 600s budget ever matters.
+                val p_timeout_ms = light_request_timeout_ms_from_seconds(effective_timeout_secs(p, run.timeout_secs))
+                code = run_one_via_daemon(p, p_timeout_ms, seq,
+                    request_environment_digest, request_generation)
+                if code == LIGHT_REQUEST_ENVIRONMENT_REROUTE_RESULT:
+                    print "environment-identity: daemon generation changed before execution; rerouting directly"
+                    daemon_ok = false
+                    binary = candidate_binary
+                    code = run_one_direct(binary, p, run.timeout_secs, client_options.compiler)
+                elif code == LIGHT_DAEMON_WITHDRAWN_RESULT:
+                    print "daemon-busy: the single test-daemon worker did not claim the request; running directly"
+                    code = run_one_direct(candidate_binary, p, run.timeout_secs, client_options.compiler)
+            else:
                 code = run_one_direct(binary, p, run.timeout_secs, client_options.compiler)
-            elif code == LIGHT_DAEMON_WITHDRAWN_RESULT:
-                print "daemon-busy: the single test-daemon worker did not claim the request; running directly"
-                code = run_one_direct(candidate_binary, p, run.timeout_secs, client_options.compiler)
-        else:
-            code = run_one_direct(binary, p, run.timeout_secs, client_options.compiler)
-        executed = executed + 1
-        seq = seq + 1
-        # Aggregate: any failing spec fails the whole run. Keep going so the
-        # report covers every requested file rather than stopping at the first.
-        if code != 0 and worst == 0:
-            worst = code
+            executed = executed + 1
+            seq = seq + 1
+            # Aggregate: any failing spec fails the whole run. Keep going so the
+            # report covers every requested file rather than stopping at the first.
+            if code != 0 and worst == 0:
+                worst = code
     # Fail closed again on the execution side, and always report the counts so
     # a shortfall is visible in the log even before the exit code is read.
     if requested.len() > 1:

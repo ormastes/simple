@@ -1,0 +1,90 @@
+"""Differentiating unit specs for test runner performance fixes:
+1. find_simple_binary() memoizes per env key and invalidates when SIMPLE_BINARY changes,
+   is unset, or its resolved target file is deleted.
+2. direct_poll_backoff_ms() steps 1 -> 2 -> 5 -> 10 ms instead of fixed 10 ms stalls.
+3. test_runner_single.spl imports count_lines_containing from the defining module
+   (std.nogc_sync_mut.test_runner.test_executor_parsing) without [use-warning].
+4. path_is_within_normalized_directory and create_temp_files preserve exact contract without per-char loops.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.test_runner.test_executor_parsing.{find_simple_binary, reset_find_simple_binary_cache}
+use app.test_runner_new.daemon_backlog.{direct_poll_backoff_ms}
+use std.nogc_sync_mut.test_runner.test_runner_files.{path_is_within_directory, path_is_within_normalized_directory}
+use std.nogc_sync_mut.test_runner.test_runner_async.{create_temp_files}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.env.variables.{env_unset}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_delete, file_exists, file_read}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.io_runtime.{dir_remove_all}
+
+fn _restore_env_var(name: text, saved: text):
+    if saved == "":
+        val _ = env_unset(name)
+    else:
+        val _ = env_set(name, saved)
+
+describe "Test runner performance and import fixes":
+    it "memoizes find_simple_binary and invalidates on env change or missing target":
+        val saved_bin = env_get("SIMPLE_BINARY") ?? ""
+        val saved_rt = env_get("SIMPLE_RUNTIME") ?? ""
+        val saved_tb = env_get("SIMPLE_TEST_BINARY") ?? ""
+        val saved_fb = env_get("SIMPLE_FORCE_BIN") ?? ""
+
+        val dir = "build/tmp/tr-find-bin-" + str(getpid())
+        expect(dir_create_all(dir)).to_equal(true)
+        val bin_a = dir + "/simple_a.exe"
+        val bin_b = dir + "/simple_b.exe"
+        expect(file_write(bin_a, "stub-a")).to_equal(true)
+        expect(file_write(bin_b, "stub-b")).to_equal(true)
+
+        reset_find_simple_binary_cache()
+        expect(env_set("SIMPLE_BINARY", bin_a)).to_equal(true)
+        expect(find_simple_binary()).to_equal(bin_a)
+        expect(find_simple_binary()).to_equal(bin_a)
+
+        # Changing SIMPLE_BINARY invalidates the memo immediately.
+        expect(env_set("SIMPLE_BINARY", bin_b)).to_equal(true)
+        expect(find_simple_binary()).to_equal(bin_b)
+
+        # Deleting the resolved target invalidates the memo even with unchanged env.
+        expect(file_delete(bin_b)).to_equal(true)
+        val after_delete = find_simple_binary()
+        expect(after_delete != bin_b).to_equal(true)
+
+        # Unsetting SIMPLE_BINARY must never replay stale bin_a/bin_b.
+        val _ = env_unset("SIMPLE_BINARY")
+        val after_unset = find_simple_binary()
+        expect(after_unset != "").to_equal(true)
+        expect(after_unset != bin_a).to_equal(true)
+        expect(after_unset != bin_b).to_equal(true)
+
+        _restore_env_var("SIMPLE_BINARY", saved_bin)
+        _restore_env_var("SIMPLE_RUNTIME", saved_rt)
+        _restore_env_var("SIMPLE_TEST_BINARY", saved_tb)
+        _restore_env_var("SIMPLE_FORCE_BIN", saved_fb)
+        reset_find_simple_binary_cache()
+        dir_remove_all(dir)
+
+    it "uses adaptive 1 -> 2 -> 5 -> 10 ms poll backoff for direct parallel runs":
+        expect(direct_poll_backoff_ms(0)).to_equal(1)
+        expect(direct_poll_backoff_ms(1)).to_equal(2)
+        expect(direct_poll_backoff_ms(2)).to_equal(5)
+        expect(direct_poll_backoff_ms(4)).to_equal(5)
+        expect(direct_poll_backoff_ms(5)).to_equal(10)
+        expect(direct_poll_backoff_ms(50)).to_equal(10)
+
+    it "imports count_lines_containing from defining module in test_runner_single.spl":
+        val single_src = file_read("src/app/test_runner_new/test_runner_single.spl") ?? ""
+        expect(single_src).to_contain("use std.nogc_sync_mut.test_runner.test_executor_parsing.{make_result_from_output, parse_blocked_examples, spec_source_has_raw_assert, shell_safe_child_binary_path, count_lines_containing, count_real_examples}")
+        expect(single_src.contains("use std.test_runner.test_executor_parsing.")).to_equal(false)
+
+    it "matches normalized directory bounds and sanitizes temp filenames without char loops":
+        expect(path_is_within_normalized_directory("test/01_unit/a_spec.spl", "test/01_unit")).to_equal(true)
+        expect(path_is_within_normalized_directory("test/01_unit_extra/a_spec.spl", "test/01_unit")).to_equal(false)
+        expect(path_is_within_normalized_directory("test/../evil_spec.spl", "test")).to_equal(false)
+        expect(path_is_within_directory("test/foo..bar/a_spec.spl", "test")).to_equal(true)
+        val (out_f, err_f) = create_temp_files("C:\\dev\\simple/test/a.b_spec.spl", initialize: false)
+        expect(out_f).to_contain("C__dev_simple_test_a_b_spec_spl")
+        expect(err_f).to_contain("C__dev_simple_test_a_b_spec_spl")

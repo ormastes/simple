@@ -1609,7 +1609,11 @@ fn _html_draw_ir_aligned_pen_milli(
         # A block centres from its exact content left too: its line-start
         # error plus its padding-left fraction (Chrome 159: `width:64px;
         # padding-left:10.25px` pens `Alpha` at 10.25 + 14.953).
-        d = d + box_line_start_err_at(owner_i) + (styles[owner_i].pad_l_milli as i64)
+        # Inside a flex or grid item the left is the item's, on its
+        # LayoutUnit (a third of 1000 px starts at 333.328, kept as 333).
+        val own_err = box_line_start_err_at(owner_i)
+        val own_left: i64 = if _html_draw_ir_block_in_item_or_cell(nodes, styles, owner_i): _html_draw_ir_lu_round64(own_err) * 1000 / 64 else: own_err
+        d = d + own_left + (styles[owner_i].pad_l_milli as i64)
     # A sized button's exact width adds up to half a px to a centred pen.
     val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
     if d <= -1000 or d >= d_max:
@@ -2411,11 +2415,19 @@ fn _html_draw_ir_input_value_command(
     _html_draw_ir_add_device_dy(resolved, input_value_line_device_dy(st, content_h, box_device_extra_h_at(i)))
 
 # Milli-px pen of the label of an auto-width button-type `<input>` placed by
-# `right`, from its box's device left (0 otherwise). At k = 1 the caller
-# takes it only for a box sized to its label.
+# `right` at k > 1, from its box's device left (0 otherwise).
 # reason: px width of one control box in, milli-px pen out.
 # @allow(primitive_api)
 fn _html_draw_ir_right_anchored_label_pen_milli(st: Style, i: i32, box_w: i32, label: text) -> i64:
+    if layout_device_scale() <= 1:
+        return 0
+    _html_draw_ir_right_anchored_label_pen_at_scale(st, i, box_w, label)
+
+# The same pen at the current scale, k = 1 included (there the caller takes
+# it only for a box sized to its label).
+# reason: px width of one control box in, milli-px pen out.
+# @allow(primitive_api)
+fn _html_draw_ir_right_anchored_label_pen_at_scale(st: Style, i: i32, box_w: i32, label: text) -> i64:
     # k > 1, an auto-width button-type `<input>` placed by `right`
     # (`abs_right_anchor_device_dx`): Chrome's exact left is the right edge
     # minus the exact width (label + frame), and the label pens from it; the
@@ -2424,7 +2436,7 @@ fn _html_draw_ir_right_anchored_label_pen_milli(st: Style, i: i32, box_w: i32, l
     # remainder (Chrome 159: `right:40px` `Go` at k = 4 paints 905..1039
     # and inks its `G` 0.31 device px left of 905 + the centred offset).
     val k = layout_device_scale()
-    if k < 1 or not st.position_absolute or not st.left_auto or not st.right_inset_set():
+    if not st.position_absolute or not st.left_auto or not st.right_inset_set():
         return 0
     val frame_milli = ((st.pad_l + st.pad_r + st.border_l + st.border_r) as i64) * 1000
     val exact_dev_milli = ((input_button_label_width_milli_px(st, label) as i64) + frame_milli) * (k as i64)
@@ -2458,7 +2470,7 @@ fn _html_draw_ir_input_label_pen_milli(nodes: [HNode], styles: [Style], bw: [i32
     if outer_milli < 0 and layout_device_scale() == 1 and st.pad_l_milli == 0 and st.pad_r_milli == 0:
         # k = 1: the same pen for a box sized to its label (within a px,
         # whole-px padding); a wider box (`min-width`) centres its label below.
-        val anchored = _html_draw_ir_right_anchored_label_pen_milli(st, i, bw[i], plan.text_value)
+        val anchored = _html_draw_ir_right_anchored_label_pen_at_scale(st, i, bw[i], plan.text_value)
         if anchored != 0 and anchored > -1000 and anchored < 1000:
             return anchored
     val frame_milli = ((st.pad_l + st.pad_r + st.border_l + st.border_r) as i64) * 1000
@@ -2910,6 +2922,111 @@ fn _html_draw_ir_checkable_commands(
         commands.push(part)
     commands
 
+# No exact right edge is known for a block (`_html_draw_ir_block_right_edge_err_milli`).
+val HTML_DRAW_IR_EDGE_UNKNOWN: i64 = -1099511627776
+
+# Milli-px edge `m` on the nearest LayoutUnit, in 1/64 px. Chrome 159
+# rounds a flex item's cumulative edge: thirds of 1000 px lie at 333.328125
+# (21333/64) and 666.671875 (42667/64), so the middle item is 333.34375 px
+# wide and the outer two 333.328125. The engine keeps those edges as milli-px
+# (333, -333 from the snapped 667).
+# reason: milli-px in, 1/64 px out; layout scalars.
+# @allow(primitive_api)
+fn _html_draw_ir_lu_round64(m: i64) -> i64:
+    val n = m * 64
+    if n >= 0: (n + 500) / 1000 else: 0 - ((0 - n + 500) / 1000)
+
+# True when block `owner` lies in a flex or grid item or a table cell, at any
+# depth (the walk of `_html_draw_ir_block_right_edge_err64`).
+fn _html_draw_ir_block_in_item_or_cell(nodes: [HNode], styles: [Style], owner: i32) -> bool:
+    var a = owner
+    var hops = 0
+    # cpu-lane-loop-ok: one ancestor walk per aligned text run, bounded by tree depth
+    while a >= 0 and a < styles.len() and hops < 256:
+        val ast = styles[a]
+        if ast.display == "table-cell":
+            return true
+        val ap = nodes[a].parent as i32
+        if ap >= 0 and ap < styles.len():
+            val gd = styles[ap].display
+            if gd == "flex" or gd == "inline-flex" or gd == "grid" or gd == "inline-grid":
+                return a != owner
+        if ast.position_absolute or ast.position_fixed or ast.float_mode != 0 or (a != owner and (ast.width_px > 0 or ast.width_zero)):
+            return false
+        a = ap
+        hops = hops + 1
+    false
+
+# 1/64 px from auto-width block `owner`'s whole-px right edge to its exact
+# one. In plain block flow the block's own snap recorded it: its device
+# width at k > 1 (`box_device_extra_w`), the right snap's rest at k = 1
+# (`box_right_edge_err`). Inside a flex or grid item or a table cell, at any
+# depth, the block fills that box's exact content width: a flex item's
+# whole-px width plus `box_frac_w`, a grid item's between its snapped edges
+# (their device width at k > 1), the cell's between its two column edges. Chrome 159: three `flex:1` items in 1000 px
+# are 333.328 px each, and a centred `<p>` in the middle one centres in
+# 333.328..666.672 (the engine lays that `<p>` out 333 px wide in a 334 px
+# item; both item edges are rounded onto the LayoutUnit grid here). `HTML_DRAW_IR_EDGE_UNKNOWN` when the item's exact width was not
+# kept, or a box between the block and the item has a horizontal margin,
+# padding or border (the block is then not the item's content box).
+# The walk stops at a box that sets its own edges (abspos, float, a width).
+# reason: node index and box widths in, 1/64 px edge error out; layout scalars.
+# @allow(primitive_api)
+fn _html_draw_ir_block_right_edge_err64(nodes: [HNode], styles: [Style], bw: [i32], owner: i32) -> i64:
+    val k = layout_device_scale() as i64
+    var a = owner
+    var hops = 0
+    var chain_plain = true
+    # cpu-lane-loop-ok: one ancestor walk per aligned text run, bounded by tree depth
+    while a >= 0 and a < styles.len() and a < bw.len() and hops < 256:
+        val ast = styles[a]
+        val ap = nodes[a].parent as i32
+        val is_cell = ast.display == "table-cell"
+        var is_item = false
+        var is_grid_item = false
+        if ap >= 0 and ap < styles.len():
+            val gd = styles[ap].display
+            is_grid_item = gd == "grid" or gd == "inline-grid"
+            is_item = is_grid_item or gd == "flex" or gd == "inline-flex"
+        if is_item and a == owner:
+            if k > 1:
+                return (box_device_extra_w_at(a) as i64) * 64 / k
+            if is_grid_item:
+                return box_right_edge_err_at(a) * 64 / 1000
+            val own_fw = box_frac_w_at(a)
+            if own_fw == BOX_FRAC_W_UNSET:
+                return HTML_DRAW_IR_EDGE_UNKNOWN
+            return _html_draw_ir_lu_round64(box_line_start_err_at(a) + (own_fw as i64)) - _html_draw_ir_lu_round64(box_line_start_err_at(a)) + box_line_start_err_at(a) * 64 / 1000
+        if is_cell or is_item:
+            if not chain_plain or ast.pad_l_milli != 0 or ast.pad_r_milli != 0:
+                return HTML_DRAW_IR_EDGE_UNKNOWN
+            # Exact content width in 1/64 px: both edges on the LayoutUnit grid.
+            val left_err = box_line_start_err_at(a)
+            var exact64: i64 = ((bw[a] - ast.pad_l - ast.pad_r - ast.border_l - ast.border_r) as i64) * 64
+            if is_cell:
+                exact64 = exact64 + _html_draw_ir_lu_round64(box_right_edge_err_at(a)) - _html_draw_ir_lu_round64(left_err)
+            elif not is_grid_item and box_frac_w_at(a) != BOX_FRAC_W_UNSET:
+                exact64 = exact64 + _html_draw_ir_lu_round64(left_err + (box_frac_w_at(a) as i64)) - _html_draw_ir_lu_round64(left_err)
+            elif k > 1:
+                exact64 = exact64 + (box_device_extra_w_at(a) as i64) * 64 / k
+            elif is_grid_item:
+                exact64 = exact64 + _html_draw_ir_lu_round64(box_right_edge_err_at(a)) - _html_draw_ir_lu_round64(left_err)
+            else:
+                return HTML_DRAW_IR_EDGE_UNKNOWN
+            val rest64 = exact64 - (bw[owner] as i64) * 64
+            if rest64 <= -64 or rest64 >= 64:
+                return HTML_DRAW_IR_EDGE_UNKNOWN
+            return rest64 + box_line_start_err_at(owner) * 64 / 1000
+        if ast.position_absolute or ast.position_fixed or ast.float_mode != 0 or (a != owner and (ast.width_px > 0 or ast.width_zero)):
+            break
+        if ast.margin_l != 0 or ast.margin_r != 0 or ast.margin_l_milli != 0 or ast.margin_r_milli != 0 or ast.margin_l_pct or ast.margin_r_pct:
+            chain_plain = false
+        if a != owner and (ast.pad_l != 0 or ast.pad_r != 0 or ast.border_l != 0 or ast.border_r != 0 or ast.pad_l_milli != 0 or ast.pad_r_milli != 0):
+            chain_plain = false
+        a = ap
+        hops = hops + 1
+    if k > 1: (box_device_extra_w_at(owner) as i64) * 64 / k else: box_right_edge_err_at(owner) * 64 / 1000
+
 # True when `#text` run `i` lies across the whole content box of its parent,
 # an in-flow block or a sized inline-block (not a control): its aligned line
 # starts at that box's exact content left.
@@ -2921,14 +3038,11 @@ fn _html_draw_ir_plain_block_owner(nodes: [HNode], styles: [Style], bw: [i32], i
     val sized_inline_block = ost.display == "inline-block" and ost.width_px > 0
     if nodes[owner].tag == "button" or (ost.display != "block" and not sized_inline_block) or ost.position_absolute or ost.position_fixed or ost.float_mode != 0:
         return false
-    # A flex or grid item: its box_line_start_err is the item's fractional
-    # left, and its right edge is fractional too, so the whole-px right edge
-    # rule below does not hold (three `flex:1` items in 1000 px).
-    val gp = nodes[owner].parent as i32
-    if gp >= 0 and gp < styles.len():
-        val gd = styles[gp].display
-        if gd == "flex" or gd == "inline-flex" or gd == "grid" or gd == "inline-grid":
-            return false
+    # In a flex or grid item or a table cell, at any depth, the block's
+    # fractional left is the item's and so is its right edge: without the
+    # item's exact width the line keeps its whole-px box.
+    if ost.display == "block" and ost.width_px <= 0 and not ost.width_zero and _html_draw_ir_block_right_edge_err64(nodes, styles, bw, owner) == HTML_DRAW_IR_EDGE_UNKNOWN:
+        return false
     # A `width:64.5px` block is laid out 65 px wide; its run keeps 64.
     bw[i] == bw[owner] - ost.pad_l - ost.pad_r - ost.border_l - ost.border_r or (ost.width_milli > 0 and not ost.border_box and bw[i] == ost.width_px)
 
@@ -2947,9 +3061,7 @@ fn _html_draw_ir_sized_block_frac64(nodes: [HNode], styles: [Style], bw: [i32], 
     # `margin-left:99.25px` in 400 px at k = 4 spans 397..1600, 1203 device
     # px for a 301 px box, and a right line ends at 1600).
     if ost.width_px <= 0 and not ost.width_zero:
-        val k = layout_device_scale() as i64
-        # At k = 1 the right edge snaps alone and leaves `box_right_edge_err`.
-        val dev64: i64 = if k > 1: (box_device_extra_w_at(owner) as i64) * 64 / k else: box_right_edge_err_at(owner) * 64 / 1000
+        val dev64: i64 = _html_draw_ir_block_right_edge_err64(nodes, styles, bw, owner)
         # Its own padding fractions come off both sides (`padding-right:
         # 10.5px` in 400 px: a right line ends at 389.5).
         return dev64 - ((box_line_start_err_at(owner) + ((ost.pad_l_milli + ost.pad_r_milli) as i64)) * 64 / 1000)

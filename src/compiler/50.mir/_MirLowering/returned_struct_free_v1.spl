@@ -190,14 +190,86 @@ fn rsf_elem_is_prim_v1(fn_: HirFunction, el: HirExpr, depth: i64) -> bool:
                 if p.symbol.id == symbol.id:
                     return rsf_type_is_primitive_scalar_v1(p.type_)
             false
-        case HirExprKind.Binary(_, left, right):
-            rsf_elem_is_prim_v1(fn_, left, depth + 1) and rsf_elem_is_prim_v1(fn_, right, depth + 1)
+        case HirExprKind.Binary(bop, left, right):
+            val bin_op: HirBinOp = bop
+            val scalar_op = match bin_op:
+                case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div | HirBinOp.Mod | HirBinOp.Pow: true
+                case HirBinOp.Eq | HirBinOp.NotEq | HirBinOp.Lt | HirBinOp.LtEq | HirBinOp.Gt | HirBinOp.GtEq: true
+                case HirBinOp.And | HirBinOp.Or | HirBinOp.BitAnd | HirBinOp.BitOr | HirBinOp.BitXor | HirBinOp.Shl | HirBinOp.Shr: true
+                case _: false
+            scalar_op and rsf_elem_is_prim_v1(fn_, left, depth + 1) and rsf_elem_is_prim_v1(fn_, right, depth + 1)
         case HirExprKind.Unary(uop, operand):
             val unary_op: HirUnaryOp = uop
             match unary_op:
                 case HirUnaryOp.Ref | HirUnaryOp.RefMut | HirUnaryOp.Deref: false
                 case _: rsf_elem_is_prim_v1(fn_, operand, depth + 1)
         case _: false
+
+fn rsf_is_range_expr_v1(expr: HirExpr) -> bool:
+    match expr.kind:
+        case HirExprKind.Range(_, _, _, _): true
+        case _: false
+
+fn rsf_is_push_of_v1(expr: HirExpr, sid: i64) -> bool:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, args, _):
+            method == "push" and args.len() == 1 and rsf_bare_symbol_v1(receiver) == sid
+        case _: false
+
+fn rsf_dropped_push_count_expr_v1(expr: HirExpr, sid: i64, depth: i64) -> i64:
+    """Pushes of `sid` whose value is dropped when `expr` itself is in a dropped position: the push, or the
+    trailing value of an `if` / block in that position. `r.push(x)` evaluates to the array handle, so a push
+    whose value is used (returned, bound, stored, passed, a function's tail) hands the array out."""
+    if depth > 32:
+        return 0
+    if rsf_is_push_of_v1(expr, sid):
+        return 1
+    match expr.kind:
+        case HirExprKind.If(_, then_, else_):
+            var n = rsf_dropped_push_count_block_v1(then_, sid, depth + 1)
+            if val eb = else_:
+                n = n + rsf_dropped_push_count_block_v1(eb, sid, depth + 1)
+            n
+        case HirExprKind.IfChain(arms, else_):
+            var n = 0
+            for arm in arms:
+                n = n + rsf_dropped_push_count_block_v1(arm.then_, sid, depth + 1)
+            if val eb = else_:
+                n = n + rsf_dropped_push_count_block_v1(eb, sid, depth + 1)
+            n
+        case HirExprKind.Block(inner):
+            rsf_dropped_push_count_block_v1(inner, sid, depth + 1)
+        case _: 0
+
+fn rsf_dropped_push_count_block_v1(block: HirBlock, sid: i64, depth: i64) -> i64:
+    if not block.has:
+        return 0
+    rsf_dropped_push_count_expr_v1(block.value, sid, depth)
+
+fn rsf_dropped_push_count_v1(body: HirBlock, sid: i64) -> i64:
+    """Pushes of `sid` in `body` whose value is dropped: an expression statement, or the trailing value of a
+    loop body (and an `if` / block in either position). Every other push hands the array out."""
+    var count: i64 = 0
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Expr(e):
+                        count = count + rsf_dropped_push_count_expr_v1(e, sid, 0)
+                    case _: ()
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.For(_, _, loop_body, _) | HirExprKind.While(_, loop_body, _) | HirExprKind.Loop(loop_body, _):
+                        count = count + rsf_dropped_push_count_block_v1(loop_body, sid, 0)
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work = work.push(child)
+    count
 
 fn rsf_escape_scan_v1(body: HirBlock, target_id: i64, exempt_let_id: i64) -> i64:
     rsf_escape_scan_ex_v1(body, target_id, exempt_let_id, false, false)
@@ -2335,6 +2407,9 @@ impl MirLowering:
                 case _: ()
             for child in hir_children_of(node):
                 work = work.push(child)
+        # A push whose value is used hands the array out: reject (-1) so the array is kept.
+        if count != rsf_dropped_push_count_v1(body, sid):
+            return (-1, false)
         (count, owned)
 
     me rsf_pushed_leaf_local_ok_v1(fn_def: HirFunction, sid: i64, layout: text) -> bool:
@@ -2365,6 +2440,8 @@ impl MirLowering:
         if lets != 1 or not empty_init:
             return false
         val (pushes, owned) = self.rsf_push_scan_v1(fn_def.body, sid, layout, true)
+        if pushes < 0:
+            return false
         if layout != RSF_PRIM_LAYOUT_V1 and not owned:
             return false
         val leaves = rsf_collect_return_leaves_v1(fn_def.body) ?? []
@@ -2590,7 +2667,7 @@ impl MirLowering:
                                     count = count + 1
                         case HirExprKind.Index(indexed, index_expr):
                             # `r[i]` of a primitive array is a word read (seed `array_read_exempt(.., prim)`).
-                            if elem_layout == RSF_PRIM_LAYOUT_V1 and rsf_bare_symbol_v1(indexed) == sid and rsf_count_symbol_mentions_expr_v1(index_expr, sid) == 0:
+                            if elem_layout == RSF_PRIM_LAYOUT_V1 and rsf_bare_symbol_v1(indexed) == sid and not rsf_is_range_expr_v1(index_expr) and rsf_count_symbol_mentions_expr_v1(index_expr, sid) == 0:
                                 count = count + 1
                         case _: ()
                 case _: ()
@@ -2798,6 +2875,8 @@ impl MirLowering:
                     elif type_mode == 3:
                         elem_layout = RSF_PRIM_LAYOUT_V1
                     val (pushes, all_owned) = self.rsf_push_scan_v1(fn_.body, sid, elem_layout, false)
+                    if pushes < 0:
+                        return
                     push_count = pushes
                     mode = if type_mode == 1 and all_owned and pushes > 0: 5 else: 4
                 else:
@@ -2907,6 +2986,8 @@ impl MirLowering:
                         return
                 case _:
                     return
+            if not self.array_lit_owned.has(init_local.id):
+                return
             owned = mode == 5
         else:
             if not self.array_lit_owned.has(init_local.id):

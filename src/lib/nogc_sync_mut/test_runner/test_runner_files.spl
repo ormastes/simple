@@ -148,22 +148,30 @@ fn is_explicit_spl_target(path: text) -> bool:
 # True only when a manifest path is inside the requested directory. A plain
 # string-prefix check also admits siblings such as `target-shadow/` when the
 # caller requests `target/`.
-pub fn path_is_within_directory(path: text, directory: text) -> bool:
-    # Historically the empty directory prefix admitted every manifest entry;
-    # keep that public behavior while canonicalizing non-empty paths.
-    if directory == "":
+pub fn path_is_within_normalized_directory(path: text, normalized_directory: text) -> bool:
+    if normalized_directory == "":
         return true
-    if has_parent_path_component(path) or has_parent_path_component(directory):
+    if has_parent_path_component(path):
         return false
     val normalized_path = normalize_path(path)
-    val normalized_directory = normalize_path(directory)
     if normalized_directory == ".":
         return normalized_path != ".." and not normalized_path.starts_with("../") and not normalized_path.starts_with("/")
     if normalized_directory == "/":
         return normalized_path.starts_with("/")
     normalized_path.starts_with(normalized_directory + "/")
 
+pub fn path_is_within_directory(path: text, directory: text) -> bool:
+    # Historically the empty directory prefix admitted every manifest entry;
+    # keep that public behavior while canonicalizing non-empty paths.
+    if directory == "":
+        return true
+    if has_parent_path_component(directory):
+        return false
+    path_is_within_normalized_directory(path, normalize_path(directory))
+
 fn has_parent_path_component(path: text) -> bool:
+    if not path.contains(".."):
+        return false
     for part in path.replace("\\", "/").split("/"):
         if part == "..":
             return true
@@ -544,8 +552,11 @@ pub fn discover_test_files_fast_with_manifest_path(
 
     # Fast path: filter manifest entries in-memory
     val start = time_now_unix_micros()
+    val normalized_base = normalize_path(base_path)
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
     val fixture_directory_selected = fixture_directory_is_selected(base_path)
+    val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
+    val is_host_mode = not execution_mode_is_composite(options.mode)
     var test_files: [text] = []
     var excluded_fixtures = 0
     var ex_fuzz = 0
@@ -557,7 +568,7 @@ pub fn discover_test_files_fast_with_manifest_path(
 
     for entry in manifest.entries:
         # Path prefix filter
-        if not path_is_within_directory(entry.path, base_path):
+        if not path_is_within_normalized_directory(entry.path, normalized_base):
             continue
 
         # Legacy mirror is excluded from directory discovery (see above).
@@ -600,8 +611,6 @@ pub fn discover_test_files_fast_with_manifest_path(
             continue
 
         # Baremetal/remote filtering
-        val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
-        val is_host_mode = not execution_mode_is_composite(options.mode)
         if is_host_mode and not explicit_target:
             if entry.is_baremetal or entry.path.contains("/remote/"):
                 if entry.path.contains("/remote/"):
@@ -739,6 +748,8 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
     val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
     val keep_legacy_mirror = targets_legacy_mirror(base_path)
     val fixture_directory_selected = fixture_directory_is_selected(base_path)
+    val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
+    val is_host_mode = not execution_mode_is_composite(options.mode)
     var test_files: [text] = []
     var excluded_fixtures = 0
     var ex_fuzz = 0
@@ -781,8 +792,6 @@ pub fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]
             continue
         # Option C: Directory convention filtering
         # Skip if user explicitly targeted baremetal/remote directory
-        val explicit_target = base_path.contains("/baremetal") or base_path.contains("/remote")
-        val is_host_mode = not execution_mode_is_composite(options.mode)
         if is_host_mode and not explicit_target:
             if f.contains("/baremetal/") or f.contains("/remote/"):
                 if f.contains("/remote/"):
