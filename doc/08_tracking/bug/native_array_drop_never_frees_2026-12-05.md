@@ -415,3 +415,33 @@ discarded chain whose innermost receiver is the local.
 Separate divergence, not fixed here: three probes (capturing lambda, `r.push(a).push(b)` chain,
 `self.items.push`) show the JIT/native push value aliasing `r` while the interpreter copies it
 (lambda native `1:1` / interpreter `0:1`, chain `2:2:5` / `1:2:5`, self field `9` / `8`).
+
+## Twin: fresh `Option<[S]>` / `Result<[S], E>` (2026-12-05, `work/twin-optwrap-20261205`)
+
+Pure-Simple twin of the seed's wrapped-array release
+(`work/seed-array-optwrap-20261205`: `compute_fresh_wrapped_array_returns`,
+`wrapped_array_locals`, `discarded_wrapped_array_calls`,
+`emit_wrapped_array_release`), in
+`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`:
+
+- `compute_fresh_wrapped_array_returns_v1`: every return leaf is `Some(x)` /
+  `None` (or nil) or `Ok(x)` / `Err(..)`, at least one payload leaf, each `x` a
+  non-empty array literal whose elements are struct literals of the element
+  type or fresh-struct calls.
+- `scan_wrapped_array_let_v1`: `val r = f(..)` where every other mention of
+  `r` is the bare receiver of `is_some` / `is_none` / `is_ok` / `is_err`
+  (`total == 1 + later == 1 + tests`, escape scan with field chains counted, so
+  `.ok` / `.err` / `unwrap` / `if val Some(a) = r` / `match` / `?` keep it).
+  Registered only when the binding holds the plain call result.
+- Discarded calls (statement and loop-body value) are released too.
+- Emission reuses `emit_wrapped_release_v1` (`array_payload`): payload word and
+  `rt_enum_check_variant(.., 0)` read before `rt_enum_release_fresh`; the
+  element loop + `rt_array_free` (`emit_fresh_array_release_v1`) runs only in
+  the Some/Ok branch. Also released on `break` / `continue`.
+
+Spec: `test/01_unit/compiler/50.mir/returned_wrapped_array_free_spec.spl`
+(red: the 4 positive examples failed at `[0, 0, 0]`, 5 negatives passed; green 11/11 with the `break` and `[S]?`/nil examples added, on the seed runner).
+
+Narrower than the seed (gaps): primitive-element payloads (no twin primitive
+fresh-array lane yet), parameter / place elements, and callees with only
+None/Err leaves are not admitted.
