@@ -1,0 +1,239 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/array_move/text_accum_release_v1.spl
+"""
+# A text loop frees each iteration's character string when it is only read (seed #14468 twin)
+
+`for ch in s:` / `for ch in s.chars():` splits the text into an array of fresh one-character
+strings and reads one per iteration; nothing freed them, so a loop over n characters kept n
+strings alive. `text_loop_char_release_v1` (end of function lowering) emits
+`rt_string_free(element)` at the top of the loop's increment block when the finished MIR proves
+the element is only read inside its own iteration:
+
+- the array is the loop's own `rt_string_chars` result, read only by `rt_array_len` and the one
+  `rt_array_get` of the loop;
+- every use of the element, of its bytes (`rt_interp_cstr`) or of a single-definition copy of
+  them is an operand of a runtime call that copies or inspects the bytes (`rt_strcat_tagged`,
+  `rt_string_char_count`, `rt_string_len`, `rt_text_eq_any`);
+- every such use runs after the element was read in the same iteration.
+
+`continue` reaches the increment block and is released; `break` / `return` leave without it and
+keep that one string. Negatives: pushed, stored in a field, returned, passed to a user function,
+captured, kept in a variable that outlives the iteration, an ordinary `[text]` array, and a
+characters array that has a name.
+
+A `defer` inside a loop body (the seed's remaining negative) is not representable here: the
+frontend replays a top-level `defer` as ordinary statements and rejects any other placement.
+
+These examples lower source with the pure-Simple MirLowering and inspect the MIR. They prove
+where the release is emitted; the native RSS effect needs a compiler rebuilt from this tree.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val TEXT_LOOP_SOURCE = """
+struct Holder:
+    name: text
+
+fn consume(s: text) -> i64:
+    s.len()
+
+fn count_spaces(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if ch == " ":
+            n = n + 1
+    n
+
+fn rebuild(s: text) -> text:
+    var out = ""
+    for ch in s.chars():
+        out = out + ch
+    out
+
+fn skip_and_stop(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if ch.len() > 1:
+            continue
+        if ch == "q":
+            break
+        n = n + ch.len()
+    n
+
+fn nested(s: text, t: text) -> i64:
+    var n = 0
+    for a in s:
+        for b in t:
+            if a == b:
+                n = n + 1
+    n
+
+fn keep_pushed(s: text) -> [text]:
+    var out: [text] = []
+    for ch in s:
+        out.push(ch)
+    out
+
+fn keep_field(s: text) -> i64:
+    var h = Holder(name: "")
+    for ch in s:
+        h = Holder(name: ch)
+    h.name.len()
+
+fn keep_returned(s: text) -> text:
+    for ch in s:
+        if ch == "x":
+            return ch
+    ""
+
+fn keep_passed(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        n = n + consume(ch)
+    n
+
+fn keep_captured(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        val f = \k: ch.len() + k
+        n = n + f(1)
+    n
+
+fn keep_outliving(s: text) -> text:
+    var last = ""
+    for ch in s:
+        last = ch
+    last
+
+fn keep_text_array(rows: [text]) -> i64:
+    var n = 0
+    for row in rows:
+        if row == "x":
+            n = n + 1
+    n
+
+fn keep_named_chars(s: text) -> i64:
+    val cs = s.chars()
+    var n = 0
+    for ch in cs:
+        if ch == "x":
+            n = n + 1
+    n + cs.len()
+""" + "\nfn interpolate(s: text) -> text:\n    var out = \"\"\n    for ch in s:\n        out = \"{{out}}{{ch}}\"\n    out\n"
+
+fn op_local(op: MirOperand) -> i64:
+    match op.kind:
+        case Copy(local): local.id
+        case Move(local): local.id
+        case _: -1
+
+fn callee_name(op: MirOperand) -> text:
+    match op.kind:
+        case Const(value, _):
+            match value:
+                case Str(name): name
+                case _: ""
+        case _: ""
+
+fn call_dest_named(inst: MirInst, wanted: text) -> i64:
+    """Dest local of a call to `wanted`, else -1."""
+    match inst.kind:
+        case Call(dest, func, _):
+            if callee_name(func) == wanted:
+                if val d = dest:
+                    return d.id
+            -1
+        case _: -1
+
+fn free_arg(inst: MirInst) -> i64:
+    """Argument local of an `rt_string_free` call, else -1."""
+    match inst.kind:
+        case Call(_, func, args):
+            if callee_name(func) == "rt_string_free" and args.len() == 1:
+                return op_local(args[0])
+            -1
+        case _: -1
+
+var _TEXT_LOOP_MIR: MirModule? = None
+
+fn text_loop_mir() -> MirModule:
+    if not _TEXT_LOOP_MIR.?:
+        val module = parse_full_frontend(TEXT_LOOP_SOURCE, "text_loop_char_release.spl", "text_loop_char_release.spl", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("text_loop_char_release.spl")
+        val hir = hir_lowering.lower_module(module)
+        var mir_lowering = MirLowering.new(hir.symbols)
+        _TEXT_LOOP_MIR = Some(mir_lowering.lower_module(hir))
+    _TEXT_LOOP_MIR.unwrap()
+
+fn element_frees(name: text) -> [i64]:
+    """[frees of an `rt_array_get` result, those that are not the first instruction of a
+    `for_arr_inc` block, text loops (`rt_string_chars` calls)] of the named function;
+    [-1, -1, -1] when missing."""
+    for function in text_loop_mir().functions.values():
+        val dot = function.name.rfind(".")
+        val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
+        if short == name:
+            var elements: Dict<i64, bool> = {}
+            var loops = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    val got = call_dest_named(inst, "rt_array_get")
+                    if got >= 0:
+                        elements[got] = true
+                    if call_dest_named(inst, "rt_string_chars") >= 0:
+                        loops = loops + 1
+            var frees = 0
+            var misplaced = 0
+            for block in function.blocks:
+                var idx = 0
+                for inst in block.instructions:
+                    val freed = free_arg(inst)
+                    if freed >= 0 and elements.contains(freed):
+                        frees = frees + 1
+                        if idx != 0 or (block.label ?? "") != "for_arr_inc":
+                            misplaced = misplaced + 1
+                    idx = idx + 1
+            return [frees, misplaced, loops]
+    [-1, -1, -1]
+
+describe "text loop character release (#14468 twin)":
+    it "frees the character of a loop that only compares it":
+        expect(element_frees("count_spaces")).to_equal([1, 0, 1])
+
+    it "frees the character of a chars() loop that only concatenates it":
+        expect(element_frees("rebuild")).to_equal([1, 0, 1])
+
+    it "frees at the increment block, which continue reaches and break skips":
+        expect(element_frees("skip_and_stop")).to_equal([1, 0, 1])
+
+    it "frees the character appended through interpolation":
+        expect(element_frees("interpolate")).to_equal([1, 0, 1])
+
+    it "frees in each of two nested loops":
+        expect(element_frees("nested")).to_equal([2, 0, 2])
+
+describe "text loop character that may still be held is kept":
+    it "keeps a character pushed, stored in a field or returned":
+        for name in ["keep_pushed", "keep_field", "keep_returned"]:
+            expect(element_frees(name)).to_equal([0, 0, 1])
+
+    it "keeps a character passed to a user function or captured":
+        for name in ["keep_passed", "keep_captured"]:
+            expect(element_frees(name)).to_equal([0, 0, 1])
+
+    it "keeps a character held by a variable that outlives the iteration":
+        expect(element_frees("keep_outliving")).to_equal([0, 0, 1])
+
+    it "keeps the elements of an ordinary text array":
+        expect(element_frees("keep_text_array")).to_equal([0, 0, 0])
+
+    it "keeps the characters of an array that has a name":
+        expect(element_frees("keep_named_chars")).to_equal([0, 0, 1])
