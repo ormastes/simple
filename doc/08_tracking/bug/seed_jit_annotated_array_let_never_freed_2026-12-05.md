@@ -98,7 +98,50 @@ Still open (todo 878 stays open for these):
    has no block-end array release yet, so none of the fixes has a twin). The
    seed side is about 3.9k lines and is blocked until R10 finishes, because of
    the bootstrap memory budget.
-2. IDE `draw_rect_filled` still leaks 368 B (down from 624): the
-   `[color; count]` span passed to `write_span` is not recognised as a borrow.
-3. `draw_image_blend_8x8` leaks 512 B.
-4. `t = t + ch` concat leaks the old strings each iteration.
+2. The last 128 B per software `draw_image_blend` (item 3 of the update below).
+3. Text concat, in its own lane (item 4 of the update below).
+
+## Status update (2026-12-05, lane seed-leak-878c)
+
+Seeds built from release `7334e9ff9ae`, features `''`: base sha256
+`3d7169dcd4491fc5`, with #14480 sha256 `4d8323742f54d327`. Software lane,
+1120x720, array capacity per call from the IDE primitive harness.
+
+| primitive | before | after | PR |
+|---|---|---|---|
+| `draw_rect_filled`, 46 px, opaque | 368 B | 0 | #14480 |
+| `draw_image_blend` 8x8 | 512 B | 128 B | #14489 |
+
+1. `draw_rect_filled` (#14480, seed). `_sw_write_rect_rows` writes its `span`
+   parameter with `self.buf.write_span(span, ..)`. The release proof counted
+   the source of `write_span` as a keeping use, so the method was summarized as
+   keeping `span` and the caller's `[color; count]` was never freed. The source
+   of an array receiver's `write_span` is now a lend: `rt_array_write_span`
+   copies out of it and keeps nothing. 200,000 rect fills grew array capacity
+   by 71,875 KB before and 0 KB after.
+2. Review notes on #14480, not fixed: a parameter lent this way in a
+   summarized body is not confirmed at lowering (the caller's own local is);
+   an imported `Array.write_span`, or a trait default `write_span` on `Array`,
+   would turn the admitted call into a hard lowering error. No such
+   definition exists in the tree.
+3. `draw_image_blend` (#14489, library). The 512 B were four empty `[]`
+   placeholders of 128 B each: `region` and `fb` in `emu_draw_image_blend`,
+   `region` in `read_pixels_region_raw`, `buf` in `SoftwareBackend.draw_image`.
+   The first three are gone. `buf` stays: the interpreter's taken-surface path
+   needs the local, and the seed cannot release an empty literal that is dead
+   on one branch or replaced later. That needs a flow-sensitive overwrite
+   release or zero-capacity empty literals.
+4. `t = t + ch`: measured on the base seed, the replaced strings are released.
+   Five iterations leave one string per call (the final accumulator), not
+   five. With non-ASCII input one more string per character stays. Owned by
+   lane `simple-concat-leak-878d`.
+5. Found on the base, before any change: 7 Rust `array_release_tests` fail
+   (`default_lowering_emits_no_release`, `keeps_float_and_u64_element_arrays`,
+   `keeps_for_element_alias_and_for_iterable`,
+   `keeps_local_mentioned_in_a_loop_invariant`,
+   `keeps_local_whose_use_site_type_differs_from_its_declared_type`,
+   `keeps_type_annotated_locals_that_escape`,
+   `s3_fresh_result_is_not_released_off_the_jit_lane`), and 2 examples of
+   `jit_block_array_release_spec.spl` fail (float arrays, `for` iterable).
+   Each asserts that a release must not happen and sees one. Not triaged:
+   either a wrong release landed or the tests are stale.
