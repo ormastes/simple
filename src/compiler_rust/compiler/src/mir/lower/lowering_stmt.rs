@@ -640,6 +640,17 @@ impl<'a> MirLowerer<'a> {
                     {
                         self.struct_release_ready.insert(local_idx);
                     }
+                    // ...or the call-site snapshot a `\x: x` closure call
+                    // returned (`closure_owned_results`), stored with no copy.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.release_locals.contains(&local_idx)
+                        && self.struct_return_releases.bind_locals.contains_key(&local_idx)
+                        && self.closure_owned_results.get(&vreg).is_some_and(|t| {
+                            self.struct_return_releases.closure_result_types.get(&local_idx) == Some(t)
+                        })
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
                     // ...or the block of a struct literal: the register is the
                     // `StructInit` just emitted (not an `@inject` constructor
                     // call or any other lowering of the literal). On the JIT
@@ -1873,6 +1884,20 @@ impl<'a> MirLowerer<'a> {
                             .unwrap_or_default();
                         self.emit_guarded_struct_free_with_inner(vreg, expr.ty, &inner)?;
                     }
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
+                // A discarded `\x: x` closure call: its result is the
+                // call-site snapshot, which nothing else holds.
+                if self
+                    .struct_return_releases
+                    .closure_result_stmts
+                    .contains(&(stmt as *const HirStmt as usize))
+                    && self.closure_owned_results.contains_key(&vreg)
+                {
+                    let ty = self.closure_owned_results[&vreg];
+                    let inner = self.entry_copy_deep_value_fields(ty);
+                    self.emit_guarded_struct_free_with_inner(vreg, ty, &inner)?;
                     self.last_expr_value = None;
                     return Ok(());
                 }
@@ -3986,14 +4011,22 @@ impl<'a> MirLowerer<'a> {
                 .get(&local_index)
                 .copied()
                 .unwrap_or(false);
-            let inner = match literal_inner {
-                Some(_) if bind_inner => {
-                    let ty = self.with_func(|func, _| {
-                        let nparams = func.params.len();
+            // A `\x: x` closure result: the slot may be `ANY`; the block is a
+            // snapshot of the recorded value-struct type.
+            let closure_ty = self.struct_return_releases.closure_result_types.get(&local_index).copied();
+            let ty = match closure_ty {
+                Some(t) => t,
+                None => self.with_func(|func, _| {
+                    let nparams = func.params.len();
+                    if local_index < nparams {
+                        func.params[local_index].ty
+                    } else {
                         func.locals[local_index - nparams].ty
-                    })?;
-                    self.entry_copy_deep_value_fields(ty)
-                }
+                    }
+                })?,
+            };
+            let inner = match literal_inner {
+                Some(_) if bind_inner => self.entry_copy_deep_value_fields(ty),
                 Some(inner) => inner,
                 None => self
                     .struct_return_releases
@@ -4003,14 +4036,6 @@ impl<'a> MirLowerer<'a> {
                     .cloned()
                     .unwrap_or_default(),
             };
-            let ty = self.with_func(|func, _| {
-                let nparams = func.params.len();
-                if local_index < nparams {
-                    func.params[local_index].ty
-                } else {
-                    func.locals[local_index - nparams].ty
-                }
-            })?;
             self.emit_guarded_struct_free_with_inner(value, ty, &inner)
         }
     }
