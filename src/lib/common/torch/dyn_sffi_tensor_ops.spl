@@ -36,7 +36,7 @@ fn dyn_torch_tensor_from_values_1d_result(values: [f64]) -> DynTorchTensorResult
     if not dyn_torch_available():
         return _dyn_torch_tensor_result("unavailable", "libtorch_unavailable", 0)
     val dims: [i64] = [values.len().to_i64()]
-    val handle = rt_ps_torch_tensor_from_data(values, dims)
+    val handle = _dyn_torch_tensor_from_data_raw(values, dims)
     if handle <= 0:
         return _dyn_torch_tensor_result("error", "runtime_returned_null_handle", 0)
     _dyn_torch_tensor_result("ready", "ok", handle)
@@ -48,7 +48,7 @@ fn dyn_torch_tensor_from_values_2d_result(values: [f64], rows: i64, cols: i64) -
     if rows <= 0 or cols <= 0 or values.len().to_i64() != rows * cols:
         return _dyn_torch_tensor_result("invalid", "invalid_shape", 0)
     val dims: [i64] = [rows, cols]
-    val handle = rt_ps_torch_tensor_from_data(values, dims)
+    val handle = _dyn_torch_tensor_from_data_raw(values, dims)
     if handle <= 0:
         return _dyn_torch_tensor_result("error", "runtime_returned_null_handle", 0)
     _dyn_torch_tensor_result("ready", "ok", handle)
@@ -71,27 +71,28 @@ fn dyn_torch_tensor_copy_values_result(handle: i64, expected_n: i64) -> DynTorch
     if n > 2305843009213693951:
         return _dyn_torch_value_copy_result("invalid", "tensor_element_count_overflow", [])
     val byte_count = n * 4
-    val buf = rt_alloc(byte_count)
+    val buf = _dyn_torch_alloc_raw(byte_count)
     if buf == 0:
         return _dyn_torch_value_copy_result("error", "buffer_allocation_failed", [])
     val copied = unsafe(capabilities: [ffi]):
         rt_torch_copy_data_to_cpu(handle, buf, n)
     if copied != n:
-        rt_free(buf)
+        _dyn_torch_free_raw(buf)
         return _dyn_torch_value_copy_result("error", "runtime_copy_count_mismatch", [])
     var out: [f64] = []
     var i = 0
     while i < copied:
-        val bits = rt_ptr_read_i32(buf, i * 4)
+        val bits = _dyn_torch_read_i32_raw(buf, i * 4)
         out.push(f32_from_bits(bits as u32) as f64)
         i = i + 1
-    rt_free(buf)
+    _dyn_torch_free_raw(buf)
     _dyn_torch_value_copy_result("ready", "ok", out)
 
 # ============================================================================
 # Runtime externs (all confirmed in src/lib/nogc_sync_mut/torch/sffi.spl)
 # ============================================================================
 
+@unsafe(reason: "raw libtorch ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_ps_torch_tensor_from_data(data: [f64], dims: [i64]) -> i64
 @unsafe(reason: "nonnull raw read; tensor descriptor owner validates bounds", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
@@ -337,3 +338,27 @@ export dyn_torch_tensor_permute_2d_result, dyn_torch_tensor_permute_3d_result, d
 export dyn_torch_tensor_cat_2_result, dyn_torch_tensor_cat_3_result, dyn_torch_tensor_cat_4_result
 export dyn_torch_tensor_stack_2_result, dyn_torch_tensor_stack_3_result, dyn_torch_tensor_stack_4_result
 export dyn_torch_tensor_binary_op_result, dyn_torch_tensor_to_float_result
+
+# ============================================================================
+# Private lexical raw owners (one per ABI contract family)
+# ============================================================================
+
+@always_inline
+fn _dyn_torch_tensor_from_data_raw(values: [f64], dims: [i64]) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_ps_torch_tensor_from_data(values, dims)
+
+@always_inline
+fn _dyn_torch_alloc_raw(size: i64) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_alloc(size)
+
+@always_inline
+fn _dyn_torch_free_raw(ptr: i64):
+    unsafe(capabilities: [ffi]):
+        rt_free(ptr)
+
+@always_inline
+fn _dyn_torch_read_i32_raw(addr: i64, offset: i64) -> i32:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i32(addr, offset)

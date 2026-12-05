@@ -1,0 +1,90 @@
+#!/bin/sh
+# Fail on every dynamic-Torch facade call to a raw rt_* extern that is not inside a
+# lexical unsafe(...) owner. Bug: doc/08_tracking/bug/sffi_torch_dynamic_facade_lexical_owner_gap_2026-08-27.md
+# Identity = file:symbol:count (no line numbers). New or grown entries FAIL; entries
+# in scripts/check/torch_dyn_facade_lexical_owner_baseline.txt are grandfathered, and
+# a baseline entry that no longer occurs is STALE and also FAILs.
+# Verdict is the last stdout line: PASS (0) / FAIL (1) / ERROR - nothing was checked (2).
+set -u
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+ROOT=$repo_root
+BASELINE="$repo_root/scripts/check/torch_dyn_facade_lexical_owner_baseline.txt"
+MODE=scan
+SKIP_SELFTEST=0
+W=$(mktemp -d)
+trap 'rm -rf "$W"' EXIT INT TERM
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root) shift; ROOT=${1:-} ;;
+        --baseline) shift; BASELINE=${1:-} ;;
+        --selftest) MODE=selftest ;;
+        --no-selftest) SKIP_SELFTEST=1 ;;
+        *) echo "ERROR - nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+    shift
+done
+
+# One awk process for all files (process spawn is the dominant cost on Windows hosts).
+cat > "$W/scan.awk" <<'AWK'
+function flush(   i,l,s,n,t,c,w,ind,indoc,inimp,key) {
+ if (cur == "") return
+ delete syms; delete imp; delete decl
+ for(i=1;i<=cnt;i++){ l=line[i]
+  if(l ~ /^(export )?use /){ imp[i]=1; s=l; while(match(s,/rt_[a-z0-9_]+/)){syms[substr(s,RSTART,RLENGTH)]=1; s=substr(s,RSTART+RLENGTH)} if(l ~ /\{[^}]*$/) inimp=1; continue }
+  if(inimp){ imp[i]=1; s=l; while(match(s,/rt_[a-z0-9_]+/)){syms[substr(s,RSTART,RLENGTH)]=1; s=substr(s,RSTART+RLENGTH)} if(l ~ /\}/) inimp=0; continue }
+  if(match(l,/^(pub )?extern fn rt_[a-z0-9_]+/)){ n=substr(l,1,RLENGTH); sub(/.*fn /,"",n); syms[n]=1; decl[i]=1 }
+ }
+ ind=-1; indoc=0; delete hit
+ for(i=1;i<=cnt;i++){ l=line[i]
+  if(l ~ /^[ ]*"""/){ t=l; c=gsub(/"""/,"",t); if(c%2==1) indoc=!indoc; continue }
+  if(indoc||imp[i]||decl[i]) continue
+  if(l ~ /^[ ]*$/||l ~ /^[ ]*#/) continue
+  match(l,/^ */); w=RLENGTH
+  if(ind>=0 && w<=ind) ind=-1
+  if(ind<0 && l ~ /unsafe\(/){ ind=w; continue }
+  if(ind>=0) continue
+  s=l; while(match(s,/rt_[a-z0-9_]+\(/)){ n=substr(s,RSTART,RLENGTH-1); if(n in syms) hit[n]++; s=substr(s,RSTART+RLENGTH)}
+ }
+ for(key in hit) print cur ":" key ":" hit[key]
+}
+FNR==1 { flush(); cur=FILENAME; cnt=0; print "FILE " FILENAME > "/dev/stderr" }
+{ line[++cnt]=$0 }
+END { flush() }
+AWK
+
+# scan ROOT -> "file:symbol:count" on stdout; file list on stderr as "FILE <path>"
+scan_root() {
+    ( cd "$1" && list=""; for p in src/lib/*/torch/dyn_sffi*.spl src/lib/*/torch/dyn_ffi.spl src/lib/common/torch/*.spl; do [ -f "$p" ] && case " $list " in *" $p "*) ;; *) list="$list $p";; esac; done; [ -n "$list" ] || exit 0
+      awk -f "$W/scan.awk" $list ) 2> "$W/files.raw" | sort
+    grep '^FILE ' "$W/files.raw" | sort -u | sed 's/^FILE //' > "$W/files"
+}
+
+run_scan() {
+    : > "$W/files"
+    scan_root "$ROOT" > "$W/found"
+    nfiles=$(wc -l < "$W/files" | tr -d ' ')
+    if [ "$nfiles" -eq 0 ]; then echo "ERROR - nothing was checked (no facade files under $ROOT)"; return 2; fi
+    grep -v '^#' "$BASELINE" 2>/dev/null | grep -v '^$' | sort > "$W/base" || true
+    new=$(comm -23 "$W/found" "$W/base")
+    stale=$(comm -13 "$W/found" "$W/base")
+    if [ -n "$new" ] || [ -n "$stale" ]; then
+        if [ -n "$new" ]; then echo "unowned raw call(s):"; echo "$new" | sed "s/^/  /"; fi
+        [ -z "$stale" ] || { echo "stale baseline entries:"; echo "$stale" | sed 's/^/  /'; }
+        echo "FAIL - $nfiles file(s) checked, $(printf '%s\n' "$new" | grep -c . || true) new, $(printf '%s\n' "$stale" | grep -c . || true) stale"
+        return 1
+    fi
+    echo "PASS - $nfiles file(s) checked, $(wc -l < "$W/found" | tr -d ' ') baselined raw call site group(s), 0 new, 0 stale"
+}
+
+if [ "$MODE" = selftest ]; then
+    # In-process: one awk over a bad and a good fixture (process spawn is slow on Windows hosts).
+    T="$W/fx"; mkdir -p "$T"
+    printf 'extern fn rt_x_one(a: i64) -> i64\n\nfn bad(h: i64) -> i64:\n    rt_x_one(h)\n' > "$T/bad.spl"
+    printf 'extern fn rt_x_one(a: i64) -> i64\n\nfn ok(h: i64) -> i64:\n    unsafe(capabilities: [ffi]):\n        rt_x_one(h)\n' > "$T/good.spl"
+    got=$(awk -f "$W/scan.awk" "$T/bad.spl" "$T/good.spl" 2>/dev/null)
+    [ "$got" = "$T/bad.spl:rt_x_one:1" ] || { echo "ERROR - nothing was checked (selftest: expected only the unowned call, got: $got)"; exit 2; }
+    echo "selftest ok"; exit 0
+fi
+
+[ "$SKIP_SELFTEST" -eq 1 ] || sh "$0" --selftest > /dev/null || { echo "ERROR - nothing was checked (selftest failed)"; exit 2; }
+run_scan
