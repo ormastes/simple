@@ -297,3 +297,14 @@ fn loop_over_other_chars_shapes_releases_nothing() {
     assert_eq!(jit_copy_free(named).1, 0);
 }
 
+
+/// A `return` out of nested text loops releases both arrays; `continue`
+/// stays in the loop and releases nothing extra.
+#[test]
+fn nested_text_loops_release_both_arrays_on_return() {
+    let nested = "fn f(s: text, t: text) -> i64:\n    for a in s.chars():\n        for b in t:\n            if a == b:\n                return 1\n    0\n";
+    // Return edge: 2 frees; the inner loop's exit: 1; the outer loop's exit: 1.
+    assert_eq!(jit_copy_free(nested), (0, 4));
+    let cont = "fn f(s: text) -> i64:\n    var n = 0\n    for ch in s.chars():\n        if ch == \"x\":\n            continue\n        n = n + 1\n    n\n";
+    assert_eq!(jit_copy_free(cont), (0, 1));
+}
