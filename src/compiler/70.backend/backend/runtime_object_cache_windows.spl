@@ -11,6 +11,8 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.parser.{parse}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
 
 val RUNTIME_WINDOWS_DIRECT_MANIFEST_SCHEMA_V1 = "simple-windows-rt-direct-v1"
 val RUNTIME_WINDOWS_BUNDLE_MANIFEST_SCHEMA_V1 = "simple-windows-rt-bundle-v1"
@@ -144,6 +146,7 @@ pub fn runtime_windows_settled_sha256_v1(root: text, path: text) -> text:
         val mtime_s = file_modified_time(path)
         val now_s = time_now_unix_micros() / 1000000
         if _runtime_windows_stat_settled_v1(size, mtime_s, now_s):
+            val can_memo = transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
             val memo_key = "{norm_path}\n{size}\n{mtime_s}"
             if _WINDOWS_SETTLED_SHA256_MEMO_V1.contains_key(memo_key):
                 return _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key]
@@ -158,11 +161,13 @@ pub fn runtime_windows_settled_sha256_v1(root: text, path: text) -> text:
                         val cached_mtime = lines[3].to_int() ?? -1
                         val cached_digest = lines[4]
                         if cached_size == size and cached_mtime == mtime_s and runtime_object_cache_digest_valid_v1(cached_digest):
-                            _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = cached_digest
+                            if can_memo:
+                                _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = cached_digest
                             return cached_digest
             val live_digest = file_hash_sha256_or_empty(path)
             if runtime_object_cache_digest_valid_v1(live_digest):
-                _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = live_digest
+                if can_memo:
+                    _WINDOWS_SETTLED_SHA256_MEMO_V1[memo_key] = live_digest
                 if stat_dir != "" and dir_is_real_no_follow(root) and dir_create_all(stat_dir) and dir_is_real_no_follow(stat_dir):
                     val payload = "simple-win-file-sha256-v1\n{norm_path}\n{size}\n{mtime_s}\n{live_digest}\n"
                     val _wrote = file_atomic_write(stat_file, payload)

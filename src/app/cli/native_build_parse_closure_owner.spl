@@ -84,7 +84,8 @@ fn native_build_parse_closure_finish_session_v1(session: NativeBuildParseClosure
 
 fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
         entry_identity: text, policy_digest: text, producer: text,
-        frontend_cache_dir: text, library_mode: text) -> NativeBuildParseClosurePublicationV1:
+        frontend_cache_dir: text, library_mode: text,
+        precomputed_producer_digest: text = "") -> NativeBuildParseClosurePublicationV1:
     val authority_start_ms = native_build_coordinator_span_start_v1()
     val authority = compiler_source_authority_open_published_v1(source_root)
     if not authority.valid:
@@ -125,7 +126,11 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
             "parse-shard closure walk scratch retirement failed")
     native_build_coordinator_span_end_v1("closure_walk", walk_start_ms)
     val producer_identity_start_ms = native_build_coordinator_span_start_v1()
-    val cached_prod = if frontend_cache_dir != "": runtime_cached_file_sha256_v1(frontend_cache_dir, producer) else: ""
+    var cached_prod = ""
+    if precomputed_producer_digest.len() == 64:
+        cached_prod = precomputed_producer_digest
+    elif frontend_cache_dir != "":
+        cached_prod = runtime_cached_file_sha256_v1(frontend_cache_dir, producer)
     val producer_digest = if cached_prod.len() == 64: Some(cached_prod) else: file_hash_sha256(producer)
     native_build_coordinator_span_end_v1("closure_producer_identity", producer_identity_start_ms)
     if producer_digest.is_none():
@@ -297,6 +302,7 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
     # process memo survives each stage retirement. Invalid authority still
     # follows the unchanged canonical rejection in the write stage.
     val _seeded = compiler_source_authority_preseed_published_inventory_v1(source_root)
+    val precomputed_producer_digest = if frontend_cache_dir != "": runtime_cached_file_sha256_v1(frontend_cache_dir, producer) else: ""
     val session = native_build_parse_closure_session_open_v1()
     if session.id == 0u32 or not session.owned:
         # Parent publication needs an independent lifetime for its global
@@ -319,7 +325,8 @@ pub fn native_build_publish_parse_closure_v1(source_root: text, roots: [text],
     # refuses (2026-11-12), and each worker freezes its own entry anyway.
     val saved_native_entry = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_ENTRY")
     val publication = native_build_parse_closure_write_v1(source_root, roots,
-        entry_identity, policy_digest, producer, frontend_cache_dir, library_mode)
+        entry_identity, policy_digest, producer, frontend_cache_dir, library_mode,
+        precomputed_producer_digest)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_ENTRY", saved_native_entry)
     if transient_array_scope_state_v1() != 1:
         # A checkpoint already tried to end its scope. Never retry a failed
