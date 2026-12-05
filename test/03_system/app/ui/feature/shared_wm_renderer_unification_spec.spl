@@ -3,7 +3,16 @@
 # @cover src/os/compositor/compositor.spl 80%
 use std.spec.{describe, it, expect}
 use common.window_protocol.geometry.{Size}
-use os.compositor.compositor.{Compositor}
+use common.ui.taskbar_model.{TaskbarModel, AppRef, WindowRef, TrayItem}
+use common.ui.window_scene.{
+    WM_CHROME_KIND_BORDERLESS,
+    WM_CONTENT_ORIGIN_SIMPLE_WEB,
+    WmContentFrame,
+    simple_gui_internal_window_scene,
+    simple_gui_internal_window_with_chrome_kind,
+    wm_content_frame_checksum,
+}
+use os.compositor.compositor.{Compositor, WM_CONTENT_KIND_WEB_DOCUMENT}
 use os.compositor.display_backend.{CompositorBackend, CompositorGlassCapable}
 use os.compositor.host_compositor_entry.{SimpleOsGuiAdapter}
 use os.compositor.wm_action_applier.{
@@ -15,7 +24,7 @@ use os.compositor.wm_action_applier.{
     wm_move_action,
     wm_resize_action,
 }
-use os.desktop.shell_baremetal.{_draw_baremetal_overlay}
+use os.desktop.shell_baremetal.{render_baremetal_shared_wm_scene}
 use os.services.wm.wm_world.{WmAction}
 use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_CREATE_WEB_WINDOW, COMP_DESTROY_WINDOW, COMP_MAXIMIZE, COMP_MINIMIZE, COMP_MOVE, COMP_RESIZE, COMP_RESTORE, COMP_SET_TITLE, COMP_UPDATE_TREE}
 
@@ -25,6 +34,7 @@ class SharedSpecBackend:
     clear_color: u32
     fill_count: i64
     text_count: i64
+    blit_count: i64
     present_count: i64
     last_text: text
 
@@ -53,8 +63,7 @@ impl CompositorBackend for SharedSpecBackend:
         self.fill_count = self.fill_count + 1
 
     me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
-        # This capture fixture does not record pixel blits.
-        pass_dn
+        self.blit_count = self.blit_count + 1
 
     me present():
         self.present_count = self.present_count + 1
@@ -66,7 +75,7 @@ impl CompositorBackend for SharedSpecBackend:
         nil
 
 fn _backend(w: i32, h: i32) -> SharedSpecBackend:
-    SharedSpecBackend(w: w, h: h, clear_color: 0u32, fill_count: 0, text_count: 0, present_count: 0, last_text: "")
+    SharedSpecBackend(w: w, h: h, clear_color: 0u32, fill_count: 0, text_count: 0, blit_count: 0, present_count: 0, last_text: "")
 
 fn _action(kind: text, window_id: u64) -> WmAction:
     WmAction(kind: kind, window_id: window_id, title: "Window", x: 10, y: 20, width: 80, height: 60, content: "tree", process_id: 7, app_id: "app.test", owner_port: 9, src_port: 0)
@@ -91,15 +100,15 @@ describe "shared WM renderer unification behavior contract":
         windows = result.windows
         expect(windows[0].x).to_equal(48)
         expect(windows[0].y).to_equal(52)
-        expect(windows[0].w).to_equal(144)
-        expect(windows[0].h).to_equal(104)
+        expect(windows[0].w).to_equal(160)
+        expect(windows[0].h).to_equal(120)
 
         result = apply_wm_action_to_lifecycle_windows(windows, result.next_window_id, 640, 480, _action("maximize", 1))
         windows = result.windows
         expect(windows[0].x).to_equal(0)
         expect(windows[0].y).to_equal(48)
         expect(windows[0].w).to_equal(640)
-        expect(windows[0].h).to_equal(384)
+        expect(windows[0].h).to_equal(376)
 
         result = apply_wm_action_to_lifecycle_windows(windows, result.next_window_id, 640, 480, wm_destroy_action(1))
         expect(result.windows.len()).to_equal(0)
@@ -120,7 +129,7 @@ describe "shared WM renderer unification behavior contract":
         expect(adapter.compositor.windows[0].x).to_equal(0)
         expect(adapter.compositor.windows[0].y).to_equal(48)
         expect(adapter.compositor.windows[0].w).to_equal(320)
-        expect(adapter.compositor.windows[0].h).to_equal(144)
+        expect(adapter.compositor.windows[0].h).to_equal(136)
         expect(_applied_flag(adapter.compositor.windows[0].minimized)).to_equal(0)
         expect(_applied_flag(adapter.compositor.windows[0].focused)).to_equal(1)
         expect(adapter.compositor.windows[0].title).to_equal("Terminal Renamed")
@@ -138,15 +147,39 @@ describe "shared WM renderer unification behavior contract":
 
         expect(_applied_flag(result.applied)).to_equal(1)
         expect(compositor.surfaces.len()).to_equal(1)
-        expect(compositor.surfaces[0].session.target).to_equal("simple_web")
-        expect(compositor.surfaces[0].session.viewport_w).to_equal(96)
-        expect(compositor.surfaces[0].session.viewport_h).to_equal(72)
-        expect(_applied_flag(compositor.surfaces[0].session.wants_pixels)).to_equal(1)
-        expect(compositor.surfaces[0].session.body_html).to_contain("https://example.test")
+        expect(compositor.surfaces[0].content_kind).to_equal(WM_CONTENT_KIND_WEB_DOCUMENT)
+        expect(compositor.surfaces[0].width).to_equal(160)
+        expect(compositor.surfaces[0].height).to_equal(120)
+        expect(compositor.surfaces[0].content_handle).to_equal(0)
+        expect(compositor.surfaces[0].content_html).to_contain("https://example.test")
 
     it "renders the live rich scene behind the shared CompositorBackend surface":
         var backend = _backend(800, 600)
-        _draw_baremetal_overlay(backend, ["Editor"], ["7501 Editor running"], 0, 800, 600, "12:34")
+        val win = simple_gui_internal_window_with_chrome_kind(
+            "surf-1", "win-1", 7501u64, "app.editor", "Editor",
+            20, 60, 100, 40, "", false, false, 0, WM_CHROME_KIND_BORDERLESS
+        )
+        val scene = simple_gui_internal_window_scene(800, 600, "shared-spec", [win])
+        val pixels: [u32] = [0xFF123456u32; 4000]
+        val frame = WmContentFrame(
+            window_id: "win-1",
+            scene_revision: 1,
+            content_revision: 1,
+            origin_kind: WM_CONTENT_ORIGIN_SIMPLE_WEB,
+            width: 100,
+            height: 40,
+            pixels: pixels,
+            checksum: wm_content_frame_checksum(pixels),
+            parent_window_id: "",
+            offset_x: 0,
+            offset_y: 0
+        )
+        val taskbar = TaskbarModel(
+            pinned: [AppRef(app_id: "editor", display_name: "Editor", icon: "E")],
+            running: [WindowRef(window_id: "win-1", app_id: "app.editor", title: "Editor", minimized: false)],
+            tray: [TrayItem(item_id: "sys", label: "Ready", icon: "R")]
+        )
+        render_baremetal_shared_wm_scene(backend, scene, taskbar, [frame], 1, 1, "12:34")
 
         val fill_seen = if backend.fill_count > 0: 1 else: 0
         val text_seen = if backend.text_count > 0: 1 else: 0
