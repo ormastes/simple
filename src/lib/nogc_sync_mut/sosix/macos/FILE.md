@@ -1,16 +1,15 @@
 # macos — platform variant (src/lib/nogc_sync_mut/sosix)
 
-Skeleton dir per doc/04_architecture/platform/platform_variant_directory_rule.md
-(OS -> ABI -> arch). No code yet; holds only this manifest.
-
-TODO(platform-variant-migration): move here — nothing yet; new macos-specific code lands here instead of a level-0 platform conditional.
+Platform variant directory per doc/04_architecture/platform/platform_variant_directory_rule.md
+(OS -> ABI -> arch). Delegates macOS containment and contained grants to
+`src/lib/nogc_sync_mut/io/darwin_seatbelt_contain_owner_v1.spl`.
 
 ## Entries
 
 - **FILE.md** — this manifest.
-- **contained_write_v1.spl** — typed refusal for contained write/read grants (`contained-write-unimplemented-macos`).
+- **contained_write_v1.spl** — contained write/read grant validation delegating to `darwin_seatbelt_contain_owner_v1.spl` on macOS (`contained-write-unimplemented-macos` / `contained-read-unimplemented-macos` off macOS).
 - **app_container_v1.spl** — typed refusal for the app sandbox (`app-sandbox-unimplemented-macos`).
-- **containment_v1.spl** — Seatbelt lowering + typed refusals for SOSIX containment (review-only, unverified; `containment-unimplemented-macos`).
+- **containment_v1.spl** — SOSIX containment surface delegating to `darwin_seatbelt_contain_owner_v1.spl` on macOS (write confinement, network isolation, process-group kill via `/usr/bin/sandbox-exec`; `containment-unimplemented-macos` off macOS).
 
 ## Child Manifests
 

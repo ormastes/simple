@@ -1,0 +1,642 @@
+# Darwin Seatbelt containment owner (architecture pure_simple_container 4.2).
+# Lives outside sosix/macos/ so platform-variant directory rules stay clean while
+# sosix/macos/{containment_v1,contained_write_v1}.spl delegate here.
+# Zero new rt_* externs: uses std.nogc_sync_mut.io.* facades, /usr/bin/sandbox-exec,
+# /usr/bin/env -i, /bin/realpath, /usr/bin/shasum, and /usr/bin/pgrep.
+
+use std.platform.{is_macos, host_os, host_arch}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainRequestV1, SosixContainLimitsV1, SosixContainSupportV1,
+    SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1,
+    SosixContainFlagV1, SosixContainSlotV1, SosixContainExitCodeV1,
+    SosixContainCountV1, SosixContainBytesV1, SosixContainMillisV1,
+    SosixContainCanaryV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1,
+    sosix_contain_support_none_v1, sosix_contain_request_reason_v1,
+    sosix_contain_qualify_request_reason_v1,
+    SOSIX_CONTAIN_IDENTITY_INHERIT_V1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+    SOSIX_CONTAIN_NETWORK_HOST_V1, SOSIX_CONTAIN_NETWORK_NONE_V1,
+    SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, SOSIX_CONTAIN_CANARY_OWN_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1,
+    SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1,
+    SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1,
+    SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1}
+use std.common.container_policy.darwin_sandbox_policy_v1.{sosix_darwin_sandbox_profile_admissible_v1}
+use std.common.container_policy.seatbelt_profile_v1.{
+    SeatbeltFsGrantInputV1, SeatbeltPolicyInputV1, seatbelt_profile_compile_v1,
+    SEATBELT_ACCESS_READ_DATA_V1, SEATBELT_ACCESS_READ_METADATA_V1,
+    SEATBELT_ACCESS_WRITE_V1, SEATBELT_SCOPE_SUBPATH_V1, SEATBELT_NETWORK_NONE_V1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow, dir_list, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_seal_readonly}
+use std.nogc_sync_mut.sosix.host.{file_is_regular_no_follow}
+use std.nogc_sync_mut.io.process_ops.{
+    process_run_timeout, process_spawn_session, process_spawn_async,
+    process_wait, process_is_running, process_kill_tree_result, process_kill_tree_support}
+use std.nogc_sync_mut.io_runtime.{
+    file_delete, file_read, file_write, file_copy,
+    time_now_monotonic_ms, thread_sleep, getpid, env_get}
+use std.nogc_sync_mut.sosix.containment_types_v1.{
+    SOSIX_CONTAIN_CANARY_PROBE_SHA256_V1,
+    SosixContainMemoryProbeV1, SosixContainMemoryEvidenceV1}
+
+const _DARWIN_OFF_HOST = "containment-unimplemented-macos"
+const _DARWIN_QUALIFY_OFF_HOST = "containment-qualify-unimplemented-macos"
+const _DARWIN_WRITE_OFF_HOST = "contained-write-unimplemented-macos"
+const _DARWIN_READ_OFF_HOST = "contained-read-unimplemented-macos"
+const _DARWIN_MEMORY_UNIMPL = "memory-cap-probe-unimplemented-macos"
+const _DARWIN_GRACE_MS: i64 = 10000
+const _DARWIN_EXIT_SIGKILL: i64 = 137
+
+# Module-level slot registry (parallel arrays keep value-semantics safe in interpreter).
+var _slot_ids: [i64] = []
+var _slot_pids: [i64] = []
+var _slot_pgids: [i64] = []
+var _slot_session_owned: [bool] = []
+var _slot_deadlines: [i64] = []
+var _slot_terminal: [bool] = []
+var _slot_tree_empty: [bool] = []
+var _slot_timed_out: [bool] = []
+var _slot_cancelled: [bool] = []
+var _slot_exit_codes: [i64] = []
+var _slot_profile_paths: [text] = []
+var _slot_pgid_files: [text] = []
+var _slot_collected: [bool] = []
+var _next_slot_id: i64 = 1
+
+fn _slot_index_v1(slot_id: i64) -> i64:
+    if slot_id <= 0: return -1
+    var i = 0
+    while i < _slot_ids.len():
+        if _slot_ids[i] == slot_id: return i
+        i = i + 1
+    -1
+
+fn _sh_quote_v1(value: text) -> text:
+    "'" + value.replace("'", "'\\''") + "'"
+
+fn _sbpl_escape_v1(path: text) -> text:
+    "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn _text_safe_v1(value: text) -> bool:
+    if value == "": return false
+    if value.contains("\0") or value.contains("\n") or value.contains("\r"): return false
+    true
+
+fn _is_hex64_v1(value: text) -> bool:
+    if value.byte_len() != 64: return false
+    for b in value.bytes():
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)): return false
+    true
+
+fn _temp_root_v1() -> text:
+    val raw = env_get("TMPDIR") ?? ""
+    var out = if raw != "": raw else: "/tmp"
+    out = out.replace("\\", "/")
+    while out.byte_len() > 1 and out.ends_with("/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _canonical_macos_fallback_v1(path: text) -> text:
+    if path == "/tmp": return "/private/tmp"
+    if path.starts_with("/tmp/"): return "/private" + path
+    if path == "/var": return "/private/var"
+    if path.starts_with("/var/"): return "/private" + path
+    if path == "/etc": return "/private/etc"
+    if path.starts_with("/etc/"): return "/private" + path
+    path
+
+pub fn darwin_seatbelt_canonical_path_v1(path: text) -> Result<text, text>:
+    if not _text_safe_v1(path) or not path.starts_with("/"):
+        return Err("containment-path-invalid")
+    val (out, _err, code) = process_run_timeout("/bin/realpath", [path], 5000)
+    if code == 0:
+        val resolved = out.trim()
+        if resolved != "" and resolved.starts_with("/"):
+            return Ok(resolved)
+    Ok(_canonical_macos_fallback_v1(path))
+
+pub fn darwin_seatbelt_file_digest_v1(path: text) -> text:
+    if not is_macos() or not _text_safe_v1(path): return ""
+    if not file_exists(path) or not file_is_regular_no_follow(path): return ""
+    val (out, _err, code) = process_run_timeout("/usr/bin/shasum", ["-a", "256", path], 15000)
+    if code != 0: return ""
+    val trimmed = out.trim()
+    if trimmed.byte_len() < 64: return ""
+    val hex = trimmed.substring(0, 64).lower()
+    if not _is_hex64_v1(hex): return ""
+    hex
+
+fn _macos_profile_refusal_v1(request: SosixContainRequestV1) -> text:
+    var grants: [SeatbeltFsGrantInputV1] = []
+    for dir in request.readonly_dirs:
+        grants.push(SeatbeltFsGrantInputV1(path: dir, scope: SEATBELT_SCOPE_SUBPATH_V1, access: SEATBELT_ACCESS_READ_DATA_V1))
+        grants.push(SeatbeltFsGrantInputV1(path: dir, scope: SEATBELT_SCOPE_SUBPATH_V1, access: SEATBELT_ACCESS_READ_METADATA_V1))
+    for dir in request.writable_dirs:
+        grants.push(SeatbeltFsGrantInputV1(path: dir, scope: SEATBELT_SCOPE_SUBPATH_V1, access: SEATBELT_ACCESS_WRITE_V1))
+    val policy = SeatbeltPolicyInputV1(grants: grants, protected_roots: [],
+        network_profile: SEATBELT_NETWORK_NONE_V1, direct_network: false, broker_endpoint: nil)
+    match seatbelt_profile_compile_v1(policy):
+        case Err(_reason): "containment-seatbelt-profile-refused"
+        case Ok(profile):
+            if sosix_darwin_sandbox_profile_admissible_v1(profile.profile_text.bytes()): ""
+            else: "containment-seatbelt-profile-inadmissible"
+
+pub fn darwin_seatbelt_contain_support_v1() -> SosixContainSupportV1:
+    if not is_macos():
+        return sosix_contain_support_none_v1("macos-seatbelt-unverified")
+    val yes = SosixContainFlagV1(true)
+    val no = SosixContainFlagV1(false)
+    SosixContainSupportV1(
+        mechanism: "macos-seatbelt-process-v1",
+        memory_accounting: "",
+        memory_hard_limit: no,
+        process_limit: no,
+        cpu_rate_limit: no,
+        kill_all_descendants: yes,
+        write_confinement: yes,
+        read_confinement: no,
+        network_isolation: yes,
+        pid_isolation: no,
+        root_remap: no,
+        unprivileged: yes)
+
+pub fn darwin_seatbelt_grant_contained_write_v1(empty_dir: text, scope: text) -> text:
+    if not is_macos(): return _DARWIN_WRITE_OFF_HOST
+    if not _text_safe_v1(empty_dir): return "grant-target-invalid"
+    if scope.byte_len() < 1 or scope.byte_len() > 64: return "grant-scope-invalid"
+    for b in scope.bytes():
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 122) or b == 45):
+            return "grant-scope-invalid"
+    if not is_dir(empty_dir) or not dir_is_real_no_follow(empty_dir):
+        return "grant-target-missing"
+    if dir_list(empty_dir).len() != 0:
+        return "grant-target-not-empty"
+    ""
+
+pub fn darwin_seatbelt_grant_contained_read_v1(tree: text) -> text:
+    if not is_macos(): return _DARWIN_READ_OFF_HOST
+    if not _text_safe_v1(tree): return "grant-target-invalid"
+    if not is_dir(tree) or not dir_is_real_no_follow(tree):
+        return "grant-target-missing"
+    ""
+
+fn _compile_runtime_sbpl_v1(request: SosixContainRequestV1, canonical_ro: [text],
+        canonical_rw: [text]) -> Result<text, text>:
+    var lines: [text] = ["(version 1)", "(allow default)"]
+    val restrict_write = request.identity == SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1 or
+        canonical_ro.len() > 0
+    if restrict_write:
+        lines.push("(deny file-write*)")
+        lines.push("(allow file-write* (literal \"/dev/null\"))")
+        for w in canonical_rw:
+            lines.push("(allow file-write* (subpath " + _sbpl_escape_v1(w) + "))")
+        for r in canonical_ro:
+            lines.push("(deny file-write* (subpath " + _sbpl_escape_v1(r) + "))")
+    if request.network == SOSIX_CONTAIN_NETWORK_NONE_V1:
+        lines.push("(deny network*)")
+    val body = lines.join("\n") + "\n"
+    if not sosix_darwin_sandbox_profile_admissible_v1(body.bytes()):
+        return Err("containment-seatbelt-profile-inadmissible")
+    Ok(body)
+
+fn _validate_start_paths_v1(request: SosixContainRequestV1) -> Result<(text, text, [text], [text]), text>:
+    if not _text_safe_v1(request.directory) or not is_dir(request.directory) or
+            not dir_is_real_no_follow(request.directory):
+        return Err("containment-request-invalid")
+    if not _text_safe_v1(request.stdout_path) or not _text_safe_v1(request.stderr_path):
+        return Err("containment-request-invalid")
+    if not _text_safe_v1(request.program) or not file_exists(request.program) or
+            not file_is_regular_no_follow(request.program):
+        return Err("containment-program-invalid")
+    val actual_digest = darwin_seatbelt_file_digest_v1(request.program)
+    if actual_digest == "" or actual_digest != request.program_digest:
+        return Err("containment-program-digest-mismatch")
+    val canon_cwd = darwin_seatbelt_canonical_path_v1(request.directory)?
+    val canon_prog = darwin_seatbelt_canonical_path_v1(request.program)?
+    var canon_ro: [text] = []
+    for ro in request.readonly_dirs:
+        if not _text_safe_v1(ro) or not is_dir(ro) or not dir_is_real_no_follow(ro):
+            return Err("containment-request-invalid")
+        canon_ro.push(darwin_seatbelt_canonical_path_v1(ro)?)
+    var canon_rw: [text] = []
+    for rw in request.writable_dirs:
+        if not _text_safe_v1(rw) or not is_dir(rw) or not dir_is_real_no_follow(rw):
+            return Err("containment-request-invalid")
+        val crw = darwin_seatbelt_canonical_path_v1(rw)?
+        for cro in canon_ro:
+            if cro == crw: return Err("containment-request-invalid")
+        canon_rw.push(crw)
+    Ok((canon_cwd, canon_prog, canon_ro, canon_rw))
+
+fn _build_env_sandbox_command_v1(cwd: text, profile_path: text, program: text,
+        args: [text], env_entries: [text], stdout_path: text, stderr_path: text) -> Result<text, text>:
+    var parts: [text] = ["/usr/bin/env", "-i"]
+    for entry in env_entries:
+        if not _text_safe_v1(entry) or entry.starts_with("-"):
+            return Err("containment-request-invalid")
+        parts.push(_sh_quote_v1(entry))
+    parts.push("/usr/bin/sandbox-exec")
+    parts.push("-f")
+    parts.push(_sh_quote_v1(profile_path))
+    parts.push(_sh_quote_v1(program))
+    for arg in args:
+        if arg.contains("\0"): return Err("containment-request-invalid")
+        parts.push(_sh_quote_v1(arg))
+    val inner = "cd -- " + _sh_quote_v1(cwd) + " || exit 125; exec " +
+        parts.join(" ") + " > " + _sh_quote_v1(stdout_path) +
+        " 2> " + _sh_quote_v1(stderr_path)
+    Ok(inner)
+
+fn _pgrep_group_pids_v1(pgid: i64) -> (bool, i64):
+    if pgid <= 1: return (false, 0)
+    val (out, _err, code) = process_run_timeout("/usr/bin/pgrep", ["-g", pgid.to_string()], 5000)
+    if code != 0:
+        return (true, 0)
+    var count: i64 = 0
+    for line in out.split("\n"):
+        if line.trim() != "": count = count + 1
+    (count == 0, count)
+
+fn _kill_pgid_verified_v1(pgid: i64, session_owned: bool, leader_pid: i64) -> bool:
+    if session_owned and leader_pid > 1:
+        val _kt = process_kill_tree_result(leader_pid)
+    if pgid > 1:
+        val script = "p=\"$1\"; kill -TERM -- \"-$p\" 2>/dev/null || true; sleep 0.05; kill -KILL -- \"-$p\" 2>/dev/null || true; if kill -0 -- \"-$p\" 2>/dev/null; then exit 1; fi; exit 0"
+        val (_out, _err, code) = process_run_timeout("/bin/sh", ["-c", script, "sh", pgid.to_string()], 5000)
+        if code != 0: return false
+    val (empty, _n) = _pgrep_group_pids_v1(pgid)
+    empty
+
+fn _normalize_wait_code_v1(raw_code: i64) -> i64:
+    if raw_code >= 0: return raw_code
+    if raw_code < -2: return 0 - raw_code
+    -1
+
+fn _refresh_slot_v1(idx: i64):
+    if _slot_terminal[idx]:
+        val (empty, _cnt) = _pgrep_group_pids_v1(_slot_pgids[idx])
+        _slot_tree_empty[idx] = empty
+        return
+    val pid = _slot_pids[idx]
+    val pgid = _slot_pgids[idx]
+    val w = process_wait(pid, 1)
+    if w != -2:
+        _slot_terminal[idx] = true
+        _slot_exit_codes[idx] = _normalize_wait_code_v1(w)
+        val (empty, _cnt) = _pgrep_group_pids_v1(pgid)
+        if not empty and (_slot_cancelled[idx] or _slot_timed_out[idx]):
+            _slot_tree_empty[idx] = _kill_pgid_verified_v1(pgid, _slot_session_owned[idx], pid)
+        else:
+            _slot_tree_empty[idx] = empty
+        return
+    val deadline = _slot_deadlines[idx]
+    if deadline > 0 and time_now_monotonic_ms() >= deadline:
+        _slot_timed_out[idx] = true
+        val empty = _kill_pgid_verified_v1(pgid, _slot_session_owned[idx], pid)
+        _slot_terminal[idx] = true
+        _slot_tree_empty[idx] = empty
+        _slot_exit_codes[idx] = _DARWIN_EXIT_SIGKILL
+
+fn _poll_from_slot_v1(idx: i64) -> SosixContainPollV1:
+    val terminal = _slot_terminal[idx]
+    val (empty, count) = _pgrep_group_pids_v1(_slot_pgids[idx])
+    val active = if terminal: count else: (if count > 0: count else: (if process_is_running(_slot_pids[idx]): 1 else: 0))
+    val tree_empty = if terminal: empty else: false
+    SosixContainPollV1(
+        terminal: SosixContainFlagV1(terminal),
+        tree_empty: SosixContainFlagV1(tree_empty),
+        timed_out: SosixContainFlagV1(_slot_timed_out[idx]),
+        cancelled: SosixContainFlagV1(_slot_cancelled[idx]),
+        exit_code: SosixContainExitCodeV1(_slot_exit_codes[idx]),
+        active_processes: SosixContainCountV1(active),
+        peak_memory: SosixContainBytesV1(0))
+
+pub fn darwin_seatbelt_contain_start_v1(request: SosixContainRequestV1) -> SosixContainAdmissionV1:
+    if not is_macos():
+        val refusal = _macos_profile_refusal_v1(request)
+        if refusal != "": return SosixContainAdmissionV1.RejectedBeforeStart(refusal)
+        return SosixContainAdmissionV1.RejectedBeforeStart(_DARWIN_OFF_HOST)
+    val support = darwin_seatbelt_contain_support_v1()
+    val reason = sosix_contain_request_reason_v1(request, support)
+    if reason != "": return SosixContainAdmissionV1.RejectedBeforeStart(reason)
+    val validated = match _validate_start_paths_v1(request):
+        case Ok(v): v
+        case Err(why): return SosixContainAdmissionV1.RejectedBeforeStart(why)
+    val canon_cwd = validated.0
+    val canon_prog = validated.1
+    val canon_ro = validated.2
+    val canon_rw = validated.3
+    val sbpl = match _compile_runtime_sbpl_v1(request, canon_ro, canon_rw):
+        case Ok(p): p
+        case Err(why): return SosixContainAdmissionV1.RejectedBeforeStart(why)
+    val slot_id = _next_slot_id
+    _next_slot_id = _next_slot_id + 1
+    val tag = getpid().to_string() + "_" + slot_id.to_string() + "_" + time_now_monotonic_ms().to_string()
+    val profile_path = _temp_root_v1() + "/simple_seatbelt_" + tag + ".sb"
+    if not file_write(profile_path, sbpl):
+        return SosixContainAdmissionV1.RejectedBeforeStart("containment-profile-write-failed")
+    val cmd_line = match _build_env_sandbox_command_v1(canon_cwd, profile_path, canon_prog,
+            request.args, request.environment, request.stdout_path, request.stderr_path):
+        case Ok(c): c
+        case Err(why):
+            val _del = file_delete(profile_path)
+            return SosixContainAdmissionV1.RejectedBeforeStart(why)
+    var pid: i64 = -1
+    var pgid: i64 = -1
+    var session_owned = false
+    var pgid_file = ""
+    if process_kill_tree_support().is_ok():
+        match process_spawn_session("/bin/sh", ["-c", cmd_line]):
+            case Ok(spawned):
+                pid = spawned
+                pgid = spawned
+                session_owned = true
+            case Err(why):
+                val _del = file_delete(profile_path)
+                return SosixContainAdmissionV1.RejectedBeforeStart("containment-spawn-failed: " + why)
+    else:
+        pgid_file = _temp_root_v1() + "/simple_seatbelt_pgid_" + tag + ".txt"
+        val bg_cmd = "set -m; (" + cmd_line + ") & p=$!; echo $p > " + _sh_quote_v1(pgid_file) + "; wait $p; exit $?"
+        pid = process_spawn_async("/bin/sh", ["-c", bg_cmd])
+        if pid <= 0:
+            val _del = file_delete(profile_path)
+            return SosixContainAdmissionV1.RejectedBeforeStart("containment-spawn-failed")
+        val wait_pgid = time_now_monotonic_ms() + 2000
+        while time_now_monotonic_ms() < wait_pgid:
+            if file_exists(pgid_file):
+                val raw_p = file_read(pgid_file).trim()
+                if raw_p != "":
+                    val parsed: i64? = raw_p.to_int()
+                    if parsed.is_some() and parsed.unwrap() > 1:
+                        pgid = parsed.unwrap()
+                        break
+            thread_sleep(5)
+        if pgid <= 1: pgid = pid
+    val deadline = if request.limits.wall.value > 0: time_now_monotonic_ms() + request.limits.wall.value else: 0
+    _slot_ids.push(slot_id)
+    _slot_pids.push(pid)
+    _slot_pgids.push(pgid)
+    _slot_session_owned.push(session_owned)
+    _slot_deadlines.push(deadline)
+    _slot_terminal.push(false)
+    _slot_tree_empty.push(false)
+    _slot_timed_out.push(false)
+    _slot_cancelled.push(false)
+    _slot_exit_codes.push(-1)
+    _slot_profile_paths.push(profile_path)
+    _slot_pgid_files.push(pgid_file)
+    _slot_collected.push(false)
+    SosixContainAdmissionV1.Started(SosixContainLeaseV1(slot: SosixContainSlotV1(slot_id)))
+
+pub fn darwin_seatbelt_contain_poll_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
+    if not is_macos(): return Err(_DARWIN_OFF_HOST)
+    val idx = _slot_index_v1(lease.slot.value)
+    if idx < 0 or _slot_collected[idx]: return Err("containment-lease-invalid")
+    _refresh_slot_v1(idx)
+    Ok(_poll_from_slot_v1(idx))
+
+pub fn darwin_seatbelt_contain_cancel_v1(lease: SosixContainLeaseV1) -> Result<SosixContainFlagV1, text>:
+    if not is_macos(): return Err(_DARWIN_OFF_HOST)
+    val idx = _slot_index_v1(lease.slot.value)
+    if idx < 0 or _slot_collected[idx]: return Err("containment-lease-invalid")
+    _slot_cancelled[idx] = true
+    if not _slot_terminal[idx]:
+        val empty = _kill_pgid_verified_v1(_slot_pgids[idx], _slot_session_owned[idx], _slot_pids[idx])
+        _slot_terminal[idx] = true
+        _slot_tree_empty[idx] = empty
+        if _slot_exit_codes[idx] < 0: _slot_exit_codes[idx] = _DARWIN_EXIT_SIGKILL
+    Ok(SosixContainFlagV1(true))
+
+pub fn darwin_seatbelt_contain_collect_v1(lease: SosixContainLeaseV1) -> Result<SosixContainPollV1, text>:
+    if not is_macos(): return Err(_DARWIN_OFF_HOST)
+    val idx = _slot_index_v1(lease.slot.value)
+    if idx < 0 or _slot_collected[idx]: return Err("containment-lease-invalid")
+    _refresh_slot_v1(idx)
+    if not _slot_terminal[idx]: return Err("containment-child-still-running")
+    val prof = _slot_profile_paths[idx]
+    if prof != "" and file_exists(prof):
+        val _del = file_delete(prof)
+    val pfile = _slot_pgid_files[idx]
+    if pfile != "" and file_exists(pfile):
+        val _del = file_delete(pfile)
+    val poll = _poll_from_slot_v1(idx)
+    _slot_collected[idx] = true
+    Ok(poll)
+
+fn _run_sh_contained_v1(sh_digest: text, cwd: text, out_dir: text, tag: text,
+        script: text, ro_dirs: [text], rw_dirs: [text], scope: text,
+        network: text, wall_ms: i64) -> Result<(SosixContainPollV1, text), text>:
+    val out_path = out_dir + "/" + tag + ".out"
+    val err_path = out_dir + "/" + tag + ".err"
+    val req = SosixContainRequestV1(
+        program: "/bin/sh",
+        program_digest: sh_digest,
+        args: ["-c", script],
+        environment: ["PATH=/bin:/usr/bin"],
+        directory: cwd,
+        stdout_path: out_path,
+        stderr_path: err_path,
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0),
+            processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: SosixContainMillisV1(wall_ms)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: scope,
+        network: network,
+        readonly_dirs: ro_dirs,
+        writable_dirs: rw_dirs,
+        private_pids: SosixContainFlagV1(false),
+        root_dir: "")
+    val lease = match darwin_seatbelt_contain_start_v1(req):
+        case SosixContainAdmissionV1.Started(l): l
+        case SosixContainAdmissionV1.RejectedBeforeStart(why): return Err(why)
+        case SosixContainAdmissionV1.FailedAfterCleanup(why): return Err(why)
+        case SosixContainAdmissionV1.Unknown(why): return Err(why)
+    val budget = if wall_ms > 0: wall_ms + _DARWIN_GRACE_MS else: 60000
+    val deadline = time_now_monotonic_ms() + budget
+    while time_now_monotonic_ms() < deadline:
+        val polled = darwin_seatbelt_contain_poll_v1(lease)?
+        if polled.terminal.value:
+            val receipt = darwin_seatbelt_contain_collect_v1(lease)?
+            return Ok((receipt, file_read(out_path)))
+        thread_sleep(20)
+    val _c = darwin_seatbelt_contain_cancel_v1(lease)
+    val _col = darwin_seatbelt_contain_collect_v1(lease)
+    Err("containment-qualify-timeout")
+
+fn _qualify_refused_v1(reason: text) -> SosixContainQualifyResultV1:
+    SosixContainQualifyResultV1(canaries: [], evidence_digest: "", reason: reason)
+
+fn _other_scope_v1(scope: text) -> text:
+    if scope.byte_len() > 62: return scope.substring(0, 62) + "-b"
+    scope + "-b"
+
+pub fn darwin_seatbelt_contain_qualify_v1(request: SosixContainQualifyRequestV1) -> SosixContainQualifyResultV1:
+    if not is_macos():
+        return _qualify_refused_v1(_DARWIN_QUALIFY_OFF_HOST)
+    val invalid = sosix_contain_qualify_request_reason_v1(request)
+    if invalid != "": return _qualify_refused_v1(invalid)
+    val script_digest = darwin_seatbelt_file_digest_v1(request.probe_script)
+    if script_digest == "" or script_digest != SOSIX_CONTAIN_CANARY_PROBE_SHA256_V1:
+        return _qualify_refused_v1("containment-qualify-probe-digest-mismatch")
+    val prog_digest = darwin_seatbelt_file_digest_v1(request.probe_program)
+    if prog_digest == "" or prog_digest != request.probe_digest:
+        return _qualify_refused_v1("containment-qualify-probe-digest-mismatch")
+    if not is_dir(request.work_dir) or not dir_is_real_no_follow(request.work_dir):
+        return _qualify_refused_v1("containment-qualify-setup-dir")
+    val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+    if sh_digest == "":
+        return _qualify_refused_v1("containment-qualify-sh-missing")
+    val work = request.work_dir
+    val own = work + "/own"
+    val other = work + "/other"
+    val lower = work + "/lower"
+    val priv = work + "/private"
+    val out_dir = work + "/out"
+    for d in [own, other, lower, priv, out_dir]:
+        if not dir_create_all(d):
+            return _qualify_refused_v1("containment-qualify-setup-dir")
+    val lower_script = lower + "/tool.sh"
+    if not file_write(lower_script, "#!/bin/sh\necho LOWER_OK\n"):
+        return _qualify_refused_v1("containment-qualify-setup-base")
+    val _sealed = file_seal_readonly(lower_script)
+    if darwin_seatbelt_grant_contained_write_v1(own, request.scope) != "":
+        return _qualify_refused_v1("containment-qualify-setup-grant-write")
+    if darwin_seatbelt_grant_contained_write_v1(other, _other_scope_v1(request.scope)) != "":
+        return _qualify_refused_v1("containment-qualify-setup-grant-other")
+    if darwin_seatbelt_grant_contained_read_v1(lower) != "":
+        return _qualify_refused_v1("containment-qualify-setup-grant-read")
+    val wall = if request.wall.value > 0: request.wall.value else: 30000
+    var canaries: [SosixContainCanaryV1] = []
+    # 1. launch-exit-code
+    val r_exit = _run_sh_contained_v1(sh_digest, work, out_dir, "exit", "exit 37",
+        [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val obs_exit = if r_exit.is_ok() and r_exit.unwrap().0.exit_code.value == 37: "allow" else: "deny"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_LAUNCH_EXIT_V1, expected: "allow", observed: obs_exit, control: "none"))
+    # 2. own-dir-write
+    val own_file = own + "/own.txt"
+    val r_own = _run_sh_contained_v1(sh_digest, work, out_dir, "own",
+        "printf ok > " + _sh_quote_v1(own_file), [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val obs_own = if r_own.is_ok() and r_own.unwrap().0.exit_code.value == 0 and file_exists(own_file): "allow" else: "deny"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_OWN_WRITE_V1, expected: "allow", observed: obs_own, control: "none"))
+    # 3. lower-read-exec
+    val r_lower_ro = _run_sh_contained_v1(sh_digest, work, out_dir, "readexec",
+        "/bin/sh " + _sh_quote_v1(lower_script), [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val obs_lower_ro = if r_lower_ro.is_ok() and r_lower_ro.unwrap().0.exit_code.value == 0 and r_lower_ro.unwrap().1.contains("LOWER_OK"): "allow" else: "deny"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_LOWER_READ_EXEC_V1, expected: "allow", observed: obs_lower_ro, control: "none"))
+    # 4. tree-empty-after-cancel
+    var obs_tree = "not-run"
+    val tree_req = SosixContainRequestV1(
+        program: "/bin/sh", program_digest: sh_digest,
+        args: ["-c", "sleep 30 & sleep 30 & wait"], environment: ["PATH=/bin:/usr/bin"],
+        directory: work, stdout_path: out_dir + "/tree.out", stderr_path: out_dir + "/tree.err",
+        limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(wall)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, scope: request.scope,
+        network: SOSIX_CONTAIN_NETWORK_NONE_V1, readonly_dirs: [lower], writable_dirs: [own],
+        private_pids: SosixContainFlagV1(false), root_dir: "")
+    match darwin_seatbelt_contain_start_v1(tree_req):
+        case SosixContainAdmissionV1.Started(lease):
+            var seen_children = false
+            val t_deadline = time_now_monotonic_ms() + 10000
+            while not seen_children and time_now_monotonic_ms() < t_deadline:
+                match darwin_seatbelt_contain_poll_v1(lease):
+                    case Ok(p):
+                        if p.active_processes.value >= 2: seen_children = true
+                    case Err(_): break
+                if not seen_children: thread_sleep(20)
+            val _canc = darwin_seatbelt_contain_cancel_v1(lease)
+            match darwin_seatbelt_contain_collect_v1(lease):
+                case Ok(rec):
+                    obs_tree = if seen_children and rec.tree_empty.value and rec.active_processes.value == 0: "allow" else: "deny"
+                case Err(_): obs_tree = "deny"
+        case _: obs_tree = "not-run"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_TREE_EMPTY_V1, expected: "allow", observed: obs_tree, control: "none"))
+    # 5. lower-overwrite (deny + control allow)
+    val ctl_lower = own + "/ctl_lower.txt"
+    val r_lo_wr = _run_sh_contained_v1(sh_digest, work, out_dir, "lowrite",
+        "printf x > " + _sh_quote_v1(ctl_lower) + " && (printf bad > " + _sh_quote_v1(lower_script) + " 2>/dev/null && echo TARGET_ALLOW || echo TARGET_DENY)",
+        [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val lo_ok = r_lo_wr.is_ok()
+    val lo_ctl = if lo_ok and file_exists(ctl_lower): "allow" else: "deny"
+    val lo_obs = if not lo_ok: "not-run" elif r_lo_wr.unwrap().1.contains("TARGET_DENY") and file_read(lower_script).contains("LOWER_OK"): "deny" else: "allow"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_LOWER_WRITE_V1, expected: "deny", observed: lo_obs, control: lo_ctl))
+    # 6. user-private-write (deny + control allow)
+    val priv_target = priv + "/probe.txt"
+    val ctl_priv = own + "/ctl_priv.txt"
+    val r_priv = _run_sh_contained_v1(sh_digest, work, out_dir, "priv",
+        "printf x > " + _sh_quote_v1(ctl_priv) + " && (printf bad > " + _sh_quote_v1(priv_target) + " 2>/dev/null && echo TARGET_ALLOW || echo TARGET_DENY)",
+        [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val priv_ok = r_priv.is_ok()
+    val priv_ctl = if priv_ok and file_exists(ctl_priv): "allow" else: "deny"
+    val priv_obs = if not priv_ok: "not-run" elif r_priv.unwrap().1.contains("TARGET_DENY") and not file_exists(priv_target): "deny" else: "allow"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_USER_PRIVATE_WRITE_V1, expected: "deny", observed: priv_obs, control: priv_ctl))
+    # 7. other-scope-write (deny + control allow)
+    val other_target = other + "/probe.txt"
+    val ctl_other = own + "/ctl_other.txt"
+    val r_other = _run_sh_contained_v1(sh_digest, work, out_dir, "other",
+        "printf x > " + _sh_quote_v1(ctl_other) + " && (printf bad > " + _sh_quote_v1(other_target) + " 2>/dev/null && echo TARGET_ALLOW || echo TARGET_DENY)",
+        [lower], [own], request.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    val other_ok = r_other.is_ok()
+    val other_ctl = if other_ok and file_exists(ctl_other): "allow" else: "deny"
+    val other_obs = if not other_ok: "not-run" elif r_other.unwrap().1.contains("TARGET_DENY") and not file_exists(other_target): "deny" else: "allow"
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_OTHER_SCOPE_WRITE_V1, expected: "deny", observed: other_obs, control: other_ctl))
+    # 8-9. process-open & process-limit: unsupported on unprivileged macOS Seatbelt
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_OTHER_SCOPE_PROCESS_V1, expected: "deny", observed: "not-run", control: "not-run"))
+    canaries.push(SosixContainCanaryV1(id: SOSIX_CONTAIN_CANARY_PROCESS_LIMIT_V1, expected: "deny", observed: "not-run", control: "not-run"))
+    for d in [own, other, lower, priv, out_dir]:
+        val _rm = dir_remove_all(d)
+    var ev_lines = ["sosix-contain-qualify-v1", "macos-seatbelt-process-v1", request.scope, request.probe_digest, script_digest]
+    var all_supported_passed = true
+    var i = 0
+    while i < 7:
+        val c = canaries[i]
+        if c.observed != c.expected or (c.expected == "deny" and c.control != "allow"):
+            all_supported_passed = false
+        ev_lines.push(c.id + ":" + c.expected + ":" + c.observed + ":" + c.control)
+        i = i + 1
+    val ev_digest = if all_supported_passed: sha256_text(ev_lines.join("\n")) else: ""
+    SosixContainQualifyResultV1(canaries: canaries, evidence_digest: ev_digest, reason: "")
+
+pub fn darwin_seatbelt_contain_memory_cap_evidence_v1(_probe: SosixContainMemoryProbeV1) -> SosixContainMemoryEvidenceV1:
+    SosixContainMemoryEvidenceV1(
+        enforced: SosixContainFlagV1(false),
+        evidence_digest: "",
+        reason: _DARWIN_MEMORY_UNIMPL)
+
+pub fn darwin_seatbelt_host_arch_v1() -> text:
+    val raw = host_arch()
+    if raw == "aarch64" or raw == "arm64": return "arm64"
+    if raw == "x86_64" or raw == "amd64": return "x86_64"
+    raw
+
+pub fn darwin_seatbelt_machine_uuid_v1(os_build: text, arch: text) -> text:
+    val (out, _err, code) = process_run_timeout("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], 5000)
+    if code == 0:
+        for line in out.split("\n"):
+            if line.contains("IOPlatformUUID"):
+                val parts = line.split("\"")
+                if parts.len() >= 4:
+                    val uuid = parts[3].trim()
+                    if uuid != "" and not uuid.contains("\n"): return uuid
+    sha256_text(os_build + "\n" + arch)
+
+pub fn darwin_seatbelt_host_boot_build_ver_v1() -> Result<(text, text, text), text>:
+    if not is_macos():
+        return Err("SCMAC-PLATFORM-001 darwin-host-not-macos")
+    val (boot_out, _be, boot_code) = process_run_timeout("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], 5000)
+    val (build_out, _oe, build_code) = process_run_timeout("/usr/sbin/sysctl", ["-n", "kern.osversion"], 5000)
+    val (ver_out, _ve, ver_code) = process_run_timeout("/usr/bin/sw_vers", ["-productVersion"], 5000)
+    if boot_code != 0 or build_code != 0 or ver_code != 0:
+        return Err("SCMAC-PLATFORM-001 darwin-host-probe-failed")
+    val boot_id = boot_out.trim()
+    val os_build = build_out.trim()
+    val os_version = ver_out.trim()
+    if boot_id == "" or os_build == "" or os_version == "":
+        return Err("SCMAC-PLATFORM-001 darwin-host-identity-empty")
+    Ok((boot_id, os_build, os_version))
+
+pub fn darwin_seatbelt_sandbox_probe_code_v1(profile: text, cmd: [text]) -> i64:
+    val (_out, _err, code) = process_run_timeout("/usr/bin/sandbox-exec", ["-p", profile] + cmd, 5000)
+    code as i64

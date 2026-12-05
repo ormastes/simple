@@ -5,19 +5,16 @@ use std.nogc_sync_mut.io.machine_local_process_principal_v1.MachineLocalProcessP
 use std.common.build_manager.group_process_stream_protocol_v2.GroupProcessStreamLaunchV2
 use std.nogc_async_mut.container.providers.linux.fresh_epoch_workload_v2.*
 pub use std.nogc_async_mut.container.observation_v2.simple_container_observe_v2
+pub use std.nogc_async_mut.container.api_v2_macos.simple_container_observe_macos_seatbelt_v2
 pub use std.common.contracts.container.execution_configuration_v1.{ContainerExecutionConfigurationObservationV1, ContainerExecutionMountObservationV1}
 pub use std.common.contracts.container.execution_input_configuration_v1.ContainerExecutionInputConfigurationObservationV1
-use std.common.contracts.container.execution_input_configuration_v1.container_execution_input_configuration_decode_v1
-use std.common.contracts.container.execution_configuration_v1.container_execution_configuration_decode_v1
 use std.nogc_sync_mut.io.process_capture_evidence_v1.{ProcessCaptureOwnerV1, ProcessCaptureEvidenceV1, ProcessCaptureTurnV1, process_capture_step_v1}
-use std.nogc_async_mut.container.observation_v2.container_observation_validate_v2
 # The single Simple Container API routes actual platform owners, never a fake
 # trait probe. Returned turns retain the updated tagged owner after every call.
 use std.common.contracts.container.execution_v2.*
 use std.common.contracts.container.settled_workspace_read_v3.{ContainerSettledWorkspaceBoundsV3, ContainerSettledWorkspaceReadV3}
 pub use std.common.contracts.container.execution_stats_v1.{ContainerExecutionStatsObservationV1,
     ContainerStatsCounterV1, ContainerStatsIoV1, ContainerStatsIoCountersV1}
-use std.common.contracts.container.execution_stats_v1.container_execution_stats_observation_validate_v1
 use std.nogc_sync_mut.io.time_ops.time_sample_monotonic_nanos_or_failure
 use std.common.contracts.container.execution_evidence_v2.*
 use std.common.contracts.container.effect_deadline_v1.ContainerEffectDeadlineV1
@@ -34,6 +31,16 @@ use std.nogc_sync_mut.container.machine_fresh_epoch_record_v1.MachineFreshEpochR
 use std.nogc_async_mut.container.providers.windows.simple_container_adapter_v2.WindowsSimpleContainerAdapterV2
 use std.nogc_async_mut.container.providers.freebsd.simple_container_adapter_v2.FreebsdSimpleContainerAdapterV2
 use std.nogc_async_mut.container.pure_adapter_v1.{PureSimpleContainerAdapterV1, PureContainerOwnerPolicyV1}
+use std.nogc_async_mut.container.providers.macos.seatbelt_provider_v1.{MacOsSeatbeltAdapterV1, MACOS_SEATBELT_BACKEND_V1}
+use std.nogc_async_mut.container.api_v2_macos.{container_api_text_v2, container_api_scope_v2,
+    container_api_open_observation_v2, container_api_request_scope_v2, container_api_projection_v2,
+    container_api_intent_v2, container_logs_identity_equal_v1, container_api_backend_v2,
+    container_api_configuration_decode_checked_v1, container_api_input_configuration_decode_checked_v1,
+    container_api_runtime_identity_scope_v2, container_api_absence_receipt_check_v2,
+    container_api_execution_user_receipt_check_v2, container_api_stats_validate_v1,
+    macos_seatbelt_open_adapter_v2,
+    macos_seatbelt_project_check_v2, macos_seatbelt_intent_check_v2,
+    macos_seatbelt_absence_turn_data_v2, macos_seatbelt_user_turn_data_v2}
 use std.common.contracts.sosix.containment_v1.{SosixContainMillisV1}
 
 pub enum SimpleContainerOwnerV2:
@@ -41,6 +48,7 @@ pub enum SimpleContainerOwnerV2:
     Windows(ContainerHostScopeV2, WindowsSimpleContainerAdapterV2)
     Pure(ContainerHostScopeV2, PureSimpleContainerAdapterV1)
     Freebsd(ContainerHostScopeV2, FreebsdSimpleContainerAdapterV2)
+    MacOsSeatbelt(ContainerHostScopeV2, MacOsSeatbeltAdapterV1)
 
 pub struct SimpleContainerFreshOpenV2:
     owner: Option<SimpleContainerOwnerV2> = None
@@ -207,6 +215,10 @@ pub fn simple_container_close_v2(owner: SimpleContainerOwnerV2) -> SimpleContain
             match active.close():
                 case Ok(_): SimpleContainerCloseV2(nil, true, "")
                 case Err(reason): SimpleContainerCloseV2(Some(SimpleContainerOwnerV2.Freebsd(scope, active)), false, "container-api-" + reason)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, adapter):
+            val phase = adapter.lifecycle_v1()
+            if phase == "validated" or phase == "absent" or phase == "closed": SimpleContainerCloseV2(nil, true, "")
+            else: SimpleContainerCloseV2(Some(owner), false, "container-api-lifecycle-retained")
 
 # Error reporting is decided per stage by container_fresh_cleanup_stage_v2: a refusal (owner kept) is
 # reported by that attempt only; a failure of a stage that gave up its owner is kept and still returned.
@@ -254,6 +266,8 @@ pub fn simple_container_stats_observe_v1(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Freebsd(_, _):
             return ContainerExecutionStatsTurnV1(owner: owner, observation: None,
                 error: "optional-capability-unavailable:stats:freebsd-jail")
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, _):
+            return ContainerExecutionStatsTurnV1(owner: owner, observation: None, error: "optional-capability-unavailable:stats:macos-seatbelt")
         case SimpleContainerOwnerV2.Linux(scope, adapter):
             val started = time_sample_monotonic_nanos_or_failure()
             if started <= 0: return ContainerExecutionStatsTurnV1(owner, None, "container-stats-monotonic-clock")
@@ -262,23 +276,10 @@ pub fn simple_container_stats_observe_v1(owner: SimpleContainerOwnerV2,
             val result = adapter.stats_v1(original_request)
             val retained = SimpleContainerOwnerV2.Linux(scope, adapter)
             if result.is_err(): return ContainerExecutionStatsTurnV1(retained, None, result.unwrap_err())
-            var observed = result.unwrap()
-            val expected_scope = container_host_scope_bytes_v2(scope)
-            val actual_scope = container_host_scope_bytes_v2(observed.scope)
-            if (expected_scope.is_err() or actual_scope.is_err() or expected_scope.unwrap() != actual_scope.unwrap() or
-                    observed.request_digest != original_request.plan.request_digest or
-                    observed.runtime.pod_uid != original_request.plan.workload_uid or
-                    observed.runtime.attempt != original_request.plan.attempt or
-                    observed.runtime.operation_id != original_request.plan.operation_id):
-                return ContainerExecutionStatsTurnV1(retained, None, "container-stats-api-binding")
             val finished = time_sample_monotonic_nanos_or_failure()
-            if (observed.sample_started_monotonic_ns < started or finished < observed.sample_finished_monotonic_ns or
-                    finished < started): return ContainerExecutionStatsTurnV1(retained, None, "container-stats-monotonic-clock")
-            observed.sample_started_monotonic_ns = started
-            observed.sample_finished_monotonic_ns = finished
-            val shape = container_execution_stats_observation_validate_v1(observed)
-            if shape.is_err(): return ContainerExecutionStatsTurnV1(retained, None, shape.unwrap_err())
-            ContainerExecutionStatsTurnV1(retained, Some(observed), "")
+            match container_api_stats_validate_v1(scope, original_request, started, finished, result.unwrap()):
+                case Ok(observed): ContainerExecutionStatsTurnV1(retained, Some(observed), "")
+                case Err(reason): ContainerExecutionStatsTurnV1(retained, None, reason)
 
 pub struct ContainerExecutionConfigurationTurnV1:
     owner: SimpleContainerOwnerV2
@@ -308,11 +309,6 @@ pub struct ContainerExecutionLogsCaptureTurnV1:
     capture: ContainerExecutionLogsCaptureOwnerV1?
     observation: ContainerExecutionLogsCaptureObservationV1?
     error: text
-
-fn container_logs_identity_equal_v1(left: RuntimeIdentityV1, right: RuntimeIdentityV1) -> bool:
-    left.native_id == right.native_id and left.pod_uid == right.pod_uid and left.attempt == right.attempt and
-        left.operation_id == right.operation_id and left.engine == right.engine and left.node_boot_id == right.node_boot_id and
-        left.provider_generation == right.provider_generation
 
 fn container_logs_capture_finish_v1(owner: SimpleContainerOwnerV2, original: ContainerExecutionRequestV2,
         scope: ContainerHostScopeV2, runtime: RuntimeIdentityV1, native: ProcessCaptureTurnV1,
@@ -368,6 +364,8 @@ pub fn simple_container_logs_capture_v1(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Freebsd(_, _):
             ContainerExecutionLogsCaptureTurnV1(owner: owner, capture: None, observation: None,
                 error: "optional-capability-unavailable:logs-capture:freebsd-jail")
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, _):
+            ContainerExecutionLogsCaptureTurnV1(owner: owner, capture: None, observation: None, error: "optional-capability-unavailable:logs-capture:macos-seatbelt")
 
 pub fn simple_container_logs_capture_step_v1(owner: SimpleContainerOwnerV2,
         capture: ContainerExecutionLogsCaptureOwnerV1, cancel: bool = false) -> ContainerExecutionLogsCaptureTurnV1:
@@ -389,25 +387,10 @@ pub fn simple_container_configuration_observe_v1(owner: SimpleContainerOwnerV2,
     val turn = simple_container_read_v2(owner, "configuration", original_request)
     if turn.operation.status != "ok" or turn.operation.exit_code != 0:
         return ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: None, error: turn.operation.reason)
-    val observed = match container_execution_configuration_decode_v1(turn.operation.stdout):
-        case Ok(value): value
-        case Err(reason): return ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: None, error: reason)
-    val identity = turn.operation.state.identity
-    val plan = original_request.plan
-    val actual = observed.runtime
-    if (observed.request_digest != plan.request_digest or actual.pod_uid != plan.workload_uid or
-            actual.attempt != plan.attempt or actual.operation_id != plan.operation_id or
-            actual.provider_generation != plan.provider_generation or actual.native_id == "" or
-            actual.native_id != identity.native_id or actual.pod_uid != identity.pod_uid or
-            actual.attempt != identity.attempt or actual.operation_id != identity.operation_id or
-            actual.provider_generation != identity.provider_generation or actual.node_boot_id != identity.node_boot_id or
-            actual.engine != identity.engine):
-        return ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: None, error: "container-configuration-request-runtime-mismatch")
-    val expected_scope = container_host_scope_bytes_v2(simple_container_scope_v2(turn.owner))
-    val found_scope = container_host_scope_bytes_v2(observed.scope)
-    if expected_scope.is_err() or found_scope.is_err() or expected_scope.unwrap() != found_scope.unwrap():
-        return ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: None, error: "container-configuration-scope-mismatch")
-    ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: Some(observed), error: "")
+    match container_api_configuration_decode_checked_v1(turn.operation.stdout, simple_container_scope_v2(turn.owner),
+            turn.operation.state.identity, original_request):
+        case Ok(observed): ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: Some(observed), error: "")
+        case Err(reason): ContainerExecutionConfigurationTurnV1(owner: turn.owner, observation: None, error: reason)
 
 # Separate versioned wrapper. The existing V1 producer/wire stays unchanged;
 # these mandatory facts come from the same retained native query sequence.
@@ -416,24 +399,10 @@ pub fn simple_container_input_configuration_observe_v1(owner: SimpleContainerOwn
     val turn = simple_container_read_v2(owner, "input-configuration", original_request)
     if turn.operation.status != "ok" or turn.operation.exit_code != 0:
         return ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: None, error: turn.operation.reason)
-    val observed = match container_execution_input_configuration_decode_v1(turn.operation.stdout):
-        case Ok(value): value
-        case Err(reason): return ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: None, error: reason)
-    val core = observed.configuration
-    val actual = core.runtime
-    val plan = original_request.plan
-    if (core.request_digest != plan.request_digest or actual.pod_uid != plan.workload_uid or
-            actual.attempt != plan.attempt or actual.operation_id != plan.operation_id or
-            actual.provider_generation != plan.provider_generation or actual.native_id == "" or
-            not container_logs_identity_equal_v1(actual, turn.operation.state.identity)):
-        return ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: None,
-            error: "container-input-configuration-request-runtime-mismatch")
-    val expected_scope = container_host_scope_bytes_v2(simple_container_scope_v2(turn.owner))
-    val found_scope = container_host_scope_bytes_v2(core.scope)
-    if expected_scope.is_err() or found_scope.is_err() or expected_scope.unwrap() != found_scope.unwrap():
-        return ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: None,
-            error: "container-input-configuration-scope-mismatch")
-    ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: Some(observed), error: "")
+    match container_api_input_configuration_decode_checked_v1(turn.operation.stdout, simple_container_scope_v2(turn.owner),
+            turn.operation.state.identity, original_request):
+        case Ok(observed): ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: Some(observed), error: "")
+        case Err(reason): ContainerExecutionInputConfigurationTurnV1(owner: turn.owner, observation: None, error: reason)
 
 pub struct ContainerAbsenceTurnV2:
     owner: SimpleContainerOwnerV2
@@ -451,6 +420,7 @@ pub fn simple_container_observation_v2(owner: SimpleContainerOwnerV2) -> Contain
         case SimpleContainerOwnerV2.Windows(_, adapter): adapter.observation()
         case SimpleContainerOwnerV2.Pure(_, adapter): adapter.observation()
         case SimpleContainerOwnerV2.Freebsd(_, adapter): adapter.observation()
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, adapter): adapter.observation()
 
 # Trusted owner metadata only; accessors perform no engine call or admission.
 pub fn simple_container_scope_v2(owner: SimpleContainerOwnerV2) -> ContainerHostScopeV2:
@@ -459,6 +429,7 @@ pub fn simple_container_scope_v2(owner: SimpleContainerOwnerV2) -> ContainerHost
         case SimpleContainerOwnerV2.Windows(scope, _): scope
         case SimpleContainerOwnerV2.Pure(scope, _): scope
         case SimpleContainerOwnerV2.Freebsd(scope, _): scope
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, _): scope
 
 pub fn simple_container_backend_v2(owner: SimpleContainerOwnerV2) -> text:
     match owner:
@@ -466,39 +437,7 @@ pub fn simple_container_backend_v2(owner: SimpleContainerOwnerV2) -> text:
         case SimpleContainerOwnerV2.Windows(_, _): "windows-docker-process"
         case SimpleContainerOwnerV2.Pure(_, _): CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1
         case SimpleContainerOwnerV2.Freebsd(_, _): CONTAINER_BACKEND_FREEBSD_JAIL_V1
-
-fn container_api_text_v2(value: text) -> bool:
-    str_len(value) > 0 and str_len(value) <= 4096 and not value.contains("\0") and
-        not value.contains("\n") and not value.contains("\r") and not value.contains("\t")
-
-fn container_api_scope_v2(scope: ContainerHostScopeV2) -> bool:
-    container_scope_fence_id_v2(scope).is_ok()
-
-fn container_api_observation_v2(backend: text, value: ContainerHostObservationV2) -> Result<ContainerHostObservationV2, text>:
-    container_observation_validate_v2(backend, value)
-
-fn container_api_open_observation_v2(backend: text, scope: ContainerHostScopeV2,
-        pin: text, observed: ContainerHostObservationV2) -> Result<bool, text>:
-    val valid = container_api_observation_v2(backend, observed)?
-    # A weak counter is useful observation, never boot-incarnation authority.
-    # Persistent service incarnation/quarantine is not implemented in this API.
-    val caller_scope = backend == CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1 and
-        observed.continuity_assurance == "caller-scope-v1" and scope.continuity_mode == "caller-scope-v1"
-    if observed.continuity_assurance != "native-boot-incarnation-v1" and not caller_scope:
-        return Err("container-api-continuity-unproven")
-    if observed.native_machine_id != scope.native_machine_id or observed.native_boot_id != scope.boot_id or
-            observed.provider_identity_digest != pin:
-        return Err("container-api-open-observation-mismatch")
-    Ok(true)
-
-# Exhaustive backend admission for the facade. Unknown names are refused as
-# unsupported; a known backend without qualified effects is refused with its
-# own unqualified reason. Neither ever falls through to Docker or Podman.
-fn container_api_backend_v2(backend: text) -> Result<ContainerBackendIdentityV1, text>:
-    match container_backend_admit_owner_v1(backend):
-        case Ok(identity): Ok(identity)
-        case Err(reason): Err("container-api-" + reason)
-
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, _): MACOS_SEATBELT_BACKEND_V1
 
 pub fn simple_container_open_v2(backend: text, policy_bytes: text, state_root: text,
         scope: ContainerHostScopeV2, expected_provider_identity_digest: text, timeout_ms: i64) -> Result<SimpleContainerOwnerV2, text>:
@@ -549,28 +488,11 @@ pub fn simple_container_open_pure_v2(policy: PureContainerOwnerPolicyV1, state_r
         expected_provider_identity_digest, adapter.observation())?
     Ok(SimpleContainerOwnerV2.Pure(scope, adapter))
 
-fn container_api_request_scope_v2(backend: text, scope: ContainerHostScopeV2,
-        request: ContainerExecutionRequestV2) -> Result<bool, text>:
-    val plan = request.plan
-    val valid = container_execution_plan_bytes_v2(plan)?
-    if str_len(request.request_bytes) == 0 or str_len(request.request_bytes) > 1048576:
-        return Err("container-api-body-size")
-    if plan.backend != backend: return Err("container-api-backend-mismatch")
-    if plan.physical_host_id != scope.physical_host_id or plan.service_scope_id != scope.service_scope_id or
-            plan.boot_id != scope.boot_id or plan.provider_generation != scope.provider_generation or
-            plan.native_machine_id != scope.native_machine_id or plan.continuity_mode != scope.continuity_mode or
-            plan.continuity_id != scope.continuity_id:
-        return Err("container-api-scope-mismatch")
-    Ok(true)
-
-fn container_api_projection_v2(request: ContainerExecutionRequestV2,
-        projection: ContainerRequestProjectionV2) -> Result<ContainerRequestProjectionV2, text>:
-    val plan = request.plan
-    if projection.workload_uid != plan.workload_uid or projection.attempt != plan.attempt or
-            projection.operation_id != plan.operation_id or projection.request_digest != plan.request_digest or
-            projection.cpu_millis < 0 or projection.memory_bytes < 0 or projection.timeout_ms <= 0:
-        return Err("container-api-projection-mismatch")
-    Ok(projection)
+pub fn simple_container_open_macos_seatbelt_v2(policy_bytes: text, state_root: text,
+        scope: ContainerHostScopeV2, expected_provider_identity_digest: text,
+        timeout_ms: i64) -> Result<SimpleContainerOwnerV2, text>:
+    val adapter = macos_seatbelt_open_adapter_v2(policy_bytes, state_root, scope, expected_provider_identity_digest, timeout_ms)?
+    Ok(SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter))
 
 pub fn simple_container_project_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2) -> Result<ContainerRequestProjectionV2, text>:
@@ -595,6 +517,8 @@ pub fn simple_container_project_v2(owner: SimpleContainerOwnerV2,
             if not adapter.validate(request)?: return Err("container-api-leaf-validation-refused")
             val projection = adapter.project(request)?
             container_api_projection_v2(request, projection)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            macos_seatbelt_project_check_v2(scope, adapter, request)
 
 pub fn simple_container_action_project_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2) -> Result<ContainerActionProjectionV2, text>:
@@ -604,6 +528,7 @@ pub fn simple_container_action_project_v2(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Windows(_, adapter): adapter.action_project(request)?
         case SimpleContainerOwnerV2.Pure(_, adapter): adapter.action_project(request)?
         case SimpleContainerOwnerV2.Freebsd(_, adapter): adapter.action_project(request)?
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, adapter): adapter.action_project(request)?
     if projected.argv.len() == 0 or projected.argv.len() > 4096 or projected.mounts.len() > 256 or
             not container_api_text_v2(projected.working_directory):
         return Err("container-api-action-projection-invalid")
@@ -650,6 +575,10 @@ pub fn simple_container_read_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.read(action, request)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            var active = adapter
+            val operation = active.read(action, request)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, active), operation: operation)
 
 pub fn simple_container_apply_v2(owner: SimpleContainerOwnerV2, action: text,
         request: ContainerExecutionRequestV2, deadline: ContainerEffectDeadlineV1) -> ContainerOperationTurnV2:
@@ -679,6 +608,10 @@ pub fn simple_container_apply_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.apply(action, request, deadline)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            var active = adapter
+            val operation = active.apply(action, request, deadline)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, active), operation: operation)
 
 # Explicit separately authorized lifecycle control. The caller verifies its
 # cleanup grant; the leaf rechecks this control window against actual time
@@ -707,17 +640,10 @@ pub fn simple_container_control_v2(owner: SimpleContainerOwnerV2, action: text,
             var active = adapter
             val operation = active.control(action, request, deadline)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
-
-fn container_api_intent_v2(request: ContainerExecutionRequestV2, intent: RuntimeIntentV1) -> Result<RuntimeIntentV1, text>:
-    val plan = request.plan
-    val scope = ContainerHostScopeV2(physical_host_id: plan.physical_host_id, service_scope_id: plan.service_scope_id,
-        boot_id: plan.boot_id, provider_generation: plan.provider_generation, native_machine_id: plan.native_machine_id,
-        continuity_mode: plan.continuity_mode, continuity_id: plan.continuity_id)
-    val fence = container_scope_fence_id_v2(scope)?
-    if intent.pod_uid != plan.workload_uid or intent.attempt != plan.attempt or intent.operation_id != plan.operation_id or
-            intent.provider_generation != plan.provider_generation or intent.node_boot_id != fence:
-        return Err("container-api-intent-mismatch")
-    Ok(intent)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            var active = adapter
+            val operation = active.control(action, request, deadline)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, active), operation: operation)
 
 pub fn simple_container_intent_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2) -> Result<RuntimeIntentV1, text>:
@@ -729,13 +655,13 @@ pub fn simple_container_intent_v2(owner: SimpleContainerOwnerV2,
         case SimpleContainerOwnerV2.Windows(scope, adapter):
             val intent = adapter.intent(request)?
             container_api_intent_v2(request, intent)
-
         case SimpleContainerOwnerV2.Pure(scope, adapter):
             val intent = adapter.intent(request)?
             container_api_intent_v2(request, intent)
         case SimpleContainerOwnerV2.Freebsd(scope, adapter):
             val intent = adapter.intent(request)?
             container_api_intent_v2(request, intent)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, adapter): macos_seatbelt_intent_check_v2(adapter, request)
 
 pub fn simple_container_recover_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2, intent: RuntimeIntentV1) -> ContainerOperationTurnV2:
@@ -760,35 +686,24 @@ pub fn simple_container_recover_v2(owner: SimpleContainerOwnerV2,
             var active = adapter
             val operation = active.recover(request, intent)
             ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.Freebsd(scope, active), operation: operation)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            var active = adapter
+            val operation = active.recover(request, intent)
+            ContainerOperationTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, active), operation: operation)
 
 fn container_api_runtime_identity_v2(owner: SimpleContainerOwnerV2,
         request: ContainerExecutionRequestV2, expected: RuntimeIdentityV1) -> Result<bool, text>:
-    val plan = request.plan
-    val scope = simple_container_scope_v2(owner)
-    if not container_backend_admitted_engine_matches_v1(plan.backend, expected.engine) or expected.pod_uid != plan.workload_uid or expected.attempt != plan.attempt or
-            expected.operation_id != plan.operation_id or expected.provider_generation != scope.provider_generation or
-            expected.node_boot_id != container_scope_fence_id_v2(scope)? or not builder_digest_valid_v1(expected.native_id):
-        return Err("container-api-absence-identity-mismatch")
-    Ok(true)
+    container_api_runtime_identity_scope_v2(simple_container_scope_v2(owner), request, expected)
 
 fn container_api_absence_turn_v2(owner: SimpleContainerOwnerV2, request: ContainerExecutionRequestV2,
         expected: RuntimeIdentityV1, result: Result<ContainerAbsenceReceiptV2, text>) -> ContainerAbsenceTurnV2:
-    val receipt = match result:
-        case Ok(value): value
-        case Err(reason): return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: reason)
-    val encoded = container_absence_receipt_encode_v2(receipt)
-    if encoded.is_err(): return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: encoded.unwrap_err())
-    val matching = container_api_runtime_identity_v2(owner, request, receipt.identity)
-    if matching.is_err(): return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: matching.unwrap_err())
-    val scope_bytes = container_host_scope_bytes_v2(simple_container_scope_v2(owner))
-    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
-    if scope_bytes.is_err() or receipt_scope.is_err():
-        return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: "container-api-absence-scope-invalid")
-    if scope_bytes.unwrap() != receipt_scope.unwrap() or receipt.backend != request.plan.backend or
-            receipt.identity.native_id != expected.native_id or receipt.request_digest != request.plan.request_digest or
-            receipt.provider_identity_digest != simple_container_observation_v2(owner).provider_identity_digest:
-        return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: "container-api-absence-receipt-mismatch")
-    ContainerAbsenceTurnV2(owner: owner, receipt: Some(receipt), error: "")
+    match result:
+        case Err(reason): ContainerAbsenceTurnV2(owner: owner, receipt: None, error: reason)
+        case Ok(value):
+            match container_api_absence_receipt_check_v2(simple_container_scope_v2(owner),
+                    simple_container_observation_v2(owner), request, expected, value):
+                case Ok(checked): ContainerAbsenceTurnV2(owner: owner, receipt: Some(checked), error: "")
+                case Err(reason): ContainerAbsenceTurnV2(owner: owner, receipt: None, error: reason)
 
 # Independent read-only native absence query. The returned owner survives every
 # failure. Callers retain ledger charges on absent receipt/error, and storage or
@@ -797,6 +712,11 @@ pub fn simple_container_absence_v2(owner: SimpleContainerOwnerV2, request: Conta
         expected: RuntimeIdentityV1) -> ContainerAbsenceTurnV2:
     val projected = simple_container_project_v2(owner, request)
     if projected.is_err(): return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: projected.unwrap_err())
+    match owner:
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            val res = macos_seatbelt_absence_turn_data_v2(scope, adapter, request, expected)
+            return ContainerAbsenceTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, res.adapter), receipt: res.receipt, error: res.error)
+        case _: pass
     val matching = container_api_runtime_identity_v2(owner, request, expected)
     if matching.is_err(): return ContainerAbsenceTurnV2(owner: owner, receipt: None, error: matching.unwrap_err())
     match owner:
@@ -816,25 +736,18 @@ pub fn simple_container_absence_v2(owner: SimpleContainerOwnerV2, request: Conta
             var active = adapter
             val result = active.absence(request, expected)
             container_api_absence_turn_v2(SimpleContainerOwnerV2.Freebsd(scope, active), request, expected, result)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, _):
+            ContainerAbsenceTurnV2(owner: owner, receipt: None, error: "container-api-unreachable")
 
 fn container_api_execution_user_turn_v2(owner: SimpleContainerOwnerV2, request: ContainerExecutionRequestV2,
         expected: RuntimeIdentityV1, result: Result<ContainerExecutionUserReceiptV2, text>) -> ContainerExecutionUserTurnV2:
-    val receipt = match result:
-        case Ok(value): value
-        case Err(reason): return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: reason)
-    val encoded = container_execution_user_receipt_encode_v2(receipt)
-    if encoded.is_err(): return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: encoded.unwrap_err())
-    val matching = container_api_runtime_identity_v2(owner, request, receipt.identity)
-    if matching.is_err(): return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: matching.unwrap_err())
-    val scope_bytes = container_host_scope_bytes_v2(simple_container_scope_v2(owner))
-    val receipt_scope = container_host_scope_bytes_v2(receipt.scope)
-    if scope_bytes.is_err() or receipt_scope.is_err():
-        return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: "container-api-execution-user-scope-invalid")
-    if scope_bytes.unwrap() != receipt_scope.unwrap() or receipt.backend != request.plan.backend or
-            receipt.identity.native_id != expected.native_id or receipt.request_digest != request.plan.request_digest or
-            receipt.provider_identity_digest != simple_container_observation_v2(owner).provider_identity_digest:
-        return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: "container-api-execution-user-receipt-mismatch")
-    ContainerExecutionUserTurnV2(owner: owner, receipt: Some(receipt), error: "")
+    match result:
+        case Err(reason): ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: reason)
+        case Ok(value):
+            match container_api_execution_user_receipt_check_v2(simple_container_scope_v2(owner),
+                    simple_container_observation_v2(owner), request, expected, value):
+                case Ok(checked): ContainerExecutionUserTurnV2(owner: owner, receipt: Some(checked), error: "")
+                case Err(reason): ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: reason)
 
 # Fresh exact native selected-user query. Actual effective process identity
 # requires its separate same-process probe, not this engine configuration fact.
@@ -842,6 +755,11 @@ pub fn simple_container_execution_user_v2(owner: SimpleContainerOwnerV2, request
         expected: RuntimeIdentityV1) -> ContainerExecutionUserTurnV2:
     val projected = simple_container_project_v2(owner, request)
     if projected.is_err(): return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: projected.unwrap_err())
+    match owner:
+        case SimpleContainerOwnerV2.MacOsSeatbelt(scope, adapter):
+            val res = macos_seatbelt_user_turn_data_v2(scope, adapter, request, expected)
+            return ContainerExecutionUserTurnV2(owner: SimpleContainerOwnerV2.MacOsSeatbelt(scope, res.adapter), receipt: res.receipt, error: res.error)
+        case _: pass
     val matching = container_api_runtime_identity_v2(owner, request, expected)
     if matching.is_err(): return ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: matching.unwrap_err())
     match owner:
@@ -861,3 +779,5 @@ pub fn simple_container_execution_user_v2(owner: SimpleContainerOwnerV2, request
             var active = adapter
             val result = active.execution_user(request, expected)
             container_api_execution_user_turn_v2(SimpleContainerOwnerV2.Freebsd(scope, active), request, expected, result)
+        case SimpleContainerOwnerV2.MacOsSeatbelt(_, _):
+            ContainerExecutionUserTurnV2(owner: owner, receipt: None, error: "container-api-unreachable")

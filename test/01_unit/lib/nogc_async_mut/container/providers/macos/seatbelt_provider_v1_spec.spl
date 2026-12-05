@@ -1,6 +1,11 @@
 """Seatbelt provider: fail-closed lifecycle, exact backend identity, attempt plan."""
 
 use std.spec.{describe, it, expect}
+use std.platform.{is_macos, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{darwin_seatbelt_file_digest_v1}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_monotonic_ms}
+use std.common.crypto.sha256.sha256_text
 use std.common.contracts.container.execution_v2.{ContainerHostScopeV2, ContainerExecutionPlanV2,
     ContainerExecutionRequestV2, ContainerHostObservationV2}
 use std.common.contracts.container.effect_deadline_v1.container_effect_deadline_v1
@@ -12,8 +17,11 @@ use std.nogc_async_mut.container.providers.macos.seatbelt_capabilities_v1.{Seatb
     SeatbeltCapabilityManifestV1, seatbelt_manifest_unprobed_v1, seatbelt_qualification_plan_v1,
     SEATBELT_PROBE_PROVENANCE_V1, SEATBELT_QUALIFIED_V1}
 use std.nogc_async_mut.container.providers.macos.seatbelt_provider_v1.{MacOsSeatbeltAdapterV1,
+    SeatbeltExecutionRequestV1,
     seatbelt_lifecycle_next_v1, seatbelt_runtime_phase_v1, seatbelt_attempt_dir_plan_v1,
-    seatbelt_launch_plan_v1, seatbelt_sosix_port_status_v1, MACOS_SEATBELT_BACKEND_V1,
+    seatbelt_launch_plan_v1, seatbelt_sosix_port_status_v1,
+    seatbelt_observe_host_live_v1, seatbelt_execution_request_encode_v1,
+    MACOS_SEATBELT_BACKEND_V1,
     MACOS_SEATBELT_ENGINE_V1, SEATBELT_STEP_UNSUPPORTED_V1, SEATBELT_STEP_IMPLEMENTED_PURE_V1,
     SEATBELT_STEP_QUALIFIED_DARWIN_V1, SEATBELT_SOSIX_SANDBOX_OWNER_V1}
 use std.nogc_async_mut.container.providers.macos.native_admission_v1.MACOS_NATIVE_SANDBOX_ENGINE_V1
@@ -72,14 +80,20 @@ describe "seatbelt provider v1 identity":
             expect(adapter.validate(_request(backend)).unwrap_err()).to_equal("SCMAC-ADMIT-001 backend-mismatch")
         expect(adapter.validate(_request(MACOS_SEATBELT_BACKEND_V1)).is_ok()).to_equal(true)
 
-    it "refuses observe and open without the Darwin SOSIX owner":
+    it "reports Darwin SOSIX port status accurately per host OS and validates live/off-host open":
         val port = seatbelt_sosix_port_status_v1()
-        expect(port.available).to_equal(false)
-        # The sandbox leaf and local IPC are Mac-qualified; worker admission is not.
-        expect(port.reason).to_equal("SCMAC-PLATFORM-001 darwin-worker-admission-unwired")
-        expect(MacOsSeatbeltAdapterV1.observe("policy").unwrap_err().starts_with("SCMAC-PLATFORM-001")).to_equal(true)
-        val opened = MacOsSeatbeltAdapterV1.open("policy", "/state", _scope(), _digest("a"), 1000)
-        expect(opened.is_err()).to_equal(true)
+        if not is_macos():
+            expect(port.available).to_equal(false)
+            # The sandbox leaf and local IPC are Mac-qualified; worker admission is not.
+            expect(port.reason).to_equal("SCMAC-PLATFORM-001 darwin-worker-admission-unwired")
+            expect(MacOsSeatbeltAdapterV1.observe("policy").unwrap_err().starts_with("SCMAC-PLATFORM-001")).to_equal(true)
+            val opened = MacOsSeatbeltAdapterV1.open("policy", "/state", _scope(), _digest("a"), 1000)
+            expect(opened.is_err()).to_equal(true)
+        else:
+            expect(port.available).to_equal(true)
+            expect(port.reason).to_equal("")
+            expect(MacOsSeatbeltAdapterV1.observe("policy").is_ok()).to_equal(true)
+            expect(MacOsSeatbeltAdapterV1.open("policy", "/state", _scope(), _digest("a"), 1000).is_err()).to_equal(true)
 
     it "rejects observations for the wrong OS, backend or pin":
         var linux = _observed()
@@ -210,3 +224,57 @@ describe "seatbelt provider v1 attempt plan":
             else:
                 expect(steps[i].status).to_equal(SEATBELT_STEP_UNSUPPORTED_V1)
             i = i + 1
+
+describe "seatbelt provider v1 live macOS execution":
+    it "runs prepare -> create -> start -> wait -> logs -> destroy -> absence -> execution_user":
+        if not is_macos(): return
+        val obs = seatbelt_observe_host_live_v1().unwrap()
+        val scope = ContainerHostScopeV2(
+            physical_host_id: "mac-live", service_scope_id: "svc-live",
+            boot_id: obs.native_boot_id, provider_generation: 1,
+            native_machine_id: obs.native_machine_id,
+            continuity_mode: "native-boot-incarnation-v1",
+            continuity_id: obs.native_boot_id)
+        val state_root = get_temp_dir() + "/sb_prov_live_" + getpid().to_string() + "_" + time_now_monotonic_ms().to_string()
+        val _mk = dir_create_all(state_root)
+        var adapter = MacOsSeatbeltAdapterV1.open("policy", state_root, scope, obs.provider_identity_digest, 15000).unwrap()
+        expect(adapter.qualification_v1().status).to_equal(SEATBELT_QUALIFIED_V1)
+        val echo_digest = darwin_seatbelt_file_digest_v1("/bin/echo")
+        val sh_req = SeatbeltExecutionRequestV1(
+            program: "/bin/echo",
+            program_digest: echo_digest,
+            args: ["SEATBELT_LIVE_UNIT"],
+            environment: ["PATH=/bin:/usr/bin"],
+            network: "none")
+        val req_bytes = seatbelt_execution_request_encode_v1(sh_req).unwrap()
+        val req = ContainerExecutionRequestV2(
+            plan: ContainerExecutionPlanV2(
+                backend: MACOS_SEATBELT_BACKEND_V1, workload_uid: "pod-live", attempt: 1,
+                operation_id: "op-live", request_digest: sha256_text(req_bytes),
+                physical_host_id: "mac-live", service_scope_id: "svc-live",
+                boot_id: obs.native_boot_id, provider_generation: 1,
+                native_machine_id: obs.native_machine_id,
+                continuity_mode: "native-boot-incarnation-v1", continuity_id: obs.native_boot_id),
+            request_bytes: req_bytes)
+        val dl = container_effect_deadline_v1(req.plan.request_digest, "op-live", ["prepare", "create", "start", "destroy"], 9999999999999).unwrap()
+        val prep = adapter.apply("prepare", req, dl)
+        expect(prep.status).to_equal("ok")
+        val cr = adapter.apply("create", req, dl)
+        expect(cr.status).to_equal("ok")
+        val st = adapter.apply("start", req, dl)
+        expect(st.status).to_equal("ok")
+        val wt = adapter.read("wait", req)
+        expect(wt.status).to_equal("ok")
+        expect(wt.exit_code).to_equal(0)
+        val lg = adapter.read("logs", req)
+        expect(lg.status).to_equal("ok")
+        expect(lg.stdout.contains("SEATBELT_LIVE_UNIT")).to_equal(true)
+        val ctrl = container_control_deadline_v1(req.plan.request_digest, "op-live", ["stop", "destroy"], 9999999999999).unwrap()
+        val dst = adapter.control("destroy", req, ctrl)
+        expect(dst.status).to_equal("ok")
+        val abs = adapter.absence(req, dst.state.identity)
+        expect(abs.is_ok()).to_equal(true)
+        val usr = adapter.execution_user(req, dst.state.identity)
+        expect(usr.is_ok()).to_equal(true)
+        expect(is_dir(state_root + "/attempts/pod-live-a1")).to_equal(false)
+        val _rm = dir_remove_all(state_root)

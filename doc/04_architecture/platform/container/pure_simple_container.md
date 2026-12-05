@@ -790,3 +790,9 @@ refusal. A workload that requires `native-container` therefore lands on Docker
 on Windows and is refused by the pure backend, with no special case. The
 selector (`backend_select_v1`, one `@when(os=)` import switch for the candidate
 list) is increment 2, lane A1.
+
+## 11. macOS Seatbelt Status (2026-12-05)
+
+- **Darwin SOSIX containment owner (`src/lib/nogc_sync_mut/io/darwin_seatbelt_contain_owner_v1.spl`)**: Placed outside `sosix/macos/` so `sosix/macos/{containment_v1,contained_write_v1}.spl` delegate without adding new files or public exports under `sosix/macos/`. Uses `/usr/bin/sandbox-exec`, `/usr/bin/env -i`, `/bin/realpath`, `/usr/bin/shasum`, `/usr/bin/pgrep`, and `process_spawn_session` / `process_kill_tree_result` (zero new `rt_*` C externs). Reports honest macOS capability axes (`write_confinement: true`, `network_isolation: true`, `kill_all_descendants: true`, `unprivileged: true`, `memory_hard_limit: false`, `process_limit: false`, `cpu_rate_limit: false`, `read_confinement: false`, `pid_isolation: false`, `root_remap: false`).
+- **Pure-Simple macOS Seatbelt runtime (`src/lib/nogc_sync_mut/container/pure_macos_seatbelt_runtime_v1.spl`)**: Sibling to `pure_appcontainer_runtime_v1.spl` running hardlinked read-only `lower/` + writable `upper/` `StorageViewV1` workloads over `ImmutableStoreV1` with fail-closed capability admission and zero teardown residue.
+- **Provider & API wiring**: `MacOsSeatbeltAdapterV1` (`seatbelt_provider_v1.spl`), `SimpleContainerOwnerV2.MacOsSeatbelt` (`api_v2.spl` + `api_v2_macos.spl`), and `container_backend_candidates_macos_v1` (`backend_select_v1.spl`) implement live macOS observation, qualification, lifecycle execution, absence/user receipts, and candidate selection while keeping `simple_container_open_v2("macos-seatbelt-process", ...)` and off-macOS paths fail-closed.

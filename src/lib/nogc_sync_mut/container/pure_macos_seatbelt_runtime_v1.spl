@@ -1,0 +1,476 @@
+# Pure-Simple macOS Seatbelt container runtime (sibling to pure_appcontainer_runtime_v1).
+# Qualifies a macOS host via pure_macos_seatbelt_qualify_v1, materializes
+# hardlinked read-only lower/ + writable upper/ over ImmutableStoreV1 + StorageViewV1,
+# runs workloads under sosix/macos/containment_v1 with native-sandbox isolation,
+# and tears down view + attempt scratch with zero residue.
+
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityReportV1, ContainerCapabilityRequirementV1,
+    ContainerCapabilityFlagV1, container_capability_v1_admission_reason}
+use std.common.contracts.container.pure_backend_v1.{
+    PureContainerEvidenceV1, PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+    pure_container_capability_report_v1}
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainRequestV1, SosixContainLimitsV1, SosixContainSupportV1,
+    SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1,
+    SosixContainFlagV1, SosixContainExitCodeV1, SosixContainMillisV1,
+    SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1,
+    SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, SOSIX_CONTAIN_NETWORK_NONE_V1,
+    sosix_contain_support_none_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.platform.{is_macos}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{darwin_seatbelt_file_digest_v1}
+use std.nogc_sync_mut.sosix.containment_v1.{
+    sosix_contain_support_v1, sosix_contain_start_v1, sosix_contain_poll_v1,
+    sosix_contain_cancel_v1, sosix_contain_collect_v1}
+use std.nogc_sync_mut.sosix.contained_write_v1.{
+    sosix_fs_grant_contained_write_v1, sosix_fs_grant_contained_read_v1}
+use std.nogc_sync_mut.sosix.fs_v1.{
+    dir_create_all, dir_create_new, dir_remove_all, is_dir, file_exists,
+    file_read_regular_no_follow_bounded, file_seal_readonly,
+    sosix_fs_write_file, sosix_fs_host_os, sosix_fs_host_arch}
+use std.nogc_sync_mut.sosix.host.{sosix_getpid}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.nogc_sync_mut.storage.storage_view_v1.{StorageViewV1, ViewBytesV1}
+use std.nogc_sync_mut.container.view_share_v1.{
+    container_view_create_v1, container_view_stop_v1, container_view_remove_v1}
+
+pub const PURE_MACOS_SEATBELT_MECHANISM_V1 = "macos-seatbelt-process-v1"
+const _OUTPUT_MAX_BYTES: i64 = 1048576
+const _GRACE_MS: i64 = 10000
+const _DEFAULT_WALL_MS: i64 = 120000
+const _ENV_OWNED = ["SIMPLE_CONTAINER_LOWER", "SIMPLE_CONTAINER_UPPER", "TEMP", "TMP", "TMPDIR", "HOME"]
+
+pub struct PureMacOsSeatbeltQualifyRequestV1:
+    work_dir: text
+    scope: text = "macos-seatbelt-qualify"
+    root_view_kind: text = PURE_CONTAINER_ROOT_VIEW_SPLIT_V1
+    roots_digest: text = ""
+    wall: SosixContainMillisV1 = SosixContainMillisV1(30000)
+
+pub struct PureMacOsSeatbeltRunSpecV1:
+    container_id: text
+    store: text
+    view_root: text
+    state_root: text
+    base_root: text
+    quota: ViewBytesV1
+    program: text
+    program_digest: text
+    args: [text]
+    environment: [text]
+    wall: SosixContainMillisV1
+    network: text = SOSIX_CONTAIN_NETWORK_NONE_V1
+    requirement: ContainerCapabilityRequirementV1
+    evidence: PureContainerEvidenceV1
+    save_on_stop: ContainerCapabilityFlagV1 = ContainerCapabilityFlagV1(false)
+    extra_readonly_dirs: [text] = []
+    extra_writable_dirs: [text] = []
+
+pub struct PureMacOsSeatbeltRunResultV1:
+    status: text            # "exited" | "rejected" | "cleanup-unproven"
+    reason: text
+    exit_code: SosixContainExitCodeV1
+    timed_out: ContainerCapabilityFlagV1
+    cancelled: ContainerCapabilityFlagV1
+    stdout: text
+    stderr: text
+    report: ContainerCapabilityReportV1
+    cleanup_ok: ContainerCapabilityFlagV1
+    saved_on_stop: ContainerCapabilityFlagV1
+    linked_count: i64
+    copied_count: i64
+
+fn _container_id_ok_v1(id: text) -> bool:
+    if id.byte_len() < 1 or id.byte_len() > 64: return false
+    for byte in id.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 122) or byte == 45): return false
+    true
+
+fn _sh_quote_v1(value: text) -> text:
+    "'" + value.replace("'", "'\\''") + "'"
+
+fn _empty_macos_evidence_v1(config: PureMacOsSeatbeltQualifyRequestV1) -> PureContainerEvidenceV1:
+    val no = ContainerCapabilityFlagV1(false)
+    PureContainerEvidenceV1(
+        host_os: sosix_fs_host_os(),
+        host_arch: sosix_fs_host_arch(),
+        guest_abi: sosix_fs_host_os(),
+        root_view_kind: config.root_view_kind,
+        memory_cap_enforced: no,
+        write_confinement_observed: no,
+        base_fully_linked: no,
+        launch_observed: no,
+        cleanup_observed: no,
+        roots_digest: config.roots_digest,
+        evidence_revision: "",
+        read_confinement_observed: no)
+
+fn _read_output_file_v1(path: text) -> text:
+    if path == "" or not file_exists(path): return ""
+    match file_read_regular_no_follow_bounded(path, _OUTPUT_MAX_BYTES):
+        case Ok(content): content
+        case Err(_reason): ""
+
+fn _rejected_result_v1(reason: text, report: ContainerCapabilityReportV1, cleanup_ok: bool) -> PureMacOsSeatbeltRunResultV1:
+    PureMacOsSeatbeltRunResultV1(
+        status: "rejected",
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(-1),
+        timed_out: ContainerCapabilityFlagV1(false),
+        cancelled: ContainerCapabilityFlagV1(false),
+        stdout: "",
+        stderr: "",
+        report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(cleanup_ok),
+        saved_on_stop: ContainerCapabilityFlagV1(false),
+        linked_count: 0,
+        copied_count: 0)
+
+fn _cleanup_unproven_result_v1(reason: text, exit_code: i64, timed_out: bool, cancelled: bool,
+        stdout: text, stderr: text, report: ContainerCapabilityReportV1,
+        saved_on_stop: bool, linked_count: i64, copied_count: i64) -> PureMacOsSeatbeltRunResultV1:
+    PureMacOsSeatbeltRunResultV1(
+        status: "cleanup-unproven",
+        reason: reason,
+        exit_code: SosixContainExitCodeV1(exit_code),
+        timed_out: ContainerCapabilityFlagV1(timed_out),
+        cancelled: ContainerCapabilityFlagV1(cancelled),
+        stdout: stdout,
+        stderr: stderr,
+        report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(false),
+        saved_on_stop: ContainerCapabilityFlagV1(saved_on_stop),
+        linked_count: linked_count,
+        copied_count: copied_count)
+
+fn _env_name_v1(entry: text) -> text:
+    val at = entry.index_of("=")
+    if at < 0: return entry
+    entry.substring(0, at)
+
+fn _build_env_v1(caller_env: [text], lower: text, upper: text, home_dir: text, tmp_dir: text) -> [text]:
+    var out: [text] = []
+    var has_path = false
+    for entry in caller_env:
+        val name = _env_name_v1(entry)
+        if name == "PATH": has_path = true
+        var owned = false
+        for k in _ENV_OWNED:
+            if name == k: owned = true
+        if not owned: out.push(entry)
+    if not has_path: out.push("PATH=/bin:/usr/bin")
+    out.push("SIMPLE_CONTAINER_LOWER=" + lower)
+    out.push("SIMPLE_CONTAINER_UPPER=" + upper)
+    for name in ["TEMP", "TMP", "TMPDIR"]:
+        out.push(name + "=" + tmp_dir)
+    out.push("HOME=" + home_dir)
+    out
+
+fn _run_to_end_v1(req: SosixContainRequestV1, wall_ms: i64) -> Result<(SosixContainPollV1, text, text), text>:
+    val lease = match sosix_contain_start_v1(req):
+        case SosixContainAdmissionV1.Started(l): l
+        case SosixContainAdmissionV1.RejectedBeforeStart(why): return Err(why)
+        case SosixContainAdmissionV1.FailedAfterCleanup(why): return Err(why)
+        case SosixContainAdmissionV1.Unknown(why): return Err(why)
+    val budget = if wall_ms > 0: wall_ms + _GRACE_MS else: _DEFAULT_WALL_MS
+    val deadline = sosix_time_now_monotonic_ms() + budget
+    var hit_deadline = false
+    while sosix_time_now_monotonic_ms() < deadline:
+        val observed = sosix_contain_poll_v1(lease)?
+        if observed.terminal.value:
+            val receipt = sosix_contain_collect_v1(lease)?
+            return Ok((receipt, _read_output_file_v1(req.stdout_path), _read_output_file_v1(req.stderr_path)))
+        sosix_sleep_ms(20)
+    hit_deadline = true
+    val _canc = sosix_contain_cancel_v1(lease)
+    val reap = sosix_time_now_monotonic_ms() + _GRACE_MS
+    while sosix_time_now_monotonic_ms() < reap:
+        val observed = sosix_contain_poll_v1(lease)?
+        if observed.terminal.value:
+            val receipt = sosix_contain_collect_v1(lease)?
+            return Ok((receipt, _read_output_file_v1(req.stdout_path), _read_output_file_v1(req.stderr_path)))
+        sosix_sleep_ms(20)
+    Err(if hit_deadline: "containment-run-timeout" else: "containment-poll-failed")
+
+fn _run_sh_probe_v1(sh_digest: text, cwd: text, out_dir: text, tag: text,
+        script: text, ro_dirs: [text], rw_dirs: [text], scope: text,
+        network: text, wall_ms: i64) -> Result<(SosixContainPollV1, text), text>:
+    val req = SosixContainRequestV1(
+        program: "/bin/sh",
+        program_digest: sh_digest,
+        args: ["-c", script],
+        environment: ["PATH=/bin:/usr/bin"],
+        directory: cwd,
+        stdout_path: out_dir + "/" + tag + ".out",
+        stderr_path: out_dir + "/" + tag + ".err",
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0),
+            processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: SosixContainMillisV1(wall_ms)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: scope,
+        network: network,
+        readonly_dirs: ro_dirs,
+        writable_dirs: rw_dirs,
+        private_pids: SosixContainFlagV1(false),
+        root_dir: "")
+    val (receipt, stdout, _stderr) = _run_to_end_v1(req, wall_ms)?
+    Ok((receipt, stdout))
+
+pub fn pure_macos_seatbelt_support_v1() -> SosixContainSupportV1:
+    if not is_macos():
+        return sosix_contain_support_none_v1(PURE_MACOS_SEATBELT_MECHANISM_V1)
+    sosix_contain_support_v1()
+
+pub fn pure_macos_seatbelt_qualify_v1(config: PureMacOsSeatbeltQualifyRequestV1) -> PureContainerEvidenceV1:
+    if not is_macos() or config.work_dir == "" or not _container_id_ok_v1(config.scope):
+        return _empty_macos_evidence_v1(config)
+    val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+    if sh_digest == "":
+        return _empty_macos_evidence_v1(config)
+    val tag = sosix_getpid().to_string() + "-" + sosix_time_now_monotonic_ms().to_string()
+    val scratch = config.work_dir + "/seatbelt-qualify-" + tag
+    val own = scratch + "/own"
+    val other = scratch + "/other"
+    val lower = scratch + "/lower"
+    val out_dir = scratch + "/out"
+    for d in [scratch, own, other, lower, out_dir]:
+        if not dir_create_all(d):
+            val _rm = dir_remove_all(scratch)
+            return _empty_macos_evidence_v1(config)
+    val lower_file = lower + "/base.sh"
+    if not sosix_fs_write_file(lower_file, "#!/bin/sh\necho BASE_OK\n"):
+        val _rm = dir_remove_all(scratch)
+        return _empty_macos_evidence_v1(config)
+    val _sealed = file_seal_readonly(lower_file)
+    if sosix_fs_grant_contained_read_v1(lower) != "" or
+            sosix_fs_grant_contained_write_v1(own, config.scope) != "" or
+            sosix_fs_grant_contained_write_v1(other, "other-" + config.scope) != "":
+        val _rm = dir_remove_all(scratch)
+        return _empty_macos_evidence_v1(config)
+    val wall = if config.wall.value > 0: config.wall.value else: 30000
+    var ok = true
+    # 1. exit code
+    val r_exit = _run_sh_probe_v1(sh_digest, scratch, out_dir, "exit", "exit 37",
+        [lower], [own], config.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    if r_exit.is_err() or r_exit.unwrap().0.exit_code.value != 37: ok = false
+    # 2. own-dir write + lower read-exec
+    val r_pos = _run_sh_probe_v1(sh_digest, scratch, out_dir, "pos",
+        "/bin/sh " + _sh_quote_v1(lower_file) + " > " + _sh_quote_v1(own + "/ok.txt"),
+        [lower], [own], config.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    if r_pos.is_err() or r_pos.unwrap().0.exit_code.value != 0 or not file_exists(own + "/ok.txt"): ok = false
+    # 3. lower overwrite denied + control allow
+    val r_lo = _run_sh_probe_v1(sh_digest, scratch, out_dir, "lo",
+        "printf c > " + _sh_quote_v1(own + "/ctl_lo.txt") + " && (printf bad > " + _sh_quote_v1(lower_file) + " 2>/dev/null && echo ALLOW || echo DENY)",
+        [lower], [own], config.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    if r_lo.is_err() or not file_exists(own + "/ctl_lo.txt") or not r_lo.unwrap().1.contains("DENY"): ok = false
+    # 4. other-scope write denied + control allow
+    val r_oth = _run_sh_probe_v1(sh_digest, scratch, out_dir, "oth",
+        "printf c > " + _sh_quote_v1(own + "/ctl_oth.txt") + " && (printf bad > " + _sh_quote_v1(other + "/bad.txt") + " 2>/dev/null && echo ALLOW || echo DENY)",
+        [lower], [own], config.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    if r_oth.is_err() or not file_exists(own + "/ctl_oth.txt") or not r_oth.unwrap().1.contains("DENY") or file_exists(other + "/bad.txt"):
+        ok = false
+    # 5. network none denied
+    val r_net = _run_sh_probe_v1(sh_digest, scratch, out_dir, "net",
+        "printf c > " + _sh_quote_v1(own + "/ctl_net.txt") + " && (/usr/bin/nc -z -G 1 127.0.0.1 9 2>/dev/null && echo NET_ALLOW || echo NET_DENY)",
+        [lower], [own], config.scope, SOSIX_CONTAIN_NETWORK_NONE_V1, wall)
+    if r_net.is_err() or not file_exists(own + "/ctl_net.txt") or not r_net.unwrap().1.contains("NET_DENY"):
+        ok = false
+    # 6. tree-empty after cancel
+    var tree_ok = false
+    val tree_req = SosixContainRequestV1(
+        program: "/bin/sh", program_digest: sh_digest, args: ["-c", "sleep 30 & sleep 30 & wait"],
+        environment: ["PATH=/bin:/usr/bin"], directory: scratch,
+        stdout_path: out_dir + "/tree.out", stderr_path: out_dir + "/tree.err",
+        limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(wall)),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, scope: config.scope,
+        network: SOSIX_CONTAIN_NETWORK_NONE_V1, readonly_dirs: [lower], writable_dirs: [own],
+        private_pids: SosixContainFlagV1(false), root_dir: "")
+    match sosix_contain_start_v1(tree_req):
+        case SosixContainAdmissionV1.Started(lease):
+            var seen = false
+            val dl = sosix_time_now_monotonic_ms() + 10000
+            while not seen and sosix_time_now_monotonic_ms() < dl:
+                match sosix_contain_poll_v1(lease):
+                    case Ok(p):
+                        if p.active_processes.value >= 2: seen = true
+                    case Err(_): break
+                if not seen: sosix_sleep_ms(20)
+            val _c = sosix_contain_cancel_v1(lease)
+            match sosix_contain_collect_v1(lease):
+                case Ok(rec):
+                    tree_ok = seen and rec.tree_empty.value and rec.active_processes.value == 0
+                case Err(_): pass
+        case _: pass
+    if not tree_ok: ok = false
+    val cleaned = dir_remove_all(scratch) and not is_dir(scratch)
+    if not ok or not cleaned:
+        return _empty_macos_evidence_v1(config)
+    val rev = "macos-seatbelt:" + sha256_text(config.scope + "\n" + sh_digest + "\n" + config.roots_digest)
+    val yes = ContainerCapabilityFlagV1(true)
+    val no = ContainerCapabilityFlagV1(false)
+    PureContainerEvidenceV1(
+        host_os: sosix_fs_host_os(),
+        host_arch: sosix_fs_host_arch(),
+        guest_abi: sosix_fs_host_os(),
+        root_view_kind: config.root_view_kind,
+        memory_cap_enforced: no,
+        write_confinement_observed: yes,
+        base_fully_linked: no,
+        launch_observed: yes,
+        cleanup_observed: yes,
+        roots_digest: config.roots_digest,
+        evidence_revision: rev,
+        read_confinement_observed: no)
+
+fn _teardown_attempt_v1(view: StorageViewV1, view_dir: text, attempt_dir: text) -> text:
+    var reason = ""
+    val removed = container_view_remove_v1(view)
+    if removed.status != "ok":
+        reason = removed.reason
+    if reason == "" and is_dir(view_dir):
+        if not dir_remove_all(view_dir) or is_dir(view_dir):
+            reason = "view-dir-remove-failed"
+    if reason == "" and is_dir(attempt_dir):
+        if not dir_remove_all(attempt_dir) or is_dir(attempt_dir):
+            reason = "scratch-remove-failed"
+    reason
+
+pub fn pure_macos_seatbelt_run_v1(spec: PureMacOsSeatbeltRunSpecV1) -> PureMacOsSeatbeltRunResultV1:
+    val support = pure_macos_seatbelt_support_v1()
+    val unadmitted = pure_container_capability_report_v1(support, spec.evidence)
+    if not _container_id_ok_v1(spec.container_id):
+        return _rejected_result_v1("container-id-invalid", unadmitted, true)
+    if spec.store == "" or spec.view_root == "" or spec.state_root == "" or
+            spec.program == "" or spec.program_digest == "":
+        return _rejected_result_v1("macos-seatbelt-request-invalid", unadmitted, true)
+    var pre_req = spec.requirement
+    pre_req.required_readonly_file_backing_reuse = ContainerCapabilityFlagV1(false)
+    val admission = container_capability_v1_admission_reason(unadmitted, pre_req)
+    if admission != "":
+        return _rejected_result_v1(admission, unadmitted, true)
+    if not spec.evidence.write_confinement_observed.value or spec.evidence.evidence_revision == "":
+        return _rejected_result_v1("write-confinement-unqualified", unadmitted, true)
+    if not is_macos():
+        return _rejected_result_v1("container-backend-unavailable", unadmitted, true)
+    val expected_view_dir = spec.view_root + "/" + spec.container_id
+    if is_dir(expected_view_dir) or file_exists(expected_view_dir):
+        return _rejected_result_v1("view-exists", unadmitted, true)
+    val attempt_dir = spec.state_root + "/attempts/" + spec.container_id
+    if is_dir(attempt_dir) or file_exists(attempt_dir):
+        return _rejected_result_v1("attempt-exists", unadmitted, true)
+    if not dir_create_all(spec.state_root + "/attempts"):
+        return _rejected_result_v1("scratch-create-failed", unadmitted, true)
+    val claimed = dir_create_new(attempt_dir)
+    if claimed == "exists": return _rejected_result_v1("attempt-exists", unadmitted, true)
+    if claimed != "ok": return _rejected_result_v1("scratch-create-failed", unadmitted, true)
+    val home_dir = attempt_dir + "/home"
+    val tmp_dir = attempt_dir + "/tmp"
+    val out_dir = attempt_dir + "/output"
+    for d in [home_dir, tmp_dir, out_dir]:
+        if not dir_create_all(d):
+            val _rm = dir_remove_all(attempt_dir)
+            return _rejected_result_v1("scratch-create-failed", unadmitted, true)
+    val created = container_view_create_v1(spec.store, spec.view_root, spec.container_id, spec.base_root, spec.quota)
+    if created.status != "ok":
+        val _rm = dir_remove_all(attempt_dir)
+        if created.reason.contains("cleanup-failed"):
+            return _cleanup_unproven_result_v1(created.reason, -1, false, false, "", "", unadmitted, false, 0, 0)
+        return _rejected_result_v1(created.reason, unadmitted, true)
+    val view = created.view
+    val view_dir = view.view_root + "/" + view.view_id
+    val lower_dir = view_dir + "/lower"
+    val upper_dir = view_dir + "/upper"
+    val linked = created.linked.value
+    val copied = created.copied.value
+    var evidence = spec.evidence
+    evidence.base_fully_linked = ContainerCapabilityFlagV1(copied == 0 and linked > 0)
+    val report = pure_container_capability_report_v1(support, evidence)
+    val post_admission = container_capability_v1_admission_reason(report, spec.requirement)
+    if post_admission != "":
+        val td = _teardown_attempt_v1(view, view_dir, attempt_dir)
+        if td != "":
+            return _cleanup_unproven_result_v1(post_admission + "; " + td, -1, false, false, "", "", report, false, linked, copied)
+        return _rejected_result_v1(post_admission, report, true)
+    val rg = sosix_fs_grant_contained_read_v1(lower_dir)
+    if rg != "":
+        val td = _teardown_attempt_v1(view, view_dir, attempt_dir)
+        if td != "":
+            return _cleanup_unproven_result_v1("grant-read: " + rg + "; " + td, -1, false, false, "", "", report, false, linked, copied)
+        return _rejected_result_v1("grant-read: " + rg, report, true)
+    for wdir in [upper_dir, home_dir, tmp_dir]:
+        val wg = sosix_fs_grant_contained_write_v1(wdir, spec.container_id)
+        if wg != "":
+            val td = _teardown_attempt_v1(view, view_dir, attempt_dir)
+            if td != "":
+                return _cleanup_unproven_result_v1("grant-write: " + wg + "; " + td, -1, false, false, "", "", report, false, linked, copied)
+            return _rejected_result_v1("grant-write: " + wg, report, true)
+    val req = SosixContainRequestV1(
+        program: spec.program,
+        program_digest: spec.program_digest,
+        args: spec.args,
+        environment: _build_env_v1(spec.environment, lower_dir, upper_dir, home_dir, tmp_dir),
+        directory: upper_dir,
+        stdout_path: out_dir + "/stdout.txt",
+        stderr_path: out_dir + "/stderr.txt",
+        limits: SosixContainLimitsV1(
+            memory: SosixContainBytesV1(0),
+            processes: SosixContainCountV1(0),
+            cpu_rate: SosixContainCpuRateV1(0),
+            wall: spec.wall),
+        identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+        scope: spec.container_id,
+        network: spec.network,
+        readonly_dirs: [lower_dir] + spec.extra_readonly_dirs,
+        writable_dirs: [upper_dir, home_dir, tmp_dir] + spec.extra_writable_dirs,
+        private_pids: SosixContainFlagV1(false),
+        root_dir: "")
+    val ran = _run_to_end_v1(req, spec.wall.value)
+    if ran.is_err():
+        val err_msg = ran.unwrap_err()
+        val td = _teardown_attempt_v1(view, view_dir, attempt_dir)
+        if td != "":
+            return _cleanup_unproven_result_v1(err_msg + "; " + td, -1, false, false, "", "", report, false, linked, copied)
+        return PureMacOsSeatbeltRunResultV1(
+            status: "rejected", reason: err_msg, exit_code: SosixContainExitCodeV1(-1),
+            timed_out: ContainerCapabilityFlagV1(false), cancelled: ContainerCapabilityFlagV1(false),
+            stdout: _read_output_file_v1(req.stdout_path), stderr: _read_output_file_v1(req.stderr_path),
+            report: report, cleanup_ok: ContainerCapabilityFlagV1(true),
+            saved_on_stop: ContainerCapabilityFlagV1(false), linked_count: linked, copied_count: copied)
+    val (receipt, stdout, stderr) = ran.unwrap()
+    var saved_ok = false
+    var save_reason = ""
+    if spec.save_on_stop.value:
+        val saved = container_view_stop_v1(view)
+        if saved.status == "ok": saved_ok = true
+        else: save_reason = saved.reason
+    val td = _teardown_attempt_v1(view, view_dir, attempt_dir)
+    if td != "":
+        val full_err = if save_reason != "": save_reason + "; " + td else: td
+        return _cleanup_unproven_result_v1(full_err, receipt.exit_code.value, receipt.timed_out.value,
+            receipt.cancelled.value, stdout, stderr, report, saved_ok, linked, copied)
+    if not receipt.tree_empty.value:
+        return _cleanup_unproven_result_v1("tree-not-empty", receipt.exit_code.value, receipt.timed_out.value,
+            receipt.cancelled.value, stdout, stderr, report, saved_ok, linked, copied)
+    if save_reason != "":
+        return PureMacOsSeatbeltRunResultV1(
+            status: "rejected", reason: save_reason, exit_code: receipt.exit_code,
+            timed_out: ContainerCapabilityFlagV1(receipt.timed_out.value),
+            cancelled: ContainerCapabilityFlagV1(receipt.cancelled.value),
+            stdout: stdout, stderr: stderr, report: report,
+            cleanup_ok: ContainerCapabilityFlagV1(true), saved_on_stop: ContainerCapabilityFlagV1(false),
+            linked_count: linked, copied_count: copied)
+    PureMacOsSeatbeltRunResultV1(
+        status: "exited", reason: "", exit_code: receipt.exit_code,
+        timed_out: ContainerCapabilityFlagV1(receipt.timed_out.value),
+        cancelled: ContainerCapabilityFlagV1(receipt.cancelled.value),
+        stdout: stdout, stderr: stderr, report: report,
+        cleanup_ok: ContainerCapabilityFlagV1(true), saved_on_stop: ContainerCapabilityFlagV1(saved_ok),
+        linked_count: linked, copied_count: copied)
+
+export PURE_MACOS_SEATBELT_MECHANISM_V1
+export PureMacOsSeatbeltQualifyRequestV1, PureMacOsSeatbeltRunSpecV1, PureMacOsSeatbeltRunResultV1
+export pure_macos_seatbelt_support_v1, pure_macos_seatbelt_qualify_v1, pure_macos_seatbelt_run_v1

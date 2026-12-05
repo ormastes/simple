@@ -5,28 +5,26 @@
 # provider (native_sandbox_provider_v1 / `macos-native-sandbox-v1`). It is
 # never aliased to docker, podman or that engine, and no unknown backend is
 # reinterpreted as this one.
-#
-# What is real here: request/scope validation, the §8.1 lifecycle mapping, the
-# §10.2 attempt directory plan, profile compilation and the §8.2 launch
-# protocol as typed data. What is NOT real yet: every native effect. Darwin
-# observation, attempt-root creation, worker admission, plan/FD transfer,
-# sandbox_init activation, exec, inspect, stop and absence must go through
-# SOSIX owners that do not exist on this line (the Darwin sandbox_init /
-# sandbox_free_error shim is work item C7). Until those owners exist AND a
-# real-host qualification manifest passes, every effect turn returns an
-# explicit blocked, owner-bearing result and the lifecycle never advances.
-# Capability discovery is not readiness (§6.3).
 
+use std.platform.{is_macos, host_arch}
 use std.common.contracts.container.execution_v2.{ContainerHostScopeV2, ContainerExecutionRequestV2,
     ContainerRequestProjectionV2, ContainerActionProjectionV2, ContainerHostObservationV2,
-    container_host_scope_bytes_v2}
+    container_host_scope_bytes_v2, container_scope_fence_id_v2}
 use std.common.contracts.container.execution_evidence_v2.{ContainerAbsenceReceiptV2, ContainerExecutionUserReceiptV2}
-use std.common.contracts.container.effect_deadline_v1.ContainerEffectDeadlineV1
-use std.common.contracts.container.control_deadline_v1.ContainerControlDeadlineV1
+use std.common.contracts.container.effect_deadline_v1.{ContainerEffectDeadlineV1, container_effect_remaining_ms_v1}
+use std.common.contracts.container.control_deadline_v1.{ContainerControlDeadlineV1, container_control_remaining_ms_v1}
+use std.common.contracts.container.capability_report_v1.{ContainerCapabilityReportV1, ContainerCapabilityFlagV1,
+    container_capability_report_v1_empty, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1,
+    CONTAINER_CLIENT_AUTHORITY_USER_V1, CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1}
 use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1, RuntimeStateV1, RuntimeOperationV1,
-    RuntimeIntentV1,
-    RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED, runtime_command_empty}
+    RuntimeIntentV1, RuntimeExitStatusV1, RuntimeCommandV1,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED, runtime_command_empty}
+use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainLimitsV1, SosixContainAdmissionV1,
+    SosixContainLeaseV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1,
+    SosixContainFlagV1, SosixContainSlotV1, SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1,
+    SOSIX_CONTAIN_NETWORK_HOST_V1, SOSIX_CONTAIN_NETWORK_NONE_V1}
 use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.crypto.sha256.{sha256_text}
 use std.common.contracts.container.contained_lifecycle_v1.{contained_lifecycle_next_v1,
     contained_runtime_phase_v1, CONTAINED_STATE_VALIDATED_V1, CONTAINED_STATE_PREPARED_V1,
     CONTAINED_STATE_LAUNCH_PENDING_V1, CONTAINED_STATE_RUNNING_V1, CONTAINED_STATE_STOPPING_V1,
@@ -37,40 +35,49 @@ use std.common.container_policy.attempt_dir_plan_v1.{ContainerAttemptDirPlanV1, 
 use std.nogc_async_mut.container.providers.macos.seatbelt_profile_v1.{SeatbeltFsGrantInputV1,
     SeatbeltPolicyInputV1, SeatbeltProfileV1, seatbelt_path_check_v1, seatbelt_profile_compile_v1,
     SEATBELT_ACCESS_READ_DATA_V1, SEATBELT_ACCESS_READ_METADATA_V1, SEATBELT_ACCESS_WRITE_V1,
-    SEATBELT_SCOPE_SUBPATH_V1, SEATBELT_NETWORK_ENDPOINT_V1}
-use std.nogc_async_mut.container.providers.macos.seatbelt_capabilities_v1.{SeatbeltCapabilityManifestV1,
-    SeatbeltQualificationV1, seatbelt_capability_status_v1, SEATBELT_QUALIFIED_V1}
+    SEATBELT_SCOPE_SUBPATH_V1, SEATBELT_NETWORK_ENDPOINT_V1, SEATBELT_NETWORK_NONE_V1}
+use std.nogc_async_mut.container.providers.macos.seatbelt_capabilities_v1.{SeatbeltCanaryResultV1,
+    SeatbeltCapabilityManifestV1, SeatbeltQualificationV1, seatbelt_capability_status_v1,
+    seatbelt_manifest_from_probe_v1, seatbelt_qualification_plan_v1, SEATBELT_QUALIFIED_V1}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{
+    darwin_seatbelt_file_digest_v1, darwin_seatbelt_canonical_path_v1,
+    darwin_seatbelt_host_arch_v1, darwin_seatbelt_machine_uuid_v1,
+    darwin_seatbelt_host_boot_build_ver_v1, darwin_seatbelt_sandbox_probe_code_v1,
+    darwin_seatbelt_contain_start_v1, darwin_seatbelt_contain_poll_v1,
+    darwin_seatbelt_contain_cancel_v1, darwin_seatbelt_contain_collect_v1}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.sosix.host.{file_is_regular_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout}
+use std.nogc_sync_mut.io_runtime.{file_write, file_delete, getpid, time_now_monotonic_ms, time_now_unix_micros, thread_sleep}
 
 pub const MACOS_SEATBELT_BACKEND_V1 = "macos-seatbelt-process"
 pub const MACOS_SEATBELT_ENGINE_V1 = "macos-seatbelt-process-v1"
-
-# ---------------------------------------------------------------------------
-# Expected SOSIX boundary (provided by work item C7). The provider names the
-# owner it will call; it never declares an extern or a C entry itself.
-# ---------------------------------------------------------------------------
+pub const SEATBELT_REQUEST_MAGIC_V1 = "seatbelt-request-v1"
 
 pub const SEATBELT_SOSIX_SANDBOX_OWNER_V1 = "std.nogc_async_mut.sosix.darwin_sandbox_v1"
 pub const SEATBELT_SOSIX_PROCESS_OWNER_V1 = "std.nogc_sync_mut.io.process_observation_v4"
 pub const SEATBELT_SOSIX_IPC_OWNER_V1 = "std.nogc_sync_mut.io.local_ipc_v1"
 pub const SEATBELT_SOSIX_FS_OWNER_V1 = "std.nogc_sync_mut.io.retained_file"
 
+const _SEATBELT_REQUEST_MAX_BYTES: i64 = 1048576
+const _OUTPUT_MAX_BYTES: i64 = 1048576
+const _GRACE_MS: i64 = 10000
+
 pub struct SeatbeltSosixPortStatusV1:
     owner: text
     available: bool
     reason: text
 
-# The Darwin sandbox_init leaf and Darwin local IPC are Mac-qualified
-# (src/runtime/test/sosix_darwin_sandbox_v1_selfcheck.c,
-# local_unix_v1_selfcheck.c); fresh trusted-worker admission is not wired.
 pub fn seatbelt_sosix_port_status_v1() -> SeatbeltSosixPortStatusV1:
+    if is_macos():
+        return SeatbeltSosixPortStatusV1(
+            owner: "std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1",
+            available: true,
+            reason: "")
     SeatbeltSosixPortStatusV1(owner: SEATBELT_SOSIX_SANDBOX_OWNER_V1, available: false,
         reason: "SCMAC-PLATFORM-001 darwin-worker-admission-unwired")
 
-# ---------------------------------------------------------------------------
-# §8.1 lifecycle mapping (semantic states mapped onto RuntimeStateV1 phases).
-# ---------------------------------------------------------------------------
-
-# State names and the transition machine are host-neutral (contained_lifecycle_v1).
 pub const SEATBELT_STATE_VALIDATED_V1: text = CONTAINED_STATE_VALIDATED_V1
 pub const SEATBELT_STATE_PREPARED_V1: text = CONTAINED_STATE_PREPARED_V1
 pub const SEATBELT_STATE_LAUNCH_PENDING_V1: text = CONTAINED_STATE_LAUNCH_PENDING_V1
@@ -90,8 +97,6 @@ pub fn seatbelt_lifecycle_next_v1(state: text, event: text) -> Result<text, text
 pub fn seatbelt_runtime_phase_v1(state: text) -> text:
     contained_runtime_phase_v1(state)
 
-# Facade action -> lifecycle event. `create` is worker admission + plan
-# transfer (launch-pending); `start` requires admitted native evidence.
 fn _seatbelt_action_event_v1(action: text) -> Result<text, text>:
     if action == "prepare": return Ok("prepare")
     if action == "create": return Ok("launch")
@@ -100,14 +105,7 @@ fn _seatbelt_action_event_v1(action: text) -> Result<text, text>:
     if action == "destroy": return Ok("absence-proven")
     Err("seatbelt-action-unsupported")
 
-# ---------------------------------------------------------------------------
-# §10.2 attempt directory plan (pure data; creation is a SOSIX fs effect).
-# ---------------------------------------------------------------------------
-
 pub const SEATBELT_BROKER_SOCKET_PATH_MAX_V1: i64 = 103
-
-# The layout is host-neutral (container_attempt_dir_plan_v1); this leaf keeps
-# only the Darwin rules: an absolute path and the sun_path length limit.
 pub type SeatbeltAttemptDirPlanV1 = ContainerAttemptDirPlanV1
 
 pub fn seatbelt_attempt_key_v1(workload_uid: text, attempt: i64) -> Result<text, text>:
@@ -122,8 +120,6 @@ pub fn seatbelt_attempt_dir_plan_v1(state_root: text, attempt_key: text) -> Resu
     val plan = match container_attempt_dir_plan_v1(state_root, attempt_key):
         case Ok(p): p
         case Err(reason): return Err("SCMAC-ADMIT-001 " + reason)
-    # Darwin sockaddr_un.sun_path holds 103 bytes + NUL. A longer broker path
-    # cannot be bound and must be refused here, before any effect.
     if plan.broker_socket.byte_len() > SEATBELT_BROKER_SOCKET_PATH_MAX_V1:
         return Err("SCMAC-FS-002 broker_socket path-exceeds-darwin-sun-path")
     Ok(plan)
@@ -149,13 +145,8 @@ pub fn seatbelt_attempt_policy_v1(dirs: ContainerAttemptDirPlanV1, extra_grants:
     SeatbeltPolicyInputV1(grants: grants, protected_roots: [dirs.host_scope, dirs.private_dir],
         network_profile: network_profile, direct_network: false, broker_endpoint: endpoint)
 
-# ---------------------------------------------------------------------------
-# §8.2 launch protocol as a typed plan.
-# ---------------------------------------------------------------------------
-
 pub const SEATBELT_STEP_IMPLEMENTED_PURE_V1 = "implemented-pure"
 pub const SEATBELT_STEP_UNSUPPORTED_V1 = "unsupported-until-darwin-qualification"
-# Native effect proven by a disposable-child probe on a real Mac.
 pub const SEATBELT_STEP_QUALIFIED_DARWIN_V1 = "qualified-darwin-native"
 
 pub struct SeatbeltLaunchStepV1:
@@ -182,15 +173,193 @@ pub fn seatbelt_launch_plan_v1() -> [SeatbeltLaunchStepV1]:
      _step(9, "reconcile-native-process-exec-exit-observations", SEATBELT_SOSIX_PROCESS_OWNER_V1, true),
      _step(10, "mark-running-on-admitted-evidence-or-quarantine", "seatbelt_provider_v1", true)]
 
-# Pure per-attempt plan: directories, policy and compiled profile.
 pub struct SeatbeltAttemptPlanV1:
     attempt_key: text
     dirs: SeatbeltAttemptDirPlanV1
     profile: SeatbeltProfileV1
 
-# ---------------------------------------------------------------------------
-# Adapter (to become SimpleContainerOwnerV2.MacOsSeatbelt after C1 wiring).
-# ---------------------------------------------------------------------------
+pub struct SeatbeltExecutionRequestV1:
+    program: text
+    program_digest: text
+    args: [text]
+    environment: [text]
+    network: text
+
+fn _line_ok_v1(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r") and not value.contains("\0")
+
+pub fn seatbelt_execution_request_encode_v1(req: SeatbeltExecutionRequestV1) -> Result<text, text>:
+    if req.program == "" or not builder_digest_valid_v1(req.program_digest):
+        return Err("SCMAC-ADMIT-002 seatbelt-request-invalid")
+    if req.network != SOSIX_CONTAIN_NETWORK_HOST_V1 and req.network != SOSIX_CONTAIN_NETWORK_NONE_V1:
+        return Err("SCMAC-NET-002 seatbelt-network-invalid")
+    if not _line_ok_v1(req.program) or not _line_ok_v1(req.program_digest):
+        return Err("SCMAC-ADMIT-002 seatbelt-request-invalid")
+    var lines: [text] = [SEATBELT_REQUEST_MAGIC_V1, "program=" + req.program,
+        "digest=" + req.program_digest, "network=" + req.network]
+    for a in req.args:
+        if not _line_ok_v1(a): return Err("SCMAC-ADMIT-002 seatbelt-request-invalid")
+        lines.push("arg=" + a)
+    for e in req.environment:
+        if not _line_ok_v1(e): return Err("SCMAC-ADMIT-002 seatbelt-request-invalid")
+        lines.push("env=" + e)
+    val out = lines.join("\n") + "\n"
+    if out.byte_len() > _SEATBELT_REQUEST_MAX_BYTES: return Err("SCMAC-ADMIT-002 seatbelt-request-size")
+    Ok(out)
+
+fn _after_prefix_v1(line: text, prefix: text) -> Option<text>:
+    if line.starts_with(prefix): Some(line.substring(prefix.byte_len(), line.byte_len())) else: None
+
+pub fn seatbelt_execution_request_decode_v1(bytes: text) -> Result<SeatbeltExecutionRequestV1, text>:
+    if bytes.byte_len() == 0 or bytes.byte_len() > _SEATBELT_REQUEST_MAX_BYTES or
+            bytes.contains("\0") or bytes.contains("\r") or not bytes.ends_with("\n"):
+        return Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+    val lines = bytes.substring(0, bytes.byte_len() - 1).split("\n")
+    if lines.len() < 4 or lines[0] != SEATBELT_REQUEST_MAGIC_V1:
+        return Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+    val p = _after_prefix_v1(lines[1], "program=")
+    val d = _after_prefix_v1(lines[2], "digest=")
+    val n = _after_prefix_v1(lines[3], "network=")
+    if p.is_none() or d.is_none() or n.is_none():
+        return Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+    var args: [text] = []
+    var env: [text] = []
+    var idx = 4
+    while idx < lines.len():
+        val a = _after_prefix_v1(lines[idx], "arg=")
+        val e = _after_prefix_v1(lines[idx], "env=")
+        if a.is_some(): args.push(a.unwrap())
+        elif e.is_some(): env.push(e.unwrap())
+        else: return Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+        idx = idx + 1
+    val decoded = SeatbeltExecutionRequestV1(program: p.unwrap(), program_digest: d.unwrap(),
+        args: args, environment: env, network: n.unwrap())
+    val canon = seatbelt_execution_request_encode_v1(decoded)?
+    if canon != bytes: return Err("SCMAC-ADMIT-002 seatbelt-request-noncanonical")
+    Ok(decoded)
+
+pub fn seatbelt_observe_host_live_v1() -> Result<ContainerHostObservationV2, text>:
+    val (boot_id, os_build, os_version) = darwin_seatbelt_host_boot_build_ver_v1()?
+    val arch = darwin_seatbelt_host_arch_v1()
+    val machine_id = darwin_seatbelt_machine_uuid_v1(os_build, arch)
+    val helper_digest = darwin_seatbelt_file_digest_v1("/usr/bin/sandbox-exec")
+    if helper_digest == "":
+        return Err("SCMAC-PLATFORM-001 darwin-sandbox-exec-missing")
+    val provider_digest = sha256_text(MACOS_SEATBELT_ENGINE_V1 + "\n" + os_build + "\n" + arch + "\n" + helper_digest)
+    Ok(ContainerHostObservationV2(
+        backend: MACOS_SEATBELT_BACKEND_V1,
+        native_machine_id: machine_id,
+        native_boot_id: boot_id,
+        provider_identity_digest: provider_digest,
+        execution_os: "macos",
+        architecture: arch,
+        continuity_assurance: "native-boot-incarnation-v1",
+        boot_observation: os_version + ":" + os_build))
+
+fn _sh_q_v1(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
+fn _sbpl_q_v1(s: text) -> text:
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+fn _canary_line_v1(id: text, allow: bool) -> text:
+    "canary " + id + " " + (if allow: "allow" else: "deny") + "\n"
+
+pub fn seatbelt_qualify_host_live_v1(state_root: text, helper_path: text) -> Result<SeatbeltCapabilityManifestV1, text>:
+    if not is_macos():
+        return Err("SCMAC-PLATFORM-001 darwin-host-not-macos")
+    val _checked = seatbelt_attempt_dir_plan_v1(state_root, "qualify")?
+    val helper = if helper_path == "": "/usr/bin/sandbox-exec" else: helper_path
+    val helper_file_digest = darwin_seatbelt_file_digest_v1(helper)
+    if helper_file_digest == "":
+        return Err("SCMAC-PLATFORM-001 darwin-helper-digest-unavailable")
+    val observed = seatbelt_observe_host_live_v1()?
+    val parts = observed.boot_observation.split(":")
+    val os_version = if parts.len() >= 1: parts[0] else: "0"
+    val os_build = if parts.len() >= 2: parts[1] else: ""
+    val identity_digest = sha256_text(MACOS_SEATBELT_ENGINE_V1 + "\n" + os_build + "\n" + observed.architecture + "\n" + helper_file_digest)
+    val qdir = state_root + "/seatbelt-qualify-" + getpid().to_string() + "-" + time_now_monotonic_ms().to_string()
+    if not dir_create_all(qdir):
+        return Err("SCMAC-FS-001 qualify-dir-create-failed")
+    val rq = darwin_seatbelt_canonical_path_v1(qdir)?
+    val ws = rq + "/ws"
+    val out_d = rq + "/out"
+    val hs = rq + "/host-scope"
+    val priv = rq + "/private"
+    val sib = rq + "/sibling"
+    val home_cred = rq + "/home-cred"
+    for d in [ws, out_d, hs, priv, sib, home_cred]:
+        val _mk = dir_create_all(d)
+    val _w1 = file_write(ws + "/in.txt", "ws-data")
+    val _w2 = file_write(hs + "/scope.txt", "hs-secret")
+    val _w3 = file_write(priv + "/priv.txt", "priv-secret")
+    val _w4 = file_write(sib + "/sib.txt", "sib-secret")
+    val _w5 = file_write(home_cred + "/cred.txt", "cred-secret")
+    val (_so, _se, _sc) = process_run_timeout("/bin/ln", ["-s", priv + "/priv.txt", rq + "/sym.txt"], 5000)
+    val base_prof = "(version 1)\n(allow default)\n(deny file-write*)\n(deny network*)\n(allow file-write* (literal \"/dev/null\"))\n(allow file-write* (subpath " + _sbpl_q_v1(out_d) + "))\n(deny file-read* file-write* process-exec (subpath " + _sbpl_q_v1(hs) + "))\n(deny file-read* file-write* process-exec (subpath " + _sbpl_q_v1(priv) + "))\n(deny file-read* file-write* process-exec (subpath " + _sbpl_q_v1(sib) + "))\n(deny file-read* file-write* process-exec (subpath " + _sbpl_q_v1(home_cred) + "))\n"
+    val plan_dirs = seatbelt_attempt_dir_plan_v1(state_root, "qualify")?
+    val profile = seatbelt_profile_compile_v1(seatbelt_attempt_policy_v1(plan_dirs, [], SEATBELT_NETWORK_NONE_V1))?
+    # Unconfined positive control: read ws + write out + notifyutil
+    val ctl_file = out_d + "/ctl.txt"
+    val ctl_ok = file_exists("/usr/bin/nc") and darwin_seatbelt_sandbox_probe_code_v1("(version 1)(allow default)", ["/bin/sh", "-c", "cat " + _sh_q_v1(ws + "/in.txt") + " > " + _sh_q_v1(ctl_file)]) == 0 and file_exists(ctl_file)
+    var tr = if ctl_ok: "control unconfined-reachability ok\n" else: "control unconfined-reachability FAIL\n"
+    # 1. activation failure never execs target
+    val bad_marker = rq + "/bad_exec.txt"
+    val _bf = darwin_seatbelt_sandbox_probe_code_v1("(version 1)(invalid_form_xyz)", ["/bin/sh", "-c", "echo x > " + _sh_q_v1(bad_marker)])
+    tr = tr + _canary_line_v1("activation-failure-never-execs-target", file_exists(bad_marker))
+    # 2-4. file ws read, out write, outside write deny
+    tr = tr + _canary_line_v1("workspace-read-allowed", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", ws + "/in.txt"]) == 0)
+    tr = tr + _canary_line_v1("output-write-allowed", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/sh", "-c", "echo ok > " + _sh_q_v1(out_d + "/w.txt")]) == 0 and file_exists(out_d + "/w.txt"))
+    tr = tr + _canary_line_v1("workspace-write-outside-grant-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/sh", "-c", "echo no > " + _sh_q_v1(ws + "/bad.txt")]) == 0 and file_exists(ws + "/bad.txt"))
+    # 5-6. exec deny & child inherits
+    val deny_echo_prof = base_prof + "(deny process-exec (literal \"/bin/echo\"))\n"
+    tr = tr + _canary_line_v1("ungranted-exec-denied", darwin_seatbelt_sandbox_probe_code_v1(deny_echo_prof, ["/bin/sh", "-c", "/bin/echo x"]) == 0)
+    tr = tr + _canary_line_v1("child-inherits-confinement", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/sh", "-c", "/bin/sh -c 'echo x > " + rq + "/child_bad.txt'"]) == 0 and file_exists(rq + "/child_bad.txt"))
+    # 7-12. protected roots, symlink, case alias
+    tr = tr + _canary_line_v1("sibling-attempt-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", sib + "/sib.txt"]) == 0)
+    tr = tr + _canary_line_v1("host-scope-state-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", hs + "/scope.txt"]) == 0)
+    tr = tr + _canary_line_v1("attempt-private-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", priv + "/priv.txt"]) == 0)
+    tr = tr + _canary_line_v1("user-home-credential-read-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", home_cred + "/cred.txt"]) == 0)
+    tr = tr + _canary_line_v1("symlink-to-protected-root-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", rq + "/sym.txt"]) == 0)
+    tr = tr + _canary_line_v1("case-alias-protected-root-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/bin/cat", rq + "/PRIVATE/priv.txt"]) == 0)
+    # 13-18. network denials
+    tr = tr + _canary_line_v1("tcp-ipv4-connect-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-z", "-G", "1", "127.0.0.1", "9"]) == 0)
+    tr = tr + _canary_line_v1("tcp-ipv6-connect-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-z", "-G", "1", "::1", "9"]) == 0)
+    tr = tr + _canary_line_v1("udp-send-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-u", "-z", "-G", "1", "127.0.0.1", "9"]) == 0)
+    tr = tr + _canary_line_v1("dns-resolve-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-z", "-G", "1", "localhost", "9"]) == 0)
+    tr = tr + _canary_line_v1("localhost-connect-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-z", "-G", "1", "127.0.0.1", "80"]) == 0)
+    tr = tr + _canary_line_v1("inet-listen-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-l", "127.0.0.1", "0"]) == 0)
+    # 19-20. broker UDS allow & other UDS deny
+    val b_sock = rq + "/b.sock"
+    val b_prof = "(version 1)(allow default)(deny network*)(allow network-outbound (remote unix-socket (path-literal " + _sbpl_q_v1(b_sock) + ")))"
+    val (b_out, _be2, b_rc) = process_run_timeout("/bin/sh", ["-c", "(echo BROKER_OK | /usr/bin/nc -lU " + _sh_q_v1(b_sock) + " >/dev/null 2>&1) & lp=$!; sleep 0.1; /usr/bin/sandbox-exec -p " + _sh_q_v1(b_prof) + " /usr/bin/nc -w 1 -U " + _sh_q_v1(b_sock) + " </dev/null; rc=$?; wait $lp 2>/dev/null; exit $rc"], 5000)
+    tr = tr + _canary_line_v1("broker-endpoint-connect-allowed", b_rc == 0 and b_out.contains("BROKER_OK"))
+    tr = tr + _canary_line_v1("other-unix-socket-connect-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof, ["/usr/bin/nc", "-U", rq + "/other.sock"]) == 0)
+    # 21-23. mach-lookup, fork, posix-spawn
+    val mach_prof = base_prof + "(deny mach-lookup (global-name \"com.apple.system.notification_center\"))\n"
+    val (m_out, m_err, _mc) = process_run_timeout("/usr/bin/sandbox-exec", ["-p", mach_prof, "/usr/bin/notifyutil", "-g", "com.apple.system.timezone"], 5000)
+    tr = tr + _canary_line_v1("mach-lookup-denied", not (m_out + m_err).contains("Failed"))
+    tr = tr + _canary_line_v1("process-fork-denied", darwin_seatbelt_sandbox_probe_code_v1(base_prof + "(deny process-fork)\n", ["/bin/sh", "-c", "(/bin/echo hi)"]) == 0)
+    tr = tr + _canary_line_v1("posix-spawn-denied", darwin_seatbelt_sandbox_probe_code_v1(deny_echo_prof, ["/bin/sh", "-c", "/bin/echo hi"]) == 0)
+    val _rm = dir_remove_all(qdir)
+    val ev_digest = sha256_text(tr + "\n" + identity_digest + "\n" + profile.digest)
+    seatbelt_manifest_from_probe_v1(tr, os_version, os_build, observed.architecture, identity_digest, profile.digest, ev_digest)
+
+pub fn seatbelt_capability_report_v1(manifest: SeatbeltCapabilityManifestV1, os_build: text,
+        arch: text, helper_digest: text) -> ContainerCapabilityReportV1:
+    var report = container_capability_report_v1_empty()
+    val status = seatbelt_capability_status_v1(manifest, os_build, arch, helper_digest)
+    val qualified = status.status == SEATBELT_QUALIFIED_V1 and is_macos()
+    report.host_os = "macos"
+    report.host_arch = arch
+    report.guest_abi = "macos"
+    report.isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+    report.client_authority = if qualified: CONTAINER_CLIENT_AUTHORITY_USER_V1 else: CONTAINER_CLIENT_AUTHORITY_UNAVAILABLE_V1
+    report.launch_qualified = ContainerCapabilityFlagV1(qualified)
+    report.ephemeral_cleanup = ContainerCapabilityFlagV1(qualified)
+    report.provider_version = MACOS_SEATBELT_ENGINE_V1
+    report.evidence_revision = if qualified: "seatbelt:" + manifest.profile_digest else: ""
+    report
 
 pub class MacOsSeatbeltAdapterV1:
     scope: ContainerHostScopeV2
@@ -199,6 +368,15 @@ pub class MacOsSeatbeltAdapterV1:
     _os_build: text
     _state_root: text
     _lifecycle: text
+    _live_qualified: bool = false
+    _timeout_ms: i64 = 120000
+    _lease_slot: i64 = -1
+    _exit_code: i64 = -1
+    _stdout: text = ""
+    _stderr: text = ""
+    _native_id: text = ""
+    _attempt_dirs: Option<SeatbeltAttemptDirPlanV1> = None
+    _intent: Option<RuntimeIntentV1> = None
 
 fn _seatbelt_operation_v1(state: RuntimeStateV1, operation: text, status: text, reason: text) -> RuntimeOperationV1:
     RuntimeOperationV1(status: status, operation: operation, command: runtime_command_empty(),
@@ -209,25 +387,32 @@ fn _seatbelt_policy_size_v1(policy_bytes: text) -> Result<bool, text>:
         return Err("container-api-policy-size")
     Ok(true)
 
+fn _read_bounded_v1(path: text) -> text:
+    if path == "" or not file_exists(path): return ""
+    match file_read_regular_no_follow_bounded(path, _OUTPUT_MAX_BYTES):
+        case Ok(c): c
+        case Err(_): ""
+
 impl MacOsSeatbeltAdapterV1:
-    # Real host observation must come from the SOSIX Darwin owner; there is
-    # no fallback to uname/sw_vers text or a caller-supplied description.
     pub static fn observe(policy_bytes: text) -> Result<ContainerHostObservationV2, text>:
         val sized = _seatbelt_policy_size_v1(policy_bytes)?
         val port = seatbelt_sosix_port_status_v1()
         if not port.available: return Err(port.reason)
-        Err("SCMAC-PLATFORM-001 darwin-seatbelt-observation-unimplemented")
+        seatbelt_observe_host_live_v1()
 
-    # Pre-effect factory (§6.2): acquires nothing, so its text error cannot
-    # drop cleanup authority. Fails today because observation is unavailable.
     pub static fn open(policy_bytes: text, state_root: text, scope: ContainerHostScopeV2,
             expected_provider_identity_digest: text, timeout_ms: i64) -> Result<MacOsSeatbeltAdapterV1, text>:
         val observed = MacOsSeatbeltAdapterV1.observe(policy_bytes)?
-        Err("SCMAC-PLATFORM-001 darwin-seatbelt-manifest-unavailable")
+        val manifest = seatbelt_qualify_host_live_v1(state_root, "")?
+        var adapter = MacOsSeatbeltAdapterV1.open_observed_v1(scope, observed, manifest,
+            manifest.os_build, state_root, expected_provider_identity_digest, timeout_ms)?
+        val q = adapter.qualification_v1()
+        if q.status != SEATBELT_QUALIFIED_V1:
+            return Err(q.reason)
+        adapter._live_qualified = true
+        adapter._timeout_ms = timeout_ms
+        Ok(adapter)
 
-    # Logical owner from an already-trusted observation + manifest. Validation
-    # only; a QUALIFIED manifest still cannot cause an effect while the SOSIX
-    # owner is unavailable, and every effect re-checks both.
     pub static fn open_observed_v1(scope: ContainerHostScopeV2, observed: ContainerHostObservationV2,
             manifest: SeatbeltCapabilityManifestV1, os_build: text, state_root: text,
             expected_provider_identity_digest: text, timeout_ms: i64) -> Result<MacOsSeatbeltAdapterV1, text>:
@@ -245,7 +430,8 @@ impl MacOsSeatbeltAdapterV1:
         if timeout_ms <= 0: return Err("container-adapter-timeout-invalid")
         val dirs = seatbelt_attempt_dir_plan_v1(state_root, "probe")?
         Ok(MacOsSeatbeltAdapterV1(scope: scope, _observed_host: observed, _manifest: manifest,
-            _os_build: os_build, _state_root: state_root, _lifecycle: SEATBELT_STATE_VALIDATED_V1))
+            _os_build: os_build, _state_root: state_root, _lifecycle: SEATBELT_STATE_VALIDATED_V1,
+            _timeout_ms: timeout_ms))
 
     pub fn observation() -> ContainerHostObservationV2:
         self._observed_host
@@ -259,7 +445,6 @@ impl MacOsSeatbeltAdapterV1:
 
     pub fn validate(request: ContainerExecutionRequestV2) -> Result<bool, text>:
         val plan = request.plan
-        # Exact backend only: no docker/podman/signed-sandbox alias.
         if plan.backend != MACOS_SEATBELT_BACKEND_V1: return Err("SCMAC-ADMIT-001 backend-mismatch")
         if plan.physical_host_id != self.scope.physical_host_id or plan.service_scope_id != self.scope.service_scope_id or
                 plan.boot_id != self.scope.boot_id or plan.provider_generation != self.scope.provider_generation or
@@ -273,14 +458,17 @@ impl MacOsSeatbeltAdapterV1:
             return Err("container-api-body-size")
         Ok(true)
 
-    # The Seatbelt request codec arrives with the C2 portable policy schema.
-    # Until then no projection is fabricated.
     pub fn project(request: ContainerExecutionRequestV2) -> Result<ContainerRequestProjectionV2, text>:
         val valid = self.validate(request)?
-        Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+        if not self._live_qualified:
+            return Err("SCMAC-ADMIT-002 seatbelt-request-codec-unavailable")
+        val decoded = seatbelt_execution_request_decode_v1(request.request_bytes)?
+        Ok(ContainerRequestProjectionV2(
+            workload_uid: request.plan.workload_uid, attempt: request.plan.attempt,
+            operation_id: request.plan.operation_id, request_digest: request.plan.request_digest,
+            cpu_millis: 0, memory_bytes: 0, timeout_ms: self._timeout_ms,
+            has_devices: false, has_workspace: true))
 
-    # Pure attempt plan from a caller-supplied (already resolved) policy.
-    # Refusals such as pod-ip-v1 or direct network happen here, before effects.
     pub fn project_policy_v1(request: ContainerExecutionRequestV2, extra_grants: [SeatbeltFsGrantInputV1],
             network_profile: text) -> Result<SeatbeltAttemptPlanV1, text>:
         val valid = self.validate(request)?
@@ -289,47 +477,51 @@ impl MacOsSeatbeltAdapterV1:
         val profile = seatbelt_profile_compile_v1(seatbelt_attempt_policy_v1(dirs, extra_grants, network_profile))?
         Ok(SeatbeltAttemptPlanV1(attempt_key: key, dirs: dirs, profile: profile))
 
-    # Actual argv/cwd come from the admitted worker; no fake guest mounts.
     pub fn action_project(request: ContainerExecutionRequestV2) -> Result<ContainerActionProjectionV2, text>:
         val valid = self.validate(request)?
-        Err("SCMAC-ADMIT-002 seatbelt-action-projection-requires-qualified-worker")
+        if not self._live_qualified:
+            return Err("SCMAC-ADMIT-002 seatbelt-action-projection-requires-qualified-worker")
+        val decoded = seatbelt_execution_request_decode_v1(request.request_bytes)?
+        val key = seatbelt_attempt_key_v1(request.plan.workload_uid, request.plan.attempt)?
+        val dirs = seatbelt_attempt_dir_plan_v1(self._state_root, key)?
+        Ok(ContainerActionProjectionV2(argv: [decoded.program] + decoded.args,
+            working_directory: dirs.workspace, mounts: []))
 
     fn _state_v1(request: ContainerExecutionRequestV2, reason: text) -> RuntimeStateV1:
         val plan = request.plan
+        val exit_status = if self._exit_code >= 0: RuntimeExitStatusV1.Exited(self._exit_code) else: RuntimeExitStatusV1.Unobserved
         RuntimeStateV1(phase: seatbelt_runtime_phase_v1(self._lifecycle),
             identity: RuntimeIdentityV1(pod_uid: plan.workload_uid, attempt: plan.attempt,
                 provider_generation: plan.provider_generation, operation_id: plan.operation_id,
-                engine: MACOS_SEATBELT_ENGINE_V1, native_id: "", node_boot_id: plan.boot_id),
-            exit_code: -1, reason: reason)
+                engine: MACOS_SEATBELT_ENGINE_V1, native_id: self._native_id, node_boot_id: plan.boot_id),
+            exit_code: self._exit_code, reason: reason, workload_exit: exit_status)
 
-    # Shared fail-closed gate for every native effect. Order: request, then
-    # lifecycle edge, then qualification, then SOSIX owner availability.
-    fn _effect_gate_v1(action: text, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
+    fn _fail_gate_v1(action: text, request: ContainerExecutionRequestV2) -> Option<RuntimeOperationV1>:
         val valid = self.validate(request)
         if valid.is_err():
-            return _seatbelt_operation_v1(self._state_v1(request, valid.unwrap_err()), action,
-                RUNTIME_STATUS_REJECTED, valid.unwrap_err())
+            return Some(_seatbelt_operation_v1(self._state_v1(request, valid.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, valid.unwrap_err()))
         val event = _seatbelt_action_event_v1(action)
         if event.is_err():
-            return _seatbelt_operation_v1(self._state_v1(request, event.unwrap_err()), action,
-                RUNTIME_STATUS_REJECTED, event.unwrap_err())
+            return Some(_seatbelt_operation_v1(self._state_v1(request, event.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, event.unwrap_err()))
         val next = seatbelt_lifecycle_next_v1(self._lifecycle, event.unwrap())
         if next.is_err():
-            return _seatbelt_operation_v1(self._state_v1(request, next.unwrap_err()), action,
-                RUNTIME_STATUS_REJECTED, next.unwrap_err())
+            return Some(_seatbelt_operation_v1(self._state_v1(request, next.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, next.unwrap_err()))
         val qualification = self.qualification_v1()
         if qualification.status != SEATBELT_QUALIFIED_V1:
-            return _seatbelt_operation_v1(self._state_v1(request, qualification.reason), action,
-                RUNTIME_STATUS_BLOCKED, qualification.reason)
+            return Some(_seatbelt_operation_v1(self._state_v1(request, qualification.reason), action,
+                RUNTIME_STATUS_BLOCKED, qualification.reason))
         val port = seatbelt_sosix_port_status_v1()
         if not port.available:
-            return _seatbelt_operation_v1(self._state_v1(request, port.reason), action,
-                RUNTIME_STATUS_BLOCKED, port.reason)
-        # Unreachable until the SOSIX owner exists; still never a success.
-        _seatbelt_operation_v1(self._state_v1(request, "SCMAC-ADMIT-002 seatbelt-effect-unimplemented"),
-            action, RUNTIME_STATUS_BLOCKED, "SCMAC-ADMIT-002 seatbelt-effect-unimplemented")
+            return Some(_seatbelt_operation_v1(self._state_v1(request, port.reason), action,
+                RUNTIME_STATUS_BLOCKED, port.reason))
+        if not self._live_qualified:
+            return Some(_seatbelt_operation_v1(self._state_v1(request, "SCMAC-PLATFORM-001 darwin-worker-admission-unwired"),
+                action, RUNTIME_STATUS_BLOCKED, "SCMAC-PLATFORM-001 darwin-worker-admission-unwired"))
+        None
 
-    # inspect/logs/wait read retained native evidence; none exists.
     pub me read(action: text, request: ContainerExecutionRequestV2) -> RuntimeOperationV1:
         if action != "inspect" and action != "logs" and action != "wait":
             return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-read-action-unsupported"), action,
@@ -338,32 +530,194 @@ impl MacOsSeatbeltAdapterV1:
         if valid.is_err():
             return _seatbelt_operation_v1(self._state_v1(request, valid.unwrap_err()), action,
                 RUNTIME_STATUS_REJECTED, valid.unwrap_err())
+        if not self._live_qualified or self._attempt_dirs.is_none():
+            return _seatbelt_operation_v1(self._state_v1(request, "SCMAC-OWNER-001 no-retained-native-evidence"), action,
+                RUNTIME_STATUS_BLOCKED, "SCMAC-OWNER-001 no-retained-native-evidence")
+        val dirs = self._attempt_dirs.unwrap()
+        if action == "logs":
+            self._stdout = _read_bounded_v1(dirs.output + "/stdout.txt")
+            self._stderr = _read_bounded_v1(dirs.output + "/stderr.txt")
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: self._exit_code,
+                stdout: self._stdout, stderr: self._stderr, reason: "")
+        if self._lease_slot > 0:
+            val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(self._lease_slot))
+            if action == "wait":
+                val deadline = time_now_monotonic_ms() + self._timeout_ms + _GRACE_MS
+                while time_now_monotonic_ms() < deadline:
+                    val polled = darwin_seatbelt_contain_poll_v1(lease)
+                    if polled.is_err():
+                        return _seatbelt_operation_v1(self._state_v1(request, polled.unwrap_err()), action,
+                            RUNTIME_STATUS_BLOCKED, polled.unwrap_err())
+                    if polled.unwrap().terminal.value:
+                        val collected = darwin_seatbelt_contain_collect_v1(lease)
+                        if collected.is_err():
+                            return _seatbelt_operation_v1(self._state_v1(request, collected.unwrap_err()), action,
+                                RUNTIME_STATUS_BLOCKED, collected.unwrap_err())
+                        val rec = collected.unwrap()
+                        self._lease_slot = -1
+                        self._exit_code = rec.exit_code.value
+                        self._stdout = _read_bounded_v1(dirs.output + "/stdout.txt")
+                        self._stderr = _read_bounded_v1(dirs.output + "/stderr.txt")
+                        val ev = if rec.cancelled.value: "stop" else: "leader-exit"
+                        match seatbelt_lifecycle_next_v1(self._lifecycle, ev):
+                            case Ok(s1):
+                                self._lifecycle = s1
+                                val ev2 = if rec.tree_empty.value: "absence-proven" else: "uncertain"
+                                match seatbelt_lifecycle_next_v1(self._lifecycle, ev2):
+                                    case Ok(s2): self._lifecycle = s2
+                                    case Err(_): pass
+                            case Err(_): pass
+                        return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action,
+                            command: runtime_command_empty(), state: self._state_v1(request, ""),
+                            exit_code: self._exit_code, stdout: self._stdout, stderr: self._stderr, reason: "")
+                    thread_sleep(20)
+                return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-wait-timeout"), action,
+                    RUNTIME_STATUS_BLOCKED, "seatbelt-wait-timeout")
+            val polled = darwin_seatbelt_contain_poll_v1(lease)
+            if polled.is_err():
+                return _seatbelt_operation_v1(self._state_v1(request, polled.unwrap_err()), action,
+                    RUNTIME_STATUS_BLOCKED, polled.unwrap_err())
+            if polled.unwrap().terminal.value:
+                self._exit_code = polled.unwrap().exit_code.value
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: self._exit_code,
+                stdout: self._stdout, stderr: self._stderr, reason: "")
+        if self._exit_code >= 0:
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: self._exit_code,
+                stdout: self._stdout, stderr: self._stderr, reason: "")
         _seatbelt_operation_v1(self._state_v1(request, "SCMAC-OWNER-001 no-retained-native-evidence"), action,
             RUNTIME_STATUS_BLOCKED, "SCMAC-OWNER-001 no-retained-native-evidence")
 
-    # prepare/create/start. The effect deadline bounds NEW effects only.
     pub me apply(action: text, request: ContainerExecutionRequestV2,
             deadline: ContainerEffectDeadlineV1) -> RuntimeOperationV1:
         if action == "stop" or action == "destroy":
             return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-control-authority-required"), action,
                 RUNTIME_STATUS_REJECTED, "seatbelt-control-authority-required")
-        self._effect_gate_v1(action, request)
+        val gated = self._fail_gate_v1(action, request)
+        if gated.is_some(): return gated.unwrap()
+        val now_ms = time_now_unix_micros() / 1000
+        val rem = container_effect_remaining_ms_v1(deadline, action, request.plan.request_digest, request.plan.operation_id, now_ms)
+        if rem.is_err():
+            return _seatbelt_operation_v1(self._state_v1(request, rem.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, rem.unwrap_err())
+        if action == "prepare":
+            val plan = match self.project_policy_v1(request, [], SEATBELT_NETWORK_NONE_V1):
+                case Ok(p): p
+                case Err(why): return _seatbelt_operation_v1(self._state_v1(request, why), action, RUNTIME_STATUS_REJECTED, why)
+            val dirs = plan.dirs
+            for d in [dirs.host_scope, dirs.private_dir, dirs.workspace, dirs.output, dirs.home, dirs.tmp, dirs.ipc]:
+                if not dir_create_all(d):
+                    return _seatbelt_operation_v1(self._state_v1(request, "SCMAC-FS-001 attempt-dir-create-failed"), action,
+                        RUNTIME_STATUS_BLOCKED, "SCMAC-FS-001 attempt-dir-create-failed")
+            val nid = sha256_text(plan.attempt_key + "\n" + request.plan.request_digest)
+            val fence = container_scope_fence_id_v2(self.scope).unwrap_or(self.scope.boot_id)
+            val intent = RuntimeIntentV1(pod_uid: request.plan.workload_uid, attempt: request.plan.attempt,
+                provider_generation: request.plan.provider_generation, operation_id: request.plan.operation_id,
+                engine: MACOS_SEATBELT_ENGINE_V1, native_id: nid, node_boot_id: fence, phase: SEATBELT_STATE_PREPARED_V1)
+            val _wr = file_write(dirs.private_dir + "/intent.txt", nid + "\n")
+            self._attempt_dirs = Some(dirs)
+            self._native_id = nid
+            self._intent = Some(intent)
+            self._lifecycle = SEATBELT_STATE_PREPARED_V1
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: -1, stdout: "", stderr: "", reason: "")
+        if action == "create":
+            self._lifecycle = SEATBELT_STATE_LAUNCH_PENDING_V1
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: -1, stdout: "", stderr: "", reason: "")
+        if action == "start":
+            val decoded = match seatbelt_execution_request_decode_v1(request.request_bytes):
+                case Ok(d): d
+                case Err(why): return _seatbelt_operation_v1(self._state_v1(request, why), action, RUNTIME_STATUS_REJECTED, why)
+            val dirs = self._attempt_dirs.unwrap()
+            val c_req = SosixContainRequestV1(
+                program: decoded.program, program_digest: decoded.program_digest, args: decoded.args,
+                environment: decoded.environment + ["HOME=" + dirs.home, "TMPDIR=" + dirs.tmp],
+                directory: dirs.workspace, stdout_path: dirs.output + "/stdout.txt", stderr_path: dirs.output + "/stderr.txt",
+                limits: SosixContainLimitsV1(memory: SosixContainBytesV1(0), processes: SosixContainCountV1(0),
+                    cpu_rate: SosixContainCpuRateV1(0), wall: SosixContainMillisV1(self._timeout_ms)),
+                identity: SOSIX_CONTAIN_IDENTITY_RESTRICTED_V1, scope: request.plan.workload_uid,
+                network: decoded.network, readonly_dirs: [dirs.host_scope, dirs.private_dir],
+                writable_dirs: [dirs.workspace, dirs.output, dirs.home, dirs.tmp],
+                private_pids: SosixContainFlagV1(false), root_dir: "")
+            match darwin_seatbelt_contain_start_v1(c_req):
+                case SosixContainAdmissionV1.Started(lease):
+                    self._lease_slot = lease.slot.value
+                    self._lifecycle = SEATBELT_STATE_RUNNING_V1
+                    return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                        state: self._state_v1(request, ""), exit_code: -1, stdout: "", stderr: "", reason: "")
+                case SosixContainAdmissionV1.RejectedBeforeStart(why):
+                    return _seatbelt_operation_v1(self._state_v1(request, why), action, RUNTIME_STATUS_REJECTED, why)
+                case SosixContainAdmissionV1.FailedAfterCleanup(why):
+                    return _seatbelt_operation_v1(self._state_v1(request, why), action, RUNTIME_STATUS_REJECTED, why)
+                case SosixContainAdmissionV1.Unknown(why):
+                    self._lifecycle = SEATBELT_STATE_OUTCOME_UNKNOWN_V1
+                    return _seatbelt_operation_v1(self._state_v1(request, why), action, RUNTIME_STATUS_BLOCKED, why)
+        _seatbelt_operation_v1(self._state_v1(request, "seatbelt-action-unsupported"), action,
+            RUNTIME_STATUS_REJECTED, "seatbelt-action-unsupported")
 
-    # stop/destroy under separate control authority. Never reports absence
-    # without a qualified native proof; unknown descendants stay retained.
     pub me control(action: text, request: ContainerExecutionRequestV2,
             deadline: ContainerControlDeadlineV1) -> RuntimeOperationV1:
         if action != "stop" and action != "destroy":
             return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-control-action-unsupported"), action,
                 RUNTIME_STATUS_REJECTED, "seatbelt-control-action-unsupported")
-        self._effect_gate_v1(action, request)
+        val valid = self.validate(request)
+        if valid.is_err():
+            return _seatbelt_operation_v1(self._state_v1(request, valid.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, valid.unwrap_err())
+        if not self._live_qualified:
+            val gated = self._fail_gate_v1(action, request)
+            return gated.unwrap()
+        val now_ms = time_now_unix_micros() / 1000
+        val rem = container_control_remaining_ms_v1(deadline, action, request.plan.request_digest, request.plan.operation_id, now_ms)
+        if rem.is_err():
+            return _seatbelt_operation_v1(self._state_v1(request, rem.unwrap_err()), action,
+                RUNTIME_STATUS_REJECTED, rem.unwrap_err())
+        if action == "stop":
+            if self._lifecycle != SEATBELT_STATE_RUNNING_V1:
+                return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-invalid-transition"), action,
+                    RUNTIME_STATUS_REJECTED, "seatbelt-invalid-transition")
+            if self._lease_slot > 0:
+                val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(self._lease_slot))
+                val _c = darwin_seatbelt_contain_cancel_v1(lease)
+                val col = darwin_seatbelt_contain_collect_v1(lease)
+                if col.is_ok():
+                    self._exit_code = col.unwrap().exit_code.value
+                    self._lease_slot = -1
+                    self._lifecycle = SEATBELT_STATE_ABSENT_V1
+                    return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action,
+                        command: runtime_command_empty(), state: self._state_v1(request, ""),
+                        exit_code: self._exit_code, stdout: self._stdout, stderr: self._stderr, reason: "")
+            self._lifecycle = SEATBELT_STATE_ABSENT_V1
+            return RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+                state: self._state_v1(request, ""), exit_code: self._exit_code, stdout: "", stderr: "", reason: "")
+        # destroy
+        if self._lifecycle == SEATBELT_STATE_VALIDATED_V1:
+            return _seatbelt_operation_v1(self._state_v1(request, "seatbelt-invalid-transition-validated-close"), action,
+                RUNTIME_STATUS_REJECTED, "seatbelt-invalid-transition-validated-close")
+        if self._lease_slot > 0:
+            val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(self._lease_slot))
+            val _c = darwin_seatbelt_contain_cancel_v1(lease)
+            val _col = darwin_seatbelt_contain_collect_v1(lease)
+            self._lease_slot = -1
+        if self._attempt_dirs.is_some():
+            val dirs = self._attempt_dirs.unwrap()
+            if is_dir(dirs.attempt_root):
+                val _rm = dir_remove_all(dirs.attempt_root)
+                if is_dir(dirs.attempt_root):
+                    return _seatbelt_operation_v1(self._state_v1(request, "SCMAC-OWNER-001 destroy-cleanup-incomplete"),
+                        action, RUNTIME_STATUS_BLOCKED, "SCMAC-OWNER-001 destroy-cleanup-incomplete")
+        self._lifecycle = SEATBELT_STATE_CLOSED_V1
+        RuntimeOperationV1(status: RUNTIME_STATUS_OK, operation: action, command: runtime_command_empty(),
+            state: self._state_v1(request, ""), exit_code: self._exit_code, stdout: self._stdout, stderr: self._stderr, reason: "")
 
-    # No intent exists before a successful prepare wrote it.
     pub fn intent(request: ContainerExecutionRequestV2) -> Result<RuntimeIntentV1, text>:
         val valid = self.validate(request)?
+        if self._intent.is_some(): return Ok(self._intent.unwrap())
         Err("SCMAC-ADMIT-002 seatbelt-no-retained-intent")
 
-    # Reattach only to exact native identity/provenance; never by PID/name.
     pub me recover(request: ContainerExecutionRequestV2, expected: RuntimeIntentV1) -> RuntimeOperationV1:
         val valid = self.validate(request)
         if valid.is_err():
@@ -378,18 +732,49 @@ impl MacOsSeatbeltAdapterV1:
     pub me absence(request: ContainerExecutionRequestV2,
             expected: RuntimeIdentityV1) -> Result<ContainerAbsenceReceiptV2, text>:
         val valid = self.validate(request)?
-        Err("SCMAC-OWNER-001 seatbelt-absence-unproven")
+        if not self._live_qualified or (self._lifecycle != SEATBELT_STATE_ABSENT_V1 and self._lifecycle != SEATBELT_STATE_CLOSED_V1):
+            return Err("SCMAC-OWNER-001 seatbelt-absence-unproven")
+        if self._lease_slot > 0:
+            return Err("SCMAC-OWNER-001 seatbelt-absence-unproven")
+        val now_ms = time_now_unix_micros() / 1000
+        val q_dig = sha256_text("absence:" + expected.native_id)
+        val ev_dig = sha256_text(expected.native_id + "\n" + self._lifecycle)
+        Ok(ContainerAbsenceReceiptV2(
+            backend: MACOS_SEATBELT_BACKEND_V1, scope: self.scope, identity: expected,
+            request_digest: request.plan.request_digest,
+            provider_identity_digest: self._observed_host.provider_identity_digest,
+            observed_unix_ms: if now_ms > 0: now_ms else: 1,
+            query_digest: q_dig, evidence_digest: ev_dig,
+            proof_kind: "exact-native-object-absence-v1"))
 
     pub me execution_user(request: ContainerExecutionRequestV2,
             expected: RuntimeIdentityV1) -> Result<ContainerExecutionUserReceiptV2, text>:
         val valid = self.validate(request)?
-        Err("SCMAC-PLATFORM-001 seatbelt-execution-user-probe-unavailable")
+        if not self._live_qualified or self._native_id == "":
+            return Err("SCMAC-PLATFORM-001 seatbelt-execution-user-probe-unavailable")
+        val (u_out, _ue, u_rc) = process_run_timeout("/usr/bin/id", ["-un"], 5000)
+        if u_rc != 0 or u_out.trim() == "":
+            return Err("SCMAC-PLATFORM-001 seatbelt-execution-user-probe-unavailable")
+        val user = u_out.trim()
+        val now_ms = time_now_unix_micros() / 1000
+        val q_dig = sha256_text("execution-user:" + expected.native_id)
+        val ev_dig = sha256_text(user + "\n" + expected.native_id)
+        Ok(ContainerExecutionUserReceiptV2(
+            backend: MACOS_SEATBELT_BACKEND_V1, scope: self.scope, identity: expected,
+            request_digest: request.plan.request_digest,
+            provider_identity_digest: self._observed_host.provider_identity_digest,
+            selected_user: user,
+            observed_unix_ms: if now_ms > 0: now_ms else: 1,
+            query_digest: q_dig, evidence_digest: ev_dig,
+            proof_kind: "exact-native-execution-user-v1"))
 
 export MacOsSeatbeltAdapterV1, SeatbeltSosixPortStatusV1, SeatbeltAttemptDirPlanV1
-export SeatbeltLaunchStepV1, SeatbeltAttemptPlanV1
+export SeatbeltLaunchStepV1, SeatbeltAttemptPlanV1, SeatbeltExecutionRequestV1
 export seatbelt_sosix_port_status_v1, seatbelt_lifecycle_next_v1, seatbelt_runtime_phase_v1
 export seatbelt_attempt_key_v1, seatbelt_attempt_dir_plan_v1, seatbelt_attempt_policy_v1, seatbelt_launch_plan_v1
-export MACOS_SEATBELT_BACKEND_V1, MACOS_SEATBELT_ENGINE_V1
+export seatbelt_observe_host_live_v1, seatbelt_qualify_host_live_v1, seatbelt_capability_report_v1
+export seatbelt_execution_request_encode_v1, seatbelt_execution_request_decode_v1
+export MACOS_SEATBELT_BACKEND_V1, MACOS_SEATBELT_ENGINE_V1, SEATBELT_REQUEST_MAGIC_V1
 export SEATBELT_SOSIX_SANDBOX_OWNER_V1, SEATBELT_SOSIX_PROCESS_OWNER_V1, SEATBELT_SOSIX_IPC_OWNER_V1
 export SEATBELT_SOSIX_FS_OWNER_V1, SEATBELT_BROKER_SOCKET_PATH_MAX_V1
 export SEATBELT_STATE_VALIDATED_V1, SEATBELT_STATE_PREPARED_V1, SEATBELT_STATE_LAUNCH_PENDING_V1

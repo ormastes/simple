@@ -1740,3 +1740,17 @@ Performed: read-only repository inspection across container contracts/providers,
 Not performed: building Simple, compiling the illustrative new APIs/configuration, running SSpec/native selfchecks, launching macOS workloads, verifying real host confinement or descendant cleanup, installing packages, committing code or opening a PR.
 
 Accordingly, **no proposed capability is labeled implemented or production-qualified by this report**.
+
+---
+
+## 25. Implementation Status Update (2026-12-05)
+
+- **Darwin SOSIX Containment Leaf (`src/lib/nogc_sync_mut/io/darwin_seatbelt_contain_owner_v1.spl` wired via `src/lib/nogc_sync_mut/sosix/macos/{containment_v1,contained_write_v1}.spl`)**:
+  - Uses `(version 1)` `(allow default)` + `(deny file-write*)` + canonical `/bin/realpath` `writable_dirs` allows + trailing `readonly_dirs` denies + `(deny network*)` when `network == "none"`, validated via `sosix_darwin_sandbox_profile_admissible_v1` (macOS 26.5 arm64 `/bin/sh` baseline avoids strict `(deny default)` dyld `SIGABRT`).
+  - Launches workloads inside a dedicated session/process group via `process_spawn_session` (fallback `set -m`) and guarantees descendant termination via `process_kill_tree_result` + `pgrep -g <pgid>` verification.
+  - Preserves exact off-macOS refusals (`"containment-unimplemented-macos"`, `"contained-write-unimplemented-macos"`, `"contained-read-unimplemented-macos"`, `sosix_contain_support_none_v1("macos-seatbelt-unverified")`).
+- **Pure macOS Seatbelt Runtime (`src/lib/nogc_sync_mut/container/pure_macos_seatbelt_runtime_v1.spl`)**:
+  - Qualifies macOS Seatbelt canary behavior (`pure_macos_seatbelt_qualify_v1`), materializes `ImmutableStoreV1` + `StorageViewV1` split `lower/` + `upper/`, executes confined workloads, and tears down view and scratch state with zero residue.
+- **Provider, Facade, and Selection (`seatbelt_provider_v1.spl`, `api_v2.spl`, `api_v2_macos.spl`, `backend_select_v1.spl`)**:
+  - Implements `seatbelt_observe_host_live_v1`, `seatbelt_qualify_host_live_v1`, `seatbelt_capability_report_v1`, live `MacOsSeatbeltAdapterV1` lifecycle (`prepare -> create -> start -> wait/logs -> stop/destroy -> absence -> execution_user`), `SimpleContainerOwnerV2.MacOsSeatbelt`, typed `simple_container_observe_macos_seatbelt_v2` / `simple_container_open_macos_seatbelt_v2`, and `container_backend_candidates_macos_v1`.
+  - Covered by `test/01_unit/lib/nogc_sync_mut/sosix/containment_v1_spec.spl`, `test/01_unit/lib/nogc_async_mut/container/providers/macos/seatbelt_provider_v1_spec.spl`, and `test/03_system/app/container/feature/macos_seatbelt_container_live_spec.spl` (manual: `doc/06_spec/03_system/app/container/feature/macos_seatbelt_container_live_spec.md`).
