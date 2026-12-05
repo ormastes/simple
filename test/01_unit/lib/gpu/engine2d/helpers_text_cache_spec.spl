@@ -11,6 +11,29 @@ use std.spec.{describe, it, expect}
 use std.gpu.engine2d.helpers_text.{TextBlitCache}
 
 
+# Whether two labels share a bucket, observed through the cache itself: after
+# inserting `a` then `b`, the hot entry is `b`, so a lookup of `a` costs a scan
+# only when `b` overwrote a's bucket slot.
+fn _same_bucket(a: text, b: text, fg: u32, size: i32) -> bool:
+    var probe = TextBlitCache.new()
+    probe.transparent_blit_buffer(a, fg, size)
+    probe.transparent_blit_buffer(b, fg, size)
+    val scans = probe.lookup_scan_count
+    probe.transparent_blit_buffer(a, fg, size)
+    probe.lookup_scan_count > scans
+
+fn _label_in_other_bucket(base: text, fg: u32, size: i32) -> text:
+    var n = 0
+    while _same_bucket(base, "L{n}", fg, size):
+        n = n + 1
+    "L{n}"
+
+fn _label_in_same_bucket(base: text, fg: u32, size: i32) -> text:
+    var n = 0
+    while not _same_bucket(base, "S{n}", fg, size):
+        n = n + 1
+    "S{n}"
+
 describe "Engine2D text blit cache":
     # @manual scenario evidence
 
@@ -29,7 +52,8 @@ describe "Engine2D text blit cache":
         expect(cache.cache_hits).to_equal(1)
         expect(cache.lookup_scan_count).to_equal(scans_after_miss)
 
-        val third = cache.transparent_blit_buffer("Other", 0xff111111u32, 14)
+        val other = _label_in_other_bucket("Repeat", 0xff111111u32, 14)
+        val third = cache.transparent_blit_buffer(other, 0xff111111u32, 14)
         expect(third.is_empty()).to_equal(false)
         expect(cache.lookup_scan_count > scans_after_miss).to_equal(true)
         val scans_after_other = cache.lookup_scan_count
@@ -38,3 +62,53 @@ describe "Engine2D text blit cache":
         expect(cache.bucket_hits).to_equal(1)
         expect(cache.cache_hits).to_equal(2)
         expect(cache.lookup_scan_count).to_equal(scans_after_other)
+
+    it "repairs a bucket a colliding key overwrote when a scan finds the entry":
+        # @req REQ-SSPEC-UNIT
+        step("repairs a bucket a colliding key overwrote when a scan finds the entry")
+        val fg = 0xff111111u32
+        var cache = TextBlitCache.new()
+        val a = "Alpha"
+        val b = _label_in_same_bucket(a, fg, 14)
+        val c = _label_in_other_bucket(a, fg, 14)
+        cache.transparent_blit_buffer(a, fg, 14)
+        cache.transparent_blit_buffer(b, fg, 14)
+        cache.transparent_blit_buffer(c, fg, 14)
+        val scans_before = cache.lookup_scan_count
+        cache.transparent_blit_buffer(a, fg, 14)
+        expect(cache.lookup_scan_count > scans_before).to_equal(true)
+        cache.transparent_blit_buffer(c, fg, 14)
+        val scans_repaired = cache.lookup_scan_count
+        val bucket_before = cache.bucket_hits
+        cache.transparent_blit_buffer(a, fg, 14)
+        expect(cache.bucket_hits).to_equal(bucket_before + 1)
+        expect(cache.lookup_scan_count).to_equal(scans_repaired)
+        expect(cache.cache_misses).to_equal(3)
+
+    it "evicts the oldest entry once the 64-entry capacity is full":
+        # @req REQ-SSPEC-UNIT
+        step("evicts the oldest entry once the 64-entry capacity is full")
+        val fg = 0xff111111u32
+        var cache = TextBlitCache.new()
+        var n = 0
+        while n < 65:
+            cache.transparent_blit_buffer("k{n}", fg, 14)
+            n = n + 1
+        expect(cache.cache_misses).to_equal(65)
+        expect(cache.keys.len()).to_equal(64)
+        cache.transparent_blit_buffer("k63", fg, 14)
+        expect(cache.cache_hits).to_equal(1)
+        cache.transparent_blit_buffer("k0", fg, 14)
+        expect(cache.cache_misses).to_equal(66)
+
+    it "keeps entries for the same text apart by color and size":
+        # @req REQ-SSPEC-UNIT
+        step("keeps entries for the same text apart by color and size")
+        var cache = TextBlitCache.new()
+        cache.transparent_blit_buffer("Same", 0xff111111u32, 14)
+        cache.transparent_blit_buffer("Same", 0xff222222u32, 14)
+        cache.transparent_blit_buffer("Same", 0xff111111u32, 28)
+        expect(cache.cache_misses).to_equal(3)
+        expect(cache.cache_hits).to_equal(0)
+        cache.transparent_blit_buffer("Same", 0xff111111u32, 14)
+        expect(cache.cache_hits).to_equal(1)
