@@ -1,6 +1,6 @@
 # Strict braced-`use` default is blocked by unprovided imports (2026-11-27)
 
-**Status:** open (5 rows left after batch 5)
+**Status:** open (4 rows left after batch 5)
 **Area:** stdlib and specs; seed loader `SIMPLE_STRICT_USE`
 
 ## Symptom
@@ -44,7 +44,6 @@ Rows left (all re-checked, symbol exists nowhere, spec is the only caller):
 1	GpuCasStore	std.nogc_async_mut.gpu.store.{...}	undefined: only CasStore exists, create/open API differs; spec stale
 1	NVFS_STREAM_INGEST_PROVIDER_V1	std.fs_driver.nvfs_driver.{...}	whole streaming-ingest adapter (stream_ingest_begin/append/finish/abort_v1, evidence) missing; 3 specs name it
 1	TextBlitCache	std.gpu.engine2d.helpers_text.{...}	whole cache (hits/misses/bucket/lookup_scan_count) missing
-1	build_gcm_explicit_nonce_hex	std.http_server.worker.{...}	TLS 1.2 explicit-nonce AES-GCM records not implemented; worker_wire uses an implicit nonce, and the spec's 9 source-text contract strings are absent
 1	generate_k26_soc_top_vexriscv	lib.hardware.fpga_k26.k26_soc_top.{...}	whole VexRiscv K26 top generator missing
 ```
 
@@ -61,5 +60,7 @@ The only importers of each missing name are specs, and each spec asserts a featu
 - `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
 - `NVFS_STREAM_INGEST_PROVIDER_V1`: three specs (`nvfs_streaming_ingest_adapter_{source_,}spec`, `nvfs_staged_tree_materializer_v1_contract_spec`) need the whole streaming-ingest adapter.
 - `PropertyTrees` (FIXED 2026-12-05, no longer a row): `std.cc.entity.property_tree` now provides `ScrollNode` and `PropertyTrees`/`property_trees_new`. `PropertyTrees` holds arrays of the existing `TransformNode`, `ClipNode` and `EffectNode` (which gained `has_filter: bool = false`) plus `ScrollNode`, and reuses the `aggregator_compose` helpers. `property_tree_spec` passes 13/13 normally and 12/12 under `SIMPLE_STRICT_USE=1` via `run` (`test` itself trips on an unrelated `count_lines_containing` import). Compositor context: `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`. Low: `render_opt` also exports an unrelated public `PropertyTrees` class, a name collision to resolve separately.
-- `TextBlitCache`, `build_gcm_explicit_nonce_hex`, `generate_k26_soc_top_vexriscv`: each a whole missing feature with a single spec caller.
+- `TextBlitCache`, `generate_k26_soc_top_vexriscv`: each a whole missing feature with a single spec caller.
 The default stays non-strict; the census is not empty, so it was not re-run.
+
+**Fixed 2026-12-05:** `build_gcm_explicit_nonce_hex` row cleared. `worker_wire` now implements RFC 5288 TLS 1.2 explicit-nonce AES-GCM records (8-byte explicit nonce in the record, plaintext-length AAD, short-record rejection) and `std.http_server.worker` exports `build_gcm_explicit_nonce_hex`/`build_aead_aad_hex`; `tls12_record_spec` gains round-trip and tamper examples. `io/tls.spl` (TLS stream client path) still uses the implicit-nonce form.
