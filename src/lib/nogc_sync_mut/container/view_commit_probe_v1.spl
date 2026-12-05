@@ -31,6 +31,7 @@ System32 path; without a drive-rooted SystemRoot the sample is refused.
 
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.platform.{is_linux}
 use std.nogc_sync_mut.container.view_share_v1.{container_system32_v1}
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
@@ -100,9 +101,178 @@ fn _powershell() -> text:
     if system32 == "": return ""
     system32 + "\\WindowsPowerShell\\v1.0\\powershell.exe"
 
+fn _linux_python() -> text:
+    for p in ["/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3"]:
+        if file_exists(p): return p
+    ""
+
+fn _linux_single_script() -> text:
+    val lines = [
+        "import gc, mmap, os, sys",
+        "mode, path = sys.argv[1], sys.argv[2]",
+        "def rollup():",
+        "    anon = -1; pd = 0; pss = 0",
+        "    with open('/proc/self/smaps_rollup') as f:",
+        "        for line in f:",
+        "            if line.startswith('Anonymous:'): anon = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Private_Dirty:'): pd = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Pss:'): pss = int(line.split()[1]) * 1024",
+        "    return (anon if anon >= 0 else pd), pss",
+        "gc.collect()",
+        "b_pd, b_pss = rollup()",
+        "keep = None; fobj = None",
+        "if mode == 'shared':",
+        "    fobj = open(path, 'rb')",
+        "    size = os.fstat(fobj.fileno()).st_size",
+        "    if size > 0:",
+        "        keep = mmap.mmap(fobj.fileno(), 0, access=mmap.ACCESS_READ)",
+        "        acc = 0",
+        "        for off in range(0, size, 4096): acc ^= keep[off]",
+        "else:",
+        "    with open(path, 'rb') as f:",
+        "        size = os.fstat(f.fileno()).st_size",
+        "        keep = bytearray(size)",
+        "        f.readinto(keep)",
+        "    for off in range(0, len(keep), 4096): keep[off] = keep[off] ^ 0",
+        "a_pd, a_pss = rollup()",
+        "print('SAMPLE,' + str(a_pd - b_pd) + ',' + str(a_pss - b_pss))",
+        "if keep is not None and hasattr(keep, 'close'): keep.close()",
+        "if fobj is not None: fobj.close()"
+    ]
+    lines.join("\n")
+
+fn _sample_linux(mode: text, path: text) -> CommitSampleV1:
+    if not file_exists(path):
+        return _failed("failed", "missing-file: " + path)
+    if not file_exists("/proc/self/smaps_rollup"):
+        return _failed("unavailable", "smaps-rollup-unavailable")
+    val py = _linux_python()
+    if py == "":
+        return _failed("unavailable", "python3-unavailable")
+    val ran = process_run(py, ["-I", "-S", "-c", _linux_single_script(), mode, path])
+    if ran.2 != 0:
+        return _failed("failed", "linux-probe-exit-" + ran.2.to_string() + ": " + ran.1.trim())
+    for line in ran.0.split("\n"):
+        val row = line.trim()
+        if row.starts_with("SAMPLE,"):
+            val cols = row.split(",")
+            if cols.len() == 3:
+                return CommitSampleV1(status: "ok", reason: "",
+                    commit_delta: SampleBytesV1(cols[1].to_int() ?? 0),
+                    working_set_delta: SampleBytesV1(cols[2].to_int() ?? 0))
+    _failed("failed", "no-sample-row")
+
+fn _linux_pair_script() -> text:
+    val lines = [
+        "import gc, mmap, os, subprocess, sys, time",
+        "mode, path_a, path_b, sync_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+        "worker_code = '''",
+        "import gc, mmap, os, sys, time",
+        "mode, target, ready, release = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]",
+        "def rollup():",
+        "    anon = -1; pd = 0; pss = 0",
+        "    with open('/proc/self/smaps_rollup') as f:",
+        "        for line in f:",
+        "            if line.startswith('Anonymous:'): anon = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Private_Dirty:'): pd = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Pss:'): pss = int(line.split()[1]) * 1024",
+        "    return (anon if anon >= 0 else pd), pss",
+        "gc.collect()",
+        "b_pd, b_pss = rollup()",
+        "keep = None; fobj = None",
+        "if mode == 'shared':",
+        "    fobj = open(target, 'rb')",
+        "    size = os.fstat(fobj.fileno()).st_size",
+        "    if size > 0:",
+        "        keep = mmap.mmap(fobj.fileno(), 0, access=mmap.ACCESS_READ)",
+        "        acc = 0",
+        "        for off in range(0, size, 4096): acc ^= keep[off]",
+        "else:",
+        "    with open(target, 'rb') as f:",
+        "        size = os.fstat(f.fileno()).st_size",
+        "        keep = bytearray(size)",
+        "        f.readinto(keep)",
+        "    for off in range(0, len(keep), 4096): keep[off] = keep[off] ^ 0",
+        "tmp = ready + '.tmp'",
+        "with open(tmp, 'w') as f: f.write(str(os.getpid()) + ',' + str(b_pd) + ',' + str(b_pss))",
+        "os.replace(tmp, ready)",
+        "deadline = time.monotonic() + 60.0",
+        "while not os.path.exists(release) and time.monotonic() < deadline:",
+        "    time.sleep(0.02)",
+        "if keep is not None and hasattr(keep, 'close'): keep.close()",
+        "if fobj is not None: fobj.close()",
+        "sys.exit(0 if os.path.exists(release) else 2)",
+        "'''",
+        "def rollup_pid(pid):",
+        "    anon = -1; pd = 0; pss = 0",
+        "    with open('/proc/' + str(pid) + '/smaps_rollup') as f:",
+        "        for line in f:",
+        "            if line.startswith('Anonymous:'): anon = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Private_Dirty:'): pd = int(line.split()[1]) * 1024",
+        "            elif line.startswith('Pss:'): pss = int(line.split()[1]) * 1024",
+        "    return (anon if anon >= 0 else pd), pss",
+        "ra = os.path.join(sync_dir, mode + '_ready_a.txt')",
+        "rb = os.path.join(sync_dir, mode + '_ready_b.txt')",
+        "rel = os.path.join(sync_dir, mode + '_release.txt')",
+        "for f in (ra, ra + '.tmp', rb, rb + '.tmp', rel):",
+        "    if os.path.exists(f): os.remove(f)",
+        "pa = subprocess.Popen([sys.executable, '-I', '-S', '-c', worker_code, mode, path_a, ra, rel])",
+        "pb = subprocess.Popen([sys.executable, '-I', '-S', '-c', worker_code, mode, path_b, rb, rel])",
+        "try:",
+        "    deadline = time.monotonic() + 60.0",
+        "    while (not os.path.exists(ra) or not os.path.exists(rb)) and time.monotonic() < deadline:",
+        "        if pa.poll() is not None or pb.poll() is not None:",
+        "            raise RuntimeError('worker-exited-before-ready')",
+        "        time.sleep(0.02)",
+        "    if not os.path.exists(ra) or not os.path.exists(rb):",
+        "        raise RuntimeError('ready-timeout')",
+        "    pa_parts = [int(x) for x in open(ra).read().strip().split(',')]",
+        "    pb_parts = [int(x) for x in open(rb).read().strip().split(',')]",
+        "    pd_a, pss_a = rollup_pid(pa_parts[0])",
+        "    pd_b, pss_b = rollup_pid(pb_parts[0])",
+        "    cd_a = pd_a - pa_parts[1]; wd_a = pss_a - pa_parts[2]",
+        "    cd_b = pd_b - pb_parts[1]; wd_b = pss_b - pb_parts[2]",
+        "    with open(rel, 'w') as f: f.write('release')",
+        "    rc_a = pa.wait(timeout=30); rc_b = pb.wait(timeout=30)",
+        "    if rc_a != 0: raise RuntimeError('worker-a-exit-' + str(rc_a))",
+        "    if rc_b != 0: raise RuntimeError('worker-b-exit-' + str(rc_b))",
+        "    print('SAMPLE_PAIR,' + str(cd_a) + ',' + str(cd_b) + ',' + str(wd_a) + ',' + str(wd_b) + ',' + str(cd_a + cd_b))",
+        "finally:",
+        "    for p in (pa, pb):",
+        "        if p.poll() is None:",
+        "            try: p.kill(); p.wait(timeout=5)",
+        "            except Exception: pass",
+        "    for f in (ra, ra + '.tmp', rb, rb + '.tmp', rel):",
+        "        if os.path.exists(f):",
+        "            try: os.remove(f)",
+        "            except Exception: pass"
+    ]
+    lines.join("\n")
+
+fn _sample_two_linux(py: text, mode: text, path_a: text, path_b: text, sync_dir: text) -> TwoContainerCommitSampleV1:
+    val ran = process_run(py, ["-I", "-S", "-c", _linux_pair_script(), mode, path_a, path_b, sync_dir])
+    if ran.2 != 0:
+        return _pair_failed("failed", "linux-probe-exit-" + ran.2.to_string() + ": " + ran.1.trim())
+    for line in ran.0.split("\n"):
+        val row = line.trim()
+        if row.starts_with("SAMPLE_PAIR,"):
+            val cols = row.split(",")
+            if cols.len() == 6:
+                return TwoContainerCommitSampleV1(
+                    status: "ok",
+                    reason: "",
+                    proc_a_commit_delta: SampleBytesV1(cols[1].to_int() ?? 0),
+                    proc_b_commit_delta: SampleBytesV1(cols[2].to_int() ?? 0),
+                    proc_a_working_set_delta: SampleBytesV1(cols[3].to_int() ?? 0),
+                    proc_b_working_set_delta: SampleBytesV1(cols[4].to_int() ?? 0),
+                    total_commit_delta: SampleBytesV1(cols[5].to_int() ?? 0))
+    _pair_failed("failed", "no-sample-pair-row")
+
 fn _sample(mode: text, path: text) -> CommitSampleV1:
+    if is_linux():
+        return _sample_linux(mode, path)
     if not host_is_windows_host():
-        return _failed("unavailable", "windows-only")
+        return _failed("unavailable", "windows-or-linux-only")
     if path.contains("'"):
         return _failed("failed", "path-quote")
     val shell = _powershell()
@@ -306,9 +476,36 @@ fn _sample_two(shell: text, mode: text, path_a: text, path_b: text, sync_dir: te
 # Measures two concurrent processes holding shared hard-linked lower files vs two
 # concurrent processes holding separate private unshared files.
 pub fn container_compare_two_containers_memory_v1(request: TwoContainerMemoryCompareRequestV1) -> TwoContainerMemoryComparisonV1:
-    val unavail = _pair_failed("unavailable", "windows-only")
+    if is_linux():
+        if not file_exists("/proc/self/smaps_rollup"):
+            val no_smaps = _pair_failed("unavailable", "smaps-rollup-unavailable")
+            return _compare_failed("unavailable", "smaps-rollup-unavailable", no_smaps, no_smaps)
+        val py = _linux_python()
+        if py == "":
+            val no_py = _pair_failed("unavailable", "python3-unavailable")
+            return _compare_failed("unavailable", "python3-unavailable", no_py, no_py)
+        val lpaths = [request.shared_a, request.shared_b, request.private_a, request.private_b, request.sync_dir]
+        for p in lpaths:
+            if p == "":
+                val empty_err = _pair_failed("failed", "empty-path")
+                return _compare_failed("failed", "empty-path", empty_err, empty_err)
+        for f in [request.shared_a, request.shared_b, request.private_a, request.private_b]:
+            if not file_exists(f):
+                val miss_err = _pair_failed("failed", "missing-file: " + f)
+                return _compare_failed("failed", "missing-file: " + f, miss_err, miss_err)
+        if not dir_create_all(request.sync_dir):
+            val sync_err = _pair_failed("failed", "sync-dir-create-failed")
+            return _compare_failed("failed", "sync-dir-create-failed", sync_err, sync_err)
+        val lshared = _sample_two_linux(py, "shared", request.shared_a, request.shared_b, request.sync_dir)
+        val lpriv = _sample_two_linux(py, "private", request.private_a, request.private_b, request.sync_dir)
+        if lshared.status != "ok":
+            return _compare_failed(lshared.status, "shared: " + lshared.reason, lshared, lpriv)
+        if lpriv.status != "ok":
+            return _compare_failed(lpriv.status, "private: " + lpriv.reason, lshared, lpriv)
+        return TwoContainerMemoryComparisonV1(status: "ok", reason: "", shared_base: lshared, private_unshared: lpriv)
+    val unavail = _pair_failed("unavailable", "windows-or-linux-only")
     if not host_is_windows_host():
-        return _compare_failed("unavailable", "windows-only", unavail, unavail)
+        return _compare_failed("unavailable", "windows-or-linux-only", unavail, unavail)
     val shell = _powershell()
     if shell == "":
         val no_root = _pair_failed("unavailable", "system-root-unavailable")

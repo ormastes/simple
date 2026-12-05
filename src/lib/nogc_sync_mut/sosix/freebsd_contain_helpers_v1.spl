@@ -1,0 +1,153 @@
+#![allow(primitive_api)] # FreeBSD SOSIX containment helpers wrap host probe flags, exit codes, and byte caps
+# FreeBSD SOSIX containment pure helpers & host probe (level-0, zero @when).
+# Kept outside `sosix/freebsd/` so variant directories export only the common
+# SOSIX containment/grant/app-sandbox surface (platform_variant_directory_rule).
+use std.common.contracts.sosix.containment_v1.{SosixContainSupportV1, SosixContainFlagV1, sosix_contain_support_none_v1}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run_timeout, process_kill_tree_support}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    FreebsdStatInfoV1, freebsd_scope_valid_v1, freebsd_path_safe_v1,
+    freebsd_mode_is_world_writable_v1, freebsd_mode_is_group_writable_v1,
+    freebsd_mode_has_any_write_v1, freebsd_flags_has_immutable_v1,
+    freebsd_procctl_reap_acquire_self_v1}
+
+const _FREEBSD_HELPER_CMD_TIMEOUT_MS: i64 = 10000
+const _FREEBSD_HELPER_SCOPE_MAX_BYTES: i64 = 48
+const _FREEBSD_HELPER_WALL_MAX_MS: i64 = 600000
+
+pub struct FreebsdContainHostProbeV1:
+    is_freebsd: bool
+    is_root: bool
+    reaper_capable: bool
+    racct_enabled: bool
+    jail_capable: bool
+    rctl_capable: bool
+
+pub fn freebsd_contain_support_from_probe_v1(probe: FreebsdContainHostProbeV1) -> SosixContainSupportV1:
+    if not probe.is_freebsd or not probe.reaper_capable:
+        return sosix_contain_support_none_v1("freebsd-unimplemented")
+    val yes = SosixContainFlagV1(true)
+    val no = SosixContainFlagV1(false)
+    if probe.jail_capable and probe.rctl_capable:
+        return SosixContainSupportV1(
+            mechanism: "freebsd-jail+rctl+nullfs",
+            memory_accounting: "rctl-memoryuse",
+            memory_hard_limit: yes,
+            process_limit: yes,
+            cpu_rate_limit: yes,
+            kill_all_descendants: yes,
+            write_confinement: yes,
+            read_confinement: yes,
+            network_isolation: yes,
+            pid_isolation: yes,
+            root_remap: yes,
+            unprivileged: no)
+    if probe.jail_capable:
+        return SosixContainSupportV1(
+            mechanism: "freebsd-jail+rlimit",
+            memory_accounting: "rusage-maxrss",
+            memory_hard_limit: yes,
+            process_limit: yes,
+            cpu_rate_limit: no,
+            kill_all_descendants: yes,
+            write_confinement: yes,
+            read_confinement: yes,
+            network_isolation: yes,
+            pid_isolation: yes,
+            root_remap: yes,
+            unprivileged: no)
+    SosixContainSupportV1(
+        mechanism: "freebsd-procctl+rlimit",
+        memory_accounting: "rusage-maxrss",
+        memory_hard_limit: yes,
+        process_limit: yes,
+        cpu_rate_limit: no,
+        kill_all_descendants: yes,
+        write_confinement: no,
+        read_confinement: no,
+        network_isolation: no,
+        pid_isolation: no,
+        root_remap: no,
+        unprivileged: yes)
+
+pub fn freebsd_detect_host_capabilities_v1() -> FreebsdContainHostProbeV1:
+    if host_os() != "freebsd":
+        return FreebsdContainHostProbeV1(is_freebsd: false, is_root: false,
+            reaper_capable: false, racct_enabled: false,
+            jail_capable: false, rctl_capable: false)
+    val uid_res = process_run_timeout("/usr/bin/id", ["-u"], _FREEBSD_HELPER_CMD_TIMEOUT_MS)
+    val is_root = uid_res.2 == 0 and uid_res.0.trim() == "0"
+    val racct_res = process_run_timeout("/sbin/sysctl", ["-n", "kern.racct.enable"], _FREEBSD_HELPER_CMD_TIMEOUT_MS)
+    val racct_enabled = racct_res.2 == 0 and racct_res.0.trim() == "1"
+    val jls_res = process_run_timeout("/usr/sbin/jls", ["-v"], _FREEBSD_HELPER_CMD_TIMEOUT_MS)
+    val jail_capable = is_root and jls_res.2 == 0 and file_exists("/usr/sbin/jail")
+    var rctl_capable = false
+    if is_root and racct_enabled and file_exists("/usr/bin/rctl"):
+        val rctl_res = process_run_timeout("/usr/bin/rctl", ["-l"], _FREEBSD_HELPER_CMD_TIMEOUT_MS)
+        rctl_capable = rctl_res.2 == 0
+    val reaper_capable = process_kill_tree_support().is_ok() or freebsd_procctl_reap_acquire_self_v1() == 0
+    FreebsdContainHostProbeV1(is_freebsd: true, is_root: is_root,
+        reaper_capable: reaper_capable, racct_enabled: racct_enabled,
+        jail_capable: jail_capable, rctl_capable: rctl_capable)
+
+pub fn freebsd_contained_write_check_stat_v1(info: FreebsdStatInfoV1) -> text:
+    if info.is_symlink or not info.is_dir:
+        return "grant-target-missing"
+    if freebsd_mode_is_world_writable_v1(info.mode) or freebsd_mode_is_group_writable_v1(info.mode):
+        return "grant-target-world-writable"
+    ""
+
+pub fn freebsd_contained_read_check_stat_v1(info: FreebsdStatInfoV1) -> text:
+    if info.is_symlink:
+        return "grant-target-symlink"
+    if freebsd_flags_has_immutable_v1(info.flags):
+        return ""
+    if freebsd_mode_has_any_write_v1(info.mode):
+        return "grant-readonly-writable"
+    ""
+
+fn _contains_nul(values: [text]) -> bool:
+    for v in values:
+        if v.contains("\0"):
+            return true
+    false
+
+pub fn freebsd_app_sandbox_request_reason_v1(request: SosixAppSandboxRequestV1, check_fs: bool = true) -> text:
+    if request.scope.byte_len() > _FREEBSD_HELPER_SCOPE_MAX_BYTES or not freebsd_scope_valid_v1(request.scope):
+        return "app-sandbox-scope-invalid"
+    if not freebsd_path_safe_v1(request.program):
+        return "app-sandbox-request-invalid"
+    if check_fs and not file_exists(request.program):
+        return "app-sandbox-request-invalid"
+    if _contains_nul(request.args):
+        return "app-sandbox-request-invalid"
+    if not freebsd_path_safe_v1(request.stdout_path) or not freebsd_path_safe_v1(request.stderr_path):
+        return "app-sandbox-request-invalid"
+    if request.stdout_path == request.stderr_path:
+        return "app-sandbox-request-invalid"
+    val wall = request.wall.value
+    if wall < 1 or wall > _FREEBSD_HELPER_WALL_MAX_MS:
+        return "app-sandbox-request-invalid"
+    if not freebsd_path_safe_v1(request.directory):
+        return "app-sandbox-request-invalid"
+    if request.readonly_dirs.len() + request.writable_dirs.len() == 0:
+        return "app-sandbox-request-invalid"
+    var granted: [text] = []
+    for dir in request.readonly_dirs + request.writable_dirs:
+        if not freebsd_path_safe_v1(dir):
+            return "app-sandbox-request-invalid"
+        if check_fs and (not is_dir(dir) or not dir_is_real_no_follow(dir)):
+            return "app-sandbox-request-invalid"
+        if granted.contains(dir):
+            return "app-sandbox-request-invalid"
+        granted.push(dir)
+    if not granted.contains(request.directory):
+        return "app-sandbox-directory-not-granted"
+    ""
+
+export FreebsdContainHostProbeV1, freebsd_contain_support_from_probe_v1, freebsd_detect_host_capabilities_v1
+export freebsd_contained_write_check_stat_v1, freebsd_contained_read_check_stat_v1
+export freebsd_app_sandbox_request_reason_v1

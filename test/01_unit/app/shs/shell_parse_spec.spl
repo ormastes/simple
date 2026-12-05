@@ -4,24 +4,40 @@
 
 use std.spec
 use os.apps.shell.shell_parse.{
-    shell_parse_command, shell_has_pipeline, shell_find_chain_op,
-    shell_has_host_unsupported_op, shell_parent_path, shell_basename_of,
-    shell_unquote_simple, shell_expr_eval
+    shell_parse_tokens, shell_parse_command, shell_has_pipeline, shell_find_chain_op,
+    shell_find_next_chain_op, shell_has_host_unsupported_op, shell_is_windows_abs,
+    shell_parent_path, shell_basename_of, shell_unquote_simple, shell_expr_eval
 }
 use os.apps.shell.shell_expand.{shell_expand, shell_apply_alias}
 use os.apps.shell.shell_script.{ScriptEngine, StmtKind}
 
 describe "SHS pure parsing, expansion, and expr":
-    it "tokenizes quotes and backslash escapes":
+    it "tokenizes quotes, empty quoted tokens, and backslash escapes with quote metadata":
         expect(shell_parse_command("echo \"hello world\" 'a b' c\\ d")).to_equal(["echo", "hello world", "a b", "c d"])
         expect(shell_parse_command("   pwd   ")).to_equal(["pwd"])
+        expect(shell_parse_command("echo '' \"\"")).to_equal(["echo", "", ""])
 
-    it "detects unquoted pipelines, chains, and host-unsupported operators":
+        val toks = shell_parse_tokens("echo '$HOME' \"$HOME\" >")
+        expect(toks.len()).to_equal(4)
+        expect(toks[1].quoted).to_equal(true)
+        expect(toks[1].parts[0].expand).to_equal(false)
+        expect(toks[2].quoted).to_equal(true)
+        expect(toks[2].parts[0].expand).to_equal(true)
+        expect(toks[3].quoted).to_equal(false)
+
+    it "detects unquoted pipelines, chains, and host-unsupported operators without quoted false positives":
         expect(shell_has_pipeline("echo 'a | b'")).to_equal(false)
         expect(shell_has_pipeline("echo a | cat")).to_equal(true)
+        expect(shell_has_pipeline("false || echo fallback")).to_equal(false)
         expect(shell_find_chain_op("echo 'a && b' && pwd", " && ")).to_equal(13)
+        expect(shell_find_next_chain_op("echo \"a && b\"").0).to_equal(-1)
+        expect(shell_find_next_chain_op("true&&echo ok").1).to_equal("&&")
+        expect(shell_find_next_chain_op("false||echo fb").1).to_equal("||")
         expect(shell_has_host_unsupported_op("echo hi > out.txt", ["echo", "hi", ">", "out.txt"])).to_equal(true)
         expect(shell_has_host_unsupported_op("sh -c 'echo hi > out.txt'", ["sh", "-c", "echo hi > out.txt"])).to_equal(false)
+        expect(shell_has_host_unsupported_op("echo \">\"", ["echo", ">"])).to_equal(false)
+        expect(shell_has_host_unsupported_op("echo \"<tag>\"", ["echo", "<tag>"])).to_equal(false)
+        expect(shell_has_host_unsupported_op("echo \"a&\"", ["echo", "a&"])).to_equal(false)
 
     it "evaluates expr arithmetic and comparisons":
         val sum = shell_expr_eval(["40", "+", "2"])
@@ -30,12 +46,21 @@ describe "SHS pure parsing, expansion, and expr":
         val div0 = shell_expr_eval(["10", "/", "0"])
         expect(div0.2).to_equal(2)
 
-    it "expands variables, exit status, and parses shell script statements":
-        val out = shell_expand("x=$FOO code=$?", [("FOO", "bar")], [], 7, [])
-        expect(out).to_equal("x=bar code=7")
+    it "expands variables, arithmetic, UTF-8 text, and handles POSIX and Windows paths":
+        val out = shell_expand("x=$FOO code=$? math=$((2 + 3 * 4))", [("FOO", "bar")], [], 7, [])
+        expect(out).to_equal("x=bar code=7 math=14")
+        expect(shell_expand("${{WORD#한글_}}", [("WORD", "한글_값")], [], 0, [])).to_equal("값")
+        expect(shell_expand("${{#WORD}}", [("WORD", "한글")], [], 0, [])).to_equal("2")
         expect(shell_apply_alias("rg", [("rg", "grep")])).to_equal("grep")
         val stmts = ScriptEngine.new().parse("FOO=bar\necho $FOO\n")
         expect(stmts.len()).to_equal(2)
         expect(shell_parent_path("/a/b/c")).to_equal("/a/b")
+        expect(shell_parent_path("/한글/폴더/파일.txt")).to_equal("/한글/폴더")
         expect(shell_basename_of("/a/b/c/")).to_equal("c")
-        expect(shell_unquote_simple("'val'")).to_equal("val")
+        expect(shell_basename_of("/한글/파일.txt")).to_equal("파일.txt")
+        expect(shell_is_windows_abs("C:/Users/dev")).to_equal(true)
+        expect(shell_is_windows_abs("/usr/bin")).to_equal(false)
+        expect(shell_parent_path("C:\\Users\\dev")).to_equal("C:\\Users")
+        expect(shell_basename_of("C:\\Users\\dev\\")).to_equal("dev")
+        expect(shell_unquote_simple("'한글'")).to_equal("한글")
+        expect(shell_find_next_chain_op("echo \"한글\" && pwd").1).to_equal("&&")

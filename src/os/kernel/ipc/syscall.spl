@@ -60,8 +60,8 @@ use os.kernel.types.device_mem_types.{pci_bdf_bus, pci_bdf_device, pci_bdf_funct
 export use os.kernel.ipc.syscall_log_time_sysinfo.{_handle_log_write, _handle_log_read, _handle_clock_get_time, _handle_sleep, _handle_sysinfo, _handle_get_hostname, _handle_set_hostname}
 export use os.kernel.ipc.syscall_notif.{_handle_notification_create, _handle_notification_signal, _handle_notification_wait, _handle_notification_poll, _handle_notification_destroy, _handle_notification_wait_any}
 export use os.kernel.ipc.syscall_file.{_handle_file_open, _handle_file_read, _handle_file_write, _handle_file_close, _handle_file_stat, _handle_file_mkdir, _handle_file_readdir, _handle_file_unlink, _handle_file_rename, _handle_file_rmdir, _handle_lseek, _handle_ftruncate, _handle_getcwd, _handle_chdir, _handle_file_sync}
-export use os.kernel.ipc.syscall_memory.{_handle_memory_map, _handle_memory_unmap, _handle_memory_protect}
-export use os.kernel.ipc.syscall_net.{_handle_net_if_config}
+export use os.kernel.ipc.syscall_memory.{_handle_memory_map, _handle_memory_unmap, _handle_memory_protect, _handle_brk_with_quota, _handle_sys_mmap_with_quota, _handle_sys_munmap_with_quota}
+export use os.kernel.ipc.syscall_net.{_handle_net_if_config, _handle_net_if_config_checked, net_isolation_allows}
 use os.kernel.ipc.syscall_net_portable_v1.{portable_net_args_precheck_v1, portable_net_bind_args_checked_v1, portable_net_capability_allowed_v1, portable_net_dispatch_v1}
 export use os.kernel.ipc.syscall_dbfs_mount_capability.{_handle_dbfs_vfs_mount_capability}
 export use os.kernel.ipc.syscall_server_startup_evidence.{_handle_server_startup_evidence_consume}
@@ -96,6 +96,23 @@ fn _cap_check_file(ipc: IpcManager, task: TaskId, path: text, perm: text) -> boo
 # Syscall Handler
 # ============================================================================
 
+fn _syscall_filter_allows(scheduler: Scheduler, caller: TaskId, syscall_id: u64) -> bool:
+    """Enforce sched_syscall_allowed when the task has a bound non-empty filter.
+
+    Exit (0) is always permitted so a confined task can terminate cleanly.
+    Uncontained tasks without a bound non-empty syscall_filter pass through.
+    """
+    if syscall_id == 0u64:
+        return true
+    val task_opt = scheduler.get_task(caller)
+    if task_opt == nil:
+        return true
+    val task = task_opt.unwrap()
+    val sec = task.security
+    if not sec.policy_bound or not sec.syscall_filter_bound or sec.syscall_filter.len() == 0:
+        return true
+    scheduler.syscall_allowed(caller, syscall_id)
+
 fn _syscall_task_is_blocked(scheduler: Scheduler, id: TaskId) -> bool:
     val tcb = scheduler.get_task(id)
     if tcb == nil:
@@ -128,6 +145,8 @@ fn syscall_handler_ipc_state(args: SyscallArgs, scheduler: Scheduler, ipc: IpcMa
     var sched_for_cap = scheduler
     val caller = sched_for_cap.get_current()
     fd_activate_task(caller.id)
+    if not _syscall_filter_allows(sched_for_cap, caller, args.id):
+        return IpcSyscallState(result: SyscallResult(value: SYSCALL_EPERM), scheduler: scheduler, ipc: ipc)
 
     match args.id:
         case 0:     # Exit (always allowed) — mutates ipc (cap revoke), keeps 3-field state
@@ -196,14 +215,18 @@ fn _syscall_net_portable(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManage
     """Socket syscalls 70 and 72-76 through the shared checked socket owner.
 
     Same owner as the ARM64 `spl_handle_net_*` shims: malformed
-    arguments fail first, then exact descriptor-derived authority, then the
-    socket effect. Bind (71) is not routed here; it must authorize and
-    mutate from one copied sockaddr via portable_net_bind_args_checked_v1
-    (the shared capability check denies 71 here).
+    arguments fail first, then container network isolation (`allow_network`),
+    then exact descriptor-derived authority, then the socket effect. Bind (71)
+    is not routed here; it must authorize and mutate from one copied sockaddr
+    via portable_net_bind_args_checked_v1 (the shared capability check denies
+    71 here).
     """
     val precheck = portable_net_args_precheck_v1(args)
     if precheck < 0:
         return SyscallResult(value: precheck)
+    val caller = scheduler.get_current()
+    if not net_isolation_allows(scheduler, caller):
+        return SyscallResult(value: -13)
     if not portable_net_capability_allowed_v1(args, scheduler, ipc):
         return SyscallResult(value: SYSCALL_EPERM)
     portable_net_dispatch_v1(args)
@@ -213,6 +236,8 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
     var sched_for_cap = scheduler
     val caller = sched_for_cap.get_current()
     fd_activate_task(caller.id)
+    if not _syscall_filter_allows(sched_for_cap, caller, args.id):
+        return SyscallResult(value: SYSCALL_EPERM)
 
     match args.id:
         # -- Process ---------------------------------------------------------
@@ -239,7 +264,7 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 15:    # Brk
             if not _cap_check(ipc, caller, CapabilityKind.VmMap):
                 return SyscallResult(value: SYSCALL_EPERM)
-            _handle_brk_for_task(args, caller.id)
+            _handle_brk_with_quota(args, scheduler)
         case 16:    # SystemReboot
             if not _cap_check(ipc, caller, CapabilityKind.SystemReboot):
                 return SyscallResult(value: SYSCALL_EPERM)
@@ -414,6 +439,8 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 71:    # NetBind
             # Copy the sockaddr once and authorize that exact endpoint:
             # portable_net_bind_args_checked_v1 instead of a port-only check.
+            if not net_isolation_allows(scheduler, caller):
+                return SyscallResult(value: -13)
             portable_net_bind_args_checked_v1(args, scheduler, ipc)
         case 72:    # NetListen
             _syscall_net_portable(args, scheduler, ipc)
@@ -426,9 +453,11 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 76:    # NetRecvFrom
             _syscall_net_portable(args, scheduler, ipc)
         case 77:    # NetIfConfig
+            if not net_isolation_allows(scheduler, caller):
+                return SyscallResult(value: -13)
             if not _cap_check(ipc, caller, CapabilityKind.NetRaw):
                 return SyscallResult(value: SYSCALL_EPERM)
-            _handle_net_if_config(args)
+            _handle_net_if_config_checked(args, scheduler)
         case 78:    # FileSync
             if not _cap_check(ipc, caller, CapabilityKind.FileWrite(path_prefix: "")):
                 return SyscallResult(value: SYSCALL_EPERM)
@@ -568,11 +597,11 @@ fn syscall_handler(args: SyscallArgs, scheduler: Scheduler, ipc: IpcManager, klo
         case 103:   # sys_mmap
             if not _cap_check(ipc, caller, CapabilityKind.VmMap):
                 return SyscallResult(value: SYSCALL_EPERM)
-            _handle_sys_mmap(args, caller.id)
+            _handle_sys_mmap_with_quota(args, scheduler)
         case 104:   # sys_munmap
             if not _cap_check(ipc, caller, CapabilityKind.VmMap):
                 return SyscallResult(value: SYSCALL_EPERM)
-            _handle_sys_munmap(args, caller.id)
+            _handle_sys_munmap_with_quota(args, scheduler)
 
         # -- Scheduler policy (service agent reserved ABI) -------------------
         case 106:   # sys_schedule: cooperative reschedule point (always allowed)

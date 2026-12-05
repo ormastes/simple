@@ -1,11 +1,180 @@
-# SOSIX app sandbox: linux variant. Typed refusal until this host's lane defines its
-# mechanism; nothing here ever reports a run (architecture 4.2).
+# SOSIX app sandbox: Linux variant (architecture pure_simple_container 4.2, Track 2).
+# Runs one child synchronously under a Landlock read+write allowlist (plus TCP bind/connect
+# denial on Landlock ABI >= 4): only declared readonly_dirs (plus system runtime libs) are
+# readable and only declared writable_dirs (plus /dev/null) are writable; reads and writes
+# outside those trees are denied by the kernel with EACCES. Clean minimal environment,
+# explicit stdout/stderr capture, wall-clock timeout with full tree kill.
+# Off-Linux returns the typed unimplemented refusal.
+use std.platform.{is_linux}
 use std.common.contracts.sosix.containment_v1.{SosixContainExitCodeV1, SosixContainFlagV1}
 use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1, SosixAppSandboxResultV1, SOSIX_APP_SANDBOX_IDENTITY_V1}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_spawn_async, process_wait, process_kill, process_kill_tree}
+use std.nogc_sync_mut.io_runtime.{file_exists, time_now_monotonic_ms, thread_sleep}
+
+const _WALL_MAX_MS = 600000
+const _SCOPE_MAX_BYTES = 48
+const _FAILED_EXIT = -1
+
+fn _refusal(reason: text) -> SosixAppSandboxResultV1:
+    SosixAppSandboxResultV1(reason: reason, exit_code: SosixContainExitCodeV1(_FAILED_EXIT), timed_out: SosixContainFlagV1(false))
+
+fn _scope_ok(scope: text) -> bool:
+    if scope.byte_len() < 1 or scope.byte_len() > _SCOPE_MAX_BYTES: return false
+    for byte in scope.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 122) or byte == 45):
+            return false
+    true
+
+fn _path_valid(path: text) -> bool:
+    path != "" and path.starts_with("/") and not path.contains("\0")
+
+fn _contains_nul(values: [text]) -> bool:
+    for v in values:
+        if v.contains("\0"): return true
+    false
+
+fn _dirs_reason(readonly_dirs: [text], writable_dirs: [text], directory: text) -> text:
+    if readonly_dirs.len() + writable_dirs.len() == 0: return "app-sandbox-request-invalid"
+    var granted: [text] = []
+    for dir in readonly_dirs + writable_dirs:
+        if not _path_valid(dir): return "app-sandbox-request-invalid"
+        if not is_dir(dir) or not dir_is_real_no_follow(dir): return "app-sandbox-request-invalid"
+        if granted.contains(dir): return "app-sandbox-request-invalid"
+        granted = granted.push(dir)
+    if not granted.contains(directory): return "app-sandbox-directory-not-granted"
+    ""
+
+fn _request_reason(request: SosixAppSandboxRequestV1) -> text:
+    if not _scope_ok(request.scope): return "app-sandbox-scope-invalid"
+    if not _path_valid(request.program) or not file_exists(request.program): return "app-sandbox-request-invalid"
+    if _contains_nul(request.args): return "app-sandbox-request-invalid"
+    if not _path_valid(request.stdout_path) or not _path_valid(request.stderr_path): return "app-sandbox-request-invalid"
+    if request.stdout_path == request.stderr_path: return "app-sandbox-request-invalid"
+    val wall = request.wall.value
+    if wall < 1 or wall > _WALL_MAX_MS: return "app-sandbox-request-invalid"
+    if not _path_valid(request.directory): return "app-sandbox-request-invalid"
+    _dirs_reason(request.readonly_dirs, request.writable_dirs, request.directory)
+
+fn _find_python() -> text:
+    for path in ["/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3"]:
+        if file_exists(path): return path
+    ""
+
+fn _landlock_available(python_bin: text) -> bool:
+    if python_bin == "": return false
+    val (out, _err, rc) = process_run(python_bin, ["-I", "-S", "-c", "import ctypes; print(ctypes.CDLL('libc.so.6').syscall(444, 0, 0, 1))"])
+    if rc != 0: return false
+    val t = out.trim()
+    t != "" and t != "0" and not t.starts_with("-")
+
+fn _app_launcher_script() -> text:
+    val lines = [
+        "import ctypes, os, struct, sys",
+        "try:",
+        "    cwd, outp, errp = sys.argv[1], sys.argv[2], sys.argv[3]",
+        "    n_ro = int(sys.argv[4])",
+        "    ro_dirs = sys.argv[5:5+n_ro]",
+        "    idx = 5 + n_ro",
+        "    n_rw = int(sys.argv[idx])",
+        "    rw_dirs = sys.argv[idx+1:idx+1+n_rw]",
+        "    prog_argv = sys.argv[idx+1+n_rw:]",
+        "    if not prog_argv: os._exit(126)",
+        "    ofd = os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    efd = os.open(errp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+        "    nfd = os.open('/dev/null', os.O_RDONLY)",
+        "    os.chdir(cwd)",
+        "    libc = ctypes.CDLL('libc.so.6', use_errno=True)",
+        "    if libc.prctl(38, 1, 0, 0, 0) != 0: os._exit(126)",
+        "    abi = libc.syscall(444, 0, 0, 1)",
+        "    if abi < 1: os._exit(126)",
+        "    rm = (1<<0)|(1<<2)|(1<<3)",
+        "    wm = (1<<1)|(1<<4)|(1<<5)|(1<<6)|(1<<7)|(1<<8)|(1<<9)|(1<<10)|(1<<11)|(1<<12)",
+        "    if abi >= 2: wm |= (1<<13)",
+        "    if abi >= 3: wm |= (1<<14)",
+        "    all_fs = rm | wm",
+        "    if abi >= 4:",
+        "        attr = struct.pack('<QQ', all_fs, (1<<0)|(1<<1))",
+        "    else:",
+        "        attr = struct.pack('<Q', all_fs)",
+        "    rfd = libc.syscall(444, ctypes.c_char_p(attr), len(attr), 0)",
+        "    if rfd < 0: os._exit(126)",
+        "    sys_ro = ['/usr', '/lib', '/lib64', '/bin', '/sbin', '/etc/ld.so.cache', '/etc/ld.so.conf', '/etc/ld.so.conf.d', '/proc/self']",
+        "    for p in sys_ro + ro_dirs:",
+        "        if not os.path.exists(p): continue",
+        "        pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
+        "        allow = rm if os.path.isdir(p) else ((1<<0)|(1<<2))",
+        "        rule = struct.pack('<Qi', allow, pfd)",
+        "        rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
+        "        os.close(pfd)",
+        "        if rc != 0: os._exit(126)",
+        "    for p in rw_dirs + ['/dev/null']:",
+        "        if not os.path.exists(p): continue",
+        "        pfd = os.open(p, os.O_PATH | os.O_CLOEXEC)",
+        "        allow = all_fs if os.path.isdir(p) else ((1<<1)|(1<<2)|((1<<14) if abi >= 3 else 0))",
+        "        rule = struct.pack('<Qi', allow, pfd)",
+        "        rc = libc.syscall(445, rfd, 1, ctypes.c_char_p(rule), 0)",
+        "        os.close(pfd)",
+        "        if rc != 0: os._exit(126)",
+        "    if libc.syscall(446, rfd, 0) != 0: os._exit(126)",
+        "    os.close(rfd)",
+        "    os.dup2(nfd, 0); os.dup2(ofd, 1); os.dup2(efd, 2)",
+        "    for fd in (nfd, ofd, efd):",
+        "        if fd > 2: os.close(fd)",
+        "    env = dict(PATH='/usr/bin:/bin', HOME=cwd, TMPDIR=cwd, TEMP=cwd, TMP=cwd)",
+        "    os.execve(prog_argv[0], prog_argv, env)",
+        "    os._exit(127)",
+        "except Exception as exc:",
+        "    try: os.write(2, (str(exc) + '\\n').encode('utf-8'))",
+        "    except Exception: pass",
+        "    os._exit(126)"
+    ]
+    lines.join("\n")
 
 pub fn sosix_app_sandbox_identity_v1() -> text:
     SOSIX_APP_SANDBOX_IDENTITY_V1
 
 pub fn sosix_app_sandbox_run_v1(request: SosixAppSandboxRequestV1) -> SosixAppSandboxResultV1:
-    SosixAppSandboxResultV1(reason: "app-sandbox-unimplemented-linux", exit_code: SosixContainExitCodeV1(-1),
+    if not is_linux():
+        return _refusal("app-sandbox-unimplemented-linux")
+    val invalid = _request_reason(request)
+    if invalid != "": return _refusal(invalid)
+    val python_bin = _find_python()
+    if not _landlock_available(python_bin):
+        return _refusal("app-sandbox-landlock-unavailable")
+    var argv: [text] = [
+        "-I", "-S", "-c", _app_launcher_script(),
+        request.directory, request.stdout_path, request.stderr_path,
+        request.readonly_dirs.len().to_string()
+    ]
+    for d in request.readonly_dirs: argv = argv.push(d)
+    argv = argv.push(request.writable_dirs.len().to_string())
+    for d in request.writable_dirs: argv = argv.push(d)
+    argv = argv.push(request.program)
+    for a in request.args: argv = argv.push(a)
+    val pid = process_spawn_async(python_bin, argv)
+    if pid <= 0:
+        return _refusal("app-sandbox-spawn-failed")
+    val deadline = time_now_monotonic_ms() + request.wall.value
+    var finished = false
+    var exit_code = _FAILED_EXIT
+    while not finished and time_now_monotonic_ms() < deadline:
+        val waited = process_wait(pid, 1)
+        if waited != -2:
+            finished = true
+            if waited >= 0:
+                exit_code = waited
+            elif waited < -128:
+                exit_code = -waited
+            else:
+                exit_code = 255
+        else:
+            thread_sleep(10)
+    if not finished:
+        val _kt = process_kill_tree(pid)
+        val _kp = process_kill(pid)
+        val _reaped = process_wait(pid, 5000)
+        return SosixAppSandboxResultV1(reason: "app-sandbox-timeout",
+            exit_code: SosixContainExitCodeV1(_FAILED_EXIT), timed_out: SosixContainFlagV1(true))
+    SosixAppSandboxResultV1(reason: "", exit_code: SosixContainExitCodeV1(exit_code),
         timed_out: SosixContainFlagV1(false))

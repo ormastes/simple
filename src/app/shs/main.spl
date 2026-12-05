@@ -1,53 +1,162 @@
-"""Hosted Simple shell (shs): the SimpleOS shell on a host's stdin/stdout.
+"""Hosted Simple shell (shs): the SimpleOS hosted shell engine on host stdin/stdout.
 
-Runs the same `ShellApp` SimpleOS boots, so a PTY pane gets one command
-language (echo, pwd, cd, cat, expr, ...) on Windows, macOS, Linux, BSD and
-SimpleOS. Line-oriented: the host PTY owns echo and line editing.
+Runs `HostedShell` (the slim host-parity SimpleOS shell engine), so a PTY pane
+or CLI invocation gets one command language (echo, pwd, cd, cat, expr, test, ...)
+on Windows, macOS, Linux, BSD and SimpleOS. Line-oriented in interactive mode:
+the host PTY owns echo and line editing.
 
-Host parity (os.apps.shell.shell_host): the VFS root is the real host
+Host parity (os.apps.shell.host_runtime): paths resolve on the real host
 filesystem, `cd` follows the host cwd, `$VAR` expands from the host
 environment, and unknown commands launch host programs via SOSIX process.
 
-    simple src/app/shs/main.spl          # interactive
-    echo 'echo hi' | simple src/app/shs/main.spl
+    shs                                  # interactive (TTY) or piped stdin
+    shs -c 'expr 40 + 2'                 # execute command string
+    shs script.shs [args...]             # execute script file
+    shs --version | --help
 
 Design: doc/05_design/pty_shell_kinds_shs_default.md
 """
 use os.apps.shell.hosted_shell.{HostedShell}
-use std.sosix.stdio.{sosix_print_raw, sosix_stdout_flush}
+use os.apps.shell.host_runtime.{host_fs_read_text}
+use std.sosix.stdio.{sosix_print_raw, sosix_eprint, sosix_stdout_flush}
 use std.nogc_sync_mut.io.pipe.{stdin_read_line}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+use std.nogc_sync_mut.tui.terminal.{terminal_stdin_is_tty}
 
-extern fn rt_cli_get_args() -> [text]
+val SHS_VERSION = "shs 0.2 (SimpleOS Hosted Shell)"
 
-fn _shs_user_args() -> [text]:
-    val raw = rt_cli_get_args()
-    var start = 0
-    if raw.len() > 0 and (raw[0].ends_with("simple") or raw[0].ends_with("simple.exe")):
+fn _shs_usage() -> text:
+    "Usage: shs [options] [script [args...]]\n" +
+    "Options:\n" +
+    "  -c <command> [args...]   Execute command string and exit\n" +
+    "  -h, --help               Show this help message\n" +
+    "  -V, --version            Show shell version\n"
+
+fn _shs_clean_args(raw: [text]) -> [text]:
+    var start: i64 = 0
+    if raw.len() > 0:
         start = 1
-    if raw.len() > start and raw[start] == "run":
+    if start < raw.len() and raw[start] == "run":
         start = start + 1
-    if raw.len() > start and raw[start].replace("\\", "/").ends_with("/app/shs/main.spl"):
+    if start < raw.len() and (raw[start].ends_with("shs/main.spl") or raw[start].ends_with("shs\\main.spl")):
         start = start + 1
-    if raw.len() > start:
-        return raw[start:]
-    []
+    if start < raw.len() and raw[start] == "--":
+        start = start + 1
+    if start >= raw.len():
+        return []
+    raw.slice(start, raw.len())
+
+fn _shs_block_delta(line: text) -> i64:
+    val t = line.trim()
+    if t == "" or t.starts_with("#"):
+        return 0
+    if (t.starts_with("if ") or t == "if") and not (t.ends_with("; fi") or t.ends_with(";fi") or t.ends_with(" fi")):
+        return 1
+    if t.starts_with("while ") or t == "while" or t.starts_with("for ") or t == "for" or t.starts_with("case ") or t == "case":
+        return 1
+    if t.starts_with("function ") or t.ends_with("() {"):
+        return 1
+    if t == "fi" or t == "done" or t == "esac" or t == "}":
+        return -1
+    0
 
 fn main() -> i64:
-    val args = _shs_user_args()
-    if args.len() > 0 and (args[0] == "--help" or args[0] == "-h"):
-        sosix_print_raw("SimpleOS Hosted Shell (shs)\nUsage: shs [--help]\nLine-oriented interactive shell on stdin/stdout.\n")
-        sosix_stdout_flush()
-        return 0
-    var shell = HostedShell.hosted_on_host()
-    shell.show_prompt()
-    sosix_print_raw(shell.take_remote_output())
-    sosix_stdout_flush()
-    var running = true
-    while running:
-        if val line = stdin_read_line():
-            running = shell.feed_remote_input(line.trim_end() + "\n")
-            sosix_print_raw(shell.take_remote_output())
+    val args = _shs_clean_args(cli_get_args())
+
+    if args.len() > 0:
+        val first = args[0]
+        if first == "--version" or first == "-V":
+            sosix_print_raw("{SHS_VERSION}\n")
             sosix_stdout_flush()
-        else:
-            running = false
-    0
+            return 0
+        if first == "--help" or first == "-h":
+            sosix_print_raw(_shs_usage())
+            sosix_stdout_flush()
+            return 0
+        if first == "-c":
+            if args.len() < 2:
+                sosix_eprint("shs: -c: option requires an argument")
+                return 2
+            val cmd = args[1]
+            var script_args: [text] = if args.len() > 2: args.slice(2, args.len()) else: ["shs"]
+            var shell = HostedShell.hosted_on_host()
+            shell.interactive = false
+            val _banner = shell.take_remote_output()
+            shell.execute_script_text(cmd, script_args)
+            val out = shell.take_remote_output()
+            if out != "":
+                sosix_print_raw(out)
+                sosix_stdout_flush()
+            return shell.last_exit_code as i64
+
+        # Execute script file
+        val script_path = first
+        val src_res = host_fs_read_text(script_path)
+        if src_res.is_err():
+            sosix_eprint("shs: {script_path}: {src_res.unwrap_err()}")
+            return 127
+        var shell = HostedShell.hosted_on_host()
+        shell.interactive = false
+        val _banner = shell.take_remote_output()
+        shell.execute_script_text(src_res.unwrap(), args)
+        val out = shell.take_remote_output()
+        if out != "":
+            sosix_print_raw(out)
+            sosix_stdout_flush()
+        return shell.last_exit_code as i64
+
+    var shell = HostedShell.hosted_on_host()
+    val is_tty = terminal_stdin_is_tty()
+    shell.interactive = is_tty
+    if is_tty:
+        shell.show_prompt()
+        sosix_print_raw(shell.take_remote_output())
+        sosix_stdout_flush()
+        var running = true
+        while running:
+            if val line = stdin_read_line():
+                running = shell.feed_remote_input(line.trim_end() + "\n")
+                val out = shell.take_remote_output()
+                if out != "":
+                    sosix_print_raw(out)
+                    sosix_stdout_flush()
+            else:
+                running = false
+    else:
+        val _banner = shell.take_remote_output()
+        var block_buf = ""
+        var block_depth: i64 = 0
+        var running = true
+        while running:
+            if val line = stdin_read_line():
+                val clean = line.trim_end()
+                val delta = _shs_block_delta(clean)
+                if block_depth > 0 or delta > 0:
+                    block_buf = "{block_buf}{clean}\n"
+                    block_depth = block_depth + delta
+                    if block_depth <= 0:
+                        block_depth = 0
+                        shell.execute_script_text(block_buf, ["shs"])
+                        block_buf = ""
+                        val out = shell.take_remote_output()
+                        if out != "":
+                            sosix_print_raw(out)
+                            sosix_stdout_flush()
+                        running = shell.running
+                else:
+                    if clean.trim() != "":
+                        shell.execute(clean.trim())
+                        val out = shell.take_remote_output()
+                        if out != "":
+                            sosix_print_raw(out)
+                            sosix_stdout_flush()
+                        running = shell.running
+            else:
+                if block_buf != "":
+                    shell.execute_script_text(block_buf, ["shs"])
+                    val out = shell.take_remote_output()
+                    if out != "":
+                        sosix_print_raw(out)
+                        sosix_stdout_flush()
+                running = false
+    shell.last_exit_code as i64

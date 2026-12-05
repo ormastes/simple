@@ -4689,14 +4689,58 @@ char* rt_readline(void) {
     return spl_str_new("");
 }
 
+static int stdin_raw_byte(uint8_t *out);
+
+/* Tagged RuntimeValue ABI matching stdlib `extern fn rt_stdin_read_line() -> text?`
+ * and Rust runtime's `rt_stdin_read_line() -> RuntimeValue`.
+ * Signature stays `char*` to match `runtime.h`; the returned word is a tagged
+ * RuntimeValue (`rt_string_new` on data, `rt_core_nil()` on EOF or error). */
 char* rt_stdin_read_line(void) {
-    char buf[4096];
-    if (fgets(buf, sizeof(buf), stdin)) {
-        size_t len = strlen(buf);
-        if (len > 0 && buf[len - 1] == '\n') buf[len - 1] = '\0';
-        return spl_str_new(buf);
+    uint8_t *bytes = NULL;
+    size_t length = 0, capacity = 0;
+    int got_any = 0;
+    int failed = 0;
+    for (;;) {
+        uint8_t ch = 0;
+        int got = stdin_raw_byte(&ch);
+        if (got < 0) {
+            failed = 1;
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        got_any = 1;
+        if (length == capacity) {
+            if (capacity > (size_t)INT64_MAX / 2) {
+                failed = 1;
+                break;
+            }
+            size_t next_capacity = capacity ? capacity * 2 : 256;
+            uint8_t *next = (uint8_t *)rt_observed_realloc_v1(bytes, next_capacity);
+            if (!next) {
+                failed = 1;
+                break;
+            }
+            bytes = next;
+            capacity = next_capacity;
+        }
+        bytes[length++] = ch;
+        if (ch == '\n') break;
     }
-    return NULL; /* EOF */
+    if (failed || !got_any) {
+        free(bytes);
+        return (char*)(uintptr_t)rt_core_nil();
+    }
+    if (length > 0 && bytes[length - 1] == '\n') {
+        --length;
+        if (length > 0 && bytes[length - 1] == '\r') {
+            --length;
+        }
+    }
+    int64_t value = rt_string_new(bytes, (uint64_t)length);
+    free(bytes);
+    return (char*)(uintptr_t)value;
 }
 
 /* Hosted text ABI: unlike the legacy raw/4096-byte helpers, read one complete

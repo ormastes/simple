@@ -1,10 +1,68 @@
-# Development placeholder for GroupProcessLauncherV1.operation.
-# Portable FreeBSD process support is separate from an owned durable grouped
-# broker. Implement native image, descendant and memory ownership before use.
-# Do not register this function or advertise a FreeBSD grouped memory provider.
-fn freebsd_group_broker_launch_v1(program: text, digest: text,
-        args: [text], directory: text) -> Result<bool, text>:
-    assert false, "SOSIX missing freebsd grouped broker provider"
-    Err("SOSIX missing freebsd grouped broker provider")
+#![allow(primitive_api)] # FreeBSD group broker launcher wraps pid, exit-code, and timeout primitives
+# FreeBSD grouped broker launcher for GroupProcessLauncherV1.operation.
+#
+# Launches a digest-verified broker executable in a dedicated process session
+# so procctl(2) subreaper / process-group reaping owns the entire descendant
+# tree. Fails closed cleanly off-FreeBSD (never panics or asserts).
 
-export freebsd_group_broker_launch_v1
+use std.platform.{host_os}
+use std.common.build_manager.contracts.{builder_digest_valid_v1}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.process_ops.{
+    process_run_timeout, process_spawn_session, process_kill_tree_result}
+use std.nogc_sync_mut.sosix.freebsd.x86_64.containment_abi_v1.{
+    freebsd_path_safe_v1, freebsd_procctl_reap_acquire_self_v1}
+
+const _HASH_TIMEOUT_MS: i64 = 10000
+
+fn _sh_quote(arg: text) -> text:
+    "'" + arg.replace("'", "'\\''") + "'"
+
+pub fn freebsd_group_broker_validate_v1(program: text, digest: text,
+        args: [text], directory: text) -> Result<bool, text>:
+    if not freebsd_path_safe_v1(program):
+        return Err("freebsd-group-broker-program-invalid")
+    if not builder_digest_valid_v1(digest):
+        return Err("freebsd-group-broker-digest-invalid")
+    if not freebsd_path_safe_v1(directory):
+        return Err("freebsd-group-broker-directory-invalid")
+    for arg in args:
+        if arg.contains("\0"):
+            return Err("freebsd-group-broker-arg-invalid")
+    Ok(true)
+
+pub fn freebsd_group_broker_launch_v1(program: text, digest: text,
+        args: [text], directory: text) -> Result<bool, text>:
+    if host_os() != "freebsd":
+        return Err("freebsd-group-broker-host-unsupported")
+    val _valid = freebsd_group_broker_validate_v1(program, digest, args, directory)?
+    if not file_exists(program):
+        return Err("freebsd-group-broker-program-missing")
+    if not is_dir(directory) or not dir_is_real_no_follow(directory):
+        return Err("freebsd-group-broker-directory-missing")
+    val hashed = process_run_timeout("/sbin/sha256", ["-q", program], _HASH_TIMEOUT_MS)
+    if hashed.2 != 0 or hashed.0.trim().lower() != digest:
+        return Err("freebsd-group-broker-digest-mismatch")
+    val _reaper = freebsd_procctl_reap_acquire_self_v1()
+    var cmd_parts: [text] = ["cd", _sh_quote(directory), "&&", "exec", _sh_quote(program)]
+    for arg in args:
+        cmd_parts.push(_sh_quote(arg))
+    val spawned = process_spawn_session("/bin/sh", ["-c", cmd_parts.join(" ")])
+    match spawned:
+        case Ok(pid):
+            if pid > 0:
+                return Ok(true)
+            Err("freebsd-group-broker-spawn-failed")
+        case Err(why):
+            Err("freebsd-group-broker-spawn-failed:" + why)
+
+pub fn freebsd_group_broker_reap_group_v1(pid: i64) -> Result<bool, text>:
+    if host_os() != "freebsd":
+        return Err("freebsd-group-broker-host-unsupported")
+    if pid <= 1:
+        return Err("freebsd-group-broker-pid-invalid")
+    process_kill_tree_result(pid)?
+    Ok(true)
+
+export freebsd_group_broker_launch_v1, freebsd_group_broker_validate_v1, freebsd_group_broker_reap_group_v1

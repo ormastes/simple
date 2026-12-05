@@ -1,8 +1,99 @@
-# Contained write and read grants: linux variant. Typed refusal until this host's lane
-# defines its grant; a grant is never reported by default (architecture 4.4).
+# Contained write and read grants: Linux variant (architecture pure_simple_container 4.4).
+# Write grant: validates scope and an empty, real, non-symlink, non-world-writable
+# directory, then locks its mode to 0700 (owner rwx only). Read grant: walks a real
+# non-symlink tree without following symlinks, strips write bits on every regular file
+# (preserving execute bits so linked binaries stay runnable) and strips group/other
+# write bits on directories (keeping owner write so rootfs dematerialize can unlink).
+# Off-Linux returns the typed unimplemented refusal.
+use std.platform.{is_linux}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow, package_chmod}
+use std.nogc_sync_mut.io_runtime.{dir_list_optional}
+use std.nogc_sync_mut.file_system.metadata.{file_mode_bits}
+
+const _READ_OBJECT_BOUND = 100000
+const _MODE_DIR_OWNER_ONLY: i32 = 448   # 0o700
+const _BITS_PERM = 511                  # 0o777
+const _BITS_WORLD_WRITE = 2             # 0o002
+const _BITS_GROUP_OTHER_WRITE = 18      # 0o022
+const _BITS_ALL_WRITE = 146             # 0o222
+const _BIT_OWNER_READ = 256             # 0o400
+
+fn _scope_ok(scope: text) -> bool:
+    if scope.byte_len() < 1 or scope.byte_len() > 64: return false
+    for byte in scope.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 122) or byte == 45):
+            return false
+    true
+
+fn _join(parent: text, child: text) -> text:
+    if parent.ends_with("/"): return "{parent}{child}"
+    "{parent}/{child}"
 
 pub fn sosix_fs_grant_contained_write_v1(empty_dir: text, scope: text) -> text:
-    "contained-write-unimplemented-linux"
+    if not is_linux(): return "contained-write-unimplemented-linux"
+    if empty_dir == "" or empty_dir.contains("\0"): return "grant-target-invalid"
+    if not _scope_ok(scope): return "scope-invalid"
+    if not is_dir(empty_dir) or not dir_is_real_no_follow(empty_dir): return "grant-target-missing"
+    val listed = dir_list_optional(empty_dir)
+    if listed.is_none(): return "grant-target-unlistable"
+    if listed.unwrap().len() != 0: return "grant-target-not-empty"
+    val mode = file_mode_bits(empty_dir)
+    if mode < 0: return "grant-target-unreadable"
+    if (mode & _BITS_WORLD_WRITE) != 0: return "grant-target-world-writable"
+    if package_chmod(empty_dir, _MODE_DIR_OWNER_ONLY) != 0: return "grant-set-failed"
+    val after = file_mode_bits(empty_dir)
+    if after < 0 or (after & _BITS_PERM) != 448: return "grant-set-failed"
+    ""
 
 pub fn sosix_fs_grant_contained_read_v1(tree: text) -> text:
-    "contained-read-unimplemented-linux"
+    if not is_linux(): return "contained-read-unimplemented-linux"
+    if tree == "" or tree.contains("\0"): return "grant-target-invalid"
+    if not is_dir(tree) or not dir_is_real_no_follow(tree): return "grant-target-missing"
+    var pending: [text] = [tree]
+    var visited = 0
+    var reason = ""
+    while pending.len() > 0 and reason == "":
+        val current = pending.pop()
+        if dir_is_real_no_follow(current):
+            visited = visited + 1
+            if visited > _READ_OBJECT_BOUND:
+                reason = "grant-tree-bound-exceeded"
+            else:
+                val mode = file_mode_bits(current)
+                if mode < 0:
+                    reason = "grant-target-unreadable"
+                else:
+                    if (mode & _BITS_GROUP_OTHER_WRITE) != 0:
+                        val clean = (mode & _BITS_PERM) & (_BITS_PERM - _BITS_GROUP_OTHER_WRITE)
+                        if package_chmod(current, clean as i32) != 0:
+                            reason = "grant-set-failed"
+                        else:
+                            val after = file_mode_bits(current)
+                            if after < 0 or (after & _BITS_GROUP_OTHER_WRITE) != 0:
+                                reason = "grant-set-failed"
+                    if reason == "":
+                        val children = dir_list_optional(current)
+                        if children.is_none():
+                            reason = "grant-target-unlistable"
+                        else:
+                            for child in children.unwrap():
+                                pending.push(_join(current, child))
+        elif file_is_regular_no_follow(current):
+            visited = visited + 1
+            if visited > _READ_OBJECT_BOUND:
+                reason = "grant-tree-bound-exceeded"
+            else:
+                val mode = file_mode_bits(current)
+                if mode < 0:
+                    reason = "grant-target-unreadable"
+                else:
+                    val target = ((mode & _BITS_PERM) & (_BITS_PERM - _BITS_ALL_WRITE)) | _BIT_OWNER_READ
+                    if (mode & _BITS_PERM) != target:
+                        if package_chmod(current, target as i32) != 0:
+                            reason = "grant-set-failed"
+                    if reason == "":
+                        val after = file_mode_bits(current)
+                        if after < 0 or (after & _BITS_ALL_WRITE) != 0 or (after & _BIT_OWNER_READ) == 0:
+                            reason = "grant-set-failed"
+    reason

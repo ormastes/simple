@@ -109,14 +109,82 @@ static pid_t test_waitpid(pid_t pid, int *status, int options) {
     return reap_ready || !(options & WNOHANG) ? child_pid : 0;
 }
 
+#include "../runtime.h"
+
+static void owned_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
+    (void)data; (void)len; memset(out, 0, 32);
+}
+static char **owned_adapter_copy_argv(const char *command, uint64_t length,
+        SplArray *args, int64_t *argc, int *error) {
+    (void)args;
+    char **value = calloc(2, sizeof(char *));
+    if (!value) return NULL;
+    value[0] = calloc((size_t)length + 1, 1);
+    if (!value[0]) { free(value); return NULL; }
+    memcpy(value[0], command, (size_t)length);
+    *argc = 0; *error = 0; return value;
+}
+static void owned_adapter_free_argv(char **value, int64_t argc) {
+    (void)argc;
+    if (value) { free(value[0]); free(value); }
+}
+static SplArray *owned_adapter_values(const int64_t *values, int64_t count) {
+    SplArray *result = calloc(1, sizeof(*result));
+    assert(result);
+    result->items = calloc((size_t)count, sizeof(*result->items));
+    assert(result->items);
+    result->cap = result->len = count;
+    for (int64_t i = 0; i < count; i++) result->items[i].as_int = values[i];
+    return result;
+}
+static int owned_adapter_fill_reserved_values(SplArray *array, const int64_t *values, int64_t count) {
+    if (!array || !values || count < 0 || array->cap < count) return 0;
+    for (int64_t i = 0; i < count; i++) array->items[i].as_int = values[i];
+    array->len = count;
+    return 1;
+}
+SplArray *rt_array_new(int64_t capacity) {
+    SplArray *result = calloc(1, sizeof(*result));
+    if (!result) return NULL;
+    if (capacity > 0) {
+        result->items = calloc((size_t)capacity, sizeof(*result->items));
+        if (!result->items) { free(result); return NULL; }
+        result->cap = capacity;
+    }
+    return result;
+}
+void rt_array_free(SplArray *array) { if (array) { free(array->items); free(array); } }
+int64_t rt_array_len(SplArray *array) { return array ? array->len : -1; }
+int64_t rt_array_get(SplArray *array, int64_t index) {
+    return array && index >= 0 && index < array->len ? array->items[index].as_int : 0;
+}
+int8_t rt_value_is_int(int64_t value) { (void)value; return 1; }
+int64_t rt_value_as_int(int64_t value) { return value; }
+int64_t rt_string_len(int64_t value) { (void)value; return -1; }
+const uint8_t *rt_string_data(int64_t value) { (void)value; return NULL; }
+int rt_process_stream_claim_launch_v2(int64_t a, const char *b, int64_t c, const char *d, int64_t e, int *f, int *g, int *h) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return ENOTSUP;
+}
+int rt_process_stream_launch_not_started_v2(int64_t a, const char *b, int64_t c, const char *d, int64_t e) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; return ENOTSUP;
+}
+int rt_process_stream_publish_broker_v2(int64_t a, const char *b, int64_t c, const char *d, int64_t e, int64_t f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return ENOTSUP;
+}
+
 #define clock_gettime test_clock_gettime
 #define syscall test_syscall
 #define mkdirat test_mkdirat
 #define unlinkat test_unlinkat
 #define waitpid test_waitpid
-#define main unavailable_fixture_main
-#include "runtime_linux_group_owner_unavailable_selfcheck.c"
-#undef main
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmisleading-indentation"
+#endif
+#include "../runtime_linux_group_owner_impl.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #undef waitpid
 #undef unlinkat
 #undef mkdirat

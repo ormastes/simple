@@ -1,16 +1,19 @@
 # simpleos — platform variant (src/lib/nogc_sync_mut/sosix)
 
-Skeleton dir per doc/04_architecture/platform/platform_variant_directory_rule.md
-(OS -> ABI -> arch). No code yet; holds only this manifest.
+Platform variant directory per doc/04_architecture/platform/platform_variant_directory_rule.md
+(OS -> ABI -> arch). Never imports `src/os/` (architecture §4.2).
 
-TODO(platform-variant-migration): move here — nothing yet; new simpleos-specific code lands here instead of a level-0 platform conditional.
+SimpleOS kernel/service code (`src/os/sosix/containment_v1.spl`) registers live
+provider hooks at runtime. Every entry point gates dispatch on `host_is_simpleos()`
+AND an active provider, preserving fail-closed typed refusals on non-SimpleOS
+hosts and before registration.
 
 ## Entries
 
 - **FILE.md** — this manifest.
-- **contained_write_v1.spl** — typed refusal for contained write/read grants (`contained-write-unimplemented-simpleos`).
-- **app_container_v1.spl** — typed refusal for the app sandbox (`app-sandbox-unimplemented-simpleos`).
-- **containment_v1.spl** — typed refusal for SOSIX containment (`containment-unimplemented-simpleos`).
+- **contained_write_v1.spl** — SimpleOS provider-hook dispatch for contained write/read grants (falls back to `contained-write-unimplemented-simpleos` / `contained-read-unimplemented-simpleos`).
+- **app_container_v1.spl** — SimpleOS provider-hook dispatch for the app sandbox (falls back to `app-sandbox-unimplemented-simpleos`).
+- **containment_v1.spl** — SimpleOS provider-hook dispatch for SOSIX containment (falls back to `containment-unimplemented-simpleos`).
 
 ## Child Manifests
 

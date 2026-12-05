@@ -1,0 +1,162 @@
+# Read-only FreeBSD host observation leaf.
+#
+# Reads FreeBSD host UUID (`/etc/hostid` or `sysctl -n kern.hostuuid`) and
+# boot time (`sysctl -n kern.boottime`) to build a `native-boot-incarnation-v1`
+# `ContainerHostObservationV2`. Pure parsers are exported so unit tests can
+# verify UUID, boottime, architecture, and provider digest construction on Linux.
+
+use std.common.contracts.container.execution_v2.{ContainerHostObservationV2}
+use std.common.build_manager.contracts.{builder_identifier_valid_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
+use std.nogc_async_mut.io.process_ops.{process_run_timeout}
+use std.sffi.platform.{platform_name_raw}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FreebsdJailRuntimeProviderV1, FREEBSD_OCI_RUNTIME_DEFAULT_V1}
+
+pub const FREEBSD_SIMPLE_CONTAINER_BACKEND_V2 = "freebsd-jail"
+const _FREEBSD_DEFAULT_HOSTUUID = "00000000-0000-0000-0000-000000000000"
+const _SYSCTL_TIMEOUT_MS: i64 = 5000
+
+fn _digits_only_v2(value: text) -> bool:
+    if value == "" or value.byte_len() > 20:
+        return false
+    for byte in value.bytes():
+        val d = (byte as i64) - 48
+        if d < 0 or d > 9:
+            return false
+    true
+
+fn _parse_nonneg_i64_v2(value: text) -> Result<i64, text>:
+    if not _digits_only_v2(value):
+        return Err("freebsd-boottime-number-invalid")
+    var acc: i64 = 0
+    for byte in value.bytes():
+        acc = acc * 10 + ((byte as i64) - 48)
+    Ok(acc)
+
+# Pure parser for `/etc/hostid` or `sysctl -n kern.hostuuid`.
+pub fn freebsd_parse_hostuuid_v2(raw: text) -> Result<text, text>:
+    val trimmed = raw.trim().lower()
+    if trimmed == "" or trimmed.byte_len() > 128 or not builder_identifier_valid_v1(trimmed):
+        return Err("freebsd-hostuuid-invalid")
+    if trimmed == _FREEBSD_DEFAULT_HOSTUUID:
+        return Err("freebsd-hostuuid-default-zero")
+    Ok(trimmed)
+
+fn _extract_kv_token_v2(raw: text, key: text) -> Result<text, text>:
+    val marker = key + " ="
+    var pos = raw.index_of(marker)
+    var offset = marker.byte_len()
+    if pos < 0:
+        val compact = key + "="
+        pos = raw.index_of(compact)
+        offset = compact.byte_len()
+    if pos < 0:
+        return Err("freebsd-boottime-field-missing:" + key)
+    var idx = pos + offset
+    val n = raw.byte_len()
+    while idx < n and (raw.byte_at(idx) == 32 or raw.byte_at(idx) == 9):
+        idx = idx + 1
+    val start = idx
+    while idx < n:
+        val b = raw.byte_at(idx)
+        if b < 48 or b > 57:
+            break
+        idx = idx + 1
+    if idx == start:
+        return Err("freebsd-boottime-field-empty:" + key)
+    Ok(raw.substring(start, idx))
+
+# Pure parser for `sysctl -n kern.boottime` output, e.g.:
+#   `{ sec = 1710000000, usec = 123456 } Sat Mar  9 16:00:00 2024`
+# Returns a `builder_identifier_valid_v1`-compliant boot incarnation token.
+pub fn freebsd_parse_boottime_v2(raw: text) -> Result<text, text>:
+    val trimmed = raw.trim()
+    if trimmed == "" or trimmed.byte_len() > 256:
+        return Err("freebsd-boottime-invalid")
+    val sec_text = _extract_kv_token_v2(trimmed, "sec")?
+    val usec_text = _extract_kv_token_v2(trimmed, "usec")?
+    val sec = _parse_nonneg_i64_v2(sec_text)?
+    val usec = _parse_nonneg_i64_v2(usec_text)?
+    if sec <= 0 or usec < 0 or usec >= 1000000:
+        return Err("freebsd-boottime-range-invalid")
+    val token = "freebsd-boot-" + sec.to_text() + "-" + usec.to_text()
+    if not builder_identifier_valid_v1(token):
+        return Err("freebsd-boottime-token-invalid")
+    Ok(token)
+
+# Pure normalizer for FreeBSD `hw.machine_arch` / `uname -m`.
+pub fn freebsd_normalize_arch_v2(raw: text) -> Result<text, text>:
+    match raw.trim().lower():
+        case "amd64" | "x86_64": Ok("x86_64")
+        case "arm64" | "aarch64": Ok("aarch64")
+        case "riscv" | "riscv64": Ok("riscv64")
+        case _: Err("freebsd-architecture-unsupported")
+
+# Pure observation builder from already-read host fields (testable on Linux).
+pub fn freebsd_container_observation_from_fields_v2(policy_bytes: text,
+        host_uuid_raw: text, boottime_raw: text,
+        arch_raw: text) -> Result<ContainerHostObservationV2, text>:
+    if policy_bytes == "" or policy_bytes.byte_len() > 1048576:
+        return Err("freebsd-container-policy-size")
+    val uuid = freebsd_parse_hostuuid_v2(host_uuid_raw)?
+    val boot_id = freebsd_parse_boottime_v2(boottime_raw)?
+    val arch = freebsd_normalize_arch_v2(arch_raw)?
+    val identity_payload = "freebsd-container-provider-v2\n" +
+        sha256_text(policy_bytes) + "\n" +
+        sha256_text(uuid) + "\n" +
+        sha256_text(arch)
+    Ok(ContainerHostObservationV2(
+        backend: FREEBSD_SIMPLE_CONTAINER_BACKEND_V2,
+        native_machine_id: uuid,
+        native_boot_id: boot_id,
+        provider_identity_digest: sha256_text(identity_payload),
+        execution_os: "freebsd",
+        architecture: arch,
+        continuity_assurance: "native-boot-incarnation-v1",
+        boot_observation: boot_id))
+
+fn _read_freebsd_hostuuid_live_v2() -> Result<text, text>:
+    match file_read_regular_no_follow_bounded("/etc/hostid", 128):
+        case Ok(raw):
+            val parsed = freebsd_parse_hostuuid_v2(raw)
+            if parsed.is_ok():
+                return parsed
+        case Err(_):
+            pass
+    val sysctl = process_run_timeout("sysctl", ["-n", "kern.hostuuid"], _SYSCTL_TIMEOUT_MS)
+    if sysctl.2 != 0:
+        return Err("freebsd-hostuuid-sysctl-failed")
+    freebsd_parse_hostuuid_v2(sysctl.0)
+
+pub fn freebsd_container_native_observe_v2(policy_bytes: text) -> Result<ContainerHostObservationV2, text>:
+    if platform_name_raw().lower() != "freebsd":
+        return Err("container-adapter-native-os-unsupported")
+    val uuid = _read_freebsd_hostuuid_live_v2()?
+    val boottime = process_run_timeout("sysctl", ["-n", "kern.boottime"], _SYSCTL_TIMEOUT_MS)
+    if boottime.2 != 0:
+        return Err("freebsd-boottime-sysctl-failed")
+    val arch_res = process_run_timeout("sysctl", ["-n", "hw.machine_arch"], _SYSCTL_TIMEOUT_MS)
+    val arch_raw = if arch_res.2 == 0 and arch_res.0.trim() != "":
+        arch_res.0
+    else:
+        val uname = process_run_timeout("uname", ["-m"], _SYSCTL_TIMEOUT_MS)
+        if uname.2 != 0: return Err("freebsd-architecture-sysctl-failed")
+        uname.0
+    freebsd_container_observation_from_fields_v2(policy_bytes, uuid, boottime.0, arch_raw)
+
+pub fn freebsd_container_host_observe_v2(policy_bytes: text) -> Result<ContainerHostObservationV2, text>:
+    val observed = freebsd_container_native_observe_v2(policy_bytes)?
+    val provider = FreebsdJailRuntimeProviderV1.new("freebsd",
+        FREEBSD_OCI_RUNTIME_DEFAULT_V1, "/var/db/containers",
+        observed.native_boot_id, 1, true, _SYSCTL_TIMEOUT_MS)
+    val engine = provider.probe()
+    if not engine.engine_present or not engine.healthy:
+        return Err("freebsd-container-engine-observation-failed:" + engine.reason)
+    Ok(observed)
+
+export FREEBSD_SIMPLE_CONTAINER_BACKEND_V2
+export freebsd_parse_hostuuid_v2, freebsd_parse_boottime_v2, freebsd_normalize_arch_v2
+export freebsd_container_observation_from_fields_v2
+export freebsd_container_native_observe_v2, freebsd_container_host_observe_v2

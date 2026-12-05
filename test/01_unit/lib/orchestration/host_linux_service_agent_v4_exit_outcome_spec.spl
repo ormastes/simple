@@ -27,6 +27,8 @@ use std.common.crypto.sha256.sha256_text
 use std.nogc_sync_mut.orchestration.host_linux_service_agent_v4.{HostLinuxServiceAgentV4,
     host_linux_service_agent_request_cancel_v4, host_agent_exit_outcome_v4, host_agent_workload_exit_cause_v4,
     host_agent_destroy_exit_v4}
+use std.nogc_sync_mut.orchestration.host_linux_completion_evidence_v3.{HostAgentOutcomeRecordV4,
+    host_agent_outcome_encode_v4, host_agent_outcome_decode_v4}
 
 fn x_identity() -> RuntimeIdentityV1:
     RuntimeIdentityV1(pod_uid: "job_1", attempt: 1, provider_generation: 7, operation_id: "operation_1", engine: "podman",
@@ -84,3 +86,19 @@ describe "V4 agent self-exit outcome from the typed V3 exit status (N7)":
         val settled = host_agent_destroy_exit_v4(later, x_reply("destroy", RUNTIME_PHASE_DESTROYED, RuntimeExitStatusV1.Exited(0)))
         expect(settled.outcome).to_equal("failed")
         expect(settled.exit_digest).to_equal(cancelled.exit_digest)
+
+    it "accepts retained-returned and returned agent outcomes while refusing unsettled source_return":
+        val d = "a".repeat(64)
+        val retained = HostAgentOutcomeRecordV4(operation_id: "op_1", fence: "boot_1",
+            association_digest: d, payload_digest: d, outcome: "succeeded",
+            exit_observation_digest: d, probe_settle_digests: [d], selection_binding_digest: d,
+            destroy_digest: d, absence_result: "absent", machine_settle_digest: d,
+            source_return: "retained-returned")
+        val encoded = host_agent_outcome_encode_v4(retained).unwrap()
+        expect(host_agent_outcome_decode_v4(encoded).unwrap().source_return).to_equal("retained-returned")
+        var legacy = retained
+        legacy.source_return = "returned"
+        expect(host_agent_outcome_encode_v4(legacy).is_ok()).to_equal(true)
+        var bad = retained
+        bad.source_return = "pending"
+        expect(host_agent_outcome_encode_v4(bad).unwrap_err()).to_equal("host-agent-outcome-unsettled")

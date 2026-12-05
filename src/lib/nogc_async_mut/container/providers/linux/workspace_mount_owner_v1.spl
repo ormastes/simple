@@ -1,3 +1,4 @@
+#![allow(primitive_api)] # Linux workspace mount owner wraps fd, attempt, and slot-table primitives
 use std.common.contracts.container.agent_executable_profile_v1.{AgentExecutableProfileV1, agent_executable_profile_encode_v1, agent_executable_profile_minimum_memory_v1}
 use std.common.contracts.orchestration.agent_workspace_invocation_v2.agent_workspace_invocation_manifest_decode_v2
 use std.common.contracts.storage.linux_workspace_retention_v3.*
@@ -582,6 +583,91 @@ pub class LinuxWorkspaceSourceOwnerV1:
         LinuxWorkspaceSourceCloseV1(reader: state.reader, storage: state.storage,
             lease: state.lease, owner: None, closed: true,
             error: workspace_source_states_v1[self.slot].cleanup_error)
+
+    # Authorized slot reclamation for retained/failed staging attempts. Closes ONLY
+    # in-process descriptors/exclusion and reclaims the 1-of-32 active slot; it never
+    # deletes retained workspace files or releases the storage quota lease.
+    pub fn close_authorized_retained_v1(request_bytes: text, expected_stage_phase: text) -> LinuxWorkspaceSourceCloseV1:
+        val loaded = workspace_source_state_v1(self.slot, self.generation)
+        if loaded.is_err():
+            return LinuxWorkspaceSourceCloseV1(reader: self.reader, storage: self.storage,
+                lease: self.lease, owner: Some(self), closed: false, error: loaded.unwrap_err())
+        val state = loaded.unwrap()
+        if state.phase == "closed":
+            return LinuxWorkspaceSourceCloseV1(reader: state.reader, storage: state.storage,
+                lease: state.lease, owner: None, closed: true, error: state.cleanup_error)
+        if state.phase != "closing":
+            val checked = linux_workspace_source_authorized_cleanup_check_v1(
+                state.agent_effect_attempted, state.agent_stage_phase,
+                state.agent_runtime_binding.is_some(), state.agent_retained_metadata.is_some(),
+                state.agent_request_bytes, state.build_effect_attempted, state.build_stage_phase,
+                state.build_runtime_binding.is_some(), state.build_retained_metadata.is_some(),
+                state.build_request_bytes, request_bytes, expected_stage_phase)
+            if checked.is_err():
+                return LinuxWorkspaceSourceCloseV1(reader: state.reader, storage: state.storage,
+                    lease: state.lease, owner: Some(self), closed: false, error: checked.unwrap_err())
+        workspace_source_states_v1[self.slot].phase = "closing"
+        if workspace_source_states_v1[self.slot].run_directory.?:
+            var run = workspace_source_states_v1[self.slot].run_directory.unwrap()
+            workspace_source_states_v1[self.slot].run_directory = None
+            if not run.close() and workspace_source_states_v1[self.slot].cleanup_error == "":
+                workspace_source_states_v1[self.slot].cleanup_error = "workspace-source-run-close-consumed-with-error"
+        if workspace_source_states_v1[self.slot].root_directory.?:
+            var root = workspace_source_states_v1[self.slot].root_directory.unwrap()
+            workspace_source_states_v1[self.slot].root_directory = None
+            if not root.close() and workspace_source_states_v1[self.slot].cleanup_error == "":
+                workspace_source_states_v1[self.slot].cleanup_error = "workspace-source-root-close-consumed-with-error"
+        if workspace_source_states_v1[self.slot].parent_directory.?:
+            var parent = workspace_source_states_v1[self.slot].parent_directory.unwrap()
+            workspace_source_states_v1[self.slot].parent_directory = None
+            if not parent.close() and workspace_source_states_v1[self.slot].cleanup_error == "":
+                workspace_source_states_v1[self.slot].cleanup_error = "workspace-source-parent-close-consumed-with-error"
+        if workspace_source_states_v1[self.slot].exclusion.?:
+            val exclusion = workspace_source_states_v1[self.slot].exclusion.unwrap()
+            val released = exclusion.close_v1()
+            if released.owner.?: workspace_source_states_v1[self.slot].exclusion = released.owner
+            elif released.closed: workspace_source_states_v1[self.slot].exclusion = None
+            if released.error != "" and workspace_source_states_v1[self.slot].cleanup_error == "":
+                workspace_source_states_v1[self.slot].cleanup_error = released.error
+            if workspace_source_states_v1[self.slot].exclusion.?:
+                if workspace_source_states_v1[self.slot].cleanup_error == "":
+                    workspace_source_states_v1[self.slot].cleanup_error = "workspace-source-exclusion-close-unconfirmed"
+                return LinuxWorkspaceSourceCloseV1(reader: state.reader, storage: state.storage,
+                    lease: state.lease, owner: Some(self), closed: false,
+                    error: workspace_source_states_v1[self.slot].cleanup_error)
+        workspace_source_states_v1[self.slot].phase = "closed"
+        workspace_source_active_v1 = workspace_source_active_v1 - 1
+        LinuxWorkspaceSourceCloseV1(reader: state.reader, storage: state.storage,
+            lease: state.lease, owner: None, closed: true,
+            error: workspace_source_states_v1[self.slot].cleanup_error)
+
+# Pure decision for authorized in-process slot reclamation after a staging effect.
+# Only terminal retained states (`native-retired-retained` with retained metadata, or
+# `retained-failed` with no runtime binding) matching the original request may reclaim.
+pub fn linux_workspace_source_authorized_cleanup_check_v1(agent_effect_attempted: bool, agent_stage_phase: text,
+        agent_has_binding: bool, agent_has_retained_metadata: bool, agent_request_bytes: text,
+        build_effect_attempted: bool, build_stage_phase: text,
+        build_has_binding: bool, build_has_retained_metadata: bool, build_request_bytes: text,
+        request_bytes: text, expected_stage_phase: text) -> Result<text, text>:
+    if not agent_effect_attempted and not build_effect_attempted:
+        return Err("workspace-source-authorized-cleanup-no-effect")
+    if agent_effect_attempted and build_effect_attempted:
+        return Err("workspace-source-authorized-cleanup-ambiguous-arm")
+    if expected_stage_phase != "native-retired-retained" and expected_stage_phase != "retained-failed":
+        return Err("workspace-source-authorized-cleanup-phase-unsupported")
+    val stage_phase = if agent_effect_attempted: agent_stage_phase else: build_stage_phase
+    val has_binding = if agent_effect_attempted: agent_has_binding else: build_has_binding
+    val has_metadata = if agent_effect_attempted: agent_has_retained_metadata else: build_has_retained_metadata
+    val recorded_request = if agent_effect_attempted: agent_request_bytes else: build_request_bytes
+    if stage_phase != expected_stage_phase:
+        return Err("workspace-source-authorized-cleanup-stage-phase-mismatch")
+    if recorded_request == "" or request_bytes != recorded_request:
+        return Err("workspace-source-authorized-cleanup-request-mismatch")
+    if stage_phase == "native-retired-retained" and not has_metadata:
+        return Err("workspace-source-authorized-cleanup-retirement-metadata-missing")
+    if stage_phase == "retained-failed" and has_binding:
+        return Err("workspace-source-authorized-cleanup-runtime-binding-active")
+    Ok(if agent_effect_attempted: "agent" else: "remote-build")
 
 # This acquires source observations/exclusion only. It never creates/releases
 # a quota lease, charges capacity, grants launch or mutates workspace contents.

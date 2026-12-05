@@ -1,0 +1,188 @@
+"""
+# Cross-Host Container Backend Selection & FreeBSD/Pure Owner Admission Spec
+
+Verifies all-host candidate builders and facade admission in pure data:
+- `container_backend_candidates_linux_v1` (`[simple-pure-process, linux-podman]`)
+- `container_backend_candidates_freebsd_qualified_v1` (`[simple-pure-process, freebsd-jail]`)
+- `container_backend_candidates_simpleos_v1` (`[simple-pure-process]`)
+- `SimpleContainerOwnerV2.Freebsd` and `SimpleContainerOwnerV2.Pure` owner-open admission,
+  typed observation/projection/close dispatch, and off-host fail-closed behavior.
+"""
+# @cover src/lib/common/contracts/container/backend_identity_v1.spl 80%
+# @cover src/lib/nogc_async_mut/container/backend_select_v1.spl 80%
+# @cover src/lib/nogc_async_mut/container/api_v2.spl 60%
+# @cover src/lib/nogc_async_mut/container/observation_v2.spl 80%
+
+use std.spec.{describe, it, expect, step}
+use std.common.contracts.container.backend_identity_v1.{
+    CONTAINER_BACKEND_LINUX_PODMAN_V1, CONTAINER_BACKEND_FREEBSD_JAIL_V1,
+    CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1, CONTAINER_BACKEND_UNQUALIFIED_FREEBSD_JAIL_V1,
+    CONTAINER_BACKEND_UNQUALIFIED_SIMPLE_PURE_V1, CONTAINER_ENGINE_FREEBSD_JAIL_V1,
+    ContainerBackendIdentityV1, container_backend_admit_effects_v1, container_backend_admit_owner_v1,
+    container_backend_engine_v1, container_backend_execution_os_v1}
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityReportV1, ContainerCapabilityRequirementV1, ContainerCapabilityFlagV1,
+    container_capability_report_v1_empty, container_capability_requirement_v1_empty,
+    CONTAINER_ISOLATION_KIND_NATIVE_V1, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1,
+    CONTAINER_CLIENT_AUTHORITY_USER_V1}
+use std.common.contracts.container.execution_v2.{
+    ContainerHostScopeV2, ContainerExecutionPlanV2, ContainerExecutionRequestV2}
+use std.nogc_async_mut.container.backend_select_v1.{
+    container_backend_candidates_linux_v1, container_backend_candidates_freebsd_qualified_v1,
+    container_backend_candidates_simpleos_v1, container_backend_select_v1,
+    CONTAINER_SELECT_NONE_ADMITTED_V1}
+use std.nogc_async_mut.container.observation_v2.{
+    simple_container_observe_v2, freebsd_container_observe_host_v2}
+use std.nogc_async_mut.container.api_v2.{
+    SimpleContainerOwnerV2, simple_container_open_v2, simple_container_open_freebsd_v2,
+    simple_container_backend_v2, simple_container_scope_v2, simple_container_observation_v2,
+    simple_container_project_v2, simple_container_action_project_v2,
+    simple_container_stats_observe_v1, simple_container_logs_capture_v1, simple_container_close_v2}
+use std.nogc_async_mut.container.providers.freebsd.host_observation_v2.{
+    freebsd_container_observation_from_fields_v2}
+use std.nogc_async_mut.container.providers.freebsd.jail_runtime_v1.{
+    FreebsdJailRuntimeProviderV1, FREEBSD_OCI_RUNTIME_DEFAULT_V1}
+use std.nogc_async_mut.container.providers.freebsd.simple_container_adapter_v2.{
+    FreebsdJailPolicyV2, FreebsdJailRequestV2, FreebsdSimpleContainerAdapterV2,
+    freebsd_jail_policy_encode_v2, freebsd_jail_request_encode_v2, freebsd_jail_request_digest_v2}
+
+fn _qualified_report(host_os: text, isolation_kind: text, revision: text) -> ContainerCapabilityReportV1:
+    var r = container_capability_report_v1_empty()
+    r.host_os = host_os
+    r.host_arch = "x86_64"
+    r.guest_abi = host_os
+    r.isolation_kind = isolation_kind
+    r.client_authority = CONTAINER_CLIENT_AUTHORITY_USER_V1
+    r.provider_version = "1.0"
+    r.launch_qualified = ContainerCapabilityFlagV1(true)
+    r.evidence_revision = revision
+    r
+
+fn _req(host_os: text, isolation_kind: text) -> ContainerCapabilityRequirementV1:
+    var r = container_capability_requirement_v1_empty()
+    r.required_host_os = host_os
+    r.required_isolation_kind = isolation_kind
+    r.required_launch_qualified = ContainerCapabilityFlagV1(true)
+    r
+
+fn _freebsd_scope(boot_id: text, machine_id: text) -> ContainerHostScopeV2:
+    ContainerHostScopeV2(physical_host_id: "freebsd-host-1", service_scope_id: "svc-1",
+        boot_id: boot_id, provider_generation: 1, native_machine_id: machine_id,
+        continuity_mode: "native-boot-incarnation-v1", continuity_id: boot_id)
+
+describe "all-host container backend candidate selection":
+    it "orders Linux candidates [simple-pure-process, linux-podman] and selects by isolation kind":
+        step("Build Linux candidates and select pure sandbox vs native podman")
+        val pure_rep = _qualified_report("linux", CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1, "pure:linux-1")
+        val podman_rep = _qualified_report("linux", CONTAINER_ISOLATION_KIND_NATIVE_V1, "podman:linux-1")
+        val cands = container_backend_candidates_linux_v1(pure_rep, "", podman_rep, "")
+        expect(cands.len()).to_equal(2)
+        expect(cands[0].backend).to_equal(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1)
+        expect(cands[1].backend).to_equal(CONTAINER_BACKEND_LINUX_PODMAN_V1)
+        val sel_sandbox = container_backend_select_v1(cands, _req("linux", CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1))
+        expect(sel_sandbox.admitted.value).to_equal(true)
+        expect(sel_sandbox.backend).to_equal(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1)
+        val sel_native = container_backend_select_v1(cands, _req("linux", CONTAINER_ISOLATION_KIND_NATIVE_V1))
+        expect(sel_native.admitted.value).to_equal(true)
+        expect(sel_native.backend).to_equal(CONTAINER_BACKEND_LINUX_PODMAN_V1)
+
+    it "orders FreeBSD qualified candidates [simple-pure-process, freebsd-jail] and respects unavailable reasons":
+        step("Build FreeBSD qualified candidates and select pure sandbox vs native jail")
+        val pure_rep = _qualified_report("freebsd", CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1, "pure:freebsd-1")
+        val jail_rep = _qualified_report("freebsd", CONTAINER_ISOLATION_KIND_NATIVE_V1, "jail:freebsd-1")
+        val cands = container_backend_candidates_freebsd_qualified_v1(pure_rep, "", jail_rep, "")
+        expect(cands.len()).to_equal(2)
+        expect(cands[0].backend).to_equal(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1)
+        expect(cands[1].backend).to_equal(CONTAINER_BACKEND_FREEBSD_JAIL_V1)
+        val sel_jail = container_backend_select_v1(cands, _req("freebsd", CONTAINER_ISOLATION_KIND_NATIVE_V1))
+        expect(sel_jail.admitted.value).to_equal(true)
+        expect(sel_jail.backend).to_equal(CONTAINER_BACKEND_FREEBSD_JAIL_V1)
+        val blocked = container_backend_candidates_freebsd_qualified_v1(pure_rep, "", jail_rep, "freebsd-jail-host-unverified")
+        val sel_blocked = container_backend_select_v1(blocked, _req("freebsd", CONTAINER_ISOLATION_KIND_NATIVE_V1))
+        expect(sel_blocked.admitted.value).to_equal(false)
+        expect(sel_blocked.reason).to_equal(CONTAINER_SELECT_NONE_ADMITTED_V1)
+        expect(sel_blocked.refusals[1].reason).to_equal("freebsd-jail-host-unverified")
+
+    it "builds SimpleOS candidates with [simple-pure-process] only and never downgrades native-container":
+        step("Build SimpleOS candidates and verify sandbox admission + native refusal")
+        val pure_rep = _qualified_report("simpleos", CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1, "pure:simpleos-1")
+        val cands = container_backend_candidates_simpleos_v1(pure_rep, "")
+        expect(cands.len()).to_equal(1)
+        expect(cands[0].backend).to_equal(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1)
+        val sel_ok = container_backend_select_v1(cands, _req("simpleos", CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1))
+        expect(sel_ok.admitted.value).to_equal(true)
+        expect(sel_ok.backend).to_equal(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1)
+        val sel_native = container_backend_select_v1(cands, _req("simpleos", CONTAINER_ISOLATION_KIND_NATIVE_V1))
+        expect(sel_native.admitted.value).to_equal(false)
+        expect(sel_native.reason).to_equal(CONTAINER_SELECT_NONE_ADMITTED_V1)
+
+describe "SimpleContainerOwnerV2 FreeBSD and Pure admission":
+    it "admits FreebsdJail and SimplePureProcess at owner open while keeping static effects refused":
+        step("Check backend_identity_v1 static effect refusal vs owner-open admission")
+        expect(container_backend_engine_v1(CONTAINER_BACKEND_FREEBSD_JAIL_V1).unwrap()).to_equal(CONTAINER_ENGINE_FREEBSD_JAIL_V1)
+        expect(container_backend_execution_os_v1(ContainerBackendIdentityV1.FreebsdJail)).to_equal("freebsd")
+        expect(container_backend_admit_effects_v1(CONTAINER_BACKEND_FREEBSD_JAIL_V1).unwrap_err()).to_equal(CONTAINER_BACKEND_UNQUALIFIED_FREEBSD_JAIL_V1)
+        expect(container_backend_admit_effects_v1(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1).unwrap_err()).to_equal(CONTAINER_BACKEND_UNQUALIFIED_SIMPLE_PURE_V1)
+        expect(container_backend_admit_owner_v1(CONTAINER_BACKEND_FREEBSD_JAIL_V1).is_ok()).to_equal(true)
+        expect(container_backend_admit_owner_v1(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1).is_ok()).to_equal(true)
+
+        step("Verify Pure requires typed open and FreeBSD observe/open fail closed on non-FreeBSD hosts")
+        val pure_scope = _freebsd_scope("boot-1", "11111111-2222-3333-4444-555555555555")
+        val pin = "a".repeat(64)
+        expect(simple_container_open_v2(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1, "policy", "/tmp/state", pure_scope, pin, 5000).unwrap_err())
+            .to_equal("container-api-pure-typed-open-required")
+        expect(simple_container_observe_v2(CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1, "policy").unwrap_err())
+            .to_equal("container-api-pure-observation-requires-owner")
+        val policy_bytes = freebsd_jail_policy_encode_v2(FreebsdJailPolicyV2(
+            oci_runtime: FREEBSD_OCI_RUNTIME_DEFAULT_V1, state_dir: "/var/db/containers",
+            default_timeout_ms: 5000, rctl_enabled: false)).unwrap()
+        expect(freebsd_container_observe_host_v2(policy_bytes).is_err()).to_equal(true)
+        expect(simple_container_open_freebsd_v2(policy_bytes, "/tmp/state", pure_scope, pin, 5000).is_err()).to_equal(true)
+
+    it "dispatches SimpleContainerOwnerV2.Freebsd cleanly through api_v2 projection, optional stats/logs, and close":
+        step("Construct a deterministic FreebsdSimpleContainerAdapterV2 fixture wrapped in SimpleContainerOwnerV2.Freebsd")
+        val policy_bytes = freebsd_jail_policy_encode_v2(FreebsdJailPolicyV2(
+            oci_runtime: FREEBSD_OCI_RUNTIME_DEFAULT_V1, state_dir: "/var/db/containers",
+            default_timeout_ms: 5000, rctl_enabled: false)).unwrap()
+        val observed = freebsd_container_observation_from_fields_v2(policy_bytes,
+            "11111111-2222-3333-4444-555555555555",
+            "{ sec = 1710000000, usec = 123456 } Sat Mar  9 16:00:00 2024",
+            "amd64").unwrap()
+        val scope = _freebsd_scope(observed.native_boot_id, observed.native_machine_id)
+        val provider = FreebsdJailRuntimeProviderV1.new("freebsd", FREEBSD_OCI_RUNTIME_DEFAULT_V1,
+            "/var/db/containers", observed.native_boot_id, 1, false, 5000)
+        val adapter = FreebsdSimpleContainerAdapterV2.scripted_fixture_v2(
+            policy_bytes, "/var/db/containers/state", scope, observed, provider, 5000).unwrap()
+        val owner = SimpleContainerOwnerV2.Freebsd(scope, adapter)
+        expect(simple_container_backend_v2(owner)).to_equal(CONTAINER_BACKEND_FREEBSD_JAIL_V1)
+        expect(simple_container_scope_v2(owner).boot_id).to_equal(observed.native_boot_id)
+        expect(simple_container_observation_v2(owner).execution_os).to_equal("freebsd")
+
+        step("Verify api_v2 project, action_project, optional stats/logs refusals, and clean close")
+        val wire_req = FreebsdJailRequestV2(pod_uid: "fbsd-pod-1", attempt: 1, operation_id: "fbsd-op-1",
+            jail_name: "jail-fbsd-1", image_ref: "local/freebsd-base:14",
+            argv: ["/bin/echo", "hello"], working_directory: "/work",
+            memory_bytes: 67108864, cpu_millis: 500, max_procs: 32, timeout_ms: 5000)
+        val req_bytes = freebsd_jail_request_encode_v2(wire_req).unwrap()
+        val req = ContainerExecutionRequestV2(
+            plan: ContainerExecutionPlanV2(backend: CONTAINER_BACKEND_FREEBSD_JAIL_V1,
+                workload_uid: "fbsd-pod-1", attempt: 1, operation_id: "fbsd-op-1",
+                request_digest: freebsd_jail_request_digest_v2(req_bytes),
+                physical_host_id: scope.physical_host_id, service_scope_id: scope.service_scope_id,
+                boot_id: scope.boot_id, provider_generation: scope.provider_generation,
+                native_machine_id: scope.native_machine_id, continuity_mode: scope.continuity_mode,
+                continuity_id: scope.continuity_id),
+            request_bytes: req_bytes)
+        val proj = simple_container_project_v2(owner, req).unwrap()
+        expect(proj.workload_uid).to_equal("fbsd-pod-1")
+        expect(proj.memory_bytes).to_equal(67108864)
+        val act_proj = simple_container_action_project_v2(owner, req).unwrap()
+        expect(act_proj.argv).to_equal(["/bin/echo", "hello"])
+        expect(act_proj.working_directory).to_equal("/work")
+        val stats = simple_container_stats_observe_v1(owner, req)
+        expect(stats.error).to_equal("optional-capability-unavailable:stats:freebsd-jail")
+        val logs = simple_container_logs_capture_v1(stats.owner, req)
+        expect(logs.error).to_equal("optional-capability-unavailable:logs-capture:freebsd-jail")
+        val closed = simple_container_close_v2(logs.owner)
+        expect(closed.closed).to_equal(true)
+        expect(closed.error).to_equal("")

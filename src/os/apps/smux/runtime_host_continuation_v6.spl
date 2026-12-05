@@ -38,7 +38,7 @@ use os.apps.smux.runtime_agent_pane_v1.{smux_agent_pane_claim_gate_v1, smux_agen
     smux_agent_pane_write_done_v1,
     smux_agent_pane_registry_match_v1, smux_agent_pane_attach_supersedes_v1}
 use std.common.contracts.container.primary_attach_v1.HostAgentPaneBindingV4
-use os.apps.smux.api.{smux_list_panes, smux_list_sessions, smux_owner_snapshot, smux_configuration_revision,
+use os.apps.smux.api.{smux_list_panes, smux_list_sessions, smux_kill_session, smux_owner_snapshot, smux_configuration_revision,
     smux_window_closing}
 use os.apps.smux.runtime_binding_target_create_v3.smux_runtime_target_create_v3
 use os.apps.smux.runtime_binding_target_v3.{smux_runtime_target_v3, smux_runtime_target_decode_v3}
@@ -215,9 +215,17 @@ fn retain_agent_attach_state_v6(original: SmuxHostContinuationV6, request: HostS
         state.remote_agent_pane = None
         state.agent_pane_lease = None
         state.agent_pane_revoked = true
-    # The run that owned the pane target has ended; the next run may allocate its own.
+    # The run that owned the pane target has ended; kill its allocated smux session
+    # so detach/cancel never leaks `agent-pane-<digest>` slots, then clear state.
     if (request.action == "host-agent-detach" or request.action == "host-agent-cancel") and exit_code == 0 and
             state.agent_pane_target_intent != "" and state.agent_pane_target_operation_id == request.operation_id:
+        if val target = state.agent_pane_target:
+            if target.session_id != "":
+                val _killed = smux_kill_session(target.session_id)
+        else:
+            for session in smux_list_sessions():
+                if session.name == state.agent_pane_target_intent:
+                    val _killed = smux_kill_session(session.id)
         state.agent_pane_target_intent = ""
         state.agent_pane_target_operation_id = ""
         state.agent_pane_target = None

@@ -1,0 +1,480 @@
+#![allow(primitive_api)] # FreeBSD 14 x86_64 ABI constants and struct-size definitions
+# FreeBSD x86_64 containment syscall/libc constants and ABI helpers.
+#
+# Constants verified directly against the FreeBSD 14 x86_64 cross-toolchain headers:
+#   - sys/procctl.h   (PROC_REAP_*, PROC_PDEATHSIG_CTL, PROC_NO_NEW_PRIVS_*, struct procctl_reaper_*)
+#   - sys/rctl.h      (RCTL_SUBJECT_TYPE_*, rctl_* syscall ABI)
+#   - sys/jail.h      (JAIL_API_VERSION, JAIL_CREATE/UPDATE/ATTACH/DYING, PRISON_STATE_*)
+#   - sys/capsicum.h  (CAP_READ, CAP_WRITE, CAP_LOOKUP, CAP_FCHDIR, CAP_FEXECVE)
+#   - sys/resource.h  (RLIMIT_AS == RLIMIT_VMEM == 10, RLIMIT_NPROC == 7, struct rlimit)
+#   - sys/stat.h      (UF_IMMUTABLE, SF_IMMUTABLE, S_IRWXU/G/O, struct stat 224 bytes on amd64)
+#   - sys/wait.h      (idtype_t: P_PID == 0, P_PGID == 2, P_ALL == 7, P_JAILID == 12)
+#   - sys/signal.h    (SIGHUP, SIGINT, SIGKILL, SIGTERM)
+#   - sys/syscall.h   (SYS_procctl, SYS_jail_*, SYS_rctl_*, SYS_cap_*, SYS_setrlimit, SYS_chflags*)
+#
+# All parsers and argv/rule builders in this module are pure and testable off-FreeBSD.
+
+# ---- FreeBSD x86_64 ABI width & struct layout constants ----
+pub const FREEBSD_X86_64_POINTER_BYTES: i64 = 8
+pub const FREEBSD_X86_64_PID_T_BYTES: i64 = 4
+pub const FREEBSD_X86_64_ID_T_BYTES: i64 = 8
+pub const FREEBSD_X86_64_RLIM_T_BYTES: i64 = 8
+
+# struct rlimit { rlim_t rlim_cur; rlim_t rlim_max; } (sys/resource.h)
+pub const FREEBSD_X86_64_RLIMIT_SIZE: i64 = 16
+pub const FREEBSD_X86_64_RLIMIT_CUR_OFFSET: i64 = 0
+pub const FREEBSD_X86_64_RLIMIT_MAX_OFFSET: i64 = 8
+
+# struct procctl_reaper_status (sys/procctl.h): 5 x 4-byte + 15 x 4-byte pad = 80 bytes
+pub const FREEBSD_X86_64_REAPER_STATUS_SIZE: i64 = 80
+pub const FREEBSD_X86_64_REAPER_STATUS_FLAGS_OFFSET: i64 = 0
+pub const FREEBSD_X86_64_REAPER_STATUS_CHILDREN_OFFSET: i64 = 4
+pub const FREEBSD_X86_64_REAPER_STATUS_DESCENDANTS_OFFSET: i64 = 8
+pub const FREEBSD_X86_64_REAPER_STATUS_REAPER_OFFSET: i64 = 12
+pub const FREEBSD_X86_64_REAPER_STATUS_PID_OFFSET: i64 = 16
+
+# struct procctl_reaper_kill (sys/procctl.h): 5 x 4-byte + 15 x 4-byte pad = 80 bytes
+pub const FREEBSD_X86_64_REAPER_KILL_SIZE: i64 = 80
+pub const FREEBSD_X86_64_REAPER_KILL_SIG_OFFSET: i64 = 0
+pub const FREEBSD_X86_64_REAPER_KILL_FLAGS_OFFSET: i64 = 4
+pub const FREEBSD_X86_64_REAPER_KILL_SUBTREE_OFFSET: i64 = 8
+pub const FREEBSD_X86_64_REAPER_KILL_KILLED_OFFSET: i64 = 12
+pub const FREEBSD_X86_64_REAPER_KILL_FPID_OFFSET: i64 = 16
+
+# struct procctl_reaper_pidinfo (72 bytes) & struct procctl_reaper_pids (72 bytes)
+pub const FREEBSD_X86_64_REAPER_PIDINFO_SIZE: i64 = 72
+pub const FREEBSD_X86_64_REAPER_PIDS_SIZE: i64 = 72
+
+# struct jail (sys/jail.h) on LP64 x86_64 = 56 bytes
+pub const FREEBSD_X86_64_JAIL_STRUCT_SIZE: i64 = 56
+
+# struct stat (sys/stat.h, 64-bit ino_t/dev_t/nlink_t FreeBSD 12+) on x86_64 = 224 bytes
+pub const FREEBSD_X86_64_STAT_SIZE: i64 = 224
+pub const FREEBSD_X86_64_STAT_DEV_OFFSET: i64 = 0
+pub const FREEBSD_X86_64_STAT_INO_OFFSET: i64 = 8
+pub const FREEBSD_X86_64_STAT_MODE_OFFSET: i64 = 24
+pub const FREEBSD_X86_64_STAT_UID_OFFSET: i64 = 28
+pub const FREEBSD_X86_64_STAT_GID_OFFSET: i64 = 32
+pub const FREEBSD_X86_64_STAT_FLAGS_OFFSET: i64 = 132
+
+# ---- sys/procctl.h ----
+pub const PROC_SPROTECT: i64 = 1
+pub const PROC_REAP_ACQUIRE: i64 = 2
+pub const PROC_REAP_RELEASE: i64 = 3
+pub const PROC_REAP_STATUS: i64 = 4
+pub const PROC_REAP_GETPIDS: i64 = 5
+pub const PROC_REAP_KILL: i64 = 6
+pub const PROC_TRACE_CTL: i64 = 7
+pub const PROC_PDEATHSIG_CTL: i64 = 11
+pub const PROC_PDEATHSIG_STATUS: i64 = 12
+pub const PROC_NO_NEW_PRIVS_CTL: i64 = 19
+pub const PROC_NO_NEW_PRIVS_STATUS: i64 = 20
+pub const PROC_NO_NEW_PRIVS_ENABLE: i64 = 1
+
+pub const REAPER_STATUS_OWNED: i64 = 1
+pub const REAPER_STATUS_REALINIT: i64 = 2
+pub const REAPER_KILL_CHILDREN: i64 = 1
+pub const REAPER_KILL_SUBTREE: i64 = 2
+pub const REAPER_PIDINFO_VALID: i64 = 1
+pub const REAPER_PIDINFO_CHILD: i64 = 2
+pub const REAPER_PIDINFO_REAPER: i64 = 4
+pub const REAPER_PIDINFO_ZOMBIE: i64 = 8
+
+# ---- sys/wait.h idtype_t ----
+pub const P_PID: i64 = 0
+pub const P_PPID: i64 = 1
+pub const P_PGID: i64 = 2
+pub const P_SID: i64 = 3
+pub const P_UID: i64 = 5
+pub const P_GID: i64 = 6
+pub const P_ALL: i64 = 7
+pub const P_JAILID: i64 = 12
+
+# ---- sys/resource.h (FreeBSD RLIMIT_AS == RLIMIT_VMEM == 10, distinct from Linux 9) ----
+pub const RLIMIT_CPU: i64 = 0
+pub const RLIMIT_FSIZE: i64 = 1
+pub const RLIMIT_DATA: i64 = 2
+pub const RLIMIT_STACK: i64 = 3
+pub const RLIMIT_CORE: i64 = 4
+pub const RLIMIT_RSS: i64 = 5
+pub const RLIMIT_MEMLOCK: i64 = 6
+pub const RLIMIT_NPROC: i64 = 7
+pub const RLIMIT_NOFILE: i64 = 8
+pub const RLIMIT_SBSIZE: i64 = 9
+pub const RLIMIT_VMEM: i64 = 10
+pub const RLIMIT_AS: i64 = 10
+pub const RLIMIT_NPTS: i64 = 11
+pub const RLIMIT_SWAP: i64 = 12
+pub const RLIM_NLIMITS: i64 = 16
+
+# ---- sys/stat.h file flags and permission bits ----
+pub const UF_SETTABLE: i64 = 0x0000ffff
+pub const UF_NODUMP: i64 = 0x00000001
+pub const UF_IMMUTABLE: i64 = 0x00000002
+pub const UF_APPEND: i64 = 0x00000004
+pub const UF_OPAQUE: i64 = 0x00000008
+pub const UF_NOUNLINK: i64 = 0x00000010
+
+pub const SF_SETTABLE: i64 = 0xffff0000
+pub const SF_ARCHIVED: i64 = 0x00010000
+pub const SF_IMMUTABLE: i64 = 0x00020000
+pub const SF_APPEND: i64 = 0x00040000
+pub const SF_NOUNLINK: i64 = 0x00100000
+
+pub const S_IRWXU: i64 = 448      # 0700
+pub const S_IRWXG: i64 = 56       # 0070
+pub const S_IRWXO: i64 = 7        # 0007
+pub const S_IWUSR: i64 = 128      # 0200
+pub const S_IWGRP: i64 = 16       # 0020
+pub const S_IWOTH: i64 = 2        # 0002
+pub const S_ISVTX: i64 = 512      # 01000
+
+# ---- sys/jail.h ----
+pub const JAIL_API_VERSION: i64 = 2
+pub const JAIL_CREATE: i64 = 0x01
+pub const JAIL_UPDATE: i64 = 0x02
+pub const JAIL_ATTACH: i64 = 0x04
+pub const JAIL_DYING: i64 = 0x08
+pub const JAIL_SYS_DISABLE: i64 = 0
+pub const JAIL_SYS_NEW: i64 = 1
+pub const JAIL_SYS_INHERIT: i64 = 2
+pub const PRISON_STATE_INVALID: i64 = 0
+pub const PRISON_STATE_ALIVE: i64 = 1
+pub const PRISON_STATE_DYING: i64 = 2
+
+# ---- sys/rctl.h ----
+pub const RCTL_SUBJECT_TYPE_PROCESS: i64 = 0
+pub const RCTL_SUBJECT_TYPE_USER: i64 = 1
+pub const RCTL_SUBJECT_TYPE_LOGINCLASS: i64 = 3
+pub const RCTL_SUBJECT_TYPE_JAIL: i64 = 4
+
+# ---- sys/capsicum.h (CAPRIGHT(0, bit) = (1 << 57) | bit) ----
+pub const CAP_RIGHT_INDEX0_BASE: i64 = 144115188075855872   # 1 << 57
+pub const CAP_READ: i64 = 144115188075855873                # CAPRIGHT(0, 0x0001)
+pub const CAP_WRITE: i64 = 144115188075855874               # CAPRIGHT(0, 0x0002)
+pub const CAP_FEXECVE: i64 = 144115188075856000             # CAPRIGHT(0, 0x0080)
+pub const CAP_LOOKUP: i64 = 144115188075856896              # CAPRIGHT(0, 0x0400)
+pub const CAP_FCHDIR: i64 = 144115188075857920              # CAPRIGHT(0, 0x0800)
+
+# ---- sys/signal.h ----
+pub const FREEBSD_SIGHUP: i64 = 1
+pub const FREEBSD_SIGINT: i64 = 2
+pub const FREEBSD_SIGKILL: i64 = 9
+pub const FREEBSD_SIGTERM: i64 = 15
+
+# ---- sys/syscall.h (FreeBSD x86_64 syscall numbers) ----
+pub const SYS_chflags: i64 = 34
+pub const SYS_setrlimit: i64 = 195
+pub const SYS_jail: i64 = 338
+pub const SYS_lchflags: i64 = 391
+pub const SYS_jail_attach: i64 = 436
+pub const SYS_jail_get: i64 = 506
+pub const SYS_jail_set: i64 = 507
+pub const SYS_jail_remove: i64 = 508
+pub const SYS_cap_enter: i64 = 516
+pub const SYS_cap_getmode: i64 = 517
+pub const SYS_rctl_get_racct: i64 = 525
+pub const SYS_rctl_get_rules: i64 = 526
+pub const SYS_rctl_get_limits: i64 = 527
+pub const SYS_rctl_add_rule: i64 = 528
+pub const SYS_rctl_remove_rule: i64 = 529
+pub const SYS_chflagsat: i64 = 540
+pub const SYS_procctl: i64 = 544
+pub const SYS_fstatat: i64 = 552
+
+# ---- Native libc entry points (FreeBSD hosts only) ----
+@when(os="freebsd"):
+@unsafe(reason: "FreeBSD libc procctl(2) for reaper acquisition and subtree kill", capabilities: [ffi, raw_ptr])
+extern fn procctl(idtype: i32, id: i64, cmd: i32, data: i64) -> i32
+@unsafe(reason: "FreeBSD libc cap_getmode(2) to query Capsicum capability mode", capabilities: [ffi, raw_ptr])
+extern fn cap_getmode(modep: i64) -> i32
+@end
+
+pub fn freebsd_abi_is_64bit_v1() -> bool:
+    @when(arch="x86_64"):
+    true
+    @else:
+    @when(arch="aarch64"):
+    true
+    @else:
+    @when(arch="riscv64"):
+    true
+    @else:
+    false
+    @end
+    @end
+    @end
+
+# Acquire subreaper status on the calling FreeBSD process via procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL).
+# Returns 0 on success, -1 off-FreeBSD or on syscall failure.
+pub fn freebsd_procctl_reap_acquire_self_v1() -> i64:
+    @when(os="freebsd"):
+    unsafe(capabilities: [ffi, raw_ptr]):
+        return procctl(P_PID as i32, 0, PROC_REAP_ACQUIRE as i32, 0) as i64
+    @else:
+    -1
+    @end
+
+# ---- Parsed native tool records ----
+
+pub struct FreebsdStatInfoV1:
+    mode: i64
+    flags: i64
+    is_symlink: bool
+    is_dir: bool
+
+pub struct FreebsdRctlMetricsV1:
+    cputime_sec: i64
+    datasize_bytes: i64
+    memoryuse_bytes: i64
+    vmemoryuse_bytes: i64
+    maxproc: i64
+    pcpu: i64
+    readbps: i64
+    writebps: i64
+    readiops: i64
+    writeiops: i64
+    swapuse_bytes: i64
+
+pub fn freebsd_rctl_metrics_empty_v1() -> FreebsdRctlMetricsV1:
+    FreebsdRctlMetricsV1(cputime_sec: 0, datasize_bytes: 0, memoryuse_bytes: 0,
+        vmemoryuse_bytes: 0, maxproc: 0, pcpu: 0, readbps: 0, writebps: 0,
+        readiops: 0, writeiops: 0, swapuse_bytes: 0)
+
+# ---- Pure validation & rule/argv helpers ----
+
+pub fn freebsd_scope_valid_v1(scope: text) -> bool:
+    if scope.byte_len() < 1 or scope.byte_len() > 64:
+        return false
+    for byte in scope.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 122) or byte == 45):
+            return false
+    true
+
+pub fn freebsd_jail_token_valid_v1(name: text) -> bool:
+    if name.byte_len() < 1 or name.byte_len() > 64:
+        return false
+    for byte in name.bytes():
+        if not ((byte >= 48 and byte <= 57) or (byte >= 65 and byte <= 90) or
+                (byte >= 97 and byte <= 122) or byte == 45 or byte == 95 or byte == 46):
+            return false
+    true
+
+pub fn freebsd_path_safe_v1(path: text) -> bool:
+    if path == "" or path.byte_len() > 4096:
+        return false
+    if path.contains("\0") or path.contains("\n") or path.contains("\r"):
+        return false
+    true
+
+fn _rctl_subject_valid_v1(subject_kind: text, subject_id: text) -> Result<text, text>:
+    if subject_kind != "jail" and subject_kind != "process" and
+            subject_kind != "user" and subject_kind != "loginclass":
+        return Err("freebsd-rctl-subject-kind-invalid")
+    if not freebsd_jail_token_valid_v1(subject_id):
+        return Err("freebsd-rctl-subject-id-invalid")
+    Ok(subject_kind + ":" + subject_id)
+
+pub fn freebsd_rctl_rule_memory_v1(subject_kind: text, subject_id: text, bytes: i64) -> Result<text, text>:
+    val subject = _rctl_subject_valid_v1(subject_kind, subject_id)?
+    if bytes <= 0:
+        return Err("freebsd-rctl-amount-invalid")
+    Ok(subject + ":memoryuse:deny=" + bytes.to_text())
+
+pub fn freebsd_rctl_rule_vmemory_v1(subject_kind: text, subject_id: text, bytes: i64) -> Result<text, text>:
+    val subject = _rctl_subject_valid_v1(subject_kind, subject_id)?
+    if bytes <= 0:
+        return Err("freebsd-rctl-amount-invalid")
+    Ok(subject + ":vmemoryuse:deny=" + bytes.to_text())
+
+pub fn freebsd_rctl_rule_maxproc_v1(subject_kind: text, subject_id: text, count: i64) -> Result<text, text>:
+    val subject = _rctl_subject_valid_v1(subject_kind, subject_id)?
+    if count <= 0:
+        return Err("freebsd-rctl-amount-invalid")
+    Ok(subject + ":maxproc:deny=" + count.to_text())
+
+# Converts SOSIX cpu_rate (1..10000 in 1/100 percent) to rctl pcpu percent (1..100).
+pub fn freebsd_rctl_rule_pcpu_v1(subject_kind: text, subject_id: text, cpu_rate_hundredths: i64) -> Result<text, text>:
+    val subject = _rctl_subject_valid_v1(subject_kind, subject_id)?
+    if cpu_rate_hundredths <= 0 or cpu_rate_hundredths > 10000:
+        return Err("freebsd-rctl-cpu-rate-invalid")
+    var pct = (cpu_rate_hundredths + 99) / 100
+    if pct > 100:
+        pct = 100
+    Ok(subject + ":pcpu:throttle=" + pct.to_text())
+
+pub fn freebsd_jail_create_argv_v1(jail_name: text, root_path: text, network_none: bool) -> [text]:
+    var args: [text] = ["-c", "name=" + jail_name, "path=" + root_path, "persist"]
+    if network_none:
+        args.push("ip4=disable")
+        args.push("ip6=disable")
+    args
+
+pub fn freebsd_jail_exec_argv_v1(jail_name: text, program: text, args: [text]) -> [text]:
+    var out: [text] = [jail_name, program]
+    for arg in args:
+        out.push(arg)
+    out
+
+pub fn freebsd_jail_remove_argv_v1(jail_name: text) -> [text]:
+    ["-r", jail_name]
+
+pub fn freebsd_rctl_add_argv_v1(rule: text) -> [text]:
+    ["-a", rule]
+
+pub fn freebsd_rctl_usage_argv_v1(subject: text) -> [text]:
+    ["-u", subject]
+
+pub fn freebsd_rctl_remove_argv_v1(subject: text) -> [text]:
+    ["-r", subject]
+
+# -h operates on the entry itself without following symlinks.
+pub fn freebsd_chflags_argv_v1(flag: text, path: text) -> [text]:
+    ["-h", flag, path]
+
+# FreeBSD stat(1) uses lstat(2) by default (no -L), returning "<dev>:<ino>".
+pub fn freebsd_stat_dev_ino_argv_v1(path: text) -> [text]:
+    ["-f", "%d:%i", path]
+
+# FreeBSD stat(1) returning "<octal_mode>:<hex_flags>:<type_char>" without following symlinks.
+pub fn freebsd_stat_mode_flags_argv_v1(path: text) -> [text]:
+    ["-f", "%Mp%Lp:%Of:%T", path]
+
+fn _parse_nonneg_decimal_v1(raw: text) -> Result<i64, text>:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Err("freebsd-parse-empty-number")
+    var acc: i64 = 0
+    for byte in trimmed.bytes():
+        val digit = (byte as i64) - 48
+        if digit < 0 or digit > 9:
+            return Err("freebsd-parse-invalid-decimal")
+        acc = acc * 10 + digit
+    Ok(acc)
+
+fn _parse_nonneg_octal_v1(raw: text) -> Result<i64, text>:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Err("freebsd-parse-empty-octal")
+    var acc: i64 = 0
+    for byte in trimmed.bytes():
+        val digit = (byte as i64) - 48
+        if digit < 0 or digit > 7:
+            return Err("freebsd-parse-invalid-octal")
+        acc = acc * 8 + digit
+    Ok(acc)
+
+fn _parse_nonneg_hex_v1(raw: text) -> Result<i64, text>:
+    var trimmed = raw.trim().lower()
+    if trimmed.starts_with("0x"):
+        trimmed = trimmed.substring(2, trimmed.byte_len())
+    if trimmed == "":
+        return Err("freebsd-parse-empty-hex")
+    var acc: i64 = 0
+    for byte in trimmed.bytes():
+        val code = byte as i64
+        var nibble: i64 = -1
+        if code >= 48 and code <= 57:
+            nibble = code - 48
+        elif code >= 97 and code <= 102:
+            nibble = code - 87
+        else:
+            return Err("freebsd-parse-invalid-hex")
+        acc = acc * 16 + nibble
+    Ok(acc)
+
+pub fn freebsd_parse_stat_dev_ino_v1(raw: text) -> Result<(i64, i64), text>:
+    val trimmed = raw.trim()
+    val parts = trimmed.split(":")
+    if parts.len() != 2:
+        return Err("freebsd-stat-dev-ino-format")
+    val dev = _parse_nonneg_decimal_v1(parts[0])?
+    val ino = _parse_nonneg_decimal_v1(parts[1])?
+    Ok((dev, ino))
+
+pub fn freebsd_parse_stat_mode_flags_v1(raw: text) -> Result<FreebsdStatInfoV1, text>:
+    val trimmed = raw.trim()
+    val parts = trimmed.split(":")
+    if parts.len() < 2 or parts.len() > 3:
+        return Err("freebsd-stat-mode-flags-format")
+    val mode = _parse_nonneg_octal_v1(parts[0])?
+    val flags = _parse_nonneg_hex_v1(parts[1])?
+    val kind = if parts.len() == 3: parts[2] else: ""
+    Ok(FreebsdStatInfoV1(mode: mode, flags: flags, is_symlink: kind == "@", is_dir: kind == "/"))
+
+pub fn freebsd_mode_is_world_writable_v1(mode: i64) -> bool:
+    (mode & S_IWOTH) != 0
+
+pub fn freebsd_mode_is_group_writable_v1(mode: i64) -> bool:
+    (mode & S_IWGRP) != 0
+
+pub fn freebsd_mode_has_any_write_v1(mode: i64) -> bool:
+    (mode & (S_IWUSR | S_IWGRP | S_IWOTH)) != 0
+
+pub fn freebsd_flags_has_immutable_v1(flags: i64) -> bool:
+    (flags & (UF_IMMUTABLE | SF_IMMUTABLE)) != 0
+
+pub fn freebsd_parse_rctl_metrics_v1(raw: text) -> FreebsdRctlMetricsV1:
+    var metrics = freebsd_rctl_metrics_empty_v1()
+    for line in raw.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "":
+            continue
+        val parts = trimmed.split("=")
+        if parts.len() != 2:
+            continue
+        val key = parts[0].trim()
+        val parsed = _parse_nonneg_decimal_v1(parts[1])
+        if parsed.is_err():
+            continue
+        val amount = parsed.unwrap()
+        if key == "cputime": metrics.cputime_sec = amount
+        elif key == "datasize": metrics.datasize_bytes = amount
+        elif key == "memoryuse": metrics.memoryuse_bytes = amount
+        elif key == "vmemoryuse": metrics.vmemoryuse_bytes = amount
+        elif key == "maxproc": metrics.maxproc = amount
+        elif key == "pcpu": metrics.pcpu = amount
+        elif key == "readbps": metrics.readbps = amount
+        elif key == "writebps": metrics.writebps = amount
+        elif key == "readiops": metrics.readiops = amount
+        elif key == "writeiops": metrics.writeiops = amount
+        elif key == "swapuse": metrics.swapuse_bytes = amount
+    metrics
+
+export FREEBSD_X86_64_POINTER_BYTES, FREEBSD_X86_64_PID_T_BYTES, FREEBSD_X86_64_ID_T_BYTES, FREEBSD_X86_64_RLIM_T_BYTES
+export FREEBSD_X86_64_RLIMIT_SIZE, FREEBSD_X86_64_RLIMIT_CUR_OFFSET, FREEBSD_X86_64_RLIMIT_MAX_OFFSET
+export FREEBSD_X86_64_REAPER_STATUS_SIZE, FREEBSD_X86_64_REAPER_STATUS_FLAGS_OFFSET, FREEBSD_X86_64_REAPER_STATUS_CHILDREN_OFFSET
+export FREEBSD_X86_64_REAPER_STATUS_DESCENDANTS_OFFSET, FREEBSD_X86_64_REAPER_STATUS_REAPER_OFFSET, FREEBSD_X86_64_REAPER_STATUS_PID_OFFSET
+export FREEBSD_X86_64_REAPER_KILL_SIZE, FREEBSD_X86_64_REAPER_KILL_SIG_OFFSET, FREEBSD_X86_64_REAPER_KILL_FLAGS_OFFSET
+export FREEBSD_X86_64_REAPER_KILL_SUBTREE_OFFSET, FREEBSD_X86_64_REAPER_KILL_KILLED_OFFSET, FREEBSD_X86_64_REAPER_KILL_FPID_OFFSET
+export FREEBSD_X86_64_REAPER_PIDINFO_SIZE, FREEBSD_X86_64_REAPER_PIDS_SIZE, FREEBSD_X86_64_JAIL_STRUCT_SIZE
+export FREEBSD_X86_64_STAT_SIZE, FREEBSD_X86_64_STAT_DEV_OFFSET, FREEBSD_X86_64_STAT_INO_OFFSET
+export FREEBSD_X86_64_STAT_MODE_OFFSET, FREEBSD_X86_64_STAT_UID_OFFSET, FREEBSD_X86_64_STAT_GID_OFFSET, FREEBSD_X86_64_STAT_FLAGS_OFFSET
+export PROC_SPROTECT, PROC_REAP_ACQUIRE, PROC_REAP_RELEASE, PROC_REAP_STATUS, PROC_REAP_GETPIDS, PROC_REAP_KILL
+export PROC_TRACE_CTL, PROC_PDEATHSIG_CTL, PROC_PDEATHSIG_STATUS, PROC_NO_NEW_PRIVS_CTL, PROC_NO_NEW_PRIVS_STATUS, PROC_NO_NEW_PRIVS_ENABLE
+export REAPER_STATUS_OWNED, REAPER_STATUS_REALINIT, REAPER_KILL_CHILDREN, REAPER_KILL_SUBTREE
+export REAPER_PIDINFO_VALID, REAPER_PIDINFO_CHILD, REAPER_PIDINFO_REAPER, REAPER_PIDINFO_ZOMBIE
+export P_PID, P_PPID, P_PGID, P_SID, P_UID, P_GID, P_ALL, P_JAILID
+export RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_STACK, RLIMIT_CORE, RLIMIT_RSS, RLIMIT_MEMLOCK
+export RLIMIT_NPROC, RLIMIT_NOFILE, RLIMIT_SBSIZE, RLIMIT_VMEM, RLIMIT_AS, RLIMIT_NPTS, RLIMIT_SWAP, RLIM_NLIMITS
+export UF_SETTABLE, UF_NODUMP, UF_IMMUTABLE, UF_APPEND, UF_OPAQUE, UF_NOUNLINK
+export SF_SETTABLE, SF_ARCHIVED, SF_IMMUTABLE, SF_APPEND, SF_NOUNLINK
+export S_IRWXU, S_IRWXG, S_IRWXO, S_IWUSR, S_IWGRP, S_IWOTH, S_ISVTX
+export JAIL_API_VERSION, JAIL_CREATE, JAIL_UPDATE, JAIL_ATTACH, JAIL_DYING, JAIL_SYS_DISABLE, JAIL_SYS_NEW, JAIL_SYS_INHERIT
+export PRISON_STATE_INVALID, PRISON_STATE_ALIVE, PRISON_STATE_DYING
+export RCTL_SUBJECT_TYPE_PROCESS, RCTL_SUBJECT_TYPE_USER, RCTL_SUBJECT_TYPE_LOGINCLASS, RCTL_SUBJECT_TYPE_JAIL
+export CAP_RIGHT_INDEX0_BASE, CAP_READ, CAP_WRITE, CAP_FEXECVE, CAP_LOOKUP, CAP_FCHDIR
+export FREEBSD_SIGHUP, FREEBSD_SIGINT, FREEBSD_SIGKILL, FREEBSD_SIGTERM
+export SYS_chflags, SYS_setrlimit, SYS_jail, SYS_lchflags, SYS_jail_attach, SYS_jail_get, SYS_jail_set, SYS_jail_remove
+export SYS_cap_enter, SYS_cap_getmode, SYS_rctl_get_racct, SYS_rctl_get_rules, SYS_rctl_get_limits, SYS_rctl_add_rule, SYS_rctl_remove_rule
+export SYS_chflagsat, SYS_procctl, SYS_fstatat
+export FreebsdStatInfoV1, FreebsdRctlMetricsV1, freebsd_rctl_metrics_empty_v1
+export freebsd_abi_is_64bit_v1, freebsd_procctl_reap_acquire_self_v1
+export freebsd_scope_valid_v1, freebsd_jail_token_valid_v1, freebsd_path_safe_v1
+export freebsd_rctl_rule_memory_v1, freebsd_rctl_rule_vmemory_v1, freebsd_rctl_rule_maxproc_v1, freebsd_rctl_rule_pcpu_v1
+export freebsd_jail_create_argv_v1, freebsd_jail_exec_argv_v1, freebsd_jail_remove_argv_v1
+export freebsd_rctl_add_argv_v1, freebsd_rctl_usage_argv_v1, freebsd_rctl_remove_argv_v1
+export freebsd_chflags_argv_v1, freebsd_stat_dev_ino_argv_v1, freebsd_stat_mode_flags_argv_v1
+export freebsd_parse_stat_dev_ino_v1, freebsd_parse_stat_mode_flags_v1
+export freebsd_mode_is_world_writable_v1, freebsd_mode_is_group_writable_v1, freebsd_mode_has_any_write_v1, freebsd_flags_has_immutable_v1
+export freebsd_parse_rctl_metrics_v1

@@ -1,6 +1,6 @@
 # ShellApp REPL: run loop, prompt, remote I/O bridge, input polling, and execute dispatch
 use os.apps.shell.shell_app.*
-use os.apps.shell.shell_app.*
+use os.apps.shell.shell_parse.{shell_find_next_chain_op, shell_has_host_unsupported_op}
 # Shell Application — Interactive Command Shell
 #
 # Interactive shell with built-in commands, environment variables,
@@ -229,7 +229,8 @@ impl ShellApp:
                 self._report_done_jobs()
             else:
                 self.terminal.write_string("\n")
-            self._show_prompt()
+            if self.running:
+                self._show_prompt()
         self.running
 
     me _show_prompt():
@@ -248,8 +249,9 @@ impl ShellApp:
         dispatched directly; external commands go through the tool
         registry or spawn as child processes.
         """
-        # Handle && and || command chaining
-        if cmd.contains(" && ") or cmd.contains(" || "):
+        # Handle && and || command chaining (unquoted only)
+        val (chain_pos, _chain_op, _chain_len) = shell_find_next_chain_op(cmd)
+        if chain_pos >= 0:
             self._execute_chain(cmd)
             return
 
@@ -258,13 +260,7 @@ impl ShellApp:
         # dying; SIMPLE_PTY_SHELL=native gives a host shell for these.
         if self.hosted:
             val plain = self.parse_command(cmd)
-            var host_unsupported = has_pipeline(cmd)
-            for tok in plain:
-                if tok == "&" or tok == ">" or tok == ">>" or tok == "<" or tok == "2>" or tok == "2>&1":
-                    host_unsupported = true
-                elif tok.ends_with("&") or tok.starts_with(">") or tok.starts_with("<") or tok.starts_with("2>"):
-                    host_unsupported = true
-            if host_unsupported:
+            if shell_has_host_unsupported_op(cmd, plain):
                 self._write_error("shs: pipelines, redirections and & are not supported in hosted shs yet (SIMPLE_PTY_SHELL=native)")
                 self.last_exit_code = 2
                 return
@@ -319,7 +315,7 @@ impl ShellApp:
         # environment for every argument (the SimpleOS path is unchanged).
         var args: [text] = []
         for raw_arg in parsed.args:
-            val expand = self.hosted and raw_arg.contains("$")
+            val expand = self.hosted and (raw_arg.contains("$") or raw_arg.contains("`"))
             args.push(if expand: self._expand_vars(raw_arg) else: raw_arg)
         val background = parsed.background
 

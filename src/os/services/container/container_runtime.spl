@@ -170,5 +170,48 @@ impl ContainerRuntime:
         val accepted = self.note_exit_from_task(idx, pid, exited.exit_code)
         ContainerRuntimeExit(accepted: accepted, scheduler: live_scheduler, ipc: cleaned_ipc)
 
+    fn active_job_processes(self, idx: i64, scheduler: Scheduler) -> u64:
+        """Count live processes remaining in the bound container's job."""
+        if not self.is_live(idx):
+            return 0u64
+        val pid = self.runtime_pid_of(idx)
+        val task = scheduler.get_task(TaskId(id: pid as u64))
+        if task == nil:
+            return 0u64
+        val leader = task.unwrap()
+        val live = scheduler.live_job_member_ids(leader.security.job_id)
+        live.len() as u64
+
+    me cancel_in_scheduler(
+        idx: i64,
+        scheduler: Scheduler,
+        ipc: IpcManager,
+        exit_code: i32
+    ) -> ContainerRuntimeExit:
+        """Terminate the container leader and every live descendant in its job.
+
+        Implements `kill_all_descendants` via `scheduler.terminate_job`, tearing
+        down authority for every job member and reaping the container view so no
+        stale grants or lingering descendants survive cancellation.
+        """
+        if not self.is_live(idx):
+            return ContainerRuntimeExit(accepted: false, scheduler: scheduler, ipc: ipc)
+        val pid = self.runtime_pid_of(idx)
+        val task = scheduler.get_task(TaskId(id: pid as u64))
+        if task == nil:
+            return ContainerRuntimeExit(accepted: false, scheduler: scheduler, ipc: ipc)
+        val leader = task.unwrap()
+        var cleaned_ipc = teardown_exited_task_authority(leader.id, ipc)
+        var live_scheduler = scheduler
+        val members = live_scheduler.live_job_member_ids(leader.security.job_id)
+        for member in members:
+            val member_tcb = live_scheduler.get_task(member)
+            if member_tcb != nil:
+                cleaned_ipc = teardown_exited_task_authority(member, cleaned_ipc)
+        val _terminated = live_scheduler.terminate_job(leader.security.job_id, exit_code)
+        val accepted = self.note_exit_from_task(idx, pid, exit_code as i64)
+        val _reaped = self.reap_exits()
+        ContainerRuntimeExit(accepted: accepted, scheduler: live_scheduler, ipc: cleaned_ipc)
+
     me reap_exits() -> i64:
         self.world.sys_monitor()

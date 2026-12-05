@@ -15,11 +15,56 @@ use std.sosix.pty.{sosix_pty_shell_command_v1, sosix_pty_default_shell, SOSIX_PT
     SOSIX_PTY_SHELL_NATIVE}
 use std.sosix.environment.{sosix_env_set, sosix_env_remove}
 use std.sosix.time.{sosix_sleep_ms, sosix_time_now_monotonic_ms}
+use std.sys.pty_shell.{pty_shell_quote_arg_v1}
+use std.sffi.platform.{platform_name_raw}
 use app.io.cli_ops.{cli_current_exe_path}
-use std.nogc_sync_mut.sffi.env.{env_cwd_raw}
+use std.nogc_sync_mut.sffi.env.{env_get_unchecked, env_cwd_raw}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+
+fn _dir_of(path: text) -> text:
+    val bs = path.bytes()
+    var last: i64 = -1
+    var i: i64 = 0
+    while i < bs.len():
+        val b = bs[i] as i64
+        if b == 47 or b == 92:
+            last = i
+        i = i + 1
+    if last <= 0:
+        return ""
+    path.slice(0, last)
 
 fn _shs_launcher() -> text:
-    cli_current_exe_path() + " " + env_cwd_raw() + "/src/app/shs/main.spl"
+    val explicit = env_get_unchecked("SIMPLE_SHS_COMMAND") ?? ""
+    if explicit != "":
+        return explicit
+    val platform = platform_name_raw()
+    val shs_name = if platform.lower().contains("windows"): "shs.exe" else: "shs"
+    val exe = cli_current_exe_path()
+    val exe_dir = _dir_of(exe)
+    if exe_dir != "":
+        val beside = "{exe_dir}/{shs_name}"
+        if file_exists(beside):
+            return pty_shell_quote_arg_v1(beside, platform)
+    val cwd = env_cwd_raw()
+    val direct_bin = "{cwd}/bin/{shs_name}"
+    if file_exists(direct_bin):
+        return pty_shell_quote_arg_v1(direct_bin, platform)
+    val triples = [
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+        "aarch64-pc-windows-msvc",
+        "x86_64-unknown-freebsd"
+    ]
+    for triple in triples:
+        val rel_bin = "{cwd}/bin/release/{triple}/{shs_name}"
+        if file_exists(rel_bin):
+            return pty_shell_quote_arg_v1(rel_bin, platform)
+    val entry = "{cwd}/src/app/shs/main.spl"
+    pty_shell_quote_arg_v1(exe, platform) + " " + pty_shell_quote_arg_v1(entry, platform)
 
 fn _wait_for(session: text, window: text, pane: text, needle: text, budget_ms: i64) -> bool:
     val deadline = sosix_time_now_monotonic_ms() + budget_ms

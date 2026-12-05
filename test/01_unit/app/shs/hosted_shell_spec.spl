@@ -66,6 +66,90 @@ describe "slim hosted shs (HostedShell)":
         expect(shell.last_exit_code).to_equal(2)
         expect(shell.running).to_equal(true)
 
+    it "prevents quoted &&/|| recursion, quoted operator false positives, double expansion, and single-quote expansion":
+        var shell = HostedShell.hosted_on_host()
+        shell.interactive = false
+        val _banner = shell.take_remote_output()
+
+        step("quoted && and || execute as literal strings without recursion")
+        expect(_run(shell, "echo \"a && b\"")).to_equal("a && b\n")
+        expect(_run(shell, "echo 'a || b'")).to_equal("a || b\n")
+        expect(_run(shell, "true&&echo tight_and")).to_equal("tight_and\n")
+        expect(_run(shell, "false||echo tight_or")).to_equal("tight_or\n")
+
+        step("quoted >, <, & are treated as literal arguments, not unsupported operators")
+        expect(_run(shell, "echo \">\"")).to_equal(">\n")
+        expect(shell.last_exit_code).to_equal(0)
+        expect(_run(shell, "echo \"<tag>\"")).to_equal("<tag>\n")
+        expect(shell.last_exit_code).to_equal(0)
+        expect(_run(shell, "echo \"a&\"")).to_equal("a&\n")
+        expect(shell.last_exit_code).to_equal(0)
+
+        step("no double expansion in echo and single quotes stay literal")
+        val _exp = _run(shell, "export SHS_LITERAL_SUB='$(id)'")
+        expect(_run(shell, "echo $SHS_LITERAL_SUB")).to_equal("$(id)\n")
+        expect(_run(shell, "echo '$HOME'")).to_equal("$HOME\n")
+        expect(_run(shell, "echo '$(pwd)'")).to_equal("$(pwd)\n")
+
+        step("backtick command substitution expands cleanly")
+        expect(_run(shell, "echo `expr 3 + 4`")).to_equal("7\n")
+
+    it "supports interactive VAR=val, aliases, exit codes without trailing prompt, cat exact bytes, cd errors and cd -, set -o, and PATH which":
+        val dir = _fixture_dir()
+        val start_cwd = cwd_process()
+        var shell = HostedShell.hosted_on_host()
+        shell.interactive = false
+        val _banner = shell.take_remote_output()
+
+        step("interactive VAR=val, unset, and alias expansion")
+        val _a = _run(shell, "FOO=bar")
+        expect(_run(shell, "echo $FOO")).to_equal("bar\n")
+        val _u = _run(shell, "unset FOO")
+        expect(_run(shell, "echo [$FOO]")).to_equal("[]\n")
+        val _al = _run(shell, "alias greet='echo hello'")
+        expect(_run(shell, "greet world")).to_equal("hello world\n")
+
+        step("cat does not append an extra trailing newline")
+        expect(_run(shell, "cat build/hosted_shell_spec/sample.txt")).to_equal("hosted-shs-line\n")
+
+        step("cd validates errors and supports cd - with PWD/OLDPWD")
+        val _bad_cd = _run(shell, "cd /no/such/shs_dir_xyz")
+        expect(shell.last_exit_code).to_equal(1)
+        expect(shell.cwd).to_equal(start_cwd)
+        val _cd1 = _run(shell, "cd build/hosted_shell_spec")
+        expect(shell.cwd).to_equal(dir)
+        val cd_back_out = _run(shell, "cd -")
+        expect(cd_back_out).to_contain(start_cwd)
+        expect(shell.cwd).to_equal(start_cwd)
+
+        step("set -o parses option pairs cleanly without conflating nounset with errexit")
+        val _s1 = _run(shell, "set -o nounset")
+        expect(shell.exit_on_error).to_equal(false)
+        val _s2 = _run(shell, "set -o errexit")
+        expect(shell.exit_on_error).to_equal(true)
+        val _s3 = _run(shell, "set +o errexit")
+        expect(shell.exit_on_error).to_equal(false)
+
+        step("which searches builtins and PATH via host_runtime, and printf parses %d")
+        expect(_run(shell, "which echo")).to_equal("echo: shell built-in command\n")
+        expect(_run(shell, "which sh")).to_contain("/sh")
+        expect(shell.last_exit_code).to_equal(0)
+        expect(_run(shell, "printf \"%d %s\" 42 ok")).to_equal("42 ok")
+        expect(_run(shell, "printf \"%d\" notnum")).to_equal("0")
+        expect(_run(shell, "basename /a/b/file.txt .txt")).to_equal("file\n")
+        expect(_run(shell, "dirname /a/b/file.txt")).to_equal("/a/b\n")
+
+        step("exit N sets exit code and interactive mode emits no trailing prompt after exit")
+        var interactive_shell = HostedShell.hosted_on_host()
+        val _b2 = interactive_shell.take_remote_output()
+        val alive = interactive_shell.feed_remote_input("exit 7\n")
+        val exit_out = interactive_shell.take_remote_output()
+        expect(alive).to_equal(false)
+        expect(interactive_shell.running).to_equal(false)
+        expect(interactive_shell.last_exit_code).to_equal(7)
+        expect(exit_out).to_contain("logout")
+        expect(exit_out.contains("$ ")).to_equal(false)
+
     it "keeps hosted shs closure free of SimpleOS kernel, GUI, compositor, and window imports":
         val hosted_files = [
             "src/app/shs/main.spl",
