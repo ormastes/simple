@@ -1392,3 +1392,19 @@ these hard contracts (full detail: the `release` skill and
 - FreeBSD QEMU bootstrap: hours-scale timeouts, 4 GiB host headroom per run
   for a 10–14 GB overlay, guest logs under
   `.simple/storage/build/bootstrap/logs/`, QEMU_MEM takes a `G` suffix.
+
+## Carbon versioned library packs & incremental lib-rebuild / relink-only
+
+- **16 packed libraries (`config/build/carbon_lib_packs.sdn`):** Groups `src/lib/{common,nogc_*,gc_*}` (10 packs) and `src/compiler/*` (6 packs) into versioned archives (`libsimple_<pack>-<semver>-<triple>-<tier>.a`) tracked with `.lib.sdn` sidecars (`config/build/lib_versioning.sdn`, `src/compiler/80.driver/libver/pack_plan.spl`). Because `src/lib` still carries cross-category SCC edges today, `config/build/stdlib_static.sdn` remains the opt-in umbrella link archive while `carbon_lib_packs.sdn` enforces pack boundaries and version bumps.
+- **Body-only vs interface edits:** A body-only change (unchanged public interface digest) rebuilds only that pack (`REBUILD_LIB`) and marks executable dependents `RELINK_ONLY` using ordered multi-lib manifests (`DEPENDENCY_MANIFEST_SCHEMA_V2` in `src/app/build/targets/artifact_receipt.spl` and `target_executor.spl`). A public interface edit requires a `semver` or `abi_major` bump (`sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`).
+
+## Security/SSO status & host-signed CI check attestation (`simple.ci-host-attest/v2`)
+
+- **Security & SSO baseline:** Pure-Simple Phases 0–5 (`authority_v1.spl`, `ssecd`, `ssod`, `Vault`, JWT/OIDC/WebAuthn/DPoP, BSD/SimpleOS policy contracts) are landed (`doc/03_plan/infra/security/security_sso_qualification_report_v1.md`); live OS-kernel/TPM hardware syscalls keep their explicit non-host qualification boundaries.
+- **Host-signed CI attestation v2 (`config/check/ci_trusted_hosts.sdn`):** BASE-only SDN registry of trusted host keys, `salt_commit_sha256`, `require_ci_salt`, `allowed_checks`, and `max_age_hours`. `scripts/check/ci-host-attest.shs` is **execution-only** (no `--results`/`--skip-run`/`--force-pass`), binds clean committed HEAD, executes allowlisted commands from `config/check/ci_attest_checks.sdn`, mixes an out-of-repo 0600 host salt into `salted_binding` to prevent LLM/PR mimicry, and signs under namespace `simple-ci-host-attest-v2`. `.github/workflows/ci-host-attest-verify.yml` verifies strictly against BASE policy via `pull_request_target` and refuses PRs editing trust/check/workflow files.
+
+## Local pre-push versioning & check skill
+
+- Run `versioning-local-check` before pushing any `work/*` branch or opening a PR:
+  `sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`, `direct-env-runtime-guard --staged`, `compiler-sync-io-audit --check`, `check-primitive-api-added`, `doc/06_spec` layout check, and (only on an enrolled host outside-repo key/salt) `scripts/check/ci-host-attest.shs --checks ... --note`. Never fabricate results or touch private keys/salts.
+- **Expert note:** `doc/00_llm_process/feature_expert/carbon_libs_and_ci_attest/skill.md`.

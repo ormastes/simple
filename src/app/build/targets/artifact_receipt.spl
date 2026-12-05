@@ -9,6 +9,7 @@ use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io_runtime.{file_rename}
 
 val DEPENDENCY_MANIFEST_SCHEMA_V1 = "simple-target-dependency-manifest-v1"
+val DEPENDENCY_MANIFEST_SCHEMA_V2 = "simple-target-dependency-manifest-v2"
 val IMPORTED_CLOSURE_SCHEMA_V1 = "simple-imported-closure-receipt-v1"
 val ACTION_RECEIPT_SCHEMA_V1 = "simple-target-action-receipt-v1"
 val TARGET_CAS_SCHEMA_V1 = "v1"
@@ -170,8 +171,9 @@ fn parse_dependency_manifest_v1(value: text) -> DependencyManifestV1:
     var errors: [text] = []
     var inputs: [DependencyArtifactInputV1] = []
     val lines = value.trim().split("\n")
-    if lines.len() < 2 or lines[0] != DEPENDENCY_MANIFEST_SCHEMA_V1 or
-            not lines[1].starts_with("consumer="):
+    val is_v1 = lines.len() >= 2 and lines[0] == DEPENDENCY_MANIFEST_SCHEMA_V1
+    val is_v2 = lines.len() >= 2 and lines[0] == DEPENDENCY_MANIFEST_SCHEMA_V2
+    if (not is_v1 and not is_v2) or not lines[1].starts_with("consumer="):
         errors.push("target-receipt-error: malformed-dependency-manifest")
         return DependencyManifestV1("", inputs, errors)
     val consumer = lines[1][9:]
@@ -192,17 +194,33 @@ fn parse_dependency_manifest_v1(value: text) -> DependencyManifestV1:
                 fields[4][9:], fields[5][5:], fields[6][4:]
             ))
         i = i + 1
-    if errors.len() == 0 and value != dependency_manifest_text_v1(consumer, inputs):
-        errors.push("target-receipt-error: non-canonical-dependency-manifest")
+    if errors.len() == 0:
+        val canonical = if is_v2: dependency_manifest_ordered_text_v2(consumer, inputs) else: dependency_manifest_text_v1(consumer, inputs)
+        if value != canonical:
+            errors.push("target-receipt-error: non-canonical-dependency-manifest")
     DependencyManifestV1(consumer, inputs, errors)
 
-fn dependency_manifest_error_v1(
-    repo_root: text, consumer_target: text, inputs: [DependencyArtifactInputV1]
+fn dependency_manifest_ordered_text_v2(consumer_target: text, inputs: [DependencyArtifactInputV1]) -> text:
+    var out = DEPENDENCY_MANIFEST_SCHEMA_V2 + "\nconsumer=" + consumer_target
+    var i = 0
+    while i < inputs.len():
+        val item = inputs[i]
+        out = out + "\ndependency=" + item.producer_target +
+            "|identity=" + item.edge_identity +
+            "|path=" + item.artifact_path +
+            "|kind=" + item.artifact_kind +
+            "|artifact=" + item.artifact_digest +
+            "|link=" + item.link_export_digest +
+            "|abi=" + item.abi_digest
+        i = i + 1
+    out + "\n"
+
+fn _dependency_manifest_validate_items(
+    repo_root: text, consumer_target: text, ordered: [DependencyArtifactInputV1]
 ) -> text:
     if consumer_target.trim().len() == 0 or consumer_target.contains("|") or consumer_target.contains("\n"):
         return "target-receipt-error: invalid-consumer-target"
     var seen: [text] = []
-    val ordered = _sorted_dependency_inputs(inputs)
     var i = 0
     while i < ordered.len():
         val item = ordered[i]
@@ -229,6 +247,32 @@ fn dependency_manifest_error_v1(
             return "target-receipt-error: dependency-artifact-digest-mismatch: " + item.producer_target
         i = i + 1
     ""
+
+fn dependency_manifest_ordered_error_v2(
+    repo_root: text, consumer_target: text, inputs: [DependencyArtifactInputV1]
+) -> text:
+    _dependency_manifest_validate_items(repo_root, consumer_target, inputs)
+
+fn publish_ordered_dependency_manifest_layer_v2(
+    repo_root: text, cache_dir: text, consumer_target: text,
+    inputs: [DependencyArtifactInputV1]
+) -> text:
+    val validation = dependency_manifest_ordered_error_v2(repo_root, consumer_target, inputs)
+    if validation.len() > 0:
+        return validation
+    val body = dependency_manifest_ordered_text_v2(consumer_target, inputs)
+    val digest = sha256_text(body)
+    val path = cache_dir + "/manifests/" + digest + ".manifest"
+    val slash = path.rfind("/")
+    val parent = if slash > 0: path[0:slash] else: "."
+    if not dir_create_all(parent) or not file_atomic_write(path, body):
+        return "target-receipt-error: dependency-manifest-write-failed"
+    digest
+
+fn dependency_manifest_error_v1(
+    repo_root: text, consumer_target: text, inputs: [DependencyArtifactInputV1]
+) -> text:
+    _dependency_manifest_validate_items(repo_root, consumer_target, _sorted_dependency_inputs(inputs))
 
 fn publish_dependency_manifest_layer_v1(
     repo_root: text, cache_dir: text, consumer_target: text,
@@ -695,7 +739,7 @@ fn publish_target_action_evidence_layers_v1(
         return "target-receipt-error: current-action-receipt-write-failed"
     ""
 
-export DEPENDENCY_MANIFEST_SCHEMA_V1, IMPORTED_CLOSURE_SCHEMA_V1
+export DEPENDENCY_MANIFEST_SCHEMA_V1, DEPENDENCY_MANIFEST_SCHEMA_V2, IMPORTED_CLOSURE_SCHEMA_V1
 export ACTION_RECEIPT_SCHEMA_V1, TARGET_CAS_SCHEMA_V1
 export DependencyArtifactInputV1, DependencyManifestV1
 export ImportedClosureInputV1, ImportedClosureReceiptV1
@@ -703,8 +747,9 @@ export ActionReceiptV1, TargetReuseEvidenceV1
 export digest_is_sha256, declared_artifact_kind_valid, declared_path_valid
 export declared_dependency_identity_valid
 export dependency_manifest_text_v1, dependency_manifest_digest_v1
+export dependency_manifest_ordered_text_v2, dependency_manifest_ordered_error_v2
 export parse_dependency_manifest_v1, dependency_manifest_error_v1
-export publish_dependency_manifest_layer_v1
+export publish_dependency_manifest_layer_v1, publish_ordered_dependency_manifest_layer_v2
 export imported_closure_receipt_text_v1, parse_imported_closure_receipt_v1
 export imported_closure_receipt_error_v1, imported_closure_digest_from_text_v1
 export publish_imported_closure_layer_v1

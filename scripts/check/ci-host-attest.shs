@@ -1,0 +1,378 @@
+#!/bin/sh
+# Closed execution-only signer for Host-Signed CI Check Attestation v2
+# (schema: simple.ci-host-attest/v2).
+#
+# SECURITY: NO SELF-SIGN-SKIP.
+# - Deliberately has NO --results, --skip, --skip-run, --force-pass, or --mock flags.
+# - Always inspects committed HEAD (refuses dirty working tree).
+# - Reads allowlisted check commands strictly from committed git tree
+#   (`git show <TREE>:config/check/ci_attest_checks.sdn`) and executes each check
+#   command itself, hashing stdout+stderr into `transcript_sha256`.
+# - If ANY check fails (exit != 0), refuses to sign a passing attestation.
+# - Binds per-host secret salt (`salted_binding`) and requires private key & salt
+#   files to live OUTSIDE the repository working tree with mode 0600.
+set -u
+export LC_ALL=C
+
+SCHEMA_ID="simple.ci-host-attest/v2"
+SIG_NAMESPACE="simple-ci-host-attest-v2"
+CHECKS_CATALOG_REL="config/check/ci_attest_checks.sdn"
+NOTE_REF="ci-host-attest"
+
+CHECKS_ARG=""
+HOST_ID=""
+PRINCIPAL=""
+KEY_PATH=""
+SALT_FILE=""
+REV="HEAD"
+ROOT=""
+OUT=""
+SIGNED_AT=""
+ATTACH_NOTE=0
+PUSH_NOTE=0
+NOTE_REMOTE="origin"
+SELFTEST=0
+
+pass_verdict() {
+    printf 'PASS — %s\n' "$1"
+    exit 0
+}
+fail_verdict() {
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+error_verdict() {
+    printf 'ERROR — %s\n' "$1"
+    exit 2
+}
+
+sha256_of_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+sha256_text() {
+    printf '%s' "$1" | sha256_of_stdin
+}
+
+sha256_of_file() {
+    sha256_of_stdin < "$1"
+}
+
+mktempdir() {
+    mktemp -d 2>/dev/null || mktemp -d -t ci-host-attest
+}
+
+require_ssh_keygen() {
+    command -v ssh-keygen >/dev/null 2>&1 || return 1
+    command -v ssh >/dev/null 2>&1 || return 1
+    _sshv=$(ssh -V 2>&1)
+    _major=$(printf '%s\n' "$_sshv" | sed -n 's/.*OpenSSH_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1/p' | sed -n 1p)
+    case "$_major" in ''|*[!0-9]*) return 2 ;; esac
+    [ "$_major" -ge 8 ] || return 3
+    return 0
+}
+
+check_secret_file() {
+    _label="$1"
+    _path="$2"
+    _repo_root="$3"
+    [ -n "$_path" ] || fail_verdict "$_label path is empty"
+    [ -f "$_path" ] || fail_verdict "$_label file $_path does not exist"
+    [ ! -L "$_path" ] || fail_verdict "$_label file $_path must not be a symlink"
+    _pdir=$(CDPATH= cd -- "$(dirname -- "$_path")" 2>/dev/null && pwd -P) || fail_verdict "cannot resolve dir of $_path"
+    _pabs="$_pdir/$(basename -- "$_path")"
+    case "$_pabs" in
+        "$_repo_root"|"$_repo_root"/*)
+            fail_verdict "$_label file $_pabs MUST NOT reside inside repository $_repo_root"
+            ;;
+    esac
+    _gw=$(ls -ld "$_path" 2>/dev/null | awk '{print substr($1, 5, 6)}')
+    [ "$_gw" = "------" ] || fail_verdict "$_label file $_path permissions too open (expected 0600, group/other bits \"$_gw\")"
+}
+
+parse_checks_catalog() {
+    awk -F, '
+        function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+        BEGIN { in_t = 0 }
+        /^[ \t]*attest_checks[ \t]*\|/ { in_t = 1; next }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        in_t && /^[ \t]+[^ \t]+,/ {
+            if (NF < 4) next
+            cmd = $4
+            for (i = 5; i <= NF; i++) cmd = cmd "," $i
+            printf("%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim(cmd))
+            next
+        }
+        in_t && /^[^ \t]/ { in_t = 0 }
+    ' "$1"
+}
+
+run_attest() {
+    command -v git >/dev/null 2>&1 || error_verdict "git is not on PATH"
+    require_ssh_keygen || error_verdict "OpenSSH >= 8.0 ssh-keygen is required"
+
+    if [ -z "$ROOT" ]; then
+        ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=""
+    fi
+    [ -n "$ROOT" ] || error_verdict "cannot locate repository root"
+    ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || error_verdict "cannot canonicalize root"
+
+    [ -n "$CHECKS_ARG" ] || error_verdict "--checks <id1,id2,...> is required"
+    [ -n "$HOST_ID" ] || HOST_ID=$(git -C "$ROOT" config --get simple.ciAttestHostId 2>/dev/null || true)
+    [ -n "$PRINCIPAL" ] || PRINCIPAL=$(git -C "$ROOT" config --get simple.ciAttestPrincipal 2>/dev/null || true)
+    [ -n "$KEY_PATH" ] || KEY_PATH=$(git -C "$ROOT" config --get simple.ciAttestKey 2>/dev/null || true)
+    [ -n "$SALT_FILE" ] || SALT_FILE=$(git -C "$ROOT" config --get simple.ciAttestSalt 2>/dev/null || true)
+
+    case "$HOST_ID" in
+        ''|*[!a-z0-9._-]*) fail_verdict "invalid or missing --host-id \"$HOST_ID\"" ;;
+    esac
+    case "$PRINCIPAL" in
+        ''|*[!A-Za-z0-9._@+-]*) fail_verdict "invalid or missing --principal \"$PRINCIPAL\"" ;;
+    esac
+
+    check_secret_file "signing key" "$KEY_PATH" "$ROOT"
+    [ -f "${KEY_PATH}.pub" ] || fail_verdict "missing public key ${KEY_PATH}.pub"
+    check_secret_file "host salt" "$SALT_FILE" "$ROOT"
+
+    # Fail closed on dirty workspace: attestation binds committed HEAD bytes only.
+    _dirty=$(git -C "$ROOT" status --porcelain 2>/dev/null)
+    [ -z "$_dirty" ] || fail_verdict "working tree is dirty; commit changes before signing CI check attestation"
+
+    COMMIT=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{commit}" 2>/dev/null) || COMMIT=""
+    [ -n "$COMMIT" ] || error_verdict "cannot resolve $REV^{commit}"
+    TREE=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{tree}" 2>/dev/null) || TREE=""
+    [ -n "$TREE" ] || error_verdict "cannot resolve $REV^{tree}"
+
+    if [ -z "$SIGNED_AT" ]; then
+        SIGNED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || SIGNED_AT=""
+    fi
+    case "$SIGNED_AT" in
+        ????-??-??T??:??:??Z) ;;
+        *) error_verdict "invalid --signed-at timestamp \"$SIGNED_AT\"" ;;
+    esac
+
+    [ "$PUSH_NOTE" = 0 ] || [ "$ATTACH_NOTE" = 1 ] || error_verdict "--push-note requires --note"
+
+    WORK=$(mktempdir) || error_verdict "cannot create temporary directory"
+    trap "rm -rf '$WORK'" EXIT INT TERM
+
+    git -C "$ROOT" show "$TREE:$CHECKS_CATALOG_REL" > "$WORK/catalog.sdn" 2>/dev/null || \
+        fail_verdict "committed tree $TREE lacks $CHECKS_CATALOG_REL"
+    parse_checks_catalog "$WORK/catalog.sdn" > "$WORK/catalog.tsv"
+
+    # Resolve & deduplicate requested checks sorted ascending
+    printf '%s\n' "$CHECKS_ARG" | tr ',' '\n' | awk 'NF>0 {print $1}' | sort -u > "$WORK/req_ids"
+    _req_n=$(awk 'END{print NR+0}' "$WORK/req_ids")
+    [ "$_req_n" -gt 0 ] || error_verdict "no valid check IDs requested"
+
+    : > "$WORK/check_rows"
+    : > "$WORK/transcript_rows"
+    _n_exec=0
+    while IFS= read -r _cid; do
+        case "$_cid" in
+            *[!a-z0-9-]*) fail_verdict "illegal check id \"$_cid\"" ;;
+        esac
+        _crow=$(awk -F'\t' -v id="$_cid" '$1==id{print $0; exit}' "$WORK/catalog.tsv")
+        [ -n "$_crow" ] || fail_verdict "check id \"$_cid\" not in committed $CHECKS_CATALOG_REL"
+        _exp_cmd_sha=$(printf '%s\n' "$_crow" | awk -F'\t' '{print $3}')
+        _cmd=$(printf '%s\n' "$_crow" | awk -F'\t' '{print $4}')
+        _act_cmd_sha=$(sha256_text "$_cmd")
+        [ "$_act_cmd_sha" = "$_exp_cmd_sha" ] || \
+            fail_verdict "check \"$_cid\" cmd_sha256 mismatch in catalog (tamper detected)"
+
+        # Execute the real check command in $ROOT! No skip/bypass possible.
+        _t0=$(date +%s 2>/dev/null || echo 0)
+        (cd "$ROOT" && sh -c "$_cmd") > "$WORK/chk_out" 2>&1
+        _rc=$?
+        _t1=$(date +%s 2>/dev/null || echo 0)
+        _dur=$(( (_t1 - _t0) * 1000 ))
+        [ "$_dur" -ge 0 ] || _dur=0
+        _out_sha=$(sha256_of_file "$WORK/chk_out") || fail_verdict "cannot hash output of check $_cid"
+        if [ "$_rc" -ne 0 ]; then
+            tail -n 10 "$WORK/chk_out" >&2
+            fail_verdict "check \"$_cid\" FAILED with exit $_rc — refusing to sign attestation"
+        fi
+        printf 'check: %s pass %s %s %s %s\n' "$_cid" "$_rc" "$_act_cmd_sha" "$_out_sha" "$_dur" >> "$WORK/check_rows"
+        printf '%s:%s\n' "$_cid" "$_out_sha" >> "$WORK/transcript_rows"
+        _n_exec=$((_n_exec + 1))
+    done < "$WORK/req_ids"
+
+    _pub_line=$(awk '{print $1 " " $2}' "${KEY_PATH}.pub")
+    _pub_sha=$(sha256_text "$_pub_line")
+    _salt_raw=$(tr -d '\r\n' < "$SALT_FILE")
+    [ -n "$_salt_raw" ] || fail_verdict "empty host salt in $SALT_FILE"
+    _salt_commit=$(sha256_text "simple-ci-host-salt-commit/v1:${HOST_ID}:${_salt_raw}")
+    _checks_digest=$(sha256_of_file "$WORK/check_rows")
+    _transcript_sha=$(sha256_of_file "$WORK/transcript_rows")
+    _salted_binding=$(sha256_text "simple-ci-attest-salt/v2:${_salt_raw}:${COMMIT}:${TREE}:${_checks_digest}:${_transcript_sha}")
+
+    [ -n "$OUT" ] || OUT="$WORK/attest.v2.sdn"
+    _outdir=$(dirname -- "$OUT")
+    mkdir -p "$_outdir" || error_verdict "cannot create $_outdir"
+
+    {
+        printf 'schema: %s\n' "$SCHEMA_ID"
+        printf 'commit: %s\n' "$COMMIT"
+        printf 'tree: %s\n' "$TREE"
+        printf 'signer_host: %s\n' "$HOST_ID"
+        printf 'signer_principal: %s\n' "$PRINCIPAL"
+        printf 'pubkey_sha256: %s\n' "$_pub_sha"
+        printf 'salt_commit_sha256: %s\n' "$_salt_commit"
+        printf 'checks_digest: %s\n' "$_checks_digest"
+        printf 'transcript_sha256: %s\n' "$_transcript_sha"
+        printf 'salted_binding: %s\n' "$_salted_binding"
+        printf 'signed_at_utc: %s\n' "$SIGNED_AT"
+        printf 'checks_count: %s\n' "$_n_exec"
+        cat "$WORK/check_rows"
+        printf 'end: %s\n' "$SCHEMA_ID"
+    } > "$OUT"
+
+    rm -f "$OUT.sig"
+    ssh-keygen -Y sign -f "$KEY_PATH" -n "$SIG_NAMESPACE" "$OUT" >/dev/null 2>&1
+    _sign_rc=$?
+    [ "$_sign_rc" -eq 0 ] && [ -s "$OUT.sig" ] || \
+        fail_verdict "ssh-keygen -Y sign failed (exit $_sign_rc)"
+
+    _note_suffix=""
+    if [ "$ATTACH_NOTE" = 1 ]; then
+        _cfg_name=$(git -C "$ROOT" config user.name 2>/dev/null || true)
+        _cfg_email=$(git -C "$ROOT" config user.email 2>/dev/null || true)
+        if [ -z "$_cfg_name" ] || [ -z "$_cfg_email" ]; then
+            GIT_AUTHOR_NAME=ci-host-attest
+            GIT_AUTHOR_EMAIL=ci-host-attest@invalid
+            GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME
+            GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+            export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+        fi
+        cat "$OUT" "$OUT.sig" > "$WORK/note_payload"
+        _blob=$(git -C "$ROOT" hash-object -w --stdin < "$WORK/note_payload" 2>/dev/null)
+        _brc=$?
+        [ "$_brc" -eq 0 ] && [ -n "$_blob" ] || fail_verdict "git hash-object failed (exit $_brc)"
+        git -C "$ROOT" notes --ref="$NOTE_REF" add -f -C "$_blob" "$COMMIT" >/dev/null 2>&1
+        _nrc=$?
+        [ "$_nrc" -eq 0 ] || fail_verdict "git notes add failed (exit $_nrc)"
+        _note_suffix="; note attached to $COMMIT on refs/notes/$NOTE_REF"
+        if [ "$PUSH_NOTE" = 1 ]; then
+            git -C "$ROOT" push "$NOTE_REMOTE" "refs/notes/$NOTE_REF" >/dev/null 2>&1
+            _prc=$?
+            [ "$_prc" -eq 0 ] || fail_verdict "git push refs/notes/$NOTE_REF failed (exit $_prc)"
+            _note_suffix="$_note_suffix, pushed to $NOTE_REMOTE"
+        fi
+    fi
+
+    printf 'attest: %s\n' "$OUT"
+    printf 'signature: %s\n' "$OUT.sig"
+    pass_verdict "$_n_exec check(s) executed & signed for commit $COMMIT (host $HOST_ID)$_note_suffix"
+}
+
+run_selftest() {
+    command -v git >/dev/null 2>&1 || error_verdict "git required"
+    require_ssh_keygen || error_verdict "OpenSSH >= 8.0 required"
+    _t=$(mktempdir) || error_verdict "cannot create selftest temp dir"
+    trap "rm -rf '$_t'" EXIT INT TERM
+
+    _r="$_t/repo"
+    _sec="$_t/host-secrets"
+    mkdir -p "$_r/config/check" "$_r/scripts/check" "$_sec"
+    chmod 700 "$_sec"
+    git -C "$_r" init -q
+    git -C "$_r" config user.name "selftest"
+    git -C "$_r" config user.email "selftest@invalid"
+
+    ssh-keygen -q -t ed25519 -N '' -C "ci@box1" -f "$_sec/box1.ed25519"
+    chmod 600 "$_sec/box1.ed25519"
+    printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' > "$_sec/box1.salt"
+    chmod 600 "$_sec/box1.salt"
+
+    _cmd_ok="echo check-ok"
+    _cmd_fail="false"
+    _sha_ok=$(sha256_text "$_cmd_ok")
+    _sha_fail=$(sha256_text "$_cmd_fail")
+    cat > "$_r/config/check/ci_attest_checks.sdn" <<EOF
+schema: "simple.ci-attest-checks/v1"
+
+attest_checks |check_id, category, cmd_sha256, command|
+    smoke-ok, check, $_sha_ok, $_cmd_ok
+    smoke-fail, test, $_sha_fail, $_cmd_fail
+EOF
+    git -C "$_r" add -A
+    git -C "$_r" commit -q -m "base"
+
+    # 1. Closed surface refuses self-sign-skip flags
+    for _badflag in --results --force-pass --skip --skip-run --status --mock; do
+        sh "$0" "$_badflag" foo >/dev/null 2>&1
+        _brc=$?
+        [ "$_brc" -eq 2 ] || fail_verdict "selftest(1) flag $_badflag MUST exit 2 (got $_brc)"
+    done
+
+    # 2. Valid execution + sign + note attach
+    _o2=$(sh "$0" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks smoke-ok --out "$_t/ok.attest" --note 2>&1)
+    _rc2=$?
+    [ "$_rc2" -eq 0 ] || fail_verdict "selftest(2) valid attest failed: $_o2"
+    [ -s "$_t/ok.attest" ] && [ -s "$_t/ok.attest.sig" ] || fail_verdict "selftest(2) missing outputs"
+
+    # 3. Failing check MUST NOT sign a passing attestation
+    _o3=$(sh "$0" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks smoke-fail --out "$_t/fail.attest" 2>&1)
+    _rc3=$?
+    [ "$_rc3" -eq 1 ] || fail_verdict "selftest(3) failing check MUST fail (got $_rc3): $_o3"
+    [ ! -f "$_t/fail.attest" ] || fail_verdict "selftest(3) wrote attest despite check failure"
+
+    # 4. Loose key permissions refused
+    chmod 644 "$_sec/box1.ed25519"
+    _o4=$(sh "$0" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks smoke-ok --out "$_t/perm.attest" 2>&1)
+    _rc4=$?
+    chmod 600 "$_sec/box1.ed25519"
+    [ "$_rc4" -eq 1 ] || fail_verdict "selftest(4) 0644 key MUST be refused (got $_rc4): $_o4"
+
+    # 5. Dirty tree refused
+    printf 'dirty\n' > "$_r/dirty.txt"
+    sh "$0" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks smoke-ok --out "$_t/dirty.attest" >/dev/null 2>&1
+    _rc5=$?
+    [ "$_rc5" -eq 1 ] || fail_verdict "selftest(5) dirty tree MUST be refused (got $_rc5)"
+
+    pass_verdict "all 5 closed execution-only signer selftests passed (no bypass flags, real execution, 0600 & clean tree enforced)"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) SELFTEST=1; shift ;;
+        --checks) [ $# -ge 2 ] || error_verdict "--checks needs value"; CHECKS_ARG="$2"; shift 2 ;;
+        --host-id) [ $# -ge 2 ] || error_verdict "--host-id needs value"; HOST_ID="$2"; shift 2 ;;
+        --principal) [ $# -ge 2 ] || error_verdict "--principal needs value"; PRINCIPAL="$2"; shift 2 ;;
+        --key) [ $# -ge 2 ] || error_verdict "--key needs value"; KEY_PATH="$2"; shift 2 ;;
+        --salt-file) [ $# -ge 2 ] || error_verdict "--salt-file needs value"; SALT_FILE="$2"; shift 2 ;;
+        --rev) [ $# -ge 2 ] || error_verdict "--rev needs value"; REV="$2"; shift 2 ;;
+        --root) [ $# -ge 2 ] || error_verdict "--root needs value"; ROOT="$2"; shift 2 ;;
+        --out) [ $# -ge 2 ] || error_verdict "--out needs value"; OUT="$2"; shift 2 ;;
+        --signed-at) [ $# -ge 2 ] || error_verdict "--signed-at needs value"; SIGNED_AT="$2"; shift 2 ;;
+        --note) ATTACH_NOTE=1; shift ;;
+        --push-note) PUSH_NOTE=1; shift ;;
+        --note-remote) [ $# -ge 2 ] || error_verdict "--note-remote needs value"; NOTE_REMOTE="$2"; shift 2 ;;
+        --results|--force-pass|--skip|--skip-run|--status|--mock)
+            error_verdict "forbidden bypass option \"$1\" (self-sign-skip is disabled by policy)" ;;
+        *)
+            error_verdict "unknown option: $1" ;;
+    esac
+done
+
+if [ "$SELFTEST" = 1 ]; then
+    run_selftest
+else
+    run_attest
+fi

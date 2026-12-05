@@ -67,3 +67,11 @@ Measured in `test/05_perf/security/security_sso_perf_spec.spl` using `std.nogc_s
 | **BSD (`freebsd.capsicum_vault`, `openbsd.pledge_unveil_vault`, `netbsd.independent_vault`)** | Distinct provider capabilities, Capsicum `dirfd`/path rules, OpenBSD `pledge`/`unveil` lock checks, and NetBSD anti-inheritance enforcement verified in `phase4_bsd_simpleos_policy_caret_spec.spl`. | Live OS syscalls (`cap_enter(2)`, `openat(2)`, `pledge(2)`, `unveil(2)`, `LOCAL_PEERCRED` / `LOCAL_PEEREID`) require dedicated FreeBSD/OpenBSD/NetBSD VMs or hosts. |
 | **SimpleOS (`simpleos.hal_security`)** | All 8 HAL contract validations (`SimpleOsHalCapabilitiesV1`), fail-closed `ProviderErrorCode.UnsupportedRequirement`, and boot incarnation key invalidation verified. | Live SimpleOS kernel syscall/HAL drivers must be qualified inside SimpleOS VM/hardware boot runs once HAL backends are wired. |
 | **Native AOT & Side-Channel Crypto** | ChaCha20-Poly1305 and Ed25519 functional correctness and no-downgrade dynamic facade policies verified under interpreter mode. | AOT compiled performance budgets and constant-time / zeroization assembly audits remain unverified until AOT crypto backends and native profiler harnesses run. |
+
+---
+
+## 5. CI Host Attestation & Supply-Chain Update (2026-12-05)
+
+While OS-native hardware security providers (Windows CNG/TPM, Linux kernel `SO_PEERCRED`/`/dev/tpmrm0`, Apple Secure Enclave, BSD Capsicum/`pledge`, SimpleOS HAL) retain the hardware qualification boundaries above, CI/host check attestation was completed via `simple.ci-host-attest/v2`:
+- `config/check/ci_trusted_hosts.sdn` (`simple.ci-trusted-hosts/v1`) and `config/check/ci_attest_checks.sdn` (`simple.ci-attest-checks/v1`) declare BASE-only trusted hosts, public key hashes, salt commitments, allowed check IDs, and pinned command SHA-256 digests.
+- `scripts/setup/setup-ci-host-key.shs`, `scripts/check/ci-host-attest.shs`, `scripts/check/verify-ci-host-attest.shs`, and `.github/workflows/ci-host-attest-verify.yml` enforce closed execution-only signing, out-of-repo `0600` keys + anti-LLM-mimic host salts, and BASE-only verification (`test/01_unit/scripts/ci_host_attest_test.shs` PASS).

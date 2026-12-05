@@ -158,3 +158,60 @@ Auditing all 2,550 `.spl` files across `src/compiler/`, `src/app/cli/`, and
    `native-build`**: Connect `FileFiberRunV1`'s new async cache/net/lower
    callbacks to the CAS daemon and HIR/MIR worker pool so a single Carbon
    scheduler orchestrates the entire build DAG end-to-end.
+
+## 5. Carbon Versioned Library Packs (`nogc_*` / `gc_*` / `common` + Compiler Layers)
+
+Instead of recompiling individual `.spl` files on every edit or running full
+monolithic rebuilds, Simple packages libraries into **16 versioned domain/layer
+packs** declared in `config/build/carbon_lib_packs.sdn` (`schema: simple.carbon-lib-packs/v1`):
+
+- **Stdlib packs (10):** `simple_common`, `simple_nogc_sync_immut`,
+  `simple_nogc_async_immut`, `simple_nogc_sync_mut`, `simple_nogc_async_mut`,
+  `simple_nogc_noalloc`, `simple_gc_sync_immut`, `simple_gc_async_immut`,
+  `simple_gc_sync_mut`, `simple_gc_async_mut`.
+  *(Transition note: while `src/lib` retains cross-category SCC edges,
+  `config/build/stdlib_static.sdn` stays the umbrella link group until those
+  cross-edges are severed; `carbon_lib_packs.sdn` defines the target 16-pack
+  boundary and enforces version checks locally.)*
+- **Compiler packs (6):** `compiler_front`, `compiler_hir`, `compiler_mir`,
+  `compiler_codegen`, `compiler_interp`, `compiler_driver`.
+- **DOD incremental planner (`src/compiler/80.driver/libver/pack_plan.spl`):**
+  `CarbonLibPackPlanV1` tracks dense integer-indexed parallel arrays for
+  source/interface digests, semver/ABI versions, dependency edges, topological
+  waves, and actions (`UP_TO_DATE`, `REBUILD_LIB`, `RELINK_ONLY`,
+  `REBUILD_AND_RELINK`, `VERSION_BUMP_REQUIRED`).
+  - **Body-only lib edit** (`source_digest` changed, `iface_digest` unchanged):
+    rebuilds **only** that single pack (`REBUILD_LIB`); unchanged library
+    dependents remain `UP_TO_DATE`; binary/exe consumers perform `RELINK_ONLY`
+    through `DEPENDENCY_MANIFEST_SCHEMA_V2` reverse-topological archive linking
+    (`target_executor.spl`, `native_dependency_inputs.spl`).
+  - **Public interface edit** (`iface_digest` changed): requires a `semver` or
+    `abi_major` bump (`scripts/build/build-carbon-libs.shs --check-versions`)
+    and marks downstream dependents `REBUILD_AND_RELINK`.
+
+## 6. Host-Signed CI Check Attestation v2 (`simple.ci-host-attest/v2`)
+
+Local hosts can attest specific CI check items (`compile`, `test`, `lint`,
+`check`, `audit-env`, `audit-sync-io`, `audit-primitive-api`, `version-check`,
+`lib-pack-selftest`) without weak self-attestation or LLM mimicry:
+
+- **Trust registry (`config/check/ci_trusted_hosts.sdn`):** SDN table listing
+  each approved `host_id`, `principal`, `pubkey_sha256`, `ssh_pubkey`,
+  `salt_commit_sha256`, `require_ci_salt`, `allowed_checks`, `max_age_hours`,
+  and `status` (`active`|`revoked`), read strictly from the **BASE** branch in
+  `.github/workflows/ci-host-attest-verify.yml` (`pull_request_target`).
+- **Closed execution-only signer (`scripts/check/ci-host-attest.shs`):** Has
+  **no** `--results`, `--skip-run`, `--force-pass`, `--status`, or `--mock`
+  flags. Requires clean committed git state, private key + 32-byte salt
+  outside the repo at `0600`, executes every requested allowlisted check from
+  `config/check/ci_attest_checks.sdn`, hashes stdout/stderr into
+  `transcript_sha256`, binds `commit` + `tree` + `checks_digest` +
+  `salted_binding`, and signs via `ssh-keygen -Y sign -n simple-ci-host-attest-v2`.
+- **Anti-LLM-mimic salt:** Generated out-of-repo by
+  `scripts/setup/setup-ci-host-key.shs`. Only `salt_commit_sha256` lives in git;
+  the raw salt never enters git so an LLM reading the repo cannot forge
+  `salted_binding`. CI verifies against `CI_HOST_SALT_<HOST_ID_UPPER>` when
+  `require_ci_salt: true`.
+- **Fail-closed verifier (`scripts/check/verify-ci-host-attest.shs`):** Rejects
+  any PR touching trust/attest/workflow files, tampered payloads, expired
+  timestamps, disallowed checks, swapped `cmd_sha256`, or missing/wrong salt.

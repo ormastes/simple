@@ -310,3 +310,15 @@ evidence: `build/phase3/result.sdn`, archive list with sizes, exe
 5. Directory fan-out: `doc/03_plan/compiler/` is already over the 10-file
    limit; `check-directory-fanout.shs` is baseline-relative and may flag this
    file — move to `doc/03_plan/compiler/build_system/` if it does.
+
+## Implementation Update (2026-12-05 — G1 Multi-Lib Ordered Link & Carbon Packs)
+
+- **G1 landed (`DEPENDENCY_MANIFEST_SCHEMA_V2`):** `src/app/build/targets/artifact_receipt.spl`,
+  `src/app/io/_CliCompile/native_dependency_inputs.spl`, `src/app/build/targets/target_executor.spl`,
+  and `src/app/build/targets/target_plan_executor.spl` now support ordered multi-archive dependency
+  manifests in reverse topological order (consumers before providers) for `library`, `shared`,
+  `binary`, and `test` targets while keeping `v1` single-provider compatibility.
+- **Carbon packed library alignment:** `config/build/carbon_lib_packs.sdn`,
+  `src/compiler/80.driver/libver/pack_plan.spl`, and `scripts/build/build-carbon-libs.shs` formalize
+  the 16-pack `nogc_*` / `gc_*` / `common` / compiler boundary with `REBUILD_LIB` + `RELINK_ONLY`
+  body-edit isolation and `--check-versions` pre-push verification.

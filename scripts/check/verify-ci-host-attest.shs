@@ -1,0 +1,463 @@
+#!/bin/sh
+# Fail-closed verifier for Host-Signed CI Check Attestation v2
+# (schema: simple.ci-host-attest/v2).
+#
+# SECURITY:
+# - Reads trusted_hosts (`config/check/ci_trusted_hosts.sdn`) and check catalog
+#   (`config/check/ci_attest_checks.sdn`) strictly from BASE (never from PR head).
+# - If --base is given and BASE..REV modifies trust, checks, attest scripts, or
+#   .github/workflows/, verification fails closed so a PR can never self-enroll.
+# - Verifies canonical SDN structure, recomputes checks_digest & transcript_sha256,
+#   verifies OpenSSH sshsig signature against BASE ssh_pubkey, binds commit & tree,
+#   checks max_age_hours, checks cmd_sha256 & allowed_checks per check row,
+#   and verifies salt_commit_sha256 + out-of-band host salt (`salted_binding`).
+set -u
+export LC_ALL=C
+
+SCHEMA_ID="simple.ci-host-attest/v2"
+SIG_NAMESPACE="simple-ci-host-attest-v2"
+TRUST_REL="config/check/ci_trusted_hosts.sdn"
+CHECKS_REL="config/check/ci_attest_checks.sdn"
+
+ATTEST=""
+SIG=""
+TRUSTED_HOSTS=""
+CHECKS_CATALOG=""
+REV="HEAD"
+BASE_REF=""
+ROOT=""
+HOST_SALT_FILE=""
+NOW_UTC=""
+SELFTEST=0
+
+pass_verdict() {
+    printf 'PASS — %s\n' "$1"
+    exit 0
+}
+fail_verdict() {
+    printf 'SKIP_CHECKS=\n'
+    printf 'SALT_VERIFIED=none\n'
+    printf 'FAIL — %s\n' "$1"
+    exit 1
+}
+error_verdict() {
+    printf 'SKIP_CHECKS=\n'
+    printf 'SALT_VERIFIED=none\n'
+    printf 'ERROR — %s\n' "$1"
+    exit 2
+}
+
+sha256_of_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+sha256_text() {
+    printf '%s' "$1" | sha256_of_stdin
+}
+
+sha256_of_file() {
+    sha256_of_stdin < "$1"
+}
+
+mktempdir() {
+    mktemp -d 2>/dev/null || mktemp -d -t verify-ci-attest
+}
+
+require_ssh_keygen() {
+    command -v ssh-keygen >/dev/null 2>&1 || return 1
+    command -v ssh >/dev/null 2>&1 || return 1
+    _sshv=$(ssh -V 2>&1)
+    _major=$(printf '%s\n' "$_sshv" | sed -n 's/.*OpenSSH_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1/p' | sed -n 1p)
+    case "$_major" in ''|*[!0-9]*) return 2 ;; esac
+    [ "$_major" -ge 8 ] || return 3
+    return 0
+}
+
+iso_utc_to_epoch() {
+    # Portable POSIX awk calendar conversion from YYYY-MM-DDTHH:MM:SSZ
+    awk -v ts="$1" 'BEGIN {
+        if (ts !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) {
+            print -1; exit
+        }
+        y = substr(ts, 1, 4) + 0
+        m = substr(ts, 6, 2) + 0
+        d = substr(ts, 9, 2) + 0
+        hh = substr(ts, 12, 2) + 0
+        mm = substr(ts, 15, 2) + 0
+        ss = substr(ts, 18, 2) + 0
+        if (m < 1 || m > 12 || d < 1 || d > 31) { print -1; exit }
+        # Howard Hinnant civil-from-days inverted (days since 1970-01-01)
+        if (m <= 2) { y -= 1; m += 9 } else { m -= 3 }
+        era = int(y / 400)
+        yoe = y - era * 400
+        doy = int((153 * m + 2) / 5) + d - 1
+        doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+        days = era * 146097 + doe - 719468
+        printf "%.0f\n", days * 86400 + hh * 3600 + mm * 60 + ss
+    }'
+}
+
+parse_trusted_hosts() {
+    awk -F, '
+        function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+        BEGIN { in_t = 0 }
+        /^[ \t]*trusted_hosts[ \t]*\|/ { in_t = 1; next }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        in_t && /^[ \t]+[^ \t]+,/ {
+            if (NF != 12) next
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                trim($1), trim($2), trim($3), trim($4), trim($5), trim($6),
+                trim($7), trim($8), trim($9), trim($10), trim($11), trim($12))
+            next
+        }
+        in_t && /^[^ \t]/ { in_t = 0 }
+    ' "$1"
+}
+
+parse_checks_catalog() {
+    awk -F, '
+        function trim(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); return v }
+        BEGIN { in_t = 0 }
+        /^[ \t]*attest_checks[ \t]*\|/ { in_t = 1; next }
+        /^[ \t]*#/ || /^[ \t]*$/ { next }
+        in_t && /^[ \t]+[^ \t]+,/ {
+            if (NF < 4) next
+            cmd = $4
+            for (i = 5; i <= NF; i++) cmd = cmd "," $i
+            printf("%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim(cmd))
+            next
+        }
+        in_t && /^[^ \t]/ { in_t = 0 }
+    ' "$1"
+}
+
+parse_attest() {
+    awk -v schema="$SCHEMA_ID" '
+        function die(m) { printf("%s\n", m) > "/dev/stderr"; exit 1 }
+        BEGIN {
+            keys[1]="schema"; keys[2]="commit"; keys[3]="tree"; keys[4]="signer_host";
+            keys[5]="signer_principal"; keys[6]="pubkey_sha256"; keys[7]="salt_commit_sha256";
+            keys[8]="checks_digest"; keys[9]="transcript_sha256"; keys[10]="salted_binding";
+            keys[11]="signed_at_utc"; keys[12]="checks_count";
+            nchecks = -1; prevc = ""; seen_end = 0
+        }
+        NR <= 12 {
+            i = index($0, ": ")
+            if (i < 2) die("malformed header line " NR)
+            k = substr($0, 1, i - 1)
+            v = substr($0, i + 2)
+            if (k != keys[NR]) die("header " NR " is \"" k "\", expected \"" keys[NR] "\"")
+            if (v == "" || v ~ /^[ \t]/ || v ~ /[ \t]$/ || v ~ /\t/) die("field " k " empty or padded")
+            if (k == "schema" && v != schema) die("unexpected schema \"" v "\"")
+            if ((k == "commit" || k == "tree") && (v !~ /^[0-9a-f]+$/ || length(v) != 40)) die("invalid 40-hex " k)
+            if ((k == "pubkey_sha256" || k == "salt_commit_sha256" || k == "checks_digest" || k == "transcript_sha256" || k == "salted_binding") && (v !~ /^[0-9a-f]+$/ || length(v) != 64)) die("invalid 64-hex " k)
+            if (k == "signer_host" && v !~ /^[a-z0-9._-]+$/) die("invalid signer_host")
+            if (k == "signer_principal" && v !~ /^[A-Za-z0-9._@+-]+$/) die("invalid signer_principal")
+            if (k == "signed_at_utc" && v !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) die("invalid timestamp")
+            if (k == "checks_count") {
+                if (v !~ /^[1-9][0-9]*$/) die("checks_count must be >= 1")
+                nchecks = v + 0
+            }
+            printf("F\t%s\t%s\n", k, v)
+            next
+        }
+        NR <= 12 + nchecks {
+            if ($0 !~ /^check: [a-z0-9-]+ [a-z]+ [0-9]+ [0-9a-f]{64} [0-9a-f]{64} [0-9]+$/) {
+                die("malformed check row at line " NR ": " $0)
+            }
+            if (prevc != "" && !($2 > prevc)) die("checks not strictly sorted at " $2)
+            prevc = $2
+            printf("R\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6, $7, $0)
+            next
+        }
+        NR == 13 + nchecks {
+            if ($0 != "end: " schema) die("expected end: " schema)
+            seen_end = 1
+            next
+        }
+        { die("trailing content at line " NR) }
+        END {
+            if (nchecks < 1 || !seen_end) die("truncated attestation")
+        }
+    ' "$1"
+}
+
+run_verify() {
+    command -v git >/dev/null 2>&1 || error_verdict "git required"
+    require_ssh_keygen || error_verdict "OpenSSH >= 8.0 required"
+
+    if [ -z "$ROOT" ]; then
+        ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || ROOT=""
+    fi
+    [ -n "$ROOT" ] || error_verdict "cannot locate repository root"
+    ROOT=$(CDPATH= cd -- "$ROOT" 2>/dev/null && pwd -P) || error_verdict "cannot canonicalize root"
+
+    [ -n "$ATTEST" ] || error_verdict "--attest is required"
+    [ -n "$SIG" ] || SIG="${ATTEST}.sig"
+    [ -n "$TRUSTED_HOSTS" ] || TRUSTED_HOSTS="$ROOT/$TRUST_REL"
+    [ -n "$CHECKS_CATALOG" ] || CHECKS_CATALOG="$ROOT/$CHECKS_REL"
+
+    for _f in "$ATTEST" "$SIG" "$TRUSTED_HOSTS" "$CHECKS_CATALOG"; do
+        [ -f "$_f" ] || error_verdict "missing file $_f"
+        [ ! -L "$_f" ] || fail_verdict "symlink rejected: $_f"
+    done
+    [ -s "$ATTEST" ] || error_verdict "empty attestation $ATTEST"
+    [ -s "$SIG" ] || error_verdict "empty signature $SIG"
+
+    REV_COMMIT=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{commit}" 2>/dev/null) || REV_COMMIT=""
+    [ -n "$REV_COMMIT" ] || error_verdict "cannot resolve $REV^{commit}"
+    REV_TREE=$(git -C "$ROOT" rev-parse --verify --quiet "$REV^{tree}" 2>/dev/null) || REV_TREE=""
+    [ -n "$REV_TREE" ] || error_verdict "cannot resolve $REV^{tree}"
+
+    # Refuse PRs that touch trust/check policy or workflows
+    if [ -n "$BASE_REF" ]; then
+        _policy_touch=$(git -C "$ROOT" diff --no-renames --name-only "$BASE_REF" "$REV_COMMIT" 2>/dev/null | \
+            awk '/^\.github\/workflows\/|^config\/check\/ci_trusted_hosts\.sdn$|^config\/check\/ci_attest_checks\.sdn$|^scripts\/check\/(ci-host-attest|verify-ci-host-attest)\.shs$/ {print; exit}')
+        [ -z "$_policy_touch" ] || fail_verdict "PR edits trust/attestation policy ($_policy_touch); skip refused"
+    fi
+
+    WORK=$(mktempdir) || error_verdict "cannot create temporary dir"
+    trap "rm -rf '$WORK'" EXIT INT TERM
+
+    parse_attest "$ATTEST" > "$WORK/parsed" 2> "$WORK/parse.err"
+    _prc=$?
+    if [ "$_prc" -ne 0 ]; then
+        _why=$(sed -n 1p "$WORK/parse.err")
+        fail_verdict "attestation not canonical: ${_why:-parse failed}"
+    fi
+
+    _a_commit=$(awk -F'\t' '$1=="F"&&$2=="commit"{print $3}' "$WORK/parsed")
+    _a_tree=$(awk -F'\t' '$1=="F"&&$2=="tree"{print $3}' "$WORK/parsed")
+    _a_host=$(awk -F'\t' '$1=="F"&&$2=="signer_host"{print $3}' "$WORK/parsed")
+    _a_princ=$(awk -F'\t' '$1=="F"&&$2=="signer_principal"{print $3}' "$WORK/parsed")
+    _a_pubsha=$(awk -F'\t' '$1=="F"&&$2=="pubkey_sha256"{print $3}' "$WORK/parsed")
+    _a_saltc=$(awk -F'\t' '$1=="F"&&$2=="salt_commit_sha256"{print $3}' "$WORK/parsed")
+    _a_cdig=$(awk -F'\t' '$1=="F"&&$2=="checks_digest"{print $3}' "$WORK/parsed")
+    _a_tsha=$(awk -F'\t' '$1=="F"&&$2=="transcript_sha256"{print $3}' "$WORK/parsed")
+    _a_sbind=$(awk -F'\t' '$1=="F"&&$2=="salted_binding"{print $3}' "$WORK/parsed")
+    _a_ts=$(awk -F'\t' '$1=="F"&&$2=="signed_at_utc"{print $3}' "$WORK/parsed")
+
+    # 1. Recompute checks_digest and transcript_sha256
+    awk -F'\t' '$1=="R"{print $8}' "$WORK/parsed" > "$WORK/raw_check_lines"
+    awk -F'\t' '$1=="R"{printf "%s:%s\n", $2, $6}' "$WORK/parsed" > "$WORK/raw_trans_lines"
+    _calc_cdig=$(sha256_of_file "$WORK/raw_check_lines")
+    _calc_tsha=$(sha256_of_file "$WORK/raw_trans_lines")
+    [ "$_calc_cdig" = "$_a_cdig" ] || fail_verdict "checks_digest mismatch"
+    [ "$_calc_tsha" = "$_a_tsha" ] || fail_verdict "transcript_sha256 mismatch"
+
+    # 2. Lookup host in BASE trusted_hosts.sdn
+    parse_trusted_hosts "$TRUSTED_HOSTS" > "$WORK/hosts.tsv"
+    _hrow=$(awk -F'\t' -v h="$_a_host" '$1==h{print $0; exit}' "$WORK/hosts.tsv")
+    [ -n "$_hrow" ] || fail_verdict "unknown signer_host \"$_a_host\" in BASE trusted_hosts"
+
+    _h_princ=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $2}')
+    _h_pubsha=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $6}')
+    _h_pubkey=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $7}')
+    _h_saltc=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $8}')
+    _h_reqsalt=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $9}')
+    _h_allowed=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $10}')
+    _h_maxage=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $11}')
+    _h_status=$(printf '%s\n' "$_hrow" | awk -F'\t' '{print $12}')
+
+    [ "$_h_status" = "active" ] || fail_verdict "signer_host \"$_a_host\" status is \"$_h_status\" (not active)"
+    [ "$_a_princ" = "$_h_princ" ] || fail_verdict "principal mismatch for $_a_host (got $_a_princ, expected $_h_princ)"
+    _calc_pubsha=$(sha256_text "$_h_pubkey")
+    [ "$_a_pubsha" = "$_h_pubsha" ] && [ "$_calc_pubsha" = "$_h_pubsha" ] || \
+        fail_verdict "pubkey_sha256 mismatch for $_a_host"
+
+    # 3. Synthesize ephemeral single-host allowed_signers strictly from BASE row
+    printf '%s namespaces="%s" %s\n' "$_h_princ" "$SIG_NAMESPACE" "$_h_pubkey" > "$WORK/allowed_signers"
+    ssh-keygen -Y check-novalidate -n "$SIG_NAMESPACE" -s "$SIG" < "$ATTEST" >/dev/null 2>&1
+    _noval_rc=$?
+    [ "$_noval_rc" -eq 0 ] || fail_verdict "sshsig does not cover attestation bytes (rc=$_noval_rc)"
+
+    ssh-keygen -Y verify -f "$WORK/allowed_signers" -I "$_h_princ" -n "$SIG_NAMESPACE" -s "$SIG" < "$ATTEST" >/dev/null 2>&1
+    _ver_rc=$?
+    [ "$_ver_rc" -eq 0 ] || fail_verdict "sshsig signature failed for $_h_princ (rc=$_ver_rc)"
+
+    # 4. Bind commit and tree
+    [ "$_a_commit" = "$REV_COMMIT" ] || fail_verdict "commit mismatch (attest $_a_commit != target $REV_COMMIT)"
+    [ "$_a_tree" = "$REV_TREE" ] || fail_verdict "tree mismatch (attest $_a_tree != target $REV_TREE)"
+
+    # 5. Timestamp age bound
+    if [ -z "$NOW_UTC" ]; then
+        NOW_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || NOW_UTC=""
+    fi
+    _ep_now=$(iso_utc_to_epoch "$NOW_UTC")
+    _ep_sig=$(iso_utc_to_epoch "$_a_ts")
+    [ "$_ep_now" -gt 0 ] && [ "$_ep_sig" -gt 0 ] || fail_verdict "timestamp epoch conversion failed"
+    _diff=$((_ep_now - _ep_sig))
+    [ "$_diff" -ge -300 ] || fail_verdict "attestation signed_at_utc is >5m in the future"
+    _max_sec=$((_h_maxage * 3600))
+    [ "$_diff" -le "$_max_sec" ] || fail_verdict "attestation expired (age ${_diff}s > max ${_max_sec}s)"
+
+    # 6. Check every row against BASE check catalog + host allowed_checks
+    parse_checks_catalog "$CHECKS_CATALOG" > "$WORK/catalog.tsv"
+    awk -F'\t' '$1=="R"' "$WORK/parsed" > "$WORK/check_parsed"
+    _skip_pipe="|"
+    _nc=0
+    while IFS="$(printf '\t')" read -r _rtag _cid _st _ex _csha _osha _dur _raw; do
+        [ "$_st" = "pass" ] && [ "$_ex" = "0" ] || fail_verdict "check $_cid did not pass (status=$_st exit=$_ex)"
+        case "+${_h_allowed}+" in
+            *"+${_cid}+"*) ;;
+            *) fail_verdict "check $_cid is not in host $_a_host allowed_checks" ;;
+        esac
+        _cat_sha=$(awk -F'\t' -v id="$_cid" '$1==id{print $3; exit}' "$WORK/catalog.tsv")
+        [ -n "$_cat_sha" ] || fail_verdict "check $_cid not in BASE $CHECKS_REL"
+        [ "$_csha" = "$_cat_sha" ] || fail_verdict "check $_cid cmd_sha256 mismatch with BASE catalog"
+        _skip_pipe="${_skip_pipe}${_cid}|"
+        _nc=$((_nc + 1))
+    done < "$WORK/check_parsed"
+
+    # 7. Host salt verification (anti-LLM-mimic binding)
+    if [ "$_h_saltc" != "none" ]; then
+        [ "$_a_saltc" = "$_h_saltc" ] || fail_verdict "salt_commit_sha256 mismatch with BASE trusted_hosts"
+    fi
+
+    _salt_secret=""
+    if [ -n "$HOST_SALT_FILE" ]; then
+        [ -f "$HOST_SALT_FILE" ] && [ ! -L "$HOST_SALT_FILE" ] || fail_verdict "invalid --host-salt-file $HOST_SALT_FILE"
+        _salt_secret=$(tr -d '\r\n' < "$HOST_SALT_FILE")
+    else
+        _env_name="CI_HOST_SALT_$(printf '%s\n' "$_a_host" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9_]/_/g')"
+        eval "_salt_secret=\${${_env_name}:-}"
+    fi
+
+    _salt_mode="key_signed"
+    if [ -n "$_salt_secret" ]; then
+        _exp_sc=$(sha256_text "simple-ci-host-salt-commit/v1:${_a_host}:${_salt_secret}")
+        [ "$_a_saltc" = "$_exp_sc" ] || fail_verdict "host salt commit mismatch (wrong secret salt for $_a_host)"
+        _exp_bind=$(sha256_text "simple-ci-attest-salt/v2:${_salt_secret}:${_a_commit}:${_a_tree}:${_a_cdig}:${_a_tsha}")
+        [ "$_a_sbind" = "$_exp_bind" ] || fail_verdict "salted_binding HMAC/digest mismatch (mimicry or tamper rejected)"
+        _salt_mode="hmac_salt_verified"
+    elif [ "$_h_reqsalt" = "true" ]; then
+        fail_verdict "host $_a_host sets require_ci_salt=true, but no host salt secret was supplied"
+    fi
+
+    printf 'SKIP_CHECKS=%s\n' "$_skip_pipe"
+    printf 'SALT_VERIFIED=%s\n' "$_salt_mode"
+    pass_verdict "$_nc check(s) verified for $_a_commit by $_a_host ($_salt_mode)"
+}
+
+run_selftest() {
+    command -v git >/dev/null 2>&1 || error_verdict "git required"
+    require_ssh_keygen || error_verdict "OpenSSH >= 8.0 required"
+    _t=$(mktempdir) || error_verdict "cannot create selftest temp dir"
+    trap "rm -rf '$_t'" EXIT INT TERM
+
+    _r="$_t/repo"
+    _sec="$_t/secrets"
+    mkdir -p "$_r/config/check" "$_sec"
+    chmod 700 "$_sec"
+    git -C "$_r" init -q
+    git -C "$_r" config user.name "selftest"
+    git -C "$_r" config user.email "selftest@invalid"
+
+    ssh-keygen -q -t ed25519 -N '' -C "ci@box1" -f "$_sec/box1.ed25519"
+    chmod 600 "$_sec/box1.ed25519"
+    _salt="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    printf '%s\n' "$_salt" > "$_sec/box1.salt"
+    chmod 600 "$_sec/box1.salt"
+
+    _publine=$(awk '{print $1 " " $2}' "$_sec/box1.ed25519.pub")
+    _pubsha=$(sha256_text "$_publine")
+    _saltcommit=$(sha256_text "simple-ci-host-salt-commit/v1:box1:${_salt}")
+    _cmd_ok="echo attest-selftest-ok"
+    _cmd_sha=$(sha256_text "$_cmd_ok")
+
+    cat > "$_r/config/check/ci_attest_checks.sdn" <<EOF
+schema: "simple.ci-attest-checks/v1"
+
+attest_checks |check_id, category, cmd_sha256, command|
+    compile, build, $_cmd_sha, $_cmd_ok
+EOF
+    cat > "$_r/config/check/ci_trusted_hosts.sdn" <<EOF
+schema: "simple.ci-trusted-hosts/v1"
+
+trusted_hosts |host_id, principal, os, arch, key_type, pubkey_sha256, ssh_pubkey, salt_commit_sha256, require_ci_salt, allowed_checks, max_age_hours, status|
+    box1, dev@box1, linux, x86_64, ssh-ed25519, $_pubsha, $_publine, $_saltcommit, true, compile+lint, 24, active
+EOF
+    git -C "$_r" add -A
+    git -C "$_r" commit -q -m "base"
+    _base_sha=$(git -C "$_r" rev-parse HEAD)
+
+    printf 'fn feature(): 1\n' > "$_r/feature.spl"
+    git -C "$_r" add feature.spl
+    git -C "$_r" commit -q -m "feature"
+
+    _signer_script="$(cd "$(dirname "$0")" && pwd)/ci-host-attest.shs"
+    _now="2026-12-05T12:00:00Z"
+    _so=$(sh "$_signer_script" --root "$_r" --host-id box1 --principal dev@box1 \
+        --key "$_sec/box1.ed25519" --salt-file "$_sec/box1.salt" \
+        --checks compile --signed-at "$_now" --out "$_t/att.sdn" 2>&1)
+    [ "$?" -eq 0 ] || fail_verdict "selftest signer setup failed: $_so"
+
+    # 1. Valid with salt file -> PASS & hmac_salt_verified
+    _v1=$(sh "$0" --root "$_r" --attest "$_t/att.sdn" --host-salt-file "$_sec/box1.salt" \
+        --base "$_base_sha" --now "$_now" 2>&1)
+    _rc1=$?
+    [ "$_rc1" -eq 0 ] || fail_verdict "selftest(1) valid verify failed: $_v1"
+    printf '%s\n' "$_v1" | grep -q 'SKIP_CHECKS=|compile|' || fail_verdict "selftest(1) missing SKIP_CHECKS: $_v1"
+    printf '%s\n' "$_v1" | grep -q 'SALT_VERIFIED=hmac_salt_verified' || fail_verdict "selftest(1) missing salt verify"
+
+    # 2. Missing salt when require_ci_salt=true -> FAIL
+    _v2=$(sh "$0" --root "$_r" --attest "$_t/att.sdn" --base "$_base_sha" --now "$_now" 2>&1)
+    [ "$?" -eq 1 ] || fail_verdict "selftest(2) missing required salt MUST fail: $_v2"
+
+    # 3. Wrong salt -> FAIL
+    printf '0000000000000000000000000000000000000000000000000000000000000000\n' > "$_t/wrong.salt"
+    sh "$0" --root "$_r" --attest "$_t/att.sdn" --host-salt-file "$_t/wrong.salt" \
+        --base "$_base_sha" --now "$_now" >/dev/null 2>&1
+    [ "$?" -eq 1 ] || fail_verdict "selftest(3) wrong salt MUST fail"
+
+    # 4. Tampered attestation bytes -> FAIL
+    sed 's/compile pass/lint pass/' "$_t/att.sdn" > "$_t/tampered.sdn"
+    cp "$_t/att.sdn.sig" "$_t/tampered.sdn.sig"
+    sh "$0" --root "$_r" --attest "$_t/tampered.sdn" --host-salt-file "$_sec/box1.salt" \
+        --now "$_now" >/dev/null 2>&1
+    [ "$?" -eq 1 ] || fail_verdict "selftest(4) tampered payload MUST fail"
+
+    # 5. Expired attestation -> FAIL
+    sh "$0" --root "$_r" --attest "$_t/att.sdn" --host-salt-file "$_sec/box1.salt" \
+        --now "2026-12-07T12:00:00Z" >/dev/null 2>&1
+    [ "$?" -eq 1 ] || fail_verdict "selftest(5) expired attestation MUST fail"
+
+    # 6. PR touching ci_trusted_hosts.sdn -> FAIL even with valid host key
+    printf '# edit\n' >> "$_r/config/check/ci_trusted_hosts.sdn"
+    git -C "$_r" commit -aq -m "edit trust"
+    sh "$0" --root "$_r" --attest "$_t/att.sdn" --host-salt-file "$_sec/box1.salt" \
+        --base "$_base_sha" --now "$_now" >/dev/null 2>&1
+    [ "$?" -eq 1 ] || fail_verdict "selftest(6) PR editing trusted_hosts MUST fail"
+
+    pass_verdict "all 6 verifier selftests passed (valid+HMAC-salt, missing-salt, wrong-salt, tamper, expiry, policy-edit blocked)"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --selftest) SELFTEST=1; shift ;;
+        --attest) [ $# -ge 2 ] || error_verdict "--attest needs value"; ATTEST="$2"; shift 2 ;;
+        --signature) [ $# -ge 2 ] || error_verdict "--signature needs value"; SIG="$2"; shift 2 ;;
+        --trusted-hosts) [ $# -ge 2 ] || error_verdict "--trusted-hosts needs value"; TRUSTED_HOSTS="$2"; shift 2 ;;
+        --checks-catalog) [ $# -ge 2 ] || error_verdict "--checks-catalog needs value"; CHECKS_CATALOG="$2"; shift 2 ;;
+        --rev) [ $# -ge 2 ] || error_verdict "--rev needs value"; REV="$2"; shift 2 ;;
+        --base) [ $# -ge 2 ] || error_verdict "--base needs value"; BASE_REF="$2"; shift 2 ;;
+        --root) [ $# -ge 2 ] || error_verdict "--root needs value"; ROOT="$2"; shift 2 ;;
+        --host-salt-file) [ $# -ge 2 ] || error_verdict "--host-salt-file needs value"; HOST_SALT_FILE="$2"; shift 2 ;;
+        --now) [ $# -ge 2 ] || error_verdict "--now needs value"; NOW_UTC="$2"; shift 2 ;;
+        *) error_verdict "unknown option: $1" ;;
+    esac
+done
+
+if [ "$SELFTEST" = 1 ]; then
+    run_selftest
+else
+    run_verify
+fi
