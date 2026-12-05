@@ -4133,7 +4133,10 @@ impl MirLowering:
         - a boxed text handle: branch on rt_is_none FIRST, then render the
           rt_unwrap_or_self payload (absence is never inferred from the
           payload word);
-        - any other payload type keeps the old lowering (recorded as open).
+        - a typed `bool?` / `f64?` Option handle: branch on rt_is_none, render
+          the unwrapped payload with its scalar renderer;
+        - any other payload type (structs, a `d.get(k)` word over bool/f64)
+          keeps the old lowering (recorded as open, TODO 889).
         A payload-typed `if val` binder is not Optional-typed and is skipped.
         doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
         var inner_kind = 0
@@ -4158,10 +4161,21 @@ impl MirLowering:
             # it as a (tag, payload) tuple and printed `(false, false)` for
             # Some(true). Presence from rt_is_none, payload through the
             # proven scalar unwrap (bitcast for floats). Only handles are
-            # taken: a `d.get(k)` word over bool/f64 is not a handle and keeps
+            # taken (a built Option value, or a declared `T?` param/binding
+            # that is not a flat runtime word -- the ensure_option_handle
+            # rule): a `d.get(k)` word over bool/f64 is not a handle and keeps
             # its old lowering (open gap, TODO 889).
-            if not self.option_value_locals.has(local.id) or self.presence_word_bit(local.id) >= 0:
+            if self.presence_word_bit(local.id) >= 0:
                 return None
+            val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
+            if not is_handle:
+                return None
+            # An already-decoded scalar word (a `d.get(k)` over f64 is an F64
+            # local) is not a handle either.
+            if val word_ty = self.local_mir_type_of(local):
+                match word_ty.kind:
+                    case MirTypeKind.Bool | MirTypeKind.F32 | MirTypeKind.F64: return None
+                    case _: ()
             val scalar_absent = self.scalar_optional_is_none_v1(local)
             var b_scalar = self.builder
             val scalar_present = b_scalar.emit_unary(MirUnaryOp.Not, mir_operand_copy(scalar_absent), MirType.bool())
