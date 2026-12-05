@@ -3922,12 +3922,33 @@ sandbox_lowering:
     #[cfg(windows)]
     fn assert_owner_only_acl(path: &std::path::Path) {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Security::{GetFileSecurityW, GetSecurityDescriptorControl,
-            GetSecurityDescriptorDacl, GetAce, IsWellKnownSid, WinCreatorOwnerRightsSid,
-            WinLocalSystemSid, ACCESS_ALLOWED_ACE,
-            DACL_SECURITY_INFORMATION, INHERITED_ACE, SE_DACL_PROTECTED};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetFileSecurityW,
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+            INHERITED_ACE, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+            let mut user_len = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut user_len);
+            assert!(user_len as usize >= std::mem::size_of::<TOKEN_USER>());
+            let mut user_buf = vec![0u64; (user_len as usize + 7) / 8];
+            let token_ok = GetTokenInformation(
+                token,
+                TokenUser,
+                user_buf.as_mut_ptr().cast(),
+                user_len,
+                &mut user_len,
+            );
+            let _ = CloseHandle(token);
+            assert_ne!(token_ok, 0);
+            let current_user_sid = (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            assert!(!current_user_sid.is_null());
+
             let mut required = 0;
             GetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut required);
             assert!(required > 0);
@@ -3944,19 +3965,16 @@ sandbox_lowering:
             let mut acl = std::ptr::null_mut();
             assert_ne!(GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted), 0);
             assert!(present != 0 && !acl.is_null());
-            assert_eq!((*acl).AceCount, 2);
-            for index in 0..(*acl).AceCount {
-                let mut raw = std::ptr::null_mut();
-                assert_ne!(GetAce(acl, u32::from(index), &mut raw), 0);
-                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
-                // winnt.h ACCESS_ALLOWED_ACE_TYPE = 0; avoid enabling the
-                // unrelated SystemServices feature just for this constant.
-                assert_eq!(ace.Header.AceType, 0);
-                assert_eq!(u32::from(ace.Header.AceFlags) & INHERITED_ACE, 0);
-                let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
-                assert!(IsWellKnownSid(sid, WinLocalSystemSid) != 0 ||
-                    IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0);
-            }
+            assert_eq!((*acl).AceCount, 1);
+            let mut raw = std::ptr::null_mut();
+            assert_ne!(GetAce(acl, 0, &mut raw), 0);
+            let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+            // winnt.h ACCESS_ALLOWED_ACE_TYPE = 0; avoid enabling the
+            // unrelated SystemServices feature just for this constant.
+            assert_eq!(ace.Header.AceType, 0);
+            assert_eq!(u32::from(ace.Header.AceFlags) & INHERITED_ACE, 0);
+            let sid = std::ptr::addr_of!(ace.SidStart).cast_mut().cast();
+            assert_ne!(EqualSid(sid, current_user_sid), 0);
         }
     }
 

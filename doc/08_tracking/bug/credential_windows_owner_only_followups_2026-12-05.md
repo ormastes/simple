@@ -21,4 +21,4 @@ example makes the directory non-writable with `rt_package_chmod(dir, ...)`.
 Windows ignores that, so the temp create succeeds and the upgrade returns 1
 instead of the expected -1. Oracle is correct and unchanged; the fixture needs a
 Windows-real way to deny file creation in the directory (e.g. a deny-write DACL
-via SOSIX). Verdict on Windows: 11/12, this example only.
+via SOSIX). Verdict on Windows: 12/13, this example only.
