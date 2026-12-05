@@ -329,7 +329,9 @@ separators or `..` and equal comparisons are rejected without publishing.
   2x) have 0 px over tolerance 8 against Chrome, max delta 2, including the
   1.5 px inset at k = 3. The LABELS at 2x/3x are off (Alpha 255 / 515 px)
   because LCD glyphs of 48 device px or less are light-hinted at every
-  scale while Chrome drops hinting above DSF 1:
+  scale while Chrome drops hinting above DSF 1. Unhinting alone is worse
+  (the ink-top frame floats about 0.2 px high); unhinted + baseline-anchored
+  frame took 3x Alpha 515 -> 28 and 2x `x` 80 -> 0 in a probe:
   `doc/08_tracking/bug/lcd_text_hinted_at_dpr2_dpr3_2026-12-05.md`.
 - Uniform rounded border at k > 1 is ONE stroked rrect: Blink
   `GraphicsContext::FillDRRect` strokes a "simple" DRRect (same width on all

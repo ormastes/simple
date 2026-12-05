@@ -44,11 +44,39 @@ less takes `sfnt_lcd_glyph_outline`, and that function always runs the
 light autohinter. So 2x (32 px) and 3x (48 px) are hinted, and Chrome's
 glyphs at those sizes are not.
 
+## Probes (throwaway edits to `_glyph_outline`, reverted)
+
+Px over tolerance 8 on the repro page (frames stay 0 in every probe):
+
+| probe | 2x Alpha | 2x B | 2x Go | 2x `x` | 3x Alpha | 3x B | 3x Go | 3x `x` |
+|-------|----------|------|-------|--------|----------|------|-------|--------|
+| base (hinted LCD) | 255 | 81 | 206 | 80 | 515 | 93 | 263 | 27 |
+| hinting off only | 452 | 126 | 338 | 117 | 567 | 183 | 457 | 260 |
+| hinting off + baseline-anchored frame | 208 | 66 | 125 | 0 | 28 | 5 | 7 | 1 |
+
+Turning hinting off alone makes things worse. The LCD frame then hangs from
+the unhinted ink top, so the glyph lands about 0.2 px above the baseline.
+This is the drift `_SFNT_GRAY_BASELINE_ANCHOR_MIN_PX` corrects for gray
+glyphs. Turning hinting off and also anchoring the frame on the baseline
+(`_gray_frame` at the anchor size) brings the 16 px Times `x` to 0 px at 2x,
+and the 3x labels to between 5 and 28 px. That confirms the cause.
+
+The residual 2x label error (13.33 px Arial is 26.67 device px) fits the
+LCD outline's y scale, which still uses the whole-px size. Chrome's
+unhinted glyph uses the 26.6 size on both axes. This part is not verified.
+
 ## Fix direction (not done)
 
-Give the LCD outline an unhinted mode: the 26.6 size on both axes, like the
-`gray_frac` branch. Select it when the device scale is above 1, as
-`page_canvas_replay.spl` does for canvas (`set_text_light_hint(k == 1)`).
-The text renderer then needs the device scale, which it does not take
-today. Add a DPR 2 / 3 Chrome pin for label glyphs with the fix, and a
-2x/3x catalog lane if it is wanted, since nothing ratchets these scales now.
+Give the LCD outline an unhinted mode with three parts:
+
+- the light autohint skipped;
+- the frame anchored on the baseline;
+- the 26.6 size on both axes, like the `gray_frac` branch.
+
+Select it only when the device scale is above 1. The probes above applied
+it at every scale, which would break 1x. `page_canvas_replay.spl` makes the
+same choice for canvas with `set_text_light_hint(k == 1)`.
+
+The text renderer needs the device scale for this, and it does not take one
+today. Add a DPR 2 / 3 Chrome pin for label glyphs with the fix. Add a 2x/3x
+catalog lane too if it is wanted, since nothing ratchets these scales now.
