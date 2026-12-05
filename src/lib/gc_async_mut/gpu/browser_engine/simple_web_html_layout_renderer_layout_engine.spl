@@ -3402,6 +3402,42 @@ fn margin_l_err_milli(cst: Style, cb_w: i32) -> i32:
 fn margin_r_err_milli(cst: Style, cb_w: i32) -> i32:
     if cst.margin_r_auto: 0 else: resolve_horizontal_margin_milli(cst.margin_r, cst.margin_r_pct, cst.margin_r_milli, cb_w) - resolve_horizontal_margin(cst.margin_r, cst.margin_r_pct, cb_w) * 1000
 
+# The bottom margin (whole px) that ends below block `i`'s border box: its
+# own `margin-bottom` collapsed with every one that collapses up through its
+# last in-flow child chain (CSS 2.2 8.3.1; positives take the max, negatives
+# the min). Chrome 159: `<div><p style="margin-bottom:20px">` ends 20 px
+# below the div; `<div style="margin-bottom:6px"><div><p
+# style="margin-bottom:30px">` ends 30 px below. A padded / bordered / sized
+# box, or an inline last child, stops the chain.
+fn _block_collapsed_margin_b(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    var pos = 0
+    var neg = 0
+    var cur = i
+    # cpu-lane-loop-ok: one step per nesting level of the last-child chain
+    while cur >= 0:
+        val m = styles[cur].margin_b
+        if m > pos:
+            pos = m
+        if m < neg:
+            neg = m
+        var next = -1
+        if block_bottom_margin_collapses_through(nodes, styles, cur, styles[cur]):
+            var last = -1
+            var c = child_index.first_child[cur]
+            # cpu-lane-loop-ok: the direct children of one block
+            while c >= 0:
+                val cs = styles[c]
+                if nodes[c].tag == "#text":
+                    if nodes[c].text_trimmed != "":
+                        last = c
+                elif cs.display != "none" and not cs.position_absolute and not cs.position_fixed and cs.float_mode == 0:
+                    last = c
+                c = child_index.next_sibling[c]
+            if last >= 0 and nodes[last].tag != "#text" and not styles[last].display.starts_with("inline"):
+                next = last
+        cur = next
+    pos + neg
+
 fn _adjust_abs_bottom_auto_height(
     nodes: [HNode],
     styles: [Style],
@@ -4162,7 +4198,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     else:
                         row_h
                     lay_set_bh(cell, target_cell_h)
-                    # The UA sheet makes a cell `middle` (`Style.inherit_from`);
+                    # The UA sheet makes a cell `middle` (`tag_defaults`: `tr, td, th` inherit);
                     # `bottom` takes all the slack. `top` and `baseline` stay:
                     # in a row whose baseline cells all open with the same
                     # line, baseline alignment is the top (Chrome 159:
@@ -4181,8 +4217,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             # The cell is a formatting context: a child's bottom
                             # margin stays inside it (Chrome 159: `<p
                             # style="margin:0 0 20px">` in a 60 px cell is at
-                            # y 12.5).
-                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + styles[cell_probe].margin_b
+                            # y 12.5), and so does one that collapses up
+                            # through the child's last child (`<div><p
+                            # style="margin-bottom:20px">` in 80 px: y 22.5).
+                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + _block_collapsed_margin_b(nodes, styles, child_index, cell_probe)
                             if lay_bh_at(cell_probe) > 0 and probe_bottom > cell_content_bottom:
                                 cell_content_bottom = probe_bottom
                             cell_probe = child_index.next_sibling[cell_probe]
