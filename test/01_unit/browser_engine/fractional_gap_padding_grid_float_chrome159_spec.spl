@@ -1,0 +1,133 @@
+"""
+## Purpose and audience
+Purpose: Pin where Chrome 159 places a box, and starts a form control's
+text, after a FRACTIONAL flex `gap` / `column-gap`, a fractional
+`padding-left`, a fractional fixed grid track (`grid-template-columns:
+99.25px auto`), a left float of fractional width, and (at 4x) a flex
+sibling of fractional width. Chrome keeps every one of these as a
+LayoutUnit (the CSS length truncated onto 1/64 DEVICE px, so 1/(64 k) CSS
+px at device scale k) and pixel-snaps only the painted box; a control's
+label pens from the exact left. The engine parsed gap and padding as whole
+px, rejected a fractional grid track (the grid fell back and its item sat
+at x 0), left a float's own width fraction out of the edge the next float
+starts at, and put a flex item's px width on the 1/64 CSS grid at 4x.
+Audience: web renderer cascade (gap, padding, grid track lists, width) and
+layout (flex, grid, float, block child placement).
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, window 300x170, k = 1 and 4). Values are
+device (r,g,b) at (column@row). Tolerance 8 per channel (the catalog's
+mismatch threshold).
+
+| AC | page | Chrome | base (641bce43537) |
+|----|------|--------|--------------------|
+| 1 | grid 1x | 36@15 white, 135@15 (14,7,0), 100@90 blue | 36@15 (7,0,7), 135@15 white, 0@90 blue |
+| 2 | grid 4x | 92@49 white, 489@49 black, 400@360 blue | 92@49 black, 489@49 white, 0@360 blue |
+| 3 | gap 1x | 124@16 (231,194,134), 139@90 blue | (209,149,67), 99@90 blue |
+| 4 | gap 4x | 491@49 black, 556@360 blue | (58,58,58), 556@360 white |
+| 5 | padding 1x | 115@54 (247,207,143), 139@90 blue | (223,159,71), 99@90 blue |
+| 6 | padding 4x | 455@202 black, 741@180 (118,118,118) | (62,62,62), white |
+| 7 | float 1x | 124@16 (231,194,134), 139@90 blue | (209,149,67), 99@90 blue |
+| 8 | float 4x | 491@229 black, 556@360 blue | (58,58,58), white |
+| 9 | flex width 4x | 518@69 (78,78,78), 495@409 (115,115,115) | (13,13,13), (173,173,173) |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-001 — a fractional flex gap, padding-left, fixed grid track, float width and (at k > 1) flex item width stay on Chrome's 1/(64 k) LayoutUnit grid; boxes snap from the exact edge and form-control text pens from it.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 300
+val CSS_H: i32 = 170
+
+val HEAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}} select{{padding:8px;border:1px solid #94a3b8;border-radius:5px}} input{{width:80px}} .r{{height:45px;clear:both}} .f{{display:flex;align-items:flex-start}} .g{{display:grid;align-items:start;justify-items:start}} .b{{width:40px;height:30px;background:#2563eb}} .sp{{width:99px;flex:none}} .fl{{float:left}}</style></head><body>"
+val TAIL: text = "<div style=\"position:absolute;top:150px;left:5px\">x</div></body></html>"
+
+val PAGE_SG: text = HEAD + "<div class=\"r g\" style=\"grid-template-columns:99.25px auto\"><div></div><select><option>Alpha</option></select></div><div class=\"r g\" style=\"grid-template-columns:99.13px auto\"><div></div><select><option>Alpha</option></select></div><div class=\"r g\" style=\"grid-template-columns:33.3px 33.3px 33.3px auto\"><div></div><div></div><div></div><div class=b></div></div>" + TAIL
+
+val PAGE_SA: text = HEAD + "<div class=\"r f\" style=\"gap:0.25px\"><div class=sp></div><select><option>Alpha</option></select></div><div class=\"r f\" style=\"column-gap:0.13px\"><div class=sp></div><select><option>Alpha</option></select></div><div class=\"r f\" style=\"gap:0.5px\"><div class=sp></div><div class=b></div></div>" + TAIL
+
+val PAGE_SB: text = HEAD + "<div class=r style=\"padding-left:99.25px\"><select><option>Alpha</option></select></div><div class=r style=\"padding-left:99.13px\"><input value=\"Alpha\"></div><div class=r style=\"padding-left:99.5px\"><div class=b></div></div>" + TAIL
+
+val PAGE_SC: text = HEAD + "<div class=r><div class=fl style=\"width:99.25px;height:1px\"></div><select class=fl><option>Alpha</option></select></div><div class=r><div class=fl style=\"width:99.13px;height:1px\"></div><select class=fl><option>Alpha</option></select></div><div class=r><div class=fl style=\"width:99.5px;height:1px\"></div><div class=\"fl b\"></div></div>" + TAIL
+
+val PAGE_SD: text = HEAD + "<div class=\"r f\"><div style=\"width:99.12px;flex:none\"></div><select><option>Alpha</option></select></div><div class=\"r f\"><div style=\"width:99.12px;flex:none\"></div><input value=\"Alpha\"></div><div class=\"r f\"><div style=\"width:33.3px;flex:none\"></div><div style=\"width:33.3px;flex:none\"></div><div style=\"width:33.3px;flex:none\"></div><select><option>Alpha</option></select></div>" + TAIL
+
+val WHITE: [i32] = [255, 255, 255]
+val BLACK: [i32] = [0, 0, 0]
+val BLUE: [i32] = [37, 99, 235]
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, CSS_W, CSS_H, k, "cpu_simd")
+    expect(px.len()).to_equal((CSS_W * k * CSS_H * k) as i64)
+    expect(_probe_text(px, CSS_W * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "A fractional fixed grid track stays exact (Chrome 159)":
+    it "AC-1: 1x, `99.25px auto` / `99.13px auto` / three 33.3px tracks place the item past them":
+        _check(PAGE_SG, 1, [[36, 15], [135, 15], [36, 60], [135, 60], [0, 90], [100, 90]], [WHITE, [14, 7, 0], WHITE, [14, 7, 0], WHITE, BLUE])
+
+    it "AC-2: 4x, the same tracks on the 1/256 grid":
+        _check(PAGE_SG, 4, [[92, 49], [489, 49], [92, 229], [488, 229], [0, 360], [400, 360]], [WHITE, BLACK, WHITE, BLACK, WHITE, BLUE])
+
+describe "A fractional flex gap / column-gap stays exact (Chrome 159)":
+    it "AC-3: 1x, a select after a 99 px item and a 0.25 / 0.13 px gap, a box after 0.5 px":
+        _check(PAGE_SA, 1, [[124, 16], [137, 16], [133, 13], [124, 61], [99, 90], [139, 90]], [[231, 194, 134], [29, 37, 89], [37, 89, 171], [231, 194, 134], WHITE, BLUE])
+
+    it "AC-4: 4x, the same gaps on the 1/256 grid":
+        _check(PAGE_SA, 4, [[499, 59], [491, 49], [646, 253], [491, 229], [396, 360], [556, 360]], [[239, 239, 239], BLACK, [220, 220, 220], BLACK, WHITE, BLUE])
+
+describe "A fractional padding-left stays exact (Chrome 159)":
+    it "AC-5: 1x, a select / input / box after padding-left 99.25 / 99.13 / 99.5":
+        _check(PAGE_SB, 1, [[124, 16], [137, 16], [115, 54], [128, 54], [108, 51], [99, 90], [139, 90]], [[231, 194, 134], [29, 37, 89], [247, 207, 143], [31, 39, 95], [31, 87, 167], WHITE, BLUE])
+
+    it "AC-6: 4x, the same paddings on the 1/256 grid":
+        _check(PAGE_SB, 4, [[499, 59], [491, 49], [412, 239], [403, 180], [741, 180], [455, 202], [396, 360], [556, 360]], [[239, 239, 239], BLACK, WHITE, WHITE, [118, 118, 118], BLACK, WHITE, BLUE])
+
+describe "A left float of fractional width moves the next float (Chrome 159)":
+    it "AC-7: 1x, a select / box after a 99.25 / 99.13 / 99.5 px float":
+        _check(PAGE_SC, 1, [[124, 16], [137, 16], [133, 13], [124, 61], [99, 90], [139, 90]], [[231, 194, 134], [29, 37, 89], [37, 89, 171], [231, 194, 134], WHITE, BLUE])
+
+    it "AC-8: 4x, the same widths on the 1/256 grid":
+        _check(PAGE_SC, 4, [[499, 59], [491, 49], [646, 253], [491, 229], [396, 360], [556, 360]], [[239, 239, 239], BLACK, [220, 220, 220], BLACK, WHITE, BLUE])
+
+describe "A flex item's fractional px width takes the device LayoutUnit (Chrome 159, 4x)":
+    it "AC-9: a select / input after a 99.12 px item, a select after three 33.3 px items":
+        _check(PAGE_SD, 4, [[518, 69], [522, 67], [482, 222], [490, 409], [495, 409]], [[78, 78, 78], [12, 12, 12], [83, 83, 83], [202, 202, 202], [115, 115, 115]])
