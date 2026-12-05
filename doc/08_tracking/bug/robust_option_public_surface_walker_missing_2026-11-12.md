@@ -1,6 +1,6 @@
 # No lint flags `Option<T>` on the public surface (S-12)
 
-**Status:** VERIFICATION-PENDING (2026-12-05) — P1 (2026-11-12) plus one-hop cross-file `__init__.spl` export closure (`export use pkg.mod.{A}` / `.A` / `.*`, `ros_closure_names`) and public-return `ROB-OPT-003`. Remaining (locals, non-public returns, accessor methods, enum payloads, multi-hop chains, ROB-OPT-004) tracked as todo 906.
+**Status:** VERIFICATION-PENDING (2026-12-05) — P1 (2026-11-12) plus one-hop cross-file `__init__.spl` export closure (`export use pkg.mod.{A}` / `.A` / `.*`, `ros_closure_names`) and public-return `ROB-OPT-003`. Remaining (locals, non-public returns, accessor methods, enum payloads, multi-hop chains, ROB-OPT-004) tracked as todo 909.
 **Severity:** Warning-tier policy gap (no runtime defect).
 **Affected file:** `src/compiler/90.tools/lint/static_rules.spl:30-52` (rule table has no `robust_option_surface` row); `src/compiler/35.semantics/lint/semantic_api/checker.spl:51-52` (primitive walker is standalone, not an optional walker).
 **Spec files:** `test/01_unit/compiler/semantics/robust_option_surface_spec.spl` (acceptance S-12); P1 adds `test/01_unit/compiler/lint/robust_option_surface_rule_spec.spl` (reproducing) and `test/01_unit/compiler/lint/robust_option_surface_generalization_spec.spl` (generalization).
