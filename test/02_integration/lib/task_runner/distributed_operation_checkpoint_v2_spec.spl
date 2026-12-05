@@ -21,6 +21,9 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_atomic_write,
     file_read_regular_no_follow_bounded, file_exists, file_create_exclusive}
 use std.nogc_sync_mut.io_runtime.{dir_remove, file_delete}
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
 fn checkpoint_request_v2(id: text) -> OperationEnvelopeV2:
     OperationEnvelopeV2(2, id, "b".repeat(64), "user", "project", "host", "build",
         "c".repeat(64), 1, 0, 1, 1, 1)
@@ -81,7 +84,7 @@ fn checkpoint_rejection_v2(opened: DistributedOperationJournalOpenV2) -> text:
 describe "Owned operation checkpoint publication and replay":
     it "retains every operation state and historical receipt endpoint across reopen":
         step("Open the actual owned journal")
-        val root = secure_temp_dir("/tmp", "operation-checkpoint").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint").unwrap()
         var owner = checkpoint_open_owned_v2(root, 50, 30)
         step("Commit representative V2 operation states")
         for id in ["admitted", "executing", "unknown", "completed", "failed", "cancelled"]:
@@ -124,7 +127,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "resets only explicit tail budget and never extends the lifetime cap":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-cap").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-cap").unwrap()
         var owner = checkpoint_open_owned_v2(root, 3, 2)
         val request = checkpoint_request_v2("bounded")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -150,7 +153,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "requires the identical explicit profile on checkpoint reopen":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-policy").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-policy").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("policy")).unwrap().journal
         owner = distributed_operation_journal_checkpoint_v2(owner).unwrap()
@@ -168,7 +171,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "keeps legacy no-profile admission and refuses checkpoint publication":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-legacy").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-legacy").unwrap()
         val initial = distributed_operation_journal_open_owned_v2(root, "a".repeat(64), "d".repeat(64), 2)
         var owner = match initial:
             case DistributedOperationJournalOpenV2.Ready(ready): ready
@@ -183,7 +186,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "rejects invalid profiles before publishing a lease or CURRENT":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-invalid").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-invalid").unwrap()
         val invalid = distributed_operation_journal_open_owned_v2(root, "a".repeat(64), "d".repeat(64), 8,
             Some(DistributedOperationRetentionProfileV2(2, 8, 3)))
         expect(checkpoint_rejection_v2(invalid) != "").to_equal(true)
@@ -196,7 +199,7 @@ describe "Owned operation checkpoint publication and replay":
 
     it "quarantines corrupted published checkpoint bytes instead of recreating IDs":
         step("Reject corrupt or exhausted storage before effects")
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-corrupt").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-corrupt").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("retained")).unwrap().journal
         owner = distributed_operation_journal_checkpoint_v2(owner).unwrap()
@@ -215,7 +218,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "replays only the checkpoint suffix while retaining historical endpoints":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-suffix").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-suffix").unwrap()
         var owner = checkpoint_open_owned_v2(root, 12, 3)
         val request = checkpoint_request_v2("suffix")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -246,7 +249,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "permits first checkpoint of legacy history larger than an opted-in tail":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-opt-in").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-opt-in").unwrap()
         var owner = match distributed_operation_journal_open_owned_v2(root, "a".repeat(64), "d".repeat(64), 8):
             case DistributedOperationJournalOpenV2.Ready(ready): ready
             case _: fail("legacy owned open failed")
@@ -268,7 +271,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "keeps CURRENT unchanged for interrupted page manifest and control prefixes":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-prefix").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-prefix").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("prefix")).unwrap().journal
         val original = owner.revision
@@ -293,7 +296,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "rejects a stale checkpoint CURRENT compare without losing the newer event":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-cas").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-cas").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("cas")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -315,7 +318,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "rejects a damaged immutable publication winner before changing CURRENT":
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-winner").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-winner").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("winner")).unwrap().journal
         val original = owner.revision
@@ -335,7 +338,7 @@ describe "Owned operation checkpoint publication and replay":
     it "keeps detected historical corruption sticky across copied owners until close and reopen":
         # Actual native generation + shared production registry; no fake owner
         # or fixture-local poisoned flag. Execution and review remain NOT_RUN.
-        val root = secure_temp_dir("/tmp", "operation-checkpoint-sticky").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-checkpoint-sticky").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("sticky")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -371,7 +374,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "does not quarantine the canonical owner for ordinary stale or missing operations":
-        val root = secure_temp_dir("/tmp", "operation-health-normal").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-normal").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("normal")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -386,7 +389,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "excludes copied-owner entrypoints continuously while an actual production ticket is held":
-        val root = secure_temp_dir("/tmp", "operation-health-busy").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-busy").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("busy")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -417,8 +420,8 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "refuses missing and foreign health IDs without changing either real owner":
-        val root = secure_temp_dir("/tmp", "operation-health-missing").unwrap()
-        val other_root = secure_temp_dir("/tmp", "operation-health-foreign").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-missing").unwrap()
+        val other_root = secure_temp_dir("{TMP_ROOT}", "operation-health-foreign").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         var other = checkpoint_open_owned_v2(other_root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("one")).unwrap().journal
@@ -441,7 +444,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(other_root, true))
 
     it "prevents an old copied cleanup from retiring or deleting a fresh native generation":
-        val root = secure_temp_dir("/tmp", "operation-health-reopen").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-reopen").unwrap()
         var old = checkpoint_open_owned_v2(root, 8, 3)
         old = daemon_operation_admit_v2(old, checkpoint_request_v2("generation")).unwrap().journal
         val alias = old
@@ -475,8 +478,8 @@ describe "Owned operation checkpoint publication and replay":
         expect(exhausted).to_equal("OPERATION_JOURNAL_HEALTH_LIMIT")
 
     it "binds POSIX I/O roots and recomputes altered cleanup metadata before touching either real owner":
-        val root = secure_temp_dir("/tmp", "operation-health-root-a").unwrap()
-        val other_root = secure_temp_dir("/tmp", "operation-health-root-b").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-root-a").unwrap()
+        val other_root = secure_temp_dir("{TMP_ROOT}", "operation-health-root-b").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         var other = checkpoint_open_owned_v2(other_root, 8, 3)
         owner = daemon_operation_admit_v2(owner, checkpoint_request_v2("root-a")).unwrap().journal
@@ -518,7 +521,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(other_root, true))
 
     it "quarantines every failed authoritative page read including oversized bytes after restoration":
-        val root = secure_temp_dir("/tmp", "operation-health-large-page").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-large-page").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("oversized")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -549,7 +552,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "keeps disappearance of required CURRENT sticky after its exact bytes are restored":
-        val root = secure_temp_dir("/tmp", "operation-health-current-missing").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-current-missing").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("current-missing")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -570,7 +573,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "quarantines an unreadable authoritative lease across exact restoration and copied completion":
-        val root = secure_temp_dir("/tmp", "operation-health-lease-read").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-lease-read").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("lease-read")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
@@ -593,7 +596,7 @@ describe "Owned operation checkpoint publication and replay":
         assert(dir_remove(root, true))
 
     it "preserves failed lease cleanup and quarantines copied owners before a later exact close":
-        val root = secure_temp_dir("/tmp", "operation-health-lease-cleanup").unwrap()
+        val root = secure_temp_dir("{TMP_ROOT}", "operation-health-lease-cleanup").unwrap()
         var owner = checkpoint_open_owned_v2(root, 8, 3)
         val request = checkpoint_request_v2("lease-cleanup")
         owner = daemon_operation_admit_v2(owner, request).unwrap().journal
