@@ -2,14 +2,22 @@
 # Qualify and bind a platform-wide tools & MCP RC manifest to one exact source
 # commit, upstream Simple RC tag, tools RC tag, and verified platform archives.
 #
+# Platform tiers (config/ci_platform_tiers.sdn):
+#   stable (CI-blocking):
+#     linux-x86_64, linux-aarch64, darwin-arm64,
+#     windows-x86_64, windows-x86_64-msvc
+#   experimental (non-blocking, continue-on-error):
+#     darwin-x86_64, windows-aarch64, linux-riscv64,
+#     freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+#
 # Usage:
 #   sh scripts/release/platform-wide-tools-manifest.shs \
-#     <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all> \
+#     <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all|stable> \
 #     <inputs-dir> <packages-dir> <manifest.sdn> [variant]
 set -eu
 
 if [ "$#" -lt 7 ] || [ "$#" -gt 8 ]; then
-  echo "usage: $0 <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all> <inputs-dir> <packages-dir> <manifest.sdn> [variant]" >&2
+  echo "usage: $0 <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all|stable> <inputs-dir> <packages-dir> <manifest.sdn> [variant]" >&2
   exit 2
 fi
 
@@ -40,7 +48,18 @@ verify_sha256_file() {
   [ "$_vs_actual" = "$_vs_expected" ]
 }
 
-all_platforms="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-aarch64 windows-x86_64-msvc darwin-arm64 darwin-x86_64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
+platform_tier() {
+  case "$1" in
+    linux-x86_64|linux-aarch64|darwin-arm64|windows-x86_64|windows-x86_64-msvc)
+      echo "stable"
+      ;;
+    *)
+      echo "experimental"
+      ;;
+  esac
+}
+
+all_platforms="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 
 printf '%s\n' "$tag" | grep -Eq '^(tools|rc)-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[1-9][0-9]*)?$' || {
   echo "platform-wide-tools-manifest: invalid tools RC tag: $tag" >&2
@@ -54,6 +73,10 @@ printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
 
 has_platform() {
   [ "$selected" = "all" ] && return 0
+  if [ "$selected" = "stable" ]; then
+    [ "$(platform_tier "$1")" = "stable" ] && return 0
+    return 1
+  fi
   case ",$selected," in *",$1,"*) return 0 ;; *) return 1 ;; esac
 }
 
@@ -69,9 +92,12 @@ trap 'rm -f "$rows" "$tmp"' EXIT HUP INT TERM
 : > "$rows"
 
 qualified=0
+qualified_stable=0
+qualified_experimental=0
 fatal=0
 
 for platform in $all_platforms; do
+  tier=$(platform_tier "$platform")
   if [ "$variant" = "debug" ]; then
     tools_name="simple-tools-$version-$platform-debug.tar.gz"
     mcp_name="simple-mcp-$version-$platform-debug.tar.gz"
@@ -89,6 +115,7 @@ for platform in $all_platforms; do
   if ! has_platform "$platform"; then
     {
       echo "  - platform: $platform"
+      echo "    tier: $tier"
       echo "    selection: not_selected"
       echo "    status: not_selected"
       echo "    source_revision: $source_revision"
@@ -107,6 +134,7 @@ for platform in $all_platforms; do
   if [ ! -f "$receipt" ] || [ -L "$receipt" ]; then
     {
       echo "  - platform: $platform"
+      echo "    tier: $tier"
       echo "    selection: selected"
       echo "    status: missing"
       echo "    source_revision: $source_revision"
@@ -158,6 +186,11 @@ for platform in $all_platforms; do
           status="partial"
         fi
         qualified=$((qualified + 1))
+        if [ "$tier" = "stable" ]; then
+          qualified_stable=$((qualified_stable + 1))
+        else
+          qualified_experimental=$((qualified_experimental + 1))
+        fi
       fi
     else
       status="failed_integrity"
@@ -167,6 +200,7 @@ for platform in $all_platforms; do
 
   {
     echo "  - platform: $platform"
+    echo "    tier: $tier"
     echo "    selection: selected"
     echo "    status: $status"
     echo "    source_revision: $source_revision"
@@ -193,6 +227,8 @@ fi
   echo "source_revision: $source_revision"
   echo "variant: $variant"
   echo "qualified_platform_count: $qualified"
+  echo "stable_qualified_count: $qualified_stable"
+  echo "experimental_qualified_count: $qualified_experimental"
   echo "release_status: $release_status"
   echo "platforms:"
   cat "$rows"

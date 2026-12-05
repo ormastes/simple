@@ -7,6 +7,12 @@ name: Platform-Wide Tools & MCP RC
 #   - simple_test_runner, simple_build_runner, simple_interpreter (core tools)
 #   - serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli (extended tools)
 #
+# Platform tier policy (config/ci_platform_tiers.sdn):
+#   Stable (CI-blocking): linux-x86_64, linux-aarch64, darwin-arm64,
+#     windows-x86_64, windows-x86_64-msvc
+#   Experimental (continue-on-error: true): darwin-x86_64, windows-aarch64,
+#     linux-riscv64, freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+#
 # Automatically triggered by `platform-wide-rc.yml` once a platform-wide `simple`
 # RC is published, and also manually dispatchable against any GitHub RC tag.
 on:
@@ -21,7 +27,7 @@ on:
         type: string
         default: ""
       platforms:
-        description: "all (11 GH-available platforms), cross (8 Linux/MinGW/FreeBSD), or comma-separated list"
+        description: "all (11 platforms: 5 stable + 6 experimental), stable (5 stable only), cross (8 Linux/MinGW/FreeBSD), or csv"
         type: string
         default: all
       tools:
@@ -132,27 +138,33 @@ jobs:
           DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-darwin-arm64\\.spk$')
           WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$')
 
+          STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
-          ALL_DEFAULT="$CROSS_DEFAULT,darwin-arm64,darwin-x86_64,windows-x86_64-msvc"
+          ALL_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc,darwin-x86_64,windows-aarch64,linux-riscv64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
           case "$INPUT_PLATFORMS" in
             ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
+            stable) PLATFORMS_CSV="$STABLE_DEFAULT" ;;
             cross) PLATFORMS_CSV="$CROSS_DEFAULT" ;;
             *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
           esac
 
           CROSS_LIST=""
           DARWIN_LIST=""
+          FILTERED_LIST=""
           WIN_MSVC="false"
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            [ "$p" = "simpleos-x86_64" ] && continue
             sh scripts/release/cross-compile-platform-tools.shs \
               --platform "$p" --compiler /bin/true --out "/tmp/dry-tools-$p" \
               --tools "$INPUT_TOOLS" --variant "$INPUT_VARIANT" --dry-run >/dev/null
+            FILTERED_LIST="${FILTERED_LIST:+$FILTERED_LIST,}$p"
             case "$p" in
               darwin-arm64|darwin-x86_64) DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p" ;;
               windows-x86_64-msvc) WIN_MSVC="true" ;;
               *) CROSS_LIST="${CROSS_LIST:+$CROSS_LIST,}$p" ;;
             esac
           done
+          PLATFORMS_CSV="$FILTERED_LIST"
 
           CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
           DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
@@ -175,6 +187,9 @@ jobs:
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.resolve.outputs.linux_producer_tag != ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
+    # Stable (blocking): linux-x86_64, linux-aarch64, windows-x86_64.
+    # Experimental (continue-on-error): linux-riscv64, windows-aarch64, freebsd-*.
+    continue-on-error: ${{ !(matrix.platform == 'linux-x86_64' || matrix.platform == 'linux-aarch64' || matrix.platform == 'windows-x86_64') }}
     strategy:
       fail-fast: false
       matrix:
@@ -288,6 +303,11 @@ jobs:
           key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
             platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-tools/cache-${{ matrix.platform }}" ]; then
+            find "build/platform-tools/cache-${{ matrix.platform }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Cross-compile tools & MCP binaries
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -340,6 +360,8 @@ jobs:
     if: needs.resolve.outputs.darwin_platforms_json != '[]' && needs.resolve.outputs.darwin_producer_tag != ''
     runs-on: macos-15
     timeout-minutes: 340
+    # Stable (blocking): darwin-arm64. Experimental (continue-on-error): darwin-x86_64.
+    continue-on-error: ${{ matrix.platform != 'darwin-arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -392,6 +414,11 @@ jobs:
           key: platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
             platform-tools-v1-${{ matrix.platform }}-${{ inputs.variant || 'release' }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-tools/cache-${{ matrix.platform }}" ]; then
+            find "build/platform-tools/cache-${{ matrix.platform }}" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build macOS tools & MCP binaries
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -528,6 +555,11 @@ jobs:
           key: platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-${{ hashFiles('src/**/*.spl', 'examples/10_tooling/trace32_tools/**/*.spl') }}-${{ github.run_id }}
           restore-keys: |
             platform-tools-v1-windows-x86_64-msvc-${{ inputs.variant || 'release' }}-
+      - name: Prune stale worker peak records from restored cache
+        run: |
+          if [ -d "build/platform-tools/cache-windows-x86_64-msvc" ]; then
+            find "build/platform-tools/cache-windows-x86_64-msvc" -type f -name '*.peak_kib' -print -delete || true
+          fi
       - name: Build Windows MSVC tools & MCP binaries
         env:
           SIMPLE_RC_TAG: ${{ needs.resolve.outputs.win_msvc_producer_tag }}
@@ -624,17 +656,24 @@ jobs:
           VARIANT: ${{ inputs.variant || 'release' }}
         run: |
           set -euo pipefail
-          echo "| platform | tools ok | tools archive | mcp archive |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          tier_of() {
+            case "$1" in
+              linux-x86_64|linux-aarch64|darwin-arm64|windows-x86_64|windows-x86_64-msvc) echo "stable" ;;
+              *) echo "experimental" ;;
+            esac
+          }
+          echo "| platform | tier | tools ok | tools archive | mcp archive |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           var_sfx=""
           [ "$VARIANT" = "debug" ] && var_sfx="-debug"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
+            tier=$(tier_of "$platform")
             dir="build/platform-tools/in/platform-tools-$platform"
-            [ -f "$dir/receipt.sdn" ] || { echo "| $platform | missing | - | - |" >> "$GITHUB_STEP_SUMMARY"; continue; }
+            [ -f "$dir/receipt.sdn" ] || { echo "| $platform | $tier | missing | - | - |" >> "$GITHUB_STEP_SUMMARY"; continue; }
             ok=$(sed -n 's/^tool_ok_count: //p' "$dir/receipt.sdn" | tail -1)
             tot=$(sed -n 's/^tool_total_count: //p' "$dir/receipt.sdn" | tail -1)
             if [ "${ok:-0}" -lt 1 ]; then
-              echo "| $platform | 0/${tot:-0} | not packaged | not packaged |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| $platform | $tier | 0/${tot:-0} | not packaged | not packaged |" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
             tdir="simple-tools-${VERSION}-${platform}${var_sfx}"
@@ -665,7 +704,7 @@ jobs:
               sha256sum "${mdir}.tar.gz" > "${mdir}.tar.gz.sha256"
               mcp_cell="${mdir}.tar.gz"
             fi
-            echo "| $platform | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell |" >> "$GITHUB_STEP_SUMMARY"
+            echo "| $platform | $tier | ${ok:-0}/${tot:-0} | ${tdir}.tar.gz | $mcp_cell |" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Qualify platform-wide tools RC manifest
         id: policy
@@ -700,8 +739,28 @@ jobs:
           for f in simple-tools-*.tar.gz simple-tools-*.tar.gz.sha256 simple-mcp-*.tar.gz simple-mcp-*.tar.gz.sha256; do
             [ -f "$f" ] && assets="$assets $f"
           done
+          cat > build/platform-tools/release-notes.md <<EOF
+          # $TAG (Platform-Wide Tools & MCP RC from $SIMPLE_RC_TAG)
+
+          Variant: \`$VARIANT\` | Commit: \`$TARGET_COMMIT\`
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          Tier policy: \`config/ci_platform_tiers.sdn\`
+
+          ## Stable Platforms (Tier 1, CI-blocking)
+          - \`linux-x86_64\`, \`linux-aarch64\`
+          - \`darwin-arm64\` (macOS ARM)
+          - \`windows-x86_64\` (MinGW UCRT), \`windows-x86_64-msvc\` (MSVC)
+
+          ## Experimental Binaries (Tier 2, non-blocking)
+          - \`darwin-x86_64\` (macOS Intel)
+          - \`windows-aarch64\` (Windows ARM64)
+          - \`linux-riscv64\`
+          - \`freebsd-x86_64\`, \`freebsd-aarch64\`, \`freebsd-riscv64\`
+
+          See \`platform-wide-tools-rc-manifest.sdn\` for per-platform qualification status, tier, and SHA-256 digests.
+          EOF
           # shellcheck disable=SC2086
           gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
             --title "$TAG (platform-wide tools & MCP RC from $SIMPLE_RC_TAG)" \
-            --notes "Platform-wide Simple tools & MCP binaries (variant: $VARIANT; built from published Simple RC $SIMPLE_RC_TAG) at commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --notes-file build/platform-tools/release-notes.md \
             $assets
