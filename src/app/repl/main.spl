@@ -3,14 +3,11 @@
 # Usage: bin/simple (no args) or bin/simple repl
 # No compiler imports — uses subprocess for fast startup
 
-@unsafe(reason: "canonical runtime stdin ABI", capabilities: [ffi])
-extern fn rt_stdin_read_line_text() -> text
-@unsafe(reason: "canonical runtime stdout ABI", capabilities: [ffi])
-extern fn rt_stdout_write(value: i64) -> i64
+extern fn stdin_read_char() -> text
+extern fn print_raw(s: text)
 
 fn _repl_stdout_write(value: text):
-    unsafe(capabilities: [ffi]):
-        val _written = rt_stdout_write(value)
+    print_raw(value)
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
 use std.io_runtime.{file_write}
 use std.io_runtime.{file_delete}
@@ -82,8 +79,14 @@ fn repl_find_simple_binary() -> text:
 fn repl_read_line(prompt: text) -> text:
     _repl_stdout_write(prompt)
     stdout_flush()
-    unsafe(capabilities: [ffi]):
-        rt_stdin_read_line_text() ?? ""
+    var parts: [text] = []
+    while true:
+        val ch = stdin_read_char()
+        if ch == "":
+            return parts.join("")
+        parts.push(ch)
+        if ch == "\n":
+            return parts.join("")
 
 fn repl_print_banner():
     print "Simple Language REPL v0.2.0"
@@ -264,11 +267,21 @@ fn repl_evaluate(code: text):
     else:
         repl_eval_expression(trimmed)
 
+fn repl_is_non_stmt_declaration(line: text) -> bool:
+    val t = line.trim()
+    t.starts_with("fn ") or t.starts_with("class ") or t.starts_with("struct ") or
+        t.starts_with("enum ") or t.starts_with("trait ") or t.starts_with("use ") or
+        t.starts_with("extern ") or t.starts_with("type ") or t.starts_with("alias ")
+
 fn repl_eval_code(code: text):
     # Try adding to accumulated state and running
     val prev = REPL_ACCUMULATED
     REPL_ACCUMULATED = REPL_ACCUMULATED + code + "\n"
-    file_write(REPL_TEMP_PATH, REPL_ACCUMULATED)
+    val content_to_check = if repl_is_non_stmt_declaration(code):
+        REPL_ACCUMULATED + "val __repl_decl_check = 0\n"
+    else:
+        REPL_ACCUMULATED
+    file_write(REPL_TEMP_PATH, content_to_check)
     val simple_bin = repl_find_simple_binary()
     val (out, err, exit_code) = process_run(simple_bin, ["run", REPL_TEMP_PATH])
     if exit_code != 0:

@@ -21,7 +21,9 @@ assert.equal(commands.length, 8, 'exercise all discovery and resource-limit invo
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'simple-container-invocation-'));
 try {
   fs.mkdirSync(path.join(temporary, 'test'));
+  const bashExecutable = process.platform === 'win32' ? 'bash' : '/bin/bash';
   const runtime = path.join(temporary, 'fake-simple');
+  const runtimeArg = runtime.replaceAll('\\', '/');
   fs.writeFileSync(runtime, '#!/bin/sh\nprintf "%s\\n" "$@"\nexit "${FAKE_RUNTIME_EXIT:-0}"\n', { mode: 0o755 });
   const engine = `
 docker() {
@@ -33,7 +35,7 @@ docker() {
 }
 podman() { docker "$@"; }
 `;
-  const run = (command, exitCode = 0) => spawnSync('/bin/bash', ['-c', engine + command], {
+  const run = (command, exitCode = 0) => spawnSync(bashExecutable, ['-c', engine + command], {
     cwd: temporary,
     encoding: 'utf8',
     env: { ...process.env, FAKE_RUNTIME_EXIT: String(exitCode) },
@@ -46,7 +48,7 @@ podman() { docker "$@"; }
     const expanded = command
       .replaceAll('${{ github.sha }}', 'fixture')
       .replaceAll('${{ matrix.path }}', 'test/matrix_spec.spl')
-      .replaceAll('/workspace/bin/release/x86_64-unknown-linux-gnu/simple', runtime);
+      .replaceAll('/workspace/bin/release/x86_64-unknown-linux-gnu/simple', runtimeArg);
     const target = expanded.match(/\n\s+test (\S+)/)[1];
     const expected = ['test', target, '--list', '--no-db', '--no-cover-check'];
     const success = run(expanded);

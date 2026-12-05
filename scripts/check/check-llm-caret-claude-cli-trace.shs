@@ -5,7 +5,8 @@ report="doc/09_report/llm_caret_claude_cli_traceability.md"
 symbol_inventory="doc/09_report/llm_caret_claude_cli_symbols.tsv"
 src_dir="src/app/llm_caret"
 symbols_file=$(mktemp)
-trap 'rm -f "$symbols_file"' EXIT
+counts_file=$(mktemp)
+trap 'rm -f "$symbols_file" "$counts_file"' EXIT
 failed=0
 
 if [ ! -f "$report" ]; then
@@ -71,19 +72,43 @@ if [ ! -f "$symbol_inventory" ]; then
   echo "llm_caret_symbol_inventory=missing"
   failed=1
 else
-  while IFS="$(printf '\t')" read -r file symbol; do
-    if grep -F -x -q "$file	$symbol" "$symbol_inventory"; then
-      symbol_traced=$((symbol_traced + 1))
-    else
-      echo "missing_symbol_trace=$file:$symbol"
-    fi
-  done < "$symbols_file"
-  while IFS="$(printf '\t')" read -r file symbol; do
-    if ! grep -F -x -q "$file	$symbol" "$symbols_file"; then
-      echo "stale_symbol_trace=$file:$symbol"
-      failed=1
-    fi
-  done < "$symbol_inventory"
+  awk -v inv="$symbol_inventory" -v sym="$symbols_file" -v counts="$counts_file" '
+    BEGIN {
+      traced = 0
+      stale = 0
+      while ((getline line < inv) > 0) {
+        sub(/\r$/, "", line)
+        inv_seen[line] = 1
+      }
+      close(inv)
+      while ((getline line < sym) > 0) {
+        sub(/\r$/, "", line)
+        sym_seen[line] = 1
+        if (line in inv_seen) {
+          traced++
+        } else {
+          split(line, parts, "\t")
+          print "missing_symbol_trace=" parts[1] ":" parts[2]
+        }
+      }
+      close(sym)
+      while ((getline line < inv) > 0) {
+        sub(/\r$/, "", line)
+        if (!(line in sym_seen)) {
+          split(line, parts, "\t")
+          print "stale_symbol_trace=" parts[1] ":" parts[2]
+          stale = 1
+        }
+      }
+      close(inv)
+      printf "%d %d\n", traced, stale > counts
+      close(counts)
+    }
+  '
+  read -r symbol_traced stale_found < "$counts_file"
+  if [ "${stale_found:-0}" -ne 0 ]; then
+    failed=1
+  fi
 fi
 
 echo "llm_caret_symbol_count=$symbol_total"

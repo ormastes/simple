@@ -66,7 +66,11 @@ err() { echo "$SELF: ERROR — $*" >&2; echo "$SELF: ERROR — nothing was check
 # ---------------------------------------------------------------------------
 
 port_is_listening() {
-    ss -ltn 2>/dev/null | grep -q ":$1[[:space:]]"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn 2>/dev/null | grep -q ":$1[[:space:]]"
+    else
+        netstat -ano -p TCP 2>/dev/null | grep -Eq ":$1[[:space:]].*LISTENING"
+    fi
 }
 
 wait_for_port() {
@@ -106,8 +110,8 @@ do_raw_request() {
 }
 
 status_code_of() { head -n1 "$1" | tr -d '\r' | awk '{print $2}'; }
-header_block_of() { awk 'BEGIN{RS="\r\n\r\n"} {print; exit}' "$1"; }
-body_of() { awk 'BEGIN{RS="\r\n\r\n"; ORS=""} NR==2{print} NR>2{print RS $0}' "$1"; }
+header_block_of() { awk '{ sub(/\r$/, "") } $0 == "" { exit } { print }' "$1"; }
+body_of() { awk 'BEGIN { ORS="" } seen { if (n++) printf "\n"; printf "%s", $0; next } { line = $0; sub(/\r$/, "", line); if (line == "") seen = 1 }' "$1"; }
 
 has_artifact_text() { grep -qE '<special:|<value:0x' "$1"; }
 
@@ -172,8 +176,44 @@ run_selftest() {
     st_serve_and_check() {
         name="$1"; fixture="$2"; checker="$3"; expect="$4"   # expect: pass|fail
         st_port="$(pick_free_port)" || { echo "selftest: $name: no free port"; st_failures=$((st_failures + 1)); return; }
-        nc -l 127.0.0.1 "$st_port" <"$fixture" >/dev/null 2>&1 &
-        NC_PID=$!
+        if command -v nc >/dev/null 2>&1; then
+            nc -l 127.0.0.1 "$st_port" <"$fixture" >/dev/null 2>&1 &
+            NC_PID=$!
+        else
+            py_bin=""
+            for cand in python3 python; do
+                if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import socket" >/dev/null 2>&1; then
+                    py_bin="$cand"
+                    break
+                fi
+            done
+            [ -n "$py_bin" ] || { echo "selftest: $name: neither nc nor working python found"; st_failures=$((st_failures + 1)); return; }
+            "$py_bin" - "$st_port" "$fixture" >/dev/null 2>&1 <<'PY' &
+import socket, sys, time
+port = int(sys.argv[1])
+with open(sys.argv[2], "rb") as f:
+    payload = f.read()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(1)
+c, _ = s.accept()
+c.settimeout(1.0)
+try:
+    c.recv(4096)
+except Exception:
+    pass
+c.sendall(payload)
+try:
+    c.shutdown(socket.SHUT_WR)
+except Exception:
+    pass
+time.sleep(0.1)
+c.close()
+s.close()
+PY
+            NC_PID=$!
+        fi
         wait_for_port "$st_port" 10 || { echo "selftest: $name: fixture server never bound"; kill "$NC_PID" 2>/dev/null; st_failures=$((st_failures + 1)); return; }
         out="$st_dir/$name.out"
         req="GET /v1/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
@@ -239,18 +279,26 @@ fi
 # still reaches the same ERROR, but only after burning the full 60s
 # wait_for_port budget on a server that was never going to start -- unacceptable
 # on a gate that runs on every push. Fail closed and say why.
-[ -x "$ROOT_DIR/bin/simple" ] || \
-    err "no runnable bin/simple in this checkout (untracked; run scripts/setup/setup.shs)"
+SIMPLE_BIN="${SIMPLE_BINARY:-}"
+if [ -z "$SIMPLE_BIN" ]; then
+    if [ -x "$ROOT_DIR/bin/simple" ]; then
+        SIMPLE_BIN="$ROOT_DIR/bin/simple"
+    elif [ -x "$ROOT_DIR/bin/simple.exe" ]; then
+        SIMPLE_BIN="$ROOT_DIR/bin/simple.exe"
+    fi
+fi
+[ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ] || \
+    err "no runnable SIMPLE_BINARY or bin/simple(.exe) in this checkout (untracked; run scripts/setup/setup.shs)"
 
 PORT="$(pick_free_port)" || err "no free port found"
 
-timeout 90 bin/simple run src/app/llm_caret/main.spl --provider dummy --server --port "$PORT" \
+SIMPLE_LIB="${SIMPLE_LIB:-$ROOT_DIR/src}" "$SIMPLE_BIN" run src/app/llm_caret/main.spl --provider dummy --server --port "$PORT" \
     >"$WORK_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 
-wait_for_port "$PORT" 60 || {
+wait_for_port "$PORT" 90 || {
     kill "$SERVER_PID" >/dev/null 2>&1
-    err "server never bound to 127.0.0.1:$PORT within 60s (see $WORK_DIR/server.log)"
+    err "server never bound to 127.0.0.1:$PORT within 90s (see $WORK_DIR/server.log)"
 }
 
 checked=0

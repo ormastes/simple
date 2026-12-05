@@ -92,30 +92,34 @@ fn profile_count() -> i64:
         if entry.starts_with("sosix-"): count = count + 1
     count
 
-fn _find_c_compiler() -> text:
+fn _c_compiler_candidates() -> [text]:
+    var out: [text] = []
     val home = env_get("USERPROFILE").replace("\\", "/")
     if home != "":
         val bundled = home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/clang.exe"
-        if file_exists(bundled): return bundled
-    for tool in ["clang", "gcc"]:
+        if file_exists(bundled): out.push(bundled)
+    for tool in ["clang.exe", "gcc.exe"]:
         val found = process_run("where", [tool])
         if found.2 == 0:
-            val first = found.0.trim().split("\n")[0].trim().replace("\\", "/")
-            if first != "" and file_exists(first): return first
-    ""
+            for raw_line in found.0.split("\n"):
+                val cand = raw_line.trim().replace("\\", "/")
+                if cand != "" and file_exists(cand) and not out.contains(cand):
+                    out.push(cand)
+    out
 
 fn _probe_c_source() -> text:
     "#include <windows.h>\n#include <string.h>\nint main(int argc, char** argv) {\n    if (argc < 3) return 2;\n    if (strcmp(argv[1], \"open\") != 0) return 2;\n    HANDLE h = CreateFileA(argv[2], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);\n    if (h == INVALID_HANDLE_VALUE) return 5;\n    char buf[64]; DWORD n = 0;\n    BOOL ok = ReadFile(h, buf, sizeof(buf), &n, NULL);\n    CloseHandle(h);\n    if (!ok || n == 0) return 5;\n    return 0;\n}\n"
 
 fn _stage_probe() -> bool:
-    val cc = _find_c_compiler()
-    if cc != "":
+    val candidates = _c_compiler_candidates()
+    if candidates.len() > 0:
         val c_path = STAGE + "/probe.c"
         val exe_path = STAGE + "/probe.exe"
         if file_write(c_path, _probe_c_source()):
-            val compiled = process_run(cc, ["-O2", c_path.replace("/", "\\"), "-o", exe_path.replace("/", "\\")])
-            if compiled.2 == 0 and file_exists(exe_path):
-                return true
+            for cc in candidates:
+                val compiled = process_run(cc, ["-O2", c_path.replace("/", "\\"), "-o", exe_path.replace("/", "\\")])
+                if compiled.2 == 0 and file_exists(exe_path):
+                    return true
     val probe = get_current_dir().replace("\\", "/") + "/test/fixtures/container/app_sandbox_probe.spl"
     file_copy(SEED, STAGE + "/seed.exe") and file_copy(probe, STAGE + "/probe.spl")
 

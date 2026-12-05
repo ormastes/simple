@@ -75,37 +75,59 @@ class RrLogV1:
     var prepare_payload: text = ""
     var ready: bool = true
 
+var _RR_PUB_CACHE: Dict<i64, [u8]> = {}
+
 fn rr_seed_v1(offset: i64) -> [u8]:
     var seed: [u8] = []
     for i in 0..32: seed.push((i + offset) as u8)
     seed
 
+fn rr_public_v1(offset: i64) -> [u8]:
+    if not _RR_PUB_CACHE.contains_key(offset):
+        _RR_PUB_CACHE[offset] = pure_ed25519_keypair_from_seed(rr_seed_v1(offset)).1
+    _RR_PUB_CACHE[offset]
+
+var _RR_FILE_CACHE: Dict<i64, [u8]> = {}
+
 fn rr_file_v1(offset: i64) -> [u8]:
-    val seed = rr_seed_v1(offset)
-    host_identity_private_encode_v1(seed, pure_ed25519_keypair_from_seed(seed).1, [9, 8, 7, 6], "public-test-fixture").unwrap()
+    if not _RR_FILE_CACHE.contains_key(offset):
+        val seed = rr_seed_v1(offset)
+        _RR_FILE_CACHE[offset] = host_identity_private_encode_v1(seed, rr_public_v1(offset), [9, 8, 7, 6], "public-test-fixture").unwrap()
+    _RR_FILE_CACHE[offset]
+
+var _RR_AUTHORED_CACHE: Option<RemoteRunAuthoredV1> = None
+
+fn rr_authored_cached_v1() -> RemoteRunAuthoredV1:
+    if _RR_AUTHORED_CACHE.is_none():
+        _RR_AUTHORED_CACHE = Some(rr_authored_v1().unwrap())
+    _RR_AUTHORED_CACHE.unwrap()
 
 fn rr_key_v1(identity: text, role: text, offset: i64) -> DistributedAuthorityKeyV2:
     DistributedAuthorityKeyV2(identity: identity, role: role, revision: 1,
-        public_key: pure_ed25519_keypair_from_seed(rr_seed_v1(offset)).1, principal: "user_1", project: "project_1",
+        public_key: rr_public_v1(offset), principal: "user_1", project: "project_1",
         host_id: "worker_1", operations: ["build", "host_reservation_v1", "host_execute_associated_v3", "host_agent_cancel_v4",
             "remote-run-abandon", "helper-abandon"],
         maximum_memory_bytes: 1073741824, maximum_duration_ms: 4000, policy_revision: 4, revocation_epoch: 2,
         expires_at: 100000000, revoked: false)
 
+var _RR_CONTEXT_CACHE: Option<ControllerDispatchContextV1> = None
+
 fn rr_context_v1() -> ControllerDispatchContextV1:
-    val snapshot = distributed_authority_snapshot_create_v2([rr_key_v1("controller_1", "grant-issuer", 1),
-        rr_key_v1("approver_1", "human-approver", 65), rr_key_v1("worker_1", "execution-host", 129)], 9, 4, 2).unwrap()
-    ControllerDispatchContextV1(config: ControllerDispatchConfigV1(controller_id: "controller_1", controller_epoch: 7,
-        target: "retained-host-service-v1", host_root: "/var/lib/simple/host", host_authority_id: "host_authority_1",
-        provider_identity_digest: "e".repeat(64), authority_policy_digest: "f".repeat(64)),
-        policy: LocalAuthorityPolicyV1(snapshot: snapshot, session_generation: 3, source_digest: "f".repeat(64)))
+    if _RR_CONTEXT_CACHE.is_none():
+        val snapshot = distributed_authority_snapshot_create_v2([rr_key_v1("controller_1", "grant-issuer", 1),
+            rr_key_v1("approver_1", "human-approver", 65), rr_key_v1("worker_1", "execution-host", 129)], 9, 4, 2).unwrap()
+        _RR_CONTEXT_CACHE = Some(ControllerDispatchContextV1(config: ControllerDispatchConfigV1(controller_id: "controller_1", controller_epoch: 7,
+            target: "retained-host-service-v1", host_root: "/var/lib/simple/host", host_authority_id: "host_authority_1",
+            provider_identity_digest: "e".repeat(64), authority_policy_digest: "f".repeat(64)),
+            policy: LocalAuthorityPolicyV1(snapshot: snapshot, session_generation: 3, source_digest: "f".repeat(64))))
+    _RR_CONTEXT_CACHE.unwrap()
 
 fn rr_read_key_v1(key: DistributedAuthorityKeyV2) -> Result<[u8], text>:
     if key.identity == "controller_1": return Ok(rr_file_v1(1))
     Ok(rr_file_v1(65))
 
 fn rr_issue_v1(grant: ExecutionGrantV2, request: OperationEnvelopeV2) -> Result<ControllerIssuedAuthorityV1, text>:
-    val env = rr_authored_v1().unwrap().environment
+    val env = rr_authored_cached_v1().environment
     controller_authority_issue_v1(rr_context_v1(), rr_read_key_v1, "controller_1", "approver_1", grant, request, env,
         grant.expires_at, 1000)
 
@@ -166,7 +188,7 @@ describe "remote-run driver sequence (milestone_0030 controller half)":
     it "reads status, admits the build row, then sends ONE signed associated prepare bound to the status scope and the draft":
         step("milestone_0043: the row is admitted before any Host request; a prepare that fails is settled on the row")
         val log = RrLogV1()
-        val authored = rr_authored_v1().unwrap()
+        val authored = rr_authored_cached_v1()
         val outcome = remote_run_drive_v1(authored, rr_facts_v1(RR_TTL), rr_link_v1(log, "worker_1"), rr_issuer_v1())
         expect(log.calls).to_equal(["begin", "admit", "prepare", "settle"])
         expect(outcome.state).to_equal("refused")
@@ -186,20 +208,20 @@ describe "remote-run driver sequence (milestone_0030 controller half)":
     it "sends nothing when the Host is not ready, names another host or the lifetime is out of range or too short":
         val not_ready = RrLogV1()
         not_ready.ready = false
-        val first = remote_run_drive_v1(rr_authored_v1().unwrap(), rr_facts_v1(RR_TTL), rr_link_v1(not_ready, "worker_1"), rr_issuer_v1())
+        val first = remote_run_drive_v1(rr_authored_cached_v1(), rr_facts_v1(RR_TTL), rr_link_v1(not_ready, "worker_1"), rr_issuer_v1())
         expect(first.detail).to_equal("remote-run-host-not-ready")
         expect(not_ready.calls).to_equal(["begin"])
         val foreign = RrLogV1()
-        val second = remote_run_drive_v1(rr_authored_v1().unwrap(), rr_facts_v1(RR_TTL), rr_link_v1(foreign, "worker_2"), rr_issuer_v1())
+        val second = remote_run_drive_v1(rr_authored_cached_v1(), rr_facts_v1(RR_TTL), rr_link_v1(foreign, "worker_2"), rr_issuer_v1())
         expect(second.detail).to_equal("remote-run-host-mismatch")
         expect(foreign.calls).to_equal(["begin"])
         val ttl = RrLogV1()
-        val third = remote_run_drive_v1(rr_authored_v1().unwrap(), rr_facts_v1(0), rr_link_v1(ttl, "worker_1"), rr_issuer_v1())
+        val third = remote_run_drive_v1(rr_authored_cached_v1(), rr_facts_v1(0), rr_link_v1(ttl, "worker_1"), rr_issuer_v1())
         expect(third.detail).to_equal("remote-run-expiry-invalid")
         expect(ttl.calls).to_equal(["begin"])
         step("milestone_0043 P2-5: a lifetime that cannot cover the task, the collect bound and the accept is refused up front")
         val short = RrLogV1()
-        val fourth = remote_run_drive_v1(rr_authored_v1().unwrap(), rr_facts_v1(600000), rr_link_v1(short, "worker_1"), rr_issuer_v1())
+        val fourth = remote_run_drive_v1(rr_authored_cached_v1(), rr_facts_v1(600000), rr_link_v1(short, "worker_1"), rr_issuer_v1())
         expect(fourth.detail).to_equal("remote-run-expiry-short")
         expect(short.calls).to_equal(["begin"])
 
@@ -214,7 +236,7 @@ describe "remote-run driver sequence (milestone_0030 controller half)":
         expect(log.calls).to_equal(["begin"])
 
     it "derives one grant over exactly the four operations the Host verifies":
-        val authored = rr_authored_v1().unwrap()
+        val authored = rr_authored_cached_v1()
         val env_digest = distributed_environment_digest_v2(authored.environment).unwrap()
         val grant = remote_run_grant_v1(authored, rr_facts_v1(RR_TTL), "worker_1", env_digest, 1000).unwrap()
         expect(grant.operations).to_equal(["build", "host_reservation_v1", "host_execute_associated_v3", "host_agent_cancel_v4"])
@@ -449,7 +471,7 @@ fn rs_link_v1(log: RsLogV1) -> RemoteRunLinkV1:
     RemoteRunLinkV1(begin_fn, send_fn, admit_fn, edit_fn, settle_fn, clock_fn, monotonic_fn, pause_fn)
 
 fn rs_drive_v1(log: RsLogV1) -> RemoteRunOutcomeV1:
-    remote_run_drive_v1(rr_authored_v1().unwrap(), rr_facts_v1(RR_TTL), rs_link_v1(log), rr_issuer_v1())
+    remote_run_drive_v1(rr_authored_cached_v1(), rr_facts_v1(RR_TTL), rs_link_v1(log), rr_issuer_v1())
 
 describe "remote-run driver, scripted Host (milestone_0030 controller half)":
     it "runs status -> admit -> prepare -> execute -> open -> inputs -> start and settles a bare reaped refusal outcome-unknown":
@@ -458,7 +480,7 @@ describe "remote-run driver, scripted Host (milestone_0030 controller half)":
         step("it settles the row outcome-unknown through the post-failure settle, never `failed`, and runs no accept edit")
         val log = RsLogV1()
         log.journal = Some(rs_journal_v1())
-        val authored = rr_authored_v1().unwrap()
+        val authored = rr_authored_cached_v1()
         val outcome = remote_run_drive_v1(authored, rr_facts_v1(RR_TTL), rs_link_v1(log), rr_issuer_v1())
         expect(outcome.state).to_equal("reaped-unsigned")
         expect(outcome.exit_code).to_equal(2)
@@ -662,7 +684,7 @@ fn rs_unproven_v1() -> RsLogV1:
     again
 
 fn rs_resume_v1(log: RsLogV1) -> RemoteRunOutcomeV1:
-    remote_run_resume_v1("operation_a", fn(not_after: i64) -> Result<RemoteRunAuthoredV1, text>: rr_authored_v1(),
+    remote_run_resume_v1("operation_a", fn(not_after: i64) -> Result<RemoteRunAuthoredV1, text>: Ok(rr_authored_cached_v1()),
         rr_facts_v1(RR_TTL), rs_link_v1(log))
 
 describe "remote-run resume (milestone_0045, owner decision 1)":
