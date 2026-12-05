@@ -164,6 +164,31 @@ fn releases_bool_elements() {
     releases("", "        val a = [true, false]\n        if a[0]:\n            acc = acc + 1\n");
 }
 
+/// Todo 878: a `[T]` annotation registers its own `TypeId`, distinct from
+/// the literal's (`size: Some(n)`), so the exact-type admission never
+/// released an annotated local. Same element type is the same buffer.
+#[test]
+fn releases_type_annotated_locals() {
+    releases("", "        val a: [i64] = [i, i]\n        acc = acc + a[0]\n");
+    releases("", "        val a: [i64] = []\n        acc = acc + a.len()\n");
+    releases("", "        val a: [u32] = [0u32; 46]\n        acc = acc + a.len()\n");
+    releases("", "        val a: [u32] = [i as u32, 1u32]\n        acc = acc + a.len()\n");
+    releases("", "        val a: [i64] = p\n        acc = acc + a[0]\n");
+    releases("", "        val a: [i64] = [i, i]\n        acc = acc + take_len(a)\n");
+    releases("", "        var a: [i64] = [i, i]\n        a[0] = 7\n        acc = acc + a[0]\n");
+}
+
+/// Todo 878 negatives: an annotated local that escapes, is aliased or
+/// stored keeps today's behaviour, as does an element type mismatch.
+#[test]
+fn keeps_type_annotated_locals_that_escape() {
+    keeps("", "        val a: [i64] = [i, i]\n        acc = acc + ident(a)[0]\n");
+    keeps("", "        val a: [i64] = [i, i]\n        acc = acc + keep_global(a)\n");
+    keeps("", "        val a: [i64] = [i, i]\n        val h = Holder(xs: a, n: 1)\n        acc = acc + h.n\n");
+    keeps("", "        val a: [i64] = [i, i]\n        val b = a\n        acc = acc + b[0]\n");
+    keeps("", "        val a: [f64] = [1.5, 2.5]\n        acc = acc + a.len()\n");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
