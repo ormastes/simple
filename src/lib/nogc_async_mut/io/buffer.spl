@@ -312,11 +312,12 @@ class AsyncBufferedWriter with AsyncWrite, AsyncClose:
         Returns:
             Future with bytes accepted
         """
+        val dlen = data.len()
         # Large writes bypass buffer
-        if data.len() >= self.buf_size:
+        if dlen >= self.buf_size:
             if self.pos > 0:
                 val buffered = self.buf.slice(0, self.pos)
-                self.buf = []
+                self.buf.clear()
                 self.pos = 0
                 # WA-P3-generic-recv: typed receiver binding before .then (trait-field Future<T> receiver unresolved)
                 val partial_flush_future: Future<Result<(), IoError>> = self.inner.write_all(buffered)
@@ -327,20 +328,27 @@ class AsyncBufferedWriter with AsyncWrite, AsyncClose:
                 )
             return self.inner.write(data)
         # If data won't fit, flush first
-        if self.pos + data.len() > self.buf_size:
+        if self.pos + dlen > self.buf_size:
             val buffered = self.buf.slice(0, self.pos)
-            self.buf = data
-            self.pos = data.len()
+            self.buf.clear()
+            var di = 0
+            while di < dlen:
+                self.buf.push(data[di])
+                di = di + 1
+            self.pos = dlen
             # WA-P3-generic-recv: typed receiver binding before .then (trait-field Future<T> receiver unresolved)
             val flush_future: Future<Result<(), IoError>> = self.inner.write_all(buffered)
             return flush_future.then(\result:
                 match result:
-                    case Ok(_): Future.from_value(Ok(data.len()))
+                    case Ok(_): Future.from_value(Ok(dlen))
                     case Err(e): Future.from_value(Err(e))
             )
-        self.buf = self.buf + data
-        self.pos = self.pos + data.len()
-        Future.from_value(Ok(data.len()))
+        var i = 0
+        while i < dlen:
+            self.buf.push(data[i])
+            i = i + 1
+        self.pos = self.pos + dlen
+        Future.from_value(Ok(dlen))
 
     fn write_all(data: [u8]) -> Future<Result<(), IoError>>:
         """Write all bytes."""
@@ -396,9 +404,10 @@ class AsyncBufferedWriter with AsyncWrite, AsyncClose:
 # ============================================================================
 
 fn _async_io_buffer_text_to_bytes(s: text) -> [u8]:
+    val n = s.byte_len()
     var out: [u8] = []
     var i = 0
-    while i < s.byte_len():
+    while i < n:
         out.push(s.byte_at(i))
         i = i + 1
     out
@@ -410,22 +419,33 @@ fn _line_text(line: [u8]) -> Result<text, IoError>:
         case Err(error): Err(IoError(kind: IoErrorKind.InvalidData, message: "invalid UTF-8 at byte {error.byte_offset}", source: None))
 
 fn _bytes_to_text(bytes: [u8]) -> text:
-    var result = ""
+    val n = bytes.len()
+    if n == 0:
+        return ""
     var i = 0
-    while i < bytes.len():
+    var has_high = false
+    while i < n:
         val b = bytes[i] as i64
-        if b == 10:
-            result = result + "\n"
-        elif b == 13:
-            result = result + "\r"
-        elif b == 9:
-            result = result + "\t"
-        elif b >= 128:
-            result = result + "?"
-        else:
-            result = result + char_from_code(b)
+        if b >= 128:
+            has_high = true
+            break
         i = i + 1
-    result
+    if not has_high:
+        match bytes_to_text_checked(bytes):
+            case Ok(value): return value
+            case Err(_): pass
+    var sanitized: [u8] = []
+    i = 0
+    while i < n:
+        val b = bytes[i] as i64
+        if b >= 128:
+            sanitized.push(63u8)
+        else:
+            sanitized.push(bytes[i])
+        i = i + 1
+    match bytes_to_text_checked(sanitized):
+        case Ok(value): value
+        case Err(_): ""
 
 # ============================================================================
 # Exports

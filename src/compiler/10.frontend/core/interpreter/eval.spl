@@ -600,10 +600,11 @@ fn eval_cast_expr(eid: i64) -> i64:
         return value
     if val_is_struct(value):
         val full_name = val_get_struct_name(value)
-        for enum_name in enum_reg_names:
-            val prefix = enum_name + "::"
-            if full_name.starts_with(prefix):
-                val variant_name = full_name.substring(prefix.len())
+        val sep_opt = full_name.index_of("::")
+        if val sep_idx = sep_opt:
+            val enum_name = full_name.substring(0, sep_idx)
+            if enum_table_lookup(enum_name) != "":
+                val variant_name = full_name.substring(sep_idx + 2)
                 val discriminant = env_lookup_global(enum_name + "." + variant_name)
                 if val_is_int(discriminant):
                     return discriminant
@@ -868,44 +869,55 @@ fn eval_block_expr(eid: i64) -> i64:
 # @allow(primitive_api) core-interpreter internal scope depth counter shared with eval_calls/call_method_eval
 pub fn eval_run_scope_defers(my_depth: i64):
     """Run LIFO defer (and errdefer on error) handlers registered at my_depth."""
+    val total_deferred = eval_defer_eids.len()
+    val total_errdeferred = eval_errdefer_eids.len()
+    if total_deferred == 0 and total_errdeferred == 0:
+        eval_defer_depth = eval_defer_depth - 1
+        return
+
     val saved_returning = eval_returning
     val saved_had_error = eval_had_error
     eval_returning = false
     eval_had_error = false
 
-    # Run defer expressions (always run)
-    val total_deferred = eval_defer_eids.len()
-    # Scan backward to run in LIFO order + tombstone in one pass
+    # Run defer expressions (always run); depths are LIFO-monotonic so stop once < my_depth.
     var di = total_deferred - 1
     while di >= 0:
-        if eval_defer_depths[di] == my_depth:
+        val dd = eval_defer_depths[di]
+        if dd == my_depth:
             if not eval_post_call_trap_active():
                 eval_expr(eval_defer_eids[di])
             # Tombstone: mark as dead
             eval_defer_eids[di] = -1
             eval_defer_depths[di] = -1
+        elif dd >= 0 and dd < my_depth:
+            break
         di = di - 1
 
-    # Run errdefer expressions (only when scope exits with error)
+    # Run errdefer expressions (only when scope exits with error), else clear registrations.
     if saved_had_error:
-        val total_errdeferred = eval_errdefer_eids.len()
-        var edi = total_errdeferred - 1
+        val cur_errdeferred = eval_errdefer_eids.len()
+        var edi = cur_errdeferred - 1
         while edi >= 0:
-            if eval_errdefer_depths[edi] == my_depth:
+            val ed = eval_errdefer_depths[edi]
+            if ed == my_depth:
                 if not eval_post_call_trap_active():
                     eval_expr(eval_errdefer_eids[edi])
-                # Tombstone: mark as dead
                 eval_errdefer_eids[edi] = -1
                 eval_errdefer_depths[edi] = -1
+            elif ed >= 0 and ed < my_depth:
+                break
             edi = edi - 1
-    # Tombstone cleanup for errdefer (always, even if not error — clear registrations)
-    if saved_had_error == false:
-        val total_errdeferred2 = eval_errdefer_eids.len()
-        var edi2 = total_errdeferred2 - 1
+    else:
+        val cur_errdeferred2 = eval_errdefer_eids.len()
+        var edi2 = cur_errdeferred2 - 1
         while edi2 >= 0:
-            if eval_errdefer_depths[edi2] == my_depth:
+            val ed2 = eval_errdefer_depths[edi2]
+            if ed2 == my_depth:
                 eval_errdefer_eids[edi2] = -1
                 eval_errdefer_depths[edi2] = -1
+            elif ed2 >= 0 and ed2 < my_depth:
+                break
             edi2 = edi2 - 1
 
     eval_returning = saved_returning
@@ -1034,9 +1046,11 @@ fn eval_for_expr(eid: i64) -> i64:
     val kind = val_get_kind(iterable)
     var last_val = val_make_nil()
 
-    # Iterate over array
+    # Iterate over array with a bounded COW read lease (released on every exit
+    # so array_storage_refs is never permanently leaked to >= 2).
     if kind == VAL_ARRAY:
-        val elements = val_get_array(val_copy_if_value_struct(iterable))
+        val iter_lease = val_array_read_lease(iterable)
+        val elements = val_get_array(iter_lease)
         for elem_vid in elements:
             if eval_breaking: break
             if eval_returning: break
@@ -1054,6 +1068,7 @@ fn eval_for_expr(eid: i64) -> i64:
                 last_val = eval_stmt(sid)
             env_pop_scope()
             if eval_post_call_trap_active(): break
+        val_free(iter_lease)
         if eval_breaking:
             if eval_break_label == "":
                 eval_breaking = false

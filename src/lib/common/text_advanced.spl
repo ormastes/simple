@@ -525,65 +525,94 @@ fn levenshtein_distance(s1: text, s2: text) -> i64:
     """
     val len1 = s1.len()
     val len2 = s2.len()
+    if len1 == 0:
+        return len2
+    if len2 == 0:
+        return len1
 
-    # Create distance matrix
-    var dp: [[i64]] = []
-    var i = 0
-    while i <= len1:
-        var row: [i64] = []
+    # Fast ASCII path: byte == codepoint, zero string allocations, 1D rolling row.
+    if s1.byte_len() == len1 and s2.byte_len() == len2:
+        var a_s = s1
+        var b_s = s2
+        var n = len1
+        var m = len2
+        if m > n:
+            a_s = s2
+            b_s = s1
+            n = len2
+            m = len1
+        var b_bytes: [i64] = [0; m]
         var j = 0
-        while j <= len2:
-            row.push(0)
+        while j < m:
+            b_bytes[j] = b_s.byte_at(j)
             j = j + 1
-        dp.push(row)
-        i = i + 1
+        var row: [i64] = [0; m + 1]
+        j = 0
+        while j <= m:
+            row[j] = j
+            j = j + 1
+        var i = 1
+        while i <= n:
+            val a_ch = a_s.byte_at(i - 1)
+            var prev_diag = row[0]
+            row[0] = i
+            j = 1
+            while j <= m:
+                val old_j = row[j]
+                val cost = if a_ch == b_bytes[j - 1]: 0 else: 1
+                val del_v = old_j + 1
+                val ins_v = row[j - 1] + 1
+                val sub_v = prev_diag + cost
+                var best = del_v
+                if ins_v < best:
+                    best = ins_v
+                if sub_v < best:
+                    best = sub_v
+                row[j] = best
+                prev_diag = old_j
+                j = j + 1
+            i = i + 1
+        return row[m]
 
-    # Initialize first row and column
-    # Arrays are VALUE types: `dp[i]` copies the row OUT of the matrix, so a
-    # mutation of the copied local is lost unless it is written back with
-    # `dp[i] = row`. Without the write-backs below the whole matrix stayed
-    # zero-filled and this function returned 0 for EVERY input pair.
-    i = 0
-    while i <= len1:
-        var row_i = dp[i]
-        row_i[0] = i
-        dp[i] = row_i
-        i = i + 1
-
+    # General Unicode path: extract chars once, single 1D rolling row O(min(N, M)) space.
+    var c1 = s1.chars()
+    var c2 = s2.chars()
+    var n = c1.len()
+    var m = c2.len()
+    if m > n:
+        val tmp = c1
+        c1 = c2
+        c2 = tmp
+        val tn = n
+        n = m
+        m = tn
+    var row: [i64] = [0; m + 1]
     var j = 0
-    while j <= len2:
-        var row_0 = dp[0]
-        row_0[j] = j
-        dp[0] = row_0
+    while j <= m:
+        row[j] = j
         j = j + 1
-
-    # Fill matrix
-    i = 1
-    while i <= len1:
+    var i = 1
+    while i <= n:
+        val a_ch = c1[i - 1]
+        var prev_diag = row[0]
+        row[0] = i
         j = 1
-        while j <= len2:
-            val cost = if s1[i-1] == s2[j-1]: 0 else: 1
-
-            val prev_row = dp[i-1]
-            var cur_row = dp[i]
-            val delete = prev_row[j] + 1
-            val insert = cur_row[j-1] + 1
-            val substitute = prev_row[j-1] + cost
-
-            var min_val = delete
-            if insert < min_val:
-                min_val = insert
-            if substitute < min_val:
-                min_val = substitute
-
-            cur_row[j] = min_val
-            # Value-type write-back (see note above).
-            dp[i] = cur_row
+        while j <= m:
+            val old_j = row[j]
+            val cost = if a_ch == c2[j - 1]: 0 else: 1
+            val del_v = old_j + 1
+            val ins_v = row[j - 1] + 1
+            val sub_v = prev_diag + cost
+            var best = del_v
+            if ins_v < best:
+                best = ins_v
+            if sub_v < best:
+                best = sub_v
+            row[j] = best
+            prev_diag = old_j
             j = j + 1
         i = i + 1
-
-    var result_row = dp[len1]
-    result_row[len2]
+    row[m]
 
 fn hamming_distance(s1: text, s2: text) -> i64?:
     """Calculate Hamming distance (must be same length).
@@ -647,47 +676,52 @@ pub fn escape_json(s: text) -> text:
     """Escape special characters for JSON strings.
 
     Escapes: backslash, double quote, newline, carriage return, tab, and other
-    control characters (via \\u00XX). Delegates to the shared implementation in
-    std.text to avoid duplicating JSON-escaping logic.
+    control characters (via \\u00XX). Single-pass byte-span scan with zero-alloc
+    fast path when no byte needs escaping; UTF-8 multi-byte bytes (>= 0x80)
+    pass through verbatim.
 
     Example:
         escape_json("Hello\\n\\\"World\\\"") -> "Hello\\\\n\\\\\\\"World\\\\\\\""
     """
-    val cs = s.chars()
-    val n = cs.len()
-    val hex = "0123456789abcdef"
-    var parts: [text] = []
-    var run_start = 0
-    var bo = 0
+    val n = s.byte_len()
     var i = 0
     while i < n:
-        val ch = cs[i]
-        val code = ch.char_code_at(0)
-        if code < 32 or ch == "\"" or ch == "\\":
-            if bo > run_start:
-                parts.push(s.substring(run_start, bo))
-            if ch == "\"":
+        val b = s.byte_at(i)
+        if b < 32 or b == 34 or b == 92:
+            break
+        i = i + 1
+    if i == n:
+        return s
+    val hex = "0123456789abcdef"
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.substring(0, i))
+    var run_start = i
+    while i < n:
+        val code = s.byte_at(i)
+        if code < 32 or code == 34 or code == 92:
+            if i > run_start:
+                parts.push(s.substring(run_start, i))
+            if code == 34:
                 parts.push("\\\"")
-            elif ch == "\\":
+            elif code == 92:
                 parts.push("\\\\")
             elif code == 8:
                 parts.push("\\b")
             elif code == 12:
                 parts.push("\\f")
-            elif ch == "\n":
+            elif code == 10:
                 parts.push("\\n")
-            elif ch == "\r":
+            elif code == 13:
                 parts.push("\\r")
-            elif ch == "\t":
+            elif code == 9:
                 parts.push("\\t")
             else:
-                parts.push("\\u00" + hex.char_at(code / 16) + hex.char_at(code % 16))
-            run_start = bo + ch.byte_len()
-        bo = bo + ch.byte_len()
+                parts.push("\\u00" + hex.substring(code / 16, code / 16 + 1) + hex.substring(code % 16, code % 16 + 1))
+            run_start = i + 1
         i = i + 1
-    if parts.len() == 0: return s
-    if bo > run_start:
-        parts.push(s.substring(run_start, bo))
+    if run_start < n:
+        parts.push(s.substring(run_start, n))
     parts.join("")
 
 # ============================================================================
@@ -878,22 +912,19 @@ fn split_n(s: text, sep: text, n: i64) -> [text]:
     if n <= 1 or sep.byte_len() == 0:
         return [s]
 
-    val all_parts = s.split(sep)
-    if all_parts.len() <= n:
-        return all_parts
-
+    val sep_len = sep.len()
     var result: [text] = []
-    var i = 0
-    while i < n - 1:
-        result.push(all_parts[i])
-        i = i + 1
-
-    var remaining: [text] = []
-    while i < all_parts.len():
-        remaining.push(all_parts[i])
-        i = i + 1
-
-    result.push(remaining.join(sep))
+    var rest = s
+    var splits = 0
+    while splits < n - 1:
+        val idx_opt = rest.index_of(sep)
+        if val idx = idx_opt:
+            result.push(rest.slice(0, idx))
+            rest = rest.slice(idx + sep_len, rest.len())
+            splits = splits + 1
+        else:
+            break
+    result.push(rest)
     result
 
 fn cut(s: text, sep: text) -> (text, text, bool):
@@ -908,18 +939,15 @@ fn cut(s: text, sep: text) -> (text, text, bool):
         expect(a1).to_equal("world")
         expect(f1).to_equal(true)
     """
-    if sep.byte_len() == 0 or not s.contains(sep):
+    if sep.byte_len() == 0:
         return (s, "", false)
 
-    val parts = s.split(sep)
-    val before = parts[0]
-    var after_parts: [text] = []
-    var i = 1
-    while i < parts.len():
-        after_parts.push(parts[i])
-        i = i + 1
-    val after = after_parts.join(sep)
-    (before, after, true)
+    val idx_opt = s.index_of(sep)
+    if val idx = idx_opt:
+        val before = s.slice(0, idx)
+        val after = s.slice(idx + sep.len(), s.len())
+        return (before, after, true)
+    (s, "", false)
 
 # ============================================================================
 # Character Search (#TEXT-P1-007)

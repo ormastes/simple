@@ -204,14 +204,18 @@ fn utf8_count_codepoints(bytes: [i64]) -> i64:
 
 fn utf8_decode_all(bytes: [i64]) -> [i64]:
     """Decode a UTF-8 byte array to an array of Unicode codepoints."""
+    val n = bytes.len()
     var result: [i64] = []
     var i: i64 = 0
-    while i < bytes.len():
-        val decoded = utf8_decode_one(bytes, i)
-        result.push(decoded[0])
-        # i is in bounds, so utf8_decode_one's contract always consumes at
-        # least one byte (valid sequence or one-byte replacement recovery).
-        i = i + decoded[1]
+    while i < n:
+        val b0 = bytes[i]
+        if b0 < 0x80:
+            result.push(b0)
+            i = i + 1
+        else:
+            val decoded = utf8_decode_one(bytes, i)
+            result.push(decoded[0])
+            i = i + decoded[1]
     result
 
 # ============================================================================
@@ -220,14 +224,30 @@ fn utf8_decode_all(bytes: [i64]) -> [i64]:
 
 fn utf8_encode_all(codepoints: [i64]) -> [i64]:
     """Encode an array of Unicode codepoints to a UTF-8 byte array."""
+    val n = codepoints.len()
     var result: [i64] = []
     var i: i64 = 0
-    while i < codepoints.len():
-        val encoded = utf8_encode_one(codepoints[i])
-        var j: i64 = 0
-        while j < encoded.len():
-            result.push(encoded[j])
-            j = j + 1
+    while i < n:
+        val cp = codepoints[i]
+        if cp >= 0 and cp < 0x80:
+            result.push(cp)
+        elif cp >= 0x80 and cp < 0x800:
+            result.push(0xC0 | (cp >> 6))
+            result.push(0x80 | (cp & 0x3F))
+        elif cp >= 0x800 and cp < 0x10000 and (cp < 0xD800 or cp > 0xDFFF):
+            result.push(0xE0 | (cp >> 12))
+            result.push(0x80 | ((cp >> 6) & 0x3F))
+            result.push(0x80 | (cp & 0x3F))
+        elif cp >= 0x10000 and cp <= 0x10FFFF:
+            result.push(0xF0 | (cp >> 18))
+            result.push(0x80 | ((cp >> 12) & 0x3F))
+            result.push(0x80 | ((cp >> 6) & 0x3F))
+            result.push(0x80 | (cp & 0x3F))
+        else:
+            # Invalid / surrogate: U+FFFD replacement (EF BF BD)
+            result.push(0xEF)
+            result.push(0xBF)
+            result.push(0xBD)
         i = i + 1
     result
 
@@ -274,14 +294,13 @@ fn text_without_last_codepoint(s: text) -> text:
     Invalid input is returned unchanged."""
     if not text_is_valid_utf8(s):
         return s
-    val bytes = s.bytes()
-    var cursor: i64 = 0
-    var last_start: i64 = 0
-    while cursor < bytes.len():
-        last_start = cursor
-        val decoded = utf8_decode_one(bytes, cursor)
-        # cursor is in bounds and validated text cannot produce zero progress.
-        cursor = cursor + decoded[1]
+    val n = s.byte_len()
+    if n == 0:
+        return ""
+    # O(1) backward scan over at most 3 UTF-8 continuation bytes (10xxxxxx).
+    var last_start = n - 1
+    while last_start > 0 and (s.byte_at(last_start) & 0xC0) == 0x80:
+        last_start = last_start - 1
     s.substring(0, last_start)
 
 pub fn text_truncate_bytes(s: text, max_bytes: i64) -> text:
@@ -300,11 +319,12 @@ pub fn text_truncate_bytes(s: text, max_bytes: i64) -> text:
     val byte_len = s.byte_len()
     if byte_len <= max_bytes:
         return s
-    val bytes = s.bytes()
+    # Zero-copy byte_at scan up to max_bytes instead of copying the entire string via s.bytes().
     var cursor: i64 = 0
     var last_boundary: i64 = 0
     while cursor < max_bytes:
-        val seq_len = utf8_seq_len(bytes[cursor])
+        val b = s.byte_at(cursor)
+        val seq_len = if b < 0x80: 1 else: utf8_seq_len(b)
         val step = if seq_len > 0: seq_len else: 1
         if cursor + step > max_bytes:
             break
@@ -384,12 +404,30 @@ pub fn text_compose_kana_voicing(s: text) -> text:
 
 fn text_from_codepoints(cps: [i64]) -> text:
     """Create a text string from an array of codepoints.
-    Encodes everything once and converts the bytes in one runtime call."""
-    val encoded = utf8_encode_all(cps)
+    Encodes directly into [u8] and converts once via rt_bytes_to_text."""
+    val n = cps.len()
     var byte_arr: [u8] = []
     var i: i64 = 0
-    while i < encoded.len():
-        byte_arr.push(encoded[i] as u8)
+    while i < n:
+        val cp = cps[i]
+        if cp >= 0 and cp < 0x80:
+            byte_arr.push(cp as u8)
+        elif cp >= 0x80 and cp < 0x800:
+            byte_arr.push((0xC0 | (cp >> 6)) as u8)
+            byte_arr.push((0x80 | (cp & 0x3F)) as u8)
+        elif cp >= 0x800 and cp < 0x10000 and (cp < 0xD800 or cp > 0xDFFF):
+            byte_arr.push((0xE0 | (cp >> 12)) as u8)
+            byte_arr.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            byte_arr.push((0x80 | (cp & 0x3F)) as u8)
+        elif cp >= 0x10000 and cp <= 0x10FFFF:
+            byte_arr.push((0xF0 | (cp >> 18)) as u8)
+            byte_arr.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+            byte_arr.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+            byte_arr.push((0x80 | (cp & 0x3F)) as u8)
+        else:
+            byte_arr.push(0xEFu8)
+            byte_arr.push(0xBFu8)
+            byte_arr.push(0xBDu8)
         i = i + 1
     rt_bytes_to_text(byte_arr)
 

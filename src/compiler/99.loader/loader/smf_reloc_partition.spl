@@ -27,6 +27,11 @@ fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
     if relocs.len() == 0:
         return Ok(by_symbol)
     val ordered = smf_code_symbols_ordered_disjoint_v1(code_symbols)
+    var owner_names: [text] = []
+    var owner_idx: Dict<text, i64> = {}
+    var reloc_items: [SmfRelocEntry] = []
+    var reloc_owners: [i64] = []
+    var owner_counts: [i64] = []
     for reloc in relocs:
         var width: i64 = 4
         if reloc.reloc_type == 1:
@@ -70,9 +75,40 @@ fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
         val local = SmfRelocEntry(offset: reloc.offset - owner_base,
             symbol_index: reloc.symbol_index, reloc_type: reloc.reloc_type,
             addend: reloc.addend)
+        var oi: i64 = -1
+        if owner_idx.has(owner):
+            oi = owner_idx[owner]
+        else:
+            oi = owner_names.len()
+            owner_idx[owner] = oi
+            owner_names.push(owner)
+            owner_counts.push(0)
+        reloc_items.push(local)
+        reloc_owners.push(oi)
+        owner_counts[oi] = owner_counts[oi] + 1
+    # Materialize per-owner buckets in one O(R + F) CSR-like pass (zero O(R^2) dict array copies).
+    val num_owners = owner_names.len()
+    var head: [i64] = [-1; num_owners]
+    var tail: [i64] = [-1; num_owners]
+    val num_relocs = reloc_items.len()
+    var next_link: [i64] = [-1; num_relocs]
+    var ri = 0
+    while ri < num_relocs:
+        val oi = reloc_owners[ri]
+        if head[oi] < 0:
+            head[oi] = ri
+            tail[oi] = ri
+        else:
+            next_link[tail[oi]] = ri
+            tail[oi] = ri
+        ri = ri + 1
+    var oi = 0
+    while oi < num_owners:
         var bucket: [SmfRelocEntry] = []
-        if by_symbol.contains_key(owner):
-            bucket = by_symbol[owner]
-        bucket = bucket.push(local)
-        by_symbol[owner] = bucket
+        var cur = head[oi]
+        while cur >= 0:
+            bucket.push(reloc_items[cur])
+            cur = next_link[cur]
+        by_symbol[owner_names[oi]] = bucket
+        oi = oi + 1
     Ok(by_symbol)

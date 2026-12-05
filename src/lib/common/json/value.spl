@@ -97,8 +97,10 @@ fn _json_value_object_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys
     var p = pos + 1
     var keys: [text] = []
     var values: [JsonValue] = []
+    var key_idx: Dict<text, i64> = {}
     var pair_count = 0
-    while p < tokens.len():
+    val tok_len = tokens.len()
+    while p < tok_len:
         val token_type = tokens[p].0
         if token_type == "RBRACE":
             return Ok(JsonParseStep(value: JsonValue.Object(keys: keys, values: values), next: p + 1))
@@ -106,29 +108,30 @@ fn _json_value_object_at(tokens: [(text, text)], pos: i64, reject_duplicate_keys
             if token_type != "COMMA":
                 return Err("Expected comma in object")
             p = p + 1
-            if p >= tokens.len():
+            if p >= tok_len:
                 return Err("Unexpected end in object")
             if tokens[p].0 == "RBRACE":
                 return Err("Trailing comma in object")
-        if p >= tokens.len():
+        if p >= tok_len:
             return Err("Unexpected end in object")
         val key_token = tokens[p]
         if key_token.0 != "STRING":
             return Err("Expected string key in object")
         val key = json_unescape_string(key_token.1)
-        if reject_duplicate_keys and _json_value_key_index(keys, key) >= 0:
+        val has_key = key_idx.has(key)
+        if reject_duplicate_keys and has_key:
             return Err("Duplicate object key")
         p = p + 1
-        if p >= tokens.len():
+        if p >= tok_len:
             return Err("Unexpected end after key")
         if tokens[p].0 != "COLON":
             return Err("Expected colon after key")
         p = p + 1
         val step = _json_value_at(tokens, p, reject_duplicate_keys)?
-        val existing = _json_value_key_index(keys, key)
-        if existing >= 0:
-            values[existing] = step.value
+        if has_key:
+            values[key_idx[key]] = step.value
         else:
+            key_idx[key] = keys.len()
             keys.push(key)
             values.push(step.value)
         pair_count = pair_count + 1
@@ -327,10 +330,18 @@ pub fn json_value_object_set(obj: JsonValue, key: text, value: JsonValue) -> Jso
 pub fn json_value_object_from(pairs: [(text, JsonValue)]) -> JsonValue:
     """Object from (key, value) pairs; a repeated key keeps its first
     position and its last value (same as a dict literal)."""
-    var obj = json_value_object_empty()
+    var keys: [text] = []
+    var values: [JsonValue] = []
+    var key_idx: Dict<text, i64> = {}
     for pair in pairs:
-        obj = json_value_object_set(obj, pair.0, pair.1)
-    obj
+        val k = pair.0
+        if key_idx.has(k):
+            values[key_idx[k]] = pair.1
+        else:
+            key_idx[k] = keys.len()
+            keys.push(k)
+            values.push(pair.1)
+    JsonValue.Object(keys: keys, values: values)
 
 pub fn json_value_str_array(items: [text]) -> JsonValue:
     """Array of strings."""
@@ -382,14 +393,47 @@ fn _json_value_escape_control_chars(s: text) -> text:
 
 pub fn json_value_escape_string(s: text) -> text:
     """Escape `s` for a JSON string literal (same rules as json_escape_string)."""
-    var out = s.replace("\\", "\\\\")
-    out = out.replace("\"", "\\\"")
-    out = out.replace("\n", "\\n")
-    out = out.replace("\t", "\\t")
-    out = out.replace("\r", "\\r")
-    if _json_value_has_control_byte(out):
-        return _json_value_escape_control_chars(out)
-    out
+    val n = s.byte_len()
+    var i = 0
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 32 or b == 34 or b == 92:
+            break
+        i = i + 1
+    if i == n:
+        return s
+    var parts: [text] = []
+    if i > 0:
+        parts.push(s.slice(0, i))
+    var span_start = i
+    while i < n:
+        val code = s.byte_at(i)
+        if code < 32 or code == 34 or code == 92:
+            if i > span_start:
+                parts.push(s.slice(span_start, i))
+            if code == 34:
+                parts.push("\\\"")
+            elif code == 92:
+                parts.push("\\\\")
+            elif code == 10:
+                parts.push("\\n")
+            elif code == 9:
+                parts.push("\\t")
+            elif code == 13:
+                parts.push("\\r")
+            elif code == 8:
+                parts.push("\\b")
+            elif code == 12:
+                parts.push("\\f")
+            else:
+                val hi = code / 16
+                val lo = code % 16
+                parts.push("\\u00" + _JSON_VALUE_HEX_DIGITS.slice(hi, hi + 1) + _JSON_VALUE_HEX_DIGITS.slice(lo, lo + 1))
+            span_start = i + 1
+        i = i + 1
+    if span_start < n:
+        parts.push(s.slice(span_start, n))
+    parts.join("")
 
 fn _json_value_join(parts: [text], sep: text) -> text:
     parts.join(sep)
@@ -407,57 +451,115 @@ fn _json_value_indent(level: i64, size: i64) -> text:
         return ""
     " ".repeat(level * size)
 
+fn _json_value_serialize_into(value: JsonValue, out: [text]):
+    match value:
+        case JsonValue.Null:
+            out.push("null")
+        case Bool(b):
+            if b:
+                out.push("true")
+            else:
+                out.push("false")
+        case Int(i):
+            out.push("{i}")
+        case Float(f):
+            out.push(_json_value_float_text(f))
+        case Str(s):
+            out.push("\"")
+            out.push(json_value_escape_string(s))
+            out.push("\"")
+        case Array(items):
+            out.push("[")
+            var first = true
+            for item in items:
+                if first:
+                    first = false
+                else:
+                    out.push(",")
+                _json_value_serialize_into(item, out)
+            out.push("]")
+        case Object(keys, values):
+            out.push("{{")
+            val n = keys.len()
+            var i = 0
+            while i < n:
+                if i == 0:
+                    out.push("\"")
+                else:
+                    out.push(",\"")
+                out.push(json_value_escape_string(keys[i]))
+                out.push("\":")
+                _json_value_serialize_into(values[i], out)
+                i = i + 1
+            out.push("}")
+
 pub fn json_value_serialize(value: JsonValue) -> text:
     """Serialize to compact JSON text."""
     match value:
-        case JsonValue.Null:
-            "null"
+        case JsonValue.Null: "null"
         case Bool(b):
             if b:
                 return "true"
             "false"
-        case Int(i):
-            "{i}"
-        case Float(f):
-            _json_value_float_text(f)
-        case Str(s):
-            "\"" + json_value_escape_string(s) + "\""
+        case Int(i): "{i}"
+        case Float(f): _json_value_float_text(f)
+        case Str(s): "\"" + json_value_escape_string(s) + "\""
+        case _:
+            var out: [text] = []
+            _json_value_serialize_into(value, out)
+            out.join("")
+
+fn _json_value_format_into(value: JsonValue, level: i64, size: i64, out: [text]):
+    match value:
         case Array(items):
-            var parts: [text] = []
+            if items.len() == 0:
+                out.push("[]")
+                return
+            val inner = _json_value_indent(level + 1, size)
+            val close = _json_value_indent(level, size)
+            out.push("[\n")
+            var first = true
             for item in items:
-                parts.push(json_value_serialize(item))
-            "[" + _json_value_join(parts, ",") + "]"
+                if first:
+                    first = false
+                else:
+                    out.push(",\n")
+                out.push(inner)
+                _json_value_format_into(item, level + 1, size, out)
+            out.push("\n")
+            out.push(close)
+            out.push("]")
         case Object(keys, values):
-            var parts: [text] = []
+            val n = keys.len()
+            if n == 0:
+                out.push("{{}}")
+                return
+            val inner = _json_value_indent(level + 1, size)
+            val close = _json_value_indent(level, size)
+            out.push("{{\n")
             var i = 0
-            while i < keys.len():
-                parts.push("\"" + json_value_escape_string(keys[i]) + "\":" + json_value_serialize(values[i]))
+            while i < n:
+                if i > 0:
+                    out.push(",\n")
+                out.push(inner)
+                out.push("\"")
+                out.push(json_value_escape_string(keys[i]))
+                out.push("\": ")
+                _json_value_format_into(values[i], level + 1, size, out)
                 i = i + 1
-            "{{" + _json_value_join(parts, ",") + "}"
+            out.push("\n")
+            out.push(close)
+            out.push("}")
+        case _:
+            _json_value_serialize_into(value, out)
 
 pub fn json_value_format(value: JsonValue, level: i64, size: i64) -> text:
     """Serialize with newline/indent formatting (json_format layout)."""
     match value:
-        case Array(items):
-            if items.len() == 0:
-                return "[]"
-            val inner = _json_value_indent(level + 1, size)
-            val close = _json_value_indent(level, size)
-            var parts: [text] = []
-            for item in items:
-                parts.push(inner + json_value_format(item, level + 1, size))
-            "[\n" + _json_value_join(parts, ",\n") + "\n" + close + "]"
-        case Object(keys, values):
-            if keys.len() == 0:
-                return "{{}}"
-            val inner = _json_value_indent(level + 1, size)
-            val close = _json_value_indent(level, size)
-            var parts: [text] = []
-            var i = 0
-            while i < keys.len():
-                parts.push(inner + "\"" + json_value_escape_string(keys[i]) + "\": " + json_value_format(values[i], level + 1, size))
-                i = i + 1
-            "{{\n" + _json_value_join(parts, ",\n") + "\n" + close + "}"
+        case Array(_) | Object(_, _):
+            var out: [text] = []
+            _json_value_format_into(value, level, size, out)
+            out.join("")
         case _:
             json_value_serialize(value)
 

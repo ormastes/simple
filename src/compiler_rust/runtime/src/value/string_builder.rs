@@ -35,15 +35,16 @@
 //! leaks its backing `String` — there is no GC to reclaim it. Callers (and the
 //! `StringBuilder` stdlib wrapper) must always end with `finish()` or `free()`.
 
-use super::collections::{rt_string_data, rt_string_len, rt_string_new};
+use super::collections::{rt_string_new, RuntimeString};
 use super::core::RuntimeValue;
+use super::heap::{get_typed_ptr, HeapObjectType};
 
 const STRING_BUILDER_MAGIC: u64 = 0x5342_5544_5F31_3233; // "SBUD_123"
 
 #[repr(C)]
 pub struct RuntimeStringBuilder {
     magic: u64,
-    buf: String,
+    buf: Vec<u8>,
 }
 
 /// Validate a raw handle and return a mutable reference to the builder.
@@ -70,7 +71,7 @@ unsafe fn builder_from_handle(handle: i64) -> Option<&'static mut RuntimeStringB
 pub extern "C" fn rt_string_builder_new() -> i64 {
     Box::into_raw(Box::new(RuntimeStringBuilder {
         magic: STRING_BUILDER_MAGIC,
-        buf: String::new(),
+        buf: Vec::new(),
     })) as i64
 }
 
@@ -88,31 +89,16 @@ pub unsafe extern "C" fn rt_string_builder_push(handle: i64, s: RuntimeValue) ->
     let Some(builder) = builder_from_handle(handle) else {
         return 0;
     };
-    let len = rt_string_len(s);
-    if len < 0 {
+    let Some(str_ptr) = get_typed_ptr::<RuntimeString>(s, HeapObjectType::String) else {
         return 0;
-    }
+    };
+    let len = (*str_ptr).len as usize;
     if len == 0 {
         return 1;
     }
-    let data = rt_string_data(s);
-    if data.is_null() {
-        return 0;
-    }
-    let bytes = std::slice::from_raw_parts(data, len as usize);
-    // Runtime strings are UTF-8; preserve bytes exactly without re-validating.
-    match std::str::from_utf8(bytes) {
-        Ok(text) => builder.buf.push_str(text),
-        Err(_) => {
-            // Defensive: append raw bytes even if not valid UTF-8 so no data is
-            // silently dropped. Safe because we immediately reconstruct a
-            // String from the same bytes on the same Vec.
-            let v = std::mem::take(&mut builder.buf).into_bytes();
-            let mut v = v;
-            v.extend_from_slice(bytes);
-            builder.buf = String::from_utf8_unchecked(v);
-        }
-    }
+    let data = str_ptr.add(1) as *const u8;
+    let bytes = std::slice::from_raw_parts(data, len);
+    builder.buf.extend_from_slice(bytes);
     1
 }
 
@@ -130,10 +116,10 @@ pub unsafe extern "C" fn rt_string_builder_finish(handle: i64) -> RuntimeValue {
     if builder_from_handle(handle).is_none() {
         return RuntimeValue::NIL;
     }
-    // Reclaim ownership and drop the builder once we have copied its bytes out.
-    let boxed = Box::from_raw(handle as *mut RuntimeStringBuilder);
-    let bytes = boxed.buf.as_bytes();
-    rt_string_new(bytes.as_ptr(), bytes.len() as u64)
+    // Reclaim ownership, poison magic before drop for C-lane parity, and copy bytes out.
+    let mut boxed = Box::from_raw(handle as *mut RuntimeStringBuilder);
+    boxed.magic = 0;
+    rt_string_new(boxed.buf.as_ptr(), boxed.buf.len() as u64)
 }
 
 /// Current accumulated byte length of the builder, or `-1` if invalid.
@@ -162,12 +148,15 @@ pub unsafe extern "C" fn rt_string_builder_free(handle: i64) {
     if builder_from_handle(handle).is_none() {
         return;
     }
-    drop(Box::from_raw(handle as *mut RuntimeStringBuilder));
+    let mut boxed = Box::from_raw(handle as *mut RuntimeStringBuilder);
+    boxed.magic = 0;
+    drop(boxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::collections::{rt_string_data, rt_string_len};
     use std::time::Instant;
 
     /// Read a runtime string value back into a Rust `String` for assertions.

@@ -270,10 +270,16 @@ impl SmfCache:
         Ok(mapped)
 
     me clear():
-        """Unmap cached files, retaining failed releases for a later retry."""
-        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
+        """Unmap cached files in one O(F) pass, retaining failed releases for a later retry."""
+        var kept: Dict<text, MappedSmf> = {}
         for path in self.cached_files.keys():
-            val _ = self.evict(path)
+            val mapped = self.cached_files[path]
+            if mapped.address <= 0 or mapped.size <= 0 or not mapped.close():
+                kept[path] = mapped
+            else:
+                self.stats.total_files = self.stats.total_files - 1
+                self.stats.total_memory = self.stats.total_memory - mapped.size
+        self.cached_files = kept
 
     me evict(path: text) -> bool:
         """Evict a single file from the cache and unmap it.
@@ -501,9 +507,10 @@ fn expected_smf_semantic_fingerprint(public_abi_hash: text, accessor_hash: text,
 fn smf_semantic_text_hash(input: text) -> text:
     var h1: i64 = 5381
     var h2: i64 = 52711
+    val n = input.byte_len()
     var len = 0
-    while len < input.byte_len():
-        val code = input.char_code_at(len)
+    while len < n:
+        val code = input.byte_at(len)
         h1 = ((h1 * 33) + code) % 2147483647
         h2 = ((h2 * 131) + code + len) % 2147483629
         len = len + 1

@@ -61,10 +61,15 @@ class HashMap:
         )
 
     static fn with_capacity(requested_capacity: i64) -> HashMap:
-        """Create new empty HashMap reserving at least `requested_capacity` slots lazily."""
-        var cap = requested_capacity
-        if cap < 1:
+        """Create new empty HashMap reserving at least `requested_capacity` slots lazily (power-of-two)."""
+        var cap = 16
+        if requested_capacity > 16:
+            while cap < requested_capacity and cap < 1073741824:
+                cap = cap * 2
+        elif requested_capacity > 0:
             cap = 1
+            while cap < requested_capacity:
+                cap = cap * 2
         HashMap(
             states: [],
             slot_keys: [],
@@ -75,15 +80,9 @@ class HashMap:
         )
 
     me _alloc_blank_storage(cap: i64):
-        var new_states: [i64] = []
-        var new_keys: [text] = []
-        var new_values: [text] = []
-        var i = 0
-        while i < cap:
-            new_states.push(HM_EMPTY)
-            new_keys.push("")
-            new_values.push("")
-            i = i + 1
+        var new_states: [i64] = [HM_EMPTY; cap]
+        var new_keys: [text] = [""; cap]
+        var new_values: [text] = [""; cap]
         self.states = new_states
         self.slot_keys = new_keys
         self.slot_values = new_values
@@ -449,25 +448,22 @@ class HashMap:
         self._rebuild(next_cap)
 
     me _rebuild(new_capacity: i64):
-        var new_states: [i64] = []
-        var new_keys: [text] = []
-        var new_values: [text] = []
-        var i = 0
-        while i < new_capacity:
-            new_states.push(HM_EMPTY)
-            new_keys.push("")
-            new_values.push("")
-            i = i + 1
+        var new_states: [i64] = [HM_EMPTY; new_capacity]
+        var new_keys: [text] = [""; new_capacity]
+        var new_values: [text] = [""; new_capacity]
 
         val old_len = self.states.len()
+        val mask = new_capacity - 1
+        val is_pow2 = (new_capacity & mask) == 0
         var j = 0
         while j < old_len:
             val s = self.states[j]
             if (s & HM_STATE_MASK) == HM_OCCUPIED:
                 val k = self.slot_keys[j]
                 val v = self.slot_values[j]
-                val hash = hash_text(k)
-                var slot = hm_slot_for_hash(hash, new_capacity)
+                # Reuse packed 61-bit hash stored in `states[j]` (zero re-hashing on resize).
+                val hash = (s >> 2) & HM_HASH_MASK
+                var slot = if is_pow2: hash & mask else: hm_slot_for_hash(hash, new_capacity)
                 while new_states[slot] != HM_EMPTY:
                     slot = slot + 1
                     if slot >= new_capacity:

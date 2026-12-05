@@ -138,19 +138,21 @@ fn package_module_index_frame_v1(value: text) -> text:
     "{value.byte_len()}:{value}"
 
 fn package_module_index_frame_read_v1(value: text, start: i64) -> (text, i64)?:
-    if start < 0 or start >= value.byte_len():
+    val total_len = value.byte_len()
+    if start < 0 or start >= total_len:
         return None
-    val tail = value.substring(start, value.byte_len())
-    val colon = tail.index_of(":")
-    if colon <= 0:
+    var colon_pos = start
+    while colon_pos < total_len and value.byte_at(colon_pos) != 58:
+        colon_pos = colon_pos + 1
+    if colon_pos <= start or colon_pos >= total_len:
         return None
-    val digits = tail.substring(0, colon)
+    val digits = value.substring(start, colon_pos)
     val extent = digits.to_i64() ?? -1
     if extent < 0 or "{extent}" != digits:
         return None
-    val body_start = start + colon + 1
+    val body_start = colon_pos + 1
     val body_end = body_start + extent
-    if body_end > value.len():
+    if body_end > total_len:
         return None
     Some((value.substring(body_start, body_end), body_end))
 
@@ -158,10 +160,10 @@ fn package_module_index_list_encode_v1(values: [text]) -> text:
     val canonical = package_module_index_sorted_unique_v1(values)
     if values.len() > 0 and canonical.len() == 0:
         return ""
-    var body = "{canonical.len()};"
+    var parts: [text] = ["{canonical.len()};"]
     for value in canonical:
-        body = body + package_module_index_frame_v1(value)
-    body
+        parts.push(package_module_index_frame_v1(value))
+    parts.join("")
 
 fn package_module_index_list_decode_v1(value: text) -> [text]?:
     val semicolon = value.index_of(";")
@@ -821,25 +823,67 @@ fn package_module_index_schedule_packages_v1(
     generation: PackageModuleIndexGenerationV1, dirty_packages: [text]
 ) -> (bool, text, [text]):
     val packages = package_module_index_sorted_unique_v1(dirty_packages)
+    val p_count = packages.len()
+    if p_count <= 1:
+        return (true, "ok", packages)
+    var pkg_idx: Dict<text, i64> = {}
+    var pi = 0
+    while pi < p_count:
+        pkg_idx[packages[pi]] = pi
+        pi = pi + 1
+    var mod_pkg: Dict<text, i64> = {}
+    for entry in generation.entries:
+        if pkg_idx.has(entry.package_identity):
+            mod_pkg[entry.module_identity] = pkg_idx[entry.package_identity]
+    var in_degree: [i64] = [0; p_count]
+    var dep_seen: Dict<i64, bool> = {}
+    var adj_from: [i64] = []
+    var adj_to: [i64] = []
+    for entry in generation.entries:
+        if not pkg_idx.has(entry.package_identity):
+            continue
+        val consumer_p = pkg_idx[entry.package_identity]
+        for imported in entry.direct_imports:
+            if mod_pkg.has(imported):
+                val dep_p = mod_pkg[imported]
+                if dep_p != consumer_p:
+                    val edge_key = dep_p * p_count + consumer_p
+                    if not dep_seen.has(edge_key):
+                        dep_seen[edge_key] = true
+                        adj_from.push(dep_p)
+                        adj_to.push(consumer_p)
+                        in_degree[consumer_p] = in_degree[consumer_p] + 1
+    # CSR adjacency from dep_p -> consumer_p (O(P + E) Kahn's with canonical min-index selection).
+    val e_count = adj_from.len()
+    var head: [i64] = [-1; p_count]
+    var next_e: [i64] = [-1; e_count]
+    var ei = 0
+    while ei < e_count:
+        val f = adj_from[ei]
+        next_e[ei] = head[f]
+        head[f] = ei
+        ei = ei + 1
+    var done: [bool] = [false; p_count]
     var committed: [text] = []
-    while committed.len() < packages.len():
-        var ready: [text] = []
-        for package_identity in packages:
-            if committed.contains(package_identity):
-                continue
-            var blocked = false
-            for dependency in packages:
-                if dependency == package_identity or committed.contains(dependency):
-                    continue
-                if package_module_index_package_depends_v1(
-                        generation, package_identity, dependency):
-                    blocked = true
-            if not blocked:
-                ready = ready.push(package_identity)
-        ready = package_module_index_sorted_unique_v1(ready)
-        if ready.len() == 0:
+    var step = 0
+    while step < p_count:
+        var pick = -1
+        var k = 0
+        while k < p_count:
+            if not done[k] and in_degree[k] == 0:
+                pick = k
+                break
+            k = k + 1
+        if pick < 0:
             return (false, "package-cycle-requires-scc-authority", [])
-        committed = committed.push(ready[0])
+        done[pick] = true
+        committed.push(packages[pick])
+        var cur = head[pick]
+        while cur >= 0:
+            val to_p = adj_to[cur]
+            in_degree[to_p] = in_degree[to_p] - 1
+            cur = next_e[cur]
+        step = step + 1
     (true, "ok", committed)
 
 fn package_module_index_invalidate_v1(
@@ -854,11 +898,13 @@ fn package_module_index_invalidate_v1(
     if changed_modules.len() > 0 and roots.len() == 0:
         return PackageModuleInvalidationV1(false, "changed-module-invalid", [], [], [])
     var dirty: [text] = []
+    var dirty_set: Dict<text, bool> = {}
     for root in roots:
         if package_module_index_find_v1(generation, root).is_none():
             return PackageModuleInvalidationV1(
                 false, "changed-module-unknown:{root}", [], [], [])
-        dirty = dirty.push(root)
+        dirty.push(root)
+        dirty_set[root] = true
     if public_interface_changed:
         var cursor = 0
         while cursor < dirty.len():
@@ -867,8 +913,9 @@ fn package_module_index_invalidate_v1(
                 return PackageModuleInvalidationV1(
                     false, "dirty-module-missing", [], [], [])
             for dependent in entry!.reverse_dependents:
-                if not dirty.contains(dependent):
-                    dirty = dirty.push(dependent)
+                if not dirty_set.has(dependent):
+                    dirty_set[dependent] = true
+                    dirty.push(dependent)
             cursor = cursor + 1
     dirty = package_module_index_sorted_unique_v1(dirty)
     val packages = package_module_index_dirty_packages_v1(generation, dirty)

@@ -53,3 +53,22 @@
 3. All lane-specific unit/integration/perf `.spl` specs and C selfchecks (`gcc`/`clang`).
 4. `sh scripts/audit/direct-env-runtime-guard.shs --working` and `--staged`.
 5. `find doc/06_spec -name '*_spec.spl' | wc -l` equals `0`.
+
+
+---
+
+## 6. Wave 1 (2026-12-05) Carbon DOD Weak-Point Expansion & 96-Item Comparison Matrix
+
+**Base Branch:** `release/1.0.0` (`9279068b525`)  
+**Consolidated Master Plan:** `doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md` (§§1–16)
+
+Wave 1 expands the Carbon DOD audit across all 4 comparison axes (**96 items total**: 24 Interpreter/ExecIR, 24 Compiler/Native/JIT, 24 Loader/SMF/Startup, 24 Stdlib/Libs/Carbon) and targets 66 verified performance, memory, and storage bugs without changing public APIs or Carbon pack ABIs (`config/build/carbon_lib_packs.sdn` stays body-only / `RELINK_ONLY`):
+
+| Wave 1 Lane | Scope & Key Carbon DOD Fixes |
+|---|---|
+| **C-RT (C & Rust Runtime)** | `runtime_native.c` + `compiler_rust/runtime/src/value/{dict,collections,string_builder}.rs`: O(N log N) `rt_sort`/`rt_array_sort` (direct `double` on packed `f64`), zero-box packed `f64` sort/hash, single-lookup hot `rt_array_push`/`rt_push` + OOM fix, bulk `memcpy`/direct fill in `rt_range`/`rt_slice`/`rt_array_concat`/`rt_core_zero_array_alloc`/`rt_dict_keys`/`values`/`entries`, `rt_dict_new(cap_hint)` + zero-rehash `rt_core_dict_resize` + single-probe `rt_dict_get_i64_raw`, lock-free short-string cache, single-pass UTF-8 slice, `rt_string_builder_push` `.rodata`/Rust `Vec<u8>` parity |
+| **C-LIB (Stdlib Carbon DOD)** | `nogc_{sync,async}_mut/io/buffer.spl`, `common/json/{serializer,value}.spl`, `common/{algorithm_utils,text_advanced,text_bytes}.spl`, `common/math/statistics.spl`, `common/crypto/{sha256,types}.spl`, `nogc_sync_mut/src/collections/{hashmap,hashset}.spl`, `common/encoding/{utf8,toml,ini,base58}.spl`, `common/base_encoding/base64.spl`, `common/sdn/encode.spl`, `common/regex_engine/char_utils.spl`, `nogc_{sync,async}_mut/buffer/utilities.spl` |
+| **C-INT-LDR (Interp, ExecIR & SMF Loader)** | `10.frontend/core/interpreter/{eval,eval_stmts,eval_access,eval_tables,_EvalOps/access_literal_assign_eval}.spl`, `95.interp/{execir,mir_interpreter,interpreter/pattern,execution/tiered_jit_manager}.spl`, `99.loader/{smf_mmap_native,segment_mapper,loader/smf_cache,loader/module_loader,loader/smf_reloc_partition,loader/smf_group_batch_load}.spl` |
+| **C-CMP-LNK (Compiler Opt, Cache & Linker)** | `80.driver/cache/{shared_generation_store,package_module_index,persistent_code_cache}.spl`, `60.mir_opt/mir_opt/{dce,collection_opt_core,string_builder_opt,_Inline/driver,_Inline/policy}.spl`, `70.backend/linker/{crt_discovery,elf/elf_static_link}.spl` |
+
+Every fix preserves checked semantics, existing unit/integration/selfcheck contracts, and Carbon pack version invariance (`sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`).

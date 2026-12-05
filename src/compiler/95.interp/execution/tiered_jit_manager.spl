@@ -266,15 +266,19 @@ class TieredJitManager:
             None
 
     me record_call(name: text) -> JitTier:
-        if self.hot_call_counts.has(name):
-            val new_count = self.hot_call_counts[name] + 1
+        val prev_count = self.hot_call_counts[name] ?? -1
+        if prev_count >= 0:
+            val new_count = prev_count + 1
             self.hot_call_counts[name] = new_count
-            if self.profile_slots.has(name):
-                self.hotspot_service.record_call_slot(self.profile_slots[name])
-            val cur_tier = if self.fn_tiers.has(name): self.fn_tiers[name] else: JitTier.Interpreted
+            val slot = self.profile_slots[name] ?? -1
+            if slot >= 0:
+                self.hotspot_service.record_call_slot(slot)
+            val cur_tier = self.fn_tiers[name] ?? JitTier.Interpreted
             if cur_tier != JitTier.Interpreted:
                 return cur_tier
-            if new_count < self.config.tier1_threshold or self.compile_failed.has(name):
+            if new_count < self.config.tier1_threshold:
+                return JitTier.Interpreted
+            if self.compile_failed.has(name):
                 return JitTier.Interpreted
             var p = self.profiles[name]
             var new_tier = cur_tier
@@ -283,19 +287,19 @@ class TieredJitManager:
             # The provider validates it; no observation or legacy proof flag
             # can select a rewritten source before compiler-owned admission.
             compile_ms = self._compile_function(name, tiered_jit_baseline_compile_source(p))
-            if not self.compile_failed.has(name) and self.is_native(p.name):
+            val has_failed = self.compile_failed.has(name)
+            if not has_failed and self.is_native(p.name):
                 new_tier = JitTier.Fast
                 self.tier1_compilations = self.tier1_compilations + 1
-                if self.profile_keys.has(name):
-                    self.hotspot_service.publish(self.profile_keys[name], 1, self.profile_slots[name])
-            elif self.compile_failed.has(name) and self.profile_keys.has(name):
+                if self.profile_keys.has(name) and slot >= 0:
+                    self.hotspot_service.publish(self.profile_keys[name], 1, slot)
+            elif has_failed and self.profile_keys.has(name):
                 self.hotspot_service.record_failure(self.profile_keys[name], self.compile_failed[name])
             # Honest Tier-2 accounting: no Tier-2 compiler runs in TieredJitManager,
             # so JitTier.Fast remains Fast and tier2_compilations stays 0.
             # Clear specialized source on Fast promotion or failure; clear raw source
             # only on compile_failed so Tier-2 hotspot optimization planning can still
             # inspect profile.source after Tier-1 promotion.
-            val has_failed = self.compile_failed.has(name)
             val kept_source = if has_failed: "" else: p.source
             val kept_specialized_source = if new_tier == JitTier.Fast or has_failed: "" else: p.hotspot_specialized_source
             self.fn_tiers[name] = new_tier
@@ -307,8 +311,9 @@ class TieredJitManager:
             self.hot_call_counts[name] = 1
             self.fn_tiers[name] = JitTier.Interpreted
             self._register_in_hotspot_service(p)
-            if self.profile_slots.has(name):
-                self.hotspot_service.record_call_slot(self.profile_slots[name])
+            val new_slot = self.profile_slots[name] ?? -1
+            if new_slot >= 0:
+                self.hotspot_service.record_call_slot(new_slot)
             JitTier.Interpreted
 
     me _compile_function(name: text, source: text) -> f64:

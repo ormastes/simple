@@ -69,9 +69,69 @@ pub fn json_escape_string(s: text) -> text:
 fn _json_join(parts: [text], sep: text) -> text:
     parts.join(sep)
 
+fn _json_is_absent(value: any) -> bool:
+    value == nil
+
+fn _json_serialize_into(value: any, out: [text]):
+    if _json_is_absent(value):
+        out.push("null")
+        return
+    val t = json_get_type(value)
+    if t == "null":
+        out.push("null")
+    elif t == "boolean":
+        if value.1:
+            out.push("true")
+        else:
+            out.push("false")
+    elif t == "number":
+        # Typed binding first: the pinned Cranelift bootstrap compiler passes the
+        # erased payload straight into the f64 parameter otherwise (verifier:
+        # "arg 0 has type i64, expected f64").
+        val number: f64 = value.1
+        out.push(_json_serialize_number(number))
+    elif t == "string":
+        out.push("\"")
+        out.push(json_escape_string(value.1))
+        out.push("\"")
+    elif t == "array":
+        val items = value.1
+        if _json_is_absent(items):
+            out.push("[]")
+            return
+        out.push("[")
+        var first = true
+        for item in items:
+            if first:
+                first = false
+            else:
+                out.push(",")
+            _json_serialize_into(item, out)
+        out.push("]")
+    elif t == "object":
+        val pairs = value.1
+        if _json_is_absent(pairs):
+            out.push("{}")
+            return
+        out.push("{{")
+        val map: Dict<text, any> = pairs
+        var first = true
+        for key in map.keys():
+            if first:
+                first = false
+                out.push("\"")
+            else:
+                out.push(",\"")
+            out.push(json_escape_string(key))
+            out.push("\":")
+            _json_serialize_into(map[key], out)
+        out.push("}")
+    else:
+        out.push("null")
+
 fn json_serialize(value: any) -> text:
     """Serialize a JSON value to compact text."""
-    if value == nil:
+    if _json_is_absent(value):
         return "null"
     val t = json_get_type(value)
     if t == "null":
@@ -81,18 +141,13 @@ fn json_serialize(value: any) -> text:
             return "true"
         return "false"
     if t == "number":
-        # Typed binding first: the pinned Cranelift bootstrap compiler passes the
-        # erased payload straight into the f64 parameter otherwise (verifier:
-        # "arg 0 has type i64, expected f64").
         val number: f64 = value.1
         return _json_serialize_number(number)
     if t == "string":
         return "\"" + json_escape_string(value.1) + "\""
-    if t == "array":
-        return _json_serialize_array(value.1)
-    if t == "object":
-        return _json_serialize_object(value.1)
-    "null"
+    var out: [text] = []
+    _json_serialize_into(value, out)
+    out.join("")
 
 # The parser stores every JSON number as f64 (`to_float()`), so `42` and
 # `42.0` arrive as the same payload. Emit integral values without a `.0`
@@ -106,73 +161,152 @@ fn _json_serialize_number(n: f64) -> text:
     "{n}"
 
 fn _json_serialize_array(items: any) -> text:
-    if items == nil:
+    if _json_is_absent(items):
         return "[]"
-    var parts = []
+    var out: [text] = ["["]
+    var first = true
     for item in items:
-        parts.push(json_serialize(item))
-    "[" + _json_join(parts, ",") + "]"
+        if first:
+            first = false
+        else:
+            out.push(",")
+        _json_serialize_into(item, out)
+    out.push("]")
+    out.join("")
 
 fn _json_serialize_object(pairs: any) -> text:
-    if pairs == nil:
+    if _json_is_absent(pairs):
         return "{}"
-    # One join over every piece. The former `"\"" + key + "\":" + value` built
-    # three intermediate strings per member and two more around the join.
-    var parts: [text] = ["{{"]
+    var out: [text] = ["{{"]
     val map: Dict<text, any> = pairs
     var first = true
     for key in map.keys():
         if first:
             first = false
-            parts.push("\"")
+            out.push("\"")
         else:
-            parts.push(",\"")
-        parts.push(json_escape_string(key))
-        parts.push("\":")
-        parts.push(json_serialize(map[key]))
-    parts.push("}")
-    _json_join(parts, "")
+            out.push(",\"")
+        out.push(json_escape_string(key))
+        out.push("\":")
+        _json_serialize_into(map[key], out)
+    out.push("}")
+    out.join("")
 
 fn json_stringify(value: any) -> text:
     """Alias for `json_serialize`."""
     json_serialize(value)
 
-fn json_format(value: any, level: i64, size: i64) -> text:
-    """Serialize a JSON value with newline/indent formatting."""
-    if value == nil:
-        return "null"
+fn _json_format_into(value: any, level: i64, size: i64, out: [text]):
+    if _json_is_absent(value):
+        out.push("null")
+        return
     val t = json_get_type(value)
     if t == "array":
-        return _json_format_array(value.1, level, size)
-    if t == "object":
-        return _json_format_object(value.1, level, size)
-    json_serialize(value)
+        val items = value.1
+        if _json_is_absent(items) or items.len() == 0:
+            out.push("[]")
+            return
+        val inner = json_indent(level + 1, size)
+        val close = json_indent(level, size)
+        out.push("[\n")
+        var first = true
+        for item in items:
+            if first:
+                first = false
+            else:
+                out.push(",\n")
+            out.push(inner)
+            _json_format_into(item, level + 1, size, out)
+        out.push("\n")
+        out.push(close)
+        out.push("]")
+    elif t == "object":
+        val pairs = value.1
+        if _json_is_absent(pairs):
+            out.push("{}")
+            return
+        val map: Dict<text, any> = pairs
+        val keys = map.keys()
+        if keys.len() == 0:
+            out.push("{}")
+            return
+        val inner = json_indent(level + 1, size)
+        val close = json_indent(level, size)
+        out.push("{{\n")
+        var first = true
+        for key in keys:
+            if first:
+                first = false
+            else:
+                out.push(",\n")
+            out.push(inner)
+            out.push("\"")
+            out.push(json_escape_string(key))
+            out.push("\": ")
+            _json_format_into(map[key], level + 1, size, out)
+        out.push("\n")
+        out.push(close)
+        out.push("}")
+    else:
+        _json_serialize_into(value, out)
+
+fn json_format(value: any, level: i64, size: i64) -> text:
+    """Serialize a JSON value with newline/indent formatting."""
+    if _json_is_absent(value):
+        return "null"
+    val t = json_get_type(value)
+    if t != "array" and t != "object":
+        return json_serialize(value)
+    var out: [text] = []
+    _json_format_into(value, level, size, out)
+    out.join("")
 
 fn _json_format_array(items: any, level: i64, size: i64) -> text:
-    if items == nil:
+    if _json_is_absent(items) or items.len() == 0:
         return "[]"
-    if items.len() == 0:
-        return "[]"
+    var out: [text] = []
     val inner = json_indent(level + 1, size)
     val close = json_indent(level, size)
-    var parts = []
+    out.push("[\n")
+    var first = true
     for item in items:
-        parts.push(inner + json_format(item, level + 1, size))
-    "[\n" + _json_join(parts, ",\n") + "\n" + close + "]"
+        if first:
+            first = false
+        else:
+            out.push(",\n")
+        out.push(inner)
+        _json_format_into(item, level + 1, size, out)
+    out.push("\n")
+    out.push(close)
+    out.push("]")
+    out.join("")
 
 fn _json_format_object(pairs: any, level: i64, size: i64) -> text:
-    if pairs == nil:
+    if _json_is_absent(pairs):
         return "{}"
     val map: Dict<text, any> = pairs
     val keys = map.keys()
     if keys.len() == 0:
         return "{}"
+    var out: [text] = []
     val inner = json_indent(level + 1, size)
     val close = json_indent(level, size)
-    var parts = []
+    out.push("{{\n")
+    var first = true
     for key in keys:
-        parts.push(inner + "\"" + json_escape_string(key) + "\": " + json_format(map[key], level + 1, size))
-    "{\n" + _json_join(parts, ",\n") + "\n" + close + "}"
+        if first:
+            first = false
+        else:
+            out.push(",\n")
+        out.push(inner)
+        out.push("\"")
+        out.push(json_escape_string(key))
+        out.push("\": ")
+        _json_format_into(map[key], level + 1, size, out)
+    out.push("\n")
+    out.push(close)
+    out.push("}")
+    out.join("")
 
 fn json_pretty(value: any) -> text:
     """Serialize a JSON value with 2-space indentation."""
