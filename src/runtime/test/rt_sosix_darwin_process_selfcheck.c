@@ -1,7 +1,7 @@
-/* Non-Windows test: the POSIX/Linux/macOS APIs it uses have no Windows build here. */
-#if defined(_WIN32)
+/* Darwin-only test: its private owner header is empty unless __APPLE__. */
+#ifndef __APPLE__
 #include <stdio.h>
-int main(void) { puts("SKIP: rt_sosix_darwin_process_selfcheck is POSIX-only; no Windows build"); return 77; }
+int main(void) { puts("SKIP: rt_sosix_darwin_process_selfcheck requires macOS/Darwin"); return 77; }
 #else
 /* Native component test. Does not qualify the sealed-image V4 contract. */
 #define _DARWIN_C_SOURCE
@@ -113,4 +113,4 @@ int main(int argc, char **argv) {
     return 0;
 }
 
-#endif /* !_WIN32 */
+#endif /* __APPLE__ */

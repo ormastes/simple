@@ -1,7 +1,7 @@
-/* Non-Windows test: the POSIX/Linux/macOS APIs it uses have no Windows build here. */
-#if defined(_WIN32)
+/* Darwin-only test: its private owner header is empty unless __APPLE__. */
+#ifndef __APPLE__
 #include <stdio.h>
-int main(void) { puts("SKIP: rt_sosix_darwin_broker_admission_selfcheck is POSIX-only; no Windows build"); return 77; }
+int main(void) { puts("SKIP: rt_sosix_darwin_broker_admission_selfcheck requires macOS/Darwin"); return 77; }
 #else
 #include "../runtime_sosix_darwin_broker_admission_private.h"
 #include <assert.h>
@@ -170,4 +170,4 @@ int main(int argc, char **argv) {
     puts("darwin_broker_admission: pass");
 }
 
-#endif /* !_WIN32 */
+#endif /* __APPLE__ */

@@ -2,6 +2,13 @@
  * platform/windows_raw_mapping.h (prot -> PAGE_* ladder and mprotect body used
  * by platform_win.h and runtime_legacy_core.c). Windows-only; no runtime link.
  * clang -std=gnu11 -O1 -o rt_shared_win_mprotect.exe src/runtime/test/rt_shared_win_mprotect_selfcheck.c */
+#ifndef _WIN32
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: rt_shared_win_mprotect_selfcheck exercises Windows page-protection helpers");
+    return 77;
+}
+#else
 #include "../platform/windows_raw_mapping.h"
 #include <stdio.h>
 
@@ -36,3 +43,4 @@ int main(void) {
     printf(fails ? "rt_shared_win_mprotect_selfcheck FAIL\n" : "rt_shared_win_mprotect_selfcheck PASS\n");
     return fails != 0;
 }
+#endif

@@ -10,8 +10,12 @@
 #error Assertions must remain enabled
 #endif
 #ifndef _WIN32
-#error This check requires the actual Windows environment block
-#endif
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: rt_windows_env_snapshot_selfcheck requires the actual Windows environment block");
+    return 77;
+}
+#else
 #include <windows.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -164,3 +168,4 @@ int main(int argc,char**argv) {
     printf("windows_env_snapshot: %s (%u checks, %u failures)\n",failures?"FAIL":"PASS",checks,failures);
     return failures?1:0;
 }
+#endif

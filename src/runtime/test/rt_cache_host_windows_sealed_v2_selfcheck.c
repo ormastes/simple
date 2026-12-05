@@ -1,6 +1,13 @@
 /* Focused manual native probe. Before running, create the dedicated parent
  * C:/dev/p3-retained-seal-probe; each run owns a unique root-PID child.
  * This harness is not claimed to be a generic portable test runner. */
+#ifndef _WIN32
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: rt_cache_host_windows_sealed_v2_selfcheck is a native Windows probe");
+    return 77;
+}
+#else
 #include "../runtime_cache_host_authority_v1.c"
 #include <stdio.h>
 static int checks;
@@ -23,3 +30,4 @@ int main(void){
  int64_t v1=rt_cache_host_secure_temp_v1(r);CHECK(v1>0);CHECK(rt_cache_host_write_temp_v1(v1,0,(uint8_t*)"v1",2)==2);CHECK(rt_cache_host_publish_noreplace_v1(v1,(uint8_t*)"v1",2)==1);CHECK(rt_cache_host_close_v1(v1)<0);
  int64_t fault=rt_cache_host_secure_temp_v1(r);CHECK(fault>0);CHECK(CloseHandle(cw_file(cw_find(fault))));CHECK(rt_cache_host_publish_retained_noreplace_v2(fault,(uint8_t*)"must-not-publish",16)<0);rt_cache_host_close_v1(fault);
  CHECK(rt_cache_host_close_v1(rs)==0);CHECK(rt_cache_host_close_v1(r)==0);printf("PASS %d checks standard_user=1 same_writer=1 READ_flush_unsupported=1 receipt_unchanged=1\n",checks);return 0;}
+#endif
