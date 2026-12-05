@@ -287,28 +287,61 @@ impl SharedExecMapper:
         true
 
     me unmap_owner(owner_id: text) -> i32:
-        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
-        var symbols: [text] = []
+        # Single-pass O(N) batch unmap instead of O(N*S) per-symbol dict rebuilds.
+        # Preserves retained records and failed frees with exact owner accounting.
+        var kept_records: Dict<text, SharedExecRecord> = {}
+        var removed = 0
         for symbol in self.records.keys():
             val rec = self.records[symbol]
-            if rec.owner_id == owner_id:
-                symbols.push(symbol)
-
-        var removed = 0
-        for symbol in symbols:
-            if self.unmap_symbol(symbol):
-                removed = removed + 1
-
+            if rec.owner_id == owner_id and not self.retained_generations.has(symbol):
+                if self._free_mapped_resources(symbol, rec):
+                    self.total_bytes = self.total_bytes - rec.size
+                    self.mapped_symbol_count = self.mapped_symbol_count - 1
+                    removed = removed + 1
+                else:
+                    # _free_mapped_resources may have zeroed address/size on partial GOT failure.
+                    kept_records[symbol] = self.records[symbol]
+            else:
+                kept_records[symbol] = rec
+        if removed > 0:
+            self.records = kept_records
+            if self.owner_ref_counts.has(owner_id):
+                val remaining = self.owner_ref_counts[owner_id] - removed
+                if remaining <= 0:
+                    var kept_owners: Dict<text, i32> = {}
+                    for _k in self.owner_ref_counts.keys():
+                        if _k != owner_id:
+                            kept_owners[_k] = self.owner_ref_counts[_k]
+                    self.owner_ref_counts = kept_owners
+                    self.mapped_owner_count = self.mapped_owner_count - 1
+                else:
+                    self.owner_ref_counts[owner_id] = remaining
         removed
 
     me clear():
-        # BUG-001 fix: Use keys()-based iteration (for (k,v) in dict is broken in compiled mode)
-        var symbols: [text] = []
+        # Single-pass O(N) teardown instead of O(N^2) per-symbol dict rebuilds.
+        var kept_records: Dict<text, SharedExecRecord> = {}
+        var kept_owners: Dict<text, i32> = {}
+        var kept_owner_count = 0
         for symbol in self.records.keys():
-            symbols.push(symbol)
-
-        for symbol in symbols:
-            _ = self.unmap_symbol(symbol)
+            val rec = self.records[symbol]
+            var freed = false
+            if not self.retained_generations.has(symbol):
+                freed = self._free_mapped_resources(symbol, rec)
+            if freed:
+                self.total_bytes = self.total_bytes - rec.size
+                self.mapped_symbol_count = self.mapped_symbol_count - 1
+            else:
+                val cur = self.records[symbol]
+                kept_records[symbol] = cur
+                if kept_owners.has(cur.owner_id):
+                    kept_owners[cur.owner_id] = kept_owners[cur.owner_id] + 1
+                else:
+                    kept_owners[cur.owner_id] = 1
+                    kept_owner_count = kept_owner_count + 1
+        self.records = kept_records
+        self.owner_ref_counts = kept_owners
+        self.mapped_owner_count = kept_owner_count
 
     fn stats() -> SharedExecMapperStats:
         SharedExecMapperStats(

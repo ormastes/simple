@@ -21,16 +21,76 @@ fn smf_code_symbols_ordered_disjoint_v1(symbols: [SmfSymbol]) -> bool:
         previous_size = symbol.size
     true
 
+fn _smf_sort_disjoint_code_symbols_v1(symbols: [SmfSymbol]) -> (bool, [SmfSymbol]):
+    """Filter valid section-0 function symbols, sort by offset in O(F log F),
+    and admit binary lookup only when all names are non-empty and intervals are
+    pairwise disjoint. Overlapping or empty-name tables fall back to the exact
+    per-relocation scan so error semantics remain unchanged."""
+    var valid: [SmfSymbol] = []
+    for symbol in symbols:
+        if symbol.section_index != 0 or symbol.ty != SymbolType.Function or
+                symbol.offset < 0 or symbol.size <= 0:
+            continue
+        if symbol.name == "":
+            return (false, [])
+        valid.push(symbol)
+    val n = valid.len()
+    if n == 0:
+        return (true, valid)
+    # Iterative bottom-up stable merge sort by symbol.offset
+    var src = valid
+    var width = 1
+    while width < n:
+        var dst: [SmfSymbol] = []
+        var left = 0
+        while left < n:
+            val mid = if left + width < n: left + width else: n
+            val right = if left + width * 2 < n: left + width * 2 else: n
+            var i = left
+            var j = mid
+            while i < mid and j < right:
+                if src[i].offset <= src[j].offset:
+                    dst.push(src[i])
+                    i = i + 1
+                else:
+                    dst.push(src[j])
+                    j = j + 1
+            while i < mid:
+                dst.push(src[i])
+                i = i + 1
+            while j < right:
+                dst.push(src[j])
+                j = j + 1
+            left = left + width * 2
+        src = dst
+        width = width * 2
+    # Verify pairwise disjointness without signed overflow
+    var idx = 1
+    while idx < n:
+        val prev = src[idx - 1]
+        val cur = src[idx]
+        if cur.offset - prev.offset < prev.size:
+            return (false, [])
+        idx = idx + 1
+    (true, src)
+
 fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
         code_symbols: [SmfSymbol]) -> Result<Dict<text, [SmfRelocEntry]>, text>:
     var by_symbol: Dict<text, [SmfRelocEntry]> = {}
     if relocs.len() == 0:
         return Ok(by_symbol)
-    val ordered = smf_code_symbols_ordered_disjoint_v1(code_symbols)
+    var use_binary = smf_code_symbols_ordered_disjoint_v1(code_symbols)
+    var lookup_symbols = code_symbols
+    if not use_binary:
+        val (sorted_ok, sorted_syms) = _smf_sort_disjoint_code_symbols_v1(code_symbols)
+        if sorted_ok:
+            use_binary = true
+            lookup_symbols = sorted_syms
     var owner_names: [text] = []
     var owner_idx: Dict<text, i64> = {}
     var reloc_items: [SmfRelocEntry] = []
     var reloc_owners: [i64] = []
+    val lookup_len = lookup_symbols.len()
     for reloc in relocs:
         var width: i64 = 4
         if reloc.reloc_type == 1:
@@ -42,18 +102,18 @@ fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
             return Err("SMF relocation offset is invalid")
         var owner = ""
         var owner_base: i64 = 0
-        if ordered:
+        if use_binary:
             # Upper bound on starts; relocation input order need not be sorted.
             var low = 0
-            var high = code_symbols.len()
+            var high = lookup_len
             while low < high:
                 val mid = low + (high - low) / 2
-                if code_symbols[mid].offset <= reloc.offset:
+                if lookup_symbols[mid].offset <= reloc.offset:
                     low = mid + 1
                 else:
                     high = mid
             if low > 0:
-                val symbol = code_symbols[low - 1]
+                val symbol = lookup_symbols[low - 1]
                 if symbol.size >= width and
                         reloc.offset - symbol.offset <= symbol.size - width:
                     owner = symbol.name

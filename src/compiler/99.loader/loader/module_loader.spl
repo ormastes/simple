@@ -1045,24 +1045,18 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
 
     # 6. Clear template metadata for this module.
     jit.loaded_metadata = loaded_metadata_remove_path(jit.loaded_metadata, path)
-    # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-    # natively (rt_dict_remove); assigning it back destroys the map on the
-    # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-    # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-    var _kept_self_semantic_exports: Dict<text, [text]> = {}
-    for _k in self.semantic_exports.keys():
-        if _k != path:
-            _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
-    self.semantic_exports = _kept_self_semantic_exports
-    # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-    # natively (rt_dict_remove); assigning it back destroys the map on the
-    # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-    # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-    var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
-    for _k in self.semantic_dependencies.keys():
-        if _k != path:
-            _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
-    self.semantic_dependencies = _kept_self_semantic_dependencies
+    if self.semantic_exports.has(path):
+        var _kept_self_semantic_exports: Dict<text, [text]> = {}
+        for _k in self.semantic_exports.keys():
+            if _k != path:
+                _kept_self_semantic_exports[_k] = self.semantic_exports[_k]
+        self.semantic_exports = _kept_self_semantic_exports
+    if self.semantic_dependencies.has(path):
+        var _kept_self_semantic_dependencies: Dict<text, [text]> = {}
+        for _k in self.semantic_dependencies.keys():
+            if _k != path:
+                _kept_self_semantic_dependencies[_k] = self.semantic_dependencies[_k]
+        self.semantic_dependencies = _kept_self_semantic_dependencies
     # 7. Remove module from cache.
     moduleloader_drop_semantic_cache_record(self, path)
     # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
@@ -1083,10 +1077,23 @@ fn moduleloader_try_destroy_v1(self: LazyModuleLoader) -> Result<bool, text>:
     """Release unpublished services; retained executable owners stay resident."""
     if moduleloader_jit_service_created(self) and self.jit_cell[0].exec_mapper.has_retained_owners():
         return Err("SMF-E-LIFETIME-UNQUALIFIED: destroy requires executable call/export/dependency draining")
+    # Release data sections and segment GOTs in one O(M) pass (no per-path dict
+    # rebuilds since retention was already checked above and maps reset below).
     for path in self.native_group_data_sections.keys():
-        _ = moduleloader_release_native_group_data(self, path)
+        for section in self.native_group_data_sections[path]:
+            if section.got_address != 0:
+                unsafe(capabilities: [raw_ptr]):
+                    _ = native_free_exec_memory(section.got_address, section.got_size)
+            if section.address != 0:
+                unsafe(capabilities: [raw_ptr]):
+                    _ = native_free_exec_memory(section.address, section.size)
     for path in self.segment_gots.keys():
-        _ = moduleloader_release_segment_gots(self, path)
+        val gots = self.segment_gots[path]
+        var gi = 0
+        while gi + 1 < gots.len():
+            unsafe(capabilities: [raw_ptr]):
+                _ = native_free_exec_memory(gots[gi], gots[gi + 1])
+            gi = gi + 2
     if self.segment_mapper_cell.has(0):
         var seg_mapper = self.segment_mapper_cell[0]
         seg_mapper.clear()
