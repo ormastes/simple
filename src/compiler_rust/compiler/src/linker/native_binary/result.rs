@@ -42,9 +42,8 @@ pub fn compile_to_native_binary(
     let hir_module =
         hir::lower(&ast_module).map_err(|e| LinkerError::LinkFailed(format!("HIR lowering error: {}", e)))?;
 
-    // Freestanding and WASM runtimes do not define the `[i64]` word lane.
-    let signed_word_lane = !options.target.is_baremetal() && !options.target.is_wasm();
-    let mir_module = mir::lower_to_mir_with_word_lane(&hir_module, signed_word_lane).map_err(|e| LinkerError::LinkFailed(format!("MIR lowering error: {}", e)))?;
+    let mir_module = lower_for_target(&hir_module, &options.target)
+        .map_err(|e| LinkerError::LinkFailed(format!("MIR lowering error: {}", e)))?;
 
     let object_code = match options.backend.unwrap_or(default_native_codegen_backend()) {
         NativeCodegenBackend::Cranelift => {
@@ -75,6 +74,23 @@ pub fn compile_to_native_binary(
     builder.build()
 }
 
+/// Lower for `target`'s runtime ABI. Freestanding and WASM runtimes do not
+/// define the `[i64]` word lane, and a FAM target's push returns the possibly
+/// realloc-moved header that codegen already declares
+/// (`runtime_sffi::runtime_funcs_for_target`), so MIR must capture it (todo 901).
+fn lower_for_target(
+    hir_module: &crate::hir::HirModule,
+    target: &simple_common::target::Target,
+) -> crate::mir::MirLowerResult<crate::mir::MirModule> {
+    crate::mir::MirLowerer::new()
+        .with_signed_word_lane(!target.is_baremetal() && !target.is_wasm())
+        .with_array_push_returns_header(target.array_push_returns_header())
+        .with_refined_types(&hir_module.refined_types)
+        .with_type_registry(&hir_module.types)
+        .with_trait_infos(&hir_module.trait_infos)
+        .lower_module(hir_module)
+}
+
 #[cfg(test)]
 mod tests {
     use simple_common::target::{NativeCodegenBackend, Target, TargetArch, TargetCpu, TargetOS};
@@ -88,6 +104,30 @@ mod tests {
     };
 
     use std::path::Path;
+
+    /// `compile_to_native_binary` lowers with the target's push-return ABI
+    /// (todo 901): on a FAM target (baremetal aarch64) the discarded chain
+    /// `r.push(a).push(b)` keeps `r`, whose header the outer push's realloc may
+    /// have freed; the hosted ABI frees it.
+    #[test]
+    fn lowering_uses_the_targets_push_abi() {
+        let source = "fn rv_chain(n: i64) -> i64:\n    var r: [i64] = []\n    r.push(n).push(n + 1)\n    r.len()\n";
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        let hir = crate::hir::lower(&ast).expect("hir");
+        let frees = |target: Target| {
+            lower_for_target(&hir, &target)
+                .expect("mir")
+                .functions
+                .iter()
+                .filter(|f| f.name == "rv_chain")
+                .flat_map(|f| f.blocks.iter())
+                .flat_map(|b| b.instructions.iter())
+                .filter(|i| matches!(i, crate::mir::MirInst::Call { target, .. } if target.name() == "rt_array_free"))
+                .count()
+        };
+        assert_eq!(frees(Target::new(TargetArch::X86_64, TargetOS::Linux)), 1);
+        assert_eq!(frees(Target::new(TargetArch::Aarch64, TargetOS::None)), 0);
+    }
 
     #[test]
     fn test_options_default() {

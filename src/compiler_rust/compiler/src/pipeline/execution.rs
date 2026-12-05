@@ -772,11 +772,24 @@ impl CompilerPipeline {
         target: Target,
         source_path: Option<&Path>,
     ) -> Result<Vec<u8>, CompileError> {
-        // Freestanding and WASM runtimes do not define the `[i64]` word lane.
+        self.with_target_lowering_abi(target, |pipeline| {
+            pipeline.compile_module_to_memory_for_target_inner(ast_module, target, source_path)
+        })
+    }
+
+    /// Run `f` with MIR lowering set to `target`'s runtime ABI, then restore it.
+    /// Freestanding and WASM runtimes do not define the `[i64]` word lane, and a
+    /// FAM target's push returns the possibly realloc-moved header, which
+    /// codegen already declares (`runtime_sffi::runtime_funcs_for_target`), so
+    /// MIR must capture it too (todo 901).
+    fn with_target_lowering_abi<R>(&mut self, target: Target, f: impl FnOnce(&mut Self) -> R) -> R {
         let previous_lane = self.signed_word_lane;
+        let previous_push = self.array_push_returns_header;
         self.signed_word_lane = !target.is_baremetal() && !target.is_wasm();
-        let result = self.compile_module_to_memory_for_target_inner(ast_module, target, source_path);
+        self.array_push_returns_header = target.array_push_returns_header();
+        let result = f(self);
         self.signed_word_lane = previous_lane;
+        self.array_push_returns_header = previous_push;
         result
     }
 
@@ -990,11 +1003,11 @@ impl CompilerPipeline {
         // Validate sync constraints (async-by-default #44)
         self.validate_sync_constraints(&ast_module.items)?;
 
-        // Type check and lower to MIR
-        let mir_module = self.type_check_and_lower(&ast_module)?;
-
         // Get options
         let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
+
+        // Type check and lower to MIR for the target the object is built for
+        let mir_module = self.with_target_lowering_abi(options.target, |pipeline| pipeline.type_check_and_lower(&ast_module))?;
 
         // Check for main function (not required for shared libraries)
         if !options.shared {
