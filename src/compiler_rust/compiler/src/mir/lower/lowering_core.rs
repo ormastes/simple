@@ -3243,6 +3243,7 @@ impl<'a> MirLowerer<'a> {
                 &excluded,
                 &|ty| this.struct_array_elem(ty),
                 &fresh_structs,
+                &|def, i| this.site_j_keeps_entry_copy(def, i),
             );
             (
                 fresh_structs,
