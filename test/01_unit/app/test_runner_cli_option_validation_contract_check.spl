@@ -3,6 +3,8 @@ use std.test_runner.test_runner_output.{test_run_result_sdn}
 use std.test_runner.test_runner_types.{TestFileResult, TestRunResult}
 use std.io.{process_run_bounded}
 use app.io.cli_ops.{_cli_source_entry_executable, cli_current_exe_path}
+use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{file_exists}
 
 extern fn rt_exit(code: i32)
 extern fn rt_file_read_text(path: text) -> text?
@@ -68,9 +70,30 @@ val compiled_binary = _cli_source_entry_executable(
     true
 )
 val cli_source = rt_file_read_text("src/app/cli/_CliMain/main_and_help.spl") ?? ""
+val entry_source = rt_file_read_text("src/app/test_runner_new/main.spl") ?? ""
 val runner_source = rt_file_read_text("src/app/test_runner_new/test_runner_main.spl") ?? ""
 val wrapper_source = rt_file_read_text("src/app/test_runner_new/json_wrapper.spl") ?? ""
 val cli_executable = cli_current_exe_path()
+# `simple test` dispatches to a native simple_test_runner sibling (optional_tool_dispatch_v1).
+# A built runner is mandatory evidence: SIMPLE_TOOL_DIR must name a directory holding it.
+val tool_dir = env_get("SIMPLE_TOOL_DIR") ?? ""
+val runner_exe_name = if cli_current_exe_path().ends_with(".exe"): "simple_test_runner.exe" else: "simple_test_runner"
+if tool_dir == "" or not file_exists(tool_dir + "/" + runner_exe_name):
+    print "ERROR: no built simple_test_runner found; set SIMPLE_TOOL_DIR to a directory containing {runner_exe_name} (Stage-5 tool of build-phase3-phase4.shs)"
+    rt_exit(1)
+# Tool-absent case first: an empty tool dir and empty PATH must refuse with exit 2.
+val empty_tool_dir = tool_dir + "/.absent_probe_dir"
+env_set("SIMPLE_TOOL_DIR", empty_tool_dir)
+val saved_path = env_get("PATH") ?? ""
+env_set("PATH", empty_tool_dir)
+val (absent_stdout, absent_stderr, absent_code) = process_run_bounded(
+    cli_executable,
+    ["run", "src/app/cli/_CliMain/main_and_help.spl", "test", "--no-db"],
+    60000,
+    4194304
+)
+env_set("SIMPLE_TOOL_DIR", tool_dir)
+env_set("PATH", saved_path)
 val (cli_stdout, cli_stderr, cli_code) = process_run_bounded(
     cli_executable,
     [
@@ -140,17 +163,17 @@ if (unknown == "" or missing_tag == "" or tag_swallows_unknown == "" or
     configured_source_binary != "/repo/bin/simple" or
     missing_source_binary != "/repo/src/app/test_runner_new/main.spl" or
     compiled_binary != "/repo/bin/simple" or
-    not cli_source.contains("if _depth >= 1 and not json_worker:") or
-    not cli_source.contains("if _depth < 1:") or
-    not cli_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", \"1\")") or
-    cli_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", (_depth + 1).to_text())") or
+    not entry_source.contains("if _depth >= 1 and not json_worker:") or
+    not entry_source.contains("if _depth < 1:") or
+    not entry_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", \"1\")") or
+    entry_source.contains("env_set(\"SIMPLE_TEST_DEPTH\", (_depth + 1).to_text())") or
     not runner_source.contains("parse_private_sdn_worker_args(get_cli_args(), env_get(\"SIMPLE_TEST_SDN_WORKER_AUTH\") == \"1\")") or
     not runner_source.contains("env_set(\"SIMPLE_TEST_SDN_WORKER_AUTH\", \"\")") or
     not wrapper_source.contains("use app.test_runner_new.sdn_wrapper.\{run_test_sdn_wrapper}") or
     not wrapper_source.contains("args.contains(\"--test-sdn-worker\")") or
     not wrapper_source.contains("run_test_sdn_wrapper(sdn_args) as i64") or
     wrapper_source.contains("TEST_JSON_WORKER_ARG") or
-    cli_executable == "" or cli_code == 0 or
+    cli_executable == "" or absent_code != 2 or not (absent_stdout + absent_stderr).contains("CORE-E-OPTIONAL-TOOL") or cli_code == 0 or
     not trimmed_cli_stdout.starts_with("{") or not trimmed_cli_stdout.ends_with("}") or
     not trimmed_cli_stdout.contains("schema:") or
     not trimmed_cli_stdout.contains("success: false") or
