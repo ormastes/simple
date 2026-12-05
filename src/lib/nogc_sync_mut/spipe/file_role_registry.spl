@@ -1,0 +1,453 @@
+# SPipe file-role & skill policy registry.
+# Pure resolution cached by policy_digest — zero filesystem scans or line counts.
+
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+
+pub val SPIPE_POLICY_DIGEST_DEFAULT: text = "spipe-policy-v1-20261205"
+
+pub struct FileRoleRule:
+    rule_id: text
+    file_role: text
+    intent: text
+    skill: text
+    reader: text
+    required_operation: text
+    access: text
+    on_reader_unavailable: text
+
+pub struct FileRoleDescriptor:
+    path: text
+    normalized_path: text
+    role: text
+    kind: text
+    dialect: text
+    reader: text
+    owner: text
+    supported_ops: [text]
+    access_mode: text
+    skill: text
+    required_operation: text
+    replacement_command: text
+    protected_store: bool
+    no_exec: bool
+    policy_digest: text
+    explain: text
+
+pub struct StoreRouteEntry:
+    role: text
+    path_pattern: text
+    owner: text
+    reader: text
+    access: text
+    skill: text
+    required_op: text
+    replacement_cmd: text
+
+pub struct FileRouteEntry:
+    pattern: text
+    match_kind: text
+    kind: text
+    dialect: text
+    reader: text
+    owner: text
+    supported_ops: [text]
+    access: text
+    skill: text
+    no_exec: bool
+
+pub struct FileRoleRegistry:
+    schema: text
+    policy_version: i64
+    policy_digest: text
+    stores: [StoreRouteEntry]
+    routes: [FileRouteEntry]
+    skill_rules: [FileRoleRule]
+
+pub fn spipe_normalize_workspace_path(path: text) -> Result<text, text>:
+    var clean = path.trim().replace("\\", "/")
+    if clean == "":
+        return Err("empty_path")
+    while clean.starts_with("./"):
+        clean = clean.slice(2, clean.byte_len())
+    var parts: [text] = []
+    for seg in clean.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            return Err("path_traversal_denied")
+        parts.push(seg)
+    if parts.len() == 0:
+        return Err("empty_path")
+    var normalized = parts.join("/")
+    if clean.starts_with("/"):
+        normalized = "/" + normalized
+    Ok(normalized)
+
+fn _split_ops(csv: text) -> [text]:
+    var out: [text] = []
+    for item in csv.split(","):
+        val clean = item.trim()
+        if clean != "":
+            out.push(clean)
+    out
+
+fn _default_stores() -> [StoreRouteEntry]:
+    [
+        StoreRouteEntry(
+            role: "testdb",
+            path_pattern: "doc/08_tracking/test/test_db.sdn",
+            owner: "traceability",
+            reader: "testdb",
+            access: "managed",
+            skill: "testdb-readonly-query",
+            required_op: "query_case_attempts",
+            replacement_cmd: "bin/simple test query '<path>::<case>' --limit 20 --format table"
+        ),
+        StoreRouteEntry(
+            role: "bugdb",
+            path_pattern: "doc/08_tracking/bug/bug_db.sdn",
+            owner: "tracking",
+            reader: "sdn",
+            access: "managed",
+            skill: "sdn-readonly-query",
+            required_op: "rows",
+            replacement_cmd: "simple sdn rows doc/08_tracking/bug/bug_db.sdn bugs --limit 20 --format json"
+        ),
+        StoreRouteEntry(
+            role: "bugdb_shard",
+            path_pattern: "doc/08_tracking/bug/db/*.sdn",
+            owner: "tracking",
+            reader: "sdn",
+            access: "managed",
+            skill: "sdn-readonly-query",
+            required_op: "rows",
+            replacement_cmd: "simple sdn rows <file> bugs --limit 20 --format json"
+        ),
+        StoreRouteEntry(
+            role: "featuredb",
+            path_pattern: "doc/08_tracking/feature/feature_db.sdn",
+            owner: "tracking",
+            reader: "sdn",
+            access: "managed",
+            skill: "sdn-readonly-query",
+            required_op: "rows",
+            replacement_cmd: "simple sdn rows doc/08_tracking/feature/feature_db.sdn features --limit 20 --format json"
+        ),
+        StoreRouteEntry(
+            role: "seal_policy",
+            path_pattern: "config/check/sdn_seal_policy.sdn",
+            owner: "check",
+            reader: "sdn",
+            access: "hook_guided",
+            skill: "sdn-readonly-query",
+            required_op: "rows",
+            replacement_cmd: "simple sdn rows config/check/sdn_seal_policy.sdn seal_policy --format json"
+        )
+    ]
+
+fn _r(pat: text, mk: text, kind: text, dia: text, rdr: text, own: text, ops: text, acc: text, skl: text) -> FileRouteEntry:
+    FileRouteEntry(pattern: pat, match_kind: mk, kind: kind, dialect: dia, reader: rdr, owner: own, supported_ops: _split_ops(ops), access: acc, skill: skl, no_exec: true)
+
+fn _default_routes() -> [FileRouteEntry]:
+    [
+        _r(".snb.sdn", "compound_suffix", "sdn.notebook", "notebook", "notebook_reader", "notebook", "inspect,cells,outline", "hook_guided", "notebook-inspect"),
+        _r(".ui.sdn", "compound_suffix", "sdn.ui", "ui_tree", "ui_reader", "ui", "inspect,widgets,bindings", "hook_guided", "ui-tree-inspect"),
+        _r(".sdn.fixture", "compound_suffix", "fixture.sdn", "sdn_fixture", "fixture_reader", "test", "inspect,metadata", "observe_only", "fixture-inspect"),
+        _r(".shs.sig", "compound_suffix", "sidecar.signature", "signature", "sidecar_reader", "release", "inspect,metadata", "observe_only", "sidecar-inspect"),
+        _r(".spl.t", "compound_suffix", "fixture.zero_blob", "template_blob", "fixture_reader", "test", "inspect,metadata", "observe_only", "fixture-inspect"),
+        _r("_spec.spl", "compound_suffix", "simple.spec", "simple_sspec", "simple_lsp", "spipe", "inspect,symbols,scenarios,test_query", "hook_guided", "simple-lsp-navigate"),
+        _r("SKILL.md", "exact_name", "markdown.skill", "markdown_skill", "markdown_lsp", "spipe", "inspect,outline,skill_meta", "hook_guided", "markdown-outline"),
+        _r("rules.sdl", "exact_name", "policy.rules_sdl", "sdl_rules", "rules_reader", "check", "inspect,gates", "hook_guided", "policy-inspect"),
+        _r(".spl", "suffix", "simple.source", "simple", "simple_lsp", "compiler", "inspect,symbols,definitions,references,diagnostics,excerpt", "hook_guided", "simple-lsp-navigate"),
+        _r(".shs", "suffix", "shell.script", "probe_shebang", "script_inspector", "infra", "inspect,outline,diagnostics", "hook_guided", "script-navigation"),
+        _r(".simple", "suffix", "simple.script", "simple_script", "script_inspector", "ui", "inspect,outline,diagnostics", "hook_guided", "script-navigation"),
+        _r(".sscript", "suffix", "simple.sscript", "sscript", "script_inspector", "ui", "inspect,outline,diagnostics", "hook_guided", "script-navigation"),
+        _r(".md", "suffix", "markdown.doc", "markdown", "markdown_lsp", "docs", "inspect,outline,section,links", "hook_guided", "markdown-outline"),
+        _r(".sdn", "suffix", "sdn.document", "sdn", "sdn", "sdn", "inspect,tables,schema,keys,get,rows,next", "hook_guided", "sdn-readonly-query"),
+        _r(".csm", "suffix", "sdn.seal_sidecar", "csm", "seal_judge", "check", "inspect,verify_seal", "hook_guided", "sdn-csm-seal-inspect"),
+        _r(".spipe", "suffix", "spipe.spec", "spipe_dsl", "spipe_reader", "spipe", "inspect,outline", "hook_guided", "spipe-outline"),
+        _r(".feature", "suffix", "gherkin.feature", "gherkin", "gherkin_reader", "test", "inspect,scenarios", "hook_guided", "feature-outline"),
+        _r(".saml", "suffix", "saml.spec", "saml", "saml_analyze", "ide", "inspect,functions,evidence", "hook_guided", "saml-inspect"),
+        _r(".sdnstream", "suffix", "sdn.stream", "sdnstream", "stream_reader", "traceability", "inspect,schema,tail", "hook_guided", "stream-inspect"),
+        _r(".sui", "suffix", "web.sui", "sui_template", "web_template", "ui", "inspect,regions", "hook_guided", "web-template-inspect"),
+        _r(".simple-theme", "suffix", "web.theme", "css_theme", "theme_reader", "ui", "inspect,tokens,selectors", "hook_guided", "theme-inspect"),
+        _r(".cmm", "suffix", "t32.practice", "cmm_practice", "t32_reader", "hardware", "inspect,symbols,ranges", "hook_guided", "t32-inspect"),
+        _r(".t32", "suffix", "t32.config", "t32_config", "t32_reader", "hardware", "inspect,entries", "hook_guided", "t32-inspect"),
+        _r(".lean", "suffix", "formal.lean", "lean4", "formal_reader", "verification", "inspect,theorems", "hook_guided", "formal-inspect"),
+        _r(".tla", "suffix", "formal.tla", "tla_plus", "formal_reader", "verification", "inspect,invariants", "hook_guided", "formal-inspect"),
+        _r(".vhd", "suffix", "hdl.vhdl", "vhdl", "hdl_reader", "hardware", "inspect,entities,ports", "hook_guided", "hdl-inspect"),
+        _r(".byl", "suffix", "formal.byl", "byl", "formal_reader", "verification", "inspect,lanes", "hook_guided", "formal-inspect"),
+        _r(".smf", "suffix", "binary.smf", "smf_module", "binary_inspector", "compiler", "inspect,header,sections", "hook_guided", "binary-inspect"),
+        _r(".swbc", "suffix", "binary.swbc", "swbc_cache", "binary_inspector", "compiler", "inspect,header,cache_meta", "hook_guided", "binary-inspect"),
+        _r(".sqlite", "suffix", "db.sqlite", "sqlite3", "sqlite_readonly", "database", "inspect,tables,schema", "hook_guided", "sqlite-readonly")
+    ]
+
+fn _default_skill_rules() -> [FileRoleRule]:
+    [
+        FileRoleRule(rule_id: "testdb_case_lookup", file_role: "testdb", intent: "inspect_case", skill: "testdb-readonly-query", reader: "testdb", required_operation: "query_case_attempts", access: "managed", on_reader_unavailable: "explain_and_block"),
+        FileRoleRule(rule_id: "bugdb_lookup", file_role: "bugdb", intent: "inspect_rows", skill: "sdn-readonly-query", reader: "sdn", required_operation: "rows", access: "managed", on_reader_unavailable: "explain_and_block"),
+        FileRoleRule(rule_id: "featuredb_lookup", file_role: "featuredb", intent: "inspect_rows", skill: "sdn-readonly-query", reader: "sdn", required_operation: "rows", access: "managed", on_reader_unavailable: "explain_and_block"),
+        FileRoleRule(rule_id: "seal_policy_inspect", file_role: "seal_policy", intent: "inspect_rows", skill: "sdn-readonly-query", reader: "sdn", required_operation: "rows", access: "hook_guided", on_reader_unavailable: "explain_and_block"),
+        FileRoleRule(rule_id: "sdn_table_inspect", file_role: "sdn", intent: "inspect_rows", skill: "sdn-readonly-query", reader: "sdn", required_operation: "rows", access: "hook_guided", on_reader_unavailable: "explain_and_block"),
+        FileRoleRule(rule_id: "source_lsp_inspect", file_role: "simple_source", intent: "inspect_symbols", skill: "simple-lsp-navigate", reader: "simple_lsp", required_operation: "symbols", access: "hook_guided", on_reader_unavailable: "fallback_bounded_text"),
+        FileRoleRule(rule_id: "markdown_outline", file_role: "markdown", intent: "inspect_outline", skill: "markdown-outline", reader: "markdown_lsp", required_operation: "outline", access: "hook_guided", on_reader_unavailable: "fallback_bounded_text"),
+        FileRoleRule(rule_id: "script_static_inspect", file_role: "shell_script", intent: "inspect_outline", skill: "script-navigation", reader: "script_inspector", required_operation: "outline", access: "hook_guided", on_reader_unavailable: "fallback_bounded_text")
+    ]
+
+pub fn spipe_default_file_role_registry() -> FileRoleRegistry:
+    FileRoleRegistry(
+        schema: "spipe-file-tool-policy/1",
+        policy_version: 1,
+        policy_digest: SPIPE_POLICY_DIGEST_DEFAULT,
+        stores: _default_stores(),
+        routes: _default_routes(),
+        skill_rules: _default_skill_rules()
+    )
+
+fn _cell_str(v: SdnValue) -> text:
+    match v:
+        case SdnValue.String(s): s
+        case SdnValue.Bool(b): if b: "true" else: "false"
+        case SdnValue.Int(i): i.to_text()
+        case _: ""
+
+pub fn spipe_load_file_role_registry_from_sdn(sdn_text: text) -> Result<FileRoleRegistry, text>:
+    match parse(sdn_text):
+        case Err(reason):
+            return Err("invalid_policy_sdn: " + reason)
+        case Ok(root):
+            match root:
+                case SdnValue.Dict(d):
+                    val schema = if d.contains_key("schema"): _cell_str(d["schema"]) else: "spipe-file-tool-policy/1"
+                    val digest = if d.contains_key("policy_digest"): _cell_str(d["policy_digest"]) else: SPIPE_POLICY_DIGEST_DEFAULT
+                    var stores: [StoreRouteEntry] = []
+                    if d.contains_key("registered_stores"):
+                        match d["registered_stores"]:
+                            case SdnValue.Table(_, rows):
+                                for row in rows:
+                                    if row.len() >= 8:
+                                        stores.push(StoreRouteEntry(
+                                            role: _cell_str(row[0]),
+                                            path_pattern: _cell_str(row[1]),
+                                            owner: _cell_str(row[2]),
+                                            reader: _cell_str(row[3]),
+                                            access: _cell_str(row[4]),
+                                            skill: _cell_str(row[5]),
+                                            required_op: _cell_str(row[6]),
+                                            replacement_cmd: _cell_str(row[7])
+                                        ))
+                            case _:
+                                return Err("registered_stores_must_be_table")
+                    var routes: [FileRouteEntry] = []
+                    if d.contains_key("file_routes"):
+                        match d["file_routes"]:
+                            case SdnValue.Table(_, rows):
+                                for row in rows:
+                                    if row.len() >= 10:
+                                        routes.push(FileRouteEntry(
+                                            pattern: _cell_str(row[0]),
+                                            match_kind: _cell_str(row[1]),
+                                            kind: _cell_str(row[2]),
+                                            dialect: _cell_str(row[3]),
+                                            reader: _cell_str(row[4]),
+                                            owner: _cell_str(row[5]),
+                                            supported_ops: _split_ops(_cell_str(row[6])),
+                                            access: _cell_str(row[7]),
+                                            skill: _cell_str(row[8]),
+                                            no_exec: _cell_str(row[9]) == "true"
+                                        ))
+                            case _:
+                                return Err("file_routes_must_be_table")
+                    var skill_rules: [FileRoleRule] = []
+                    var seen_ids: [text] = []
+                    if d.contains_key("skill_rules"):
+                        match d["skill_rules"]:
+                            case SdnValue.Table(_, rows):
+                                for row in rows:
+                                    if row.len() >= 8:
+                                        val rid = _cell_str(row[0])
+                                        if seen_ids.contains(rid):
+                                            return Err("duplicate_skill_rule: " + rid)
+                                        seen_ids.push(rid)
+                                        skill_rules.push(FileRoleRule(
+                                            rule_id: rid,
+                                            file_role: _cell_str(row[1]),
+                                            intent: _cell_str(row[2]),
+                                            skill: _cell_str(row[3]),
+                                            reader: _cell_str(row[4]),
+                                            required_operation: _cell_str(row[5]),
+                                            access: _cell_str(row[6]),
+                                            on_reader_unavailable: _cell_str(row[7])
+                                        ))
+                            case _:
+                                return Err("skill_rules_must_be_table")
+                    if stores.len() == 0:
+                        stores = _default_stores()
+                    if routes.len() == 0:
+                        routes = _default_routes()
+                    if skill_rules.len() == 0:
+                        skill_rules = _default_skill_rules()
+                    Ok(FileRoleRegistry(schema: schema, policy_version: 1, policy_digest: digest, stores: stores, routes: routes, skill_rules: skill_rules))
+                case _:
+                    Err("policy_root_must_be_mapping")
+
+fn _basename(path: text) -> text:
+    val parts = path.split("/")
+    if parts.len() == 0:
+        return path
+    parts[parts.len() - 1]
+
+fn _match_store(norm_path: text, store: StoreRouteEntry) -> bool:
+    if norm_path == store.path_pattern or norm_path.ends_with("/" + store.path_pattern):
+        return true
+    if store.path_pattern.ends_with("/*.sdn"):
+        val prefix = store.path_pattern.slice(0, store.path_pattern.byte_len() - 6)
+        if (norm_path.starts_with(prefix + "/") or norm_path.contains("/" + prefix + "/")) and norm_path.ends_with(".sdn"):
+            return true
+    false
+
+fn _probe_has_binary_bytes(probe: text) -> bool:
+    if probe.starts_with("SMF") or probe.starts_with("\x7fELF") or probe.starts_with("SQLite format 3"):
+        return true
+    var i = 0
+    val n = if probe.byte_len() > 512: 512 else: probe.byte_len()
+    while i < n:
+        val b = probe.byte_at(i)
+        if b == 0:
+            return true
+        i = i + 1
+    false
+
+fn _probe_shs_dialect(probe: text) -> text:
+    val trimmed = probe.trim()
+    if trimmed.starts_with("#!/bin/sh") or trimmed.starts_with("#!/usr/bin/env sh") or trimmed.starts_with("#!/bin/dash"):
+        return "posix_shell"
+    if trimmed.starts_with("#!/usr/bin/env bash") or trimmed.starts_with("#!/bin/bash"):
+        return "bash_shell"
+    "simple_shell"
+
+pub fn spipe_resolve_file_role(registry: FileRoleRegistry, path: text, header_probe: text, alias_target: text) -> FileRoleDescriptor:
+    var norm_path = path.trim().replace("\\", "/")
+    match spipe_normalize_workspace_path(path):
+        case Ok(n): norm_path = n
+        case Err(reason):
+            return FileRoleDescriptor(
+                path: path, normalized_path: norm_path, role: "invalid_path", kind: "invalid.path",
+                dialect: "none", reader: "none", owner: "spipe", supported_ops: [],
+                access_mode: "managed", skill: "", required_operation: "", replacement_command: "",
+                protected_store: true, no_exec: true, policy_digest: registry.policy_digest,
+                explain: "rejected unsafe path: " + reason
+            )
+
+    var norm_alias = ""
+    if alias_target != "":
+        match spipe_normalize_workspace_path(alias_target):
+            case Ok(a): norm_alias = a
+            case Err(_): norm_alias = ""
+
+    # 1. Registered stores always win (even if renamed/aliased/short/windowed).
+    for st in registry.stores:
+        if _match_store(norm_path, st) or (norm_alias != "" and _match_store(norm_alias, st)):
+            val cmd = st.replacement_cmd.replace("<file>", norm_path)
+            return FileRoleDescriptor(
+                path: path, normalized_path: norm_path, role: st.role, kind: "sdn.registered_store",
+                dialect: st.role, reader: st.reader, owner: st.owner,
+                supported_ops: ["inspect", "tables", "schema", st.required_op],
+                access_mode: st.access, skill: st.skill, required_operation: st.required_op,
+                replacement_command: cmd, protected_store: true, no_exec: true,
+                policy_digest: registry.policy_digest,
+                explain: "matched registered_store=" + st.role + " (alias_checked=" + (if norm_alias != "": norm_alias else: "none") + ")"
+            )
+
+    val base = _basename(norm_path)
+    # 2. Longest compound suffixes and exact names before ordinary suffixes.
+    var best_route: FileRouteEntry? = None
+    var best_score: i64 = -1
+    for rt in registry.routes:
+        var matched = false
+        var score: i64 = 0
+        if rt.match_kind == "exact_name" and base == rt.pattern:
+            matched = true
+            score = 1000 + rt.pattern.byte_len()
+        elif rt.match_kind == "compound_suffix" and base.ends_with(rt.pattern):
+            matched = true
+            score = 500 + rt.pattern.byte_len()
+        elif rt.match_kind == "suffix" and base.ends_with(rt.pattern):
+            matched = true
+            score = rt.pattern.byte_len()
+        if matched and score > best_score:
+            best_score = score
+            best_route = Some(rt)
+
+    match best_route:
+        case Some(rt):
+            var dia = rt.dialect
+            var kind = rt.kind
+            var reader = rt.reader
+            var role = rt.kind
+            var explain = "matched " + rt.match_kind + "=" + rt.pattern
+            if rt.pattern == ".shs":
+                dia = _probe_shs_dialect(header_probe)
+                explain = explain + " + shebang_probe=" + dia
+            elif rt.pattern == ".sdn" and _probe_has_binary_bytes(header_probe):
+                kind = "sdn.corrupt_binary"
+                dia = "binary_mismatch"
+                explain = explain + " + binary_header_detected_no_downgrade"
+            elif rt.pattern == ".spl":
+                role = "simple_source"
+            elif rt.pattern == ".md" or rt.pattern == "SKILL.md":
+                role = "markdown"
+            elif rt.pattern == ".sdn":
+                role = "sdn"
+            val cmd = if reader == "sdn": "simple sdn tables " + norm_path + " --format json" else: "simple inspect " + norm_path + " --format json"
+            return FileRoleDescriptor(
+                path: path, normalized_path: norm_path, role: role, kind: kind, dialect: dia,
+                reader: reader, owner: rt.owner, supported_ops: rt.supported_ops,
+                access_mode: rt.access, skill: rt.skill,
+                required_operation: if rt.supported_ops.len() > 0: rt.supported_ops[0] else: "inspect",
+                replacement_command: cmd, protected_store: rt.access == "managed", no_exec: rt.no_exec,
+                policy_digest: registry.policy_digest, explain: explain
+            )
+        case None:
+            if _probe_has_binary_bytes(header_probe):
+                return FileRoleDescriptor(
+                    path: path, normalized_path: norm_path, role: "binary_unknown", kind: "binary.unknown",
+                    dialect: "binary", reader: "binary_inspector", owner: "simple",
+                    supported_ops: ["inspect", "header"], access_mode: "observe_only",
+                    skill: "binary-inspect", required_operation: "inspect",
+                    replacement_command: "simple inspect " + norm_path + " --format json",
+                    protected_store: false, no_exec: true, policy_digest: registry.policy_digest,
+                    explain: "binary header probe on unknown extension"
+                )
+            FileRoleDescriptor(
+                path: path, normalized_path: norm_path, role: "ordinary_text", kind: "text.unknown",
+                dialect: "plain", reader: "bounded_text", owner: "simple",
+                supported_ops: ["inspect", "preview"], access_mode: "observe_only",
+                skill: "", required_operation: "preview",
+                replacement_command: "simple inspect " + norm_path + " --format json",
+                protected_store: false, no_exec: true, policy_digest: registry.policy_digest,
+                explain: "ordinary fallback bounded text"
+            )
+
+pub fn spipe_check_rule_conflicts(rules: [FileRoleRule], file_role: text, intent: text) -> [text]:
+    var matched: [FileRoleRule] = []
+    for r in rules:
+        if r.file_role == file_role and (intent == "" or r.intent == intent):
+            matched.push(r)
+    if matched.len() <= 1:
+        return []
+    val first = matched[0]
+    var conflict = false
+    var i = 1
+    while i < matched.len():
+        val cur = matched[i]
+        if cur.skill != first.skill or cur.reader != first.reader or cur.required_operation != first.required_operation:
+            conflict = true
+        i = i + 1
+    if not conflict:
+        return []
+    var ids: [text] = []
+    for m in matched:
+        ids.push(m.rule_id)
+    ids

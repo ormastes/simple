@@ -3,13 +3,19 @@ use std.spec.*
 fn assert(cond: bool):
     expect(cond).to_equal(true)
 
-use std.nogc_sync_mut.spipe.hook_event.{spipe_hook_event, spipe_hook_normalize_provider, spipe_hook_phase, spipe_hook_rules}
+use std.nogc_sync_mut.spipe.hook_event.{
+    spipe_hook_event, spipe_hook_normalize_provider, spipe_hook_phase, spipe_hook_rules,
+    spipe_hook_normalize_v2, spipe_hook_render_v2
+}
 
 fn test_provider_normalization():
     assert(spipe_hook_normalize_provider("OpenAI Codex") == "codex")
     assert(spipe_hook_normalize_provider("Claude") == "claude")
     assert(spipe_hook_normalize_provider("Gemini") == "gemini")
     assert(spipe_hook_normalize_provider("Cursor") == "cursor")
+    assert(spipe_hook_normalize_provider("Antigravity") == "antigravity")
+    assert(spipe_hook_normalize_provider("agy") == "antigravity")
+    assert(spipe_hook_normalize_provider("Kimi Code") == "kimi")
 
 fn test_phase_mapping():
     assert(spipe_hook_phase("claude", "PreToolUse") == "pre_tool")
@@ -17,6 +23,9 @@ fn test_phase_mapping():
     assert(spipe_hook_phase("gemini", "prompt_submit") == "pre_prompt")
     assert(spipe_hook_phase("cursor", "before_edit") == "pre_edit")
     assert(spipe_hook_phase("cursor", "post_edit") == "post_edit")
+    assert(spipe_hook_phase("claude", "SubagentStart") == "child_start")
+    assert(spipe_hook_phase("kimi", "subagent_stop") == "child_stop")
+    assert(spipe_hook_phase("claude", "PreCompact") == "context_compact")
 
 fn test_hook_event_render():
     val out = spipe_hook_event("codex", "tool_start", "{\"x\":1}", "Shell", "/repo", "simple", "a.spl,b.spl", "diff --git", "run test")
@@ -29,9 +38,23 @@ fn test_hook_event_render():
 fn test_hook_rules():
     val out = spipe_hook_rules("claude")
     assert(out.contains("PreToolUse=pre_tool"))
+    assert(out.contains("SubagentStart=child_start"))
     assert(out.contains("Stop=session_end"))
     val cursor = spipe_hook_rules("cursor")
     assert(cursor.contains("pre_edit=pre_edit"))
+    val kimi = spipe_hook_rules("kimi")
+    assert(kimi.contains("subagent_start=child_start"))
+    val agy = spipe_hook_rules("agy")
+    assert(agy.contains("child_start=child_start"))
+
+fn test_hook_v2_unique_invocation_and_diagnostic_source():
+    val e1 = spipe_hook_normalize_v2("claude", "PreToolUse", "Read", "r1", "main", "c1", 1, 1, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn", true, 0, 5, "", "verify", "TestDB")
+    val e2 = spipe_hook_normalize_v2("claude", "PreToolUse", "Read", "r1", "main", "c2", 1, 1, 1, ".", "simple", "doc/08_tracking/test/test_db.sdn", true, 0, 5, "", "verify", "TestDB")
+    assert(e1.invocation_id != e2.invocation_id)
+    assert(e1.evidence_source == "diagnostic_hook")
+    val rendered = spipe_hook_render_v2(e1)
+    assert(rendered.contains("@hook v=2"))
+    assert(rendered.contains("evidence_source=diagnostic_hook"))
 
 describe "spipe hook_event":
     it "provider normalization":
@@ -42,3 +65,5 @@ describe "spipe hook_event":
         test_hook_event_render()
     it "hook rules":
         test_hook_rules()
+    it "hook v2 unique invocation id and diagnostic source":
+        test_hook_v2_unique_invocation_and_diagnostic_source()
