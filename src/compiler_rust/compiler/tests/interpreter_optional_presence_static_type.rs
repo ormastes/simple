@@ -211,6 +211,32 @@ fn same_name_rebinding_restores_the_declared_optional_mark() {
     assert_eq!(bits, 1 + 2 + 4 + 8);
 }
 
+/// The declared-mark table keeps a cleared slot across loop iterations
+/// (todo 896): an inner block's `val q: Maybe?` must never leave its mark on
+/// the outer, non-optional `q`, on any iteration, and a block re-entered
+/// every iteration must re-mark its own `T?` binding each time. A lambda
+/// capturing a `T?` local keeps presence.
+#[test]
+fn loop_reentered_block_optional_mark_never_leaks_to_outer_binding() {
+    let bits = run("    var bits = 0
+    val q = Maybe(has: false)
+    var i = 0
+    while i < 3:
+        if i >= 0:
+            val q: Maybe? = Maybe(has: false)
+            if q.is_some(): bits = bits + 1
+        if not q.is_some(): bits = bits + 10
+        val z: Maybe? = nil
+        if z.is_none(): bits = bits + 100
+        i = i + 1
+    if not q.is_some(): bits = bits + 1000
+    val r: Maybe? = Maybe(has: false)
+    val f = \\: r.is_some()
+    if f(): bits = bits + 10000
+    return bits");
+    assert_eq!(bits, 3 + 30 + 300 + 1000 + 10000);
+}
+
 #[test]
 fn struct_value_object_optional_presence_on_self_update_return_tail_and_field_path() {
     let bits = run("    val q: SMaybe? = SMaybe(has: false)

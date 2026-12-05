@@ -162,6 +162,11 @@ counters!(
     BLOCK_SHADOW_NAMES,
     BLOCK_SHADOW_OWNER_WRITES,
     BLOCK_SHADOW_OWNER_PROBES,
+    // CowEnv declared narrow-int / `T?` table (todo 896): TABLE_ALLOCS counts
+    // per-frame table boxes, KEY_INSERTS counts new name slots. Re-binding a
+    // name in a loop body must leave KEY_INSERTS flat.
+    DECLARED_WIDTH_TABLE_ALLOCS,
+    DECLARED_WIDTH_KEY_INSERTS,
     // retention bounds on the loader memos (module_cache, bounded_cache).
     // EVICTIONS counts entries dropped to stay under the limit; PINNED_SKIPS
     // counts enforcement passes that could free nothing because every
