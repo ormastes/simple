@@ -337,8 +337,78 @@ impl MirLowering:
         admitted[key] = spec_number
         self.generic_spec_keys = admitted
         self.generic_spec_fns = self.generic_spec_fns.push(clone)
-        self.generic_spec_call_names = self.generic_spec_call_names.push("{call_name}$__spec_{spec_number}")
-        ("{call_name}$__spec_{spec_number}", indices)
+        val spec_link = "{call_name}$__spec_{spec_number}"
+        self.generic_spec_call_names = self.generic_spec_call_names.push(spec_link)
+        self.generic_spec_note_fresh_v1(clone, spec_link)
+        (spec_link, indices)
+
+    me generic_spec_note_fresh_v1(clone: HirFunction, link: text):
+        """Summarize a clone as it is created: its body is concrete, so a clone returning a fresh struct (an
+        entry-copied parameter, a constructor) or a fresh `[S]` joins `fresh_struct_returns` /
+        `fresh_array_returns` under its link name. Only a call lowered to exactly that link name is released."""
+        if not self.generic_spec_fresh_ok or not self.free_returned_structs or self.verification_capture_enabled:
+            return
+        var probe: HirFunction = clone
+        probe.is_generic_template = false
+        val struct_layout = self.rsf_value_struct_layout_key_v1(probe.return_type)
+        if struct_layout != "":
+            if self.rsf_def_shape_eligible_v1(probe) and self.rsf_def_returns_fresh_v1(probe, struct_layout):
+                var fresh = self.fresh_struct_returns
+                fresh[link] = struct_layout
+                self.fresh_struct_returns = fresh
+            return
+        val array_layout = self.rsf_array_value_elem_layout_v1(probe.return_type)
+        if array_layout != "" and self.rsf_def_returns_fresh_array_v1(probe, array_layout):
+            var fresh_arrays = self.fresh_array_returns
+            fresh_arrays[link] = array_layout
+            self.fresh_array_returns = fresh_arrays
+
+    me generic_spec_return_type_v1(link: text) -> HirType?:
+        """Substituted return type of the clone published as `link`."""
+        var index = 0
+        while index < self.generic_spec_call_names.len():
+            if self.generic_spec_call_names[index] == link:
+                return Some(self.generic_spec_fns[index].return_type)
+            index = index + 1
+        None
+
+    me generic_spec_call_kind_v1(expr: HirExpr) -> i64:
+        """Scan-time shape of a direct call of a generic free fn that may be redirected to a clone: 1 = returns
+        a bare `T`, 2 = returns `[T]`, 0 otherwise. Whether it IS redirected is only known at lowering."""
+        if not self.generic_spec_active:
+            return 0
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _):
+                var symbol_id = -1
+                match callee.kind:
+                    case HirExprKind.Var(sym): symbol_id = sym.id
+                    case HirExprKind.NamedVar(sym, _): symbol_id = sym.id
+                    case _: ()
+                if symbol_id < 0 or self.find_local(symbol_id).id >= 0:
+                    return 0
+                for candidate in self.lower_emit_fn_values:
+                    if candidate.symbol.id == symbol_id:
+                        if candidate.type_params.len() == 0:
+                            return 0
+                        match candidate.return_type.kind:
+                            case HirTypeKind.TypeParam(_, _): return 1
+                            case HirTypeKind.Array(element, _):
+                                match element.kind:
+                                    case HirTypeKind.TypeParam(_, _): return 2
+                                    case _: return 0
+                            case _: return 0
+                0
+            case _: 0
+
+    me generic_spec_redirected_v1(result_local: LocalId) -> text:
+        """Link name of the clone the call that produced `result_local` was lowered to, else empty. The erased
+        body aliases its argument, so only a call that really went to a clone keyed to the struct counts."""
+        if result_local.id < 0 or self.last_plain_struct_call_local != result_local.id:
+            return ""
+        val name = self.last_plain_struct_call_name
+        if name != "" and self.generic_spec_call_names.contains(name):
+            return name
+        ""
 
     me generic_spec_begin_v1(archive_function_symbols: [i64]?):
         """Arm specialization for one whole-module emission; an archive shard emits a subset, so it stays off."""
