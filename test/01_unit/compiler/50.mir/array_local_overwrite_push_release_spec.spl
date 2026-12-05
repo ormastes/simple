@@ -17,6 +17,8 @@ harmless mention wherever it stood, so a push that is the function's result, or 
 bound and returned, released the array the caller then received. A push is now counted only
 where its value is dropped: an expression statement that is not its block's last evaluation, or
 the last evaluation of an `if` arm or loop body in statement position whose own value is dead.
+The tail of a function body always counts as its result, also for a function that returns
+nothing: that local is kept (a leak, never a wrong free).
 
 Counts are `rt_array_free` calls in the named MIR function. Opt-in: `free_returned_structs`.
 MIR level only: not a native-build result. Narrower than the seed: `[v; n]` literals and lends to
@@ -44,6 +46,9 @@ struct Memo:
 
 fn fresh(n: i64) -> [i64]:
     [n]
+
+fn total(a: [i64]) -> i64:
+    a.len()
 
 fn overwrite_once(n: i64) -> i64:
     var x: [i64] = []
@@ -95,6 +100,28 @@ fn keep_nonliteral_overwrite(n: i64) -> i64:
     var x: [i64] = [n]
     x = fresh(n)
     x.len()
+
+fn overwrite_with_break(n: i64) -> i64:
+    var x: [i64] = []
+    var i = 0
+    while i < n:
+        x = [i]
+        if x[0] > 2:
+            break
+        i = i + 1
+    x.len()
+
+fn keep_mixed_overwrite(n: i64) -> i64:
+    var x: [i64] = [n]
+    x = [n + 1]
+    x = fresh(n)
+    x.len()
+
+fn keep_overwrite_captured(n: i64) -> i64:
+    var x: [i64] = [n]
+    val f = \k: x.len() + k
+    x = [n + 1]
+    f(1)
 
 fn keep_overwrite_iterated(n: i64) -> i64:
     var x: [i64] = [n, n + 1]
@@ -157,6 +184,14 @@ fn keep_push_value_returned(n: i64) -> [i64]:
     var x: [i64] = []
     val y = x.push(n)
     y
+
+fn keep_return_push(n: i64) -> [i64]:
+    var x: [i64] = []
+    return x.push(n)
+
+fn keep_push_passed(n: i64) -> i64:
+    var x: [i64] = []
+    total(x.push(n))
 
 fn keep_push_if_value(n: i64) -> [i64]:
     var x: [i64] = []
@@ -225,7 +260,7 @@ fn array_frees(mir_function_name: text) -> i64:
 
 describe "primitive-array local overwritten by a fresh literal (#14446 twin)":
     it "frees the replaced buffer at the overwrite and the last one at scope end":
-        for name in ["overwrite_once", "overwrite_empty", "overwrite_loop", "overwrite_reads_old"]:
+        for name in ["overwrite_once", "overwrite_empty", "overwrite_loop", "overwrite_reads_old", "overwrite_with_break"]:
             expect(array_frees(name)).to_equal(2)
 
     it "frees at an overwrite in each if arm":
@@ -234,8 +269,8 @@ describe "primitive-array local overwritten by a fresh literal (#14446 twin)":
     it "frees across pushes around an overwrite":
         expect(array_frees("push_then_overwrite")).to_equal(2)
 
-    it "keeps a local that is aliased or overwritten by a non-literal":
-        for name in ["keep_aliased", "keep_nonliteral_overwrite"]:
+    it "keeps a local that is aliased, captured or overwritten by a non-literal, even beside a literal overwrite":
+        for name in ["keep_aliased", "keep_nonliteral_overwrite", "keep_mixed_overwrite", "keep_overwrite_captured"]:
             expect(array_frees(name)).to_equal(0)
 
     it "keeps a local overwritten while a for loop iterates it":
@@ -256,10 +291,11 @@ describe "array local grown by push: only a push whose value is dropped (#14463 
         for name in ["keep_implicit_return_push", "keep_implicit_return_push_struct"]:
             expect(array_frees(name)).to_equal(0)
 
-    it "keeps a local whose push value is bound and returned":
-        expect(array_frees("keep_push_value_returned")).to_equal(0)
+    it "keeps a local whose push value is bound, returned or passed":
+        for name in ["keep_push_value_returned", "keep_return_push", "keep_push_passed"]:
+            expect(array_frees(name)).to_equal(0)
 
-    it "keeps a local whose push is a read if value or a body tail":
+    it "keeps a local whose push is the function tail through an if arm or a loop body":
         for name in ["keep_push_if_value", "keep_push_loop_value"]:
             expect(array_frees(name)).to_equal(0)
 

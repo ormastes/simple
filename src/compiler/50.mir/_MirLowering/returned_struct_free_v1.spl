@@ -2772,9 +2772,10 @@ impl MirLowering:
         (pushes, overwrites)
 
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
-        """Admit `val r = [..]` / `val r = fresh_array_fn(..)` for release at list fall-through and before
-        later returns: one `Let`, every mention after it in its own list, every mention a `.len()` or a scalar
-        field read through an index. Lowering confirms the stored register (`maybe_register_array_let_v1`)."""
+        """Admit `val r = [..]` / `val r = fresh_array_fn(..)` / a push-built `var r: [T] = []` for release at
+        list fall-through and before later returns: one `Let`, every mention after it in its own list, every
+        mention a `.len()`, a scalar read, a `push` whose value is dropped, or (primitive elements) the target
+        of a plain `r = [..]` statement. Lowering confirms the stored register (`maybe_register_array_let_v1`)."""
         var mode: i64 = -1
         var elem_layout = ""
         var push_count: i64 = 0
@@ -2962,8 +2963,9 @@ impl MirLowering:
         """`x = [..]` into a released primitive-array local (seed #14446 `release_old_array`): the scan
         admitted every write to `x` only as a fresh literal and the `Let` registered a fresh buffer, so the
         buffer the slot holds has no other holder. The new value is already evaluated, so the old buffer is
-        freed just before the store. Confirmed on the lowered value (`array_lit_owned`: this literal's own
-        aggregate), else the old buffer is kept."""
+        freed just before the store. The stored value must be this literal's own aggregate
+        (`array_lit_owned`); any other value would be freed unchecked by the next overwrite or the scope
+        end, so it revokes the local's release instead."""
         if not self.free_returned_structs or not self.array_overwrite_syms.has(symbol_id) or not self.array_release_owned.has(symbol_id):
             return
         if self.array_release_owned[symbol_id] or self.object_release_revoked_syms.has(symbol_id):
@@ -2971,7 +2973,9 @@ impl MirLowering:
         if not self.returned_struct_bound_locals.has(symbol_id) or self.returned_struct_bound_locals[symbol_id] != local.id:
             return
         if not self.array_lit_owned.has(value_local.id):
+            self.revoke_object_release_v1(symbol_id, "array overwrite value is not its literal's aggregate")
             return
+        self.object_release_emitted_syms[symbol_id] = true
         self.emit_fresh_array_release_v1(local, false)
 
     me maybe_free_discarded_array_call_v1(expr: HirExpr, result_local: LocalId) -> bool:

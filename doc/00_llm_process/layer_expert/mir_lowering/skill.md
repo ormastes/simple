@@ -1607,6 +1607,27 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
   and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.
 
+## 2026-12-05 — pure-Simple twin: array local overwrite + dead-value push (seed #14446 / #14463)
+
+- Builds on the primitive / push-built array release of #14481 (`scan_array_release_let_v1`, modes 3-5).
+- Push value: `x.push(v)` evaluates to the array (`lower_unresolved_array_push` returns the receiver).
+  `rsf_push_scan_v1` counts every push wherever it stands, so `fn f() -> [i64]: var x: [i64] = []; x.push(n)`
+  and `val y = x.push(n); y` released the array the caller then received. The scan now also requires
+  `push_count == rsf_array_stmt_events_v1(..).0`: only a push whose value is dropped counts (an expression
+  statement that is not its block's last evaluation, or the last evaluation of an `if` arm / loop body in
+  statement position whose own value is dead). A function body's last evaluation is its result.
+- Overwrite: a primitive-layout local with a literal initializer may be overwritten by a plain `x = [..]`
+  statement (empty, or primitive elements; a declared `[prim]` type vouches for the elements). The scan calls
+  `rsf_escape_scan_ex_v1(.., allow_overwrite)` and adds the overwrite count to the exempt sum;
+  `array_overwrite_syms` marks the sym and `maybe_free_overwritten_array_v1` (from `lower_assign_var`)
+  frees the old buffer just before the store, the new value being already evaluated.
+- Not admitted: an array a `for e in x` iterates (the loop reads the buffer across its body), a struct /
+  class element array, a non-literal value, an overwrite inside a `match` arm or any value expression.
+- Narrower than the seed: `[v; n]` literals and lends to borrowing callees. The tail of a function body
+  always counts as its result, also in a function that returns nothing: that local is kept (a leak).
+- An overwrite value that is not its literal's own aggregate (`array_lit_owned` miss) revokes the release.
+- Spec `array_local_overwrite_push_release_spec.spl` (MIR level only).
+
 ## 2026-12-05 — pure-Simple twin: array literal place copy + fresh array release (seed #14249 / #14275)
 
 - `lower_array_lit` (`method_calls_literals.spl`) snapshots a value struct read from a named place
@@ -1670,26 +1691,3 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Specs: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`,
   `test/01_unit/compiler/frontend/interp_debug_format_spec.spl`,
   `test/feature/usage/string_interpolation_optional_debug_spec.spl`.
-
-- Open: `bool?`, `f64?` and struct payloads. The k1 Cranelift lane binds no
-  `rt_enum_new` or `rt_unwrap_or_self`.
-- Spec: `test/01_unit/compiler/50.mir/optional_interpolation_render_spec.spl`.
-
-## 2026-12-05 — pure-Simple twin: array local overwrite + dead-value push (seed #14446 / #14463)
-
-- Builds on the primitive / push-built array release of #14481 (`scan_array_release_let_v1`, modes 3-5).
-- Push value: `x.push(v)` evaluates to the array (`lower_unresolved_array_push` returns the receiver).
-  `rsf_push_scan_v1` counts every push wherever it stands, so `fn f() -> [i64]: var x: [i64] = []; x.push(n)`
-  and `val y = x.push(n); y` released the array the caller then received. The scan now also requires
-  `push_count == rsf_array_stmt_events_v1(..).0`: only a push whose value is dropped counts (an expression
-  statement that is not its block's last evaluation, or the last evaluation of an `if` arm / loop body in
-  statement position whose own value is dead). A function body's last evaluation is its result.
-- Overwrite: a primitive-layout local with a literal initializer may be overwritten by a plain `x = [..]`
-  statement (empty, or primitive elements; a declared `[prim]` type vouches for the elements). The scan calls
-  `rsf_escape_scan_ex_v1(.., allow_overwrite)` and adds the overwrite count to the exempt sum;
-  `array_overwrite_syms` marks the sym and `maybe_free_overwritten_array_v1` (from `lower_assign_var`)
-  frees the old buffer just before the store, the new value being already evaluated.
-- Not admitted: an array a `for e in x` iterates (the loop reads the buffer across its body), a struct /
-  class element array, a non-literal value, an overwrite inside a `match` arm or any value expression.
-- Narrower than the seed: `[v; n]` literals and lends to borrowing callees.
-- Spec `array_local_overwrite_push_release_spec.spl` (MIR level only).
