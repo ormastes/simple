@@ -2571,12 +2571,13 @@ fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
     val n = nodes.len() as i32
     val auto_w_frac = if cst.width_px == 0 and not cst.width_zero: flex_item_text_frac_delta_milli_px(nodes, styles, child_index, c, cst, absolute_w) else: 0
     val k = layout_device_scale()
-    val fx = absolute_child_x_frac_milli(nodes, styles, c, cst, auto_w_frac, parent_x_err)
+    val w_frac = absolute_width_frac_milli(nodes, styles, child_index, c, parent, cst, absolute_w, containing_w)
+    # `absolute_child_x` placed the box `absolute_w` back from `right`.
+    val fx = absolute_child_x_frac_milli(nodes, styles, c, cst, auto_w_frac, parent_x_err) - (if auto_w_frac == 0: abs_right_button_w_frac(nodes, styles, child_index, c, cst, w_frac) else: 0)
     val sx = box_x_snap(n, c, fx)
     # A box whose containing block is its parent is placed here only (the
     # post-pass skips it): its control text takes the pen now.
     abs_control_pen_origin_record(nodes, n, c)
-    val w_frac = absolute_width_frac_milli(nodes, styles, child_index, c, parent, cst, absolute_w, containing_w)
     if w_frac != BOX_FRAC_W_UNSET:
         item_frac_w_hand_over(w_frac)
     if k > 1:
@@ -2593,6 +2594,40 @@ fn absolute_box_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildInde
     g_origin_frac_milli = fy - sy * 1000
     box_device_top_record(n, c, g_origin_frac_milli)
     [ax + sx, ay + sy]
+
+# A `<button>` placed by `right` alone with a known exact width (`w_frac`, the
+# exact minus the whole-px width it was placed with): Chrome keeps the edge
+# `right` sets and puts the left at right minus the EXACT width, so the left
+# moves by -`w_frac` (milli-px); returns `w_frac`, or 0. Chrome 159: `Alpha`
+# with a 1 px border is 48.09 px, painted 152..199 under `right:100px` in 300
+# px; base placed it 49 px back and snapped its right edge: 151..198.
+fn abs_right_button_w_frac(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32, cst: Style, w_frac: i32) -> i32:
+    if nodes[c].tag != "button" or not cst.left_auto or not cst.right_inset_set() or w_frac == BOX_FRAC_W_UNSET:
+        return 0
+    # At k > 1 Chrome lays the label out at the device font size: its exact
+    # width is the device-shaped one (`Alpha`: 48.102 px for 48.094), which
+    # moves the label pen across a quarter-device-px glyph phase.
+    if layout_device_scale() > 1: form_control_button_frac_delta_milli_px(nodes, styles, child_index, c) else: w_frac
+
+# True for an absolutely placed box styled `st` placed by `right` alone.
+fn abs_right_anchored_button(st: Style) -> bool:
+    st.position_absolute and st.left_auto and st.right_inset_set()
+
+# `box_x_snap` of the containing-block pass's `right` placement of box `i`
+# (`fx` milli-px), for a `<button>` from its exact left
+# (`abs_right_button_w_frac`), its device / pixel width re-recorded from there.
+fn abs_right_button_x_snap(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, n: i32, i: i32, rs: Style, fx: i32) -> i32:
+    val w = abs_right_button_w_frac(nodes, styles, child_index, i, rs, box_frac_w_at(i))
+    if w == 0:
+        return box_x_snap(n, i, fx)
+    val fxe = fx - w
+    val sx = box_x_snap(n, i, fxe)
+    val k = layout_device_scale()
+    if k > 1:
+        box_device_extra_w_record(n, i, box_device_top_px((fxe + w) * k) - box_device_top_px(fxe * k))
+    else:
+        box_device_extra_w_record(n, i, snap_milli_px(fxe + w) - sx)
+    sx
 
 # Device scale k > 1, a box placed by `right` with `left` auto: when its own
 # layout changes its device width (a form control sizes itself in device px:
@@ -2836,7 +2871,7 @@ fn abspos_containing_block_pass(nodes: [HNode], styles: [Style], child_index: Ht
                     tx = cx + rs.left_px + box_x_snap(n, i, rs.left_milli) + absolute_margin_l(ms, cw)
                     abs_control_pen_origin_record(nodes, n, i)
                 elif rs.right_inset_set():
-                    tx = cx + cw - bw_i - rs.right_px - absolute_margin_r(ms, cw) + absolute_auto_inset_shift(rs.left_auto, rs.left_px) + box_x_snap(n, i, absolute_auto_inset_shift(rs.left_auto, rs.left_milli) - rs.right_milli)
+                    tx = cx + cw - bw_i - rs.right_px - absolute_margin_r(ms, cw) + absolute_auto_inset_shift(rs.left_auto, rs.left_px) + abs_right_button_x_snap(nodes, styles, child_index, n, i, rs, absolute_auto_inset_shift(rs.left_auto, rs.left_milli) - rs.right_milli)
                     abs_right_anchor_device_dx(nodes, i, rs)
                     abs_control_pen_origin_record(nodes, n, i)
                 if not rs.top_auto:
@@ -7502,7 +7537,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     val out_extra_device_h = if has_auto_h: flow_extra_device_h else: 0
     if layout_device_scale() > 1:
         box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(end_frac * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()) + out_extra_device_h)
-    if node.tag == "button" and layout_device_scale() > 1 and st.width_px == 0 and not st.width_zero and st.flex_grow <= 0 and st.min_width_px <= 0 and st.min_width_milli <= 0 and ((st.max_width_px > 0 and lay_bw_at(i) < css_outer_width(node, st, st.max_width_px)) or auto_width_min_max_unclamped(nodes, styles, i, [])) and not button_in_flex_row_any(nodes, styles, i):
+    # A button placed by `right` alone keeps the device width its placement
+    # recorded (`abs_right_button_w_frac`): Chrome rounds both its edges.
+    if node.tag == "button" and layout_device_scale() > 1 and st.width_px == 0 and not st.width_zero and st.flex_grow <= 0 and st.min_width_px <= 0 and st.min_width_milli <= 0 and ((st.max_width_px > 0 and lay_bw_at(i) < css_outer_width(node, st, st.max_width_px)) or auto_width_min_max_unclamped(nodes, styles, i, [])) and not button_in_flex_row_any(nodes, styles, i) and not abs_right_anchored_button(st):
         box_device_extra_w_record(nodes.len() as i32, i, button_device_extra_w(nodes, styles, child_index, i))
     LayoutResult(bx: [], by: [], bw: [], bh: [], wrap_starts: [], wrap_ends: [], intrinsic_widths: [], height: placed.height, trailing_margin_b: trailing_margin_b, leading_margin_t: leading_margin_t, end_frac_milli: end_frac, end_frac_valid: true, end_device_extra_h: out_extra_device_h)
 
