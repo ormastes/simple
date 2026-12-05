@@ -274,3 +274,18 @@ with #14411) 13 live. Negative probe (pushed place, stored-in-global, returned; 
 Tests: `fresh_array_local_release` 24 -> 27 passing (`inferred_pushed_*`).
 
 Still open: pushing primitives into an inferred array (typed push lanes are not confirmed at lowering).
+
+## Push into a primitive array (2026-12-05, `work/seed-array-primpush-20261205`)
+
+`var r: [i64] = []` (also `[f64]`, `[bool]`) filled by `push` now frees its buffer: the local release
+(`compute_struct_return_releases`) and the fresh-return lane (`compute_fresh_array_returns` via
+`pushed_leaf_local`) no longer exclude primitive element types. Elements are scalars, so it is buffer-only;
+the release goes through the array handle, so a buffer moved by `push` reallocation is the one freed.
+Escapes (returned, stored, passed, captured, reassigned, self-read push, alias returned) keep the array.
+
+Evidence (`live.so` shim, `native-build`, 100,000 iterations of a 20-push `[i64]` callee plus a 20-push
+`[f64]` local, `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`): 600,015 allocs, 14 live, 0 bad frees, output
+`s=4000000` correct. Tests: `fresh_array_local_release` +3 (`pp_*`); `returned_struct_*`, `struct_*`,
+`closure_call_copy_free`, `generic_struct_specialization`, `jit_struct_array_field_leak` green.
+
+Still open: `Option`/`Result` of arrays, text arrays, primitive push into an inferred `var r = []`.

@@ -242,7 +242,7 @@ pub(crate) fn compute_fresh_array_returns(
                         && array_elem(leaf.ty).map(|(e, _)| e) == Some(elem_ty)
                         && (prim || (0..elems.len()).all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &moved_params)))
                 }
-                HirExprKind::Local(l) => !prim && pushed_leaf_local(def, *l, &leaves, elem_ty, fresh_structs, array_elem),
+                HirExprKind::Local(l) => pushed_leaf_local(def, *l, &leaves, elem_ty, fresh_structs, array_elem),
                 _ => false,
             });
             if !all_owned_literals {
@@ -358,10 +358,11 @@ fn pushed_leaf_local(
         return false;
     }
     let (mut exprs, owned) = push_receivers(&def.body, l, elem_ty, fresh_structs);
-    if !owned {
+    let prim = release_primitive_elem(elem_ty);
+    if !owned && !prim {
         return false;
     }
-    exprs.extend(array_read_exempt(&def.body, l, false));
+    exprs.extend(array_read_exempt(&def.body, l, prim));
     for leaf in leaves {
         if matches!(leaf.kind, HirExprKind::Local(i) if i == l) {
             exprs.insert(*leaf as *const HirExpr);
@@ -1235,7 +1236,7 @@ pub(crate) fn compute_struct_return_releases(
                         }
                         // `var r: [S] = []` filled by `push`: owned only when every
                         // push is a fresh block; otherwise the buffer alone.
-                        (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() && !release_primitive_elem(le) => {
+                        (HirExprKind::Array(elems), Some((le, value))) if elems.is_empty() => {
                             let (recv, all_fresh) = push_receivers(&func.body, l, le, fresh);
                             push_exempt = recv;
                             Some(value && all_fresh)
