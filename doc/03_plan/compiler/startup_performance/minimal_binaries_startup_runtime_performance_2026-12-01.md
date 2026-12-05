@@ -899,6 +899,120 @@ Evidence: `C:/dev/wt-perf/a07-latest-p1-20261205/`
 (raw.tsv, summary.txt, checks.json, oracle.tsv, provenance.json,
 kernel.disasm.txt). Current release qualification remains open.
 
+### 8.12 Recorded A13 strict FP64 and explicit packed-storage diagnostic (2026-12-05)
+
+**Historical native component diagnostic.** The same retained Linux P1
+and genuine three-unit runtime composition from §8.8 compiled the exact
+A13 source from `5cba6c3fe605d18721c40abca7a8716d106c26eb` in
+3.39 s. Source SHA-256
+`80186980cc29680b2a8265da9c7f5b7a3c1b8f6c1abd9007a2ff08ffd8cf4d5e`;
+object SHA-256
+`aa8698659cba10fffd0c76922f193e960aa2667a5165c8c3a31424ea8e86ea87`.
+
+The prepared inputs are binary-exact multiples of 1/8 and 1/16.
+Every generated Simple input was validated bit-for-bit. The independent
+integer-scaled oracle sums the signed integer products and divides
+by 128, with all intermediate sums exactly representable; each returned
+f64 or scaled i64 was checked exactly. Prepared kernel timing excludes
+array creation; task timing includes array creation, generation,
+dot and scaled result, excludes stdout/formatting and startup.
+C and Rust O3 wrappers follow the same recurrence and reduction order;
+C uses explicit no-contract/no-fast-math flags. Untimed n=0/1/2/7/31
+controls and invalid length/empty input controls passed (the latter
+Simple contract specifies zero). Nonassociative
+`[1e16,1,-1e16] · [1,1,1]` and contraction-sensitive
+`[-1,1+2^-27] · [1,1-2^-27]` returned +0 in all three languages.
+These are specific strict-order controls, not global FP-mode
+qualification.
+
+All 162 timed calls passed; nine rotated samples per language per
+size/phase, one warm-up, guest CPU43 affinity, separate processes per
+size/phase. The A15 diagnostic also used CPU43 near this run; mutual
+interference cannot be excluded. Median prepared kernel and task times:
+
+| Elements | Simple kernel | C kernel | Rust kernel |
+|---:|---:|---:|---:|
+| 1,024 | 0.0341 ms | 0.0011 ms | 0.0011 ms |
+| 16,384 | 0.5374 ms | 0.0160 ms | 0.0160 ms |
+| 524,288 | 19.1302 ms | 0.7411 ms | 0.5767 ms |
+
+| Elements | Simple task | C task | Rust task |
+|---:|---:|---:|---:|
+| 1,024 | 0.1412 ms | 0.0154 ms | 0.0060 ms |
+| 16,384 | 2.7373 ms | 0.4392 ms | 0.1640 ms |
+| 524,288 | 76.0235 ms | 8.8126 ms | 7.4569 ms |
+
+Executed object disassembly shows scalar `mulsd/addsd` pairs, not
+packed FP arithmetic or FMA, in all three kernels. C and Rust have
+five static multiply/add pairs (including their unrolled loops);
+Simple has one pair and ten static call instructions, including
+array lengths, checked typed getters and bounds. The generic
+`rt_array_repeat` allocation uses word slots; the hosted typed f64
+setter boxes via `rt_value_float` when the packed flag is not present.
+No dynamic allocation count or individual causal cost is measured.
+
+**Explicit packed-f64 prepared input diagnostic:** the same exact
+compiled dot kernel was called with genuine hosted-runtime
+`rt_array_new_with_cap_f64` (F64_PACKED) arrays filled using
+`rt_typed_f64_push` before timing. The generic lane is unchanged;
+no compiler, fixture, or runtime source was modified. Both input
+representations passed the full bitwise oracle. The existing packed
+API additionally preserved +0/-0, infinities and quiet NaN payload
+on retrieval; a NaN dot returned NaN (not a claim of arithmetic NaN
+payload preservation). Strict-order controls passed. Independent
+CPU44, 108 timed calls, nine rotated samples per lane/size, median
+prepared kernel times:
+
+| Elements | Simple generic | Simple explicit packed | C | Rust |
+|---:|---:|---:|---:|---:|
+| 1,024 | 0.0354 ms | 0.0227 ms | 0.0010 ms | 0.0010 ms |
+| 16,384 | 0.5028 ms | 0.3190 ms | 0.0146 ms | 0.0146 ms |
+| 524,288 | 19.5134 ms | 12.3598 ms | 0.8544 ms | 0.6942 ms |
+
+The largest packed kernel is approximately 36.7% below generic
+but still 14.5× C. This is a prepared representation comparison,
+not a task benchmark: allocation was outside timing. It supports
+the checked-access/runtime-call optimization hypothesis, not an
+unsafe reassociation or blanket scalar-to-vector transformation.
+No pure-Simple runtime-family packed ABI equivalence is established.
+No current product qualification or measured memory claim follows.
+
+Raw evidence: `C:/dev/wt-perf/a13-latest-p1-20261205/` (including
+`packed/`, actual producer object, controllers, raw observations
+and linked disassembly). A14 remains separate/unmeasured in this lane.
+
+### 8.13 Recorded A15 scalar recursive-call diagnostic (2026-12-05)
+
+**Historical native component, not a release claim.** The same retained
+Linux P1 producer compiled the exact A15 source from
+`fad4366d6466e96c95944727162c3e72cb2fe5c4` in 3.35 s, source SHA-256
+`9ab2b67c00db2a0b7a38f6f44eca3d686f599ec154692d20f8a673db35f8e7bb`;
+pure scalar kernel object SHA-256
+`2ee66e229253aad669bd3b9a55921062a6f6c2afe4d5f0e93a5500c4575adefd`.
+No runtime was needed by the selected scalar kernel. The same
+recursive workload with runtime-supplied n was compared with C/Rust O3
+and independently checked against an iterative oracle, including
+the accepted range and invalid inputs -1 through 33. All 897 calls
+passed, including 756 timed calls (three processes × 21 trials
+per size/language), interleaved on WSL CPU43. Potential overlap with
+the nearby A13 CPU43 diagnostic is disclosed above.
+
+| n | Simple | C | Rust |
+|---:|---:|---:|---:|
+| 20 | 0.0247 ms | 0.0247 ms | 0.0247 ms |
+| 25 | 0.2959 ms | 0.2824 ms | 0.2954 ms |
+| 30 | 3.4413 ms | 3.4119 ms | 3.3927 ms |
+| 32 | 9.0599 ms | 9.0152 ms | 8.9471 ms |
+
+All three generated kernels legally transform one recursive branch
+into a loop; this is not evidence of raw two-call recursion cost.
+The n=32 Simple/C ratio is 1.005 in this run. The contrast with
+array kernels supports investigating runtime-array operations without
+concluding general C parity. No source change or current release
+qualification is implied. Raw evidence:
+`C:/dev/wt-perf/a15-latest-p1-20261205/` (summary, raw observations,
+checks, provenance and disassembly).
+
 ## 9. JIT, loader and steady-work qualification
 
 ### 9.1 Warmup is an observed property
