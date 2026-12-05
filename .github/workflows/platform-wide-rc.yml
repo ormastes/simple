@@ -1,12 +1,19 @@
 name: Platform-Wide Cross-Compile RC
 
-# Build a platform-wide RC on a specific commit containing BOTH the `simple`
-# compiler binary and cross-compiled backend plugin dynamic libraries for every
-# supported platform EXCEPT Windows MSVC config and macOS:
-#   linux-x86_64, linux-aarch64, linux-riscv64,
-#   windows-x86_64 (MinGW UCRT), windows-aarch64 (MinGW UCRT),
-#   freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
-# (plus optional linux-i686, linux-armv7 when requested).
+# Build a platform-wide RC on a specific commit containing BOTH release and
+# debug `simple` compiler binaries + backend plugin dynamic libraries across
+# ALL GitHub Actions-available platforms:
+#   Linux cross (ubuntu-24.04-arm):
+#     linux-x86_64, linux-aarch64, linux-riscv64,
+#     windows-x86_64 (MinGW UCRT), windows-aarch64 (MinGW UCRT),
+#     freebsd-x86_64, freebsd-aarch64, freebsd-riscv64
+#   macOS native/universal (macos-15):
+#     darwin-arm64, darwin-x86_64
+#   Windows MSVC native (windows-2025):
+#     windows-x86_64-msvc
+# Once published to GitHub Releases, optionally auto-triggers
+# `platform-wide-tools-rc.yml` to build and publish all Simple tool & MCP
+# binaries from the newly published `simple` RC binaries.
 on:
   workflow_dispatch:
     inputs:
@@ -15,28 +22,45 @@ on:
         type: string
         default: ""
       platforms:
-        description: "all, or comma-separated non-MSVC/non-Mac platforms"
+        description: "all (11 GH-available platforms), cross (8 Linux/MinGW/FreeBSD), or comma-separated list"
         type: string
         default: all
+      variants:
+        description: "Build variants: both (release + debug), release, or debug"
+        type: choice
+        options: ['both', 'release', 'debug']
+        default: 'both'
       backends:
-        description: "Backend dynlibs to cross-compile: auto, all, none, or comma-separated names (e.g. c,wasm,vulkan)"
+        description: "Backend dynlibs to build (attached to release leg): auto, all, none, or csv (e.g. c,wasm)"
         type: string
-        default: auto
+        default: "c,wasm"
       host_rc_tag:
-        description: "RC tag providing the initial linux-aarch64 bootstrap producer (empty = newest linux-aarch64 RC)"
+        description: "RC tag providing linux-aarch64 bootstrap producer (empty = newest linux-aarch64 RC)"
+        type: string
+        default: ""
+      darwin_rc_tag:
+        description: "RC tag providing darwin-arm64 bootstrap producer (empty = newest darwin-arm64 RC)"
+        type: string
+        default: ""
+      win_msvc_rc_tag:
+        description: "RC tag providing windows-x86_64-msvc bootstrap producer (empty = newest windows-x86_64-msvc RC)"
         type: string
         default: ""
       build_host_from_commit:
-        description: "Build a fresh linux-aarch64 host compiler from the target commit before cross-compiling all platforms"
+        description: "Build a fresh linux-aarch64 host compiler from the target commit before cross-compiling Linux/MinGW/FreeBSD"
         type: boolean
         default: true
       build_threads:
-        description: "Worker threads per lane"
+        description: "Worker threads per lane (2 recommended for 16 GiB CI runners)"
         type: choice
-        options: ['1', '2', '4', '8']
-        default: '4'
+        options: ['1', '2', '4']
+        default: '2'
       publish:
-        description: "Publish qualified platform SPKs + backend dynlibs as the next numbered RC"
+        description: "Publish qualified platform release+debug SPKs and backend dynlibs as the next numbered RC"
+        type: boolean
+        default: true
+      trigger_tools_rc:
+        description: "Automatically trigger Platform-Wide Tools & MCP RC after publishing this RC"
         type: boolean
         default: true
       rc_tag:
@@ -49,7 +73,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: platform-wide-rc-${{ inputs.commit || github.sha }}-${{ inputs.platforms || 'all' }}
+  group: platform-wide-rc-${{ inputs.commit || github.sha }}-${{ inputs.platforms || 'all' }}-${{ inputs.variants || 'both' }}
   cancel-in-progress: false
 
 jobs:
@@ -59,18 +83,23 @@ jobs:
     timeout-minutes: 15
     outputs:
       target_commit: ${{ steps.plan.outputs.target_commit }}
-      platforms_json: ${{ steps.plan.outputs.platforms_json }}
       platforms_csv: ${{ steps.plan.outputs.platforms_csv }}
+      variants_csv: ${{ steps.plan.outputs.variants_csv }}
+      variants_json: ${{ steps.plan.outputs.variants_json }}
+      cross_platforms_json: ${{ steps.plan.outputs.cross_platforms_json }}
+      darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
+      win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate commit, selftest cross script, and emit matrix
+      - name: Validate commit, selftest scripts, and emit platform/variant matrices
         id: plan
         env:
           INPUT_COMMIT: ${{ inputs.commit }}
           INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+          INPUT_VARIANTS: ${{ inputs.variants || 'both' }}
         run: |
           set -euo pipefail
           if [ -n "$INPUT_COMMIT" ]; then
@@ -81,29 +110,77 @@ jobs:
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-rc.shs --selftest
+          sh scripts/release/native-platform-rc.shs --selftest
 
-          DEFAULT_PLATFORMS="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
-          if [ "$INPUT_PLATFORMS" = "all" ] || [ -z "$INPUT_PLATFORMS" ]; then
-            PLATFORMS_CSV="$DEFAULT_PLATFORMS"
-          else
-            PLATFORMS_CSV="$INPUT_PLATFORMS"
-          fi
-          # Validate every requested platform through cross-compile-platform-rc.shs
-          # (explicitly refuses Windows MSVC config and macOS).
+          CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
+          ALL_DEFAULT="$CROSS_DEFAULT,darwin-arm64,darwin-x86_64,windows-x86_64-msvc"
+          case "$INPUT_PLATFORMS" in
+            ""|all) PLATFORMS_CSV="$ALL_DEFAULT" ;;
+            cross) PLATFORMS_CSV="$CROSS_DEFAULT" ;;
+            *) PLATFORMS_CSV="$INPUT_PLATFORMS" ;;
+          esac
+
+          case "$INPUT_VARIANTS" in
+            both)
+              VARIANTS_CSV="release,debug"
+              VARIANTS_JSON='["release","debug"]'
+              ;;
+            release)
+              VARIANTS_CSV="release"
+              VARIANTS_JSON='["release"]'
+              ;;
+            debug)
+              VARIANTS_CSV="debug"
+              VARIANTS_JSON='["debug"]'
+              ;;
+            *)
+              echo "unsupported variants: $INPUT_VARIANTS" >&2
+              exit 2
+              ;;
+          esac
+
+          CROSS_LIST=""
+          DARWIN_LIST=""
+          WIN_MSVC="false"
           for p in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
-            sh scripts/release/cross-compile-platform-rc.shs \
-              --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --backends none --dry-run >/dev/null
+            case "$p" in
+              darwin-arm64|darwin-x86_64)
+                sh scripts/release/native-platform-rc.shs \
+                  --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
+                DARWIN_LIST="${DARWIN_LIST:+$DARWIN_LIST,}$p"
+                ;;
+              windows-x86_64-msvc)
+                sh scripts/release/native-platform-rc.shs \
+                  --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
+                WIN_MSVC="true"
+                ;;
+              *)
+                sh scripts/release/cross-compile-platform-rc.shs \
+                  --platform "$p" --compiler /bin/true --out "/tmp/dry-$p" --variant both --backends none --dry-run >/dev/null
+                CROSS_LIST="${CROSS_LIST:+$CROSS_LIST,}$p"
+                ;;
+            esac
           done
-          PLATFORMS_JSON=$(python3 -c 'import json, sys; print(json.dumps([x.strip() for x in sys.argv[1].split(",") if x.strip()]))' "$PLATFORMS_CSV")
+
+          CROSS_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$CROSS_LIST")
+          DARWIN_JSON=$(python3 -c 'import json, sys; s=sys.argv[1]; print(json.dumps([x.strip() for x in s.split(",") if x.strip()]))' "$DARWIN_LIST")
+
           echo "target_commit=$TARGET_COMMIT" >> "$GITHUB_OUTPUT"
           echo "platforms_csv=$PLATFORMS_CSV" >> "$GITHUB_OUTPUT"
-          echo "platforms_json=$PLATFORMS_JSON" >> "$GITHUB_OUTPUT"
+          echo "variants_csv=$VARIANTS_CSV" >> "$GITHUB_OUTPUT"
+          echo "variants_json=$VARIANTS_JSON" >> "$GITHUB_OUTPUT"
+          echo "cross_platforms_json=$CROSS_JSON" >> "$GITHUB_OUTPUT"
+          echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
+          echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
           echo "Target commit: $TARGET_COMMIT"
           echo "Platforms: $PLATFORMS_CSV"
+          echo "Variants: $VARIANTS_CSV"
+          echo "Cross: $CROSS_JSON | Darwin: $DARWIN_JSON | WinMSVC: $WIN_MSVC"
 
   host-compiler:
     name: Prepare host compiler (linux-aarch64)
     needs: resolve
+    if: needs.resolve.outputs.cross_platforms_json != '[]'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     steps:
@@ -135,9 +212,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/platform-rc/host-cache
-          key: platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
           restore-keys: |
-            platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-host-v2-linux-aarch64-
             platform-rc-host-v1-linux-aarch64-
       - name: Download qualified linux-aarch64 RC producer
         id: producer
@@ -186,8 +264,11 @@ jobs:
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
             --out build/platform-rc/host-out \
             --cache-dir build/platform-rc/host-cache \
+            --variant release \
             --skip-dynlibs \
-            --threads "${{ inputs.build_threads || '4' }}" \
+            --threads "${{ inputs.build_threads || '2' }}" \
+            --file-workers 0 \
+            --stream-log \
             --verify
           cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
           chmod +x build/platform-rc/host-compiler
@@ -214,12 +295,12 @@ jobs:
           sha256sum build/platform-rc/host-compiler > build/platform-rc/host-compiler.sha256
           printf '%s\n' "${{ needs.resolve.outputs.target_commit }}" > build/platform-rc/host-compiler.commit
       - name: Save host compiler incremental cache
-        if: success() && inputs.build_host_from_commit != false
+        if: always() && inputs.build_host_from_commit != false && hashFiles('build/platform-rc/host-cache/**') != ''
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: build/platform-rc/host-cache
-          key: platform-rc-host-v1-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          key: platform-rc-host-v2-linux-aarch64-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
       - name: Upload host compiler artifact
         uses: actions/upload-artifact@v6
         with:
@@ -232,14 +313,16 @@ jobs:
           if-no-files-found: error
 
   cross-build:
-    name: Cross-compile ${{ matrix.platform }}
+    name: Cross-compile ${{ matrix.platform }} (${{ matrix.variant }})
     needs: [resolve, host-compiler]
+    if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.host-compiler.result == 'success'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(needs.resolve.outputs.platforms_json) }}
+        platform: ${{ fromJSON(needs.resolve.outputs.cross_platforms_json) }}
+        variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -258,7 +341,6 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
-          extra_args=""
           case "$PLATFORM" in
             linux-x86_64)
               sudo apt-get install -y -qq libc6-dev-amd64-cross libgcc-13-dev-amd64-cross
@@ -349,30 +431,39 @@ jobs:
       - name: Restore cross-build incremental cache
         uses: actions/cache/restore@v4
         with:
-          path: build/platform-rc/cache-${{ matrix.platform }}
-          key: platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
           restore-keys: |
-            platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-
             platform-rc-cross-v1-${{ matrix.platform }}-
-      - name: Cross-compile simple binary and backend dynlibs
+      - name: Cross-compile simple binary (${{ matrix.variant }}) and backend dynlibs
         env:
           PLATFORM: ${{ matrix.platform }}
+          VARIANT: ${{ matrix.variant }}
           BUILD_HOST_FROM_COMMIT: ${{ inputs.build_host_from_commit }}
-          INPUT_BACKENDS: ${{ inputs.backends || 'auto' }}
-          BUILD_THREADS: ${{ inputs.build_threads || '4' }}
+          INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
         run: |
           set -euo pipefail
           chmod +x build/platform-rc/host/host-compiler
           set -- \
             --platform "$PLATFORM" \
             --compiler build/platform-rc/host/host-compiler \
-            --out "build/platform-rc/out-$PLATFORM" \
-            --cache-dir "build/platform-rc/cache-$PLATFORM" \
-            --backends "$INPUT_BACKENDS" \
+            --out "build/platform-rc/out-$PLATFORM-$VARIANT" \
+            --cache-dir "build/platform-rc/cache-$PLATFORM-$VARIANT" \
+            --variant "$VARIANT" \
             --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
             --verify
-          if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
-            set -- "$@" --reuse-bin build/platform-rc/host/host-compiler
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --backends "$INPUT_BACKENDS"
+            if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
+              set -- "$@" --reuse-bin build/platform-rc/host/host-compiler
+            fi
+          else
+            set -- "$@" --skip-dynlibs
           fi
           case "$PLATFORM" in
             windows-*)
@@ -384,29 +475,319 @@ jobs:
           esac
           sh scripts/release/cross-compile-platform-rc.shs "$@"
       - name: Save cross-build incremental cache
-        if: success()
+        if: always() && hashFiles(format('build/platform-rc/cache-{0}-{1}/**', matrix.platform, matrix.variant)) != ''
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: build/platform-rc/cache-${{ matrix.platform }}
-          key: platform-rc-cross-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-cross-v2-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
       - name: Upload cross-compiled platform artifacts
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: platform-rc-${{ matrix.platform }}
+          name: platform-rc-${{ matrix.platform }}-${{ matrix.variant }}
           path: |
-            build/platform-rc/out-${{ matrix.platform }}/bin
-            build/platform-rc/out-${{ matrix.platform }}/lib
-            build/platform-rc/out-${{ matrix.platform }}/PHASE
-            build/platform-rc/out-${{ matrix.platform }}/receipt.sdn
-            build/platform-rc/out-${{ matrix.platform }}/logs
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/bin
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/lib
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/PHASE
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/receipt.sdn
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  darwin-build:
+    name: Native macOS ${{ matrix.platform }} (${{ matrix.variant }})
+    needs: resolve
+    if: needs.resolve.outputs.darwin_platforms_json != '[]'
+    runs-on: macos-15
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.resolve.outputs.darwin_platforms_json) }}
+        variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Install Homebrew LLVM and bind Apple SDK
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+          llvm_prefix=$(brew --prefix llvm)
+          hb_prefix=$(brew --prefix)
+          sdkroot=$(xcrun --sdk macosx --show-sdk-path)
+          macos_target=$(xcrun --sdk macosx --show-sdk-version)
+          echo "LLVM_PREFIX=$llvm_prefix" >> "$GITHUB_ENV"
+          echo "HOMEBREW_PREFIX=$hb_prefix" >> "$GITHUB_ENV"
+          echo "SDKROOT=$sdkroot" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=$macos_target" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$llvm_prefix/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "$llvm_prefix/bin" >> "$GITHUB_PATH"
+      - name: Download qualified darwin-arm64 RC producer
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_DARWIN_RC_TAG: ${{ inputs.darwin_rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$RUNNER_TEMP/darwin-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          if [ -n "$INPUT_DARWIN_RC_TAG" ]; then
+            tags="$INPUT_DARWIN_RC_TAG"
+          else
+            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+              | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+          fi
+          picked_tag=""
+          spk_path=""
+          for tag in $tags; do
+            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("^simple-bootstrap-.*-darwin-arm64\\.spk$"))' | head -n 1 || true)
+            if [ -n "$asset" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+              expected=$(awk '{print $1; exit}' "$rc_dir/dl/$asset.sha256")
+              actual=$(shasum -a 256 "$rc_dir/dl/$asset" | awk '{print $1}')
+              [ "$expected" = "$actual" ] || { echo "SHA-256 mismatch for $asset" >&2; exit 1; }
+              picked_tag="$tag"
+              spk_path="$rc_dir/dl/$asset"
+              break
+            fi
+          done
+          [ -n "$spk_path" ] || { echo "no darwin-arm64 RC package found" >&2; exit 1; }
+          tar -xzf "$spk_path" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple-runtime' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple-bootstrap' | head -n 1)
+          [ -n "$bin" ] || bin=$(find "$rc_dir/extract" -type f -name 'simple' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple binary inside $spk_path" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore macOS incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-
+      - name: Build macOS simple binary (${{ matrix.variant }}) and backend dynlibs
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VARIANT: ${{ matrix.variant }}
+          INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+        run: |
+          set -euo pipefail
+          set -- \
+            --platform "$PLATFORM" \
+            --compiler "${{ steps.producer.outputs.rc_bin }}" \
+            --out "build/platform-rc/out-$PLATFORM-$VARIANT" \
+            --cache-dir "build/platform-rc/cache-$PLATFORM-$VARIANT" \
+            --variant "$VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
+            --verify
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --backends "$INPUT_BACKENDS"
+          else
+            set -- "$@" --skip-dynlibs
+          fi
+          sh scripts/release/native-platform-rc.shs "$@"
+      - name: Save macOS incremental cache
+        if: always() && hashFiles(format('build/platform-rc/cache-{0}-{1}/**', matrix.platform, matrix.variant)) != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+          key: platform-rc-darwin-v1-${{ matrix.platform }}-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload macOS platform artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-${{ matrix.platform }}-${{ matrix.variant }}
+          path: |
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/bin
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/lib
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/PHASE
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/receipt.sdn
+            build/platform-rc/out-${{ matrix.platform }}-${{ matrix.variant }}/logs
+          retention-days: 14
+          if-no-files-found: warn
+
+  windows-msvc-build:
+    name: Native Windows MSVC windows-x86_64-msvc (${{ matrix.variant }})
+    needs: resolve
+    if: needs.resolve.outputs.win_msvc_enabled == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.resolve.outputs.variants_json) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.resolve.outputs.target_commit }}
+          persist-credentials: false
+      - name: Cache LLVM 23.1.1 (windows-x86_64-msvc)
+        id: llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.toolchains\llvm-23.1.1
+          key: llvm-${{ runner.os }}-${{ runner.arch }}-23.1.1-c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
+      - name: Install LLVM 23.1.1 (windows-x86_64-msvc)
+        if: steps.llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $staging = Join-Path $env:RUNNER_TEMP 'simple-llvm-23.1.1-extract'
+          $uri = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/clang%2Bllvm-23.1.1-x86_64-pc-windows-msvc.tar.zst'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne 'c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462') {
+            throw "LLVM archive SHA-256 mismatch: $actualHash"
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          & 7z x $archive "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "decompress failed: $LASTEXITCODE" }
+          $tar = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc.tar'
+          & 7z x $tar "-o$staging" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "extract failed: $LASTEXITCODE" }
+          $sourceRoot = Join-Path $staging 'clang+llvm-23.1.1-x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $llvmRoot) | Out-Null
+          if (Test-Path -LiteralPath $llvmRoot) { Remove-Item -Recurse -Force -LiteralPath $llvmRoot }
+          Move-Item -LiteralPath $sourceRoot -Destination $llvmRoot
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Bind MSVC LLVM 23.1.1 toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvmRoot = Join-Path $env:GITHUB_WORKSPACE '.toolchains\llvm-23.1.1'
+          $binDir = Join-Path $llvmRoot 'bin'
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "SIMPLE_LLVM_WIN_ROOT_23=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_ROOT=$llvmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LLVM_PATH=$binDir\LLVM-C.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CC=$binDir\clang-cl.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LD=$binDir\lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_WINDOWS_ABI=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SIMPLE_LINKER_FLAVOR=msvc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MSYS2_ENV_CONV_EXCL=CL=" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Hide Git link.exe
+        run: |
+          if [ -f /usr/bin/link ]; then mv /usr/bin/link /usr/bin/link.bak; fi
+      - name: Materialize Windows source aliases
+        run: |
+          if [ -f scripts/setup/materialize-symlinks-windows.shs ]; then
+            mkdir -p build/platform-rc/evidence
+            bash scripts/setup/materialize-symlinks-windows.shs \
+              --allow-receipt-root "$PWD/build/platform-rc" \
+              --receipt "$PWD/build/platform-rc/evidence/symlinks.sdn" "$PWD"
+          fi
+      - name: Download qualified windows-x86_64-msvc RC producer
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_WIN_MSVC_RC_TAG: ${{ inputs.win_msvc_rc_tag }}
+        run: |
+          set -euo pipefail
+          rc_dir="$(cygpath -u "$RUNNER_TEMP")/win-msvc-rc"
+          mkdir -p "$rc_dir/dl" "$rc_dir/extract"
+          if [ -n "$INPUT_WIN_MSVC_RC_TAG" ]; then
+            tags="$INPUT_WIN_MSVC_RC_TAG"
+          else
+            tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+              --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
+              | python -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+          fi
+          picked_tag=""
+          spk_path=""
+          for tag in $tags; do
+            asset=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$"))' | head -n 1 || true)
+            if [ -n "$asset" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
+              (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
+              picked_tag="$tag"
+              spk_path="$rc_dir/dl/$asset"
+              break
+            fi
+          done
+          [ -n "$spk_path" ] || { echo "no windows-x86_64-msvc RC package found" >&2; exit 1; }
+          tar -xzf "$spk_path" -C "$rc_dir/extract"
+          bin=$(find "$rc_dir/extract" -type f -name 'simple.exe' | head -n 1)
+          [ -n "$bin" ] || { echo "missing simple.exe inside $spk_path" >&2; exit 1; }
+          chmod +x "$bin"
+          "$bin" --version
+          echo "rc_tag=$picked_tag" >> "$GITHUB_OUTPUT"
+          echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Restore Windows MSVC incremental cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}
+          key: platform-rc-winmsvc-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+          restore-keys: |
+            platform-rc-winmsvc-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-
+            platform-rc-winmsvc-v1-${{ matrix.variant }}-
+      - name: Build Windows MSVC simple binary (${{ matrix.variant }}) and backend dynlibs
+        env:
+          VARIANT: ${{ matrix.variant }}
+          INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
+          BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+        run: |
+          set -euo pipefail
+          set -- \
+            --platform windows-x86_64-msvc \
+            --compiler "${{ steps.producer.outputs.rc_bin }}" \
+            --out "build/platform-rc/out-windows-x86_64-msvc-$VARIANT" \
+            --cache-dir "build/platform-rc/cache-windows-x86_64-msvc-$VARIANT" \
+            --variant "$VARIANT" \
+            --threads "$BUILD_THREADS" \
+            --file-workers 0 \
+            --stream-log \
+            --verify
+          if [ "$VARIANT" = "release" ]; then
+            set -- "$@" --backends "$INPUT_BACKENDS"
+          else
+            set -- "$@" --skip-dynlibs
+          fi
+          sh scripts/release/native-platform-rc.shs "$@"
+      - name: Save Windows MSVC incremental cache
+        if: always() && hashFiles(format('build/platform-rc/cache-windows-x86_64-msvc-{0}/**', matrix.variant)) != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}
+          key: platform-rc-winmsvc-v1-${{ matrix.variant }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**') }}-${{ github.run_id }}
+      - name: Upload Windows MSVC platform artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: platform-rc-windows-x86_64-msvc-${{ matrix.variant }}
+          path: |
+            build/platform-rc/out-windows-x86_64-msvc-${{ matrix.variant }}/bin
+            build/platform-rc/out-windows-x86_64-msvc-${{ matrix.variant }}/lib
+            build/platform-rc/out-windows-x86_64-msvc-${{ matrix.variant }}/PHASE
+            build/platform-rc/out-windows-x86_64-msvc-${{ matrix.variant }}/receipt.sdn
+            build/platform-rc/out-windows-x86_64-msvc-${{ matrix.variant }}/logs
           retention-days: 14
           if-no-files-found: warn
 
   publish:
     name: Package & publish platform-wide RC
-    needs: [resolve, cross-build]
+    needs: [resolve, cross-build, darwin-build, windows-msvc-build]
     if: always() && needs.resolve.result == 'success' && inputs.publish != false
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
@@ -415,7 +796,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
-      actions: read
+      actions: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -459,37 +840,74 @@ jobs:
           VERSION=$(printf '%s\n' "$TAG" | sed 's/^rc-//')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      - name: Package platform SPKs (simple bin + backend dynlibs) and backend archives
+      - name: Package platform release+debug SPKs and backend archives
         env:
           VERSION: ${{ steps.tag.outputs.version }}
           PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          VARIANTS_CSV: ${{ needs.resolve.outputs.variants_csv }}
         run: |
           set -euo pipefail
-          echo "| platform | bin | dynlibs | spk |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| platform | release | debug | dynlibs | packages |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
           for platform in $(printf '%s' "$PLATFORMS_CSV" | tr ',' ' '); do
-            dir="build/platform-rc/in/platform-rc-$platform"
-            [ -f "$dir/receipt.sdn" ] || continue
-            bin_status=$(sed -n 's/^bin_status: //p' "$dir/receipt.sdn" | tail -1)
-            dyn_ok=$(sed -n 's/^dynlib_ok_count: //p' "$dir/receipt.sdn" | tail -1)
-            dyn_tot=$(sed -n 's/^dynlib_total_count: //p' "$dir/receipt.sdn" | tail -1)
-            phase=$(cat "$dir/PHASE" 2>/dev/null || echo 4)
             exe=""
             case "$platform" in windows-*) exe=".exe" ;; esac
-            bin="$dir/bin/simple$exe"
-            if [ "$bin_status" = "ok" ] && [ -s "$bin" ]; then
-              sh scripts/release/package-phase1-spk.shs "$VERSION" "$platform" "$bin" "$phase" "" "$dir/lib"
-              if ls "$dir/lib"/*.so "$dir/lib"/*.dll >/dev/null 2>&1; then
-                bdir="simple-backends-${VERSION}-${platform}"
-                rm -rf "$bdir" && mkdir -p "$bdir"
-                cp "$dir/lib"/*.so "$dir/lib"/*.dll "$dir/lib"/STATUS "$dir/receipt.sdn" "$bdir/" 2>/dev/null || true
-                tar czf "${bdir}.tar.gz" "$bdir"
-                sha256sum "${bdir}.tar.gz" > "${bdir}.tar.gz.sha256"
+            rel_cell="skipped"
+            dbg_cell="skipped"
+            dyn_cell="0/0"
+            pkg_cell=""
+
+            # Release leg
+            if printf ',%s,' "$VARIANTS_CSV" | grep -Fq ',release,'; then
+              rdir="build/platform-rc/in/platform-rc-${platform}-release"
+              [ -f "$rdir/receipt.sdn" ] || rdir="build/platform-rc/in/platform-rc-${platform}"
+              if [ -f "$rdir/receipt.sdn" ]; then
+                bin_status=$(sed -n 's/^bin_status: //p' "$rdir/receipt.sdn" | tail -1)
+                dyn_ok=$(sed -n 's/^dynlib_ok_count: //p' "$rdir/receipt.sdn" | tail -1)
+                dyn_tot=$(sed -n 's/^dynlib_total_count: //p' "$rdir/receipt.sdn" | tail -1)
+                phase=$(cat "$rdir/PHASE" 2>/dev/null || echo 4)
+                dyn_cell="${dyn_ok:-0}/${dyn_tot:-0}"
+                bin="$rdir/bin/simple$exe"
+                if [ "$bin_status" = "ok" ] && [ -s "$bin" ]; then
+                  sh scripts/release/package-phase1-spk.shs "$VERSION" "$platform" "$bin" "$phase" "" "$rdir/lib" release
+                  if ls "$rdir/lib"/*.so "$rdir/lib"/*.dll "$rdir/lib"/*.dylib >/dev/null 2>&1; then
+                    bdir="simple-backends-${VERSION}-${platform}"
+                    rm -rf "$bdir" && mkdir -p "$bdir"
+                    cp "$rdir/lib"/*.so "$rdir/lib"/*.dll "$rdir/lib"/*.dylib "$rdir/lib"/STATUS "$rdir/receipt.sdn" "$bdir/" 2>/dev/null || true
+                    tar czf "${bdir}.tar.gz" "$bdir"
+                    sha256sum "${bdir}.tar.gz" > "${bdir}.tar.gz.sha256"
+                  fi
+                  rel_cell="ok"
+                  pkg_cell="simple-bootstrap-${VERSION}-${platform}.spk"
+                else
+                  rel_cell="${bin_status:-failed}"
+                fi
+              else
+                rel_cell="missing"
               fi
-              echo "| $platform | ok | ${dyn_ok:-0}/${dyn_tot:-0} | simple-bootstrap-${VERSION}-${platform}.spk |" >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "| $platform | ${bin_status:-failed} | ${dyn_ok:-0}/${dyn_tot:-0} | not packaged |" >> "$GITHUB_STEP_SUMMARY"
             fi
+
+            # Debug leg
+            if printf ',%s,' "$VARIANTS_CSV" | grep -Fq ',debug,'; then
+              ddir="build/platform-rc/in/platform-rc-${platform}-debug"
+              [ -f "$ddir/receipt.sdn" ] || ddir="build/platform-rc/in/platform-rc-${platform}"
+              if [ -f "$ddir/receipt.sdn" ]; then
+                dbg_status=$(sed -n 's/^debug_bin_status: //p' "$ddir/receipt.sdn" | tail -1)
+                phase=$(cat "$ddir/PHASE" 2>/dev/null || echo 4)
+                dbin="$ddir/bin/simple-debug$exe"
+                if [ "$dbg_status" = "ok" ] && [ -s "$dbin" ]; then
+                  sh scripts/release/package-phase1-spk.shs "$VERSION" "$platform" "$dbin" "$phase" "" "" debug
+                  dbg_cell="ok"
+                  pkg_cell="${pkg_cell:+$pkg_cell, }simple-bootstrap-${VERSION}-${platform}-debug.spk"
+                else
+                  dbg_cell="${dbg_status:-failed}"
+                fi
+              else
+                dbg_cell="missing"
+              fi
+            fi
+
+            echo "| $platform | $rel_cell | $dbg_cell | $dyn_cell | ${pkg_cell:-not packaged} |" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Qualify platform-wide RC manifest
         id: policy
@@ -497,10 +915,11 @@ jobs:
           RC_TAG: ${{ steps.tag.outputs.tag }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
           PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          VARIANTS_CSV: ${{ needs.resolve.outputs.variants_csv }}
         run: |
           sh scripts/release/platform-wide-rc-manifest.shs \
             "$RC_TAG" "$TARGET_COMMIT" "$PLATFORMS_CSV" \
-            build/platform-rc/in . build/platform-rc/platform-wide-rc-manifest.sdn
+            build/platform-rc/in . build/platform-rc/platform-wide-rc-manifest.sdn "$VARIANTS_CSV"
       - name: Retain platform-wide RC manifest
         if: always() && hashFiles('build/platform-rc/platform-wide-rc-manifest.sdn') != ''
         uses: actions/upload-artifact@v6
@@ -514,6 +933,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
           TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+          VARIANTS_CSV: ${{ needs.resolve.outputs.variants_csv }}
         run: |
           set -euo pipefail
           assets="build/platform-rc/platform-wide-rc-manifest.sdn"
@@ -522,6 +942,27 @@ jobs:
           done
           # shellcheck disable=SC2086
           gh release create "$TAG" --prerelease --target "$TARGET_COMMIT" \
-            --title "$TAG (platform-wide cross-compile RC)" \
-            --notes "Platform-wide cross-compile RC (simple binary + cross-compiled backend dynlibs; excludes Windows MSVC config and macOS) from exact commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --title "$TAG (platform-wide RC: $VARIANTS_CSV)" \
+            --notes "Platform-wide RC (variants: $VARIANTS_CSV; simple compiler binaries + backend dynlibs across GitHub-available platforms) from exact commit $TARGET_COMMIT. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             $assets
+      - name: Dispatch Platform-Wide Tools & MCP RC workflow
+        if: steps.policy.outcome == 'success' && inputs.trigger_tools_rc != false
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TARGET_COMMIT: ${{ needs.resolve.outputs.target_commit }}
+          PLATFORMS_CSV: ${{ needs.resolve.outputs.platforms_csv }}
+          DISPATCH_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "Triggering Platform-Wide Tools & MCP RC for simple RC $TAG (commit $TARGET_COMMIT)"
+          gh workflow run platform-wide-tools-rc.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DISPATCH_REF" \
+            -f "simple_rc_tag=$TAG" \
+            -f "commit=$TARGET_COMMIT" \
+            -f "platforms=$PLATFORMS_CSV" \
+            -f "tools=all" \
+            -f "variant=release" \
+            -f "publish=true"

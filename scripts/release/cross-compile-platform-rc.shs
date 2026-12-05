@@ -39,11 +39,15 @@ Options:
   --source-root <dir>        Repository root (default: script repo root)
   --phase <N>                Phase number to record in PHASE (default: 4)
   --entry <path>             Simple binary entrypoint (default: src/app/cli/bootstrap_main.spl)
+  --variant <mode>           Binary variant: release (default) | debug | both
   --backends <spec>          Backend dynlibs: auto|all|none|csv (default: auto)
   --skip-bin                 Do not build the simple binary (dynlibs only)
-  --reuse-bin <file>         Reuse an already-built simple binary for this platform (verifies + hashes it)
+  --reuse-bin <file>         Reuse an already-built simple release binary for this platform
+  --reuse-debug-bin <file>   Reuse an already-built simple debug binary for this platform
   --skip-dynlibs             Do not build backend dynlibs (binary only)
   --threads <N>              Build worker threads (default: 2)
+  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file)
+  --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory
   --llvm-bin <dir>           Directory containing clang, ld.lld, llvm-nm, llvm-readobj
   --llvm-mingw <dir>         Root directory of llvm-mingw UCRT toolchain
@@ -369,6 +373,16 @@ verify_binary_artifact() {
     echo "verify FAIL: expected arch /$T_ARCH_RE/ for $_art, got: $_finfo" >&2
     return 1
   }
+  if [ "$_kind" = "bin_debug" ]; then
+    case "$T_CLASS" in
+      ELF*)
+        if ! printf '%s\n' "$_finfo" | grep -E -q 'not stripped|with debug_info'; then
+          echo "verify FAIL: expected unstripped debug ELF for $_art, got: $_finfo" >&2
+          return 1
+        fi
+        ;;
+    esac
+  fi
   if [ "$_kind" = "dynlib" ]; then
     case "$T_CLASS" in
       ELF*)
@@ -441,7 +455,26 @@ run_selftest() {
     echo "SELFTEST FAIL: dry-run missing windows-aarch64 backend_c dll" >&2
     exit 1
   }
-  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + dry-run verified)"
+  # 4. Verify debug & both variant dry-runs
+  _dry_dbg=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/dbg" --variant debug --skip-dynlibs --dry-run)
+  printf '%s\n' "$_dry_dbg" | grep -Fq 'VARIANT=debug' || {
+    echo "SELFTEST FAIL: dry-run missing VARIANT=debug" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_dbg" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug' || {
+    echo "SELFTEST FAIL: dry-run missing DEBUG_BIN_ARTIFACT=simple-debug" >&2
+    exit 1
+  }
+  _dry_both=$(sh "$0" --platform windows-x86_64 --compiler /bin/true --out "$_st_tmp/both" --variant both --backends none --dry-run)
+  printf '%s\n' "$_dry_both" | grep -Fq 'BIN_ARTIFACT=simple.exe' || {
+    echo "SELFTEST FAIL: both dry-run missing simple.exe" >&2
+    exit 1
+  }
+  printf '%s\n' "$_dry_both" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug.exe' || {
+    echo "SELFTEST FAIL: both dry-run missing simple-debug.exe" >&2
+    exit 1
+  }
+  echo "PASS — cross-compile-platform-rc selftest (excluded msvc/mac rejected, 10 cross platforms + release/debug dry-run verified)"
   exit 0
 }
 
@@ -451,12 +484,15 @@ OUT_DIR=""
 SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 PHASE="4"
 ENTRY="src/app/cli/bootstrap_main.spl"
+VARIANT="release"
 BACKENDS="auto"
 BUILD_BIN=1
 REUSE_BIN=""
+REUSE_DEBUG_BIN=""
 BUILD_DYNLIBS=1
 THREADS=$(host_ncpu 2>/dev/null || echo 4)
 FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
+STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
 LLVM_BIN=""
 LLVM_MINGW_DIR=""
@@ -481,16 +517,21 @@ while [ "$#" -gt 0 ]; do
     --phase=*) PHASE=${1#*=}; shift ;;
     --entry) ENTRY=${2:?}; shift 2 ;;
     --entry=*) ENTRY=${1#*=}; shift ;;
+    --variant) VARIANT=${2:?}; shift 2 ;;
+    --variant=*) VARIANT=${1#*=}; shift ;;
     --backends) BACKENDS=${2:?}; shift 2 ;;
     --backends=*) BACKENDS=${1#*=}; shift ;;
     --skip-bin) BUILD_BIN=0; shift ;;
     --reuse-bin) REUSE_BIN=${2:?}; shift 2 ;;
     --reuse-bin=*) REUSE_BIN=${1#*=}; shift ;;
+    --reuse-debug-bin) REUSE_DEBUG_BIN=${2:?}; shift 2 ;;
+    --reuse-debug-bin=*) REUSE_DEBUG_BIN=${1#*=}; shift ;;
     --skip-dynlibs) BUILD_DYNLIBS=0; shift ;;
     --threads) THREADS=${2:?}; shift 2 ;;
     --threads=*) THREADS=${1#*=}; shift ;;
     --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
     --file-workers=*) FILE_WORKERS=${1#*=}; shift ;;
+    --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
     --llvm-bin) LLVM_BIN=${2:?}; shift 2 ;;
@@ -524,6 +565,17 @@ fi
 
 [ -n "$PLATFORM" ] || { echo "cross-compile-platform-rc: --platform is required" >&2; exit 2; }
 [ -n "$OUT_DIR" ] || { echo "cross-compile-platform-rc: --out is required" >&2; exit 2; }
+case "$VARIANT" in
+  release|debug|both) ;;
+  *) echo "cross-compile-platform-rc: unsupported --variant '$VARIANT' (expected release|debug|both)" >&2; exit 2 ;;
+esac
+WANT_RELEASE=0
+WANT_DEBUG=0
+case "$VARIANT" in
+  release) WANT_RELEASE=1 ;;
+  debug) WANT_DEBUG=1 ;;
+  both) WANT_RELEASE=1; WANT_DEBUG=1 ;;
+esac
 resolve_platform "$PLATFORM" || exit $?
 
 BACKENDS_CSV=$(resolve_backends_csv "$BACKENDS")
@@ -532,7 +584,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "TARGET_TRIPLE=$T_TRIPLE"
   echo "CLANG_TRIPLE=$T_CLANG_TRIPLE"
   echo "FAMILY=$T_FAMILY"
-  echo "BIN_ARTIFACT=simple$T_EXE"
+  echo "VARIANT=$VARIANT"
+  if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
+    echo "BIN_ARTIFACT=simple$T_EXE"
+  fi
+  if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_DEBUG" -eq 1 ]; then
+    echo "DEBUG_BIN_ARTIFACT=simple-debug$T_EXE"
+  fi
   echo "BACKENDS=$BACKENDS_CSV"
   if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
     for _b in $(printf '%s' "$BACKENDS_CSV" | tr ',' ' '); do
@@ -569,6 +627,9 @@ COMPILER_SHA=$(sha256_of "$COMPILER")
 BIN_STATUS="skipped"
 BIN_SHA="none"
 BIN_PATH="$OUT_DIR/bin/simple$T_EXE"
+DEBUG_BIN_STATUS="skipped"
+DEBUG_BIN_SHA="none"
+DEBUG_BIN_PATH="$OUT_DIR/bin/simple-debug$T_EXE"
 DYNLIB_OK=0
 DYNLIB_FAIL=0
 DYNLIB_TOTAL=0
@@ -589,7 +650,7 @@ run_clean_native_build() {
     _single_low_mem="SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1"
   fi
   _stage_env=""
-  if [ "$_label" = "bin" ]; then
+  if [ "$_label" = "bin" ] || [ "$_label" = "bin-debug" ]; then
     case "$ENTRY" in
       *cli/main.spl|*os/main.spl)
         _stage_env="SIMPLE_BOOTSTRAP=1 SIMPLE_BOOTSTRAP_STAGE4=1"
@@ -599,91 +660,189 @@ run_clean_native_build() {
         ;;
     esac
   fi
-  (
-    cd "$SOURCE_ROOT"
-    # Clean env avoids HIR worker profile rejection of ambient shell/agent keys
-    # while keeping TMPDIR isolated per target so runtime object caches never collide.
-    env -i \
-      HOME="$HOME" \
-      USER="${USER:-builder}" \
-      PATH="$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" \
-      LANG="C.UTF-8" \
-      TMPDIR="$OUT_DIR/tmp/$_label" \
-      CC="$CC_WRAPPER" \
-      SIMPLE_CC="$CC_WRAPPER" \
-      SIMPLE_LIB="$SOURCE_ROOT/src" \
-      SIMPLE_CACHE_SCOPE="$_scope" \
-      SIMPLE_FRONTEND_CACHE="1" \
-      SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
-      SIMPLE_HIR_CACHE="1" \
-      SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
-      SIMPLE_NATIVE_ARENA_DECLS="1" \
-      SIMPLE_NO_STUB_FALLBACK="1" \
-      SIMPLE_NO_DEPRECATED_WARNINGS="1" \
-      SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
-      SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
-      SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
-      SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-      SIMPLE_HIR_SHARDING="1" \
-      SIMPLE_MIR_SHARDING="1" \
-      SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-      $_stage_env $_win_env $_single_low_mem \
-      "$COMPILER" native-build "$@"
-  ) > "$_log" 2>&1
+  _rc_file="$OUT_DIR/tmp/$_label.rc"
+  rm -f "$_rc_file"
+  if [ "$STREAM_LOG" -eq 1 ]; then
+    (
+      cd "$SOURCE_ROOT"
+      set +e
+      env -i \
+        HOME="$HOME" \
+        USER="${USER:-builder}" \
+        PATH="$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" \
+        LANG="C.UTF-8" \
+        TMPDIR="$OUT_DIR/tmp/$_label" \
+        CC="$CC_WRAPPER" \
+        SIMPLE_CC="$CC_WRAPPER" \
+        SIMPLE_LIB="$SOURCE_ROOT/src" \
+        SIMPLE_CACHE_SCOPE="$_scope" \
+        SIMPLE_FRONTEND_CACHE="1" \
+        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_HIR_CACHE="1" \
+        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_NATIVE_ARENA_DECLS="1" \
+        SIMPLE_NO_STUB_FALLBACK="1" \
+        SIMPLE_NO_DEPRECATED_WARNINGS="1" \
+        SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
+        SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
+        SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
+        SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
+        SIMPLE_HIR_SHARDING="1" \
+        SIMPLE_MIR_SHARDING="1" \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        $_stage_env $_win_env $_single_low_mem \
+        "$COMPILER" native-build "$@" 2>&1
+      printf '%s\n' "$?" > "$_rc_file"
+    ) | tee "$_log"
+    _nb_rc=$(cat "$_rc_file" 2>/dev/null || echo 1)
+    rm -f "$_rc_file"
+    return "$_nb_rc"
+  else
+    (
+      cd "$SOURCE_ROOT"
+      # Clean env avoids HIR worker profile rejection of ambient shell/agent keys
+      # while keeping TMPDIR isolated per target so runtime object caches never collide.
+      env -i \
+        HOME="$HOME" \
+        USER="${USER:-builder}" \
+        PATH="$CC_PATH_PREFIX:/usr/local/bin:/usr/bin:/bin" \
+        LANG="C.UTF-8" \
+        TMPDIR="$OUT_DIR/tmp/$_label" \
+        CC="$CC_WRAPPER" \
+        SIMPLE_CC="$CC_WRAPPER" \
+        SIMPLE_LIB="$SOURCE_ROOT/src" \
+        SIMPLE_CACHE_SCOPE="$_scope" \
+        SIMPLE_FRONTEND_CACHE="1" \
+        SIMPLE_FRONTEND_CACHE_DIR="$_cdir/frontend" \
+        SIMPLE_HIR_CACHE="1" \
+        SIMPLE_HIR_CACHE_DIR="$_cdir/hir" \
+        SIMPLE_NATIVE_ARENA_DECLS="1" \
+        SIMPLE_NO_STUB_FALLBACK="1" \
+        SIMPLE_NO_DEPRECATED_WARNINGS="1" \
+        SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
+        SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
+        SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cdir" \
+        SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
+        SIMPLE_HIR_SHARDING="1" \
+        SIMPLE_MIR_SHARDING="1" \
+        SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
+        $_stage_env $_win_env $_single_low_mem \
+        "$COMPILER" native-build "$@"
+    ) > "$_log" 2>&1
+  fi
 }
 
-if [ -n "$REUSE_BIN" ]; then
-  echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple binary ($REUSE_BIN) ==="
-  if [ -f "$REUSE_BIN" ] && [ -s "$REUSE_BIN" ]; then
-    cp "$REUSE_BIN" "$BIN_PATH"
-    chmod +x "$BIN_PATH" 2>/dev/null || true
-    if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
-      BIN_STATUS="failed_verify"
+if [ "$WANT_RELEASE" -eq 1 ]; then
+  if [ -n "$REUSE_BIN" ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple release binary ($REUSE_BIN) ==="
+    if [ -f "$REUSE_BIN" ] && [ -s "$REUSE_BIN" ]; then
+      cp "$REUSE_BIN" "$BIN_PATH"
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
     else
-      BIN_STATUS="ok"
-      BIN_SHA=$(sha256_of "$BIN_PATH")
-      printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
-      write_sha256_file "$BIN_PATH"
+      BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] --reuse-bin missing or empty: $REUSE_BIN" >&2
     fi
-  else
-    BIN_STATUS="failed"
-    echo "ERROR: [cross-rc:$T_PLATFORM] --reuse-bin missing or empty: $REUSE_BIN" >&2
+  elif [ "$BUILD_BIN" -eq 1 ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Building simple release binary ($T_TRIPLE) ==="
+    _bin_rc=0
+    run_clean_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "cross-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
+      --target "$T_TRIPLE" \
+      --backend llvm \
+      --runtime-bundle core-c-bootstrap \
+      --source src/compositions/kernel_llvm_cranelift \
+      --source src/compositions/cuda_disabled \
+      --source src/compositions/backends_host_only \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib \
+      --source src/os \
+      --entry-closure \
+      --mode one-binary \
+      --profile=prod --release --strip \
+      --threads "$THREADS" \
+      --cache-dir "$CACHE_DIR/bin" \
+      --entry "$ENTRY" \
+      -o "$BIN_PATH" || _bin_rc=$?
+    if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
+      chmod +x "$BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
+        BIN_STATUS="failed_verify"
+      else
+        BIN_STATUS="ok"
+        BIN_SHA=$(sha256_of "$BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$BIN_PATH"
+      fi
+    else
+      BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] simple release binary build failed (rc=$_bin_rc); tail:" >&2
+      tail -n 30 "$OUT_DIR/logs/simple-bin.log" >&2 || true
+    fi
   fi
-elif [ "$BUILD_BIN" -eq 1 ]; then
-  echo "=== [cross-rc:$T_PLATFORM] Building simple binary ($T_TRIPLE) ==="
-  _bin_rc=0
-  run_clean_native_build "bin" "$OUT_DIR/logs/simple-bin.log" "cross-rc-bin-$T_PLATFORM" "$CACHE_DIR/bin" \
-    --target "$T_TRIPLE" \
-    --backend llvm \
-    --runtime-bundle core-c-bootstrap \
-    --source src/compositions/kernel_llvm_cranelift \
-    --source src/compositions/cuda_disabled \
-    --source src/compositions/backends_host_only \
-    --source src/compiler \
-    --source src/app \
-    --source src/lib \
-    --source src/os \
-    --entry-closure \
-    --mode one-binary \
-    --profile=prod --release \
-    --threads "$THREADS" \
-    --cache-dir "$CACHE_DIR/bin" \
-    --entry "$ENTRY" \
-    -o "$BIN_PATH" || _bin_rc=$?
-  if [ "$_bin_rc" -eq 0 ] && [ -s "$BIN_PATH" ]; then
-    chmod +x "$BIN_PATH" 2>/dev/null || true
-    if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$BIN_PATH" bin "$RESOLVED_LLVM_BIN"; then
-      BIN_STATUS="failed_verify"
+fi
+
+if [ "$WANT_DEBUG" -eq 1 ]; then
+  if [ -n "$REUSE_DEBUG_BIN" ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Reusing pre-built simple debug binary ($REUSE_DEBUG_BIN) ==="
+    if [ -f "$REUSE_DEBUG_BIN" ] && [ -s "$REUSE_DEBUG_BIN" ]; then
+      cp "$REUSE_DEBUG_BIN" "$DEBUG_BIN_PATH"
+      chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
+        DEBUG_BIN_STATUS="failed_verify"
+      else
+        DEBUG_BIN_STATUS="ok"
+        DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$DEBUG_BIN_PATH"
+      fi
     else
-      BIN_STATUS="ok"
-      BIN_SHA=$(sha256_of "$BIN_PATH")
-      printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
-      write_sha256_file "$BIN_PATH"
+      DEBUG_BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] --reuse-debug-bin missing or empty: $REUSE_DEBUG_BIN" >&2
     fi
-  else
-    BIN_STATUS="failed"
-    echo "ERROR: [cross-rc:$T_PLATFORM] simple binary build failed (rc=$_bin_rc); tail:" >&2
-    tail -n 30 "$OUT_DIR/logs/simple-bin.log" >&2 || true
+  elif [ "$BUILD_BIN" -eq 1 ]; then
+    echo "=== [cross-rc:$T_PLATFORM] Building simple debug binary ($T_TRIPLE) ==="
+    _dbin_rc=0
+    run_clean_native_build "bin-debug" "$OUT_DIR/logs/simple-debug-bin.log" "cross-rc-debug-bin-$T_PLATFORM" "$CACHE_DIR/bin-debug" \
+      --target "$T_TRIPLE" \
+      --backend llvm \
+      --runtime-bundle core-c-bootstrap \
+      --source src/compositions/kernel_llvm_cranelift \
+      --source src/compositions/cuda_disabled \
+      --source src/compositions/backends_host_only \
+      --source src/compiler \
+      --source src/app \
+      --source src/lib \
+      --source src/os \
+      --entry-closure \
+      --mode one-binary \
+      --profile=dev --debug --no-strip \
+      --threads "$THREADS" \
+      --cache-dir "$CACHE_DIR/bin-debug" \
+      --entry "$ENTRY" \
+      -o "$DEBUG_BIN_PATH" || _dbin_rc=$?
+    if [ "$_dbin_rc" -eq 0 ] && [ -s "$DEBUG_BIN_PATH" ]; then
+      chmod +x "$DEBUG_BIN_PATH" 2>/dev/null || true
+      if [ "$VERIFY" -eq 1 ] && ! verify_binary_artifact "$DEBUG_BIN_PATH" bin_debug "$RESOLVED_LLVM_BIN"; then
+        DEBUG_BIN_STATUS="failed_verify"
+      else
+        DEBUG_BIN_STATUS="ok"
+        DEBUG_BIN_SHA=$(sha256_of "$DEBUG_BIN_PATH")
+        printf '%s\n' "$PHASE" > "$OUT_DIR/PHASE"
+        write_sha256_file "$DEBUG_BIN_PATH"
+      fi
+    else
+      DEBUG_BIN_STATUS="failed"
+      echo "ERROR: [cross-rc:$T_PLATFORM] simple debug binary build failed (rc=$_dbin_rc); tail:" >&2
+      tail -n 30 "$OUT_DIR/logs/simple-debug-bin.log" >&2 || true
+    fi
   fi
 fi
 
@@ -752,7 +911,10 @@ if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
 fi
 
 OVERALL_STATUS="ok"
-if [ "$BUILD_BIN" -eq 1 ] && [ "$BIN_STATUS" != "ok" ]; then
+if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ] && [ "$BIN_STATUS" != "ok" ]; then
+  OVERALL_STATUS="failed"
+fi
+if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_DEBUG" -eq 1 ] && [ "$DEBUG_BIN_STATUS" != "ok" ]; then
   OVERALL_STATUS="failed"
 fi
 if [ "$BUILD_DYNLIBS" -eq 1 ] && [ "$DYNLIB_TOTAL" -gt 0 ] && [ "$DYNLIB_OK" -eq 0 ]; then
@@ -768,12 +930,16 @@ fi
   echo "platform: $T_PLATFORM"
   echo "target_triple: $T_TRIPLE"
   echo "phase: $PHASE"
+  echo "variant: $VARIANT"
   echo "host_platform: $(host_linux_platform)"
   echo "compiler_sha256: $COMPILER_SHA"
   echo "overall_status: $OVERALL_STATUS"
   echo "bin_status: $BIN_STATUS"
   echo "bin_artifact: simple$T_EXE"
   echo "bin_sha256: $BIN_SHA"
+  echo "debug_bin_status: $DEBUG_BIN_STATUS"
+  echo "debug_bin_artifact: simple-debug$T_EXE"
+  echo "debug_bin_sha256: $DEBUG_BIN_SHA"
   echo "dynlib_ok_count: $DYNLIB_OK"
   echo "dynlib_fail_count: $DYNLIB_FAIL"
   echo "dynlib_total_count: $DYNLIB_TOTAL"
