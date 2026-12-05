@@ -1,0 +1,126 @@
+"""
+## Purpose and audience
+Purpose: Pin the third round of follow-ups of the aligned-line pen (#14514)
+against Chrome 159:
+- Grid tracks at k = 4: each `1fr` track is floored onto the device
+  LayoutUnit grid (1/256 CSS px) and the tracks are added up, so three of
+  them in 1000 px end at 3999.984375 device px, not at 4000.
+- A flex item the row shrank below its CSS width lays its content out in
+  the used width (`width:400px` x 3 in 900 px centre text at 150 / 450 /
+  750; laid out at 400 the third item's text left the row).
+- A block child inherits its parent's right edge only when it fills the
+  parent: `max-width:200px` in a `margin-right:10.5px` parent ends at 200;
+  auto margins share the exact free space; a `left:10.5px;width:200.5px`
+  box ends at 211; a BFC beside a float and a filling child take the
+  parent's device columns at k = 4.
+- A stretched column-flex item spans its container's exact content box.
+- Table cells: a `<td>` whose only content is a plain block's one text run
+  still gives exact column edges; an aligned line in the cell (or in a
+  block in it) uses the floored column edges; a `td{height:30px}` centres
+  its content (7.5 px: 8 at k = 1, 30 device px at k = 4).
+Audience: web renderer block / flex / grid / table layout and the Draw IR
+aligned pen.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are the first and
+last pixel of each 30 px row where base 0d82874956c differed from Chrome;
+the expected (r,g,b) is Chrome's at that device pixel. Tolerance 8 per
+channel (the catalog's mismatch threshold).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | grid thirds (direct, nested), sized flex items shrunk to 300 px | 2718 / 25946 |
+| 3-4 | narrow / auto-margin / BFC children, fractional-width abspos parent | 976 / 3158 |
+| 5-6 | column flex containers at a fractional left / width | 1477 / 8099 |
+| 7 | auto tables: centred / right `<td>` and `<p>` in thirds of 1000 px | 975 / - (4x: rows differ vertically, not pinned) |
+| 8-9 | `td{height}` vertical centring | 1940 / 17758 (4x: 2191 left, last row not pinned) |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-008 — a block's aligned line uses the exact edges of the box that really bounds it: floored grid tracks and table columns, a shrunk flex item's used width, a column-flex container's content box, and its parent's right edge only when it fills the parent.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_GRID_FLEX: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .h{{height:30px}} .f{{display:flex;height:30px}}</style></head><body><div class=h style=\"display:grid;grid-template-columns:repeat(3,1fr);width:1000px\"><div style=\"text-align:center\">Alpha</div><div style=\"text-align:center\">Alpha</div><div style=\"text-align:right\">Alpha</div></div><div class=h style=\"display:grid;grid-template-columns:repeat(3,1fr);width:1000px\"><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:center\">Alpha</p></div><div><p style=\"text-align:right\">Alpha</p></div></div><div class=f style=\"width:900px\"><div style=\"width:400px;text-align:center\">Alpha</div><div style=\"width:400px;text-align:center\">Alpha</div><div style=\"width:400px;text-align:right\">Alpha</div></div><div class=f style=\"width:900px\"><div style=\"width:400px\"><p style=\"text-align:center\">Alpha</p></div><div style=\"width:400px\"><p style=\"text-align:center\">Alpha</p></div><div style=\"width:400px\"><p style=\"text-align:right\">Alpha</p></div></div></body></html>"
+
+val PAGE_CHILD_EDGES: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .r{{height:30px}} ul{{margin:0;list-style:none}}</style></head><body><div class=r style=\"margin-right:10.5px\"><p style=\"max-width:200px;text-align:right\">Alpha</p></div><div class=r style=\"margin-right:10.5px\"><p style=\"max-width:200px;margin:0 auto;text-align:center\">Alpha</p></div><div class=r style=\"margin-right:10.5px\"><div style=\"float:left;width:50px;height:20px\"></div><p style=\"overflow:hidden;text-align:right\">Alpha</p></div><ul style=\"padding-left:32.5px\"><li class=r><p style=\"text-align:right\">Alpha</p></li></ul><ul style=\"padding-left:32.5px\"><li class=r style=\"text-align:right\">Alpha</li></ul><div class=r style=\"position:relative\"><div style=\"position:absolute;left:10.5px;width:200.5px\"><p style=\"text-align:right\">Alpha</p></div></div><div class=r style=\"position:relative\"><div style=\"position:absolute;left:10.5px;width:200.5px\"><p style=\"text-align:center\">Alpha</p></div></div><div class=r style=\"margin-left:10.5px\"><p style=\"max-width:200px;text-align:right\">Alpha</p></div><ul style=\"padding-left:32.5px\"><li class=r><p style=\"text-align:center\">Alpha</p></li></ul></body></html>"
+
+val PAGE_COLUMN_FLEX: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .c{{display:flex;flex-direction:column;height:60px}}</style></head><body><div class=c style=\"width:333.5px;margin-left:10.25px\"><div><p style=\"text-align:center\">Alpha</p></div><div style=\"text-align:right\">Alpha</div></div><div class=c style=\"margin-left:10.25px;margin-right:20.5px\"><div><p style=\"text-align:center\">Alpha</p></div><div style=\"text-align:right\">Alpha</div></div><div class=c style=\"padding-left:10.25px\"><div><p style=\"text-align:center\">Alpha</p></div><div style=\"text-align:right\">Alpha</div></div><div class=c style=\"width:300px;margin-left:10.5px\"><div><p style=\"text-align:center\">Alpha</p></div><div style=\"text-align:right\">Alpha</div></div><div class=c><div><p style=\"text-align:center\">Alpha</p></div><div style=\"text-align:right\">Alpha</div></div></body></html>"
+
+val PAGE_TABLE_ALIGN: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0;width:1000px}}</style></head><body><table><tr><td style=\"text-align:center\">Alpha</td><td style=\"text-align:center\">Alpha</td><td style=\"text-align:right\">Alpha</td></tr></table><table><tr><td><p style=\"text-align:center\">Alpha</p></td><td><p style=\"text-align:center\">Alpha</p></td><td><p style=\"text-align:right\">Alpha</p></td></tr></table><table><tr><td><p style=\"text-align:right\">Alpha</p></td><td><p style=\"text-align:right\">Alpha</p></td><td><p>Alpha</p></td></tr></table></body></html>"
+
+val PAGE_CELL_HEIGHT: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}}</style></head><body><table><tr><td style=\"height:30px\">Alpha</td></tr></table><table><tr><td style=\"height:30px;vertical-align:middle\">Alpha</td></tr></table><table><tr><td style=\"height:31px;padding:2px 3px\">Alpha</td></tr></table><table><tr><td style=\"height:30px;vertical-align:top\">Alpha</td></tr></table><table><tr><td style=\"height:40px\"><p style=\"margin:0\">Alpha</p><p style=\"margin:0\">Beta</p></td></tr></table></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "Grid tracks floor one by one and a shrunk flex item uses its used width (Chrome 159)":
+    it "AC-1: 1x, `width:400px` x 3 shrunk into 900 px":
+        _check(PAGE_GRID_FLEX, 1000, 120, 1, [[136, 63], [980, 74], [136, 93], [980, 104]], [[207, 143, 63], [255, 255, 255], [207, 143, 63], [255, 255, 255]])
+
+    it "AC-2: 4x, three `1fr` tracks end at 3999.984 device px; the shrunk items":
+        _check(PAGE_GRID_FLEX, 1000, 120, 4, [[3878, 11], [3899, 47], [3878, 131], [3997, 168], [570, 249], [3919, 298], [570, 369], [3919, 418]], [[147, 147, 147], [255, 255, 255], [147, 147, 147], [233, 233, 233], [230, 230, 230], [255, 255, 255], [230, 230, 230], [255, 255, 255]])
+
+describe "A block child takes its parent's right edge only when it fills the parent (Chrome 159)":
+    it "AC-3: 1x, max-width child, fractional-width abspos parent":
+        _check(PAGE_CHILD_EDGES, 400, 300, 1, [[168, 3], [180, 14], [179, 153], [191, 164], [96, 183], [108, 194], [179, 213], [191, 224]], [[255, 255, 247], [207, 247, 255], [255, 255, 247], [207, 247, 255], [255, 247, 223], [239, 255, 255], [255, 231, 183], [255, 255, 255]])
+
+    it "AC-4: 4x, auto margins share the exact free space; BFC beside a float":
+        _check(PAGE_CHILD_EDGES, 400, 300, 4, [[749, 129], [767, 178], [1460, 249], [1479, 298]], [[230, 230, 230], [255, 255, 255], [230, 230, 230], [255, 255, 255]])
+
+describe "A stretched column-flex item spans its container's exact content box (Chrome 159)":
+    it "AC-5: 1x, fractional width, margins, padding-left, whole width at a fractional left":
+        _check(PAGE_COLUMN_FLEX, 400, 300, 1, [[162, 3], [324, 29], [180, 63], [360, 89], [197, 123], [202, 134], [146, 183], [291, 209]], [[255, 255, 247], [239, 255, 255], [255, 247, 223], [255, 255, 255], [247, 207, 143], [151, 215, 247], [255, 231, 183], [255, 255, 255]])
+
+    it "AC-6: 4x, the same containers on the 1/256 grid":
+        _check(PAGE_COLUMN_FLEX, 400, 300, 4, [[677, 9], [1294, 119], [750, 249], [1440, 359], [790, 489], [807, 538]], [[255, 255, 255], [184, 184, 184], [150, 150, 150], [255, 255, 255], [255, 255, 255], [0, 0, 0]])
+
+describe "Table cells: floored column edges and own-height centring (Chrome 159)":
+    it "AC-7: 1x, centred / right <td> text and <p> in thirds of 1000 px":
+        _check(PAGE_TABLE_ALIGN, 1000, 90, 1, [[158, 3], [164, 29], [302, 33], [681, 44]], [[255, 255, 231], [239, 255, 255], [239, 191, 119], [239, 255, 255]])
+
+    it "AC-8: 1x, td{height:30px} centres its line; vertical-align:top keeps it":
+        _check(PAGE_CELL_HEIGHT, 400, 200, 1, [[3, 3], [14, 22], [3, 33], [14, 52], [6, 65], [17, 84], [3, 128], [26, 149]], [[255, 255, 255], [207, 247, 255], [255, 255, 255], [207, 247, 255], [255, 255, 255], [207, 247, 255], [255, 255, 255], [255, 255, 255]])
+
+    it "AC-9: 4x, the half px is two device px":
+        _check(PAGE_CELL_HEIGHT, 400, 200, 4, [[39, 9], [55, 88], [39, 129], [55, 208], [51, 257], [67, 338]], [[255, 255, 255], [61, 61, 61], [255, 255, 255], [61, 61, 61], [255, 255, 255], [61, 61, 61]])

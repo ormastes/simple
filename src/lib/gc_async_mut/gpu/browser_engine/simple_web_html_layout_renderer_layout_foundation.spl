@@ -3715,11 +3715,33 @@ fn table_column_edge_frac_milli(max_milli: [i32], col_exact: [bool], target: i32
         column = column + 1
     fracs
 
+# The one `#text` run that is a table cell's whole max-content width: the
+# cell's only child, or the only child of its only child when that is a
+# plain block (`<td><p>Alpha</p></td>`: no horizontal margin, padding,
+# border or width of its own). -1 otherwise.
+fn table_cell_sole_text_run(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
+    val only = child_index.first_child[cell]
+    if only < 0 or child_index.next_sibling[only] >= 0:
+        return -1
+    if nodes[only].tag == "#text":
+        return only
+    val bst = styles[only]
+    if bst.display != "block" or bst.width_px != 0 or bst.width_zero or bst.float_mode != 0 or bst.position_absolute or bst.position_fixed:
+        return -1
+    if bst.margin_l != 0 or bst.margin_r != 0 or bst.margin_l_milli != 0 or bst.margin_r_milli != 0 or bst.margin_l_pct or bst.margin_r_pct or bst.margin_l_auto or bst.margin_r_auto:
+        return -1
+    if bst.pad_l != 0 or bst.pad_r != 0 or bst.pad_l_milli != 0 or bst.pad_r_milli != 0 or bst.border_l != 0 or bst.border_r != 0:
+        return -1
+    val inner = child_index.first_child[only]
+    if inner < 0 or child_index.next_sibling[inner] >= 0 or nodes[inner].tag != "#text":
+        return -1
+    inner
+
 # True when `table_cell_text_frac_milli` measured the cell: its max-content
 # width is one text run at milli precision.
 fn table_cell_text_width_exact(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> bool:
-    val only = child_index.first_child[cell]
-    if only < 0 or child_index.next_sibling[only] >= 0 or nodes[only].tag != "#text":
+    val only = table_cell_sole_text_run(nodes, styles, child_index, cell)
+    if only < 0:
         return false
     val st = styles[only]
     nodes[only].text_trimmed.len() > 0 and st.resolved_font_width > 0 and st.resolved_font_width_milli >= 0
@@ -3728,8 +3750,8 @@ fn table_cell_text_width_exact(nodes: [HNode], styles: [Style], child_index: Htm
 # width when the cell holds exactly one text run measured at milli precision;
 # 0 otherwise. The integer width is the rounding of the exact one.
 fn table_cell_text_frac_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> i32:
-    val only = child_index.first_child[cell]
-    if only < 0 or child_index.next_sibling[only] >= 0 or nodes[only].tag != "#text":
+    val only = table_cell_sole_text_run(nodes, styles, child_index, cell)
+    if only < 0:
         return 0
     val st = styles[only]
     if nodes[only].text_trimmed.len() == 0 or st.resolved_font_width <= 0 or st.resolved_font_width_milli < 0:
@@ -4491,18 +4513,24 @@ fn _lay_grid_track_layout_inner(raw: text, available_w: i32, gap: i32, gap_milli
     var start_milli: [i32] = []
     var end_milli: [i32] = []
     var fixed_before_milli: i64 = 0
-    var used_fr: i64 = 0
+    # Chrome 159 floors each flexible track onto the LayoutUnit grid
+    # (1/(64 k) px) and adds them up: three `1fr` tracks in 1000 px are
+    # 333.328125 px each, start at 333.328125 and 666.65625 and end at
+    # 999.984375, not at 1000 (at k = 4: 3999.984375 device px).
+    val fr_lu: i64 = 64 * (if g_layout_device_scale > 1: g_layout_device_scale as i64 else: 1)
+    var fr_units: i64 = 0
     var prev_fr_px: i32 = 0
     var idx = 0
     while idx < track_count:
         val gap_before: i64 = (idx as i64) * ((gap as i64) * 1000 + (gap_milli as i64))
-        val fr_before_milli: i64 = if flex_weight > 0: (flex_space_milli * used_fr + flex_weight / 2) / flex_weight else: 0
+        val fr_before_milli: i64 = fr_units * 1000 / fr_lu
         val s_milli = fixed_before_milli + gap_before + fr_before_milli
         start_milli.push(s_milli as i32)
         var e_milli: i64 = 0
         if is_fr[idx] and not inflexible[idx]:
-            used_fr = used_fr + fr_vals[idx]
-            val fr_after_milli: i64 = if flex_weight > 0: (flex_space_milli * used_fr + flex_weight / 2) / flex_weight else: 0
+            if flex_weight > 0:
+                fr_units = fr_units + flex_space_milli * fr_vals[idx] * fr_lu / (flex_weight * 1000)
+            val fr_after_milli: i64 = fr_units * 1000 / fr_lu
             e_milli = fixed_before_milli + gap_before + fr_after_milli
             val after_px = _lay_grid_snap_milli(fr_after_milli) as i32
             if not snap_sizes:

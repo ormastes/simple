@@ -795,6 +795,54 @@ separators or `..` and equal comparisons are rejected without publishing.
   own placement recorded. (5) `<input style="width:100.5px">`: box
   right edge 78 px (1x), value alignment not applied to fractional
   widths.
+- Inherited block edges, fr track sums, shrunk flex items, column flex,
+  table cells (2026-12-05, third review round, of #14514;
+  block_edge_inherit_grid_track_table_cell_chrome159_spec, red 0/9 -> 9/9):
+  - `_lay_grid_track_layout_inner` floors each `fr` track onto the device
+    LayoutUnit grid and ADDS them (it rounded the cumulative share): three
+    `1fr` in 1000 px end at 999.984375, at k = 4 3999.984375 device px.
+    The k > 1 aligned pen takes the grid item's width in device 1/64 px
+    (`_html_draw_ir_block_grid_dev_rest64`); rounding it to CSS 1/64 first
+    left the last item 265 px off.
+  - A block child inherits its parent's right edge only when it FILLS the
+    parent (`block_child_right_edge_err`, `narrow`): `max-width:200px`
+    under `margin-right:10.5px` ends at 200. Auto margins share the exact
+    free space (box snapped from its exact left). A fractional CSS width
+    parent adds what it holds past the whole-px line (`left:10.5px;
+    width:200.5px` ends at 211). At k > 1 a filling child records its
+    device width from the inherited edge (`block_child_device_extra_w_record`):
+    a BFC beside a float under `margin-right:10.5px` was 1854 px off.
+    Measured, not changed: a `<p>` in an `<li>` under
+    `ul{padding-left:32.5px}` was already 0 px at 1x and 4x.
+  - A flex item the row shrank below its CSS width is laid out with the
+    USED width as its width (it kept 400 px for its lines).
+  - A stretched column-flex item snaps both edges from its container's
+    exact content box, like a block child.
+  - Table: `table_cell_sole_text_run` also accepts `<td><p>text</p></td>`,
+    so such columns get exact edges; the aligned pen treats a cell (and a
+    block filling it) like a grid item: both edges floored
+    (`_html_draw_ir_block_in_cell`). A cell with its own `height` centres
+    its content: the half px is +1 at k = 1 and a device top at k > 1.
+  - `value-align-milli` no longer stays in the emitted style. A shifted
+    input value never coexists with a caret / selection: those come from
+    the edit overlay, and an overlay target keeps the plan's flat value
+    (`vector_fonts and not overlay_target`).
+  Probes (inlfu3), base 0d82874956c -> fix, px at 1x / 4x: grid + shrunk
+  flex 2718 / 25946 -> 0 / 0; child edges 976 / 3158 -> 0 / 0; column flex
+  1477 / 8099 -> 0 / 0; auto tables 975 -> 0 (1x); td height 1940 / 17758
+  -> 0 / 2191.
+  Residuals: (1) shrunk / `flex:1 1 400px` thirds: Chrome's FIRST item is
+  333.34375 px (grow thirds give the extra 1/64 to the middle one): one
+  glyph, 195 px; left-aligned text in such items 471 px. (2) Tables at
+  4x: rows differ vertically (2590..5778 px per table); `table-layout:
+  fixed` records no column edges (133 px); `tr{height}` and
+  `table{height}` do not centre. (3) `<input style="width:100.5px">`:
+  Chrome paints 109 px (edge rounds), the engine 108; controls with
+  fractional widths 40..226 px per row. (4) Letter-spaced input value:
+  153 px left-aligned, centred ~0.9 px left (the alignment entry check
+  does not hold for spaced values). (5) `justify-self` item's second line
+  at 4x 1040 px. (6) `Wi Alpha` 4x and the viewport-fixed submit: not
+  looked at again.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
