@@ -97,27 +97,26 @@ describe "Simple IDE frames on a retained engine":
         # or a frame nobody released, is W*H*8 bytes (6000 KB) per frame.
         val session = ide_session()
         val is_jit = rt_is_jit_runtime()
+        val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
         for lane in ["software", "vulkan"]:
             if lane != "software" and not backend_probe_initialized_or_note(Engine2D.probe_backend_viable(lane)):
                 print "[ide-one-shot] {lane}: not exercised (probe not initialized)"
             else:
                 step("One-shot frames, each released by the caller")
-                val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
                 var mismatches: i64 = 0
-                var warm: i64 = 0
-                while warm < 2:
-                    val wf = ide_render_gui_frame(session, "editor", W, H, lane)
-                    expect(wf.resolved_backend).to_equal(lane)
-                    expect(engine2d_readback_pixels_are_callers(wf.resolved_backend)).to_equal(true)
-                    mismatches = mismatches + gpu_perf_count_mismatches(wf.pixels, oracle.pixels)
-                    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.pixels)
-                    warm = warm + 1
-                val cap0 = heap_array_capacity_bytes()
+                var cap0: i64 = 0
                 var n: i64 = 0
-                while n < STEADY_FRAMES:
+                # Two warm-up frames, then the measured ones.
+                while n < STEADY_FRAMES + 2:
+                    if n == 2:
+                        cap0 = heap_array_capacity_bytes()
                     val got = ide_render_gui_frame(session, "editor", W, H, lane)
+                    expect(got.resolved_backend).to_equal(lane)
+                    val owned = engine2d_readback_pixels_are_callers(got.resolved_backend)
+                    expect(owned).to_equal(true)
                     mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle.pixels)
-                    unsafe(capabilities: [ffi]): heap_release_sole_u32_array(got.pixels)
+                    if owned:
+                        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(got.pixels)
                     n = n + 1
                 val kb_per_frame = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
                 print "[ide-one-shot] {lane} size={W}x{H} jit={is_jit} frames={STEADY_FRAMES} cap_kb_per_frame={kb_per_frame} max_kb={MAX_KB_PER_FRAME} mismatches={mismatches}"
