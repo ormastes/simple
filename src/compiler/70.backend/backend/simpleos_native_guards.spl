@@ -20,7 +20,7 @@ use std.nogc_sync_mut.io_runtime.{env_get, file_exists, file_read, file_read_byt
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use compiler.backend.linker.elf_inspect.{elf_parse_header, elf_read_u16_le, elf_read_u32_le, elf_read_u64_le, ELF32_SHDR_SIZE, ELF64_SHDR_SIZE, SHT_SYMTAB, SHT_STRTAB, ElfSectionHeader}
 use compiler.backend.linker.elf_parser.{elf_parse_string_table, elf_strtab_get, SHN_UNDEF, STB_WEAK, STT_SECTION, ELF32_SYM_SIZE, ELF64_SYM_SIZE}
-use compiler.backend.linker.coff.coff_object.{coff_parse_object}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only, COFF_STORAGE_CLASS_EXTERNAL}
 use compiler.backend.simpleos_native_symbols.{simpleos_rt_symbol_is_optional_backend, simpleos_undefined_rt_symbols, simpleos_undefined_simple_module_symbols, simpleos_defined_symbols_any_binding}
 use compiler.backend.simpleos_native_trivial_body.{simpleos_trivial_body_rt_symbols}
 fn simpleos_entry_key(output: text) -> text:
@@ -313,6 +313,8 @@ pub fn simpleos_elf_weak_empty_names_v1(obj_path: text) -> [text]?:
     None
 
 fn _coff_scan_symtab_names_v1(obj_path: text) -> (bool, [text]):
+    if obj_path == "" or not file_exists(obj_path):
+        return (false, [])
     val bytes_res = file_read_bytes_result(obj_path)
     val data = match bytes_res:
         case Ok(v): v
@@ -321,14 +323,14 @@ fn _coff_scan_symtab_names_v1(obj_path: text) -> (bool, [text]):
         return (false, [])
     if data[0] == 0x7F and data[1] == 0x45 and data[2] == 0x4C and data[3] == 0x46:
         return (false, [])
-    val parsed = coff_parse_object(data)
-    match parsed:
+    match coff_scan_symbols_only(data):
         case Err(_): (false, [])
-        case Ok(obj):
+        case Ok(syms):
             var seen: {text: bool} = {}
             var names: [text] = []
-            for sym in obj.symbols:
-                if sym.is_external() and sym.is_defined():
+            for sym in syms:
+                if (sym.section_number > 0 and
+                        sym.storage_class == COFF_STORAGE_CLASS_EXTERNAL):
                     val name = sym.name
                     if name != "" and not seen.has(name):
                         seen[name] = true
@@ -395,6 +397,11 @@ pub fn simpleos_module_init_symbols_checked_v1(user_objects: [text]) -> Result<[
             if ok:
                 obj_names = elf_names
                 used_elf = true
+            else:
+                val (coff_ok, coff_names) = _coff_scan_symtab_names_v1(obj)
+                if coff_ok:
+                    obj_names = coff_names
+                    used_elf = true
         if not used_elf:
             val symbols = extract_symbols_nm_checked_v1(obj)?
             for symbol in symbols:

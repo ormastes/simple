@@ -1,10 +1,13 @@
 # Content-addressed runtime objects. Every cache failure is a miss; compilation
 # remains authoritative. Published object bytes are never handed to a mutator.
 use std.io_runtime.{file_copy, file_delete, file_hash_sha256_or_empty, dir_create_all}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace, file_atomic_write, file_size, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove}
 use std.nogc_sync_mut.io.disk_bound.{disk_bound_mark_used}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
 
 pub fn runtime_object_cache_digest_valid_v1(value: text) -> bool:
     if value.len() != 64:
@@ -32,21 +35,30 @@ pub fn runtime_object_cache_material_v1(compiler_digest: text, toolchain_digest:
         parts.push("{option.len()}:" + option)
     Ok(parts.join(""))
 
+var _rt_cache_root_verified_v1: Dict<text, bool> = {}
+
 fn runtime_object_cache_root_v1(root: text) -> bool:
     if root.len() <= 0:
         return false
+    if _rt_cache_root_verified_v1.contains_key(root) and dir_is_real_no_follow(root) and dir_is_real_no_follow(root + "/objects") and dir_is_real_no_follow(root + "/keys"):
+        return true
     if not dir_create_all(root) or not dir_is_real_no_follow(root):
         return false
     for leaf in ["objects", "keys"]:
         val path = root + "/" + leaf
         if not dir_create_all(path) or not dir_is_real_no_follow(path):
             return false
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _rt_cache_root_verified_v1[root] = true
     true
 
 pub fn runtime_object_cache_key_v1(root: text, material: text) -> Result<text, text>:
-    """Hash framed metadata through the bounded file-digest owner."""
+    """Hash framed metadata in memory via native SHA-256, falling back to bounded file digest."""
     if material.len() <= 0 or not runtime_object_cache_root_v1(root):
         return Err("runtime object cache metadata root is unavailable")
+    val fast_digest = sha256_text(material)
+    if runtime_object_cache_digest_valid_v1(fast_digest):
+        return Ok(fast_digest)
     val stage = secure_temp_dir(root, "runtime-key-")?
     val path = stage + "/material"
     var digest = ""

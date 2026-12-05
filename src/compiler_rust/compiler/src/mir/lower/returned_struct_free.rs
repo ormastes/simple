@@ -163,10 +163,21 @@ pub(super) fn array_literal_dup_place(elems: &[HirExpr], i: usize) -> bool {
 /// the struct element type) is a block the array alone holds. A struct
 /// literal and a fresh-struct call create one; a value struct place is
 /// snapshotted by `lower_array_expr` only when the literal repeats it.
-fn array_element_owned(elems: &[HirExpr], i: usize, elem_ty: TypeId, fresh_structs: &HashMap<String, TypeId>) -> bool {
+fn array_element_owned(
+    elems: &[HirExpr],
+    i: usize,
+    elem_ty: TypeId,
+    fresh_structs: &HashMap<String, TypeId>,
+    moved_params: &HashSet<*const HirExpr>,
+) -> bool {
     let el = &elems[i];
     if el.ty != elem_ty {
         return false;
+    }
+    // A by-value param whose private entry copy the literal MOVES in
+    // (`array_literal_param_moves`) is owned even when mentioned once.
+    if moved_params.contains(&(el as *const HirExpr)) {
+        return true;
     }
     match &el.kind {
         HirExprKind::StructInit { ty, .. } => *ty == elem_ty,
@@ -187,6 +198,7 @@ pub(crate) fn compute_fresh_array_returns(
     excluded: &dyn Fn(&str) -> bool,
     array_elem: ArrayElemInfo<'_>,
     fresh_structs: &HashMap<String, TypeId>,
+    keeps_entry_copy: &dyn Fn(&HirFunction, usize) -> bool,
 ) -> HashMap<String, TypeId> {
     let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
     for func in functions {
@@ -208,11 +220,12 @@ pub(crate) fn compute_fresh_array_returns(
             let Some(leaves) = return_leaves(&def.body) else {
                 continue 'names;
             };
+            let moved_params = array_literal_param_moves(def, &|i| keeps_entry_copy(def, i));
             let all_owned_literals = leaves.iter().all(|leaf| match &leaf.kind {
                 HirExprKind::Array(elems) => {
                     !elems.is_empty()
                         && array_elem(leaf.ty).map(|(e, _)| e) == Some(elem_ty)
-                        && (0..elems.len()).all(|i| array_element_owned(elems, i, elem_ty, fresh_structs))
+                        && (0..elems.len()).all(|i| array_element_owned(elems, i, elem_ty, fresh_structs, &moved_params))
                 }
                 _ => false,
             });
@@ -1091,7 +1104,7 @@ pub(crate) fn compute_struct_return_releases(
                             Some(true)
                         }
                         (HirExprKind::Array(elems), Some((le, value))) if !elems.is_empty() && array_elem(v.ty).map(|x| x.0) == Some(le) => {
-                            Some(value && (0..elems.len()).all(|i| array_element_owned(elems, i, le, fresh)))
+                            Some(value && (0..elems.len()).all(|i| array_element_owned(elems, i, le, fresh, &HashSet::new())))
                         }
                         _ => None,
                     };

@@ -567,6 +567,12 @@ class VulkanBackend:
     embed_scratch_w: i32 = 0
     embed_scratch_h: i32 = 0
     image_descriptor_pool: [i64] # warm frame-reusable image-composite descriptors
+    # Device-shadow coverage profiles (`_draw_shadow_rect_device`), keyed on
+    # the step and sample span relative to the region origin plus the blur
+    # radius, so a retained engine redrawing the same shadows skips the
+    # interpreted box-blur profile build (todo 800). Bounded FIFO.
+    shadow_profile_keys: [text]
+    shadow_profile_words: [[u32]]
     # Host-side coverage atlas for the built-in face, memoised on the SAME
     # identity the device-side generation cache keys on (scale + glyph height).
     font_atlas_cpu_scale: i64
@@ -760,6 +766,8 @@ class VulkanBackend:
             pending_font_params: [],
             pending_font_glyph_count: 0,
             image_descriptor_pool: [],
+            shadow_profile_keys: [],
+            shadow_profile_words: [],
             font_atlas_cpu_scale: -1,
             font_atlas_cpu_glyph_height: -1,
             font_atlas_cpu_pixels: [],
@@ -810,6 +818,14 @@ fn _vulkan_submission_is_proven(backend: VulkanBackend) -> bool:
     backend.observed_device_fence_count >= backend.observed_device_submit_count
 
 val VK_IMAGE_INLINE_KEY_MAX_PIXELS: i64 = 64
+# Entries kept by `VulkanBackend._shadow_profile_words` (todo 800).
+val VK_SHADOW_PROFILE_MEMO_CAPACITY: i64 = 16
+# Device-shadow profiles actually built (memo misses), process-wide, so a spec
+# can pin "no rebuild on a repeated frame" by count instead of wall time.
+var _vk_shadow_profile_builds: i64 = 0
+
+fn vulkan_shadow_profile_builds() -> i64:
+    _vk_shadow_profile_builds
 
 fn inline_image_key(pixels: [u32], pixel_count: i64, w: i32, h: i32,
                     opacity_milli: i32, composite_mode: i32) -> i64:
@@ -3604,6 +3620,39 @@ impl RenderBackend for VulkanBackend:
         if self._prepare_host_fallback_op("blur-host-readback", "glass-device-unavailable", true):
             emu_draw_blur_rect(self, x, y, w, h, radius)
 
+    me _shadow_profile_words(step_x: i32, w: i32, mw: i32, step_y: i32, h: i32,
+                             mh: i32, blur_r: i32) -> [u32]:
+        """The `mw` column then `mh` row coverage words of a device shadow
+        whose step starts `step_x`/`step_y` px from the sampled span.
+
+        `engine2d_blur_step_profile` reads its step only relative to the span
+        start, so these words are a pure function of the seven arguments and
+        are memoised on them (16 entries, oldest dropped first)."""
+        val key = "{step_x},{w},{mw},{step_y},{h},{mh},{blur_r}"
+        var k: i64 = 0
+        while k < self.shadow_profile_keys.len().to_i64():
+            if self.shadow_profile_keys[k] == key:
+                return self.shadow_profile_words[k]
+            k = k + 1
+        _vk_shadow_profile_builds = _vk_shadow_profile_builds + 1
+        val prof_x = engine2d_blur_step_profile(step_x, step_x + w, 0, mw, blur_r * 500)
+        val prof_y = engine2d_blur_step_profile(step_y, step_y + h, 0, mh, blur_r * 500)
+        var profs: [u32] = [0u32; mw + mh]
+        var pi = 0
+        while pi < mw:  # cpu-lane-loop-ok: 1-D profile, one iteration per column
+            profs[pi] = prof_x[pi] as u32
+            pi = pi + 1
+        var qi = 0
+        while qi < mh:  # cpu-lane-loop-ok: 1-D profile, one iteration per row
+            profs[mw + qi] = prof_y[qi] as u32
+            qi = qi + 1
+        if self.shadow_profile_keys.len() >= VK_SHADOW_PROFILE_MEMO_CAPACITY:
+            self.shadow_profile_keys.remove(0)
+            self.shadow_profile_words.remove(0)
+        self.shadow_profile_keys.push(key)
+        self.shadow_profile_words.push(profs)
+        profs
+
     me _draw_shadow_rect_device(x: i32, y: i32, w: i32, h: i32, offset_x: i32,
                                 offset_y: i32, blur_r: i32, color: u32) -> bool:
         """GPU-resident box shadow: one recorded dispatch, no readback.
@@ -3691,18 +3740,10 @@ impl RenderBackend for VulkanBackend:
             return false
 
         # The SAME profile builder the host twin uses, so the coverage field is
-        # identical by construction rather than by re-derivation.
-        val prof_x = engine2d_blur_step_profile(sx, sx + w, mx, mx + mw, blur_r * 500)
-        val prof_y = engine2d_blur_step_profile(sy, sy + h, my, my + mh, blur_r * 500)
-        var profs: [u32] = [0u32; mw + mh]
-        var pi = 0
-        while pi < mw:  # cpu-lane-loop-ok: 1-D profile, one iteration per column
-            profs[pi] = prof_x[pi] as u32
-            pi = pi + 1
-        var qi = 0
-        while qi < mh:  # cpu-lane-loop-ok: 1-D profile, one iteration per row
-            profs[mw + qi] = prof_y[qi] as u32
-            qi = qi + 1
+        # identical by construction rather than by re-derivation. A profile
+        # depends only on the step relative to the sampled span, so it is
+        # memoised on that (`shadow_profile_keys`).
+        val profs = self._shadow_profile_words(sx - mx, w, mw, sy - my, h, mh, blur_r)
         # Uploaded at the byte offset just past the pixel region. The kernel
         # reads these words and writes only [0, mw*mh), so the two regions are
         # disjoint and need no barrier.

@@ -1,0 +1,48 @@
+# Form-control labels at device scale 3 use a 26.6 size one step short of Chrome's
+
+- **Id:** ua_control_font_size_milli_3x_2026-12-05
+- **Severity:** P3. Every form-control label in the UA control font at DPR 3
+  is rasterised at 2559/64 px (39.984) where Chrome uses 2560/64 (40.0).
+  This leaves about 100 px over tolerance 8 on the repro page below. The
+  catalog gate runs 1x and 4x only, so nothing measures it.
+- **Status:** open. Text sizes are `font-size-milli` in
+  `simple_web_html_layout_renderer_paint_draw_ir.spl`. The device scaling is
+  `_dir_scale_style_prop` in `src/lib/common/ui/draw_ir_device_scale.spl`,
+  and the 26.6 key is `sfnt_font_cache_key_size_26_6`.
+- **Observed:** 2026-12-05, Rust seed `4782e31b6ea` (vulkan,cuda), branch
+  `work/render-lcd-dpr23-hint-20261205`, with the DPR 2/3 unhinted-LCD fix
+  applied.
+
+## Repro
+
+The page is the `button_frame_dpr2_dpr3` page: absolute `<button>Alpha</button>`,
+`<button>B</button>`, `<input type=submit value=Go>` and `<div>x</div>`. The
+Chrome reference is Chrome for Testing 159.0.8154.6, run with
+`--headless=new --disable-gpu --hide-scrollbars
+--disable-prefer-compositing-to-lcd-text --force-device-scale-factor=3`.
+Simple runs `web_render_page_ppm.spl` with `PAGE_DEVICE_SCALE=3`, cpu_simd.
+Px over tolerance 8:
+
+| label | Alpha | B | Go | `x` (16 px Times) |
+|-------|-------|---|----|-------------------|
+| 3x | 51 | 8 | 50 | 0 |
+| 3x, probe: device size 40.000 | 0 | 0 | 0 | 0 |
+
+## Cause
+
+The UA control font is 13.333333 px (40/3). Simple stores it as
+`font_size_milli` 13333 (`FORM_CONTROL_UA_FONT_SIZE_MILLI`). The device
+step multiplies the milli value by k, so 3x gives 39999. Its font-cache
+key is `trunc(f32(39.999) * 100)` = 3999, so the 26.6 size is 2559.
+
+With zoom-for-DSF, Chrome multiplies the float size instead:
+13.333333f x 3 = 40.0f. Its key is 4000 and its 26.6 size is 2560. At 2x
+and 4x the two routes agree (2666 -> 1706 and 5333 -> 3413), so only 3x
+shows the error.
+
+A remainder rule (milli % 1000 == 999 -> +1) is wrong. Chrome draws an
+authored `font-size:13.333px` button 303 px differently from the UA one at
+3x (both captured on one page), and the authored value also stores as 13333.
+The fix has to carry the exact UA size (40/3) to the device-scale step,
+for example a higher-precision size prop for the UA control font. It must
+not snap milli values.

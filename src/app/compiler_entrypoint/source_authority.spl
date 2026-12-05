@@ -104,6 +104,14 @@ fn _source_authority_cache_entry_consistent_v1(
     entry.inventory.generation == authority.inventory_generation and
         entry.rows.len() == authority.snapshot.inventory_count
 
+# The read cache is a process-lifetime global: rebinding it to an array built
+# inside a transient scope leaves it dangling once the scope frees that array
+# (Stage 2 SEGV in _source_authority_cache_entry_matches_v1, 2026-12-05).
+# Entries are only stored outside a scope, so in-scope reads stay valid; the
+# in-scope paths below only read, never reorder or drop.
+fn _source_authority_cache_mutable_v1() -> bool:
+    transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
+
 fn _source_authority_cache_lookup_v1(
     root: text, authority: CompilerSourceAuthorityV1
 ) -> _SourceAuthorityReadCacheEntryV1?:
@@ -118,6 +126,10 @@ fn _source_authority_cache_lookup_v1(
     if match_idx < 0:
         return None
     val matched = _source_authority_read_cache_v1[match_idx]
+    if not _source_authority_cache_mutable_v1():
+        if _source_authority_cache_entry_consistent_v1(matched, authority):
+            return Some(matched)
+        return None
     var updated: [_SourceAuthorityReadCacheEntryV1] = []
     idx = 0
     while idx < _source_authority_read_cache_v1.len():
@@ -135,6 +147,8 @@ fn _source_authority_cache_lookup_v1(
 fn _source_authority_cache_invalidate_stale_v1(
     root: text, authority: CompilerSourceAuthorityV1
 ):
+    if not _source_authority_cache_mutable_v1():
+        return
     var retained: [_SourceAuthorityReadCacheEntryV1] = []
     for entry in _source_authority_read_cache_v1:
         val stale_for_snapshot = entry.root == root and

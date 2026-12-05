@@ -1727,6 +1727,10 @@ class SfntLcdOutline:
     slo_advance: i64
     # Exact-area mask instead of the Skia AAA port (see _lcd_area_outline_raster).
     slo_area: bool
+    # The unhinted LCD outline (`sfnt_lcd_glyph_outline_unhinted`): the LCD
+    # mask takes FreeType's 26.6 points (FT_MulFix by slo_ft_scale), as the
+    # gray raster does, before Skia's 4x horizontal scale.
+    slo_ft26: bool
     # Identity of the outline (font, glyph, size): the phase-0 mask memo key.
     slo_key: text
 
@@ -1757,7 +1761,22 @@ pub fn sfnt_gray_glyph_outline(blob: [u8], selector_kind: i64, selector_value: i
 pub fn sfnt_gray_glyph_outline_baseline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
     _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, true)
 
-fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool, anchor_all: bool) -> Option<SfntLcdOutline>:
+# The LCD outline Chrome 159 draws above device scale 1. gfx
+# (`font_render_params_linux.cc`) turns subpixel positioning on there and
+# hinting off, so FreeType hands Skia the UNHINTED outline: the 26.6 size on
+# both axes, points FT_MulFix-scaled to 1/64 px, framed on the baseline.
+# That is `sfnt_gray_glyph_outline_baseline`'s outline; `slo_ft26` makes the
+# LCD mask take its 26.6 points, and `|u` keeps its mask memo apart.
+# Measured (button labels, 13.33 px Arial at 2x, 16 px Times `x` at 2x and
+# 3x, 10/12 px Arial at 2x and 4x): 0 px over 8 against Chrome, where the
+# light-hinted outline was 80-1,300 px off.
+# reason: SFNT selector/size scalars are the font-table domain; consumed by
+# text_layout/font_renderer.spl.
+# @allow(primitive_api)
+pub fn sfnt_lcd_glyph_outline_unhinted(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64) -> Option<SfntLcdOutline>:
+    _glyph_outline(blob, selector_kind, selector_value, size_px, x_milli, true, true, true)
+
+fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: i64, x_milli: i64, gray: bool, anchor_all: bool, lcd_ft26: bool = false) -> Option<SfntLcdOutline>:
     if size_px <= 0 or size_px > SFNT_RASTER_MAX_SIZE_PX:
         return None
     if x_milli < 0 or x_milli > SFNT_RASTER_MAX_SIZE_PX * 1000:
@@ -1847,7 +1866,8 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         slo_left: bounds.left, slo_right: bounds.right,
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
-        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}" + (if anchor_all: "|a" else: "")))
+        slo_ft26: lcd_ft26,
+        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}" + (if anchor_all: "|a" else: "") + (if lcd_ft26: "|u" else: "")))
 
 # --- Skia analytic AA LCD mask (SkScan_AAAPath) ---------------------------------
 # Chrome 159 renders an LCD glyph (SkScalerContext::GenerateImageFromPath) by
@@ -3679,15 +3699,17 @@ fn _ft_half(s: i64) -> i64:
 # SkScalerContext (`((v as f32) as f64)` rounds to f32; 4x is exact in f32, so
 # it is not rounded separately). `rec` non-empty: the non-convex SafeRLE walk
 # records its trapezoid rows there (rec[0] stays -1 on every other route).
+# `ft26`: an unhinted LCD outline (`slo_ft26`) takes FreeType's 26.6 points
+# (scale = slo_ft_scale), the gray route's, and only then the 4x in x.
 # Returns the blitter state; the mask is o[o[7] + y * (aw + 32) + x].
-fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, top: f64, aw: i64, h: i64, per_px: i64, rec: [i64]) -> [i64]:
+fn _lcd_aaa_mask(commands: [SfntGlyfCommand], scale: f64, phase: f64, x0: i64, top: f64, aw: i64, h: i64, per_px: i64, rec: [i64], ft26: bool = false) -> [i64]:
     val cx = if per_px == 4: ((0 - (x0 + 1)) * 4) as f64 else: (0 - x0) as f64
     val sx = per_px as f64
     var pv: [i64] = []
     var px: [f64] = []
     var py: [f64] = []
     var moves = 0
-    val dp = _aaa_device_points(commands, scale, per_px)
+    val dp = _aaa_device_points(commands, scale, if ft26: 1 else: per_px)
     var ci = -1
     for command in commands:
         ci = ci + 1
@@ -4170,7 +4192,8 @@ fn _lcd_aaa_phase0(outline: SfntLcdOutline) -> [i64]:
     if val Some(hit) = _lcd_aaa_memo.get(key):
         return hit
     val frame = sfnt_lcd_outline_frame(outline, 0)
-    var mask = _lcd_aaa_mask(outline.slo_commands, outline.slo_scale, 0.0, frame[2], 0.0 - outline.slo_raster_top, frame[0] * 4 - 8, frame[1], 4, [])
+    val scale = if outline.slo_ft26: outline.slo_ft_scale else: outline.slo_scale
+    var mask = _lcd_aaa_mask(outline.slo_commands, scale, 0.0, frame[2], 0.0 - outline.slo_raster_top, frame[0] * 4 - 8, frame[1], 4, [], outline.slo_ft26)
     mask.push(frame[2])
     if _lcd_aaa_memo.len() >= 1024: _lcd_aaa_memo = {}
     _lcd_aaa_memo[key] = mask

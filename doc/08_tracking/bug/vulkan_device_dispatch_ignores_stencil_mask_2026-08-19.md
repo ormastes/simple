@@ -186,8 +186,8 @@ Status unchanged: fix-implemented-verification-pending.
 
 Owner accepted the blend-path result for REQ-LIB-GPU-VKMASK-026: a translucent
 fill through a stencil mask goes SRC_OVER via `draw_image_blend` /
-`blend_solid`, not the image-copy result. Re-run on the carbon seed showed the
+`blend` (image rule, `_blend_premul_over`), not the image-copy result. Re-run on the carbon seed showed the
 real overlap pixel is `0xC0112134`; the `0xC0112234` in the 2026-12-04 note
 above was a mis-transcription (G byte 0x22 is wrong). Hand check,
-color.spl:80-83 (dst alpha 128): oa=192; G=34 -> p=25 -> 33=0x21; B=51 ->
+src/lib/gc_async_mut/gpu/engine2d/color.spl:80-83 (dst alpha 128): oa=192; G=34 -> p=25 -> 33=0x21; B=51 ->
 52=0x34; R=17. Oracle is now `0xC0112134`, reason `image-blend-host-fallback`.

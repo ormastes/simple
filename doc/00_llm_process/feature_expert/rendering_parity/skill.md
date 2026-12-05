@@ -258,6 +258,43 @@ separators or `..` and equal comparisons are rejected without publishing.
   where ftgrays gives 0x2c. Moving the two FreeType points down 1/64 px in
   the probe gave Simple's mask cell for cell, which proved the AAA port
   exact before any edit.
+- Page LCD text above DSF 1 is UNHINTED (2026-12-05). The rule is the same
+  as canvas `text_light_hint`, but page text had no switch. Every LCD glyph
+  (48 device px or less) was light-hinted at every scale. Glyphs above 48 px
+  were already gray and unhinted, which is why the 4x catalog stayed at 0.
+  The fix: `draw_ir_composition_at_device_scale` tags each text command
+  `text-hinting: none`. Draw IR then calls `Engine2D.set_lcd_hinting`,
+  which forwards to `FontRenderer.set_lcd_hinting` and from there to
+  `sfnt_lcd_glyph_outline_unhinted`.
+  That outline has three parts, and all three are needed:
+  - the 26.6 size on both axes (the gray `gray_frac` route);
+  - a baseline-anchored frame;
+  - points through FT_MulFix (`slo_ft26`) before the 4x horizontal scale.
+
+  Unhinting alone made things worse (3x Alpha 515 -> 567). Without the
+  26.6 points, 2x was still 17 px off.
+  Shared glyph caches key the mode as `|u` (`_lcd_hint_tag`), and
+  `font_renderer_lcd_hinting_mode_spec` fails without it. Results, px over
+  tolerance 8, with the button_frame_dpr2_dpr3 page and seed 4782e31b6ea:
+  2x 622 -> 0; 3x 898 -> 109; 1x stays 0. For 10/12 px Arial,
+  2x went 506/592 -> 0 and 4x 1285/1088 -> 0
+  (lcd_text_unhinted_above_dsf1_chrome159_spec).
+  The 3x remainder is the size, not the raster.
+  The UA control font is 13333 milli x 3 = 39.999 px, so its 26.6 size is
+  2559, while Chrome's float 40.0 gives 2560. Forcing 40.000 takes 3x to 0.
+  An authored `13.333px` really is 39.999 in Chrome, though (303 px
+  different from the UA label). So only an exact UA size can fix this, never
+  a remainder snap (`ua_control_font_size_milli_3x_2026-12-05.md`).
+  Trap: a 26.6 size key mismatch shows as ONE missing partial top row on
+  some glyphs (`p` stem top), not as a shift.
+  Not covered yet:
+  - The gradient-text lane, which still takes the hinted outline at 48 px
+    or less for every k (`paint_gradients_text.spl`, `sfnt_lcd_glyph_outline`).
+  - 11 px serif at 2x and 4x, still 388 and 932 px off. The best whole-px
+    shift is 0, and the error clusters on a few glyphs over full rows. That
+    looks like a per-glyph pen phase difference, not a raster one.
+  - android and iOS hosts, which get the tag too. They draw through GPU
+    font kernels, where LCD (and so the hinting mode) is inactive.
 - A `<select>` label is CLIPPED (2026-12-05), not an LCD raster bug. The
   last 1x catalog pixel (forms-media (111, 247), blue 0xe0 vs Chrome 0xef)
   was the `A` foot's LCD fringe one px left of the menulist inner content
