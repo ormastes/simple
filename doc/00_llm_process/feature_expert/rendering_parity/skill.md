@@ -878,6 +878,51 @@ separators or `..` and equal comparisons are rejected without publishing.
   does not hold for spaced values). (5) `justify-self` item's second line
   at 4x 1040 px. (6) `Wi Alpha` 4x and the viewport-fixed submit: not
   looked at again.
+- Shrink-to-fit line of several inline runs, and a fractional-width input
+  (2026-12-05, shrink_fit_inline_runs_and_fractional_input_chrome159_spec,
+  red 0/4 -> 4/4). (a) `Under gypsy <span>strike</span>` in an absolute
+  `width:auto` block wrapped `strike` at 15 / 14.666666 / 14.5 / 14.25 px.
+  Not kerning and not the glyph advances: the max-content walk
+  (`flex_item_max_content_width`) adds each run's whole-px rounding and,
+  for a space before an inline element, `style_space_advance` of the
+  PARENT (a flat half cell: 2 px at 15px Arial for the face's 4.167, 5 at
+  16px for 4.445), so the box was 122 px for Chrome's 124.21875.
+  `absolute_outer_width` now takes `inline_line_exact_milli` (exact run
+  widths + the pen's own edge spaces, one LayoutUnit ceil) for such a line
+  and `absolute_width_frac_milli` carries its fraction; a sole text run,
+  a button and flex / grid / table boxes keep their arms. The inline loop
+  also keeps a mid-line run that fits at its exact pen (`run_fits_exact`):
+  `Yo <span>frac</span>` at `left:30.4px` is pen 22 + 25 in a 46 px box in
+  whole px, 21.25 + 24.6 in 46.16 exactly. Probe px (1x / 4x): 4 sizes page
+  2022 -> 0 / 18391 -> 1398, ten-variant page 14704 -> 4110 / 223289 -> 33996.
+  (b) A text-field `<input>` (no `type`, or `type=text`) with an authored
+  fractional width paints round(left + its exact border box):
+  `width:100.5px` is 109 px at a whole-px left (was 108), `100.25px` 108.
+  Form controls were left out of the authored fractional-width
+  `box_device_extra_w_record` and the control paint read it at k > 1 only
+  (`input_fractional_width_text_field` scopes both). A right- or
+  centre-aligned value of any text input now uses the exact content box
+  (`width_milli`) instead of skipping. Measured against base, per band:
+  block, inline after text (two leads), absolute at left 20.3 / 20.7 and a
+  centred 60.5 px input are 0 px at 1x and 4x (base 40 / 40 / 40 / 40 / 0 /
+  263 at 1x, 324 x 3 / 2 / 0 / 2436 at 4x); `type=email` right-aligned
+  251 -> 42 (1x), 1783 -> 324 (4x), its box still 1 px short.
+  The catalog does not exercise either rule: all 8 pages render
+  byte-identical to base at 1x and 4x.
+  Open, measured, not fixed: the spec pins 1x only; at 4x the four-size
+  page keeps 1398 px (glyph residue of the fractional sizes). The walk's
+  flat parent space and per-run rounding still size flex / grid / table
+  items and plain inline elements (`intrinsic_text_width`):
+  `ab <b>ef <i>gh</i></b>` wraps `gh` even in a 200 px block (334 px; the
+  `<b>` box is 33 px for 34.2) and, shrink-to-fit, its box is now the right
+  width but still two lines (1099 -> 1134 px), and 16px
+  `aaa <span>bbb</span>` items are +1 px. A shrink-to-fit line with
+  `letter-spacing` or `word-spacing` still wraps (unchanged). A
+  right-anchored shrink-to-fit box with a fractional `right` paints its
+  left edge 1 px late (sole run too: 231..280 for Chrome's 230..279). A
+  block input at `margin-left:10.5px` keeps the old width and its value
+  sits 1 px right (217 px). `ab<span> cd</span> ef` text is ~1 px off
+  (315 px, base 321).
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
