@@ -8,6 +8,9 @@
 # NvfsDriver type name used by mount-table callers.
 
 use std.db.dbfs_driver.dbfs_driver.{DbFsDriver}
+use std.db.dbfs_driver.stream_ingest.{
+    DbfsStreamIngestLease, DBFS_STREAM_INGEST_CAPACITY, DBFS_STREAM_INGEST_MAX_CHUNK_BYTES
+}
 use std.fs_driver.error.{FsError}
 use std.fs_driver.types.{FileHandle, DirHandle, Inode, Path, OpenFlags, MountOptions, FsStatfs, FileStat, DirEntry, StatInfo, ExecuteFileObservationV1}
 use std.fs_driver.block_device.{BlockDevice}
@@ -19,6 +22,34 @@ use std.storage.nvme_feature_policy.{samsung_mzql2960hcjr_sysfs_facts, nvme_poli
 
 val _NVFS_MAX_POSITIONED_OFFSET: i64 = 9223372036854775807
 val _NVFS_MAX_BOUNDED_PREAD_BYTES: i64 = 65536
+
+val NVFS_STREAM_INGEST_PROVIDER_V1: text = "nvfs-dbfs-backed-v1"
+val NVFS_STREAM_INGEST_CAPACITY: i32 = DBFS_STREAM_INGEST_CAPACITY
+val NVFS_STREAM_INGEST_MAX_CHUNK_BYTES: i64 = DBFS_STREAM_INGEST_MAX_CHUNK_BYTES
+
+# Opaque lease for one bounded streaming ingest session owned by DBFS.
+struct NvfsStreamIngestLeaseV1:
+    _dbfs_lease: DbfsStreamIngestLease
+
+# Verified publication evidence reported after an atomic finish.
+struct NvfsStreamIngestEvidenceV1:
+    _provider: text
+    _size: i64
+    _bytes_written: i64
+    _stored_sha256: text
+
+impl NvfsStreamIngestEvidenceV1:
+    fn provider_id() -> text:
+        self._provider
+
+    fn size() -> i64:
+        self._size
+
+    fn bytes_written() -> i64:
+        self._bytes_written
+
+    fn stored_sha256() -> text:
+        self._stored_sha256
 
 struct NvfsDriver:
     name: text
@@ -262,7 +293,36 @@ impl NvfsDriver:
     fn capabilities() -> FsCapabilitySet:
         self.inner.capabilities()
 
+    fn stream_ingest_begin_v1(
+        target: text, expected_size: i64
+    ) -> Result<NvfsStreamIngestLeaseV1, FsError>:
+        """Open a bounded staged ingest; the target stays invisible until finish."""
+        val lease = self.inner.stream_ingest_begin(target, expected_size)?
+        Ok(NvfsStreamIngestLeaseV1(_dbfs_lease: lease))
+
+    fn stream_ingest_append_v1(
+        lease: NvfsStreamIngestLeaseV1, offset: i64, bytes: [u8]
+    ) -> Result<i64, FsError>:
+        """Append one strictly sequential chunk of at most 64 KiB."""
+        self.inner.stream_ingest_append(lease._dbfs_lease, offset, bytes)
+
+    fn stream_ingest_finish_v1(
+        lease: NvfsStreamIngestLeaseV1, expected_sha256: text
+    ) -> Result<NvfsStreamIngestEvidenceV1, FsError>:
+        """Verify exact size and SHA-256, then publish atomically."""
+        val receipt = self.inner.stream_ingest_finish(lease._dbfs_lease, expected_sha256)?
+        Ok(NvfsStreamIngestEvidenceV1(
+            _provider: NVFS_STREAM_INGEST_PROVIDER_V1,
+            _size: receipt.object_size,
+            _bytes_written: receipt.written,
+            _stored_sha256: receipt.sha256))
+
+    fn stream_ingest_abort_v1(lease: NvfsStreamIngestLeaseV1) -> Result<bool, FsError>:
+        """Discard the staged bytes; nothing is published."""
+        self.inner.stream_ingest_abort(lease._dbfs_lease)
+
 fn _nvfs_positioned_range_valid(offset: i64, length: i64) -> bool:
     offset >= 0 and length >= 0 and offset <= _NVFS_MAX_POSITIONED_OFFSET - length
 
-export NvfsDriver
+export NvfsDriver, NvfsStreamIngestLeaseV1, NvfsStreamIngestEvidenceV1
+export NVFS_STREAM_INGEST_PROVIDER_V1, NVFS_STREAM_INGEST_CAPACITY, NVFS_STREAM_INGEST_MAX_CHUNK_BYTES
