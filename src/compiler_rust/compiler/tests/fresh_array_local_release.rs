@@ -668,6 +668,94 @@ fn inf_to_field(mut h: Holder, n: i64) -> i64:
     r.push(make(n))
     h.items = r
     n
+
+# ---- primitive arrays built by push --------------------------------------------------------
+
+fn pp_ints(n: i64) -> i64:
+    var r: [i64] = []
+    var i = 0
+    while i < n:
+        r.push(i)
+        i = i + 1
+    r.len() + r[0]
+
+fn pp_floats(n: i64) -> f64:
+    var r: [f64] = []
+    var i = 0
+    while i < n:
+        r.push(1.5)
+        i = i + 1
+    r[0]
+
+fn pp_bools(n: i64) -> i64:
+    var r: [bool] = []
+    r.push(true)
+    r.push(n > 0)
+    r.len()
+
+fn pp_build_ints(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    r.push(n + 1)
+    r
+
+fn pp_build_floats() -> [f64]:
+    var r: [f64] = []
+    r.push(1.0)
+    r
+
+fn drop_pp_build_ints(n: i64) -> i64:
+    val r = pp_build_ints(n)
+    r.len()
+
+fn drop_pp_build_floats() -> i64:
+    val r = pp_build_floats()
+    r.len()
+
+fn pp_returned(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    r
+
+fn pp_stored(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    KEEP_INTS.push(r)
+    n
+
+fn pp_passed(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    sum_ints(r)
+
+fn pp_captured(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    val f = \: r.len()
+    f()
+
+fn pp_reassigned(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    r = [n]
+    r.len()
+
+fn pp_self_push(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    r.push(r[0])
+    r.len()
+
+fn pp_build_stored(n: i64) -> i64:
+    val r = pp_build_ints(n)
+    KEEP_INTS.push(r)
+    n
+
+fn pp_build_returned_alias(n: i64) -> [i64]:
+    var r: [i64] = []
+    r.push(n)
+    KEEP_INTS.push(r)
+    r
 "#;
 
 fn counts_in(func_name: &str) -> (usize, usize) {
@@ -957,4 +1045,39 @@ fn inferred_pushed_array_that_escapes_is_kept() {
         assert_eq!(counts_in(name), (0, 0), "{name}");
     }
     assert_eq!(counts3_in("build_inf").0, 0);
+}
+
+// ---- primitive arrays built by push --------------------------------------------------------
+
+#[test]
+fn primitive_array_built_by_push_is_freed_buffer_only() {
+    for name in ["pp_ints", "pp_floats", "pp_bools"] {
+        assert_eq!(counts_in(name), (1, 0), "{name}");
+    }
+}
+
+#[test]
+fn pushing_primitive_callee_is_fresh_and_its_callers_free_the_buffer() {
+    for name in ["drop_pp_build_ints", "drop_pp_build_floats"] {
+        assert_eq!(counts_in(name), (1, 0), "{name}");
+    }
+    // the callee frees nothing for the array it returns
+    assert_eq!(counts3_in("pp_build_ints").0, 0);
+    assert_eq!(counts3_in("pp_build_floats").0, 0);
+}
+
+#[test]
+fn pushed_primitive_array_that_escapes_is_kept() {
+    for name in [
+        "pp_returned",
+        "pp_stored",
+        "pp_passed",
+        "pp_captured",
+        "pp_reassigned",
+        "pp_self_push",
+        "pp_build_stored",
+        "pp_build_returned_alias",
+    ] {
+        assert_eq!(counts_in(name), (0, 0), "{name}");
+    }
 }
