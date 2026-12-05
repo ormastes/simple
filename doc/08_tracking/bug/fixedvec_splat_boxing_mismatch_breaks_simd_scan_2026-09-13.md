@@ -1,6 +1,6 @@
 # `fixedvec_splat` lanes never compare equal to `fixedvec_from_array` lanes
 
-- **Status:** open (workaround landed in `src/lib/common/simd_scan.spl`)
+- **Status:** VERIFICATION-PENDING (2026-12-05) — seed `rt_native_eq` fixed (mixed boxed-UInt vs inline-int returned 0); C twin and `value_eq` already agreed. Workaround in `simd_scan.spl` left until native parity spec is green.
 - **Severity:** high — silently wrong results, no error, on a live HTTP path
 - **Found:** 2026-09-13
 - **Where:** `src/lib/*/simd/fixed.spl` (`fixedvec_splat`, `FixedVec.cmp_eq`)
