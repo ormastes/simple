@@ -79,3 +79,22 @@ awk -F'\t' 'NR>1 && $10=="source_signature_variants"{print $1}' out.symbols.tsv 
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 pre-existing debt, measured; owner: SFFI authority lane.
+
+## 2026-12-05 (sffi-inventory lane): VERIFICATION-PENDING
+
+Measured on `release/1.0.0` @ 758ac251509 (source-only scan): 410 variants (ceiling 399 unchanged).
+Not raised. Two causes were separated:
+
+1. Arch-gated alternatives were counted as divergent signatures: `@when(arch="x86")` / `@else`
+   arms (e.g. `windows_process_owner_abi.spl`, 31 Win32 symbols with u32 vs i64 slots) are never
+   compiled together. The audit now records a `cfg_arm` column (15) and counts variants per target
+   (ungated + that arm), taking the max.
+2. Real divergent duplicates consolidated to the runtime ABI: `rt_exec` (test perf fixtures i64 -> i32,
+   runtime returns i32), `rt_array_bytes_basis_ptr` (fixture Any -> [u8]), `async_yield` (`-> ()` -> unit).
+
+Fail-closed changes: the ratchet now runs on every invocation (it was skipped when no symbols file
+was written), non-numeric ceilings exit 2 (they used to compare as false = PASS), and an empty
+ledger exits 2.
+
+Remaining real divergences (need runtime/caller work, not done): `rt_serial_read` (i32 vs i64 caller),
+`rt_random_getstate/setstate`, `rt_utf8_validate` ([i64] vs [u8]), `rt_mem_*_u8`, `native_*` host shims.

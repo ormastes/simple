@@ -58,6 +58,11 @@ trap 'rm -rf "$work"' EXIT INT TERM
 if [ "$requested_out" = "/dev/stdout" ]; then
     out="$work/sffi-contract-inventory.tsv"
 fi
+# The ratchet below must run on EVERY invocation. Without a symbols file the
+# check used to be skipped silently (default stdout mode), i.e. fail-open.
+if [ -z "$symbols_out" ]; then
+    symbols_out="$work/sffi-contract-inventory.symbols.tsv"
+fi
 
 # Optional cryptographic admission jobs. The inventory never trusts a saved
 # receipt: each row names the nine original inputs and is re-admitted into this
@@ -206,8 +211,15 @@ fi
 xargs -0 -r -n 200 perl -MDigest::SHA=sha256_hex -0ne '
     my $file = $ARGV;
     my @lines = split /\n/, $_, -1;
+    # cfg arm of the enclosing @when/@else region. Declarations in different
+    # arms are never compiled together, so they are one declaration per target
+    # and must not be counted as divergent signatures of one symbol.
+    my $arm = "none";
     for (my $i = 0; $i <= $#lines; $i++) {
         my $line = $lines[$i];
+        if ($line =~ /^\@when\s*\(/) { $arm = "when"; }
+        elsif ($line =~ /^\@else\s*:/) { $arm = "else"; }
+        elsif ($line =~ /^\@end\b/) { $arm = "none"; }
         next if $line =~ /^\s*#/;
         my $symbol = "";
         my $decl_start = $i;
@@ -292,7 +304,7 @@ xargs -0 -r -n 200 perl -MDigest::SHA=sha256_hex -0ne '
             : ($contract eq "missing" ? "unsafe_tag_and_contract_missing" : "unsafe_tag_missing");
         $file =~ s/^\Q$ENV{SFFI_ROOT}\E\/// if defined $ENV{SFFI_ROOT};
         print join("\t", $symbol, $provider, $signature_hash, $file, $decl_start + 1,
-                   $unsafe, $contract, $evidence, $state), "\n";
+                   $unsafe, $contract, $evidence, $state, $arm), "\n";
     }
 ' <"$work/files.bin" >"$work/contracts-unsorted.tsv"
 sort -u "$work/contracts-unsorted.tsv" >"$work/contracts.tsv"
@@ -335,12 +347,12 @@ awk -F '\t' 'BEGIN { OFS="\t" }
         callsites = backing_callsites[$1] ~ /^[0-9]+$/ ? backing_callsites[$1] : "unknown"
         first_file = backing_first_file[$1] != "" ? backing_first_file[$1] : "unknown"
         print $1, b, language, $2, $3, $4, $5, $6, $7, admission, $8, $9, \
-              callsites, first_file
+              callsites, first_file, $10
     }
 ' "$work/backing.tsv" "$work/admitted-symbols.tsv" "$work/contracts.tsv" >"$work/joined.tsv"
 
 {
-    printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file\n'
+    printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file\tcfg_arm\n'
     cat "$work/joined.tsv"
 } >"$out"
 
@@ -354,8 +366,14 @@ if [ -n "$symbols_out" ]; then
             signature_key=symbol SUBSEP $5
             if (!(signature_key in seen_signature)) {
                 seen_signature[signature_key]=1
-                signatures[symbol]++
+                sig_symbol[signature_key]=symbol
             }
+            # A signature is visible in a target when it is ungated or sits in
+            # that target arm; variants are counted per target, never across
+            # mutually exclusive @when/@else arms.
+            if ($15 == "when") in_when[signature_key]=1
+            else if ($15 == "else") in_else[signature_key]=1
+            else in_plain[signature_key]=1
             if ($8 == "missing") unsafe_missing[symbol]++
             if ($9 == "missing") contract_missing[symbol]++
             if ($10 == "reverified") admitted[symbol]++
@@ -363,6 +381,19 @@ if [ -n "$symbols_out" ]; then
             if ($11 == "claim_present_unverified") evidence_claim[symbol]++
         }
         END {
+            for (key in sig_symbol) {
+                symbol = sig_symbol[key]
+                if (key in in_plain) { plain_n[symbol]++; when_n[symbol]++; else_n[symbol]++ }
+                else {
+                    if (key in in_when) when_n[symbol]++
+                    if (key in in_else) else_n[symbol]++
+                }
+            }
+            for (symbol in declarations) {
+                signatures[symbol] = plain_n[symbol] + 0
+                if (when_n[symbol] + 0 > signatures[symbol]) signatures[symbol] = when_n[symbol] + 0
+                if (else_n[symbol] + 0 > signatures[symbol]) signatures[symbol] = else_n[symbol] + 0
+            }
             print "symbol", "backing", "provider_language", "declarations", \
                   "distinct_source_signatures", "unsafe_tag_missing", "contract_missing", \
                   "signed_admitted_declarations", "evidence_missing", "state"
@@ -504,6 +535,20 @@ if [ -n "$symbols_out" ]; then
     }' "$symbols_out" >&2
     max_source_signature_variants=${SFFI_MAX_SOURCE_SIGNATURE_VARIANTS:-399}
     max_migration_required=${SFFI_MAX_MIGRATION_REQUIRED:-3546}
+    # Fail closed: a non-numeric ceiling makes `[ -gt ]` error out, which an
+    # `if` treats as false, i.e. silently PASS.
+    test "$(awk 'END { print NR }' "$symbols_out")" -gt 1 || {
+        echo 'SFFI contract inventory: ERROR nothing was checked (no symbols in ledger)' >&2
+        exit 2
+    }
+    for _ceiling in "$max_source_signature_variants" "$max_migration_required"; do
+        case $_ceiling in
+            '' | *[!0-9]*)
+                echo "SFFI contract inventory: ERROR ceilings must be non-negative integers (got '$_ceiling')" >&2
+                exit 2
+                ;;
+        esac
+    done
     if [ "$source_signature_variants" -gt "$max_source_signature_variants" ] || [ "$migration_required" -gt "$max_migration_required" ]; then
         echo "SFFI contract inventory: FAIL source_variants=$source_signature_variants/$max_source_signature_variants migration=$migration_required/$max_migration_required" >&2
         exit 1
