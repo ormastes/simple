@@ -186,10 +186,12 @@ fn _coff_symbol_name(data: [u8], symbol_offset: i64, string_table: i64) -> Resul
     if string_offset < 0: return Err("truncated COFF long symbol name")
     _coff_string(data, string_table, string_offset)
 
-fn _coff_section_name(data: [u8], offset: i64, string_table: i64) -> Result<text, text>:
-    val short_name: text = match _coff_fixed_name(data, offset, 8):
-        case Ok(v): v
-        case Err(e): return Err(e)
+fn _coff_section_name(data: [u8], offset: i64, string_table: i64,
+        short_name: text) -> Result<text, text>:
+    # The PE reader returns an empty name on invalid UTF-8. COFF reports the
+    # exact invalid byte; only a leading NUL represents a valid empty name.
+    if short_name == "" and data[offset] != 0:
+        return _coff_fixed_name(data, offset, 8)
     if not short_name.starts_with("/"): return Ok(short_name)
     val decimal = short_name.substring(1)
     val string_offset = decimal.to_int() ?? -1
@@ -319,9 +321,9 @@ fn coff_parse_object(data: [u8]) -> Result<CoffObject, text>:
     var section_index: i64 = 0
     while section_index < section_count:
         val base = header_size + section_index * COFF_SECTION_HEADER_SIZE
-        val name_result = _coff_section_name(data, base, string_table)
-        if name_result.is_err(): return Err(name_result.unwrap_err())
         val shdr = pe_section_header_v1(data, base)
+        val name_result = _coff_section_name(data, base, string_table, shdr.raw_name)
+        if name_result.is_err(): return Err(name_result.unwrap_err())
         var virtual_size = shdr.virtual_size
         val raw_size = shdr.raw_size
         val raw_pointer = shdr.raw_pointer
