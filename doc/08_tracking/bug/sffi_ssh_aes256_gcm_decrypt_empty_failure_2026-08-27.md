@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-- Status: PARTIALLY FIXED — v2 contract contained; cross-lane runtime proof blocked
+- Status: VERIFICATION-PENDING (2026-12-05) — v1 native exports removed; native/JIT proof still open (todo 905)
 - Filed: 2026-08-27
 - Severity: security boundary / cross-lane SFFI contract defect
 - Scope: `rt_ssh_aes256_gcm_decrypt_packet`
@@ -101,3 +101,22 @@ throughput or peak-RSS claim.
 5. The provider remains unsigned/unverified until its exact artifact, ABI
    registry, and evidence manifest are admitted by the SFFI v2 loader policy.
 
+
+## Update 2026-12-05 (lane sffi-crypto)
+
+- The native Rust v1 exports `rt_ssh_aes256_gcm_decrypt_packet` (empty-array
+  failure) and `rt_ssh_aes256_gcm_decrypt_packet_payload_len` (-1 failure), plus
+  the `ssh_aes256_gcm_decrypt_packet_bytes` helper, are deleted from
+  `runtime/src/value/aes.rs`, the `value/mod.rs` re-export and the
+  `runtime_symbols.rs` list. Only the tagged v2 provider remains in native,
+  interpreter, codegen table and symbol list.
+- `scripts/audit/ssh-gcm-sffi-v2-authority.shs` now also asserts the native
+  provider and runtime symbol list no longer carry the legacy names (audit now PASS, 21
+  assertions).
+- Rust tests: `ssh_v2_native_carrier_separates_invalid_auth_and_success`
+  (runtime) and `ssh_gcm_v2_distinguishes_auth_failure_malformed_input_and_success`
+  (interpreter extern) pin `[0x00]` / `[0x01]` / `[payload.., 0x02]`.
+- Simple specs: `test/01_unit/os/apps/sshd/ssh_aes256_gcm_v2_typed_failure_spec.spl`,
+  `test/02_integration/os/crypto/sffi_crypto_typed_failure_spec.spl`,
+  `test/03_system/os/crypto/sffi_crypto_typed_failure_acceptance_spec.spl`.
+- Still open (todo 905): native/JIT/sealed-dynload parity evidence, benchmark.

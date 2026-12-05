@@ -1253,13 +1253,6 @@ pub fn ssh_aes256_gcm_decrypt_packet_outcome(
     SshAesGcmDecryptOutcome::Plaintext(body)
 }
 
-pub fn ssh_aes256_gcm_decrypt_packet_bytes(key: &[u8], iv: &[u8], seq: i64, packet: &[u8]) -> Option<Vec<u8>> {
-    match ssh_aes256_gcm_decrypt_packet_outcome(key, iv, seq, packet) {
-        SshAesGcmDecryptOutcome::Plaintext(payload) => Some(payload),
-        SshAesGcmDecryptOutcome::InvalidInput | SshAesGcmDecryptOutcome::AuthenticationFailed => None,
-    }
-}
-
 /// Encode an `AesGcmDecryptOutcome` into the status-prefixed `[u8]` shape used
 /// by the runtime decrypt fast-path:
 ///   - `[]`        -> invalid input (caller falls back)
@@ -1332,28 +1325,6 @@ pub unsafe extern "C" fn rt_tls13_aes256_gcm_decrypt(
     runtime_array_from_bytes(&encode_decrypt_outcome(outcome))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet(
-    key: RuntimeValue,
-    iv: RuntimeValue,
-    seq: i64,
-    packet: RuntimeValue,
-) -> RuntimeValue {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
-        return empty_runtime_array();
-    };
-    let Some(iv_bytes) = runtime_array_to_bytes(iv) else {
-        return empty_runtime_array();
-    };
-    let Some(packet_bytes) = runtime_array_to_bytes(packet) else {
-        return empty_runtime_array();
-    };
-    let Some(payload) = ssh_aes256_gcm_decrypt_packet_bytes(&key_bytes, &iv_bytes, seq, &packet_bytes) else {
-        return empty_runtime_array();
-    };
-    runtime_array_from_bytes(&payload)
-}
-
 /// Versioned SSH packet decrypt carrier.  This is intentionally tagged so
 /// malformed input and authentication failure cannot become an ordinary empty
 /// byte array:
@@ -1361,8 +1332,8 @@ pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet(
 ///   [0x01]       -> authentication failure
 ///   [payload.., 0x02] -> authenticated payload (which may be empty by policy)
 ///
-/// The payload is produced only once; this does not probe with the legacy
-/// payload-length entry point and therefore does not decrypt twice.
+/// The payload is produced only once; the legacy untagged entry points
+/// (empty-array and -1 failures) are removed, so nothing decrypts twice.
 #[no_mangle]
 pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_v2(
     key: RuntimeValue,
@@ -1392,27 +1363,6 @@ pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_v2(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rt_ssh_aes256_gcm_decrypt_packet_payload_len(
-    key: RuntimeValue,
-    iv: RuntimeValue,
-    seq: i64,
-    packet: RuntimeValue,
-) -> i64 {
-    let Some(key_bytes) = runtime_array_to_bytes(key) else {
-        return -1;
-    };
-    let Some(iv_bytes) = runtime_array_to_bytes(iv) else {
-        return -1;
-    };
-    let Some(packet_bytes) = runtime_array_to_bytes(packet) else {
-        return -1;
-    };
-    let Some(payload) = ssh_aes256_gcm_decrypt_packet_bytes(&key_bytes, &iv_bytes, seq, &packet_bytes) else {
-        return -1;
-    };
-    payload.len() as i64
-}
 
 #[cfg(test)]
 mod tests {
@@ -1647,6 +1597,43 @@ mod tests {
         );
     }
 
+    fn v2_bytes(value: RuntimeValue) -> Vec<u8> {
+        let len = rt_array_len(value);
+        (0..len).map(|i| rt_array_get(value, i).as_int() as u8).collect()
+    }
+
+    fn v2_packet(key: &[u8], iv: &[u8], body: &[u8]) -> Vec<u8> {
+        let aad = (body.len() as u32).to_be_bytes();
+        let encrypted = super::aes256_gcm_encrypt_bytes(key, iv, body, &aad).expect("gcm");
+        let mut packet = aad.to_vec();
+        packet.extend_from_slice(&encrypted);
+        packet
+    }
+
+    #[test]
+    fn ssh_v2_native_carrier_separates_invalid_auth_and_success() {
+        let key = vec![7u8; AES256_KEY_LEN];
+        let iv = vec![9u8; 12];
+        let packet = v2_packet(&key, &iv, &[1u8, 0x11, 0x22, 0x33, 0x00]);
+        let call = |k: &[u8], v: &[u8], p: &[u8]| unsafe {
+            v2_bytes(super::rt_ssh_aes256_gcm_decrypt_packet_v2(
+                runtime_array_from_bytes(k),
+                runtime_array_from_bytes(v),
+                0,
+                runtime_array_from_bytes(p),
+            ))
+        };
+        assert_eq!(call(&key, &iv, &packet), vec![0x11, 0x22, 0x33, 0x02]);
+        let mut tampered = packet.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_eq!(call(&key, &iv, &tampered), vec![0x01]);
+        assert_eq!(call(&key[..16], &iv, &packet), vec![0x00]);
+        assert_eq!(call(&key, &iv[..8], &packet), vec![0x00]);
+        assert_eq!(call(&key, &iv, &packet[..3]), vec![0x00]);
+        // No failure may ever be an empty array.
+        assert!(!call(&key, &iv, &[]).is_empty());
+    }
     #[test]
     fn aes128_sbox_rcon_externs() {
         // FIPS 197 reference values

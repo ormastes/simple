@@ -2,7 +2,7 @@
 
 Date: 2026-08-21
 
-Status: PARTIALLY FIXED — `/root`, SFFI v2 hardening lane
+Status: VERIFICATION-PENDING (2026-12-05) — remaining legacy-caller migration tracked in todo 905
 
 Severity: critical (valid signatures rejected in native lane; malformed bridge
 inputs indistinguishable from cryptographically invalid signatures)
@@ -28,3 +28,15 @@ and an authentic cryptographic rejection.
 Security-sensitive callers should move to the checked wrapper or the in-tree
 pure-Simple Ed25519 verifier. RSA and ECDSA native wrappers need the same typed
 error treatment before the entire signature SFFI family can be marked hardened.
+
+## Update 2026-12-05 (lane sffi-crypto)
+
+- RSA (PKCS1 SHA-256/512, PSS SHA-256/384/512) and ECDSA P-256 already have
+  `*_checked` providers in the Rust runtime, interpreter and codegen table, and
+  `signature_sffi.spl` lifts them to `Result<bool, text>`; the family is no
+  longer Ed25519-only.
+- Removed the unused legacy `ed25519_verify_rt` i64 wrapper (and its extern) from
+  `src/lib/nogc_sync_mut/sffi/crypto.spl`; it collapsed malformed input into 0.
+- New specs cover malformed-vs-rejected separation (see the SSH GCM record).
+- Remaining: raw 0/1 `rt_ed25519_verify` callers in os/tls13 and sshd helpers
+  (todo 905).
