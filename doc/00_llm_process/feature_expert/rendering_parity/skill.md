@@ -1412,6 +1412,40 @@ separators or `..` and equal comparisons are rejected without publishing.
   added to `copy_from` (style_copy_from_resolved_metrics_spec). To bisect a
   page, `--simple-only` with saved Chrome refs and compare PPM md5 / px with
   `pixel_diff.spl --ref-viewport-rows <H*K> --pair`, not the gate %.
+- Table cell vertical-align (2026-12-06, #14531 follow-up): html.css gives
+  `thead, tbody, tfoot` the value `middle` and `tr, td, th` the value
+  `inherit`, so a plain `<td>` is `middle`. A `<tr>` placed directly in a
+  `<table>` sits in the parser's implicit `<tbody>`. `Style.inherit_from` now
+  passes the value down from a table, row group or row, and `valign=` maps
+  to `vertical-align` on table parts. Chrome 159, `td{height:60px}`:
+  - default and `middle`: centred (y 22.5);
+  - explicit `baseline` and `valign=top`: top (in a single-line row,
+    baseline alignment is the top);
+  - `bottom` and `valign=bottom`: bottom (y 45);
+  - `<tr valign=top>`: top;
+  - an authored `vertical-align` beats `valign`.
+
+  Previously the code centred every value except `top`, because the old
+  td default was `baseline`. The cell's content probe must count the last
+  child's `margin_b`: the cell is a BFC (Chrome 159 puts
+  `<p style="margin:0 0 20px">` at 12.5).
+
+  1x is exact. At 4x, Chrome's `normal` line box for 13.333px Arial is
+  61/4 = 15.25 px (face metrics at size x k), while Simple uses 15. As a
+  result, bottom-aligned cells sit 1 device px low, and a `<p>` with 1em
+  margins (13.333) sits 2 device px high. Neither is pinned; this is the
+  open "other normal lines" item in `line_h_frac_milli`.
+- A child with a percent width (2026-12-06) does not fill its parent: it
+  ends at the percent of the EXACT room, floored to 1/64 px, so `width:50%`
+  of 389.5 ends at 194.75. Inheriting the parent's .5 edge gave 194.5, and
+  a whole px gave 194. `width:100%` still lands on the parent's edge. vw
+  is stored like % and resolved against the parent (50vw gives 194 at a
+  400 px viewport; Chrome gives 200): open.
+- Separate open gap, found while probing: auto-table column sizing ignores
+  a cell's block child `min-width` / `max-width` (Chrome sizes the column
+  to 100 px for `<p style="min-width:100px">`; Simple uses the text width).
+  `table_cell_sole_text_run` now refuses such blocks, but the column width
+  itself is still wrong.
 
 ## Pixel-compare resolution rule (owner, 2026-11-15)
 
