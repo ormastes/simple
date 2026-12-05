@@ -1544,6 +1544,13 @@ fn _html_draw_ir_aligned_pen_milli(
                     engine_dev = engine_dev + (ind_px as i64) * k64 * 1000
                 val dd = chrome_dev - engine_dev
                 d = if dd >= 0: (dd + k64 / 2) / k64 else: 0 - ((0 - dd + k64 / 2) / k64)
+    # A sized `<button>` centres from its exact content left: the line-start
+    # error its line recorded for it (what is left after the device column at
+    # k > 1). Chrome 159: `width:80px;margin-left:99.25px` pens `Alpha` at
+    # 99.25 + 8 + 14.953125 = 122.203, not 121.953.
+    val owner_i = nodes[i].parent as i32
+    if owner_i >= 0 and nodes[owner_i].tag == "button":
+        d = d + box_line_start_err_at(owner_i)
     # A sized button's exact width adds up to half a px to a centred pen.
     val d_max: i64 = if button_frac64 > 0: 1500 else: 1000
     if d <= -1000 or d >= d_max:
@@ -2823,12 +2830,19 @@ fn _html_draw_ir_sized_button_frac64(nodes: [HNode], styles: [Style], bw: [i32],
     val owner = nodes[i].parent as i32
     if owner < 0 or owner >= styles.len() or owner >= bw.len() or nodes[owner].tag != "button":
         return 0
-    # A flex item hands its exact width over as `box_frac_w`.
-    val frac = box_frac_w_at(owner)
-    val outer = if frac != BOX_FRAC_W_UNSET and frac != 0: (bw[owner] as i64) * 1000 + (frac as i64) else: sized_button_outer_milli(nodes, styles, owner, bw)
-    if outer < 0:
-        return 0
+    # A flex item hands its exact width over as `box_frac_w`. In normal flow
+    # the k = 1 snap can widen the box after that remainder was recorded (a
+    # `width:80.5px` button is 81 px with +500 left over), so a remainder that
+    # does not describe `box_w` falls back to the authored width.
     val ost = styles[owner]
     val frame = ((ost.pad_l + ost.pad_r + ost.border_l + ost.border_r) as i64) * 1000
+    val frac = box_frac_w_at(owner)
+    if frac != BOX_FRAC_W_UNSET and frac != 0:
+        val frac_rest = (bw[owner] as i64) * 1000 + (frac as i64) - frame - (box_w as i64) * 1000
+        if frac_rest > 0 and frac_rest < 1000:
+            return frac_rest * 64 / 1000
+    val outer = sized_button_outer_milli(nodes, styles, owner, bw)
+    if outer < 0:
+        return 0
     val rest = outer - frame - (box_w as i64) * 1000
     if rest <= 0 or rest >= 1000: 0 else: rest * 64 / 1000

@@ -5922,9 +5922,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val fmr_err = margin_r_err_milli(cst, iw)
                 val float_edge_err = if cst.float_mode == 1: (if float_edge == ix: content_edge_err_at(i, st) else: float_ctx_left_edge_err(float_edge)) else: 0
                 val float_frac = fml_err != 0 or fmr_err != 0 or (float_edge != ix and float_edge_err != 0) or (float_edge == ix and st.pad_l_milli != 0)
+                # An auto-width `<button>` float is its exact label wide (Chrome
+                # 159: `Alpha` is 50.09375 px; the layout box holds the label
+                # rounded up, 51). A right float hangs from its edge, so its
+                # left moves in by the remainder: 249.906 in a 300 px line,
+                # painted from 250.
+                val float_btn_err: i64 = if nodes[c].tag == "button" and cst.width_px == 0 and not cst.width_zero: inline_item_width_err_milli(nodes, styles, child_index, c, [], []) else: 0
+                val float_btn_w_delta: i32 = if float_btn_err == INLINE_PEN_ERR_UNKNOWN or float_btn_err >= 0 or float_btn_err <= -1000: 0 else: float_btn_err as i32
                 box_x_snap_clear(nodes.len() as i32, c)
-                if float_frac:
-                    float_x = float_x + box_x_snap(nodes.len() as i32, c, if cst.float_mode == 1: float_edge_err + fml_err else: 0 - fmr_err)
+                if float_frac or (cst.float_mode != 1 and float_btn_w_delta != 0):
+                    float_x = float_x + box_x_snap(nodes.len() as i32, c, if cst.float_mode == 1: float_edge_err + fml_err else: 0 - fmr_err - float_btn_w_delta)
                 # A form-control float pens its label / value from its exact left.
                 abs_control_pen_origin_record(nodes, nodes.len() as i32, c)
                 if float_exact_top:
@@ -5941,16 +5948,34 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val float_btn_delta = inline_item_width_err_milli(nodes, styles, child_index, c, [], [])
                     val float_k1_snap = if float_btn_delta != INLINE_PEN_ERR_UNKNOWN: inline_control_k1_snap_px(nodes[c], styles[c], float_x, float_pen_err, lay_bw_at(c), float_btn_delta) else: 0
                     box_device_extra_w_record(nodes.len() as i32, c, float_k1_snap)
+                if float_btn_w_delta != 0 and (cst.float_mode != 1 or layout_device_scale() > 1):
+                    # Its painted right edge is its exact right edge snapped
+                    # (device px at k > 1): the right float's line edge, or
+                    # the left float's exact left plus the exact width.
+                    val float_exact_right: i64 = if cst.float_mode == 1:
+                        ((float_edge + fml + lay_bw_at(c)) as i64) * 1000 + (float_edge_err + fml_err + float_btn_w_delta) as i64
+                    else:
+                        ((float_edge - fmr) as i64) * 1000 - (fmr_err as i64)
+                    val float_right_rest = float_exact_right - ((float_x + lay_bw_at(c)) as i64) * 1000
+                    val float_btn_k = layout_device_scale()
+                    val float_btn_extra = if float_btn_k > 1: box_device_top_px((float_right_rest * (float_btn_k as i64)) as i32) - box_device_dx_at(c) else: snap_milli_px(float_right_rest as i32)
+                    box_device_extra_w_record(nodes.len() as i32, c, float_btn_extra)
                 # The box ends at its returned residual (an authored 10.75px
                 # height, sub-pixel content); the bottom margin adds its own.
                 val float_end_frac = (if fchild.end_frac_valid: fchild.end_frac_milli else: float_origin_frac) + (if cursor_advance_px(0, fmb_milli) == fmb: fmb_milli - fmb * 1000 else: 0)
-                float_ctx_add(cst.float_mode, float_x - fml, float_x + lay_bw_at(c) + fmr, float_y, float_box_y + lay_bh_at(c) + fmb, float_end_frac)
+                # A left `<button>` float ends, for what follows it, at its exact
+                # right edge snapped (50 for `Alpha`, 50.09375), not at the 51 px
+                # layout box; a line beside it opens at that whole px.
+                val float_ctx_x1 = if cst.float_mode == 1 and float_btn_w_delta != 0: snap_milli_px(float_edge * 1000 + float_edge_err + fml * 1000 + fml_err + lay_bw_at(c) * 1000 + float_btn_w_delta + fmr * 1000 + fmr_err) else: float_x + lay_bw_at(c) + fmr
+                float_ctx_add(cst.float_mode, float_x - fml, float_ctx_x1, float_y, float_box_y + lay_bh_at(c) + fmb, float_end_frac)
                 if cst.float_mode == 1:
                     g_float_frac_i = float_ctx_count() - 1
                     # Its own width fraction too (Chrome 159: a select after a
                     # `width:99.25px` left float starts at 99.25).
                     val float_w_frac = if cst.width_px > 0 and cst.width_milli > 0: cst.width_milli else: 0
-                    g_float_frac_err = if float_frac or float_w_frac != 0: float_edge * 1000 + float_edge_err + fml * 1000 + fml_err + lay_bw_at(c) * 1000 + float_w_frac + fmr * 1000 + fmr_err - (float_x + lay_bw_at(c) + fmr) * 1000 else: 0
+                    # And a button's exact label width: what follows `Alpha`
+                    # starts at 50.09375, not at the 51 px layout edge.
+                    g_float_frac_err = if float_frac or float_w_frac != 0 or float_btn_w_delta != 0: float_edge * 1000 + float_edge_err + fml * 1000 + fml_err + lay_bw_at(c) * 1000 + float_w_frac + float_btn_w_delta + fmr * 1000 + fmr_err - float_ctx_x1 * 1000 else: 0
                 if in_inline_run:
                     # The open line is shortened by the new float; what it
                     # already holds moves right of a left float.
@@ -6656,7 +6681,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     g_inline_enter_after_space = false
                     g_inline_enter_at_line_start = true
                     g_inline_enter_err_milli = 0
-                if nodes[c].tag == "button" and cst.width_px <= 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0:
+                if nodes[c].tag == "button" and (cst.width_px > 0 or (cst.width_px <= 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0)):
                     box_line_start_err_record(nodes.len() as i32, c, 0)
                     if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st):
                         val btn_k = layout_device_scale()
