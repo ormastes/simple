@@ -1,0 +1,587 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+"""
+# A fresh `Option<[S]>` / `Result<[S], E>` result is released when it dies (seed twin)
+
+Twin of the seed's `compute_fresh_wrapped_array_returns` / `emit_wrapped_array_release`
+(work/seed-array-optwrap-20261205). A callee whose every result leaf is `Some(<array literal>)`
+/ `None` or `Ok(<array literal>)` / `Err(..)`, every payload a non-empty literal of value-struct
+elements the array alone holds (struct literals or fresh-struct calls), returns a fresh wrapper
+around a fresh array. A caller that drops it, or reads its local only through `is_some()` /
+`is_none()` / `is_ok()` / `is_err()`, releases the box through `rt_enum_release_fresh` and,
+ONLY behind the `Some` / `Ok` variant test read while the box is alive, the payload array: each
+element's outer block (`rt_free` in the `arrrel_*` loop) and the buffer (`rt_array_free`).
+A `None` / `Err` payload is never read as an array.
+
+A bound payload (`if val Some(a) = r`, `match`, `unwrap`, `?`), a returned / stored wrapper, a
+callee with only None/Err leaves, a non-literal payload (global, parameter, local) or mixed
+leaves keeps everything.
+
+Counts are `(rt_enum_release_fresh, rt_free, rt_array_free)` calls in the named MIR function.
+Opt-in: `free_returned_structs`. MIR level only: not a native-build result.
+Narrower than the seed: primitive-element payloads (buffer only) are not admitted until the
+twin has a primitive fresh-array lane, and parameter elements are never admitted.
+See doc/08_tracking/bug/native_array_drop_never_frees_2026-12-05.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.returned_struct_free_v1.*
+use compiler.mir.mir_instructions.*
+
+val WRAPPED_ARRAY_SOURCE = [
+    "struct P:",
+    "    x: i64",
+    "",
+    "val G_ARR: [P] = [P(x: 1)]",
+    "var STASH: [[P]] = []",
+    "",
+    "fn mk(n: i64) -> P:",
+    "    P(x: n)",
+    "",
+    "fn opt_arr(n: i64) -> Option<[P]>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some([P(x: n), mk(n + 1)])",
+    "",
+    "fn res_arr(n: i64) -> Result<[P], i64>:",
+    "    if n < 0:",
+    "        return Err(-1)",
+    "    Ok([P(x: n)])",
+    "",
+    "fn res_arr_text_err(n: i64) -> Result<[P], text>:",
+    "    if n < 0:",
+    "        return Err(\"neg\")",
+    "    Ok([P(x: n)])",
+    "",
+    "fn none_only(n: i64) -> Option<[P]>:",
+    "    None",
+    "",
+    "fn err_only(n: i64) -> Result<[P], i64>:",
+    "    Err(n)",
+    "",
+    "fn mixed(n: i64) -> Option<[P]>:",
+    "    if n < 0:",
+    "        return Some(G_ARR)",
+    "    Some([P(x: n)])",
+    "",
+    "fn param_payload(a: [P]) -> Option<[P]>:",
+    "    Some(a)",
+    "",
+    "fn local_payload(n: i64) -> Option<[P]>:",
+    "    val a = [P(x: n)]",
+    "    Some(a)",
+    "",
+    "fn empty_payload(n: i64) -> Option<[P]>:",
+    "    Some([])",
+    "",
+    "fn find(n: i64) -> [P]?:",
+    "    if n > 0:",
+    "        return Some([P(x: n), mk(n)])",
+    "    nil",
+    "",
+    "fn drop_find() -> i64:",
+    "    find(1)",
+    "    0",
+    "",
+    "fn drop_opt() -> i64:",
+    "    opt_arr(1)",
+    "    0",
+    "",
+    "fn drop_res() -> i64:",
+    "    res_arr(1)",
+    "    res_arr_text_err(1)",
+    "    0",
+    "",
+    "fn test_opt(n: i64) -> i64:",
+    "    val r = opt_arr(n)",
+    "    if r.is_some():",
+    "        return 1",
+    "    0",
+    "",
+    "fn test_res(n: i64) -> i64:",
+    "    val r = res_arr(n)",
+    "    var k = 0",
+    "    if r.is_ok():",
+    "        k = 1",
+    "    if r.is_err():",
+    "        k = k + 2",
+    "    k",
+    "",
+    "fn test_in_loop() -> i64:",
+    "    var i = 0",
+    "    var k = 0",
+    "    while i < 3:",
+    "        val r = opt_arr(i)",
+    "        if r.is_none():",
+    "            break",
+    "        k = k + 1",
+    "        i = i + 1",
+    "    k",
+    "",
+    "fn bound_payload(n: i64) -> i64:",
+    "    val r = opt_arr(n)",
+    "    if val Some(a) = r:",
+    "        return a.len()",
+    "    0",
+    "",
+    "fn unwrap_payload(n: i64) -> i64:",
+    "    val r = opt_arr(n)",
+    "    if r.is_some():",
+    "        return r.unwrap().len()",
+    "    0",
+    "",
+    "fn matched_payload(n: i64) -> i64:",
+    "    val r = res_arr(n)",
+    "    match r:",
+    "        case Ok(a): a.len()",
+    "        case Err(_): 0",
+    "",
+    "fn stashed_payload(n: i64) -> i64:",
+    "    val r = opt_arr(n)",
+    "    if r.is_some():",
+    "        STASH.push(r.unwrap())",
+    "    0",
+    "",
+    "fn returned_wrapper(n: i64) -> Option<[P]>:",
+    "    val r = opt_arr(n)",
+    "    r",
+    "",
+    "fn try_payload(n: i64) -> Result<i64, i64>:",
+    "    val a = res_arr(n)?",
+    "    Ok(a.len())",
+    "",
+    "fn ok_projected(n: i64) -> [P]?:",
+    "    val r = res_arr(n)",
+    "    r.ok",
+    "",
+    "fn err_projected(n: i64) -> i64?:",
+    "    val r = res_arr(n)",
+    "    r.err",
+    "",
+    "fn opt_ints(n: i64) -> Option<[i64]>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some([n, n + 1])",
+    "",
+    "fn drop_prim() -> i64:",
+    "    opt_ints(1)",
+    "    0",
+    "",
+    "fn test_prim(n: i64) -> i64:",
+    "    val r = opt_ints(n)",
+    "    if r.is_some():",
+    "        return 1",
+    "    0",
+    "",
+    "fn drop_negatives() -> i64:",
+    "    none_only(1)",
+    "    err_only(1)",
+    "    mixed(1)",
+    "    param_payload(G_ARR)",
+    "    local_payload(1)",
+    "    empty_payload(1)",
+    "    0",
+    ""
+].join("\n")
+
+# A user top-level `fn is_some` / `is_none` / `is_ok` / `is_err` that retains its argument. If
+# `r.is_some()` bound to it, the caller's release would leave KEEP dangling (use-after-free; seed
+# PR #14501). On a `[S]?` receiver is_ok / is_err are not optional tests and stay an escape.
+val USER_VARIANT_OPT_SOURCE = [
+    "struct P:",
+    "    x: i64",
+    "",
+    "var KEEP: [P]? = nil",
+    "",
+    "fn find(n: i64) -> [P]?:",
+    "    if n > 0:",
+    "        return Some([P(x: n), P(x: n + 1)])",
+    "    nil",
+    "",
+    "fn is_some(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    true",
+    "",
+    "fn is_none(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    false",
+    "",
+    "fn is_ok(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    true",
+    "",
+    "fn is_err(o: [P]?) -> bool:",
+    "    KEEP = o",
+    "    false",
+    "",
+    "fn probe_some(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_some()",
+    "",
+    "fn probe_none(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_none()",
+    "",
+    "fn probe_ok(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_ok()",
+    "",
+    "fn probe_err(n: i64) -> bool:",
+    "    val r = find(n)",
+    "    r.is_err()",
+    ""
+].join("\n")
+
+val USER_VARIANT_RES_SOURCE = [
+    "struct P:",
+    "    x: i64",
+    "",
+    "var KEEP_R: Result<[P], i64> = Err(0)",
+    "var KEEP_O: Option<[P]> = None",
+    "",
+    "fn res_arr(n: i64) -> Result<[P], i64>:",
+    "    if n < 0:",
+    "        return Err(-1)",
+    "    Ok([P(x: n)])",
+    "",
+    "fn is_ok(o: Result<[P], i64>) -> bool:",
+    "    KEEP_R = o",
+    "    true",
+    "",
+    "fn is_err(o: Result<[P], i64>) -> bool:",
+    "    KEEP_R = o",
+    "    false",
+    "",
+    "fn opt_named(n: i64) -> Option<[P]>:",
+    "    if n < 0:",
+    "        return None",
+    "    Some([P(x: n)])",
+    "",
+    "fn is_some(o: Option<[P]>) -> bool:",
+    "    KEEP_O = o",
+    "    true",
+    "",
+    "fn is_none(o: Option<[P]>) -> bool:",
+    "    KEEP_O = o",
+    "    false",
+    "",
+    "fn probe_named_some(n: i64) -> bool:",
+    "    val r = opt_named(n)",
+    "    r.is_some()",
+    "",
+    "fn probe_named_none(n: i64) -> bool:",
+    "    val r = opt_named(n)",
+    "    r.is_none()",
+    "",
+    "fn probe_res_ok(n: i64) -> bool:",
+    "    val r = res_arr(n)",
+    "    r.is_ok()",
+    "",
+    "fn probe_res_err(n: i64) -> bool:",
+    "    val r = res_arr(n)",
+    "    r.is_err()",
+    ""
+].join("\n")
+
+fn lower_source_to_hir(src: text) -> HirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    lowering.lower_module(ast)
+
+fn lower_hir_to_mir(hir: HirModule, enabled: bool) -> MirModule:
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+    lower_hir_to_mir(lower_source_to_hir(src), enabled)
+
+fn resolve_free_variant_expr(expr: HirExpr, free_fns: Dict<text, SymbolId>) -> HirExpr:
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, args, _):
+            if free_fns.has(method):
+                var out = expr
+                out.kind = HirExprKind.MethodCall(receiver, method, args, MethodResolution.FreeFunction(free_fns[method]))
+                return out
+            expr
+        case _: expr
+
+fn resolve_free_variant_methods(module: HirModule) -> HirModule:
+    var free_fns: Dict<text, SymbolId> = {}
+    for fn_def in module.functions.values():
+        if fn_def.name == "is_ok" or fn_def.name == "is_err" or fn_def.name == "is_some" or fn_def.name == "is_none":
+            free_fns[fn_def.name] = fn_def.symbol
+    var updated_fns: Dict<SymbolId, HirFunction> = {}
+    for fn_def in module.functions.values():
+        var updated_fn = fn_def
+        if fn_def.name.starts_with("probe_") and fn_def.body.has:
+            var updated_body = fn_def.body
+            updated_body.value = resolve_free_variant_expr(fn_def.body.value, free_fns)
+            updated_fn.body = updated_body
+        updated_fns[updated_fn.symbol] = updated_fn
+    var out = module
+    out.functions = updated_fns
+    out
+
+fn lower_resolved_source_to_mir(src: text, enabled: bool) -> MirModule:
+    val raw_hir = lower_source_to_hir(src)
+    val (resolved_tuple, _) = resolve_methods_quiet(raw_hir)
+    val hir = resolve_free_variant_methods(resolve_methods_module_owner ?? resolved_tuple)
+    lower_hir_to_mir(hir, enabled)
+
+var _WA_MIR_ON: MirModule? = nil
+var _WA_MIR_OFF: MirModule? = nil
+
+fn wa_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _WA_MIR_ON.?:
+            _WA_MIR_ON = Some(lower_source_to_mir(WRAPPED_ARRAY_SOURCE, true))
+        return _WA_MIR_ON.unwrap()
+    if not _WA_MIR_OFF.?:
+        _WA_MIR_OFF = Some(lower_source_to_mir(WRAPPED_ARRAY_SOURCE, false))
+    _WA_MIR_OFF.unwrap()
+
+fn fn_matches(function: MirFunction, mir_function_name: text) -> bool:
+    function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}")
+
+fn inst_call_name(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(_, callee, _):
+            match callee.kind:
+                case MirOperandKind.Const(MirConstValue.Str(name), _): name
+                case _: ""
+        case _: ""
+
+fn inst_call_dest(inst: MirInst) -> i64:
+    match inst.kind:
+        case MirInstKind.Call(dest, _, _):
+            if val d = dest: d.id else: -1
+        case _: -1
+
+fn calls_to_in(mir: MirModule, mir_function_name: text, callee_name: text) -> i64:
+    """Calls to `callee_name` in the named function; -1 when the function is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if fn_matches(function, mir_function_name):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    if inst_call_name(inst) == callee_name:
+                        count = count + 1
+    count
+
+fn releases_in(mir: MirModule, mir_function_name: text) -> [i64]:
+    [calls_to_in(mir, mir_function_name, "rt_enum_release_fresh"), calls_to_in(mir, mir_function_name, "rt_free"), calls_to_in(mir, mir_function_name, "rt_array_free")]
+
+fn blocks_reaching_call(function: MirFunction, start: i64, callee_name: text) -> i64:
+    """Blocks reachable from `start` (inclusive) that call `callee_name`."""
+    var seen: Dict<i64, bool> = {}
+    seen[start] = true
+    var work: [i64] = [start]
+    var wi = 0
+    var n = 0
+    while wi < work.len():
+        val id = work[wi]
+        wi = wi + 1
+        for block in function.blocks:
+            if block.id.id == id:
+                var here = false
+                for inst in block.instructions:
+                    if inst_call_name(inst) == callee_name:
+                        here = true
+                if here:
+                    n = n + 1
+                var succs: [i64] = []
+                match block.terminator:
+                    case MirTerminator.Goto(target): succs.push(target.id)
+                    case MirTerminator.If(_, then_, else_):
+                        succs.push(then_.id)
+                        succs.push(else_.id)
+                    case MirTerminator.Switch(_, targets, default):
+                        for case_ in targets:
+                            succs.push(case_.target.id)
+                        succs.push(default.id)
+                    case _: ()
+                for s in succs:
+                    if not seen.has(s):
+                        seen[s] = true
+                        work.push(s)
+    n
+
+fn variant_gate_verdict(mir: MirModule, mir_function_name: text) -> text:
+    """"ok" when the payload array release sits only behind the variant test read before the box
+    is released; otherwise the first violated property."""
+    for function in mir.functions.values():
+        if fn_matches(function, mir_function_name):
+            for block in function.blocks:
+                var release_at = -1
+                var check_at = -1
+                var payload_at = -1
+                var array_read_here = false
+                var ii = 0
+                while ii < block.instructions.len():
+                    val name = inst_call_name(block.instructions[ii])
+                    if name == "rt_enum_release_fresh" and release_at < 0:
+                        release_at = ii
+                    if name == "rt_enum_check_variant" and check_at < 0:
+                        check_at = ii
+                    if name == "rt_enum_payload" and payload_at < 0:
+                        payload_at = ii
+                    if name == "rt_array_free" or name == "rt_array_len":
+                        array_read_here = true
+                    ii = ii + 1
+                if release_at < 0:
+                    continue
+                if array_read_here:
+                    return "the payload is read in the release block itself"
+                if check_at < 0 or payload_at < 0:
+                    return "no variant test or payload read in the release block"
+                if check_at > release_at or payload_at > release_at:
+                    return "the box is read after it may be freed"
+                match block.terminator:
+                    case MirTerminator.If(cond, then_, else_):
+                        if rsf_operand_local_id_v1(cond) != inst_call_dest(block.instructions[check_at]):
+                            return "the release block does not branch on the variant test"
+                        if blocks_reaching_call(function, then_.id, "rt_array_free") != 1:
+                            return "the payload branch does not free the buffer once"
+                        if blocks_reaching_call(function, else_.id, "rt_array_free") != 0:
+                            return "the None/Err branch frees an array"
+                        if blocks_reaching_call(function, else_.id, "rt_array_len") != 0:
+                            return "the None/Err branch reads the payload as an array"
+                        return "ok"
+                    case _:
+                        return "the release block does not branch"
+            return "no release block"
+    "missing function"
+
+fn user_calls_in(mir: MirModule, mir_function_name: text, method: text) -> i64:
+    """Calls in the named function to a user function `method` (not the `rt_` builtin)."""
+    var count = 0
+    for function in mir.functions.values():
+        if fn_matches(function, mir_function_name):
+            for block in function.blocks:
+                for inst in block.instructions:
+                    val name = inst_call_name(inst)
+                    if name == method or name.ends_with(".{method}") or name.ends_with("__{method}"):
+                        count = count + 1
+    count
+
+var _UV_MIR: MirModule? = nil
+var _UV_RES_MIR: MirModule? = nil
+
+fn user_variant_mir() -> MirModule:
+    if not _UV_MIR.?:
+        _UV_MIR = Some(lower_source_to_mir(USER_VARIANT_OPT_SOURCE, true))
+    _UV_MIR.unwrap()
+
+fn user_variant_res_mir() -> MirModule:
+    if not _UV_RES_MIR.?:
+        _UV_RES_MIR = Some(lower_source_to_mir(USER_VARIANT_RES_SOURCE, true))
+    _UV_RES_MIR.unwrap()
+
+fn variant_probe(mir: MirModule, probe: text, method: text, builtin: text) -> text:
+    "user={user_calls_in(mir, probe, method)} builtin={calls_to_in(mir, probe, builtin)} rel={releases_in(mir, probe)}"
+
+describe "freeing dropped or variant-tested fresh Option/Result array returns":
+    it "frees box, elements and buffer of a dropped fresh Option array":
+        expect(releases_in(wa_mir(true), "drop_opt")).to_equal([1, 1, 1])
+
+    it "frees a dropped fresh `[S]?` array whose None leaf is nil":
+        val mir = wa_mir(true)
+        expect(releases_in(mir, "drop_find")).to_equal([1, 1, 1])
+        expect(variant_gate_verdict(mir, "drop_find")).to_equal("ok")
+
+    it "frees box, elements and buffer of dropped fresh Result arrays (scalar and heap Err)":
+        expect(releases_in(wa_mir(true), "drop_res")).to_equal([2, 2, 2])
+
+    it "frees on every exit of a local read only through variant tests":
+        val mir = wa_mir(true)
+        # the `return` inside the `if` plus the fall-through tail
+        expect(releases_in(mir, "test_opt")).to_equal([2, 2, 2])
+        expect(releases_in(mir, "test_res")).to_equal([1, 1, 1])
+
+    it "frees a variant-tested local in a loop body on `break` and at the body end":
+        expect(releases_in(wa_mir(true), "test_in_loop")).to_equal([2, 2, 2])
+
+    it "reaches the payload array only through the Some/Ok branch":
+        val mir = wa_mir(true)
+        expect(variant_gate_verdict(mir, "drop_opt")).to_equal("ok")
+        expect(variant_gate_verdict(mir, "test_res")).to_equal("ok")
+
+    it "keeps a bound, unwrapped, matched, stashed, returned or try-propagated payload":
+        val mir = wa_mir(true)
+        expect(releases_in(mir, "bound_payload")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "unwrap_payload")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "matched_payload")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "stashed_payload")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "returned_wrapper")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "try_payload")).to_equal([0, 0, 0])
+
+    it "keeps a result whose `.ok` / `.err` projection is read":
+        val mir = wa_mir(true)
+        expect(releases_in(mir, "ok_projected")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "err_projected")).to_equal([0, 0, 0])
+
+    it "keeps a primitive-element payload (twin has no primitive fresh-array lane yet)":
+        val mir = wa_mir(true)
+        expect(releases_in(mir, "drop_prim")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "test_prim")).to_equal([0, 0, 0])
+
+    it "frees nothing for None/Err-only, mixed, parameter, local or empty payload callees":
+        expect(releases_in(wa_mir(true), "drop_negatives")).to_equal([0, 0, 0])
+
+    it "frees nothing with the pass off":
+        val mir = wa_mir(false)
+        expect(releases_in(mir, "drop_opt")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "test_opt")).to_equal([0, 0, 0])
+
+    it "tests `[S]?` is_some / is_none through the builtin, never a user top-level fn of that name":
+        val mir = user_variant_mir()
+        expect(variant_probe(mir, "probe_some", "is_some", "rt_is_some")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_none", "is_none", "rt_is_none")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "tests a named `Option<[S]>` through the builtin despite a user is_some / is_none":
+        val mir = user_variant_res_mir()
+        expect(variant_probe(mir, "probe_named_some", "is_some", "rt_is_some")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_named_none", "is_none", "rt_is_none")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "tests a Result through the builtin discriminant despite a user is_ok / is_err":
+        val mir = user_variant_res_mir()
+        expect(variant_probe(mir, "probe_res_ok", "is_ok", "rt_enum_discriminant")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+        expect(variant_probe(mir, "probe_res_err", "is_err", "rt_enum_discriminant")).to_equal("user=0 builtin=1 rel=[1, 1, 1]")
+
+    it "keeps a `[S]?` read by is_ok / is_err (not an optional test)":
+        val mir = user_variant_mir()
+        expect(releases_in(mir, "probe_ok")).to_equal([0, 0, 0])
+        expect(releases_in(mir, "probe_err")).to_equal([0, 0, 0])
+
+    it "keeps a Result<[S], E> / Option<[S]> when is_ok / is_err / is_some / is_none resolves to a user fn":
+        val res_mir = lower_resolved_source_to_mir(USER_VARIANT_RES_SOURCE, true)
+        expect(variant_probe(res_mir, "probe_res_ok", "is_ok", "rt_enum_discriminant")).to_equal("user=1 builtin=0 rel=[0, 0, 0]")
+        expect(variant_probe(res_mir, "probe_res_err", "is_err", "rt_enum_discriminant")).to_equal("user=1 builtin=0 rel=[0, 0, 0]")
+        expect(releases_in(res_mir, "probe_named_some")).to_equal([0, 0, 0])
+        expect(releases_in(res_mir, "probe_named_none")).to_equal([0, 0, 0])
+        val opt_mir = lower_resolved_source_to_mir(USER_VARIANT_OPT_SOURCE, true)
+        expect(releases_in(opt_mir, "probe_some")).to_equal([0, 0, 0])
+        expect(releases_in(opt_mir, "probe_none")).to_equal([0, 0, 0])
