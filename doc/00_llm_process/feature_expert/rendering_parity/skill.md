@@ -671,7 +671,50 @@ separators or `..` and equal comparisons are rejected without publishing.
   Residuals: an auto-width block with a fractional left at 4x still
   centres / right-aligns in its whole-px box (base too); text inside an
   inline-block with `margin-left:10.5px` after `ll ` is 242 px off at 1x
-  (base too).
+  (base too). Both closed by the next entry (the 242 px row was the
+  `width:80px;text-align:center` inline-block, not the margin one).
+- Aligned line in an exact box, right-anchored submit at 1x (2026-12-05,
+  aligned_line_exact_box_right_submit_chrome159_spec, red 0/7 -> 7/7).
+  Four whole-px stand-ins for an exact edge, all in the Draw IR pen:
+  - Auto-width block at k > 1: `box_x_snap` puts the block on its device
+    columns and records `box_device_extra_w` (device width minus k x the
+    whole-px width). The aligned pen ignored it, so the line aligned in
+    k x 301 px while the block spans 397..1600 (1203 device px): a right
+    line ended 1 device px late, a centred one half. Now
+    `_html_draw_ir_sized_block_frac64` adds extra_w / k. Covers
+    `margin-left:99.25px`, `margin-left:0.5px` and a child of a
+    `padding-left:10.25px` parent, and block-level flex / grid items.
+  - Auto-width block with a fractional RIGHT edge: at k = 1 the right
+    snap's rest is recorded as the block's `box_right_edge_err` (until
+    now a table-cell record) and read the same way; the block's own
+    `pad_r_milli` comes off like `pad_l_milli` at every k.
+    `margin-right:10.5px` or `padding-right:10.5px` in 400 px: a right
+    line ends at 389.5 (the engine: 390).
+  - Sized inline-block: `_html_draw_ir_plain_block_owner` accepts
+    `display:inline-block` with a width, so its centred line adds the
+    atomic box's `box_line_start_err` (`ll ` ends at 9.63, the box paints
+    from 10, `Alpha` centres from 9.63 + 22.95).
+  - Button-type `<input>` placed by `right` alone: the k > 1 rule
+    (`_html_draw_ir_right_anchored_label_pen_milli`) holds at k = 1 too,
+    for a box sized to its label with whole-px padding (a `min-width`
+    box keeps the centred pen; fractional padding is as on base, 152 px).
+    `Go` is 33.79 px wide: under `right:40px` in 300 px the box paints
+    226..259 and the label pens from 226.21 + 8.
+  Probes (inltext), base 10d046f4555 -> fix, px at 1x / 4x: aligned blocks
+  0 / 5659 -> 0 / 0; inline-block 242 / 893 -> 0 / 0; `right:40px` submit
+  204 / 0 -> 0 / 0; `right:7.3px` / `12.6px` submits 208 / 0 -> 0 / 0;
+  fractional right edges 1775 / 1854 -> 0 / 0.
+  The "`Delta` input 187 px in flow" residual of the right-anchor entry
+  no longer reproduces (0 px at 1x on base 10d046f4555; 2 px at 4x).
+  Residuals: (1) `Wi Alpha` at 13.333px Arial, k = 4, in ANY placement
+  (plain block too): the `l` inks a quarter device px right of Chrome,
+  78 px. Not layout (the run's first and last ink columns match); cause
+  not established.
+  (2) A viewport-FIXED `right:40px` submit at 1x is 102 px off: Chrome's
+  label there has R = G = B (the abs one is LCD); the fixed `Beta` input
+  beside it is LCD and matches. Cause not established.
+  (3) A LEFT-anchored fractional input / submit in a relative parent
+  (`left:7.3px` / `12.6px`): 46 px at 1x, 616 at 4x, unchanged.
 - Fractional gap / padding / grid track / float width / 4x flex width
   (2026-12-05, fractional_gap_padding_grid_float_chrome159_spec, red 0/9 ->
   9/9). Chrome keeps each as a LayoutUnit (length truncated onto 1/(64 k)
