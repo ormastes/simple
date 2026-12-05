@@ -731,6 +731,9 @@ pub(crate) fn runtime_symbol_is_codegen_root(name: &str) -> bool {
             | "rt_string_builder_finish"
             | "rt_string_builder_len"
             | "rt_string_builder_free"
+            // Frees the boxed text copy after `rt_string_builder_push`
+            // (`boxed_text_copy_freed_after_call`, calls.rs).
+            | "rt_string_free"
             | "rt_print_str"
             | "rt_println_str"
             | "rt_eprint_str"
