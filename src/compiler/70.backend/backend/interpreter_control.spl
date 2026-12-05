@@ -14,8 +14,10 @@ use compiler.hir.hir.*
 use compiler.hir.hir_types.{HirType, SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.env.{EvalContext}
-use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, resolve_sym_name}
+use compiler.backend.env.{EvalContext, ResolvedBinding}
+use compiler.backend.interpreter.{InterpreterBackendImpl, hir_block_needs_scope, interp_enum_discriminant_raw, interp_hir_expr_unsigned, interp_trace_enabled, resolve_sym_name}
+use compiler.backend.interpreter_binop.{interp_repeat_text}
+use compiler.backend.interpreter_places.{interp_string_segments}
 use std.common.math.math.{
     math_abs, math_cbrt, math_clamp, math_cos, math_exp, math_hypot,
     math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
@@ -112,20 +114,56 @@ fn _interp_value_lt(a: Value, b: Value) -> bool:
             false
 
 fn _interp_sorted_values(elements: [Value]) -> [Value]:
-    var out: [Value] = []
-    for el in elements:
-        var j = out.len()
-        out.push(el)
-        while j > 0 and _interp_value_lt(el, out[j - 1]):
-            out[j] = out[j - 1]
-            j = j - 1
-        out[j] = el
-    out
+    val n = elements.len()
+    if n <= 16:
+        var out: [Value] = []
+        for el in elements:
+            var j = out.len()
+            out.push(el)
+            while j > 0 and _interp_value_lt(el, out[j - 1]):
+                out[j] = out[j - 1]
+                j = j - 1
+            out[j] = el
+        return out
+    # Stable O(N log N) bottom-up merge sort for larger arrays.
+    var src = _interp_copy_values(elements)
+    var dst = _interp_copy_values(elements)
+    var width: i64 = 1
+    while width < n:
+        var left: i64 = 0
+        while left < n:
+            val mid = if left + width < n: left + width else: n
+            val right = if left + width + width < n: left + width + width else: n
+            var i = left
+            var j = mid
+            var k = left
+            while i < mid and j < right:
+                if _interp_value_lt(src[j], src[i]):
+                    dst[k] = src[j]
+                    j = j + 1
+                else:
+                    dst[k] = src[i]
+                    i = i + 1
+                k = k + 1
+            while i < mid:
+                dst[k] = src[i]
+                i = i + 1
+                k = k + 1
+            while j < right:
+                dst[k] = src[j]
+                j = j + 1
+                k = k + 1
+            left = left + width + width
+        val tmp = src
+        src = dst
+        dst = tmp
+        width = width * 2
+    src
 
 fn _interp_copy_values(elements: [Value]) -> [Value]:
     var out: [Value] = []
     for el in elements:
-        out = out.push(el)
+        out.push(el)
     out
 
 fn _interp_array_write_span(elements: [Value], src: [Value], dst_off: i64, src_off: i64, count: i64, span: Span) -> Result<[Value], BackendError>:
@@ -163,7 +201,7 @@ fn _interp_take_drop_values(elements: [Value], count: i64, is_drop: bool) -> [Va
     var out: [Value] = []
     var i = start_i
     while i < end_i:
-        out = out.push(elements[i])
+        out.push(elements[i])
         i = i + 1
     out
 
@@ -172,7 +210,7 @@ fn _interp_zip_values(lhs: [Value], rhs: [Value]) -> [Value]:
     var out: [Value] = []
     var i = 0
     while i < limit:
-        out = out.push(Value.Tuple([lhs[i], rhs[i]]))
+        out.push(Value.Tuple([lhs[i], rhs[i]]))
         i = i + 1
     out
 
@@ -182,9 +220,9 @@ fn _interp_flatten_values(elements: [Value]) -> [Value]:
         match el:
             case Value.Array(inner):
                 for sub in inner:
-                    out = out.push(sub)
+                    out.push(sub)
             case _:
-                out = out.push(el)
+                out.push(el)
     out
 
 fn _interp_sum_values(elements: [Value], span: Span) -> Result<Value, BackendError>:
@@ -309,7 +347,488 @@ fn _interp_trim_matches(s: text, pat: text, from_end: bool) -> text:
             out = out.substring(pat_bytes, out.byte_len())
     out
 
+struct _FastIntRpn:
+    ok: bool
+    ops: [i64]
+    lits: [i64]
+
+fn _fast_hir_var_name(expr: HirExpr, ctx: EvalContext) -> text:
+    match expr.kind:
+        case HirExprKind.NamedVar(_, name): name
+        case HirExprKind.Var(sym): resolve_sym_name(sym, ctx)
+        case _: ""
+
+fn _fast_parse_positive_step(stmt: HirStmt, idx_name: text, ctx: EvalContext) -> i64:
+    match stmt.kind:
+        case HirStmtKind.Assign(target, op_opt, val_expr):
+            if _fast_hir_var_name(target, ctx) != idx_name:
+                return 0
+            if op_opt.?:
+                match op_opt.unwrap():
+                    case HirAssignOp.Add:
+                        match val_expr.kind:
+                            case HirExprKind.IntLit(k, _):
+                                if k > 0: return k
+                                return 0
+                            case _: return 0
+                    case _: return 0
+            match val_expr.kind:
+                case HirExprKind.Binary(bop, lhs, rhs):
+                    match bop:
+                        case HirBinOp.Add:
+                            if _fast_hir_var_name(lhs, ctx) == idx_name:
+                                match rhs.kind:
+                                    case HirExprKind.IntLit(k, _):
+                                        if k > 0: return k
+                                        return 0
+                                    case _: return 0
+                            return 0
+                        case _: return 0
+                case _: return 0
+        case _: 0
+
+fn _fast_compile_int_rpn(expr: HirExpr, target_var: text, idx_var: text, ctx: EvalContext, ops: [i64], lits: [i64], depth: i64) -> _FastIntRpn:
+    if depth > 12 or ops.len() >= 28:
+        return _FastIntRpn(ok: false, ops: ops, lits: lits)
+    match expr.kind:
+        case HirExprKind.IntLit(v, _):
+            var o = ops
+            var l = lits
+            o.push(1)
+            l.push(v)
+            _FastIntRpn(ok: true, ops: o, lits: l)
+        case HirExprKind.NamedVar(_, name):
+            var o = ops
+            var l = lits
+            if name == target_var:
+                o.push(2)
+                l.push(0)
+                return _FastIntRpn(ok: true, ops: o, lits: l)
+            if name == idx_var:
+                o.push(3)
+                l.push(0)
+                return _FastIntRpn(ok: true, ops: o, lits: l)
+            if val v_opt = ctx.env.lookup(name):
+                match v_opt:
+                    case Value.Int(iv):
+                        o.push(1)
+                        l.push(iv)
+                        return _FastIntRpn(ok: true, ops: o, lits: l)
+                    case _: ()
+            _FastIntRpn(ok: false, ops: o, lits: l)
+        case HirExprKind.Var(sym):
+            val name = resolve_sym_name(sym, ctx)
+            var o = ops
+            var l = lits
+            if name == target_var:
+                o.push(2)
+                l.push(0)
+                return _FastIntRpn(ok: true, ops: o, lits: l)
+            if name == idx_var:
+                o.push(3)
+                l.push(0)
+                return _FastIntRpn(ok: true, ops: o, lits: l)
+            if val v_opt = ctx.env.lookup(name):
+                match v_opt:
+                    case Value.Int(iv):
+                        o.push(1)
+                        l.push(iv)
+                        return _FastIntRpn(ok: true, ops: o, lits: l)
+                    case _: ()
+            _FastIntRpn(ok: false, ops: o, lits: l)
+        case HirExprKind.Binary(op, lhs, rhs):
+            val op_code = match op:
+                case HirBinOp.Add: 10
+                case HirBinOp.Sub: 11
+                case HirBinOp.Mul: 12
+                case HirBinOp.Div: 13
+                case HirBinOp.Mod: 14
+                case HirBinOp.BitAnd: 15
+                case HirBinOp.BitOr: 16
+                case HirBinOp.BitXor: 17
+                case HirBinOp.Shl: 18
+                case HirBinOp.Shr:
+                    if interp_hir_expr_unsigned(lhs): 0 else: 19
+                case _: 0
+            if op_code == 0:
+                return _FastIntRpn(ok: false, ops: ops, lits: lits)
+            val left_r = _fast_compile_int_rpn(lhs, target_var, idx_var, ctx, ops, lits, depth + 1)
+            if not left_r.ok:
+                return left_r
+            val right_r = _fast_compile_int_rpn(rhs, target_var, idx_var, ctx, left_r.ops, left_r.lits, depth + 1)
+            if not right_r.ok:
+                return right_r
+            var o = right_r.ops
+            var l = right_r.lits
+            o.push(op_code)
+            l.push(0)
+            _FastIntRpn(ok: true, ops: o, lits: l)
+        case _:
+            _FastIntRpn(ok: false, ops: ops, lits: lits)
+
+fn _fast_eval_int_rpn(ops: [i64], lits: [i64], n_ops: i64, target_v: i64, idx_v: i64, stk: [i64], span: Span) -> Result<i64, BackendError>:
+    var s = stk
+    var sp: i64 = 0
+    var pc: i64 = 0
+    while pc < n_ops:
+        val op = ops[pc]
+        if op == 1:
+            s[sp] = lits[pc]
+            sp = sp + 1
+        elif op == 2:
+            s[sp] = target_v
+            sp = sp + 1
+        elif op == 3:
+            s[sp] = idx_v
+            sp = sp + 1
+        else:
+            val rhs = s[sp - 1]
+            val lhs = s[sp - 2]
+            sp = sp - 1
+            if op == 10: s[sp - 1] = lhs + rhs
+            elif op == 11: s[sp - 1] = lhs - rhs
+            elif op == 12: s[sp - 1] = lhs * rhs
+            elif op == 13:
+                if rhs == 0:
+                    return Err(BackendError.runtime_error("division by zero", Some(span)))
+                s[sp - 1] = lhs / rhs
+            elif op == 14:
+                if rhs == 0:
+                    return Err(BackendError.runtime_error("modulo by zero", Some(span)))
+                s[sp - 1] = lhs % rhs
+            elif op == 15: s[sp - 1] = lhs & rhs
+            elif op == 16: s[sp - 1] = lhs | rhs
+            elif op == 17: s[sp - 1] = lhs ^ rhs
+            elif op == 18: s[sp - 1] = lhs << (rhs & 63)
+            elif op == 19: s[sp - 1] = lhs >> (rhs & 63)
+        pc = pc + 1
+    Ok(s[0])
+
+fn _fast_extract_str_append_chunk(rhs: HirExpr, target_var: text, ctx: EvalContext) -> text?:
+    match rhs.kind:
+        case HirExprKind.StringLit(template, interps_opt):
+            if val interps = interps_opt:
+                val ilist: [HirInterpolation] = interps
+                if ilist.len() == 1:
+                    val item0: HirInterpolation = ilist[0]
+                    if not item0.has_format and _fast_hir_var_name(item0.expr, ctx) == target_var:
+                        val segs = interp_string_segments(template)
+                        if segs.len() == 2 and segs[0] == "":
+                            return Some(segs[1])
+            None
+        case HirExprKind.Binary(bop, lhs, add_rhs):
+            match bop:
+                case HirBinOp.Add:
+                    if _fast_hir_var_name(lhs, ctx) == target_var:
+                        match add_rhs.kind:
+                            case HirExprKind.StringLit(chunk, interps_opt):
+                                if interps_opt.is_none():
+                                    return Some(chunk)
+                                if val ilist = interps_opt:
+                                    if ilist.len() == 0:
+                                        return Some(chunk)
+                            case _: ()
+                case _: ()
+            None
+        case _: None
+
 impl InterpreterBackendImpl:
+    fn try_exec_fast_while_loop(cond: HirExpr, body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
+        """PR #14231 parity fast paths for tight integer, array-push, array-sum, and string-build while loops."""
+        if ctx.strict_mem or interp_trace_enabled() or body.has:
+            return Ok(false)
+        val n_stmts = body.stmts.len()
+        if n_stmts != 2 and n_stmts != 3:
+            return Ok(false)
+        var idx_name = ""
+        var end_val: i64 = 0
+        var end_var_name = ""
+        var len_arr_name = ""
+        var is_arr_len_cond = false
+        match cond.kind:
+            case HirExprKind.Binary(bop, c_lhs, c_rhs):
+                match bop:
+                    case HirBinOp.Lt:
+                        idx_name = _fast_hir_var_name(c_lhs, ctx)
+                        if idx_name == "":
+                            return Ok(false)
+                        match c_rhs.kind:
+                            case HirExprKind.IntLit(n, _):
+                                end_val = n
+                            case HirExprKind.NamedVar(_, en):
+                                if en == idx_name:
+                                    return Ok(false)
+                                val eb: ResolvedBinding = ctx.env.resolve_binding(en)
+                                if eb.value.is_none():
+                                    return Ok(false)
+                                match eb.value.unwrap():
+                                    case Value.Int(ev):
+                                        end_val = ev
+                                        end_var_name = en
+                                    case _: return Ok(false)
+                            case HirExprKind.Var(esym):
+                                val en = resolve_sym_name(esym, ctx)
+                                if en == "" or en == idx_name:
+                                    return Ok(false)
+                                val eb: ResolvedBinding = ctx.env.resolve_binding(en)
+                                if eb.value.is_none():
+                                    return Ok(false)
+                                match eb.value.unwrap():
+                                    case Value.Int(ev):
+                                        end_val = ev
+                                        end_var_name = en
+                                    case _: return Ok(false)
+                            case HirExprKind.MethodCall(recv, mname, margs, mres):
+                                if mname != "len" or margs.len() != 0:
+                                    return Ok(false)
+                                match mres:
+                                    case MethodResolution.Unresolved: ()
+                                    case _: return Ok(false)
+                                len_arr_name = _fast_hir_var_name(recv, ctx)
+                                if len_arr_name == "" or len_arr_name == idx_name:
+                                    return Ok(false)
+                                is_arr_len_cond = true
+                            case _:
+                                return Ok(false)
+                    case _:
+                        return Ok(false)
+            case _:
+                return Ok(false)
+
+        val idx_binding: ResolvedBinding = ctx.env.resolve_binding(idx_name)
+        if idx_binding.value.is_none():
+            return Ok(false)
+        var cur_i: i64 = 0
+        match idx_binding.value.unwrap():
+            case Value.Int(iv): cur_i = iv
+            case _: return Ok(false)
+
+        if n_stmts == 2:
+            val step = _fast_parse_positive_step(body.stmts[1], idx_name, ctx)
+            if step <= 0:
+                return Ok(false)
+            val stmt0: HirStmt = body.stmts[0]
+            match stmt0.kind:
+                case HirStmtKind.Assign(t_expr, op_opt, rhs_expr):
+                    val target_name = _fast_hir_var_name(t_expr, ctx)
+                    if target_name == "" or target_name == idx_name or (end_var_name != "" and target_name == end_var_name):
+                        return Ok(false)
+                    val target_binding: ResolvedBinding = ctx.env.resolve_binding(target_name)
+                    if target_binding.value.is_none():
+                        return Ok(false)
+                    val target_val = target_binding.value.unwrap()
+
+                    # Pattern 3: array sum loop `while j < arr.len(): sum = sum + arr[j]; j = j + step`
+                    if is_arr_len_cond:
+                        if target_name == len_arr_name:
+                            return Ok(false)
+                        var cur_sum: i64 = 0
+                        match target_val:
+                            case Value.Int(sv): cur_sum = sv
+                            case _: return Ok(false)
+                        val arr_binding: ResolvedBinding = ctx.env.resolve_binding(len_arr_name)
+                        if arr_binding.value.is_none():
+                            return Ok(false)
+                        var arr_elems: [Value] = []
+                        match arr_binding.value.unwrap():
+                            case Value.Array(elems): arr_elems = elems
+                            case _: return Ok(false)
+                        var is_arr_sum = false
+                        if op_opt.?:
+                            match op_opt.unwrap():
+                                case HirAssignOp.Add:
+                                    match rhs_expr.kind:
+                                        case HirExprKind.Index(ibase, ikey):
+                                            if _fast_hir_var_name(ibase, ctx) == len_arr_name and _fast_hir_var_name(ikey, ctx) == idx_name:
+                                                is_arr_sum = true
+                                        case _: ()
+                                case _: ()
+                        else:
+                            match rhs_expr.kind:
+                                case HirExprKind.Binary(bop, bl, br):
+                                    match bop:
+                                        case HirBinOp.Add:
+                                            if _fast_hir_var_name(bl, ctx) == target_name:
+                                                match br.kind:
+                                                    case HirExprKind.Index(ibase, ikey):
+                                                        if _fast_hir_var_name(ibase, ctx) == len_arr_name and _fast_hir_var_name(ikey, ctx) == idx_name:
+                                                            is_arr_sum = true
+                                                    case _: ()
+                                        case _: ()
+                                case _: ()
+                        if not is_arr_sum:
+                            return Ok(false)
+                        val arr_len = arr_elems.len()
+                        var j = cur_i
+                        while j >= 0 and j < arr_len:
+                            match arr_elems[j]:
+                                case Value.Int(v):
+                                    cur_sum = cur_sum + v
+                                    j = j + step
+                                case _:
+                                    ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
+                                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
+                                    return Ok(false)
+                        if j < 0:
+                            return Ok(false)
+                        ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_sum))
+                        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(j))
+                        return Ok(true)
+
+                    # Pattern 2: string accumulation loop `while i < N: s = "{s}chunk" | s + "chunk"; i = i + step`
+                    match target_val:
+                        case Value.String(cur_str):
+                            if op_opt.is_none():
+                                if val chunk = _fast_extract_str_append_chunk(rhs_expr, target_name, ctx):
+                                    if cur_i < end_val:
+                                        val iters = (end_val - cur_i + step - 1) / step
+                                        val final_str = cur_str + interp_repeat_text(chunk, iters)
+                                        ctx.env.store_binding(target_binding.scope_index, target_name, Value.String(final_str))
+                                        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(cur_i + iters * step))
+                                    return Ok(true)
+                            return Ok(false)
+                        case Value.Int(cur_s0):
+                            # Pattern 1: pure integer loop `while i < N: s = <int expr>; i = i + step`
+                            var cur_s = cur_s0
+                            var init_ops: [i64] = []
+                            var init_lits: [i64] = []
+                            var compiled = _FastIntRpn(ok: false, ops: init_ops, lits: init_lits)
+                            if op_opt.?:
+                                val assign_code = match op_opt.unwrap():
+                                    case HirAssignOp.Add: 10
+                                    case HirAssignOp.Sub: 11
+                                    case HirAssignOp.Mul: 12
+                                    case HirAssignOp.Div: 13
+                                    case HirAssignOp.Mod: 14
+                                    case _: 0
+                                if assign_code == 0:
+                                    return Ok(false)
+                                var pre_ops: [i64] = [2]
+                                var pre_lits: [i64] = [0]
+                                val sub_r = _fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, pre_ops, pre_lits, 0)
+                                if not sub_r.ok:
+                                    return Ok(false)
+                                var fin_ops = sub_r.ops
+                                var fin_lits = sub_r.lits
+                                fin_ops.push(assign_code)
+                                fin_lits.push(0)
+                                compiled = _FastIntRpn(ok: true, ops: fin_ops, lits: fin_lits)
+                            else:
+                                compiled = _fast_compile_int_rpn(rhs_expr, target_name, idx_name, ctx, init_ops, init_lits, 0)
+                            if not compiled.ok:
+                                return Ok(false)
+                            val ops = compiled.ops
+                            val lits = compiled.lits
+                            val n_ops = ops.len()
+                            var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                            var i = cur_i
+                            while i < end_val:
+                                match _fast_eval_int_rpn(ops, lits, n_ops, cur_s, i, stk, rhs_expr.span):
+                                    case Ok(nv):
+                                        cur_s = nv
+                                        i = i + step
+                                    case Err(e):
+                                        ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
+                                        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                                        return Err(e)
+                            ctx.env.store_binding(target_binding.scope_index, target_name, Value.Int(cur_s))
+                            ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                            return Ok(true)
+                        case _:
+                            return Ok(false)
+                case _:
+                    return Ok(false)
+
+        # Pattern 4: 3-statement LCG + array push loop `while i < N: s = <expr>; arr.push(<expr2>); i = i + step`
+        if is_arr_len_cond:
+            return Ok(false)
+        val step3 = _fast_parse_positive_step(body.stmts[2], idx_name, ctx)
+        if step3 <= 0:
+            return Ok(false)
+        val stmt0_p4: HirStmt = body.stmts[0]
+        val stmt1_p4: HirStmt = body.stmts[1]
+        var s_name = ""
+        var s_rhs_opt: HirExpr? = None
+        match stmt0_p4.kind:
+            case HirStmtKind.Assign(t_expr, op_opt, rhs_expr):
+                if op_opt.?:
+                    return Ok(false)
+                s_name = _fast_hir_var_name(t_expr, ctx)
+                s_rhs_opt = Some(rhs_expr)
+            case _:
+                return Ok(false)
+        if s_name == "" or s_name == idx_name or (end_var_name != "" and s_name == end_var_name):
+            return Ok(false)
+        var arr_name = ""
+        var push_arg_opt: HirExpr? = None
+        match stmt1_p4.kind:
+            case HirStmtKind.Expr(e1):
+                match e1.kind:
+                    case HirExprKind.MethodCall(recv, mname, margs, mres):
+                        if (mname != "push" and mname != "append") or margs.len() != 1:
+                            return Ok(false)
+                        match mres:
+                            case MethodResolution.Unresolved: ()
+                            case _: return Ok(false)
+                        arr_name = _fast_hir_var_name(recv, ctx)
+                        push_arg_opt = Some(margs[0].value)
+                    case _:
+                        return Ok(false)
+            case _:
+                return Ok(false)
+        if arr_name == "" or arr_name == idx_name or arr_name == s_name or (end_var_name != "" and arr_name == end_var_name):
+            return Ok(false)
+        val s_binding: ResolvedBinding = ctx.env.resolve_binding(s_name)
+        val arr_binding: ResolvedBinding = ctx.env.resolve_binding(arr_name)
+        if s_binding.value.is_none() or arr_binding.value.is_none():
+            return Ok(false)
+        var cur_s: i64 = 0
+        match s_binding.value.unwrap():
+            case Value.Int(sv): cur_s = sv
+            case _: return Ok(false)
+        var elems: [Value] = []
+        match arr_binding.value.unwrap():
+            case Value.Array(ae): elems = ae
+            case _: return Ok(false)
+        val s_rhs = s_rhs_opt.unwrap()
+        val push_arg = push_arg_opt.unwrap()
+        val s_rpn = _fast_compile_int_rpn(s_rhs, s_name, idx_name, ctx, [], [], 0)
+        if not s_rpn.ok:
+            return Ok(false)
+        val p_rpn = _fast_compile_int_rpn(push_arg, s_name, idx_name, ctx, [], [], 0)
+        if not p_rpn.ok:
+            return Ok(false)
+        val s_ops = s_rpn.ops
+        val s_lits = s_rpn.lits
+        val s_nops = s_ops.len()
+        val p_ops = p_rpn.ops
+        val p_lits = p_rpn.lits
+        val p_nops = p_ops.len()
+        var stk: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        var i = cur_i
+        while i < end_val:
+            match _fast_eval_int_rpn(s_ops, s_lits, s_nops, cur_s, i, stk, s_rhs.span):
+                case Ok(nv):
+                    cur_s = nv
+                case Err(e):
+                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                    return Err(e)
+            match _fast_eval_int_rpn(p_ops, p_lits, p_nops, cur_s, i, stk, push_arg.span):
+                case Ok(pv):
+                    elems.push(Value.Int(pv))
+                case Err(e):
+                    ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+                    ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+                    ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+                    return Err(e)
+            i = i + step3
+        ctx.env.store_binding(s_binding.scope_index, s_name, Value.Int(cur_s))
+        ctx.env.store_binding(arr_binding.scope_index, arr_name, backend_value_array_v1(elems))
+        ctx.env.store_binding(idx_binding.scope_index, idx_name, Value.Int(i))
+        Ok(true)
+
     fn run_loop_body(body: HirBlock, ctx: EvalContext) -> Result<bool, BackendError>:
         """Run one loop iteration. Ok(true) = keep looping, Ok(false) = break."""
         self.run_loop_body_in_scope(body, true, ctx)
@@ -320,12 +839,14 @@ impl InterpreterBackendImpl:
         val body_res = if needs_scope:
             ctx.env.push_scope()
             val res = self.eval_block_body(body, ctx)
-            ctx.env.truncate_scopes(depth + 1)
+            if ctx.env.scope_depth() != depth + 1:
+                ctx.env.truncate_scopes(depth + 1)
             ctx.env.pop_scope()
             res
         else:
             val res = self.eval_block_body(body, ctx)
-            ctx.env.truncate_scopes(depth)
+            if ctx.env.scope_depth() != depth:
+                ctx.env.truncate_scopes(depth)
             res
         match body_res:
             case Ok(_): Ok(true)
@@ -339,13 +860,20 @@ impl InterpreterBackendImpl:
     fn eval_while(cond: HirExpr?, body: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
         """`while cond:`; a `loop:` passes None."""
         val needs_scope = hir_block_needs_scope(body)
-        while true:
-            if val c = cond:
+        if val c = cond:
+            if not needs_scope:
+                if self.try_exec_fast_while_loop(c, body, ctx)?:
+                    return Ok(Value.Nil)
+            while true:
                 val cv = self.eval_expr(c, ctx)?
                 if not cv.is_truthy():
                     break
-            if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
-                break
+                if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
+                    break
+        else:
+            while true:
+                if not self.run_loop_body_in_scope(body, needs_scope, ctx)?:
+                    break
         Ok(Value.Nil)
 
     fn eval_for(var_: SymbolId, iter: HirExpr, body: HirBlock, ctx: EvalContext) -> Result<Value, BackendError>:
@@ -482,8 +1010,7 @@ impl InterpreterBackendImpl:
             case HirPatternKind.Wildcard: Ok(true)
             case HirPatternKind.Literal(lit):
                 val lv = self.eval_expr(lit, ctx)?
-                val eq = self.eval_binop(HirBinOp.Eq, value, lv, span, false, false)?
-                Ok(eq.is_truthy())
+                Ok(self.values_equal(value, lv))
             case HirPatternKind.Binding(symbol, _):
                 ctx.env.define(resolve_sym_name(symbol, ctx), value)
                 Ok(true)
@@ -505,24 +1032,54 @@ impl InterpreterBackendImpl:
         val sv = self.eval_expr(scrutinee, ctx)?
         for arm in arms:
             val arm_t: HirMatchArm = arm
-            ctx.env.push_scope()
-            var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
-            if hit and arm_t.has_guard:
-                val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
-                hit = guard_val.is_truthy()
-            if hit:
-                val result = self.eval_block(arm_t.body, ctx)?
+            val no_bind_pat = match arm_t.pattern.kind:
+                case HirPatternKind.Wildcard: true
+                case HirPatternKind.Literal(_): true
+                case _: false
+            if no_bind_pat:
+                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                if hit and arm_t.has_guard:
+                    val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
+                    hit = guard_val.is_truthy()
+                if hit:
+                    return self.eval_block(arm_t.body, ctx)
+            else:
+                ctx.env.push_scope()
+                var hit = self.pattern_binds(arm_t.pattern, sv, ctx, span)?
+                if hit and arm_t.has_guard:
+                    val guard_val: Value = self.eval_expr(arm_t.guard, ctx)?
+                    hit = guard_val.is_truthy()
+                if hit:
+                    val result = self.eval_block(arm_t.body, ctx)?
+                    ctx.env.pop_scope()
+                    return Ok(result)
                 ctx.env.pop_scope()
-                return Ok(result)
-            ctx.env.pop_scope()
         Err(BackendError.runtime_error("no match arm matched", Some(span)))
 
     fn eval_builtin_method(receiver: HirExpr, method_name: text, args: [HirCallArg], ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         """Receiver methods the frontend leaves Unresolved: dispatch on the runtime value kind."""
-        val recv = self.deref_value(self.eval_expr(receiver, ctx)?, ctx)
+        val raw_recv = self.eval_expr(receiver, ctx)?
+        val recv = match raw_recv:
+            case Value.Ref(_, _): self.deref_value(raw_recv, ctx)
+            case _: raw_recv
+        # Fast path for zero-arg hot queries (skip allocating `a: [Value]`).
+        val n_args = args.len()
+        if n_args == 0:
+            match recv:
+                case Value.Array(elements):
+                    if method_name == "len": return Ok(backend_value_int_v1(elements.len()))
+                    if method_name == "is_empty": return Ok(backend_value_bool_v1(elements.len() == 0))
+                case Value.String(s):
+                    if method_name == "len": return Ok(backend_value_int_v1(s.len()))
+                    if method_name == "is_empty": return Ok(backend_value_bool_v1(s.len() == 0))
+                    if method_name == "byte_len": return Ok(backend_value_int_v1(s.byte_len()))
+                case Value.Dict(entries):
+                    if method_name == "len": return Ok(backend_value_int_v1(entries.len()))
+                    if method_name == "is_empty": return Ok(backend_value_bool_v1(entries.len() == 0))
+                case _: ()
         # Checked before the argument array below is built, so the desugared
         # `x = x + y` costs no allocation beyond what `+` itself makes.
-        if args.len() == 1:
+        if n_args == 1:
             if method_name == "__plus_merge__":
                 return self.eval_desugared_plus_merge(receiver, recv, args[0].value, ctx, span)
             if method_name == "merge":
@@ -534,7 +1091,7 @@ impl InterpreterBackendImpl:
         var a: [Value] = []
         for arg in args:
             val arg_t: HirCallArg = arg
-            a = a.push(self.eval_expr(arg_t.value, ctx)?)
+            a.push(self.eval_expr(arg_t.value, ctx)?)
         match recv:
             case Value.String(s):
                 match method_name:
@@ -711,16 +1268,15 @@ impl InterpreterBackendImpl:
                         if a.len() == 1:
                             match a[0]:
                                 case Value.String(sep):
-                                    var joined = ""
+                                    var parts: [text] = []
+                                    val n_els = elements.len()
                                     var ji = 0
-                                    while ji < elements.len():
-                                        if ji > 0:
-                                            joined = joined + sep
+                                    while ji < n_els:
                                         match elements[ji]:
-                                            case Value.String(part): joined = joined + part
+                                            case Value.String(part): parts.push(part)
                                             case _: return Err(BackendError.runtime_error("join needs text elements", Some(span)))
                                         ji = ji + 1
-                                    return Ok(backend_value_string_v1(joined))
+                                    return Ok(backend_value_string_v1(parts.join(sep)))
                                 case _: ()
                     case "push" | "append":
                         if a.len() != 1:
@@ -735,12 +1291,7 @@ impl InterpreterBackendImpl:
                             return Err(BackendError.runtime_error("{method_name} takes one array argument", Some(span)))
                         match a[0]:
                             case Value.Array(other):
-                                var combined: [Value] = []
-                                for el in elements:
-                                    combined = combined.push(el)
-                                for el in other:
-                                    combined = combined.push(el)
-                                val out = backend_value_array_v1(combined)
+                                val out = backend_value_array_v1(elements + other)
                                 if method_name == "extend":
                                     self.write_back(receiver, out, ctx, span)?
                                 return Ok(out)
@@ -816,28 +1367,23 @@ impl InterpreterBackendImpl:
                         if a.len() == 2:
                             match a[0]:
                                 case Value.Int(raw_idx):
+                                    val n_els = elements.len()
                                     var idx = raw_idx
                                     if idx < 0:
-                                        idx = elements.len() + idx
-                                    if idx < 0 or idx >= elements.len():
+                                        idx = n_els + idx
+                                    if idx < 0 or idx >= n_els:
                                         return Ok(backend_value_bool_v1(false))
-                                    var updated: [Value] = []
-                                    var si = 0
-                                    while si < elements.len():
-                                        if si == idx:
-                                            updated = updated.push(a[1])
-                                        else:
-                                            updated = updated.push(elements[si])
-                                        si = si + 1
+                                    var updated = _interp_copy_values(elements)
+                                    updated[idx] = a[1]
                                     self.write_back(receiver, backend_value_array_v1(updated), ctx, span)?
                                     return Ok(backend_value_bool_v1(true))
                                 case _: ()
                     case "index_of":
                         if a.len() == 1:
+                            val n_els = elements.len()
                             var idx = 0
-                            while idx < elements.len():
-                                val eq_val: Value = self.eval_binop(HirBinOp.Eq, elements[idx], a[0], span, false, false)?
-                                if eq_val.is_truthy():
+                            while idx < n_els:
+                                if self.values_equal(elements[idx], a[0]):
                                     return Ok(backend_value_int_v1(idx))
                                 idx = idx + 1
                             return Ok(backend_value_int_v1(-1))
@@ -880,8 +1426,7 @@ impl InterpreterBackendImpl:
                     case "contains":
                         if a.len() == 1:
                             for el in elements:
-                                val eq_val: Value = self.eval_binop(HirBinOp.Eq, el, a[0], span, false, false)?
-                                if eq_val.is_truthy():
+                                if self.values_equal(el, a[0]):
                                     return Ok(backend_value_bool_v1(true))
                             return Ok(backend_value_bool_v1(false))
                     case "write_span":
@@ -1042,26 +1587,29 @@ impl InterpreterBackendImpl:
                     case "keys":
                         var ks: [Value] = []
                         for k in entries.keys():
-                            ks = ks.push(backend_value_string_v1(k))
+                            ks.push(backend_value_string_v1(k))
                         return Ok(backend_value_array_v1(ks))
                     case "values":
                         var vs: [Value] = []
-                        for k in entries.keys():
-                            vs = vs.push(entries[k])
+                        for v_ in entries.values():
+                            val v: Value = v_
+                            vs.push(v)
                         return Ok(backend_value_array_v1(vs))
                     case "get":
                         if a.len() == 1:
                             match a[0]:
                                 case Value.String(k):
-                                    if entries.has(k):
-                                        return Ok(backend_value_option_v1(Some(entries[k])))
+                                    val hit: Value? = entries.get(k)
+                                    if hit.is_some():
+                                        return Ok(backend_value_option_v1(hit))
                                     return Ok(backend_value_option_v1(None))
                                 case _: ()
                         if a.len() == 2:
                             match a[0]:
                                 case Value.String(k):
-                                    if entries.has(k):
-                                        return Ok(entries[k])
+                                    val hit: Value? = entries.get(k)
+                                    if hit.is_some():
+                                        return Ok(hit.unwrap())
                                     return Ok(a[1])
                                 case _: ()
                     case "contains_key" | "has" | "contains":
@@ -1236,12 +1784,12 @@ impl InterpreterBackendImpl:
             case _: ()
         if name == "":
             return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))
-        if val cur_v = ctx.env.lookup(name):
+        val binding: ResolvedBinding = ctx.env.resolve_binding(name)
+        if val cur_v = binding.value:
             match cur_v:
                 case Value.Ref(_, _):
                     return self.write_ref_value(cur_v, value, ctx, span)
                 case _:
-                    ()
-        if not ctx.env.assign(name, value):
-            return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))
-        Ok(())
+                    ctx.env.store_binding(binding.scope_index, name, value)
+                    return Ok(())
+        return Err(BackendError.not_implemented("mutating method on a non-variable receiver"))

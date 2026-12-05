@@ -18,6 +18,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendResult, BackendError, Value}
 use compiler.backend.env.{EvalContext, Environment, register_jit_dispatch_fn}
 use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_calls.{interp_build_module_index}
 use compiler.interp.execution.mod.{LocalExecutionManager, get_jit_backend}
 use compiler.mir.mir_lowering.MirLowering
 use compiler.mir.mir_serialization.serialize_mir_function
@@ -627,7 +628,7 @@ impl JitInterpreterBackend:
             case AlwaysJit:
                 true
             case Auto | Hybrid:
-                if self.jit_failed.has(fn_name):
+                if self.jit_failed.len() > 0 and self.jit_failed.has(fn_name):
                     return false
                 # Check call count threshold
                 val count = self.call_counts[fn_name] ?? 0
@@ -647,14 +648,18 @@ impl JitInterpreterBackend:
     me _new_seeded_module_lowering(module: HirModule, backend: text) -> (MirLowering, Dict<i64, i64>, text):
         val cache_key = _jit_module_cache_key(module, backend)
         val target_context = backend_mir_target_context(backend)
-        if self.jit_prescan_cache.has(cache_key) and self.jit_cfg_winners_cache.has(cache_key):
-            val cached_prescan = self.jit_prescan_cache[cache_key]
-            val cached_winners = self.jit_cfg_winners_cache[cache_key]
-            val cached_cfg_err = self.jit_cfg_error_cache[cache_key] ?? ""
-            val fresh_lowering = _seed_lowering_prescan_v1(
-                MirLowering.new_for_target(module.symbols, target_context),
-                cached_prescan)
-            return (fresh_lowering, cached_winners, cached_cfg_err)
+        val cached_prescan_opt = self.jit_prescan_cache.get(cache_key)
+        if cached_prescan_opt.is_some():
+            val cached_winners_opt = self.jit_cfg_winners_cache.get(cache_key)
+            if cached_winners_opt.is_some():
+                val cached_cfg_err = if self.jit_cfg_error_cache.len() > 0:
+                    self.jit_cfg_error_cache.get(cache_key) ?? ""
+                else:
+                    ""
+                val fresh_lowering = _seed_lowering_prescan_v1(
+                    MirLowering.new_for_target(module.symbols, target_context),
+                    cached_prescan_opt.unwrap())
+                return (fresh_lowering, cached_winners_opt.unwrap(), cached_cfg_err)
 
         var prescan_lowering = MirLowering.new_for_target(module.symbols, target_context)
         # Decl-level @cfg: a guard that is off for this target is not compiled (the interpreter owns it).
@@ -821,8 +826,9 @@ impl JitInterpreterBackend:
         match exec_result:
             case Ok(result_val):
                 var ret_kind: i64 = 0
-                if self.jit_ret_kinds.has(fn_name):
-                    ret_kind = self.jit_ret_kinds[fn_name]
+                val rk_opt = self.jit_ret_kinds.get(fn_name)
+                if rk_opt.is_some():
+                    ret_kind = rk_opt.unwrap()
                 else:
                     ret_kind = _ret_type_kind_code(em.get_return_type(fn_name))
                     self.jit_ret_kinds[fn_name] = ret_kind
@@ -869,20 +875,23 @@ fn _jit_release_backend(slot: i64) -> JitInterpreterBackend:
 fn _jit_dispatch_step(slot: i64, fn_: HirFunction, args: [Value], ctx: EvalContext, module: HirModule) -> Result<Value, BackendError>:
     var b = _jit_backends[slot]
     b.record_call(fn_.name)
-    val jit_result = b.try_jit_execute(fn_.name, args)
-    if jit_result.?:
-        _jit_backends[slot] = b
-        return jit_result.unwrap()
-    if b.should_jit_compile(fn_.name):
-        match b.try_jit_compile(fn_, module):
-            case Ok(_): ()
-            case Err(e):
+    if b.config.mode != JitMode.AlwaysInterpret:
+        if b.jit_compiled.len() > 0:
+            val jit_result = b.try_jit_execute(fn_.name, args)
+            if jit_result.?:
                 _jit_backends[slot] = b
-                return Err(e)
-        val jit_result2 = b.try_jit_execute(fn_.name, args)
-        if jit_result2.?:
-            _jit_backends[slot] = b
-            return jit_result2.unwrap()
+                return jit_result.unwrap()
+        if b.should_jit_compile(fn_.name):
+            match b.try_jit_compile(fn_, module):
+                case Ok(_): ()
+                case Err(e):
+                    _jit_backends[slot] = b
+                    return Err(e)
+            if b.jit_compiled.len() > 0:
+                val jit_result2 = b.try_jit_execute(fn_.name, args)
+                if jit_result2.?:
+                    _jit_backends[slot] = b
+                    return jit_result2.unwrap()
     if b.config.verbose:
         print "[jit] Interpreting function: {fn_.name}"
     b.fallback_calls = b.fallback_calls + 1
@@ -908,15 +917,11 @@ impl JitInterpreterBackend:
     fn _build_eval_context(module: HirModule, dispatch_id: i64, enable_dispatch: bool) -> EvalContext:
         """Build a module evaluation context backed by reusable `self.interp`."""
         val env = Environment.new()
-        var names_map: Dict<i64, text> = {}
-        for nsym_ in module.symbols.symbols.values():
-            val ns: HirSymbol = nsym_
-            val ns_id: i64 = ns.id.id
-            names_map[ns_id] = ns.name
-        var fn_index: Dict<text, HirFunction> = {}
+        val idx = interp_build_module_index(module)
+        env.cache_module_index(module.name, idx)
+        env.register_module(module)
         for fn_item in module.functions.values():
             val fn_: HirFunction = fn_item
-            fn_index[fn_.name] = fn_
             val fv = FunctionValue(symbol: fn_.symbol, name: fn_.name)
             env.define_global(fn_.name, backend_value_function_v1(fv))
         if enable_dispatch:
@@ -925,9 +930,20 @@ impl JitInterpreterBackend:
                 env: env,
                 module: module,
                 backend: self.interp,
-                names: names_map,
-                fn_by_name: fn_index,
+                names: idx.names,
+                fn_by_name: idx.fn_by_name,
                 has_fn_index: true,
+                fn_by_id: idx.fn_by_id,
+                has_fn_by_id: true,
+                method_by_key: idx.method_by_key,
+                has_method_index: true,
+                struct_by_name: idx.struct_by_name,
+                class_by_name: idx.class_by_name,
+                has_struct_index: true,
+                scope_owner: idx.scope_owner,
+                scope_unbound: idx.scope_unbound,
+                scope_type_owner: idx.scope_type_owner,
+                scope_type_unbound: idx.scope_type_unbound,
                 strict_mem: false,
                 has_jit_dispatch: true,
                 jit_dispatch_id: dispatch_id
@@ -937,9 +953,20 @@ impl JitInterpreterBackend:
                 env: env,
                 module: module,
                 backend: self.interp,
-                names: names_map,
-                fn_by_name: fn_index,
+                names: idx.names,
+                fn_by_name: idx.fn_by_name,
                 has_fn_index: true,
+                fn_by_id: idx.fn_by_id,
+                has_fn_by_id: true,
+                method_by_key: idx.method_by_key,
+                has_method_index: true,
+                struct_by_name: idx.struct_by_name,
+                class_by_name: idx.class_by_name,
+                has_struct_index: true,
+                scope_owner: idx.scope_owner,
+                scope_unbound: idx.scope_unbound,
+                scope_type_owner: idx.scope_type_owner,
+                scope_type_unbound: idx.scope_type_unbound,
                 strict_mem: false
             )
 
@@ -1023,19 +1050,22 @@ impl JitInterpreterBackend:
         # Record call for threshold tracking
         self.record_call(fn_.name)
 
-        # Try JIT execution first
-        val jit_result = self.try_jit_execute(fn_.name, args)
-        if jit_result.?:
-            return jit_result.unwrap()
+        if self.config.mode != JitMode.AlwaysInterpret:
+            # Try JIT execution first
+            if self.jit_compiled.len() > 0:
+                val jit_result = self.try_jit_execute(fn_.name, args)
+                if jit_result.?:
+                    return jit_result.unwrap()
 
-        # Try to JIT compile if threshold reached
-        if self.should_jit_compile(fn_.name):
-            self.try_jit_compile(fn_, module)?
+            # Try to JIT compile if threshold reached
+            if self.should_jit_compile(fn_.name):
+                self.try_jit_compile(fn_, module)?
 
-            # Try JIT execution again
-            val jit_result2 = self.try_jit_execute(fn_.name, args)
-            if jit_result2.?:
-                return jit_result2.unwrap()
+                # Try JIT execution again
+                if self.jit_compiled.len() > 0:
+                    val jit_result2 = self.try_jit_execute(fn_.name, args)
+                    if jit_result2.?:
+                        return jit_result2.unwrap()
 
         # Fall back to reusable tree-walking interpreter
         if self.config.verbose:
