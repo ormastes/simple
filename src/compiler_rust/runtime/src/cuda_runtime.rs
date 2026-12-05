@@ -3411,6 +3411,9 @@ pub extern "C" fn rt_cuda_mem_host_alloc(_size: i64, _flags: i64) -> i64 {
 }
 
 /// Free pinned host memory from `rt_cuda_mem_host_alloc` (`cuMemFreeHost`).
+/// Like `rt_cuda_mem_free`, this keeps no allocation table: a pointer that
+/// did not come from `rt_cuda_mem_host_alloc` is rejected by the driver
+/// (CUDA_ERROR_INVALID_VALUE, surfaced as -(CUresult)), not by this layer.
 #[no_mangle]
 #[cfg(feature = "cuda")]
 pub extern "C" fn rt_cuda_mem_host_free(host_ptr: i64) -> i64 {
