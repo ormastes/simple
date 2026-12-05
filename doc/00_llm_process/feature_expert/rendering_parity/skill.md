@@ -1516,11 +1516,29 @@ separators or `..` and equal comparisons are rejected without publishing.
   child's `margin_b`: the cell is a BFC (Chrome 159 puts
   `<p style="margin:0 0 20px">` at 12.5).
 
-  1x is exact. At 4x, Chrome's `normal` line box for 13.333px Arial is
-  61/4 = 15.25 px (face metrics at size x k), while Simple uses 15. As a
-  result, bottom-aligned cells sit 1 device px low, and a `<p>` with 1em
-  margins (13.333) sits 2 device px high. Neither is pinned; this is the
-  open "other normal lines" item in `line_h_frac_milli`.
+  1x is exact. At 4x (2026-12-06 follow-up, fixed): Chrome's `normal` line
+  box for 13.333px Arial is 61/4 = 15.25 px (ascent, descent and gap each
+  rounded at size x k). Two separate consumers dropped it:
+  - The table-cell slack used the WHOLE-px content height, although the
+    block cursor already ended a single line at 15.25 (`cy_frac` 250). The
+    cell now records its exact content (`cell_content_exact_record`), and
+    the row puts the fraction in the device-top residual
+    (`box_device_top_add_milli`). Bottom cells were 1 device px low and the
+    1em-margin `<p>` (41.906 px of content) 2 px high; `td{height:40px}`
+    with two `<p>` was 2191 px off. All three are now 0.
+  - `line_h_frac_milli` returned 0 for `normal` lines, so a wrapped run
+    stacked k x the whole CSS line. Chrome stacks device lines: at k=4,
+    16px gives 74/4 = 18.5, 13.333px gives 15.25 and 12px gives 55/4 =
+    13.75 (negative). It now answers (device line - k x CSS line) / k at
+    k > 1, and 0 at k = 1. Blocks of 3-4 wrapped lines went from 18000 px
+    to 0 px.
+
+  Measured, open: a table's height is whole px at k > 1, and it returns no
+  end residual. A 2-line 13.333px cell is 31 px (Chrome 30.5) and a
+  1-line cell is 15 px (Chrome 15.25), so content below a table is off by
+  that much. Before the line fix the 2-line cell was 30 px. The `Beta` run
+  in the second auto column of the valign page is a horizontal glyph phase
+  (512 px), which has been there since the base.
 - A child with a percent width (2026-12-06) does not fill its parent: it
   ends at the percent of the EXACT room, floored to 1/64 px, so `width:50%`
   of 389.5 ends at 194.75. Inheriting the parent's .5 edge gave 194.5, and

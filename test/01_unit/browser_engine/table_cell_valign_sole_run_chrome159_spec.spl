@@ -8,6 +8,9 @@ sole-text-run test that table column edges rely on (Chrome 159 html.css):
   hands `top` to its cells, an authored `vertical-align` beats `valign`.
 - `valign=` maps to `vertical-align` on table parts only.
 - Text and captions keep the initial `baseline`.
+- At k > 1 a wrapped `normal` run stacks line boxes of the face's line at
+  the DEVICE size (13.333px Arial: 61/4 = 15.25 px at k=4), not k x the
+  whole CSS line.
 - `table_cell_sole_text_run` rejects a block with its own min-width or
   max-width: its text run is not the cell's max-content width then.
 Audience: web renderer cascade and table layout.
@@ -23,6 +26,9 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     HNode, parse_html, build_child_index, extract_css_vw, compute_styles
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{table_cell_sole_text_run}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
 
 val PAGE: text = "<!doctype html><html><head><style>td{{padding:0}}</style></head><body><table><caption id=cap>C</caption><tr><td id=plain>A</td><td id=base style=\"vertical-align:baseline\">B</td><td id=vbot valign=bottom>C</td><td id=both style=\"vertical-align:middle\" valign=top>D</td></tr><tr valign=top><td id=rowtop>E</td></tr></table><table><tbody valign=bottom><tr><td id=bodybot>F</td></tr></tbody></table><div id=div valign=top>G</div><table><tr><td id=cmin><p style=\"min-width:100px\">Alpha</p></td><td id=cmax><p style=\"max-width:20px\">Alpha</p></td><td id=cplain><p>Alpha</p></td></tr></table></body></html>"
 
@@ -67,3 +73,53 @@ describe "Table parts take vertical-align from the UA sheet and valign (Chrome 1
 describe "A cell's sole text run is its width only for a plain block (Chrome 159)":
     it "AC-3: min-width / max-width on the block reject the run":
         expect(_sole_runs(["cmin", "cmax", "cplain"])).to_equal("cmin=none cmax=none cplain=run ")
+
+val PAGE_WRAP_CELL: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}}</style></head><body><table><tr><td style=\"width:40px\">aa bb cc</td></tr></table></body></html>"
+
+val PAGE_WRAP_BLOCKS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} div{{width:20px}}</style></head><body><div style=\"font-size:16px\">aa bb cc dd</div><p>Alpha</p><div>aa bb cc</div><p>Alpha</p><div style=\"font-size:12px\">aa bb cc dd</div><p>Alpha</p></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "x@y=(r,g,b)" per probe: Chrome's value when every channel is within 8
+# (the catalog's mismatch threshold), else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val got = _rgb(px[probes[i][1] * w + probes[i][0]])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{probes[i][0]}@{probes[i][1]}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check4(page: text, css_h: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, 400, css_h, 4, "cpu_simd")
+    expect(px.len()).to_equal((1600 * css_h * 4) as i64)
+    expect(_probe_text(px, 1600, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+# Chrome for Testing 159.0.8154.6, --force-device-scale-factor=4 (DOM:
+# cell 30.5; 16px x 4 lines 74, 13.333px x 3 lines 45.75, 12px x 4 lines 55).
+# Each pair is the row the base put a line's first ink on (white in Chrome)
+# and Chrome's first ink row.
+describe "A wrapped `normal` run stacks device-size line boxes at k > 1 (Chrome 159)":
+    it "AC-4: 4x, a wrapped cell run: the second 13.333px line is 61 device px down":
+        _check4(PAGE_WRAP_CELL, 100, [[13, 79], [13, 80]], [[255, 255, 255], [87, 87, 87]])
+
+    it "AC-5: 4x, 16px lines are 74/4 = 18.5 px, 13.333px 15.25, 12px 13.75 (3-4 lines each)":
+        _check4(PAGE_WRAP_BLOCKS, 300, [[4, 85], [4, 87], [39, 297], [39, 305], [4, 418], [4, 427], [39, 538], [39, 549], [20, 766], [20, 774], [39, 823], [39, 830]], [[255, 255, 255], [84, 84, 84], [255, 255, 255], [111, 111, 111], [255, 255, 255], [68, 68, 68], [255, 255, 255], [111, 111, 111], [255, 255, 255], [55, 55, 55], [255, 255, 255], [111, 111, 111]])
