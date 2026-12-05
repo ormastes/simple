@@ -335,6 +335,27 @@ fetch moves the shallow boundary and cuts history the later scans need), no
 ref or FETCH_HEAD written. A failed fetch
 means that ref does not admit (fail closed).
 
+**Base anchor (2026-12-05).** "Tree == first parent, every parent published"
+was not enough: `commit-tree OLD^{tree} -p OLD -p TIP` (a stale checkout that
+merged the tip with `-s ours`) satisfies it with `OLD` an old commit of the
+line itself, and landing it rewinds the line from `TIP` to `OLD`. The rewind
+gate answered `PASS — 0 commit(s) checked ... nothing can be rewound`; without
+the admission its scan passed too, because it judged a merge against its first
+parent only (an empty diff). Both are fixed:
+
+- the admission takes the range base and requires the first parent to be
+  anchored on it: the first parent contains the base; or (the line advanced
+  after the merge was cut) the first parent is an older commit of the base's
+  history, the clone is not shallow, and no other parent carries base history
+  the first parent lacks. No base, or an unanchored first parent: refused;
+- the rewind scan judges a merge against its first parent **and** against
+  every parent that carries base history the first parent lacks
+  (`base_side_parents` in the shared library; the log line is `merge also
+  judged against base-side parent <p>`). A stale topic that `-s ours`-merged
+  the release tip is caught the same way. A real merge of the base into a
+  topic is judged against the base-side parent too: it stays clean unless the
+  merge result drops lines that landed on the base.
+
 ## Pre-push guards
 
 **(2026-09-28) Merging main into a stale PR branch no longer trips the 64-commit bound:** `check-push-must-pass.shs` excludes `refs/remotes/<remote>/main` from the conflict-tree union and uses the tip's merge-base with it as the per-ref range base, so only the branch's own commits count; `check-tree-size-push.shs` bands a merge against its closest parent. Missing remote main ⇒ NOTE on stderr and the old range (fail-closed); 65 genuinely new commits still FAIL. **(2026-11-17) Release lines too:** the per-ref base is the closest unique merge-base among remote main and every `refs/remotes/<remote>/release/<x.y>` (conflict-tree union already excluded advertised release tips), so merging an advanced `release/1.0.0` into a release-based PR counts only the branch's own commits (selftest: release-line merge fixture).
