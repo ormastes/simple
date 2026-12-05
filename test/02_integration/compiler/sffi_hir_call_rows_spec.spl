@@ -1,0 +1,70 @@
+#!/usr/bin/env simple
+# Integration: resolved per-call rows agree with the aggregate HIR inventory
+# (REQ-SFFI-AMBIENT-004: every consumer reads one resolved contract).
+
+use std.spec
+use std.spec.step
+use compiler.common.config.Logger
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use compiler.tools.sffi_audit.hir_inventory.{SffiHirCallRow, SffiHirInventoryStats, sffi_hir_call_rows, sffi_hir_inventory}
+
+fn rows_for(provider_src: text, consumer_src: text) -> [SffiHirCallRow]:
+    val logger = Logger(level: 0)
+    val provider = parse_full_frontend(provider_src, "ffi_provider.spl", "ffi_provider", logger)
+    val consumer = parse_full_frontend(consumer_src, "ffi_consumer.spl", "ffi_consumer", logger)
+    var modules: Dict<text, Module> = {}
+    modules["ffi_provider"] = provider
+    modules["ffi_consumer"] = consumer
+    val sources = [
+        SourceFile(path: "ffi_provider.spl", content: provider_src, module_name: "ffi_provider"),
+        SourceFile(path: "ffi_consumer.spl", content: consumer_src, module_name: "ffi_consumer")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("ffi_consumer.spl", surfaces)
+            val hir = lowering.lower_module(consumer)
+            if lowering.errors.len() > 0:
+                fail("fixture must lower without diagnostics")
+                return []
+            val (_ignored, _) = resolve_methods_quiet(hir)
+            sffi_hir_call_rows(resolve_methods_module_owner ?? hir)
+        case Err(_):
+            fail("fixture surfaces must resolve")
+            []
+
+fn stats_for(provider_src: text, consumer_src: text) -> i64:
+    val logger = Logger(level: 0)
+    val provider = parse_full_frontend(provider_src, "ffi_provider.spl", "ffi_provider", logger)
+    val consumer = parse_full_frontend(consumer_src, "ffi_consumer.spl", "ffi_consumer", logger)
+    var modules: Dict<text, Module> = {}
+    modules["ffi_provider"] = provider
+    modules["ffi_consumer"] = consumer
+    val sources = [
+        SourceFile(path: "ffi_provider.spl", content: provider_src, module_name: "ffi_provider"),
+        SourceFile(path: "ffi_consumer.spl", content: consumer_src, module_name: "ffi_consumer")
+    ]
+    match module_surfaces_from_modules(modules, sources):
+        case Ok(surfaces):
+            var lowering = hirlowering_for_module("ffi_consumer.spl", surfaces)
+            val hir = lowering.lower_module(consumer)
+            if lowering.errors.len() > 0:
+                fail("fixture must lower without diagnostics")
+                return -1
+            val (_ignored, _) = resolve_methods_quiet(hir)
+            sffi_hir_inventory(resolve_methods_module_owner ?? hir).raw_call_sites
+        case Err(_):
+            fail("fixture surfaces must resolve")
+            -1
+
+describe "resolved SFFI rows vs aggregate inventory":
+    it "row count equals raw_call_sites for direct, aliased and repeated calls":
+        step("Given three raw calls through two spellings")
+        val provider = "pub extern fn device_poke(x: i64)\n"
+        val consumer = r"use ffi_provider.{device_poke, device_poke as poke}" + "\nfn f():\n    device_poke(1)\n    poke(2)\n    poke(3)\n"
+        expect(rows_for(provider, consumer).len()).to_equal(stats_for(provider, consumer))
+        expect(rows_for(provider, consumer).len()).to_equal(3)

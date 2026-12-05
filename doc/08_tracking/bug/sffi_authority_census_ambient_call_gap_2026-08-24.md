@@ -65,3 +65,27 @@ open census gap; owner: SFFI authority lane.
 The ambient call this record names is GONE at this base: `src/compiler/70.backend/backend/common/mir_text_codegen.spl` contains no `rt_*` call — the `SIMPLE_ALLOW_UNLOWERED_MIR` escape hatch now routes through `std.nogc_async_mut.sosix.environment.sosix_env_get_nullable` (:15,:305), i.e. the `std.nogc_sync_mut.io_runtime.env_get_nullable` facade, with raw ownership in the sffi env modules. Ran `scripts/audit/sffi-call-authority-census.shs` over the whole tree: `mir_text_codegen.spl` produces NO census row (verified by grep over the 20,704-line report) — acceptance criterion 1 is satisfied vacuously because there is no ambient call left to classify, and no duplicate extern was added to game the scanner (the rejected path stayed rejected).
 
 What remains open is the architectural half of "Required fix": the authoritative inventory from resolved HIR symbol identity (criteria 2-5), owned by the SFFI authority lane. The census still reports 15,339 `missing` rows repo-wide (many inside the canonical `_sffi.spl` owner files themselves, e.g. `src/app/io/compress_sffi.spl`), which is precisely the partial-coverage labeling this record says the scanner must carry. No in-lane change beyond this verification. Owner: SFFI authority lane.
+
+---
+
+## Slice 2026-12-05 (sffi-ambient) — PARTIAL (specs pass on seed; native & whole-tree open)
+
+`src/compiler/90.tools/sffi_audit/hir_inventory.spl` was aggregate-only. It now
+also emits one `SffiHirCallRow` per resolved raw call (`sffi_hir_call_rows`):
+file/span, displayed name (preserving aliased bindings via `HirModule.symbols`
+scopes), canonical declared name, provider owner (`declaration_owner_v1`, else
+`defining_module`, else empty = unknown; never the caller), and kind
+(`foreign|aliased|indirect`). Only symbols resolved as extern/raw-callable
+produce rows, so a local pure-Simple `rt_*` function is never foreign
+(criterion 2) and an alias keeps its canonical provider (criterion 3). Cost is
+linear in resolved calls plus declarations, no per-call lookup beyond the
+precomputed dicts (criterion 5). Specs executed directly via `bin/simple` with
+`SIMPLE_LIB=$PWD/src`:
+- `test/01_unit/compiler/tools/sffi_hir_call_rows_spec.spl`: 4 examples, 0 failures
+- `test/02_integration/compiler/sffi_hir_call_rows_spec.spl`: 1 example, 0 failures
+- `test/03_system/compiler/sffi_ambient_census_acceptance_spec.spl`: 2 examples, 0 failures
+
+Remaining: running the 3 specs on a native binary, driving `sffi_hir_call_rows`
+over the whole tree, and having interpreter/JIT/native/dynload/SimpleOS
+inventories consume the same contract ID (criterion 4); see todo row 895. The
+shell census stays labelled partial.
