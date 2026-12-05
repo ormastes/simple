@@ -187,3 +187,47 @@ describe "Engine2D Vulkan frame batching":
                     expect(mismatches).to_equal(0)
                     n = n + 1
                 eng.shutdown()
+
+    it "stays exact when more images cycle than the reuse memo holds":
+        # @req REQ-2D-OFFLOAD-002
+        # Six distinct patches against a 4-entry memo: entries are evicted
+        # every frame and their slots unstamped, so every draw uploads.
+        var patches: [[u32]] = []
+        var p: i64 = 0
+        while p < 6:
+            var px = make_2d_patch(32, 32)
+            px[(p * 97) % 1024] = (0xFF000000u32 | (p as u32))
+            patches.push(px)
+            p = p + 1
+        var sw = Engine2D.create_with_backend(SIZE, SIZE, "software")
+        sw.clear(0xFF000000u32)
+        p = 0
+        while p < 6:
+            sw.draw_image((p * 40) as i32, 100, 32, 32, patches[p])
+            p = p + 1
+        sw.submit_batch()
+        val oracle = sw.read_pixels_with_source().pixels
+        sw.shutdown()
+        if not backend_probe_initialized_or_note(Engine2D.probe_backend_viable("vulkan")):
+            print "[batch] engine2d vulkan: not exercised (probe not initialized)"
+        else:
+            val created = Engine2D.create_requested_backend(SIZE, SIZE, "vulkan")
+            expect(created.is_ok()).to_equal(true)
+            if val Ok(live) = created:
+                var eng = live
+                var n: i64 = 0
+                while n < 2:
+                    val u0 = vulkan_image_source_upload_total()
+                    eng.clear(0xFF000000u32)
+                    var q: i64 = 0
+                    while q < 6:
+                        eng.draw_image((q * 40) as i32, 100, 32, 32, patches[q])
+                        q = q + 1
+                    eng.submit_batch()
+                    val rb = eng.read_pixels_with_source()
+                    val uploads = vulkan_image_source_upload_total() - u0
+                    print "[batch] engine2d vulkan 6 patches: frame={n} uploads={uploads}"
+                    expect(uploads).to_equal(6)
+                    expect(gpu_perf_count_mismatches(rb.pixels, oracle)).to_equal(0)
+                    n = n + 1
+                eng.shutdown()
