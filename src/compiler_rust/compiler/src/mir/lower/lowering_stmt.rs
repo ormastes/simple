@@ -1577,9 +1577,22 @@ impl<'a> MirLowerer<'a> {
                         let release_old_string = self.block_array_release
                             && matches!(&target.kind, HirExprKind::Local(local_idx)
                                 if self.array_move_sites.string_overwrite_locals.contains(local_idx));
+                        // Todo 878: `x = [..]` / `x = [v; n]` into a released
+                        // scalar-array local. The proof admitted every write
+                        // to `x` only as such a fresh literal
+                        // (`ReleaseScan::fresh_array_overwrite`), and the `Let`
+                        // stored a confirmed fresh buffer (`block_release_ready`),
+                        // so the slot's current buffer has no other holder:
+                        // free it once the new one is stored.
+                        let release_old_array = self.block_array_release
+                            && matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+                            && matches!(&target.kind, HirExprKind::Local(local_idx)
+                                if self.array_move_sites.block_release_locals.contains(local_idx)
+                                    && self.block_release_ready.contains_key(local_idx));
+                        let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;
                         self.with_func(|func, current_block| {
-                            let old_val = if release_old_string {
+                            let old_val = if release_old_string || release_old_array {
                                 Some(func.new_vreg())
                             } else {
                                 None
@@ -1589,7 +1602,7 @@ impl<'a> MirLowerer<'a> {
                                 block.instructions.push(MirInst::Load {
                                     dest: old,
                                     addr: addr_reg,
-                                    ty: TypeId::STRING,
+                                    ty: if release_old_array { old_ty } else { TypeId::STRING },
                                 });
                             }
                             block.instructions.push(MirInst::Store {
@@ -1598,10 +1611,18 @@ impl<'a> MirLowerer<'a> {
                                 ty,
                             });
                             if let Some(old) = old_val {
-                                block.instructions.push(MirInst::Drop {
-                                    value: old,
-                                    ty: TypeId::STRING,
-                                });
+                                if release_old_array {
+                                    block.instructions.push(MirInst::Call {
+                                        dest: None,
+                                        target: CallTarget::from_name("rt_array_free"),
+                                        args: vec![old],
+                                    });
+                                } else {
+                                    block.instructions.push(MirInst::Drop {
+                                        value: old,
+                                        ty: TypeId::STRING,
+                                    });
+                                }
                             }
                         })?;
                     }
@@ -2592,6 +2613,19 @@ impl<'a> MirLowerer<'a> {
                 } else {
                     None
                 };
+                // Todo 878: the character strings of an owned text-loop array.
+                // A loop variable that is only read (`text_loop_var_only_read`)
+                // leaves no holder of the iteration's string, so the iteration
+                // frees it when it completes or continues. Single-byte
+                // characters are shared cache entries, which `rt_string_free`
+                // leaves alone. A `break` / `return` skips that iteration's
+                // free (one string), never frees early.
+                let drop_char_local = pattern_local.as_ref().filter(|idx| {
+                    !body_may_change_iterable
+                        && self.block_array_release
+                        && iterable_is_text
+                        && super::array_move::text_loop_var_only_read(body, **idx)
+                });
                 let collection_reg = entry_snapshot.unwrap_or(collection_reg);
                 if let Some(snapshot) = entry_snapshot {
                     self.for_entry_snapshots.push((snapshot, self.lambda_frames.len()));
@@ -2945,6 +2979,26 @@ impl<'a> MirLowerer<'a> {
 
                 // Increment block: increment index, then jump back to header
                 self.set_current_block(increment_id)?;
+                if let Some(&char_local) = drop_char_local {
+                    self.with_func(|func, current_block| {
+                        let addr = func.new_vreg();
+                        let value = func.new_vreg();
+                        let block = func.block_mut(current_block).unwrap();
+                        block.instructions.push(MirInst::LocalAddr {
+                            dest: addr,
+                            local_index: char_local,
+                        });
+                        block.instructions.push(MirInst::Load {
+                            dest: value,
+                            addr,
+                            ty: TypeId::STRING,
+                        });
+                        block.instructions.push(MirInst::Drop {
+                            value,
+                            ty: TypeId::STRING,
+                        });
+                    })?;
+                }
                 self.with_func(|func, current_block| {
                     // Allocate all vregs first
                     let addr = func.new_vreg();

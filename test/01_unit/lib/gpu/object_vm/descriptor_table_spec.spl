@@ -19,6 +19,12 @@
 #   5. REUSE — a retired slot is reused by a later define and the reused slot
 #      carries an advanced generation.
 #   6. EPOCH KEY — the slot/epoch key packing is deterministic.
+#   7. RESOLVE — a live lease resolves to the arena's address and length; a
+#      released lease no longer resolves (StaleLease).
+#   8. MISS COALESCING — duplicate residency requests for a non-resident arena
+#      admit it once (one transition); the second request is a Hit.
+#   9. FORGED HANDLES — an out-of-range slot, a wrong generation and a wrong
+#      lease epoch each fault deterministically with their own fault code.
 # ============================================================================
 
 # @tag: unit, gpu, gpu-mmu, object-vm
@@ -30,6 +36,7 @@ use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
     object_vm_retire,
     object_vm_acquire_lease,
     object_vm_release_lease,
+    object_vm_resolve,
     object_vm_pin,
     object_vm_touch,
     object_vm_is_protected,
@@ -39,14 +46,23 @@ use std.nogc_async_mut.gpu.object_vm.descriptor_table.{
     object_vm_handles_stale,
     object_vm_fault_to_u8
 }
+use std.common.compute.placement_contracts.planner.{PlacementBudget}
+use std.nogc_async_mut.gpu.object_vm.residency_model.{
+    ObjectVmDecisionKind,
+    object_vm_residency_request,
+    object_vm_plan_residency
+}
 
 val TIER_DEVICE_LOCAL: i64 = 0
 val TIER_HOST_COLD: i64 = 4
+val TIER_SSD_CAS: i64 = 5
 
 # Fault wire codes, mirrored from object_vm_fault_to_u8 so assertions compare
 # stable integers instead of enum values.
+val FAULT_UNKNOWN_SLOT: i64 = 1
 val FAULT_STALE_GENERATION: i64 = 2
 val FAULT_STALE_LEASE: i64 = 3
+val FAULT_NOT_RESIDENT: i64 = 4
 val FAULT_PROTECTED: i64 = 5
 
 describe "object vm descriptor table lease epochs":
@@ -165,3 +181,62 @@ describe "object vm descriptor table epoch key":
         expect(object_vm_epoch_key(0, 1)).to_equal(1)
         expect(object_vm_epoch_key(1, 0)).to_equal(4294967296)
         expect(object_vm_epoch_key(3, 7)).to_equal(12884901895)
+
+describe "object vm descriptor table resolve":
+    it "resolves a live lease to the arena address and length, then faults once released":
+        var t = object_vm_table_empty()
+        val d = object_vm_define(t, TIER_DEVICE_LOCAL, TIER_HOST_COLD, 3, 10)
+        t = d.table
+        val lease = object_vm_acquire_lease(t, d.slot, d.generation)
+        t = lease.table
+        val live = object_vm_resolve(t, d.slot, d.generation, lease.resolve.lease_epoch)
+        expect(live.ok).to_equal(true)
+        expect(live.slot).to_equal(d.slot)
+        expect(live.length).to_equal(3)
+        expect(live.device_address > 0).to_equal(true)
+        val released = object_vm_release_lease(t, d.slot, lease.resolve.lease_epoch)
+        t = released.table
+        val after = object_vm_resolve(t, d.slot, d.generation, lease.resolve.lease_epoch)
+        expect(after.ok).to_equal(false)
+        expect(object_vm_fault_to_u8(after.fault)).to_equal(FAULT_STALE_LEASE)
+
+describe "object vm descriptor table residency misses":
+    it "coalesces duplicate residency requests into one admission":
+        var t = object_vm_table_empty()
+        val d = object_vm_define(t, TIER_SSD_CAS, TIER_SSD_CAS, 8, 1)
+        t = d.table
+        val miss = object_vm_acquire_lease(t, d.slot, d.generation)
+        expect(miss.resolve.ok).to_equal(false)
+        expect(object_vm_fault_to_u8(miss.resolve.fault)).to_equal(FAULT_NOT_RESIDENT)
+        val budget = PlacementBudget(
+            device_bytes: 4096, host_pinned_bytes: 0, host_hot_bytes: 0,
+            staging_bytes: 0, driver_queue_bytes: 0, manifest_cache_bytes: 0,
+            runtime_base_bytes: 0)
+        val request = object_vm_residency_request(d.slot, d.generation, 1)
+        val plan = object_vm_plan_residency(t, budget, [request, request])
+        expect(plan.ok).to_equal(true)
+        expect(plan.decisions.len()).to_equal(2)
+        expect(plan.admit_count).to_equal(1)
+        expect(plan.hit_count).to_equal(1)
+        expect(plan.decisions[0].kind).to_equal(ObjectVmDecisionKind.Admitted)
+        expect(plan.decisions[1].kind).to_equal(ObjectVmDecisionKind.Hit)
+        val resident = object_vm_acquire_lease(plan.table, d.slot, d.generation)
+        expect(resident.resolve.ok).to_equal(true)
+
+describe "object vm descriptor table forged handles":
+    it "faults deterministically for an unknown slot, a wrong generation and a wrong lease epoch":
+        var t = object_vm_table_empty()
+        val d = object_vm_define(t, TIER_DEVICE_LOCAL, TIER_HOST_COLD, 1, 10)
+        t = d.table
+        val lease = object_vm_acquire_lease(t, d.slot, d.generation)
+        t = lease.table
+        val epoch = lease.resolve.lease_epoch
+        val unknown = object_vm_resolve(t, 99, 1, epoch)
+        expect(unknown.ok).to_equal(false)
+        expect(object_vm_fault_to_u8(unknown.fault)).to_equal(FAULT_UNKNOWN_SLOT)
+        val wrong_generation = object_vm_resolve(t, d.slot, d.generation + 1, epoch)
+        expect(wrong_generation.ok).to_equal(false)
+        expect(object_vm_fault_to_u8(wrong_generation.fault)).to_equal(FAULT_STALE_GENERATION)
+        val wrong_epoch = object_vm_resolve(t, d.slot, d.generation, epoch + 1)
+        expect(wrong_epoch.ok).to_equal(false)
+        expect(object_vm_fault_to_u8(wrong_epoch.fault)).to_equal(FAULT_STALE_LEASE)

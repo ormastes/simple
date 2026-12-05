@@ -8,6 +8,22 @@
 # is isolated in tiered_jit_manager.spl.
 
 use compiler.mir_opt.pattern.rules_clib_parity.{CLibParityRule, clib_parity_rule_table}
+use compiler.mir_opt.jit_var_facts.{
+    JitHotspotSpecializationProvider, JitVarOptimizationFacts,
+    jit_var_optimization_facts, jit_var_optimization_facts_none,
+    jit_var_optimization_fact_list, _jit_append_var_optimization_facts,
+    jit_var_optimization_implies_scalar_cleanup, jit_var_optimization_reason,
+    jit_hotspot_specialization_provider, jit_hotspot_analysis_has_semantic_proof,
+    jit_hotspot_specialization_provider_from_analysis
+}
+export use compiler.mir_opt.jit_var_facts.{
+    JitHotspotSpecializationProvider, JitVarOptimizationFacts,
+    jit_var_optimization_facts, jit_var_optimization_facts_none,
+    jit_var_optimization_fact_list, _jit_append_var_optimization_facts,
+    jit_var_optimization_implies_scalar_cleanup, jit_var_optimization_reason,
+    jit_hotspot_specialization_provider, jit_hotspot_analysis_has_semantic_proof,
+    jit_hotspot_specialization_provider_from_analysis
+}
 use compiler.mir_opt.pattern.rule_engine.{get_eligible_rules_for_function}
 use compiler.mir_opt.mod.{
     OptLevel, optlevel_name,
@@ -112,20 +128,7 @@ struct JitHotspotOptimizationPlan:
     plugin_recommendations: [text]
     skipped_plugin_recommendations: [BackendOptimizationDecision]
 
-struct JitHotspotSpecializationProvider:
-    name: text
-    enabled: bool
-    specialized_source: text
-    semantic_proof: bool
-    eligible_rules: [CLibParityRule]
-
-struct JitVarOptimizationFacts:
-    has_var_reassignment: bool
-    reassignment_count: i64
-    ssa_transform: bool
-    escape_analyzed: bool
-    no_escape: bool
-    borrow_reassign_safe: bool
+# Moved to compiler.mir_opt.jit_var_facts (re-exported above)
 
 # ============================================================================
 # Hotspot optimization facts
@@ -180,60 +183,7 @@ fn jit_hotspot_plan_from_profile(
         facts: facts
     )
 
-fn jit_var_optimization_facts(
-    has_var_reassignment: bool,
-    reassignment_count: i64,
-    ssa_transform: bool,
-    escape_analyzed: bool,
-    no_escape: bool,
-    borrow_reassign_safe: bool
-) -> JitVarOptimizationFacts:
-    JitVarOptimizationFacts(
-        has_var_reassignment: has_var_reassignment,
-        reassignment_count: reassignment_count,
-        ssa_transform: ssa_transform,
-        escape_analyzed: escape_analyzed,
-        no_escape: no_escape,
-        borrow_reassign_safe: borrow_reassign_safe
-    )
-
-fn jit_var_optimization_facts_none() -> JitVarOptimizationFacts:
-    jit_var_optimization_facts(false, 0, false, false, true, true)
-
-fn jit_var_optimization_fact_list(var_facts: JitVarOptimizationFacts) -> [text]:
-    _jit_append_var_optimization_facts([], var_facts)
-
-# Append once into the consumer's fact list rather than materializing a
-# temporary list and copying its entries in each hotspot planning path.
-fn _jit_append_var_optimization_facts(prefix: [text], var_facts: JitVarOptimizationFacts) -> [text]:
-    var facts = prefix
-    if var_facts.has_var_reassignment and var_facts.reassignment_count > 0:
-        facts = facts.push("var.reassignment")
-    if var_facts.ssa_transform:
-        facts = facts.push("ssa.var_transform")
-    if var_facts.escape_analyzed:
-        facts = facts.push("escape.analyzed")
-    if var_facts.no_escape:
-        facts = facts.push("escape.no_escape")
-    if var_facts.borrow_reassign_safe:
-        facts = facts.push("borrow.reassign_safe")
-    facts
-
-fn jit_var_optimization_implies_scalar_cleanup(var_facts: JitVarOptimizationFacts) -> bool:
-    var_facts.has_var_reassignment and var_facts.reassignment_count > 0 and var_facts.ssa_transform and var_facts.escape_analyzed and var_facts.no_escape and var_facts.borrow_reassign_safe
-
-fn jit_var_optimization_reason(var_facts: JitVarOptimizationFacts) -> text:
-    if not var_facts.has_var_reassignment or var_facts.reassignment_count == 0:
-        return "ready"
-    if not var_facts.ssa_transform:
-        return "missing ssa.var_transform"
-    if not var_facts.escape_analyzed:
-        return "missing escape.analyzed"
-    if not var_facts.no_escape:
-        return "missing escape.no_escape"
-    if not var_facts.borrow_reassign_safe:
-        return "missing borrow.reassign_safe"
-    "ready"
+# Var optimization fact helpers live in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_plan_with_var_facts(
     profile: FunctionProfile,
@@ -937,18 +887,7 @@ fn jit_hotspot_consume_plan(
         reason: "jit.hotspot_plan accepted"
     )
 
-fn jit_hotspot_specialization_provider(
-    name: text,
-    specialized_source: text,
-    semantic_proof: bool
-) -> JitHotspotSpecializationProvider:
-    JitHotspotSpecializationProvider(
-        name: name,
-        enabled: true,
-        specialized_source: specialized_source,
-        semantic_proof: semantic_proof,
-        eligible_rules: []
-    )
+# jit_hotspot_specialization_provider lives in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_specialization_provider_with_rules(
     name: text,
@@ -967,29 +906,7 @@ fn jit_hotspot_specialization_provider_with_rules(
         eligible_rules: rules
     )
 
-fn jit_hotspot_analysis_has_semantic_proof(facts: [text]) -> bool:
-    if not facts.contains("typed_mir"):
-        return false
-    if not facts.contains("safe_deopt"):
-        return false
-    if not facts.contains("ssa.var_transform"):
-        return false
-    if not facts.contains("escape.analyzed"):
-        return false
-    if not facts.contains("escape.no_escape"):
-        return false
-    facts.contains("borrow.reassign_safe")
-
-fn jit_hotspot_specialization_provider_from_analysis(
-    name: text,
-    specialized_source: text,
-    facts: [text]
-) -> JitHotspotSpecializationProvider:
-    jit_hotspot_specialization_provider(
-        name,
-        specialized_source,
-        jit_hotspot_analysis_has_semantic_proof(facts)
-    )
+# Semantic proof & analysis-provider helpers live in compiler.mir_opt.jit_var_facts
 
 fn jit_hotspot_specialization_provider_from_profile_analysis(
     name: text,
