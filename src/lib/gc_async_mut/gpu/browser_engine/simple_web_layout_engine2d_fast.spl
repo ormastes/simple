@@ -226,6 +226,11 @@ fn _web_fast_engine_healthy(
     if val Some(metal) = engine.metal_backend:
         if not metal.initialized:
             return false
+    if val Some(dx) = engine.directx_backend:
+        if (not dx.initialized or dx.cpu_fallback_used or
+            not dx.native_completion_known or
+            dx.d_framebuffer <= 0 or dx.device_identity <= 0):
+            return false
     true
 
 fn _web_fast_engine_cached_device_token(
@@ -278,6 +283,12 @@ fn _web_fast_engine_cached_device_token(
                 return "metal;owner=" + slot.owner_generation.to_text() +
                     ";surface=" + metal.d_framebuffer.to_text() +
                     ";device=" + metal.device_identity.to_text()
+    if canonical == "directx":
+        if val Some(dx) = slot.engine.directx_backend:
+            if dx.initialized and dx.d_framebuffer > 0 and dx.device_identity > 0:
+                return "directx;owner=" + slot.owner_generation.to_text() +
+                    ";surface=" + dx.d_framebuffer.to_text() +
+                    ";device=" + dx.device_identity.to_text()
     ""
 
 fn _web_fast_engine_validated_device_token(
@@ -320,6 +331,10 @@ fn _web_fast_engine_validated_device_token(
         if val Some(metal) = slot.engine.metal_backend:
             owner_handle = metal.d_framebuffer
             owner_identity = metal.device_identity
+    elif canonical == "directx":
+        if val Some(dx) = slot.engine.directx_backend:
+            owner_handle = dx.d_framebuffer
+            owner_identity = dx.device_identity
     if not web_fast_device_token_binds_readback(
         readback.source, readback.backend_handle, readback.device_identity,
         owner_handle, owner_identity
@@ -382,7 +397,10 @@ fn _web_fast_engine_acquire(
             # batch: the handle any surviving batch names was already submitted
             # and freed, so binding a pipeline on it fails and demotes the
             # whole frame to the CPU fallback.
-            slot.engine.vulkan_discard_stale_pending_compute()
+            if canonical == "directx":
+                slot.engine.directx_discard_stale_pending_compute()
+            else:
+                slot.engine.vulkan_discard_stale_pending_compute()
             # Nor any clip or mask its previous user left set: `clear` resets
             # pixels only, so a stale clip would silently drop this frame's
             # draws outside the old rect.
@@ -587,7 +605,7 @@ fn _simple_web_layout_execute_draw_ir_composition(
     # publish a partial frame as a complete one. Latch it.
     val lane_demoted = (
         backend_name != "software" and backend_name != "cpu" and
-        render.readback_source == "cpu_fallback")
+        (render.readback_source == "cpu_fallback" or render.readback_source == "cpu_mirror"))
     val material_fallback = simple_web_layout_material_provenance_after_backend_execution(
         material_witness,
         render.skipped_command_count,
@@ -609,7 +627,7 @@ fn _simple_web_layout_execute_draw_ir_composition(
     else:
         backend_name
     var render_out = render
-    if actual_backend == "vulkan" or actual_backend == "metal":
+    if actual_backend == "vulkan" or actual_backend == "metal" or actual_backend == "directx":
         if not lane_demoted and not render.fallback_required and render.readback_source == "device_readback":
             render_out.selected_backend = actual_backend
     elif lane_demoted:

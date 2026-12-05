@@ -1,0 +1,772 @@
+"""DirectX 11 GPU font-atlas composite companion.
+
+Matches Vulkan/Metal packed font batch semantics and executes through
+`cs_font_atlas_composite_packed` (DX_SLOT_FONT_PACKED = 21) via `DirectXSession`.
+"""
+
+use std.common.gpu.font_atlas_composite.{
+    FONT_ATLAS_COMPOSITE_PROGRAM_VERSION,
+    font_atlas_composite_program_version_valid,
+    font_destination_origin
+}
+use std.gc_async_mut.gpu.engine2d.directx_session.{DirectXSession}
+use std.gc_async_mut.gpu.engine2d.backend_directx_hlsl.{DX_SLOT_FONT_PACKED}
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{
+    engine2d_lcd_s32_tables,
+    engine2d_gray_preblend_bucket_tables
+}
+use std.gc_async_mut.text_layout.font_renderer.{
+    FontRenderBatch,
+    FontRenderQuad,
+    font_render_batch_atlas_owner_identity,
+    font_render_batch_atlas_cache_identity
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_alloc_rw_buffer,
+    dx_sffi_free_buffer,
+    dx_sffi_upload_u32s,
+    dx_sffi_dispatch_font_packed
+}
+
+val DX_FONT_PACKED_HEADER_WORDS: i64 = 8
+val DX_FONT_PACKED_GLYPH_WORDS: i64 = 7
+val DX_FONT_FRAME_GLYPH_CAP: i64 = 4096
+val DX_FONT_LCD_TABLE_WORDS: i64 = 768
+val DX_FONT_LCD_MAX_COLORS: i64 = 32
+val DX_FONT_LCD_NO_TABLE: i64 = 65535
+val DX_FONT_GRAY_PREBLEND_WORDS: i64 = 2048
+val DX_BITMAP_FONT_CONFIG_IDENTITY: text = "bitmap-5x7"
+val DX_FONT_LCD_TABLE_CACHE_COLORS: i64 = 256
+
+var _dx_font_gray_preblend_words_cache: [u32] = []
+var _dx_font_lcd_table_words_cache: Dict<i64, [u32]> = {}
+
+fn _dx_font_gray_preblend_words() -> [u32]:
+    if _dx_font_gray_preblend_words_cache.len().to_i64() == DX_FONT_GRAY_PREBLEND_WORDS:
+        return _dx_font_gray_preblend_words_cache
+    val tables = engine2d_gray_preblend_bucket_tables()
+    if tables.len().to_i64() != DX_FONT_GRAY_PREBLEND_WORDS:
+        return []
+    var words: [u32] = []
+    for entry in tables:
+        words.push((entry & 0xFFFFFFFF) as u32)
+    _dx_font_gray_preblend_words_cache = words
+    words
+
+fn _dx_font_lcd_table_words(key: i64) -> [u32]:
+    if val Some(hit) = _dx_font_lcd_table_words_cache.get(key):
+        return hit
+    val table = engine2d_lcd_s32_tables(key as u32)
+    if table.len().to_i64() != DX_FONT_LCD_TABLE_WORDS:
+        return []
+    var words: [u32] = []
+    for entry in table:
+        words.push((entry & 0xFFFFFFFF) as u32)
+    if _dx_font_lcd_table_words_cache.len() >= DX_FONT_LCD_TABLE_CACHE_COLORS:
+        _dx_font_lcd_table_words_cache = {}
+    _dx_font_lcd_table_words_cache[key] = words
+    words
+
+fn _dx_font_quad_has_lcd_cell(batch: FontRenderBatch, q: FontRenderQuad) -> bool:
+    val aw = batch.atlas_width.to_i64()
+    val ah = batch.atlas_height.to_i64()
+    val ax = q.atlas_x.to_i64()
+    val ay = q.atlas_y.to_i64()
+    val qw = q.width.to_i64()
+    val qh = q.height.to_i64()
+    if qw <= 0 or qh <= 0 or ax < 0 or ay < 0 or ax + qw > aw or ay + qh > ah:
+        return false
+    if batch.atlas_pixels.len().to_i64() < aw * ah:
+        return false
+    var ly: i64 = 0
+    while ly < qh:
+        val row = (ay + ly) * aw + ax
+        var lx: i64 = 0
+        while lx < qw:
+            val cell = batch.atlas_pixels[row + lx]
+            if cell != 0u32 and (cell & 0x00FFFFFFu32) != 0x00FFFFFFu32:
+                return true
+            lx = lx + 1
+        ly = ly + 1
+    false
+
+fn _dx_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
+    val n = quads.len().to_i64()
+    var out: [i64] = []
+    if n == 0:
+        return out
+    var ql: [i64] = [0; n]
+    var qt: [i64] = [0; n]
+    var qr: [i64] = [0; n]
+    var qb: [i64] = [0; n]
+    var min_x: i64 = 9223372036854775807
+    var min_y: i64 = 9223372036854775807
+    var max_x: i64 = -9223372036854775807
+    var max_y: i64 = -9223372036854775807
+    var i: i64 = 0
+    while i < n:
+        val q = quads[i]
+        ql[i] = q.dst_x.to_i64()
+        qt[i] = q.dst_y.to_i64()
+        qr[i] = ql[i] + q.width.to_i64()
+        qb[i] = qt[i] + q.height.to_i64()
+        val lo_x = if ql[i] < qr[i]: ql[i] else: qr[i]
+        val hi_x = if ql[i] < qr[i]: qr[i] else: ql[i]
+        val lo_y = if qt[i] < qb[i]: qt[i] else: qb[i]
+        val hi_y = if qt[i] < qb[i]: qb[i] else: qt[i]
+        if lo_x < min_x: min_x = lo_x
+        if hi_x > max_x: max_x = hi_x
+        if lo_y < min_y: min_y = lo_y
+        if hi_y > max_y: max_y = hi_y
+        i = i + 1
+    var cell: i64 = 32
+    while ((max_x - min_x) / cell + 1) * ((max_y - min_y) / cell + 1) > 4 * n + 64:
+        cell = cell * 2
+    val cols = (max_x - min_x) / cell + 1
+    val rows = (max_y - min_y) / cell + 1
+    var head: [i64] = [0; cols * rows]
+    var entry_quad: [i64] = []
+    var entry_next: [i64] = []
+    var seen: [i64] = [0; n]
+    var big: [i64] = []
+    i = 0
+    while i < n:
+        val al = ql[i]
+        val at = qt[i]
+        val ar = qr[i]
+        val ab = qb[i]
+        val c0 = ((if al < ar: al else: ar) - min_x) / cell
+        val c1 = ((if al < ar: ar else: al) - min_x) / cell
+        val r0 = ((if at < ab: at else: ab) - min_y) / cell
+        val r1 = ((if at < ab: ab else: at) - min_y) / cell
+        val count_at = out.len().to_i64()
+        out.push(0)
+        if (c1 - c0 + 1) * (r1 - r0 + 1) > 16:
+            var j: i64 = 0
+            while j < i:
+                if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                    out.push(j)
+                j = j + 1
+            big.push(i)
+            out[count_at] = out.len().to_i64() - count_at - 1
+            i = i + 1
+            continue
+        for j in big:
+            if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                out.push(j)
+        var r = r0
+        while r <= r1:
+            var c = c0
+            while c <= c1:
+                val slot = r * cols + c
+                var e = head[slot]
+                while e > 0:
+                    val j = entry_quad[e - 1]
+                    if seen[j] != i + 1:
+                        seen[j] = i + 1
+                        if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                            out.push(j)
+                    e = entry_next[e - 1]
+                entry_quad.push(i)
+                entry_next.push(head[slot])
+                head[slot] = entry_quad.len().to_i64()
+                c = c + 1
+            r = r + 1
+        out[count_at] = out.len().to_i64() - count_at - 1
+        i = i + 1
+    out
+
+fn dx_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
+    val n = quads.len().to_i64()
+    val overlaps = _dx_font_earlier_overlaps(quads)
+    var buckets: [i64] = [0; n]
+    var at: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val count = overlaps[at]
+        var want: i64 = 0
+        var k: i64 = at + 1
+        while k <= at + count:
+            if buckets[overlaps[k]] + 1 > want:
+                want = buckets[overlaps[k]] + 1
+            k = k + 1
+        buckets[i] = want
+        at = at + count + 1
+        i = i + 1
+    buckets
+
+fn dx_font_chain_ids(quads: [FontRenderQuad]) -> [i64]:
+    val n = quads.len().to_i64()
+    val overlaps = _dx_font_earlier_overlaps(quads)
+    var ids: [i64] = [0; n]
+    var i: i64 = 0
+    while i < n:
+        ids[i] = i
+        i = i + 1
+    var at: i64 = 0
+    i = 0
+    while i < n:
+        val count = overlaps[at]
+        var k: i64 = at + 1
+        while k <= at + count:
+            var ra = i
+            while ids[ra] != ra:
+                ids[ra] = ids[ids[ra]]
+                ra = ids[ra]
+            var rb = overlaps[k]
+            while ids[rb] != rb:
+                ids[rb] = ids[ids[rb]]
+                rb = ids[rb]
+            if ra < rb: ids[rb] = ra
+            elif rb < ra: ids[ra] = rb
+            k = k + 1
+        at = at + count + 1
+        i = i + 1
+    i = 0
+    while i < n:
+        ids[i] = ids[ids[i]]
+        i = i + 1
+    ids
+
+fn dx_font_chain_lens(ids: [i64]) -> [i64]:
+    val n = ids.len().to_i64()
+    var sizes: [i64] = [0; n]
+    for id in ids:
+        sizes[id] = sizes[id] + 1
+    var lens: [i64] = [0; n]
+    var slot: i64 = 0
+    for size in sizes:
+        if size > 0:
+            lens[slot] = size
+            slot = slot + size
+    lens
+
+fn dx_font_chain_order(ids: [i64]) -> [i64]:
+    val n = ids.len().to_i64()
+    var next_slot: [i64] = [0; n]
+    for id in ids:
+        next_slot[id] = next_slot[id] + 1
+    var slot: i64 = 0
+    var r: i64 = 0
+    while r < n:
+        val size = next_slot[r]
+        next_slot[r] = slot
+        slot = slot + size
+        r = r + 1
+    var order: [i64] = [0; n]
+    var k: i64 = 0
+    while k < n:
+        order[next_slot[ids[k]]] = k
+        next_slot[ids[k]] = next_slot[ids[k]] + 1
+        k = k + 1
+    order
+
+fn _dx_font_sub_batch(batch: FontRenderBatch, quads: [FontRenderQuad]) -> FontRenderBatch:
+    var no_dirty: [FontRenderQuad] = []
+    FontRenderBatch(
+        program_version: batch.program_version,
+        transform_identity: batch.transform_identity,
+        font_identity: batch.font_identity,
+        face_generation: batch.face_generation,
+        valid: batch.valid,
+        atlas_width: batch.atlas_width,
+        atlas_height: batch.atlas_height,
+        atlas_pixels: batch.atlas_pixels,
+        quads: quads,
+        atlas_generation: batch.atlas_generation,
+        dirty_rects: no_dirty,
+        atlas_owner_generation: batch.atlas_owner_generation,
+        atlas_owner_sequence: batch.atlas_owner_sequence,
+        render_config_identity: batch.render_config_identity,
+        execution_target: batch.execution_target,
+        execution_policy: batch.execution_policy
+    )
+
+fn _dx_font_clip_quads(
+    quads: [FontRenderQuad],
+    origin_x: i32,
+    origin_y: i32,
+    clip_enabled: bool,
+    clip_x: i32,
+    clip_y: i32,
+    clip_w: i32,
+    clip_h: i32
+) -> [FontRenderQuad]:
+    if not clip_enabled:
+        return quads
+    if clip_w <= 0 or clip_h <= 0:
+        return []
+    val clip_r = clip_x.to_i64() + clip_w.to_i64()
+    val clip_b = clip_y.to_i64() + clip_h.to_i64()
+    var clipped: [FontRenderQuad] = []
+    for q in quads:
+        if q.width <= 0 or q.height <= 0:
+            continue
+        val dx0_opt = font_destination_origin(origin_x, q.dst_x, q.width)
+        val dy0_opt = font_destination_origin(origin_y, q.dst_y, q.height)
+        val dx0 = match dx0_opt:
+            Some(v): v.to_i64()
+            None: continue
+        val dy0 = match dy0_opt:
+            Some(v): v.to_i64()
+            None: continue
+        val dx1 = dx0 + q.width.to_i64()
+        val dy1 = dy0 + q.height.to_i64()
+        val ix0 = if dx0 > clip_x.to_i64(): dx0 else: clip_x.to_i64()
+        val iy0 = if dy0 > clip_y.to_i64(): dy0 else: clip_y.to_i64()
+        val ix1 = if dx1 < clip_r: dx1 else: clip_r
+        val iy1 = if dy1 < clip_b: dy1 else: clip_b
+        if ix1 <= ix0 or iy1 <= iy0:
+            continue
+        if ix0 == dx0 and iy0 == dy0 and ix1 == dx1 and iy1 == dy1:
+            clipped.push(q)
+        else:
+            val cut_l = (ix0 - dx0).to_i32()
+            val cut_t = (iy0 - dy0).to_i32()
+            val new_w = (ix1 - ix0).to_i32()
+            val new_h = (iy1 - iy0).to_i32()
+            clipped.push(FontRenderQuad(
+                atlas_x: q.atlas_x + cut_l,
+                atlas_y: q.atlas_y + cut_t,
+                dst_x: q.dst_x + cut_l,
+                dst_y: q.dst_y + cut_t,
+                width: new_w,
+                height: new_h,
+                color: q.color
+            ))
+    clipped
+
+fn dx_font_pack_words(
+    batch: FontRenderBatch,
+    origin_x: i32,
+    origin_y: i32,
+    dst_width: i32,
+    dst_height: i32,
+    lcd: bool,
+    gray_preblend: bool,
+    chain_lens: [i64]
+) -> [u32]:
+    val glyph_count = batch.quads.len().to_i64()
+    if glyph_count <= 0 or glyph_count > DX_FONT_FRAME_GLYPH_CAP:
+        return []
+    val atlas_count = batch.atlas_width.to_i64() * batch.atlas_height.to_i64()
+    val dst_count = dst_width.to_i64() * dst_height.to_i64()
+    if atlas_count <= 0 or atlas_count > 2147483647 or dst_count <= 0 or dst_count > 2147483647:
+        return []
+    var lcd_colors: [i64] = []
+    var glyph_table: [i64] = []
+    if lcd and batch.render_config_identity != DX_BITMAP_FONT_CONFIG_IDENTITY:
+        for q in batch.quads:
+            var table_index: i64 = -1
+            if _dx_font_quad_has_lcd_cell(batch, q):
+                val key = q.color.to_i64()
+                var k: i64 = 0
+                while k < lcd_colors.len().to_i64():
+                    if lcd_colors[k] == key:
+                        table_index = k
+                    k = k + 1
+                if table_index < 0:
+                    if lcd_colors.len().to_i64() >= DX_FONT_LCD_MAX_COLORS:
+                        return []
+                    table_index = lcd_colors.len().to_i64()
+                    lcd_colors.push(key)
+            glyph_table.push(table_index)
+    val trailer = lcd_colors.len() > 0
+    val gray = gray_preblend and batch.render_config_identity != DX_BITMAP_FONT_CONFIG_IDENTITY
+
+    var words: [u32] = []
+    words.push(batch.atlas_width as u32)
+    words.push(batch.atlas_height as u32)
+    words.push(atlas_count as u32)
+    words.push(dst_width as u32)
+    words.push(dst_height as u32)
+    words.push(dst_count as u32)
+    words.push(glyph_count as u32)
+    words.push(0u32)
+
+    var max_pixels: i64 = 0
+    for q in batch.quads:
+        val pixels = q.width.to_i64() * q.height.to_i64()
+        if pixels > max_pixels:
+            max_pixels = pixels
+        val dx_opt = font_destination_origin(origin_x, q.dst_x, q.width)
+        val dy_opt = font_destination_origin(origin_y, q.dst_y, q.height)
+        val dx_val = match dx_opt:
+            Some(v): v
+            None: return []
+        val dy_val = match dy_opt:
+            Some(v): v
+            None: return []
+        words.push(q.atlas_x as u32)
+        words.push(q.atlas_y as u32)
+        words.push(q.width as u32)
+        words.push(q.height as u32)
+        words.push((dx_val.to_i64() & 0xFFFFFFFF) as u32)
+        words.push((dy_val.to_i64() & 0xFFFFFFFF) as u32)
+        words.push(q.color)
+
+    if max_pixels >= 1073741824:
+        return []
+    var flags_word = (max_pixels as u32) & 0x3FFFFFFFu32
+    if gray:
+        flags_word = flags_word | 0x40000000u32
+    if trailer:
+        flags_word = flags_word | 0x80000000u32
+    words[7] = flags_word
+
+    if trailer:
+        val chained = chain_lens.len().to_i64() == glyph_count
+        var slot: i64 = 0
+        for t in glyph_table:
+            val chain_len = if chained: chain_lens[slot] else: 1
+            val idx = if t < 0: DX_FONT_LCD_NO_TABLE else: t
+            words.push(((chain_len * 65536 + idx) & 0xFFFFFFFF) as u32)
+            slot = slot + 1
+    if gray:
+        val gray_words = _dx_font_gray_preblend_words()
+        if gray_words.len().to_i64() != DX_FONT_GRAY_PREBLEND_WORDS:
+            return []
+        for gw in gray_words:
+            words.push(gw)
+    if trailer:
+        for key in lcd_colors:
+            val table_words = _dx_font_lcd_table_words(key)
+            if table_words.len().to_i64() != DX_FONT_LCD_TABLE_WORDS:
+                return []
+            for tw in table_words:
+                words.push(tw)
+    words
+
+class DxFontPackedChunk:
+    words: [u32]
+    gx: i64
+    gy: i64
+
+class DirectXFontBackendState:
+    atlas_buf: i64
+    atlas_capacity_words: i64
+    atlas_owner_key: text
+    atlas_owner_generation: i64
+    atlas_owner_sequence: i64
+    atlas_generation: i64
+    atlas_width: i32
+    atlas_height: i32
+    atlas_word_count: i64
+    params_buf: i64
+    params_capacity_words: i64
+    last_prepare_clipped: bool
+
+    static fn create() -> DirectXFontBackendState:
+        DirectXFontBackendState(
+            atlas_buf: 0,
+            atlas_capacity_words: 0,
+            atlas_owner_key: "",
+            atlas_owner_generation: -1,
+            atlas_owner_sequence: -1,
+            atlas_generation: -1,
+            atlas_width: 0,
+            atlas_height: 0,
+            atlas_word_count: 0,
+            params_buf: 0,
+            params_capacity_words: 0,
+            last_prepare_clipped: false
+        )
+
+    me invalidate():
+        self.atlas_owner_key = ""
+        self.atlas_owner_generation = -1
+        self.atlas_owner_sequence = -1
+        self.atlas_generation = -1
+
+    me release():
+        if self.atlas_buf > 0:
+            dx_sffi_free_buffer(self.atlas_buf)
+        if self.params_buf > 0:
+            dx_sffi_free_buffer(self.params_buf)
+        self.atlas_buf = 0
+        self.atlas_capacity_words = 0
+        self.atlas_owner_key = ""
+        self.atlas_owner_generation = -1
+        self.atlas_owner_sequence = -1
+        self.atlas_generation = -1
+        self.atlas_width = 0
+        self.atlas_height = 0
+        self.atlas_word_count = 0
+        self.params_buf = 0
+        self.params_capacity_words = 0
+
+    fn atlas_cache_hit(batch: FontRenderBatch) -> bool:
+        val aw = batch.atlas_width.to_i64()
+        val ah = batch.atlas_height.to_i64()
+        val expected_words = aw * ah
+        if aw <= 0 or ah <= 0 or expected_words <= 0:
+            return false
+        if batch.atlas_pixels.len().to_i64() < expected_words:
+            return false
+        val owner_key = font_render_batch_atlas_owner_identity(batch)
+        (
+            self.atlas_buf > 0 and
+            self.atlas_owner_key != "" and
+            self.atlas_owner_key == owner_key and
+            self.atlas_owner_generation == batch.atlas_owner_generation and
+            self.atlas_owner_sequence == batch.atlas_owner_sequence and
+            self.atlas_generation == batch.atlas_generation and
+            self.atlas_width == batch.atlas_width and
+            self.atlas_height == batch.atlas_height and
+            self.atlas_word_count == batch.atlas_pixels.len().to_i64()
+        )
+
+    me _ensure_atlas(dev: i64, batch: FontRenderBatch) -> bool:
+        val aw = batch.atlas_width.to_i64()
+        val ah = batch.atlas_height.to_i64()
+        val expected_words = aw * ah
+        if aw <= 0 or ah <= 0 or expected_words <= 0:
+            return false
+        if batch.atlas_pixels.len().to_i64() < expected_words:
+            return false
+        val owner_key = font_render_batch_atlas_owner_identity(batch)
+        val cache_hit = (
+            self.atlas_buf > 0 and
+            self.atlas_owner_key != "" and
+            self.atlas_owner_key == owner_key and
+            self.atlas_owner_generation == batch.atlas_owner_generation and
+            self.atlas_owner_sequence == batch.atlas_owner_sequence and
+            self.atlas_generation == batch.atlas_generation and
+            self.atlas_width == batch.atlas_width and
+            self.atlas_height == batch.atlas_height and
+            self.atlas_word_count == batch.atlas_pixels.len().to_i64()
+        )
+        if cache_hit:
+            return true
+        val needed_words = batch.atlas_pixels.len().to_i64()
+        if self.atlas_buf <= 0 or needed_words > self.atlas_capacity_words:
+            if self.atlas_buf > 0:
+                dx_sffi_free_buffer(self.atlas_buf)
+            val new_buf = dx_sffi_alloc_rw_buffer(dev, needed_words * 4)
+            if new_buf <= 0:
+                self.atlas_buf = 0
+                self.atlas_capacity_words = 0
+                return false
+            self.atlas_buf = new_buf
+            self.atlas_capacity_words = needed_words
+        if not dx_sffi_upload_u32s(dev, self.atlas_buf, batch.atlas_pixels):
+            return false
+        self.atlas_owner_key = owner_key
+        self.atlas_owner_generation = batch.atlas_owner_generation
+        self.atlas_owner_sequence = batch.atlas_owner_sequence
+        self.atlas_generation = batch.atlas_generation
+        self.atlas_width = batch.atlas_width
+        self.atlas_height = batch.atlas_height
+        self.atlas_word_count = needed_words
+        true
+
+    me _ensure_params(dev: i64, words: [u32]) -> bool:
+        val needed = words.len().to_i64()
+        if needed <= 0:
+            return false
+        if self.params_buf <= 0 or needed > self.params_capacity_words:
+            if self.params_buf > 0:
+                dx_sffi_free_buffer(self.params_buf)
+            val alloc_words = if needed < 4096: 4096 else: needed
+            val new_buf = dx_sffi_alloc_rw_buffer(dev, alloc_words * 4)
+            if new_buf <= 0:
+                self.params_buf = 0
+                self.params_capacity_words = 0
+                return false
+            self.params_buf = new_buf
+            self.params_capacity_words = alloc_words
+        dx_sffi_upload_u32s(dev, self.params_buf, words)
+
+    me _pack_chunk(
+        batch: FontRenderBatch,
+        origin_x: i32,
+        origin_y: i32,
+        dst_width: i32,
+        dst_height: i32,
+        lcd: bool,
+        gray_preblend: bool,
+        chain_lens: [i64]
+    ) -> DxFontPackedChunk?:
+        val words = dx_font_pack_words(
+            batch, origin_x, origin_y, dst_width, dst_height, lcd, gray_preblend, chain_lens)
+        if words.len() == 0:
+            return None
+        val max_pixels = (words[7].to_i64() & 0x3FFFFFFF)
+        val has_lcd_chain = lcd or chain_lens.len() > 0 or ((words[7] >> 31u32) != 0u32)
+        var gx = if has_lcd_chain or max_pixels <= 0: 1 else: (max_pixels + 63) / 64
+        if gx > 65535:
+            gx = 65535
+        val gy = batch.quads.len().to_i64()
+        if gy <= 0 or gy > 65535:
+            return None
+        Some(DxFontPackedChunk(words: words, gx: gx, gy: gy))
+
+    me _dispatch_chunk(
+        dev: i64,
+        cs: i64,
+        fb_buf: i64,
+        chunk: DxFontPackedChunk
+    ) -> bool:
+        if not self._ensure_params(dev, chunk.words):
+            return false
+        dx_sffi_dispatch_font_packed(dev, cs, self.atlas_buf, fb_buf, self.params_buf, chunk.gx, chunk.gy)
+
+    me prepare_packed_chunks(
+        session: DirectXSession,
+        dev: i64,
+        dst_width: i32,
+        dst_height: i32,
+        origin_x: i32,
+        origin_y: i32,
+        batch: FontRenderBatch,
+        gray_preblend: bool,
+        clip_enabled: bool,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32
+    ) -> [DxFontPackedChunk]:
+        self.last_prepare_clipped = false
+        if not session.is_valid() or dev <= 0:
+            return []
+        if not batch.valid or batch.quads.len() == 0:
+            return []
+        if not font_atlas_composite_program_version_valid(batch.program_version):
+            return []
+        if dst_width <= 0 or dst_height <= 0:
+            return []
+        val cs = session.ensure_slot(DX_SLOT_FONT_PACKED)
+        if cs <= 0:
+            return []
+        if not self._ensure_atlas(dev, batch):
+            return []
+
+        val active_quads: [FontRenderQuad] = _dx_font_clip_quads(
+            batch.quads, origin_x, origin_y, clip_enabled, clip_x, clip_y, clip_w, clip_h)
+        if active_quads.len() == 0:
+            self.last_prepare_clipped = true
+            return []
+
+        var has_lcd = false
+        if batch.render_config_identity != DX_BITMAP_FONT_CONFIG_IDENTITY:
+            for q in active_quads:
+                if _dx_font_quad_has_lcd_cell(batch, q):
+                    has_lcd = true
+                    break
+
+        var chunks: [DxFontPackedChunk] = []
+        if has_lcd:
+            # Build overlap chains so touching/overlapping LCD glyphs execute sequentially inside one dispatch.
+            val ids = dx_font_chain_ids(active_quads)
+            val order = dx_font_chain_order(ids)
+            val all_lens = dx_font_chain_lens(ids)
+            var ordered_quads: [FontRenderQuad] = []
+            for idx in order:
+                ordered_quads.push(active_quads[idx])
+
+            # Partition along chain boundaries into chunks <= DX_FONT_FRAME_GLYPH_CAP.
+            var pos: i64 = 0
+            val n_ord = ordered_quads.len().to_i64()
+            while pos < n_ord:
+                var end_pos: i64 = pos
+                while end_pos < n_ord:
+                    val c_len = all_lens[end_pos]
+                    val next_len = if c_len > 0: c_len else: 1
+                    if end_pos > pos and (end_pos + next_len - pos) > DX_FONT_FRAME_GLYPH_CAP:
+                        break
+                    end_pos = end_pos + next_len
+                if end_pos == pos:
+                    # Single chain exceeds cap: fall back to safe sequential dispatch by partition below.
+                    end_pos = if pos + DX_FONT_FRAME_GLYPH_CAP < n_ord: pos + DX_FONT_FRAME_GLYPH_CAP else: n_ord
+                var chunk_quads: [FontRenderQuad] = []
+                var chunk_lens: [i64] = []
+                var k = pos
+                while k < end_pos:
+                    chunk_quads.push(ordered_quads[k])
+                    val raw_len = all_lens[k]
+                    val max_rem = end_pos - k
+                    var safe_len = if raw_len > max_rem: max_rem else: raw_len
+                    if k == pos and safe_len <= 0:
+                        safe_len = 1
+                    chunk_lens.push(safe_len)
+                    k = k + 1
+                val chunk_batch = _dx_font_sub_batch(batch, chunk_quads)
+                val packed = self._pack_chunk(
+                    chunk_batch, origin_x, origin_y, dst_width, dst_height,
+                    true, gray_preblend, chunk_lens)
+                if not packed.?:
+                    return []
+                chunks.push(packed.unwrap())
+                pos = end_pos
+            return chunks
+
+        # Non-LCD path: partition overlapping quads into conflict-free buckets so each dispatch is race-free.
+        val buckets = dx_font_partition_quads(active_quads)
+        var max_bucket: i64 = 0
+        for b in buckets:
+            if b > max_bucket:
+                max_bucket = b
+        var b_idx: i64 = 0
+        val no_chains: [i64] = []
+        while b_idx <= max_bucket:
+            var bucket_quads: [FontRenderQuad] = []
+            var q_idx: i64 = 0
+            while q_idx < buckets.len().to_i64():
+                if buckets[q_idx] == b_idx:
+                    bucket_quads.push(active_quads[q_idx])
+                q_idx = q_idx + 1
+            var off: i64 = 0
+            while off < bucket_quads.len().to_i64():
+                val stop = if off + DX_FONT_FRAME_GLYPH_CAP < bucket_quads.len().to_i64(): off + DX_FONT_FRAME_GLYPH_CAP else: bucket_quads.len().to_i64()
+                var chunk_quads: [FontRenderQuad] = []
+                var k = off
+                while k < stop:
+                    chunk_quads.push(bucket_quads[k])
+                    k = k + 1
+                val chunk_batch = _dx_font_sub_batch(batch, chunk_quads)
+                val packed = self._pack_chunk(
+                    chunk_batch, origin_x, origin_y, dst_width, dst_height,
+                    false, gray_preblend, no_chains)
+                if not packed.?:
+                    return []
+                chunks.push(packed.unwrap())
+                off = stop
+            b_idx = b_idx + 1
+        chunks
+
+    me draw_font_batch(
+        session: DirectXSession,
+        dev: i64,
+        fb_buf: i64,
+        dst_width: i32,
+        dst_height: i32,
+        origin_x: i32,
+        origin_y: i32,
+        batch: FontRenderBatch,
+        gray_preblend: bool,
+        clip_enabled: bool,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32
+    ) -> i64:
+        if fb_buf <= 0:
+            return 0
+        val chunks = self.prepare_packed_chunks(
+            session, dev, dst_width, dst_height, origin_x, origin_y, batch,
+            gray_preblend, clip_enabled, clip_x, clip_y, clip_w, clip_h)
+        if chunks.len() == 0:
+            return if self.last_prepare_clipped: batch.quads.len().to_i64() else: 0
+        val cs = session.kernel_slots[DX_SLOT_FONT_PACKED]
+        if cs <= 0:
+            return 0
+        for ch in chunks:
+            if not self._dispatch_chunk(dev, cs, fb_buf, ch):
+                return 0
+        batch.quads.len().to_i64()
+
+export DirectXFontBackendState, DxFontPackedChunk, DX_SLOT_FONT_PACKED
+export DX_FONT_PACKED_HEADER_WORDS, DX_FONT_PACKED_GLYPH_WORDS, DX_FONT_FRAME_GLYPH_CAP
+export DX_FONT_LCD_TABLE_WORDS, DX_FONT_LCD_MAX_COLORS, DX_FONT_LCD_NO_TABLE, DX_FONT_GRAY_PREBLEND_WORDS
+export DX_BITMAP_FONT_CONFIG_IDENTITY
+export dx_font_pack_words, dx_font_partition_quads, dx_font_chain_ids, dx_font_chain_lens, dx_font_chain_order

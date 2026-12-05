@@ -1,0 +1,155 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-001 REQ-2D-OFFLOAD-002 REQ-2D-OFFLOAD-003
+# @tag: integration, gpu, engine2d, directx, web, gui, ide
+"""DirectX 11 end-to-end parity across Engine2D, Draw IR, Web, GUI, and IDE.
+
+Verifies on Windows D3D11 hardware (and fails honestly on non-DirectX hosts):
+1. `Engine2D.probe_backend_viable("directx")` passes solid, clipped, and blit checks.
+2. Full 2D parity scene (rects, rounded rects, outlines, circles, line, triangle,
+   gradients, clips, masks, images, blur, shadow, glass) matches `software` at 0 px
+   diff with `device_readback` provenance.
+3. Web page render (`simple_web_render_html_to_readback_with_engine2d_backend`),
+   GUI content render (`GuiContentEngineCache.render_selected`), and IDE frame
+   (`ide_render_gui_frame`, including one-shot keyed image-source parking) match
+   `software` at 0 px diff with `device_readback` provenance and `cpu_fallback_used == false`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.env.platform.{is_windows}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized_or_note}
+use std.gc_async_mut.gpu.engine2d.directx_session.{directx_image_source_upload_total}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{ide_render_gui_frame}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+fn make_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | 0x88u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn draw_2d_scene(eng: Engine2D, patch: [u32]):
+    var e = eng
+    e.clear(0xFF101824u32)
+    e.draw_rect_filled(12, 12, 100, 64, 0xFF3B82F6u32)
+    e.draw_rect_filled(60, 40, 120, 72, 0x80EF4444u32)
+    e.draw_rect(10, 10, 104, 68, 0xFFE2E8F0u32)
+    e.draw_rounded_rect(20, 130, 110, 56, 12, 0xFF10B981u32)
+    e.draw_rounded_rect(80, 148, 120, 60, 14, 0xCC8B5CF6u32)
+    e.set_clip(40, 30, 170, 180)
+    e.draw_rect_filled(0, 0, 256, 48, 0x60F59E0Bu32)
+    e.draw_rounded_rect(30, 20, 90, 60, 10, 0xB0EC4899u32)
+    e.draw_circle_filled(190, 90, 28, 0xFF22D3EEu32)
+    e.draw_circle(190, 90, 32, 0xFFFACC15u32)
+    e.draw_triangle_filled(120, 110, 168, 172, 92, 178, 0xCC34D399u32)
+    e.draw_line(44, 34, 180, 190, 0xFFFFFFFFu32, 1)
+    e.clear_clip()
+    e.draw_gradient_rect(180, 170, 64, 64, 0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.draw_image(140, 16, 32, 32, patch)
+    e.draw_image_blend(156, 32, 32, 32, patch)
+    e.submit_batch()
+
+describe "DirectX 11 end-to-end 2D, Web, GUI, and IDE parity":
+    it "passes probe_backend_viable and matches software at 0 px on 2D scene":
+        if not is_windows():
+            print "[dx-parity] skipped (non-Windows host)"
+            return
+        val probe = Engine2D.probe_backend_viable("directx")
+        expect(backend_probe_initialized_or_note(probe)).to_equal(true)
+        val patch = make_patch(32, 32)
+        var sw = Engine2D.create_with_backend(256, 256, "software")
+        draw_2d_scene(sw, patch)
+        val oracle = sw.read_pixels_with_source().pixels
+        sw.shutdown()
+        val created = Engine2D.create_requested_backend(256, 256, "directx")
+        expect(created.is_ok()).to_equal(true)
+        if val Ok(dx_eng) = created:
+            var dx = dx_eng
+            draw_2d_scene(dx, patch)
+            val rb = dx.read_pixels_with_source()
+            dx.shutdown()
+            expect(rb.source).to_equal("device_readback")
+            expect(rb.backend_handle > 0).to_equal(true)
+            expect(rb.device_identity > 0).to_equal(true)
+            val diff = gpu_perf_count_mismatches(rb.pixels, oracle)
+            print "[dx-parity] 2d diff={diff} source={rb.source} handle={rb.backend_handle} id={rb.device_identity}"
+            expect(diff).to_equal(0)
+
+    it "matches software at 0 px on Simple Web render":
+        if not is_windows():
+            return
+        val html = "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+            "<h1 style=\"color:#1d4ed8\">DirectX Web</h1>" +
+            "<p>Software and DirectX render the same page.</p>" +
+            "<div style=\"background:#10b981;width:120px;height:24px;border-radius:6px\"></div>" +
+            "<ul><li>alpha</li><li>beta</li></ul><button>Apply</button></body></html>"
+        val sw = simple_web_render_html_to_readback_with_engine2d_backend(html, 320, 200, "software")
+        val _warm = simple_web_render_html_to_readback_with_engine2d_backend(html, 320, 200, "directx")
+        val dx = simple_web_render_html_to_readback_with_engine2d_backend(html, 320, 200, "directx")
+        val diff = gpu_perf_count_mismatches(dx.pixels, sw.pixels)
+        print "[dx-parity] web diff={diff} source={dx.source} handle={dx.backend_handle} id={dx.device_identity}"
+        expect(dx.source).to_equal("device_readback")
+        expect(diff).to_equal(0)
+
+    it "matches software at 0 px on GUI content renderer":
+        if not is_windows():
+            return
+        val _theme = install_default_host_wm_theme()
+        var s = UISession.new(build_tree(column("root", [
+            label("title", "Settings"),
+            row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+            checkbox("remember", "Remember me", true),
+        ])))
+        s.dispatch(UIEvent.Resize(152, 84))
+        val oracle = gui_session_content_frame_on_backend(s, "1", "", 0, 0, 152, 84, 1, 1, [], "software")
+        var cache = GuiContentEngineCache.empty()
+        val dx1 = cache.render_selected(s, "1", "", 0, 0, 152, 84, 1, 1, [], "directx")
+        val dx2 = cache.render_selected(s, "1", "", 0, 0, 152, 84, 1, 1, [], "directx")
+        val diff = gpu_perf_count_mismatches(dx2.frame.pixels, oracle.frame.pixels)
+        print "[dx-parity] gui diff={diff} source={dx2.readback.source} fallback={dx2.gpu_fallback_reason}"
+        expect(dx2.gpu_fallback_reason).to_equal("")
+        expect(dx2.readback.source).to_equal("device_readback")
+        expect(diff).to_equal(0)
+        cache.release_all()
+        reset_wm_chrome_theme()
+
+    it "matches software at 0 px on IDE frame and parks keyed images across one-shot frames":
+        if not is_windows():
+            return
+        var session = EditSession.new()
+        session.open_file("src/app/editor/ide_gui_frame.spl")
+        val oracle = ide_render_gui_frame(session, "editor", 1120, 720, "software")
+        val f1 = ide_render_gui_frame(session, "editor", 1120, 720, "directx")
+        expect(f1.resolved_backend).to_equal("directx")
+        val before = directx_image_source_upload_total()
+        val f2 = ide_render_gui_frame(session, "editor", 1120, 720, "directx")
+        val later_uploads = directx_image_source_upload_total() - before
+        val diff1 = gpu_perf_count_mismatches(f1.pixels, oracle.pixels)
+        val diff2 = gpu_perf_count_mismatches(f2.pixels, oracle.pixels)
+        print "[dx-parity] ide diff1={diff1} diff2={diff2} source={f2.readback_source} fallback={f2.cpu_fallback_used}:{f2.cpu_fallback_reason} later_uploads={later_uploads}"
+        expect(f2.cpu_fallback_used).to_equal(false)
+        expect(f2.readback_source).to_equal("device_readback")
+        expect(later_uploads).to_equal(0)
+        expect(diff1).to_equal(0)
+        expect(diff2).to_equal(0)

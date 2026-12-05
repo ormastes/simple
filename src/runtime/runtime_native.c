@@ -21627,15 +21627,19 @@ int64_t rt_u32s_from_raw(int64_t ptr, int64_t count) {
     /* The bootstrap compiler's generic `[u32]` IndexGet decodes tagged array
      * elements. Use the ordinary array representation here; the typed push
      * helper applies the tag and typed accessors decode it symmetrically. */
-    SplArray* result = rt_array_new(count);
+    SplArray* result = rt_core_array_new_fill(count, 0, 0);
     if (!result) return 0;
-    const uint32_t* source = (const uint32_t*)(uintptr_t)ptr;
-    for (int64_t i = 0; i < count; i++) {
-        if (!rt_typed_words_u32_push(result, (int64_t)source[i])) {
-            rt_array_free(result);
-            return (int64_t)(uintptr_t)rt_array_new(0);
-        }
+    RtCoreArray* array = rt_core_array_ptr(result);
+    if (!array || !array->data || array->cap < count) {
+        rt_array_free(result);
+        return (int64_t)(uintptr_t)rt_array_new(0);
     }
+    const uint32_t* source = (const uint32_t*)(uintptr_t)ptr;
+    int64_t* slots = (int64_t*)array->data;
+    for (int64_t i = 0; i < count; i++) {
+        slots[i] = (int64_t)(((uint64_t)source[i] << 3) | RT_VALUE_TAG_INT);
+    }
+    array->len = count;
     return (int64_t)(uintptr_t)result;
 }
 
