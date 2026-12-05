@@ -58,6 +58,11 @@ trap 'rm -rf "$work"' EXIT INT TERM
 if [ "$requested_out" = "/dev/stdout" ]; then
     out="$work/sffi-contract-inventory.tsv"
 fi
+# The ratchet below must run on EVERY invocation. Without a symbols file the
+# check used to be skipped silently (default stdout mode), i.e. fail-open.
+if [ -z "$symbols_out" ]; then
+    symbols_out="$work/sffi-contract-inventory.symbols.tsv"
+fi
 
 # Optional cryptographic admission jobs. The inventory never trusts a saved
 # receipt: each row names the nine original inputs and is re-admitted into this
@@ -206,8 +211,27 @@ fi
 xargs -0 -r -n 200 perl -MDigest::SHA=sha256_hex -0ne '
     my $file = $ARGV;
     my @lines = split /\n/, $_, -1;
+    # cfg arm of the enclosing @when/@elif/@else region. Declarations in
+    # mutually exclusive arms are never compiled together, so they are one
+    # declaration per target and must not be counted as divergent signatures.
+    my @arm_stack;
     for (my $i = 0; $i <= $#lines; $i++) {
         my $line = $lines[$i];
+        if ($line =~ /^\s*\@when\s*\(/) {
+            push @arm_stack, { branch => "w", elif_n => 0 };
+        } elsif ($line =~ /^\s*\@elif\s*\(/) {
+            if (@arm_stack) {
+                $arm_stack[-1]{elif_n}++;
+                $arm_stack[-1]{branch} = "e" . $arm_stack[-1]{elif_n};
+            }
+        } elsif ($line =~ /^\s*\@else\b/) {
+            $arm_stack[-1]{branch} = "else" if @arm_stack;
+        } elsif ($line =~ /^\s*\@end\b/) {
+            pop @arm_stack if @arm_stack;
+        }
+        my $arm = @arm_stack
+            ? join("/", map { $_->{branch} } @arm_stack)
+            : "none";
         next if $line =~ /^\s*#/;
         my $symbol = "";
         my $decl_start = $i;
@@ -292,7 +316,7 @@ xargs -0 -r -n 200 perl -MDigest::SHA=sha256_hex -0ne '
             : ($contract eq "missing" ? "unsafe_tag_and_contract_missing" : "unsafe_tag_missing");
         $file =~ s/^\Q$ENV{SFFI_ROOT}\E\/// if defined $ENV{SFFI_ROOT};
         print join("\t", $symbol, $provider, $signature_hash, $file, $decl_start + 1,
-                   $unsafe, $contract, $evidence, $state), "\n";
+                   $unsafe, $contract, $evidence, $state, $arm), "\n";
     }
 ' <"$work/files.bin" >"$work/contracts-unsorted.tsv"
 sort -u "$work/contracts-unsorted.tsv" >"$work/contracts.tsv"
@@ -335,26 +359,34 @@ awk -F '\t' 'BEGIN { OFS="\t" }
         callsites = backing_callsites[$1] ~ /^[0-9]+$/ ? backing_callsites[$1] : "unknown"
         first_file = backing_first_file[$1] != "" ? backing_first_file[$1] : "unknown"
         print $1, b, language, $2, $3, $4, $5, $6, $7, admission, $8, $9, \
-              callsites, first_file
+              callsites, first_file, $10
     }
 ' "$work/backing.tsv" "$work/admitted-symbols.tsv" "$work/contracts.tsv" >"$work/joined.tsv"
 
 {
     printf 'symbol\tbacking\tprovider_language\tprovider_id\tsource_signature_sha256\tfile\tline\tunsafe_tag\tcontract\tcryptographic_admission\tevidence\tstate\tscoped_callsite_estimate\tbacking_first_declaring_file\n'
-    cat "$work/joined.tsv"
+    cut -f1-14 "$work/joined.tsv"
 } >"$out"
 
 if [ -n "$symbols_out" ]; then
     awk -F '\t' 'BEGIN { OFS="\t" }
-        NR > 1 {
+        {
             symbol=$1
             if (!(symbol in backing)) backing[symbol]=$2
             if (!(symbol in language)) language[symbol]=$3
             declarations[symbol]++
-            signature_key=symbol SUBSEP $5
-            if (!(signature_key in seen_signature)) {
-                seen_signature[signature_key]=1
-                signatures[symbol]++
+            sig=$5
+            arm=$15
+            if (arm == "") arm="none"
+            arm_key=symbol SUBSEP arm
+            if (!(arm_key in seen_symbol_arm)) {
+                seen_symbol_arm[arm_key]=1
+                symbol_arms[symbol]=(symbol in symbol_arms) ? (symbol_arms[symbol] "\t" arm) : arm
+            }
+            sig_arm_key=symbol SUBSEP arm SUBSEP sig
+            if (!(sig_arm_key in seen_sig_arm)) {
+                seen_sig_arm[sig_arm_key]=1
+                sig_list_by_arm[arm_key]=(arm_key in sig_list_by_arm) ? (sig_list_by_arm[arm_key] "\t" sig) : sig
             }
             if ($8 == "missing") unsafe_missing[symbol]++
             if ($9 == "missing") contract_missing[symbol]++
@@ -363,6 +395,32 @@ if [ -n "$symbols_out" ]; then
             if ($11 == "claim_present_unverified") evidence_claim[symbol]++
         }
         END {
+            # A signature is visible in a target arm when it is ungated ("none"),
+            # sits in an enclosing parent arm prefix, or sits in that exact arm;
+            # variants are counted per target, never across mutually exclusive
+            # @when/@elif/@else arms.
+            for (symbol in declarations) {
+                n_arms = split(symbol_arms[symbol], arms_arr, "\t")
+                max_sigs = 0
+                for (i = 1; i <= n_arms; i++) {
+                    target_arm = arms_arr[i]
+                    for (s in active_sigs) delete active_sigs[s]
+                    for (j = 1; j <= n_arms; j++) {
+                        decl_arm = arms_arr[j]
+                        if (decl_arm == "none" || decl_arm == target_arm ||
+                            (target_arm != "none" && substr(target_arm, 1, length(decl_arm) + 1) == (decl_arm "/"))) {
+                            n_sigs = split(sig_list_by_arm[symbol SUBSEP decl_arm], sigs_arr, "\t")
+                            for (k = 1; k <= n_sigs; k++) {
+                                active_sigs[sigs_arr[k]] = 1
+                            }
+                        }
+                    }
+                    arm_sig_count = 0
+                    for (s in active_sigs) arm_sig_count++
+                    if (arm_sig_count > max_sigs) max_sigs = arm_sig_count
+                }
+                signatures[symbol] = max_sigs
+            }
             print "symbol", "backing", "provider_language", "declarations", \
                   "distinct_source_signatures", "unsafe_tag_missing", "contract_missing", \
                   "signed_admitted_declarations", "evidence_missing", "state"
@@ -381,7 +439,7 @@ if [ -n "$symbols_out" ]; then
                       admitted[symbol] + 0, evidence_missing[symbol] + 0, state
             }
         }
-    ' "$out" | { IFS= read -r header; printf '%s\n' "$header"; sort; } >"$symbols_out"
+    ' "$work/joined.tsv" | { IFS= read -r header; printf '%s\n' "$header"; sort; } >"$symbols_out"
 fi
 
 awk -F '\t' 'NR > 1 { count[$12]++ } END { for (state in count) print count[state], state }' "$out" \
@@ -504,6 +562,20 @@ if [ -n "$symbols_out" ]; then
     }' "$symbols_out" >&2
     max_source_signature_variants=${SFFI_MAX_SOURCE_SIGNATURE_VARIANTS:-399}
     max_migration_required=${SFFI_MAX_MIGRATION_REQUIRED:-3546}
+    # Fail closed: a non-numeric ceiling makes `[ -gt ]` error out, which an
+    # `if` treats as false, i.e. silently PASS.
+    test "$(awk 'END { print NR }' "$symbols_out")" -gt 1 || {
+        echo 'SFFI contract inventory: ERROR nothing was checked (no symbols in ledger)' >&2
+        exit 2
+    }
+    for _ceiling in "$max_source_signature_variants" "$max_migration_required"; do
+        case $_ceiling in
+            '' | *[!0-9]*)
+                echo "SFFI contract inventory: ERROR ceilings must be non-negative integers (got '$_ceiling')" >&2
+                exit 2
+                ;;
+        esac
+    done
     if [ "$source_signature_variants" -gt "$max_source_signature_variants" ] || [ "$migration_required" -gt "$max_migration_required" ]; then
         echo "SFFI contract inventory: FAIL source_variants=$source_signature_variants/$max_source_signature_variants migration=$migration_required/$max_migration_required" >&2
         exit 1
