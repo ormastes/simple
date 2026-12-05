@@ -63,8 +63,24 @@ replay steps 1-4 over the page's fixed boxes in whole CSS px and put
 (`#text` runs and control values). Spec:
 `test/01_unit/browser_engine/fixed_layer_merge_lcd_text_chrome159_spec.spl`.
 
-Decision agreement over the probe set (61 pages: v01-v16, w01-w14, x01-x11
-and 20 new ones): see the PR body.
+Measured constants and assumptions in the replay:
+- The UA theme frame of a control is opaque 2 px in from its box (a 185x21
+  input: 181x17). Measured, not read from the theme code: an authored
+  181x17 box stacked under a UA input is gray (not strictly larger), a
+  182x17 one is LCD.
+- A control's own label chunk is clamped into that opaque rect. This is an
+  assumption that fits every lone control (input, submit, select: LCD); the
+  label's real clip rect was not derived.
+- No verdict above Skia's 48 device px LCD cutoff (13.333px at k = 4):
+  Chrome has no LCD there, and `text-lcd:0` would drop the exact-area gray
+  cells (0 -> 415 px on the submit page at 4x; the older opaque-ancestor rule
+  had this bug, 952 px on a transparent fixed div at 4x, now 0).
+- Outside the model a `#text` keeps the opaque-ancestor rule and a control
+  value stays LCD, as before.
+
+Decision agreement over the probe set at 1x (61 pages: v01-v16, w01-w14,
+x01-x11 and 20 new ones): 40 -> 60 pages equal Chrome's LCD / gray bands, none
+went from agree to disagree; 12554 -> 11353 px in total.
 
 ## Open
 

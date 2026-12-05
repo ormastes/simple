@@ -22,7 +22,8 @@ Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
 --disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`,
 1x, 400x300). A band is LCD when it has a pixel whose red and blue differ by
 more than 16. Base 80314c53682 painted every control label LCD and every
-opaque-background div LCD (AC-1, AC-2, AC-3, AC-4, AC-5 red).
+opaque-background div LCD (AC-1 to AC-5 red); AC-6 is the 4x guard
+(base 9279068b525: 952 px on its page).
 """
 
 """
@@ -33,6 +34,9 @@ Traceability: REQ-WEB-TEXT-LCD-003 — text in a position:fixed box is grayscale
 use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
     simple_web_render_html_to_pixels_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
 }
 
 val W: i32 = 400
@@ -93,3 +97,16 @@ describe "Text in position:fixed boxes follows Chrome 159's layer merge (LCD vs 
     it "AC-5: a transparent fixed box before an input makes one gray layer of both":
         expect(_bands("<div class=f style=\"left:20px;top:10px\">Div one</div><input class=f style=\"left:20px;top:50px\" value=\"Input two\">")).to_equal("ggg")
         expect(_bands(IN1 + "<div class=f style=\"left:20px;top:50px\">Div two</div>")).to_equal("Lgg")
+
+    it "AC-6: at 4x a gray-verdict run keeps the exact-area gray cells (no LCD above 48 device px)":
+        # Chrome has no LCD text above Skia's 48 px cutoff; `text-lcd:0` there
+        # took the gray cells away (base: the transparent fixed div, 952 px).
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(HEAD + "<div class=f style=\"left:20px;top:10px\">Div one</div><input class=f style=\"left:20px;top:50px\" value=\"Input two\">" + TAIL, W, H, 4, "cpu_simd")
+        expect(px.len()).to_equal((W * 4 * H * 4) as i64)
+        val probes: [[i32]] = [[132, 79, 153], [200, 75, 19], [228, 81, 255], [215, 88, 133], [251, 95, 111]]
+        var got = ""
+        for p in probes:
+            val v = _chan(px[p[1] * W * 4 + p[0]], 8u32)
+            val d = v - p[2]
+            got = got + (if d > 8 or d < -8: "{p[0]}@{p[1]}={v} " else: "ok ")
+        expect(got).to_equal("ok ok ok ok ok ")
