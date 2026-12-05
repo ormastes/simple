@@ -1007,6 +1007,7 @@ impl MirLowering:
         """Identify functions in `module` whose every result is a fresh `rt_alloc` struct."""
         self.fresh_array_returns = {}
         self.fresh_struct_returns = {}
+        self.generic_spec_fresh_ok = false
         self.fresh_inner_fields = {}
         self.fresh_wrapped_returns = {}
         self.fresh_wrapped_enum = {}
@@ -1058,6 +1059,7 @@ impl MirLowering:
             ci = ci + 2
             if not bad_names.has(bare_name) and not bad_links.has(link_name):
                 self.fresh_struct_returns[link_name] = candidate_layouts[link_name]
+        self.generic_spec_fresh_ok = true
         self.compute_fresh_inner_fields_v1(module)
         self.compute_fresh_wrapped_returns_v1(module)
         self.compute_fresh_wrapped_inner_v1(module)
@@ -2516,9 +2518,14 @@ impl MirLowering:
             case HirExprKind.Call(_, _, _):
                 val link = self.rsf_expr_array_call_link_v1(init_expr)
                 if link == "":
-                    return
-                mode = 2
-                elem_layout = self.fresh_array_returns[link]
+                    # Generic `[T]` call: the clone (and its element layout) exists only at lowering, so admit
+                    # on the strictest escape rule (`.len()` only) and confirm at registration.
+                    if self.generic_spec_call_kind_v1(init_expr) != 2:
+                        return
+                    mode = 2
+                else:
+                    mode = 2
+                    elem_layout = self.fresh_array_returns[link]
                 if rsf_let_type_present_v1(stmt.kind):
                     val declared_call: HirType = rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1())
                     val declared_layout = self.rsf_array_value_elem_layout_v1(declared_call)
@@ -2567,7 +2574,12 @@ impl MirLowering:
         var owned = false
         if mode == 2:
             val link = self.rsf_expr_array_call_link_v1(init_expr)
-            if link == "" or self.last_plain_struct_call_local != init_local.id or self.last_plain_struct_call_name != link:
+            if link == "":
+                # A generic call admitted at scan time: released only when it really went to a fresh clone.
+                val spec_link = self.generic_spec_redirected_v1(init_local)
+                if spec_link == "" or not self.fresh_array_returns.has(spec_link) or self.generic_spec_call_kind_v1(init_expr) != 2:
+                    return
+            elif self.last_plain_struct_call_local != init_local.id or self.last_plain_struct_call_name != link:
                 return
             owned = true
         else:
@@ -2629,7 +2641,11 @@ impl MirLowering:
         if self.builder.current_block_has_explicit_terminator():
             return false
         val link = self.rsf_expr_array_call_link_v1(expr)
-        if link == "" or self.last_plain_struct_call_local != result_local.id or self.last_plain_struct_call_name != link:
+        if link == "":
+            val spec_link = self.generic_spec_redirected_v1(result_local)
+            if spec_link == "" or not self.fresh_array_returns.has(spec_link) or self.generic_spec_call_kind_v1(expr) != 2:
+                return false
+        elif self.last_plain_struct_call_local != result_local.id or self.last_plain_struct_call_name != link:
             return false
         self.emit_fresh_array_release_v1(result_local, true)
         true
@@ -2752,7 +2768,8 @@ impl MirLowering:
         self.object_temp_enabled = scan_literals and fn_temp_ok
         val scan_struct_literals = self.free_returned_structs and self.literal_struct_releases
         val scan_arrays = scan_struct_literals
-        if not scan_returns and not scan_literals and not scan_struct_literals:
+        val scan_spec = self.free_returned_structs and self.generic_spec_fresh_ok and self.generic_spec_active
+        if not scan_returns and not scan_literals and not scan_struct_literals and not scan_spec:
             return
         if not fn_temp_ok:
             return
@@ -2782,6 +2799,14 @@ impl MirLowering:
                         self.scan_literal_struct_let_v1(fn_, blk, si, stmt, sid, init_expr)
                     if call_link == "" and scan_arrays:
                         self.scan_array_release_let_v1(fn_, blk, si, stmt, sid, init_expr)
+                    if call_link == "" and scan_spec and self.generic_spec_call_kind_v1(init_expr) == 1:
+                        # `val r = g(a)` where `g<T>(x: T) -> T` may be redirected to a fresh clone (confirmed at
+                        # lowering by is_plain_fresh_struct_call_v1): same single-binding, no-escape rule.
+                        if rsf_escape_scan_v1(fn_.body, sid, sid) == 0:
+                            val spec_total = rsf_count_symbol_mentions_block_v1(fn_.body, sid)
+                            val spec_later = rsf_count_symbol_mentions_tail_v1(blk.stmts, si + 1, blk.has, blk.value, sid)
+                            if spec_total == 1 + spec_later:
+                                self.returned_struct_release_syms[sid] = true
                     if call_link != "":
                         val expected_layout = self.fresh_struct_returns[call_link]
                         var let_type_ok = true
@@ -2912,6 +2937,9 @@ impl MirLowering:
         if self.last_plain_struct_call_local != result_local.id or self.last_plain_struct_call_name == "":
             return false
         if self.fresh_struct_returns.has(self.last_plain_struct_call_name):
+            if self.generic_spec_call_names.contains(self.last_plain_struct_call_name):
+                # Redirected to a clone keyed to exactly this struct (generic_spec_redirected_v1's gate).
+                return self.generic_spec_call_kind_v1(expr) == 1
             return self.rsf_expr_fresh_call_link_v1(expr) == self.last_plain_struct_call_name
         if self.fresh_wrapped_returns.has(self.last_plain_struct_call_name):
             return self.rsf_expr_wrapped_call_link_v1(expr) == self.last_plain_struct_call_name
