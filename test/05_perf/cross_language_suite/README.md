@@ -46,12 +46,16 @@ sh test/05_perf/cross_language_suite/run_suite.shs --only lcg_u32_10k,lcg_u32_1m
 | A04 | sort_i32_100k_dupes | 100000 3 | sort_i32=419998599,750591 |
 | A11 | csr_bfs_1k | 1000 8 | csr_bfs=150583494,875,5 |
 | A11 | csr_bfs_100k | 100000 8 | csr_bfs=373171844,87500,8 |
+| A11 capacity companion | csr_bfs_capacity_1k | 1000 8 | csr_bfs=150583494,875,5 |
+| A11 capacity companion | csr_bfs_capacity_100k | 100000 8 | csr_bfs=373171844,87500,8 |
 | A07 | string_bytes_10k | 10000 | text_bytes=21669 hash=293933419 |
 | A07 | string_bytes_100k | 100000 | text_bytes=216669 hash=484439445 |
 | A07 | string_bytes_1m | 1000000 | text_bytes=2166669 hash=778743294 |
 | A08 | utf8_scalar_10k | 10000 | scalar_count=11667 hash=631155506 hits=1667 last=11664 |
 | A08 | utf8_scalar_100k | 100000 | scalar_count=116667 hash=806221454 hits=16667 last=116664 |
 | A08 | utf8_scalar_1m | 1000000 | scalar_count=1166667 hash=119414541 hits=166667 last=1166664 |
+
+A11 capacity rows are a separately named Simple allocation-strategy companion: fixed n-length distance and queue arrays with a head/tail cursor. The original push-based Simple fixtures remain unchanged and the C/Rust/Go/JS/Python peer files and graph oracle are shared. Do not combine baseline and companion timings.
 
 A01 uses state = (state * 1664525 + 1013904223) modulo 2^32. The
 oracles were calculated by independent modular-affine exponentiation.
@@ -264,7 +268,7 @@ supplementary characters and a combining sequence.
 All six initial matched plan workloads are opt-in. For example:
 
 ```sh
-sh test/05_perf/cross_language_suite/run_suite.shs --only sort_i32_1k,sort_i32_100k,sort_i32_1m,sort_i32_100k_sorted,sort_i32_100k_reversed,sort_i32_100k_dupes,csr_bfs_1k,csr_bfs_100k,string_bytes_10k,string_bytes_100k,string_bytes_1m,utf8_scalar_10k,utf8_scalar_100k,utf8_scalar_1m --runs 3 --warmups 1
+sh test/05_perf/cross_language_suite/run_suite.shs --only sort_i32_1k,sort_i32_100k,sort_i32_1m,sort_i32_100k_sorted,sort_i32_100k_reversed,sort_i32_100k_dupes,csr_bfs_1k,csr_bfs_100k,csr_bfs_capacity_1k,csr_bfs_capacity_100k,string_bytes_10k,string_bytes_100k,string_bytes_1m,utf8_scalar_10k,utf8_scalar_100k,utf8_scalar_1m --runs 3 --warmups 1
 ```
 
 These cases return a successful row only when the exact pinned oracle
