@@ -11,11 +11,12 @@ small temp source files in the working directory and deletes them.
 Design: doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §2
 """
 use std.spec
-use compiler.driver.driver_build.file_fiber_v1.{FileFiberEntryV1, file_fiber_run_v1, file_fiber_begin_v1, file_fiber_finished_v1, file_fiber_end_v1}
+use compiler.driver.driver_build.file_fiber_v1.{FileFiberEntryV1, CarbonFileFiberOptionsV1, file_fiber_run_v1, file_fiber_begin_v1, file_fiber_begin_carbon_v1, file_fiber_finished_v1, file_fiber_end_v1}
+use compiler.driver.driver_build.parse_fiber_claim_window_v1.{parse_fiber_order_lpt_indices_v1}
 use compiler.driver.cache.source_reader_v1.{SourceReader}
 use compiler.frontend.parser_types.{ParserModule}
 use std.nogc_sync_mut.io_runtime.{file_write_exact, file_delete, file_exists, file_read, getpid}
-use std.common.task_runner.fiber_scheduler.{fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_all_done, fiber_step_park}
+use std.common.task_runner.fiber_scheduler.{fiber_lane_caps_carbon_default, fiber_sched_new, fiber_sched_submit, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_all_done, fiber_step_park}
 
 class StubReader:
     parsed: [text]
@@ -227,3 +228,59 @@ describe "FileFiber v1":
         run.op[0] = 7
         expect(run.error[0]).to_equal("")
         expect(run.fd[0]).to_equal(0)
+
+    it "runs Carbon multi-stage pipeline (cache check, net fetch, parse, deps, lower)":
+        val entries = [
+            FileFiberEntryV1(module_key: "cached_mod", path: "virtual/cached.spl", est_bytes: 64, content: ""),
+            FileFiberEntryV1(module_key: "remote_mod", path: "virtual/remote.spl", est_bytes: 64, content: ""),
+            FileFiberEntryV1(module_key: "local_mod", path: "virtual/local.spl", est_bytes: 128, content: "use cached_mod\nuse remote_mod\n")]
+        val opts = CarbonFileFiberOptionsV1(
+            enable_cache_check: true,
+            enable_net_fetch: true,
+            enable_lower: true,
+            sort_lpt: true,
+            lane_caps: fiber_lane_caps_carbon_default(1))
+        var run = file_fiber_begin_carbon_v1(entries, [0], 1048576, opts)
+        var cache_probes = 0
+        var net_probes = 0
+        var parses = 0
+        var lowers = 0
+        while not file_fiber_finished_v1(run):
+            run.advance(_imports)
+            for i in run.take_cache_check_requests():
+                cache_probes = cache_probes + 1
+                if run.entries[i].module_key == "cached_mod":
+                    run.cache_check_done(i, true, "cached-tldr:cached_mod", "")
+                else:
+                    run.cache_check_done(i, false, "", "")
+            for i in run.take_net_fetch_requests():
+                net_probes = net_probes + 1
+                if run.entries[i].module_key == "remote_mod":
+                    run.net_fetch_done(i, true, "remote-tldr:remote_mod", "")
+                else:
+                    run.net_fetch_done(i, false, "", "")
+            for i in run.take_parse_requests():
+                parses = parses + 1
+                run.parse_done(i, "parsed-tldr:" + run.entries[i].module_key, "")
+            for i in run.take_lower_requests():
+                lowers = lowers + 1
+                run.lower_done(i, "")
+        file_fiber_end_v1(run)
+        expect(cache_probes).to_equal(3)
+        expect(net_probes).to_equal(2)
+        expect(parses).to_equal(1)
+        expect(lowers).to_equal(3)
+        expect(run.cache_hits).to_equal(1)
+        expect(run.net_hits).to_equal(1)
+        expect(run.done_order.len()).to_equal(3)
+        expect(run.error[0]).to_equal("")
+        expect(run.error[1]).to_equal("")
+        expect(run.error[2]).to_equal("")
+        val receipt = run.carbon_receipt_sdn()
+        expect(receipt).to_contain("cache_hits: 1")
+        expect(receipt).to_contain("net_hits: 1")
+
+    it "orders claimed indices in Carbon LPT order (heaviest file first)":
+        val weights = [10, 800, 40, 800, 120]
+        val ordered = parse_fiber_order_lpt_indices_v1([0, 1, 2, 3, 4], weights)
+        expect(ordered).to_equal([1, 3, 4, 2, 0])
