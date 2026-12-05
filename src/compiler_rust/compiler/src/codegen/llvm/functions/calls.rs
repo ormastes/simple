@@ -3661,9 +3661,11 @@ mod tests {
             main[at..].lines().map(str::to_string).collect()
         };
         let push = lines_after("rt_string_builder_push");
+        // The freed value is the `rt_string_new` copy (named `boxed_text_value`),
+        // never the caller's own string.
         let freed = push
             .iter()
-            .any(|l| l.contains("call") && l.contains("@rt_string_free("));
+            .any(|l| l.contains("call") && l.contains("@rt_string_free(i64 %boxed_text_value"));
         assert!(freed, "{push:?}");
         let pty = lines_after("rt_pty_write");
         assert!(!pty.iter().any(|l| l.contains("@rt_string_free(")), "{pty:?}");
