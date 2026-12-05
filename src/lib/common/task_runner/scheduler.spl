@@ -238,6 +238,24 @@ fn task_runner_block_dependents(state: TaskRunnerV1) -> TaskRunnerV1:
                     task_execution_block_v1(_task_runner_execution_v1(next), i), i)
                 if next.error != "": return next
         return next
+    # Fast O(N + E) propagation via reverse adjacency when ready_index is present.
+    if val ready_index = next.ready_index:
+        var queue: [i64] = []
+        for i in 0..next.tasks.len():
+            val s = next.statuses[i]
+            if s == "FAILED" or s == "UNRESOLVED" or s == "BLOCKED":
+                queue.push(i)
+        var head = 0
+        while head < queue.len():
+            val parent = queue[head]
+            head = head + 1
+            for dependent in ready_index.dependents[parent]:
+                if next.statuses[dependent] == "PENDING":
+                    next = _task_runner_apply_execution_v1(next,
+                        task_execution_block_v1(_task_runner_execution_v1(next), dependent), dependent)
+                    if next.error != "": return next
+                    queue.push(dependent)
+        return next
     # At most |tasks| passes, even for reverse topological manifest order.
     var changed = true
     var rounds = 0
@@ -299,14 +317,14 @@ fn task_runner_accept(state: TaskRunnerV1, result: BuildResultV1, observed_outpu
     if result.status == "OK":
         next.error = task_runner_output_error(task, result, observed_outputs)
         if next.error != "": return next
-        next = _task_runner_apply_execution_v1(next,
+        return _task_runner_apply_execution_v1(next,
             task_execution_finish_v1(_task_runner_execution_v1(next), index, "SUCCEEDED"), index)
     else:
         if task.attempt < next.run.max_attempts and result.status == "CRASHED":
             var retry = task
             retry.attempt = task.attempt + 1
             next.tasks[index] = retry
-            next = _task_runner_apply_execution_v1(next,
+            return _task_runner_apply_execution_v1(next,
                 task_execution_retry_v1(_task_runner_execution_v1(next), index), index)
         else:
             next = _task_runner_apply_execution_v1(next,

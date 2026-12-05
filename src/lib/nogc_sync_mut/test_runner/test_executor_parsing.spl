@@ -137,8 +137,30 @@ fn find_runtime_lib_dir() -> text:
         return "lib"
     ""
 
-# Cache for find_simple_binary — avoids 15 file_exists probes per test spawn
+# Cache for find_simple_binary — avoids 15 file_exists probes per test spawn.
+# Keyed by relevant binary override env vars + resolved path existence check
+# so env changes or file deletion in tests invalidate the memo cleanly.
 var _cached_binary_path = ""
+var _cached_binary_env_key = ""
+var _cached_binary_existed = false
+
+fn _find_simple_binary_env_key() -> text:
+    val b = env_get("SIMPLE_BINARY") ?? ""
+    val r = env_get("SIMPLE_RUNTIME") ?? ""
+    val tb = env_get("SIMPLE_TEST_BINARY") ?? ""
+    val fb = env_get("SIMPLE_FORCE_BIN") ?? ""
+    "{b}|{r}|{tb}|{fb}"
+
+fn _cache_simple_binary(path: text, env_key: text) -> text:
+    _cached_binary_path = path
+    _cached_binary_env_key = env_key
+    _cached_binary_existed = file_exists(path)
+    path
+
+fn reset_find_simple_binary_cache():
+    _cached_binary_path = ""
+    _cached_binary_env_key = ""
+    _cached_binary_existed = false
 
 fn _self_exe_via_pid_query() -> text:
     """Canonical path of the executable this pid runs, via `ps`; "" if unknown.
@@ -231,12 +253,13 @@ fn find_simple_binary() -> text:
     # helpers call this too) made the comment-doctest children spawn the
     # invoking binary while the spec children used the selected one
     # (measured 2026-10-30: 0 phase2 invocations for --spl-doctest).
+    val env_key = _find_simple_binary_env_key()
+    if _cached_binary_path != "" and _cached_binary_env_key == env_key:
+        if not _cached_binary_existed or file_exists(_cached_binary_path):
+            return _cached_binary_path
     val explicit_now = explicit_simple_binary_from_env()
     if explicit_now != "":
-        _cached_binary_path = explicit_now
-        return explicit_now
-    if _cached_binary_path != "":
-        return _cached_binary_path
+        return _cache_simple_binary(explicit_now, env_key)
 
     # Explicit override FIRST (before argv[0]): an operator who names the
     # compiler under test must never have it shadowed by whatever binary
@@ -258,10 +281,9 @@ fn find_simple_binary() -> text:
     # immediately. Only trust argv[0] when it looks like the compiled binary.
     val args = cli_get_args()
     val argv0 = if args.len() > 0: args[0] else: ""
-    val named = explicit_binary_before_argv0(explicit_simple_binary_from_env(), argv0_simple_binary(argv0))
+    val named = explicit_binary_before_argv0(explicit_now, argv0_simple_binary(argv0))
     if named != "":
-        _cached_binary_path = named
-        return named
+        return _cache_simple_binary(named, env_key)
 
     # argv[0] is NOT the executable on the paths that matter. Measured
     # 2026-08-19: `simple run probe.spl extra1` reports
@@ -289,8 +311,7 @@ fn find_simple_binary() -> text:
         if file_exists(self_link):
             val resolved = path_absolute(self_link) ?? ""
             if resolved.len() > 0 and resolved != self_link and file_exists(resolved):
-                _cached_binary_path = resolved
-                return resolved
+                return _cache_simple_binary(resolved, env_key)
 
     # Hosts without /proc (macOS, BSD) used to fall straight through to the
     # literal `bin/simple` below, i.e. the DEPLOYED binary -- or, in a fresh
@@ -300,8 +321,7 @@ fn find_simple_binary() -> text:
     # cli_current_exe_path() (which the client and light daemon rely on).
     val pid_exe = _self_exe_via_pid_query()
     if pid_exe != "":
-        _cached_binary_path = pid_exe
-        return pid_exe
+        return _cache_simple_binary(pid_exe, env_key)
 
     # Fallback: try multiple known locations.
     val candidates = [
@@ -325,12 +345,10 @@ fn find_simple_binary() -> text:
 
     for candidate in candidates:
         if file_exists(candidate):
-            _cached_binary_path = candidate
-            return candidate
+            return _cache_simple_binary(candidate, env_key)
 
     # Fallback to bin/simple so the active setup symlink remains the default.
-    _cached_binary_path = "bin/simple"
-    "bin/simple"
+    _cache_simple_binary("bin/simple", env_key)
 
 # =========================================================================
 # Test Output Parsing
@@ -1700,7 +1718,7 @@ export _tp_get_temp_dir
 export MCDC_OBLIGATION_BEGIN, MCDC_OBLIGATION_END
 export extract_compiler_coverage_manifest_sdn, strip_compiler_coverage_manifest_blocks
 export extract_compiler_mcdc_obligation_manifest, mcdc_obligation_manifest_absent
-export find_simple_new_binary, find_runtime_lib_dir, find_simple_binary
+export find_simple_new_binary, find_runtime_lib_dir, find_simple_binary, reset_find_simple_binary_cache
 export explicit_simple_binary_from_env, argv0_simple_binary, explicit_binary_before_argv0
 export extract_error_message, parse_test_output, parse_test_omission_evidence, parse_blocked_examples
 export count_lines_containing, count_real_examples, count_spec_suffix_examples, output_has_summary_line
