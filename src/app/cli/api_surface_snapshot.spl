@@ -94,6 +94,35 @@ fn _trim_space(s: text) -> text:
                 changed = true
     return result
 
+fn _strip_inline_comment(line: text) -> text:
+    var i: i64 = 0
+    while i < line.len():
+        if line.slice(i, i + 1) == "#":
+            return _trim_space(line.slice(0, i))
+        i = i + 1
+    return _trim_space(line)
+
+fn _count_triple_quotes(line: text) -> i64:
+    val parts: [text] = line.split("\"\"\"")
+    return parts.len() - 1
+
+fn _find_char(s: text, target: text) -> i64:
+    var i: i64 = 0
+    while i < s.len():
+        if s.slice(i, i + 1) == target:
+            return i
+        i = i + 1
+    return -1
+
+fn _normalize_export_item(raw: text) -> text:
+    var item: text = _trim_space(raw)
+    if item.len() == 0:
+        return ""
+    val as_parts: [text] = item.split(" as ")
+    if as_parts.len() > 1:
+        item = _trim_space(as_parts[as_parts.len() - 1])
+    return item
+
 fn _split_comma(line: text) -> [text]:
     """Split a comma-separated list of export names."""
     var parts: [text] = []
@@ -102,14 +131,14 @@ fn _split_comma(line: text) -> [text]:
     while i < line.len():
         val ch: text = line.slice(i, i + 1)
         if ch == ",":
-            val t: text = _trim_space(current)
+            val t: text = _normalize_export_item(current)
             if t.len() > 0:
                 parts = parts.push(t)
             current = ""
         else:
             current = current + ch
         i = i + 1
-    val t: text = _trim_space(current)
+    val t: text = _normalize_export_item(current)
     if t.len() > 0:
         parts = parts.push(t)
     return parts
@@ -121,14 +150,25 @@ fn _parse_export_line(raw: text) -> [text]:
       export Foo
       export foo, Bar, baz
       export foo.Bar, foo.Baz   (dotted re-exports — keep as-is)
+      export use mod.{A, B}
     """
-    var line: text = _trim_space(raw)
+    var line: text = _strip_inline_comment(raw)
     # Strip leading "export "
     if not line.starts_with("export "):
         return []
     line = _trim_space(line.slice(7, line.byte_len()))
     if line.len() == 0:
         return []
+    if line.starts_with("use "):
+        val use_rest: text = _trim_space(line.slice(4, line.byte_len()))
+        val open_idx: i64 = _find_char(use_rest, "{")
+        if open_idx >= 0:
+            val after_open: text = use_rest.slice(open_idx + 1, use_rest.len())
+            val close_idx: i64 = _find_char(after_open, "}")
+            if close_idx >= 0:
+                return _split_comma(after_open.slice(0, close_idx))
+            return _split_comma(after_open)
+        return _split_comma(use_rest)
     return _split_comma(line)
 
 fn _module_key_for(file_path: text, repo_root: text) -> text:
@@ -154,21 +194,81 @@ fn _parent_dir(path: text) -> text:
 # Core snapshot logic
 # ---------------------------------------------------------------------------
 
+fn _dedup_names(existing: [SnapshotEntry], module_key: text, names: [text]) -> [SnapshotEntry]:
+    var out: [SnapshotEntry] = existing
+    for name in names:
+        if name.len() == 0:
+            continue
+        var already: bool = false
+        for e in out:
+            if e.symbol_name == name:
+                already = true
+                break
+        if not already:
+            out = out.push(SnapshotEntry {
+                module_key: module_key,
+                symbol_name: name,
+            })
+    return out
+
 fn collect_exports_from_file(file_path: text, module_key: text) -> [SnapshotEntry]:
-    """Read one .spl file and extract exported names."""
+    """Read one .spl file and extract exported names (skipping docstrings and handling multi-line exports)."""
     var entries: [SnapshotEntry] = []
     val content: text = fs.read_file(file_path)
     val lines: [text] = content.split("\n")
+    var in_doc: bool = false
+    var in_export_use: bool = false
+    var in_export_list: bool = false
     for line in lines:
-        val trimmed: text = _trim_space(line)
+        val tq: i64 = _count_triple_quotes(line)
+        if in_doc:
+            if (tq % 2) == 1:
+                in_doc = false
+            continue
+        if tq > 0:
+            if (tq % 2) == 1:
+                in_doc = true
+                continue
+            if _trim_space(line).starts_with("\"\"\""):
+                continue
+        val trimmed: text = _strip_inline_comment(line)
+        if trimmed.len() == 0:
+            continue
+        if in_export_use:
+            val close_idx: i64 = _find_char(trimmed, "}")
+            if close_idx >= 0:
+                val before_close: text = trimmed.slice(0, close_idx)
+                entries = _dedup_names(entries, module_key, _split_comma(before_close))
+                in_export_use = false
+            else:
+                entries = _dedup_names(entries, module_key, _split_comma(trimmed))
+            continue
+        if in_export_list:
+            entries = _dedup_names(entries, module_key, _split_comma(trimmed))
+            if not trimmed.ends_with(","):
+                in_export_list = false
+            continue
         if trimmed.starts_with("export "):
-            val names: [text] = _parse_export_line(trimmed)
-            for name in names:
-                if name.len() > 0:
-                    entries = entries.push(SnapshotEntry {
-                        module_key: module_key,
-                        symbol_name: name,
-                    })
+            val rest: text = _trim_space(trimmed.slice(7, trimmed.byte_len()))
+            if rest.len() == 0:
+                continue
+            if rest.starts_with("use "):
+                val use_rest: text = _trim_space(rest.slice(4, rest.byte_len()))
+                val open_idx: i64 = _find_char(use_rest, "{")
+                if open_idx >= 0:
+                    val after_open: text = use_rest.slice(open_idx + 1, use_rest.len())
+                    val close_idx: i64 = _find_char(after_open, "}")
+                    if close_idx >= 0:
+                        entries = _dedup_names(entries, module_key, _split_comma(after_open.slice(0, close_idx)))
+                    else:
+                        entries = _dedup_names(entries, module_key, _split_comma(after_open))
+                        in_export_use = true
+                else:
+                    entries = _dedup_names(entries, module_key, _split_comma(use_rest))
+            else:
+                entries = _dedup_names(entries, module_key, _split_comma(rest))
+                if rest.ends_with(","):
+                    in_export_list = true
     return entries
 
 export collect_exports_from_file

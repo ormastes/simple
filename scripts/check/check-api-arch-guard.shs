@@ -99,57 +99,129 @@ src/os/kernel/net
     # For each module root, scan *.spl files directly in that dir (non-recursive
     # at top level only: __init__.spl is the re-export layer; sibling .spl files
     # in the same dir are also scanned).
+    # Single-pass awk parser skips triple-quoted docstrings and comments,
+    # expands single/multi-line `export use mod.{...}` blocks, handles
+    # multi-line trailing-comma `export` lists without `set -eu` aborts, and
+    # sorts/deduplicates symbols per module block.
     for root in $ROOTS; do
         [ -d "$root" ] || continue
-        # Sort files for determinism
         for spl_file in $(find "$root" -maxdepth 1 -name '*.spl' | sort); do
-            module_key="${spl_file}"   # already repo-relative
-            printed_header=0
-            while IFS= read -r line; do
-                # Strip leading whitespace
-                trimmed=$(printf '%s' "$line" | sed 's/^[[:space:]]*//')
-                case "$trimmed" in
-                    export\ *)
-                        if [ "$printed_header" -eq 0 ]; then
-                            printf '[module]\npath = %s\n' "$module_key"
-                            printed_header=1
-                        fi
-                        # Extract names after "export "
-                        names="${trimmed#export }"
-                        # Split on comma (POSIX: tr comma to newline, read each)
-                        printf '%s\n' "$names" | tr ',' '\n' | while IFS= read -r raw_name; do
-                            clean_name=$(printf '%s' "$raw_name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-                            [ -n "$clean_name" ] && printf 'symbol = %s\n' "$clean_name"
-                        done
-                        ;;
-                esac
-            done <"$spl_file"
+            awk -v mod_path="$spl_file" '
+                function trim(s) {
+                    sub(/^[[:space:]]+/, "", s)
+                    sub(/[[:space:]]+$/, "", s)
+                    return s
+                }
+                function strip_comment(s) {
+                    sub(/#.*$/, "", s)
+                    return trim(s)
+                }
+                function count_triple_quotes(s,    tmp, c) {
+                    tmp = s
+                    c = 0
+                    while (index(tmp, "\"\"\"") > 0) {
+                        c++
+                        tmp = substr(tmp, index(tmp, "\"\"\"") + 3)
+                    }
+                    return c
+                }
+                function emit_csv(chunk,    n, i, item, parts) {
+                    n = split(chunk, parts, ",")
+                    for (i = 1; i <= n; i++) {
+                        item = trim(parts[i])
+                        if (item == "") continue
+                        if (item ~ /[[:space:]]+as[[:space:]]+/) {
+                            sub(/^.*[[:space:]]+as[[:space:]]+/, "", item)
+                            item = trim(item)
+                        }
+                        if (item != "" && !(item in seen)) {
+                            seen[item] = 1
+                            syms[++nsyms] = item
+                        }
+                    }
+                }
+                BEGIN {
+                    in_doc = 0
+                    in_export_use = 0
+                    in_export_list = 0
+                    nsyms = 0
+                }
+                {
+                    line = $0
+                    tq = count_triple_quotes(line)
+                    if (in_doc) {
+                        if (tq % 2 == 1) in_doc = 0
+                        next
+                    }
+                    if (tq > 0) {
+                        if (tq % 2 == 1) {
+                            in_doc = 1
+                            next
+                        }
+                        if (trim(line) ~ /^"""/) next
+                    }
+                    t = strip_comment(line)
+                    if (t == "") next
+
+                    if (in_export_use) {
+                        close_idx = index(t, "}")
+                        if (close_idx > 0) {
+                            emit_csv(substr(t, 1, close_idx - 1))
+                            in_export_use = 0
+                        } else {
+                            emit_csv(t)
+                        }
+                        next
+                    }
+
+                    if (in_export_list) {
+                        emit_csv(t)
+                        if (t !~ /,$/) in_export_list = 0
+                        next
+                    }
+
+                    if (t ~ /^export[[:space:]]+/) {
+                        rest = t
+                        sub(/^export[[:space:]]+/, "", rest)
+                        rest = trim(rest)
+                        if (rest == "") next
+                        if (rest ~ /^use[[:space:]]+/) {
+                            sub(/^use[[:space:]]+/, "", rest)
+                            rest = trim(rest)
+                            open_idx = index(rest, "{")
+                            if (open_idx > 0) {
+                                after_open = substr(rest, open_idx + 1)
+                                close_idx = index(after_open, "}")
+                                if (close_idx > 0) {
+                                    emit_csv(substr(after_open, 1, close_idx - 1))
+                                } else {
+                                    emit_csv(after_open)
+                                    in_export_use = 1
+                                }
+                            } else {
+                                emit_csv(rest)
+                            }
+                        } else {
+                            emit_csv(rest)
+                            if (rest ~ /,$/) in_export_list = 1
+                        }
+                    }
+                }
+                END {
+                    if (nsyms > 0) {
+                        for (i = 1; i <= nsyms; i++)
+                            for (j = i + 1; j <= nsyms; j++)
+                                if (syms[i] > syms[j]) { tmp = syms[i]; syms[i] = syms[j]; syms[j] = tmp }
+                        printf "[module]\npath = %s\n", mod_path
+                        for (i = 1; i <= nsyms; i++)
+                            printf "symbol = %s\n", syms[i]
+                        printf "\n"
+                    }
+                }
+            ' "$spl_file"
         done
     done
 } >"$SCRATCH_SNAP"
-
-# Sort symbol= lines within each module block for determinism
-# (keep [module]/path= lines in place, sort symbol= lines per block)
-awk '
-    /^\[module\]/ || /^path = / { flush(); printf "%s\n", $0; next }
-    /^symbol = / { syms[++n] = $0; next }
-    /^$/ { flush(); print ""; next }
-    { flush(); print }
-    function flush() {
-        if (n > 0) {
-            # Sort collected symbols
-            for (i = 1; i <= n; i++) a[i] = syms[i]
-            # Bubble sort (small lists, shell awk)
-            for (i = 1; i <= n; i++)
-                for (j = i+1; j <= n; j++)
-                    if (a[i] > a[j]) { t=a[i]; a[i]=a[j]; a[j]=t }
-            for (i = 1; i <= n; i++) print a[i]
-            n = 0; delete syms; delete a
-        }
-    }
-    END { flush() }
-' "$SCRATCH_SNAP" >"$SCRATCH_DIR/current_sorted.sdn"
-mv "$SCRATCH_DIR/current_sorted.sdn" "$SCRATCH_SNAP"
 
 # ---------------------------------------------------------------------------
 # --update-baseline: write scratch -> baseline, regenerate arch hashes, exit 0

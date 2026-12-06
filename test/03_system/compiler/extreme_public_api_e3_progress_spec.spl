@@ -1,0 +1,181 @@
+# @manual_section: primary
+# @req REQ-PROD-007
+"""
+# Extreme Public API Flip Readiness & E3/AC-8 Remediation Progress
+
+**Feature ID:** #PROD-007
+**Category:** Compiler
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies the Wave 2 Lane C remediation batch closing flip-readiness blockers G2
+and G4 and advancing G1 (E3 exported-stdlib migration Batch 1) while preserving
+honest HOLD status until full E3 stdlib migration and E4 cache-identity parity
+land:
+1. Confirms G2 closure: `extreme_public_api_effective_profile_summary_v1()`
+   handles `ApiPublicationDispositionV1.Advisory` exhaustively at
+   `SIMPLE_SAFETY_PROFILE=moderate` + `SIMPLE_EXTREME_PUBLIC_API=1`.
+2. Confirms G4 closure: `scripts/check/check-api-arch-guard.shs` runs live and
+   exits `0` with `api_arch_guard_symbols=GREEN`, `api_arch_guard_arch=GREEN`,
+   and `api_arch_guard_ok=true`; `baseline.sdn` has zero malformed `{` or
+   docstring false-positive entries and recovers multi-line `export use` and
+   trailing-comma `export` symbols; `quarantine.md` records zero active
+   quarantined specs.
+3. Confirms G1 Batch 1: the four non-workaround file-internal `_`-prefixed
+   stdlib helpers are privatized (`fn`, not `pub fn`), and the readiness ledger
+   records exact before/after metrics and remaining exit gates.
+
+## Syntax
+```simple
+use compiler.common.api_publication_activation_v1.{
+    extreme_public_api_effective_profile_summary_v1
+}
+use compiler.common.api_publication_decision_v1.{
+    ApiPublicationDispositionV1,
+    api_publication_disposition_v1
+}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+```
+
+## Operator workflow
+```bash
+SIMPLE_LIB=src bin/local/simple test test/03_system/compiler/extreme_public_api_e3_progress_spec.spl
+```
+
+## Compatibility and limitations
+Spawns isolated child processes via `env` and `sh` through
+`std.nogc_sync_mut.io.process_ops.process_run` to validate profile summaries and
+the live AC-8 guard without mutating the parent runner environment.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, file_delete}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use compiler.common.api_publication_decision_v1.{
+    ApiPublicationDispositionV1,
+    api_publication_disposition_v1
+}
+
+val ADVISORY_PROBE_PATH: text = "/tmp/simple_extreme_api_advisory_probe.spl"
+
+fn resolve_simple_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    val bin_env = env_get("SIMPLE_BIN") ?? ""
+    if bin_env != "" and file_exists(bin_env):
+        return bin_env
+    if val Some(exe) = self_exe_path():
+        return exe
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+fn advisory_probe_source() -> text:
+    "use compiler.common.api_publication_activation_v1.{{extreme_public_api_active_v1, extreme_public_api_warn_only_v1, extreme_public_api_denies_cached_admission_v1, extreme_public_api_effective_profile_summary_v1}}\n" +
+    "fn main():\n" +
+    "    val active = extreme_public_api_active_v1()\n" +
+    "    val warn_only = extreme_public_api_warn_only_v1()\n" +
+    "    val denies_cache = extreme_public_api_denies_cached_admission_v1()\n" +
+    "    val summary = extreme_public_api_effective_profile_summary_v1()\n" +
+    "    print \"active={{active}}\"\n" +
+    "    print \"warn_only={{warn_only}}\"\n" +
+    "    print \"denies_cached_admission={{denies_cache}}\"\n" +
+    "    print \"summary={{summary}}\"\n"
+
+fn run_moderate_advisory_probe() -> (text, i64):
+    file_write(ADVISORY_PROBE_PATH, advisory_probe_source())
+    val simple_bin = resolve_simple_binary()
+    val env_args: [text] = [
+        "-u", "SIMPLE_EXTREME_PUBLIC_API",
+        "-u", "SIMPLE_SAFETY_PROFILE",
+        "SIMPLE_LIB=src",
+        "SIMPLE_SAFETY_PROFILE=moderate",
+        "SIMPLE_EXTREME_PUBLIC_API=1",
+        simple_bin,
+        "run",
+        ADVISORY_PROBE_PATH
+    ]
+    val (stdout, stderr, code) = process_run("env", env_args)
+    if file_exists(ADVISORY_PROBE_PATH):
+        file_delete(ADVISORY_PROBE_PATH)
+    (stdout + "\n" + stderr, code)
+
+describe "Extreme public API flip readiness and E3/AC-8 remediation progress":
+    context "G2 disposition summary exhaustiveness at moderate profile":
+        it "maps moderate with SIMPLE_EXTREME_PUBLIC_API=1 to advisory without refusing cached admission":
+            step("Verify api_publication_disposition_v1 maps moderate to Advisory")
+            expect(api_publication_disposition_v1("moderate")).to_equal(ApiPublicationDispositionV1.Advisory)
+
+            step("Run isolated activation probe with SIMPLE_EXTREME_PUBLIC_API=1 and SIMPLE_SAFETY_PROFILE=moderate")
+            val (out, code) = run_moderate_advisory_probe()
+            expect(code).to_equal(0)
+
+            step("Verify advisory summary and non-refusal of cached admission")
+            expect(out).to_contain("active=true")
+            expect(out).to_contain("warn_only=false")
+            expect(out).to_contain("denies_cached_admission=false")
+            expect(out).to_contain("summary=profile=moderate flag=1 disposition=advisory denies_cached_admission=false")
+
+    context "G4 AC-8 surface guard repair, baseline cleanliness, and quarantine clearance":
+        it "passes scripts/check/check-api-arch-guard.shs live with all three GREEN verdict markers":
+            step("Execute sh scripts/check/check-api-arch-guard.shs")
+            val (stdout, stderr, code) = process_run("sh", ["scripts/check/check-api-arch-guard.shs"])
+            val combined = stdout + "\n" + stderr
+            expect(code).to_equal(0)
+
+            step("Confirm symbol diff, arch-doc parity, and overall guard markers are GREEN")
+            expect(combined).to_contain("api_arch_guard_symbols=GREEN")
+            expect(combined).to_contain("api_arch_guard_arch=GREEN")
+            expect(combined).to_contain("api_arch_guard_ok=true")
+
+        it "maintains a clean baseline without malformed or docstring symbols and clears quarantine":
+            step("Inspect doc/08_tracking/api_surface/baseline.sdn for recovered exports and zero malformed entries")
+            val baseline = file_read("doc/08_tracking/api_surface/baseline.sdn")
+            expect(baseline).to_contain("path = src/lib/nogc_sync_mut/http/limits.spl")
+            expect(baseline).to_contain("symbol = HttpLimits")
+            expect(baseline).to_contain("path = src/lib/nogc_sync_mut/http/path_security.spl")
+            expect(baseline).to_contain("symbol = validate_static_path")
+            expect(baseline).to_contain("path = src/app/cli/bootstrap_surface_inspection_route_v1.spl")
+            expect(baseline).to_contain("symbol = run_bootstrap_surface_inspection_v1")
+            expect(baseline.contains("symbol = foo.Baz")).to_equal(false)
+            expect(baseline.contains("symbol = use ")).to_equal(false)
+            expect(baseline.contains("{")).to_equal(false)
+
+            step("Verify doc/08_tracking/api_surface/quarantine.md records zero active quarantined specs")
+            val quarantine = file_read("doc/08_tracking/api_surface/quarantine.md")
+            expect(quarantine).to_contain("0 active quarantined specs")
+
+    context "G1 Batch 1 stdlib privatization and readiness ledger update":
+        it "privatizes the four non-workaround file-internal stdlib helpers and updates the readiness ledger":
+            step("Verify the four privatized file-internal helpers no longer carry pub fn")
+            val compress_src = file_read("src/lib/common/compress/utilities.spl")
+            expect(compress_src).to_contain("fn _validate_options(")
+            expect(compress_src.contains("pub fn _validate_options(")).to_equal(false)
+
+            val selectors_src = file_read("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl")
+            expect(selectors_src).to_contain("fn _has_top_level_double_colon(")
+            expect(selectors_src.contains("pub fn _has_top_level_double_colon(")).to_equal(false)
+
+            val event_src = file_read("src/lib/gc_async_mut/gpu/browser_engine/script/event_api.spl")
+            expect(event_src).to_contain("fn _event_with_page_payload(")
+            expect(event_src.contains("pub fn _event_with_page_payload(")).to_equal(false)
+            expect(event_src).to_contain("fn _event_execute_page_action(")
+            expect(event_src.contains("pub fn _event_execute_page_action(")).to_equal(false)
+
+            step("Verify readiness ledger records before/after metrics, G2/G4 closure, and honest HOLD verdict")
+            val ledger = file_read("doc/08_tracking/api_surface/extreme_public_api_flip_readiness_2026-12-06.md")
+            expect(ledger).to_contain("HOLD (Not Ready to Flip Default to `deny` at `robust`)")
+            expect(ledger).to_contain("CLOSED (G2)")
+            expect(ledger).to_contain("CLOSED (G4)")
+            expect(ledger).to_contain("13,764")
+            expect(ledger).to_contain("639 (639 unique)")
