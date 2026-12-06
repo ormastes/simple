@@ -223,7 +223,7 @@ PRIVATE_PUBLISH
     printf '%s\n' "$pa_dir"
 }
 selftest() {
-    st=$(mktemp -d) || return 2; fail=0
+    st=$(mktemp -d) || return 2; fail=0; st_checks=8
     mkdir -p "$st/bin"
     printf '#!/bin/sh\nif [ "${GIT_LFS_SKIP_SMUDGE:-0}" = 1 ]; then cat; else echo "simulated missing LFS object" >&2; exit 1; fi\n' > "$st/bin/lfs-smudge"
     chmod +x "$st/bin/lfs-smudge"
@@ -252,8 +252,27 @@ selftest() {
     [ "$(git -C "$d" ls-files 2>/dev/null)" = "$expected_inventory" ] || { echo "selftest FAIL: git ls-files inventory"; fail=1; }
     [ "$(cat "$d/.bootstrap-pinned-sha" 2>/dev/null)" = "$src_sha" ] || { echo "selftest FAIL: sha marker"; fail=1; }
     pin_archive "$st/r" no-such-rev "$st/out" >/dev/null 2>&1; [ $? -eq 2 ] || { echo "selftest FAIL: bad rev not exit 2"; fail=1; }
+    # Unreachable gitlink on the core.symlinks=false (Windows worktree) path:
+    # pinning must exit 2, surface git's error tail, and remove the half-built
+    # worktree -- bounded by SIMPLE_PIN_GITLINK_TIMEOUT, never a silent hang.
+    if command -v timeout >/dev/null 2>&1; then
+        git init -q "$st/r2" && ( cd "$st/r2" && git config user.email t@t && git config user.name t \
+            && git config core.symlinks false \
+            && printf '[submodule ".spipe/spipe"]\n\tpath = .spipe/spipe\n\turl = %s/no-such-repo\n' "$st" > .gitmodules \
+            && git add .gitmodules \
+            && git update-index --add --cacheinfo 160000,0000000000000000000000000000000000000001,.spipe/spipe \
+            && git commit -qm gitlink ) || { echo "selftest FAIL: could not init gitlink fixture"; fail=1; }
+        st_r2_sha=$(git -C "$st/r2" rev-parse HEAD 2>/dev/null)
+        SIMPLE_PIN_GITLINK_TIMEOUT=180 pin_archive "$st/r2" HEAD "$st/out2" >/dev/null 2>"$st/gitlink.err"
+        [ $? -eq 2 ] || { echo "selftest FAIL: unreachable gitlink not exit 2"; fail=1; }
+        grep -q 'cannot initialize .spipe/spipe gitlink' "$st/gitlink.err" \
+            || { echo "selftest FAIL: gitlink failure did not surface an error"; fail=1; }
+        [ ! -e "$st/out2/pinned-$(echo "$st_r2_sha" | cut -c1-12)" ] \
+            || { echo "selftest FAIL: half-built pinned worktree left behind"; fail=1; }
+        st_checks=$((st_checks + 3))
+    fi
     rm -rf "$st"
-    [ "$fail" -eq 0 ] && { echo "PASS — 8 selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits"; return 0; }
+    [ "$fail" -eq 0 ] && { echo "PASS — $st_checks selftest assertion(s) checked, pinned snapshot is a git checkout isolated from live edits"; return 0; }
     echo "FAIL — selftest"; return 1
 }
 
