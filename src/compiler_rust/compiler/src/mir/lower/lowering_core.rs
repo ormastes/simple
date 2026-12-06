@@ -298,6 +298,9 @@ pub(super) struct ExampleScope {
     /// `for_entry_snapshots.len()` when the example began: a `return` in the
     /// body releases the snapshots of the loops opened since.
     pub(super) snapshot_base: usize,
+    /// `text_loop_char_drops.len()` when the example began: a `return` in the
+    /// body frees the iteration strings of the text loops opened since.
+    pub(super) char_drop_base: usize,
 }
 
 /// Lowers HIR to MIR with explicit state tracking
@@ -577,6 +580,12 @@ pub struct MirLowerer<'a> {
     /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
     /// same frame releases them; the loop exit releases its own.
     pub(super) for_entry_snapshots: Vec<(VReg, usize)>,
+    /// Todo 878: the text loops being lowered whose iteration string is freed
+    /// at the latch (`text_loop_var_only_read`), innermost last, as
+    /// `(characters array, index local, lambda_frames.len(), loop depth)`. A
+    /// `break` out of that loop or a `return` in the same frame skips the
+    /// latch, so it frees the current and the unvisited strings itself.
+    pub(super) text_loop_char_drops: Vec<(VReg, usize, usize, usize)>,
     /// Inlined BDD examples being lowered, innermost last. A `return` in an
     /// example body leaves the EXAMPLE (jumps to its `rt_bdd_it_end`), not the
     /// enclosing function.
@@ -698,6 +707,7 @@ impl<'a> MirLowerer<'a> {
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
             for_entry_snapshots: Vec::new(),
+            text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
@@ -787,6 +797,7 @@ impl<'a> MirLowerer<'a> {
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
             for_entry_snapshots: Vec::new(),
+            text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
             decision_counter: 0,
             condition_counters: HashMap::new(),
@@ -3706,6 +3717,7 @@ impl<'a> MirLowerer<'a> {
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
         self.for_entry_snapshots.clear();
+        self.text_loop_char_drops.clear();
         self.example_scopes.clear();
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.

@@ -580,6 +580,31 @@ fn tlc_release_block(func: MirFunction, succ_of: Dict<i64, [i64]>, reads: [TlcRe
                 return -1
     inc
 
+fn tlc_exit_blocks(func: MirFunction, succ_of: Dict<i64, [i64]>, body: i64, inc: i64) -> [i64]:
+    """Blocks that leave the iteration of the loop whose element is defined in
+    `body` without passing its increment block `inc`: a `break` (a `Goto` to a
+    block outside the region `body` dominates) or a `return`. The element is
+    the current one there and, by rules 2-3, no alias is read after the block
+    (the only reads are borrowing calls dominated by their definitions), so
+    freeing it at the end of the block is its last use. A conditional exit
+    (`If` / `Switch` with a successor outside) is skipped: that iteration's
+    string leaks, it is never freed early."""
+    val entry = func.entry_block.id
+    val outside = tlc_reachable_without(succ_of, [entry], body)
+    var out: [i64] = []
+    for block in func.blocks:
+        val bid = block.id.id
+        if bid == inc or outside.contains(bid):
+            continue
+        match block.terminator:
+            case Ret(_):
+                out.push(bid)
+            case Goto(target):
+                if outside.contains(target.id):
+                    out.push(bid)
+            case _: ()
+    out
+
 fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
     """Emit `rt_string_free(e)` at the top of the increment block of each text
     loop whose element string `e` is proven only read within its iteration
@@ -626,6 +651,7 @@ fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
                 return func
         succ_of[bid] = tar_successors(block.terminator)
     var free_at: Dict<i64, [i64]> = {}
+    var free_at_end: Dict<i64, [i64]> = {}
     for lp in loops:
         if (def_count.get(lp.elem) ?? 0) != 1 or (def_count.get(lp.chars) ?? 0) != 1:
             continue
@@ -634,6 +660,10 @@ fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
             var elems = free_at.get(inc) ?? []
             elems.push(lp.elem)
             free_at[inc] = elems
+            for exit_block in tlc_exit_blocks(func, succ_of, def_block.get(lp.elem) ?? -1, inc):
+                var at_end = free_at_end.get(exit_block) ?? []
+                at_end.push(lp.elem)
+                free_at_end[exit_block] = at_end
     if free_at.len() == 0:
         return func
     var blocks: [MirBlock] = []
@@ -644,6 +674,9 @@ fn text_loop_char_release_v1(func: MirFunction) -> MirFunction:
             insts.push(tar_free_inst(elem, block.instructions[0].span))
         for inst in block.instructions:
             insts.push(inst)
+        val end_span = if block.instructions.len() > 0: block.instructions[block.instructions.len() - 1].span else: None
+        for elem in free_at_end.get(block.id.id) ?? []:
+            insts.push(tar_free_inst(elem, end_span))
         blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
     MirFunction(..func, blocks: blocks)
 

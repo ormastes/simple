@@ -17,8 +17,9 @@ the element is only read inside its own iteration:
   `rt_string_char_count`, `rt_string_len`, `rt_text_eq_any`);
 - every such use runs after the element was read in the same iteration.
 
-`continue` reaches the increment block and is released; `break` / `return` leave without it and
-keep that one string. Negatives: pushed, stored in a field, returned, passed to a user function,
+`continue` reaches the increment block and is released; a `break` (a `Goto` out of the region the
+element's block dominates) or a `return` frees the element at the end of its own block. A
+conditional exit keeps that one string. Negatives: pushed, stored in a field, returned, passed to a user function,
 captured, kept in a variable that outlives the iteration, an ordinary `[text]` array, and a
 characters array that has a name.
 
@@ -71,6 +72,34 @@ fn skip_and_stop(s: text) -> i64:
             continue
         if ch == "q":
             break
+        n = n + ch.len()
+    n
+
+fn stop_on_return(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if ch == "q":
+            return n + ch.len()
+        n = n + 1
+    n
+
+fn nested_return(s: text, t: text) -> i64:
+    var n = 0
+    for a in s:
+        for b in t:
+            if a == b:
+                return n
+            n = n + 1
+    n
+
+fn inner_break(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        var k = 0
+        while k < 3:
+            if k == 1:
+                break
+            k = k + 1
         n = n + ch.len()
     n
 
@@ -293,8 +322,17 @@ describe "text loop character release (#14468 twin)":
     it "frees the character of a chars() loop that only concatenates it":
         expect(element_frees("rebuild")).to_equal([1, 0, 1])
 
-    it "frees at the increment block, which continue reaches and break skips":
-        expect(element_frees("skip_and_stop")).to_equal([1, 0, 1])
+    it "frees at the increment block, which continue reaches, and on the break edge":
+        expect(element_frees("skip_and_stop")).to_equal([2, 1, 1])
+
+    it "frees on the return edge too":
+        expect(element_frees("stop_on_return")).to_equal([2, 1, 1])
+
+    it "a return in nested loops frees both characters":
+        expect(element_frees("nested_return")).to_equal([4, 2, 2])
+
+    it "a break out of an inner while keeps the outer character":
+        expect(element_frees("inner_break")).to_equal([1, 0, 1])
 
     it "frees the character appended through interpolation":
         expect(element_frees("interpolate")).to_equal([1, 0, 1])

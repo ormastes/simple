@@ -70,6 +70,12 @@ pub(crate) struct ArrayMoveSites {
     /// concatenations and never escape; non-self-referential `Assign`s may
     /// drop the replaced value immediately after storing the new one.
     pub string_overwrite_locals: HashSet<usize>,
+    /// Todo 878: the `string_overwrite_locals` that no `return` / tail hands
+    /// out, in a function with no `defer` and no inlined sspec example. Their
+    /// last value has no other holder once the declaring statement list
+    /// ends, so the list's fallthrough end frees it
+    /// (`emit_block_array_releases`). Early exits keep it (one string).
+    pub string_final_drop_locals: HashSet<usize>,
     /// Todo 611 (heap fields): for a `block_release_locals` object local
     /// bound to a constructor literal and never lent, the field values that
     /// literal created and nothing else can hold
@@ -1187,7 +1193,12 @@ pub(crate) fn compute_array_move_sites(
                 sites.field_store_move_stmts,
             ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals);
             sites.block_release_owned_fields = a.owned_field_plans(func, &sites.block_release_locals);
-            sites.string_overwrite_locals = a.string_overwrite_locals(func);
+            (sites.string_overwrite_locals, sites.string_final_drop_locals) = a.string_overwrite_locals(func);
+            // An S1 block-release string local is already freed at its list's
+            // end (`emit_array_release_of_local`); a second drop would double free.
+            sites
+                .string_final_drop_locals
+                .retain(|idx| !sites.block_release_locals.contains(idx));
             return sites;
         }
         for o in not_moved {
@@ -3175,22 +3186,23 @@ impl Analysis<'_> {
         (out, exit_sites, moves)
     }
 
-    fn string_overwrite_locals(&self, func: &HirFunction) -> HashSet<usize> {
+    /// Returns (`string_overwrite_locals`, `string_final_drop_locals`). A `Let` in a
+    /// nested list (an `if` arm, a loop body) qualifies like a top-level one
+    /// (todo 878): the slot is only reachable inside that list, and a `Let`
+    /// re-run in a loop overwrites without freeing (a leak, never a double
+    /// free).
+    fn string_overwrite_locals(&self, func: &HirFunction) -> (HashSet<usize>, HashSet<usize>) {
         let mut out = HashSet::new();
         if is_module_init_function(&func.name) || self.poisoned {
-            return out;
-        }
-        let mut top_lets: HashSet<usize> = HashSet::new();
-        for stmt in &func.body {
-            if let HirStmt::Let { local_index, .. } = stmt {
-                top_lets.insert(*local_index);
-            }
+            return (out, HashSet::new());
         }
         struct StringOverwriteScan<'a> {
             a: &'a Analysis<'a>,
             bad: HashSet<usize>,
             init_ok: HashSet<usize>,
             has_defer: bool,
+            /// Locals handed out by `return x` or a tail `x`: never final-dropped.
+            returned: HashSet<usize>,
         }
         impl StringReadScan for StringOverwriteScan<'_> {
             fn local_ty(&self, idx: usize) -> TypeId {
@@ -3295,6 +3307,9 @@ impl Analysis<'_> {
                         if !self.has_defer && matches!(e.kind, HirExprKind::Local(_)) && e.ty == TypeId::STRING =>
                     {
                         // Returning the final value does not alias any previously overwritten string.
+                        if let HirExprKind::Local(idx) = &e.kind {
+                            self.returned.insert(*idx);
+                        }
                     }
                     HirStmt::Expr(e)
                         if is_tail
@@ -3303,6 +3318,9 @@ impl Analysis<'_> {
                             && e.ty == TypeId::STRING =>
                     {
                         // Function tail expression return does not alias any previously overwritten string.
+                        if let HirExprKind::Local(idx) = &e.kind {
+                            self.returned.insert(*idx);
+                        }
                     }
                     _ => {
                         for e in stmt_direct_exprs(stmt) {
@@ -3312,7 +3330,11 @@ impl Analysis<'_> {
                 }
             }
             fn expr(&mut self, e: &HirExpr) {
-                if scan_pure_string_consumer(self, e) {
+                // `rt_value_to_string` returns a string argument unchanged: its
+                // result aliases the local, so it is not a pure read (todo 878,
+                // as in `text_loop_var_only_read`).
+                let identity = matches!(&e.kind, HirExprKind::BuiltinCall { name, .. } if name == "rt_value_to_string");
+                if !identity && scan_pure_string_consumer(self, e) {
                     return;
                 }
                 match &e.kind {
@@ -3391,6 +3413,7 @@ impl Analysis<'_> {
             bad: HashSet::new(),
             init_ok: HashSet::new(),
             has_defer: stmts_have_defer(&func.body),
+            returned: HashSet::new(),
         };
         scan.stmts(&func.body, true);
         for idx in scan.init_ok {
@@ -3398,12 +3421,21 @@ impl Analysis<'_> {
                 && !scan.bad.contains(&idx)
                 && !self.closure_locals.contains(&idx)
                 && self.let_counts.get(&idx) == Some(&1)
-                && top_lets.contains(&idx)
             {
                 out.insert(idx);
             }
         }
-        out
+        // Final drop at the end of the declaring list: never for a returned
+        // local, never with a `defer` (it runs after the list ends and may
+        // read the slot), never with an inlined sspec example (its `return`
+        // jumps past `Let`s to `rt_bdd_it_end` and on to the list's end, see
+        // `ExitReleaseWalk::list`).
+        let final_drop = if scan.has_defer || stmts_have_bdd_example(&func.body) {
+            HashSet::new()
+        } else {
+            out.iter().copied().filter(|idx| !scan.returned.contains(idx)).collect()
+        };
+        (out, final_drop)
     }
 }
 
@@ -3942,4 +3974,25 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
 /// The statement the HIR emits to open an inlined sspec example.
 pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
     matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
+}
+
+/// Some statement list in `stmts` (nested ones and expression blocks
+/// included) opens an inlined sspec example (`is_bdd_example_start`).
+fn stmts_have_bdd_example(stmts: &[HirStmt]) -> bool {
+    stmts.iter().any(|s| {
+        is_bdd_example_start(s)
+            || child_stmt_lists(s).into_iter().any(stmts_have_bdd_example)
+            || stmt_direct_exprs(s).into_iter().any(expr_has_bdd_example)
+    })
+}
+
+fn expr_has_bdd_example(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts_have_bdd_example(stmts),
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(expr_has_bdd_example)
+        }
+    }
 }

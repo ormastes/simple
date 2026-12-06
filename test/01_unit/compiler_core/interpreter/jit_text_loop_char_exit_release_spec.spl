@@ -1,0 +1,173 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878)
+#
+# A text loop frees a read-only character string at its latch (#14468). A
+# `break` out of the loop or a `return` inside it skips the latch, so the
+# current iteration's string must be freed on that edge too.
+#
+# Positive examples: 1,000 calls that each leave the loop on a multi-byte
+# character keep the live-string count flat. Negative examples: a `break`
+# out of an inner `while` keeps the outer character readable; a returned
+# concat keeps its bytes; an escaping character stays readable after churn.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+
+val HEAP_KIND_STRING: i64 = 1
+val WIDE: text = "éàüöß"
+
+fn live_strings() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_STRING)
+
+# Reuses freed blocks with other strings, so a read of a wrongly freed
+# character shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = "zz" + "{k}"
+        acc = acc + junk.len()
+        k = k + 1
+    acc
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_break(s: text) -> i64:
+    var n = 0
+    for ch in s.chars():
+        if ch == "ü":
+            break
+        n = n + ch.len()
+    n
+
+fn p_return(s: text) -> i64:
+    var n = 0
+    for ch in s:
+        if ch == "ü":
+            return n + ch.len()
+        n = n + 1
+    n
+
+fn p_return_nested(s: text) -> i64:
+    var n = 0
+    for a in s:
+        for b in s:
+            if b == "ö":
+                return n + a.len() + b.len()
+            n = n + 1
+    n
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_inner_break(s: text) -> text:
+    var t = ""
+    for ch in s:
+        var k = 0
+        while k < 3:
+            if k == 1:
+                break
+            k = k + 1
+        churn()
+        t = t + ch
+    t
+
+fn n_return_concat(s: text) -> text:
+    for ch in s:
+        if ch == "ö":
+            return ch + "!"
+    ""
+
+fn n_return_escaping(s: text) -> text:
+    var last = ""
+    for ch in s:
+        last = ch
+        if ch == "ü":
+            break
+    last
+
+describe "seed JIT frees a text-loop character on break and return":
+    it "break out of the text loop":
+        step("Verify: 1,000 calls leave the live-string count flat")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_break(WIDE)
+            i = i + 1
+        expect(acc).to_equal(2000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "return from inside the text loop":
+        step("Verify: 1,000 calls leave the live-string count flat")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_return(WIDE)
+            i = i + 1
+        expect(acc).to_equal(3000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "return from nested text loops":
+        step("Verify: both iteration strings are freed")
+        val before = live_strings()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_return_nested(WIDE)
+            i = i + 1
+        expect(acc).to_equal(5000)
+        expect(live_strings() - before <= 10).to_equal(true)
+
+    it "negative: break out of an inner while keeps the outer character":
+        step("Verify: the outer character is still read after the inner break")
+        var built: [text] = []
+        var i = 0
+        while i < 50:
+            built.push(n_inner_break(WIDE))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 50:
+            if built[j] != WIDE:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: a returned concat keeps its bytes":
+        step("Verify: every returned string reads back after churn")
+        var got: [text] = []
+        var i = 0
+        while i < 500:
+            got.push(n_return_concat(WIDE))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 500:
+            if got[j] != "ö!":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: a character stored before break stays readable":
+        step("Verify: every escaped character keeps its bytes")
+        var got: [text] = []
+        var i = 0
+        while i < 500:
+            got.push(n_return_escaping(WIDE))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 500:
+            if got[j] != "ü":
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)

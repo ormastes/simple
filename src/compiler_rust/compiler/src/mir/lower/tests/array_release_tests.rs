@@ -518,8 +518,10 @@ fn string_local_is_not_dropped_on_an_exit_edge() {
     let plain = drops("        val s = \"a\" + \"b\"\n        acc = acc + s.len()\n");
     let with_exit =
         drops("        val s = \"a\" + \"b\"\n        if i == 5000:\n            break\n        acc = acc + s.len()\n");
-    assert!(plain >= 1, "the plain block drops the fresh string");
-    assert_eq!(with_exit, 0, "an early exit keeps the S1 rule for strings");
+    assert_eq!(plain, 1, "the plain block drops the fresh string once (S1, no second final drop)");
+    // S1 refuses a string with an early exit; the todo 878 final drop frees
+    // it on the fallthrough end only (the `break` edge keeps it).
+    assert_eq!(with_exit, 1, "an early exit keeps the string on that edge");
 }
 
 #[test]
