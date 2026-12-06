@@ -38,3 +38,17 @@ returned through `join_isolated_thread`
 Preserve the panic payload across the isolated-thread join (or have
 `panic_payload()` see through the argument-binding wrapper), then add the case
 above to both `async_host_shared_scenarios_spec` twins.
+
+---
+
+## Lane p3c addendum 2026-12-06 — still OPEN; BLOCKED on Rust seed
+
+Re-read on `origin/release/1.0.0` (`fe9d5e01b9c`): `join_isolated_thread`
+(`src/compiler_rust/compiler/src/interpreter_extern/concurrency.rs:582`) is
+unchanged — it returns the worker's `Result` as-is, and a Rust-level worker
+panic becomes a plain `CompileError::Runtime("isolated thread N panicked")`,
+neither carrying an `E3017` panic payload. No spec in `test/` covers the
+"worker body panics" case yet. Both the fix (preserve the payload across the
+join / let `panic_payload()` see through the `name_callee` wrapper) and its
+verification require seed (Rust) changes and a seed rebuild; nothing in pure
+Simple can change what `spec_catch_panic` observes. Not fixed in this lane.

@@ -88,3 +88,19 @@ open lib-friction gap (no importable .spl candidate-verify API); owner: regex li
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-misc-b: still a feature request, not a defect — `src/lib/common/regex_engine/` and `src/lib/common/regex/` remain `.smf`-only (no `.spl` source to `use`), and the literal/trigram verify path the prefilter actually uses (`Haystack.matches_at`) is confirmed correct for the patterns it screens. Building the requested `compile`/`matches_at`/`is_match` `.spl` surface would mean implementing (or decompiling) a regex engine API against the compiled artifacts — real feature work for the regex lib lane, not a bounded P3 fix. No in-lane change. Owner: regex lib lane.
+
+---
+
+## Lane p3c addendum 2026-12-06 — still a feature request; owner: regex lib lane
+
+Re-checked on `origin/release/1.0.0` (`fe9d5e01b9c`): `src/lib/common/regex_engine/`
+now holds only `char_utils.spl`, and `src/lib/common/regex/` no longer exists.
+A pure-Simple regex DOES exist outside `common/`:
+`src/lib/nogc_sync_mut/tooling/regex_match.spl` (`regex_is_match`, `regex_find`,
+over `regex_nfa.spl`) and `src/lib/nogc_sync_mut/src/core/regex.spl`
+(`compile`/`match`/`search`), with copies under the other `*_mut` families.
+The gap is now narrower and is a placement/layering decision: `common/search/`
+(pure layer) cannot depend on a `nogc_sync_mut` module, and none of these
+expose the requested byte-offset `matches_at(re, hay: [u8], start)` shape.
+Moving/duplicating an NFA engine into `common/` is feature work for the regex
+lib owner, not a bounded P3 fix. No code change.
