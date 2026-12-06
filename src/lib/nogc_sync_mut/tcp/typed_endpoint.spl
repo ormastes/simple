@@ -1,0 +1,146 @@
+# Typestate TCP Lifecycle Endpoint (Stronger Types P5)
+# Encodes ReadOpen / ReadShut and WriteOpen / WriteShut markers on TcpLifecycleEndpoint<R, W>
+# with half-close transitions and single-use consumed-handle enforcement.
+
+use std.nogc_sync_mut.concurrent.channel.{Channel, channel_new}
+
+pub struct ReadOpen:
+    _marker: text
+
+pub struct ReadShut:
+    _marker: text
+
+pub struct WriteOpen:
+    _marker: text
+
+pub struct WriteShut:
+    _marker: text
+
+pub enum TcpEndpointError:
+    AlreadyConsumed
+    ReadShutdown
+    WriteShutdown
+    Closed
+    Empty
+
+class TcpTransportState:
+    tx: Channel
+    rx: Channel
+    read_open: bool
+    write_open: bool
+    closed: bool
+
+    me set_read_shut():
+        self.read_open = false
+        self.rx.close()
+
+    me set_write_shut():
+        self.write_open = false
+        self.tx.close()
+
+    me set_closed():
+        self.read_open = false
+        self.write_open = false
+        self.closed = true
+        self.tx.close()
+        self.rx.close()
+
+pub class TcpLifecycleEndpoint<R, W>:
+    _state: TcpTransportState
+    _consumed: bool
+
+    me mark_consumed():
+        self._consumed = true
+
+    # @allow(primitive_api): boolean predicate checking consumed linear handle state
+    pub fn is_consumed() -> bool:
+        self._consumed
+
+    # @allow(primitive_api): boolean predicate checking whether read half is open
+    pub fn is_read_open() -> bool:
+        self._state.read_open and (not self._state.closed)
+
+    # @allow(primitive_api): boolean predicate checking whether write half is open
+    pub fn is_write_open() -> bool:
+        self._state.write_open and (not self._state.closed)
+
+    # @allow(primitive_api): boolean predicate checking whether endpoint is fully closed
+    pub fn is_closed() -> bool:
+        self._state.closed
+
+pub fn tcp_endpoint_open() -> TcpLifecycleEndpoint<ReadOpen, WriteOpen>:
+    val ch = channel_new()
+    val st = TcpTransportState(tx: ch, rx: ch, read_open: true, write_open: true, closed: false)
+    TcpLifecycleEndpoint(_state: st, _consumed: false)
+
+pub fn tcp_endpoint_pair() -> (TcpLifecycleEndpoint<ReadOpen, WriteOpen>, TcpLifecycleEndpoint<ReadOpen, WriteOpen>):
+    val a2b = channel_new()
+    val b2a = channel_new()
+    val st_a = TcpTransportState(tx: a2b, rx: b2a, read_open: true, write_open: true, closed: false)
+    val st_b = TcpTransportState(tx: b2a, rx: a2b, read_open: true, write_open: true, closed: false)
+    (TcpLifecycleEndpoint(_state: st_a, _consumed: false), TcpLifecycleEndpoint(_state: st_b, _consumed: false))
+
+pub fn tcp_endpoint_write<R>(ep: TcpLifecycleEndpoint<R, WriteOpen>, payload: text) -> Result<TcpLifecycleEndpoint<R, WriteOpen>, TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    if ep._state.closed:
+        return Err(TcpEndpointError.Closed)
+    if not ep._state.write_open:
+        return Err(TcpEndpointError.WriteShutdown)
+    if not ep._state.tx.try_send(payload):
+        return Err(TcpEndpointError.WriteShutdown)
+    ep.mark_consumed()
+    Ok(TcpLifecycleEndpoint(_state: ep._state, _consumed: false))
+
+pub fn tcp_endpoint_try_read<W>(ep: TcpLifecycleEndpoint<ReadOpen, W>) -> Result<(text, TcpLifecycleEndpoint<ReadOpen, W>), TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    if ep._state.closed:
+        return Err(TcpEndpointError.Closed)
+    if not ep._state.read_open:
+        return Err(TcpEndpointError.ReadShutdown)
+    val item: text? = ep._state.rx.try_recv()
+    if val msg = item:
+        ep.mark_consumed()
+        return Ok((msg, TcpLifecycleEndpoint(_state: ep._state, _consumed: false)))
+    if ep._state.rx.is_closed():
+        return Err(TcpEndpointError.Closed)
+    Err(TcpEndpointError.Empty)
+
+pub fn tcp_endpoint_read<W>(ep: TcpLifecycleEndpoint<ReadOpen, W>) -> Result<(text, TcpLifecycleEndpoint<ReadOpen, W>), TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    if ep._state.closed:
+        return Err(TcpEndpointError.Closed)
+    if not ep._state.read_open:
+        return Err(TcpEndpointError.ReadShutdown)
+    val item: text? = ep._state.rx.recv()
+    if val msg = item:
+        ep.mark_consumed()
+        return Ok((msg, TcpLifecycleEndpoint(_state: ep._state, _consumed: false)))
+    Err(TcpEndpointError.Closed)
+
+pub fn tcp_endpoint_shutdown_write<R>(ep: TcpLifecycleEndpoint<R, WriteOpen>) -> Result<TcpLifecycleEndpoint<R, WriteShut>, TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    if ep._state.closed:
+        return Err(TcpEndpointError.Closed)
+    ep.mark_consumed()
+    ep._state.set_write_shut()
+    Ok(TcpLifecycleEndpoint(_state: ep._state, _consumed: false))
+
+pub fn tcp_endpoint_shutdown_read<W>(ep: TcpLifecycleEndpoint<ReadOpen, W>) -> Result<TcpLifecycleEndpoint<ReadShut, W>, TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    if ep._state.closed:
+        return Err(TcpEndpointError.Closed)
+    ep.mark_consumed()
+    ep._state.set_read_shut()
+    Ok(TcpLifecycleEndpoint(_state: ep._state, _consumed: false))
+
+pub fn tcp_endpoint_close<R, W>(ep: TcpLifecycleEndpoint<R, W>) -> Result<(), TcpEndpointError>:
+    if ep._consumed:
+        return Err(TcpEndpointError.AlreadyConsumed)
+    ep.mark_consumed()
+    ep._state.set_closed()
+    Ok(())

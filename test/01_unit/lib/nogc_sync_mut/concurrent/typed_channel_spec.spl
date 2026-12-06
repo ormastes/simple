@@ -1,0 +1,39 @@
+# @req REQ-STRONGER-TYPES-P4-CHANNEL
+use std.spec.*
+use std.nogc_sync_mut.concurrent.typed_channel.*
+
+describe "Typed Channel Endpoints (Sender<T> / Receiver<T>)":
+    it "sends and receives messages in FIFO order":
+        val pair = typed_channel<i64>()
+        val tx = pair.0
+        val rx = pair.1
+        expect(tx.send(10).is_ok()).to_equal(true)
+        expect(tx.try_send(20).is_ok()).to_equal(true)
+        expect(rx.try_recv()).to_equal(Ok(10))
+        expect(rx.recv()).to_equal(Ok(20))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Empty))
+
+    it "returns SendError.Closed preserving the unsent value after close":
+        val pair = typed_channel<text>()
+        val tx = pair.0
+        val rx = pair.1
+        tx.close()
+        expect(tx.is_closed()).to_equal(true)
+        expect(rx.is_closed()).to_equal(true)
+        match tx.send("lost-payload"):
+            case Err(SendError.Closed(v)):
+                expect(v).to_equal("lost-payload")
+            case Ok(_):
+                fail("expected Err(SendError.Closed) after close")
+
+    it "drains buffered items before reporting Disconnected":
+        val pair = typed_channel<i64>()
+        val tx = pair.0
+        val rx = pair.1
+        expect(tx.send(101).is_ok()).to_equal(true)
+        expect(tx.send(202).is_ok()).to_equal(true)
+        tx.close()
+        expect(rx.try_recv()).to_equal(Ok(101))
+        expect(rx.recv()).to_equal(Ok(202))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Disconnected))
+        expect(rx.recv()).to_equal(Err(RecvError.Disconnected))
