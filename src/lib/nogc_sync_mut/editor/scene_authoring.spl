@@ -1,0 +1,251 @@
+# std.nogc_sync_mut.editor.scene_authoring — Isolated Play-Here Preview & Coalesced Gizmo Undo
+#
+# Provides an editor-owned authoring document loaded from the exact same
+# SceneDescV1 parser as the standalone CLI runner, isolated Play-Here simulation
+# sessions (hash & pixel parity, zero authoring dirtying on stop), and single-step
+# undo coalescing across multi-frame gizmo drags keyed by persistent ObjectId.
+
+use std.common.game.ids.{ObjectId}
+use std.common.game.errors.{GameError}
+use std.common.game.units.{is_finite_number, is_finite_positive}
+use std.common.game.actions.{ActionFrame}
+use std.common.game.schema_sdn.{
+    GameManifestV1, SceneDescV1, SceneObjectDescV1,
+    parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash
+}
+use std.io_runtime.{file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.game2d.host.game2d_host.{Game2D, GameTest, resolve_scene_path}
+
+class AuthoringObjectState:
+    object_id: ObjectId
+    label: text
+    prefab: text
+    parent: text
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+    size_x: f64
+    size_y: f64
+    size_z: f64
+    has_size: bool
+    rot_y_deg: f64
+    requires_checkpoint: text
+    asset_key: text
+
+class GizmoDragUndoEntry:
+    object_id: ObjectId
+    before_x: f64
+    before_y: f64
+    after_x: f64
+    after_y: f64
+
+class PlayHereSession:
+    baseline_hash: text
+    game_test: GameTest
+    active: bool
+
+    me step(frame: ActionFrame):
+        if self.active:
+            self.game_test.step(frame)
+
+    fn score() -> i64:
+        self.game_test.score()
+
+    fn tick() -> i64:
+        self.game_test.tick()
+
+    fn player_x() -> f64:
+        self.game_test.player_x()
+
+    fn player_y() -> f64:
+        self.game_test.player_y()
+
+    fn frame_hash_str() -> text:
+        self.game_test.frame_hash_str()
+
+class EditorSceneDocument:
+    manifest_path: text
+    scene_path: text
+    manifest: GameManifestV1
+    objects: [AuthoringObjectState]
+    saved_hash: text
+    dirty: bool
+    undo_stack: [GizmoDragUndoEntry]
+    redo_stack: [GizmoDragUndoEntry]
+    dragging_active: bool
+    drag_obj_idx: i64
+    drag_start_x: f64
+    drag_start_y: f64
+
+    static fn open(manifest_path: text) -> Result<EditorSceneDocument, GameError>:
+        if not file_exists(manifest_path):
+            return Err(GameError.create("GAME-IO-001", manifest_path, "", "game", "missing manifest '{manifest_path}'"))
+        val m_src = file_read_text(manifest_path) ?? ""
+        match parse_game_manifest_sdn(manifest_path, m_src):
+            case Err(e):
+                return Err(e)
+            case Ok(manifest):
+                val sc_path = resolve_scene_path(manifest_path, manifest.startup_scene)
+                if not file_exists(sc_path):
+                    return Err(GameError.create("GAME-IO-002", sc_path, "", "scene", "missing scene '{sc_path}'"))
+                val s_src = file_read_text(sc_path) ?? ""
+                match parse_scene_sdn(sc_path, s_src, manifest.dimension):
+                    case Err(e):
+                        return Err(e)
+                    case Ok(desc):
+                        var objs: [AuthoringObjectState] = []
+                        var i: i64 = 0
+                        while i < desc.objects.len():
+                            val o = desc.objects[i]
+                            objs.push(AuthoringObjectState(
+                                object_id: ObjectId.literal(o.id),
+                                label: o.label,
+                                prefab: o.prefab,
+                                parent: o.parent,
+                                pos_x: o.pos_x,
+                                pos_y: o.pos_y,
+                                pos_z: o.pos_z,
+                                size_x: o.size_x,
+                                size_y: o.size_y,
+                                size_z: o.size_z,
+                                has_size: o.has_size,
+                                rot_y_deg: o.rot_y_deg,
+                                requires_checkpoint: o.requires_checkpoint,
+                                asset_key: o.asset_key
+                            ))
+                            i = i + 1
+                        val h = scene_content_hash(desc)
+                        Ok(EditorSceneDocument(
+                            manifest_path: manifest_path,
+                            scene_path: sc_path,
+                            manifest: manifest,
+                            objects: objs,
+                            saved_hash: h,
+                            dirty: false,
+                            undo_stack: [],
+                            redo_stack: [],
+                            dragging_active: false,
+                            drag_obj_idx: -1,
+                            drag_start_x: 0.0,
+                            drag_start_y: 0.0
+                        ))
+
+    fn _find_obj_idx(id: ObjectId) -> i64:
+        val target = id.as_text()
+        var i: i64 = 0
+        while i < self.objects.len():
+            if self.objects[i].object_id.as_text() == target:
+                return i
+            i = i + 1
+        -1
+
+    fn position_of(id: ObjectId) -> (f64, f64):
+        val idx = self._find_obj_idx(id)
+        if idx < 0:
+            return (0.0, 0.0)
+        (self.objects[idx].pos_x, self.objects[idx].pos_y)
+
+    fn content_hash() -> text:
+        var descs: [SceneObjectDescV1] = []
+        var i: i64 = 0
+        while i < self.objects.len():
+            val o = self.objects[i]
+            descs.push(SceneObjectDescV1(
+                id: o.object_id.as_text(),
+                label: o.label,
+                prefab: o.prefab,
+                parent: o.parent,
+                pos_x: o.pos_x,
+                pos_y: o.pos_y,
+                pos_z: o.pos_z,
+                size_x: o.size_x,
+                size_y: o.size_y,
+                size_z: o.size_z,
+                has_size: o.has_size,
+                rot_y_deg: o.rot_y_deg,
+                requires_checkpoint: o.requires_checkpoint,
+                asset_key: o.asset_key
+            ))
+            i = i + 1
+        scene_content_hash(SceneDescV1(
+            schema_version: 1,
+            dimension: self.manifest.dimension,
+            file_path: self.scene_path,
+            objects: descs
+        ))
+
+    me begin_gizmo_drag(id: ObjectId) -> bool:
+        val idx = self._find_obj_idx(id)
+        if idx < 0:
+            return false
+        self.dragging_active = true
+        self.drag_obj_idx = idx
+        self.drag_start_x = self.objects[idx].pos_x
+        self.drag_start_y = self.objects[idx].pos_y
+        true
+
+    me update_gizmo_drag(dx: f64, dy: f64):
+        if not self.dragging_active or self.drag_obj_idx < 0:
+            return
+        self.objects[self.drag_obj_idx].pos_x = self.objects[self.drag_obj_idx].pos_x + dx
+        self.objects[self.drag_obj_idx].pos_y = self.objects[self.drag_obj_idx].pos_y + dy
+        self.dirty = true
+
+    me end_gizmo_drag():
+        if not self.dragging_active or self.drag_obj_idx < 0:
+            return
+        val obj = self.objects[self.drag_obj_idx]
+        self.undo_stack.push(GizmoDragUndoEntry(
+            object_id: obj.object_id,
+            before_x: self.drag_start_x,
+            before_y: self.drag_start_y,
+            after_x: obj.pos_x,
+            after_y: obj.pos_y
+        ))
+        self.redo_stack = []
+        self.dragging_active = false
+        self.drag_obj_idx = -1
+
+    me undo() -> bool:
+        if self.undo_stack.len() == 0:
+            return false
+        val top_idx = self.undo_stack.len() - 1
+        val entry = self.undo_stack[top_idx]
+        self.undo_stack.pop()
+        val oi = self._find_obj_idx(entry.object_id)
+        if oi >= 0:
+            self.objects[oi].pos_x = entry.before_x
+            self.objects[oi].pos_y = entry.before_y
+        self.redo_stack.push(entry)
+        self.dirty = self.content_hash() != self.saved_hash
+        true
+
+    fn validate_field_number(object_id: text, field_path: text, val_num: f64, require_positive: bool) -> GameError?:
+        if not is_finite_number(val_num):
+            return Some(GameError.create("GAME-EDIT-001", self.scene_path, object_id, field_path, "non-finite value in '{field_path}'"))
+        if require_positive and not is_finite_positive(val_num):
+            return Some(GameError.create("GAME-EDIT-002", self.scene_path, object_id, field_path, "value in '{field_path}' must be > 0"))
+        None
+
+    fn undo_depth() -> i64:
+        self.undo_stack.len()
+
+    me play_here_start() -> Result<PlayHereSession, GameError>:
+        match GameTest.open(self.manifest_path):
+            case Err(e):
+                Err(e)
+            case Ok(gt):
+                val gt_rules = gt.with_coin_garden_rules()
+                Ok(PlayHereSession(
+                    baseline_hash: self.saved_hash,
+                    game_test: gt_rules,
+                    active: true
+                ))
+
+    me play_here_stop(sess: PlayHereSession):
+        if sess.active:
+            sess.game_test.host.close()
+            sess.active = false
+
+export AuthoringObjectState, GizmoDragUndoEntry, PlayHereSession, EditorSceneDocument

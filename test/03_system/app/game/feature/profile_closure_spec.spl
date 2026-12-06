@@ -1,0 +1,115 @@
+# @manual_section: primary
+# @req REQ-GAME-012
+# @req NFR-GAME-003
+# @req NFR-GAME-004
+# @cover src/lib/common/game/__init__.spl 80%
+# @cover src/lib/nogc_sync_mut/game2d/__init__.spl 80%
+# @cover src/lib/nogc_async_mut/game3d/__init__.spl 80%
+"""
+# Starter Closure Purity, Author Line Budget & Dimension Segregation
+
+**Feature ID:** #GAME-CLOSURE-012
+**Category:** Game Framework
+**Status:** Active
+**Requirements:** doc/02_requirements/nfr/simple_game_framework.md
+**Plan:** doc/03_plan/app/game_platform/simple_game_framework_carbon_review_replan_2026-12-06.md
+**Architecture:** doc/04_architecture/app/game_platform/simple_game_framework.md
+**Design:** doc/05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md
+**Research:** doc/01_research/local/simple_game_framework.md
+
+## Purpose and Audience
+This specification enforces NFR-GAME-003 and NFR-GAME-004: minimal starter games
+must stay compact (`<= 35` lines), never pull `editor` or `game_net` modules
+into their runtime import closure, and fail cleanly when mixing 2D/3D prefabs.
+
+## Scope, Assumptions and Preconditions
+- **Scope:** Coin Garden & Sky Steps `src/main.spl`, `src/lib/common/game/*`, `src/lib/nogc_sync_mut/game2d/host/*`, `src/lib/nogc_async_mut/game3d/*`, and `parse_scene_sdn`.
+- **Preconditions:** Canonical source files present in workspace.
+
+## Overview
+1. Scan imports of `std.game`, `std.game2d`, `std.game3d`, and both example `main.spl` files to verify zero references to `editor` or `game_net`.
+2. Verify both starter `main.spl` entrypoints stay compact (`<= 35` lines).
+3. Verify Pass-1 scene validation rejects mixing a `Platform3D` prefab into a 2D game manifest with `GAME-SCENE-008` naming the offending `object_id` and `prefab`.
+
+## Syntax
+```simple
+use std.game.{parse_scene_sdn}
+```
+
+## Operator workflow and Verification
+```bash
+SIMPLE_LIB=src/lib bin/simple test test/03_system/app/game/feature/profile_closure_spec.spl --mode=interpreter
+```
+
+## Troubleshooting and Evidence
+- Any `use std.*editor` or `use std.*game_net` line inside runtime game packages fails the minimal-closure gate.
+- Cross-dimension prefabs trigger `[GAME-SCENE-008]` naming both `object_id` and `"prefab"`.
+- Retained evidence: starter line counts and zero banned imports across runtime runtime modules.
+
+## Compatibility and limitations
+Checks static source import lines directly across the live `src/lib` and `examples` files.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.game.{parse_scene_sdn}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn _count_lines_in_text(s: text) -> i64:
+    if s.trim() == "":
+        return 0
+    val parts = s.split("\n")
+    parts.len()
+
+describe "Minimal Starter Profile Closure and Dimension Segregation":
+    it "excludes editor and game_net imports from Coin Garden, Sky Steps, std.game2d, and std.game3d":
+        # @req REQ-GAME-012
+        # @req NFR-GAME-003
+        step("Inspect use declarations of starter projects and core game runtime modules")
+        val runtime_files = [
+            "examples/11_advanced/game2d/coin_garden/src/main.spl",
+            "examples/11_advanced/game3d/sky_steps/src/main.spl",
+            "src/lib/common/game/__init__.spl",
+            "src/lib/nogc_sync_mut/game2d/__init__.spl",
+            "src/lib/nogc_sync_mut/game2d/host/prefabs2d.spl",
+            "src/lib/nogc_sync_mut/game2d/host/scene2d.spl",
+            "src/lib/nogc_sync_mut/game2d/host/save_io.spl",
+            "src/lib/nogc_sync_mut/game2d/host/game2d_host.spl",
+            "src/lib/nogc_async_mut/game3d/__init__.spl",
+            "src/lib/nogc_async_mut/game3d/prefabs3d.spl",
+            "src/lib/nogc_async_mut/game3d/scene3d.spl",
+            "src/lib/nogc_async_mut/game3d/character_camera3d.spl",
+            "src/lib/nogc_async_mut/game3d/game3d_host.spl"
+        ]
+        var offenders: [text] = []
+        var i: i64 = 0
+        while i < runtime_files.len():
+            val p = runtime_files[i]
+            val src = file_read_text(p) ?? ""
+            val has_editor = src.contains("nogc_sync_mut.editor") or src.contains("std.editor")
+            val has_net = src.contains("nogc_sync_mut.game_net") or src.contains("std.game_net")
+            if has_editor or has_net:
+                offenders.push(p)
+            i = i + 1
+        # oracle: zero runtime files pull editor or game_net into starter closure
+        expect(offenders.len()).to_equal(0)
+
+    it "keeps Coin Garden and Sky Steps author main.spl files compact and rejects mixed 2D/3D prefabs":
+        # @req REQ-GAME-012
+        # @req NFR-GAME-004
+        step("Verify Coin Garden and Sky Steps src/main.spl stay <= 35 lines")
+        val cg_src = file_read_text("examples/11_advanced/game2d/coin_garden/src/main.spl") ?? ""
+        val ss_src = file_read_text("examples/11_advanced/game3d/sky_steps/src/main.spl") ?? ""
+        # oracle: author entry scripts stay under 35 lines each
+        expect(_count_lines_in_text(cg_src) <= 35).to_equal(true)
+        expect(_count_lines_in_text(ss_src) <= 35).to_equal(true)
+
+        step("Verify Pass-1 validator rejects Platform3D inside a 2D course")
+        val bad_scene = "scene:\n  schema_version: 1\n  objects:\n    start: {{ prefab: \"Spawn2D\", position: [0.0, 0.1] }}\n    bad_box: {{ prefab: \"Platform3D\", position: [1.0, 0.0], size: [2.0, 1.0] }}\n"
+        val res = parse_scene_sdn("bad_mixed.sdn", bad_scene, 2)
+        # oracle: mixed 2D/3D prefab triggers GAME-SCENE-008 naming bad_box and prefab
+        expect(res.is_err()).to_equal(true)
+        val err = res.unwrap_err()
+        expect(err.code).to_equal("GAME-SCENE-008")
+        expect(err.object_id).to_equal("bad_box")
+        expect(err.field_path).to_equal("prefab")
