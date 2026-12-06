@@ -159,4 +159,10 @@ Open pure-Simple work carried forward:
    batch 3 (2026-12-06, analysis-only) found the surgical seam EXHAUSTED at
    ~402 — the rest needs an owner ruling (libc camp convention), a gate
    exemption, or seed-std edits; see the item-4 batch-3 verdict before
-   opening any new unification lane.
+   opening any new unification lane. Batch 4 (2026-12-06, #14905) opened the
+   SECOND counter: 4 unified symbols migrated `migration_required ->
+   evidence_required` via @unsafe tags + unsafe-wraps + truthful contract
+   notes (`rt_serial_open/read`, `rt_cuda_event_create`,
+   `rt_cuda_stream_create`), `migration` 4163 -> 4159 expected; baseline
+   pruned 5 rows. The same tag+contract pattern applies to the remaining
+   `migration_required` backlog (617 over the frozen 3546) in future lanes.
