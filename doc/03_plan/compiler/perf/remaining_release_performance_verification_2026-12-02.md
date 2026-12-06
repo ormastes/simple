@@ -717,3 +717,70 @@ lifecycle/startup/deployment/memory qualification stays open.
 The first guarded push rejected four noncanonical return nil sites; these now
 use the correct None optional return. The modified native fixture passed again.
 Original failed guard is retained as failed-guard-nil.log.
+
+### U03 native X11 drawable useful-frame and close lifecycle diagnostic (2026-12-06)
+
+The merged optional hosted Tiny adapter now has a bounded native X11
+drawable observation, clearly separate from SDL dummy submission. Exact
+selected source base `f4a54aa8efae697111eb54e88b99849ab7c5bab5`, retained
+Linux P1 SHA-256 `765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`,
+historical runtime0420ce10 with the anchored merged native-array owner
+correction (final private name) and its explicit SDL TU define in the private
+diagnostic compiler wrapper. Current compiler admission remains open.
+
+The held first-frame fixture uses an 80 x 60 canonical Tiny GUI state with
+one button labeled A, explicitly authored matching TinyDrawStream background,
+rectangle and monochrome glyph, TinySoftware2D, and the existing hosted
+adapter. It is not automatic widget-to-draw conversion. Actual independent
+X11 observer (WSLg DISPLAY=:0; SDL_VIDEODRIVER=x11) identified only the
+launched process PID, exact title, and IsViewable 80 x 60 window. Revalidated
+identity and read only that drawable via XGetImage/XGetPixel; did not read
+root or other windows' pixels. Exact observed RGB:
+
+| Coordinate | RGB |
+|---|---|
+| (5,5) background | 0,0,0 |
+| (12,12) button | 255,0,0 |
+| (35,24) label glyph | 255,255,255 |
+
+The server drawable observation occurred 48.646 ms after controller launch
+timestamp (one diagnostic observation, observer and polling overhead,
+uncontrolled cache state; not a startup qualification). The observer sent
+only the window's advertised WM_DELETE_WINDOW protocol to that exact
+window. Application observed the canonical host close event and exited
+successfully, empty stderr:
+
+```text
+frame-submitted=red
+host-close=true
+cleanup=true,true
+```
+
+ELF 130240 B, SHA-256
+`3c90a06bc33107d0fea0ec3ed26ccff608becc5c3626745084b07cced50f5678`,
+17 source-closure files, build 87.773 s, sampled compiler-group peak 640100
+KiB. Compile diagnostics are not runtime memory. This is actual native
+X server drawable content and host close-event evidence, not physical
+display scanout or external presentation timestamp.
+
+Separate native click diagnostic retains the unmet input gate: same
+source base and historical producer, 19 source-closure files, ELF 137416 B,
+SHA-256 `0c7608f93c0e08ac31184fe57e363f5f1201bdac74e5eb8d456634c15cd412bc`.
+Both targeted synthetic ButtonPress/Release attempts (selected event masks
+and NoEventMask-to-creator) matched the owned window and returned send
+success, but the application did not accept a click and no green update
+was observed. Both showed the exact first red drawable and clean destroy/
+quit yet exited 10 by the click fixture's contract. No actual host click
+acceptance or current compiler defect is claimed; a component event is a
+different observation. No global XTest/input or foreign window access.
+
+Evidence `C:/dev/wt-perf/tiny-u03-x11-observer-20261206/`: source.tar,
+control.spl and first-frame-control.spl, history-edit.py and build.py,
+native and native-first-frame ELFs, native-result.sdn and
+native-first-frame-result.sdn, observe-button-mask.py/observer-button-mask.sdn,
+observe-noevent-mask.py/observer-noevent-mask.sdn,
+observe-first-frame.py/first-frame-observer-receipt.sdn. Modern SSpec owns
+the matching scene/frame/component-click oracle but awaits the current
+integrated admitted runner. Actual click, automatic widget drawing,
+physical presentation, current lifecycle startup/deployment/memory
+qualification remain open.
