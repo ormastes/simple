@@ -1,0 +1,192 @@
+# std.game3d.character_camera3d — 3D Capsule Character Motor & Orbit Camera Rig
+#
+# Resolves capsule character motion against Scene3D's authoritative PhysicsWorld3D
+# boxes (ground support, step-up climb, ceiling clamp, moving-platform ride) and
+# computes occlusion-aware third-person CameraRig3D boom placement via raycast_world3d.
+
+use std.common.engine.ids.{NodeId}
+use std.common.math.{math_abs, math_sqrt}
+use std.nogc_sync_mut.engine.physics.world3d_queries.{raycast_world3d}
+use std.nogc_sync_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
+use std.nogc_async_mut.game3d.scene3d.{Scene3D}
+
+val CHAR_RADIUS: f64 = 0.35
+val CHAR_HALF_H: f64 = 0.5
+val CHAR_TOTAL_H: f64 = 1.7
+val CHAR_SPEED: f64 = 6.0
+val CHAR_JUMP_V: f64 = 9.0
+val CHAR_GRAVITY: f64 = -20.0
+val CHAR_STEP_UP: f64 = 0.55
+
+class CharacterMotor3D:
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+    vel_x: f64
+    vel_y: f64
+    vel_z: f64
+    grounded: bool
+    standing_slot: i64
+
+    static fn at(x: f64, y: f64, z: f64) -> CharacterMotor3D:
+        CharacterMotor3D(
+            pos_x: x, pos_y: y, pos_z: z,
+            vel_x: 0.0, vel_y: 0.0, vel_z: 0.0,
+            grounded: false,
+            standing_slot: -1
+        )
+
+    me reset_at(x: f64, y: f64, z: f64):
+        self.pos_x = x
+        self.pos_y = y
+        self.pos_z = z
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        self.vel_z = 0.0
+        self.grounded = false
+        self.standing_slot = -1
+
+    me step(scene: Scene3D, move_x: f64, move_forward: f64, jump_pressed: bool, dt: f64):
+        # 1) Carry rider with moving platform if grounded on one
+        val deltas = scene.step_moving_platforms(dt)
+        if self.grounded and self.standing_slot >= 0:
+            var di: i64 = 0
+            while di < deltas.len():
+                if deltas[di].0 == self.standing_slot:
+                    self.pos_x = self.pos_x + deltas[di].1
+                    self.pos_y = self.pos_y + deltas[di].2
+                    self.pos_z = self.pos_z + deltas[di].3
+                di = di + 1
+
+        # 2) Horizontal velocity and jump impulse
+        self.vel_x = move_x * CHAR_SPEED
+        self.vel_z = -move_forward * CHAR_SPEED
+        if self.grounded and jump_pressed:
+            self.vel_y = CHAR_JUMP_V
+            self.grounded = false
+            self.standing_slot = -1
+
+        self.vel_y = self.vel_y + CHAR_GRAVITY * dt
+
+        # 3) Horizontal step (with step-up climb up to 0.55 m)
+        self.pos_x = self.pos_x + self.vel_x * dt
+        self.pos_z = self.pos_z + self.vel_z * dt
+        var i: i64 = 0
+        while i < scene.slot_alive.len():
+            if scene.slot_alive[i] and scene.slot_solid[i]:
+                val bx = scene.slot_pos_x[i]
+                val by = scene.slot_pos_y[i]
+                val bz = scene.slot_pos_z[i]
+                val hx = scene.slot_half_x[i]
+                val hy = scene.slot_half_y[i]
+                val hz = scene.slot_half_z[i]
+                val top = by + hy
+                val bot = by - hy
+                if self.pos_y + CHAR_TOTAL_H > bot + 0.04 and self.pos_y < top - 0.02:
+                    val ox = (hx + CHAR_RADIUS) - math_abs(self.pos_x - bx)
+                    val oz = (hz + CHAR_RADIUS) - math_abs(self.pos_z - bz)
+                    if ox > 0.0 and oz > 0.0:
+                        if top - self.pos_y <= CHAR_STEP_UP and self.grounded:
+                            self.pos_y = top
+                        else:
+                            if ox < oz:
+                                val sx = if self.pos_x >= bx: 1.0 else: -1.0
+                                self.pos_x = bx + sx * (hx + CHAR_RADIUS)
+                                self.vel_x = 0.0
+                            else:
+                                val sz = if self.pos_z >= bz: 1.0 else: -1.0
+                                self.pos_z = bz + sz * (hz + CHAR_RADIUS)
+                                self.vel_z = 0.0
+            i = i + 1
+
+        # 4) Vertical step + ceiling & ground resolution via capsule-OBB contact
+        val prev_y = self.pos_y
+        self.pos_y = self.pos_y + self.vel_y * dt
+        self.grounded = false
+        self.standing_slot = -1
+        var j: i64 = 0
+        while j < scene.slot_alive.len():
+            if scene.slot_alive[j] and scene.slot_solid[j]:
+                val bx = scene.slot_pos_x[j]
+                val by = scene.slot_pos_y[j]
+                val bz = scene.slot_pos_z[j]
+                val hx = scene.slot_half_x[j]
+                val hy = scene.slot_half_y[j]
+                val hz = scene.slot_half_z[j]
+                val cap_cy = self.pos_y + CHAR_HALF_H + CHAR_RADIUS
+                val nid = scene.slot_node_idx[j]
+                val bi = if nid >= 0: scene.physics.node_to_body[nid] else: -1
+                val qw = if bi >= 0: scene.physics.bodies.rot_w[bi] else: 1.0
+                val qx = if bi >= 0: scene.physics.bodies.rot_x[bi] else: 0.0
+                val qy = if bi >= 0: scene.physics.bodies.rot_y[bi] else: 0.0
+                val qz = if bi >= 0: scene.physics.bodies.rot_z[bi] else: 0.0
+                val contact = collide_capsule_obb_3d(
+                    self.pos_x, cap_cy, self.pos_z, CHAR_RADIUS, CHAR_HALF_H,
+                    bx, by, bz, hx, hy, hz,
+                    qw, qx, qy, qz
+                )
+                if contact.has_contact:
+                    if contact.normal_y > 0.5 and self.vel_y <= 0.0:
+                        self.pos_y = self.pos_y + contact.normal_y * contact.penetration
+                        self.pos_x = self.pos_x + contact.normal_x * contact.penetration
+                        self.pos_z = self.pos_z + contact.normal_z * contact.penetration
+                        self.vel_y = 0.0
+                        self.grounded = true
+                        self.standing_slot = j
+                    elif contact.normal_y < -0.5 and self.vel_y > 0.0:
+                        # Ceiling collision: clamp below overhead bottom surface and stop upward rise
+                        self.pos_y = self.pos_y + contact.normal_y * contact.penetration
+                        self.vel_y = 0.0
+                    elif prev_y >= by + hy - 0.08 and self.vel_y <= 0.0:
+                        self.pos_y = by + hy
+                        self.vel_y = 0.0
+                        self.grounded = true
+                        self.standing_slot = j
+            j = j + 1
+
+class CameraRig3D:
+    target_offset_y: f64
+    desired_back_z: f64
+    desired_up_y: f64
+    current_distance: f64
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+
+    static fn third_person_orbit() -> CameraRig3D:
+        CameraRig3D(
+            target_offset_y: 1.2,
+            desired_back_z: 5.0,
+            desired_up_y: 1.8,
+            current_distance: 5.314,
+            pos_x: 0.0,
+            pos_y: 3.0,
+            pos_z: 5.0
+        )
+
+    me update(scene: Scene3D, target_x: f64, target_y: f64, target_z: f64):
+        val px = target_x
+        val py = target_y + self.target_offset_y
+        val pz = target_z
+        val ox = 0.0
+        val oy = self.desired_up_y
+        val oz = self.desired_back_z
+        val full_dist = math_sqrt(ox * ox + oy * oy + oz * oz)
+        val dx = ox / full_dist
+        val dy = oy / full_dist
+        val dz = oz / full_dist
+        val hit = raycast_world3d(scene.physics, px, py, pz, dx, dy, dz, full_dist, NodeId.invalid())
+        var target_dist = full_dist
+        if hit.has_hit and hit.distance < full_dist:
+            val safe = hit.distance - 0.25
+            target_dist = if safe > 0.4: safe else: 0.4
+            self.current_distance = target_dist
+        else:
+            self.current_distance = self.current_distance + (full_dist - self.current_distance) * 0.35
+            if math_abs(full_dist - self.current_distance) < 0.02:
+                self.current_distance = full_dist
+        self.pos_x = px + dx * self.current_distance
+        self.pos_y = py + dy * self.current_distance
+        self.pos_z = pz + dz * self.current_distance
+
+export CharacterMotor3D, CameraRig3D

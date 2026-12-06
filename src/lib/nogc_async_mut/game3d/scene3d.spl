@@ -1,0 +1,366 @@
+# std.game3d.scene3d — Authoritative 3D SoA Scene & PhysicsWorld3D Coupling
+#
+# Keeps ONE authoritative PhysicsWorld3D paired with visual render dimensions so
+# spawning or resizing a Platform3D / Part3D updates both physics colliders and
+# render mesh bounds from the exact same Size3 value.
+
+use std.common.engine.ids.{NodeId, RawHandle}
+use std.common.game.ids.{WorldId, ObjectId, EntityKind, GameHandle, entity_kind_name, entity_kind_tag}
+use std.common.game.errors.{GameError, SpawnError, HandleError}
+use std.common.game.units.{Placement3, Size3, is_finite_number}
+use std.common.game.schema_sdn.{SceneDescV1}
+use std.common.math.{math_cos, math_sin}
+use std.nogc_sync_mut.engine.physics.config.{default_physics_config_3d}
+use std.nogc_sync_mut.engine.physics.world3d.{PhysicsWorld3D}
+use std.nogc_sync_mut.engine.physics.world3d_queries.{WorldRayHit3D, raycast_world3d, sweep_capsule_world3d}
+use std.nogc_async_mut.game3d.prefabs3d.{
+    Platform3D, Part3D, Checkpoint3D, Goal3D, Pickup3D, Character3D, Ray3, QueryFilter3D, Hit3
+}
+
+val DEG_TO_RAD_3D: f64 = 0.017453292519943295
+
+class Scene3D:
+    world_id: WorldId
+    physics: PhysicsWorld3D
+    next_node_raw: i64
+    slot_alive: [bool]
+    slot_gen: [i64]
+    slot_kind: [EntityKind]
+    slot_obj_id: [text]
+    slot_label: [text]
+    slot_parent: [i64]
+    slot_node_idx: [i64]
+    slot_pos_x: [f64]
+    slot_pos_y: [f64]
+    slot_pos_z: [f64]
+    slot_orig_x: [f64]
+    slot_orig_y: [f64]
+    slot_orig_z: [f64]
+    slot_half_x: [f64]
+    slot_half_y: [f64]
+    slot_half_z: [f64]
+    slot_solid: [bool]
+    slot_claimed: [bool]
+    slot_req_checkpoint: [text]
+    slot_moving: [bool]
+    slot_vel_x: [f64]
+    slot_vel_y: [f64]
+    slot_vel_z: [f64]
+    slot_patrol_range: [f64]
+    slot_sub_count: [i64]
+    active_subscriptions: i64
+
+    static fn create(world_id: WorldId) -> Scene3D:
+        var cfg = default_physics_config_3d()
+        cfg.sleep_enabled = false
+        Scene3D(
+            world_id: world_id,
+            physics: PhysicsWorld3D.create(cfg),
+            next_node_raw: 1,
+            slot_alive: [],
+            slot_gen: [],
+            slot_kind: [],
+            slot_obj_id: [],
+            slot_label: [],
+            slot_parent: [],
+            slot_node_idx: [],
+            slot_pos_x: [],
+            slot_pos_y: [],
+            slot_pos_z: [],
+            slot_orig_x: [],
+            slot_orig_y: [],
+            slot_orig_z: [],
+            slot_half_x: [],
+            slot_half_y: [],
+            slot_half_z: [],
+            slot_solid: [],
+            slot_claimed: [],
+            slot_req_checkpoint: [],
+            slot_moving: [],
+            slot_vel_x: [],
+            slot_vel_y: [],
+            slot_vel_z: [],
+            slot_patrol_range: [],
+            slot_sub_count: [],
+            active_subscriptions: 0
+        )
+
+    fn find_slot_by_id(id: ObjectId) -> i64:
+        val t = id.as_text()
+        if t == "":
+            return -1
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i] and self.slot_obj_id[i] == t:
+                return i
+            i = i + 1
+        -1
+
+    fn find_slot_by_node_idx(node_idx: i64) -> i64:
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i] and self.slot_node_idx[i] == node_idx:
+                return i
+            i = i + 1
+        -1
+
+    me _alloc_slot(
+        kind: EntityKind,
+        id_text: text,
+        label: text,
+        parent_slot: i64,
+        node_idx: i64,
+        px: f64, py: f64, pz: f64,
+        hx: f64, hy: f64, hz: f64,
+        solid: bool,
+        req_cp: text,
+        moving: bool,
+        vx: f64, vy: f64, vz: f64,
+        patrol_range: f64
+    ) -> i64:
+        val idx = self.slot_alive.len()
+        self.slot_alive.push(true)
+        self.slot_gen.push(1)
+        self.slot_kind.push(kind)
+        self.slot_obj_id.push(id_text)
+        self.slot_label.push(label)
+        self.slot_parent.push(parent_slot)
+        self.slot_node_idx.push(node_idx)
+        self.slot_pos_x.push(px)
+        self.slot_pos_y.push(py)
+        self.slot_pos_z.push(pz)
+        self.slot_orig_x.push(px)
+        self.slot_orig_y.push(py)
+        self.slot_orig_z.push(pz)
+        self.slot_half_x.push(hx)
+        self.slot_half_y.push(hy)
+        self.slot_half_z.push(hz)
+        self.slot_solid.push(solid)
+        self.slot_claimed.push(false)
+        self.slot_req_checkpoint.push(req_cp)
+        self.slot_moving.push(moving)
+        self.slot_vel_x.push(vx)
+        self.slot_vel_y.push(vy)
+        self.slot_vel_z.push(vz)
+        self.slot_patrol_range.push(patrol_range)
+        self.slot_sub_count.push(1)
+        self.active_subscriptions = self.active_subscriptions + 1
+        idx
+
+    me _next_node_id() -> NodeId:
+        val idx = self.next_node_raw
+        self.next_node_raw = self.next_node_raw + 1
+        NodeId(raw: RawHandle.new(idx, 1))
+
+    me _validate_spawn(id_text: text, px: f64, py: f64, pz: f64) -> Result<i64, SpawnError>:
+        if id_text.trim() == "":
+            return Err(SpawnError.invalid_prefab(id_text, "ObjectId cannot be empty"))
+        if not is_finite_number(px) or not is_finite_number(py) or not is_finite_number(pz):
+            return Err(SpawnError.invalid_size("position", "3D position coordinates must be finite"))
+        if self.find_slot_by_id(ObjectId.literal(id_text)) >= 0:
+            return Err(SpawnError.duplicate_id(id_text))
+        Ok(-1)
+
+    me spawn_platform(id: ObjectId, at: Placement3, recipe: Platform3D) -> Result<GameHandle<Platform3D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, at.z):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val nid = self._next_node_id()
+                val _ = self.physics.add_static_body(nid, at.x, at.y, at.z)
+                val hx = recipe.size.half_x()
+                val hy = recipe.size.half_y()
+                val hz = recipe.size.half_z()
+                val _ = self.physics.add_box_collider(nid, hx, hy, hz)
+                if at.ry_deg != 0.0:
+                    val half_rad = (at.ry_deg * DEG_TO_RAD_3D) * 0.5
+                    self.physics.set_body_rotation_quat(nid, math_cos(half_rad), 0.0, math_sin(half_rad), 0.0)
+                val slot = self._alloc_slot(
+                    EntityKind.Platform, id_text, recipe.label, ps, nid.to_index(),
+                    at.x, at.y, at.z, hx, hy, hz,
+                    true, "", recipe.is_moving, recipe.vel_x, recipe.vel_y, recipe.vel_z, recipe.patrol_range
+                )
+                Ok(GameHandle(
+                    world_id: self.world_id,
+                    slot: slot,
+                    generation: self.slot_gen[slot],
+                    kind_tag: entity_kind_tag(EntityKind.Platform),
+                    object_id: id
+                ))
+
+    me resize_platform(id: ObjectId, new_size: Size3) -> bool:
+        val slot = self.find_slot_by_id(id)
+        if slot < 0:
+            return false
+        val hx = new_size.half_x()
+        val hy = new_size.half_y()
+        val hz = new_size.half_z()
+        self.slot_half_x[slot] = hx
+        self.slot_half_y[slot] = hy
+        self.slot_half_z[slot] = hz
+        val nid = NodeId(raw: RawHandle.new(self.slot_node_idx[slot], 1))
+        self.physics.resize_box_collider(nid, hx, hy, hz)
+
+    me spawn_pickup(id: ObjectId, at: Placement3, recipe: Pickup3D) -> Result<GameHandle<Pickup3D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, at.z):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Pickup, id_text, recipe.label, ps, -1,
+                    at.x, at.y, at.z, 0.5, 0.5, 0.5,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Pickup), object_id: id))
+
+    me spawn_checkpoint(id: ObjectId, at: Placement3, recipe: Checkpoint3D) -> Result<GameHandle<Checkpoint3D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, at.z):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Checkpoint, id_text, recipe.label, ps, -1,
+                    at.x, at.y, at.z, 0.85, 0.85, 0.85,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Checkpoint), object_id: id))
+
+    me spawn_goal(id: ObjectId, at: Placement3, recipe: Goal3D) -> Result<GameHandle<Goal3D>, SpawnError>:
+        val id_text = id.as_text()
+        match self._validate_spawn(id_text, at.x, at.y, at.z):
+            case Err(e):
+                Err(e)
+            case Ok(ps):
+                val slot = self._alloc_slot(
+                    EntityKind.Goal, id_text, recipe.label, ps, -1,
+                    at.x, at.y, at.z, 1.0, 1.0, 1.0,
+                    false, recipe.required_checkpoint.as_text(), false, 0.0, 0.0, 0.0, 0.0
+                )
+                Ok(GameHandle(world_id: self.world_id, slot: slot, generation: self.slot_gen[slot], kind_tag: entity_kind_tag(EntityKind.Goal), object_id: id))
+
+    me step_moving_platforms(dt: f64) -> [(i64, f64, f64, f64)]:
+        var deltas: [(i64, f64, f64, f64)] = []
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i] and self.slot_moving[i]:
+                val ox = self.slot_pos_x[i]
+                val oy = self.slot_pos_y[i]
+                val oz = self.slot_pos_z[i]
+                var vx = self.slot_vel_x[i]
+                var nx = ox + vx * dt
+                val ny = oy + self.slot_vel_y[i] * dt
+                val nz = oz + self.slot_vel_z[i] * dt
+                val limit = self.slot_patrol_range[i]
+                if nx > self.slot_orig_x[i] + limit and vx > 0.0:
+                    nx = self.slot_orig_x[i] + limit
+                    self.slot_vel_x[i] = -vx
+                elif nx < self.slot_orig_x[i] - limit and vx < 0.0:
+                    nx = self.slot_orig_x[i] - limit
+                    self.slot_vel_x[i] = -vx
+                self.slot_pos_x[i] = nx
+                self.slot_pos_y[i] = ny
+                self.slot_pos_z[i] = nz
+                val nid = NodeId(raw: RawHandle.new(self.slot_node_idx[i], 1))
+                self.physics.set_body_position(nid, nx, ny, nz)
+                deltas.push((i, nx - ox, ny - oy, nz - oz))
+            i = i + 1
+        deltas
+
+    fn raycast(ray: Ray3, filter: QueryFilter3D) -> Hit3?:
+        var exclude = NodeId.invalid()
+        if not filter.exclude_id.is_empty():
+            val ex_slot = self.find_slot_by_id(filter.exclude_id)
+            if ex_slot >= 0 and self.slot_node_idx[ex_slot] >= 0:
+                exclude = NodeId(raw: RawHandle.new(self.slot_node_idx[ex_slot], 1))
+        val h = raycast_world3d(
+            self.physics,
+            ray.origin_x, ray.origin_y, ray.origin_z,
+            ray.dir_x, ray.dir_y, ray.dir_z,
+            ray.max_distance,
+            exclude
+        )
+        if not h.has_hit:
+            return None
+        val hit_slot = self.find_slot_by_node_idx(h.node_id.to_index())
+        val oid = if hit_slot >= 0: ObjectId.literal(self.slot_obj_id[hit_slot]) else: ObjectId.literal("")
+        Some(Hit3(
+            object_id: oid,
+            distance: h.distance,
+            point_x: h.point_x, point_y: h.point_y, point_z: h.point_z,
+            normal_x: h.normal_x, normal_y: h.normal_y, normal_z: h.normal_z
+        ))
+
+    me teardown_all():
+        var i: i64 = 0
+        while i < self.slot_alive.len():
+            if self.slot_alive[i]:
+                self.slot_alive[i] = false
+                self.slot_gen[i] = self.slot_gen[i] + 1
+                self.slot_sub_count[i] = 0
+            i = i + 1
+        self.active_subscriptions = 0
+
+    fn active_subscription_count() -> i64:
+        self.active_subscriptions
+
+    me load_scene_desc(desc: SceneDescV1) -> Result<(), GameError>:
+        var i: i64 = 0
+        while i < desc.objects.len():
+            val obj = desc.objects[i]
+            val id = ObjectId.literal(obj.id)
+            if obj.prefab == "Platform3D" or obj.prefab == "Part3D":
+                val size_res = Size3.metres(obj.size_x, obj.size_y, obj.size_z)
+                match size_res:
+                    case Err(se):
+                        return Err(GameError.create(se.code, desc.file_path, obj.id, se.field_path, se.message))
+                    case Ok(sz):
+                        val place = Placement3.at_metres(obj.pos_x, obj.pos_y, obj.pos_z).with_euler_deg(0.0, obj.rot_y_deg, 0.0)
+                        match self.spawn_platform(id, place, Platform3D.box(sz)):
+                            case Err(sp):
+                                return Err(GameError.create(sp.code, desc.file_path, obj.id, sp.field_path, sp.message))
+                            case Ok(_):
+                                pass_do_nothing
+            elif obj.prefab == "Spawn3D":
+                val slot = self._alloc_slot(
+                    EntityKind.Spawn, obj.id, obj.label, -1, -1,
+                    obj.pos_x, obj.pos_y, obj.pos_z, 0.4, 0.4, 0.4,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                val _ = slot
+            elif obj.prefab == "Pickup3D":
+                val slot = self._alloc_slot(
+                    EntityKind.Pickup, obj.id, obj.label, -1, -1,
+                    obj.pos_x, obj.pos_y, obj.pos_z, 0.5, 0.5, 0.5,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                val _ = slot
+            elif obj.prefab == "Checkpoint3D":
+                val slot = self._alloc_slot(
+                    EntityKind.Checkpoint, obj.id, obj.label, -1, -1,
+                    obj.pos_x, obj.pos_y, obj.pos_z, 0.85, 0.85, 0.85,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                val _ = slot
+            elif obj.prefab == "Goal3D":
+                val slot = self._alloc_slot(
+                    EntityKind.Goal, obj.id, obj.label, -1, -1,
+                    obj.pos_x, obj.pos_y, obj.pos_z, 1.0, 1.0, 1.0,
+                    false, obj.requires_checkpoint, false, 0.0, 0.0, 0.0, 0.0
+                )
+                val _ = slot
+            elif obj.prefab == "Trigger3D" or obj.prefab == "Model3D":
+                val slot = self._alloc_slot(
+                    EntityKind.Trigger, obj.id, obj.label, -1, -1,
+                    obj.pos_x, obj.pos_y, obj.pos_z, 0.75, 0.75, 0.75,
+                    false, "", false, 0.0, 0.0, 0.0, 0.0
+                )
+                val _ = slot
+            else:
+                return Err(GameError.create("GAME-SPAWN-002", desc.file_path, obj.id, "prefab", "unsupported 3D prefab '{obj.prefab}'"))
+            i = i + 1
+        Ok(())
+
+export Scene3D
