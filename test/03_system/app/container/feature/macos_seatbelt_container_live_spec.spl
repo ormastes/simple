@@ -1,0 +1,219 @@
+# @cover src/lib/nogc_sync_mut/io/darwin_seatbelt_contain_owner_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/container/pure_macos_seatbelt_runtime_v1.spl 80%
+# @cover src/lib/nogc_async_mut/container/providers/macos/seatbelt_provider_v1.spl 80%
+# @cover src/lib/nogc_async_mut/container/api_v2.spl 80%
+# @cover src/lib/nogc_async_mut/container/backend_select_v1.spl 80%
+# @manual: primary
+# macOS Seatbelt live container system spec:
+# Exercises real Darwin sandbox-exec confinement across SOSIX containment,
+# Pure-Simple immutable-store view runtime, MacOsSeatbeltAdapterV1 + api_v2
+# typed lifecycle, and container_backend_candidates_macos_v1 selection.
+
+use std.spec.*
+use std.platform.{is_macos, get_temp_dir}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.contracts.container.capability_report_v1.{
+    ContainerCapabilityFlagV1, ContainerCapabilityRequirementV1,
+    container_capability_requirement_v1_empty, CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1}
+use std.common.contracts.container.pure_backend_v1.{
+    PURE_CONTAINER_ROOT_VIEW_SPLIT_V1, pure_container_capability_report_v1}
+use std.common.contracts.container.backend_identity_v1.{
+    CONTAINER_BACKEND_MACOS_SEATBELT_PROCESS_V1, CONTAINER_BACKEND_SIMPLE_PURE_PROCESS_V1}
+use std.common.contracts.container.execution_v2.{
+    ContainerHostScopeV2, ContainerExecutionPlanV2, ContainerExecutionRequestV2}
+use std.common.contracts.container.effect_deadline_v1.container_effect_deadline_v1
+use std.common.contracts.container.control_deadline_v1.container_control_deadline_v1
+use std.common.contracts.sosix.containment_v1.{
+    SosixContainMillisV1, SOSIX_CONTAIN_NETWORK_NONE_V1}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{darwin_seatbelt_file_digest_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io_runtime.{file_exists, file_read, file_write, getpid, time_now_monotonic_ms}
+use std.nogc_sync_mut.storage.storage_view_v1.{ViewBytesV1}
+use std.nogc_sync_mut.storage.immutable_store_v1.{immutable_store_v1_init}
+use std.nogc_sync_mut.container.pure_macos_seatbelt_runtime_v1.{
+    PURE_MACOS_SEATBELT_MECHANISM_V1,
+    PureMacOsSeatbeltQualifyRequestV1, PureMacOsSeatbeltRunSpecV1,
+    pure_macos_seatbelt_support_v1, pure_macos_seatbelt_qualify_v1, pure_macos_seatbelt_run_v1}
+use std.nogc_async_mut.container.providers.macos.seatbelt_provider_v1.{
+    SeatbeltExecutionRequestV1, seatbelt_execution_request_encode_v1,
+    seatbelt_qualify_host_live_v1, seatbelt_capability_report_v1}
+use std.nogc_async_mut.container.api_v2.{
+    simple_container_open_v2, simple_container_observe_macos_seatbelt_v2,
+    simple_container_open_macos_seatbelt_v2, simple_container_backend_v2,
+    simple_container_apply_v2, simple_container_read_v2, simple_container_control_v2,
+    simple_container_absence_v2, simple_container_execution_user_v2, simple_container_close_v2}
+use std.nogc_async_mut.container.backend_select_v1.{
+    container_backend_candidates_macos_v1, container_backend_select_v1}
+
+val LIVE_TAG = getpid().to_string() + "_" + time_now_monotonic_ms().to_string()
+
+describe "macOS Seatbelt live container runtime":
+    it "qualifies live macOS Seatbelt host and enforces view confinement with zero residue":
+        if not is_macos(): return
+        val base = get_temp_dir() + "/sb_live_sys_" + LIVE_TAG
+        val qualify_dir = base + "/qualify"
+        val store_dir = base + "/store"
+        val base_dir = base + "/image"
+        val view_root = base + "/views"
+        val state_root = base + "/state"
+        val outside_dir = base + "/outside"
+        for d in [qualify_dir, store_dir, base_dir, view_root, state_root, outside_dir]:
+            val _mk = dir_create_all(d)
+        val _wb = file_write(base_dir + "/inside.txt", "IMMUTABLE_CONTENT")
+        val _store_init = immutable_store_v1_init(store_dir)
+        expect(_store_init.is_ok()).to_equal(true)
+
+        val qres = pure_macos_seatbelt_qualify_v1(PureMacOsSeatbeltQualifyRequestV1(
+            work_dir: qualify_dir, scope: "sys-live",
+            root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
+            roots_digest: sha256_text("sys-live"),
+            wall: SosixContainMillisV1(30000)))
+        expect(qres.evidence_revision.starts_with("macos-seatbelt:")).to_equal(true)
+        expect(qres.write_confinement_observed.value).to_equal(true)
+        expect(qres.launch_observed.value).to_equal(true)
+        expect(qres.cleanup_observed.value).to_equal(true)
+        expect(qres.read_confinement_observed.value).to_equal(false)
+
+        val sup = pure_macos_seatbelt_support_v1()
+        expect(sup.mechanism).to_equal(PURE_MACOS_SEATBELT_MECHANISM_V1)
+        expect(sup.network_isolation.value).to_equal(true)
+        val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+        var req = container_capability_requirement_v1_empty()
+        req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+        req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+        req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+
+        val script = "cat \"$SIMPLE_CONTAINER_LOWER/inside.txt\" > \"$SIMPLE_CONTAINER_UPPER/copied.txt\" && " +
+            "(printf tamper > \"$SIMPLE_CONTAINER_LOWER/inside.txt\" 2>/dev/null && echo LOWER_FAIL || echo LOWER_IMMUTABLE) && " +
+            "(printf esc > " + outside_dir + "/escape.txt 2>/dev/null && echo ESC_FAIL || echo OUTSIDE_DENIED) && " +
+            "(/usr/bin/nc -z -G 1 127.0.0.1 9 2>/dev/null && echo NET_FAIL || echo NET_DENIED)"
+
+        val run_spec = PureMacOsSeatbeltRunSpecV1(
+            container_id: "live-sb-1",
+            store: store_dir,
+            view_root: view_root,
+            state_root: state_root,
+            base_root: base_dir,
+            quota: ViewBytesV1(1048576),
+            program: "/bin/sh",
+            program_digest: sh_digest,
+            args: ["-c", script],
+            environment: ["PATH=/bin:/usr/bin"],
+            wall: SosixContainMillisV1(20000),
+            network: SOSIX_CONTAIN_NETWORK_NONE_V1,
+            requirement: req,
+            evidence: qres)
+        val res = pure_macos_seatbelt_run_v1(run_spec)
+        expect(res.status).to_equal("exited")
+        expect(res.reason).to_equal("")
+        expect(res.exit_code.value).to_equal(0)
+        expect(res.cleanup_ok.value).to_equal(true)
+        expect(res.linked_count >= 1).to_equal(true)
+        expect(res.stdout.contains("LOWER_IMMUTABLE")).to_equal(true)
+        expect(res.stdout.contains("OUTSIDE_DENIED")).to_equal(true)
+        expect(res.stdout.contains("NET_DENIED")).to_equal(true)
+        expect(file_read(base_dir + "/inside.txt")).to_equal("IMMUTABLE_CONTENT")
+        expect(file_exists(outside_dir + "/escape.txt")).to_equal(false)
+        expect(is_dir(view_root + "/live-sb-1")).to_equal(false)
+        expect(is_dir(state_root + "/attempts/live-sb-1")).to_equal(false)
+
+        # Fail-closed when requirement asks for unprovided memory hard limit
+        var mem_req = req
+        mem_req.required_memory_hard_limit = ContainerCapabilityFlagV1(true)
+        var strict_spec = run_spec
+        strict_spec.container_id = "live-sb-2"
+        strict_spec.requirement = mem_req
+        val refused = pure_macos_seatbelt_run_v1(strict_spec)
+        expect(refused.status).to_equal("rejected")
+        expect(refused.reason != "").to_equal(true)
+        val _rm = dir_remove_all(base)
+
+    it "executes typed api_v2 macOS Seatbelt lifecycle and keeps generic open_v2 fail-closed":
+        if not is_macos(): return
+        val base = get_temp_dir() + "/sb_api_live_" + LIVE_TAG
+        val state_root = base + "/state"
+        val _mk = dir_create_all(state_root)
+
+        val obs = simple_container_observe_macos_seatbelt_v2("policy").unwrap()
+        val scope = ContainerHostScopeV2(
+            physical_host_id: "mac-sys", service_scope_id: "svc-sys",
+            boot_id: obs.native_boot_id, provider_generation: 1,
+            native_machine_id: obs.native_machine_id,
+            continuity_mode: "native-boot-incarnation-v1",
+            continuity_id: obs.native_boot_id)
+        # Generic open stays refused per backend_identity_v1
+        expect(simple_container_open_v2(CONTAINER_BACKEND_MACOS_SEATBELT_PROCESS_V1, "policy",
+            state_root, scope, obs.provider_identity_digest, 15000).is_err()).to_equal(true)
+
+        var owner = simple_container_open_macos_seatbelt_v2("policy", state_root, scope,
+            obs.provider_identity_digest, 15000).unwrap()
+        expect(simple_container_backend_v2(owner)).to_equal(CONTAINER_BACKEND_MACOS_SEATBELT_PROCESS_V1)
+
+        val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+        val sb_req = SeatbeltExecutionRequestV1(
+            program: "/bin/sh",
+            program_digest: sh_digest,
+            args: ["-c", "echo MACOS_SEATBELT_LIVE_OK"],
+            environment: ["PATH=/bin:/usr/bin"],
+            network: SOSIX_CONTAIN_NETWORK_NONE_V1)
+        val req_bytes = seatbelt_execution_request_encode_v1(sb_req).unwrap()
+        val exec_req = ContainerExecutionRequestV2(
+            plan: ContainerExecutionPlanV2(
+                backend: CONTAINER_BACKEND_MACOS_SEATBELT_PROCESS_V1,
+                workload_uid: "pod-sys", attempt: 1, operation_id: "op-sys",
+                request_digest: sha256_text(req_bytes),
+                physical_host_id: "mac-sys", service_scope_id: "svc-sys",
+                boot_id: obs.native_boot_id, provider_generation: 1,
+                native_machine_id: obs.native_machine_id,
+                continuity_mode: "native-boot-incarnation-v1",
+                continuity_id: obs.native_boot_id),
+            request_bytes: req_bytes)
+        val dl = container_effect_deadline_v1(exec_req.plan.request_digest, "op-sys",
+            ["prepare", "create", "start", "destroy"], 9999999999999).unwrap()
+
+        val t1 = simple_container_apply_v2(owner, "prepare", exec_req, dl)
+        expect(t1.operation.status).to_equal("ok")
+        val t2 = simple_container_apply_v2(t1.owner, "create", exec_req, dl)
+        expect(t2.operation.status).to_equal("ok")
+        val t3 = simple_container_apply_v2(t2.owner, "start", exec_req, dl)
+        expect(t3.operation.status).to_equal("ok")
+        val t4 = simple_container_read_v2(t3.owner, "wait", exec_req)
+        expect(t4.operation.status).to_equal("ok")
+        expect(t4.operation.exit_code).to_equal(0)
+        val t5 = simple_container_read_v2(t4.owner, "logs", exec_req)
+        expect(t5.operation.status).to_equal("ok")
+        expect(t5.operation.stdout.contains("MACOS_SEATBELT_LIVE_OK")).to_equal(true)
+        val ctrl = container_control_deadline_v1(exec_req.plan.request_digest, "op-sys",
+            ["stop", "destroy"], 9999999999999).unwrap()
+        val t6 = simple_container_control_v2(t5.owner, "destroy", exec_req, ctrl)
+        expect(t6.operation.status).to_equal("ok")
+        val abs = simple_container_absence_v2(t6.owner, exec_req, t6.operation.state.identity)
+        expect(abs.error).to_equal("")
+        expect(abs.receipt.unwrap().proof_kind).to_equal("exact-native-object-absence-v1")
+        val usr = simple_container_execution_user_v2(abs.owner, exec_req, t6.operation.state.identity)
+        expect(usr.error).to_equal("")
+        expect(usr.receipt.unwrap().proof_kind).to_equal("exact-native-execution-user-v1")
+        val closed = simple_container_close_v2(usr.owner)
+        expect(closed.closed).to_equal(true)
+        expect(is_dir(state_root + "/attempts/pod-sys-a1")).to_equal(false)
+        val _rm = dir_remove_all(base)
+
+    it "selects macos-seatbelt-process via container_backend_candidates_macos_v1 and refuses off-host":
+        if not is_macos(): return
+        val base = get_temp_dir() + "/sb_sel_live_" + LIVE_TAG
+        val _mk = dir_create_all(base)
+        val obs = simple_container_observe_macos_seatbelt_v2("policy").unwrap()
+        val manifest = seatbelt_qualify_host_live_v1(base, "").unwrap()
+        val sb_report = seatbelt_capability_report_v1(manifest, manifest.os_build, obs.architecture, obs.provider_identity_digest)
+        expect(sb_report.launch_qualified.value).to_equal(true)
+        val pure_ev = pure_macos_seatbelt_qualify_v1(PureMacOsSeatbeltQualifyRequestV1(work_dir: base))
+        val pure_report = pure_container_capability_report_v1(pure_macos_seatbelt_support_v1(), pure_ev)
+        var req = container_capability_requirement_v1_empty()
+        req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
+        req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+        val mac_cands = container_backend_candidates_macos_v1("macos", pure_report, "prefer-seatbelt", sb_report, "")
+        val sel = container_backend_select_v1(mac_cands, req)
+        expect(sel.admitted.value).to_equal(true)
+        expect(sel.backend).to_equal(CONTAINER_BACKEND_MACOS_SEATBELT_PROCESS_V1)
+        expect(container_backend_candidates_macos_v1("linux", pure_report, "", sb_report, "").len()).to_equal(0)
+        val _rm = dir_remove_all(base)

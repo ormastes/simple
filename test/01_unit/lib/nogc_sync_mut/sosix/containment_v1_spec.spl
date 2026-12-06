@@ -15,7 +15,8 @@
 #   process-limit-spawn); an altered probe script gives
 #   containment-qualify-probe-digest-mismatch and no canary.
 use std.spec.{describe, it, expect}
-use std.platform.{is_linux, is_windows, get_current_dir, get_temp_dir}
+use std.platform.{is_linux, is_windows, is_macos, get_current_dir, get_temp_dir}
+use std.nogc_sync_mut.io.darwin_seatbelt_contain_owner_v1.{darwin_seatbelt_file_digest_v1}
 use std.nogc_sync_mut.io_runtime.{file_read, file_exists, file_copy, file_write, file_delete, getpid, time_now_monotonic_ms, thread_sleep, env_get}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.common.contracts.sosix.containment_v1.{SosixContainRequestV1, SosixContainLimitsV1, SosixContainBytesV1, SosixContainCountV1, SosixContainCpuRateV1, SosixContainMillisV1, SosixContainFlagV1, SosixContainAdmissionV1, SosixContainLeaseV1, SosixContainPollV1, SosixContainQualifyRequestV1, SosixContainQualifyResultV1, SosixContainSupportV1, SosixContainSlotV1, sosix_contain_canaries_pass_v1, sosix_contain_canary_pass_v1}
@@ -159,7 +160,8 @@ describe "sosix containment support":
         val linux_want = if is_linux(): "containment-request-invalid" else: "containment-unimplemented-linux"
         expect(refusal_of(linux_start(req))).to_equal(linux_want)
         expect(refusal_of(freebsd_start(req))).to_equal("containment-unimplemented-freebsd")
-        expect(refusal_of(macos_start(req))).to_equal("containment-unimplemented-macos")
+        val macos_want = if is_macos(): "containment-request-invalid" else: "containment-unimplemented-macos"
+        expect(refusal_of(macos_start(req))).to_equal(macos_want)
         expect(refusal_of(simpleos_start(req))).to_equal("containment-unimplemented-simpleos")
         val lease = SosixContainLeaseV1(slot: SosixContainSlotV1(0))
         expect(linux_poll(lease).is_err()).to_equal(true)
@@ -372,3 +374,79 @@ describe "sosix containment qualify":
         expect(result.canaries.len()).to_equal(0)
         expect(result.evidence_digest).to_equal("")
         expect(sosix_contain_canaries_pass_v1(result).value).to_equal(false)
+
+describe "sosix macos seatbelt containment live":
+    it "reports macOS Seatbelt capability axes accurately":
+        if not is_macos(): return
+        val sup = macos_support()
+        expect(sup.mechanism).to_equal("macos-seatbelt-process-v1")
+        expect(sup.write_confinement.value).to_equal(true)
+        expect(sup.network_isolation.value).to_equal(true)
+        expect(sup.kill_all_descendants.value).to_equal(true)
+        expect(sup.unprivileged.value).to_equal(true)
+        expect(sup.memory_hard_limit.value).to_equal(false)
+        expect(sup.process_limit.value).to_equal(false)
+
+    it "runs confined /bin/sh workload allowing own write, denying readonly lower write, and returning exit code":
+        if not is_macos(): return
+        val base = get_temp_dir() + "/sosix_mac_unit_" + RUN_TAG
+        val own = base + "/own"
+        val lower = base + "/lower"
+        val work = base + "/work"
+        for d in [own, lower, work]:
+            val _mk = dir_create_all(d)
+        val _wl = file_write(lower + "/immutable.txt", "KEEP")
+        val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
+        val cmd = "printf ok > " + own + "/out.txt && (printf bad > " + lower + "/immutable.txt 2>/dev/null && exit 9 || exit 7)"
+        val req = SosixContainRequestV1(
+            program: "/bin/sh", program_digest: sh_digest, args: ["-c", cmd],
+            environment: ["PATH=/bin:/usr/bin"], directory: work,
+            stdout_path: base + "/stdout.txt", stderr_path: base + "/stderr.txt",
+            limits: limits(0, 0, 0), identity: "restricted", scope: "mac-unit",
+            network: "none", readonly_dirs: [lower], writable_dirs: [own],
+            private_pids: SosixContainFlagV1(false), root_dir: "")
+        val adm = macos_start(req)
+        var ok_started = false
+        var code_got: i64 = -1
+        var tree_empty_got = false
+        match adm:
+            case SosixContainAdmissionV1.Started(lease):
+                ok_started = true
+                var done = false
+                val end_ms = time_now_monotonic_ms() + 10000
+                while not done and time_now_monotonic_ms() < end_ms:
+                    val p = macos_poll(lease)
+                    if p.is_ok() and p.unwrap().terminal.value: done = true
+                    else: thread_sleep(20)
+                val rec = macos_collect(lease).unwrap()
+                code_got = rec.exit_code.value
+                tree_empty_got = rec.tree_empty.value
+            case _: pass
+        expect(ok_started).to_equal(true)
+        expect(code_got).to_equal(7)
+        expect(tree_empty_got).to_equal(true)
+        expect(file_read(own + "/out.txt")).to_equal("ok")
+        expect(file_read(lower + "/immutable.txt")).to_equal("KEEP")
+        val _rm = dir_remove_all(base)
+
+    it "qualifies live macOS Seatbelt canaries and rejects altered probe digest":
+        if not is_macos(): return
+        val base = get_temp_dir() + "/sosix_mac_qual_" + RUN_TAG
+        val work = base + "/work"
+        val _mk = dir_create_all(work)
+        val probe_path = base + "/probe.sh"
+        val _wp = file_write(probe_path, "#!/bin/sh\necho PROBE_OK\n")
+        val probe_digest = darwin_seatbelt_file_digest_v1(probe_path)
+        val qreq = SosixContainQualifyRequestV1(
+            probe_program: probe_path, probe_digest: probe_digest,
+            probe_script: script(),
+            scope: "mac-qual", work_dir: work, wall: SosixContainMillisV1(15000))
+        val res = macos_qualify(qreq)
+        expect(res.reason).to_equal("")
+        expect(res.canaries.len()).to_equal(9)
+        expect(res.evidence_digest.len()).to_equal(64)
+        var bad = qreq
+        bad.probe_digest = "0".repeat(64)
+        val bad_res = macos_qualify(bad)
+        expect(bad_res.reason).to_equal("containment-qualify-probe-digest-mismatch")
+        val _rm = dir_remove_all(base)
