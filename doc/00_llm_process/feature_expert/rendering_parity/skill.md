@@ -879,6 +879,48 @@ separators or `..` and equal comparisons are rejected without publishing.
   does not hold for spaced values). (5) `justify-self` item's second line
   at 4x 1040 px. (6) `Wi Alpha` 4x and the viewport-fixed submit: not
   looked at again.
+- vw widths, tag-keyed table `vertical-align`, collapsed cell margins
+  (2026-12-06, after #14590;
+  vw_width_valign_tags_cell_margin_chrome159_spec, red 0/5 -> 5/5):
+  - `width:<n>vw` was stored as the `%` sentinel and resolved against the
+    PARENT (50vw in a 388 px parent: 194 for Chrome's 200 at 400 px). It
+    now resolves in the cascade against `css_cascade_viewport_w()` onto
+    the device LayoutUnit grid (`_css_vw_width_layout_unit_milli`), held to
+    the nearest milli like a px width: at a 600 px viewport `33.3vw` is
+    199.796875 (k = 1 and 4), `12.34vw` 74.03125 at k = 1 and 18954/256 at
+    k = 4 (measured with getBoundingClientRect). Outside a cascade pass (no
+    viewport) the sentinel stays. Not done: `min-width` / `max-width` /
+    `height` in vw still take the old readings.
+  - The UA `tr, td, th { vertical-align: inherit }` keys on TAGS:
+    `inherit_from` carries the parent's value and `tag_defaults` keeps it
+    for those three only (thead/tbody/tfoot are `middle`, the rest
+    `baseline`). Keying on the parent's display gave a `<td>` under
+    `<tr style=display:block>` or `<tbody style=display:block>`
+    `baseline` (Chrome: `middle`). `parse_html` inserts the implicit
+    `<tbody>` and foster-parents a `<span>` out of a `<tr>`, so a `<tr>`
+    never needs a parent-is-`<table>` case. Trap: author `display:table*`
+    on a `<div>` is not applied at all (the display chain keeps `block`),
+    so CSS table divs cannot show this gap yet.
+  - The `td{height}` content probe adds `_block_collapsed_margin_b`: the
+    child's margin-bottom collapsed (max positive + min negative) with the
+    ones that collapse through its last in-flow block chain
+    (`block_bottom_margin_collapses_through`). The cell flow's own
+    `trailing_margin_b` is 0 for a cell (a formatting-context root adds it
+    to its height), so it cannot be reused. A vh margin (`<= -1000`
+    sentinel) goes through `resolve_vertical_margin_px`.
+  - The odd-slack half px at k > 1 (`box_device_top_record(.., 500)` on
+    the cell's child) did not reach a nested block: paint takes a
+    descendant's OWN cursor top over its ancestor's
+    (`box_device_top_inherited_milli`), so `<div><p>` sat 2 device px high
+    (88 for 90). The grandchildren's records now move with
+    `box_device_top_shift(.., 500)`. Bisect trick: give the cell an even
+    slack (81 px instead of 80); if the row goes to 0, it is the half px.
+  Probes (vwva), base 373601fddc8 -> fix, px at 1x / 4x: vw rows 9790 /
+  156824 -> 0 / 0; collapsed-margin cells 996 / 9952 -> 92 / 1654 (the
+  Alpha rows are 0 / 0; what remains is the sole-text `Bravo` cells, as
+  on base); CSS-table / td vertical-align page 330 / 3106 -> 330 / 3106
+  (none in the changed rows). Residual not looked at: an inline-block +
+  span `<td>` in a 60 px row is off by 1 px at its edges (286 px at 1x).
 - Shrink-to-fit line of several inline runs, and a fractional-width input
   (2026-12-05, shrink_fit_inline_runs_and_fractional_input_chrome159_spec,
   red 0/4 -> 4/4). (a) `Under gypsy <span>strike</span>` in an absolute

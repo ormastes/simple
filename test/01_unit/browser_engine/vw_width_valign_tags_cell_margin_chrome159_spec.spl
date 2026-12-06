@@ -1,0 +1,132 @@
+"""
+## Purpose and audience
+Purpose: Pin three table / viewport gaps left after #14590 against Chrome
+159 CPU raster:
+- `width` in `vw` resolves against the VIEWPORT, not the parent: `50vw` in
+  a 388 px parent at a 600 px viewport is 300 px (was 194 at 400 px). The
+  length is floored onto the device LayoutUnit grid like a px width
+  (`33.3vw` = 199.796875, `12.34vw` = 74.03125 at k = 1 and 74.0390625 at
+  k = 4).
+- The UA sheet's table `vertical-align` keys on TAGS: `thead, tbody, tfoot
+  { middle }`, `tr, td, th { inherit }`. A `<td>` under `<tr
+  style=display:block>` or `<tbody style=display:block>` is still
+  `middle` (Chrome 159 getComputedStyle); a `<span>` and CSS table `<div>`s
+  keep `baseline`.
+- A `td{height}` cell centres its content box including a bottom margin
+  that collapses up through a nested last child (`<td><div><p
+  style="margin-bottom:20px">`): Chrome's 80 px cell puts the line at
+  y 22.5, not 32.5.
+Audience: web renderer cascade and table layout.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Pixel probes are Chrome's
+(r,g,b) at that device pixel; tolerance 8 per channel (the catalog's).
+
+| AC | page | base px (1x / 4x) |
+|----|------|-------------------|
+| 1-2 | vw widths in a 388 px parent | 9790 / 156824 |
+| 3 | computed vertical-align of table parts and non-table children | - (base: td3 / tr4 / td4 baseline) |
+| 4-5 | `td{height}` with a collapsed-through bottom margin | 996 / 9952 |
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-008 — viewport lengths resolve against the viewport on the LayoutUnit grid, the UA table vertical-align follows the element tags, and a cell centres its margin-collapsed content.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_declarations.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    HNode, parse_html, build_child_index, extract_css_vw, compute_styles
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_VW: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .r{{height:30px}}</style></head><body><div style=\"width:388px;padding-left:6px\"><div class=r><div style=\"width:50vw;height:20px;background:#00f\"></div></div><div class=r><div style=\"width:33.3vw;height:20px;background:#00f\"></div></div><div class=r><div style=\"width:12.34vw;height:20px;background:#0a0\"></div></div><div class=r><div style=\"width:25vw;height:20px;background:#a00;margin-left:auto\"></div></div><div class=r style=\"width:100px\"><div style=\"width:30.1vw;height:20px;background:#00f\"></div></div><div class=r><div style=\"width:50vw;background:#ddd\">Alpha <span>Bravo</span></div></div></div></body></html>"
+
+val PAGE_VALIGN: text = "<!doctype html><html><head><style>td{{padding:0}}</style></head><body><table><tr id=tr1><span id=sp1>S</span><td id=td1>A</td></tr></table><table id=tb2 style=display:block><tr id=tr2><td id=td2>B</td></tr></table><table><tr id=tr3 style=display:block><td id=td3>C</td></tr></table><table><tbody id=tb4 style=display:block><tr id=tr4><td id=td4><span id=sp4>D</span></td></tr></tbody></table><div id=dt style=display:table><div id=dr style=display:table-row><span id=dsp>x</span><div id=dc style=display:table-cell>y</div></div></div></body></html>"
+
+val PAGE_CELL_MARGIN: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} p{{margin:0}} .r{{height:30px}}</style></head><body><table style=\"border-spacing:0\"><tr><td style=\"height:80px;padding:0;background:#eee\"><div><p style=\"margin:0 0 20px\">Alpha</p></div></td><td style=\"height:80px;padding:0\">Bravo</td></tr></table><table style=\"border-spacing:0\"><tr><td style=\"height:90px;padding:0;background:#eee\"><div style=\"margin-bottom:6px\"><div><p style=\"margin-bottom:30px\">Alpha</p></div></div></td><td style=\"height:90px;padding:0\">Bravo</td></tr></table><table style=\"border-spacing:0\"><tr><td style=\"height:80px;padding:0;background:#eee\"><div style=\"padding-bottom:1px\"><p style=\"margin:0 0 20px\">Alpha</p></div></td></tr></table></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+fn _index_of(nodes: [HNode], id: text) -> i32:
+    var i = 0
+    while i < nodes.len():
+        if nodes[i].id_attr == id:
+            return i as i32
+        i = i + 1
+    -1
+
+fn _valigns(ids: [text]) -> text:
+    val nodes = parse_html(PAGE_VALIGN)
+    val rules = extract_css_vw(PAGE_VALIGN, 400, false)
+    val child_index = build_child_index(nodes)
+    val styles = compute_styles(nodes, rules, child_index, false, true)
+    var out = ""
+    for id in ids:
+        val i = _index_of(nodes, id)
+        out = out + id + "=" + (if i >= 0: styles[i].vertical_align else: "?") + " "
+    out
+
+val BLUE: [i32] = [0, 0, 255]
+val GREEN: [i32] = [0, 170, 0]
+val RED: [i32] = [170, 0, 0]
+val GRAY: [i32] = [221, 221, 221]
+val WHITE: [i32] = [255, 255, 255]
+val INK: [i32] = [0, 0, 0]
+val CELL: [i32] = [238, 238, 238]
+
+describe "A vw width resolves against the viewport on the LayoutUnit grid (Chrome 159)":
+    it "AC-1: 1x, 50vw / 33.3vw / 12.34vw / auto-margin 25vw / 30.1vw in a 100 px parent":
+        _check(PAGE_VW, 600, 200, 1, [[300, 5], [305, 5], [306, 5], [205, 35], [206, 35], [79, 65], [80, 65], [250, 95], [186, 125], [187, 125], [250, 155]], [BLUE, BLUE, WHITE, BLUE, WHITE, GREEN, WHITE, RED, BLUE, WHITE, GRAY])
+
+    it "AC-2: 4x, device 1/64 edges: 33.3vw ends at 823.19, 12.34vw at 320.16 device px":
+        _check(PAGE_VW, 600, 200, 4, [[1223, 20], [1224, 20], [822, 140], [823, 140], [319, 260], [320, 260], [975, 380], [976, 380], [745, 500], [746, 500], [1000, 620]], [BLUE, WHITE, BLUE, WHITE, GREEN, WHITE, WHITE, RED, BLUE, WHITE, GRAY])
+
+describe "The UA table vertical-align keys on the element tags (Chrome 159)":
+    it "AC-3: tr / td inherit through a display:block tr or tbody; other elements stay baseline":
+        expect(_valigns(["sp1", "td1", "tr2", "td2", "tr3", "td3", "tb4", "tr4", "td4", "sp4", "dr", "dsp", "dc"])).to_equal("sp1=baseline td1=middle tr2=middle td2=middle tr3=middle td3=middle tb4=middle tr4=middle td4=middle sp4=baseline dr=baseline dsp=baseline dc=baseline ")
+
+describe "A sized cell centres content with a collapsed-through bottom margin (Chrome 159)":
+    it "AC-4: 1x, `<div><p margin-bottom:20px>` in 80 px; 6 / 30 px nested in 90 px":
+        _check(PAGE_CELL_MARGIN, 600, 300, 1, [[2, 31], [2, 111], [2, 125]], [INK, INK, CELL])
+
+    it "AC-5: 4x, the same lines at device rows 99..148 and 419..468 (half px of odd slack on the nested <p>)":
+        _check(PAGE_CELL_MARGIN, 600, 300, 4, [[6, 125], [52, 148], [6, 445], [52, 468], [6, 500]], [INK, INK, INK, INK, CELL])

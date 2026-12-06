@@ -120,6 +120,9 @@ fn css_cascade_viewport_set(viewport_w: i32, viewport_h: i32):
     _css_cascade_viewport_w = viewport_w
     _css_cascade_viewport_h = viewport_h
 
+fn css_cascade_viewport_w() -> i32:
+    _css_cascade_viewport_w
+
 # Root (`html`) computed font-size for `rem` (CSS Values 4 6.1.1). The
 # cascade sets it once the root is styled; 16px (the initial value) outside
 # a pass and for the root element itself.
@@ -763,9 +766,16 @@ fn _apply_decls_dispatch(
                 st.width_px = if wp > 0: 0 - wp else: 0
                 st.width_milli = -1
             elif width.ends_with("vw"):
-                val wv = parse_int(width)
-                st.width_px = if wv > 0: 0 - wv else: 0
-                st.width_milli = -1
+                # Against the viewport on the LayoutUnit grid; outside a
+                # cascade pass (no viewport) the percent sentinel remains.
+                val vw_milli = _css_vw_width_layout_unit_milli(width.trim().lower())
+                if vw_milli != CSS_LENGTH_NONE:
+                    st.width_px = (vw_milli / 1000) as i32
+                    st.width_milli = (vw_milli % 1000) as i32
+                else:
+                    val wv = parse_int(width)
+                    st.width_px = if wv > 0: 0 - wv else: 0
+                    st.width_milli = -1
             else:
                 st.width_px = _decl_width_length_px(width, st.font_size)
                 st.width_milli = _decl_width_frac_milli(width, st.font_size, st.width_px)
@@ -1980,8 +1990,12 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     var underline_v = st.text_decoration_underline
     var white_space_nowrap_v = st.white_space_nowrap
     var white_space_pre_v = st.white_space_pre
-    # Text is never table-aligned: whitespace in a row keeps the initial value.
-    var vertical_align_v = if tag == "#text": "baseline" else: st.vertical_align
+    # UA default (Chrome html.css): `tr, td, th { vertical-align: inherit }`
+    # keyed on the TAG, not on the parent's display: `inherit_from` carried
+    # the parent's value and only these three keep it (Chrome 159: a `<td>`
+    # under `<tr style=display:block>` is still `middle`). Everything else,
+    # text included, starts at the initial `baseline`.
+    var vertical_align_v = if tag == "tr" or tag == "td" or tag == "th": st.vertical_align else: "baseline"
     var line_height_v = st.line_height_px
     var text_align_v = st.text_align
     if is_non_rendered_tag(tag):
@@ -2232,14 +2246,10 @@ fn _tag_defaults_without_metadata(st: Style, tag: text) -> Style:
     elif tag == "caption":
         display_v = "table-caption"
         text_align_v = "center"
-        # A table hands its children an implicit tbody's `middle`
-        # (`Style.inherit_from`); the caption is not in a row.
-        vertical_align_v = "baseline"
     elif tag == "thead" or tag == "tbody" or tag == "tfoot":
         display_v = "table-row-group"
         # UA default (Chrome html.css): `thead, tbody, tfoot { vertical-align:
-        # middle }`; `tr, td, th { vertical-align: inherit }` keep what
-        # `Style.inherit_from` passed down.
+        # middle }`; `tr, td, th` keep the inherited value (above).
         vertical_align_v = "middle"
     elif tag == "tr":
         display_v = "table-row"
