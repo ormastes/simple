@@ -1,8 +1,11 @@
 use std.common.render_scene.scene.{RenderScene, SceneCommand}
 use std.common.render_scene.paint_types.{DisplayList, PaintOp}
 use std.common.color.types.{Color}
+use std.common.text_bytes.{utf8_bytes_valid}
 
-fn _json_escape(s: text) -> text:
+# Preserve the historical result for invalid raw text handles only.
+# Ordinary valid text uses the byte-run path below.
+fn _json_escape_legacy(s: text) -> text:
     var out = ""
     var i = 0
     while i < s.len():
@@ -21,6 +24,41 @@ fn _json_escape(s: text) -> text:
             out = out + ch
         i = i + 1
     out
+
+# text.len() is a scalar count; slice offsets are bytes. Escape only
+# ASCII delimiters and copy full valid UTF-8 runs, joined once.
+fn _json_escape(s: text) -> text:
+    val bytes: [u8] = s.bytes()
+    if not utf8_bytes_valid(bytes):
+        return _json_escape_legacy(s)
+    val n = bytes.len()
+    var parts: [text] = []
+    var run_start = 0
+    var i = 0
+    while i < n:
+        val b = bytes[i]
+        var esc = ""
+        if b == 92u8:
+            esc = "\\\\"
+        elif b == 34u8:
+            esc = "\\\""
+        elif b == 10u8:
+            esc = "\\n"
+        elif b == 13u8:
+            esc = "\\r"
+        elif b == 9u8:
+            esc = "\\t"
+        if esc != "":
+            if i > run_start:
+                parts.push(s.slice(run_start, i))
+            parts.push(esc)
+            run_start = i + 1
+        i = i + 1
+    if run_start == 0:
+        return s
+    if n > run_start:
+        parts.push(s.slice(run_start, n))
+    parts.join("")
 
 fn _color_json(color: i32) -> text:
     "\"color\":" + color.to_text()
