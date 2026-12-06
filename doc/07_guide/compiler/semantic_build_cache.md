@@ -142,3 +142,11 @@ Cached `FunctionCostSummaryV1` records and `LoopIdiomCandidateV1` safety proofs 
 - **Static and closed target sets:** Known static callees substitute their exact summary; closed finite dispatch sets combine all feasible targets conservatively while retaining assumptions.
 - **Open dispatch, SFFI, and dynamic plugin replacement (`I03`):** Open trait/interface dispatch uses an enforced interface contract or emits an explicit `UnknownTerm`. Unmodeled SFFI/native calls keep cost and effects `Unknown`. Replacing a dynamic plugin or shared module with an ABI-compatible implementation that has a different `implementation_digest` (for example, changing an `O(1)` lookup to an `O(n)` scan) invalidates implementation-specific cost and safety summaries; cost-contract load rejection occurs only when an explicit verified-resource profile is enabled (§12.4).
 - **Bounded versioned metadata and non-poisoning timeouts (`I06`, `I08`):** Library cost registries (`collection_registry_parse` in `src/compiler/35.semantics/perf_facts/registry.spl`) enforce size/depth caps, schema/version checks, and duplicate-key rejection. Malformed or unsupported model versions downgrade cleanly to `Unknown` (`PERF-ANALYSIS-001`) without crashing compilation or silently trusting unverified claims. Budget-exhausted or cancelled `T2`/`T3` runs record `Partial`/`Cancelled` status without permanently poisoning subsequent higher-budget runs, and file-based build caching remains the normal compiler scheduling boundary (§13.3).
+
+### Optional HIR publication
+
+Set `SIMPLE_HIR_CACHE_STORE=required-only` to lower ordinary direct-build cache
+misses without publishing new HIR entries. Existing entries still undergo
+normal validation. Shard and interface consumers still publish required HIR.
+Successful reads can update usage metadata, and archive and MIR writers retain
+their own policies. An unset or unrecognized value permits ordinary publication.
