@@ -1927,6 +1927,11 @@ impl Lowerer {
                 return_ty = first_generic;
             }
         }
+        if return_ty == TypeId::ANY {
+            if let Some(ufcs_ret) = self.ufcs_free_fn_return_type(recv_ty, method, hir_args.len()) {
+                return_ty = ufcs_ret;
+            }
+        }
 
         // Generate generic method call for user-defined methods
         // Uses dynamic dispatch since we don't know the concrete type at compile time
@@ -1977,6 +1982,35 @@ impl Lowerer {
     /// `suffix_guessed_return_types`. The Option->scalar return rule skips
     /// exactly that guess without also skipping a real `A.join() -> text?`
     /// that shares the declared id.
+    pub(in crate::hir::lower) fn ufcs_free_fn_return_type(
+        &self,
+        recv_ty: TypeId,
+        method: &str,
+        arg_count: usize,
+    ) -> Option<TypeId> {
+        if matches!(method, "has" | "len" | "length" | "join") {
+            return None;
+        }
+        if let Some(current) = self.current_function_name.as_deref() {
+            if current == method || current.ends_with(&format!("__{method}")) {
+                return None;
+            }
+        }
+        let Some(Some((min_arity, max_arity, first_param_ty, ret_ty))) =
+            self.local_free_fn_ufcs_sigs.get(method).copied()
+        else {
+            return None;
+        };
+        let total_args = 1 + arg_count;
+        if total_args < min_arity || total_args > max_arity {
+            return None;
+        }
+        if !self.hir_types_compatible(first_param_ty, recv_ty) {
+            return None;
+        }
+        Some(ret_ty)
+    }
+
     pub(in crate::hir::lower) fn method_return_type_marking_guess(&mut self, recv_ty: TypeId, method: &str) -> TypeId {
         let ty = self.lookup_method_return_type(recv_ty, method);
         // A suffix-GUESSED `Result` return is tagged too, so the unknown-method

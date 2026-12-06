@@ -200,7 +200,7 @@ impl Lowerer {
                     Err(e) => Err(e),
                 }
             }
-            Expr::MethodCall { receiver, method, .. } => {
+            Expr::MethodCall { receiver, method, args, .. } => {
                 // Handle SIMD intrinsics: this.index(), this.thread_index(), this.group_index()
                 // and thread_group.barrier(), gpu.* functions
                 let receiver_base = match receiver.as_ref() {
@@ -285,6 +285,9 @@ impl Lowerer {
                 let method_ty = self.method_return_type_marking_guess(recv_ty, method);
                 if method_ty != TypeId::ANY {
                     return Ok(method_ty);
+                }
+                if let Some(ufcs_ret) = self.ufcs_free_fn_return_type(recv_ty, method, args.len()) {
+                    return Ok(ufcs_ret);
                 }
                 // Cannot infer type for other method calls
                 if self.lenient_types {

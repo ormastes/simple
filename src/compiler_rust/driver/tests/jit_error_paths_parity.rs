@@ -1448,3 +1448,31 @@ fn closure_snapshot_free_result_and_nonscalar_keep_value_semantics() {
         assert_success_parity(name, &format!("{prelude}{main}"), expected);
     }
 }
+
+/// Method-syntax (UFCS) calls to a local free function (`r.is_ok()` on `[Memo]?`,
+/// `r.my_check(1)`, forward-declared `r.fwd_count(5)`) inherit the free
+/// function's declared return type instead of `ANY`, so Cranelift JIT boxes
+/// `bool`/`i64` identically to the interpreter (todo 898 b, #14501 p5).
+#[test]
+fn ufcs_free_function_return_type_matches_interpreter() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "ufcs_optional_is_ok_p5.spl",
+            "struct Memo:\n    length: i64\n\nvar KEEP: [Memo]? = nil\n\nfn find(n: i64) -> [Memo]?:\n    if n > 0:\n        return Some([Memo(length: n), Memo(length: n + 1)])\n    nil\n\nfn is_ok(o: [Memo]?) -> bool:\n    KEEP = o\n    true\n\nfn main():\n    val r = find(3)\n    val a = r.is_ok()\n    val k = KEEP.unwrap()\n    print \"a={a} len={k.len()} first={k[0].length}\"\n",
+            "a=true len=2 first=3\n",
+        ),
+        (
+            "ufcs_free_fn_multi_arg_and_forward.spl",
+            "struct Memo:\n    length: i64\n\nfn find(n: i64) -> [Memo]?:\n    if n > 0:\n        return Some([Memo(length: n)])\n    nil\n\nfn my_check(o: [Memo]?, k: i64) -> bool:\n    k > 0\n\nfn main():\n    val r = find(3)\n    val b = r.my_check(1)\n    val c = r.fwd_count(5)\n    print \"b={b} c={c}\"\n\nfn fwd_count(o: [Memo]?, k: i64) -> i64:\n    k + 10\n",
+            "b=true c=15\n",
+        ),
+        (
+            "ufcs_builtin_result_is_ok_still_wins.spl",
+            "fn load(ok: bool) -> Result<i64, text>:\n    if ok:\n        return Ok(7)\n    Err(\"no\")\n\nfn is_ok(x: i64) -> bool:\n    false\n\nfn main():\n    val r = load(true)\n    val e = load(false)\n    print \"r={r.is_ok()} e={e.is_ok()}\"\n",
+            "r=true e=false\n",
+        ),
+    ];
+    for (name, program, expected) in cases {
+        assert_success_parity(name, program, expected);
+    }
+}

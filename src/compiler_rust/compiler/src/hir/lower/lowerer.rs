@@ -211,6 +211,9 @@ pub struct Lowerer {
     pub(super) type_inference_config: TypeInferenceConfig,
     /// Pre-registered method return types: "ClassName.method" -> return TypeId
     pub(super) method_return_types: HashMap<String, TypeId>,
+    /// Local non-generic free-function signatures for UFCS method-syntax fallback:
+    /// fn name -> Some((min_arity, max_arity, first_param_ty, ret_ty)), or None if ambiguous.
+    pub(super) local_free_fn_ufcs_sigs: HashMap<String, Option<(usize, usize, TypeId, TypeId)>>,
     /// Authored free-function return types, before trait aliases erase to Any.
     pub(super) declared_function_returns: HashMap<String, Option<crate::hir::HirTraitDispatch>>,
     pub(super) trait_declared_owners: HashMap<std::path::PathBuf, HashMap<String, crate::hir::HirTraitDispatch>>,
@@ -592,6 +595,7 @@ impl Lowerer {
             deprecation_warnings: DeprecationWarningCollector::new(),
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
+            local_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
@@ -712,6 +716,7 @@ impl Lowerer {
             deprecation_warnings: DeprecationWarningCollector::new(),
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
+            local_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
@@ -855,6 +860,7 @@ impl Lowerer {
             deprecation_warnings: DeprecationWarningCollector::new(),
             type_inference_config: TypeInferenceConfig::default(),
             method_return_types: HashMap::new(),
+            local_free_fn_ufcs_sigs: HashMap::new(),
             declared_function_returns: HashMap::new(),
             trait_declared_owners: HashMap::new(),
             fn_param_defaults: HashMap::new(),
