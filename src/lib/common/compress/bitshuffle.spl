@@ -1,0 +1,170 @@
+# Bitshuffle — Exact Bit-Plane Transpose + LZ4 Composition (Pure Simple)
+#
+# Transposes typed numeric arrays at bit granularity so identical high-order
+# exponent/sign/prefix bits across adjacent elements become contiguous runs,
+# dramatically improving downstream LZ4 / Zstd compression ratios on scientific
+# and columnar datasets.
+
+use std.common.media.core.{CodecError}
+use std.common.compress.types.{CompressionCodec}
+use std.common.compress.utilities.{default_compression_options}
+use std.common.compress.lz4.{lz4_compress_frame, lz4_decompress_frame}
+
+# Magic: "BSHF" (0x42, 0x53, 0x48, 0x46)
+val BSHF_MAGIC_0: u8 = 0x42u8
+val BSHF_MAGIC_1: u8 = 0x53u8
+val BSHF_MAGIC_2: u8 = 0x48u8
+val BSHF_MAGIC_3: u8 = 0x46u8
+
+fn _valid_elem_size(elem_size: i64) -> bool:
+    elem_size == 1 or elem_size == 2 or elem_size == 4 or elem_size == 8
+
+pub fn bitshuffle_transpose(input: [u8], elem_size: i64) -> Result<[u8], CodecError>:
+    """Bit-transpose `input` consisting of `elem_count = input.len() / elem_size`
+    elements of `elem_size` bytes (1, 2, 4, or 8).
+    Trailing elements beyond a multiple of 8 are copied verbatim at the tail."""
+    if not _valid_elem_size(elem_size):
+        return Err(CodecError.InvalidHeader("bitshuffle elem_size must be 1, 2, 4, or 8; got {elem_size}"))
+    val total_bytes = input.len()
+    if total_bytes % elem_size != 0:
+        return Err(CodecError.InvalidHeader("bitshuffle input length {total_bytes} not a multiple of elem_size {elem_size}"))
+    if total_bytes == 0:
+        return Ok([])
+
+    val elem_count = total_bytes / elem_size
+    val aligned_elems = (elem_count / 8) * 8
+    val bits_per_elem = elem_size * 8
+    val bytes_per_plane = aligned_elems / 8
+    var out: [u8] = [0u8; total_bytes]
+
+    # Bit-transpose full groups of 8 elements
+    var g: i64 = 0
+    while g < bytes_per_plane:
+        val elem_base = g * 8
+        var bit_idx: i64 = 0
+        while bit_idx < bits_per_elem:
+            val byte_in_elem = bit_idx / 8
+            val bit_in_byte = bit_idx % 8
+            var packed: i64 = 0
+            var k: i64 = 0
+            while k < 8:
+                val src_pos = (elem_base + k) * elem_size + byte_in_elem
+                val b = ((input[src_pos] as i64) >> bit_in_byte) & 1
+                packed = packed | (b << k)
+                k = k + 1
+            out[bit_idx * bytes_per_plane + g] = packed as u8
+            bit_idx = bit_idx + 1
+        g = g + 1
+
+    # Copy unaligned tail elements verbatim
+    val tail_start = aligned_elems * elem_size
+    var t = tail_start
+    while t < total_bytes:
+        out[t] = input[t]
+        t = t + 1
+
+    Ok(out)
+
+pub fn bitshuffle_untranspose(input: [u8], elem_size: i64) -> Result<[u8], CodecError>:
+    """Inverse bit-plane transpose restoring exact original byte layout."""
+    if not _valid_elem_size(elem_size):
+        return Err(CodecError.InvalidHeader("bitshuffle elem_size must be 1, 2, 4, or 8; got {elem_size}"))
+    val total_bytes = input.len()
+    if total_bytes % elem_size != 0:
+        return Err(CodecError.InvalidHeader("bitshuffle input length {total_bytes} not a multiple of elem_size {elem_size}"))
+    if total_bytes == 0:
+        return Ok([])
+
+    val elem_count = total_bytes / elem_size
+    val aligned_elems = (elem_count / 8) * 8
+    val bits_per_elem = elem_size * 8
+    val bytes_per_plane = aligned_elems / 8
+    var out: [u8] = [0u8; total_bytes]
+
+    var g: i64 = 0
+    while g < bytes_per_plane:
+        val elem_base = g * 8
+        var bit_idx: i64 = 0
+        while bit_idx < bits_per_elem:
+            val byte_in_elem = bit_idx / 8
+            val bit_in_byte = bit_idx % 8
+            val packed: i64 = input[bit_idx * bytes_per_plane + g] as i64
+            var k: i64 = 0
+            while k < 8:
+                val b = (packed >> k) & 1
+                if b != 0:
+                    val dst_pos = (elem_base + k) * elem_size + byte_in_elem
+                    out[dst_pos] = ((out[dst_pos] as i64) | (1 << bit_in_byte)) as u8
+                k = k + 1
+            bit_idx = bit_idx + 1
+        g = g + 1
+
+    val tail_start = aligned_elems * elem_size
+    var t = tail_start
+    while t < total_bytes:
+        out[t] = input[t]
+        t = t + 1
+
+    Ok(out)
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u32_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8) |
+        ((buf[off + 2] as i64) << 16) | ((buf[off + 3] as i64) << 24)
+
+pub fn bitshuffle_lz4_compress(input: [u8], elem_size: i64) -> Result<[u8], CodecError>:
+    """Bit-transpose `input` and compress with standard LZ4 frame.
+    Header: 'BSHF' (4B) + version=1 (1B) + elem_size (1B) + reserved (2B) + orig_len (4B LE)."""
+    val shuffled_r = bitshuffle_transpose(input, elem_size)
+    if val Err(e) = shuffled_r:
+        return Err(e)
+    val shuffled = shuffled_r.unwrap()
+    val compressed = lz4_compress_frame(shuffled, default_compression_options(CompressionCodec.lz4))
+
+    var out: [u8] = [
+        BSHF_MAGIC_0, BSHF_MAGIC_1, BSHF_MAGIC_2, BSHF_MAGIC_3,
+        1u8, elem_size as u8, 0u8, 0u8
+    ]
+    out = _push_u32_le(out, input.len())
+    var i: i64 = 0
+    while i < compressed.len():
+        out.push(compressed[i])
+        i = i + 1
+    Ok(out)
+
+pub fn bitshuffle_lz4_decompress(data: [u8], max_output_bytes: i64) -> Result<[u8], CodecError>:
+    """Decompress a bitshuffle+LZ4 stream with upfront budget validation."""
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("bitshuffle header truncated (need >= 12 bytes)"))
+    if data[0] != BSHF_MAGIC_0 or data[1] != BSHF_MAGIC_1 or data[2] != BSHF_MAGIC_2 or data[3] != BSHF_MAGIC_3:
+        return Err(CodecError.InvalidHeader("bitshuffle invalid magic"))
+    if data[4] != 1u8:
+        return Err(CodecError.UnsupportedFormat("bitshuffle unsupported version {data[4]}"))
+    val elem_size = data[5] as i64
+    if not _valid_elem_size(elem_size):
+        return Err(CodecError.InvalidHeader("bitshuffle invalid elem_size {elem_size}"))
+    val orig_len = _read_u32_le(data, 8)
+    if orig_len < 0 or orig_len > max_output_bytes:
+        return Err(CodecError.ResourceLimitExceeded("bitshuffle declared length {orig_len} exceeds limit {max_output_bytes}"))
+    if orig_len % elem_size != 0:
+        return Err(CodecError.InvalidHeader("bitshuffle orig_len {orig_len} not multiple of elem_size {elem_size}"))
+
+    var payload: [u8] = []
+    var i: i64 = 12
+    while i < data.len():
+        payload.push(data[i])
+        i = i + 1
+    val lz4_r = lz4_decompress_frame(payload)
+    if val Err(e) = lz4_r:
+        return Err(CodecError.CorruptData("bitshuffle lz4 decode failed: {e.message()}"))
+    val shuffled = lz4_r.unwrap()
+    if shuffled.len() != orig_len:
+        return Err(CodecError.CorruptData("bitshuffle decoded length {shuffled.len()} != header {orig_len}"))
+    bitshuffle_untranspose(shuffled, elem_size)

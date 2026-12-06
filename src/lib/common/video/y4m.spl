@@ -1,0 +1,293 @@
+# Y4M (YUV4MPEG2) Video Stream Encoder & Decoder — Pure Simple
+#
+# Normative YUV4MPEG2 header + per-frame `FRAME\n` container supporting
+# C420 / C420jpeg / C420mpeg2 / C422 / C444 planar YUV streams, rational
+# frame rate timebases, and upfront ResourceBudget validation (max_pixels &
+# max_frames).
+
+use std.common.media.core.{CodecError, RationalTimebase, ResourceBudget}
+use std.common.media.pixel.{PixelFormat, ColorMatrix, ColorRange, VideoFrame, chroma_dimensions}
+
+pub struct Y4mStream:
+    width: i64
+    height: i64
+    fps_num: i64
+    fps_den: i64
+    format: PixelFormat
+    frames: [VideoFrame]
+
+fn _append_ascii_bytes(buf: [u8], s: text) -> [u8]:
+    var out = buf
+    val b = s.bytes()
+    var i: i64 = 0
+    while i < b.len():
+        out.push(b[i])
+        i = i + 1
+    out
+
+fn _append_int(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    if value == 0:
+        out.push(48u8)
+        return out
+    var v = value
+    if v < 0:
+        out.push(45u8)
+        v = -v
+    var digits: [u8] = []
+    while v > 0:
+        digits.push((48 + (v % 10)) as u8)
+        v = v / 10
+    var i = digits.len() - 1
+    while i >= 0:
+        out.push(digits[i])
+        i = i - 1
+    out
+
+fn _parse_int_slice(data: [u8], start: i64, end_excl: i64) -> Result<i64, CodecError>:
+    if start >= end_excl:
+        return Err(CodecError.InvalidHeader("y4m: empty integer field"))
+    var v: i64 = 0
+    var i = start
+    while i < end_excl:
+        val c = data[i] as i64
+        if c < 48 or c > 57:
+            return Err(CodecError.InvalidHeader("y4m: invalid digit in header"))
+        v = v * 10 + (c - 48)
+        i = i + 1
+    Ok(v)
+
+fn _slice_equals(data: [u8], start: i64, end_excl: i64, literal: text) -> bool:
+    val b = literal.bytes()
+    if end_excl - start != b.len():
+        return false
+    var i: i64 = 0
+    while i < b.len():
+        if data[start + i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+pub fn y4m_signature_valid(data: [u8]) -> bool:
+    data.len() >= 10 and _slice_equals(data, 0, 10, "YUV4MPEG2 ")
+
+pub fn encode_y4m(stream: Y4mStream) -> Result<[u8], CodecError>:
+    """Encode a Y4mStream into YUV4MPEG2 bytes."""
+    if stream.width <= 0 or stream.height <= 0:
+        return Err(CodecError.InvalidHeader("y4m: invalid dimensions {stream.width}x{stream.height}"))
+    if stream.fps_num <= 0 or stream.fps_den <= 0:
+        return Err(CodecError.InvalidHeader("y4m: invalid frame rate {stream.fps_num}:{stream.fps_den}"))
+    val chroma_tag = match stream.format:
+        case PixelFormat.Yuv420p: "C420"
+        case PixelFormat.Yuv422p: "C422"
+        case PixelFormat.Yuv444p: "C444"
+        case _:
+            return Err(CodecError.UnsupportedFormat("y4m: format must be Yuv420p, Yuv422p, or Yuv444p"))
+
+    val (cw, ch) = chroma_dimensions(stream.width, stream.height, stream.format)
+    var out: [u8] = []
+    out = _append_ascii_bytes(out, "YUV4MPEG2 W")
+    out = _append_int(out, stream.width)
+    out = _append_ascii_bytes(out, " H")
+    out = _append_int(out, stream.height)
+    out = _append_ascii_bytes(out, " F")
+    out = _append_int(out, stream.fps_num)
+    out.push(58u8)  # ':'
+    out = _append_int(out, stream.fps_den)
+    out = _append_ascii_bytes(out, " Ip A0:0 ")
+    out = _append_ascii_bytes(out, chroma_tag)
+    out.push(10u8)  # '\n'
+
+    var f: i64 = 0
+    while f < stream.frames.len():
+        val fr = stream.frames[f]
+        if fr.width != stream.width or fr.height != stream.height:
+            return Err(CodecError.InvalidHeader("y4m: frame {f} dimensions mismatch"))
+        if fr.y_stride < stream.width or fr.uv_stride < cw:
+            return Err(CodecError.InvalidHeader("y4m: frame {f} stride smaller than width"))
+        if fr.y_plane.len() < fr.y_stride * (stream.height - 1) + stream.width:
+            return Err(CodecError.TruncatedInput("y4m: frame {f} Y plane truncated"))
+        if fr.u_plane.len() < fr.uv_stride * (ch - 1) + cw or fr.v_plane.len() < fr.uv_stride * (ch - 1) + cw:
+            return Err(CodecError.TruncatedInput("y4m: frame {f} UV plane truncated"))
+
+        out = _append_ascii_bytes(out, "FRAME\n")
+        # Write Y plane row-by-row (strips any extra stride padding)
+        var y: i64 = 0
+        while y < stream.height:
+            val row_off = y * fr.y_stride
+            var x: i64 = 0
+            while x < stream.width:
+                out.push(fr.y_plane[row_off + x])
+                x = x + 1
+            y = y + 1
+        # Write U plane
+        var cy: i64 = 0
+        while cy < ch:
+            val row_off = cy * fr.uv_stride
+            var cx: i64 = 0
+            while cx < cw:
+                out.push(fr.u_plane[row_off + cx])
+                cx = cx + 1
+            cy = cy + 1
+        # Write V plane
+        cy = 0
+        while cy < ch:
+            val row_off = cy * fr.uv_stride
+            var cx: i64 = 0
+            while cx < cw:
+                out.push(fr.v_plane[row_off + cx])
+                cx = cx + 1
+            cy = cy + 1
+        f = f + 1
+
+    Ok(out)
+
+pub fn decode_y4m_bounded(data: [u8], budget: ResourceBudget) -> Result<Y4mStream, CodecError>:
+    """Decode a YUV4MPEG2 byte stream under explicit ResourceBudget limits."""
+    val in_ok = budget.check_input_bytes(data.len())
+    if val Err(e) = in_ok:
+        return Err(e)
+    if not y4m_signature_valid(data):
+        return Err(CodecError.InvalidHeader("y4m: missing YUV4MPEG2 signature"))
+
+    # Locate end of header line ('\n')
+    var header_end: i64 = -1
+    var i: i64 = 0
+    while i < data.len():
+        if data[i] == 10u8:
+            header_end = i
+            break
+        i = i + 1
+    if header_end < 0:
+        return Err(CodecError.TruncatedInput("y4m: unterminated header line"))
+
+    var width: i64 = 0
+    var height: i64 = 0
+    var fps_num: i64 = 30
+    var fps_den: i64 = 1
+    var format = PixelFormat.Yuv420p
+
+    # Parse space-separated header tags after "YUV4MPEG2 "
+    var pos: i64 = 10
+    while pos < header_end:
+        while pos < header_end and data[pos] == 32u8:
+            pos = pos + 1
+        if pos >= header_end:
+            break
+        var tok_end = pos
+        while tok_end < header_end and data[tok_end] != 32u8:
+            tok_end = tok_end + 1
+        val tag = data[pos]
+        if tag == 87u8:  # 'W'
+            val w_r = _parse_int_slice(data, pos + 1, tok_end)
+            if val Err(e) = w_r: return Err(e)
+            width = w_r.unwrap()
+        elif tag == 72u8:  # 'H'
+            val h_r = _parse_int_slice(data, pos + 1, tok_end)
+            if val Err(e) = h_r: return Err(e)
+            height = h_r.unwrap()
+        elif tag == 70u8:  # 'F' num:den
+            var colon: i64 = -1
+            var k = pos + 1
+            while k < tok_end:
+                if data[k] == 58u8:
+                    colon = k
+                    break
+                k = k + 1
+            if colon < 0:
+                return Err(CodecError.InvalidHeader("y4m: invalid F tag (expected num:den)"))
+            val fn_r = _parse_int_slice(data, pos + 1, colon)
+            val fd_r = _parse_int_slice(data, colon + 1, tok_end)
+            if val Err(e) = fn_r: return Err(e)
+            if val Err(e) = fd_r: return Err(e)
+            fps_num = fn_r.unwrap()
+            fps_den = fd_r.unwrap()
+        elif tag == 67u8:  # 'C' colorspace
+            if _slice_equals(data, pos, tok_end, "C420") or _slice_equals(data, pos, tok_end, "C420jpeg") or _slice_equals(data, pos, tok_end, "C420mpeg2"):
+                format = PixelFormat.Yuv420p
+            elif _slice_equals(data, pos, tok_end, "C422"):
+                format = PixelFormat.Yuv422p
+            elif _slice_equals(data, pos, tok_end, "C444"):
+                format = PixelFormat.Yuv444p
+            else:
+                return Err(CodecError.UnsupportedFormat("y4m: unsupported chroma subsampling tag"))
+        pos = tok_end
+
+    val dim_ok = budget.check_dimensions(width, height)
+    if val Err(e) = dim_ok:
+        return Err(e)
+    val tb_r = RationalTimebase.new(fps_den, fps_num)
+    if val Err(e) = tb_r:
+        return Err(e)
+    val timebase = tb_r.unwrap()
+
+    val (cw, ch) = chroma_dimensions(width, height, format)
+    val y_bytes = width * height
+    val uv_bytes = cw * ch
+    val frame_bytes = y_bytes + uv_bytes * 2
+
+    var frames: [VideoFrame] = []
+    pos = header_end + 1
+    var frame_idx: i64 = 0
+    while pos < data.len():
+        if frame_idx >= budget.max_frames:
+            return Err(CodecError.ResourceLimitExceeded("y4m: frame count exceeds budget {budget.max_frames}"))
+        if pos + 5 > data.len() or not _slice_equals(data, pos, pos + 5, "FRAME"):
+            return Err(CodecError.CorruptData("y4m: expected FRAME marker at byte {pos}"))
+        var line_end: i64 = -1
+        var k = pos + 5
+        while k < data.len():
+            if data[k] == 10u8:
+                line_end = k
+                break
+            k = k + 1
+        if line_end < 0:
+            return Err(CodecError.TruncatedInput("y4m: unterminated FRAME header"))
+        pos = line_end + 1
+        if pos + frame_bytes > data.len():
+            return Err(CodecError.TruncatedInput("y4m: frame {frame_idx} payload truncated"))
+
+        var yp: [u8] = [0u8; y_bytes]
+        var up: [u8] = [0u8; uv_bytes]
+        var vp: [u8] = [0u8; uv_bytes]
+        var j: i64 = 0
+        while j < y_bytes:
+            yp[j] = data[pos + j]
+            j = j + 1
+        pos = pos + y_bytes
+        j = 0
+        while j < uv_bytes:
+            up[j] = data[pos + j]
+            j = j + 1
+        pos = pos + uv_bytes
+        j = 0
+        while j < uv_bytes:
+            vp[j] = data[pos + j]
+            j = j + 1
+        pos = pos + uv_bytes
+
+        frames.push(VideoFrame(
+            width: width,
+            height: height,
+            format: format,
+            matrix: ColorMatrix.BT709,
+            range: ColorRange.Limited,
+            y_stride: width,
+            uv_stride: cw,
+            y_plane: yp,
+            u_plane: up,
+            v_plane: vp,
+            pts: frame_idx,
+            dts: frame_idx,
+            timebase: timebase
+        ))
+        frame_idx = frame_idx + 1
+
+    Ok(Y4mStream(
+        width: width,
+        height: height,
+        fps_num: fps_num,
+        fps_den: fps_den,
+        format: format,
+        frames: frames
+    ))

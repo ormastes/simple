@@ -1,0 +1,229 @@
+# AIFF (Audio Interchange File Format) Encoder & Decoder — Pure Simple
+#
+# Normative EA IFF-85 / AIFF big-endian container:
+#   FORM <size> AIFF
+#     COMM <18>: numChannels (u16 BE), numSampleFrames (u32 BE),
+#                sampleSize (u16 BE: 16 or 24), sampleRate (80-bit IEEE 754 extended)
+#     SSND <8 + data>: offset (u32 BE), blockSize (u32 BE), big-endian signed PCM
+#
+# Chunk-walks unknown chunks safely and enforces caller-supplied sample budget.
+
+pub struct AiffAudio:
+    samples: [i32]          # interleaved signed 16-bit or 24-bit integer samples
+    sample_rate: i64
+    channels: i64
+    bits_per_sample: i64
+
+fn _push_u16_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _read_u16_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 8) | (data[off + 1] as i64)
+
+fn _read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) | ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) | (data[off + 3] as i64)
+
+pub fn encode_ieee80_sample_rate(rate: i64) -> [u8]:
+    """Encode a positive integer sample rate into 10-byte IEEE 754 80-bit extended."""
+    if rate <= 0:
+        return [0u8; 10]
+    var r = rate
+    var exp: i64 = 16383 + 63
+    # Normalize so bit 62 of mantissa (unsigned bit 63) is set; we track 32-bit rate shifted left
+    # Find highest set bit k of r (0..30)
+    var k: i64 = 0
+    var tmp = r
+    while tmp > 1:
+        tmp = tmp >> 1
+        k = k + 1
+    exp = 16383 + k
+    # Place highest bit at bit 31 of hi32
+    val hi32 = (r << (31 - k)) & 0xFFFFFFFF
+    var out: [u8] = [0u8; 10]
+    out[0] = ((exp >> 8) & 0x7F) as u8
+    out[1] = (exp & 0xFF) as u8
+    out[2] = ((hi32 >> 24) & 0xFF) as u8
+    out[3] = ((hi32 >> 16) & 0xFF) as u8
+    out[4] = ((hi32 >> 8) & 0xFF) as u8
+    out[5] = (hi32 & 0xFF) as u8
+    out
+
+pub fn decode_ieee80_sample_rate(data: [u8], off: i64) -> i64:
+    """Decode 10-byte IEEE 754 80-bit extended sample rate into integer Hz."""
+    val exp = (((data[off] as i64) & 0x7F) << 8) | (data[off + 1] as i64)
+    val hi32 = _read_u32_be(data, off + 2)
+    if exp == 0 and hi32 == 0:
+        return 0
+    val shift = exp - 16383
+    if shift < 0 or shift > 30:
+        return 0
+    hi32 >> (31 - shift)
+
+pub fn encode_aiff_pcm(samples: [i32], sample_rate: i64, channels: i64, bits_per_sample: i64) -> Result<[u8], text>:
+    """Encode interleaved signed 16-bit or 24-bit integer PCM into AIFF bytes."""
+    if channels <= 0 or channels > 8:
+        return Err("aiff: invalid channels {channels}")
+    if sample_rate <= 0:
+        return Err("aiff: invalid sample_rate {sample_rate}")
+    if bits_per_sample != 16 and bits_per_sample != 24:
+        return Err("aiff: unsupported bits_per_sample {bits_per_sample} (supported: 16, 24)")
+    if samples.len() % channels != 0:
+        return Err("aiff: sample count {samples.len()} not a multiple of channels {channels}")
+
+    val num_frames = samples.len() / channels
+    val bytes_per_sample = bits_per_sample / 8
+    val pcm_bytes = samples.len() * bytes_per_sample
+    val ssnd_size = 8 + pcm_bytes
+    val ssnd_padded = ssnd_size + (ssnd_size % 2)
+    val form_size = 4 + (8 + 18) + (8 + ssnd_padded)
+
+    var out: [u8] = [70u8, 79u8, 82u8, 77u8]  # "FORM"
+    out = _push_u32_be(out, form_size)
+    out.push(65u8)  # 'A'
+    out.push(73u8)  # 'I'
+    out.push(70u8)  # 'F'
+    out.push(70u8)  # 'F'
+
+    # COMM chunk (18 bytes)
+    out.push(67u8)  # 'C'
+    out.push(79u8)  # 'O'
+    out.push(77u8)  # 'M'
+    out.push(77u8)  # 'M'
+    out = _push_u32_be(out, 18)
+    out = _push_u16_be(out, channels)
+    out = _push_u32_be(out, num_frames)
+    out = _push_u16_be(out, bits_per_sample)
+    val sr80 = encode_ieee80_sample_rate(sample_rate)
+    var k: i64 = 0
+    while k < 10:
+        out.push(sr80[k])
+        k = k + 1
+
+    # SSND chunk
+    out.push(83u8)  # 'S'
+    out.push(83u8)  # 'S'
+    out.push(78u8)  # 'N'
+    out.push(68u8)  # 'D'
+    out = _push_u32_be(out, ssnd_size)
+    out = _push_u32_be(out, 0)  # offset
+    out = _push_u32_be(out, 0)  # blockSize
+
+    var i: i64 = 0
+    while i < samples.len():
+        val s = samples[i] as i64
+        if bits_per_sample == 16:
+            out.push(((s >> 8) & 0xFF) as u8)
+            out.push((s & 0xFF) as u8)
+        else:
+            out.push(((s >> 16) & 0xFF) as u8)
+            out.push(((s >> 8) & 0xFF) as u8)
+            out.push((s & 0xFF) as u8)
+        i = i + 1
+
+    if ssnd_size % 2 == 1:
+        out.push(0u8)
+
+    Ok(out)
+
+pub fn decode_aiff_pcm_bounded(data: [u8], max_samples: i64) -> Result<AiffAudio, text>:
+    """Decode an AIFF file into signed integer samples within `max_samples`."""
+    if data.len() < 12:
+        return Err("aiff: truncated header")
+    if not (data[0] == 70u8 and data[1] == 79u8 and data[2] == 82u8 and data[3] == 77u8):
+        return Err("aiff: missing FORM magic")
+    if not (data[8] == 65u8 and data[9] == 73u8 and data[10] == 70u8 and data[11] == 70u8):
+        return Err("aiff: missing AIFF form type")
+
+    var pos: i64 = 12
+    var comm_seen = false
+    var ssnd_seen = false
+    var channels: i64 = 0
+    var num_frames: i64 = 0
+    var bits_per_sample: i64 = 0
+    var sample_rate: i64 = 0
+    var pcm_start: i64 = 0
+    var pcm_len: i64 = 0
+
+    while pos + 8 <= data.len():
+        val c0 = data[pos]
+        val c1 = data[pos + 1]
+        val c2 = data[pos + 2]
+        val c3 = data[pos + 3]
+        val csize = _read_u32_be(data, pos + 4)
+        val body = pos + 8
+        if csize < 0 or body + csize > data.len():
+            return Err("aiff: chunk at {pos} overruns buffer")
+
+        if c0 == 67u8 and c1 == 79u8 and c2 == 77u8 and c3 == 77u8:
+            if csize < 18:
+                return Err("aiff: COMM chunk too small")
+            channels = _read_u16_be(data, body)
+            num_frames = _read_u32_be(data, body + 2)
+            bits_per_sample = _read_u16_be(data, body + 6)
+            sample_rate = decode_ieee80_sample_rate(data, body + 8)
+            comm_seen = true
+        elif c0 == 83u8 and c1 == 83u8 and c2 == 78u8 and c3 == 68u8:
+            if csize < 8:
+                return Err("aiff: SSND chunk too small")
+            val ssnd_offset = _read_u32_be(data, body)
+            if ssnd_offset < 0 or 8 + ssnd_offset > csize:
+                return Err("aiff: invalid SSND offset")
+            pcm_start = body + 8 + ssnd_offset
+            pcm_len = csize - 8 - ssnd_offset
+            ssnd_seen = true
+
+        var adv = csize
+        if adv % 2 == 1:
+            adv = adv + 1
+        pos = body + adv
+
+    if not comm_seen:
+        return Err("aiff: missing COMM chunk")
+    if not ssnd_seen:
+        return Err("aiff: missing SSND chunk")
+    if channels <= 0 or sample_rate <= 0:
+        return Err("aiff: invalid channels/sample_rate")
+    if bits_per_sample != 16 and bits_per_sample != 24:
+        return Err("aiff: unsupported bits_per_sample {bits_per_sample}")
+
+    val total_samples = num_frames * channels
+    if total_samples < 0 or total_samples > max_samples:
+        return Err("aiff: sample count {total_samples} exceeds budget {max_samples}")
+    val bps = bits_per_sample / 8
+    if total_samples * bps > pcm_len:
+        return Err("aiff: SSND payload truncated")
+
+    var samples: [i32] = [0i32; total_samples]
+    var i: i64 = 0
+    while i < total_samples:
+        val off = pcm_start + i * bps
+        if bps == 2:
+            var v = ((data[off] as i64) << 8) | (data[off + 1] as i64)
+            if v >= 32768:
+                v = v - 65536
+            samples[i] = v as i32
+        else:
+            var v = ((data[off] as i64) << 16) | ((data[off + 1] as i64) << 8) | (data[off + 2] as i64)
+            if v >= 8388608:
+                v = v - 16777216
+            samples[i] = v as i32
+        i = i + 1
+
+    Ok(AiffAudio(
+        samples: samples,
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: bits_per_sample
+    ))

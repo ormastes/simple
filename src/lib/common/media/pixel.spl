@@ -1,0 +1,271 @@
+# Media Pixel Planes & Color Conversion — Pure Simple
+#
+# Typed planar/packed pixel layouts, explicit row strides, PTS/DTS timestamps,
+# rational timebases, and BT.601 / BT.709 / BT.2020 YUV <-> ARGB conversion
+# aligned with `skia/feature/color_management/yuv_convert.spl`.
+
+use std.common.media.core.{CodecError, RationalTimebase, ResourceBudget}
+
+pub enum PixelFormat:
+    Argb8888
+    Rgb888
+    Yuv420p
+    Yuv422p
+    Yuv444p
+    Gray8
+
+pub enum ColorMatrix:
+    BT601
+    BT709
+    BT2020
+
+pub enum ColorRange:
+    Limited
+    Full
+
+pub struct VideoFrame:
+    width: i64
+    height: i64
+    format: PixelFormat
+    matrix: ColorMatrix
+    range: ColorRange
+    y_stride: i64
+    uv_stride: i64
+    y_plane: [u8]
+    u_plane: [u8]
+    v_plane: [u8]
+    pts: i64
+    dts: i64
+    timebase: RationalTimebase
+
+fn _clamp_u8(v: i64) -> u8:
+    if v < 0: 0u8
+    elif v > 255: 255u8
+    else: v as u8
+
+fn _round_f64(v: f64) -> i64:
+    if v >= 0.0: (v + 0.5) as i64 else: (v - 0.5) as i64
+
+pub fn chroma_dimensions(width: i64, height: i64, format: PixelFormat) -> (i64, i64):
+    match format:
+        case PixelFormat.Yuv420p: ((width + 1) / 2, (height + 1) / 2)
+        case PixelFormat.Yuv422p: ((width + 1) / 2, height)
+        case PixelFormat.Yuv444p: (width, height)
+        case _: (0, 0)
+
+pub fn rgb_pixel_to_yuv_u8(r: i64, g: i64, b: i64, matrix: ColorMatrix, range: ColorRange) -> (u8, u8, u8):
+    """Convert one 8-bit RGB triple into 8-bit Y, U, V."""
+    val rf = (r as f64) / 255.0
+    val gf = (g as f64) / 255.0
+    val bf = (b as f64) / 255.0
+
+    var kr = 0.299
+    var kb = 0.114
+    match matrix:
+        case ColorMatrix.BT601:
+            kr = 0.299
+            kb = 0.114
+        case ColorMatrix.BT709:
+            kr = 0.2126
+            kb = 0.0722
+        case ColorMatrix.BT2020:
+            kr = 0.2627
+            kb = 0.0593
+    val kg = 1.0 - kr - kb
+
+    val yf = kr * rf + kg * gf + kb * bf
+    val uf = (bf - yf) / (2.0 * (1.0 - kb))
+    val vf = (rf - yf) / (2.0 * (1.0 - kr))
+
+    match range:
+        case ColorRange.Limited:
+            val y = _clamp_u8(_round_f64(16.0 + 219.0 * yf))
+            val u = _clamp_u8(_round_f64(128.0 + 224.0 * uf))
+            val v = _clamp_u8(_round_f64(128.0 + 224.0 * vf))
+            (y, u, v)
+        case ColorRange.Full:
+            val y = _clamp_u8(_round_f64(255.0 * yf))
+            val u = _clamp_u8(_round_f64(128.0 + 255.0 * uf))
+            val v = _clamp_u8(_round_f64(128.0 + 255.0 * vf))
+            (y, u, v)
+
+pub fn yuv_u8_to_argb_pixel(y: u8, u: u8, v: u8, matrix: ColorMatrix, range: ColorRange) -> u32:
+    """Convert one 8-bit Y, U, V triple into 0xFFRRGGBB."""
+    var yn = 0.0
+    var un = 0.0
+    var vn = 0.0
+    match range:
+        case ColorRange.Limited:
+            yn = ((y as f64) - 16.0) / 219.0
+            un = ((u as f64) - 128.0) / 224.0
+            vn = ((v as f64) - 128.0) / 224.0
+        case ColorRange.Full:
+            yn = (y as f64) / 255.0
+            un = ((u as f64) - 128.0) / 255.0
+            vn = ((v as f64) - 128.0) / 255.0
+
+    var rf = 0.0
+    var gf = 0.0
+    var bf = 0.0
+    match matrix:
+        case ColorMatrix.BT601:
+            rf = yn + 1.402 * vn
+            gf = yn - 0.344136 * un - 0.714136 * vn
+            bf = yn + 1.772 * un
+        case ColorMatrix.BT709:
+            rf = yn + 1.5748 * vn
+            gf = yn - 0.187324 * un - 0.468124 * vn
+            bf = yn + 1.8556 * un
+        case ColorMatrix.BT2020:
+            rf = yn + 1.4746 * vn
+            gf = yn - 0.164553 * un - 0.571353 * vn
+            bf = yn + 1.8814 * un
+
+    val r = _clamp_u8(_round_f64(rf * 255.0)) as i64
+    val g = _clamp_u8(_round_f64(gf * 255.0)) as i64
+    val b = _clamp_u8(_round_f64(bf * 255.0)) as i64
+    (0xFF000000 | (r << 16) | (g << 8) | b) as u32
+
+pub fn argb_to_yuv444p(
+    pixels: [u32],
+    width: i64,
+    height: i64,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    pts: i64,
+    timebase: RationalTimebase
+) -> Result<VideoFrame, CodecError>:
+    """Convert row-major ARGB pixels to planar YUV 4:4:4."""
+    if width <= 0 or height <= 0 or pixels.len() != width * height:
+        return Err(CodecError.InvalidHeader("argb_to_yuv444p dimension/length mismatch"))
+    val n = width * height
+    var yp: [u8] = [0u8; n]
+    var up: [u8] = [0u8; n]
+    var vp: [u8] = [0u8; n]
+    var i: i64 = 0
+    while i < n:
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        val r = (px >> 16) & 0xFF
+        val g = (px >> 8) & 0xFF
+        val b = px & 0xFF
+        val (yv, uv, vv) = rgb_pixel_to_yuv_u8(r, g, b, matrix, range)
+        yp[i] = yv
+        up[i] = uv
+        vp[i] = vv
+        i = i + 1
+    Ok(VideoFrame(
+        width: width,
+        height: height,
+        format: PixelFormat.Yuv444p,
+        matrix: matrix,
+        range: range,
+        y_stride: width,
+        uv_stride: width,
+        y_plane: yp,
+        u_plane: up,
+        v_plane: vp,
+        pts: pts,
+        dts: pts,
+        timebase: timebase
+    ))
+
+pub fn argb_to_yuv420p(
+    pixels: [u32],
+    width: i64,
+    height: i64,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    pts: i64,
+    timebase: RationalTimebase
+) -> Result<VideoFrame, CodecError>:
+    """Convert row-major ARGB pixels to planar YUV 4:2:0 (2x2 box-averaged chroma)."""
+    if width <= 0 or height <= 0 or pixels.len() != width * height:
+        return Err(CodecError.InvalidHeader("argb_to_yuv420p dimension/length mismatch"))
+    val cw = (width + 1) / 2
+    val ch = (height + 1) / 2
+    var yp: [u8] = [0u8; width * height]
+    var up: [u8] = [0u8; cw * ch]
+    var vp: [u8] = [0u8; cw * ch]
+    var u_full: [i64] = [0; width * height]
+    var v_full: [i64] = [0; width * height]
+
+    var i: i64 = 0
+    while i < width * height:
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        val (yv, uv, vv) = rgb_pixel_to_yuv_u8((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF, matrix, range)
+        yp[i] = yv
+        u_full[i] = uv as i64
+        v_full[i] = vv as i64
+        i = i + 1
+
+    var cy: i64 = 0
+    while cy < ch:
+        val y0 = cy * 2
+        val y1 = if y0 + 1 < height: y0 + 1 else: y0
+        var cx: i64 = 0
+        while cx < cw:
+            val x0 = cx * 2
+            val x1 = if x0 + 1 < width: x0 + 1 else: x0
+            val usum = u_full[y0 * width + x0] + u_full[y0 * width + x1] + u_full[y1 * width + x0] + u_full[y1 * width + x1]
+            val vsum = v_full[y0 * width + x0] + v_full[y0 * width + x1] + v_full[y1 * width + x0] + v_full[y1 * width + x1]
+            up[cy * cw + cx] = ((usum + 2) / 4) as u8
+            vp[cy * cw + cx] = ((vsum + 2) / 4) as u8
+            cx = cx + 1
+        cy = cy + 1
+
+    Ok(VideoFrame(
+        width: width,
+        height: height,
+        format: PixelFormat.Yuv420p,
+        matrix: matrix,
+        range: range,
+        y_stride: width,
+        uv_stride: cw,
+        y_plane: yp,
+        u_plane: up,
+        v_plane: vp,
+        pts: pts,
+        dts: pts,
+        timebase: timebase
+    ))
+
+pub fn video_frame_to_argb(frame: VideoFrame, budget: ResourceBudget) -> Result<[u32], CodecError>:
+    """Convert a planar YUV420p/YUV422p/YUV444p VideoFrame (respecting arbitrary row strides) to ARGB."""
+    val pixels_r = budget.check_dimensions(frame.width, frame.height)
+    if val Err(e) = pixels_r:
+        return Err(e)
+    val w = frame.width
+    val h = frame.height
+    val (cw, ch) = chroma_dimensions(w, h, frame.format)
+    if cw <= 0 or ch <= 0:
+        return Err(CodecError.UnsupportedFormat("video_frame_to_argb requires Yuv420p, Yuv422p, or Yuv444p"))
+    if frame.y_stride < w or frame.uv_stride < cw:
+        return Err(CodecError.InvalidHeader("frame stride smaller than plane width"))
+    if frame.y_plane.len() < frame.y_stride * (h - 1) + w:
+        return Err(CodecError.TruncatedInput("Y plane shorter than stride*height"))
+    if frame.u_plane.len() < frame.uv_stride * (ch - 1) + cw or frame.v_plane.len() < frame.uv_stride * (ch - 1) + cw:
+        return Err(CodecError.TruncatedInput("UV plane shorter than stride*chroma_height"))
+
+    val shift_x = match frame.format:
+        case PixelFormat.Yuv444p: 0
+        case _: 1
+    val shift_y = match frame.format:
+        case PixelFormat.Yuv420p: 1
+        case _: 0
+
+    var out: [u32] = [0u32; w * h]
+    var y: i64 = 0
+    while y < h:
+        val cy = y >> shift_y
+        val y_row = y * frame.y_stride
+        val uv_row = cy * frame.uv_stride
+        var x: i64 = 0
+        while x < w:
+            val cx = x >> shift_x
+            val yv = frame.y_plane[y_row + x]
+            val uv = frame.u_plane[uv_row + cx]
+            val vv = frame.v_plane[uv_row + cx]
+            out[y * w + x] = yuv_u8_to_argb_pixel(yv, uv, vv, frame.matrix, frame.range)
+            x = x + 1
+        y = y + 1
+    Ok(out)

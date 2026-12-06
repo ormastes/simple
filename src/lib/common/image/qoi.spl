@@ -1,0 +1,244 @@
+# QOI (Quite OK Image) Encoder & Decoder — Pure Simple
+#
+# Normative specification: https://qoiformat.org/qoi-specification.pdf
+# Supports 3-channel (RGB) and 4-channel (RGBA) images, sRGB (0) and linear (1)
+# colorspace metadata, exact 64-entry running pixel index, QOI_OP_RUN,
+# QOI_OP_INDEX, QOI_OP_DIFF, QOI_OP_LUMA, QOI_OP_RGB, QOI_OP_RGBA, and
+# 8-byte end marker [0,0,0,0,0,0,0,1].
+#
+# Enforces caller-supplied `max_pixels` budget BEFORE allocating pixel buffers.
+
+pub struct QoiImage:
+    width: i32
+    height: i32
+    channels: u8       # 3 = RGB, 4 = RGBA
+    colorspace: u8     # 0 = sRGB with linear alpha, 1 = all channels linear
+    pixels: [u32]      # row-major 0xAARRGGBB
+
+val QOI_OP_INDEX: i64 = 0x00
+val QOI_OP_DIFF: i64 = 0x40
+val QOI_OP_LUMA: i64 = 0x80
+val QOI_OP_RUN: i64 = 0xC0
+val QOI_OP_RGB: i64 = 0xFE
+val QOI_OP_RGBA: i64 = 0xFF
+val QOI_MASK_2: i64 = 0xC0
+
+fn _qoi_hash(r: i64, g: i64, b: i64, a: i64) -> i64:
+    (r * 3 + g * 5 + b * 7 + a * 11) % 64
+
+fn _pack_argb(r: i64, g: i64, b: i64, a: i64) -> u32:
+    (((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)) as u32
+
+fn _push_u32_be(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push(((v >> 24) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push((v & 0xFF) as u8)
+    out
+
+fn _read_u32_be(data: [u8], off: i64) -> i64:
+    ((data[off] as i64) << 24) | ((data[off + 1] as i64) << 16) |
+        ((data[off + 2] as i64) << 8) | (data[off + 3] as i64)
+
+pub fn qoi_signature_valid(bytes: [u8]) -> bool:
+    bytes.len() >= 14 and
+        bytes[0] == 113u8 and bytes[1] == 111u8 and
+        bytes[2] == 105u8 and bytes[3] == 102u8
+
+pub fn encode_qoi_from_argb(pixels: [u32], width: i32, height: i32, channels: u8, colorspace: u8) -> Result<[u8], text>:
+    """Encode row-major ARGB pixels (`0xAARRGGBB`) into a normative QOI stream."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0:
+        return Err("qoi: invalid dimensions {w}x{h}")
+    if channels != 3u8 and channels != 4u8:
+        return Err("qoi: channels must be 3 or 4, got {channels}")
+    if colorspace != 0u8 and colorspace != 1u8:
+        return Err("qoi: colorspace must be 0 or 1, got {colorspace}")
+    val pixel_count = w * h
+    if pixels.len() != pixel_count:
+        return Err("qoi: pixel buffer length {pixels.len()} != {pixel_count}")
+
+    var out: [u8] = [113u8, 111u8, 105u8, 102u8]  # "qoif"
+    out = _push_u32_be(out, w)
+    out = _push_u32_be(out, h)
+    out.push(channels)
+    out.push(colorspace)
+
+    var index: [u32] = [0u32; 64]
+    var pr: i64 = 0
+    var pg: i64 = 0
+    var pb: i64 = 0
+    var pa: i64 = 255
+    var run: i64 = 0
+
+    var i: i64 = 0
+    while i < pixel_count:
+        val px = (pixels[i] as i64) & 0xFFFFFFFF
+        val a = if channels == 3u8: 255 else: (px >> 24) & 0xFF
+        val r = (px >> 16) & 0xFF
+        val g = (px >> 8) & 0xFF
+        val b = px & 0xFF
+
+        if r == pr and g == pg and b == pb and a == pa:
+            run = run + 1
+            if run == 62 or i == pixel_count - 1:
+                out.push((QOI_OP_RUN | (run - 1)) as u8)
+                run = 0
+        else:
+            if run > 0:
+                out.push((QOI_OP_RUN | (run - 1)) as u8)
+                run = 0
+
+            val idx_pos = _qoi_hash(r, g, b, a)
+            val packed = _pack_argb(r, g, b, a)
+            if index[idx_pos] == packed:
+                out.push((QOI_OP_INDEX | idx_pos) as u8)
+            else:
+                index[idx_pos] = packed
+                if a == pa:
+                    # Signed 8-bit wraparound deltas in [-128..127]
+                    var vr = (r - pr) & 0xFF
+                    if vr >= 128: vr = vr - 256
+                    var vg = (g - pg) & 0xFF
+                    if vg >= 128: vg = vg - 256
+                    var vb = (b - pb) & 0xFF
+                    if vb >= 128: vb = vb - 256
+
+                    val vg_r = vr - vg
+                    val vg_b = vb - vg
+
+                    if vr > -3 and vr < 2 and vg > -3 and vg < 2 and vb > -3 and vb < 2:
+                        val op = QOI_OP_DIFF | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)
+                        out.push(op as u8)
+                    elif vg_r > -9 and vg_r < 8 and vg > -33 and vg < 32 and vg_b > -9 and vg_b < 8:
+                        out.push((QOI_OP_LUMA | (vg + 32)) as u8)
+                        out.push((((vg_r + 8) << 4) | (vg_b + 8)) as u8)
+                    else:
+                        out.push(QOI_OP_RGB as u8)
+                        out.push(r as u8)
+                        out.push(g as u8)
+                        out.push(b as u8)
+                else:
+                    out.push(QOI_OP_RGBA as u8)
+                    out.push(r as u8)
+                    out.push(g as u8)
+                    out.push(b as u8)
+                    out.push(a as u8)
+
+            pr = r
+            pg = g
+            pb = b
+            pa = a
+        i = i + 1
+
+    # 8-byte end marker: 7 x 0x00 + 0x01
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(1u8)
+    Ok(out)
+
+pub fn decode_qoi_to_argb_bounded(data: [u8], max_pixels: i64) -> Result<QoiImage, text>:
+    """Decode a QOI byte buffer into row-major ARGB pixels within `max_pixels`."""
+    if data.len() < 22:
+        return Err("qoi: truncated stream (need >= 22 bytes)")
+    if not qoi_signature_valid(data):
+        return Err("qoi: invalid magic (expected 'qoif')")
+    val w = _read_u32_be(data, 4)
+    val h = _read_u32_be(data, 8)
+    val channels = data[12]
+    val colorspace = data[13]
+    if w <= 0 or h <= 0:
+        return Err("qoi: invalid dimensions {w}x{h}")
+    if max_pixels <= 0 or w > max_pixels or h > max_pixels or w > max_pixels / h:
+        return Err("qoi: dimensions {w}x{h} exceed pixel budget {max_pixels}")
+    if channels != 3u8 and channels != 4u8:
+        return Err("qoi: invalid channels {channels}")
+    if colorspace != 0u8 and colorspace != 1u8:
+        return Err("qoi: invalid colorspace {colorspace}")
+
+    val pixel_count = w * h
+    var pixels: [u32] = [0u32; pixel_count]
+    var index: [u32] = [0u32; 64]
+    var r: i64 = 0
+    var g: i64 = 0
+    var b: i64 = 0
+    var a: i64 = 255
+    var run: i64 = 0
+
+    var pos: i64 = 14
+    val chunks_end = data.len() - 8
+    var i: i64 = 0
+    while i < pixel_count:
+        if run > 0:
+            run = run - 1
+        elif pos < chunks_end:
+            val b1 = data[pos] as i64
+            pos = pos + 1
+            if b1 == QOI_OP_RGB:
+                if pos + 3 > chunks_end:
+                    return Err("qoi: truncated QOI_OP_RGB chunk")
+                r = data[pos] as i64
+                g = data[pos + 1] as i64
+                b = data[pos + 2] as i64
+                pos = pos + 3
+            elif b1 == QOI_OP_RGBA:
+                if pos + 4 > chunks_end:
+                    return Err("qoi: truncated QOI_OP_RGBA chunk")
+                r = data[pos] as i64
+                g = data[pos + 1] as i64
+                b = data[pos + 2] as i64
+                a = data[pos + 3] as i64
+                pos = pos + 4
+            elif (b1 & QOI_MASK_2) == QOI_OP_INDEX:
+                val px = (index[b1 & 0x3F] as i64) & 0xFFFFFFFF
+                a = (px >> 24) & 0xFF
+                r = (px >> 16) & 0xFF
+                g = (px >> 8) & 0xFF
+                b = px & 0xFF
+            elif (b1 & QOI_MASK_2) == QOI_OP_DIFF:
+                r = (r + (((b1 >> 4) & 0x03) - 2)) & 0xFF
+                g = (g + (((b1 >> 2) & 0x03) - 2)) & 0xFF
+                b = (b + ((b1 & 0x03) - 2)) & 0xFF
+            elif (b1 & QOI_MASK_2) == QOI_OP_LUMA:
+                if pos >= chunks_end:
+                    return Err("qoi: truncated QOI_OP_LUMA chunk")
+                val b2 = data[pos] as i64
+                pos = pos + 1
+                val vg = (b1 & 0x3F) - 32
+                val dr = vg - 8 + ((b2 >> 4) & 0x0F)
+                val db = vg - 8 + (b2 & 0x0F)
+                r = (r + dr) & 0xFF
+                g = (g + vg) & 0xFF
+                b = (b + db) & 0xFF
+            elif (b1 & QOI_MASK_2) == QOI_OP_RUN:
+                run = b1 & 0x3F
+            val idx_pos = _qoi_hash(r, g, b, a)
+            index[idx_pos] = _pack_argb(r, g, b, a)
+        else:
+            return Err("qoi: unexpected end of pixel stream at pixel {i}/{pixel_count}")
+
+        pixels[i] = _pack_argb(r, g, b, a)
+        i = i + 1
+
+    # Verify 8-byte end marker at tail
+    val end_off = data.len() - 8
+    if not (data[end_off] == 0u8 and data[end_off + 1] == 0u8 and
+            data[end_off + 2] == 0u8 and data[end_off + 3] == 0u8 and
+            data[end_off + 4] == 0u8 and data[end_off + 5] == 0u8 and
+            data[end_off + 6] == 0u8 and data[end_off + 7] == 1u8):
+        return Err("qoi: invalid end marker")
+
+    Ok(QoiImage(
+        width: w as i32,
+        height: h as i32,
+        channels: channels,
+        colorspace: colorspace,
+        pixels: pixels
+    ))

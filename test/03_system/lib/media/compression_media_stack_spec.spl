@@ -1,0 +1,130 @@
+# @req REQ-MEDIA-STACK-1.0
+# @tag: system, media, compression, gpu-dispatch, license-policy
+#
+# System Acceptance Spec for Pure-Simple Compression & Media Stack
+# Covers COMP-001/003, GPU-001, LIC-001, and canonical nogc_async_mut facade + adapter parity.
+
+use std.spec.{describe, context, it, expect}
+use std.nogc_async_mut.media.mod.{
+    ExecutionProfile, Residency, ReleaseChannel,
+    ResourceBudget, BackendCapabilities, DispatchCostParams,
+    MediaContext, select_execution_profile, check_release_policy,
+    media_compress, media_decompress
+}
+use std.nogc_sync_mut.media.mod.{
+    media_compress as sync_media_compress,
+    media_decompress as sync_media_decompress
+}
+use std.gc_sync_mut.media.mod.{
+    encode_qoi_from_argb as gc_sync_encode_qoi,
+    decode_qoi_to_argb_bounded as gc_sync_decode_qoi
+}
+use std.gc_async_mut.media.mod.{
+    encode_flac as gc_async_encode_flac,
+    decode_flac_bounded as gc_async_decode_flac
+}
+
+describe "Pure-Simple Compression & Media Stack System Acceptance":
+    context "LIC-001 release licensing gate":
+        it "allows approved pure-Simple stable formats in ReleaseChannel.Stable":
+            val stable_ids = ["lz4", "deflate", "gzip", "zstd", "fastlanes", "bitshuffle", "rans_interleaved", "qoi", "bmp", "pnm", "png", "pcm_wav", "aiff", "flac", "y4m"]
+            var all_ok = true
+            var i: i64 = 0
+            while i < stable_ids.len():
+                if check_release_policy(stable_ids[i], ReleaseChannel.Stable).is_err():
+                    all_ok = false
+                i = i + 1
+            expect(all_ok).to_equal(true)
+
+        it "blocks provider-only and experimental formats from ReleaseChannel.Stable":
+            val blocked_ids = ["h264", "hevc", "vvc", "heic", "aac_lc", "eac3", "ac4", "gdeflate", "ndzip", "av1", "av2", "vp9", "jxl", "avif", "opus", "iamf"]
+            var all_blocked = true
+            var i: i64 = 0
+            while i < blocked_ids.len():
+                if check_release_policy(blocked_ids[i], ReleaseChannel.Stable).is_ok():
+                    all_blocked = false
+                i = i + 1
+            expect(all_blocked).to_equal(true)
+
+    context "GPU-001 cost-model dispatch and safe fallback":
+        it "selects CPU for small host buffers and real-time audio even when GPU is present":
+            val gpu_caps = BackendCapabilities(
+                simd_available: true,
+                simd_profile_name: "neon",
+                cpu_cores: 8,
+                gpu_available: true,
+                gpu_device_reset: false,
+                gpu_subgroup_width: 32,
+                native_provider_available: false
+            )
+            val params = DispatchCostParams.default_params()
+            var ok = false
+            if val Ok(d_small) = select_execution_profile(4096, 4096, false, true, Residency.Host, Residency.Host, gpu_caps, ExecutionProfile.Auto, true, false, params):
+                if val Ok(d_audio) = select_execution_profile(4194304, 4194304, true, true, Residency.Host, Residency.Host, gpu_caps, ExecutionProfile.Auto, true, false, params):
+                    if val Ok(d_large) = select_execution_profile(16777216, 16777216, false, true, Residency.Device(0), Residency.Device(0), gpu_caps, ExecutionProfile.Auto, true, false, params):
+                        ok = d_small.profile == ExecutionProfile.Simd and
+                            d_audio.profile == ExecutionProfile.Simd and
+                            d_large.profile == ExecutionProfile.GpuCompute
+            expect(ok).to_equal(true)
+
+        it "falls back safely when GPU is reset before commit, and refuses fallback after commit":
+            val reset_caps = BackendCapabilities(
+                simd_available: true,
+                simd_profile_name: "neon",
+                cpu_cores: 4,
+                gpu_available: true,
+                gpu_device_reset: true,
+                gpu_subgroup_width: 32,
+                native_provider_available: false
+            )
+            val params = DispatchCostParams.default_params()
+            val uncommitted = select_execution_profile(1048576, 1048576, false, true, Residency.Host, Residency.Host, reset_caps, ExecutionProfile.GpuCompute, true, false, params)
+            val committed = select_execution_profile(1048576, 1048576, false, true, Residency.Host, Residency.Host, reset_caps, ExecutionProfile.GpuCompute, true, true, params)
+            var ok = false
+            if val Ok(fb) = uncommitted:
+                ok = fb.fallback_from_gpu and fb.profile == ExecutionProfile.Simd and committed.is_err()
+            expect(ok).to_equal(true)
+
+    context "COMP-001/003 unified facade and adapter round-trips":
+        it "round-trips lz4, deflate, gzip, rans_interleaved, and bitshuffle through canonical and sync facades":
+            var data: [u8] = []
+            var i: i64 = 0
+            while i < 128:
+                data.push(((i % 8) + 65) as u8)
+                i = i + 1
+            val ctx = MediaContext.default_context()
+            val codecs = ["lz4", "deflate", "gzip", "rans_interleaved", "bitshuffle"]
+            var all_ok = true
+            var c: i64 = 0
+            while c < codecs.len():
+                val cid = codecs[c]
+                if val Ok(enc) = media_compress(cid, data, ctx):
+                    if val Ok(dec) = sync_media_decompress(cid, enc.bytes, ctx):
+                        if dec.bytes != data:
+                            all_ok = false
+                    else:
+                        all_ok = false
+                else:
+                    all_ok = false
+                c = c + 1
+            # Experimental gdeflate blocked on Stable, allowed on Experimental
+            val blocked_stable = media_compress("gdeflate", data, ctx).is_err()
+            val exp_ctx = MediaContext.experimental_context()
+            var exp_ok = false
+            if val Ok(genc) = sync_media_compress("gdeflate", data, exp_ctx):
+                if val Ok(gdec) = media_decompress("gdeflate", genc.bytes, exp_ctx):
+                    exp_ok = gdec.bytes == data
+            expect(all_ok and blocked_stable and exp_ok).to_equal(true)
+
+        it "exposes thin gc_sync_mut and gc_async_mut adapters over pure-Simple codecs":
+            val px: [u32] = [0xFFFF0000u32, 0xFF00FF00u32]
+            var qoi_ok = false
+            if val Ok(qb) = gc_sync_encode_qoi(px, 2i32, 1i32, 4u8, 0u8):
+                if val Ok(qimg) = gc_sync_decode_qoi(qb, 16):
+                    qoi_ok = qimg.pixels == px
+            val pcm: [i32] = [100i32, -100i32, 200i32, -200i32]
+            var flac_ok = false
+            if val Ok(fb) = gc_async_encode_flac(pcm, 48000, 2, 16):
+                if val Ok(fa) = gc_async_decode_flac(fb, 64):
+                    flac_ok = fa.samples == pcm
+            expect(qoi_ok and flac_ok).to_equal(true)
