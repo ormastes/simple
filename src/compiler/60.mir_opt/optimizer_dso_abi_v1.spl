@@ -1,0 +1,405 @@
+# Dynamic Optimizer DSO Plugin ABI (`simple.opt.mir.v1`)
+#
+# Defines the fail-closed ABI contract for dynamic MIR optimizer plugins:
+#   - OptimizerDsoHeaderV1: versioned ABI header (`simple.opt.mir.v1`, version 1)
+#   - OptimizerDsoAllowlistV1: SHA-256 digest-pinned allowlist verification
+#   - OptimizerDsoMirEnvelopeV1: canonical MIR SDN round-trip encode/decode + structural integrity digest
+#   - OptimizerDsoRegistryV1: fail-closed registration and execution adapter
+
+use std.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use compiler.mir.mir_instructions.{MirFunction, MirModule}
+use compiler.mir.portable_mir_function_codec_v1.{
+    portable_mir_function_encode_v1,
+    portable_mir_function_decode_v1
+}
+use compiler.mir.portable_mir_module_codec_v1.{
+    PORTABLE_MIR_MAX_BYTES_V1,
+    portable_mir_module_record_v1,
+    portable_mir_module_from_record_v1
+}
+use compiler.mir_opt.mod.{
+    PassKind,
+    run_typed_pass_on_function,
+    run_typed_pass_on_module
+}
+
+pub val OPTIMIZER_DSO_ABI_TAG_V1: text = "simple.opt.mir.v1"
+pub val OPTIMIZER_DSO_ABI_VERSION_V1: i64 = 1
+pub val OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1: text = "mir_function"
+pub val OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1: text = "mir_module"
+
+# ============================================================================
+# Header & SHA-256 Digest Validation
+# ============================================================================
+
+# @allow(primitive_api): simple.opt.mir.v1 ABI header specifies integer abi_version
+pub struct OptimizerDsoHeaderV1:
+    abi_tag: text
+    abi_version: i64
+    plugin_name: text
+    sha256_hex: text
+    entry_symbol: text
+
+pub fn optimizer_dso_header_v1(
+    plugin_name: text,
+    sha256_hex: text,
+    entry_symbol: text,
+) -> OptimizerDsoHeaderV1:
+    """Construct a v1 optimizer DSO header with canonical ABI tag and version."""
+    OptimizerDsoHeaderV1(
+        abi_tag: OPTIMIZER_DSO_ABI_TAG_V1,
+        abi_version: OPTIMIZER_DSO_ABI_VERSION_V1,
+        plugin_name: plugin_name,
+        sha256_hex: sha256_hex,
+        entry_symbol: entry_symbol
+    )
+
+fn _is_lower_hex_byte_v1(b: i64) -> bool:
+    (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+
+fn _normalize_sha256_hex_v1(raw: text) -> text?:
+    val lowered = raw.trim().lower()
+    if lowered.byte_len() != 64:
+        return None
+    var idx = 0
+    while idx < 64:
+        if not _is_lower_hex_byte_v1(lowered.byte_at(idx)):
+            return None
+        idx = idx + 1
+    Some(lowered)
+
+pub fn optimizer_dso_header_validate_v1(header: OptimizerDsoHeaderV1) -> Result<text, text>:
+    """Validate ABI tag, version, identifiers, and SHA-256 hex digest format."""
+    if header.abi_tag != OPTIMIZER_DSO_ABI_TAG_V1:
+        return Err("invalid optimizer DSO ABI tag: '" + header.abi_tag + "' (expected '" + OPTIMIZER_DSO_ABI_TAG_V1 + "')")
+    if header.abi_version != OPTIMIZER_DSO_ABI_VERSION_V1:
+        return Err("unsupported optimizer DSO ABI version: " + header.abi_version.to_text() + " (expected " + OPTIMIZER_DSO_ABI_VERSION_V1.to_text() + ")")
+    if header.plugin_name == "":
+        return Err("optimizer DSO header plugin_name must not be empty")
+    if header.entry_symbol == "":
+        return Err("optimizer DSO header entry_symbol must not be empty")
+    match _normalize_sha256_hex_v1(header.sha256_hex):
+        Some(hex): Ok(hex)
+        None: Err("invalid optimizer DSO sha256_hex for '" + header.plugin_name + "': expected 64 hex characters")
+
+# ============================================================================
+# SHA-256 Digest-Pinned Allowlist
+# ============================================================================
+
+pub struct OptimizerDsoAllowlistEntryV1:
+    plugin_name: text
+    entry_symbol: text
+    sha256_hex: text
+
+pub struct OptimizerDsoAllowlistV1:
+    entries: [OptimizerDsoAllowlistEntryV1]
+
+pub fn optimizer_dso_allowlist_new_v1() -> OptimizerDsoAllowlistV1:
+    """Create an empty fail-closed SHA-256 allowlist."""
+    OptimizerDsoAllowlistV1(entries: [])
+
+pub fn optimizer_dso_allowlist_pin_v1(
+    allowlist: OptimizerDsoAllowlistV1,
+    plugin_name: text,
+    entry_symbol: text,
+    sha256_hex: text,
+) -> Result<OptimizerDsoAllowlistV1, text>:
+    """Pin a plugin_name + entry_symbol to an exact 64-char SHA-256 hex digest."""
+    if plugin_name == "":
+        return Err("optimizer DSO allowlist plugin_name must not be empty")
+    if entry_symbol == "":
+        return Err("optimizer DSO allowlist entry_symbol must not be empty")
+    val normalized_hex = match _normalize_sha256_hex_v1(sha256_hex):
+        Some(hex): hex
+        None: return Err("invalid allowlist sha256_hex for '" + plugin_name + "': expected 64 hex characters")
+    for existing in allowlist.entries:
+        if existing.plugin_name == plugin_name and existing.entry_symbol == entry_symbol:
+            if existing.sha256_hex != normalized_hex:
+                return Err("conflicting allowlist SHA-256 pin for '" + plugin_name + "' (" + entry_symbol + ")")
+            return Ok(allowlist)
+    var entries = allowlist.entries
+    entries.push(OptimizerDsoAllowlistEntryV1(
+        plugin_name: plugin_name,
+        entry_symbol: entry_symbol,
+        sha256_hex: normalized_hex
+    ))
+    Ok(OptimizerDsoAllowlistV1(entries: entries))
+
+pub fn optimizer_dso_allowlist_verify_header_v1(
+    allowlist: OptimizerDsoAllowlistV1,
+    header: OptimizerDsoHeaderV1,
+) -> Result<text, text>:
+    """Verify header validity and exact SHA-256 digest pin against the allowlist."""
+    val normalized_hex = optimizer_dso_header_validate_v1(header)?
+    for entry in allowlist.entries:
+        if entry.plugin_name == header.plugin_name and entry.entry_symbol == header.entry_symbol:
+            if entry.sha256_hex == normalized_hex:
+                return Ok(normalized_hex)
+            return Err("optimizer DSO SHA-256 mismatch for '" + header.plugin_name + "' (" + header.entry_symbol + "): expected '" + entry.sha256_hex + "', got '" + normalized_hex + "'")
+    Err("optimizer DSO plugin '" + header.plugin_name + "' entry '" + header.entry_symbol + "' is not pinned in SHA-256 allowlist")
+
+# ============================================================================
+# Canonical MIR SDN Envelope + Structural Integrity Digest
+# ============================================================================
+
+# @allow(primitive_api): simple.opt.mir.v1 envelope carries integer abi_version
+pub struct OptimizerDsoMirEnvelopeV1:
+    abi_tag: text
+    abi_version: i64
+    kind: text
+    plugin_name: text
+    entry_symbol: text
+    payload_sdn: text
+    payload_sha256: text
+
+pub fn optimizer_dso_envelope_digest_v1(
+    kind: text,
+    plugin_name: text,
+    entry_symbol: text,
+    payload_sdn: text,
+) -> text:
+    """Compute structural integrity SHA-256 digest bound to envelope metadata and canonical SDN."""
+    sha256_text(
+        "simple.opt.mir.envelope.v1|" + kind + "|" + plugin_name + "|" + entry_symbol + "|" + payload_sdn
+    )
+
+fn _strict_mir_sdn_limits_v1() -> SdnStrictLimitsV1:
+    SdnStrictLimitsV1(
+        max_source_bytes: PORTABLE_MIR_MAX_BYTES_V1,
+        max_depth: 64,
+        max_nodes: 2000000,
+        max_rows: 0,
+        max_cells: 2000000,
+        max_columns: 256
+    )
+
+pub fn optimizer_dso_envelope_encode_function_v1(
+    header: OptimizerDsoHeaderV1,
+    func: MirFunction,
+) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    """Encode a MirFunction into a digest-sealed canonical SDN DSO envelope."""
+    optimizer_dso_header_validate_v1(header)?
+    val sdn_val = portable_mir_function_encode_v1(func)?
+    val payload_sdn = sdn_encode_canonical(sdn_val)
+    if payload_sdn.byte_len() > PORTABLE_MIR_MAX_BYTES_V1:
+        return Err("optimizer DSO MIR function payload exceeds wire size limit")
+    val digest = optimizer_dso_envelope_digest_v1(
+        OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1,
+        header.plugin_name,
+        header.entry_symbol,
+        payload_sdn
+    )
+    Ok(OptimizerDsoMirEnvelopeV1(
+        abi_tag: header.abi_tag,
+        abi_version: header.abi_version,
+        kind: OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1,
+        plugin_name: header.plugin_name,
+        entry_symbol: header.entry_symbol,
+        payload_sdn: payload_sdn,
+        payload_sha256: digest
+    ))
+
+pub fn optimizer_dso_envelope_encode_module_v1(
+    header: OptimizerDsoHeaderV1,
+    module: MirModule,
+) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    """Encode a MirModule into a digest-sealed canonical SDN DSO envelope."""
+    optimizer_dso_header_validate_v1(header)?
+    val sdn_val = portable_mir_module_record_v1(module)?
+    val payload_sdn = sdn_encode_canonical(sdn_val)
+    if payload_sdn.byte_len() > PORTABLE_MIR_MAX_BYTES_V1:
+        return Err("optimizer DSO MIR module payload exceeds wire size limit")
+    val digest = optimizer_dso_envelope_digest_v1(
+        OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1,
+        header.plugin_name,
+        header.entry_symbol,
+        payload_sdn
+    )
+    Ok(OptimizerDsoMirEnvelopeV1(
+        abi_tag: header.abi_tag,
+        abi_version: header.abi_version,
+        kind: OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1,
+        plugin_name: header.plugin_name,
+        entry_symbol: header.entry_symbol,
+        payload_sdn: payload_sdn,
+        payload_sha256: digest
+    ))
+
+pub fn optimizer_dso_envelope_verify_integrity_v1(
+    envelope: OptimizerDsoMirEnvelopeV1,
+    expected_kind: text,
+) -> Result<SdnValue, text>:
+    """Verify envelope ABI header, kind, structural digest, and strict SDN syntax."""
+    if envelope.abi_tag != OPTIMIZER_DSO_ABI_TAG_V1:
+        return Err("invalid optimizer DSO envelope ABI tag: '" + envelope.abi_tag + "' (expected '" + OPTIMIZER_DSO_ABI_TAG_V1 + "')")
+    if envelope.abi_version != OPTIMIZER_DSO_ABI_VERSION_V1:
+        return Err("unsupported optimizer DSO envelope ABI version: " + envelope.abi_version.to_text() + " (expected " + OPTIMIZER_DSO_ABI_VERSION_V1.to_text() + ")")
+    if envelope.kind != expected_kind:
+        return Err("unexpected optimizer DSO envelope kind: '" + envelope.kind + "' (expected '" + expected_kind + "')")
+    if envelope.plugin_name == "" or envelope.entry_symbol == "":
+        return Err("optimizer DSO envelope plugin_name and entry_symbol must not be empty")
+    if envelope.payload_sdn == "":
+        return Err("corrupt MIR envelope: payload_sdn is empty")
+    if envelope.payload_sdn.byte_len() > PORTABLE_MIR_MAX_BYTES_V1:
+        return Err("corrupt MIR envelope: payload_sdn exceeds wire size limit")
+    val expected_digest = optimizer_dso_envelope_digest_v1(
+        envelope.kind,
+        envelope.plugin_name,
+        envelope.entry_symbol,
+        envelope.payload_sdn
+    )
+    if envelope.payload_sha256 != expected_digest:
+        return Err("corrupt MIR envelope structural integrity digest mismatch")
+    match sdn_parse_strict_v1(envelope.payload_sdn, _strict_mir_sdn_limits_v1()):
+        case Ok(doc): Ok(doc.value)
+        case Err(issue): Err("corrupt MIR SDN payload: " + issue.code + ": " + issue.message)
+
+pub fn optimizer_dso_envelope_decode_function_v1(
+    envelope: OptimizerDsoMirEnvelopeV1,
+) -> Result<MirFunction, text>:
+    """Verify integrity and decode a MirFunction from a DSO MIR envelope."""
+    val sdn_val = optimizer_dso_envelope_verify_integrity_v1(
+        envelope,
+        OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1
+    )?
+    portable_mir_function_decode_v1(sdn_val)
+
+pub fn optimizer_dso_envelope_decode_module_v1(
+    envelope: OptimizerDsoMirEnvelopeV1,
+) -> Result<MirModule, text>:
+    """Verify integrity and decode a MirModule from a DSO MIR envelope."""
+    val sdn_val = optimizer_dso_envelope_verify_integrity_v1(
+        envelope,
+        OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1
+    )?
+    portable_mir_module_from_record_v1(sdn_val)
+
+# ============================================================================
+# Fail-Closed DSO Registry & Execution Adapter
+# ============================================================================
+
+pub struct OptimizerDsoEntryV1:
+    header: OptimizerDsoHeaderV1
+    pass_kind: PassKind?
+    envelope_handler: Option<fn(OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>>
+
+pub struct OptimizerDsoRegistryV1:
+    entries: [OptimizerDsoEntryV1]
+
+pub fn optimizer_dso_registry_new_v1() -> OptimizerDsoRegistryV1:
+    """Create an empty fail-closed DSO plugin registry."""
+    OptimizerDsoRegistryV1(entries: [])
+
+pub fn optimizer_dso_registry_lookup_v1(
+    registry: OptimizerDsoRegistryV1,
+    plugin_name: text,
+) -> OptimizerDsoEntryV1?:
+    """Look up a registered DSO entry by canonical plugin_name."""
+    for entry in registry.entries:
+        if entry.header.plugin_name == plugin_name:
+            return Some(entry)
+    None
+
+fn _register_dso_entry_v1(
+    registry: OptimizerDsoRegistryV1,
+    allowlist: OptimizerDsoAllowlistV1,
+    header: OptimizerDsoHeaderV1,
+    pass_kind: PassKind?,
+    envelope_handler: Option<fn(OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>>,
+) -> Result<OptimizerDsoRegistryV1, text>:
+    optimizer_dso_allowlist_verify_header_v1(allowlist, header)?
+    match optimizer_dso_registry_lookup_v1(registry, header.plugin_name):
+        Some(_):
+            return Err("duplicate optimizer DSO plugin registration: '" + header.plugin_name + "'")
+        None: ()
+    var entries = registry.entries
+    entries.push(OptimizerDsoEntryV1(
+        header: header,
+        pass_kind: pass_kind,
+        envelope_handler: envelope_handler
+    ))
+    Ok(OptimizerDsoRegistryV1(entries: entries))
+
+pub fn optimizer_dso_registry_register_pass_v1(
+    registry: OptimizerDsoRegistryV1,
+    allowlist: OptimizerDsoAllowlistV1,
+    header: OptimizerDsoHeaderV1,
+    kind: PassKind,
+) -> Result<OptimizerDsoRegistryV1, text>:
+    """Register an allowlist-verified DSO plugin backed by a typed PassKind."""
+    _register_dso_entry_v1(registry, allowlist, header, Some(kind), None)
+
+pub fn optimizer_dso_registry_register_handler_v1(
+    registry: OptimizerDsoRegistryV1,
+    allowlist: OptimizerDsoAllowlistV1,
+    header: OptimizerDsoHeaderV1,
+    handler: fn(OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>,
+) -> Result<OptimizerDsoRegistryV1, text>:
+    """Register an allowlist-verified DSO plugin backed by an envelope transform handler."""
+    _register_dso_entry_v1(registry, allowlist, header, None, Some(handler))
+
+fn _validate_output_envelope_identity_v1(
+    header: OptimizerDsoHeaderV1,
+    output_envelope: OptimizerDsoMirEnvelopeV1,
+) -> Result<bool, text>:
+    if output_envelope.plugin_name != header.plugin_name:
+        return Err("optimizer DSO output envelope plugin_name mismatch: expected '" + header.plugin_name + "', got '" + output_envelope.plugin_name + "'")
+    if output_envelope.entry_symbol != header.entry_symbol:
+        return Err("optimizer DSO output envelope entry_symbol mismatch: expected '" + header.entry_symbol + "', got '" + output_envelope.entry_symbol + "'")
+    Ok(true)
+
+pub fn optimizer_dso_registry_execute_function_v1(
+    registry: OptimizerDsoRegistryV1,
+    allowlist: OptimizerDsoAllowlistV1,
+    plugin_name: text,
+    func: MirFunction,
+) -> Result<MirFunction, text>:
+    """Execute a registered, allowlist-pinned DSO plugin on a MirFunction via canonical SDN round-trip."""
+    val entry = match optimizer_dso_registry_lookup_v1(registry, plugin_name):
+        Some(found): found
+        None: return Err("optimizer DSO plugin '" + plugin_name + "' is not registered; refusing silent passthrough")
+    optimizer_dso_allowlist_verify_header_v1(allowlist, entry.header)?
+    val input_envelope = optimizer_dso_envelope_encode_function_v1(entry.header, func)?
+    val output_envelope = match entry.envelope_handler:
+        case Some(handler):
+            handler(input_envelope)?
+        case None:
+            match entry.pass_kind:
+                case Some(kind):
+                    val decoded_in = optimizer_dso_envelope_decode_function_v1(input_envelope)?
+                    val optimized = run_typed_pass_on_function(kind, decoded_in)
+                    optimizer_dso_envelope_encode_function_v1(entry.header, optimized)?
+                case None:
+                    return Err("optimizer DSO plugin '" + plugin_name + "' has no handler or PassKind; refusing silent passthrough")
+    _validate_output_envelope_identity_v1(entry.header, output_envelope)?
+    optimizer_dso_envelope_decode_function_v1(output_envelope)
+
+pub fn optimizer_dso_registry_execute_module_v1(
+    registry: OptimizerDsoRegistryV1,
+    allowlist: OptimizerDsoAllowlistV1,
+    plugin_name: text,
+    module: MirModule,
+) -> Result<MirModule, text>:
+    """Execute a registered, allowlist-pinned DSO plugin on a MirModule via canonical SDN round-trip."""
+    val entry = match optimizer_dso_registry_lookup_v1(registry, plugin_name):
+        Some(found): found
+        None: return Err("optimizer DSO plugin '" + plugin_name + "' is not registered; refusing silent passthrough")
+    optimizer_dso_allowlist_verify_header_v1(allowlist, entry.header)?
+    val input_envelope = optimizer_dso_envelope_encode_module_v1(entry.header, module)?
+    val output_envelope = match entry.envelope_handler:
+        case Some(handler):
+            handler(input_envelope)?
+        case None:
+            match entry.pass_kind:
+                case Some(kind):
+                    val decoded_in = optimizer_dso_envelope_decode_module_v1(input_envelope)?
+                    val optimized = run_typed_pass_on_module(kind, decoded_in)
+                    optimizer_dso_envelope_encode_module_v1(entry.header, optimized)?
+                case None:
+                    return Err("optimizer DSO plugin '" + plugin_name + "' has no handler or PassKind; refusing silent passthrough")
+    _validate_output_envelope_identity_v1(entry.header, output_envelope)?
+    optimizer_dso_envelope_decode_module_v1(output_envelope)
