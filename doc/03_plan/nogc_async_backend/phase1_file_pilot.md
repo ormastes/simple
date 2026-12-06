@@ -12,6 +12,10 @@
 | Directory entry stream/create/remove | `nogc_async_mut/io/dir_entry_ops.spl` | `nogc_sync_mut/io/dir_entry_ops.spl` | `dir_create_private_exclusive_v1` stays sync-local (linux_helper_root policy dep) |
 | File metadata (exists/size/mtime) | `nogc_async_mut/io/file_meta.spl` | via `nogc_async_mut/io/file_ops.spl` carve | Bodies identical to sync originals incl. `host_path_native` boundary |
 | Clock reads + `sleep_ms` | `nogc_async_mut/io/time_ops.spl` | `nogc_sync_mut/io/time_ops.spl` | `sleep_ms` stays documented-blocking over neutral `thread_sleep` |
+| Env ABI core | `src/lib/sffi/system_env_core.spl` (neutral) | `nogc_sync_mut/sffi/system_env_core.spl` | Verbatim; `std.sffi.system_env_core` now a real neutral path |
+| Env type/extern aliases | `src/lib/env/types.spl` (neutral) | `nogc_sync_mut/env/types.spl` + `nogc_async_mut/env/types.spl` | `std.env.types` now resolves literally for every family |
+| Environment operations | `nogc_async_mut/io/env_ops.spl` | `nogc_sync_mut/io/env_ops.spl` | `env_get_nullable` carved in from sync `io_runtime`; async `io_runtime` repointed |
+| File metadata (sync side) | `nogc_async_mut/io/file_meta.spl` | `nogc_sync_mut/io/file_ops.spl` (4-symbol carve) | Single defining body; internal callers bind the re-export |
 
 ## Rewired consumers (reverse edges removed)
 
