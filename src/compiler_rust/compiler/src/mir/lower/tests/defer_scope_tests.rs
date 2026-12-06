@@ -53,11 +53,22 @@ fn loop_body_defer_stays_in_the_body() {
     assert_eq!(calls_in_f(src, "a"), 1);
 }
 
-/// A loop-body defer is emitted at the body's end and on its `break` edge.
+/// A loop-body defer is emitted at the body's end and on its `break` edge;
+/// the function's own defer is not emitted on the `break` edge.
 #[test]
 fn break_emits_the_body_defer() {
-    let src = "fn f(s: text) -> i64:\n    var n = 0\n    for c in s.chars():\n        defer a()\n        if c == \"y\":\n            break\n        n = n + 1\n    n\n";
+    let src = "fn f(s: text) -> i64:\n    defer b()\n    var n = 0\n    for c in s.chars():\n        defer a()\n        if c == \"y\":\n            break\n        n = n + 1\n    n\n";
     assert_eq!(calls_in_f(src, "a"), 2);
+    assert_eq!(calls_in_f(src, "b"), 1);
+}
+
+/// An inner `break` leaves the inner body only: the outer body's defer is
+/// emitted once, at the outer body's end.
+#[test]
+fn inner_break_leaves_the_outer_body_defer() {
+    let src = "fn f(k: i64) -> i64:\n    var n = 0\n    for i in 0..k:\n        defer a()\n        for j in 0..k:\n            defer b()\n            if j == 1:\n                break\n            n = n + 1\n    n\n";
+    assert_eq!(calls_in_f(src, "a"), 1);
+    assert_eq!(calls_in_f(src, "b"), 2);
 }
 
 /// Each branch's defer is emitted in that branch only.
