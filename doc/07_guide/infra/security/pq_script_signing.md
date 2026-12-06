@@ -102,3 +102,12 @@ second preimage of a Merkle node/leaf or inverting a chain value, both
 generic-hash problems where quantum attacks are limited to Grover. SHA-256 is
 already the repo's audited primitive (`src/lib/common/crypto/sha256.spl`,
 pinned to FIPS vectors), so no new cryptographic dependency is introduced.
+
+## Scope & Migration to SLH-DSA
+
+This stateful `wots-merkle-sha256-w16-h8` scheme is scoped strictly to repo
+script signing with single-writer leaf-state discipline (`next_leaf` never
+rolled back or shared). Migration to stateless standardized `SLH-DSA-SHA2-256s`
+(FIPS 205) is a new algorithm ID and versioned trust-policy transition; see
+[secure_coding.md](../../crypto/secure_coding.md) and
+`config/crypto/policy_registry_v1.sdn`.

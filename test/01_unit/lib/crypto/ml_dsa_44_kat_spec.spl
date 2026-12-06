@@ -30,7 +30,7 @@ use std.spec.step
 
 use std.spipe.*
 use os.crypto.ml_dsa_sample.{pk_size_44, sk_size_44, sig_size_44}
-use os.crypto.ml_dsa.{ml_dsa_keygen_44, ml_dsa_sign_44, ml_dsa_verify_44}
+use os.crypto.ml_dsa.{ml_dsa_keygen_44, ml_dsa_sign_44, ml_dsa_verify_44, ml_dsa_sign_external_44, ml_dsa_verify_external_44}
 
 
 # ----- module-level helpers ---------------------------------------------
@@ -59,29 +59,28 @@ fn _rnd() -> list:
         i = i + 1
     v
 
+fn _ctx_ok() -> list:
+    [0x61, 0x70, 0x70]
+
+val _KP_44 = ml_dsa_keygen_44(_xi())
+val _PK_44 = _KP_44[0]
+val _SK_44 = _KP_44[1]
+val _SIG_44 = ml_dsa_sign_44(_SK_44, _msg(), _rnd())
+val _EXT_SIG_44 = ml_dsa_sign_external_44(_SK_44, _msg(), _ctx_ok(), _rnd())
+
 fn _keygen_pk_len() -> i64:
-    val pair = ml_dsa_keygen_44(_xi())
-    pair[0].len()
+    _PK_44.len()
 
 fn _keygen_sk_len() -> i64:
-    val pair = ml_dsa_keygen_44(_xi())
-    pair[1].len()
+    _SK_44.len()
 
 fn _sign_verify_round_trip() -> bool:
-    val kp = ml_dsa_keygen_44(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_44(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_44.len() == 0:
         return false
-    ml_dsa_verify_44(pk, _msg(), sig)
+    ml_dsa_verify_44(_PK_44, _msg(), _SIG_44)
 
 fn _verify_rejects_tampered_msg() -> bool:
-    val kp = ml_dsa_keygen_44(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_44(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_44.len() == 0:
         return false
     var bad = []
     val m = _msg()
@@ -90,23 +89,54 @@ fn _verify_rejects_tampered_msg() -> bool:
         bad.push(m.get(i))
         i = i + 1
     bad[0] = bad.get(0) ^ 0x01
-    not ml_dsa_verify_44(pk, bad, sig)
+    not ml_dsa_verify_44(_PK_44, bad, _SIG_44)
 
 fn _verify_rejects_tampered_sig() -> bool:
-    val kp = ml_dsa_keygen_44(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_44(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_44.len() == 0:
         return false
     var bad_sig = []
     var i = 0
-    while i < sig.len():
-        bad_sig.push(sig.get(i))
+    while i < _SIG_44.len():
+        bad_sig.push(_SIG_44.get(i))
         i = i + 1
     # Flip a bit in c_tilde (first 32 bytes of signature).
     bad_sig[0] = bad_sig.get(0) ^ 0x01
-    not ml_dsa_verify_44(pk, _msg(), bad_sig)
+    not ml_dsa_verify_44(_PK_44, _msg(), bad_sig)
+
+fn _sig_len_matches_fips204_44() -> i64:
+    _SIG_44.len()
+
+fn _verify_rejects_bad_lengths_and_ctx_44() -> bool:
+    val ctx_ok = _ctx_ok()
+    val ctx_other = [0x61, 0x70, 0x71]
+    var long_ctx = []
+    var li = 0
+    while li < 256:
+        long_ctx.push(1)
+        li = li + 1
+    if _EXT_SIG_44.len() != 2420:
+        return false
+    if not ml_dsa_verify_external_44(_PK_44, _msg(), ctx_ok, _EXT_SIG_44):
+        return false
+    if ml_dsa_verify_external_44(_PK_44, _msg(), ctx_other, _EXT_SIG_44):
+        return false
+    if ml_dsa_sign_external_44(_SK_44, _msg(), long_ctx, _rnd()).len() != 0:
+        return false
+    if ml_dsa_verify_external_44(_PK_44, _msg(), long_ctx, _EXT_SIG_44):
+        return false
+    var short_sig = []
+    var si = 0
+    while si < _EXT_SIG_44.len() - 1:
+        short_sig.push(_EXT_SIG_44.get(si))
+        si = si + 1
+    if ml_dsa_verify_44(_PK_44, _msg(), short_sig):
+        return false
+    var short_pk = []
+    var pi = 0
+    while pi < _PK_44.len() - 1:
+        short_pk.push(_PK_44.get(pi))
+        pi = pi + 1
+    not ml_dsa_verify_44(short_pk, _msg(), _EXT_SIG_44)
 
 # ----- specs -------------------------------------------------------------
 
@@ -146,3 +176,9 @@ describe "ML-DSA-44 end-to-end Sign + Verify":
         # @req REQ-SSPEC-LIB
         step("Verify rejects bit-flipped signature (c_tilde)")
         expect(_verify_rejects_tampered_sig()).to_equal(true)
+
+    it "Sign produces 2420-byte FIPS 204 sig and external ctx framing fails closed":
+        # @req REQ-SSPEC-LIB
+        step("Verify ML-DSA-44 signature size and external ctx/length rejection")
+        expect(_sig_len_matches_fips204_44()).to_equal(sig_size_44())
+        expect(_verify_rejects_bad_lengths_and_ctx_44()).to_equal(true)

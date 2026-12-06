@@ -1,0 +1,288 @@
+use std.spec.{describe, it, expect}
+use std.common.bytes.span.{ByteSpan}
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.hkdf.{hkdf_extract_sha512, hkdf_sha512}
+use std.common.crypto.typed.{hkdf_sha512 as typed_hkdf_sha512}
+use std.common.crypto.purpose.{
+    LocalFingerprint128, ContentIdentity256, ReleaseDigest512,
+    ReleaseManifestV1, VerifyReleaseResult,
+    NonceCounterSealer, SealResult, OpenRecordResult,
+    PasswordPolicyV1, PasswordPolicyCheckResult, CryptoPolicyProfile,
+    lookup_fingerprint, content_identity_blake3, content_identity_verify,
+    release_digest_sha512, release_manifest_canonical_bytes, verify_release_manifest_ed25519,
+    sealer_new, sealer_seal, sealer_open,
+    password_policy_default_v1, password_policy_validate, password_needs_rehash,
+    resolve_purpose_algorithm
+}
+use std.common.crypto.policy_audit.{audit_source_for_crypto_policy}
+use os.services.nvfs.core.encryption.{nvfs_production_writes_admitted, nvfs_production_admission_blocker}
+
+fn _seed32(base: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 32:
+        out.push(((base + i * 7) & 0xFF).to_u8())
+        i = i + 1
+    out
+
+fn _a1_ikm() -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < 22:
+        out.push(0x0bu8)
+        i = i + 1
+    out
+
+fn _a1_salt() -> [u8]:
+    [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+     0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8]
+
+fn _a1_info() -> [u8]:
+    [0xf0u8, 0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8, 0xf9u8]
+
+fn _verify_release_case_ok() -> bool:
+    val seed = _seed32(11)
+    val kp = pure_ed25519_keypair_from_seed(seed)
+    val pk = kp.1
+    val image = crypto_text_to_bytes("simple-release-1.0.0-image-payload")
+    val dig = release_digest_sha512(image)
+    val manifest = ReleaseManifestV1(
+        schema_version: 1,
+        product: "simple-cli",
+        release_version: "1.0.0",
+        rollback_epoch: 5,
+        digest_algo: "sha512",
+        digest_hex: dig.hex,
+        byte_length: image.len() as i64,
+        signer_role: "release-authority",
+        sig_algo: "ed25519",
+        key_id: "rel-root-2026"
+    )
+    val sig = pure_ed25519_sign(seed, pk, release_manifest_canonical_bytes(manifest))
+    match verify_release_manifest_ed25519(pk, "rel-root-2026", 5, manifest, sig, image):
+        case VerifyReleaseResult.Ok(rel):
+            rel.release_version == "1.0.0" and rel.digest_hex == dig.hex
+        case VerifyReleaseResult.Err(_):
+            false
+
+fn _verify_release_rejects_bad_cases() -> bool:
+    val seed = _seed32(11)
+    val kp = pure_ed25519_keypair_from_seed(seed)
+    val pk = kp.1
+    val image = crypto_text_to_bytes("simple-release-1.0.0-image-payload")
+    val dig = release_digest_sha512(image)
+    val manifest = ReleaseManifestV1(
+        schema_version: 1,
+        product: "simple-cli",
+        release_version: "1.0.0",
+        rollback_epoch: 5,
+        digest_algo: "sha512",
+        digest_hex: dig.hex,
+        byte_length: image.len() as i64,
+        signer_role: "release-authority",
+        sig_algo: "ed25519",
+        key_id: "rel-root-2026"
+    )
+    val sig = pure_ed25519_sign(seed, pk, release_manifest_canonical_bytes(manifest))
+
+    # 1. Reject rollback_epoch below floor
+    match verify_release_manifest_ed25519(pk, "rel-root-2026", 6, manifest, sig, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 2. Reject wrong key_id
+    match verify_release_manifest_ed25519(pk, "other-root", 5, manifest, sig, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 3. Reject fast non-cryptographic digest_algo
+    val fast_manifest = ReleaseManifestV1(
+        schema_version: 1,
+        product: "simple-cli",
+        release_version: "1.0.0",
+        rollback_epoch: 5,
+        digest_algo: "xxh3-128",
+        digest_hex: lookup_fingerprint(image).hex,
+        byte_length: image.len() as i64,
+        signer_role: "release-authority",
+        sig_algo: "ed25519",
+        key_id: "rel-root-2026"
+    )
+    val fast_sig = pure_ed25519_sign(seed, pk, release_manifest_canonical_bytes(fast_manifest))
+    match verify_release_manifest_ed25519(pk, "rel-root-2026", 5, fast_manifest, fast_sig, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 4. Reject tampered image
+    val tampered = crypto_text_to_bytes("simple-release-1.0.0-image-payloae")
+    match verify_release_manifest_ed25519(pk, "rel-root-2026", 5, manifest, sig, tampered):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 5. Reject tampered signature
+    var bad_sig: [u8] = []
+    var i: u64 = 0
+    while i < sig.len():
+        bad_sig.push(sig[i])
+        i = i + 1
+    bad_sig[0] = bad_sig[0] ^ 0x01u8
+    match verify_release_manifest_ed25519(pk, "rel-root-2026", 5, manifest, bad_sig, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): true
+
+fn _sealer_roundtrip_and_guards_ok() -> bool:
+    val key = _seed32(99)
+    val aad = crypto_text_to_bytes("record-hdr-1")
+    val pt0 = crypto_text_to_bytes("first-secret-payload")
+    val pt1 = crypto_text_to_bytes("second-secret-payload")
+    val s0 = sealer_new(key, "vault-key-1", 3, 0, 2)
+    if not s0.valid:
+        return false
+
+    var rec0_nonce_last = 0u8
+    var rec1_nonce_last = 0u8
+    var s1 = s0
+    match sealer_seal(s0, pt0, aad):
+        case SealResult.Ok(rec0, next1):
+            rec0_nonce_last = rec0.nonce[11]
+            s1 = next1
+            match sealer_open(key, "vault-key-1", rec0, aad):
+                case OpenRecordResult.Ok(opened):
+                    if bytes_to_hex(opened) != bytes_to_hex(pt0):
+                        return false
+                case OpenRecordResult.Err(_):
+                    return false
+            # Wrong AAD fails closed
+            match sealer_open(key, "vault-key-1", rec0, crypto_text_to_bytes("wrong-aad")):
+                case OpenRecordResult.Ok(_): return false
+                case OpenRecordResult.Err(_): pass_do_nothing
+            # Wrong key_id fails closed
+            match sealer_open(key, "vault-key-2", rec0, aad):
+                case OpenRecordResult.Ok(_): return false
+                case OpenRecordResult.Err(_): pass_do_nothing
+            # Tampered tag fails closed
+            var bad_tag: [u8] = []
+            var ti: u64 = 0
+            while ti < rec0.tag.len():
+                bad_tag.push(rec0.tag[ti])
+                ti = ti + 1
+            bad_tag[0] = bad_tag[0] ^ 0x80u8
+            val tampered_rec = SealedRecordV1(
+                version: rec0.version, algo: rec0.algo, key_id: rec0.key_id,
+                nonce: rec0.nonce, ciphertext: rec0.ciphertext, tag: bad_tag
+            )
+            match sealer_open(key, "vault-key-1", tampered_rec, aad):
+                case OpenRecordResult.Ok(_): return false
+                case OpenRecordResult.Err(_): pass_do_nothing
+        case SealResult.Err(_):
+            return false
+
+    var s2 = s1
+    match sealer_seal(s1, pt1, aad):
+        case SealResult.Ok(rec1, next2):
+            rec1_nonce_last = rec1.nonce[11]
+            s2 = next2
+        case SealResult.Err(_):
+            return false
+
+    if rec0_nonce_last == rec1_nonce_last:
+        return false
+
+    # Third seal hits max_messages=2 and fails closed
+    match sealer_seal(s2, pt1, aad):
+        case SealResult.Ok(_, _): false
+        case SealResult.Err(_): true
+
+fn _policy_validate_is_ok(res: PasswordPolicyCheckResult) -> bool:
+    match res:
+        case PasswordPolicyCheckResult.Ok: true
+        case PasswordPolicyCheckResult.Err(_): false
+
+describe "Purpose-based cryptography facade (M2)":
+    it "distinguishes non-cryptographic lookup from BLAKE3-256 content identity":
+        val data = crypto_text_to_bytes("hello-simple-crypto")
+        val fp = lookup_fingerprint(data)
+        expect(fp.algo).to_equal("xxh3-128")
+        expect(fp.cryptographic).to_equal(false)
+        expect(fp.hex.byte_len()).to_equal(32)
+
+        val cid = content_identity_blake3(data)
+        expect(cid.algo).to_equal("blake3-256")
+        expect(cid.digest.len()).to_equal(32)
+        expect(content_identity_verify(cid, data)).to_equal(true)
+        expect(content_identity_verify(cid, crypto_text_to_bytes("hello-simple-cryptp"))).to_equal(false)
+
+    it "verifies signed SHA-512 release manifests and rejects downgrade, tamper, or fast hash":
+        expect(_verify_release_case_ok()).to_equal(true)
+        expect(_verify_release_rejects_bad_cases()).to_equal(true)
+
+    it "owns AES-256-GCM nonce counters, binds AAD/key_id, and enforces exhaustion":
+        expect(_sealer_roundtrip_and_guards_ok()).to_equal(true)
+
+    it "bounds Argon2id password parameters before allocation and flags stale hashes":
+        val pol = password_policy_default_v1()
+        expect(_policy_validate_is_ok(password_policy_validate(pol, 19456, 2, 1, 16, 32))).to_equal(true)
+        expect(_policy_validate_is_ok(password_policy_validate(pol, 4096, 2, 1, 16, 32))).to_equal(false)
+        expect(_policy_validate_is_ok(password_policy_validate(pol, 2097152, 2, 1, 16, 32))).to_equal(false)
+        expect(_policy_validate_is_ok(password_policy_validate(pol, 19456, 2, 1, 8, 32))).to_equal(false)
+        expect(password_needs_rehash(pol, 19, 19456, 2, 1)).to_equal(false)
+        expect(password_needs_rehash(pol, 19, 4096, 2, 1)).to_equal(true)
+        expect(password_needs_rehash(pol, 18, 19456, 2, 1)).to_equal(true)
+
+    it "resolves canonical task-picker algorithms across profiles":
+        expect(resolve_purpose_algorithm("lookup-ephemeral", CryptoPolicyProfile.HighMargin)).to_equal("xxh3-64")
+        expect(resolve_purpose_algorithm("lookup-persistent", CryptoPolicyProfile.HighMargin)).to_equal("xxh3-128")
+        expect(resolve_purpose_algorithm("untrusted-hashtable", CryptoPolicyProfile.HighMargin)).to_equal("siphash-2-4")
+        expect(resolve_purpose_algorithm("scv-content", CryptoPolicyProfile.HighMargin)).to_equal("blake3-256")
+        expect(resolve_purpose_algorithm("release-digest", CryptoPolicyProfile.HighMargin)).to_equal("sha512")
+        expect(resolve_purpose_algorithm("kdf", CryptoPolicyProfile.HighMargin)).to_equal("hkdf-sha512")
+        expect(resolve_purpose_algorithm("kem", CryptoPolicyProfile.HighMargin)).to_equal("ml-kem-1024")
+        expect(resolve_purpose_algorithm("kem", CryptoPolicyProfile.Balanced)).to_equal("ml-kem-768")
+        expect(resolve_purpose_algorithm("sign", CryptoPolicyProfile.HighMargin)).to_equal("ml-dsa-87")
+        expect(resolve_purpose_algorithm("sign", CryptoPolicyProfile.Balanced)).to_equal("ml-dsa-65")
+        expect(resolve_purpose_algorithm("offline-root-sign", CryptoPolicyProfile.HighMargin)).to_equal("slh-dsa-sha2-256s")
+
+    it "quarantines legacy NVFS encryption writes until M4":
+        expect(nvfs_production_writes_admitted()).to_equal(false)
+        expect(nvfs_production_admission_blocker()).to_contain("AES-256-GCM")
+
+describe "HKDF-SHA-512 (M1, Python hmac/hashlib reference vector)":
+    it "matches independently derived SHA-512 PRK and 80-byte OKM":
+        val prk = hkdf_extract_sha512(_a1_salt(), _a1_ikm())
+        expect(bytes_to_hex(prk)).to_equal(
+            "665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237"
+        )
+        val okm = hkdf_sha512(_a1_salt(), _a1_ikm(), _a1_info(), 80)
+        expect(bytes_to_hex(okm)).to_equal(
+            "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137be3fb62f3cf32b84feba8f1eb1b563e2"
+        )
+        val typed_okm = typed_hkdf_sha512(
+            ByteSpan.new(_a1_salt()),
+            ByteSpan.new(_a1_ikm()),
+            ByteSpan.new(_a1_info()),
+            80
+        )
+        expect(bytes_to_hex(typed_okm.bytes().to_bytes())).to_equal(bytes_to_hex(okm))
+        expect(hkdf_sha512(_a1_salt(), _a1_ikm(), _a1_info(), 0).len()).to_equal(0)
+        expect(hkdf_sha512(_a1_salt(), _a1_ikm(), _a1_info(), 16321).len()).to_equal(0)
+
+describe "SEQ crypto policy source audit (§8 enforcement)":
+    it "detects SEQ-001..004 in application code and allows compliant facade or annotated fixtures":
+        val bad_src = "use os.crypto.ml_dsa.{{ml_dsa_sign_87}}\n" +
+            "val h = verify_release(xxh3_128_hex(data))\n" +
+            "val k = _gen_key_bytes(1)\n" +
+            "val _ = sealer_open(key, id, rec, aad)\n"
+        val bad_hits = audit_source_for_crypto_policy("src/app/pkg/bad_loader.spl", bad_src)
+        expect(bad_hits.len()).to_equal(4)
+        expect(bad_hits[0].rule_id).to_equal("SEQ-003")
+        expect(bad_hits[1].rule_id).to_equal("SEQ-001")
+        expect(bad_hits[2].rule_id).to_equal("SEQ-002")
+        expect(bad_hits[3].rule_id).to_equal("SEQ-004")
+
+        val good_src = "use std.common.crypto.purpose.{{verify_release_manifest_ed25519}}\n" +
+            "val res = verify_release_manifest_ed25519(pk, id, 1, m, sig, img)\n"
+        expect(audit_source_for_crypto_policy("src/app/pkg/good_loader.spl", good_src).len()).to_equal(0)
+
+        val annotated = "# @allow(crypto_test_fixture)\nval k = _gen_key_bytes(1)\n"
+        expect(audit_source_for_crypto_policy("src/app/pkg/fixture.spl", annotated).len()).to_equal(0)

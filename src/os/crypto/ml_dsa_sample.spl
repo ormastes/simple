@@ -188,16 +188,17 @@ fn rej_ntt_poly_from_seed(rho: list, r: i64, s: i64) -> list:
         pos = pos + 3
         if c < q:
             coeffs.push(c)
-    # If we exhausted bytes without filling, extend with another squeeze block
-    # (rare under the SHAKE distribution but required for completeness).
-    while coeffs.len() < 256:
-        val extra = shake128(seed, 3072)
-        var ep = 0
-        while coeffs.len() < 256 and ep + 3 <= extra.len():
-            val c = _read_uint23(extra, ep)
-            ep = ep + 3
+    # If we exhausted bytes without filling, extend the XOF stream and resume
+    # strictly from `pos` rather than re-reading from byte 0.
+    var extra_len = 3072
+    while coeffs.len() < 256 and extra_len <= 24576:
+        val extra = shake128(seed, extra_len)
+        while coeffs.len() < 256 and pos + 3 <= extra.len():
+            val c = _read_uint23(extra, pos)
+            pos = pos + 3
             if c < q:
                 coeffs.push(c)
+        extra_len = extra_len * 2
     coeffs
 
 # -----------------------------------------------------------------------------
@@ -486,21 +487,23 @@ fn sample_in_ball(seed: list, tau: i64) -> list:
                 bit_idx = bit_idx + 1
                 found = true
         if not found:
-            # Out of bytes — refresh stream.
-            val more = shake256(seed, 512)
-            var mp = 0
-            while not found and mp < more.len():
-                val j = more.get(mp)
-                mp = mp + 1
-                if j <= k:
-                    c[k] = c.get(j)
-                    val sign_bit = (signs >> bit_idx) & 1
-                    if sign_bit == 1:
-                        c[j] = -1
-                    else:
-                        c[j] = 1
-                    bit_idx = bit_idx + 1
-                    found = true
+            # Out of bytes — extend the XOF stream and resume from `byte_pos`.
+            var more_len = 512
+            while not found and more_len <= 4096:
+                val more = shake256(seed, more_len)
+                while not found and byte_pos < more.len():
+                    val j = more.get(byte_pos)
+                    byte_pos = byte_pos + 1
+                    if j <= k:
+                        c[k] = c.get(j)
+                        val sign_bit = (signs >> bit_idx) & 1
+                        if sign_bit == 1:
+                            c[j] = -1
+                        else:
+                            c[j] = 1
+                        bit_idx = bit_idx + 1
+                        found = true
+                more_len = more_len * 2
         k = k + 1
     c
 
@@ -565,11 +568,18 @@ fn pk_decode_87(bytes: list) -> tuple:
     pk_decode_with(bytes, 8)
 
 # -----------------------------------------------------------------------------
-# Encoded sizes (FIPS 204 §B Table 2). Note: in-tree implementation uses
-# c_tilde = 32 bytes for all variants (W13-D baseline); this differs from the
-# canonical FIPS 204 lambda-derived c_tilde widths (32/48/64) but matches the
-# 65 baseline that is currently exercised by ml_dsa_65_spec.spl.
+# Encoded sizes (FIPS 204 §B Table 2): c_tilde is 32/48/64 bytes for
+# ML-DSA-44/65/87 (k = 4/6/8).
 # -----------------------------------------------------------------------------
+
+fn _c_tilde_bytes_for_k(k: i64) -> i64:
+    if k == 4:
+        32
+    else:
+        if k == 6:
+            48
+        else:
+            64
 
 fn pk_size_with(k: i64) -> i64:
     32 + k * 320
@@ -582,7 +592,7 @@ fn sk_size_with(k: i64, l: i64, eta: i64) -> i64:
 fn sig_size_with(k: i64, l: i64, gamma1: i64, omega: i64) -> i64:
     val z_bits = if gamma1 == 131072: 18 else: 20
     val z_bytes = z_bits * 256 / 8
-    32 + l * z_bytes + omega + k
+    _c_tilde_bytes_for_k(k) + l * z_bytes + omega + k
 
 fn pk_size_65() -> i64:
     1952
@@ -590,9 +600,7 @@ fn pk_size_65() -> i64:
 fn sk_size_65() -> i64:
     4032
 
-# Pre-existing 65 baseline returns 3309 (16 bytes over the strict
-# FIPS 204 c_tilde=32 calculation 3293). Preserved unchanged to match existing
-# ml_dsa_65_spec.spl callers; see note in module header.
+# FIPS 204 Table 2: c_tilde(48) + z(5*640=3200) + h(55+6=61) = 3309 bytes.
 fn sig_size_65() -> i64:
     3309
 

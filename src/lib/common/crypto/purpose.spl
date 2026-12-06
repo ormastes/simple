@@ -1,0 +1,471 @@
+# Purpose-Based Cryptography Facade (M2 Foundation, release/1.0.0)
+#
+# Canonical application entrypoint matching config/crypto/policy_registry_v1.sdn
+# and doc/07_guide/crypto/secure_coding.md.
+#
+# Design rules:
+# - Applications pick a purpose ("lookup", "scv-content", "verify-release",
+#   "seal", "password-policy") instead of assembling raw primitives.
+# - Concrete result enums are used instead of generic Result<Struct, text>
+#   to avoid compiler generic-struct lowering limitations.
+# - Secret-bearing sealers own nonce counters and bind version/algo/key_id
+#   into authenticated associated data.
+
+use std.common.hash.xxh3.{xxh3_128_hex}
+use std.common.crypto.blake3.{blake3_hash, blake3_hex}
+use std.common.crypto.sha512.{sha512_bytes}
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.crypto.constant_time.{black_box, constant_time_compare}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.crypto.aes_gcm.{aes256_gcm_encrypt, aes256_gcm_decrypt, AesGcmResult}
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+fn _ct_bytes_equal(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var diff: i64 = 0
+    var i: u64 = 0
+    while i < a.len():
+        diff = diff | ((a[i] as i64) ^ (b[i] as i64))
+        i = i + 1
+    black_box(diff) == 0
+
+fn _push_u32_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _push_u64_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 56) & 0xFF).to_u8())
+    out.push(((value >> 48) & 0xFF).to_u8())
+    out.push(((value >> 40) & 0xFF).to_u8())
+    out.push(((value >> 32) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _push_lp_bytes(dst: [u8], payload: [u8]) -> [u8]:
+    var out = _push_u32_be(dst, payload.len() as i64)
+    var i: u64 = 0
+    while i < payload.len():
+        out.push(payload[i])
+        i = i + 1
+    out
+
+fn _push_lp_text(dst: [u8], value: text) -> [u8]:
+    _push_lp_bytes(dst, crypto_text_to_bytes(value))
+
+# ============================================================================
+# 1. Local lookup fingerprint (non-cryptographic)
+# ============================================================================
+
+pub struct LocalFingerprint128:
+    algo: text
+    hex: text
+    cryptographic: bool
+
+pub fn lookup_fingerprint(bytes: [u8]) -> LocalFingerprint128:
+    LocalFingerprint128(
+        algo: "xxh3-128",
+        hex: xxh3_128_hex(bytes),
+        cryptographic: false
+    )
+
+# ============================================================================
+# 2. Native SCV content identity (BLAKE3-256)
+# ============================================================================
+
+pub struct ContentIdentity256:
+    algo: text
+    digest: [u8]
+    hex: text
+
+pub fn content_identity_blake3(bytes: [u8]) -> ContentIdentity256:
+    val d = blake3_hash(bytes)
+    ContentIdentity256(
+        algo: "blake3-256",
+        digest: d,
+        hex: blake3_hex(d)
+    )
+
+pub fn content_identity_verify(expected: ContentIdentity256, bytes: [u8]) -> bool:
+    if expected.algo != "blake3-256":
+        return false
+    if expected.digest.len() != 32:
+        return false
+    val actual = blake3_hash(bytes)
+    _ct_bytes_equal(expected.digest, actual)
+
+# ============================================================================
+# 3. Release / Firmware Digest (SHA-512) and Signed Manifest Verification
+# ============================================================================
+
+pub struct ReleaseDigest512:
+    algo: text
+    digest: [u8]
+    hex: text
+
+pub fn release_digest_sha512(bytes: [u8]) -> ReleaseDigest512:
+    val d = sha512_bytes(bytes)
+    ReleaseDigest512(
+        algo: "sha512",
+        digest: d,
+        hex: bytes_to_hex(d)
+    )
+
+pub struct ReleaseManifestV1:
+    schema_version: i64
+    product: text
+    release_version: text
+    rollback_epoch: i64
+    digest_algo: text
+    digest_hex: text
+    byte_length: i64
+    signer_role: text
+    sig_algo: text
+    key_id: text
+
+pub struct VerifiedRelease:
+    product: text
+    release_version: text
+    rollback_epoch: i64
+    digest_hex: text
+    key_id: text
+    sig_algo: text
+
+pub enum VerifyReleaseResult:
+    Ok(release: VerifiedRelease)
+    Err(reason: text)
+
+pub fn release_manifest_canonical_bytes(m: ReleaseManifestV1) -> [u8]:
+    var out: [u8] = []
+    out = _push_lp_text(out, "simple-release-manifest-v1")
+    out = _push_u64_be(out, m.schema_version)
+    out = _push_lp_text(out, m.product)
+    out = _push_lp_text(out, m.release_version)
+    out = _push_u64_be(out, m.rollback_epoch)
+    out = _push_lp_text(out, m.digest_algo)
+    out = _push_lp_text(out, m.digest_hex)
+    out = _push_u64_be(out, m.byte_length)
+    out = _push_lp_text(out, m.signer_role)
+    out = _push_lp_text(out, m.sig_algo)
+    out = _push_lp_text(out, m.key_id)
+    out
+
+pub fn verify_release_manifest_ed25519(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    if manifest.schema_version != 1:
+        return VerifyReleaseResult.Err(reason: "unsupported manifest schema_version")
+    if expected_key_id == "" or manifest.key_id != expected_key_id:
+        return VerifyReleaseResult.Err(reason: "untrusted or mismatched key_id")
+    if manifest.rollback_epoch < min_rollback_epoch:
+        return VerifyReleaseResult.Err(reason: "rollback_epoch below minimum trusted floor")
+    if manifest.digest_algo != "sha512":
+        return VerifyReleaseResult.Err(reason: "release verification requires sha512 digest_algo")
+    if manifest.sig_algo != "ed25519":
+        return VerifyReleaseResult.Err(reason: "sig_algo mismatch for ed25519 verifier")
+    if trusted_pk.len() != 32:
+        return VerifyReleaseResult.Err(reason: "trusted_pk must be 32 bytes")
+    if signature.len() != 64:
+        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+    if manifest.byte_length < 0 or (image_bytes.len() as i64) != manifest.byte_length:
+        return VerifyReleaseResult.Err(reason: "image byte_length mismatch")
+
+    val canonical = release_manifest_canonical_bytes(manifest)
+    if not pure_ed25519_verify(trusted_pk, canonical, signature):
+        return VerifyReleaseResult.Err(reason: "manifest signature verification failed")
+
+    val actual = release_digest_sha512(image_bytes)
+    if not constant_time_compare(manifest.digest_hex, actual.hex):
+        return VerifyReleaseResult.Err(reason: "image sha512 digest mismatch")
+
+    VerifyReleaseResult.Ok(
+        release: VerifiedRelease(
+            product: manifest.product,
+            release_version: manifest.release_version,
+            rollback_epoch: manifest.rollback_epoch,
+            digest_hex: actual.hex,
+            key_id: manifest.key_id,
+            sig_algo: manifest.sig_algo
+        )
+    )
+
+# ============================================================================
+# 4. Owned-Nonce AES-256-GCM Sealing Context
+# ============================================================================
+
+pub struct NonceCounterSealer:
+    key: [u8]
+    key_id: text
+    writer_id: i64
+    next_counter: i64
+    max_messages: i64
+    valid: bool
+
+pub struct SealedRecordV1:
+    version: i64
+    algo: text
+    key_id: text
+    nonce: [u8]
+    ciphertext: [u8]
+    tag: [u8]
+
+pub enum SealResult:
+    Ok(record: SealedRecordV1, next_sealer: NonceCounterSealer)
+    Err(reason: text)
+
+pub enum OpenRecordResult:
+    Ok(plaintext: [u8])
+    Err(reason: text)
+
+pub fn sealer_new(
+    key: [u8],
+    key_id: text,
+    writer_id: i64,
+    start_counter: i64,
+    max_messages: i64
+) -> NonceCounterSealer:
+    val ok = (key.len() == 32) and (key_id != "") and (writer_id >= 0) and (start_counter >= 0) and (max_messages > start_counter)
+    NonceCounterSealer(
+        key: key,
+        key_id: key_id,
+        writer_id: writer_id,
+        next_counter: start_counter,
+        max_messages: max_messages,
+        valid: ok
+    )
+
+fn _build_sealed_aad(version: i64, algo: text, key_id: text, aad: [u8]) -> [u8]:
+    var out: [u8] = []
+    out = _push_lp_text(out, "simple-sealed-v1")
+    out = _push_u64_be(out, version)
+    out = _push_lp_text(out, algo)
+    out = _push_lp_text(out, key_id)
+    out = _push_lp_bytes(out, aad)
+    out
+
+fn _derive_counter_nonce(writer_id: i64, counter: i64) -> [u8]:
+    var nonce: [u8] = []
+    nonce = _push_u32_be(nonce, writer_id)
+    nonce = _push_u64_be(nonce, counter)
+    nonce
+
+pub fn sealer_seal(sealer: NonceCounterSealer, plaintext: [u8], aad: [u8]) -> SealResult:
+    if not sealer.valid:
+        return SealResult.Err(reason: "invalid sealer configuration")
+    if sealer.key.len() != 32:
+        return SealResult.Err(reason: "aes-256-gcm key must be 32 bytes")
+    if sealer.next_counter < 0 or sealer.next_counter >= sealer.max_messages:
+        return SealResult.Err(reason: "nonce counter exhausted; rotate key")
+
+    val nonce = _derive_counter_nonce(sealer.writer_id, sealer.next_counter)
+    val bound_aad = _build_sealed_aad(1, "aes-256-gcm", sealer.key_id, aad)
+    val raw = aes256_gcm_encrypt(sealer.key, nonce, plaintext, bound_aad)
+    if raw.len() < 16:
+        return SealResult.Err(reason: "aes256_gcm_encrypt produced truncated output")
+
+    val total = raw.len()
+    val ct_len = total - 16
+    var ct: [u8] = []
+    var i: u64 = 0
+    while i < ct_len:
+        ct.push(raw[i])
+        i = i + 1
+    var tag: [u8] = []
+    var j: u64 = ct_len
+    while j < total:
+        tag.push(raw[j])
+        j = j + 1
+
+    val record = SealedRecordV1(
+        version: 1,
+        algo: "aes-256-gcm",
+        key_id: sealer.key_id,
+        nonce: nonce,
+        ciphertext: ct,
+        tag: tag
+    )
+    val updated = NonceCounterSealer(
+        key: sealer.key,
+        key_id: sealer.key_id,
+        writer_id: sealer.writer_id,
+        next_counter: sealer.next_counter + 1,
+        max_messages: sealer.max_messages,
+        valid: true
+    )
+    SealResult.Ok(record: record, next_sealer: updated)
+
+pub fn sealer_open(
+    key: [u8],
+    expected_key_id: text,
+    record: SealedRecordV1,
+    aad: [u8]
+) -> OpenRecordResult:
+    if key.len() != 32:
+        return OpenRecordResult.Err(reason: "aes-256-gcm key must be 32 bytes")
+    if record.version != 1:
+        return OpenRecordResult.Err(reason: "unsupported sealed record version")
+    if record.algo != "aes-256-gcm":
+        return OpenRecordResult.Err(reason: "unsupported sealed record algorithm")
+    if expected_key_id == "" or record.key_id != expected_key_id:
+        return OpenRecordResult.Err(reason: "sealed record key_id mismatch")
+    if record.nonce.len() != 12:
+        return OpenRecordResult.Err(reason: "sealed record nonce must be 12 bytes")
+    if record.tag.len() != 16:
+        return OpenRecordResult.Err(reason: "sealed record tag must be 16 bytes")
+
+    val bound_aad = _build_sealed_aad(record.version, record.algo, record.key_id, aad)
+    val res = aes256_gcm_decrypt(key, record.nonce, record.ciphertext, bound_aad, record.tag)
+    match res:
+        case AesGcmResult.Ok(pt):
+            OpenRecordResult.Ok(plaintext: pt)
+        case AesGcmResult.Err(msg):
+            OpenRecordResult.Err(reason: msg)
+
+# ============================================================================
+# 5. Password Policy Bounds (Argon2id)
+# ============================================================================
+
+pub struct PasswordPolicyV1:
+    version: i64
+    memory_kib: i64
+    time_cost: i64
+    lanes: i64
+    salt_bytes: i64
+    tag_bytes: i64
+    max_memory_kib: i64
+    max_time_cost: i64
+    max_lanes: i64
+
+pub enum PasswordPolicyCheckResult:
+    Ok
+    Err(reason: text)
+
+pub fn password_policy_default_v1() -> PasswordPolicyV1:
+    PasswordPolicyV1(
+        version: 19,
+        memory_kib: 19456,
+        time_cost: 2,
+        lanes: 1,
+        salt_bytes: 16,
+        tag_bytes: 32,
+        max_memory_kib: 1048576,
+        max_time_cost: 20,
+        max_lanes: 16
+    )
+
+pub fn password_policy_validate(
+    policy: PasswordPolicyV1,
+    memory_kib: i64,
+    time_cost: i64,
+    lanes: i64,
+    salt_len: i64,
+    tag_len: i64
+) -> PasswordPolicyCheckResult:
+    if lanes < policy.lanes or lanes > policy.max_lanes:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id lanes outside policy bounds")
+    if time_cost < policy.time_cost or time_cost > policy.max_time_cost:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id time_cost outside policy bounds")
+    if memory_kib < policy.memory_kib or memory_kib > policy.max_memory_kib:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id memory_kib outside policy bounds")
+    if memory_kib < 8 * lanes:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id memory_kib below RFC 9106 8*lanes floor")
+    if salt_len < policy.salt_bytes:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id salt_len below policy minimum")
+    if tag_len < policy.tag_bytes:
+        return PasswordPolicyCheckResult.Err(reason: "argon2id tag_len below policy minimum")
+    PasswordPolicyCheckResult.Ok
+
+pub fn password_needs_rehash(
+    policy: PasswordPolicyV1,
+    stored_version: i64,
+    stored_memory_kib: i64,
+    stored_time_cost: i64,
+    stored_lanes: i64
+) -> bool:
+    if stored_version != policy.version:
+        return true
+    if stored_memory_kib < policy.memory_kib:
+        return true
+    if stored_time_cost < policy.time_cost:
+        return true
+    if stored_lanes < policy.lanes:
+        return true
+    false
+
+# ============================================================================
+# 6. Canonical Decision Table Selector
+# ============================================================================
+
+pub enum CryptoPolicyProfile:
+    HighMargin
+    Balanced
+    LegacyCompat
+
+pub fn resolve_purpose_algorithm(purpose: text, profile: CryptoPolicyProfile) -> text:
+    if purpose == "lookup-ephemeral":
+        return "xxh3-64"
+    if purpose == "lookup-persistent" or purpose == "lookup":
+        return "xxh3-128"
+    if purpose == "untrusted-hashtable":
+        return "siphash-2-4"
+    if purpose == "scv-content":
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "sha256"
+        return "blake3-256"
+    if purpose == "release-digest":
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "sha256"
+        return "sha512"
+    if purpose == "mac":
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "hmac-sha256"
+        return "hmac-sha512"
+    if purpose == "kdf":
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "hkdf-sha256"
+        return "hkdf-sha512"
+    if purpose == "password":
+        return "argon2id"
+    if purpose == "aead":
+        return "aes-256-gcm"
+    if purpose == "kem":
+        if profile == CryptoPolicyProfile.Balanced:
+            return "ml-kem-768"
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "x25519-mlkem768"
+        return "ml-kem-1024"
+    if purpose == "sign":
+        if profile == CryptoPolicyProfile.Balanced:
+            return "ml-dsa-65"
+        if profile == CryptoPolicyProfile.LegacyCompat:
+            return "ed25519"
+        return "ml-dsa-87"
+    if purpose == "offline-root-sign":
+        return "slh-dsa-sha2-256s"
+    "unsupported"
+
+export LocalFingerprint128, ContentIdentity256, ReleaseDigest512
+export ReleaseManifestV1, VerifiedRelease, VerifyReleaseResult
+export NonceCounterSealer, SealedRecordV1, SealResult, OpenRecordResult
+export PasswordPolicyV1, PasswordPolicyCheckResult, CryptoPolicyProfile
+export lookup_fingerprint, content_identity_blake3, content_identity_verify
+export release_digest_sha512, release_manifest_canonical_bytes, verify_release_manifest_ed25519
+export sealer_new, sealer_seal, sealer_open
+export password_policy_default_v1, password_policy_validate, password_needs_rehash
+export resolve_purpose_algorithm
