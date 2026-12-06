@@ -1,7 +1,8 @@
 # Pure fiber scheduler core: per-worker queues, socket-local work stealing,
 # memory-budget admission, Carbon DOD multi-class work lanes (file IO, cache
-# check, parse, lowering, heavy files, net/remote), LPT heavy-first ordering,
-# and a no-deadlock progress rule.
+# check, parse, lowering, heavy files, net/remote, object/SMF IO writeback),
+# byte-bounded queue backpressure, LPT heavy-first ordering, and a no-deadlock
+# progress rule.
 #
 # Design:
 # - doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §3-4
@@ -19,23 +20,29 @@
 #   Victim choice: fullest queue on the same socket; only when the thief's
 #   whole socket is idle does it steal from the fullest queue on another.
 #
-# Work classes (dense flat SoA integer IDs 0..5, zero hash-map lookups):
-#   0 = IO_FILE   (async open/read/write via FiberIoReactorV1)
+# Work classes (dense flat SoA integer IDs 0..6, zero hash-map lookups):
+#   0 = IO_FILE   (async open/read via FiberIoReactorV1)
 #   1 = IO_CACHE  (async local cache lookup/validation/publish)
 #   2 = CPU_PARSE (frontend lex/parse/TLDR)
 #   3 = CPU_LOWER (HIR/MIR lowering and codegen)
 #   4 = HEAVY     (large files >= heavy_threshold_bytes, LPT-prioritized)
 #   5 = NET       (remote cache / network / RPC fetches)
+#   6 = IO_WRITE  (async staged object/SMF writeback, digest check, atomic rename)
 #
-# Admission:
+# Admission & backpressure:
 #   A pending fiber is admitted when `est_bytes <= budget - reserved` AND its
 #   work class is below `lane_caps[class]` (0 = unlimited). If the head fiber's
 #   lane is full or its estimate exceeds remaining budget, later pending fibers
 #   in non-capped fitting lanes may still be admitted so heavy or net work never
-#   starves disk/cache/parse/lowering lanes.
+#   starves disk/cache/parse/lowering/write lanes.
+#   When `max_queued_bytes > 0` and `queued_bytes >= max_queued_bytes`, prefetch
+#   lanes (`IO_FILE`, `NET`) pause (counted in `backpressure_pauses`) while
+#   draining lanes (`IO_WRITE`, `CPU_LOWER`, then remaining non-prefetch lanes)
+#   continue admitting so buffers drain without deadlock.
 #   Progress rule: if pending work exists and runnable == 0 and
 #   external_inflight == 0, admit the first representable pending fiber even if
-#   it exceeds `budget` (counted in `overcommits`) so a build cannot deadlock.
+#   it exceeds `budget` (counted in `overcommits`) or is backpressured so a
+#   build cannot deadlock.
 
 val FIBER_STEP_DONE: i64 = 0
 val FIBER_STEP_YIELD: i64 = 1
@@ -52,7 +59,8 @@ val FIBER_WORK_CPU_PARSE: i64 = 2
 val FIBER_WORK_CPU_LOWER: i64 = 3
 val FIBER_WORK_HEAVY: i64 = 4
 val FIBER_WORK_NET: i64 = 5
-val FIBER_WORK_CLASS_COUNT: i64 = 6
+val FIBER_WORK_IO_WRITE: i64 = 6
+val FIBER_WORK_CLASS_COUNT: i64 = 7
 
 struct FiberStepV1:
     kind: i64
@@ -76,15 +84,16 @@ struct FiberLaneCapsV1:
     heavy: i64
     net: i64
     heavy_threshold_bytes: i64
+    io_write: i64 = 0
 
 fn fiber_lane_caps_unlimited() -> FiberLaneCapsV1:
     FiberLaneCapsV1(
         io_file: 0, io_cache: 0, cpu_parse: 0, cpu_lower: 0,
-        heavy: 0, net: 0, heavy_threshold_bytes: 0)
+        heavy: 0, net: 0, heavy_threshold_bytes: 0, io_write: 0)
 
 fn fiber_lane_caps_carbon_default(workers: i64) -> FiberLaneCapsV1:
     """Default Carbon multi-lane caps scaled from worker count.
-    Heavy files are capped to prevent RSS spikes while IO/cache/net stay high."""
+    Heavy files are capped to prevent RSS spikes while IO/cache/net/write stay high."""
     val w = if workers > 0: workers else: 1
     val heavy_cap = if w >= 4: w / 2 else: 1
     val io_cap = if w * 8 > 32: w * 8 else: 32
@@ -97,7 +106,8 @@ fn fiber_lane_caps_carbon_default(workers: i64) -> FiberLaneCapsV1:
         cpu_lower: w,
         heavy: heavy_cap,
         net: net_cap,
-        heavy_threshold_bytes: 65536 * 64)
+        heavy_threshold_bytes: 65536 * 64,
+        io_write: io_cap)
 
 fn _fs_clamp_class(work_class: i64) -> i64:
     if work_class < 0 or work_class >= FIBER_WORK_CLASS_COUNT:
@@ -105,7 +115,7 @@ fn _fs_clamp_class(work_class: i64) -> i64:
     work_class
 
 fn _fs_zero_lanes() -> [i64]:
-    [0, 0, 0, 0, 0, 0]
+    [0, 0, 0, 0, 0, 0, 0]
 
 fn _fs_caps_to_array(caps: FiberLaneCapsV1) -> [i64]:
     [
@@ -114,7 +124,8 @@ fn _fs_caps_to_array(caps: FiberLaneCapsV1) -> [i64]:
         if caps.cpu_parse > 0: caps.cpu_parse else: 0,
         if caps.cpu_lower > 0: caps.cpu_lower else: 0,
         if caps.heavy > 0: caps.heavy else: 0,
-        if caps.net > 0: caps.net else: 0
+        if caps.net > 0: caps.net else: 0,
+        if caps.io_write > 0: caps.io_write else: 0
     ]
 
 fn _fs_lane_name(c: i64) -> text:
@@ -124,6 +135,7 @@ fn _fs_lane_name(c: i64) -> text:
     if c == FIBER_WORK_CPU_LOWER: return "cpu_lower"
     if c == FIBER_WORK_HEAVY: return "heavy"
     if c == FIBER_WORK_NET: return "net"
+    if c == FIBER_WORK_IO_WRITE: return "io_write"
     "unknown"
 
 struct FiberSchedV1:
@@ -150,6 +162,11 @@ struct FiberSchedV1:
     # someone. The carrier sets it from its reactor before each admit.
     external_inflight: i64
     error: text
+    # Byte-bounded write/prefetch queue backpressure (0 = unlimited).
+    queued_bytes: i64 = 0
+    max_queued_bytes: i64 = 0
+    peak_queued_bytes: i64 = 0
+    backpressure_pauses: i64 = 0
 
 fn fiber_sched_new(worker_socket: [i64], budget: i64) -> FiberSchedV1:
     """`worker_socket[w]` = socket of worker w (e.g. [0,0,1,1] for 2x2)."""
@@ -167,7 +184,69 @@ fn fiber_sched_new(worker_socket: [i64], budget: i64) -> FiberSchedV1:
         lane_caps: _fs_zero_lanes(), lane_inflight: _fs_zero_lanes(),
         lane_peaks: _fs_zero_lanes(), lane_completed: _fs_zero_lanes(),
         heavy_threshold_bytes: 0,
-        steals_local: 0, steals_remote: 0, external_inflight: 0, error: err)
+        steals_local: 0, steals_remote: 0, external_inflight: 0, error: err,
+        queued_bytes: 0, max_queued_bytes: 0, peak_queued_bytes: 0, backpressure_pauses: 0)
+
+fn fiber_sched_set_max_queued_bytes(sched: FiberSchedV1, max_bytes: i64) -> FiberSchedV1:
+    """Configure the byte-bounded queue backpressure ceiling (0 = unlimited)."""
+    val limit = if max_bytes > 0: max_bytes else: 0
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: sched.queued_bytes, max_queued_bytes: limit,
+        peak_queued_bytes: sched.peak_queued_bytes, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_queue_bytes_add(sched: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    """Account for buffered prefetch/writeback bytes and update peak watermark."""
+    if delta <= 0: return sched
+    val next_queued = if delta > 9223372036854775807 - sched.queued_bytes:
+        9223372036854775807
+    else:
+        sched.queued_bytes + delta
+    val next_peak = if next_queued > sched.peak_queued_bytes: next_queued else: sched.peak_queued_bytes
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: next_queued, max_queued_bytes: sched.max_queued_bytes,
+        peak_queued_bytes: next_peak, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_queue_bytes_release(sched: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    """Release drained buffer bytes, clamping `queued_bytes` at 0."""
+    if delta <= 0: return sched
+    val next_queued = if sched.queued_bytes > delta: sched.queued_bytes - delta else: 0
+    FiberSchedV1(
+        budget: sched.budget, reserved: sched.reserved, overcommits: sched.overcommits,
+        worker_socket: sched.worker_socket, queues: sched.queues,
+        fiber_state: sched.fiber_state, fiber_est: sched.fiber_est,
+        fiber_worker: sched.fiber_worker, fiber_token: sched.fiber_token,
+        fiber_class: sched.fiber_class, pending: sched.pending,
+        lane_caps: sched.lane_caps, lane_inflight: sched.lane_inflight,
+        lane_peaks: sched.lane_peaks, lane_completed: sched.lane_completed,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        steals_local: sched.steals_local, steals_remote: sched.steals_remote,
+        external_inflight: sched.external_inflight, error: sched.error,
+        queued_bytes: next_queued, max_queued_bytes: sched.max_queued_bytes,
+        peak_queued_bytes: sched.peak_queued_bytes, backpressure_pauses: sched.backpressure_pauses)
+
+fn fiber_sched_is_backpressured(sched: FiberSchedV1) -> bool:
+    """True when byte-bounded backpressure is active and prefetch should pause."""
+    sched.max_queued_bytes > 0 and sched.queued_bytes >= sched.max_queued_bytes
 
 fn fiber_sched_with_lanes(s: FiberSchedV1, caps: FiberLaneCapsV1) -> FiberSchedV1:
     """Configure Carbon per-work-class concurrency caps and heavy-file threshold.
@@ -189,7 +268,9 @@ fn fiber_sched_with_lanes(s: FiberSchedV1, caps: FiberLaneCapsV1) -> FiberSchedV
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: threshold,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_submit_in_lane(s: FiberSchedV1, est_bytes: i64, work_class: i64) -> FiberSchedV1:
     """Register a fiber (id = submission index) in an explicit Carbon work class.
@@ -223,7 +304,9 @@ fn fiber_sched_submit_in_lane(s: FiberSchedV1, est_bytes: i64, work_class: i64) 
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_submit(s: FiberSchedV1, est_bytes: i64) -> FiberSchedV1:
     """Register a fiber (id = submission index) as pending admission."""
@@ -251,7 +334,9 @@ fn fiber_sched_prioritize(s: FiberSchedV1, fiber: i64) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_sort_pending_lpt(s: FiberSchedV1) -> FiberSchedV1:
     """Sort pending fibers in Carbon LPT order (heaviest `fiber_est` first,
@@ -287,11 +372,13 @@ fn fiber_sched_sort_pending_lpt(s: FiberSchedV1) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_reclassify(s: FiberSchedV1, fiber: i64, next_class: i64) -> FiberSchedV1:
     """Move a live fiber between Carbon work lanes (e.g. IO_CACHE -> IO_FILE ->
-    CPU_PARSE -> CPU_LOWER / HEAVY / NET) while maintaining exact inflight & peak counts."""
+    CPU_PARSE -> CPU_LOWER / IO_WRITE / HEAVY / NET) while maintaining exact inflight & peak counts."""
     if fiber < 0 or fiber >= s.fiber_class.len(): return s
     val old_cls = s.fiber_class[fiber]
     val new_cls = _fs_clamp_class(next_class)
@@ -317,7 +404,9 @@ fn fiber_sched_reclassify(s: FiberSchedV1, fiber: i64, next_class: i64) -> Fiber
         lane_peaks: next_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn _fs_least_loaded_worker(s: FiberSchedV1) -> i64:
     var best = 0
@@ -329,6 +418,30 @@ fn _fs_lane_has_room(s: FiberSchedV1, cls: i64) -> bool:
     val cap = s.lane_caps[cls]
     if cap <= 0: return true
     s.lane_inflight[cls] < cap
+
+fn _fs_is_prefetch_class(cls: i64) -> bool:
+    cls == FIBER_WORK_IO_FILE or cls == FIBER_WORK_NET
+
+fn _fs_backpressure_priority(cls: i64) -> i64:
+    if cls == FIBER_WORK_IO_WRITE: return 0
+    if cls == FIBER_WORK_CPU_LOWER: return 1
+    2
+
+fn _fs_add_backpressure_pauses(s: FiberSchedV1, delta: i64) -> FiberSchedV1:
+    if delta <= 0: return s
+    FiberSchedV1(
+        budget: s.budget, reserved: s.reserved, overcommits: s.overcommits,
+        worker_socket: s.worker_socket, queues: s.queues,
+        fiber_state: s.fiber_state, fiber_est: s.fiber_est,
+        fiber_worker: s.fiber_worker, fiber_token: s.fiber_token,
+        fiber_class: s.fiber_class, pending: s.pending,
+        lane_caps: s.lane_caps, lane_inflight: s.lane_inflight,
+        lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
+        heavy_threshold_bytes: s.heavy_threshold_bytes,
+        steals_local: s.steals_local, steals_remote: s.steals_remote,
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses + delta)
 
 fn _fs_admit_at(s: FiberSchedV1, pending_pos: i64) -> FiberSchedV1:
     val id = s.pending[pending_pos]
@@ -361,7 +474,9 @@ fn _fs_admit_at(s: FiberSchedV1, pending_pos: i64) -> FiberSchedV1:
         lane_peaks: next_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn _fs_admit_head(s: FiberSchedV1) -> FiberSchedV1:
     _fs_admit_at(s, 0)
@@ -387,18 +502,23 @@ fn _fs_with_error(s: FiberSchedV1, msg: text) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: msg)
+        external_inflight: s.external_inflight, error: msg,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_admit(s: FiberSchedV1) -> FiberSchedV1:
-    """Admit pending fibers while budget and per-lane caps hold; apply the
-    no-deadlock progress rule. When lane caps are active, a full lane (such as
-    HEAVY or NET) is skipped so ready work in other lanes keeps progressing."""
+    """Admit pending fibers while budget, per-lane caps, and byte-bounded
+    backpressure hold; apply the no-deadlock progress rule. When lane caps are
+    active, a full lane (such as HEAVY or NET) is skipped so ready work in other
+    lanes keeps progressing. While backpressured, IO_FILE and NET pause while
+    IO_WRITE, CPU_LOWER, and remaining non-prefetch lanes keep draining."""
     var t = s
     if t.error != "": return t
     val multi_lane = _fs_any_lane_capped(t)
+    val backpressured = fiber_sched_is_backpressured(t)
     # The progress rule may exceed budget, but the reservation total must
     # always remain representable. Leave the pending head untouched on error.
-    if not multi_lane:
+    if not multi_lane and not backpressured:
         while t.pending.len() > 0:
             val id = t.pending[0]
             if t.reserved < 0 or t.fiber_est[id] < 0:
@@ -407,7 +527,7 @@ fn fiber_sched_admit(s: FiberSchedV1) -> FiberSchedV1:
                 t = _fs_admit_at(t, 0)
             else:
                 break
-    else:
+    elif not backpressured:
         var progressed = true
         while progressed and t.pending.len() > 0:
             progressed = false
@@ -422,12 +542,56 @@ fn fiber_sched_admit(s: FiberSchedV1) -> FiberSchedV1:
                     progressed = true
                     break
                 pos = pos + 1
+    else:
+        var progressed = true
+        while progressed and t.pending.len() > 0:
+            progressed = false
+            var best_pos: i64 = -1
+            var best_prio: i64 = 99
+            var pos = 0
+            while pos < t.pending.len():
+                val id = t.pending[pos]
+                if t.reserved < 0 or t.fiber_est[id] < 0:
+                    return _fs_with_error(t, "reservation total exceeds i64")
+                val cls = t.fiber_class[id]
+                if not _fs_is_prefetch_class(cls):
+                    if t.fiber_est[id] <= t.budget - t.reserved and _fs_lane_has_room(t, cls):
+                        val prio = _fs_backpressure_priority(cls)
+                        if prio < best_prio:
+                            best_prio = prio
+                            best_pos = pos
+                            if prio == 0: break
+                pos = pos + 1
+            if best_pos >= 0:
+                t = _fs_admit_at(t, best_pos)
+                progressed = true
+        var paused_now: i64 = 0
+        for id in t.pending:
+            val cls = t.fiber_class[id]
+            if _fs_is_prefetch_class(cls) and _fs_lane_has_room(t, cls):
+                paused_now = paused_now + 1
+        if paused_now > 0:
+            t = _fs_add_backpressure_pauses(t, paused_now)
     if t.pending.len() > 0 and fiber_sched_runnable_count(t) == 0 and t.external_inflight == 0:
-        val id = t.pending[0]
+        var prog_pos: i64 = 0
+        if backpressured:
+            var best_prog_prio: i64 = 99
+            var p_idx: i64 = 0
+            while p_idx < t.pending.len():
+                val pid = t.pending[p_idx]
+                val pcls = t.fiber_class[pid]
+                if not _fs_is_prefetch_class(pcls):
+                    val pprio = _fs_backpressure_priority(pcls)
+                    if pprio < best_prog_prio:
+                        best_prog_prio = pprio
+                        prog_pos = p_idx
+                        if pprio == 0: break
+                p_idx = p_idx + 1
+        val id = t.pending[prog_pos]
         if t.reserved < 0 or t.fiber_est[id] < 0 or
            t.fiber_est[id] > 9223372036854775807 - t.reserved:
             return _fs_with_error(t, "reservation total exceeds i64")
-        t = _fs_admit_at(t, 0)
+        t = _fs_admit_at(t, prog_pos)
     t
 
 fn _fs_take_bottom(s: FiberSchedV1, w: i64) -> FiberSchedV1:
@@ -445,7 +609,9 @@ fn _fs_take_bottom(s: FiberSchedV1, w: i64) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn _fs_take_top(s: FiberSchedV1, w: i64) -> FiberSchedV1:
     var next_queues = s.queues
@@ -462,7 +628,9 @@ fn _fs_take_top(s: FiberSchedV1, w: i64) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn _fs_victim(s: FiberSchedV1, w: i64, same_socket: bool) -> i64:
     """Fullest other queue on the same (or another) socket, -1 if none."""
@@ -511,7 +679,9 @@ fn fiber_sched_pick(s: FiberSchedV1, w: i64) -> FiberPickV1:
         lane_peaks: popped.lane_peaks, lane_completed: popped.lane_completed,
         heavy_threshold_bytes: popped.heavy_threshold_bytes,
         steals_local: next_local, steals_remote: next_remote,
-        external_inflight: popped.external_inflight, error: popped.error)
+        external_inflight: popped.external_inflight, error: popped.error,
+        queued_bytes: popped.queued_bytes, max_queued_bytes: popped.max_queued_bytes,
+        peak_queued_bytes: popped.peak_queued_bytes, backpressure_pauses: popped.backpressure_pauses)
     FiberPickV1(sched: next_sched, fiber: id)
 
 fn fiber_sched_complete(s: FiberSchedV1, w: i64, fiber: i64, step: FiberStepV1) -> FiberSchedV1:
@@ -553,7 +723,9 @@ fn fiber_sched_complete(s: FiberSchedV1, w: i64, fiber: i64, step: FiberStepV1) 
             lane_peaks: s.lane_peaks, lane_completed: next_completed,
             heavy_threshold_bytes: s.heavy_threshold_bytes,
             steals_local: s.steals_local, steals_remote: s.steals_remote,
-            external_inflight: s.external_inflight, error: s.error)
+            external_inflight: s.external_inflight, error: s.error,
+            queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+            peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
         return fiber_sched_admit(done_sched)
     if step.kind == FIBER_STEP_PARK and step.token > 0:
         var next_state = s.fiber_state
@@ -570,7 +742,9 @@ fn fiber_sched_complete(s: FiberSchedV1, w: i64, fiber: i64, step: FiberStepV1) 
             lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
             heavy_threshold_bytes: s.heavy_threshold_bytes,
             steals_local: s.steals_local, steals_remote: s.steals_remote,
-            external_inflight: s.external_inflight, error: s.error)
+            external_inflight: s.external_inflight, error: s.error,
+            queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+            peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
         return fiber_sched_admit(parked_sched)
     var next_queues = s.queues
     var ready: [i64] = [fiber]
@@ -587,7 +761,9 @@ fn fiber_sched_complete(s: FiberSchedV1, w: i64, fiber: i64, step: FiberStepV1) 
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_wake(s: FiberSchedV1, token: i64) -> FiberSchedV1:
     """Requeue every fiber parked on `token` onto the worker that parked it."""
@@ -610,7 +786,9 @@ fn fiber_sched_wake(s: FiberSchedV1, token: i64) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: s.external_inflight, error: s.error)
+        external_inflight: s.external_inflight, error: s.error,
+        queued_bytes: s.queued_bytes, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_abort(s: FiberSchedV1) -> FiberSchedV1:
     """Terminalize all work after the carrier has drained its external work."""
@@ -631,7 +809,9 @@ fn fiber_sched_abort(s: FiberSchedV1) -> FiberSchedV1:
         lane_peaks: s.lane_peaks, lane_completed: s.lane_completed,
         heavy_threshold_bytes: s.heavy_threshold_bytes,
         steals_local: s.steals_local, steals_remote: s.steals_remote,
-        external_inflight: 0, error: s.error)
+        external_inflight: 0, error: s.error,
+        queued_bytes: 0, max_queued_bytes: s.max_queued_bytes,
+        peak_queued_bytes: s.peak_queued_bytes, backpressure_pauses: s.backpressure_pauses)
 
 fn fiber_sched_parked_count(s: FiberSchedV1) -> i64:
     var n = 0
@@ -660,6 +840,10 @@ fn fiber_sched_carbon_receipt_sdn(s: FiberSchedV1) -> text:
     out = out + "reserved: {s.reserved}\n"
     out = out + "overcommits: {s.overcommits}\n"
     out = out + "heavy_threshold_bytes: {s.heavy_threshold_bytes}\n"
+    out = out + "queued_bytes: {s.queued_bytes}\n"
+    out = out + "max_queued_bytes: {s.max_queued_bytes}\n"
+    out = out + "peak_queued_bytes: {s.peak_queued_bytes}\n"
+    out = out + "backpressure_pauses: {s.backpressure_pauses}\n"
     out = out + "steals_local: {s.steals_local}\n"
     out = out + "steals_remote: {s.steals_remote}\n"
     out = out + "lanes |name, cap, inflight, peak, completed|\n"
@@ -798,7 +982,8 @@ fn _cp_dedicated_fiber_caps(cfg: CarbonProcessPoolConfigV1) -> FiberLaneCapsV1:
     FiberLaneCapsV1(
         io_file: 1, io_cache: 1, cpu_parse: 1,
         cpu_lower: 1, heavy: 1, net: 1,
-        heavy_threshold_bytes: cfg.heavy_threshold_bytes)
+        heavy_threshold_bytes: cfg.heavy_threshold_bytes,
+        io_write: 1)
 
 fn carbon_pool_new(cfg: CarbonProcessPoolConfigV1, item_weights: [i64]) -> CarbonProcessPoolV1:
     """Initialize a Carbon multi-process + multi-fiber pool with LPT ordering."""
@@ -1185,10 +1370,12 @@ fn carbon_pool_receipt_sdn(pool: CarbonProcessPoolV1) -> text:
 export FIBER_STEP_DONE, FIBER_STEP_YIELD, FIBER_STEP_PARK
 export FIBER_STATE_PENDING, FIBER_STATE_READY, FIBER_STATE_PARKED, FIBER_STATE_DONE
 export FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE
-export FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, FIBER_WORK_CLASS_COUNT
+export FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, FIBER_WORK_IO_WRITE, FIBER_WORK_CLASS_COUNT
 export FiberStepV1, fiber_step_done, fiber_step_yield, fiber_step_park
 export FiberLaneCapsV1, fiber_lane_caps_unlimited, fiber_lane_caps_carbon_default
 export FiberSchedV1, FiberPickV1, fiber_sched_new, fiber_sched_with_lanes
+export fiber_sched_set_max_queued_bytes, fiber_sched_queue_bytes_add
+export fiber_sched_queue_bytes_release, fiber_sched_is_backpressured
 export fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize
 export fiber_sched_sort_pending_lpt, fiber_sched_reclassify
 export fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_abort

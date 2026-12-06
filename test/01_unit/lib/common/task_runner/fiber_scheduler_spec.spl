@@ -9,7 +9,7 @@ Run this spec with the test runner and read the per-scenario verdict lines.
 Single-carrier deterministic core only; the threaded carrier is covered later.
 Design: doc/05_design/compiler/incremental_build/build_runner_fiber_scheduler_v1.md §3-4
 """
-use std.common.task_runner.fiber_scheduler.{FiberStepV1, FiberSchedV1, FiberLaneCapsV1, fiber_lane_caps_carbon_default, fiber_step_done, fiber_step_yield, fiber_step_park, fiber_sched_new, fiber_sched_with_lanes, fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize, fiber_sched_sort_pending_lpt, fiber_sched_reclassify, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_runnable_count, fiber_sched_parked_count, fiber_sched_all_done, fiber_sched_run_round, fiber_sched_lane_inflight, fiber_sched_lane_peak, fiber_sched_lane_completed, fiber_sched_carbon_receipt_sdn, FIBER_STATE_PENDING, FIBER_STATE_READY, FIBER_STATE_PARKED, FIBER_STATE_DONE, FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE, FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, CARBON_DISPATCH_POOL_BATCH, CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_RESTART_POOL, CARBON_ITEM_DONE, CARBON_ITEM_EXHAUSTED, CARBON_MODE_POOLED, CARBON_MODE_DEDICATED, carbon_pool_config_default, carbon_pool_new, carbon_pool_poll_dispatch, carbon_pool_item_done, carbon_pool_process_crashed, carbon_pool_dedicated_crashed, carbon_pool_all_done, carbon_pool_receipt_sdn}
+use std.common.task_runner.fiber_scheduler.{FiberStepV1, FiberSchedV1, FiberLaneCapsV1, fiber_lane_caps_carbon_default, fiber_step_done, fiber_step_yield, fiber_step_park, fiber_sched_new, fiber_sched_with_lanes, fiber_sched_set_max_queued_bytes, fiber_sched_queue_bytes_add, fiber_sched_queue_bytes_release, fiber_sched_is_backpressured, fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize, fiber_sched_sort_pending_lpt, fiber_sched_reclassify, fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_runnable_count, fiber_sched_parked_count, fiber_sched_all_done, fiber_sched_run_round, fiber_sched_lane_inflight, fiber_sched_lane_peak, fiber_sched_lane_completed, fiber_sched_carbon_receipt_sdn, FIBER_STATE_PENDING, FIBER_STATE_READY, FIBER_STATE_PARKED, FIBER_STATE_DONE, FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE, FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, FIBER_WORK_IO_WRITE, FIBER_WORK_CLASS_COUNT, CARBON_DISPATCH_POOL_BATCH, CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_RESTART_POOL, CARBON_ITEM_DONE, CARBON_ITEM_EXHAUSTED, CARBON_MODE_POOLED, CARBON_MODE_DEDICATED, carbon_pool_config_default, carbon_pool_new, carbon_pool_poll_dispatch, carbon_pool_item_done, carbon_pool_process_crashed, carbon_pool_dedicated_crashed, carbon_pool_all_done, carbon_pool_receipt_sdn}
 
 fn _always_done(id: i64) -> FiberStepV1:
     fiber_step_done()
@@ -396,6 +396,34 @@ describe "Carbon multi-lane fiber scheduler":
         val receipt = fiber_sched_carbon_receipt_sdn(s)
         expect(receipt).to_contain("schema: simple-carbon-fiber-sched-v1")
         expect(receipt).to_contain("cpu_lower,")
+        expect(receipt).to_contain("io_write,")
+
+    it "tracks 7th IO_WRITE lane and byte-bounded backpressure transitions cleanly":
+        expect(FIBER_WORK_IO_WRITE).to_equal(6)
+        expect(FIBER_WORK_CLASS_COUNT).to_equal(7)
+        val caps = fiber_lane_caps_carbon_default(2)
+        expect(caps.io_write).to_equal(caps.io_file)
+        var s = fiber_sched_with_lanes(fiber_sched_new([0, 0], 10000), caps)
+        s = fiber_sched_set_max_queued_bytes(s, 512)
+        s = fiber_sched_queue_bytes_add(s, 512)
+        expect(fiber_sched_is_backpressured(s)).to_be(true)
+        s = fiber_sched_submit_in_lane(s, 32, FIBER_WORK_IO_FILE)
+        s = fiber_sched_submit_in_lane(s, 32, FIBER_WORK_IO_WRITE)
+        s = fiber_sched_admit(s)
+        expect(s.fiber_state[0]).to_equal(FIBER_STATE_PENDING)
+        expect(s.fiber_state[1]).to_equal(FIBER_STATE_READY)
+        expect(s.backpressure_pauses).to_equal(1)
+        val pick = fiber_sched_pick(s, 0)
+        s = fiber_sched_queue_bytes_release(pick.sched, 512)
+        expect(s.queued_bytes).to_equal(0)
+        expect(s.peak_queued_bytes).to_equal(512)
+        s = fiber_sched_complete(s, 0, pick.fiber, fiber_step_done())
+        expect(fiber_sched_lane_completed(s, FIBER_WORK_IO_WRITE)).to_equal(1)
+        expect(s.fiber_state[0]).to_equal(FIBER_STATE_READY)
+        val receipt = fiber_sched_carbon_receipt_sdn(s)
+        expect(receipt).to_contain("peak_queued_bytes: 512")
+        expect(receipt).to_contain("backpressure_pauses: 1")
+        expect(receipt).to_contain("io_write,")
 
 describe "Carbon process pool + multi-fiber crash failover":
     it "launches multi-fiber batches from pool and fails over crashed batch items to dedicated processes":
