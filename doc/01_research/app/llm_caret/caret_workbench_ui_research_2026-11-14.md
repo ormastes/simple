@@ -10,7 +10,6 @@ Related docs (same program):
 - Design: [caret_workbench_ui.md](../../../05_design/app/llm_caret/caret_workbench_ui.md)
 - Requirements: [caret_workbench_ui.md](../../../02_requirements/app/llm_caret/caret_workbench_ui.md)
 - Plan: [caret_workbench_ui_plan.md](../../../03_plan/app/llm_caret/caret_workbench_ui_plan.md)
-- TLDR: [caret_workbench_ui_research_2026-11-14_tldr.md](caret_workbench_ui_research_2026-11-14_tldr.md)
 
 Re-verification method: the cited file was opened or grepped for the cited symbol on the commit above. Verdicts are `confirmed`, `changed: <what>`, or `could not verify: <why>`. "Could not verify" means the claim was not checked in this pass, not that it is false. No binary was run and no screen was captured.
 

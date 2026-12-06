@@ -333,8 +333,7 @@ and evidence but does not implement or claim that full-system admission gate.
 ## Acceptance and implementation ownership
 
 See the [test plan](../03_plan/sys_test/daemon_operation_retention_v2.md) for
-traceability and the [agent plan](../03_plan/agent_tasks/daemon_operation_retention_v2.md)
-for scoped files/review. Architecture is the existing single domain owner over
+traceability (the Slice A agent task plan is archived after landing). Architecture is the existing single domain owner over
 segmented WAL, with immutable snapshots inside that owner. No new UI is required.
 Independent Astra design review precedes implementation. All runtime checks,
 core/MCP checks, crash/storage matrix, generated-manual checks and performance

@@ -61,7 +61,7 @@
 | 2026-11-15 | C1b (rangewire) | `src/lib/common/constraint_error.spl` real `ConstraintError` (unit_name/value/min_text/max_text/message, `out_of_range`); `sffi_gen/constrained_unit_scan.spl` scans `unit X: T as S` + `# @unit_range X lo..hi` + `extern fn ... -> X` text into facades via constrained_unit_gen. Gaps: range is an annotation comment (no `unit` range syntax); not yet a CLI flag/module_gen step; facade run in interpreter via hand-copied shape, not eval of generated source; emitted `Ok(Unit(raw))` cannot run today (doc/08_tracking/bug/unit_from_primitive_construction_unsupported_runtime_2026-11-15.md), form left unchanged pending owner decision. CLOSED 2026-11-17 (unitrange2 row): range syntax is now part of `unit` (`in` / `where`), `# @unit_range` is a deprecated alias | `test/01_unit/compiler/sffi_gen/constraint_error_spec.spl`, `constrained_unit_facade_wire_spec.spl` |
 | 2026-11-16 | rb4-parensuffix | `(expr)_sfx` unit suffix on a group desugars to `expr * 1_sfx` in seed + pure-Simple parsers | paren_expr_unit_suffix_spec 6/6; bug paren_expr_unit_suffix_parsed_as_call_2026-11-16 verification-pending |
 
-Reconcile with (do not fork): `unit_primitive_api_lane_plan_2026-11-12.md`,
+Reconcile with (do not fork): `unit_semantic_text_bool_public_api_plan_2026-11-16.md`,
 `doc/05_design/compiler/incremental_build/library_unit_build_and_link.md`,
 `doc/08_tracking/bug/library_unit_build_slice5_prerequisites_2026-11-13.md`,
 `doc/05_design/compiler/backend_dynamic_plugin_build_groups.md`,

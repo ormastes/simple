@@ -6,7 +6,6 @@ owner-supplied plan "Simple: Optimized Dynamic Aspects for Logging, Performance,
 and Memory Profiling" and reconciles it with the newer repo docs:
 [staged XRay plan](simple_xray_staged_implementation_plan_2026-11-03.md),
 [XRay V1 status](xray_v1_integration_status_2026-11-03.md),
-[parallel delivery plan](parallel_delivery_plan_2026-11-03.md),
 [visibility plan](aspect_dynload_visibility_improvement_plan_2026-10-31.md),
 [lane plan](aspect_dynload_lane_plan_2026-08-19.md) and the
 [registry transaction](../../../04_architecture/compiler/aspect_dynload/registry_transaction_2026-08-22_tldr.md).

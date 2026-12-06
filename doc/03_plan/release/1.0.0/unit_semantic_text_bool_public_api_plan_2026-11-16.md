@@ -5,8 +5,7 @@
 > **including `is_*` predicates, is NOT exempt** (`SPL-BOOL-001`). This
 > supersedes the 2026-11-15 "bare `text` not flagged" decision. The plan below
 > (owner-supplied, retained verbatim) is the spec; the 2026-11-12 lane plan
-> [unit_primitive_api_lane_plan_2026-11-12.md](unit_primitive_api_lane_plan_2026-11-12.md)
-> is superseded by it.
+> (archived) is superseded by it.
 >
 > **Status as of 2026-11-16 (landed on `release/1.0.0`):**
 > - Seed `unit`: #9392 (suffix-less `unit Name: T` record units), #9600 (registered-record unwrap, SPL-UNIT-002 deny), #9684 (`U <cmp> scalar` deny, SPL-UNIT-001/003 `newunit`/numeric-`newtype` warnings, refreshed `bin/simple.exe`).
