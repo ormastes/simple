@@ -1,25 +1,28 @@
-# ROB-OPT-001 / ROB-OPT-002: the public surface must not expose a raw optional.
+# ROB-OPT-001 / ROB-OPT-002 / ROB-OPT-003: raw optionals on the public surface
+# and in ordinary robust code.
 #
 # Design: doc/05_design/language/robust_types/robust_types_layer_contracts_2026-11-12.md
 # §2 (public surface) and §7 (diagnostics). Guide: doc/07_guide/language/robust_semantic_absence.md.
 #
-#   ROB-OPT-001  a `pub fn` / `pub me` (or in-file `export`ed fn) parameter
+#   ROB-OPT-001  a `pub fn` / `pub me` (or exported fn) parameter, or an
+#                explicit setter accessor `set_<field>` on a public owner,
 #                whose type reaches `Option<T>` / `Optional<T>` / `T?`
-#   ROB-OPT-002  a field of a `pub struct` / `pub class` (or in-file exported
-#                one) whose type reaches a raw optional -- the field is both a
-#                constructor input and a generated accessor
+#   ROB-OPT-002  a field of a `pub struct` / `pub class` (or exported one),
+#                an explicit getter accessor `get_<field>` / `is_<field>` on a
+#                public owner, or a payload of a public/exported `enum` whose
+#                type reaches a raw optional
+#   ROB-OPT-003  any fn / method return type (public or non-public), top-level
+#                public/exported `type X = ...` alias, typed `val`/`var` local,
+#                or nested expression type (`fn(...)`, `Ident<...>`, `as Type`)
+#                whose type reaches a raw optional
 #
 # "Reaches" is recursive through generics, arrays, dicts, tuples, fn types
 # and in-file `type X = ...` / `alias X = ...` aliases. One pass collects
-# aliases and `export` names, one pass walks declarations; nothing rescans.
-#   ROB-OPT-003  a public fn / method whose RETURN type reaches a raw optional,
-#                or a top-level `pub type X = ...` alias that does (span = the type)
-#
-# Not covered here (P2+): locals (the rest of ROB-OPT-003), explicit
-# accessor methods, enum payloads, cross-file `__init__.spl` export closure,
-# reviewed HAL/interpreter capabilities. `extern fn` is skipped. Warning
-# severity only; the level is `allow` by default and `warn` in the Robust and
-# Critical profiles (config_and_model.spl).
+# aliases and `export` names, one pass walks declarations and bodies; nothing
+# rescans. Cross-file `__init__.spl` closure (multi-hop + `pub use`) is
+# resolved per unit path. `extern fn` is skipped. Warning severity only; the
+# level is `allow` by default and `warn` in the Robust and Critical profiles
+# (config_and_model.spl).
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
 use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
 use compiler.tools.lint.rules.nil_return_non_optional_rule.{nrl_blank_triple_spans, nrl_code_of, nrl_header_name, nrl_indent_of, nrl_is_extern_header, nrl_is_word_char, nrl_paren_balance, nrl_strip_modifiers, nrl_triple_quote_count}
@@ -27,13 +30,14 @@ use compiler.tools.lint.rules.nil_return_non_optional_rule.{nrl_blank_triple_spa
 struct RosOwner:
     indent: i64
     is_pub: bool
-    has_fields: bool
+    kind: text
 
 struct RosAlias:
     name: text
     line: i64
     col: i64
     ty: text
+    is_pub: bool
 
 fn ros_split_top(s: text, sep: text) -> [text]:
     # Split at bracket depth 0 (wrt <> [] () {}); `->` is not a closer.
@@ -71,8 +75,20 @@ fn ros_words(s: text) -> [text]:
             i = i + 1
     out
 
+fn ros_has_optional_question(ty: text) -> bool:
+    var i = 0
+    val n = ty.byte_len()
+    while i < n:
+        if ty.substring(i, i + 1) == "?":
+            val prev = if i > 0: ty.substring(i - 1, i) else: ""
+            val next = if i + 1 < n: ty.substring(i + 1, i + 2) else: ""
+            if prev != "?" and prev != "." and next != "?" and next != ".":
+                return true
+        i = i + 1
+    false
+
 fn ros_reaches_optional(ty: text, aliases: Dict<text, text>, depth: i64) -> bool:
-    if ty.contains("?"): return true
+    if ros_has_optional_question(ty): return true
     for w in ros_words(ty):
         # Word-bounded identifiers only: `OptionSet` / `MyOption` are not `Option`.
         if w == "Option" or w == "Optional": return true
@@ -81,6 +97,12 @@ fn ros_reaches_optional(ty: text, aliases: Dict<text, text>, depth: i64) -> bool
 
 fn ros_is_pub(t: text) -> bool:
     t.starts_with("pub ") or t.starts_with("pub(")
+
+fn ros_owner_kind(s: text) -> text:
+    for kw in ["struct ", "class ", "impl ", "enum ", "trait ", "extend "]:
+        if s.starts_with(kw):
+            return kw.trim()
+    ""
 
 fn ros_owner_name(s: text) -> text:
     # `struct Name` / `class Name` / `enum Name` / `trait Name` / `impl Name` / `impl Trait for Name`.
@@ -143,9 +165,270 @@ fn ros_finding(code: text, line_num: i64, col: i64, what: text, name: text, ty: 
     var hint = "use a payload enum or a state-specific type with a non-optional field"
     if code == "ROB-OPT-001": hint = "use a concrete type, a proved default, a domain enum, or split the API"
     if code == "ROB-OPT-003": hint = "use a domain enum or a recoverable Result instead of a raw optional"
-    val tail = if code == "ROB-OPT-002": " (constructor input and generated accessor)" else: ""
-    StaticLintFinding(code, StaticLintLevel.Warn, StaticLintCategory.Safety,
-        "public {what} `{name}` exposes raw optional `{ty}`{tail}", hint, line_num, col)
+    var msg = ""
+    if what == "local" or what == "expression":
+        msg = "{what} `{name}` uses raw optional `{ty}`"
+    elif what == "non-public return":
+        msg = "non-public return `{name}` exposes raw optional `{ty}`"
+    else:
+        val tail = if code == "ROB-OPT-002" and what == "field": " (constructor input and generated accessor)" else: ""
+        msg = "public {what} `{name}` exposes raw optional `{ty}`{tail}"
+    StaticLintFinding(code, StaticLintLevel.Warn, StaticLintCategory.Safety, msg, hint, line_num, col)
+
+fn ros_is_ident(s: text) -> bool:
+    if s == "": return false
+    var i = 0
+    while i < s.byte_len():
+        if not nrl_is_word_char(s.substring(i, i + 1)): return false
+        i = i + 1
+    true
+
+fn ros_word_before_ok(s: text, i: i64) -> bool:
+    if i <= 0: return true
+    val prev = s.substring(i - 1, i)
+    (not nrl_is_word_char(prev)) and prev != "."
+
+fn ros_non_recv_params(params: [text]) -> [text]:
+    var out: [text] = []
+    for p in params:
+        val n = ros_name_of(p)
+        if n != "self" and n != "me" and n != "":
+            out.push(p)
+    out
+
+fn ros_has_accessor_stem(name: text, prefix: text) -> bool:
+    if not name.starts_with(prefix): return false
+    if name.byte_len() <= prefix.byte_len(): return false
+    name.substring(prefix.byte_len(), prefix.byte_len() + 1) != "_"
+
+fn ros_is_getter_accessor(in_pub_owner: bool, fn_name: text, non_recv_count: i64) -> bool:
+    if not in_pub_owner or non_recv_count != 0: return false
+    ros_has_accessor_stem(fn_name, "get_") or ros_has_accessor_stem(fn_name, "is_")
+
+fn ros_is_setter_accessor(in_pub_owner: bool, fn_name: text, non_recv_count: i64) -> bool:
+    if not in_pub_owner or non_recv_count != 1: return false
+    ros_has_accessor_stem(fn_name, "set_")
+
+fn ros_angle_end(s: text, lt: i64) -> i64:
+    # Matching `>` for `<` at `lt`, respecting nested `<> () [] {}` and `->`.
+    var depth = 0
+    var i = lt
+    val n = s.byte_len()
+    while i < n:
+        val ch = s.substring(i, i + 1)
+        if ch == "<" or ch == "(" or ch == "[" or ch == "{{":
+            depth = depth + 1
+        elif ch == ")" or ch == "]" or ch == "}":
+            depth = depth - 1
+            if depth < 0: return -1
+        elif ch == ">":
+            if not (i > 0 and s.substring(i - 1, i) == "-"):
+                depth = depth - 1
+                if depth == 0: return i
+        elif ch == ";":
+            return -1
+        i = i + 1
+    -1
+
+fn ros_looks_like_expr(inner: text) -> bool:
+    for tok in ["==", "!=", "<=", ">=", "&&", "||", " and ", " or ", " + ", " - ", " * ", " / ", " = ", ";"]:
+        if inner.contains(tok): return true
+    false
+
+struct RosTypeSpan:
+    ty: text
+    end_pos: i64
+
+fn ros_read_type_span(expr: text, start: i64) -> RosTypeSpan:
+    # Returns [ty_text, next_pos_str] starting at `start`.
+    val n = expr.byte_len()
+    var s_pos = start
+    while s_pos < n and (expr.substring(s_pos, s_pos + 1) == " " or expr.substring(s_pos, s_pos + 1) == "\t"):
+        s_pos = s_pos + 1
+    var depth = 0
+    var p = s_pos
+    var after_arrow = false
+    while p < n:
+        val ch = expr.substring(p, p + 1)
+        if ch == "<" or ch == "(" or ch == "[" or ch == "{{":
+            depth = depth + 1
+            after_arrow = false
+        elif ch == ")" or ch == "]" or ch == "}":
+            if depth == 0: break
+            depth = depth - 1
+            after_arrow = false
+        elif ch == ">":
+            if p > 0 and expr.substring(p - 1, p) == "-":
+                after_arrow = true
+            else:
+                if depth == 0: break
+                depth = depth - 1
+                after_arrow = false
+        elif depth == 0:
+            if ch == "," or ch == ":" or ch == "=" or ch == ";":
+                break
+            if ch == ".":
+                val prev = if p > s_pos: expr.substring(p - 1, p) else: ""
+                if prev == "?" or prev == ">" or prev == ")" or prev == "]":
+                    break
+            if ch == " " or ch == "\t":
+                var q = p
+                while q < n and (expr.substring(q, q + 1) == " " or expr.substring(q, q + 1) == "\t"):
+                    q = q + 1
+                if after_arrow:
+                    p = q
+                    after_arrow = false
+                    continue
+                if q + 1 < n and expr.substring(q, q + 2) == "->":
+                    p = q
+                    continue
+                break
+            after_arrow = false
+        p = p + 1
+    RosTypeSpan(expr.substring(s_pos, p).trim(), p)
+
+fn ros_scan_expr_types(expr: text, base_col: i64, line_num: i64, aliases: Dict<text, text>, findings: [StaticLintFinding]) -> [StaticLintFinding]:
+    var out = findings
+    val n = expr.byte_len()
+    var pos = 0
+    while pos < n:
+        # 1. Inline `fn(...)` type or typed lambda expression.
+        if pos + 2 < n and expr.substring(pos, pos + 2) == "fn" and ros_word_before_ok(expr, pos):
+            var lp = pos + 2
+            while lp < n and expr.substring(lp, lp + 1) == " ":
+                lp = lp + 1
+            if lp < n and expr.substring(lp, lp + 1) == "(":
+                val rp = ros_params_end(expr, lp)
+                if rp < n:
+                    val inner = expr.substring(lp + 1, rp).trim()
+                    if inner != "":
+                        for p in ros_split_top(inner, ","):
+                            val pt = p.trim()
+                            val has_colon = ros_split_top(pt, ":").len() >= 2
+                            val pty = if has_colon: ros_type_of(pt) else: pt
+                            val pname = if has_colon: ros_name_of(pt) else: ""
+                            if pname != "self" and pname != "me" and pty != "" and ros_reaches_optional(pty, aliases, 0):
+                                val p_at = expr.index_of(pty, lp + 1)
+                                val col = if p_at >= 0: base_col + p_at else: base_col + lp + 1
+                                out.push(ros_finding("ROB-OPT-003", line_num, col, "expression", pty, pty))
+                    var after = rp + 1
+                    while after < n and expr.substring(after, after + 1) == " ":
+                        after = after + 1
+                    if after + 2 <= n and expr.substring(after, after + 2) == "->":
+                        val ret_info = ros_read_type_span(expr, after + 2)
+                        val ret = ret_info.ty
+                        val next_pos = ret_info.end_pos
+                        if ret != "" and ros_reaches_optional(ret, aliases, 0):
+                            val r_at = expr.index_of(ret, after + 2)
+                            val col = if r_at >= 0: base_col + r_at else: base_col + after + 2
+                            out.push(ros_finding("ROB-OPT-003", line_num, col, "expression", ret, ret))
+                        pos = if next_pos > rp + 1: next_pos else: rp + 1
+                        continue
+                    pos = rp + 1
+                    continue
+
+        # 2. Type cast `expr as Type`.
+        if pos > 0 and pos + 3 < n and expr.substring(pos, pos + 2) == "as" and expr.substring(pos + 2, pos + 3) == " ":
+            val prev = expr.substring(pos - 1, pos)
+            if prev == " " or prev == ")" or prev == "]":
+                val cast_info = ros_read_type_span(expr, pos + 3)
+                val ty = cast_info.ty
+                val next_pos = cast_info.end_pos
+                if ty != "" and ros_reaches_optional(ty, aliases, 0):
+                    val c_at = expr.index_of(ty, pos + 3)
+                    val col = if c_at >= 0: base_col + c_at else: base_col + pos + 3
+                    out.push(ros_finding("ROB-OPT-003", line_num, col, "expression", ty, ty))
+                    pos = if next_pos > pos + 3: next_pos else: pos + 3
+                    continue
+
+        # 3. Generic type arguments `Ident<TypeArgs>`.
+        if nrl_is_word_char(expr.substring(pos, pos + 1)) and ros_word_before_ok(expr, pos):
+            var w_end = pos
+            while w_end < n and nrl_is_word_char(expr.substring(w_end, w_end + 1)):
+                w_end = w_end + 1
+            if w_end < n and expr.substring(w_end, w_end + 1) == "<":
+                val next_ch = if w_end + 1 < n: expr.substring(w_end + 1, w_end + 2) else: ""
+                if next_ch != "=" and next_ch != "<" and next_ch != "-":
+                    val gt = ros_angle_end(expr, w_end)
+                    if gt > w_end:
+                        val full_ty = expr.substring(pos, gt + 1)
+                        val inner = expr.substring(w_end + 1, gt)
+                        if not ros_looks_like_expr(inner) and ros_reaches_optional(full_ty, aliases, 0):
+                            out.push(ros_finding("ROB-OPT-003", line_num, base_col + pos, "expression", full_ty, full_ty))
+                            pos = gt + 1
+                            continue
+            pos = w_end
+            continue
+
+        pos = pos + 1
+    out
+
+fn ros_check_typed_binding(lhs: text, code: text, line_num: i64, aliases: Dict<text, text>, findings: [StaticLintFinding]) -> [StaticLintFinding]:
+    var out = findings
+    val colon_parts = ros_split_top(lhs, ":")
+    if colon_parts.len() < 2: return out
+    var raw_name = colon_parts[0].trim()
+    if raw_name.starts_with("mut "):
+        raw_name = raw_name.substring(4, raw_name.byte_len()).trim()
+    val valid_target = ros_is_ident(raw_name) or (raw_name.starts_with("(") and raw_name.ends_with(")"))
+    if not valid_target: return out
+    var ty = colon_parts[1]
+    var k = 2
+    while k < colon_parts.len():
+        ty = ty + ":" + colon_parts[k]
+        k = k + 1
+    ty = ty.trim()
+    if ty != "" and ros_reaches_optional(ty, aliases, 0):
+        val col = code.index_of(ty, 0)
+        out.push(ros_finding("ROB-OPT-003", line_num, if col >= 0: col + 1 else: 1, "local", raw_name, ty))
+    out
+
+fn ros_check_body_line(code: text, t: text, line_num: i64, aliases: Dict<text, text>, findings: [StaticLintFinding]) -> [StaticLintFinding]:
+    var out = findings
+    var s = nrl_strip_modifiers(t)
+    if s.starts_with("use ") or s.starts_with("import ") or s.starts_with("export ") or s.starts_with("type ") or s.starts_with("alias "):
+        return out
+    for kw in ["if ", "elif ", "while "]:
+        if s.starts_with(kw + "val ") or s.starts_with(kw + "var "):
+            s = s.substring(kw.len(), s.byte_len()).trim()
+            break
+    if s.starts_with("val ") or s.starts_with("var "):
+        val rest = s.substring(4, s.byte_len()).trim()
+        val eq_parts = ros_split_top(rest, "=")
+        val lhs = eq_parts[0].trim()
+        val had_typed = ros_split_top(lhs, ":").len() >= 2
+        if had_typed:
+            out = ros_check_typed_binding(lhs, code, line_num, aliases, out)
+            if eq_parts.len() > 1:
+                val eq_at = code.index_of("=", 0)
+                if eq_at >= 0 and eq_at + 1 < code.byte_len():
+                    val rhs = code.substring(eq_at + 1, code.byte_len())
+                    out = ros_scan_expr_types(rhs, eq_at + 2, line_num, aliases, out)
+            return out
+    out = ros_scan_expr_types(code, 1, line_num, aliases, out)
+    out
+
+fn ros_inline_body_start(line_code: text, header_multiline: bool) -> i64:
+    # Column index in `line_code` right after the fn signature's closing `:`, or -1.
+    var start = 0
+    if not header_multiline:
+        val lp = line_code.index_of("(", 0)
+        if lp >= 0: start = ros_params_end(line_code, lp) + 1
+    var depth = 0
+    var i = start
+    val n = line_code.byte_len()
+    while i < n:
+        val ch = line_code.substring(i, i + 1)
+        if ch == "<" or ch == "(" or ch == "[" or ch == "{{":
+            depth = depth + 1
+        elif ch == ")" or ch == "]" or ch == "}":
+            depth = depth - 1
+        elif ch == ">":
+            if not (i > 0 and line_code.substring(i - 1, i) == "-"): depth = depth - 1
+        elif ch == ":" and depth == 0:
+            return i + 1
+        i = i + 1
+    -1
 
 fn ros_exported(exported: [text], name: text) -> bool:
     exported.contains(name) or exported.contains("*")
@@ -268,19 +551,19 @@ pub fn check_robust_option_surface_with_exports(content: text, extra_exported: [
             val alias_name = if lt >= 0: lhs.substring(0, lt).trim() else: lhs
             val alias_ty = s.substring(eq + 1, s.byte_len()).trim()
             aliases[alias_name] = alias_ty
-            if ros_is_pub(code.trim()) and nrl_indent_of(code) == 0:
+            if (ros_is_pub(code.trim()) or ros_exported(exported, alias_name)) and nrl_indent_of(code) == 0:
                 val ty_at = code.index_of(alias_ty, code.index_of("=", 0) + 1)
-                pub_aliases.push(RosAlias(alias_name, codes.len(), if ty_at >= 0: ty_at + 1 else: 1, alias_ty))
+                pub_aliases.push(RosAlias(alias_name, codes.len(), if ty_at >= 0: ty_at + 1 else: 1, alias_ty, ros_is_pub(code.trim())))
         elif code.trim().starts_with("export ") and not code.trim().starts_with("export use "):
             for name in code.trim().substring(7, code.trim().byte_len()).split(","):
                 exported.push(name.trim())
-        elif ros_is_pub(code.trim()) and not s.starts_with("impl ") and ros_owner_name(s) != "":
+        elif ros_is_pub(code.trim()) and not s.starts_with("impl ") and not s.starts_with("extend ") and ros_owner_name(s) != "":
             pub_types.push(ros_owner_name(s))
 
-    # Pass 2: one walk over declarations.
+    # Pass 2: one walk over declarations and bodies.
     var findings: [StaticLintFinding] = []
     var owners: [RosOwner] = []
-    var body_indent = -1
+    var fn_indents: [i64] = []
     var i = 0
     while i < codes.len():
         val code = codes[i]
@@ -289,21 +572,25 @@ pub fn check_robust_option_surface_with_exports(content: text, extra_exported: [
             i = i + 1
             continue
         val indent = nrl_indent_of(code)
-        if body_indent >= 0 and indent > body_indent:
-            i = i + 1
-            continue
-        body_indent = -1
-        while owners.len() > 0 and indent <= owners[owners.len() - 1].indent:
-            owners.pop()
-        val owner_pub = owners.len() == 0 or owners[owners.len() - 1].is_pub
+        while fn_indents.len() > 0 and indent <= fn_indents[fn_indents.len() - 1]:
+            fn_indents.pop()
+        if fn_indents.len() == 0:
+            while owners.len() > 0 and indent <= owners[owners.len() - 1].indent:
+                owners.pop()
+        val in_fn_body = fn_indents.len() > 0
+        val owner_pub = (not in_fn_body) and (owners.len() == 0 or owners[owners.len() - 1].is_pub)
+        val in_type_owner = (not in_fn_body) and owners.len() > 0
         val s = nrl_strip_modifiers(t)
-        val owner_name = ros_owner_name(s)
-        if owner_name != "":
-            # An `impl` block takes the visibility of the type it extends.
-            val visible = ros_is_pub(t) or ros_exported(exported, owner_name) or (s.starts_with("impl ") and pub_types.contains(owner_name))
-            owners.push(RosOwner(indent, owner_pub and visible, s.starts_with("struct ") or s.starts_with("class ")))
-            i = i + 1
-            continue
+        if not in_fn_body:
+            val owner_name = ros_owner_name(s)
+            if owner_name != "":
+                val owner_kind = ros_owner_kind(s)
+                # An `impl`/`extend` block takes the visibility of the type it extends.
+                val ext_pub = (owner_kind == "impl" or owner_kind == "extend") and (pub_types.contains(owner_name) or ros_exported(exported, owner_name))
+                val visible = ros_is_pub(t) or ros_exported(exported, owner_name) or ext_pub
+                owners.push(RosOwner(indent, owner_pub and visible, owner_kind))
+                i = i + 1
+                continue
         val fn_name = nrl_header_name(t)
         if fn_name != "":
             var header = t
@@ -311,37 +598,97 @@ pub fn check_robust_option_surface_with_exports(content: text, extra_exported: [
             while nrl_paren_balance(header) > 0 and j + 1 < codes.len():
                 j = j + 1
                 header = header + " " + codes[j].trim()
-            if not nrl_is_extern_header(t) and owner_pub and (ros_is_pub(t) or ros_exported(exported, fn_name)):
-                for p in ros_params(header):
+            if nrl_is_extern_header(t):
+                i = j + 1
+                continue
+            val is_public_fn = (not in_fn_body) and owner_pub and (ros_is_pub(t) or ros_exported(exported, fn_name))
+            val in_pub_owner = in_type_owner and owner_pub
+            val params = ros_params(header)
+            val non_recv = ros_non_recv_params(params)
+            val is_getter = ros_is_getter_accessor(in_pub_owner, fn_name, non_recv.len())
+            val is_setter = ros_is_setter_accessor(in_pub_owner, fn_name, non_recv.len())
+            if is_public_fn or is_setter:
+                for p in params:
                     val name = ros_name_of(p)
                     if name == "self" or name == "me" or name == "": continue
                     val ty = ros_type_of(p)
                     if ty != "" and ros_reaches_optional(ty, aliases, 0):
                         val col = code.index_of(name + ":", 0)
                         findings.push(ros_finding("ROB-OPT-001", i + 1, if col >= 0: col + 1 else: 1, "input", name, ty))
-                val ret = ros_return_type(header)
-                if ret != "" and ros_reaches_optional(ret, aliases, 0):
-                    # The return arrow is the last `->` of the header; the type follows it.
-                    var k = j
-                    while k > i and not codes[k].contains("->"):
-                        k = k - 1
-                    val arrow = codes[k].last_index_of("->")
-                    val at = if arrow >= 0: codes[k].index_of(ret, arrow + 2) else: -1
-                    findings.push(ros_finding("ROB-OPT-003", k + 1, if at >= 0: at + 1 else: 1, "return", fn_name, ret))
-            body_indent = indent
+            val ret = ros_return_type(header)
+            if ret != "" and ros_reaches_optional(ret, aliases, 0):
+                # The return arrow is the last `->` of the header; the type follows it.
+                var k = j
+                while k > i and not codes[k].contains("->"):
+                    k = k - 1
+                val arrow = codes[k].last_index_of("->")
+                val at = if arrow >= 0: codes[k].index_of(ret, arrow + 2) else: -1
+                val ret_col = if at >= 0: at + 1 else: 1
+                if is_getter:
+                    findings.push(ros_finding("ROB-OPT-002", k + 1, ret_col, "accessor", fn_name, ret))
+                elif is_public_fn:
+                    findings.push(ros_finding("ROB-OPT-003", k + 1, ret_col, "return", fn_name, ret))
+                else:
+                    findings.push(ros_finding("ROB-OPT-003", k + 1, ret_col, "non-public return", fn_name, ret))
+            if header.trim().ends_with(":"):
+                fn_indents.push(indent)
+            else:
+                val body_at = ros_inline_body_start(codes[j], j > i)
+                if body_at >= 0 and body_at < codes[j].byte_len():
+                    val inline_code = codes[j].substring(body_at, codes[j].byte_len())
+                    val inline_trim = inline_code.trim()
+                    if inline_trim != "":
+                        findings = ros_check_body_line(inline_code, inline_trim, j + 1, aliases, findings)
             i = j + 1
             continue
-        if owners.len() > 0 and owners[owners.len() - 1].has_fields and owner_pub:
-            val name = ros_name_of(t)
-            val ty = ros_type_of(t)
-            var is_field = ty != "" and name != "" and not s.starts_with("val ") and not s.starts_with("var ")
-            for ch in ros_words(name):
-                if ch != name: is_field = false
-            if is_field and ros_reaches_optional(ty, aliases, 0):
-                findings.push(ros_finding("ROB-OPT-002", i + 1, indent + 1, "field", name, ty))
+        if in_type_owner:
+            val owner_kind = owners[owners.len() - 1].kind
+            if (owner_kind == "struct" or owner_kind == "class") and owner_pub:
+                val name = ros_name_of(t)
+                val ty = ros_type_of(t)
+                var is_field = ty != "" and name != "" and not s.starts_with("val ") and not s.starts_with("var ")
+                for ch in ros_words(name):
+                    if ch != name: is_field = false
+                if is_field and ros_reaches_optional(ty, aliases, 0):
+                    findings.push(ros_finding("ROB-OPT-002", i + 1, indent + 1, "field", name, ty))
+            elif owner_kind == "enum" and owner_pub:
+                var variant_hdr = t
+                var j = i
+                while nrl_paren_balance(variant_hdr) > 0 and j + 1 < codes.len():
+                    j = j + 1
+                    variant_hdr = variant_hdr + " " + codes[j].trim()
+                var vn = 0
+                while vn < t.byte_len() and nrl_is_word_char(t.substring(vn, vn + 1)):
+                    vn = vn + 1
+                val variant_name = t.substring(0, vn)
+                val after_v = t.substring(vn, t.byte_len()).trim()
+                if variant_name != "" and after_v.starts_with("("):
+                    for p in ros_params(variant_hdr):
+                        val pt = p.trim()
+                        if pt == "": continue
+                        val has_name = ros_split_top(pt, ":").len() >= 2
+                        val ty = if has_name: ros_type_of(pt) else: pt
+                        val label = if has_name: variant_name + "." + ros_name_of(pt) else: variant_name
+                        if ty != "" and ros_reaches_optional(ty, aliases, 0):
+                            var found_line = i + 1
+                            var found_col = indent + 1
+                            var m = i
+                            while m <= j:
+                                val idx = codes[m].index_of(ty, 0)
+                                if idx >= 0:
+                                    found_line = m + 1
+                                    found_col = idx + 1
+                                    break
+                                m = m + 1
+                            findings.push(ros_finding("ROB-OPT-002", found_line, found_col, "enum payload", label, ty))
+                i = j + 1
+                continue
+            i = i + 1
+            continue
+        findings = ros_check_body_line(code, t, i + 1, aliases, findings)
         i = i + 1
     for a in pub_aliases:
-        if ros_reaches_optional(a.ty, aliases, 0):
+        if (a.is_pub or ros_exported(exported, a.name)) and ros_reaches_optional(a.ty, aliases, 0):
             findings.push(ros_finding("ROB-OPT-003", a.line, a.col, "alias", a.name, a.ty))
     findings
 
