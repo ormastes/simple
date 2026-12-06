@@ -35,7 +35,7 @@ impl<'a> MirLowerer<'a> {
         });
         let body_reg = self
             .lower_expr(body)
-            .and_then(|reg| self.emit_deferred_blocks_from(defer_depth).map(|()| reg));
+            .and_then(|reg| self.emit_deferred_blocks_from(defer_depth, None).map(|()| reg));
         self.lambda_frames.pop();
         self.state.try_defer_stack_mut()?.truncate(defer_depth);
         self.lambda_param_types.truncate(outer_lambda_params);

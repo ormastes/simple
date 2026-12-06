@@ -2044,9 +2044,11 @@ impl<'a> MirLowerer<'a> {
                 // Lower then block
                 self.set_current_block(then_id)?;
                 self.last_expr_value = saved_last_expr;
+                let defer_depth = self.defer_scope_depth()?;
                 for stmt in then_block {
                     self.lower_stmt(stmt, contract)?;
                 }
+                self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(then_block)?;
                 let then_value = self.last_expr_value;
                 // Store then value in temp local BEFORE finalize (current block may be inner merge)
@@ -2076,6 +2078,7 @@ impl<'a> MirLowerer<'a> {
                     for stmt in else_stmts {
                         self.lower_stmt(stmt, contract)?;
                     }
+                    self.close_defer_scope(defer_depth, contract)?;
                     self.emit_block_array_releases(else_stmts)?;
                 }
                 let else_value = self.last_expr_value;
@@ -2265,9 +2268,11 @@ impl<'a> MirLowerer<'a> {
                 })?;
 
                 // Push loop context for break/continue
+                let defer_depth = self.defer_scope_depth()?;
                 self.push_loop(LoopContext {
                     continue_target: cond_id,
                     break_target: exit_id,
+                    defer_depth,
                 })?;
 
                 // Check condition
@@ -2309,6 +2314,7 @@ impl<'a> MirLowerer<'a> {
                 for stmt in body {
                     self.lower_stmt(stmt, contract)?;
                 }
+                self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(body)?;
                 if hoisted_append_ptrs.is_some() {
                     self.active_array_append_ptrs.pop();
@@ -2369,9 +2375,11 @@ impl<'a> MirLowerer<'a> {
                 })?;
 
                 // Push loop context
+                let defer_depth = self.defer_scope_depth()?;
                 self.push_loop(LoopContext {
                     continue_target: body_id,
                     break_target: exit_id,
+                    defer_depth,
                 })?;
 
                 self.set_current_block(body_id)?;
@@ -2379,6 +2387,7 @@ impl<'a> MirLowerer<'a> {
                 for stmt in body {
                     self.lower_stmt(stmt, contract)?;
                 }
+                self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(body)?;
                 self.finalize_block_jump(body_id)?;
 
@@ -2396,8 +2405,9 @@ impl<'a> MirLowerer<'a> {
                     .ok_or(super::lowering_core::MirLowerError::BreakOutsideLoop)?
                     .clone();
 
-                // Emit deferred blocks before breaking out of loop
-                self.emit_deferred_blocks(contract)?;
+                // Leave the loop body's defer scopes (the function's own
+                // defers run at its exit, not here)
+                self.emit_deferred_blocks_from(loop_ctx.defer_depth, contract)?;
                 self.emit_exit_array_releases(stmt)?;
 
                 self.with_func(|func, current_block| {
@@ -2418,8 +2428,8 @@ impl<'a> MirLowerer<'a> {
                     .ok_or(super::lowering_core::MirLowerError::ContinueOutsideLoop)?
                     .clone();
 
-                // Emit deferred blocks before continuing loop
-                self.emit_deferred_blocks(contract)?;
+                // Leave this iteration's defer scopes only
+                self.emit_deferred_blocks_from(loop_ctx.defer_depth, contract)?;
                 self.emit_exit_array_releases(stmt)?;
 
                 self.with_func(|func, current_block| {
@@ -2776,9 +2786,11 @@ impl<'a> MirLowerer<'a> {
                 })?;
 
                 // continue must jump to increment (not header) so the index advances
+                let defer_depth = self.defer_scope_depth()?;
                 self.push_loop(LoopContext {
                     continue_target: increment_id,
                     break_target: exit_id,
+                    defer_depth,
                 })?;
 
                 // Header: load index, compare with len, branch
@@ -3016,6 +3028,7 @@ impl<'a> MirLowerer<'a> {
                 for stmt in body {
                     self.lower_stmt(stmt, contract)?;
                 }
+                self.close_defer_scope(defer_depth, contract)?;
                 self.emit_block_array_releases(body)?;
 
                 // Body falls through to increment block
@@ -3447,7 +3460,7 @@ impl<'a> MirLowerer<'a> {
         // The lambda's own defers; its locals are outside the S2 array-release
         // analysis (`array_move.rs` disqualifies lambda bodies) and its
         // return-edge drops would only be scalar no-ops, so neither is emitted.
-        self.emit_deferred_blocks_from(frame.defer_depth)?;
+        self.emit_deferred_blocks_from(frame.defer_depth, None)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.terminator = Terminator::Return(ret_reg);
@@ -4501,9 +4514,11 @@ impl<'a> MirLowerer<'a> {
 
         // continue must jump to increment (not header) so the counter advances;
         // jumping to the header re-tests the SAME counter value = infinite loop.
+        let defer_depth = self.defer_scope_depth()?;
         self.push_loop(LoopContext {
             continue_target: increment_id,
             break_target: exit_id,
+            defer_depth,
         })?;
 
         // Header: load loop var, compare with end, branch
@@ -4552,6 +4567,7 @@ impl<'a> MirLowerer<'a> {
         for stmt in body {
             self.lower_stmt(stmt, contract)?;
         }
+        self.close_defer_scope(defer_depth, contract)?;
         self.emit_block_array_releases(body)?;
 
         // Body falls through to increment block

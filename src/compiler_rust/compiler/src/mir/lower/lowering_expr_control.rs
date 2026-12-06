@@ -56,6 +56,8 @@ fn try_collect_int_match<'a>(body: &'a HirExpr, local_idx: usize) -> Option<(Vec
 
 impl<'a> MirLowerer<'a> {
     pub(super) fn lower_block_expr(&mut self, stmts: &[HirStmt], block_ty: TypeId) -> MirLowerResult<VReg> {
+        // A block expression is its own defer scope (`close_defer_scope`).
+        let defer_depth = self.defer_scope_depth()?;
         let saved_last_expr = self.last_expr_value;
         self.last_expr_value = None;
         // The block's tail statement yields the BLOCK's value, so its
@@ -72,6 +74,9 @@ impl<'a> MirLowerer<'a> {
             if lowered.is_err() {
                 break;
             }
+        }
+        if lowered.is_ok() {
+            lowered = self.close_defer_scope(defer_depth, None);
         }
         self.block_expr_tail = saved_tail;
         if lowered.is_ok() {

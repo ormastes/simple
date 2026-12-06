@@ -19,6 +19,7 @@ mod array_bool_tagging;
 mod array_move_tests;
 mod array_release_tests;
 mod for_entry_snapshot_tests;
+mod defer_scope_tests;
 mod object_release_tests;
 mod engine_shape_release_tests;
 mod heap_field_release_tests;
