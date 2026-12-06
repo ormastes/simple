@@ -1,0 +1,468 @@
+# Media Core — Typed formats, execution profiles, residency, budgets,
+# capability catalog, GPU/CPU cost-model dispatch, and release licensing gates.
+#
+# Pure Simple, zero GC, zero OS/FFI/GPU driver dependencies.
+# Reconciled with `config/media/format_policy.sdn` and existing
+# `std.common.compress`, `std.common.image`, `std.common.audio`, `std.common.video`.
+
+# ============================================================================
+# Format & Execution Enums
+# ============================================================================
+
+pub enum MediaCategory:
+    Compression
+    CompressionColumn
+    CompressionNumeric
+    CompressionEntropy
+    Image
+    ImageVector
+    Audio
+    Video
+
+pub enum ExecutionProfile:
+    """Explicit backend selector; `Auto` picks via cost model and capabilities."""
+    Scalar
+    Simd
+    ParallelCpu
+    GpuCompute
+    NativeProvider
+    Auto
+
+pub enum Residency:
+    """Memory residency of an input/output buffer or frame."""
+    Host
+    PinnedHost
+    Shared
+    Device(device_id: i64)
+
+pub enum ImplementationKind:
+    PureSimple
+    ResearchExperimental
+    ProviderOnly
+
+pub enum ReleaseChannel:
+    Stable
+    Experimental
+    RestrictedProvider
+
+pub enum PatentDecision:
+    Approved
+    ReviewRequired
+    Restricted
+
+# ============================================================================
+# Typed Errors & Budgets
+# ============================================================================
+
+pub enum CodecError:
+    TruncatedInput(detail: text)
+    InvalidHeader(detail: text)
+    CorruptData(detail: text)
+    UnsupportedFormat(detail: text)
+    UnsupportedProfile(detail: text)
+    ResourceLimitExceeded(detail: text)
+    DeviceUnavailable(detail: text)
+    Canceled(detail: text)
+    LicensePolicyBlocked(detail: text)
+    OutputTooSmall(detail: text)
+    ChecksumMismatch(detail: text)
+
+impl CodecError:
+    pub fn message() -> text:
+        match self:
+            case TruncatedInput(m): m
+            case InvalidHeader(m): m
+            case CorruptData(m): m
+            case UnsupportedFormat(m): m
+            case UnsupportedProfile(m): m
+            case ResourceLimitExceeded(m): m
+            case DeviceUnavailable(m): m
+            case Canceled(m): m
+            case LicensePolicyBlocked(m): m
+            case OutputTooSmall(m): m
+            case ChecksumMismatch(m): m
+
+pub struct RationalTimebase:
+    """Exact rational timebase (num / den seconds per tick)."""
+    num: i64
+    den: i64
+
+impl RationalTimebase:
+    pub static fn new(num: i64, den: i64) -> Result<RationalTimebase, CodecError>:
+        if num <= 0 or den <= 0:
+            return Err(CodecError.InvalidHeader("timebase num and den must be > 0"))
+        Ok(RationalTimebase(num: num, den: den))
+
+    pub fn ticks_to_micros(ticks: i64) -> i64:
+        if self.den <= 0:
+            return 0
+        (ticks * self.num * 1000000) / self.den
+
+pub struct ResourceBudget:
+    """Explicit trust-boundary limits validated before allocation."""
+    max_input_bytes: i64
+    max_output_bytes: i64
+    max_pixels: i64
+    max_frames: i64
+    max_scratch_bytes: i64
+
+impl ResourceBudget:
+    pub static fn default_budget() -> ResourceBudget:
+        ResourceBudget(
+            max_input_bytes: 268435456,   # 256 MiB
+            max_output_bytes: 536870912,  # 512 MiB
+            max_pixels: 67108864,         # 8192 x 8192 (64 MP)
+            max_frames: 65536,
+            max_scratch_bytes: 134217728  # 128 MiB
+        )
+
+    pub static fn strict_embedded() -> ResourceBudget:
+        ResourceBudget(
+            max_input_bytes: 4194304,     # 4 MiB
+            max_output_bytes: 8388608,    # 8 MiB
+            max_pixels: 2073600,          # 1920 x 1080
+            max_frames: 1200,
+            max_scratch_bytes: 2097152    # 2 MiB
+        )
+
+    pub fn check_input_bytes(n: i64) -> Result<bool, CodecError>:
+        if n < 0 or n > self.max_input_bytes:
+            return Err(CodecError.ResourceLimitExceeded("input size {n} exceeds budget {self.max_input_bytes}"))
+        Ok(true)
+
+    pub fn check_output_bytes(n: i64) -> Result<bool, CodecError>:
+        if n < 0 or n > self.max_output_bytes:
+            return Err(CodecError.ResourceLimitExceeded("output size {n} exceeds budget {self.max_output_bytes}"))
+        Ok(true)
+
+    pub fn check_dimensions(width: i64, height: i64) -> Result<i64, CodecError>:
+        if width <= 0 or height <= 0:
+            return Err(CodecError.InvalidHeader("non-positive dimensions {width}x{height}"))
+        if width > self.max_pixels or height > self.max_pixels:
+            return Err(CodecError.ResourceLimitExceeded("dimension {width}x{height} exceeds pixel budget {self.max_pixels}"))
+        if width > self.max_pixels / height:
+            return Err(CodecError.ResourceLimitExceeded("pixel count {width}x{height} exceeds budget {self.max_pixels}"))
+        Ok(width * height)
+
+pub struct CodecStats:
+    bytes_in: i64
+    bytes_out: i64
+    frames_processed: i64
+    profile_used: ExecutionProfile
+    fallback_triggered: bool
+
+# ============================================================================
+# Hardware Capability & GPU/CPU Cost-Model Dispatch
+# ============================================================================
+
+pub struct BackendCapabilities:
+    simd_available: bool
+    simd_profile_name: text
+    cpu_cores: i64
+    gpu_available: bool
+    gpu_device_reset: bool
+    gpu_subgroup_width: i64
+    native_provider_available: bool
+
+impl BackendCapabilities:
+    pub static fn scalar_only() -> BackendCapabilities:
+        BackendCapabilities(
+            simd_available: false,
+            simd_profile_name: "scalar",
+            cpu_cores: 1,
+            gpu_available: false,
+            gpu_device_reset: false,
+            gpu_subgroup_width: 0,
+            native_provider_available: false
+        )
+
+    pub static fn host_cpu(simd_available: bool, simd_name: text, cores: i64) -> BackendCapabilities:
+        var c = cores
+        if c < 1:
+            c = 1
+        BackendCapabilities(
+            simd_available: simd_available,
+            simd_profile_name: simd_name,
+            cpu_cores: c,
+            gpu_available: false,
+            gpu_device_reset: false,
+            gpu_subgroup_width: 0,
+            native_provider_available: false
+        )
+
+pub struct DispatchCostParams:
+    """Calibrated latency model (microseconds) for T_gpu < 0.85 * T_cpu."""
+    cpu_queue_us: f64
+    cpu_bytes_per_us: f64
+    cpu_postprocess_us: f64
+    gpu_queue_us: f64
+    gpu_launch_us: f64
+    gpu_sync_us: f64
+    gpu_h2d_bytes_per_us: f64
+    gpu_d2h_bytes_per_us: f64
+    gpu_compute_bytes_per_us: f64
+    min_gpu_payload_bytes: i64
+    gpu_speedup_margin: f64
+
+impl DispatchCostParams:
+    pub static fn default_params() -> DispatchCostParams:
+        DispatchCostParams(
+            cpu_queue_us: 2.0,
+            cpu_bytes_per_us: 1500.0,       # ~1.5 GB/s CPU SIMD baseline
+            cpu_postprocess_us: 1.0,
+            gpu_queue_us: 15.0,
+            gpu_launch_us: 20.0,
+            gpu_sync_us: 15.0,
+            gpu_h2d_bytes_per_us: 12000.0,  # ~12 GB/s PCIe
+            gpu_d2h_bytes_per_us: 12000.0,  # ~12 GB/s PCIe
+            gpu_compute_bytes_per_us: 40000.0, # ~40 GB/s compute
+            min_gpu_payload_bytes: 262144,  # 256 KiB floor before GPU consideration
+            gpu_speedup_margin: 0.85
+        )
+
+pub struct DispatchDecision:
+    profile: ExecutionProfile
+    predicted_cpu_us: f64
+    predicted_gpu_us: f64
+    fallback_from_gpu: bool
+    reason: text
+
+pub fn estimate_cpu_latency_us(payload_bytes: i64, params: DispatchCostParams) -> f64:
+    val b = payload_bytes as f64
+    var rate = params.cpu_bytes_per_us
+    if rate <= 0.0:
+        rate = 1.0
+    params.cpu_queue_us + (b / rate) + params.cpu_postprocess_us
+
+pub fn estimate_gpu_latency_us(
+    payload_bytes: i64,
+    output_bytes: i64,
+    input_residency: Residency,
+    output_residency: Residency,
+    params: DispatchCostParams
+) -> f64:
+    val in_b = payload_bytes as f64
+    val out_b = output_bytes as f64
+    var upload_us = 0.0
+    match input_residency:
+        case Residency.Device(_): upload_us = 0.0
+        case _:
+            if params.gpu_h2d_bytes_per_us > 0.0:
+                upload_us = in_b / params.gpu_h2d_bytes_per_us
+    var download_us = 0.0
+    match output_residency:
+        case Residency.Device(_): download_us = 0.0
+        case _:
+            if params.gpu_d2h_bytes_per_us > 0.0:
+                download_us = out_b / params.gpu_d2h_bytes_per_us
+    var compute_us = 0.0
+    if params.gpu_compute_bytes_per_us > 0.0:
+        compute_us = in_b / params.gpu_compute_bytes_per_us
+    params.gpu_queue_us + upload_us + params.gpu_launch_us + compute_us + params.gpu_sync_us + download_us
+
+pub fn select_execution_profile(
+    payload_bytes: i64,
+    output_bytes: i64,
+    realtime_audio: bool,
+    gpu_legal: bool,
+    input_residency: Residency,
+    output_residency: Residency,
+    caps: BackendCapabilities,
+    requested: ExecutionProfile,
+    allow_cpu_fallback: bool,
+    output_committed: bool,
+    params: DispatchCostParams
+) -> Result<DispatchDecision, CodecError>:
+    """Select execution backend using calibrated latency model & safety rules.
+
+    - Real-time audio ALWAYS avoids GPU launch jitter.
+    - Explicit forced profiles are respected; GPU unavailable/reset falls back
+      to CPU ONLY when `allow_cpu_fallback` is true AND `not output_committed`.
+    - `Auto` selects GPU only when legal, healthy, above size floor (unless
+      already device-resident), and `T_gpu < 0.85 * T_cpu`.
+    """
+    val t_cpu = estimate_cpu_latency_us(payload_bytes, params)
+    val t_gpu = estimate_gpu_latency_us(payload_bytes, output_bytes, input_residency, output_residency, params)
+
+    val cpu_best = if caps.simd_available: ExecutionProfile.Simd else: ExecutionProfile.Scalar
+
+    match requested:
+        case ExecutionProfile.Scalar:
+            return Ok(DispatchDecision(
+                profile: ExecutionProfile.Scalar,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "forced scalar"
+            ))
+        case ExecutionProfile.Simd:
+            if not caps.simd_available:
+                return Err(CodecError.UnsupportedProfile("SIMD requested but unavailable on host"))
+            return Ok(DispatchDecision(
+                profile: ExecutionProfile.Simd,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "forced SIMD"
+            ))
+        case ExecutionProfile.ParallelCpu:
+            val p = if caps.cpu_cores > 1: ExecutionProfile.ParallelCpu else: cpu_best
+            return Ok(DispatchDecision(
+                profile: p,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "forced parallel CPU"
+            ))
+        case ExecutionProfile.NativeProvider:
+            if not caps.native_provider_available:
+                return Err(CodecError.UnsupportedProfile("native provider requested but unavailable"))
+            return Ok(DispatchDecision(
+                profile: ExecutionProfile.NativeProvider,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "forced native provider"
+            ))
+        case ExecutionProfile.GpuCompute:
+            if realtime_audio:
+                return Err(CodecError.UnsupportedProfile("GPU compute disallowed in real-time audio callback"))
+            if not gpu_legal:
+                return Err(CodecError.UnsupportedProfile("format/workload has no legal GPU compute mapping"))
+            if not caps.gpu_available or caps.gpu_device_reset:
+                if allow_cpu_fallback and not output_committed:
+                    return Ok(DispatchDecision(
+                        profile: cpu_best,
+                        predicted_cpu_us: t_cpu,
+                        predicted_gpu_us: t_gpu,
+                        fallback_from_gpu: true,
+                        reason: "GPU unavailable/reset; safe uncommitted CPU fallback"
+                    ))
+                return Err(CodecError.DeviceUnavailable("GPU unavailable or reset and fallback disallowed/committed"))
+            return Ok(DispatchDecision(
+                profile: ExecutionProfile.GpuCompute,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "forced GPU compute"
+            ))
+        case ExecutionProfile.Auto:
+            if realtime_audio:
+                return Ok(DispatchDecision(
+                    profile: cpu_best,
+                    predicted_cpu_us: t_cpu,
+                    predicted_gpu_us: t_gpu,
+                    fallback_from_gpu: false,
+                    reason: "real-time audio pinned to CPU"
+                ))
+            var is_device_resident = false
+            match input_residency:
+                case Residency.Device(_): is_device_resident = true
+                case _: is_device_resident = false
+            val meets_size = is_device_resident or payload_bytes >= params.min_gpu_payload_bytes
+            if gpu_legal and caps.gpu_available and not caps.gpu_device_reset and meets_size:
+                if t_gpu < params.gpu_speedup_margin * t_cpu:
+                    return Ok(DispatchDecision(
+                        profile: ExecutionProfile.GpuCompute,
+                        predicted_cpu_us: t_cpu,
+                        predicted_gpu_us: t_gpu,
+                        fallback_from_gpu: false,
+                        reason: "predicted T_gpu < 0.85 * T_cpu"
+                    ))
+            return Ok(DispatchDecision(
+                profile: cpu_best,
+                predicted_cpu_us: t_cpu,
+                predicted_gpu_us: t_gpu,
+                fallback_from_gpu: false,
+                reason: "CPU faster or GPU ineligible"
+            ))
+
+# ============================================================================
+# Format Policy Catalog & Release License Gate (LIC-001)
+# ============================================================================
+
+pub struct FormatPolicyEntry:
+    format_id: text
+    category: MediaCategory
+    encode_supported: bool
+    decode_supported: bool
+    impl_kind: ImplementationKind
+    patent_decision: PatentDecision
+    release_channel: ReleaseChannel
+    spec_source: text
+
+pub fn lookup_format_policy(format_id: text) -> Option<FormatPolicyEntry>:
+    """Return canonical policy entry matching `config/media/format_policy.sdn`."""
+    if format_id == "lz4":
+        return Some(FormatPolicyEntry(format_id: "lz4", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "LZ4 Frame/Block Spec"))
+    if format_id == "deflate" or format_id == "zlib" or format_id == "gzip":
+        return Some(FormatPolicyEntry(format_id: format_id, category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "RFC 1950/1951/1952"))
+    if format_id == "zstd":
+        return Some(FormatPolicyEntry(format_id: "zstd", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "RFC 8878"))
+    if format_id == "snappy":
+        return Some(FormatPolicyEntry(format_id: "snappy", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "Snappy Format Spec"))
+    if format_id == "brotli":
+        return Some(FormatPolicyEntry(format_id: "brotli", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "RFC 7932"))
+    if format_id == "lzma2":
+        return Some(FormatPolicyEntry(format_id: "lzma2", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "XZ/LZMA2 Format Spec"))
+    if format_id == "fastlanes":
+        return Some(FormatPolicyEntry(format_id: "fastlanes", category: MediaCategory.CompressionColumn, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "FastLanes PVLDB 2023"))
+    if format_id == "bitshuffle":
+        return Some(FormatPolicyEntry(format_id: "bitshuffle", category: MediaCategory.CompressionNumeric, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "Bitshuffle Spec"))
+    if format_id == "rans_interleaved":
+        return Some(FormatPolicyEntry(format_id: "rans_interleaved", category: MediaCategory.CompressionEntropy, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "Duda ANS 2013"))
+    if format_id == "ndzip":
+        return Some(FormatPolicyEntry(format_id: "ndzip", category: MediaCategory.CompressionNumeric, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.ResearchExperimental, patent_decision: PatentDecision.ReviewRequired, release_channel: ReleaseChannel.Experimental, spec_source: "ndzip DCC 2021"))
+    if format_id == "gdeflate":
+        return Some(FormatPolicyEntry(format_id: "gdeflate", category: MediaCategory.Compression, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.ResearchExperimental, patent_decision: PatentDecision.ReviewRequired, release_channel: ReleaseChannel.Experimental, spec_source: "GDeflate 32-way Spec"))
+    if format_id == "qoi":
+        return Some(FormatPolicyEntry(format_id: "qoi", category: MediaCategory.Image, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "QOI Specification"))
+    if format_id == "bmp":
+        return Some(FormatPolicyEntry(format_id: "bmp", category: MediaCategory.Image, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "BMP DIB v3/v5"))
+    if format_id == "pnm":
+        return Some(FormatPolicyEntry(format_id: "pnm", category: MediaCategory.Image, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "Netpbm P2/P3/P5/P6"))
+    if format_id == "png":
+        return Some(FormatPolicyEntry(format_id: "png", category: MediaCategory.Image, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "W3C PNG 3rd Ed"))
+    if format_id == "jpeg":
+        return Some(FormatPolicyEntry(format_id: "jpeg", category: MediaCategory.Image, encode_supported: false, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "ITU-T T.81"))
+    if format_id == "svg":
+        return Some(FormatPolicyEntry(format_id: "svg", category: MediaCategory.ImageVector, encode_supported: false, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "W3C SVG 2 Subset"))
+    if format_id == "webp":
+        return Some(FormatPolicyEntry(format_id: "webp", category: MediaCategory.Image, encode_supported: false, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.ReviewRequired, release_channel: ReleaseChannel.Experimental, spec_source: "RIFF WebP"))
+    if format_id == "pcm_wav":
+        return Some(FormatPolicyEntry(format_id: "pcm_wav", category: MediaCategory.Audio, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "RIFF/WAVE"))
+    if format_id == "aiff":
+        return Some(FormatPolicyEntry(format_id: "aiff", category: MediaCategory.Audio, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "EA IFF-85 / AIFF"))
+    if format_id == "flac":
+        return Some(FormatPolicyEntry(format_id: "flac", category: MediaCategory.Audio, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "RFC 9639"))
+    if format_id == "raw_yuv":
+        return Some(FormatPolicyEntry(format_id: "raw_yuv", category: MediaCategory.Video, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "ITU-R BT.601/709/2020"))
+    if format_id == "y4m":
+        return Some(FormatPolicyEntry(format_id: "y4m", category: MediaCategory.Video, encode_supported: true, decode_supported: true, impl_kind: ImplementationKind.PureSimple, patent_decision: PatentDecision.Approved, release_channel: ReleaseChannel.Stable, spec_source: "YUV4MPEG2"))
+    if format_id == "h264" or format_id == "hevc" or format_id == "vvc" or format_id == "heic" or format_id == "aac_lc" or format_id == "eac3" or format_id == "ac4":
+        val cat = if format_id == "heic": MediaCategory.Image else: if format_id == "aac_lc" or format_id == "eac3" or format_id == "ac4": MediaCategory.Audio else: MediaCategory.Video
+        return Some(FormatPolicyEntry(format_id: format_id, category: cat, encode_supported: false, decode_supported: false, impl_kind: ImplementationKind.ProviderOnly, patent_decision: PatentDecision.Restricted, release_channel: ReleaseChannel.RestrictedProvider, spec_source: "Provider-only restricted codec"))
+    if format_id == "av1" or format_id == "av2" or format_id == "vp9" or format_id == "jxl" or format_id == "avif" or format_id == "opus" or format_id == "iamf":
+        val cat = if format_id == "jxl" or format_id == "avif": MediaCategory.Image else: if format_id == "opus" or format_id == "iamf": MediaCategory.Audio else: MediaCategory.Video
+        return Some(FormatPolicyEntry(format_id: format_id, category: cat, encode_supported: false, decode_supported: false, impl_kind: ImplementationKind.ResearchExperimental, patent_decision: PatentDecision.ReviewRequired, release_channel: ReleaseChannel.Experimental, spec_source: "Experimental codec pending review"))
+    None
+
+pub fn check_release_policy(format_id: text, target_channel: ReleaseChannel) -> Result<FormatPolicyEntry, CodecError>:
+    """Enforce LIC-001: reject unapproved or provider-only formats from stable closures."""
+    val maybe_entry = lookup_format_policy(format_id)
+    if maybe_entry.is_none():
+        return Err(CodecError.UnsupportedFormat("format '{format_id}' is not registered in format policy"))
+    val entry = maybe_entry.unwrap()
+    match target_channel:
+        case ReleaseChannel.Stable:
+            if entry.release_channel != ReleaseChannel.Stable or entry.patent_decision != PatentDecision.Approved:
+                return Err(CodecError.LicensePolicyBlocked("format '{format_id}' is not approved for stable release channel"))
+            if entry.impl_kind != ImplementationKind.PureSimple:
+                return Err(CodecError.LicensePolicyBlocked("format '{format_id}' is not a pure-Simple stable codec"))
+            return Ok(entry)
+        case ReleaseChannel.Experimental:
+            if entry.impl_kind == ImplementationKind.ProviderOnly:
+                return Err(CodecError.LicensePolicyBlocked("provider-only format '{format_id}' requires restricted provider channel"))
+            return Ok(entry)
+        case ReleaseChannel.RestrictedProvider:
+            return Ok(entry)

@@ -1,0 +1,351 @@
+# FastLanes-Style Columnar Compression — Pure Simple
+#
+# Implements transposed bitpacking (1024-value unified layout + arbitrary block
+# tails), Delta coding, Frame-of-Reference (FOR), Run-Length Encoding (RLE),
+# and fused decode+predicate filtering without full materialization.
+#
+# Reference: Afroozeh & Boncz, "The FastLanes Compression Layout: Decoding
+# > 100 Billion Integers per Second with Scalar Code" (PVLDB 2023).
+
+use std.common.media.core.{CodecError}
+
+# FastLanes canonical 1024-element tile = 8 rows x 16 SIMD lanes x 8 sub-lanes.
+pub val FASTLANES_TILE_SIZE: i64 = 1024
+pub val FASTLANES_LANES: i64 = 16
+
+# ============================================================================
+# Unified Transposed Ordering (1024-element tile)
+# ============================================================================
+
+pub fn fastlanes_transpose_index(i: i64) -> i64:
+    """Map logical index [0..1023] into FastLanes unified transposed order.
+    Within a 1024-element block, sequential SIMD loads across 16 lanes step
+    through contiguous 64-element lane strips without cross-lane shuffles."""
+    val tile = i / FASTLANES_TILE_SIZE
+    val rem = i % FASTLANES_TILE_SIZE
+    val group = rem / 64          # 0..15 (16 lanes)
+    val pos_in_lane = rem % 64    # 0..63
+    val row = pos_in_lane / 8     # 0..7
+    val sub = pos_in_lane % 8     # 0..7
+    # Interleave lanes in groups of 16 so adjacent slots belong to independent lanes
+    tile * FASTLANES_TILE_SIZE + (row * 128) + (sub * 16) + group
+
+pub fn fastlanes_bit_width_u32(values: [u32]) -> i64:
+    """Compute minimum bit width [0..32] required to represent all values."""
+    var max_v: u32 = 0u32
+    var i: i64 = 0
+    while i < values.len():
+        if values[i] > max_v:
+            max_v = values[i]
+        i = i + 1
+    if max_v == 0u32:
+        return 0
+    var bits: i64 = 0
+    var tmp: i64 = max_v as i64
+    while tmp > 0:
+        tmp = tmp >> 1
+        bits = bits + 1
+    bits
+
+# ============================================================================
+# Bitpacking (arbitrary width 0..32) + FastLanes Tile Transposition
+# ============================================================================
+
+pub struct FastLanesPacked:
+    count: i64
+    bit_width: i64
+    transposed: bool
+    words: [u32]
+
+pub fn fastlanes_pack_u32(values: [u32], transpose_tiles: bool) -> FastLanesPacked:
+    """Pack unsigned 32-bit integers using minimum bit width, optionally applying
+    FastLanes 1024-value tile transposition for full tiles."""
+    val n = values.len()
+    val bw = fastlanes_bit_width_u32(values)
+    if n == 0 or bw == 0:
+        return FastLanesPacked(count: n, bit_width: bw, transposed: transpose_tiles, words: [])
+
+    # Build ordered buffer (apply FastLanes transpose on full 1024-value tiles)
+    var ordered: [u32] = [0u32; n]
+    val full_tiles_end = (n / FASTLANES_TILE_SIZE) * FASTLANES_TILE_SIZE
+    var i: i64 = 0
+    if transpose_tiles:
+        while i < full_tiles_end:
+            ordered[fastlanes_transpose_index(i)] = values[i]
+            i = i + 1
+        while i < n:
+            ordered[i] = values[i]
+            i = i + 1
+    else:
+        while i < n:
+            ordered[i] = values[i]
+            i = i + 1
+
+    # Bit-pack ordered values into 32-bit words (LSB-first within words)
+    val total_bits = n * bw
+    val word_count = (total_bits + 31) / 32
+    var words: [u32] = [0u32; word_count]
+    var bit_pos: i64 = 0
+    i = 0
+    while i < n:
+        val v: i64 = ordered[i] as i64
+        val w_idx = bit_pos / 32
+        val b_off = bit_pos % 32
+        val lo = (v << b_off) & 0xFFFFFFFF
+        words[w_idx] = ((words[w_idx] as i64) | lo) as u32
+        if b_off + bw > 32:
+            val hi = v >> (32 - b_off)
+            words[w_idx + 1] = ((words[w_idx + 1] as i64) | hi) as u32
+        bit_pos = bit_pos + bw
+        i = i + 1
+
+    FastLanesPacked(count: n, bit_width: bw, transposed: transpose_tiles, words: words)
+
+pub fn fastlanes_unpack_u32(packed: FastLanesPacked, max_count: i64) -> Result<[u32], CodecError>:
+    """Unpack a FastLanesPacked block back into logical order."""
+    if packed.count < 0 or packed.count > max_count:
+        return Err(CodecError.ResourceLimitExceeded("fastlanes unpack count {packed.count} exceeds limit {max_count}"))
+    if packed.bit_width < 0 or packed.bit_width > 32:
+        return Err(CodecError.InvalidHeader("fastlanes invalid bit_width {packed.bit_width}"))
+    val n = packed.count
+    if n == 0:
+        return Ok([])
+    if packed.bit_width == 0:
+        return Ok([0u32; n])
+
+    val needed_words = (n * packed.bit_width + 31) / 32
+    if packed.words.len() < needed_words:
+        return Err(CodecError.TruncatedInput("fastlanes packed words truncated"))
+
+    val bw = packed.bit_width
+    val mask: i64 = if bw == 32: 0xFFFFFFFF else: (1 << bw) - 1
+    var ordered: [u32] = [0u32; n]
+    var bit_pos: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val w_idx = bit_pos / 32
+        val b_off = bit_pos % 32
+        var raw: i64 = ((packed.words[w_idx] as i64) & 0xFFFFFFFF) >> b_off
+        if b_off + bw > 32:
+            val hi: i64 = (packed.words[w_idx + 1] as i64) & 0xFFFFFFFF
+            raw = raw | (hi << (32 - b_off))
+        ordered[i] = (raw & mask) as u32
+        bit_pos = bit_pos + bw
+        i = i + 1
+
+    if not packed.transposed:
+        return Ok(ordered)
+
+    var out: [u32] = [0u32; n]
+    val full_tiles_end = (n / FASTLANES_TILE_SIZE) * FASTLANES_TILE_SIZE
+    i = 0
+    while i < full_tiles_end:
+        out[i] = ordered[fastlanes_transpose_index(i)]
+        i = i + 1
+    while i < n:
+        out[i] = ordered[i]
+        i = i + 1
+    Ok(out)
+
+# ============================================================================
+# Frame-Of-Reference (FOR) + Fused Decode-and-Filter
+# ============================================================================
+
+pub struct FastLanesForBlock:
+    base: i64
+    packed: FastLanesPacked
+
+pub fn fastlanes_for_encode(values: [i64], transpose_tiles: bool) -> Result<FastLanesForBlock, CodecError>:
+    """Frame-Of-Reference encode signed i64 column (requires max - min <= u32::MAX)."""
+    val n = values.len()
+    if n == 0:
+        return Ok(FastLanesForBlock(
+            base: 0,
+            packed: FastLanesPacked(count: 0, bit_width: 0, transposed: transpose_tiles, words: [])
+        ))
+    var min_v = values[0]
+    var max_v = values[0]
+    var i: i64 = 1
+    while i < n:
+        if values[i] < min_v:
+            min_v = values[i]
+        if values[i] > max_v:
+            max_v = values[i]
+        i = i + 1
+    if max_v - min_v > 0xFFFFFFFF:
+        return Err(CodecError.UnsupportedProfile("FOR value span exceeds 32-bit offset range"))
+    var offsets: [u32] = [0u32; n]
+    i = 0
+    while i < n:
+        offsets[i] = (values[i] - min_v) as u32
+        i = i + 1
+    val packed = fastlanes_pack_u32(offsets, transpose_tiles)
+    Ok(FastLanesForBlock(base: min_v, packed: packed))
+
+pub fn fastlanes_for_decode(block: FastLanesForBlock, max_count: i64) -> Result<[i64], CodecError>:
+    """Materialize a Frame-Of-Reference block back to [i64]."""
+    val offsets_r = fastlanes_unpack_u32(block.packed, max_count)
+    if val Err(e) = offsets_r:
+        return Err(e)
+    val offsets = offsets_r.unwrap()
+    val n = offsets.len()
+    var out: [i64] = [0; n]
+    var i: i64 = 0
+    while i < n:
+        out[i] = block.base + ((offsets[i] as i64) & 0xFFFFFFFF)
+        i = i + 1
+    Ok(out)
+
+pub fn fastlanes_for_filter_range(
+    block: FastLanesForBlock,
+    min_inclusive: i64,
+    max_inclusive: i64,
+    max_count: i64
+) -> Result<[i64], CodecError>:
+    """Fused decode + range predicate: returns logical row indices where
+    `min_inclusive <= value <= max_inclusive` without materializing the column."""
+    val p = block.packed
+    if p.count < 0 or p.count > max_count:
+        return Err(CodecError.ResourceLimitExceeded("fastlanes filter count {p.count} exceeds limit {max_count}"))
+    if p.bit_width < 0 or p.bit_width > 32:
+        return Err(CodecError.InvalidHeader("fastlanes invalid bit_width {p.bit_width}"))
+    val n = p.count
+    if n == 0 or min_inclusive > max_inclusive:
+        return Ok([])
+
+    # Whole-block range pruning via FOR base and bit-width maximum
+    val max_span: i64 = if p.bit_width == 0: 0 else: if p.bit_width == 32: 0xFFFFFFFF else: (1 << p.bit_width) - 1
+    if max_inclusive < block.base or min_inclusive > block.base + max_span:
+        return Ok([])
+
+    if p.bit_width == 0:
+        var all_idx: [i64] = []
+        var k: i64 = 0
+        while k < n:
+            all_idx.push(k)
+            k = k + 1
+        return Ok(all_idx)
+
+    val needed_words = (n * p.bit_width + 31) / 32
+    if p.words.len() < needed_words:
+        return Err(CodecError.TruncatedInput("fastlanes filter words truncated"))
+
+    val bw = p.bit_width
+    val mask: i64 = if bw == 32: 0xFFFFFFFF else: (1 << bw) - 1
+    val full_tiles_end = (n / FASTLANES_TILE_SIZE) * FASTLANES_TILE_SIZE
+    var matches: [i64] = []
+    var i: i64 = 0
+    while i < n:
+        val phys_idx = if p.transposed and i < full_tiles_end: fastlanes_transpose_index(i) else: i
+        val bit_pos = phys_idx * bw
+        val w_idx = bit_pos / 32
+        val b_off = bit_pos % 32
+        var raw: i64 = ((p.words[w_idx] as i64) & 0xFFFFFFFF) >> b_off
+        if b_off + bw > 32:
+            val hi: i64 = (p.words[w_idx + 1] as i64) & 0xFFFFFFFF
+            raw = raw | (hi << (32 - b_off))
+        val v = block.base + (raw & mask)
+        if v >= min_inclusive and v <= max_inclusive:
+            matches.push(i)
+        i = i + 1
+    Ok(matches)
+
+pub fn fastlanes_for_filter_gt(block: FastLanesForBlock, threshold: i64, max_count: i64) -> Result<[i64], CodecError>:
+    """Fused decode + greater-than predicate returning matching logical indices."""
+    val max_span: i64 = if block.packed.bit_width == 0: 0 else: if block.packed.bit_width == 32: 0xFFFFFFFF else: (1 << block.packed.bit_width) - 1
+    fastlanes_for_filter_range(block, threshold + 1, block.base + max_span, max_count)
+
+# ============================================================================
+# Delta + RLE Columnar Encoders
+# ============================================================================
+
+pub struct FastLanesDeltaBlock:
+    initial: i64
+    packed: FastLanesPacked
+
+pub fn fastlanes_delta_encode(monotonic_values: [i64], transpose_tiles: bool) -> Result<FastLanesDeltaBlock, CodecError>:
+    """Delta-encode a non-decreasing i64 column into bit-packed deltas."""
+    val n = monotonic_values.len()
+    if n == 0:
+        return Ok(FastLanesDeltaBlock(
+            initial: 0,
+            packed: FastLanesPacked(count: 0, bit_width: 0, transposed: transpose_tiles, words: [])
+        ))
+    val init = monotonic_values[0]
+    var deltas: [u32] = [0u32; n]
+    deltas[0] = 0u32
+    var i: i64 = 1
+    while i < n:
+        val d = monotonic_values[i] - monotonic_values[i - 1]
+        if d < 0 or d > 0xFFFFFFFF:
+            return Err(CodecError.UnsupportedProfile("delta encode requires non-decreasing sequence with delta <= u32::MAX"))
+        deltas[i] = d as u32
+        i = i + 1
+    Ok(FastLanesDeltaBlock(initial: init, packed: fastlanes_pack_u32(deltas, transpose_tiles)))
+
+pub fn fastlanes_delta_decode(block: FastLanesDeltaBlock, max_count: i64) -> Result<[i64], CodecError>:
+    """Decode a FastLanesDeltaBlock via prefix sum."""
+    val deltas_r = fastlanes_unpack_u32(block.packed, max_count)
+    if val Err(e) = deltas_r:
+        return Err(e)
+    val deltas = deltas_r.unwrap()
+    val n = deltas.len()
+    if n == 0:
+        return Ok([])
+    var out: [i64] = [0; n]
+    var acc = block.initial
+    out[0] = acc
+    var i: i64 = 1
+    while i < n:
+        acc = acc + ((deltas[i] as i64) & 0xFFFFFFFF)
+        out[i] = acc
+        i = i + 1
+    Ok(out)
+
+pub struct FastLanesRleBlock:
+    values: [i64]
+    run_lengths: [u32]
+    total_count: i64
+
+pub fn fastlanes_rle_encode(values: [i64]) -> FastLanesRleBlock:
+    """Run-length encode a column of i64 values."""
+    val n = values.len()
+    if n == 0:
+        return FastLanesRleBlock(values: [], run_lengths: [], total_count: 0)
+    var vals: [i64] = []
+    var lens: [u32] = []
+    var cur = values[0]
+    var run: i64 = 1
+    var i: i64 = 1
+    while i < n:
+        if values[i] == cur and run < 0xFFFFFFFF:
+            run = run + 1
+        else:
+            vals.push(cur)
+            lens.push(run as u32)
+            cur = values[i]
+            run = 1
+        i = i + 1
+    vals.push(cur)
+    lens.push(run as u32)
+    FastLanesRleBlock(values: vals, run_lengths: lens, total_count: n)
+
+pub fn fastlanes_rle_decode(block: FastLanesRleBlock, max_count: i64) -> Result<[i64], CodecError>:
+    """Decode an RLE block with upfront resource budget check."""
+    if block.values.len() != block.run_lengths.len():
+        return Err(CodecError.CorruptData("RLE values and run_lengths length mismatch"))
+    if block.total_count < 0 or block.total_count > max_count:
+        return Err(CodecError.ResourceLimitExceeded("RLE decoded count {block.total_count} exceeds limit {max_count}"))
+    var out: [i64] = []
+    var r: i64 = 0
+    while r < block.values.len():
+        val v = block.values[r]
+        val cnt: i64 = (block.run_lengths[r] as i64) & 0xFFFFFFFF
+        if out.len() + cnt > max_count:
+            return Err(CodecError.ResourceLimitExceeded("RLE expanded size exceeds limit {max_count}"))
+        var k: i64 = 0
+        while k < cnt:
+            out.push(v)
+            k = k + 1
+        r = r + 1
+    Ok(out)

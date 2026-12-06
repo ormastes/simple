@@ -1,0 +1,201 @@
+# @cover src/lib/common/compress/fastlanes.spl 90%
+# @cover src/lib/common/compress/bitshuffle.spl 90%
+# @cover src/lib/common/compress/rans.spl 90%
+# @cover src/lib/common/compress/ndzip.spl 90%
+# @cover src/lib/common/compress/gdeflate.spl 90%
+# @tag: compress, fastlanes, bitshuffle, rans, ndzip, gdeflate
+#
+# Structured, Numeric, Entropy & Parallel Compression Unit Specifications
+
+use std.spec.{describe, context, it, expect}
+use std.common.compress.fastlanes.{
+    fastlanes_pack_u32, fastlanes_unpack_u32,
+    fastlanes_for_encode, fastlanes_for_decode,
+    fastlanes_for_filter_range, fastlanes_for_filter_gt,
+    fastlanes_delta_encode, fastlanes_delta_decode,
+    fastlanes_rle_encode, fastlanes_rle_decode
+}
+use std.common.compress.bitshuffle.{
+    bitshuffle_transpose, bitshuffle_untranspose,
+    bitshuffle_lz4_compress, bitshuffle_lz4_decompress
+}
+use std.common.compress.rans.{
+    RANS_SCALE_M, rans_normalize_freqs,
+    rans_encode_interleaved, rans_decode_interleaved
+}
+use std.common.compress.ndzip.{ndzip_compress_f32_bits, ndzip_decompress_f32_bits}
+use std.common.compress.gdeflate.{gdeflate_compress, gdeflate_decompress}
+
+describe "FastLanes columnar compression":
+    context "transposed bitpacking and FOR fused filter":
+        it "round-trips 1050 values across a full 1024 transposed tile plus tail":
+            var src: [u32] = []
+            var i: i64 = 0
+            while i < 1050:
+                src.push(((i * 37) % 900) as u32)
+                i = i + 1
+            val packed = fastlanes_pack_u32(src, true)
+            val dec_r = fastlanes_unpack_u32(packed, 4096)
+            var ok = false
+            if val Ok(dec) = dec_r:
+                ok = dec == src and packed.bit_width == 10
+            expect(ok).to_equal(true)
+
+        it "matches materialized column values with fused FOR decode+filter":
+            var col: [i64] = []
+            var i: i64 = 0
+            while i < 1040:
+                col.push(10000 + ((i * 13) % 200))
+                i = i + 1
+            val enc_r = fastlanes_for_encode(col, true)
+            var ok = false
+            if val Ok(blk) = enc_r:
+                val mat_r = fastlanes_for_decode(blk, 2048)
+                val flt_r = fastlanes_for_filter_range(blk, 10050, 10075, 2048)
+                val gt_r = fastlanes_for_filter_gt(blk, 10190, 2048)
+                if val Ok(mat) = mat_r:
+                    if val Ok(flt) = flt_r:
+                        if val Ok(gt) = gt_r:
+                            var expected_flt: [i64] = []
+                            var expected_gt: [i64] = []
+                            var k: i64 = 0
+                            while k < col.len():
+                                if col[k] >= 10050 and col[k] <= 10075:
+                                    expected_flt.push(k)
+                                if col[k] > 10190:
+                                    expected_gt.push(k)
+                                k = k + 1
+                            ok = mat == col and flt == expected_flt and gt == expected_gt
+            expect(ok).to_equal(true)
+
+        it "round-trips monotonic delta and RLE columns":
+            val mono: [i64] = [100, 102, 105, 105, 112, 140, 200]
+            val d_r = fastlanes_delta_encode(mono, false)
+            var delta_ok = false
+            if val Ok(db) = d_r:
+                if val Ok(dec) = fastlanes_delta_decode(db, 100):
+                    delta_ok = dec == mono
+            val rle_src: [i64] = [7, 7, 7, 7, 42, 42, -3, -3, -3]
+            val rb = fastlanes_rle_encode(rle_src)
+            var rle_ok = false
+            if val Ok(rdec) = fastlanes_rle_decode(rb, 100):
+                rle_ok = rdec == rle_src and rb.values.len() == 3
+            expect(delta_ok and rle_ok).to_equal(true)
+
+        it "rejects unpack count exceeding budget":
+            val packed = fastlanes_pack_u32([1u32, 2u32, 3u32, 4u32], false)
+            val dec_r = fastlanes_unpack_u32(packed, 2)
+            expect(dec_r.is_err()).to_equal(true)
+
+describe "Bitshuffle numeric transpose + LZ4":
+    it "round-trips exact bit-plane transpose for 4-byte elements with unaligned tail":
+        var raw: [u8] = []
+        var i: i64 = 0
+        while i < 19:
+            raw.push((i & 0xFF) as u8)
+            raw.push(((i * 3) & 0xFF) as u8)
+            raw.push(0x40u8)
+            raw.push(0x3Fu8)
+            i = i + 1
+        val tr_r = bitshuffle_transpose(raw, 4)
+        var ok = false
+        if val Ok(tr) = tr_r:
+            if val Ok(un) = bitshuffle_untranspose(tr, 4):
+                ok = un == raw
+        expect(ok).to_equal(true)
+
+    it "round-trips bitshuffle+LZ4 frame and enforces max_output_bytes":
+        var raw: [u8] = []
+        var i: i64 = 0
+        while i < 64:
+            raw.push((i & 0xFF) as u8)
+            raw.push(0x00u8)
+            raw.push(0x80u8)
+            raw.push(0x3Fu8)
+            i = i + 1
+        val comp_r = bitshuffle_lz4_compress(raw, 4)
+        var ok = false
+        if val Ok(comp) = comp_r:
+            val dec_r = bitshuffle_lz4_decompress(comp, 4096)
+            val oob_r = bitshuffle_lz4_decompress(comp, 16)
+            if val Ok(dec) = dec_r:
+                ok = dec == raw and oob_r.is_err()
+        expect(ok).to_equal(true)
+
+describe "Interleaved rANS entropy codec":
+    it "normalizes frequencies to exact RANS_SCALE_M (4096)":
+        val sample: [u8] = [65u8, 65u8, 65u8, 66u8, 67u8, 65u8, 65u8, 68u8]
+        val freqs = rans_normalize_freqs(sample)
+        var sum: i64 = 0
+        var i: i64 = 0
+        while i < 256:
+            sum = sum + freqs[i]
+            i = i + 1
+        expect(sum == RANS_SCALE_M and freqs[65] > freqs[66] and freqs[68] >= 1).to_equal(true)
+
+    it "round-trips empty, single-symbol, skewed, and varied payloads bit-exact":
+        val empty: [u8] = []
+        val single: [u8] = [90u8, 90u8, 90u8, 90u8, 90u8, 90u8, 90u8]
+        var skewed: [u8] = []
+        var i: i64 = 0
+        while i < 200:
+            skewed.push(if i % 10 == 0: 66u8 elif i % 25 == 0: 67u8 else: 65u8)
+            i = i + 1
+        var ok_e = false
+        if val Ok(d) = rans_decode_interleaved(rans_encode_interleaved(empty), 1024):
+            ok_e = d == empty
+        var ok_s = false
+        if val Ok(d) = rans_decode_interleaved(rans_encode_interleaved(single), 1024):
+            ok_s = d == single
+        val enc_sk = rans_encode_interleaved(skewed)
+        var ok_sk = false
+        if val Ok(d) = rans_decode_interleaved(enc_sk, 1024):
+            ok_sk = d == skewed and enc_sk.len() < skewed.len()
+        expect(ok_e and ok_s and ok_sk).to_equal(true)
+
+    it "rejects truncated or corrupted rANS streams":
+        val bad: [u8] = [0x52u8, 0x41u8, 0x4Eu8, 0x53u8, 1u8, 12u8, 4u8, 0u8, 10u8, 0u8, 0u8, 0u8]
+        expect(rans_decode_interleaved(bad, 1024).is_err()).to_equal(true)
+
+describe "ndzip exact IEEE-754 floating-point tile codec":
+    it "preserves exact -0.0, subnormals, infinities, and distinct NaN payloads":
+        var bits: [u32] = [
+            0x00000000u32,  # +0.0
+            0x80000000u32,  # -0.0
+            0x00000001u32,  # smallest subnormal
+            0x3F800000u32,  # 1.0
+            0x3F800001u32,  # nextafter(1.0)
+            0x7F800000u32,  # +inf
+            0xFF800000u32,  # -inf
+            0x7FC01234u32,  # quiet NaN payload A
+            0xFFC0ABCDu32   # negative quiet NaN payload B
+        ]
+        var i: i64 = 0
+        while i < 40:
+            bits.push((0x3F800000 + i * 4) as u32)
+            i = i + 1
+        val comp = ndzip_compress_f32_bits(bits)
+        var ok = false
+        if val Ok(dec) = ndzip_decompress_f32_bits(comp, 1024):
+            ok = dec == bits
+        expect(ok).to_equal(true)
+
+describe "GDeflate parallel block format":
+    it "round-trips 8-lane and 32-lane GDEF payloads and rejects non-GDEF streams":
+        var payload: [u8] = []
+        var i: i64 = 0
+        while i < 300:
+            payload.push(((i % 16) + 65) as u8)
+            i = i + 1
+        val c8_r = gdeflate_compress(payload, 8)
+        val c32_r = gdeflate_compress(payload, 32)
+        var ok = false
+        if val Ok(c8) = c8_r:
+            if val Ok(c32) = c32_r:
+                val d8_r = gdeflate_decompress(c8, 4096)
+                val d32_r = gdeflate_decompress(c32, 4096)
+                val bad_r = gdeflate_decompress([0x78u8, 0x9Cu8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8], 4096)
+                if val Ok(d8) = d8_r:
+                    if val Ok(d32) = d32_r:
+                        ok = d8 == payload and d32 == payload and bad_r.is_err()
+        expect(ok).to_equal(true)

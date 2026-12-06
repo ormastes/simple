@@ -1,0 +1,169 @@
+# ndzip-Style Exact Lossless Floating-Point Tile Compression — Pure Simple
+#
+# Preserves exact IEEE-754 bit patterns (including -0.0, subnormals, infinities,
+# and exact NaN payloads) using monotonic sign-magnitude mapping, 1D/2D integer
+# block prediction, and transposed non-zero bit-plane packing.
+#
+# Experimental research format with explicit distinct magic "NDZP" (never
+# confused with standard byte-stream formats).
+# Reference: Knorr et al., "ndzip: A High-Throughput Parallel Lossless
+# Compressor for Scientific Data" (DCC 2021).
+
+use std.common.media.core.{CodecError}
+
+val NDZP_MAGIC_0: u8 = 0x4Eu8  # 'N'
+val NDZP_MAGIC_1: u8 = 0x44u8  # 'D'
+val NDZP_MAGIC_2: u8 = 0x5Au8  # 'Z'
+val NDZP_MAGIC_3: u8 = 0x50u8  # 'P'
+
+val NDZP_TILE_LEN: i64 = 32
+
+fn _ieee32_to_monotonic(bits: u32) -> i64:
+    """Bijective sign-magnitude -> ordered unsigned 32-bit integer map."""
+    val b: i64 = (bits as i64) & 0xFFFFFFFF
+    if (b & 0x80000000) != 0:
+        (~b) & 0xFFFFFFFF
+    else:
+        b ^ 0x80000000
+
+fn _monotonic_to_ieee32(v: i64) -> u32:
+    """Exact inverse of `_ieee32_to_monotonic`."""
+    val u = v & 0xFFFFFFFF
+    val raw = if (u & 0x80000000) != 0:
+        u ^ 0x80000000
+    else:
+        (~u) & 0xFFFFFFFF
+    raw as u32
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u32_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8) |
+        ((buf[off + 2] as i64) << 16) | ((buf[off + 3] as i64) << 24)
+
+pub fn ndzip_compress_f32_bits(values: [u32]) -> [u8]:
+    """Losslessly compress exact IEEE-754 binary32 bit patterns using ndzip-style
+    32-element tiles with monotonic mapping, delta prediction, and zero-plane elision."""
+    val n = values.len()
+    var out: [u8] = [
+        NDZP_MAGIC_0, NDZP_MAGIC_1, NDZP_MAGIC_2, NDZP_MAGIC_3,
+        1u8, 4u8, 0u8, 0u8
+    ]
+    out = _push_u32_le(out, n)
+    if n == 0:
+        return out
+
+    var pos: i64 = 0
+    while pos < n:
+        val remaining = n - pos
+        val tile_n = if remaining < NDZP_TILE_LEN: remaining else: NDZP_TILE_LEN
+
+        # Step 1: monotonic transform + 1D wrapping delta prediction
+        var res: [i64] = [0; tile_n]
+        var prev: i64 = 0
+        var i: i64 = 0
+        while i < tile_n:
+            val cur = _ieee32_to_monotonic(values[pos + i])
+            val delta = (cur - prev) & 0xFFFFFFFF
+            res[i] = delta
+            prev = cur
+            i = i + 1
+
+        # Step 2: compute 32-bit mask of non-zero bit planes across this tile
+        var or_all: i64 = 0
+        i = 0
+        while i < tile_n:
+            or_all = or_all | res[i]
+            i = i + 1
+
+        out = _push_u32_le(out, or_all)
+
+        # Step 3: emit each active bit-plane as packed tile_n bits (padded to whole bytes)
+        val plane_bytes = (tile_n + 7) / 8
+        var bit: i64 = 0
+        while bit < 32:
+            if ((or_all >> bit) & 1) != 0:
+                var pb: i64 = 0
+                while pb < plane_bytes:
+                    var byte_val: i64 = 0
+                    var k: i64 = 0
+                    while k < 8:
+                        val idx = pb * 8 + k
+                        if idx < tile_n:
+                            val b = (res[idx] >> bit) & 1
+                            byte_val = byte_val | (b << k)
+                        k = k + 1
+                    out.push(byte_val as u8)
+                    pb = pb + 1
+            bit = bit + 1
+
+        pos = pos + tile_n
+    out
+
+pub fn ndzip_decompress_f32_bits(data: [u8], max_elements: i64) -> Result<[u32], CodecError>:
+    """Decompress an ndzip binary32 stream with exact bit-for-bit reconstruction."""
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("ndzip header truncated (need >= 12 bytes)"))
+    if data[0] != NDZP_MAGIC_0 or data[1] != NDZP_MAGIC_1 or data[2] != NDZP_MAGIC_2 or data[3] != NDZP_MAGIC_3:
+        return Err(CodecError.InvalidHeader("ndzip invalid magic"))
+    if data[4] != 1u8 or data[5] != 4u8:
+        return Err(CodecError.UnsupportedFormat("ndzip unsupported version/width"))
+
+    val n = _read_u32_le(data, 8)
+    if n < 0 or n > max_elements:
+        return Err(CodecError.ResourceLimitExceeded("ndzip element count {n} exceeds limit {max_elements}"))
+    if n == 0:
+        return Ok([])
+
+    var out: [u32] = [0u32; n]
+    var in_pos: i64 = 12
+    var elem_pos: i64 = 0
+    while elem_pos < n:
+        val remaining = n - elem_pos
+        val tile_n = if remaining < NDZP_TILE_LEN: remaining else: NDZP_TILE_LEN
+        val plane_bytes = (tile_n + 7) / 8
+
+        if in_pos + 4 > data.len():
+            return Err(CodecError.TruncatedInput("ndzip tile bitmap truncated"))
+        val active_mask = _read_u32_le(data, in_pos)
+        in_pos = in_pos + 4
+
+        var res: [i64] = [0; tile_n]
+        var bit: i64 = 0
+        while bit < 32:
+            if ((active_mask >> bit) & 1) != 0:
+                if in_pos + plane_bytes > data.len():
+                    return Err(CodecError.TruncatedInput("ndzip bit-plane data truncated"))
+                var pb: i64 = 0
+                while pb < plane_bytes:
+                    val bv = data[in_pos] as i64
+                    in_pos = in_pos + 1
+                    var k: i64 = 0
+                    while k < 8:
+                        val idx = pb * 8 + k
+                        if idx < tile_n:
+                            val b = (bv >> k) & 1
+                            if b != 0:
+                                res[idx] = res[idx] | (1 << bit)
+                        k = k + 1
+                    pb = pb + 1
+            bit = bit + 1
+
+        # Inverse wrapping delta + inverse monotonic map
+        var prev: i64 = 0
+        var i: i64 = 0
+        while i < tile_n:
+            val cur = (prev + res[i]) & 0xFFFFFFFF
+            out[elem_pos + i] = _monotonic_to_ieee32(cur)
+            prev = cur
+            i = i + 1
+
+        elem_pos = elem_pos + tile_n
+
+    Ok(out)

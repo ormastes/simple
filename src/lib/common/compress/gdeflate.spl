@@ -1,0 +1,166 @@
+# GDeflate-Style Parallel Block Format — Pure Simple
+#
+# Distinct format ID ("GDEF") partitioning data into up to 32 independent
+# parallel DEFLATE lanes suitable for GPU subgroup / multi-core parallel
+# decode. Strictly distinguished from RFC 1951 standard DEFLATE streams.
+
+use std.common.media.core.{CodecError}
+use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
+
+val GDEF_MAGIC_0: u8 = 0x47u8  # 'G'
+val GDEF_MAGIC_1: u8 = 0x44u8  # 'D'
+val GDEF_MAGIC_2: u8 = 0x45u8  # 'E'
+val GDEF_MAGIC_3: u8 = 0x46u8  # 'F'
+
+pub val GDEFLATE_MAX_LANES: i64 = 32
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u32_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8) |
+        ((buf[off + 2] as i64) << 16) | ((buf[off + 3] as i64) << 24)
+
+pub fn gdeflate_compress(input: [u8], requested_lanes: i64) -> Result<[u8], CodecError>:
+    """Compress `input` into `lanes` (1..32) independent DEFLATE sub-streams
+    under explicit 'GDEF' framing."""
+    var lanes = requested_lanes
+    if lanes <= 0:
+        lanes = GDEFLATE_MAX_LANES
+    if lanes > GDEFLATE_MAX_LANES:
+        return Err(CodecError.UnsupportedProfile("gdeflate lanes {lanes} exceeds max {GDEFLATE_MAX_LANES}"))
+
+    val n = input.len()
+    if n == 0:
+        var empty_out: [u8] = [
+            GDEF_MAGIC_0, GDEF_MAGIC_1, GDEF_MAGIC_2, GDEF_MAGIC_3,
+            1u8, 0u8, 0u8, 0u8
+        ]
+        return Ok(_push_u32_le(empty_out, 0))
+
+    if lanes > n:
+        lanes = n
+
+    var lane_orig_lens: [i64] = []
+    var lane_comp_lens: [i64] = []
+    var lane_payloads: [[u8]] = []
+
+    val base_chunk = n / lanes
+    val extra = n % lanes
+    var offset: i64 = 0
+    var l: i64 = 0
+    while l < lanes:
+        val chunk_len = base_chunk + (if l < extra: 1 else: 0)
+        var slice: [u8] = [0u8; chunk_len]
+        var k: i64 = 0
+        while k < chunk_len:
+            slice[k] = input[offset + k]
+            k = k + 1
+        offset = offset + chunk_len
+
+        val comp_r = deflate_compress_sync_flush(slice)
+        if val Err(e) = comp_r:
+            return Err(CodecError.CorruptData("gdeflate lane {l} compress failed: {e.message()}"))
+        val comp = comp_r.unwrap()
+        lane_orig_lens.push(chunk_len)
+        lane_comp_lens.push(comp.len())
+        lane_payloads.push(comp)
+        l = l + 1
+
+    # Header: 'GDEF' (4B) + version=1 (1B) + lanes (1B) + reserved (2B) + total_len (4B LE)
+    var out: [u8] = [
+        GDEF_MAGIC_0, GDEF_MAGIC_1, GDEF_MAGIC_2, GDEF_MAGIC_3,
+        1u8, lanes as u8, 0u8, 0u8
+    ]
+    out = _push_u32_le(out, n)
+    # Per-lane table: orig_len (4B) + comp_len (4B)
+    l = 0
+    while l < lanes:
+        out = _push_u32_le(out, lane_orig_lens[l])
+        out = _push_u32_le(out, lane_comp_lens[l])
+        l = l + 1
+    # Concatenated independent lane streams
+    l = 0
+    while l < lanes:
+        val p = lane_payloads[l]
+        var j: i64 = 0
+        while j < p.len():
+            out.push(p[j])
+            j = j + 1
+        l = l + 1
+
+    Ok(out)
+
+pub fn gdeflate_decompress(data: [u8], max_output_bytes: i64) -> Result<[u8], CodecError>:
+    """Decompress a 'GDEF' parallel-lane stream with upfront bounds checks."""
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("gdeflate header truncated"))
+    if data[0] != GDEF_MAGIC_0 or data[1] != GDEF_MAGIC_1 or data[2] != GDEF_MAGIC_2 or data[3] != GDEF_MAGIC_3:
+        return Err(CodecError.InvalidHeader("gdeflate invalid magic (not a GDEF stream)"))
+    if data[4] != 1u8:
+        return Err(CodecError.UnsupportedFormat("gdeflate unsupported version {data[4]}"))
+    val lanes = data[5] as i64
+    val total_len = _read_u32_le(data, 8)
+    if total_len < 0 or total_len > max_output_bytes:
+        return Err(CodecError.ResourceLimitExceeded("gdeflate total_len {total_len} exceeds limit {max_output_bytes}"))
+    if total_len == 0:
+        return Ok([])
+    if lanes <= 0 or lanes > GDEFLATE_MAX_LANES:
+        return Err(CodecError.InvalidHeader("gdeflate invalid lane count {lanes}"))
+
+    var pos: i64 = 12
+    val table_bytes = lanes * 8
+    if pos + table_bytes > data.len():
+        return Err(CodecError.TruncatedInput("gdeflate lane table truncated"))
+
+    var lane_orig: [i64] = []
+    var lane_comp: [i64] = []
+    var sum_orig: i64 = 0
+    var l: i64 = 0
+    while l < lanes:
+        val ol = _read_u32_le(data, pos)
+        val cl = _read_u32_le(data, pos + 4)
+        pos = pos + 8
+        if ol < 0 or cl < 0:
+            return Err(CodecError.CorruptData("gdeflate negative lane length"))
+        sum_orig = sum_orig + ol
+        lane_orig.push(ol)
+        lane_comp.push(cl)
+        l = l + 1
+
+    if sum_orig != total_len:
+        return Err(CodecError.CorruptData("gdeflate lane orig sum {sum_orig} != header {total_len}"))
+
+    var out: [u8] = [0u8; total_len]
+    var out_pos: i64 = 0
+    l = 0
+    while l < lanes:
+        val cl = lane_comp[l]
+        if pos + cl > data.len():
+            return Err(CodecError.TruncatedInput("gdeflate lane {l} payload truncated"))
+        var slice: [u8] = [0u8; cl]
+        var j: i64 = 0
+        while j < cl:
+            slice[j] = data[pos + j]
+            j = j + 1
+        pos = pos + cl
+
+        val dec_r = deflate_decompress_eof(slice)
+        if val Err(e) = dec_r:
+            return Err(CodecError.CorruptData("gdeflate lane {l} inflate failed: {e.message()}"))
+        val dec = dec_r.unwrap()
+        if dec.len() != lane_orig[l]:
+            return Err(CodecError.CorruptData("gdeflate lane {l} decoded length {dec.len()} != {lane_orig[l]}"))
+        var k: i64 = 0
+        while k < dec.len():
+            out[out_pos + k] = dec[k]
+            k = k + 1
+        out_pos = out_pos + dec.len()
+        l = l + 1
+
+    Ok(out)

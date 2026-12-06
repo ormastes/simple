@@ -1,0 +1,273 @@
+# Interleaved rANS Entropy Codec — Pure Simple (Duda 2013)
+#
+# 4-way interleaved 32-bit rANS with 16-bit renormalization words and 12-bit
+# normalized cumulative probability tables (M = 4096).
+#
+# Wire format ("RANS"):
+#   [0..4]   magic "RANS"
+#   [4]      version = 1
+#   [5]      scale_bits = 12
+#   [6]      lanes = 4
+#   [7]      flags (bit 0: 1 = raw stored fallback when single/empty)
+#   [8..12]  orig_len (u32 LE)
+#   If orig_len == 0: stream ends at byte 12.
+#   Otherwise:
+#   [12..14] active_symbol_count (u16 LE, 1..256)
+#   For each active symbol: sym (1B) + freq (u16 LE)
+#   4 final rANS states (4 x u32 LE)
+#   word_count (u32 LE) + stream of 16-bit renormalization words (u16 LE each)
+
+use std.common.media.core.{CodecError}
+
+pub val RANS_SCALE_BITS: i64 = 12
+pub val RANS_SCALE_M: i64 = 4096           # 1 << 12
+pub val RANS_L: i64 = 65536                # 1 << 16 (32-bit state lower bound)
+pub val RANS_LANES: i64 = 4
+
+val RANS_MAGIC_0: u8 = 0x52u8  # 'R'
+val RANS_MAGIC_1: u8 = 0x41u8  # 'A'
+val RANS_MAGIC_2: u8 = 0x4Eu8  # 'N'
+val RANS_MAGIC_3: u8 = 0x53u8  # 'S'
+
+pub fn rans_normalize_freqs(input: [u8]) -> [i64]:
+    """Build a 256-entry frequency table summing strictly to RANS_SCALE_M (4096),
+    guaranteeing freq[s] >= 1 for every symbol present in `input`."""
+    var raw: [i64] = [0; 256]
+    val n = input.len()
+    var i: i64 = 0
+    while i < n:
+        val s = input[i] as i64
+        raw[s] = raw[s] + 1
+        i = i + 1
+
+    var norm: [i64] = [0; 256]
+    if n == 0:
+        return norm
+
+    var sum: i64 = 0
+    var max_sym: i64 = 0
+    var max_raw: i64 = -1
+    var s: i64 = 0
+    while s < 256:
+        if raw[s] > 0:
+            var f = (raw[s] * RANS_SCALE_M) / n
+            if f < 1:
+                f = 1
+            norm[s] = f
+            sum = sum + f
+            if raw[s] > max_raw:
+                max_raw = raw[s]
+                max_sym = s
+        s = s + 1
+
+    # Adjust to hit exact RANS_SCALE_M
+    while sum < RANS_SCALE_M:
+        norm[max_sym] = norm[max_sym] + (RANS_SCALE_M - sum)
+        sum = RANS_SCALE_M
+
+    while sum > RANS_SCALE_M:
+        # Trim 1 from the symbol with the largest normalized frequency > 1
+        var best_s: i64 = -1
+        var best_f: i64 = 1
+        s = 0
+        while s < 256:
+            if norm[s] > best_f:
+                best_f = norm[s]
+                best_s = s
+            s = s + 1
+        if best_s < 0:
+            break
+        val diff = sum - RANS_SCALE_M
+        val can_drop = norm[best_s] - 1
+        val drop = if diff < can_drop: diff else: can_drop
+        norm[best_s] = norm[best_s] - drop
+        sum = sum - drop
+
+    norm
+
+fn _push_u16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u16_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8)
+
+fn _read_u32_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8) |
+        ((buf[off + 2] as i64) << 16) | ((buf[off + 3] as i64) << 24)
+
+pub fn rans_encode_interleaved(input: [u8]) -> [u8]:
+    """Encode bytes using 4-way interleaved rANS into a self-framed stream."""
+    val n = input.len()
+    var out: [u8] = [
+        RANS_MAGIC_0, RANS_MAGIC_1, RANS_MAGIC_2, RANS_MAGIC_3,
+        1u8, RANS_SCALE_BITS as u8, RANS_LANES as u8, 0u8
+    ]
+    out = _push_u32_le(out, n)
+    if n == 0:
+        return out
+
+    val freqs = rans_normalize_freqs(input)
+    var cum: [i64] = [0; 256]
+    var active_syms: [i64] = []
+    var running: i64 = 0
+    var s: i64 = 0
+    while s < 256:
+        cum[s] = running
+        if freqs[s] > 0:
+            active_syms.push(s)
+            running = running + freqs[s]
+        s = s + 1
+
+    # Write sparse frequency table
+    out = _push_u16_le(out, active_syms.len())
+    var a: i64 = 0
+    while a < active_syms.len():
+        val sym = active_syms[a]
+        out.push(sym as u8)
+        out = _push_u16_le(out, freqs[sym])
+        a = a + 1
+
+    # 4 independent rANS lane states, encoded in reverse symbol order
+    var states: [i64] = [RANS_L, RANS_L, RANS_L, RANS_L]
+    var rev_words: [i64] = []
+
+    var pos = n - 1
+    while pos >= 0:
+        val lane = pos % RANS_LANES
+        val sym = input[pos] as i64
+        val f = freqs[sym]
+        val c = cum[sym]
+        var x = states[lane]
+        # Renormalize before encoding: x_max = ((RANS_L >> SCALE_BITS) << 16) * f = (16 << 16) * f
+        val x_max = ((RANS_L >> RANS_SCALE_BITS) << 16) * f
+        while x >= x_max:
+            rev_words.push(x & 0xFFFF)
+            x = x >> 16
+        # C(s, x) = floor(x / f) * M + (x mod f) + cum[s]
+        states[lane] = ((x / f) << RANS_SCALE_BITS) + (x % f) + c
+        pos = pos - 1
+
+    # Write 4 final states
+    var l: i64 = 0
+    while l < RANS_LANES:
+        out = _push_u32_le(out, states[l])
+        l = l + 1
+
+    # Write renormalization words in reverse order (LIFO -> FIFO for decoder)
+    val wc = rev_words.len()
+    out = _push_u32_le(out, wc)
+    var w = wc - 1
+    while w >= 0:
+        out = _push_u16_le(out, rev_words[w])
+        w = w - 1
+
+    out
+
+pub fn rans_decode_interleaved(data: [u8], max_output_bytes: i64) -> Result<[u8], CodecError>:
+    """Decode a 4-way interleaved rANS stream with upfront bounds checks."""
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("rANS header truncated (need >= 12 bytes)"))
+    if data[0] != RANS_MAGIC_0 or data[1] != RANS_MAGIC_1 or data[2] != RANS_MAGIC_2 or data[3] != RANS_MAGIC_3:
+        return Err(CodecError.InvalidHeader("rANS invalid magic"))
+    if data[4] != 1u8:
+        return Err(CodecError.UnsupportedFormat("rANS unsupported version {data[4]}"))
+    if (data[5] as i64) != RANS_SCALE_BITS or (data[6] as i64) != RANS_LANES:
+        return Err(CodecError.UnsupportedProfile("rANS unsupported scale_bits/lanes"))
+
+    val orig_len = _read_u32_le(data, 8)
+    if orig_len < 0 or orig_len > max_output_bytes:
+        return Err(CodecError.ResourceLimitExceeded("rANS declared length {orig_len} exceeds limit {max_output_bytes}"))
+    if orig_len == 0:
+        return Ok([])
+
+    var pos: i64 = 12
+    if pos + 2 > data.len():
+        return Err(CodecError.TruncatedInput("rANS missing active symbol count"))
+    val active_count = _read_u16_le(data, pos)
+    pos = pos + 2
+    if active_count <= 0 or active_count > 256:
+        return Err(CodecError.InvalidHeader("rANS invalid active symbol count {active_count}"))
+    if pos + active_count * 3 > data.len():
+        return Err(CodecError.TruncatedInput("rANS frequency table truncated"))
+
+    var freqs: [i64] = [0; 256]
+    var a: i64 = 0
+    while a < active_count:
+        val sym = data[pos] as i64
+        val f = _read_u16_le(data, pos + 1)
+        pos = pos + 3
+        if f <= 0 or f > RANS_SCALE_M:
+            return Err(CodecError.CorruptData("rANS invalid frequency {f} for symbol {sym}"))
+        freqs[sym] = f
+        a = a + 1
+
+    # Build cumulative table and O(1) slot->symbol lookup table (4096 entries)
+    var cum: [i64] = [0; 256]
+    var slot_to_sym: [u8] = [0u8; RANS_SCALE_M]
+    var running: i64 = 0
+    var s: i64 = 0
+    while s < 256:
+        cum[s] = running
+        val f = freqs[s]
+        if f > 0:
+            if running + f > RANS_SCALE_M:
+                return Err(CodecError.CorruptData("rANS frequency sum exceeds {RANS_SCALE_M}"))
+            var k: i64 = 0
+            while k < f:
+                slot_to_sym[running + k] = s as u8
+                k = k + 1
+            running = running + f
+        s = s + 1
+    if running != RANS_SCALE_M:
+        return Err(CodecError.CorruptData("rANS frequency sum {running} != {RANS_SCALE_M}"))
+
+    if pos + RANS_LANES * 4 + 4 > data.len():
+        return Err(CodecError.TruncatedInput("rANS states/word_count truncated"))
+
+    var states: [i64] = [0; RANS_LANES]
+    var l: i64 = 0
+    while l < RANS_LANES:
+        states[l] = _read_u32_le(data, pos)
+        if states[l] < RANS_L:
+            return Err(CodecError.CorruptData("rANS initial state underflow"))
+        pos = pos + 4
+        l = l + 1
+
+    val word_count = _read_u32_le(data, pos)
+    pos = pos + 4
+    if word_count < 0 or pos + word_count * 2 > data.len():
+        return Err(CodecError.TruncatedInput("rANS renormalization stream truncated"))
+
+    var word_idx: i64 = 0
+    var out: [u8] = [0u8; orig_len]
+    val mask = RANS_SCALE_M - 1
+    var i: i64 = 0
+    while i < orig_len:
+        val lane = i % RANS_LANES
+        var x = states[lane]
+        val slot = x & mask
+        val sym_u8 = slot_to_sym[slot]
+        val sym = sym_u8 as i64
+        out[i] = sym_u8
+        x = freqs[sym] * (x >> RANS_SCALE_BITS) + slot - cum[sym]
+        while x < RANS_L:
+            if word_idx >= word_count:
+                return Err(CodecError.TruncatedInput("rANS ran out of renormalization words"))
+            val w = _read_u16_le(data, pos + word_idx * 2)
+            word_idx = word_idx + 1
+            x = (x << 16) | w
+        states[lane] = x
+        i = i + 1
+
+    Ok(out)

@@ -1,0 +1,228 @@
+# Canonical Pure-Simple Media & Compression Facade (`nogc_async_mut`)
+#
+# Single canonical runtime-family entry point combining:
+# - Typed formats, budgets, residency, GPU/CPU cost dispatch, LIC-001 policy gate
+# - General, columnar (FastLanes), numeric (Bitshuffle/ndzip), entropy (rANS),
+#   and parallel (GDeflate) compression
+# - Bounded image (PNG, JPEG, WebP, SVG, QOI, BMP, PNM) decode & lossless encode
+# - Sound/DSP (WAV, AIFF, FLAC, FFT/MDCT, windowed-sinc resampler, biquad/limiter)
+# - Video (planar YUV/RGB + YUV4MPEG2 Y4M)
+#
+# Other runtime families (`nogc_sync_mut`, `gc_sync_mut`, `gc_async_mut`) act
+# strictly as thin adapters without duplicating codec implementations.
+
+use std.common.media.core.{
+    ExecutionProfile, Residency, ReleaseChannel, CodecError, CodecStats,
+    ResourceBudget, BackendCapabilities, DispatchCostParams, DispatchDecision,
+    select_execution_profile, check_release_policy
+}
+use std.common.compress.types.{CompressionCodec}
+use std.common.compress.utilities.{default_compression_options}
+use std.common.compress.lz4.{lz4_compress_frame, lz4_decompress_frame}
+use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
+use std.common.compress.gzip.{gzip_compress, gzip_decompress}
+use std.common.compress.zstd.{zstd_compress_frame, zstd_decompress_frame}
+use std.common.compress.rans.{rans_encode_interleaved, rans_decode_interleaved}
+use std.common.compress.gdeflate.{gdeflate_compress, gdeflate_decompress}
+use std.common.compress.bitshuffle.{bitshuffle_lz4_compress, bitshuffle_lz4_decompress}
+
+export use std.common.media.core.{
+    MediaCategory, ExecutionProfile, Residency, ImplementationKind,
+    ReleaseChannel, PatentDecision, CodecError, RationalTimebase,
+    ResourceBudget, CodecStats, BackendCapabilities, DispatchCostParams,
+    DispatchDecision, FormatPolicyEntry,
+    estimate_cpu_latency_us, estimate_gpu_latency_us,
+    select_execution_profile, lookup_format_policy, check_release_policy
+}
+export use std.common.media.pixel.{
+    PixelFormat, ColorMatrix, ColorRange, VideoFrame,
+    chroma_dimensions, rgb_pixel_to_yuv_u8, yuv_u8_to_argb_pixel,
+    argb_to_yuv444p, argb_to_yuv420p, video_frame_to_argb
+}
+export use std.common.media.dsp.{
+    ComplexF64, BiquadFilter,
+    fft_radix2, ifft_radix2, real_fft,
+    mdct_sine_window, mdct_forward, imdct_inverse,
+    resample_windowed_sinc, matrix_mix_frame, soft_peak_limiter
+}
+export use std.common.image.image_decode.{
+    DecodedImage, image_decoder_format, image_format_label,
+    image_signature_valid, decode_image_to_argb_bounded
+}
+export use std.common.image.qoi.{QoiImage, encode_qoi_from_argb, decode_qoi_to_argb_bounded}
+export use std.common.image.bmp.{BmpImage, encode_bmp_24, encode_bmp_32, decode_bmp_to_argb_bounded}
+export use std.common.image.pnm.{PnmImage, encode_ppm_p6, encode_pgm_p5, decode_pnm_to_argb_bounded}
+export use std.common.audio.aiff.{AiffAudio, encode_aiff_pcm, decode_aiff_pcm_bounded}
+export use std.common.audio.flac.{FlacAudio, flac_crc8, flac_crc16, encode_flac, decode_flac_bounded}
+export use std.common.video.y4m.{Y4mStream, y4m_signature_valid, encode_y4m, decode_y4m_bounded}
+
+pub struct MediaContext:
+    budget: ResourceBudget
+    caps: BackendCapabilities
+    cost_params: DispatchCostParams
+    release_channel: ReleaseChannel
+    requested_profile: ExecutionProfile
+    allow_cpu_fallback: bool
+
+impl MediaContext:
+    pub static fn default_context() -> MediaContext:
+        MediaContext(
+            budget: ResourceBudget.default_budget(),
+            caps: BackendCapabilities.scalar_only(),
+            cost_params: DispatchCostParams.default_params(),
+            release_channel: ReleaseChannel.Stable,
+            requested_profile: ExecutionProfile.Auto,
+            allow_cpu_fallback: true
+        )
+
+    pub static fn experimental_context() -> MediaContext:
+        MediaContext(
+            budget: ResourceBudget.default_budget(),
+            caps: BackendCapabilities.scalar_only(),
+            cost_params: DispatchCostParams.default_params(),
+            release_channel: ReleaseChannel.Experimental,
+            requested_profile: ExecutionProfile.Auto,
+            allow_cpu_fallback: true
+        )
+
+pub struct CompressionResult:
+    bytes: [u8]
+    stats: CodecStats
+
+pub fn media_compress(format_id: text, input: [u8], ctx: MediaContext) -> Result<CompressionResult, CodecError>:
+    """Policy-gated, budget-checked, profile-dispatched pure-Simple compression."""
+    val policy_r = check_release_policy(format_id, ctx.release_channel)
+    if val Err(e) = policy_r:
+        return Err(e)
+    val in_ok = ctx.budget.check_input_bytes(input.len())
+    if val Err(e) = in_ok:
+        return Err(e)
+
+    val gpu_legal = format_id == "lz4" or format_id == "rans_interleaved" or format_id == "bitshuffle" or format_id == "gdeflate"
+    val decision_r = select_execution_profile(
+        input.len(),
+        input.len(),
+        false,
+        gpu_legal,
+        Residency.Host,
+        Residency.Host,
+        ctx.caps,
+        ctx.requested_profile,
+        ctx.allow_cpu_fallback,
+        false,
+        ctx.cost_params
+    )
+    if val Err(e) = decision_r:
+        return Err(e)
+    val decision = decision_r.unwrap()
+
+    var out: [u8] = []
+    if format_id == "lz4":
+        out = lz4_compress_frame(input, default_compression_options(CompressionCodec.lz4))
+    elif format_id == "deflate":
+        val r = deflate_compress_sync_flush(input)
+        if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
+        out = r.unwrap()
+    elif format_id == "gzip":
+        out = gzip_compress(input)
+    elif format_id == "zstd":
+        out = zstd_compress_frame(input, default_compression_options(CompressionCodec.zstd))
+    elif format_id == "rans_interleaved":
+        out = rans_encode_interleaved(input)
+    elif format_id == "bitshuffle":
+        val r = bitshuffle_lz4_compress(input, 4)
+        if val Err(e) = r: return Err(e)
+        out = r.unwrap()
+    elif format_id == "gdeflate":
+        val r = gdeflate_compress(input, 8)
+        if val Err(e) = r: return Err(e)
+        out = r.unwrap()
+    else:
+        return Err(CodecError.UnsupportedFormat("media_compress unsupported format '{format_id}'"))
+
+    val out_ok = ctx.budget.check_output_bytes(out.len())
+    if val Err(e) = out_ok:
+        return Err(e)
+
+    Ok(CompressionResult(
+        bytes: out,
+        stats: CodecStats(
+            bytes_in: input.len(),
+            bytes_out: out.len(),
+            frames_processed: 1,
+            profile_used: decision.profile,
+            fallback_triggered: decision.fallback_from_gpu
+        )
+    ))
+
+pub fn media_decompress(format_id: text, data: [u8], ctx: MediaContext) -> Result<CompressionResult, CodecError>:
+    """Policy-gated, budget-checked, profile-dispatched pure-Simple decompression."""
+    val policy_r = check_release_policy(format_id, ctx.release_channel)
+    if val Err(e) = policy_r:
+        return Err(e)
+    val in_ok = ctx.budget.check_input_bytes(data.len())
+    if val Err(e) = in_ok:
+        return Err(e)
+
+    val gpu_legal = format_id == "lz4" or format_id == "rans_interleaved" or format_id == "bitshuffle" or format_id == "gdeflate"
+    val decision_r = select_execution_profile(
+        data.len(),
+        data.len(),
+        false,
+        gpu_legal,
+        Residency.Host,
+        Residency.Host,
+        ctx.caps,
+        ctx.requested_profile,
+        ctx.allow_cpu_fallback,
+        false,
+        ctx.cost_params
+    )
+    if val Err(e) = decision_r:
+        return Err(e)
+    val decision = decision_r.unwrap()
+
+    var out: [u8] = []
+    if format_id == "lz4":
+        val r = lz4_decompress_frame(data)
+        if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
+        out = r.unwrap()
+    elif format_id == "deflate":
+        val r = deflate_decompress_eof(data)
+        if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
+        out = r.unwrap()
+    elif format_id == "gzip":
+        out = gzip_decompress(data)
+    elif format_id == "zstd":
+        val r = zstd_decompress_frame(data)
+        if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
+        out = r.unwrap()
+    elif format_id == "rans_interleaved":
+        val r = rans_decode_interleaved(data, ctx.budget.max_output_bytes)
+        if val Err(e) = r: return Err(e)
+        out = r.unwrap()
+    elif format_id == "bitshuffle":
+        val r = bitshuffle_lz4_decompress(data, ctx.budget.max_output_bytes)
+        if val Err(e) = r: return Err(e)
+        out = r.unwrap()
+    elif format_id == "gdeflate":
+        val r = gdeflate_decompress(data, ctx.budget.max_output_bytes)
+        if val Err(e) = r: return Err(e)
+        out = r.unwrap()
+    else:
+        return Err(CodecError.UnsupportedFormat("media_decompress unsupported format '{format_id}'"))
+
+    val out_ok = ctx.budget.check_output_bytes(out.len())
+    if val Err(e) = out_ok:
+        return Err(e)
+
+    Ok(CompressionResult(
+        bytes: out,
+        stats: CodecStats(
+            bytes_in: data.len(),
+            bytes_out: out.len(),
+            frames_processed: 1,
+            profile_used: decision.profile,
+            fallback_triggered: decision.fallback_from_gpu
+        )
+    ))
