@@ -281,15 +281,68 @@ use lazy app.tools.heavy.*          # glob
   effects once per worker.
 - Once loaded it behaves like an eager `use` (same bindings, same globals).
 - JIT lane (the seed's default `run`): the JIT compiles before `main` runs and
-  cannot load a module at runtime first use. A `use lazy` whose importing module
-  names a name it binds anywhere outside its `use` lines (code, comment or
-  string; a glob, including the single-segment `use lazy m`, always counts) is
-  loaded at startup, as an eager `use` is. One the importer never names is
-  not flattened, lowered or compiled, unless
-  another module's code that `main` can reach names it (then the closure is
-  loaded eagerly). A nested module's lazy target is still read for signature
-  types. A deferred module's top-level initializers do not run, as on the
-  interpreter lane.
+  cannot load a module at runtime first use. A `use lazy` is loaded at
+  startup, as an eager `use` is, when its importing module names, anywhere
+  outside its `use` lines (code, comment or string), an imported name, the
+  source name behind an alias (`triple` in `{triple as t3}`) or, for a group,
+  the module name; a glob, including the single-segment `use lazy m`, always
+  counts. Otherwise it is not flattened, lowered or compiled, and the whole
+  closure is loaded eagerly instead when any of these holds:
+  - code that `main` can reach names one of those names, a top-level name
+    declared anywhere in the part of the lazy target's import tree the closure
+    does not already hold, or a method of an `impl`, trait impl or `extend`
+    there of a type its module does not declare (with the default methods of
+    a trait its module declares). The guard assumes such a method is reached
+    only by its bare name; the JIT prune itself keeps every trait-impl method;
+  - that part of the tree (read as text, never parsed; comma imports and
+    the package siblings a lazy `__init__.spl` pulls in are followed as the
+    eager load does) has a function body named like a runtime function
+    (`rt_string_len`, ...: codegen-emitted calls bind to it); a foreign impl
+    of a trait its module does not declare, or with a method the runtime calls by convention (`__*`,
+    `iter`, `eq`, `to_string`, ...; allowed for a trait its module declares
+    on a builtin type: a primitive such as `text`, `Option`, `Result`, an
+    array or a tuple), a decorated method or a non-method member; a decorated
+    default method in a trait its module declares; a `literal fn`; an inline
+    `mod x:` body; a global initializer (`val`, `let`, `export`, ... or a bare
+    `NAME = value`, its continuation lines included) that is not only
+    literals (numbers, plain strings, `true` / `false` / `None` / `nil`, a
+    unary minus, list / tuple / dict brackets, earlier literal globals, and
+    `T(...)` of a struct or class of the same module with no `new` /
+    `__init__` / `init` / `constructor` member, decorator or field default
+    that runs code, whose arguments
+    are these or the module's function names); a column-0
+    line the scan does not recognise (a bodiless `mod a.b` only declares `b`;
+    any other top-level statement (a call, `print`, a compound assignment),
+    a decorator and an attribute such as `@init` or
+    `@export` are skipped, since none of them runs at load on the JIT lane); a
+    deprecated `std.ffi` import; an unreadable file; or `use` lines that do
+    not parse. A file with a bracket still open at the end does not parse:
+    it is read as broken and unused, not as an effect, so it is neither
+    loaded nor warned about (trace only). If that eager load fails (a
+    deferred module that does not parse), the deferred closure is kept. The
+    causes in the file that failed are dropped; if any remain, a warning
+    names every one (`file:line`) and the error, otherwise the failure goes
+    to the trace only. The reload is all or nothing: when a different unused
+    lazy module is the one that fails, the effects the remaining causes
+    needed do not run either (todo 916);
+  - there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0` (the tree is then not
+    scanned).
+
+  `SIMPLE_LAZY_SCAN=full` (the default) does all of the above.
+  `SIMPLE_LAZY_SCAN=fast` is an opt-in for speed: it skips the tree scan and
+  guards only the names the `use lazy` line binds. It drops every check that
+  needs the scan, so an unused lazy module stays deferred, and its load-time
+  effects do not run, even when it has a foreign `impl` or trait default
+  method reached by method name, a root or runtime-named function, a global
+  initializer that runs code, a `T(...)` whose type has a construction hook
+  or a field default that runs code, a `literal fn`, an inline `mod` body, or
+  text the scan cannot read. It also stops guarding the top-level names of
+  that tree, so code that names one of them without importing it no longer
+  forces the eager load. Any other value prints a warning and means `full`.
+
+  A nested module's lazy target is still read for signature types. On the
+  JIT lane a module's top-level statements other than bare `NAME = value`
+  globals do not run, deferred or not.
 - Native and compile lanes need the whole closure up front and still load
   `use lazy` eagerly.
 - Seed limits: the load is triggered by a failed name lookup, so a local or

@@ -1,7 +1,7 @@
 //! Module loading and import resolution utilities.
 
 use crate::fs_probe::{p_exists, p_is_dir, p_is_file};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -123,7 +123,7 @@ fn resolve_parts_from_root(root: &Path, parts: &[String], use_stmt: &UseStmt) ->
 // `use` — thousands of `openat(..., O_DIRECTORY)` (many ENOENT) for a single load.
 // Negatives are cached too (empty vec), so a missing variant dir is probed once.
 thread_local! {
-    static PIPELINE_DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Vec<(String, PathBuf)>>> =
+    static PIPELINE_DIR_LISTING_CACHE: RefCell<HashMap<PathBuf, Rc<Vec<(String, PathBuf)>>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -131,7 +131,7 @@ thread_local! {
 /// `interpreter_module::path_resolution::cached_read_dir`. Returns an empty vec
 /// for missing/unreadable dirs (and caches that), matching the previous
 /// `fs::read_dir(dir).ok()` behaviour where any error meant "no entries".
-fn cached_read_dir(dir: &Path) -> Vec<(String, PathBuf)> {
+fn cached_read_dir(dir: &Path) -> Rc<Vec<(String, PathBuf)>> {
     if let Some(entries) = PIPELINE_DIR_LISTING_CACHE.with(|cache| cache.borrow().get(dir).cloned()) {
         return entries;
     }
@@ -143,9 +143,10 @@ fn cached_read_dir(dir: &Path) -> Vec<(String, PathBuf)> {
             entries.push((name, entry.path()));
         }
     }
+    let entries = Rc::new(entries);
 
     PIPELINE_DIR_LISTING_CACHE.with(|cache| {
-        cache.borrow_mut().insert(dir.to_path_buf(), entries.clone());
+        cache.borrow_mut().insert(dir.to_path_buf(), Rc::clone(&entries));
     });
     entries
 }
@@ -202,7 +203,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             if let Some(alias_file) = layered_alias_child_file(&current, part) {
                 return Some(alias_file);
             }
-            for (name, path) in cached_read_dir(&current) {
+            for (name, path) in cached_read_dir(&current).iter() {
                 if !p_is_dir(&path) {
                     continue;
                 }
@@ -241,7 +242,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
         }
 
         let mut matched = None;
-        for (name, path) in cached_read_dir(&current) {
+        for (name, path) in cached_read_dir(&current).iter() {
             if !p_is_dir(&path) {
                 continue;
             }
@@ -251,7 +252,7 @@ fn resolve_numbered_parts_from_root(root: &Path, parts: &[String], use_stmt: &Us
             let prefix = &name[..dot];
             let suffix = &name[dot + 1..];
             if suffix == part && !prefix.is_empty() && prefix.len() <= 3 && prefix.chars().all(|c| c.is_ascii_digit()) {
-                matched = Some(path);
+                matched = Some(path.clone());
                 break;
             }
             let nested = path.join(part);
@@ -479,7 +480,40 @@ fn resolve_parts_with_search_roots(base: &Path, parts: &[String], use_stmt: &Use
     None
 }
 
+/// [`resolve_from_stdlib_root_uncached`], memoised per `(root, parts)` while a
+/// [`ResolveUseCacheScope`] is open: during the lazy-tree scan and during
+/// every whole-program load (`load_module_with_imports_internal` opens the
+/// same scope). The resolve-use memo is keyed on the importing directory,
+/// but every importer's ancestor climb probes the same stdlib roots for a
+/// `std.*` path; this answers each root once. It adds no staleness: the
+/// probes it skips read `fs_probe`, which already caches every path for the
+/// whole process.
 fn resolve_from_stdlib_root(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
+    // The answer does not depend on the import target.
+    let key: ResolveUseKey = (root.to_path_buf(), parts.to_vec(), String::new());
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.stdlib_root_calls += 1;
+        c.set(counters);
+    });
+    if let Some(hit) = STDLIB_ROOT_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
+        return hit;
+    }
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.stdlib_root_misses += 1;
+        c.set(counters);
+    });
+    let resolved = resolve_from_stdlib_root_uncached(root, parts, use_stmt);
+    STDLIB_ROOT_CACHE.with(|cache| {
+        if let Some(map) = cache.borrow_mut().as_mut() {
+            map.insert(key, resolved.clone());
+        }
+    });
+    resolved
+}
+
+fn resolve_from_stdlib_root_uncached(root: &Path, parts: &[String], use_stmt: &UseStmt) -> Option<PathBuf> {
     for stdlib_subpath in &[
         "src/lib",
         "src/std",
@@ -1627,7 +1661,7 @@ fn file_might_define_requested_symbol(path: &Path, requested_names: &[String]) -
         return true;
     }
 
-    let Ok(source) = fs::read_to_string(path) else {
+    let Ok(source) = peek_module_source_text(path) else {
         return false;
     };
 
@@ -2167,12 +2201,18 @@ thread_local! {
     /// JIT lane: defer only a `use lazy` its importer never names; a named one
     /// is loaded in place, exactly as the eager load does.
     static DEFER_ONLY_UNNAMED_LAZY_IMPORTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The names bound by every `use lazy` the current deferring load left
-    /// unloaded, from the entry and from nested modules (a nested module's
-    /// bare `UseStmt` does not survive flattening, so the JIT lane can only
-    /// see it here). A glob adds none; the JIT lane never defers one.
+    /// JIT lane: the names bound by every `use lazy` the current deferring
+    /// load left unloaded (aliases and their source names), from the entry
+    /// and from nested modules (a nested module's bare `UseStmt` does not
+    /// survive flattening, so the JIT lane can only see it here). A glob adds
+    /// none; the JIT lane never defers one.
     static DEFERRED_LAZY_NAMES: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// Modules the current deferring load parsed.
+    /// JIT lane: every `use lazy` the current deferring load left unloaded,
+    /// with its importer's directory. On demand, the part of their trees the
+    /// closure lacks is scanned for its top-level names and for items with an
+    /// effect no name shows ([`DeferredLazyLoad::deferred_names`]).
+    static DEFERRED_LAZY_TARGETS: RefCell<Vec<(UseStmt, PathBuf)>> = const { RefCell::new(Vec::new()) };
+    /// JIT lane: modules the current deferring load parsed.
     static DEFERRED_PASS_PARSES: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     /// Set during `load_module_with_imports_reusing_parses`: these modules
     /// take their already-printed parse from the cross-lane cache.
@@ -2185,9 +2225,10 @@ fn defer_lazy_import(use_stmt: &UseStmt, importer: &Path) -> bool {
         && !(DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) && importer_names_lazy_binding(use_stmt, importer))
 }
 
-/// Does the importer's own text name a name this `use lazy` binds, outside
-/// its `use` lines? Errs toward yes: a glob, an unreadable file, and a comment,
-/// string or continuation line mentioning the name all count.
+/// Does the importer's own text name a name this `use lazy` brings in (an
+/// alias or its source name), outside its `use` lines? Errs toward yes: a
+/// glob, an unreadable file, and a comment, string or continuation line
+/// mentioning the name all count.
 fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
     let Ok(source) = read_module_source_text_cached(importer) else {
         return true;
@@ -2208,18 +2249,21 @@ fn importer_names_lazy_binding(use_stmt: &UseStmt, importer: &Path) -> bool {
         })
 }
 
-/// The names a `use` binds in its importer: each group item (or its alias)
-/// plus the module's namespace name, or the single item / alias. `None` for a
-/// glob, whose names are unknown until its target is parsed.
+/// The names a `use` makes reachable in a flattened closure: each group item,
+/// its alias AND its source name (flattening exposes the source name too),
+/// plus the module's namespace name; or the single item and its alias.
+/// `None` for a glob, whose names are unknown until its target is parsed.
 fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
     let mut names: Vec<&str> = Vec::new();
     match &use_stmt.target {
         ImportTarget::Glob => return None,
-        ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+        ImportTarget::Single(name) => names.push(name),
+        ImportTarget::Aliased { name, alias } => names.extend([name.as_str(), alias.as_str()]),
         ImportTarget::Group(items) => {
             for item in items {
                 match item {
-                    ImportTarget::Single(name) | ImportTarget::Aliased { alias: name, .. } => names.push(name),
+                    ImportTarget::Single(name) => names.push(name),
+                    ImportTarget::Aliased { name, alias } => names.extend([name.as_str(), alias.as_str()]),
                     ImportTarget::Glob | ImportTarget::Group(_) => return None,
                 }
             }
@@ -2227,6 +2271,821 @@ fn lazy_binding_names(use_stmt: &UseStmt) -> Option<Vec<&str>> {
         }
     }
     Some(names)
+}
+
+/// `SIMPLE_LAZY_SCAN`, read once: `full` (the default) scans the deferred
+/// trees ([`scan_deferred_lazy_trees`]); `fast` skips that scan and guards
+/// only the binding names, as #13923 did, giving up every guarantee the scan
+/// gives. Any other value warns once and means `full`.
+fn lazy_scan_full() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| match std::env::var("SIMPLE_LAZY_SCAN").ok().as_deref() {
+        None | Some("full") => true,
+        Some("fast") => false,
+        Some(other) => {
+            eprintln!("warning: SIMPLE_LAZY_SCAN={other:?} is not `full` or `fast`; using `full`");
+            true
+        }
+    })
+}
+
+/// Why a deferred `use lazy` tree must be loaded after all: `(file, at)`
+/// pairs, `file` a display path and `at` its `file:line` (or an import).
+pub type LazyEagerCauses = Vec<(String, String)>;
+
+/// The top-level names of the part of the deferred `use lazy` trees that
+/// `closure` (the modules the load flattened) lacks: `Ok`, or `Err` with the
+/// names of the files it could read when some module there must be loaded
+/// although nothing names it (see [`scan_lazy_tree_file`]), with every
+/// cause as `(file, file:line)` (display paths). Text only: a deferred module
+/// is never parsed. A file with a bracket still open at the end does not
+/// parse: it is read as broken and unused, not as a cause.
+fn scan_deferred_lazy_trees(
+    imports: &[(UseStmt, PathBuf)],
+    closure: &HashSet<PathBuf>,
+) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
+    // Files in one directory share most imports: resolve each once.
+    let _resolve_scope = ResolveUseCacheScope::enter();
+    let trace = std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1");
+    let started = std::time::Instant::now();
+    let stat_misses = crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+    LAZY_SCAN_COUNTERS.with(|c| c.set(LazyScanCounters::default()));
+    let mut canonicalize_time = std::time::Duration::ZERO;
+    let mut files = 0usize;
+    // Every file (or import) that needs the eager load, for the caller.
+    let mut causes: Vec<(String, String)> = Vec::new();
+    let mut work = Vec::new();
+    for (use_stmt, dir) in imports {
+        match lazy_use_target_files(use_stmt, dir) {
+            Some(files) => work.extend(files),
+            None => {
+                let dir = crate::display_path::display_path(dir);
+                causes.push((dir.clone(), format!("an unresolved `use lazy` in {dir}")));
+            }
+        }
+    }
+    let mut names = HashSet::new();
+    let mut seen_spelled: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    while let Some(path) = work.pop() {
+        if !seen_spelled.insert(path.clone()) {
+            continue;
+        }
+        let canonicalizing = std::time::Instant::now();
+        let path = path.canonicalize().unwrap_or(path);
+        canonicalize_time += canonicalizing.elapsed();
+        if closure.contains(&path) || !seen.insert(path.clone()) {
+            continue;
+        }
+        files += 1;
+        let file = crate::display_path::display_path(&path);
+        // An unscannable file forces the reload; the walk goes on so that,
+        // if the reload fails, the names of the rest still guard the prune.
+        let Some(scanned) = scan_lazy_tree_file(&path) else {
+            causes.push((file.clone(), format!("{file} (unreadable)")));
+            continue;
+        };
+        if scanned.eager {
+            let at = format!("{file}:{}", scanned.eager_line.map_or("impl or use".to_string(), |line| line.to_string()));
+            if trace {
+                eprintln!("[rust-jit] use lazy scan eager: {at}");
+            }
+            causes.push((file, at));
+        } else if scanned.unclosed && trace {
+            eprintln!("[rust-jit] use lazy scan broken (bracket open at the end): {file}");
+        }
+        names.extend(scanned.names);
+        work.extend(scanned.imports);
+    }
+    if trace {
+        let complete = causes.is_empty();
+        let counters = LAZY_SCAN_COUNTERS.with(Cell::get);
+        let total = started.elapsed();
+        eprintln!(
+            "[rust-jit] use lazy scan files={files} complete={complete} total_ms={:.1} resolve_ms={:.1} resolves={} \
+             stdlib_root_calls={} stdlib_root_misses={} stat_misses={} canonicalize_ms={:.1} read_and_lines_ms={:.1}",
+            total.as_secs_f64() * 1e3,
+            counters.resolve_time.as_secs_f64() * 1e3,
+            counters.resolves,
+            counters.stdlib_root_calls,
+            counters.stdlib_root_misses,
+            crate::fs_probe::STAT_MISSES.load(std::sync::atomic::Ordering::Relaxed) - stat_misses,
+            canonicalize_time.as_secs_f64() * 1e3,
+            total.saturating_sub(counters.resolve_time + canonicalize_time).as_secs_f64() * 1e3,
+        );
+    }
+    if causes.is_empty() {
+        Ok(names)
+    } else {
+        Err((names, causes))
+    }
+}
+
+/// Where the lazy-tree scan spends its time, for its trace line.
+#[derive(Clone, Copy, Default)]
+struct LazyScanCounters {
+    resolve_time: std::time::Duration,
+    resolves: u32,
+    stdlib_root_calls: u32,
+    stdlib_root_misses: u32,
+}
+
+thread_local! {
+    static LAZY_SCAN_COUNTERS: Cell<LazyScanCounters> = Cell::new(LazyScanCounters::default());
+}
+
+/// The runtime SFFI function names (`runtime_sffi::spec_for`, as a set): a
+/// local body named like one is a root of the JIT prune.
+fn runtime_function_names() -> &'static HashSet<&'static str> {
+    static NAMES: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| crate::codegen::runtime_sffi::RUNTIME_FUNCS.iter().map(|spec| spec.name).collect())
+}
+
+/// A `trait` / `impl` / `extend` block read by [`scan_lazy_tree_file`].
+struct ScannedBlock {
+    /// The implemented type; `None` for a `trait` declaration.
+    target: Option<String>,
+    /// The implemented trait, or the declared one.
+    trait_name: Option<String>,
+    /// Its `fn` / `me` members (for a trait: required and default methods).
+    methods: Vec<String>,
+    /// An impl member that is not a plain `fn` / `me` method, or a decorated
+    /// trait method.
+    opaque: bool,
+}
+
+/// What a literal global initializer leans on that is declared elsewhere in
+/// its module, checked once the whole module is read (it may come later).
+#[derive(Default)]
+struct InitializerNeeds {
+    /// `T(...)`: `T` must be a plain struct or class of this module.
+    constructors: Vec<String>,
+    /// A bare name as a constructor argument: a function of this module.
+    functions: Vec<String>,
+}
+
+/// Whether a global initializer (or one of its continuation lines) is only
+/// literals: numbers, strings without interpolation, `true` / `false` /
+/// `None` / `nil`, a unary minus, list / tuple / dict brackets, names in
+/// `literal_globals`, and `T(...)` constructors whose arguments are these,
+/// labels, or bare function names (recorded in `needs`). Any other text may
+/// run code at load (a call with or without parentheses, a pipe, a method, a
+/// lambda, an operator), so the scan loads the module eagerly: an
+/// allowlist, as call shapes have no end.
+fn initializer_is_literal(text: &str, literal_globals: &HashSet<String>, needs: &mut InitializerNeeds) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    // After a value, `(` or `.` would call or project it.
+    let mut after_value = false;
+    // Open brackets; `C` is a constructor's argument list.
+    let mut open: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b' ' | b'\t' => i += 1,
+            b'(' | b'.' if after_value => return false,
+            b'(' | b'[' | b'{' => {
+                open.push(c);
+                after_value = false;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                open.pop();
+                after_value = true;
+                i += 1;
+            }
+            b',' | b':' => {
+                after_value = false;
+                i += 1;
+            }
+            b'-' if !after_value => i += 1,
+            // A line continuation; the next line is checked on its own.
+            b'\\' if text[i + 1..].trim().is_empty() => i = bytes.len(),
+            b'"' | b'\'' => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != c {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if end >= bytes.len() || (c == b'"' && text[i + 1..end].contains('{')) {
+                    return false;
+                }
+                i = end + 1;
+                after_value = true;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+                {
+                    i += 1;
+                }
+                after_value = true;
+            }
+            _ if is_simple_ident_char(c as char) => {
+                let start = i;
+                while i < bytes.len() && is_simple_ident_char(bytes[i] as char) {
+                    i += 1;
+                }
+                let word = &text[start..i];
+                let next = text[i..].trim_start();
+                let in_constructor = open.last() == Some(&b'C');
+                if next.starts_with('(') && word.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    needs.constructors.push(word.to_string());
+                    i += text[i..].find('(').map_or(0, |at| at + 1);
+                    open.push(b'C');
+                    after_value = false;
+                    continue;
+                }
+                if in_constructor && next.starts_with(':') && !next.starts_with("::") {
+                    // A named argument's label.
+                } else if matches!(word, "true" | "false" | "True" | "False" | "None" | "nil")
+                    || literal_globals.contains(word)
+                {
+                    after_value = true;
+                } else if in_constructor {
+                    needs.functions.push(word.to_string());
+                    after_value = true;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The member names that make `T(...)` run code: the interpreter calls a
+/// class's `new` or `__init__` when constructing it
+/// (`interpreter_call/core/class_instantiation.rs`); `init` and
+/// `constructor` are the root attributes' names (`mir/reachability.rs`).
+const CONSTRUCTION_HOOKS: &[&str] = &["new", "__init__", "init", "constructor"];
+
+/// [`initializer_is_literal`] for the initializer text on `line`, keeping
+/// what it needs from the rest of the module.
+fn check_initializer(
+    text: &str,
+    literal_globals: &HashSet<String>,
+    line: usize,
+    needs: &mut Vec<(usize, InitializerNeeds)>,
+) -> bool {
+    let mut line_needs = InitializerNeeds::default();
+    let literal = initializer_is_literal(text, literal_globals, &mut line_needs);
+    if !line_needs.constructors.is_empty() || !line_needs.functions.is_empty() {
+        needs.push((line, line_needs));
+    }
+    literal
+}
+
+/// Whether every constructor `needs` names is a hook-free struct or class
+/// of the module and every bare name a function of it.
+fn initializer_needs_met(
+    needs: &InitializerNeeds,
+    plain_types: &HashSet<String>,
+    hooked_types: &HashSet<String>,
+    functions: &HashSet<String>,
+) -> bool {
+    needs.constructors.iter().all(|name| plain_types.contains(name) && !hooked_types.contains(name))
+        && needs.functions.iter().all(|name| functions.contains(name))
+}
+
+/// What [`scan_lazy_tree_file`] reads from one module.
+struct ScannedFile {
+    names: Vec<String>,
+    imports: Vec<PathBuf>,
+    /// The module must be loaded although nothing names it.
+    eager: bool,
+    /// The first line that forced it (`None`: an impl or the `use` lines).
+    eager_line: Option<usize>,
+    /// A bracket is still open at the end: the file does not parse, so it is
+    /// read as broken (its names count), not as an effect to load.
+    unclosed: bool,
+}
+
+/// One module of a deferred `use lazy` tree, read as text: its column-0
+/// declared names, the method names of each `impl` / trait impl / `extend`
+/// of a type it does not declare (with the default methods of a trait the
+/// module declares), and the files its `use` / `export` / `common use` lines
+/// resolve to (package siblings included, as the eager load takes them). A
+/// top-level statement other than a bare `NAME = value` global, a decorator
+/// or a root attribute is skipped: on the JIT lane none of them runs at load.
+/// `eager` (load eagerly; the names are still read) when the module has
+/// an item with an effect no name shows -- a function body named like a
+/// runtime function (codegen-emitted calls bind to it), a foreign impl of a
+/// trait it does not declare or with
+/// a method the runtime calls by convention (`__*`, `iter`, `eq`,
+/// `to_string`, ...; allowed for its own trait on a builtin type), a `literal
+/// fn`, a global initializer that is not only literals -- or when the scan cannot
+/// tell: an unreadable file, `use` lines that do not parse, a foreign impl
+/// member that is not a plain method, an inline `mod` body, or a column-0
+/// line it does not recognise. `None` only for an unreadable file.
+fn scan_lazy_tree_file(path: &Path) -> Option<ScannedFile> {
+    let raw = peek_module_source_text(path).ok()?;
+    let stripped;
+    let source: &str = if raw.contains("@when") {
+        stripped = crate::pipeline::cfg_strip::strip_os_when_blocks(&raw, &crate::pipeline::cfg_strip::cfg_target()).ok()?;
+        &stripped
+    } else {
+        &raw
+    };
+    // Globals of this module whose initializer is a literal: naming one keeps
+    // an initializer literal.
+    let mut literal_globals: HashSet<String> = HashSet::new();
+    // What those initializers need from the rest of the module, by line.
+    let mut initializer_needs: Vec<(usize, InitializerNeeds)> = Vec::new();
+    // This module's functions, and its structs and classes with no
+    // construction hook (`new`, `__init__`, `init`, `constructor`, a
+    // decorator, a field default that is not a literal): `T(...)` of one
+    // builds a record and runs nothing.
+    let mut functions: HashSet<String> = HashSet::new();
+    let mut plain_types: HashSet<String> = HashSet::new();
+    let mut hooked_types: HashSet<String> = HashSet::new();
+    // The struct or class whose body is being read.
+    let mut type_body: Option<String> = None;
+    // Inside its body: a field default still open on the next lines.
+    let mut field_default_open = false;
+    // What a type's literal field defaults need (a hook if unmet).
+    let mut type_needs: Vec<(String, InitializerNeeds)> = Vec::new();
+    let mut decorator_pending = false;
+    let mut names: Vec<String> = Vec::new();
+    // Set by an item with an effect no name shows; the scan goes on, so that
+    // the names are complete if the eager reload then fails.
+    let mut eager = false;
+    let mut blocks: Vec<ScannedBlock> = Vec::new();
+    // The `trait` / `impl` / `extend` block being read, and its member indentation.
+    let mut block: Option<ScannedBlock> = None;
+    let mut member_indent: Option<usize> = None;
+    // The module's import lines, one statement per line, parsed at the end.
+    let mut use_src = String::new();
+    let mut use_depth = 0i32;
+    // Append one line of an import statement; true while it continues.
+    let push_use_line = |line: &str, use_src: &mut String, use_depth: &mut i32| {
+        use_src.push_str(line.trim_end_matches('\\'));
+        use_src.push(' ');
+        *use_depth += bracket_delta(line);
+        let open = *use_depth > 0 || line.ends_with([',', '\\']);
+        if !open {
+            use_src.push('\n');
+            *use_depth = 0;
+        }
+        open
+    };
+    let mut in_use = false;
+    let mut in_global_init = false;
+    // Open `(` / `[` / `{` nesting after the previous line: while it is above
+    // 0 a line continues the item before it, whatever its column.
+    let mut depth = 0i32;
+    let mut in_docstring = false;
+    // The first line that forced `eager` (1-based), for the trace.
+    let mut eager_line = None;
+    let mut last_line = 0;
+    for (index, raw_line) in source.lines().enumerate() {
+        if eager && eager_line.is_none() {
+            eager_line = Some(index);
+        }
+        last_line = index + 1;
+        let was_in_docstring = in_docstring;
+        let code = strip_comment_outside_quotes(raw_line, &mut in_docstring);
+        if was_in_docstring {
+            // Brackets after the closing `"""` still count.
+            if let Some((_, after)) = raw_line.split_once("\"\"\"").filter(|_| !in_docstring) {
+                depth = (depth + bracket_delta(after)).max(0);
+            }
+            continue;
+        }
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut continuing = depth > 0;
+        if continuing && !raw_line.starts_with([' ', '\t']) && starts_top_level_item(trimmed) {
+            // A declaration under a bracket still open: the text above was not
+            // read as written, but this item's names still count.
+            eager = true;
+            continuing = false;
+            depth = 0;
+        }
+        depth = (depth + bracket_delta(trimmed)).max(0);
+        if in_use {
+            in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
+            continue;
+        }
+        if continuing || raw_line.starts_with([' ', '\t']) || trimmed.starts_with([')', ']', '}']) {
+            // A body or continuation line; under a global initializer it is
+            // part of the value; in a `trait` / `impl` block, a member line
+            // declares a method (anything else in an impl: load eagerly).
+            if let Some(type_name) = type_body.as_ref().filter(|_| continuing || raw_line.starts_with([' ', '\t'])) {
+                let indent = raw_line.len() - raw_line.trim_start().len();
+                // A field default is evaluated when the type is constructed:
+                // one that is not a literal makes `T(...)` run code.
+                let mut default = None;
+                if !continuing && indent == *member_indent.get_or_insert(indent) {
+                    field_default_open = false;
+                    let mut member = trimmed;
+                    let mut method = false;
+                    while let Some((word, after)) = next_word(member) {
+                        match word {
+                            "pub" | "priv" | "internal" | "static" | "async" | "unsafe" | "mut" | "val" | "var"
+                            | "const" => member = after,
+                            "fn" | "me" => {
+                                method = true;
+                                member = after;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if trimmed.starts_with('@')
+                        || next_word(member).is_some_and(|(name, _)| CONSTRUCTION_HOOKS.contains(&name))
+                    {
+                        hooked_types.insert(type_name.clone());
+                    }
+                    if !method {
+                        default = member
+                            .char_indices()
+                            .find(|&(at, c)| {
+                                c == '='
+                                    && !member[at + 1..].starts_with(['=', '>'])
+                                    && !member[..at].ends_with(['<', '>', '!', '='])
+                            })
+                            .map(|(at, _)| &member[at + 1..]);
+                        field_default_open = default.is_some();
+                    }
+                } else if field_default_open {
+                    default = Some(trimmed);
+                }
+                if let Some(value) = default {
+                    let mut needs = InitializerNeeds::default();
+                    if !initializer_is_literal(value, &literal_globals, &mut needs) {
+                        hooked_types.insert(type_name.clone());
+                    } else if !needs.constructors.is_empty() || !needs.functions.is_empty() {
+                        type_needs.push((type_name.clone(), needs));
+                    }
+                }
+            }
+            if let Some(current) = block.as_mut().filter(|_| raw_line.starts_with([' ', '\t'])) {
+                let indent = raw_line.len() - raw_line.trim_start().len();
+                if !continuing && indent == *member_indent.get_or_insert(indent) && !trimmed.starts_with('"') {
+                    let mut rest = trimmed;
+                    while let Some((word, after)) = next_word(rest) {
+                        match word {
+                            "pub" => rest = skip_balanced_parens(after),
+                            "priv" | "internal" | "async" | "static" | "unsafe" | "mut" => rest = after,
+                            _ => break,
+                        }
+                    }
+                    match next_word(rest) {
+                        Some(("fn" | "me", after_kw)) => match next_word(after_kw) {
+                            Some((name, _)) => current.methods.push(name.to_string()),
+                            None => current.opaque = true,
+                        },
+                        // A decorator, associated item, or unknown member; in
+                        // a trait only a decorator counts.
+                        _ => current.opaque |= current.target.is_some() || rest.starts_with('@'),
+                    }
+                }
+            }
+            eager |= in_global_init && !check_initializer(trimmed, &literal_globals, index + 1, &mut initializer_needs);
+            continue;
+        }
+        in_global_init = false;
+        blocks.extend(block.take());
+        type_body = None;
+        field_default_open = false;
+        member_indent = None;
+        if trimmed.starts_with('"') {
+            // A module docstring.
+            continue;
+        }
+        // Decorators and `@name` attributes, on their own line or before the
+        // item. The JIT prune keeps a decorated or root-attributed function
+        // as a root, but on the JIT lane neither the decorator nor an
+        // `@init` / `@constructor` / `@export` / `@entry` body runs at load
+        // (nor a `__module_init*` one), so it shows no effect.
+        let mut rest = trimmed;
+        while let Some(after_at) = rest.strip_prefix('@') {
+            let Some((_, after)) = next_word(after_at) else {
+                eager = true;
+                rest = "";
+                break;
+            };
+            rest = skip_balanced_parens(after).trim_start();
+        }
+        // (A decorator line applies to the next item.)
+        let decorated = rest.len() != trimmed.len() || std::mem::take(&mut decorator_pending);
+        if rest.is_empty() {
+            decorator_pending = true;
+            continue;
+        }
+        let mut saw_export = false;
+        let mut saw_extern = false;
+        while let Some((word, after)) = next_word(rest) {
+            match word {
+                "pub" => rest = skip_balanced_parens(after),
+                "extern" => {
+                    saw_extern = true;
+                    rest = after;
+                }
+                "priv" | "internal" | "async" | "unsafe" | "mut" => rest = after,
+                "export" => {
+                    saw_export = true;
+                    rest = after;
+                }
+                _ => break,
+            }
+        }
+        let Some((kw, after_kw)) = next_word(rest) else {
+            if saw_export && rest.trim_start().starts_with(['*', '{']) {
+                // `export * from m` / `export {A, B} from m`: an import edge.
+                in_use = push_use_line(trimmed, &mut use_src, &mut use_depth);
+            } else {
+                eager |= !saw_export;
+            }
+            continue;
+        };
+        match kw {
+            "fn" | "me" => {
+                if let Some((name, _)) = next_word(after_kw) {
+                    // A body named like a runtime function takes the calls
+                    // codegen emits to it (a root of the JIT prune too).
+                    eager |= !saw_extern && runtime_function_names().contains(name);
+                    functions.insert(name.to_string());
+                    names.push(name.to_string());
+                }
+            }
+            "class" | "struct" => {
+                if let Some((name, _)) = next_word(after_kw) {
+                    if decorated {
+                        hooked_types.insert(name.to_string());
+                    }
+                    plain_types.insert(name.to_string());
+                    type_body = Some(name.to_string());
+                    names.push(name.to_string());
+                }
+            }
+            "type" | "alias" | "enum" | "bitfield" | "actor" | "unit" | "macro" | "mixin" | "newtype" => {
+                names.extend(next_word(after_kw).map(|(name, _)| name.to_string()))
+            }
+            "trait" => {
+                let name = next_word(after_kw).map(|(name, _)| name.to_string());
+                names.extend(name.clone());
+                block = Some(ScannedBlock { target: None, trait_name: name, methods: Vec::new(), opaque: false });
+            }
+            "let" | "val" | "var" | "const" | "static" => {
+                let (lhs, rhs) = after_kw.split_once('=').unwrap_or((after_kw, ""));
+                let lhs = lhs.split(':').next().unwrap_or(lhs);
+                let declared = lhs.split(|c: char| !is_simple_ident_char(c)).filter(|w| !w.is_empty()).map(str::to_string);
+                let declared: Vec<String> = declared.collect();
+                if check_initializer(rhs, &literal_globals, index + 1, &mut initializer_needs) {
+                    literal_globals.extend(declared.iter().cloned());
+                } else {
+                    eager = true;
+                }
+                names.extend(declared);
+                in_global_init = true;
+            }
+            "impl" | "extend" => {
+                let header = after_kw.trim_end().trim_end_matches(':');
+                let header = header.trim_start().strip_prefix('<').map_or(header, |generic| {
+                    generic.split_once('>').map_or("", |(_, after)| after)
+                });
+                // `None` for an empty trait or target part: a header not read here.
+                let trait_name = match header.rsplit_once(" for ") {
+                    Some((trait_part, _)) => next_word(trait_part).map(|(name, _)| Some(name.to_string())),
+                    None => Some(None),
+                };
+                let target = header.rsplit_once(" for ").map_or(header, |(_, target)| target);
+                let target = match target.trim_start().chars().next() {
+                    Some('[') => Some("[]".to_string()),
+                    Some('(') => Some("()".to_string()),
+                    _ => next_word(target).map(|(name, _)| name.to_string()),
+                };
+                match (trait_name, target) {
+                    (Some(trait_name), Some(target)) => {
+                        block = Some(ScannedBlock { target: Some(target), trait_name, methods: Vec::new(), opaque: false })
+                    }
+                    _ => eager = true,
+                }
+            }
+            // `mod a.b` names a submodule the flattening load does not open;
+            // an inline `mod a:` body is not read here.
+            "mod" if !after_kw.trim_end().ends_with(':') => {
+                names.extend(after_kw.trim().rsplit('.').next().filter(|name| !name.is_empty()).map(str::to_string))
+            }
+            // `export a, b` / `export a from m` is a (re-)export, no declaration.
+            "use" | "common" => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
+            // A bare (or `export`ed) `NAME = value` binds a module global whose
+            // initializer runs at load, as a `val` one does (measured on the
+            // JIT lane).
+            _ if after_kw.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('=')) => {
+                let rhs = after_kw.trim_start().trim_start_matches('=');
+                if check_initializer(rhs, &literal_globals, index + 1, &mut initializer_needs) {
+                    literal_globals.insert(kw.to_string());
+                } else {
+                    eager = true;
+                }
+                names.push(kw.to_string());
+                in_global_init = true;
+            }
+            _ if saw_export => in_use = push_use_line(trimmed, &mut use_src, &mut use_depth),
+            // Any other top-level statement (a call, `print`, `if`, a
+            // compound assignment, ...): the JIT lane never runs one.
+            "print" | "if" | "elif" | "else" | "for" | "while" | "match" | "loop" | "return" | "assert" | "pass" => {}
+            // (A statement's leading name joins the names, in case it binds one.)
+            _ if after_kw.trim_start().starts_with(['(', '.', '[', '='])
+                || ["+=", "-=", "*=", "/="].iter().any(|op| after_kw.trim_start().starts_with(op)) =>
+            {
+                names.push(kw.to_string())
+            }
+            // A `literal fn`, or a form not known here.
+            _ => eager = true,
+        }
+    }
+    let unclosed = depth > 0;
+    if eager && eager_line.is_none() {
+        eager_line = Some(last_line);
+    }
+    blocks.extend(block);
+    // A construction hook may also sit in an `impl` or `extend` of the type.
+    for scanned in &blocks {
+        if let Some(target) = scanned.target.as_ref().filter(|target| plain_types.contains(*target)) {
+            if scanned.opaque || scanned.methods.iter().any(|method| CONSTRUCTION_HOOKS.contains(&method.as_str())) {
+                hooked_types.insert(target.clone());
+            }
+        }
+    }
+    // A field default that constructs a hooked type is a hook too.
+    loop {
+        let hooked_before = hooked_types.len();
+        for (type_name, needs) in &type_needs {
+            if !initializer_needs_met(needs, &plain_types, &hooked_types, &functions) {
+                hooked_types.insert(type_name.clone());
+            }
+        }
+        if hooked_types.len() == hooked_before {
+            break;
+        }
+    }
+    for (line, needs) in &initializer_needs {
+        let met = initializer_needs_met(needs, &plain_types, &hooked_types, &functions);
+        if !met {
+            eager = true;
+            eager_line.get_or_insert(*line);
+        }
+    }
+    // An impl of a type this module declares is reached through that type's
+    // name. A foreign one is reached only through the names of its methods
+    // and, for a trait the module declares, the trait's default methods: the
+    // guard's assumption (the JIT prune itself keeps every trait-impl
+    // method). It is loaded eagerly when a member is not a plain method, when
+    // its trait is declared elsewhere (it may be a runtime protocol), or when
+    // the runtime may call a method without its name (`__*`, `iter`, `eq`,
+    // `to_string`, ...) -- except a module-declared trait on a builtin type
+    // (primitive, `Option`, `Result`, array, tuple), whose values the runtime
+    // handles natively.
+    const BUILTINS: &[&str] = &[
+        "text", "str", "char", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "isize",
+        "usize", "Option", "Result", "[]", "()",
+    ];
+    let declared_traits: HashMap<&str, &ScannedBlock> = blocks
+        .iter()
+        .filter(|scanned| scanned.target.is_none())
+        .filter_map(|scanned| Some((scanned.trait_name.as_deref()?, scanned)))
+        .collect();
+    let declared: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut method_names = Vec::new();
+    for scanned in &blocks {
+        let Some(target) = scanned.target.as_ref().filter(|target| !declared.contains(target.as_str())) else {
+            continue;
+        };
+        let own_trait = scanned.trait_name.as_ref().map(|name| declared.contains(name.as_str()));
+        let trait_block = scanned.trait_name.as_deref().and_then(|name| declared_traits.get(name));
+        let methods: Vec<&String> =
+            scanned.methods.iter().chain(trait_block.into_iter().flat_map(|declared| &declared.methods)).collect();
+        let convention_safe = own_trait == Some(true) && BUILTINS.contains(&target.as_str());
+        eager |= scanned.opaque
+            || trait_block.is_some_and(|declared| declared.opaque)
+            || own_trait == Some(false)
+            || (!convention_safe
+                && methods.iter().any(|method| {
+                    method.starts_with("__") || crate::mir::ast_reachability::IMPLICIT_METHODS.contains(&method.as_str())
+                }));
+        method_names.extend(methods.into_iter().cloned());
+    }
+    names.extend(method_names);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut use_stmts = Vec::new();
+    let parsed_uses = simple_parser::Parser::new(&use_src).parse().ok();
+    eager |= parsed_uses.is_none();
+    for item in parsed_uses.into_iter().flat_map(|module| module.items) {
+        match item {
+            Node::UseStmt(use_stmt) => use_stmts.push(use_stmt),
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => use_stmts.push(UseStmt {
+                span: export_use.span,
+                path: export_use.path,
+                target: export_use.target,
+                is_type_only: false,
+                is_lazy: false,
+                attributes: export_use.attributes,
+            }),
+            Node::CommonUseStmt(common_use) => use_stmts.push(UseStmt {
+                span: common_use.span,
+                path: common_use.path,
+                target: common_use.target,
+                is_type_only: false,
+                is_lazy: false,
+                attributes: vec![],
+            }),
+            // `use a.B, c.D`, as the eager loader expands it.
+            Node::MultiUse(multi_use) => {
+                use_stmts.extend(multi_use.imports.into_iter().map(|(path, target)| UseStmt {
+                    span: multi_use.span,
+                    path,
+                    target,
+                    is_type_only: multi_use.is_type_only,
+                    is_lazy: false,
+                    attributes: multi_use.attributes.clone(),
+                }))
+            }
+            _ => {}
+        }
+    }
+    let mut imports = Vec::new();
+    for use_stmt in &use_stmts {
+        match lazy_use_target_files(use_stmt, dir) {
+            Some(files) => imports.extend(files),
+            None => eager = true,
+        }
+    }
+    Some(ScannedFile { names, imports, eager, eager_line, unclosed })
+}
+
+/// The files the eager load of `use_stmt` (in a module under `dir`) reads:
+/// its resolved target and, for a package `__init__.spl`, the package module
+/// and the siblings that may define a requested name
+/// (`load_matching_package_siblings`). Empty when it does not resolve (the
+/// eager load skips it too). `None` when the scan cannot follow it without a
+/// side effect or at all: a deprecated `std.ffi` path, whose resolution
+/// prints and may exit, or an unlistable package directory.
+fn lazy_use_target_files(use_stmt: &UseStmt, dir: &Path) -> Option<Vec<PathBuf>> {
+    let mut segments = use_stmt.path.segments.iter().filter(|s| !matches!(s.as_str(), "crate" | "self" | "."));
+    if segments.next().is_some_and(|s| s == "std") && segments.next().is_some_and(|s| s == "ffi") {
+        return None;
+    }
+    let resolving = std::time::Instant::now();
+    let resolved = resolve_use_to_path(use_stmt, dir);
+    LAZY_SCAN_COUNTERS.with(|c| {
+        let mut counters = c.get();
+        counters.resolve_time += resolving.elapsed();
+        counters.resolves += 1;
+        c.set(counters);
+    });
+    let Some(resolved) = resolved else {
+        return Some(Vec::new());
+    };
+    let mut files = Vec::new();
+    if resolved.file_name().is_some_and(|name| name == "__init__.spl") {
+        files.extend(sibling_package_module_path(&resolved));
+        files.extend(collect_matching_package_sibling_paths(&resolved, use_stmt).ok()?);
+    }
+    files.push(resolved);
+    Some(files)
+}
+
+/// Whether a column-0 line starts a declaration, a decorator or a bare
+/// `NAME = value` global rather than continuing a bracketed value.
+fn starts_top_level_item(line: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "fn", "struct", "class", "enum", "trait", "impl", "extend", "val", "var", "let", "const", "static", "pub",
+        "export", "use", "mod", "type", "extern", "literal", "async",
+    ];
+    line.starts_with('@')
+        || next_word(line).is_some_and(|(word, after)| {
+            KEYWORDS.contains(&word)
+                || after.trim_start().strip_prefix('=').is_some_and(|rhs| !rhs.starts_with('='))
+        })
+}
+
+/// Net `(`/`[`/`{` nesting a line opens, outside `"..."` / `'...'` quotes.
+fn bracket_delta(line: &str) -> i32 {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut delta = 0;
+    for c in line.chars() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => delta += 1,
+                ')' | ']' | '}' => delta -= 1,
+                _ => {}
+            },
+        }
+    }
+    delta
 }
 
 /// `load_module_with_imports` for the interpreter lane: a `use lazy` import is
@@ -2244,12 +3103,46 @@ pub fn load_module_with_imports_deferring_lazy(
 /// Result of [`load_module_with_imports_deferring_unnamed_lazy`].
 pub struct DeferredLazyLoad {
     pub module: Module,
-    /// The names bound by every `use lazy` left unloaded (entry and nested
-    /// modules).
-    pub deferred_names: HashSet<String>,
+    /// The names bound by the `use lazy` imports left unloaded (entry and
+    /// nested modules): aliases and their source names.
+    pub binding_names: HashSet<String>,
+    /// Those imports, each with its importer's directory.
+    deferred: Vec<(UseStmt, PathBuf)>,
+    /// The modules the load flattened (only kept when `deferred` is not empty).
+    closure: HashSet<PathBuf>,
     /// Every module parsed; hand it to
     /// [`load_module_with_imports_reusing_parses`] for an eager reload.
     pub parsed: HashSet<PathBuf>,
+}
+
+impl DeferredLazyLoad {
+    /// Whether any `use lazy` was left unloaded.
+    pub fn defers_any(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    /// Every name the unloaded imports would have brought in: the binding
+    /// names and each top-level name of the part of their trees the closure
+    /// lacks (read as text). `Err` (with the names it could read) when that
+    /// part holds an item with an effect no name shows (a foreign `impl` the
+    /// guard cannot follow, a root function, ...), or one the scan cannot
+    /// read: the caller must reload eagerly. The `Err` also lists every
+    /// `(file, file:line)` (or import) that needs it.
+    pub fn deferred_names(&self) -> Result<HashSet<String>, (HashSet<String>, LazyEagerCauses)> {
+        let with_bindings = |mut names: HashSet<String>| {
+            names.extend(self.binding_names.iter().cloned());
+            names
+        };
+        if !lazy_scan_full() {
+            if std::env::var("SIMPLE_NATIVE_BUILD_RUST_TRACE").ok().as_deref() == Some("1") {
+                eprintln!("[rust-jit] use lazy scan skipped (SIMPLE_LAZY_SCAN=fast)");
+            }
+            return Ok(with_bindings(HashSet::new()));
+        }
+        scan_deferred_lazy_trees(&self.deferred, &self.closure)
+            .map(with_bindings)
+            .map_err(|(names, causes)| (with_bindings(names), causes))
+    }
 }
 
 /// JIT lane load. A `use lazy` whose importer names a name it binds is loaded
@@ -2268,25 +3161,31 @@ fn load_deferring_lazy(
     visited: &mut HashSet<PathBuf>,
     only_unnamed: bool,
 ) -> Result<DeferredLazyLoad, CompileError> {
-    struct Restore(bool, bool, HashSet<String>, HashSet<PathBuf>);
+    struct Restore(bool, bool, HashSet<String>, Vec<(UseStmt, PathBuf)>, HashSet<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
             DEFER_LAZY_IMPORTS.with(|flag| flag.set(self.0));
             DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.set(self.1));
             DEFERRED_LAZY_NAMES.with(|log| *log.borrow_mut() = std::mem::take(&mut self.2));
-            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.3));
+            DEFERRED_LAZY_TARGETS.with(|log| *log.borrow_mut() = std::mem::take(&mut self.3));
+            DEFERRED_PASS_PARSES.with(|set| *set.borrow_mut() = std::mem::take(&mut self.4));
         }
     }
     let _restore = Restore(
         DEFER_LAZY_IMPORTS.with(|flag| flag.replace(true)),
         DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(|flag| flag.replace(only_unnamed)),
         DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut())),
         DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     );
     let module = load_module_with_imports(path, visited)?;
+    let deferred = DEFERRED_LAZY_TARGETS.with(|log| std::mem::take(&mut *log.borrow_mut()));
     Ok(DeferredLazyLoad {
         module,
-        deferred_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        binding_names: DEFERRED_LAZY_NAMES.with(|log| std::mem::take(&mut *log.borrow_mut())),
+        // Only the tree scan reads it (`SIMPLE_LAZY_SCAN=full`).
+        closure: if deferred.is_empty() || !lazy_scan_full() { HashSet::new() } else { visited.clone() },
+        deferred,
         parsed: DEFERRED_PASS_PARSES.with(|set| std::mem::take(&mut *set.borrow_mut())),
     })
 }
@@ -3166,6 +4065,14 @@ fn sibling_package_module_path(resolved: &Path) -> Option<PathBuf> {
     }
 }
 
+thread_local! {
+    /// [`collect_matching_package_sibling_paths`] per package `__init__.spl`
+    /// and requested names: the JIT lane's `use lazy` scan and the eager load
+    /// both ask, each listing the directory and reading every sibling. Per
+    /// process, dropped by [`clear_module_source_text_cache`].
+    static PACKAGE_SIBLING_PATHS: RefCell<HashMap<(PathBuf, Vec<String>), Vec<PathBuf>>> = RefCell::new(HashMap::new());
+}
+
 fn collect_matching_package_sibling_paths(
     package_init_path: &Path,
     use_stmt: &UseStmt,
@@ -3176,6 +4083,11 @@ fn collect_matching_package_sibling_paths(
 
     let mut requested_names = Vec::new();
     requested_import_names(&use_stmt.target, &mut requested_names);
+    let key = (package_init_path.to_path_buf(), requested_names);
+    if let Some(hit) = PACKAGE_SIBLING_PATHS.with(|c| c.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let requested_names = &key.1;
 
     let mut sibling_files: Vec<PathBuf> = match fs::read_dir(package_dir) {
         Ok(entries) => entries
@@ -3186,7 +4098,7 @@ fn collect_matching_package_sibling_paths(
                         .file_name()
                         .is_some_and(|name| name != "__init__.spl" && name != "mod_stub.spl")
                     && p_is_file(&path)
-                    && file_might_define_requested_symbol(path, &requested_names)
+                    && file_might_define_requested_symbol(path, requested_names)
             })
             .collect(),
         Err(e) => {
@@ -3198,6 +4110,7 @@ fn collect_matching_package_sibling_paths(
     };
 
     sibling_files.sort();
+    PACKAGE_SIBLING_PATHS.with(|c| c.borrow_mut().insert(key, sibling_files.clone()));
     Ok(sibling_files)
 }
 
@@ -3267,6 +4180,7 @@ thread_local! {
 pub fn clear_module_source_text_cache() {
     MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow_mut().clear());
     PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().clear());
+    PACKAGE_SIBLING_PATHS.with(|c| c.borrow_mut().clear());
 }
 
 /// Read `path` (already canonicalized by the caller) once per process,
@@ -3275,15 +4189,31 @@ fn read_module_source_text_cached(path: &Path) -> Result<String, CompileError> {
     if let Some(hit) = MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow().get(path).cloned()) {
         return Ok(hit.to_string());
     }
+    let source = read_module_source_text_uncached(path)?;
+    let cached: Rc<str> = Rc::from(source.as_str());
+    MODULE_SOURCE_TEXT_CACHE.with(|c| {
+        c.borrow_mut().insert(path.to_path_buf(), cached);
+    });
+    Ok(source)
+}
+
+/// The cached text of `path`, or a fresh read that is not cached: for readers
+/// (the lazy-tree scan, symbol sniffing) whose files may never be loaded, so
+/// that they do not pin text for the rest of the process.
+fn peek_module_source_text(path: &Path) -> Result<Rc<str>, CompileError> {
+    match MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow().get(path).cloned()) {
+        Some(hit) => Ok(hit),
+        None => read_module_source_text_uncached(path).map(Rc::from),
+    }
+}
+
+/// `path`'s text, CRLF-normalized.
+fn read_module_source_text_uncached(path: &Path) -> Result<String, CompileError> {
     let mut source = fs::read_to_string(path).map_err(|e| CompileError::Io(format!("Cannot read {:?}: {e}", path)))?;
     // Normalize CRLF → LF so indentation-sensitive parsing works on all platforms
     if source.contains('\r') {
         source = source.replace('\r', "");
     }
-    let cached: Rc<str> = Rc::from(source.as_str());
-    MODULE_SOURCE_TEXT_CACHE.with(|c| {
-        c.borrow_mut().insert(path.to_path_buf(), cached);
-    });
     Ok(source)
 }
 
@@ -3352,7 +4282,7 @@ fn load_module_with_imports_internal(
             if let Some(raw) = raw_source {
                 crate::interpreter::shared_source_seed(&path, raw, &source, &module);
             }
-            if DEFER_LAZY_IMPORTS.with(std::cell::Cell::get) {
+            if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
                 DEFERRED_PASS_PARSES.with(|set| set.borrow_mut().insert(path.clone()));
             }
             module
@@ -3403,9 +4333,14 @@ fn load_module_with_imports_internal(
         if let Node::UseStmt(use_stmt) = &item {
             if defer_lazy_import(use_stmt, &path) {
                 // Interpreter lane: keep the bare `use lazy`; the target is
-                // neither resolved nor parsed until first use.
-                if let Some(names) = lazy_binding_names(use_stmt) {
-                    DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                // neither resolved nor parsed until first use. JIT lane: log
+                // what it would have brought in, for the reload guard.
+                if DEFER_ONLY_UNNAMED_LAZY_IMPORTS.with(std::cell::Cell::get) {
+                    if let Some(names) = lazy_binding_names(use_stmt) {
+                        DEFERRED_LAZY_NAMES.with(|log| log.borrow_mut().extend(names.into_iter().map(str::to_string)));
+                    }
+                    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    DEFERRED_LAZY_TARGETS.with(|log| log.borrow_mut().push((use_stmt.clone(), dir)));
                 }
                 items.push(item);
                 continue;
@@ -3663,6 +4598,8 @@ type ResolveUseKey = (PathBuf, Vec<String>, String);
 thread_local! {
     static RESOLVE_USE_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<(PathBuf, bool)>>>> = const { RefCell::new(None) };
     static RESOLVE_USE_CACHE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// See [`resolve_from_stdlib_root`]; lives exactly as long as `RESOLVE_USE_CACHE`.
+    static STDLIB_ROOT_CACHE: RefCell<Option<HashMap<ResolveUseKey, Option<PathBuf>>>> = const { RefCell::new(None) };
 }
 
 struct ResolveUseCacheScope;
@@ -3672,6 +4609,7 @@ impl ResolveUseCacheScope {
         RESOLVE_USE_CACHE_DEPTH.with(|depth| {
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
+                STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = Some(HashMap::new()));
             }
             depth.set(depth.get() + 1);
         });
@@ -3685,6 +4623,7 @@ impl Drop for ResolveUseCacheScope {
             depth.set(depth.get() - 1);
             if depth.get() == 0 {
                 RESOLVE_USE_CACHE.with(|cache| *cache.borrow_mut() = None);
+                STDLIB_ROOT_CACHE.with(|cache| *cache.borrow_mut() = None);
             }
         });
     }
@@ -3703,7 +4642,13 @@ fn resolve_use_to_path_and_kind(use_stmt: &UseStmt, base: &Path) -> Option<(Path
     if deprecated_ffi {
         return resolve_use_to_path_and_kind_uncached(use_stmt, base);
     }
-    let key: ResolveUseKey = (base.to_path_buf(), segments.clone(), format!("{:?}", use_stmt.target));
+    // Only a `Single` / `Aliased` target's name enters the resolution; a
+    // group's names, a glob and an alias do not.
+    let target = match &use_stmt.target {
+        ImportTarget::Single(name) | ImportTarget::Aliased { name, .. } => name.clone(),
+        ImportTarget::Group(_) | ImportTarget::Glob => String::new(),
+    };
+    let key: ResolveUseKey = (base.to_path_buf(), segments.clone(), target);
     if let Some(hit) = RESOLVE_USE_CACHE.with(|cache| cache.borrow().as_ref().and_then(|map| map.get(&key).cloned())) {
         return hit;
     }
@@ -4057,6 +5002,27 @@ mod tests {
         );
     }
 
+    /// A deferred tree that must load eagerly still reports every name it
+    /// read: if the eager reload then fails, the guard keeps them.
+    #[test]
+    fn deferred_names_keep_tree_names_when_a_reload_is_needed() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("broken.spl"), "this is ((( garbage ]]\nfn y() -> i64:\n    1\nfn z() -> i64:\n    2\n").unwrap();
+        let entry = temp.path().join("main.spl");
+        fs::write(&entry, "use lazy broken.{y as why}\n\nfn main() -> i64:\n    0\n").unwrap();
+        clear_module_source_text_cache();
+
+        let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
+        let (names, causes) = load.deferred_names().expect_err("the unreadable line forces a reload");
+        assert!(
+            matches!(causes.as_slice(), [(file, at)] if file.ends_with("broken.spl") && at.ends_with("broken.spl:1")),
+            "the cause names the file and line: {causes:?}"
+        );
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort();
+        assert_eq!(names, ["broken", "why", "y", "z"], "binding names and the tree's own `z`");
+    }
+
     /// The JIT lane sees every deferred `use lazy`, including a nested
     /// module's, whose bare `UseStmt` does not survive flattening.
     #[test]
@@ -4074,9 +5040,9 @@ mod tests {
 
         let load = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new())
             .expect("a lazy target must not be parsed while deferring");
+        let mut names: Vec<_> = load.deferred_names().expect("the lazy target has no unnamed effect").into_iter().collect();
         let module = load.module;
         assert_eq!(load.parsed.len(), 2, "entry and mid were parsed, the lazy target was not");
-        let mut names: Vec<_> = load.deferred_names.into_iter().collect();
         names.sort();
         assert_eq!(names, ["b2", "broken", "lazy_broken"], "entry and nested `use lazy` names are both logged");
         assert_eq!(
@@ -4087,7 +5053,175 @@ mod tests {
         let plain = temp.path().join("plain.spl");
         fs::write(&plain, "fn main() -> i64:\n    0\n").unwrap();
         let again = load_module_with_imports_deferring_unnamed_lazy(&plain, &mut HashSet::new()).unwrap();
-        assert!(again.deferred_names.is_empty(), "each load starts from an empty log");
+        assert!(again.deferred_names().is_ok_and(|names| names.is_empty()), "each load starts from an empty log");
+    }
+
+    /// The JIT `use lazy` tree scan: each form with an effect no name shows,
+    /// or that the scan cannot read, makes it answer `None` (load eagerly);
+    /// declarations alone yield their names. Text only, no side effects.
+    #[test]
+    fn lazy_tree_scan_flags_unnamed_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.spl"), "pub fn a_fn() -> i64:\n    1\n").unwrap();
+        fs::write(temp.path().join("b.spl"), "pub fn b_fn() -> i64:\n    2\n").unwrap();
+        let scan = |name: &str, src: &str| {
+            let file = temp.path().join(name);
+            fs::write(&file, src).unwrap();
+            scan_lazy_tree_file(&file).filter(|scanned| !scanned.eager).map(|scanned| (scanned.names, scanned.imports))
+        };
+        let decls = "\"\"\"doc\"\"\"\n@inline\npub fn f() -> i64:\n    g(1)\nstruct Pt:\n    x: i64\nimpl Pt:\n    fn dbl(self) -> i64:\n        self.x * 2\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\nval LIMIT = 5\nval TABLE = [\n    1,\n]\nexport f\n";
+        let (names, imports) = scan("decls.spl", decls).expect("declarations only");
+        assert_eq!(names, ["f", "Pt", "LIMIT", "TABLE"]);
+        assert!(imports.is_empty());
+        // A foreign impl is reached only through its methods' names, which
+        // join the guard set.
+        for (label, src, want) in [
+            ("foreign impl", "impl Pt:\n    \"\"\"doc\"\"\"\n    fn dbl(self) -> i64:\n        self.x * 2\n\n    me bump():\n        pass\n", vec!["dbl", "bump"]),
+            ("foreign trait impl", "trait Show:\n    fn show(self) -> text\nimpl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n", vec!["Show", "show", "show"]),
+            ("foreign extend", "extend Pt:\n    pub static fn twice(v: i64) -> i64:\n        v * 2\n", vec!["twice"]),
+            ("own trait on a primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for text:\n    fn hash() -> i64:\n        0\n", vec!["Hash", "hash", "hash"]),
+            (
+                "own trait on builtin generics, arrays and tuples",
+                "trait Hash:\n    fn hash() -> i64\nimpl<T> Hash for Option<T> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T, E> Hash for Result<T, E> where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<T> Hash for [T] where T: Hash:\n    fn hash() -> i64:\n        0\nimpl<A, B> Hash for (A, B) where A: Hash, B: Hash:\n    fn hash() -> i64:\n        0\n",
+                vec!["Hash", "hash", "hash", "hash", "hash", "hash", "hash", "hash", "hash"],
+            ),
+            (
+                "own trait's default methods on a foreign type",
+                "trait Sized2:\n    fn base(self) -> i64\n    fn twice(self) -> i64:\n        self.base() * 2\nimpl Sized2 for Pt:\n    fn base(self) -> i64:\n        self.x\n",
+                vec!["Sized2", "base", "base", "twice"],
+            ),
+            ("top-level statements (never run on the JIT)", "print \"loaded\"\nsetup()\nG += 1\n", vec!["setup", "G"]),
+            ("bare global with a plain value", "G = 5\nH = [\n    1,\n]\n", vec!["G", "H"]),
+            (
+                "constructor of a plain struct of this module (declared later), with literals, literal globals and functions",
+                "val A = 2\nvar G = H(side, A)\nvar N = H(op: side, x: -1)\nstruct H:\n    op: fn() -> i64\n    x: i64\nfn side() -> i64:\n    1\n",
+                vec!["A", "G", "N", "H", "side"],
+            ),
+            ("nested constructors", "struct P:\n    x: i64\nstruct W:\n    p: P\nval G = W(p: P(1))\n", vec!["P", "W", "G"]),
+            (
+                "constructors of types with literal field defaults and a method body",
+                "struct P:\n    x: i64 = 0\nclass W:\n    p: P = P()\n    fn go(self) -> i64:\n        val y = side()\n        y\nval G = W()\n",
+                vec!["P", "W", "G"],
+            ),
+            (
+                "literal initializers in every declaration form",
+                "val A = -1\nexport B = \"s\\\"q\"\npub val C = [1.5, (2, 'x'), {\"k\": None}]\nconst D: i64 = 0x1F\nE = A\nvar F = [\n    true,\n    nil,\n]\n",
+                vec!["A", "B", "C", "D", "E", "F"],
+            ),
+            ("multi-line use then a declaration", "use a.{\n    a_fn,\n}\nfn f() -> i64:\n    1\n", vec!["f"]),
+            ("column-0 literal continuation","G = [\n1,\n]\nfn f() -> i64:\n    1\n", vec!["G", "f"]),
+            ("bracket inside quotes", "val A = \"(\"\nval B = ')'\nfn f() -> i64:\n    1\n", vec!["A", "B", "f"]),
+            // Measured: the JIT does not evaluate a class-level static at load.
+            (
+                "static member with a calling default",
+                "fn side() -> i64:\n    1\nclass C:\n    x: i64\n    static val X = side()\n",
+                vec!["side", "C"],
+            ),
+            ("effect decorator and plain attribute", "@unsafe\n@inline\nfn f() -> i64:\n    1\n", vec!["f"]),
+            ("decorated class", "@my_hook\nclass K:\n    x: i64\n", vec!["K"]),
+            (
+                "decorated, root-attributed and extern fns (none runs at load on the JIT)",
+                "@my_hook\nfn on_load():\n    pass\n@init\nfn setup():\n    pass\n#[export]\nfn exported() -> i64:\n    1\n@my_hook fn same_line():\n    pass\nfn __module_init_x():\n    pass\nextern fn rt_arena_new() -> i64\n",
+                vec!["on_load", "setup", "exported", "same_line", "__module_init_x", "rt_arena_new"],
+            ),
+            ("local impl with a decorated method", "class Pt:\n    x: i64\nimpl Pt:\n    @inline\n    fn close():\n        pass\n", vec!["Pt"]),
+            ("submodule declaration", "mod math.special\n", vec!["special"]),
+        ] {
+            let (names, _) = scan(&format!("{}.spl", label.replace(' ', "_")), src).expect(label);
+            assert_eq!(names, want, "{label}");
+        }
+        for (label, src) in [
+            ("foreign impl of an undeclared trait", "impl Show for Pt:\n    fn show(self) -> text:\n        \"p\"\n"),
+            ("foreign impl of a runtime-called method", "impl Pt:\n    fn to_string(self) -> text:\n        \"p\"\n"),
+            ("foreign impl of a dunder method", "impl Pt:\n    fn __add__(self, o: Pt) -> Pt:\n        self\n"),
+            ("foreign impl with a decorated method", "impl Pt:\n    @inline\n    fn dbl(self) -> i64:\n        2\n"),
+            ("foreign impl with a non-method member", "impl Pt:\n    val SCALE = 2\n"),
+            ("own trait with a runtime-called method on a non-primitive", "trait Hash:\n    fn hash() -> i64\nimpl Hash for Pt:\n    fn hash() -> i64:\n        0\n"),
+            ("inline module body", "mod inner:\n    fn f() -> i64:\n        1\n"),
+            ("runtime SFFI name", "fn rt_arena_new() -> i64:\n    0\n"),
+            ("own trait with a decorated default on a foreign type", "trait T2:\n    @my_hook\n    fn go(self):\n        pass\nimpl T2 for Pt:\n    fn base(self) -> i64:\n        1\n"),
+            ("own trait whose default the runtime calls, on a foreign type", "trait T3:\n    fn to_string(self) -> text:\n        \"t\"\nimpl T3 for Pt:\n    fn base(self) -> i64:\n        1\n"),
+            ("a line that is not Simple", "this is not ( valid simple\n"),
+            ("calling initializer", "val REG = register_all()\n"),
+            ("calling initializer continuation", "val REG = [\n    register_all(),\n]\n"),
+            ("bare global calling initializer", "G = side()\n"),
+            ("bare global calling initializer continuation", "G = [\n    side(),\n]\n"),
+            ("constructor of an imported type", "val G = Imported(1)\n"),
+            (
+                "nested constructor of a struct with a calling field default",
+                "struct A:\n    x: i64 = side()\nstruct H:\n    a: A\nG = H(a: A())\n",
+            ),
+            ("constructor in a list, of a struct with a calling field default", "struct H:\n    x: i64 = side()\nA = 3\nG = [A, H()]\n"),
+            ("constructor on a continuation line", "struct H:\n    x: i64 = side()\nG = [1,\n    H()]\n"),
+            ("constructor of a class with a calling field default", "class A:\n    x: i64 = side()\nG = [A()]\n"),
+            ("field default continuing onto a calling line", "struct H:\n    x: [i64] = [\n        side(),\n    ]\nG = H()\n"),
+            ("calling global continued at column 0", "fn side() -> i64:\n    1\nG = [\nside(),\n]\n"),
+            ("calling field default continued at member indent", "struct H:\n    x: [i64] = [\n    side(),\n    ]\nG = H()\n"),
+            ("calling field default continued at column 0", "struct H:\n    x: [i64] = [\nside(),\n]\nG = H()\n"),
+            ("declaration under a bracket still open", "G = [\n1,\nfn f() -> i64:\n    1\n"),
+            (
+                "field default constructing a hooked type",
+                "struct A:\n    x: i64 = side()\nstruct H:\n    a: A = A()\nG = H()\n",
+            ),
+            ("constructor of a class with a `new` hook", "class H:\n    x: i64\n    fn new(x: i64) -> H:\n        H(x: x)\nval G = H(1)\n"),
+            ("constructor of a struct with an impl `__init__`", "struct H:\n    x: i64\nimpl H:\n    fn __init__(self):\n        pass\nval G = H(1)\n"),
+            ("constructor of a decorated struct", "@my_hook\nstruct H:\n    x: i64\nval G = H(1)\n"),
+            ("constructor with a call argument", "struct H:\n    x: i64\nfn side() -> i64:\n    1\nval G = H(side())\n"),
+            ("nested constructor of an imported type", "struct H:\n    x: i64\nval G = H(Imported(1))\n"),
+            ("constructor with a function from elsewhere", "struct H:\n    x: i64\nval G = H(elsewhere)\n"),
+            ("exported global calling initializer", "export G = side()\n"),
+            ("exported global calling initializer continuation", "export G = [\n    side(),\n]\n"),
+            ("paren-less static call", "G = Holder.make\n"),
+            ("paren-less static call in a val", "val G = Holder.make\n"),
+            ("pipe", "G = 3 |> sidep\n"),
+            ("paren-less call", "G = side\n"),
+            ("operator", "val MB = 1 << 20\n"),
+            ("interpolated string", "val S = \"n={side()}\"\n"),
+            ("method on a literal", "G = \"x\".len()\n"),
+            ("lambda", "G = \\x: side()\n"),
+            ("if expression", "G = if true: side() else: 0\n"),
+            ("value on the next line", "G =\n    side()\n"),
+            ("backslash continuation", "G = 1 + \\\n    side()\n"),
+            ("literal fn", "literal fn _km(s: text) -> i64:\n    0\n"),
+            ("unparsable use", "use a.{a_fn,\n"),
+            ("deprecated std.ffi", "use std.ffi.libc.{puts}\n"),
+        ] {
+            assert!(scan(&format!("{}.spl", label.replace(' ', "_")), src).is_none(), "{label}");
+        }
+        assert!(scan_lazy_tree_file(&temp.path().join("missing.spl")).is_none(), "unreadable file");
+        // A module that must load eagerly still yields its names (the guard
+        // keeps them if that reload fails).
+        fs::write(temp.path().join("broken.spl"), "this is ((( garbage ]]\nfn y() -> i64:\n    1\n").unwrap();
+        let broken = scan_lazy_tree_file(&temp.path().join("broken.spl")).expect("readable");
+        assert!(broken.eager);
+        assert_eq!(broken.names, ["y"]);
+
+        let (_, imports) = scan("multi.spl", "use a.a_fn, b.b_fn\n").expect("comma import");
+        let mut imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+        imported.sort();
+        assert_eq!(imported, ["a.spl", "b.spl"], "both halves of `use a.X, b.Y` are followed");
+        // A re-export is an import edge too.
+        for (label, src) in [
+            ("export glob from", "export * from a\n"),
+            ("export group from", "export {a_fn} from a\n"),
+            ("multi-line export group from", "export {\n    a_fn,\n} from a\n"),
+        ] {
+            let (_, imports) = scan(&format!("{}.spl", label.replace(' ', "_")), src).expect(label);
+            let imported: Vec<_> = imports.iter().filter_map(|p| p.file_name()?.to_str()).collect();
+            assert_eq!(imported, ["a.spl"], "{label}");
+        }
+        // A bracket still open at the end: broken, not an effect. Brackets
+        // after a closing `"""` count.
+        for (label, src, unclosed) in [
+            ("open at the end", "G = [\n1,\n", true),
+            ("opened after a docstring closes", "\"\"\"doc\nend\"\"\" (\n", true),
+            ("closed after a docstring closes", "\"\"\"doc\nend\"\"\" ()\nfn f() -> i64:\n    1\n", false),
+        ] {
+            let file = temp.path().join(format!("{}.spl", label.replace(' ', "_")));
+            fs::write(&file, src).unwrap();
+            let scanned = scan_lazy_tree_file(&file).expect("readable");
+            assert_eq!((scanned.unclosed, scanned.eager), (unclosed, false), "{label}");
+        }
     }
 
     /// The JIT lane's eager reload after a deferring pass reuses that pass's
@@ -4107,7 +5241,8 @@ mod tests {
 
         let eager = load_module_with_imports(&entry, &mut HashSet::new()).expect("eager load");
         let first = load_module_with_imports_deferring_unnamed_lazy(&entry, &mut HashSet::new()).expect("deferring load");
-        assert_eq!(first.deferred_names.len(), 2, "mid names heavy_value (loaded in place); the entry never names `hv`");
+        let deferred = first.deferred_names().as_ref().ok().map(HashSet::len);
+        assert_eq!(deferred, Some(3), "`hv` and its source `heavy_value` + `heavy`; mid names heavy_value, so its tree is in the closure");
         let reloaded =
             load_module_with_imports_reusing_parses(&entry, &mut HashSet::new(), first.parsed).expect("reload");
         assert_eq!(format!("{reloaded:?}"), format!("{eager:?}"));
@@ -4118,7 +5253,7 @@ mod tests {
         fs::write(&named, "use mid.{mid_on}\n\nfn main() -> i64:\n    mid_on()\n").unwrap();
         let eager = load_module_with_imports(&named, &mut HashSet::new()).expect("eager load");
         let split = load_module_with_imports_deferring_unnamed_lazy(&named, &mut HashSet::new()).expect("split load");
-        assert!(split.deferred_names.is_empty());
+        assert!(split.deferred_names().is_ok_and(|names| names.is_empty()));
         assert_eq!(format!("{:?}", split.module), format!("{eager:?}"));
     }
 

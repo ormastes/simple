@@ -58,6 +58,9 @@ fn imported_owner(f: &FunctionDef, entry: &str, owners: &mut HashMap<String, boo
         .or_insert_with(|| crate::interpreter::normalize_path_key(Path::new(raw)).to_string_lossy() != entry)
 }
 
+// The JIT `use lazy` tree scan (`scan_lazy_tree_file` in
+// pipeline/module_loader.rs) mirrors these roots as text: a new root (an
+// `@init` that runs at load, say) must be added there too.
 fn is_root(f: &FunctionDef) -> bool {
     f.name == "main"
         || f.name.starts_with("__module_init")
@@ -99,7 +102,7 @@ fn keys_of(name: &str) -> Vec<String> {
 /// `for`/`+`/interpolation, drop, indexing, ...) without the name appearing in
 /// the AST. Always kept, as are `__*` names and anything in a trait, mixin,
 /// actor or trait impl.
-const IMPLICIT_METHODS: &[&str] = &[
+pub(crate) const IMPLICIT_METHODS: &[&str] = &[
     "to_string", "str", "fmt", "debug", "format", "repr", "iter", "into_iter", "next", "has_next", "drop", "close",
     "finalize", "dispose", "eq", "hash", "cmp", "compare", "len", "get", "set", "index", "contains", "call", "clone",
     "default", "new", "init", "unwrap", "equals", "from", "from_raw", "add_scalar", "sub_scalar", "mul_scalar",

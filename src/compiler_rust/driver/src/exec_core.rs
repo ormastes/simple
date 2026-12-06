@@ -1245,11 +1245,15 @@ impl ExecCore {
             spec_entry_candidate.then(simple_compiler::pipeline::module_loader::FlattenPackageSymbolImportsScope::enter)
         };
         let load_error = |e| format!("module load error: {}", e);
-        // A `use lazy` whose importer names a name it binds is loaded in place,
-        // exactly as the eager load does. One its importer never names is left
-        // unloaded; if some other kept item names it after all (checked by the
-        // AST prune below), or nothing is scoped to `main` (no `main`, prune
-        // off), the closure is reloaded eagerly, reusing the first parses.
+        // A `use lazy` whose importer names a name it brings in (alias or
+        // source name) is loaded in place, exactly as the eager load does. One
+        // its importer never names is left unloaded. The closure is reloaded
+        // eagerly, reusing the first parses, when the unloaded part of its tree
+        // holds an item with an effect no name shows (a root function, a
+        // foreign `impl` the guard cannot follow, ...), when some other kept
+        // item names one of its names after all (checked by the AST prune
+        // below), or when nothing is scoped to `main` (no `main`, prune off:
+        // then the tree is not even scanned).
         // See doc/08_tracking/bug/seed_use_lazy_loads_eagerly_2026-11-29.md.
         let reload_eagerly = |parsed| {
             let _scope = package_symbol_scope();
@@ -1259,20 +1263,50 @@ impl ExecCore {
         let scope = package_symbol_scope();
         let first = load_module_with_imports_deferring_unnamed_lazy(path, &mut HashSet::new()).map_err(load_error)?;
         drop(scope);
+        phase.mark("load_module_with_imports");
+        let has_main = first
+            .module
+            .items
+            .iter()
+            .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main"));
+        // The tree scan runs only when the deferral can stand.
+        let defers = first.defers_any();
+        let scanned = (defers && prune_enabled && has_main).then(|| first.deferred_names());
         let mut ast = first.module;
         let mut first_parses = first.parsed;
-        let mut deferred_lazy_names = first.deferred_names;
-        if !deferred_lazy_names.is_empty()
-            && (!prune_enabled
-                || !ast
-                    .items
-                    .iter()
-                    .any(|i| matches!(i, simple_parser::ast::Node::Function(f) if f.name == "main")))
-        {
-            ast = reload_eagerly(std::mem::take(&mut first_parses))?;
-            deferred_lazy_names.clear();
+        let mut deferred_lazy_names = HashSet::new();
+        match scanned {
+            Some(Ok(names)) => deferred_lazy_names = names,
+            // An effect no name shows. If the reload fails (a deferred module
+            // that does not parse), keep the deferred AST, as an unused
+            // `use lazy` must not fail the run; the guard below still reloads
+            // (and reports the error) if a kept item names a name the scan
+            // read or an import binds.
+            // The reload is all or nothing: when a different deferred module
+            // fails it, the effects the other causes need are lost too, so
+            // name them. A cause in the file that failed is that broken file.
+            Some(Err((names, causes))) => match reload_eagerly(std::mem::take(&mut first_parses)) {
+                Ok(eager) => ast = eager,
+                Err(err) => {
+                    let lost: Vec<&str> =
+                        causes.iter().filter(|(file, _)| !err.contains(file.as_str())).map(|(_, at)| at.as_str()).collect();
+                    if !lost.is_empty() {
+                        eprintln!(
+                            "warning: use lazy: {} need(s) a lazy module loaded at startup, but the eager reload \
+                             failed ({err}); every unused `use lazy` stays deferred and those load-time effects do \
+                             not run",
+                            lost.join(", ")
+                        );
+                    } else if trace {
+                        eprintln!("[rust-jit] use lazy eager reload failed, deferral kept: {err}");
+                    }
+                    deferred_lazy_names = names;
+                }
+            },
+            None if defers => ast = reload_eagerly(std::mem::take(&mut first_parses))?,
+            None => {}
         }
-        phase.mark("load_module_with_imports");
+        phase.mark("use_lazy_tree_scan");
 
         // Drop wrong-arch @cfg(<arch>) fn variants: the JIT executes on the
         // HOST, and codegen's declare_functions is first-wins by source order,

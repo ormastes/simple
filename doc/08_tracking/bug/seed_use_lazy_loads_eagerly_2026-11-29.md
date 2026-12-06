@@ -231,23 +231,82 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   hook. What the JIT lane does now, at the flattener's defer site:
   1. `run_file_jit_inner` loads with
      `load_module_with_imports_deferring_unnamed_lazy`. A `use lazy` whose
-     importer's text names a name it binds outside its `use` lines (any word
-     match, comment and string included; a glob always counts) is loaded in
-     place, so the AST, order and cost are those of the eager load. One its
-     importer never names is left unloaded and its bound names are logged,
-     nested modules included (a nested bare `UseStmt` does not survive
-     flattening). Its top-level initializers do not run, matching the
-     interpreter lane (base JIT printed a deferred module's `val` initializer;
-     the interpreter never did).
-  2. Guard, in the AST prune that already runs
+     importer's text names a name it brings in outside its `use` lines (an
+     imported name, the source name behind an alias, or a group's module
+     name; any word match, comment and string included; a glob always counts)
+     is loaded in place, so the AST, order and cost are those of the eager
+     load. One its importer never names is left unloaded; its names and the
+     `use` itself are logged, nested modules included (a nested bare
+     `UseStmt` does not survive flattening). Its top-level initializers do
+     not run, matching the interpreter lane (base JIT printed a deferred
+     module's `val` initializer; the interpreter never did).
+  2. After the load -- only when the deferral can stand (a `main`, prune
+     on) -- the part of each logged import's tree that the closure does not
+     hold is read as text, never parsed
+     (`DeferredLazyLoad::deferred_names` -> `scan_deferred_lazy_trees`;
+     comma imports and the package siblings a lazy `__init__.spl` pulls in
+     are followed as the eager load does; a deprecated `std.ffi` path is not
+     resolved, since resolving it prints and may exit). Its column-0 declared
+     names join the log, and so do the method names of every `impl`, trait
+     impl or `extend` of a type its module does not declare, with the
+     default methods of a trait its module declares (Fable re-review:
+     `Pt.twice` from `trait Sized2` was missed). The guard assumes such a
+     method is reached only by its bare name; the JIT prune itself keeps
+     every trait-impl method (Fable review of #13923: an impl-only module
+     returned `Function 'Pt.dbl' not found`; forcing the eager load on every
+     foreign impl instead was measured and rejected: the unused probe's tree
+     has `impl AbstractChar for char` in
+     `src/lib/common/encoding/external_text.spl`, and it went back to
+     234-240 MB / 2.7-4.2 s CPU). The closure is reloaded eagerly when the
+     tree has a function body (not an `extern fn`) named like a
+     `RUNTIME_FUNCS` entry: codegen-emitted calls bind to it (measured: an
+     eagerly imported, never-named `fn rt_string_concat` body made
+     `"ab" + "cd"` return its value). The other roots of
+     `ast_reachability::is_root` show no effect on the JIT lane and are
+     skipped (Fable re-review asked to mirror all of them): measured on an
+     eagerly imported, never-named module, neither a decorator body
+     (`@my_hook`) nor an `@init` / `@constructor` / `@export` / `@entry` /
+     `__module_init*` function runs; mirroring them would also force the
+     unused probe eager (`@noalloc fn fnv1a_hash_bytes` in
+     `src/lib/nogc_async_mut_noalloc/hash/mod.spl`). It is also reloaded for a
+     foreign impl of a trait
+     its module does not declare or with a method the runtime calls by
+     convention (`__*`, `IMPLICIT_METHODS`; allowed for a module-declared
+     trait on a builtin type -- primitive, `Option`, `Result`, array, tuple
+     -- e.g. `impl Hash for text` in `src/lib/nogc_sync_mut/src/hash.spl`), a
+     decorated method or non-method member (in a trait: a decorated
+     method), an inline `mod x:` body, a `literal fn`, a global initializer
+     (`val` / `let` / `export` / ... or a bare `NAME = value`, continuation
+     lines included) that is not only literals (numbers, plain strings,
+     `true` / `false` / `None` / `nil`, a unary minus, list / tuple / dict
+     brackets, earlier literal globals, and `T(...)` of a struct or class of
+     the same module with no `new` / `__init__` / `init` / `constructor`
+     member or decorator, whose arguments are these or the module's
+     function names -- needed by
+     `src/lib/nogc_sync_mut/io/group_process_owner.spl:32`: an allowlist, since Fable round 4
+     found `export G = side()`, `G = Holder.make` and `G = 3 |> sidep`
+     past the earlier call-shape check), a column-0 line the scan does not
+     recognise, an unreadable file, `use` lines that do not parse, or a
+     `std.ffi` path. Any other top-level statement (a call, `print`, a
+     compound assignment) is skipped: measured on an eagerly imported,
+     never-named module, `side()` and `G += side()` do not run on the JIT
+     lane, but `G = side()` (and `G = [` / `side(),` / `]`) does, like a
+     `val` (Fable round 3: the bare form was first classed as a statement). If
+     the scan-forced reload fails (a deferred module that does not parse),
+     the deferred closure is kept, so an unused broken `use lazy` does not
+     fail the run (Fable re-review: `this is not ( valid simple` demoted the
+     JIT). Each case is pinned by
+     `module_loader::tests::lazy_tree_scan_flags_unnamed_effects`.
+  3. Guard, in the AST prune that already runs
      (`mir::retain_reachable_ast_functions_naming`, one scan): if a kept item
-     other than a `use` statement names a logged name (another module calls it
-     without importing it), or there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`,
-     the closure is reloaded with `load_module_with_imports_reusing_parses`.
+     other than a `use` statement names a logged name (another module calls
+     it, an alias's source name, or an unlisted sibling, without importing
+     it), or there is no `main`, or `SIMPLE_JIT_AST_PRUNE=0`, the closure is
+     reloaded with `load_module_with_imports_reusing_parses`.
      That is the plain eager load, except that a module the first pass parsed
      takes its parse from the cross-lane cache (no second parse, no repeated
      parser hints).
-  3. Otherwise the entry's bare `use lazy` statements are dropped before HIR
+  4. Otherwise the entry's bare `use lazy` statements are dropped before HIR
      (pass 0.5b would parse their targets).
   Remaining limits:
   - An import its importer names is loaded at startup even when only an
@@ -272,6 +331,122 @@ Test: `cfg_use_discovery_tests::nameless_use_lazy_adds_no_closure_edge_but_named
   | lazy, named in a never-taken branch | 232-244 MB / 1.95-2.16 s | 232-242 MB / 2.05-2.14 s |
   | large eager closure + named small lazy | 232-242 MB / 2.05-2.14 s | 232 MB / 2.06-2.11 s |
   | large eager closure + unnamed small lazy | 232-244 MB / 2.08-2.14 s | 232-242 MB / 2.02-2.19 s |
+
+  Re-measured 2026-12-04 after the Fable re-review fixes, seed
+  `simple-local-20261203-lazyjitfix.exe` (new) vs `...-lazyjit.exe` (base,
+  #13923), 3 interleaved rounds on a loaded host (peak RSS / CPU):
+
+  | probe | base | new |
+  |---|---|---|
+  | `jit_unused_lazy_probe.spl` | 13.9-17.2 MB / 16-109 ms | 22.4-28.8 MB / 281-406 ms |
+  | `jit_nested_lazy_probe.spl` (rc 5) | 82.4-84.1 MB / 0.50-0.75 s | 84.4-89.9 MB / 0.73-0.80 s |
+  | eager `use` of the same module | 231.7-245.6 MB / 2.03-2.28 s | 232.5-235.5 MB / 2.20-2.30 s |
+  | `p7_mir_off.spl` | 1367-1370 MB / 34.1-35.8 s | 1367-1371 MB / 35.5-37.1 s |
+
+  `mir_hash=483848787` on all six p7 runs. Both lazy probes stay deferred
+  (`ast-reachability ... (use lazy deferred)`). Per phase
+  (`SIMPLE_RUN_PHASE_TRACE=1`, unused probe, warm): the deferring load
+  23-115 ms, as before; the tree scan (`use_lazy_tree_scan`) 231-265 ms. A
+  temporary instrumented build split one warm scan (before the two cuts
+  below) as: 148 files, 419 `canonicalize` calls 23-26 ms, import
+  resolution (`lazy_use_target_files`) 162-185 ms, reading and the line
+  scan ~80 ms, parsing the `use` lines 14-17 ms. Cuts: duplicate spellings
+  skip `canonicalize`, and imports resolve under the resolve-use memo
+  (290 -> 231-265 ms); the scan does not run without a `main` or with the
+  prune off; it reads through the module source cache (a later reload
+  reuses the text), and package siblings are memoised. The remaining
+  +~0.2 s CPU / +6-12 MB is the price of reading the 148-file tree the
+  deferral skips; it is dominated by import resolution.
+
+  Round 3 (2026-12-04, seed `simple-local-20261203-lazyjitfix.exe`). Import
+  resolution re-probed the same `std.*` path from every importing
+  directory: the resolve-use memo is keyed on the importer's directory, and
+  each importer's ancestor climb reaches the same stdlib roots.
+  `resolve_from_stdlib_root` is now memoised per `(root, parts)` for the
+  scan scope (the answer does not depend on the import target), and the
+  numbered-layer walk no longer clones each directory listing. Same three
+  interleaved rounds, CPU / peak RSS (base = #13923 seed; the round-3 build
+  before the last key change):
+
+  | probe | base | round 3 |
+  |---|---|---|
+  | `jit_unused_lazy_probe.spl` | 62-125 ms / 15.7-21.9 MB | 219-359 ms / 21.4-26.4 MB |
+  | `jit_nested_lazy_probe.spl` (rc 5) | 625-734 ms / 79-82 MB | 719-859 ms / 88-91 MB |
+  | eager `use` of the same module | 2.03-2.33 s / 241-247 MB | 2.22-2.53 s / 233-244 MB |
+  | `p7_mir_off.spl` | 36.7-40.9 s / 1367-1372 MB | 36.6-38.7 s / 1368-1370 MB |
+
+  `mir_hash=483848787` on all six p7 runs. Wall-clock phases were unusable
+  that day (other phases of the same runs swing 0.5-11 s), so the scan now
+  reports its own breakdown under `SIMPLE_NATIVE_BUILD_RUST_TRACE=1`
+  (`[rust-jit] use lazy scan ...`). Unused probe, 5 warm runs (the total range also covers the 3 rounds of
+  the round-5 build):
+
+  | part of the scan | value |
+  |---|---|
+  | files scanned | 148 |
+  | total (best case, warm) | 193-286 ms |
+  | import resolution (419 `resolve_use_to_path` calls) | 132-153 ms |
+  | `canonicalize` | 7-17 ms |
+  | reading, the line scan and `use` parsing | 46-104 ms |
+  | stdlib-root calls / answered by the new memo | 1524 / 725 (48%) |
+  | first-time path probes (`fs_probe` cache misses) | 10093 |
+
+  These are best-case figures (warm cache, lightly loaded host); the round-4
+  reviewer measured the same scan at 341-1696 ms on a loaded host. The memo
+  halves the stdlib-root calls, but the time is in the ~10k
+  first-time path probes needed to resolve the tree's distinct imports
+  (~14 us each), which the eager load pays too; repeated probes were already
+  free (`fs_probe` caches every path). So the unused probe stays ~+0.15-0.25
+  s CPU above #13923, and only a cross-run summary removes it: todo 915.
+
+  **Scan mode switch (2026-12-06, beta seed
+  `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe`, rev
+  `0cc5f77e390`).** `SIMPLE_LAZY_SCAN` is read once per process:
+  - `full` (the default) runs the whole tree scan and keeps every guarantee
+    above.
+  - `fast` is an opt-in for speed. It skips the scan and guards only the
+    names the `use lazy` lines bind, as #13923 did. It drops every check
+    that needs the scan: a foreign `impl` or trait default method reached by
+    method name, a root or runtime-named function, a global initializer that
+    runs code, a `T(...)` whose type has a construction hook or a field
+    default that runs code, a `literal fn`, an inline `mod` body, text the
+    scan cannot read, and the tree's other top-level names. An unused lazy
+    module with any of these stays deferred, and its load-time effects do not
+    run.
+  - Any other value prints a warning and means `full`.
+
+  The scan now also follows an open `(`, `[` or `{` across lines, whatever
+  the column, so a column-0 continuation of a global or of a field default is
+  checked as part of the value. A class-level `static val` is not evaluated at
+  load on the JIT (measured), so it is not an effect.
+
+  Unused probe, 3 interleaved rounds:
+
+  | seed | CPU | peak memory | scan total |
+  |---|---|---|---|
+  | #13923 | 47-156 ms | 16.9-18.5 MB | no scan |
+  | beta, `fast` | 31-62 ms | 19.2-21.5 MB (one run exited before it was sampled) | skipped |
+  | beta, `full` | 141-297 ms | 22.2-27.0 MB | 256-335 ms |
+
+  Every beta run: `(use lazy deferred)`; every `full` run: `complete=true`.
+  `fast` matches #13923. `full` still resolves 419 imports (799 stdlib-root
+  misses, 10096 first-time path probes); a group or glob import is now
+  memoised on its path alone (stdlib-root calls 1524 -> 1066), and the scan
+  no longer keeps the text of files it only read. That cost is the price of
+  the guarantees; a cross-run scan cache (todo 915) is what would remove it.
+
+  **Known limit: the eager reload is all or nothing (round 7).** When the
+  scan finds a file that needs the eager load, the whole closure is reloaded.
+  If a different unused lazy module in that closure does not parse, the
+  reload fails, the deferred closure is kept, and the effect the first file
+  needed does not run. Round 8: the scan collects every cause. On a failed
+  reload it drops the causes in the file that failed; if any remain, an
+  always-on warning names all of them (`path:line`) and the reload error,
+  otherwise the failure goes to the trace only. A file with a bracket still
+  open at the end is read as broken and unused, not as a cause, so a plain
+  unused broken module prints nothing. Reloading only the imports that need
+  it is todo 916. The scan also follows `export * from m` and
+  `export {A, B} from m` re-exports now; before, it skipped them.
 
   The nested probe keeps ~50-65 MB over no import: HIR reading the lazy
   target for signature types. `SIMPLE_NATIVE_BUILD_RUST_TRACE=1` counts are
