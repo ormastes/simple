@@ -480,7 +480,9 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
     // Known gap (TODO 589): an untyped value enters a scalar slot, so a heap
     // value laundered through `any` reads as its address. It cannot become a
     // pointer again (scalar to heap is refused), but it discloses one.
-    let leak = "struct Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n";
+    // (`struct Q` passed to `id(x: any)` is now refused by `E-ANY-VALUE-STRUCT`
+    // in HIR lowering and pinned in `FORGES`, while a heap `class` still leaks.)
+    let leak = "class Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n";
     let h = create("");
     assert_eq!(compile(h, leak), "", "the any-to-scalar address leak is a pinned gap; move it to FORGES once refused");
     cleanup(h);
@@ -746,6 +748,8 @@ const FORGES: &[(&str, &str)] = &[
     ("method on text", "struct P:\n    x: i64\n\nimpl text:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    \"a\".peek(n)\n"),
     // The reviewer's chain: leak an address, then read through it.
     ("leak and peek", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: 1234567)\n    E.A.peek(a)\n"),
+    // Passing a value struct to an `any` parameter is refused statically (`E-ANY-VALUE-STRUCT`).
+    ("any value struct to scalar", "struct Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n"),
     // A match on an `any` value checked the variant index only, so a B value
     // matched an A pattern and bound B's payload as A's (re-review of 61763460b0a).
     ("enum confusion", "enum A:\n    Hold(i64)\n\nenum B:\n    Num(any)\n\nfn f(n: i64) -> i64:\n    val v: any = B.Num(5)\n    match v:\n        case A.Hold(p):\n            return 77\n        case _:\n            return -1\n    0\n"),
