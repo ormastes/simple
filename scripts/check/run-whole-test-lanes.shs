@@ -33,6 +33,11 @@ RESULTS_DIR=""
 ROOT="$DEFAULT_ROOT"
 DRY_RUN=0
 SELFTEST=0
+PRODUCER_PHASE=""
+PRODUCER_DIGEST=""
+EXPECTED_CLI_DIGEST=""
+SOURCE_COMMIT=""
+BLOCKED_REASON=""
 
 usage() {
     cat <<'USAGE'
@@ -45,6 +50,12 @@ Options:
   --results-dir <dir>      Directory for per-lane logs and SDN receipts
                            (default: <root>/build/whole-test-lanes)
   --root <dir>             Repository root (default: inferred from script location)
+  --producer-phase <n>     Producer compiler phase (>= 3) that built/supplied the Phase 4 CLI
+  --producer-digest <sha>  Producer compiler SHA-256 digest
+  --cli-digest <sha>       Expected SHA-256 digest of the Phase 4 CLI (fail closed on mismatch)
+  --source-commit <sha>    Candidate source commit SHA
+  --write-blocked-receipt <reason>
+                           Emit a blocked SDN receipt (executed=0) for prerequisite failure and exit 2
   --dry-run                Validate compiler, print resolved commands, and write SDN receipts
   --selftest               Run isolated fixture self-tests and exit
   -h, --help               Show this help text
@@ -83,6 +94,31 @@ while [ $# -gt 0 ]; do
             ROOT=$2; shift 2 ;;
         --root=*)
             ROOT=${1#*=}; shift ;;
+        --producer-phase)
+            [ $# -ge 2 ] || { echo "run-whole-test-lanes: --producer-phase requires a value" >&2; exit 2; }
+            PRODUCER_PHASE=$2; shift 2 ;;
+        --producer-phase=*)
+            PRODUCER_PHASE=${1#*=}; shift ;;
+        --producer-digest)
+            [ $# -ge 2 ] || { echo "run-whole-test-lanes: --producer-digest requires a value" >&2; exit 2; }
+            PRODUCER_DIGEST=$2; shift 2 ;;
+        --producer-digest=*)
+            PRODUCER_DIGEST=${1#*=}; shift ;;
+        --cli-digest)
+            [ $# -ge 2 ] || { echo "run-whole-test-lanes: --cli-digest requires a value" >&2; exit 2; }
+            EXPECTED_CLI_DIGEST=$2; shift 2 ;;
+        --cli-digest=*)
+            EXPECTED_CLI_DIGEST=${1#*=}; shift ;;
+        --source-commit)
+            [ $# -ge 2 ] || { echo "run-whole-test-lanes: --source-commit requires a value" >&2; exit 2; }
+            SOURCE_COMMIT=$2; shift 2 ;;
+        --source-commit=*)
+            SOURCE_COMMIT=${1#*=}; shift ;;
+        --write-blocked-receipt)
+            [ $# -ge 2 ] || { echo "run-whole-test-lanes: --write-blocked-receipt requires a value" >&2; exit 2; }
+            BLOCKED_REASON=$2; shift 2 ;;
+        --write-blocked-receipt=*)
+            BLOCKED_REASON=${1#*=}; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --selftest)
@@ -95,6 +131,110 @@ while [ $# -gt 0 ]; do
             exit 2 ;;
     esac
 done
+
+file_sha256() {
+    _fs_path=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$_fs_path" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$_fs_path" | awk '{print $1}'
+    else
+        echo "unavailable"
+    fi
+}
+
+parse_lane_counts() {
+    _plc_log=$1
+    LANE_EXPECTED=0
+    LANE_EXECUTED=0
+    LANE_PASSED=0
+    LANE_FAILED=0
+    LANE_SKIPPED=0
+    [ -r "$_plc_log" ] || return 0
+    _plc_res=$(grep -E 'Results:[[:space:]]*[0-9]+[[:space:]]+total' "$_plc_log" | tail -n 1 || true)
+    if [ -n "$_plc_res" ]; then
+        LANE_EXPECTED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*Results:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*total.*/\1/p')
+        LANE_PASSED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*passed.*/\1/p')
+        LANE_FAILED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*failed.*/\1/p')
+        LANE_SKIPPED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*skipped.*/\1/p')
+        [ -n "$LANE_EXPECTED" ] || LANE_EXPECTED=0
+        [ -n "$LANE_PASSED" ] || LANE_PASSED=0
+        [ -n "$LANE_FAILED" ] || LANE_FAILED=0
+        [ -n "$LANE_SKIPPED" ] || LANE_SKIPPED=0
+        LANE_EXECUTED=$((LANE_PASSED + LANE_FAILED))
+        if [ "$LANE_EXECUTED" -eq 0 ] && [ "$LANE_EXPECTED" -gt 0 ] && [ "$LANE_SKIPPED" -eq 0 ]; then
+            LANE_EXECUTED=$LANE_EXPECTED
+        fi
+    fi
+}
+
+write_blocked_receipts() {
+    _wbr_lane=$1
+    _wbr_mode=$2
+    _wbr_out=$3
+    _wbr_reason=$4
+    mkdir -p "$_wbr_out" || return 2
+    _wbr_reason_e=$(sdn_escape "$_wbr_reason")
+    _wbr_pphase=${PRODUCER_PHASE:-0}
+    _wbr_pdig_e=$(sdn_escape "${PRODUCER_DIGEST:-none}")
+    _wbr_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
+    _wbr_summary="$_wbr_out/whole-test-lanes.sdn"
+    cat > "$_wbr_summary" <<EOF
+# Whole-test lanes summary receipt (SDN)
+whole_test_lanes_summary:
+  schema: simple-whole-test-lanes-summary-v1
+  requested_lane: ${_wbr_lane:-all}
+  mode: $_wbr_mode
+  dry_run: false
+  source_commit: "$_wbr_commit_e"
+  producer_phase: $_wbr_pphase
+  producer_digest: "$_wbr_pdig_e"
+  cli_digest: "none"
+  compiler: "none"
+  compiler_version: "none"
+  total_lanes: 0
+  passed_lanes: 0
+  failed_lanes: 0
+  expected: 0
+  executed: 0
+  passed: 0
+  failed: 0
+  skipped: 0
+  status: blocked
+  blocked_reason: "$_wbr_reason_e"
+
+whole_test_lane_results |lane, mode, status, exit_code, duration_s, receipt|
+EOF
+    if [ -n "$_wbr_lane" ] && [ "$_wbr_lane" != "all" ]; then
+        cat > "$_wbr_out/$_wbr_lane.sdn" <<EOF
+# Whole-test lane receipt (SDN)
+whole_test_lane:
+  schema: simple-whole-test-lane-v1
+  lane: $_wbr_lane
+  mode: $_wbr_mode
+  status: blocked
+  exit_code: 2
+  duration_s: 0
+  dry_run: false
+  source_commit: "$_wbr_commit_e"
+  producer_phase: $_wbr_pphase
+  producer_digest: "$_wbr_pdig_e"
+  cli_digest: "none"
+  expected: 0
+  executed: 0
+  passed: 0
+  failed: 0
+  skipped: 0
+  blocked_reason: "$_wbr_reason_e"
+  compiler: "none"
+  compiler_version: "none"
+  log_file: ""
+  command: ""
+EOF
+    fi
+    echo "BLOCKED — whole-test execution refused (executed=0): $_wbr_reason (receipt: $_wbr_summary)" >&2
+    return 2
+}
 
 # Escape a string for double-quoted SDN scalar output.
 sdn_escape() {
@@ -239,6 +379,17 @@ validate_compiler() {
 
     RESOLVED_COMPILER=$_vc_abs
     RESOLVED_VERSION=$_vc_ver_line
+    RESOLVED_CLI_DIGEST=$(file_sha256 "$_vc_abs")
+    if [ -n "$EXPECTED_CLI_DIGEST" ] && [ "$RESOLVED_CLI_DIGEST" != "$EXPECTED_CLI_DIGEST" ]; then
+        echo "ERROR — Phase 4 CLI digest mismatch: expected=$EXPECTED_CLI_DIGEST actual=$RESOLVED_CLI_DIGEST ($_vc_abs)" >&2
+        return 2
+    fi
+    if [ -z "$PRODUCER_PHASE" ] && [ -n "$_vc_phase" ]; then
+        PRODUCER_PHASE=$_vc_phase
+    fi
+    if [ -z "$PRODUCER_DIGEST" ]; then
+        PRODUCER_DIGEST=$RESOLVED_CLI_DIGEST
+    fi
     return 0
 }
 
@@ -373,6 +524,10 @@ write_lane_sdn() {
     _wls_ver_e=$(sdn_escape "$_wls_ver")
     _wls_log_e=$(sdn_escape "$_wls_log")
     _wls_cmd_e=$(sdn_escape "$_wls_cmd")
+    _wls_cdig_e=$(sdn_escape "${RESOLVED_CLI_DIGEST:-unavailable}")
+    _wls_pdig_e=$(sdn_escape "${PRODUCER_DIGEST:-unavailable}")
+    _wls_pphase=${PRODUCER_PHASE:-4}
+    _wls_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
 
     cat > "$_wls_file" <<EOF
 # Whole-test lane receipt (SDN)
@@ -384,6 +539,15 @@ whole_test_lane:
   exit_code: $_wls_rc
   duration_s: $_wls_dur
   dry_run: $_wls_dry
+  source_commit: "$_wls_commit_e"
+  producer_phase: $_wls_pphase
+  producer_digest: "$_wls_pdig_e"
+  cli_digest: "$_wls_cdig_e"
+  expected: ${LANE_EXPECTED:-0}
+  executed: ${LANE_EXECUTED:-0}
+  passed: ${LANE_PASSED:-0}
+  failed: ${LANE_FAILED:-0}
+  skipped: ${LANE_SKIPPED:-0}
   compiler: "$_wls_comp_e"
   compiler_version: "$_wls_ver_e"
   log_file: "$_wls_log_e"
@@ -443,12 +607,22 @@ run_lanes() {
     _rl_passed=0
     _rl_failed=0
     _rl_failed_names=""
+    _rl_sum_expected=0
+    _rl_sum_executed=0
+    _rl_sum_passed=0
+    _rl_sum_failed=0
+    _rl_sum_skipped=0
 
     for _rl_cur in $_rl_list; do
         _rl_total=$((_rl_total + 1))
         lane_command_display "$_rl_cur" "$RESOLVED_COMPILER" "$_rl_mode" "$_rl_root" || return 2
         _rl_log="$_rl_out/$_rl_cur.log"
         _rl_sdn="$_rl_out/$_rl_cur.sdn"
+        LANE_EXPECTED=0
+        LANE_EXECUTED=0
+        LANE_PASSED=0
+        LANE_FAILED=0
+        LANE_SKIPPED=0
 
         if [ "$_rl_dry" -eq 1 ]; then
             printf '[dry-run] lane=%s cmd=%s\n' "$_rl_cur" "$LANE_CMD_DISPLAY"
@@ -467,6 +641,12 @@ run_lanes() {
             _rl_dur=$((_rl_t1 - _rl_t0))
             [ "$_rl_dur" -ge 0 ] || _rl_dur=0
             cat "$_rl_log"
+            parse_lane_counts "$_rl_log"
+            _rl_sum_expected=$((_rl_sum_expected + LANE_EXPECTED))
+            _rl_sum_executed=$((_rl_sum_executed + LANE_EXECUTED))
+            _rl_sum_passed=$((_rl_sum_passed + LANE_PASSED))
+            _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
+            _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
             if [ "$_rl_rc" -eq 0 ]; then
                 _rl_st="pass"
                 _rl_passed=$((_rl_passed + 1))
@@ -493,6 +673,10 @@ run_lanes() {
 
     _rl_comp_e=$(sdn_escape "$RESOLVED_COMPILER")
     _rl_ver_e=$(sdn_escape "$RESOLVED_VERSION")
+    _rl_cdig_e=$(sdn_escape "${RESOLVED_CLI_DIGEST:-unavailable}")
+    _rl_pdig_e=$(sdn_escape "${PRODUCER_DIGEST:-unavailable}")
+    _rl_pphase=${PRODUCER_PHASE:-4}
+    _rl_commit_e=$(sdn_escape "${SOURCE_COMMIT:-unknown}")
     _rl_summary="$_rl_out/whole-test-lanes.sdn"
     {
         cat <<EOF
@@ -502,11 +686,20 @@ whole_test_lanes_summary:
   requested_lane: $_rl_lane
   mode: $_rl_mode
   dry_run: $_rl_dry_bool
+  source_commit: "$_rl_commit_e"
+  producer_phase: $_rl_pphase
+  producer_digest: "$_rl_pdig_e"
+  cli_digest: "$_rl_cdig_e"
   compiler: "$_rl_comp_e"
   compiler_version: "$_rl_ver_e"
   total_lanes: $_rl_total
   passed_lanes: $_rl_passed
   failed_lanes: $_rl_failed
+  expected: $_rl_sum_expected
+  executed: $_rl_sum_executed
+  passed: $_rl_sum_passed
+  failed: $_rl_sum_failed
+  skipped: $_rl_sum_skipped
   status: $_rl_summary_status
 
 whole_test_lane_results |lane, mode, status, exit_code, duration_s, receipt|
@@ -695,6 +888,34 @@ EOF
     st_expect_grep "live-fail-comment-rc" "$_st_dir/out_live_fail/comment.sdn" "exit_code: 1"
     st_expect_grep "live-fail-ran-remaining" "$_st_dir/out_live_fail/sspec.sdn" "status: pass"
 
+    # 6. Attested digest verification, producer identity, count parsing, and blocked receipts
+    _st_p4_sha=$(file_sha256 "$_st_dir/p4_pkg/bin/simple")
+    st_expect_rc "digest-mismatch-refused" 2 sh "$_st_self" --lane unit --compiler "$_st_dir/p4_pkg/bin/simple" --cli-digest "0000000000000000000000000000000000000000000000000000000000000000" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_bad_digest" --dry-run
+    st_expect_grep "digest-mismatch-msg" "$_st_dir/last.err" "CLI digest mismatch"
+
+    cat > "$_st_dir/p4_pkg/bin/simple_counted" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then echo "simple 1.0.0"; exit 0; fi
+if [ "${1:-}" = "test" ] && [ "${2:-}" = "--help" ]; then echo "usage: simple test"; exit 0; fi
+echo "Results: 12 total, 10 passed, 1 failed, 1 skipped"
+exit 1
+EOF
+    chmod +x "$_st_dir/p4_pkg/bin/simple_counted"
+    _st_cnt_sha=$(file_sha256 "$_st_dir/p4_pkg/bin/simple_counted")
+    st_expect_rc "counted-lane-with-digest" 1 sh "$_st_self" --lane sspec --compiler "$_st_dir/p4_pkg/bin/simple_counted" --cli-digest "$_st_cnt_sha" --producer-phase 3 --producer-digest "sha256:p3test" --source-commit "deadbeef" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_counted"
+    st_expect_grep "counted-cli-digest" "$_st_dir/out_counted/sspec.sdn" "cli_digest: \"$_st_cnt_sha\""
+    st_expect_grep "counted-producer-phase" "$_st_dir/out_counted/sspec.sdn" "producer_phase: 3"
+    st_expect_grep "counted-expected" "$_st_dir/out_counted/sspec.sdn" "expected: 12"
+    st_expect_grep "counted-executed" "$_st_dir/out_counted/sspec.sdn" "executed: 11"
+    st_expect_grep "counted-passed" "$_st_dir/out_counted/sspec.sdn" "passed: 10"
+    st_expect_grep "counted-failed" "$_st_dir/out_counted/sspec.sdn" "failed: 1"
+    st_expect_grep "counted-skipped" "$_st_dir/out_counted/sspec.sdn" "skipped: 1"
+
+    st_expect_rc "blocked-receipt-emitted" 2 sh "$_st_self" --lane sspec --results-dir "$_st_dir/out_blocked" --producer-phase 3 --write-blocked-receipt "no acceptable Phase 3+ producer found"
+    st_expect_grep "blocked-summary-status" "$_st_dir/out_blocked/whole-test-lanes.sdn" "status: blocked"
+    st_expect_grep "blocked-summary-executed-zero" "$_st_dir/out_blocked/whole-test-lanes.sdn" "executed: 0"
+    st_expect_grep "blocked-lane-reason" "$_st_dir/out_blocked/sspec.sdn" "no acceptable Phase 3+ producer found"
+
     if [ "$_st_fails" -gt 0 ]; then
         echo "FAIL — run-whole-test-lanes selftest failed ($_st_fails/$_st_checks checks failed)"
         exit 1
@@ -705,6 +926,14 @@ EOF
 
 if [ "$SELFTEST" -eq 1 ]; then
     run_selftest
+fi
+
+if [ -n "$BLOCKED_REASON" ]; then
+    if [ -z "$RESULTS_DIR" ]; then
+        RESULTS_DIR="$ROOT/build/whole-test-lanes"
+    fi
+    write_blocked_receipts "$LANE" "$MODE" "$RESULTS_DIR" "$BLOCKED_REASON"
+    exit $?
 fi
 
 if [ -z "$LANE" ]; then
