@@ -319,3 +319,11 @@ Open pure-Simple work carried forward:
    (`rt_file_read_text` 10 untagged decls, `rt_alloc`/`rt_env_get` 7-decl,
    `rt_file_read_bytes` 5, `rt_thread_*` family, `rt_channel_is_closed`,
    `calloc`/`free`) — each a multi-file tag+wrap campaign of its own.
+   Batch 16a (2026-12-07, #15019) opened the `rt_file_read_text` lane: 5 of
+   its 10 files tagged+wrapped (`unsafe_missing` 10 -> 5; the symbol
+   completes in 16b/16c — the remaining 5 spec decls carry ~41 call sites:
+   `actor_runtime_abi_contract` 7, `runtime_timestamp_owner_source` 7,
+   `stage4_final_symbol_closure` ~9, `exec_memory_wx_lifecycle` ~11,
+   `simpleos_freestanding_array_sort_provider` ~6). Mining correction:
+   `calloc`/`free` are probe-bound (their one untagged decl is in the
+   packed-bytes probe) — exclusions alongside `rt_array_bytes_basis_ptr`.
