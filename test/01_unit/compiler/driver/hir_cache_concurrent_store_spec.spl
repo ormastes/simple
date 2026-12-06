@@ -85,3 +85,37 @@ describe "HIR cache concurrent store (same key, two writers)":
         val _rmdir = rt_dir_remove_all(dir)
         val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
         val _dir = env_set("SIMPLE_HIR_CACHE_DIR", saved_dir)
+
+    it "skips optional cold publication while retaining validated reads and required stores":
+        val dir = "build/hir_cache_required_stores_{rt_getpid()}"
+        val saved_policy = env_get("SIMPLE_HIR_CACHE_STORE") ?? ""
+        val saved_scope = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val saved_dir = env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        expect(rt_dir_create_all(dir)).to_equal(true)
+        expect(env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "concurrent-store-spec")).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE_DIR", dir)).to_be(true)
+        expect(env_set("SIMPLE_HIR_CACHE_STORE", "required-only")).to_be(true)
+        val key = "required-store-policy"
+        val path = hir_cache_path(key)
+        val module = fixture_hir_module_v1(false)
+        val before = hir_cache_stores()
+        expect(hir_cache_load(key).is_none()).to_equal(true)
+        expect(hir_cache_store(key, module, [], "", "", false)).to_equal(false)
+        expect(rt_file_exists(path)).to_equal(false)
+        expect(hir_cache_stores()).to_equal(before)
+        expect(hir_cache_store(key, module, ["required"])).to_equal(true)
+        expect(hir_cache_load(key).is_some()).to_equal(true)
+        expect(hir_cache_last_warnings()).to_equal(["required"])
+        expect(rt_file_write_text(path, "truncated")).to_equal(true)
+        expect(hir_cache_load(key).is_none()).to_equal(true)
+        expect(hir_cache_store(key, module, [], "", "", false)).to_equal(false)
+        expect(hir_cache_stores()).to_equal(before + 1)
+        for policy in ["", "unrecognized"]:
+            expect(env_set("SIMPLE_HIR_CACHE_STORE", policy)).to_be(true)
+            expect(hir_cache_store(key, module, ["default"], "", "", false)).to_equal(true)
+            expect(hir_cache_load(key).is_some()).to_equal(true)
+            expect(hir_cache_last_warnings()).to_equal(["default"])
+        val _clean = rt_dir_remove_all(dir)
+        val _policy = env_set("SIMPLE_HIR_CACHE_STORE", saved_policy)
+        val _scope = env_set("SIMPLE_FRONTEND_CACHE_SCOPE", saved_scope)
+        val _dir = env_set("SIMPLE_HIR_CACHE_DIR", saved_dir)
