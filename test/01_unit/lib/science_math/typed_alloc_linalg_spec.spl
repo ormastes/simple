@@ -1,6 +1,6 @@
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use std.common.science_math.perf_sugar.{alloc_f64, alloc_f32, alloc_i64, alloc_i32}
-use std.common.science_math.linalg.{mat_zeros, mat_identity, mat_mul, mat_transpose}
+use std.common.science_math.linalg.{mat_zeros, mat_identity, mat_from, mat_mul, mat_transpose}
 
 describe "typed numeric allocation perf sugar":
     it "allocates zero-filled f64 buffers":
@@ -56,6 +56,47 @@ describe "linalg typed allocation consumers":
         expect(c.get(0, 1)).to_equal(0.0)
         expect(c.get(1, 0)).to_equal(0.0)
         expect(c.get(1, 1)).to_equal(1.0)
+
+    it "mat_mul preserves rectangular columns and tail with independent input storage":
+        # @req REQ-SSPEC-UNIT
+        step("multiply four-column blocks and a one-column tail")
+        val lhs: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        val rhs: [f64] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+        val a = mat_from(2, 3, lhs)
+        val b = mat_from(3, 5, rhs)
+        var out = mat_mul(a, b)
+        expect(out.rows).to_equal(2)
+        expect(out.cols).to_equal(5)
+        expect(out.data).to_equal([46.0, 52.0, 58.0, 64.0, 70.0, 100.0, 115.0, 130.0, 145.0, 160.0])
+        out.data[0] = 999.0
+        expect(a.data).to_equal(lhs)
+        expect(b.data).to_equal(rhs)
+
+    it "mat_mul preserves strict per-cell accumulation order across a block and tail":
+        # @req REQ-SSPEC-UNIT
+        step("ascending k cancellation must not reassociate independent cells")
+        val a = mat_from(1, 3, [1.0e16, 1.0, -1.0e16])
+        val b = mat_from(3, 5, [1.0; 15])
+        val out = mat_mul(a, b)
+        expect(out.data).to_equal([0.0; 5])
+
+    it "mat_mul retains original zero-trip and non-block shapes":
+        # @req REQ-SSPEC-UNIT
+        step("no blocked reads on an empty dimension or fewer than four columns")
+        val empty = mat_mul(mat_from(2, 0, []), mat_from(0, 5, []))
+        expect(empty.data).to_equal([0.0; 10])
+        val zero_rows = mat_mul(mat_from(0, 9223372036854775807, []), mat_from(9223372036854775807, 5, []))
+        expect(zero_rows.data).to_equal([])
+        val skinny = mat_mul(mat_from(1, 2, [2.0, 3.0]), mat_from(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+        expect(skinny.data).to_equal([14.0, 19.0, 24.0])
+
+    it "mat_mul keeps the checked fallback on inconsistent shape metadata":
+        # @req REQ-SSPEC-UNIT
+        step("do not enter the block path with mismatched or trailing backing data")
+        val a = mat_from(1, 2, [2.0, 3.0, 99.0])
+        val b = mat_from(7, 5, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+        val out = mat_mul(a, b)
+        expect(out.data).to_equal([20.0, 25.0, 30.0, 35.0, 40.0])
 
     it "mat_transpose writes into a preallocated f64 result buffer":
         val m = mat_zeros(2, 3)
