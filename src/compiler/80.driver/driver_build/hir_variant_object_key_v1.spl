@@ -13,7 +13,7 @@
 # and through the producer's parameter_digest (= variant_digest).
 use std.common.crypto.sha256.{sha256_text}
 use std.common.structural.digest.hash256.{hash256_hex_valid}
-use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts, canonical_identity_text_lt}
 use compiler.common.mir_target_context.{MirTargetContext}
 use compiler.mir.mir_cfg_select.{mir_cfg_select_arm, mir_cfg_item_enabled}
 use compiler.common.cache_contract.semantic_query_read_manifest_v1.{SemanticQueryKeyV1}
@@ -235,3 +235,67 @@ pub fn hir_variant_object_sidecar_path_v1(queue: text, module_name: text, target
         return "{queue}/{sha256_text(module_name)}.object"
     val keyed = module_name + "\u0000" + target_id
     "{queue}/{sha256_text(keyed)}.object"
+
+pub struct HirVariantTargetObjectKeyV1:
+    target_id: text
+    partition: text
+    object_key: text
+    projection: HirVariantProjectionV1
+
+pub struct HirVariantMultiTargetFanoutV1:
+    module_path: text
+    entries: [HirVariantTargetObjectKeyV1]
+    partitions: [text]
+
+fn _insert_fanout_entry_v1(entries: [HirVariantTargetObjectKeyV1],
+                           candidate: HirVariantTargetObjectKeyV1) -> Result<[HirVariantTargetObjectKeyV1], text>:
+    var out: [HirVariantTargetObjectKeyV1] = []
+    var inserted = false
+    for existing in entries:
+        val ee: HirVariantTargetObjectKeyV1 = existing
+        if ee.target_id == candidate.target_id:
+            if ee.object_key != candidate.object_key or ee.partition != candidate.partition:
+                return Err("conflicting object key for target: " + candidate.target_id)
+            return Ok(entries)
+        if not inserted and canonical_identity_text_lt(candidate.target_id, ee.target_id):
+            out = out.push(candidate)
+            inserted = true
+        out = out.push(ee)
+    if not inserted:
+        out = out.push(candidate)
+    Ok(out)
+
+pub fn hir_variant_object_keys_for_targets_v1(module_path: text, decls: [HirCfgDeclV1],
+                                              targets: [MirTargetContext], features: [text],
+                                              toolchain_identity: text,
+                                              base_partition: text) -> Result<HirVariantMultiTargetFanoutV1, text>:
+    """Multi-target fanout: projects `decls` across all `targets` in one
+    deterministic pass, returning per-target object keys sorted by target_id
+    and deduped target partition entries."""
+    if module_path == "" or toolchain_identity == "" or base_partition == "":
+        return Err("invalid multi-target fanout inputs")
+    var entries: [HirVariantTargetObjectKeyV1] = []
+    for target in targets:
+        val proj = hir_variant_projection_v1(decls, target, features)
+        if not proj.ok:
+            return Err("projection failed for target " + proj.target_id + ": " + proj.error)
+        val obj_key = hir_variant_object_key_v1(module_path, proj, toolchain_identity)
+        val part = hir_variant_object_partition_v1(base_partition, proj)
+        if obj_key == "" or part == "":
+            return Err("failed to derive object key or partition for target " + proj.target_id)
+        val candidate = HirVariantTargetObjectKeyV1(
+            target_id: proj.target_id,
+            partition: part,
+            object_key: obj_key,
+            projection: proj
+        )
+        val next_res = _insert_fanout_entry_v1(entries, candidate)
+        if next_res.is_err():
+            return Err(next_res.unwrap_err())
+        entries = next_res.unwrap()
+    var partitions: [text] = []
+    for entry in entries:
+        val ee: HirVariantTargetObjectKeyV1 = entry
+        if not partitions.contains(ee.partition):
+            partitions = partitions.push(ee.partition)
+    Ok(HirVariantMultiTargetFanoutV1(module_path: module_path, entries: entries, partitions: partitions))
