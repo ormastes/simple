@@ -138,10 +138,10 @@ fn _runtime_c_kill_job_v1(pid: i64, tree_owned: bool):
     val _killed = process_kill(pid)
     val _reaped = process_wait(pid, 2000)
 
-# reason: batch C compiler invocation arrays and worker/pid parameters owned by runtime_compiler
+# reason: bounded parallel process pool shared by Windows runtime cache phases and POSIX uncached batch
 @allow(primitive_api)
-pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text], objs: [text],
-        caches: [text], argvs: [[text]], max_workers: i64, compile_pid: i64, core_c_profile: bool) -> text:
+pub fn runtime_c_run_parallel_jobs_v1(cc: text, names: [text], outputs: [text],
+        argvs: [[text]], log_tag: text, max_workers: i64, compile_pid: i64, phase_verb: text) -> text:
     val count = names.len()
     if count == 0:
         return ""
@@ -153,13 +153,7 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
                 var detail = "{out}{err}"
                 if detail.trim() == "":
                     detail = "(no compiler output; cc='{cc}' exited with code {code} — the compiler crashed or could not start)"
-                return "Failed to compile {names[s_idx]}.c:\n{detail}"
-            if core_c_profile and names[s_idx] == "runtime_native":
-                match runtime_tagged_callback_owner_v1(srcs[s_idx], objs[s_idx]):
-                    case Ok(_): ()
-                    case Err(reason): return reason
-            if caches[s_idx] != "":
-                val _cached = runtime_c_cache_publish_object_v1(objs[s_idx], caches[s_idx], compile_pid, s_idx)
+                return "Failed to {phase_verb} {names[s_idx]}.c:\n{detail}"
             s_idx = s_idx + 1
         return ""
 
@@ -177,7 +171,7 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
         states.push(0)
         exit_codes.push(0)
         started_us.push(0)
-        logs.push("{objs[idx]}.{compile_pid}.{idx}.cc.log")
+        logs.push("{outputs[idx]}.{compile_pid}.{idx}.{log_tag}.log")
         idx = idx + 1
 
     var next_job = 0
@@ -192,7 +186,7 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
                 states[next_job] = 3
                 exit_codes[next_job] = -1
                 first_failed = next_job
-                first_failure_msg = "Failed to compile {names[next_job]}.c:\n(failed to spawn cc='{cc}')"
+                first_failure_msg = "Failed to {phase_verb} {names[next_job]}.c:\n(failed to spawn cc='{cc}')"
             else:
                 pids[next_job] = pid
                 tree_owned[next_job] = is_tree
@@ -228,12 +222,12 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
                     exit_codes[scan] = -2
                     if first_failed < 0:
                         first_failed = scan
-                        first_failure_msg = "Failed to compile {names[scan]}.c:\n(cc='{cc}' timed out)"
+                        first_failure_msg = "Failed to {phase_verb} {names[scan]}.c:\n(cc='{cc}' timed out)"
                 elif code != -2:
                     live = live - 1
                     reaped_any = true
                     exit_codes[scan] = code
-                    if code == 0 and file_exists(objs[scan]) and file_size_raw(objs[scan]) > 0:
+                    if code == 0 and file_exists(outputs[scan]) and file_size_raw(outputs[scan]) > 0:
                         states[scan] = 2
                     else:
                         states[scan] = 3
@@ -244,7 +238,7 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
                             var detail = "{out_txt}{err_txt}"
                             if detail.trim() == "":
                                 detail = "(no compiler output; cc='{cc}' exited with code {code} — the compiler crashed or could not start)"
-                            first_failure_msg = "Failed to compile {names[scan]}.c:\n{detail}"
+                            first_failure_msg = "Failed to {phase_verb} {names[scan]}.c:\n{detail}"
             scan = scan + 1
 
         if first_failed >= 0 and live > 0:
@@ -263,6 +257,18 @@ pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text]
     _runtime_c_cleanup_logs_v1(logs)
     if first_failed >= 0:
         return first_failure_msg
+    ""
+
+# reason: batch C compiler invocation arrays and worker/pid parameters owned by runtime_compiler
+@allow(primitive_api)
+pub fn runtime_c_compile_parallel_batch_v1(cc: text, names: [text], srcs: [text], objs: [text],
+        caches: [text], argvs: [[text]], max_workers: i64, compile_pid: i64, core_c_profile: bool) -> text:
+    val count = names.len()
+    if count == 0:
+        return ""
+    val err = runtime_c_run_parallel_jobs_v1(cc, names, objs, argvs, "cc", max_workers, compile_pid, "compile")
+    if err != "":
+        return err
 
     var pub_idx = 0
     while pub_idx < count:
