@@ -111,9 +111,19 @@ fn me_method_self_field_push_scales_linearly() {
 }
 
 #[test]
-fn aliased_receiver_still_copies_on_write() {
-    // Value semantics: a second holder of the object must not observe the push.
+fn aliased_receiver_follows_class_storage_semantics() {
+    // Owner decision 2026-11-06: `class` is a reference type on every lane
+    // (doc/05_design/compiler/interpreter/class_instance_reference_storage_2026-11-03.md).
+    // Under the default ClassInstance carrier a second holder of the object
+    // shares identity and observes the pushes; the legacy Value::Object
+    // storage (SIMPLE_INTERP_CLASS_REF=0, bisection-only) copies on write,
+    // so there the alias must not observe them.
     simple_compiler::set_execution_limit(HIGH_LIMIT);
+    let snapshot_len = if simple_compiler::value::class_instance_storage_enabled() {
+        3
+    } else {
+        1
+    };
     let src: String = [
         "class Acc:",
         "    items: [i64]",
@@ -130,7 +140,7 @@ fn aliased_receiver_still_copies_on_write() {
         "    val snapshot = a",
         "    a.add(2)",
         "    a.add(3)",
-        "    if snapshot.items.len() != 1:",
+        &format!("    if snapshot.items.len() != {snapshot_len}:"),
         "        return 1",
         "    if a.items.len() != 3:",
         "        return 2",

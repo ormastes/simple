@@ -10,6 +10,12 @@
 //! copy. `FIELD_WRITEBACK_MAP_CLONES == FIELD_WRITEBACK_CALLS` pre-fix, 0
 //! post-fix.
 //!
+//! Under the default ClassInstance reference carrier (owner decision
+//! 2026-11-06, `doc/05_design/compiler/interpreter/class_instance_reference_storage_2026-11-03.md`)
+//! the legacy write-back path does not run for class receivers at all, so the
+//! pin asserts the reference-storage observables (0 calls, 0 clones); the
+//! original mechanism asserts still apply under `SIMPLE_INTERP_CLASS_REF=0`.
+//!
 //! doc/08_tracking/bug/seed_field_writeback_copies_object_map_against_dead_alias_2026-08-23.md
 use simple_compiler::interpreter;
 use simple_compiler::perf_counters;
@@ -77,12 +83,24 @@ fn field_writeback_does_not_copy_the_object_map_per_call() {
 
     let calls = perf_counters::FIELD_WRITEBACK_CALLS.load(Ordering::Relaxed);
     let clones = perf_counters::FIELD_WRITEBACK_MAP_CLONES.load(Ordering::Relaxed);
-    assert!(
-        calls >= CALLS as u64,
-        "expected >= {CALLS} field write-backs, saw {calls}"
-    );
-    // Pre-fix: clones == calls (every write-back deep-copied the field map).
-    assert_eq!(clones, 0, "field map copied {clones} times across {calls} write-backs");
+    if simple_compiler::value::class_instance_storage_enabled() {
+        // Default ClassInstance reference carrier: class fields live behind
+        // the shared cell, so the legacy path-based write-back never runs and
+        // there is no field map to copy. Pin the reference-storage
+        // observables: zero write-backs, zero clones.
+        assert_eq!(
+            calls, 0,
+            "class receivers must not use the legacy field write-back path (saw {calls})"
+        );
+        assert_eq!(clones, 0, "field map copied {clones} times across {calls} write-backs");
+    } else {
+        assert!(
+            calls >= CALLS as u64,
+            "expected >= {CALLS} field write-backs, saw {calls}"
+        );
+        // Pre-fix: clones == calls (every write-back deep-copied the field map).
+        assert_eq!(clones, 0, "field map copied {clones} times across {calls} write-backs");
+    }
     perf_counters::set_enabled(false);
 }
 
