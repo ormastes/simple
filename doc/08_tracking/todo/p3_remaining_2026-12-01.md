@@ -220,3 +220,16 @@ Open pure-Simple work carried forward:
    65 `source_signature_variants` rows (the batch-3 non-surgical classes);
    beyond the scoped set, the wider backlog needs fresh/widened scoped
    inventories.
+   Correction 2026-12-07 (post-batch-11 mining): the "seam complete" claim
+   above covers only the 8 NAMED clusters (295 of the 368 mined symbols).
+   The remaining 199 migration rows decompose as: 93 single-decl tagged
+   contract-missing TAIL symbols — the same note-only recipe applies, in
+   `core_array_ops` 27, `core_string` 22, `sffi/concurrent` 22,
+   `concurrent_wrappers_spec` 22, `core_array` 19, `metal_sffi` 13 and
+   smaller files (CAVEAT: skip `simple_core_packed_bytes_native.spl`'s 15 —
+   the deliberate raw-ABI production-owner probe whose spec pins
+   disassembly/line shapes; and 25+11 sit in seed-std alloc/synchronization
+   = Rust lane); 45 dual-decl with one untagged (batch-4 tag+wrap+notes
+   pattern); 21 dual-decl tagged (notes on both); ~40 in smaller multi-decl
+   classes. Batch 12 = the 93-symbol tail; batch 13 = the 45+21 dual-decl
+   classes.
