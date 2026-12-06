@@ -206,3 +206,17 @@ Open pure-Simple work carried forward:
    counts where 0 is valid — async-session family, raw copy/status ops,
    init/present/submit, creators, counts/identity hashes) — batch 11 needs
    a per-subfamily pass against the vulkan_graphics_runtime_*.rs twins.
+   Batch 11 (2026-12-07, #14974) did that pass and COMPLETED the
+   single-declaration contract-missing-only seam mined in batch 5 (368
+   symbols total across batches 5-11): 45 -> evidence_required, and
+   `rt_vulkan_async_session_receipt` -> evidence_claim_unverified (its own
+   NAME matches the inventory evidence regex — unavoidable, still out of
+   migration_required); `migration` 3928 -> 3882 expected. Subfamily
+   conventions verified per twin (init/present 1-success, checksums/export
+   fds negative-failed, async value-getters 0-invalid-OR-genuinely-zero,
+   bytes empty-failed, everything else 0-failed per the set_error idiom).
+   Remaining in the scoped set: 199 `migration_required` rows in OTHER
+   classes (multi-declaration symbols, untagged decls needing tag+wrap) and
+   65 `source_signature_variants` rows (the batch-3 non-surgical classes);
+   beyond the scoped set, the wider backlog needs fresh/widened scoped
+   inventories.
