@@ -1,0 +1,305 @@
+# @cover src/compiler/00.common/data/data_schema_contracts.spl 85%
+# @cover src/compiler/00.common/data/data_schema_resolver.spl 85%
+# @cover src/compiler/00.common/data/data_schema_resolver_v2.spl 80%
+# @cover src/compiler/00.common/data/data_schema_resolver_v3.spl 80%
+# @req REQ-001 REQ-013
+"""
+## Purpose and audience
+Unit specification for canonical node-attribute schema normalization, duplicate
+and conflict detection, authority enforcement, policy precedence, and SPL/SDN
+descriptor equality across the shared data schema resolvers (V1, V2, V3).
+Category: Structural Contracts / Compiler Data Schema.
+## Operator workflow
+SIMPLE_LIB=src bin/simple test test/01_unit/common/structural/node_attribute_schema_spec.spl --mode=interpreter
+## Compatibility and limitations
+Exercises the pure-Simple schema contracts and resolvers directly over constructed
+SPL declarations and parsed SDN documents. Does not run lowering or native codegen.
+## Verification guidance and troubleshooting
+A failure in digest equality means SPL and SDN descriptors diverged or declaration
+order leaked into canonical output. A failure in conflict scenarios means an
+authority, type, requiredness, default, or pin conflict was silently merged.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/sys_test/node_attributes.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_attributes.md
+# @manual_section: node-attribute-schema-unit
+
+use std.spec.*
+use compiler.common.data.data_schema_contracts.*
+use compiler.common.data.data_schema_contracts_v2.*
+use compiler.common.data.data_schema_contracts_v3.*
+use compiler.common.data.data_schema_resolver.*
+use compiler.common.data.data_schema_resolver_v2.*
+use compiler.common.data.data_schema_resolver_v3.*
+use compiler.common.data.data_semantic_type_identity_v1.*
+
+fn schema_spl_at(line: i64, owner: text = "compiler.ast") -> DataDeclProvenanceV1:
+    data_decl_provenance_v1(DataDeclOriginV1.Spl, "src/compiler/10.frontend/ast_nodes.spl", line, owner)
+
+fn schema_sdn_at(line: i64, owner: text = "compiler.ast") -> DataDeclProvenanceV1:
+    data_decl_provenance_v1(DataDeclOriginV1.Sdn, "config/data_policy/binary_expr.sdn", line, owner)
+
+fn schema_attr(view: text, name: text, type_path: text, args: [text],
+               req: DataRequirednessV1, default_val: text,
+               prov: DataDeclProvenanceV1) -> DataAttrDeclV1:
+    data_attr_decl_v1("compiler.ast", view, name, data_type_ref_v1(type_path, args), req, default_val, prov)
+
+fn schema_authority() -> DataSchemaAuthorityV1:
+    data_schema_authority_v1("compiler.ast", ["compiler.ast"])
+
+fn schema_sdn_doc() -> text:
+    "data_policy:\n" +
+    "    schema: \"simple.data-policy/v1\"\n" +
+    "    declarations:\n" +
+    "        binary_expr:\n" +
+    "            tree: \"compiler.ast\"\n" +
+    "            view: \"compiler.ast.BinaryExpr\"\n" +
+    "            attributes:\n" +
+    "                span:\n" +
+    "                    type: \"compiler.SourceSpan\"\n" +
+    "                    required: true\n" +
+    "                inferred:\n" +
+    "                    type: \"Option\"\n" +
+    "                    args: [\"compiler.TypeId\"]\n" +
+    "                arity:\n" +
+    "                    type: \"i64\"\n" +
+    "                    default: 2\n"
+
+fn schema_spl_decls() -> [DataAttrDeclV1]:
+    [
+        schema_attr("compiler.ast.BinaryExpr", "arity", "i64", [], DataRequirednessV1.Defaulted, "2", schema_spl_at(12)),
+        schema_attr("compiler.ast.BinaryExpr", "inferred", "Option", ["compiler.TypeId"], DataRequirednessV1.Optional, "", schema_spl_at(10)),
+        schema_attr("compiler.ast.BinaryExpr", "span", "compiler.SourceSpan", [], DataRequirednessV1.Required, "", schema_spl_at(8))
+    ]
+
+fn schema_first_diag(res: Result<DataSchemaSurfaceV1, [DataSchemaDiagnosticV1]>) -> DataSchemaDiagnosticV1:
+    match res:
+        case Ok(_): data_schema_diagnostic_v1(DataSchemaErrorKindV1.InvalidDeclaration, "unexpected-ok", schema_spl_at(0), schema_spl_at(0), "")
+        case Err(diags): diags[0]
+
+fn schema_v2_stored(effects: [text], deps: [text]) -> DataPropertyContractV2:
+    DataPropertyContractV2(
+        kind: DataPropertyKindV2.Stored,
+        visibility: DataVisibilityV2.Public,
+        visibility_owner: "",
+        writable: true,
+        mutation_owner: "compiler.ast",
+        getter: "",
+        setter: "",
+        forward_attr: "",
+        phase: "core",
+        read_effects: effects,
+        write_effects: [],
+        dependencies: deps
+    )
+
+describe "Node attribute schema normalization and SPL/SDN descriptor equality":
+    it "normalizes equivalent SPL and SDN declarations to equal digests and canonical ordinals":
+        # @req REQ-001
+        step("Resolve SPL declarations in reverse order and parse equivalent SDN declarations")
+        val spl_surface = data_schema_resolve_v1(schema_authority(), schema_spl_decls(), []).unwrap()
+        val sdn_decls = data_schema_decls_from_sdn_v1(schema_sdn_doc(), "config/data_policy/binary_expr.sdn", "compiler.ast").unwrap()
+        val sdn_surface = data_schema_resolve_v1(schema_authority(), sdn_decls, []).unwrap()
+
+        var merged_decls = schema_spl_decls()
+        for d in sdn_decls:
+            merged_decls.push(d)
+        val merged_surface = data_schema_resolve_v1(schema_authority(), merged_decls, []).unwrap()
+
+        step("Verify canonical name sort order, generic normalization, dual provenances, and digest equality")
+        expect(spl_surface.attrs.len()).to_equal(3)
+        expect(sdn_surface.attrs.len()).to_equal(3)
+        expect(merged_surface.attrs.len()).to_equal(3)
+        expect(spl_surface.schema_digest.len()).to_equal(64)
+        expect(sdn_surface.schema_digest).to_equal(spl_surface.schema_digest)
+        expect(merged_surface.schema_digest).to_equal(spl_surface.schema_digest)
+
+        expect(merged_surface.attrs[0].name).to_equal("arity")
+        expect(merged_surface.attrs[0].id.ordinal).to_equal(1)
+        expect(merged_surface.attrs[0].default_value).to_equal("2")
+        expect(merged_surface.attrs[1].name).to_equal("inferred")
+        expect(merged_surface.attrs[1].id.ordinal).to_equal(2)
+        expect(merged_surface.attrs[1].type_canonical).to_equal("Option<compiler.TypeId>")
+        expect(merged_surface.attrs[2].name).to_equal("span")
+        expect(merged_surface.attrs[2].id.ordinal).to_equal(3)
+        expect(merged_surface.attrs[0].provenances.len()).to_equal(2)
+        expect(data_decl_origin_code_v1(merged_surface.attrs[0].provenances[0].origin)).to_equal(1)
+        expect(data_decl_origin_code_v1(merged_surface.attrs[0].provenances[1].origin)).to_equal(2)
+
+    it "normalizes type aliases and rejects cyclic or multi-target alias tables":
+        # @req REQ-001
+        step("Resolve an aliased SPL type against its canonical SDN target")
+        val aliases = [data_type_alias_v1("SpanAlias", "compiler.SourceSpan")]
+        val aliased_spl = [
+            schema_attr("compiler.ast.BinaryExpr", "span", "SpanAlias", [], DataRequirednessV1.Required, "", schema_spl_at(4))
+        ]
+        val canonical_sdn = [
+            schema_attr("compiler.ast.BinaryExpr", "span", "compiler.SourceSpan", [], DataRequirednessV1.Required, "", schema_sdn_at(9))
+        ]
+        val s_alias = data_schema_resolve_v1(schema_authority(), aliased_spl, aliases).unwrap()
+        val s_canon = data_schema_resolve_v1(schema_authority(), canonical_sdn, []).unwrap()
+        expect(s_alias.attrs[0].type_canonical).to_equal("compiler.SourceSpan")
+        expect(s_alias.schema_digest).to_equal(s_canon.schema_digest)
+
+        val cycle_err = data_alias_table_check_v1([
+            data_type_alias_v1("A", "B"),
+            data_type_alias_v1("B", "A")
+        ])
+        expect(cycle_err.is_err()).to_equal(true)
+        val multi_err = data_alias_table_check_v1([
+            data_type_alias_v1("A", "X"),
+            data_type_alias_v1("A", "Y")
+        ])
+        expect(multi_err.is_err()).to_equal(true)
+
+    it "normalizes V2 property effects/dependencies and V3 bound semantic type identities":
+        # @req REQ-001
+        step("Resolve two V2 declarations with reordered read_effects and dependencies")
+        val view_decl = [DataViewDeclV2(tree: "compiler.ast", name: "compiler.ast.BinaryExpr", provenance: schema_spl_at(1))]
+        val stored_prop = schema_v2_stored([], [])
+        val left_decl = DataAttrDeclV2(
+            base: schema_attr("compiler.ast.BinaryExpr", "left", "i64", [], DataRequirednessV1.Required, "", schema_spl_at(3)),
+            property: stored_prop
+        )
+        val right_decl = DataAttrDeclV2(
+            base: schema_attr("compiler.ast.BinaryExpr", "right", "i64", [], DataRequirednessV1.Required, "", schema_spl_at(4)),
+            property: stored_prop
+        )
+        val comp_a = DataPropertyContractV2(
+            kind: DataPropertyKindV2.Computed,
+            visibility: DataVisibilityV2.Public,
+            visibility_owner: "",
+            writable: false,
+            mutation_owner: "",
+            getter: "compiler.ast.eval_op",
+            setter: "",
+            forward_attr: "",
+            phase: "core",
+            read_effects: ["io.trace", "io.clock"],
+            write_effects: [],
+            dependencies: ["left", "right"]
+        )
+        val comp_b = DataPropertyContractV2(
+            kind: DataPropertyKindV2.Computed,
+            visibility: DataVisibilityV2.Public,
+            visibility_owner: "",
+            writable: false,
+            mutation_owner: "",
+            getter: "compiler.ast.eval_op",
+            setter: "",
+            forward_attr: "",
+            phase: "core",
+            read_effects: ["io.clock", "io.trace"],
+            write_effects: [],
+            dependencies: ["right", "left"]
+        )
+        val op_base = schema_attr("compiler.ast.BinaryExpr", "op", "i64", [], DataRequirednessV1.Required, "", schema_spl_at(5))
+        val v2_a = data_schema_resolve_v2(schema_authority(), view_decl,
+            [left_decl, right_decl, DataAttrDeclV2(base: op_base, property: comp_a)], []).unwrap()
+        val v2_b = data_schema_resolve_v2(schema_authority(), view_decl,
+            [left_decl, right_decl, DataAttrDeclV2(base: op_base, property: comp_b)], []).unwrap()
+        expect(v2_a.schema_digest).to_equal(v2_b.schema_digest)
+
+        val prop_a = stored_prop
+
+        step("Verify V3 semantic type identity distinguishes qualifiers and rejects forged descriptors")
+        val int_u64 = data_semantic_type_node_v1("int", ["64", "unsigned"], [])
+        val mut_ref = data_semantic_type_identity_v1(data_semantic_type_node_v1("ref", ["mutable"], [int_u64])).unwrap()
+        val imm_ref = data_semantic_type_identity_v1(data_semantic_type_node_v1("ref", ["immutable"], [int_u64])).unwrap()
+        expect(data_semantic_type_identity_equal_v1(mut_ref, imm_ref)).to_equal(false)
+
+        val v3_d1 = DataAttrDeclV3(tree: "compiler.ast", view: "compiler.ast.BinaryExpr", name: "slot",
+            type_identity: mut_ref, requiredness: DataRequirednessV1.Required, default_value: "",
+            provenance: schema_spl_at(6), property: prop_a)
+        val v3_d2 = DataAttrDeclV3(tree: "compiler.ast", view: "compiler.ast.BinaryExpr", name: "slot",
+            type_identity: imm_ref, requiredness: DataRequirednessV1.Required, default_value: "",
+            provenance: schema_sdn_at(14), property: prop_a)
+        val v3_conflict = data_schema_resolve_v3(schema_authority(), view_decl, [v3_d1, v3_d2])
+        expect(v3_conflict.is_err()).to_equal(true)
+        expect(v3_conflict.unwrap_err()[0].kind == DataSchemaErrorKindV1.TypeConflict).to_equal(true)
+
+describe "Node attribute duplicate, conflict, and authority detection":
+    it "rejects conflicting types, requiredness, and defaults while naming both origins":
+        # @req REQ-001
+        step("Trigger TypeConflict, RequirednessConflict, and DefaultConflict across SPL and SDN")
+        val type_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "left", "compiler.ExprId", [], DataRequirednessV1.Required, "", schema_spl_at(3)),
+            schema_attr("compiler.ast.BinaryExpr", "left", "compiler.NodeId", [], DataRequirednessV1.Required, "", schema_sdn_at(17))
+        ], []))
+        expect(type_diag.kind == DataSchemaErrorKindV1.TypeConflict).to_equal(true)
+        expect(type_diag.message).to_contain("ast_nodes.spl:3")
+        expect(type_diag.message).to_contain("binary_expr.sdn:17")
+
+        val req_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "note", "text", [], DataRequirednessV1.Required, "", schema_spl_at(4)),
+            schema_attr("compiler.ast.BinaryExpr", "note", "text", [], DataRequirednessV1.Optional, "", schema_sdn_at(19))
+        ], []))
+        expect(req_diag.kind == DataSchemaErrorKindV1.RequirednessConflict).to_equal(true)
+
+        val def_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "flags", "i64", [], DataRequirednessV1.Defaulted, "0", schema_spl_at(5)),
+            schema_attr("compiler.ast.BinaryExpr", "flags", "i64", [], DataRequirednessV1.Defaulted, "1", schema_sdn_at(21))
+        ], []))
+        expect(def_diag.kind == DataSchemaErrorKindV1.DefaultConflict).to_equal(true)
+
+    it "refuses unauthorized owner injection, malformed shapes, and duplicate SDN declarations":
+        # @req REQ-001
+        step("Attempt injection by an unauthorized owner and malformed SDN inputs")
+        val unauth_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "secret", "i64", [], DataRequirednessV1.Required, "", schema_sdn_at(4, "third_party.plugin"))
+        ], []))
+        expect(unauth_diag.kind == DataSchemaErrorKindV1.UnauthorizedInjection).to_equal(true)
+        expect(unauth_diag.message).to_contain("third_party.plugin")
+
+        val nested_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "bad", "Option<i64>", [], DataRequirednessV1.Optional, "", schema_spl_at(9))
+        ], []))
+        expect(nested_diag.kind == DataSchemaErrorKindV1.InvalidDeclaration).to_equal(true)
+
+        val bad_def_diag = schema_first_diag(data_schema_resolve_v1(schema_authority(), [
+            schema_attr("compiler.ast.BinaryExpr", "bad_def", "i64", [], DataRequirednessV1.Required, "99", schema_spl_at(10))
+        ], []))
+        expect(bad_def_diag.kind == DataSchemaErrorKindV1.InvalidDeclaration).to_equal(true)
+
+        val dup_sdn =
+            "data_policy:\n" +
+            "    declarations:\n" +
+            "        a:\n" +
+            "            tree: \"compiler.ast\"\n" +
+            "            view: \"compiler.ast.BinaryExpr\"\n" +
+            "            attributes:\n" +
+            "                op:\n" +
+            "                    type: \"i64\"\n" +
+            "                op:\n" +
+            "                    type: \"i64\"\n"
+        val dup_res = data_schema_decls_from_sdn_v1(dup_sdn, "config/dup.sdn", "compiler.ast")
+        expect(dup_res.is_err()).to_equal(true)
+        expect(dup_res.unwrap_err()[0].kind == DataSchemaErrorKindV1.InvalidDeclaration).to_equal(true)
+
+    it "enforces policy precedence and rejects pin conflicts or ambiguous equal-specificity hints":
+        # @req REQ-001
+        step("Evaluate exact site pin vs module hint, contradicting pins, and ambiguous hints")
+        val module_hint = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast",
+            DataRuleSpecificityV1.Module, DataRuleStrengthV1.Hint, "column", true, schema_spl_at(2))
+        val site_pin = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.op",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "sparse_hash", false, schema_sdn_at(30))
+        val won = data_attr_storage_resolve_v1("compiler.ast", "compiler.ast.BinaryExpr", "op", [module_hint, site_pin], "direct").unwrap()
+        expect(won.choice).to_equal("sparse_hash")
+        expect(won.from_default).to_equal(false)
+
+        val source_pin = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.op",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Pin, "column", false, schema_spl_at(12))
+        val rival_build_pin = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast",
+            DataRuleSpecificityV1.Module, DataRuleStrengthV1.Pin, "direct", false, schema_sdn_at(35))
+        val pin_conflict = data_attr_storage_resolve_v1("compiler.ast", "compiler.ast.BinaryExpr", "op", [source_pin, rival_build_pin], "direct")
+        expect(pin_conflict.is_err()).to_equal(true)
+        expect(pin_conflict.unwrap_err().kind == DataSchemaErrorKindV1.PinConflict).to_equal(true)
+
+        val hint_a = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.op",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Hint, "column", false, schema_sdn_at(40))
+        val hint_b = data_policy_rule_v1(DataPolicyKindV1.Layout, "compiler.ast.BinaryExpr.op",
+            DataRuleSpecificityV1.ExactSite, DataRuleStrengthV1.Hint, "sparse_hash", false, schema_sdn_at(41))
+        val ambig = data_attr_storage_resolve_v1("compiler.ast", "compiler.ast.BinaryExpr", "op", [hint_a, hint_b], "direct")
+        expect(ambig.is_err()).to_equal(true)
+        expect(ambig.unwrap_err().kind == DataSchemaErrorKindV1.AmbiguousRule).to_equal(true)
