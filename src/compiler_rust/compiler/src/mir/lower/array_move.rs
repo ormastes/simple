@@ -88,17 +88,6 @@ pub(crate) struct ArrayMoveSites {
     pub captured_locals: HashSet<usize>,
 }
 
-/// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
-/// not shared with any other slot or literal table.
-///
-/// DEPENDENCY: the `Binary Add` arm assumes string `+` ALWAYS allocates a
-/// new string, also for an empty operand (`name + ""`, `"" + name`). A local
-/// or an object field initialised from such an expression is dropped as
-/// its only holder (S1 string release; todo 611 owned string fields). A
-/// runtime fast path that returns an operand unchanged would turn those
-/// drops into frees of a string someone else holds. Pinned by
-/// jit_heap_field_object_release_spec.spl ("a field built by an empty
-/// concatenation of a kept string").
 /// The callee of a plain call `name(..)` to a global function: the shape a
 /// fresh-array result (`BorrowSummary::returns_fresh`) is admitted in.
 pub(super) fn fresh_array_call_name(e: &HirExpr) -> Option<&str> {
@@ -111,6 +100,17 @@ pub(super) fn fresh_array_call_name(e: &HirExpr) -> Option<&str> {
     }
 }
 
+/// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
+/// not shared with any other slot or literal table.
+///
+/// DEPENDENCY: the `Binary Add` arm assumes string `+` ALWAYS allocates a
+/// new string, also for an empty operand (`name + ""`, `"" + name`). A local
+/// or an object field initialised from such an expression is dropped as
+/// its only holder (S1 string release; todo 611 owned string fields). A
+/// runtime fast path that returns an operand unchanged would turn those
+/// drops into frees of a string someone else holds. Pinned by
+/// jit_heap_field_object_release_spec.spl ("a field built by an empty
+/// concatenation of a kept string").
 pub(super) fn is_fresh_string_expr(e: &HirExpr) -> bool {
     match &e.kind {
         HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } => {
@@ -2482,7 +2482,7 @@ impl ReleaseScan<'_, '_> {
             // `x = f(..)` where every definition of `f` returns a fresh
             // array of the slot's element type (`BorrowSummary::returns_fresh`).
             // Lowering confirms the stored register is that plain call's
-            // result (`MirLowerer::fresh_array_overwrite_value`).
+            // result (the `Assign` arm, `value_plain_call`).
             _ => same_elem && fresh_array_call_name(value).is_some_and(|name| self.a.borrow.and_then(|b| b.returns_fresh(name)) == Some(elem)),
         };
         self.object_mode() && fresh && self.typed_as_local(target, idx)

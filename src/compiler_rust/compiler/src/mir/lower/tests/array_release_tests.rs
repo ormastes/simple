@@ -381,6 +381,20 @@ fn releases_var_pushed_at_the_tail_of_a_void_function() {
     }
 }
 
+/// Review of todo 878 group A: a packed `[u64]` local walked by `for` is
+/// claimed by at most one release mechanism (the packed `Let` paths return
+/// before the returned-struct pass can mark the slot), and an arity
+/// overload of a fresh callee (`$dupN`) is confirmed at the overwrite
+/// instead of failing the lowering.
+#[test]
+fn group_a_packed_for_and_overloaded_fresh_call() {
+    let packed = "fn f() -> i64:\n    val a: [u64] = [1, 2]\n    var s = 0\n    for v in a:\n        s = s + (v as i64)\n    s\n";
+    assert!(frees_in(&lower(packed, true), "f") <= 1, "{packed}");
+    let overloaded = "fn mk(n: i64) -> [i64]:\n    [n]\n\nfn mk(n: i64, m: i64) -> [i64]:\n    [n, m]\n\nfn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n, n)\n    a.len()\n";
+    let frees = frees_in(&lower(overloaded, true), "f");
+    assert!(frees == 0 || frees == 2, "{overloaded}: {frees}");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
