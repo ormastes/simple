@@ -15,11 +15,14 @@ Verifies that:
 """
 
 use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{env_get, env_set, env_remove_process}
 use compiler.driver.cache.native_build_environment_identity.{
     native_build_environment_snapshot_fingerprint_v1,
-    native_build_module_environment_snapshot_fingerprint_v1
+    native_build_module_environment_snapshot_fingerprint_v1,
+    native_build_post_mir_environment_pair_from_snapshot_v2
 }
+use compiler.driver.driver_build.native_entry_closure_receipt.{NativePostMirReuseAuthorityV2}
 use compiler.driver.driver_hir_cache.{hir_cache_key, hir_cache_header}
 
 val TEST_SRC: text = "test/fixtures/compiler/hir_cache_source_identity/left.spl"
@@ -244,3 +247,41 @@ describe "SCV acquisition environment remains authoritative in the existing v1 c
             expect(prime_module.digest.len()).to_equal(64)
             expect(prime_full.digest == fresh_full.digest).to_equal(false)
             expect(prime_module.digest == fresh_module.digest).to_equal(false)
+
+
+describe "post-MIR v2 separates only authenticated acquisition fields":
+    it "keeps leaf semantic environment across a rotated matched request while retaining distinct transport":
+        step("construct two distinct admitted acquisition projections with identical semantic route")
+        val a = NativePostMirReuseAuthorityV2("/snapshot/a", "revision-a", "commit-a", "tree-a", sha256_text("inv-a"), sha256_text("source-a"), "1", sha256_text("route-stable"))
+        val b = NativePostMirReuseAuthorityV2("/snapshot/b", "revision-b", "commit-b", "tree-b", sha256_text("inv-b"), sha256_text("source-b"), "2", sha256_text("route-stable"))
+        val first: [(text, text)] = [("PATH", "/usr/bin"), ("SIMPLE_SCV_SNAPSHOT_ROOT", a.snapshot_root),
+            ("SIMPLE_SCV_REVISION_ID", a.revision), ("SIMPLE_SCV_TREE_ID", a.tree),
+            ("SIMPLE_SCV_INVENTORY_DIGEST", a.inventory_digest), ("SIMPLE_SCV_COMMIT_ID", a.commit),
+            ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", a.source_inventory_digest),
+            ("SIMPLE_SCV_INVENTORY_GENERATION", a.generation), ("SIMPLE_CPU_FEATURES", "baseline")]
+        val fresh: [(text, text)] = [("PATH", "/usr/bin"), ("SIMPLE_SCV_SNAPSHOT_ROOT", b.snapshot_root),
+            ("SIMPLE_SCV_REVISION_ID", b.revision), ("SIMPLE_SCV_TREE_ID", b.tree),
+            ("SIMPLE_SCV_INVENTORY_DIGEST", b.inventory_digest), ("SIMPLE_SCV_COMMIT_ID", b.commit),
+            ("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", b.source_inventory_digest),
+            ("SIMPLE_SCV_INVENTORY_GENERATION", b.generation), ("SIMPLE_CPU_FEATURES", "baseline")]
+        val one = native_build_post_mir_environment_pair_from_snapshot_v2(first, a).unwrap()
+        val two = native_build_post_mir_environment_pair_from_snapshot_v2(fresh, b).unwrap()
+        step("full v1 transport remains exact and only final semantic identity matches")
+        expect(one.0).to_equal(native_build_module_environment_snapshot_fingerprint_v1(first).digest)
+        expect(two.0).to_equal(native_build_module_environment_snapshot_fingerprint_v1(fresh).digest)
+        expect(one.0 == two.0).to_equal(false)
+        expect(one.1).to_equal(two.1)
+        expect(one.1 == one.0).to_equal(false)
+        step("changed semantic switches, resolver policy or unrecognized acquisition aliases remain distinct")
+        val changed: [(text, text)] = [("SIMPLE_HIR_CFG_SELECT", "1"),
+            ("SIMPLE_RUNTIME_ABI_DIGEST", "different"), ("SIMPLE_NATIVE_BUILD_DEBUG_INFO", "1"),
+            ("SIMPLE_SCV_REVISION", "alias-not-removed"), ("SIMPLE_SCV_TREE_DIGEST", "alias-not-removed")]
+        for row in changed:
+            val result = native_build_post_mir_environment_pair_from_snapshot_v2(fresh + [row], b).unwrap()
+            expect(result.1 == two.1).to_equal(false)
+        val policy = NativePostMirReuseAuthorityV2(..b, semantic_route_digest: sha256_text("different-policy"))
+        expect(native_build_post_mir_environment_pair_from_snapshot_v2(fresh, policy).unwrap().1 == two.1).to_equal(false)
+        step("refuse missing, duplicate or mismatched live acquisition rather than ignoring it")
+        expect(native_build_post_mir_environment_pair_from_snapshot_v2(fresh, a).is_err()).to_equal(true)
+        expect(native_build_post_mir_environment_pair_from_snapshot_v2([], b).is_err()).to_equal(true)
+        expect(native_build_post_mir_environment_pair_from_snapshot_v2(fresh + [("SIMPLE_SCV_REVISION_ID", b.revision)], b).is_err()).to_equal(true)

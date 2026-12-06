@@ -2302,6 +2302,65 @@ Exact supplemental source and serialized reference results:
 `C:/dev/wt-perf/baseline-stage2-runtime-source-result-47627857821/`,
 `C:/dev/wt-perf/baseline-stage2-reference-build-result-47627857821/`.
 
+#### 19.4.4 Experimental final plain-leaf action v2 (source implementation)
+
+`SIMPLE_NATIVE_POST_MIR_REUSE_V2=1` explicitly selects the initial **same-project
+plain leaf** experiment. It requires the authenticated preclosed selection
+owner and the release/no-debug Linux x64 built-in LLVM native executable route.
+It does not change ordinary builds, the v1 prelower cache or whole-request
+acquisition/admission. The dedicated `post-mir-v2` cache lease namespace and
+`post-mir-leaf-v2` options domain do not import or upgrade v1 rows.
+
+The existing compact source-owner proof now carries a separate sealed
+projection of the canonical entry-closure binding. The final native owner checks
+that projection and verifies the exact current SCV root/revision/tree/inventory
+fields against a single validated live environment snapshot. The full existing
+module-environment v1 digest remains available for transport; only those matched
+acquisition fields are removed from the semantic projection. Optional commit,
+source-inventory and generation fields must agree if present; unrecognized
+aliases, compiler/provider/target/ABI/options, exact logical selectors,
+policy/producer and storage identity remain bound. Missing mandatory fields or
+mismatched authority refuse explicit v2 rather than relaxing the key.
+
+The semantic options apply only to a complete emitted-MIR leaf with current
+source hash agreement, no dependency/resolution/external-layout facts, no
+statics/types/attribute or enum metadata/XRay, and a **present authoritative
+empty initializer plan** for the same module (zero steps and emitted symbol).
+Unavailable initializer evidence is not empty. Captured macro/aspect effects,
+retained or live HIR advice, ambient logging/assignment weaving, coverage or
+noncanonical aspect options/extensions block the leaf. Unsupported modules
+continue to use the full v1 configuration in the isolated namespace; debug,
+bootstrap, worker/prelower, grouped, phase2 compatibility, unsupported output and
+provider routes refuse the explicit mode rather than mixing authority. No
+broader dependent-module/cross-project reuse claim follows.
+
+The exact native component compiled with rejected `ef38c164` and linked
+against the 53 genuine retained C runtime objects passed 30 control groups
+(build/link/run zero), with the actual generated global initializer running.
+The two synthetic exact acquisition cases matched independent SHA-256 oracles:
+full transport `3ec9b4b5a08cea241e20b8cc2e9e076f8968ada818ec05f64a4e09a0f13fd738`
+versus `5e2f5208d808e0947040de6e8e34cfdfe9b63e916c51a3a8ad8d2ae3c1f760e2`,
+semantic `b3c2b1ad28ce5cf7661e48420bdaeeb801f5340e715b4b1626eaddc71bd6dfd2`
+unchanged. Changed semantic switches, missing/mismatched/duplicate acquisition,
+invalid binding/owner frames, unknown options and blocked emitted features,
+initializer and ambient aspect controls pass. Earlier manual component calls
+omitted actual global initialization (all field lists were empty); the retained
+same-object link-only correction uses the genuine generated initializer,
+not fabricated globals. Final changed-source native component evidence:
+`C:/dev/wt-perf/post-mir-leaf-v2-controls-20261206-r3/`. This is not a current
+compiler or integrated cache-hit result.
+
+The existing `warm_library_companion.py --post-mir-leaf-v2 --backend llvm`
+and modern `cold_app_warm_library_spec.spl` explicitly request the experimental
+lane from an admitted source-matched compiler. Same-project prime/app edit/
+library edit must run exact output, see actual eligible greeting and accepted
+hit digest, and prove exactly one unchanged prime object path/hash/inode/mtime
+on the fresh edit; the changed library must miss. Keep the existing parser
+warm-library lane separate. Seven structural receipt controls passed without
+compiler execution. The integrated actual leaf hit and <=500 ms clean build
+qualification remain **pending** the next rebuilt producer; do not infer either
+from the component results or enable the mode by default.
+
 ### 19.5 Recorded portable native build reference (2026-12-05)
 
 Historical Linux x86-64 WSL reference only, separate from the current

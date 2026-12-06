@@ -1,6 +1,8 @@
 # Versioned per-module native object cache witness.
 
 use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerPlanV1}
+use common.plugin.aspect_params.{AspectParamsV1}
 use compiler.driver.cache.action_key.{
     ActionDep, ResolutionProbe, action_key_sort_texts,
     canon_field, canon_nat, canon_seq, canon_str,
@@ -39,6 +41,63 @@ struct NativeModuleConfigFactV1:
     # pre-H2 object) can never match a tagged expected witness, which is the
     # required fail-closed rule: unknown emitter = foreign.
     emitter_scheme: text
+
+# v2 is an explicitly isolated semantic namespace for complete plain leaves.
+# The actual emitted-MIR/fact owner derives blockers; this chooser is not an
+# admission authority and never changes the v1 transport config.
+enum NativePostMirLeafBlockerV2:
+    Dependency
+    Resolution
+    ExternalLayout
+    Static
+    Type
+    Initializer
+    Attribute
+    EnumMetadata
+    XRay
+    Macro
+    Aspect
+
+# None means unavailable evidence, not an empty initializer. The lowering
+# owner explicitly publishes Some(empty steps, empty emitted symbol) on an
+# ordinary module with no runtime initialization.
+fn native_module_post_mir_initializer_blockers_v2(module_name: text,
+        plan: MirInitializerPlanV1?) -> [NativePostMirLeafBlockerV2]:
+    if plan.is_none(): return [NativePostMirLeafBlockerV2.Initializer]
+    val emitted = plan.unwrap()
+    if emitted.module_identity != module_name or emitted.ordered_steps.len() != 0 or
+            emitted.emitted_init_symbol != "":
+        return [NativePostMirLeafBlockerV2.Initializer]
+    []
+
+# Only the canonical uninstructed aspect profile is a plain-leaf condition.
+# Ambient logging can weave even with no declared advice; coverage and
+# extension payloads are not proven leaf-local. Keep unknown policies on v1.
+fn native_module_post_mir_aspect_option_blockers_v2(params: AspectParamsV1) -> [NativePostMirLeafBlockerV2]:
+    val baseline = AspectParamsV1.defaults()
+    if params.log_calls or params.log_assignments or params.mcdc_mode != baseline.mcdc_mode or
+            params.mcdc_manifest_sha256 != baseline.mcdc_manifest_sha256 or
+            params.compile_log_level != baseline.compile_log_level or
+            params.runtime_log_level != baseline.runtime_log_level or
+            params.hdr.schema_name != baseline.hdr.schema_name or params.hdr.schema_major != baseline.hdr.schema_major or
+            params.hdr.schema_minor != baseline.hdr.schema_minor or params.hdr.present != baseline.hdr.present or
+            params.ext.len() != baseline.ext.len():
+        return [NativePostMirLeafBlockerV2.Aspect]
+    for index in 0..params.ext.len():
+        val actual = params.ext[index]
+        val expected = baseline.ext[index]
+        if actual.ext_name != expected.ext_name or actual.ext_major != expected.ext_major or
+                actual.payload_schema_hash != expected.payload_schema_hash or actual.payload.len() != expected.payload.len():
+            return [NativePostMirLeafBlockerV2.Aspect]
+        for byte_index in 0..actual.payload.len():
+            if actual.payload[byte_index] != expected.payload[byte_index]:
+                return [NativePostMirLeafBlockerV2.Aspect]
+    []
+
+fn native_module_post_mir_leaf_config_v2(transport: NativeModuleConfigFactV1,
+        semantic_options: text, blockers: [NativePostMirLeafBlockerV2]) -> NativeModuleConfigFactV1:
+    if not semantic_options.starts_with("post-mir-leaf-v2|") or blockers.len() != 0: return transport
+    NativeModuleConfigFactV1(..transport, options_identity: semantic_options)
 
 struct NativeModuleCacheWitnessV1:
     schema_version: i64
@@ -190,3 +249,8 @@ export NativeModuleResolutionFactV1, NativeModuleLayoutFactV1
 export NativeModuleConfigFactV1
 export NativeModuleCacheWitnessV1, native_module_cache_witness_invalid_v1
 export native_module_cache_witness_v1
+
+export NativePostMirLeafBlockerV2
+export native_module_post_mir_leaf_config_v2
+export native_module_post_mir_initializer_blockers_v2
+export native_module_post_mir_aspect_option_blockers_v2
