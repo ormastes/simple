@@ -12,6 +12,7 @@
 # (feed qualified names) until this projector is wired to the parser's
 # resolved declaration facts.
 
+use std.common.crypto.sha256.{sha256_text}
 use compiler.common.cache_contract.generic_tldr_view_v1.{GenericParamV1,
     GenericTemplateFieldV1, GenericTemplateEntryV1, GenericBoundV1,
     GENERIC_TLDR_VIEW_SCHEMA_V2, generic_template_entry_valid_v2, GENERIC_TLDR_VIEW_SCHEMA_V1, GENERIC_PARAM_KIND_TYPE, GENERIC_PARAM_KIND_CONST}
@@ -257,3 +258,623 @@ pub fn project_generic_template_v2(d: GenericDeclInputV1) -> Result<GenericTempl
 
 pub fn project_generic_template_v1(d: GenericDeclInputV1) -> Result<GenericTemplateEntryV1, text>:
     _project_generic_template(d)
+
+# ----------------------------------------------------------------------------
+# Source-level generic projection (B1-03)
+# ----------------------------------------------------------------------------
+
+fn _is_ws_byte(b: u8) -> bool:
+    b == 32u8 or b == 9u8 or b == 13u8 or b == 10u8
+
+fn _is_ident_start_byte(b: u8) -> bool:
+    (b >= 97u8 and b <= 122u8) or (b >= 65u8 and b <= 90u8) or b == 95u8 or b >= 128u8
+
+fn _is_ident_part_byte(b: u8) -> bool:
+    _is_ident_start_byte(b) or (b >= 48u8 and b <= 57u8)
+
+fn _trim_src(s: text) -> text:
+    val n = s.byte_len()
+    var lo = 0
+    while lo < n and _is_ws_byte(s.byte_at(lo)):
+        lo = lo + 1
+    var hi = n
+    while hi > lo and _is_ws_byte(s.byte_at(hi - 1)):
+        hi = hi - 1
+    s.substring(lo, hi)
+
+fn _frame_src(value: text) -> text:
+    "{value.byte_len()}:" + value
+
+fn _find_param_index(params: [text], name: text) -> i64:
+    var i = 0
+    while i < params.len():
+        if params[i] == name:
+            return i
+        i = i + 1
+    -1
+
+fn _advance_string_src(s: text, pos: i64) -> i64:
+    val n = s.byte_len()
+    val q = s.byte_at(pos)
+    if pos + 2 < n and s.byte_at(pos + 1) == q and s.byte_at(pos + 2) == q:
+        var i = pos + 3
+        while i + 2 < n:
+            if s.byte_at(i) == q and s.byte_at(i + 1) == q and s.byte_at(i + 2) == q:
+                return i + 3
+            i = i + 1
+        return n
+    var i = pos + 1
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 92u8:
+            i = i + 2
+            continue
+        if b == q:
+            return i + 1
+        i = i + 1
+    n
+
+fn _split_top_level_src(s: text, sep_byte: u8) -> [text]:
+    var out: [text] = []
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var start = 0
+    var i = 0
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(s, i)
+            continue
+        if b == 60u8: angle = angle + 1
+        elif b == 62u8 and angle > 0: angle = angle - 1
+        elif b == 40u8: paren = paren + 1
+        elif b == 41u8 and paren > 0: paren = paren - 1
+        elif b == 91u8: bracket = bracket + 1
+        elif b == 93u8 and bracket > 0: bracket = bracket - 1
+        elif angle == 0 and paren == 0 and bracket == 0 and b == sep_byte:
+            out = out.push(s.substring(start, i))
+            start = i + 1
+        i = i + 1
+    out = out.push(s.substring(start, n))
+    out
+
+fn _find_top_level_byte_src(s: text, start: i64, target: u8) -> i64:
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var i = start
+    val n = s.byte_len()
+    while i < n:
+        val b = s.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(s, i)
+            continue
+        if angle == 0 and paren == 0 and bracket == 0 and b == target:
+            return i
+        if b == 60u8: angle = angle + 1
+        elif b == 62u8 and angle > 0: angle = angle - 1
+        elif b == 40u8: paren = paren + 1
+        elif b == 41u8 and paren > 0: paren = paren - 1
+        elif b == 91u8: bracket = bracket + 1
+        elif b == 93u8 and bracket > 0: bracket = bracket - 1
+        i = i + 1
+    -1
+
+fn _strip_line_comment_src(line: text) -> text:
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val b = line.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(line, i)
+            continue
+        if b == 35u8:
+            return line.substring(0, i)
+        i = i + 1
+    line
+
+fn _tokenize_line_src(line: text) -> [text]:
+    var tokens: [text] = []
+    var i = 0
+    val n = line.byte_len()
+    while i < n:
+        val b = line.byte_at(i)
+        if _is_ws_byte(b):
+            i = i + 1
+            continue
+        if b == 35u8:
+            break
+        if b == 34u8 or b == 39u8:
+            val next_i = _advance_string_src(line, i)
+            tokens = tokens.push(line.substring(i, next_i))
+            i = next_i
+            continue
+        if _is_ident_part_byte(b):
+            var j = i + 1
+            while j < n and _is_ident_part_byte(line.byte_at(j)):
+                j = j + 1
+            tokens = tokens.push(line.substring(i, j))
+            i = j
+            continue
+        if i + 1 < n:
+            val two = line.substring(i, i + 2)
+            if two == "==" or two == "!=" or two == "<=" or two == ">=" or
+               two == "->" or two == "=>" or two == "+=" or two == "-=" or
+               two == "*=" or two == "/=" or two == "%=" or two == "??" or
+               two == "?." or two == ".." or two == "::" or two == "<<" or
+               two == ">>" or two == "**":
+                tokens = tokens.push(two)
+                i = i + 2
+                continue
+        tokens = tokens.push(line.substring(i, i + 1))
+        i = i + 1
+    tokens
+
+fn _normalize_bound_expr_v1(expr: text) -> text:
+    val tokens = _tokenize_line_src(expr)
+    if tokens.len() == 0:
+        return ""
+    var out = ""
+    var prev_ident = false
+    for tok in tokens:
+        val is_ident = _is_ident_part_byte(tok.byte_at(0))
+        if prev_ident and is_ident:
+            out = out + " " + tok
+        else:
+            out = out + tok
+        prev_ident = is_ident
+    out
+
+fn _bound_rank_src_v1(b: GenericBoundV1) -> text:
+    var digits = "{b.param_index}"
+    while digits.byte_len() < 9:
+        digits = "0" + digits
+    digits + ":" + b.bound_key
+
+fn _sort_dedup_bounds_v1(bounds: [GenericBoundV1]) -> [GenericBoundV1]:
+    var out: [GenericBoundV1] = []
+    for b in bounds:
+        val bb: GenericBoundV1 = b
+        val rank = _bound_rank_src_v1(bb)
+        var placed: [GenericBoundV1] = []
+        var inserted = false
+        var duplicate = false
+        for o in out:
+            val oo: GenericBoundV1 = o
+            val orank = _bound_rank_src_v1(oo)
+            if orank == rank:
+                duplicate = true
+            if not inserted and not duplicate and rank < orank:
+                placed = placed.push(bb)
+                inserted = true
+            placed = placed.push(oo)
+        if duplicate:
+            continue
+        if not inserted:
+            placed = placed.push(bb)
+        out = placed
+    out
+
+fn _append_param_bounds(bounds: [GenericBoundV1], param_index: i64, rhs_raw: text) -> [GenericBoundV1]:
+    var rhs = rhs_raw
+    val eq_pos = _find_top_level_byte_src(rhs, 0, 61u8)
+    if eq_pos >= 0:
+        rhs = rhs.substring(0, eq_pos)
+    var out = bounds
+    val parts = _split_top_level_src(rhs, 43u8)
+    for part in parts:
+        val norm = _normalize_bound_expr_v1(part)
+        if norm != "":
+            out = out.push(GenericBoundV1(param_index: param_index, bound_key: "trait:" + norm))
+    out
+
+fn _starts_with_const_kw(s: text) -> bool:
+    if s.byte_len() < 6:
+        return false
+    s.substring(0, 5) == "const" and _is_ws_byte(s.byte_at(5))
+
+struct _GenericSpanV1:
+    ok: bool
+    open_idx: i64
+    close_idx: i64
+
+fn _find_inline_generic_span(sig_text: text) -> _GenericSpanV1:
+    val n = sig_text.byte_len()
+    var i = 0
+    while i < n:
+        val b = sig_text.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(sig_text, i)
+            continue
+        if b == 40u8 or b == 58u8:
+            return _GenericSpanV1(ok: false, open_idx: -1, close_idx: -1)
+        if b == 119u8 and i + 5 <= n and sig_text.substring(i, i + 5) == "where":
+            val prev_ok = i == 0 or not _is_ident_part_byte(sig_text.byte_at(i - 1))
+            val next_ok = i + 5 == n or _is_ws_byte(sig_text.byte_at(i + 5))
+            if prev_ok and next_ok:
+                return _GenericSpanV1(ok: false, open_idx: -1, close_idx: -1)
+        if b == 60u8:
+            var angle = 1
+            var paren = 0
+            var bracket = 0
+            var j = i + 1
+            while j < n:
+                val c = sig_text.byte_at(j)
+                if c == 34u8 or c == 39u8:
+                    j = _advance_string_src(sig_text, j)
+                    continue
+                if c == 40u8: paren = paren + 1
+                elif c == 41u8 and paren > 0: paren = paren - 1
+                elif c == 91u8: bracket = bracket + 1
+                elif c == 93u8 and bracket > 0: bracket = bracket - 1
+                elif paren == 0 and bracket == 0:
+                    if c == 60u8: angle = angle + 1
+                    elif c == 62u8:
+                        angle = angle - 1
+                        if angle == 0:
+                            return _GenericSpanV1(ok: true, open_idx: i, close_idx: j)
+                j = j + 1
+            return _GenericSpanV1(ok: false, open_idx: -1, close_idx: -1)
+        i = i + 1
+    _GenericSpanV1(ok: false, open_idx: -1, close_idx: -1)
+
+fn _find_where_keyword(sig_text: text, start: i64) -> i64:
+    val n = sig_text.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var i = start
+    while i < n:
+        val b = sig_text.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(sig_text, i)
+            continue
+        if angle == 0 and paren == 0 and bracket == 0 and b == 119u8 and i + 5 <= n:
+            if sig_text.substring(i, i + 5) == "where":
+                val prev_ok = i == 0 or not _is_ident_part_byte(sig_text.byte_at(i - 1))
+                val next_ok = i + 5 == n or _is_ws_byte(sig_text.byte_at(i + 5))
+                if prev_ok and next_ok:
+                    return i + 5
+        if b == 60u8: angle = angle + 1
+        elif b == 62u8 and angle > 0: angle = angle - 1
+        elif b == 40u8: paren = paren + 1
+        elif b == 41u8 and paren > 0: paren = paren - 1
+        elif b == 91u8: bracket = bracket + 1
+        elif b == 93u8 and bracket > 0: bracket = bracket - 1
+        i = i + 1
+    -1
+
+fn _parse_where_clauses(sig_text: text, where_pos: i64, params: [text], bounds: [GenericBoundV1]) -> [GenericBoundV1]:
+    var out = bounds
+    val n = sig_text.byte_len()
+    var angle = 0
+    var paren = 0
+    var bracket = 0
+    var clause_start = where_pos
+    var in_rhs = false
+    var i = where_pos
+    while i < n:
+        val b = sig_text.byte_at(i)
+        if b == 34u8 or b == 39u8:
+            i = _advance_string_src(sig_text, i)
+            continue
+        if angle == 0 and paren == 0 and bracket == 0:
+            if b == 44u8:
+                val clause = _trim_src(sig_text.substring(clause_start, i))
+                val colon = _find_top_level_byte_src(clause, 0, 58u8)
+                if colon > 0:
+                    val pname = _trim_src(clause.substring(0, colon))
+                    val pidx = _find_param_index(params, pname)
+                    if pidx >= 0:
+                        out = _append_param_bounds(out, pidx, clause.substring(colon + 1, clause.byte_len()))
+                clause_start = i + 1
+                in_rhs = false
+                i = i + 1
+                continue
+            if b == 58u8:
+                if not in_rhs:
+                    in_rhs = true
+                    i = i + 1
+                    continue
+                else:
+                    break
+            if b == 123u8:
+                break
+        if b == 60u8: angle = angle + 1
+        elif b == 62u8 and angle > 0: angle = angle - 1
+        elif b == 40u8: paren = paren + 1
+        elif b == 41u8 and paren > 0: paren = paren - 1
+        elif b == 91u8: bracket = bracket + 1
+        elif b == 93u8 and bracket > 0: bracket = bracket - 1
+        i = i + 1
+    val tail = _trim_src(sig_text.substring(clause_start, i))
+    if tail != "":
+        val colon = _find_top_level_byte_src(tail, 0, 58u8)
+        if colon > 0:
+            val pname = _trim_src(tail.substring(0, colon))
+            val pidx = _find_param_index(params, pname)
+            if pidx >= 0:
+                out = _append_param_bounds(out, pidx, tail.substring(colon + 1, tail.byte_len()))
+    out
+
+pub fn generic_tldr_extract_bounds_from_signature_v1(sig_text: text, params: [text]) -> [GenericBoundV1]:
+    """Deterministically parse `: Trait` and `where T: Trait1 + Trait2` constraints."""
+    if params.len() == 0 or sig_text == "":
+        return []
+    var bounds: [GenericBoundV1] = []
+    var search_after = 0
+    val gspan = _find_inline_generic_span(sig_text)
+    if gspan.ok:
+        val inner = sig_text.substring(gspan.open_idx + 1, gspan.close_idx)
+        for raw_item in _split_top_level_src(inner, 44u8):
+            val item = _trim_src(raw_item)
+            if item == "" or _starts_with_const_kw(item):
+                continue
+            val colon = _find_top_level_byte_src(item, 0, 58u8)
+            if colon > 0:
+                val pname = _trim_src(item.substring(0, colon))
+                val pidx = _find_param_index(params, pname)
+                if pidx >= 0:
+                    bounds = _append_param_bounds(bounds, pidx, item.substring(colon + 1, item.byte_len()))
+        search_after = gspan.close_idx + 1
+    val where_pos = _find_where_keyword(sig_text, search_after)
+    if where_pos >= 0:
+        bounds = _parse_where_clauses(sig_text, where_pos, params, bounds)
+    _sort_dedup_bounds_v1(bounds)
+
+pub fn generic_tldr_body_digest_from_source_v1(body_lines: [text]) -> text:
+    """Normalized comment/whitespace-insensitive canonical sha256 body_digest ("" = empty body)."""
+    var framed_tokens: [text] = []
+    var in_triple_dq = false
+    var in_triple_sq = false
+    for raw_line in body_lines:
+        val line: text = raw_line
+        val n = line.byte_len()
+        var i = 0
+        if in_triple_dq or in_triple_sq:
+            val delim = if in_triple_dq: "\"\"\"" else: "'''"
+            var closed = -1
+            var j = 0
+            while j + 2 < n:
+                if line.substring(j, j + 3) == delim:
+                    closed = j + 3
+                    break
+                j = j + 1
+            if closed < 0:
+                framed_tokens = framed_tokens.push(_frame_src(line))
+                continue
+            framed_tokens = framed_tokens.push(_frame_src(line.substring(0, closed)))
+            in_triple_dq = false
+            in_triple_sq = false
+            i = closed
+        val rest = if i == 0: line else: line.substring(i, n)
+        for tok in _tokenize_line_src(_strip_line_comment_src(rest)):
+            val tt: text = tok
+            val tlen = tt.byte_len()
+            if tlen >= 3 and tt.substring(0, 3) == "\"\"\"":
+                if tlen < 6 or tt.substring(tlen - 3, tlen) != "\"\"\"":
+                    in_triple_dq = true
+            elif tlen >= 3 and tt.substring(0, 3) == "'''":
+                if tlen < 6 or tt.substring(tlen - 3, tlen) != "'''":
+                    in_triple_sq = true
+            framed_tokens = framed_tokens.push(_frame_src(tt))
+    if framed_tokens.len() == 0:
+        return ""
+    sha256_text("generic-body-src/v1|" + framed_tokens.join(""))
+
+struct _ParsedDeclHeaderV1:
+    ok: bool
+    error: text
+    declaration_kind: text
+    name: text
+    params: [text]
+    param_kinds: [text]
+    callable_sig: text
+
+fn _parse_decl_header_v1(decl_header: text) -> _ParsedDeclHeaderV1:
+    val cleaned = _trim_src(_strip_line_comment_src(decl_header.replace("\r\n", " ").replace("\n", " ").replace("\t", " ")))
+    if cleaned == "":
+        return _ParsedDeclHeaderV1(ok: false, error: "empty declaration header", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+    val n = cleaned.byte_len()
+    var i = 0
+    var decl_kind = ""
+    while i < n:
+        while i < n and _is_ws_byte(cleaned.byte_at(i)):
+            i = i + 1
+        if i >= n:
+            break
+        val b = cleaned.byte_at(i)
+        if b == 64u8:
+            i = i + 1
+            while i < n and _is_ident_part_byte(cleaned.byte_at(i)):
+                i = i + 1
+            if i < n and cleaned.byte_at(i) == 40u8:
+                var pdepth = 1
+                i = i + 1
+                while i < n and pdepth > 0:
+                    val c = cleaned.byte_at(i)
+                    if c == 34u8 or c == 39u8:
+                        i = _advance_string_src(cleaned, i)
+                        continue
+                    if c == 40u8: pdepth = pdepth + 1
+                    elif c == 41u8: pdepth = pdepth - 1
+                    i = i + 1
+            continue
+        if not _is_ident_start_byte(b):
+            return _ParsedDeclHeaderV1(ok: false, error: "unexpected token in declaration header", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+        var j = i + 1
+        while j < n and _is_ident_part_byte(cleaned.byte_at(j)):
+            j = j + 1
+        val word = cleaned.substring(i, j)
+        i = j
+        if word == "pub":
+            while i < n and _is_ws_byte(cleaned.byte_at(i)):
+                i = i + 1
+            if i < n and cleaned.byte_at(i) == 40u8:
+                var pdepth = 1
+                i = i + 1
+                while i < n and pdepth > 0:
+                    if cleaned.byte_at(i) == 40u8: pdepth = pdepth + 1
+                    elif cleaned.byte_at(i) == 41u8: pdepth = pdepth - 1
+                    i = i + 1
+            continue
+        if word == "export" or word == "extern" or word == "async" or word == "static" or word == "unsafe":
+            continue
+        if word == "struct":
+            decl_kind = "struct"
+            break
+        if word == "class":
+            decl_kind = "class"
+            break
+        if word == "fn" or word == "me":
+            decl_kind = "function"
+            break
+        return _ParsedDeclHeaderV1(ok: false, error: "unsupported declaration keyword '" + word + "'", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+    if decl_kind == "":
+        return _ParsedDeclHeaderV1(ok: false, error: "missing declaration keyword in header", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+    while i < n and _is_ws_byte(cleaned.byte_at(i)):
+        i = i + 1
+    if i >= n or not _is_ident_start_byte(cleaned.byte_at(i)):
+        return _ParsedDeclHeaderV1(ok: false, error: "missing declaration name in header", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+    var name_end = i + 1
+    while name_end < n and _is_ident_part_byte(cleaned.byte_at(name_end)):
+        name_end = name_end + 1
+    val name = cleaned.substring(i, name_end)
+    i = name_end
+    while i < n and _is_ws_byte(cleaned.byte_at(i)):
+        i = i + 1
+    var params: [text] = []
+    var param_kinds: [text] = []
+    if i < n and cleaned.byte_at(i) == 60u8:
+        var angle = 1
+        var paren = 0
+        var bracket = 0
+        var j = i + 1
+        var closed = -1
+        while j < n:
+            val c = cleaned.byte_at(j)
+            if c == 34u8 or c == 39u8:
+                j = _advance_string_src(cleaned, j)
+                continue
+            if c == 40u8: paren = paren + 1
+            elif c == 41u8 and paren > 0: paren = paren - 1
+            elif c == 91u8: bracket = bracket + 1
+            elif c == 93u8 and bracket > 0: bracket = bracket - 1
+            elif paren == 0 and bracket == 0:
+                if c == 60u8: angle = angle + 1
+                elif c == 62u8:
+                    angle = angle - 1
+                    if angle == 0:
+                        closed = j
+                        break
+            j = j + 1
+        if closed < 0:
+            return _ParsedDeclHeaderV1(ok: false, error: "unclosed generic parameter list", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+        val inner = _trim_src(cleaned.substring(i + 1, closed))
+        if inner != "":
+            for raw_seg in _split_top_level_src(inner, 44u8):
+                var seg = _trim_src(raw_seg)
+                if seg == "":
+                    return _ParsedDeclHeaderV1(ok: false, error: "empty generic parameter in header", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+                var pkind = GENERIC_PARAM_KIND_TYPE
+                if _starts_with_const_kw(seg):
+                    pkind = GENERIC_PARAM_KIND_CONST
+                    seg = _trim_src(seg.substring(5, seg.byte_len()))
+                if seg == "" or not _is_ident_start_byte(seg.byte_at(0)):
+                    return _ParsedDeclHeaderV1(ok: false, error: "invalid generic parameter '" + seg + "'", declaration_kind: "", name: "", params: [], param_kinds: [], callable_sig: "")
+                var pe = 1
+                val seg_len = seg.byte_len()
+                while pe < seg_len and _is_ident_part_byte(seg.byte_at(pe)):
+                    pe = pe + 1
+                params = params.push(seg.substring(0, pe))
+                param_kinds = param_kinds.push(pkind)
+        i = closed + 1
+    var callable_sig = ""
+    if decl_kind == "function":
+        val where_pos = _find_where_keyword(cleaned, i)
+        var sig_end = if where_pos >= 0: where_pos - 5 else: n
+        val tail = _trim_src(cleaned.substring(i, sig_end))
+        val tail_len = tail.byte_len()
+        val clean_tail = if tail_len > 0 and tail.byte_at(tail_len - 1) == 58u8: _trim_src(tail.substring(0, tail_len - 1)) else: tail
+        var norm_tokens: [text] = []
+        for tok in _tokenize_line_src(clean_tail):
+            val pidx = _find_param_index(params, tok)
+            if pidx >= 0:
+                norm_tokens = norm_tokens.push("#param:{pidx}")
+            else:
+                norm_tokens = norm_tokens.push(tok)
+        callable_sig = norm_tokens.join(" ")
+    _ParsedDeclHeaderV1(ok: true, error: "", declaration_kind: decl_kind, name: name, params: params, param_kinds: param_kinds, callable_sig: callable_sig)
+
+pub fn generic_tldr_extract_from_source_v1(module_path: text, decl_header: text,
+        fields: [GenericFieldInputV1], body_lines: [text], visibility_root: text,
+        active_guard_root: text, source_digest: text) -> Result<GenericTemplateEntryV1, text>:
+    """Project a generic declaration from source header, fields, and body lines into a V2 GenericTemplateEntryV1."""
+    if _trim_src(module_path) == "":
+        return Err("empty module_path")
+    val parsed = _parse_decl_header_v1(decl_header)
+    if not parsed.ok:
+        return Err(parsed.error)
+    val bounds = generic_tldr_extract_bounds_from_signature_v1(decl_header, parsed.params)
+    val body_digest = generic_tldr_body_digest_from_source_v1(body_lines)
+    val prelim = GenericDeclInputV1(
+        module_path: module_path,
+        name: parsed.name,
+        params: parsed.params,
+        param_kinds: parsed.param_kinds,
+        fields: fields,
+        visibility_root: visibility_root,
+        active_guard_root: active_guard_root,
+        source_digest: source_digest,
+        bounds: bounds,
+        body_digest: body_digest
+    )
+    if not _generic_input_bounded_v2(prelim):
+        return Err("generic V2 type input bounds exceeded")
+    val base = _project_generic_template(prelim)
+    if base.is_err():
+        return Err(base.unwrap_err())
+    val projected = base.unwrap()
+    var sig_parts: [text] = [
+        _frame_src("generic-sig/v2"),
+        _frame_src(parsed.declaration_kind),
+        _frame_src(projected.symbol_id),
+        _frame_src("{projected.params.len()}")
+    ]
+    for p in projected.params:
+        val pp: GenericParamV1 = p
+        sig_parts = sig_parts.push(_frame_src("{pp.index}") + _frame_src(pp.kind) + _frame_src(pp.binder_id))
+    sig_parts = sig_parts.push(_frame_src("{projected.fields.len()}"))
+    for f in projected.fields:
+        val ff: GenericTemplateFieldV1 = f
+        sig_parts = sig_parts.push(_frame_src(ff.name) + _frame_src(ff.type_key))
+    sig_parts = sig_parts.push(_frame_src(parsed.callable_sig))
+    val signature_digest = sha256_text(sig_parts.join(""))
+    var inst_parts: [text] = [
+        _frame_src("generic-inst/v2"),
+        _frame_src(parsed.declaration_kind),
+        _frame_src(projected.symbol_id),
+        _frame_src("{projected.params.len()}")
+    ]
+    for p in projected.params:
+        val pp: GenericParamV1 = p
+        inst_parts = inst_parts.push(_frame_src(pp.kind))
+    val instantiation_digest = sha256_text(inst_parts.join(""))
+    val full_input = GenericDeclInputV1(
+        module_path: module_path,
+        name: parsed.name,
+        params: parsed.params,
+        param_kinds: parsed.param_kinds,
+        fields: fields,
+        visibility_root: visibility_root,
+        active_guard_root: active_guard_root,
+        source_digest: source_digest,
+        bounds: bounds,
+        body_digest: body_digest,
+        declaration_kind: parsed.declaration_kind,
+        signature_digest: signature_digest,
+        instantiation_digest: instantiation_digest
+    )
+    project_generic_template_v2(full_input)
