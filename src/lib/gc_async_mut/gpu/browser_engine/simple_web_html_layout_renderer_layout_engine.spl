@@ -4079,6 +4079,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             table_y = table_y + table_spacing_y + collapse_outer_y
         var last_table_group = -1
         var table_row_index = 0
+        val table_root_font_px = layout_root_font_px(nodes, styles)
         # k > 1: Chrome keeps a row's exact height (a 2-line 13.333px cell is
         # 30.5, not 31). `table_resid` is the milli px the true row top is past
         # the whole-px `table_y`; each row's cells start at it, and the table
@@ -4193,16 +4194,34 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 cell = child_index.next_sibling[cell]
             if collapse_row_shave > 0 and row_h > collapse_row_shave:
                 row_h = row_h - collapse_row_shave
+            var tr_authored_h = 0
+            if styles[table_row].height_px > 0:
+                tr_authored_h = css_outer_height(nodes[table_row], styles[table_row], styles[table_row].height_px)
+                if collapse_row_shave > 0 and tr_authored_h > collapse_row_shave:
+                    tr_authored_h = tr_authored_h - collapse_row_shave
+                if tr_authored_h > row_h:
+                    row_h = tr_authored_h
             g_origin_frac_milli = origin_frac
             var row_exact_resid = -2000
+            if layout_device_scale() > 1 and tr_authored_h == row_h and styles[table_row].height_px > 0:
+                val tr_frac = authored_height_frac_milli(styles[table_row], table_root_font_px)
+                if tr_frac > 0:
+                    row_exact_resid = tr_frac
             cell = child_index.first_child[table_row]
             while cell >= 0:
                 if styles[cell].display == "table-cell":
                     val prev_cell_h = lay_bh_at(cell)
-                    if layout_device_scale() > 1 and prev_cell_h == row_h + collapse_row_shave and styles[cell].height_px <= 0:
+                    if layout_device_scale() > 1 and prev_cell_h == row_h + collapse_row_shave:
                         val cell_rec = cell_content_exact_at(cell)
-                        val cell_dev = cell_rec - prev_cell_h * 1000
-                        if cell_rec > 0 and cell_dev > -1000 and cell_dev < 1000 and cell_dev > row_exact_resid:
+                        var cell_exact = cell_rec
+                        if styles[cell].height_px > 0:
+                            val cell_authored_h = css_outer_height(nodes[cell], styles[cell], styles[cell].height_px)
+                            val cell_authored_frac = authored_height_frac_milli(styles[cell], table_root_font_px) + (if styles[cell].border_box: 0 else: styles[cell].pad_t_milli + styles[cell].pad_b_milli)
+                            val cell_authored_exact = cell_authored_h * 1000 + cell_authored_frac
+                            if cell_authored_exact > cell_exact:
+                                cell_exact = cell_authored_exact
+                        val cell_dev = cell_exact - prev_cell_h * 1000
+                        if cell_exact > 0 and cell_dev > -1000 and cell_dev < 1000 and cell_dev > row_exact_resid:
                             row_exact_resid = cell_dev
                     val target_cell_h = if table_collapse:
                         (
@@ -4330,9 +4349,26 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             table_y - y + st.pad_b + st.border_b
         )
         if st.height_px > 0:
-            table_h = css_outer_height(node, st, st.height_px)
+            val authored_table_h = css_outer_height(node, st, st.height_px)
+            val authored_table_frac = if layout_device_scale() > 1:
+                authored_height_frac_milli(st, table_root_font_px) + (if legacy_widget_box or st.border_box: 0 else: st.pad_t_milli + st.pad_b_milli)
+            else:
+                0
+            val authored_table_milli = (authored_table_h as i64) * 1000 + (authored_table_frac as i64)
+            val natural_table_milli = (table_h as i64) * 1000 + (if layout_device_scale() > 1: (table_resid - origin_frac) as i64 else: 0)
+            if authored_table_milli > natural_table_milli:
+                table_h = (authored_table_milli / 1000) as i32
+                if layout_device_scale() > 1:
+                    table_resid = origin_frac + ((authored_table_milli % 1000) as i32)
+                    if table_resid >= 500:
+                        table_h = table_h + 1
+                        table_resid = table_resid - 1000
+                    elif table_resid < -500:
+                        table_h = table_h - 1
+                        table_resid = table_resid + 1000
         lay_set_bh(i, table_h)
-        if layout_device_scale() > 1 and st.height_px <= 0 and table_resid >= -500 and table_resid < 500:
+        if layout_device_scale() > 1 and table_resid >= -500 and table_resid < 500:
+            box_device_extra_h_record(nodes.len() as i32, i, box_device_top_px(table_resid * layout_device_scale()) - box_device_top_px(origin_frac * layout_device_scale()))
             val table_placed = relative_layout_result(
                 child_index, i, st, [], [], [], [],
                 [], [], [],

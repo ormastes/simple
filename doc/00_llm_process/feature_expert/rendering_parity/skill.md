@@ -1545,8 +1545,15 @@ separators or `..` and equal comparisons are rejected without publishing.
   `height`), so the following block continues from 76.25, not 77. Probe
   (2026-12-06, table_row_height_fraction_4x_chrome159_spec): bars after
   three stacked tables were at 308 / 456 / 540 device px and are 305 / 451 /
-  536 (Chrome). Rows with an authored `height`, a row-span or `table_resid`
-  outside the cursor window keep whole px. The `Beta` run
+  536 (Chrome). Rows with a row-span or `table_resid` outside the cursor
+  window keep whole px. Authored `td`, `tr`, and `table` `height` values also
+  carry their LayoutUnit fraction at `k > 1` (2026-12-06,
+  `table_authored_height_fraction_4x_chrome159_spec`): `td { height: 20.5px }`,
+  `td { height: 20.25px }`, `tr { height: 20.5px }`, `table { height: 50.5px }`,
+  overflowed `table { height: 20.5px }` (CSS table `height` acts as a minimum,
+  so 30.5 px content wins), `position: relative` on an authored-height table,
+  and `border-collapse: separate` all land on Chrome 159's exact device rows
+  (82 / 187 / 293 / 519 / 665 / 771 / 877 device px). The `Beta` run
   in the second auto column of the valign page is a horizontal glyph phase
   (512 px), which has been there since the base.
 - A child with a percent width (2026-12-06) does not fill its parent: it
