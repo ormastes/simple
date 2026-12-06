@@ -1,14 +1,127 @@
-"""
-# No-GC Async Time Operations
+# Time Functions - no-GC async owner
+#
+# Moved verbatim from std.nogc_sync_mut.io.time_ops on 2026-12-06 (nogc async
+# backend migration Phase 1): clock reads are runtime ABI leaves plus neutral
+# common.time_utils calendar math, so the single owner lives in the async
+# family and the sync module re-exports it. sleep_ms remains an explicitly
+# blocking host wait for synchronous polling, not an async task-suspension
+# primitive; it keeps using the neutral std.io_runtime thread_sleep.
 
-Compatibility facade over the no-GC sync time backend.
-sleep_ms is an explicitly blocking host wait for synchronous polling; it is
-not an async task-suspension primitive.
-"""
+use common.time_utils.{timestamp_get_year, timestamp_get_month, timestamp_get_day, timestamp_get_hour, timestamp_get_minute, timestamp_get_second}
+pub use common.time_utils.{timestamp_now}
 
-export use std.nogc_sync_mut.io.time_ops.{
-    time_now_unix_micros, current_time_unix, current_time_ms,
-    timestamp_year, timestamp_month, timestamp_day,
-    timestamp_hour, timestamp_minute, timestamp_second,
-    time_now_nanos, time_now_micros, rt_timestamp_now, sleep_ms
-}
+# Raw clock providers reserve every negative value as a failure sentinel.
+# Successful calls return non-negative scalar timestamps and transfer no
+# pointer, allocation, or ownership. Safe wrappers below lift the sentinel by
+# failing closed while retaining exactly one provider call.
+@unsafe(reason: "raw wall-clock provider; negative sentinel is failure", capabilities: [ffi])
+extern fn rt_time_now_unix_micros() -> i64
+@unsafe(reason: "raw monotonic-clock provider; negative sentinel is failure", capabilities: [ffi])
+extern fn rt_time_now_nanos() -> i64
+@unsafe(reason: "raw monotonic-clock provider; negative sentinel is failure", capabilities: [ffi])
+extern fn rt_time_now_micros() -> i64
+@unsafe(reason: "raw wall-clock second provider", capabilities: [ffi])
+extern fn rt_time_now_seconds() -> i64
+extern fn rt_time_format(ts: i64, fmt: text) -> text
+
+# ============================================================================
+# Time Functions
+# ============================================================================
+
+fn time_format(ts: i64, fmt: text) -> text:
+    """Format a Unix timestamp (ts, unit per provider contract) using fmt."""
+    rt_time_format(ts, fmt)
+
+pub fn time_now_unix_micros() -> i64:
+    val value = time_sample_unix_micros_or_failure()
+    if value < 0:
+        panic("E-SFFI-TIME-001: wall clock provider failed")
+    value
+
+# Admission owners must reject a failed sample without panicking or inventing
+# time. Keep the provider's negative sentinel and sample exactly once.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_sample_unix_micros_or_failure", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn time_sample_unix_micros_or_failure() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_time_now_unix_micros()
+
+pub fn current_time_unix() -> i64:
+    time_now_unix_micros() / 1_000_000
+
+pub fn current_time_ms() -> i64:
+    time_now_unix_micros() / 1_000
+
+pub fn timestamp_year(micros: i64) -> i64:
+    timestamp_get_year(micros)
+
+pub fn timestamp_month(micros: i64) -> i64:
+    timestamp_get_month(micros)
+
+pub fn timestamp_day(micros: i64) -> i64:
+    timestamp_get_day(micros)
+
+pub fn timestamp_hour(micros: i64) -> i64:
+    timestamp_get_hour(micros)
+
+pub fn timestamp_minute(micros: i64) -> i64:
+    timestamp_get_minute(micros)
+
+pub fn timestamp_second(micros: i64) -> i64:
+    timestamp_get_second(micros)
+
+# --- High-Resolution Time (Monotonic) ---
+
+pub fn time_now_nanos() -> i64:
+    """
+    Get current monotonic time in nanoseconds.
+
+    Uses CLOCK_MONOTONIC_RAW on Unix, QueryPerformanceCounter on Windows.
+    Fails closed on provider error. Suitable for high-precision benchmarking.
+    """
+    val value = time_sample_monotonic_nanos_or_failure()
+    if value < 0:
+        panic("E-SFFI-TIME-002: monotonic nanosecond clock provider failed")
+    value
+
+# Admission owners need the same single raw sample without a panic or a
+# fabricated zero on provider failure.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_sample_monotonic_nanos_or_failure", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn time_sample_monotonic_nanos_or_failure() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_time_now_nanos()
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_now_micros", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn time_now_micros() -> i64:
+    """
+    Get current monotonic time in microseconds.
+
+    Uses CLOCK_MONOTONIC_RAW on Unix, QueryPerformanceCounter on Windows.
+    Fails closed on provider error. Suitable for profiling and performance measurement.
+    """
+    var value: i64 = -1
+    unsafe(capabilities: [ffi]):
+        value = rt_time_now_micros()
+    if value < 0:
+        panic("E-SFFI-TIME-003: monotonic microsecond clock provider failed")
+    value
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in time_now_seconds", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn time_now_seconds() -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_time_now_seconds()
+
+# --- Timestamp string helper ---
+
+# Compatibility spelling retained for the app-level I/O facade. This is a
+# checked wrapper over the wall-clock provider, not a second raw runtime ABI.
+pub fn rt_timestamp_now() -> i64:
+    timestamp_now()
+
+# --- Sleep ---
+
+use std.io_runtime.{thread_sleep}
+
+pub fn sleep_ms(milliseconds: i64):
+    if milliseconds > 0:
+        thread_sleep(milliseconds)

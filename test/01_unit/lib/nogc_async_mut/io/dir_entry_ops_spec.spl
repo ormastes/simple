@@ -1,0 +1,64 @@
+"""
+## Purpose and audience
+Behavioral contract for the no-GC async directory entry owner
+(`src/lib/nogc_async_mut/io/dir_entry_ops.spl`): private directory creation,
+entry streaming and removal with no sync-family edge. Audience: engineers
+migrating file/directory operations to the no-GC async backend
+(doc/04_architecture/nogc_async_unified_backend.md, Phase 1).
+
+## Operator workflow
+Run with the Simple test runner from the repository root
+(`simple run test/01_unit/lib/nogc_async_mut/io/dir_entry_ops_spec.spl`).
+Setup uses the sync io_runtime only to stage fixture files; every assertion
+runs through the async owner.
+
+## Compatibility and limitations
+Creates one getpid-unique directory tree in the working directory and removes
+it. Entry order is provider-defined; assertions are order-insensitive.
+"""
+use std.nogc_async_mut.io.dir_entry_ops.{
+    directory_stream_open, directory_stream_count, directory_stream_entry,
+    directory_stream_close, directory_create_mode, directory_remove,
+    directory_create_private
+}
+use std.nogc_sync_mut.io_runtime.{file_write_exact, file_delete, getpid}
+
+fn _dir_path() -> text:
+    ".dir_entry_spec_{getpid()}"
+
+describe "directory entry owner":
+    it "creates a private directory, streams its entries and removes it":
+        val dir = _dir_path()
+        expect(directory_create_private(dir)).to_be(true)
+        file_write_exact("{dir}/one.txt", "1")
+        file_write_exact("{dir}/two.txt", "2")
+        val handle = directory_stream_open(dir)
+        expect(handle > 0).to_be(true)
+        val count = directory_stream_count(handle)
+        var saw_one = false
+        var saw_two = false
+        var i: i64 = 0
+        while i < count:
+            val entry = directory_stream_entry(handle, i)
+            if entry == "one.txt": saw_one = true
+            if entry == "two.txt": saw_two = true
+            i = i + 1
+        directory_stream_close(handle)
+        expect(count >= 2).to_be(true)
+        expect(saw_one).to_be(true)
+        expect(saw_two).to_be(true)
+        file_delete("{dir}/one.txt")
+        file_delete("{dir}/two.txt")
+        expect(directory_remove(dir)).to_equal(0)
+
+    it "creates with an explicit mode and refuses a missing stream":
+        val dir = "{_dir_path()}_mode"
+        expect(directory_create_mode(dir, 448) >= 0).to_be(true)
+        expect(directory_remove(dir)).to_equal(0)
+        expect(directory_stream_open("{dir}_missing") <= 0).to_be(true)
+
+    it "is idempotent for an existing private directory":
+        val dir = _dir_path()
+        expect(directory_create_private(dir)).to_be(true)
+        expect(directory_create_private(dir)).to_be(true)
+        expect(directory_remove(dir)).to_equal(0)

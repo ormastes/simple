@@ -146,6 +146,7 @@ class ModuleIndex:
     def __init__(self, repo_root):
         self.repo_root = repo_root
         self.by_key = {}
+        self.package_keys = set()
         self.files = set()
         self.collisions = []
         for root in SCAN_ROOTS:
@@ -163,9 +164,9 @@ class ModuleIndex:
                     parts = list(rel[: -len(".spl")].split(os.sep))
                     self._register(parts, rel)
                     if name in ("__init__.spl", "mod.spl"):
-                        self._register(parts[:-1], rel)
+                        self._register(parts[:-1], rel, package=True)
 
-    def _register(self, parts, rel):
+    def _register(self, parts, rel, package=False):
         variants = [[]]
         for seg in parts:
             alias = NUM_PREFIX_RE.match(seg)
@@ -181,16 +182,34 @@ class ModuleIndex:
                 self.collisions.append((key, self.by_key[key], rel))
                 continue
             self.by_key.setdefault(key, rel)
+            if package:
+                self.package_keys.add(key)
+
+    def lookup_level(self, base_parts, segs, allow_package):
+        """Single-level lookup (no segment stripping)."""
+        key = tuple(base_parts + segs)
+        hit = self.by_key.get(key)
+        if hit and (allow_package or key not in self.package_keys):
+            return hit
+        return None
 
     def lookup(self, base_parts, rest):
-        """Resolve rest segments under base_parts. Returns (file, symbol|None)."""
-        for drop in (0, 1):
-            segs = rest[: len(rest) - drop] if drop else rest
+        """Resolve rest segments under base_parts. Returns (file, symbol|None).
+
+        Exact module path first; only then strip trailing segments (the
+        stripped names are symbols). A stripped probe never binds a package
+        __init__/mod.spl, matching _library_mode_hit_v1 in the driver.
+        """
+        hit = self.lookup_level(base_parts, rest, allow_package=True)
+        if hit:
+            return hit, None
+        for drop in range(1, len(rest)):
+            segs = rest[: len(rest) - drop]
             if not segs:
-                continue
-            hit = self.by_key.get(tuple(base_parts + segs))
+                break
+            hit = self.lookup_level(base_parts, segs, allow_package=False)
             if hit:
-                return hit, (rest[-1] if drop else None)
+                return hit, rest[len(rest) - drop]
         return None, None
 
 
@@ -237,14 +256,25 @@ def resolve_import(imp_path, importer_rel, scenario, index, host_family=HOST_MOD
         # generic std.X / lib.X
         if scenario == "host-mode":
             eff = imp_fam if imp_fam else host_family
-            r = neutral_result(["src", "lib"], rest, "literal", "neutral")
-            if r:
-                return r
-            r = fam_result(eff, ["src", "lib", eff], rest, "family")
-            if r:
-                return r
-            r = neutral_result(["src", "lib", "common"], rest, "common", "common")
-            return r if r else unresolved(eff, "family")
+            # Driver probe order (driver_library_mode_resolution_v1.spl): for
+            # each probe level (full path, then stripped) try the literal
+            # facade, then the effective family, then common; a stripped probe
+            # never binds a package __init__/mod.spl.
+            for drop in range(0, len(rest)):
+                segs = rest[: len(rest) - drop] if drop else rest
+                if not segs:
+                    break
+                allow_pkg = drop == 0
+                sym = rest[len(rest) - drop] if drop else None
+                for base, via, cat, fam in (
+                    (["src", "lib"], "literal", "neutral", ""),
+                    (["src", "lib", eff], "family", "family", eff),
+                    (["src", "lib", "common"], "common", "common", ""),
+                ):
+                    hit = index.lookup_level(base, segs, allow_pkg)
+                    if hit:
+                        return {"category": cat, "family": fam, "file": hit, "via": via, "symbol": sym}
+            return unresolved(eff, "family")
         r = neutral_result(["src", "lib"], rest, "literal", "neutral")
         return r if r else unresolved("", "literal")
     if is_family(prefix):
