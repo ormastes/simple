@@ -165,3 +165,136 @@ Use modern step-based SSpec under the existing test owners; real assertions and 
 - Integration owner: independently review exact staged tree with Astra, preserve other sessions' dirty files and current branch changes, run focused tests and guarded PR flow on release/1.0.0. Keep unqualified full integration and cross-target gates explicit.
 
 Completion requires a reproducible top-20 measured work-unit report, individual-file measurements where available, evidence-backed fixes and regression tests, merged PRs for accepted improvements, and a current admitted end-to-end C/Go/Simple build comparison when the user authorizes rebuilding. No proxy is a completed timing result.
+
+## Authentic SCV inventory row validation — 2026-12-06
+
+A retained immutable generation from the Windows producer source `8dd47263` has
+schema `simple-compile-source-inventory-v1`, generation 1, count **49,687**,
+and 19,139,604 file bytes. The independently verified SHA-256 equals its
+filename, `6a3e253745a50e3a22166545d645dc82ff5a7cd1569b54ff80c9b075c7e4b285`.
+It is a genuine prior producer input, not a generated duplicate corpus.
+The current source owner inspected/extracted is `fa08a6360c978bf09f6d887c6753d1be8074d50c`:
+`compile_source_inventory_decode_row_v1`, decimal parser and unscoped entry
+validators from `src/lib/scv/compile_source_inventory{,_core}.spl`, and
+`sha256_lower_hex_valid` from `src/lib/common/encoding/sha256_contract.spl`.
+The extracted definitions and their source hashes are in `source-receipts.json`.
+The diagnostic compiler is the retained Linux x64 LLVM P1 from `0420ce10`,
+SHA-256 `765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`;
+it is **not** the current admitted product compiler.
+
+The actual native row-only control first rendered and compared all seven
+parsed fields of each row byte-for-byte against the authenticated input
+(347,809 fields, 19,089,858 row payload bytes after excluding headers and LF),
+and checked five malformed rows. The 53 genuine historical hosted runtime
+objects matched their retained warm-cache manifest. In this one observation,
+prepared row decode plus validation took 0.428550386 s; the complete controller
+including input preparation, checking and timing used 154,632 KiB peak RSS
+and took 2.76 s. No whole-inventory SHA-256, publication, loader or compiler
+startup work was timed inside the row boundary. The object hash was
+`ac88ed93681fd04a138944598dacb0a13b4d3ffe1bf1ff11c2da4df6523181ba`.
+A separate **non-timing** linker-wrap control on that exact object and input
+rechecked the complete oracle, then counted external emitted-runtime calls:
+
+| Runtime call | Count across 49,687 rows |
+|---|---:|
+| `__simple_rt_string_byte_at` | 12,719,503 |
+| `rt_string_len` | 631,436 |
+| `rt_string_contains` | 298,122 |
+| `rt_string_find` | 49,687 |
+| `rt_string_split` | 1 |
+| `rt_string_starts_with` | 49,687 |
+| `rt_string_ends_with` | 49,707 |
+
+These are counts of wrapped external relocations, not time attribution or
+runtime-internal call counts. The existing direct fixed-field slicing and
+invalid-row-only delimiter split are effective; do not repeat that change.
+An independent byte-exact inventory analysis found 233,491 per-row-distinct
+validation candidates, 42,519 instances of the already fast-pathed empty
+SHA-256, and 190,972 nonempty candidates with 172,969 distinct values. A
+perfect unbounded nonempty memo could avoid only 18,003 validations (9.43%);
+a bounded exact LRU of 64 entries hits 11,093 times (5.81%). No memo benefit
+is established, and extra hashing/allocation could offset saved scans.
+
+### One measured alternative, not a released ABI
+
+A separate diagnostic candidate changed only the extracted lowercase digest
+predicate to call a bulk validator inserted into the historical hosted C text
+owner. It reused the existing private counted-string/data-borrow resolver, the
+existing foreign NUL-terminated text contract, and the exact length-64 and
+`[0-9a-f]` byte conditions. No raw view escapes the function; this is not a
+public pointer primitive or a new trusted digest source. The original and
+candidate row objects used the same P1, and the candidate runtime text object
+was compiled from the exact historical owner using the retained A02 Clang 18.1.3
+`-O2 -ffunction-sections -fdata-sections` recipe. Both arms use the same four
+real provider objects (baseline/candidate `runtime_native`, common
+`runtime_legacy_core`, `runtime_core_intrinsics`, and `runtime_simd_utf8`).
+The last provider's exact SHA-256 is
+`5f6380b58a2e08b0d3a901fff199d3ca49dd40ef475adad350f35a673f6c8921`; it
+supplies both actual slice-audit symbols and has zero external-definition overlap
+with the three others. Earlier mixed split/monolithic and incomplete three-object
+links were rejected; no duplicate-definition suppression or missing-symbol stub
+was used to get this result.
+
+Seven alternating fresh processes per arm used one CPU and the same input. Each
+process verified 35 length/representation controls (including counted text,
+owned data borrows, literal data, foreign text, zero handle, uppercase, NUL, non-ASCII
+and length boundaries), five malformed rows, and all 347,809 parsed fields
+**before** timing a warm prepared row decode/validation pass.
+
+| Diagnostic | Median row validation, s | Observed range, s | Median lifecycle peak RSS, KiB |
+|---|---:|---:|---:|
+| Existing per-byte predicate | 0.4026810 | 0.3855499–0.4487400 | 156,104 |
+| Bulk host predicate | 0.3275047 | 0.3136271–0.3432898 | 156,124 |
+
+The median decrease is 18.67% (75.18 ms) with nonoverlapping observed ranges;
+median RSS increases by 20 KiB (0.013%). Seven samples describe this diagnostic,
+not production p95/p99, and neither the gain nor the full input inventory is
+implicitly attributable to a current cold app build. Candidate row object SHA-256
+`8aa978b8e3758cf39d9c012a3fd5392c707d227c0c2bb6e96833e735fd0f33e9`,
+candidate runtime object `fa7891a19681ac7ddbf3f8dcde54e11bed0e30122b48b7fe881d4a1bb453cf08`.
+The linked pair hashes and raw samples are in `artifacts.sha256` and per-arm
+`.log`, `.time`, `.rc` files. Raw diagnostic evidence roots are
+`C:/dev/wt-perf/scv-authentic-row-baseline-20261206/` and
+`C:/dev/wt-perf/scv-bulk-lowerhex-diagnostic-20261206/`; source extract, C
+controllers, link commands, provider hashes and failure logs are retained there.
+
+### Production acceptance boundary
+
+Do not expose this diagnostic C symbol through the common validator yet. The
+validator appears in 100 source files at the inspected revision, including
+assurance/cache contracts. The existing SHA accelerator is not a proven
+symbol-availability selector: `sha256_u8_fast_hex` in `sha256.spl` first calls
+`rt_tls13_sha256`; only afterward does a nil or non-32-byte result trigger the
+pure fallback. The symbol already has C, Rust, interpreter and target-specific
+owners (e.g. ARM64 `text_runtime_shims.spl`). An `unsafe[ffi]` block or a nil
+fallback cannot repair a missing native symbol. The `rt_text_is_ascii` example
+likewise does not establish complete pure-core coverage for a new predicate.
+
+Use one existing text owner/capability contract, not a second SCV validator.
+Prefer a verified, target-selected, read-only bounded text predicate operation
+with a canonical pure fallback when the operation is not admitted. If the
+owner returns a tri-state, distinguish valid, invalid and unavailable; do not
+turn invalid input into a capability fallback that might admit it. Preserve
+all present error precedence, canonical spellings and source authority checks.
+Before wiring the optimized common call, demonstrate the actual symbol/ABI
+closure (not just declaration) for hosted C, pure runtime and Rust bootstrap,
+interpreter/JIT and selected freestanding targets. Relevant existing integration
+owners include `runtime_native.c`/`runtime.h`, `runtime/simple_core/core_string.spl`,
+Rust runtime `value/collections.rs` plus exports, seed interpreter/JIT symbol
+registration, MIR `text_extern_abi.spl`, native backend declaration/registration
+and target runtime providers (including RISC-V32 `core_runtime.spl`). Pure-runtime
+foreign/low-value rules are not identical to the C representation; preserve
+those target contracts rather than importing a host address assumption.
+
+Acceptance is a modern SSpec with exact length 0/63/64/65 and each boundary
+character (`0`, `9`, `a`, `f`), uppercase, embedded NUL, newline, non-ASCII,
+malformed digest-in-row and old empty-digest behavior. Add executable provider
+controls for counted/tagged text, data borrow with retained count, admitted
+foreign text, invalid representation and unavailable-provider dispatch; prove
+no borrowed byte pointer escapes or out-of-range read occurs. Run the full
+row oracle and matched A/B, artifact/closure size, startup and runtime-memory
+measurements on each selected capable backend, including its actual fallback.
+Gate full-loader and fresh-app/warm-library improvements separately with exact
+SCV identity/options and admitted compiler provenance. This proposal has no
+production ABI change, no end-to-end speed claim, and no completion mark for
+current release qualification.
