@@ -41,7 +41,7 @@ use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_sy
 # - Method calls (instance, trait, static, free function / UFCS)
 # - Array, tuple, set, and constant expression lowering
 # - Field access
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, TYPE_I64, TYPE_F64}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, type_tag_name, TYPE_I64, TYPE_F64}
 
 use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -7058,6 +7058,24 @@ impl MirLowering:
                 case _: ()
         -1
 
+    me binary_operand_underlying_named_unit_symbol_v1(operand: HirExpr, local: LocalId, want_underlying: text) -> i64:
+        """Canonical type-symbol id of the declared `unit` type of a binary
+        operand when the unit's underlying type NAME is `want_underlying`,
+        else -1. Name-based twin of binary_operand_tagged_unit_symbol_v1 for
+        backings the bootstrap tag registry carries as named types rather
+        than primitive tags (f32 parses to TYPE_NAMED_BASE + id, so no
+        TYPE_F32 comparison is possible)."""
+        if val declared = self.receiver_declared_or_result_type(operand, local):
+            match declared.kind:
+                case HirTypeKind.Named(unit_sym, _):
+                    if not self.hir_named_is_declared_unit(unit_sym):
+                        return -1
+                    val unit_name = self.symbols.symbol_name_scalar_raw(unit_sym.id)
+                    if type_tag_name(custom_primitive_underlying_type_tag_by_name(unit_name)) == want_underlying:
+                        return self.canonical_mir_type_symbol(unit_sym).id
+                case _: ()
+        -1
+
     me local_is_integer_scalar_v1(local: LocalId) -> bool:
         if val t = self.local_mir_type_of(local):
             match t.kind:
@@ -7099,6 +7117,43 @@ impl MirLowering:
             word = b.emit_load(mir_operand_copy(local), MirType.f64())
         else:
             word = b.emit_bitcast(mir_operand_copy(local), MirType.f64())
+        self.builder = b
+        word
+    me local_is_f32_scalar_v1(local: LocalId) -> bool:
+        if val t = self.local_mir_type_of(local):
+            match t.kind:
+                case MirTypeKind.F32: return true
+                case _: return false
+        false
+    me unit_order_f32_payload_admissible_v1(local: LocalId) -> bool:
+        """f32 payload extraction is width-correct only for a raw f32 scalar,
+        a one-field record wrapper behind a box pointer (4-byte field-0
+        load), or an inline one-field Struct value (field-0 extract). Any
+        other word shape stays fail-closed: the f64 twin's i64 bit-cast
+        preserves an f64 payload, but an i64-to-f32 bit-cast would not
+        preserve an f32 one, so that shape must keep the refusal."""
+        if self.local_is_f32_scalar_v1(local) or self.box_runtime_value_local_is_record(local):
+            return true
+        if val t = self.local_mir_type_of(local):
+            match t.kind:
+                case MirTypeKind.Struct(_): return true
+                case _: return false
+        false
+    me unit_order_f32_payload(local: LocalId) -> LocalId:
+        """f32 payload of an f32-backed unit operand: a raw f32 is itself; a
+        box-pointer record wrapper is a POINTER, so its f32 field 0 is
+        loaded; an inline one-field Struct value yields its field 0 by
+        extract (an i64 load/compare or a 64-bit bit-cast would order the
+        bit pattern, not the value). Callers must gate on
+        unit_order_f32_payload_admissible_v1."""
+        if self.local_is_f32_scalar_v1(local):
+            return local
+        var b = self.builder
+        var word = local
+        if self.box_runtime_value_local_is_record(local):
+            word = b.emit_load(mir_operand_copy(local), MirType.f32())
+        else:
+            word = b.emit_get_field(mir_operand_copy(local), 0, MirType.f32())
         self.builder = b
         word
     me rewrap_unit_word_like(unit_local: LocalId, word: LocalId) -> LocalId:
@@ -8007,6 +8062,15 @@ impl MirLowering:
                                 val unit_order_f_local = b_unit_forder.emit_binop(unit_order_op, mir_operand_copy(unit_left_f), mir_operand_copy(unit_right_f), MirType.bool())
                                 self.builder = b_unit_forder
                                 return unit_order_f_local
+                            val unit_order_f32_left = self.binary_operand_underlying_named_unit_symbol_v1(left, left_local, "f32")
+                            if unit_order_f32_left >= 0 and unit_order_f32_left == self.binary_operand_underlying_named_unit_symbol_v1(right, right_local, "f32"):
+                                if self.unit_order_f32_payload_admissible_v1(left_local) and self.unit_order_f32_payload_admissible_v1(right_local):
+                                    val unit_left_f32 = self.unit_order_f32_payload(left_local)
+                                    val unit_right_f32 = self.unit_order_f32_payload(right_local)
+                                    var b_unit_f32order = self.builder
+                                    val unit_order_f32_local = b_unit_f32order.emit_binop(unit_order_op, mir_operand_copy(unit_left_f32), mir_operand_copy(unit_right_f32), MirType.bool())
+                                    self.builder = b_unit_f32order
+                                    return unit_order_f32_local
                     if not binop_dispatched:
                         # No matching (or an ambiguous) dunder method for
                         # this op -- the generic emit_binop below is
