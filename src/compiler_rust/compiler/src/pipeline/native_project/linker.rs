@@ -620,6 +620,22 @@ fn verify_macos_llvm_tool(tool: &std::ffi::OsStr, required: &str) -> Result<(), 
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_OPTIONAL_WEAK_RUNTIME_HOOKS: [&str; 4] = [
+    "_worker_loop_entry",
+    "_simple_note_user_threads_started",
+    "_spl_immortal_registry_freeze_for_fork_child_v1",
+    "_rt_heap_set_external_ptr_checker",
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_optional_weak_runtime_hook_link_args() -> Vec<String> {
+    MACOS_OPTIONAL_WEAK_RUNTIME_HOOKS
+        .iter()
+        .map(|sym| format!("-Wl,-U,{sym}"))
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 fn add_macos_base_link_args(cmd: &mut std::process::Command) -> Result<(), String> {
     // Blank means unpinned: the bootstrap passes every macOS tool name, empty
@@ -640,6 +656,11 @@ fn add_macos_base_link_args(cmd: &mut std::process::Command) -> Result<(), Strin
         cmd.arg("-Wl,-ld_classic");
     }
     cmd.arg("-Wl,-dead_strip");
+    // Mach-O ld64/ld64.lld requires explicit `-U` for optional
+    // `__attribute__((weak_import))` / `__attribute__((weak))` C runtime hooks
+    // so they resolve to NULL when the Simple or Rust provider is outside the
+    // closure (mirrors pure-Simple `native_linking.spl`).
+    cmd.args(macos_optional_weak_runtime_hook_link_args());
     Ok(())
 }
 
@@ -4561,10 +4582,26 @@ mod linker_tests {
             .collect::<Vec<_>>();
 
         assert!(args.iter().any(|arg| arg == "-Wl,-dead_strip"));
+        for flag in macos_optional_weak_runtime_hook_link_args() {
+            assert!(args.iter().any(|arg| arg == &flag), "missing {flag}");
+        }
         assert!(args.iter().any(|arg| arg == "-lc++"));
         for framework in ["Metal", "CoreVideo", "Carbon"] {
             assert!(args.windows(2).any(|pair| pair == ["-framework", framework]));
         }
+    }
+
+    #[test]
+    fn macos_optional_weak_runtime_hooks_emit_macho_dynamic_lookup_flags() {
+        assert_eq!(
+            macos_optional_weak_runtime_hook_link_args(),
+            vec![
+                "-Wl,-U,_worker_loop_entry",
+                "-Wl,-U,_simple_note_user_threads_started",
+                "-Wl,-U,_spl_immortal_registry_freeze_for_fork_child_v1",
+                "-Wl,-U,_rt_heap_set_external_ptr_checker",
+            ]
+        );
     }
 
     #[test]
