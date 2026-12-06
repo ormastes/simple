@@ -3210,6 +3210,12 @@ bootstrap_stage_sanity() (
   # no *_status field in the evidence -- every recorded field read as passing.
   # Fail-closed: an unreadable/empty VERSION, or a VERSION that disagrees with
   # bootstrap_identity.spl, is an ERROR (sanity_status=error), never a pass.
+  # The expected FORMAT is bound to the gated entry: Stage 2/3 are built from
+  # src/app/cli/main.spl, which prints exactly `Simple v<version>`
+  # (scripts/bootstrap/sanity-oracles/full-cli-version.stdout). The retired
+  # src/app/cli/bootstrap_main.spl printed `simple-bootstrap <version>`; that
+  # marker is not accepted here because this function only runs the current
+  # entry's negative control (bootstrap-retired-entry-probe, rc 2).
   version_expect_status=0
   version_expected=$(bootstrap_stage3_canonical_version \
     "${sanity_repo_root}") || version_expect_status=1
@@ -3218,7 +3224,7 @@ bootstrap_stage_sanity() (
     version_status=$?
   version_match_status=1
   if [ "${version_expect_status}" -eq 0 ] &&
-    [ "${version}" = "simple-bootstrap ${version_expected}" ]; then
+    [ "${version}" = "Simple v${version_expected}" ]; then
     version_match_status=0
   fi
   # Capture the native process status directly. On MSYS, wrapping this command
@@ -3317,7 +3323,7 @@ bootstrap_stage_sanity() (
     [ "${version_status}" -eq 0 ] ||
       echo "error: sanity FAIL - --version exited ${version_status}" >&2
     { [ "${version_expect_status}" -ne 0 ] || [ "${version_match_status}" -eq 0 ]; } ||
-      echo "error: sanity FAIL - version mismatch: got '${version}', want 'simple-bootstrap ${version_expected}'" >&2
+      echo "error: sanity FAIL - version mismatch: got '${version}', want 'Simple v${version_expected}'" >&2
     [ "${unsupported_match_status}" -eq 0 ] ||
       echo "error: sanity FAIL - 'run' negative control: rc ${unsupported_status}, output '${unsupported}'" >&2
     [ "${frontend_status}" -eq 0 ] ||
