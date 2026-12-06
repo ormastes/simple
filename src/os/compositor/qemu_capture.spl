@@ -11,12 +11,8 @@ use std.nogc_sync_mut.qemu.qmp_client.{
     qmp_screendump
 }
 use std.nogc_sync_mut.ffi.io.{file_delete}
-
-extern fn rt_file_exists(path: text) -> bool
-extern fn rt_file_size(path: text) -> i64
-extern fn rt_file_read_bytes(path: text) -> [u8]?
-@unsafe(reason: "raw scheduler sleep provider; duration is caller-bounded", capabilities: [ffi])
-extern fn rt_thread_sleep(millis: i64)
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.io_runtime.{file_size, file_read_bytes_result, thread_sleep}
 
 class QemuScreendumpCommandResult:
     success: bool
@@ -52,7 +48,7 @@ fn prepare_qemu_screendump_output(out_path: text) -> bool:
     """Remove any prior artifact so only this QMP command can satisfy capture."""
     if out_path == "":
         return false
-    if rt_file_exists(out_path):
+    if file_exists(out_path):
         return file_delete(out_path)
     true
 
@@ -70,11 +66,10 @@ fn qemu_screendump_to_file(qmp_socket: text, out_path: text) -> QemuScreendumpCo
     var ready = false
     var attempt: i64 = 0
     while attempt < 50:
-        if rt_file_exists(out_path) and rt_file_size(out_path) > 0:
+        if file_exists(out_path) and file_size(out_path) > 0:
             ready = true
             break
-        unsafe(capabilities: [ffi]):
-            rt_thread_sleep(100)
+        thread_sleep(100)
         attempt = attempt + 1
     val _ = qmp_disconnect(client)
     if sent and ready:
@@ -91,17 +86,18 @@ pub fn capture_qemu_vm(qmp_socket: text, out_path: text) -> CaptureResult:
         return capture_error("qemu_vm", 0, 0, "QEMU screendump unavailable: empty QMP socket path")
     if out_path.len() == 0:
         return capture_error("qemu_vm", 0, 0, "QEMU screendump unavailable: empty output path")
-    if not rt_file_exists(qmp_socket):
+    if not file_exists(qmp_socket):
         return capture_error("qemu_vm", 0, 0, "QEMU screendump unavailable for socket: {qmp_socket}")
     val dumped = qemu_screendump_to_file(qmp_socket, out_path)
     if not dumped.success:
         return capture_error("qemu_vm", 0, 0, "QEMU screendump command failed for socket: {qmp_socket} ({dumped.error})")
-    if not rt_file_exists(out_path):
+    if not file_exists(out_path):
         return capture_error("qemu_vm", 0, 0, "QEMU screendump did not create output: {out_path}")
-    val data = rt_file_read_bytes(out_path)
-    if data == nil:
-        return capture_error("qemu_vm", 0, 0, "QEMU screendump output unreadable: {out_path}")
-    decode_qemu_screendump_ppm(data.unwrap())
+    match file_read_bytes_result(out_path):
+        case Ok(bytes):
+            decode_qemu_screendump_ppm(bytes)
+        case Err(_):
+            capture_error("qemu_vm", 0, 0, "QEMU screendump output unreadable: {out_path}")
 
 fn probe_qemu_vm_screendump(qmp_socket: text, out_path: text) -> QemuScreendumpProbeResult:
     if qmp_socket.len() == 0:
