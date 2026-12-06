@@ -192,4 +192,17 @@ Open pure-Simple work carried forward:
    `simple_glfw` 37 (FOUR conventions — WINDOW_STATUS enum 0=OK with
    POSITIVE error codes, window handles, void terminate, static event
    text) and `sffi_vulkan` 96 (mixed bool/i64/[u8] shapes) — both need a
-   per-symbol semantics pass, not uniform family notes.
+   per-symbol semantics pass, not uniform family notes. Batch 9
+   (2026-12-07, #14962) cleared `simple_glfw` (37 symbols, FOUR verified
+   conventions — init 1/0, create 0-failed, pop-returns-event-KIND,
+   WINDOW_STATUS positive-refusal window ops, should_close -1-invalid,
+   per-window 0-when-invalid, event-record fields, non-negative counts;
+   `migration` 4005 -> 3968 expected; 37 stale rows pruned, 11345 -> 11308).
+   Batch 10 (2026-12-07, #14967) took the cleanly-verifying vulkan slice
+   (33 bool on strict 0/1 twins + 7 text empty-means-unavailable;
+   `migration` 3968 -> 3928 expected; no baseline rows for that file).
+   Remaining in the scoped set: ~56 `sffi_vulkan` i64/bytes symbols holding
+   THREE different numeric conventions (handle-0-failed, truthy-1-success,
+   counts where 0 is valid — async-session family, raw copy/status ops,
+   init/present/submit, creators, counts/identity hashes) — batch 11 needs
+   a per-subfamily pass against the vulkan_graphics_runtime_*.rs twins.
