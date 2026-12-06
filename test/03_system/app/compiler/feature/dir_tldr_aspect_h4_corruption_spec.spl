@@ -1,16 +1,106 @@
-# @tag:in-development
 # @req REQ-DTA-H4
-# TODO #428 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.io_runtime.{env_get}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.driver.cache.directory_tldr_store_v2.*
+use compiler.driver.cache.directory_tldr_cache_gate_v2.*
+use compiler.driver.cache.package_tldr_metadata.{ConfigVariantKeyV1}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1,
+    package_init_tld_encode_v3, package_init_tld_physical_binding_valid_v1}
+use compiler.common.cache_contract.physical_tld_v1.{PhysicalTldObjectV1, PhysicalTldHeaderV1,
+    TldPayloadRoleV1, TldSectionRefV1, physical_tld_section_table_digest_v1}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+fn _h4_root(name: text) -> text:
+    val base = env_get("SIMPLE_WORKTREE_STORAGE_ROOT").trim()
+    val prefix = if base == "": ".simple/storage" else: base
+    "{prefix}/dir-tldr-aspect-h4/{rt_getpid()}/{name}"
+
+fn _h4_expected() -> Result<DirectoryTldrExpectedV2, text>:
+    val root = sha256_text("h4")
+    val facts = directory_join_point_facts_v1("pkg_h4", ["pkg_h4/a.spl"],
+        [JoinPointFactV1(id: "pkg_h4.f", kind: "forward", symbol: "f", attrs: [],
+            owner_file: "pkg_h4/a.spl", base_body_digest: "")], [], true)
+    val pkg = PackageInitTldV1(package_id: "pkg_h4", parent_scope_digest: None,
+        membership_root_digest: root, ordered_member_ids: facts.sorted_member_files,
+        aspect_root_digest: root, trait_root_digest: root, macro_root_digest: root,
+        extension_root_digest: root, template_root_digest: root,
+        initializer_contract_digest: root, ordered_initializer_refs: [],
+        file_tldr_root_digest: Some(root), join_point_facts_digest: Some(facts.facts_key),
+        compiler_provider_id: Some("p1"), active_guard_root_digest: Some(facts.active_guard_root),
+        inline_join_point_facts: Some(facts))
+    val variant = ConfigVariantKeyV1(target_triple: "x86_64-unknown-linux-gnu", backend: "llvm",
+        features: [], build_mode: "dev", language_abi: "simple-v1", normalized_options: [], environment_inputs: [])
+    Ok(DirectoryTldrExpectedV2(package: pkg, facts: facts, variant: variant,
+        source_epoch: DirectorySourceEpochV2(driver_identity: 1, generation: 1)))
+
+fn _h4_valid_object() -> Result<PhysicalTldObjectV1, text>:
+    val bytes = package_init_tld_encode_v3(_h4_expected().unwrap().package)
+    val digest = sha256_u8_hex(bytes)
+    val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+        kind: "package_init_v1", semantic_object_digest: digest, offset: 0,
+        stored_bytes: bytes.len(), decoded_bytes: bytes.len(), encoding_profile: "raw-v1")
+    Ok(PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+        semantic_record_digest: digest, section_table_digest: physical_tld_section_table_digest_v1([sec]),
+        payload_bytes: bytes.len(), sections: [sec]), canonical_sections: [bytes]))
+
+fn _h4_corrupt_object() -> Result<PhysicalTldObjectV1, text>:
+    var obj = _h4_valid_object().unwrap()
+    obj.canonical_sections[0][0] = 0u8
+    Ok(obj)
 
 describe "dir_tldr_aspect H4 framed-digest corruption handling":
     context "corruption":
         it "verifies the three-payload envelope digest on every read":
-            fail("TODO #428: verifies the three-payload envelope digest on every read is not implemented")
+            val obj = _h4_valid_object().unwrap()
+            expect(package_init_tld_physical_binding_valid_v1(obj)).to_equal(true)
+            val bad = _h4_corrupt_object().unwrap()
+            expect(package_init_tld_physical_binding_valid_v1(bad)).to_equal(false)
+
         it "quarantines a mismatching dir TLDR":
-            fail("TODO #428: quarantines a mismatching dir TLDR is not implemented")
+            val root = _h4_root("quarantine")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _h4_expected(), _h4_expected, _h4_corrupt_object)
+            match out:
+                case DirectoryTldrGateOutcomeV2.FullVisit(_):
+                    expect(store.held.len()).to_equal(0)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("corrupt frame must not admit")
+
         it "rebuilds after quarantine":
-            fail("TODO #428: rebuilds after quarantine is not implemented")
+            val root = _h4_root("rebuild-after-q")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val bad_out = directory_tldr_cache_gate_v2(store, _h4_expected(), _h4_expected, _h4_corrupt_object)
+            match bad_out:
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): expect(why.byte_len() > 0).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("corrupt rebuild must refuse")
+            val good_out = directory_tldr_cache_gate_v2(store, _h4_expected(), _h4_expected, _h4_valid_object)
+            match good_out:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expect(store.validate_pin(pin)).to_equal(true)
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("expected recovery rebuild: " + why)
+
         it "admits zero corrupt dir TLDRs across a fault-injection sweep":
-            fail("TODO #428: admits zero corrupt dir TLDRs across a fault-injection sweep is not implemented")
+            val base_bytes = package_init_tld_encode_v3(_h4_expected().unwrap().package)
+            var admitted = 0
+            for offset in [0, 4, 12, base_bytes.len() - 1]:
+                var mutated = base_bytes
+                mutated[offset] = 255u8
+                val d = sha256_u8_hex(mutated)
+                val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+                    kind: "package_init_v1", semantic_object_digest: d, offset: 0,
+                    stored_bytes: mutated.len(), decoded_bytes: mutated.len(), encoding_profile: "raw-v1")
+                val obj = PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1,
+                    role: TldPayloadRoleV1.PackageInitTld, semantic_record_digest: d,
+                    section_table_digest: physical_tld_section_table_digest_v1([sec]),
+                    payload_bytes: mutated.len(), sections: [sec]), canonical_sections: [mutated])
+                if package_init_tld_physical_binding_valid_v1(obj):
+                    admitted = admitted + 1
+            expect(admitted).to_equal(0)

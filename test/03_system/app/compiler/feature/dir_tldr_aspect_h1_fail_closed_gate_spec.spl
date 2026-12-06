@@ -1,16 +1,103 @@
-# @tag:in-development
 # @req REQ-DTA-H1
-# TODO #425 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.io_runtime.{env_get}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.driver.cache.directory_tldr_store_v2.*
+use compiler.driver.cache.directory_tldr_cache_gate_v2.*
+use compiler.driver.cache.package_tldr_metadata.{ConfigVariantKeyV1}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{DirectoryJoinPointFactsV1,
+    JoinPointFactV1, directory_join_point_facts_v1}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1, package_init_tld_encode_v3}
+use compiler.common.cache_contract.physical_tld_v1.{PhysicalTldObjectV1, PhysicalTldHeaderV1,
+    TldPayloadRoleV1, TldSectionRefV1, physical_tld_section_table_digest_v1}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+fn _h1_root(name: text) -> text:
+    val base = env_get("SIMPLE_WORKTREE_STORAGE_ROOT").trim()
+    val prefix = if base == "": ".simple/storage" else: base
+    "{prefix}/dir-tldr-aspect-h1/{rt_getpid()}/{name}"
+
+fn _h1_expected(generation_num: i64, provider: text) -> Result<DirectoryTldrExpectedV2, text>:
+    val root = sha256_text("h1-" + provider)
+    val facts = directory_join_point_facts_v1("pkg_h1", ["pkg_h1/a.spl"],
+        [JoinPointFactV1(id: "pkg_h1.f", kind: "forward", symbol: "f", attrs: [],
+            owner_file: "pkg_h1/a.spl", base_body_digest: "")], [], true)
+    val pkg = PackageInitTldV1(package_id: "pkg_h1", parent_scope_digest: None,
+        membership_root_digest: root, ordered_member_ids: facts.sorted_member_files,
+        aspect_root_digest: root, trait_root_digest: root, macro_root_digest: root,
+        extension_root_digest: root, template_root_digest: root,
+        initializer_contract_digest: root, ordered_initializer_refs: [],
+        file_tldr_root_digest: Some(root), join_point_facts_digest: Some(facts.facts_key),
+        compiler_provider_id: Some(provider), active_guard_root_digest: Some(facts.active_guard_root),
+        inline_join_point_facts: Some(facts))
+    val variant = ConfigVariantKeyV1(target_triple: "x86_64-unknown-linux-gnu", backend: "llvm",
+        features: [], build_mode: "dev", language_abi: "simple-v1", normalized_options: [], environment_inputs: [])
+    Ok(DirectoryTldrExpectedV2(package: pkg, facts: facts, variant: variant,
+        source_epoch: DirectorySourceEpochV2(driver_identity: 1, generation: generation_num)))
+
+fn _h1_expected_v1() -> Result<DirectoryTldrExpectedV2, text>: _h1_expected(1, "p1")
+fn _h1_expected_v2() -> Result<DirectoryTldrExpectedV2, text>: _h1_expected(2, "p1")
+fn _h1_missing() -> Result<DirectoryTldrExpectedV2, text>: Err("missing-dir-tldr")
+
+fn _h1_rebuild_valid() -> Result<PhysicalTldObjectV1, text>:
+    val bytes = package_init_tld_encode_v3(_h1_expected_v1().unwrap().package)
+    val digest = sha256_u8_hex(bytes)
+    val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+        kind: "package_init_v1", semantic_object_digest: digest, offset: 0,
+        stored_bytes: bytes.len(), decoded_bytes: bytes.len(), encoding_profile: "raw-v1")
+    Ok(PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+        semantic_record_digest: digest, section_table_digest: physical_tld_section_table_digest_v1([sec]),
+        payload_bytes: bytes.len(), sections: [sec]), canonical_sections: [bytes]))
+
+fn _h1_rebuild_fail() -> Result<PhysicalTldObjectV1, text>: Err("rebuild-failed")
+
+fn _h1_no_rebuild() -> Result<PhysicalTldObjectV1, text>:
+    fail("hit must not trigger rebuild")
+    Err("unreachable")
 
 describe "dir_tldr_aspect H1 fail-closed dir TLDR gate":
     context "gate":
         it "refuses to admit a source compile when the dir TLDR is missing, stale or invalid":
-            fail("TODO #425: refuses to admit a source compile when the dir TLDR is missing, stale or invalid is not implemented")
+            val root = _h1_root("refuse-missing")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _h1_missing(), _h1_missing, _h1_no_rebuild)
+            match out:
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): expect(why.byte_len() > 0).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("missing expected must not admit")
+
         it "rebuilds the dir TLDR and then admits the compile":
-            fail("TODO #425: rebuilds the dir TLDR and then admits the compile is not implemented")
+            val root = _h1_root("rebuild-admit")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _h1_expected_v1(), _h1_expected_v1, _h1_rebuild_valid)
+            match out:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expect(store.validate_pin(pin)).to_equal(true)
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("expected rebuild+hit: " + why)
+
         it "falls back to the full visit when the rebuild fails":
-            fail("TODO #425: falls back to the full visit when the rebuild fails is not implemented")
+            val root = _h1_root("fallback")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _h1_expected_v1(), _h1_expected_v1, _h1_rebuild_fail)
+            match out:
+                case DirectoryTldrGateOutcomeV2.FullVisit(_): expect(store.held.len()).to_equal(0)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("failed rebuild must fall back")
+
         it "never uses a stale result":
-            fail("TODO #425: never uses a stale result is not implemented")
+            val root = _h1_root("stale")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val first = directory_tldr_cache_gate_v2(store, _h1_expected_v1(), _h1_expected_v1, _h1_rebuild_valid)
+            match first:
+                case DirectoryTldrGateOutcomeV2.Hit(pin): expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("seed pin failed: " + why)
+            val stale = directory_tldr_cache_gate_v2(store, _h1_expected_v1(), _h1_expected_v2, _h1_no_rebuild)
+            match stale:
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): expect(why.byte_len() > 0).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("stale epoch must not admit")

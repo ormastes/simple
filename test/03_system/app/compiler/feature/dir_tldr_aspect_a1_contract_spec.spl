@@ -1,23 +1,89 @@
-# @tag:in-development
 # @req REQ-DTA-A1
-# TODO #418 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.common.structural.wire.{wire_check_envelope, wire_magic}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1,
+    package_init_tld_valid_v1, package_init_tld_schema_v1,
+    package_init_tld_encode_v1, package_init_tld_decode_v1}
+use compiler.common.cache_contract.package_init_directory_v2.{FileTldrDigestV2,
+    directory_file_tldr_root_v2, package_init_directory_produce_v2,
+    package_init_directory_compare_v2, package_init_directory_identity_v2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{DirectoryJoinPointFactsV1,
+    JoinPointFactV1, directory_join_point_facts_v1}
+
+fn _d(ch: text) -> text: ch.repeat(64)
+
+fn _base() -> PackageInitTldV1:
+    PackageInitTldV1(package_id: "pkg/a", parent_scope_digest: Some(_d("1")),
+        membership_root_digest: _d("2"), ordered_member_ids: ["pkg/a/x.spl", "pkg/a/y.spl"],
+        aspect_root_digest: _d("3"), trait_root_digest: _d("4"), macro_root_digest: _d("5"),
+        extension_root_digest: _d("6"), template_root_digest: _d("7"),
+        initializer_contract_digest: _d("8"), ordered_initializer_refs: ["pkg.a.init"])
+
+fn _members() -> [FileTldrDigestV2]:
+    [FileTldrDigestV2(member_id: "pkg/a/x.spl", tldr_digest: sha256_text("x")),
+     FileTldrDigestV2(member_id: "pkg/a/y.spl", tldr_digest: sha256_text("y"))]
+
+fn _facts() -> DirectoryJoinPointFactsV1:
+    directory_join_point_facts_v1("pkg/a", ["pkg/a/x.spl", "pkg/a/y.spl"],
+        [JoinPointFactV1(id: "pkg.a.x.f", kind: "forward", symbol: "f", attrs: [],
+            owner_file: "pkg/a/x.spl", base_body_digest: "sha256:" + _d("a"))], [], true)
 
 describe "dir_tldr_aspect A1 PackageInitTldV1 dir TLDR contract":
     context "identity and fields":
         it "carries file_tldr_root_digest as the Merkle root of member file TLDR digests":
-            fail("TODO #418: carries file_tldr_root_digest as the Merkle root of member file TLDR digests is not implemented")
+            val produced = package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap()
+            expect(produced.file_tldr_root_digest).to_equal(directory_file_tldr_root_v2(_members()))
+
         it "carries join_point_facts_digest from directory_facts_key_v1":
-            fail("TODO #418: carries join_point_facts_digest from directory_facts_key_v1 is not implemented")
+            val facts = _facts()
+            val produced = package_init_directory_produce_v2(_base(), _members(), facts, "compiler/p1").unwrap()
+            expect(produced.join_point_facts_digest).to_equal(Some(facts.facts_key))
+
         it "keys identity on scope path, parent scope digest, membership root, provider id and guard root":
-            fail("TODO #418: keys identity on scope path, parent scope digest, membership root, provider id and guard root is not implemented")
+            val produced = package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap()
+            val id = package_init_directory_identity_v2(produced)
+            expect(id.is_some()).to_equal(true)
+            expect(package_init_directory_identity_v2(produced)).to_equal(id)
+
         it "changes identity when any one identity component changes":
-            fail("TODO #418: changes identity when any one identity component changes is not implemented")
+            val produced = package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap()
+            val id = package_init_directory_identity_v2(produced)
+            for mutated in [
+                PackageInitTldV1(..produced, package_id: "pkg/b"),
+                PackageInitTldV1(..produced, parent_scope_digest: None),
+                PackageInitTldV1(..produced, membership_root_digest: _d("9")),
+                PackageInitTldV1(..produced, compiler_provider_id: Some("compiler/p2")),
+                PackageInitTldV1(..produced, active_guard_root_digest: Some("sha256:" + _d("e")))
+            ]:
+                expect(package_init_directory_identity_v2(mutated) == id).to_equal(false)
+
     context "wire compatibility":
         it "round-trips the extended __init__.tld through encode and decode":
-            fail("TODO #418: round-trips the extended __init__.tld through encode and decode is not implemented")
+            val produced = package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap()
+            val bytes = package_init_tld_encode_v1(produced)
+            expect(wire_check_envelope(bytes, 0, wire_magic("PIT1"), 2)).to_equal(true)
+            val decoded = package_init_tld_decode_v1(bytes)
+            expect(decoded.ok).to_equal(true)
+            expect(package_init_tld_encode_v1(decoded.value.unwrap())).to_equal(bytes)
+            expect(package_init_directory_compare_v2(decoded.value.unwrap(), produced, _facts()).is_some()).to_equal(true)
+
         it "stays parseable by the stage2 compiler after the wire bump":
-            fail("TODO #418: stays parseable by the stage2 compiler after the wire bump is not implemented")
+            val legacy = _base()
+            val legacy_bytes = package_init_tld_encode_v1(legacy)
+            expect(package_init_tld_schema_v1(legacy)).to_equal(1)
+            val decoded_legacy = package_init_tld_decode_v1(legacy_bytes)
+            expect(decoded_legacy.ok).to_equal(true)
+            expect(package_init_directory_compare_v2(legacy, package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap(), _facts()).is_none()).to_equal(true)
+
         it "rejects an __init__.tld whose new fields are truncated":
-            fail("TODO #418: rejects an __init__.tld whose new fields are truncated is not implemented")
+            val produced = package_init_directory_produce_v2(_base(), _members(), _facts(), "compiler/p1").unwrap()
+            val bytes = package_init_tld_encode_v1(produced)
+            val legacy_len = package_init_tld_encode_v1(_base()).len()
+            var prefix: [u8] = []
+            for idx in 0..bytes.len():
+                if idx >= legacy_len:
+                    expect(package_init_tld_decode_v1(prefix).ok).to_equal(false)
+                prefix.push(bytes[idx])
+            val partial = PackageInitTldV1(.._base(), file_tldr_root_digest: Some(_d("a")))
+            expect(package_init_tld_valid_v1(partial)).to_equal(false)

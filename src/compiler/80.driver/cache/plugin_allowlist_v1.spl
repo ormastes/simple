@@ -1,0 +1,123 @@
+# REQ-DTA-H5 & REQ-DTA-G1: Fail-closed SDN plugin allowlist and shared
+# instance-pool admission. Rejects unlisted digests, non-SHA256 digests,
+# unsigned/dynamic loads, and network-capable configs before reuse.
+
+use compiler.common.cache_contract.hash_algorithm_registry_v1.{digest_v1_parse,
+    digest_v1_text, HASH_ALGO_SHA256_V1}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{PluginDefinitionV1,
+    PluginConfigValueV1, PluginInstanceAcquireV1, PluginInstancePoolV1,
+    plugin_instance_descriptor_v1}
+
+pub struct PluginAllowlistEntryV1:
+    plugin_id: text
+    code_digest: text
+    signature_state: text
+    network_mode: text
+
+pub struct PluginAllowlistV1:
+    entries: [PluginAllowlistEntryV1]
+
+# @allow(primitive_api) structured verdict DTO mirrors PointcutMatchAcquireV1.hit bool field
+pub struct PluginAdmissionVerdictV1:
+    admitted: bool
+    reason: text
+    acquire: PluginInstanceAcquireV1?
+
+fn _strip_sdn_quotes(raw: text) -> text:
+    val s = raw.trim()
+    if s.byte_len() >= 2 and s.starts_with("\"") and s.ends_with("\""):
+        return s.substring(1, s.byte_len() - 1)
+    s
+
+fn _canonical_sha256_digest_v1(raw: text) -> Result<text, text>:
+    match digest_v1_parse(raw.trim()):
+        case Some(d):
+            if d.algo_id != HASH_ALGO_SHA256_V1:
+                return Err("plugin-allowlist-weak-digest")
+            Ok(digest_v1_text(d))
+        case None:
+            Err("plugin-allowlist-invalid-digest")
+
+# Parses line-oriented SDN allowlist entries:
+#   plugin <id> digest=<sha256:...> signed=pinned|unsigned network=none|net
+pub fn plugin_allowlist_parse_sdn_v1(raw: text) -> Result<PluginAllowlistV1, text>:
+    var entries: [PluginAllowlistEntryV1] = []
+    for line in raw.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#") or trimmed == "allowlist:":
+            continue
+        var plugin_id = ""
+        var code_digest = ""
+        var signature_state = "unsigned"
+        var network_mode = "none"
+        for tok in trimmed.split(" "):
+            val part = tok.trim()
+            if part == "" or part == "plugin":
+                continue
+            elif part.starts_with("id="):
+                plugin_id = _strip_sdn_quotes(part.substring(3, part.byte_len()))
+            elif part.starts_with("digest="):
+                code_digest = _strip_sdn_quotes(part.substring(7, part.byte_len()))
+            elif part.starts_with("signed="):
+                signature_state = _strip_sdn_quotes(part.substring(7, part.byte_len()))
+            elif part.starts_with("network="):
+                network_mode = _strip_sdn_quotes(part.substring(8, part.byte_len()))
+            elif plugin_id == "" and not part.contains("="):
+                plugin_id = _strip_sdn_quotes(part)
+        if plugin_id == "" or code_digest == "":
+            return Err("plugin-allowlist-malformed-row: " + trimmed)
+        val canon_digest = _canonical_sha256_digest_v1(code_digest)?
+        entries.push(PluginAllowlistEntryV1(
+            plugin_id: plugin_id,
+            code_digest: canon_digest,
+            signature_state: signature_state,
+            network_mode: network_mode))
+    Ok(PluginAllowlistV1(entries: entries))
+
+pub fn plugin_allowlist_find_v1(allowlist: PluginAllowlistV1,
+        code_digest: text) -> PluginAllowlistEntryV1?:
+    val canon = _canonical_sha256_digest_v1(code_digest)
+    if canon.is_err():
+        return None
+    val wanted = canon.unwrap()
+    for entry in allowlist.entries:
+        if entry.code_digest == wanted:
+            return Some(entry)
+    None
+
+pub fn plugin_allowlist_admit_v1(allowlist: PluginAllowlistV1,
+        definition: PluginDefinitionV1, config: [PluginConfigValueV1],
+        pool: PluginInstancePoolV1) -> Result<PluginInstanceAcquireV1, text>:
+    val canon_res = _canonical_sha256_digest_v1(definition.code_digest)
+    if canon_res.is_err():
+        return Err("plugin-allowlist-rejected: invalid-code-digest")
+    val entry_opt = plugin_allowlist_find_v1(allowlist, canon_res.unwrap())
+    if entry_opt.is_none():
+        return Err("plugin-allowlist-rejected: digest-not-allowlisted")
+    val entry = entry_opt.unwrap()
+    if entry.signature_state != "pinned":
+        return Err("plugin-allowlist-rejected: unsigned-dynload-forbidden")
+    if entry.network_mode != "none":
+        return Err("plugin-allowlist-rejected: network-access-forbidden")
+    for cfg in config:
+        val k = cfg.name.trim().lower()
+        val v = cfg.value.trim().lower()
+        if (k == "dynload_unsigned" and v == "true") or
+                (k == "network" and v != "" and v != "none" and v != "off"):
+            return Err("plugin-allowlist-rejected: forbidden-config-" + k)
+    val checked_desc = plugin_instance_descriptor_v1(definition, config)
+    if checked_desc.is_err():
+        return Err("plugin-allowlist-rejected: " + checked_desc.unwrap_err())
+    pool.acquire(definition, config)
+
+pub fn plugin_allowlist_check_v1(allowlist: PluginAllowlistV1,
+        definition: PluginDefinitionV1, config: [PluginConfigValueV1],
+        pool: PluginInstancePoolV1) -> PluginAdmissionVerdictV1:
+    val res = plugin_allowlist_admit_v1(allowlist, definition, config, pool)
+    if res.is_err():
+        return PluginAdmissionVerdictV1(admitted: false, reason: res.unwrap_err(), acquire: None)
+    PluginAdmissionVerdictV1(admitted: true, reason: "admitted", acquire: Some(res.unwrap()))
+
+export PluginAllowlistEntryV1, PluginAllowlistV1, PluginAdmissionVerdictV1
+export plugin_allowlist_parse_sdn_v1, plugin_allowlist_find_v1
+export plugin_allowlist_admit_v1, plugin_allowlist_check_v1

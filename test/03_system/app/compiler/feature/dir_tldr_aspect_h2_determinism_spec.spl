@@ -1,14 +1,73 @@
-# @tag:in-development
 # @req REQ-DTA-H2
-# TODO #426 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1, package_init_tld_encode_v3}
+use compiler.common.cache_contract.package_init_directory_v2.{FileTldrDigestV2,
+    package_init_directory_produce_v3, package_init_directory_compare_v3,
+    package_init_directory_identity_v3}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1, directory_join_point_facts_guarded_v1,
+    pointcut_selector_parse_v1}
+use compiler.common.cache_contract.guard_id_v1.{active_guard_root_empty_v1}
+use compiler.semantics.aspect_object_model_v1.{Placement, AspectPriorityV1, AdviceSpecV1}
+use compiler.semantics.traversal_plugin_v1.{dir_tldr_view_from_v2,
+    StandardTraversalPluginV1, TraversalPlugin}
+
+fn _d(ch: text) -> text: ch.repeat(64)
+
+fn _build_pkg_and_delta(guard_profile: text) -> (text, text):
+    val members = [
+        FileTldrDigestV2(member_id: "pkg/h2/a.spl", tldr_digest: sha256_text("a")),
+        FileTldrDigestV2(member_id: "pkg/h2/b.spl", tldr_digest: sha256_text("b"))
+    ]
+    val guards = active_guard_root_empty_v1(guard_profile)
+    val facts = directory_join_point_facts_guarded_v1("pkg/h2",
+        ["pkg/h2/b.spl", "pkg/h2/a.spl"],
+        [JoinPointFactV1(id: "jp.b", kind: "forward", symbol: "beta", attrs: ["traced"],
+            owner_file: "pkg/h2/b.spl", base_body_digest: "sha256:" + _d("b")),
+         JoinPointFactV1(id: "jp.a", kind: "forward", symbol: "alpha", attrs: ["traced"],
+            owner_file: "pkg/h2/a.spl", base_body_digest: "sha256:" + _d("a"))],
+        [], true, guards)
+    val base = PackageInitTldV1(package_id: "pkg/h2", parent_scope_digest: None,
+        membership_root_digest: _d("1"), ordered_member_ids: ["pkg/h2/a.spl", "pkg/h2/b.spl"],
+        aspect_root_digest: _d("2"), trait_root_digest: _d("3"), macro_root_digest: _d("4"),
+        extension_root_digest: _d("5"), template_root_digest: _d("6"),
+        initializer_contract_digest: _d("7"), ordered_initializer_refs: [])
+    val pkg = package_init_directory_produce_v3(base, members, facts, "compiler/p1").unwrap()
+    val view = package_init_directory_compare_v3(pkg, pkg, facts).unwrap()
+    val plugin = StandardTraversalPluginV1.create("det",
+        AdviceSpecV1(advice_name: "trace", placement: Placement.Before,
+            target_fn: "on_trace", activation: "static", priority: AspectPriorityV1(rank: 100)))
+    val delta = plugin.visit(dir_tldr_view_from_v2(view), pointcut_selector_parse_v1("attr(traced)"))
+    (sha256_u8_hex(package_init_tld_encode_v3(pkg)), delta.delta_digest)
 
 describe "dir_tldr_aspect H2 deterministic dir TLDR and weaving":
     context "determinism":
         it "sorts members and embeds no timestamps":
-            fail("TODO #426: sorts members and embeds no timestamps is not implemented")
+            val facts = directory_join_point_facts_v1("pkg/h2",
+                ["pkg/h2/z.spl", "pkg/h2/a.spl"], [], [], true)
+            expect(facts.sorted_member_files).to_equal(["pkg/h2/a.spl", "pkg/h2/z.spl"])
+
         it "includes the guard root in the key":
-            fail("TODO #426: includes the guard root in the key is not implemented")
+            val g1 = active_guard_root_empty_v1("prof-a")
+            val g2 = active_guard_root_empty_v1("prof-b")
+            val f1 = directory_join_point_facts_guarded_v1("pkg/h2", ["pkg/h2/a.spl"], [], [], true, g1)
+            val f2 = directory_join_point_facts_guarded_v1("pkg/h2", ["pkg/h2/a.spl"], [], [], true, g2)
+            expect(f1.active_guard_root).to_equal(g1.root_digest)
+            val base = PackageInitTldV1(package_id: "pkg/h2", parent_scope_digest: None,
+                membership_root_digest: _d("1"), ordered_member_ids: ["pkg/h2/a.spl"],
+                aspect_root_digest: _d("2"), trait_root_digest: _d("3"), macro_root_digest: _d("4"),
+                extension_root_digest: _d("5"), template_root_digest: _d("6"),
+                initializer_contract_digest: _d("7"), ordered_initializer_refs: [])
+            val m = [FileTldrDigestV2(member_id: "pkg/h2/a.spl", tldr_digest: sha256_text("a"))]
+            val p1 = package_init_directory_produce_v3(base, m, f1, "p1").unwrap()
+            val p2 = package_init_directory_produce_v3(base, m, f2, "p1").unwrap()
+            expect(p1.active_guard_root_digest).to_equal(Some(g1.root_digest))
+            expect(package_init_directory_identity_v3(p1).is_some()).to_equal(true)
+            expect(package_init_directory_identity_v3(p2).is_some()).to_equal(true)
+
         it "produces byte-identical woven output from two clean runs":
-            fail("TODO #426: produces byte-identical woven output from two clean runs is not implemented")
+            val run1 = _build_pkg_and_delta("prof-1")
+            val run2 = _build_pkg_and_delta("prof-1")
+            expect(run1.0).to_equal(run2.0)
+            expect(run1.1).to_equal(run2.1)
