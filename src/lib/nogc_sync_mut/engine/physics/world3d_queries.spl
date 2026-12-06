@@ -1,0 +1,283 @@
+# Physics2 — 3D Raycast and Capsule Sweep Queries on PhysicsWorld3D
+#
+# Supports axis-aligned and quaternion-oriented Box colliders plus Spheres,
+# with node exclusion filtering. Used by std.game3d Scene3D, CharacterMotor3D,
+# and third-person CameraRig3D occlusion avoidance.
+
+use std.common.engine.ids.{NodeId}
+use std.common.math.{math_sqrt, math_abs}
+use std.nogc_sync_mut.engine.physics.world3d.{PhysicsWorld3D, ShapeType3D}
+use std.nogc_sync_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
+
+class WorldRayHit3D:
+    has_hit: bool
+    node_id: NodeId
+    distance: f64
+    point_x: f64
+    point_y: f64
+    point_z: f64
+    normal_x: f64
+    normal_y: f64
+    normal_z: f64
+
+    static fn none() -> WorldRayHit3D:
+        WorldRayHit3D(
+            has_hit: false,
+            node_id: NodeId.invalid(),
+            distance: 0.0,
+            point_x: 0.0, point_y: 0.0, point_z: 0.0,
+            normal_x: 0.0, normal_y: 1.0, normal_z: 0.0
+        )
+
+fn _q_rot(vx: f64, vy: f64, vz: f64, qw: f64, qx: f64, qy: f64, qz: f64) -> (f64, f64, f64):
+    val tx = 2.0 * (qy * vz - qz * vy)
+    val ty = 2.0 * (qz * vx - qx * vz)
+    val tz = 2.0 * (qx * vy - qy * vx)
+    (
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx)
+    )
+
+fn _ray_obb_3d(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    bx: f64, by: f64, bz: f64,
+    hx: f64, hy: f64, hz: f64,
+    qw: f64, qx: f64, qy: f64, qz: f64
+) -> (bool, f64, f64, f64, f64):
+    val qlen = math_sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    val nw = if qlen > 0.000001: qw / qlen else: 1.0
+    val nx = if qlen > 0.000001: qx / qlen else: 0.0
+    val ny = if qlen > 0.000001: qy / qlen else: 0.0
+    val nz = if qlen > 0.000001: qz / qlen else: 0.0
+
+    val lo = _q_rot(ox - bx, oy - by, oz - bz, nw, -nx, -ny, -nz)
+    val ld = _q_rot(dx, dy, dz, nw, -nx, -ny, -nz)
+
+    var tmin = 0.0
+    var tmax = max_dist
+    var hnx = 0.0
+    var hny = 0.0
+    var hnz = 0.0
+
+    if math_abs(ld.0) < 0.0000001:
+        if lo.0 < -hx or lo.0 > hx:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+    else:
+        var t1 = (-hx - lo.0) / ld.0
+        var t2 = (hx - lo.0) / ld.0
+        var sx = -1.0
+        if t1 > t2:
+            val tmp = t1
+            t1 = t2
+            t2 = tmp
+            sx = 1.0
+        if t1 > tmin:
+            tmin = t1
+            hnx = sx
+            hny = 0.0
+            hnz = 0.0
+        if t2 < tmax:
+            tmax = t2
+        if tmin > tmax:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+
+    if math_abs(ld.1) < 0.0000001:
+        if lo.1 < -hy or lo.1 > hy:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+    else:
+        var ty1 = (-hy - lo.1) / ld.1
+        var ty2 = (hy - lo.1) / ld.1
+        var sy = -1.0
+        if ty1 > ty2:
+            val tmp_y = ty1
+            ty1 = ty2
+            ty2 = tmp_y
+            sy = 1.0
+        if ty1 > tmin:
+            tmin = ty1
+            hnx = 0.0
+            hny = sy
+            hnz = 0.0
+        if ty2 < tmax:
+            tmax = ty2
+        if tmin > tmax:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+
+    if math_abs(ld.2) < 0.0000001:
+        if lo.2 < -hz or lo.2 > hz:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+    else:
+        var tz1 = (-hz - lo.2) / ld.2
+        var tz2 = (hz - lo.2) / ld.2
+        var sz = -1.0
+        if tz1 > tz2:
+            val tmp_z = tz1
+            tz1 = tz2
+            tz2 = tmp_z
+            sz = 1.0
+        if tz1 > tmin:
+            tmin = tz1
+            hnx = 0.0
+            hny = 0.0
+            hnz = sz
+        if tz2 < tmax:
+            tmax = tz2
+        if tmin > tmax:
+            return (false, 0.0, 0.0, 0.0, 0.0)
+
+    if tmin < 0.0 or tmin > max_dist:
+        return (false, 0.0, 0.0, 0.0, 0.0)
+    val wn = _q_rot(hnx, hny, hnz, nw, nx, ny, nz)
+    (true, tmin, wn.0, wn.1, wn.2)
+
+fn raycast_world3d(
+    world: PhysicsWorld3D,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    exclude_node: NodeId
+) -> WorldRayHit3D:
+    val dlen = math_sqrt(dx * dx + dy * dy + dz * dz)
+    if dlen < 0.0000001 or max_dist <= 0.0:
+        return WorldRayHit3D.none()
+    val ndx = dx / dlen
+    val ndy = dy / dlen
+    val ndz = dz / dlen
+    var best_t = max_dist + 1.0
+    var best = WorldRayHit3D.none()
+    var i = 0
+    while i < world.collider_count:
+        val col = world.colliders[i]
+        val skip = exclude_node.is_valid() and col.node_id.to_index() == exclude_node.to_index()
+        if not skip:
+            val bi = col.body_index
+            val bx = world.bodies.pos_x[bi]
+            val by = world.bodies.pos_y[bi]
+            val bz = world.bodies.pos_z[bi]
+            val qw = world.bodies.rot_w[bi]
+            val qx = world.bodies.rot_x[bi]
+            val qy = world.bodies.rot_y[bi]
+            val qz = world.bodies.rot_z[bi]
+            if col.shape_type == ShapeType3D.Box:
+                val h = _ray_obb_3d(
+                    ox, oy, oz, ndx, ndy, ndz, max_dist,
+                    bx, by, bz, col.half_x, col.half_y, col.half_z,
+                    qw, qx, qy, qz
+                )
+                if h.0 and h.1 < best_t:
+                    best_t = h.1
+                    best = WorldRayHit3D(
+                        has_hit: true,
+                        node_id: col.node_id,
+                        distance: h.1,
+                        point_x: ox + ndx * h.1,
+                        point_y: oy + ndy * h.1,
+                        point_z: oz + ndz * h.1,
+                        normal_x: h.2,
+                        normal_y: h.3,
+                        normal_z: h.4
+                    )
+            elif col.shape_type == ShapeType3D.Sphere:
+                val rx = ox - bx
+                val ry = oy - by
+                val rz = oz - bz
+                val bcoef = rx * ndx + ry * ndy + rz * ndz
+                val ccoef = rx * rx + ry * ry + rz * rz - col.radius * col.radius
+                val disc = bcoef * bcoef - ccoef
+                if disc >= 0.0:
+                    val ht = -bcoef - math_sqrt(disc)
+                    if ht >= 0.0 and ht <= max_dist and ht < best_t:
+                        val px = ox + ndx * ht
+                        val py = oy + ndy * ht
+                        val pz = oz + ndz * ht
+                        val slen = math_sqrt((px - bx) * (px - bx) + (py - by) * (py - by) + (pz - bz) * (pz - bz))
+                        val snx = if slen > 0.00001: (px - bx) / slen else: 0.0
+                        val sny = if slen > 0.00001: (py - by) / slen else: 1.0
+                        val snz = if slen > 0.00001: (pz - bz) / slen else: 0.0
+                        best_t = ht
+                        best = WorldRayHit3D(
+                            has_hit: true,
+                            node_id: col.node_id,
+                            distance: ht,
+                            point_x: px, point_y: py, point_z: pz,
+                            normal_x: snx, normal_y: sny, normal_z: snz
+                        )
+        i = i + 1
+    best
+
+fn sweep_capsule_world3d(
+    world: PhysicsWorld3D,
+    cx: f64, cy: f64, cz: f64,
+    cap_r: f64, cap_half_h: f64,
+    dx: f64, dy: f64, dz: f64,
+    max_dist: f64,
+    exclude_node: NodeId
+) -> WorldRayHit3D:
+    val dlen = math_sqrt(dx * dx + dy * dy + dz * dz)
+    if dlen < 0.0000001 or max_dist <= 0.0:
+        return WorldRayHit3D.none()
+    val ndx = dx / dlen
+    val ndy = dy / dlen
+    val ndz = dz / dlen
+    val step_sz = if cap_r > 0.05: cap_r * 0.25 else: 0.025
+    val total_steps = ((max_dist / step_sz) as i64) + 1
+    val steps = if total_steps > 256: 256 else: total_steps
+    val dt = max_dist / (steps * 1.0)
+    var s: i64 = 0
+    while s <= steps:
+        val d = (s * 1.0) * dt
+        val px = cx + ndx * d
+        val py = cy + ndy * d
+        val pz = cz + ndz * d
+        var ci = 0
+        while ci < world.collider_count:
+            val col = world.colliders[ci]
+            val skip = exclude_node.is_valid() and col.node_id.to_index() == exclude_node.to_index()
+            if not skip and col.shape_type == ShapeType3D.Box:
+                val bi = col.body_index
+                val c = collide_capsule_obb_3d(
+                    px, py, pz, cap_r, cap_half_h,
+                    world.bodies.pos_x[bi], world.bodies.pos_y[bi], world.bodies.pos_z[bi],
+                    col.half_x, col.half_y, col.half_z,
+                    world.bodies.rot_w[bi], world.bodies.rot_x[bi], world.bodies.rot_y[bi], world.bodies.rot_z[bi]
+                )
+                if c.has_contact:
+                    # Refine between s-1 and s when s > 0
+                    var best_d = d
+                    if s > 0:
+                        var lo = ((s - 1) * 1.0) * dt
+                        var hi = d
+                        var bi_iter: i64 = 0
+                        while bi_iter < 8:
+                            val mid = (lo + hi) * 0.5
+                            val mc = collide_capsule_obb_3d(
+                                cx + ndx * mid, cy + ndy * mid, cz + ndz * mid, cap_r, cap_half_h,
+                                world.bodies.pos_x[bi], world.bodies.pos_y[bi], world.bodies.pos_z[bi],
+                                col.half_x, col.half_y, col.half_z,
+                                world.bodies.rot_w[bi], world.bodies.rot_x[bi], world.bodies.rot_y[bi], world.bodies.rot_z[bi]
+                            )
+                            if mc.has_contact:
+                                hi = mid
+                                best_d = mid
+                            else:
+                                lo = mid
+                            bi_iter = bi_iter + 1
+                    return WorldRayHit3D(
+                        has_hit: true,
+                        node_id: col.node_id,
+                        distance: best_d,
+                        point_x: c.point_x,
+                        point_y: c.point_y,
+                        point_z: c.point_z,
+                        normal_x: c.normal_x,
+                        normal_y: c.normal_y,
+                        normal_z: c.normal_z
+                    )
+            ci = ci + 1
+        s = s + 1
+    WorldRayHit3D.none()
+
+export WorldRayHit3D, raycast_world3d, sweep_capsule_world3d

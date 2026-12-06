@@ -1,0 +1,200 @@
+# Physics2 — 3D Capsule-OBB and Capsule-Plane Narrow-Phase Collision
+#
+# Exact narrow-phase collision between a vertical-local capsule and an
+# arbitrary quaternion-oriented bounding box (OBB / rotated ramp) or plane.
+# Returned `normal` points from box/plane toward capsule center (matching
+# collide_sphere_aabb_3d convention).
+
+use std.common.math.{math_sqrt, math_abs}
+use std.nogc_sync_mut.engine.physics.narrowphase.collision3d.{NarrowContact3D, no_contact_3d}
+
+fn _quat_rotate(vx: f64, vy: f64, vz: f64, qw: f64, qx: f64, qy: f64, qz: f64) -> (f64, f64, f64):
+    val tx = 2.0 * (qy * vz - qz * vy)
+    val ty = 2.0 * (qz * vx - qx * vz)
+    val tz = 2.0 * (qx * vy - qy * vx)
+    val rx = vx + qw * tx + (qy * tz - qz * ty)
+    val ry = vy + qw * ty + (qz * tx - qx * tz)
+    val rz = vz + qw * tz + (qx * ty - qy * tx)
+    (rx, ry, rz)
+
+fn _clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    v
+
+fn _eval_seg_aabb_dist_sq(
+    t: f64,
+    ax: f64, ay: f64, az: f64,
+    dx: f64, dy: f64, dz: f64,
+    hx: f64, hy: f64, hz: f64
+) -> f64:
+    val px = ax + dx * t
+    val py = ay + dy * t
+    val pz = az + dz * t
+    val qx = _clamp_f64(px, -hx, hx)
+    val qy = _clamp_f64(py, -hy, hy)
+    val qz = _clamp_f64(pz, -hz, hz)
+    val ex = px - qx
+    val ey = py - qy
+    val ez = pz - qz
+    ex * ex + ey * ey + ez * ez
+
+fn collide_capsule_obb_3d(
+    cx: f64, cy: f64, cz: f64, cap_r: f64, cap_half_h: f64,
+    bx: f64, by: f64, bz: f64, bhx: f64, bhy: f64, bhz: f64,
+    qw: f64, qx: f64, qy: f64, qz: f64
+) -> NarrowContact3D:
+    # World capsule spine endpoints (upright world Y) relative to OBB center
+    val rel_ax = cx - bx
+    val rel_ay = (cy - cap_half_h) - by
+    val rel_az = cz - bz
+    val rel_bx = cx - bx
+    val rel_by = (cy + cap_half_h) - by
+    val rel_bz = cz - bz
+
+    # Normalize quaternion
+    val qlen = math_sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    val nw = if qlen > 0.000001: qw / qlen else: 1.0
+    val nx = if qlen > 0.000001: qx / qlen else: 0.0
+    val ny = if qlen > 0.000001: qy / qlen else: 0.0
+    val nz = if qlen > 0.000001: qz / qlen else: 0.0
+
+    # Transform segment into OBB local space via conjugate quaternion
+    val la = _quat_rotate(rel_ax, rel_ay, rel_az, nw, -nx, -ny, -nz)
+    val lb = _quat_rotate(rel_bx, rel_by, rel_bz, nw, -nx, -ny, -nz)
+    val ax = la.0
+    val ay = la.1
+    val az = la.2
+    val dx = lb.0 - ax
+    val dy = lb.1 - ay
+    val dz = lb.2 - az
+
+    # Collect candidate t in [0, 1]: endpoints + slab crossings + midpoint grid
+    var cands: [f64] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    if math_abs(dx) > 0.0000001:
+        cands.push(_clamp_f64((-bhx - ax) / dx, 0.0, 1.0))
+        cands.push(_clamp_f64((bhx - ax) / dx, 0.0, 1.0))
+    if math_abs(dy) > 0.0000001:
+        cands.push(_clamp_f64((-bhy - ay) / dy, 0.0, 1.0))
+        cands.push(_clamp_f64((bhy - ay) / dy, 0.0, 1.0))
+    if math_abs(dz) > 0.0000001:
+        cands.push(_clamp_f64((-bhz - az) / dz, 0.0, 1.0))
+        cands.push(_clamp_f64((bhz - az) / dz, 0.0, 1.0))
+
+    var best_t = 0.0
+    var best_dsq = _eval_seg_aabb_dist_sq(0.0, ax, ay, az, dx, dy, dz, bhx, bhy, bhz)
+    var i: i64 = 1
+    while i < cands.len():
+        val t = cands[i]
+        val dsq = _eval_seg_aabb_dist_sq(t, ax, ay, az, dx, dy, dz, bhx, bhy, bhz)
+        if dsq < best_dsq:
+            best_dsq = dsq
+            best_t = t
+        i = i + 1
+
+    # Golden-section / ternary refinement around best_t over [0, 1] on convex piecewise quadratic
+    var lo = _clamp_f64(best_t - 0.15, 0.0, 1.0)
+    var hi = _clamp_f64(best_t + 0.15, 0.0, 1.0)
+    var iter: i64 = 0
+    while iter < 16:
+        val m1 = lo + (hi - lo) * 0.3333333333
+        val m2 = lo + (hi - lo) * 0.6666666667
+        val d1 = _eval_seg_aabb_dist_sq(m1, ax, ay, az, dx, dy, dz, bhx, bhy, bhz)
+        val d2 = _eval_seg_aabb_dist_sq(m2, ax, ay, az, dx, dy, dz, bhx, bhy, bhz)
+        if d1 < d2:
+            hi = m2
+            if d1 < best_dsq:
+                best_dsq = d1
+                best_t = m1
+        else:
+            lo = m1
+            if d2 < best_dsq:
+                best_dsq = d2
+                best_t = m2
+        iter = iter + 1
+
+    val px = ax + dx * best_t
+    val py = ay + dy * best_t
+    val pz = az + dz * best_t
+    val qbx = _clamp_f64(px, -bhx, bhx)
+    val qby = _clamp_f64(py, -bhy, bhy)
+    val qbz = _clamp_f64(pz, -bhz, bhz)
+    val diff_x = px - qbx
+    val diff_y = py - qby
+    val diff_z = pz - qbz
+    val dsq = diff_x * diff_x + diff_y * diff_y + diff_z * diff_z
+    if dsq >= cap_r * cap_r:
+        return no_contact_3d()
+
+    val dist = math_sqrt(dsq)
+    var lnx = 0.0
+    var lny = 1.0
+    var lnz = 0.0
+    var pen = 0.0
+    if dist < 0.0001:
+        val ox = bhx - math_abs(px)
+        val oy = bhy - math_abs(py)
+        val oz = bhz - math_abs(pz)
+        if ox <= oy and ox <= oz:
+            lnx = if px < 0.0: -1.0 else: 1.0
+            lny = 0.0
+            lnz = 0.0
+            pen = ox + cap_r
+        elif oy <= oz:
+            lnx = 0.0
+            lny = if py < 0.0: -1.0 else: 1.0
+            lnz = 0.0
+            pen = oy + cap_r
+        else:
+            lnx = 0.0
+            lny = 0.0
+            lnz = if pz < 0.0: -1.0 else: 1.0
+            pen = oz + cap_r
+    else:
+        lnx = diff_x / dist
+        lny = diff_y / dist
+        lnz = diff_z / dist
+        pen = cap_r - dist
+
+    val wn = _quat_rotate(lnx, lny, lnz, nw, nx, ny, nz)
+    val wp = _quat_rotate(qbx, qby, qbz, nw, nx, ny, nz)
+    NarrowContact3D(
+        point_x: bx + wp.0, point_y: by + wp.1, point_z: bz + wp.2,
+        normal_x: wn.0, normal_y: wn.1, normal_z: wn.2,
+        penetration: pen,
+        feature_id_a: 0, feature_id_b: 8,
+        has_contact: true
+    )
+
+fn collide_capsule_plane_3d(
+    cx: f64, cy: f64, cz: f64, cap_r: f64, cap_half_h: f64,
+    pnx: f64, pny: f64, pnz: f64, plane_d: f64
+) -> NarrowContact3D:
+    val nlen = math_sqrt(pnx * pnx + pny * pny + pnz * pnz)
+    if nlen < 0.000001:
+        return no_contact_3d()
+    val nx = pnx / nlen
+    val ny = pny / nlen
+    val nz = pnz / nlen
+    val bot_y = cy - cap_half_h
+    val top_y = cy + cap_half_h
+    val dist_bot = (cx * nx + bot_y * ny + cz * nz) - plane_d
+    val dist_top = (cx * nx + top_y * ny + cz * nz) - plane_d
+    val min_dist = if dist_bot <= dist_top: dist_bot else: dist_top
+    val end_y = if dist_bot <= dist_top: bot_y else: top_y
+    if min_dist >= cap_r:
+        return no_contact_3d()
+    val pen = cap_r - min_dist
+    NarrowContact3D(
+        point_x: cx - nx * min_dist,
+        point_y: end_y - ny * min_dist,
+        point_z: cz - nz * min_dist,
+        normal_x: nx, normal_y: ny, normal_z: nz,
+        penetration: pen,
+        feature_id_a: 0, feature_id_b: 9,
+        has_contact: true
+    )
+
+export collide_capsule_obb_3d, collide_capsule_plane_3d

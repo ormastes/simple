@@ -24,6 +24,7 @@ use std.nogc_sync_mut.engine.physics.data.solver_body3d.{SolverBodyStore3D}
 use std.nogc_sync_mut.engine.physics.data.constraint3d.{ContactConstraint3DSoA}
 use std.nogc_sync_mut.engine.physics.events3d.{ContactEvent3D, ContactPairTracker3D}
 use std.nogc_sync_mut.engine.physics.narrowphase.collision3d.{collide_sphere_sphere, collide_aabb_aabb_3d, collide_sphere_aabb_3d, NarrowContact3D}
+use std.nogc_sync_mut.engine.physics.narrowphase.capsule3d.{collide_capsule_obb_3d}
 
 enum ShapeType3D:
     Sphere
@@ -121,6 +122,59 @@ impl PhysicsWorld3D:
         self.collider_count = self.collider_count + 1
         idx
 
+    me add_capsule_collider(node_id: NodeId, radius: f64, half_height: f64) -> i64:
+        val body_idx = self.node_to_body[node_id.to_index()]
+        val c = Collider3D(
+            body_index: body_idx, node_id: node_id,
+            shape_type: ShapeType3D.Capsule,
+            radius: radius, half_x: radius, half_y: half_height, half_z: radius
+        )
+        self.colliders.push(c)
+        val idx = self.collider_count
+        self.collider_count = self.collider_count + 1
+        idx
+
+    me resize_box_collider(node_id: NodeId, hx: f64, hy: f64, hz: f64) -> bool:
+        val target = node_id.to_index()
+        var i: i64 = 0
+        while i < self.collider_count:
+            if self.colliders[i].node_id.to_index() == target and self.colliders[i].shape_type == ShapeType3D.Box:
+                val old = self.colliders[i]
+                self.colliders[i] = Collider3D(
+                    body_index: old.body_index,
+                    node_id: old.node_id,
+                    shape_type: ShapeType3D.Box,
+                    radius: 0.0,
+                    half_x: hx,
+                    half_y: hy,
+                    half_z: hz
+                )
+                return true
+            i = i + 1
+        false
+
+    me set_body_position(node_id: NodeId, x: f64, y: f64, z: f64):
+        val idx = self.node_to_body[node_id.to_index()]
+        if idx >= 0 and idx < self.bodies.body_count:
+            self.bodies.pos_x[idx] = x
+            self.bodies.pos_y[idx] = y
+            self.bodies.pos_z[idx] = z
+            self.bodies.prev_pos_x[idx] = x
+            self.bodies.prev_pos_y[idx] = y
+            self.bodies.prev_pos_z[idx] = z
+
+    me set_body_rotation_quat(node_id: NodeId, w: f64, x: f64, y: f64, z: f64):
+        val idx = self.node_to_body[node_id.to_index()]
+        if idx >= 0 and idx < self.bodies.body_count:
+            self.bodies.rot_w[idx] = w
+            self.bodies.rot_x[idx] = x
+            self.bodies.rot_y[idx] = y
+            self.bodies.rot_z[idx] = z
+            self.bodies.prev_rot_w[idx] = w
+            self.bodies.prev_rot_x[idx] = x
+            self.bodies.prev_rot_y[idx] = y
+            self.bodies.prev_rot_z[idx] = z
+
     me step(dt: f64):
         self.last_events = []
         self.accumulator = self.accumulator + dt
@@ -202,6 +256,29 @@ impl PhysicsWorld3D:
                 normal_x: -c.normal_x, normal_y: -c.normal_y, normal_z: -c.normal_z,
                 penetration: c.penetration,
                 feature_id_a: c.feature_id_b, feature_id_b: c.feature_id_a,
+                has_contact: true
+            )
+        if ca.shape_type == ShapeType3D.Box and cb.shape_type == ShapeType3D.Capsule:
+            return collide_capsule_obb_3d(
+                bx, by, bz, cb.radius, cb.half_y,
+                ax, ay, az, ca.half_x, ca.half_y, ca.half_z,
+                self.bodies.rot_w[ca.body_index], self.bodies.rot_x[ca.body_index],
+                self.bodies.rot_y[ca.body_index], self.bodies.rot_z[ca.body_index]
+            )
+        if ca.shape_type == ShapeType3D.Capsule and cb.shape_type == ShapeType3D.Box:
+            val cc = collide_capsule_obb_3d(
+                ax, ay, az, ca.radius, ca.half_y,
+                bx, by, bz, cb.half_x, cb.half_y, cb.half_z,
+                self.bodies.rot_w[cb.body_index], self.bodies.rot_x[cb.body_index],
+                self.bodies.rot_y[cb.body_index], self.bodies.rot_z[cb.body_index]
+            )
+            if not cc.has_contact:
+                return cc
+            return NarrowContact3D(
+                point_x: cc.point_x, point_y: cc.point_y, point_z: cc.point_z,
+                normal_x: -cc.normal_x, normal_y: -cc.normal_y, normal_z: -cc.normal_z,
+                penetration: cc.penetration,
+                feature_id_a: cc.feature_id_b, feature_id_b: cc.feature_id_a,
                 has_contact: true
             )
         NarrowContact3D(

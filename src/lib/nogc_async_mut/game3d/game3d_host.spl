@@ -1,0 +1,464 @@
+# std.game3d.game3d_host — Authoritative 3D Host Runtime, Sky Steps Rules & GameTest3D
+#
+# Drives fixed-step 3D capsule motor physics, orbit CameraRig3D occlusion,
+# checkpoint-gated Goal3D evaluation, fall-below respawn preserving score,
+# single-source-of-truth physics+render resize, and Sky Steps headless execution.
+
+use std.common.game.ids.{WorldId, ObjectId, EntityKind, GameHandle, entity_kind_tag}
+use std.common.game.errors.{GameError, SpawnError}
+use std.common.game.units.{Placement3, Size3}
+use std.common.game.actions.{Action, ActionFrame, Actions}
+use std.common.game.progress.{
+    CallbackTxBox, Player, Pickup, Checkpoint, Goal,
+    CommitEventKind, CommittedProgressEvent
+}
+use std.common.game.schema_sdn.{
+    GameManifestV1, parse_game_manifest_sdn, parse_scene_sdn
+}
+use std.io_runtime.{file_exists, env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_async_mut.game3d.prefabs3d.{
+    Platform3D, Character3D, Ray3, QueryFilter3D, Hit3
+}
+use std.nogc_async_mut.game3d.scene3d.{Scene3D}
+use std.nogc_async_mut.game3d.character_camera3d.{
+    CharacterMotor3D, CameraRig3D, CHAR_RADIUS, CHAR_TOTAL_H
+}
+
+var _next_world3d_id: i64 = 100
+
+fn _resolve_scene3d_path(manifest_path: text, startup_scene: text) -> text:
+    val slash = manifest_path.last_index_of("/")
+    val dir = if slash >= 0: manifest_path.substring(0, slash) else: ""
+    if dir.ends_with("/data"):
+        val proj_root = dir.substring(0, dir.byte_len() - 5)
+        val cand = "{proj_root}/{startup_scene}"
+        if file_exists(cand):
+            return cand
+    if dir != "":
+        val cand_dir = "{dir}/{startup_scene}"
+        if file_exists(cand_dir):
+            return cand_dir
+    if file_exists(startup_scene):
+        return startup_scene
+    if dir.ends_with("/data"):
+        val proj_root2 = dir.substring(0, dir.byte_len() - 5)
+        return "{proj_root2}/{startup_scene}"
+    startup_scene
+
+fn _kind_order3d(kind: EntityKind) -> i64:
+    match kind:
+        case EntityKind.Pickup: 0
+        case EntityKind.Checkpoint: 1
+        case EntityKind.Goal: 2
+        case _: 9
+
+fn add_rest_deck(scene: Scene3D, id: ObjectId, at: Placement3, width_m: f64) -> Result<GameHandle<Platform3D>, SpawnError>:
+    match Size3.metres(width_m, 1.0, 3.0):
+        case Err(se): Err(se)
+        case Ok(sz): scene.spawn_platform(id, at, Platform3D.box(sz))
+
+class Game3D:
+    world_id: WorldId
+    manifest_path: text
+    scene_path: text
+    manifest: GameManifestV1
+    scene: Scene3D
+    actions: Actions
+    motor: CharacterMotor3D
+    camera: CameraRig3D
+    fixed_dt_sec: f64
+    tick: i64
+    player_id: ObjectId
+    avatar_slot: i64
+    avatar_gen: i64
+    spawn_x: f64
+    spawn_y: f64
+    spawn_z: f64
+    score: i64
+    claimed_ids: [text]
+    active_checkpoint_id: text
+    checkpoint_x: f64
+    checkpoint_y: f64
+    checkpoint_z: f64
+    finished: bool
+    finish_count: i64
+    prev_overlaps: [text]
+    pickup_handlers: [fn(Player, Pickup)]
+    checkpoint_handlers: [fn(Player, Checkpoint)]
+    goal_handlers: [fn(Player, Goal)]
+    setup_error: GameError?
+    is_closed: bool
+
+    static fn open(manifest_path: text) -> Result<Game3D, GameError>:
+        if not file_exists(manifest_path):
+            return Err(GameError.create("GAME-IO-001", manifest_path, "", "game", "missing game manifest '{manifest_path}'"))
+        val manifest_src = file_read_text(manifest_path) ?? ""
+        match parse_game_manifest_sdn(manifest_path, manifest_src):
+            case Err(e):
+                return Err(e)
+            case Ok(manifest):
+                if manifest.dimension != 3:
+                    return Err(GameError.create("GAME-DIM-001", manifest_path, "", "game.dimension", "Game3D requires dimension 3, got {manifest.dimension}"))
+                val scene_path = _resolve_scene3d_path(manifest_path, manifest.startup_scene)
+                if not file_exists(scene_path):
+                    return Err(GameError.create("GAME-IO-002", scene_path, "", "scene", "missing startup_scene '{scene_path}'"))
+                val scene_src = file_read_text(scene_path) ?? ""
+                match parse_scene_sdn(scene_path, scene_src, manifest.dimension):
+                    case Err(e):
+                        return Err(e)
+                    case Ok(desc):
+                        val wid = WorldId.of(_next_world3d_id)
+                        _next_world3d_id = _next_world3d_id + 1
+                        var scene = Scene3D.create(wid)
+                        match scene.load_scene_desc(desc):
+                            case Err(e):
+                                return Err(e)
+                            case Ok(_):
+                                var sx = 0.0
+                                var sy = 0.1
+                                var sz = 0.0
+                                var i: i64 = 0
+                                while i < desc.objects.len():
+                                    if desc.objects[i].prefab == "Spawn3D":
+                                        sx = desc.objects[i].pos_x
+                                        sy = desc.objects[i].pos_y
+                                        sz = desc.objects[i].pos_z
+                                    i = i + 1
+                                val hz = if manifest.fixed_step_hz > 0: manifest.fixed_step_hz else: 60
+                                var rig = CameraRig3D.third_person_orbit()
+                                rig.update(scene, sx, sy, sz)
+                                return Ok(Game3D(
+                                    world_id: wid,
+                                    manifest_path: manifest_path,
+                                    scene_path: scene_path,
+                                    manifest: manifest,
+                                    scene: scene,
+                                    actions: Actions.from_frame(ActionFrame.neutral()),
+                                    motor: CharacterMotor3D.at(sx, sy, sz),
+                                    camera: rig,
+                                    fixed_dt_sec: 1.0 / (hz * 1.0),
+                                    tick: 0,
+                                    player_id: ObjectId.literal("player_1"),
+                                    avatar_slot: 0,
+                                    avatar_gen: 1,
+                                    spawn_x: sx,
+                                    spawn_y: sy,
+                                    spawn_z: sz,
+                                    score: 0,
+                                    claimed_ids: [],
+                                    active_checkpoint_id: "",
+                                    checkpoint_x: sx,
+                                    checkpoint_y: sy,
+                                    checkpoint_z: sz,
+                                    finished: false,
+                                    finish_count: 0,
+                                    prev_overlaps: [],
+                                    pickup_handlers: [],
+                                    checkpoint_handlers: [],
+                                    goal_handlers: [],
+                                    setup_error: None,
+                                    is_closed: false
+                                ))
+
+    me on_pickup(handler: fn(Player, Pickup)):
+        if self.pickup_handlers.len() > 0:
+            self.setup_error = Some(GameError.setup("GAME-SETUP-001", "duplicate on_pickup handler registration"))
+            return
+        self.pickup_handlers.push(handler)
+
+    me on_checkpoint(handler: fn(Player, Checkpoint)):
+        if self.checkpoint_handlers.len() > 0:
+            self.setup_error = Some(GameError.setup("GAME-SETUP-002", "duplicate on_checkpoint handler registration"))
+            return
+        self.checkpoint_handlers.push(handler)
+
+    me on_goal(handler: fn(Player, Goal)):
+        if self.goal_handlers.len() > 0:
+            self.setup_error = Some(GameError.setup("GAME-SETUP-003", "duplicate on_goal handler registration"))
+            return
+        self.goal_handlers.push(handler)
+
+    fn validate_setup() -> Result<(), GameError>:
+        match self.setup_error:
+            case Some(e): Err(e)
+            case None: Ok(())
+
+    fn avatar_handle() -> GameHandle<Character3D>:
+        GameHandle(
+            world_id: self.world_id,
+            slot: self.avatar_slot,
+            generation: self.avatar_gen,
+            kind_tag: entity_kind_tag(EntityKind.Player),
+            object_id: self.player_id
+        )
+
+    fn require_avatar(h: GameHandle<Character3D>) -> bool:
+        if self.is_closed:
+            return false
+        h.matches(self.world_id, self.avatar_gen, EntityKind.Player) and h.slot == self.avatar_slot
+
+    fn _is_claimed(id_text: text) -> bool:
+        var i: i64 = 0
+        while i < self.claimed_ids.len():
+            if self.claimed_ids[i] == id_text:
+                return true
+            i = i + 1
+        false
+
+    fn _was_overlapping(id_text: text) -> bool:
+        var i: i64 = 0
+        while i < self.prev_overlaps.len():
+            if self.prev_overlaps[i] == id_text:
+                return true
+            i = i + 1
+        false
+
+    me step_action_frame(frame: ActionFrame):
+        self.actions.load_frame(frame)
+        self.tick = self.tick + 1
+        val move_axis = self.actions.move()
+        val jump_now = self.actions.pressed(Action.Jump)
+        self.motor.step(self.scene, move_axis.x, move_axis.y, jump_now, self.fixed_dt_sec)
+        self.camera.update(self.scene, self.motor.pos_x, self.motor.pos_y, self.motor.pos_z)
+
+        # Overlap triggers (coalesced & deterministically sorted)
+        var current_overlaps: [text] = []
+        var cand_slots: [i64] = []
+        var k: i64 = 0
+        while k < self.scene.slot_alive.len():
+            if self.scene.slot_alive[k] and not self.scene.slot_solid[k]:
+                val kind = self.scene.slot_kind[k]
+                if kind == EntityKind.Pickup or kind == EntityKind.Checkpoint or kind == EntityKind.Goal:
+                    val sx = self.scene.slot_pos_x[k]
+                    val sy = self.scene.slot_pos_y[k]
+                    val sz = self.scene.slot_pos_z[k]
+                    val hx = self.scene.slot_half_x[k]
+                    val hy = self.scene.slot_half_y[k]
+                    val hz = self.scene.slot_half_z[k]
+                    val ox = self.motor.pos_x + CHAR_RADIUS >= sx - hx and self.motor.pos_x - CHAR_RADIUS <= sx + hx
+                    val oy = self.motor.pos_y + CHAR_TOTAL_H >= sy - hy and self.motor.pos_y <= sy + hy
+                    val oz = self.motor.pos_z + CHAR_RADIUS >= sz - hz and self.motor.pos_z - CHAR_RADIUS <= sz + hz
+                    if ox and oy and oz:
+                        current_overlaps.push(self.scene.slot_obj_id[k])
+                        cand_slots.push(k)
+            k = k + 1
+
+        var a: i64 = 0
+        while a < cand_slots.len():
+            var b = a + 1
+            while b < cand_slots.len():
+                val sa = cand_slots[a]
+                val sb = cand_slots[b]
+                val ka = _kind_order3d(self.scene.slot_kind[sa])
+                val kb = _kind_order3d(self.scene.slot_kind[sb])
+                if kb < ka or (kb == ka and self.scene.slot_obj_id[sb] < self.scene.slot_obj_id[sa]):
+                    cand_slots[a] = sb
+                    cand_slots[b] = sa
+                b = b + 1
+            a = a + 1
+
+        var progress_changed = false
+        var idx: i64 = 0
+        while idx < cand_slots.len():
+            val sl = cand_slots[idx]
+            val oid = self.scene.slot_obj_id[sl]
+            val kind = self.scene.slot_kind[sl]
+            val newly_entered = not self._was_overlapping(oid)
+            if kind == EntityKind.Pickup:
+                if not self._is_claimed(oid) and self.pickup_handlers.len() > 0:
+                    val tx = CallbackTxBox.open(
+                        self.world_id, self.player_id, self.score, self.claimed_ids,
+                        ObjectId.literal(self.active_checkpoint_id)
+                    )
+                    val p = Player.in_tx(tx)
+                    val item = Pickup.in_tx(ObjectId.literal(oid), tx)
+                    val cb = self.pickup_handlers[0]
+                    cb(p, item)
+                    tx.expire()
+                    var ci: i64 = 0
+                    while ci < tx.staged_claims.len():
+                        self.claimed_ids.push(tx.staged_claims[ci])
+                        self.scene.slot_claimed[sl] = true
+                        ci = ci + 1
+                    if tx.staged_score_delta > 0:
+                        self.score = self.score + tx.staged_score_delta
+                    if tx.staged_claims.len() > 0 or tx.staged_score_delta > 0:
+                        progress_changed = true
+            elif kind == EntityKind.Checkpoint:
+                if newly_entered and self.checkpoint_handlers.len() > 0:
+                    val tx = CallbackTxBox.open(
+                        self.world_id, self.player_id, self.score, self.claimed_ids,
+                        ObjectId.literal(self.active_checkpoint_id)
+                    )
+                    val p = Player.in_tx(tx)
+                    val mark = Checkpoint.in_tx(ObjectId.literal(oid), tx)
+                    val cb = self.checkpoint_handlers[0]
+                    cb(p, mark)
+                    tx.expire()
+                    if tx.checkpoint_changed:
+                        self.active_checkpoint_id = tx.staged_checkpoint.as_text()
+                        self.checkpoint_x = self.scene.slot_pos_x[sl]
+                        self.checkpoint_y = self.scene.slot_pos_y[sl]
+                        self.checkpoint_z = self.scene.slot_pos_z[sl]
+                        progress_changed = true
+            elif kind == EntityKind.Goal:
+                if not self.finished and (newly_entered or progress_changed) and self.goal_handlers.len() > 0:
+                    val req_cp = self.scene.slot_req_checkpoint[sl]
+                    if req_cp == "" or req_cp == self.active_checkpoint_id:
+                        val tx = CallbackTxBox.open(
+                            self.world_id, self.player_id, self.score, self.claimed_ids,
+                            ObjectId.literal(self.active_checkpoint_id)
+                        )
+                        val p = Player.in_tx(tx)
+                        val goal = Goal.in_tx(ObjectId.literal(oid), ObjectId.literal(req_cp), tx)
+                        val cb = self.goal_handlers[0]
+                        cb(p, goal)
+                        tx.expire()
+                        if tx.finish_staged:
+                            self.finished = true
+                            self.finish_count = self.finish_count + 1
+            idx = idx + 1
+
+        self.prev_overlaps = current_overlaps
+
+        if self.motor.pos_y < self.manifest.fall_below:
+            self.avatar_gen = self.avatar_gen + 1
+            if self.active_checkpoint_id != "":
+                self.motor.reset_at(self.checkpoint_x, self.checkpoint_y, self.checkpoint_z)
+            else:
+                self.motor.reset_at(self.spawn_x, self.spawn_y, self.spawn_z)
+            self.camera.update(self.scene, self.motor.pos_x, self.motor.pos_y, self.motor.pos_z)
+            self.prev_overlaps = []
+
+    me run() -> Result<(), GameError>:
+        match self.validate_setup():
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val max_raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
+        val parsed_max = if max_raw != "": max_raw.to_int() ?? 0 else: 0
+        val limit = if parsed_max > 0: parsed_max else: 1
+        var f: i64 = 0
+        while f < limit:
+            self.step_action_frame(ActionFrame.neutral())
+            f = f + 1
+        self.close()
+        Ok(())
+
+    fn render_top_down_silhouette(width: i64, height: i64) -> [i64]:
+        """Orthographic XZ software framebuffer around (x=0, z=-9) at 10 px/m."""
+        var buf: [i64] = [0; width * height]
+        val scale = 10.0
+        val cx = (width * 1.0) * 0.5
+        val cz = (height * 1.0) * 0.5
+        var si: i64 = 0
+        while si < self.scene.slot_alive.len():
+            if self.scene.slot_alive[si] and self.scene.slot_solid[si]:
+                val sx = self.scene.slot_pos_x[si]
+                val sz = self.scene.slot_pos_z[si]
+                val hx = self.scene.slot_half_x[si]
+                val hz = self.scene.slot_half_z[si]
+                var px0 = (cx + (sx - hx) * scale) as i64
+                var px1 = (cx + (sx + hx) * scale) as i64
+                var pz0 = (cz + (sz + 9.0 - hz) * scale) as i64
+                var pz1 = (cz + (sz + 9.0 + hz) * scale) as i64
+                if px0 < 0:
+                    px0 = 0
+                if pz0 < 0:
+                    pz0 = 0
+                if px1 > width:
+                    px1 = width
+                if pz1 > height:
+                    pz1 = height
+                var py = pz0
+                while py < pz1:
+                    var px = px0
+                    while px < px1:
+                        buf[py * width + px] = 1
+                        px = px + 1
+                    py = py + 1
+            si = si + 1
+        buf
+
+    me close():
+        if not self.is_closed:
+            self.scene.teardown_all()
+            self.pickup_handlers = []
+            self.checkpoint_handlers = []
+            self.goal_handlers = []
+            self.is_closed = true
+
+fn _default_sky_checkpoint(player: Player, mark: Checkpoint):
+    val _ = player.checkpoints.activate(mark)
+
+fn _default_sky_goal(player: Player, goal: Goal):
+    player.finish(goal)
+
+class GameTest3D:
+    host: Game3D
+
+    static fn open(manifest_path: text) -> Result<GameTest3D, GameError>:
+        match Game3D.open(manifest_path):
+            case Err(e): Err(e)
+            case Ok(host): Ok(GameTest3D(host: host))
+
+    me with_sky_steps_rules() -> GameTest3D:
+        self.host.on_checkpoint(_default_sky_checkpoint)
+        self.host.on_goal(_default_sky_goal)
+        self
+
+    me step(frame: ActionFrame):
+        self.host.step_action_frame(frame)
+
+    me resize_platform(id: ObjectId, size: Size3) -> bool:
+        self.host.scene.resize_platform(id, size)
+
+    fn raycast_down_at(x: f64, y: f64, z: f64) -> Hit3?:
+        self.host.scene.raycast(
+            Ray3(origin_x: x, origin_y: y, origin_z: z, dir_x: 0.0, dir_y: -1.0, dir_z: 0.0, max_distance: 20.0),
+            QueryFilter3D.solid_only()
+        )
+
+    fn pixel_occupied_at_world(x: f64, z: f64) -> bool:
+        val w: i64 = 160
+        val h: i64 = 240
+        val buf = self.host.render_top_down_silhouette(w, h)
+        val px = (80.0 + x * 10.0) as i64
+        val pz = (120.0 + (z + 9.0) * 10.0) as i64
+        if px < 0 or pz < 0 or px >= w or pz >= h:
+            return false
+        buf[pz * w + px] != 0
+
+    fn is_finished() -> bool:
+        self.host.finished
+
+    fn finish_count() -> i64:
+        self.host.finish_count
+
+    fn active_checkpoint_id() -> text:
+        self.host.active_checkpoint_id
+
+    fn player_x() -> f64:
+        self.host.motor.pos_x
+
+    fn player_y() -> f64:
+        self.host.motor.pos_y
+
+    fn player_z() -> f64:
+        self.host.motor.pos_z
+
+    fn player_vy() -> f64:
+        self.host.motor.vel_y
+
+    fn camera_distance() -> f64:
+        self.host.camera.current_distance
+
+    fn avatar_handle() -> GameHandle<Character3D>:
+        self.host.avatar_handle()
+
+    fn require_avatar(h: GameHandle<Character3D>) -> bool:
+        self.host.require_avatar(h)
+
+export Game3D, GameTest3D, add_rest_deck
