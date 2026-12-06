@@ -1,4 +1,3 @@
-# @tag:in-development  # requires unimplemented common.ui.render_opt.damage_plan
 """Live Vulkan damaged host-mirror synchronization parity.
 
 Purpose: prove that the production Vulkan backend synchronizes exact retained
@@ -20,23 +19,23 @@ REQ-VKD-004: a clipped/masked host fallback uploads only its exact bounds.
 use std.spec.{describe, context, it, expect, step}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.VulkanBackend
 use std.gc_async_mut.gpu.engine2d.color.rgb
-use common.ui.render_opt.damage_plan.{DamageFramePlan, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_NONE, DAMAGE_FALLBACK_NONE}
+use common.ui.render_opt.damage_plan.{DamagePlan, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_NONE, DAMAGE_FALLBACK_NONE}
 
-fn local_plan(rects: [i64], pixels: i64) -> DamageFramePlan:
-    DamageFramePlan(
+fn local_plan(rects: [i64], pixels: i64) -> DamagePlan:
+    DamagePlan(
         rects: rects, mode: DAMAGE_PLAN_LOCAL,
         source_tile_count: 1, output_rect_count: rects.len() / 4,
         merged_tile_count: 0, dirty_pixels: pixels, planned_pixels: pixels,
-        tiles_examined: 1, full_fallback_count: 0,
-        fallback_reason: DAMAGE_FALLBACK_NONE)
+        full_fallback_count: 0, fallback_reason: DAMAGE_FALLBACK_NONE,
+        tiles_examined: 1)
 
-fn none_plan() -> DamageFramePlan:
-    DamageFramePlan(
+fn none_plan() -> DamagePlan:
+    DamagePlan(
         rects: [], mode: DAMAGE_PLAN_NONE,
         source_tile_count: 0, output_rect_count: 0,
         merged_tile_count: 0, dirty_pixels: 0, planned_pixels: 0,
-        tiles_examined: 0, full_fallback_count: 0,
-        fallback_reason: DAMAGE_FALLBACK_NONE)
+        full_fallback_count: 0, fallback_reason: DAMAGE_FALLBACK_NONE,
+        tiles_examined: 0)
 
 describe "Vulkan damaged present":
     context "retained host mirror":
@@ -50,22 +49,30 @@ describe "Vulkan damaged present":
                 backend.clear(background)
                 backend.present()
                 expect(backend.host_mirror_valid).to_equal(true)
+                val full_before = backend.present_full_readback_count
                 backend.draw_rect_filled(2, 1, 3, 2, foreground)
                 step("Refresh only the exact three-by-two damaged rectangle")
-                val transferred = backend.present_damage_plan(
-                    local_plan([2, 1, 3, 2], 6))
-                expect(transferred).to_equal(true)
-                expect(backend.damage_readback_calls).to_equal(1)
-                expect(backend.damage_readback_rects).to_equal(1)
-                expect(backend.damage_readback_bytes).to_equal(24)
-                expect(backend.damage_full_fallbacks).to_equal(0)
-                expect(backend.present_mode).to_equal("host_cache")
-                expect(backend.present_attempted).to_equal(true)
-                expect(backend.present_completed).to_equal(true)
-                expect(backend.present_transfer_bytes).to_equal(24)
-                expect(backend.present_transfer_rects).to_equal(1)
-                expect(backend.present_full_frame).to_equal(false)
-                expect(backend.present_device_present).to_equal(false)
+                val plan = local_plan([2, 1, 3, 2], 6)
+                expect(plan.mode).to_equal(DAMAGE_PLAN_LOCAL)
+                expect(plan.output_rect_count).to_equal(1)
+                expect(backend.stage_present_damage(plan.rects)).to_equal(true)
+                backend.present()
+                val receipt = backend.latest_frame_receipt()
+                expect(backend.present_readback_bytes).to_equal(24)
+                expect(backend.present_readback_rect_count).to_equal(1)
+                expect(backend.damage_rect_px).to_equal(6)
+                expect(backend.mirror_copy_iterations).to_equal(6)
+                expect(backend.present_full_readback_count).to_equal(full_before)
+                expect(receipt.present_mode).to_equal("host-cache")
+                expect(receipt.readback_requested).to_equal(true)
+                expect(receipt.readback_completed).to_equal(true)
+                expect(receipt.host_cache_refresh_completed).to_equal(true)
+                expect(receipt.present_attempted).to_equal(false)
+                expect(receipt.present_completed).to_equal(false)
+                expect(receipt.readback_bytes).to_equal(24)
+                expect(receipt.dirty_rect_count).to_equal(1)
+                expect(receipt.full_frame_fallback).to_equal(false)
+                expect(receipt.device_present).to_equal(false)
                 step("Compare the entire retained mirror, including outside sentinels")
                 var mismatches = 0
                 var y = 0
@@ -89,16 +96,25 @@ describe "Vulkan damaged present":
                 backend.clear(rgb(1, 2, 3))
                 backend.present()
                 step("Submit an empty plan after the frame is already clean")
-                val calls_before = backend.damage_readback_calls
-                val bytes_before = backend.damage_readback_bytes
-                expect(backend.present_damage_plan(none_plan())).to_equal(true)
-                expect(backend.damage_readback_calls).to_equal(calls_before)
-                expect(backend.damage_readback_bytes).to_equal(bytes_before)
-                expect(backend.present_mode).to_equal("none")
-                expect(backend.present_attempted).to_equal(false)
-                expect(backend.present_completed).to_equal(true)
-                expect(backend.present_transfer_bytes).to_equal(0)
-                expect(backend.present_device_present).to_equal(false)
+                val plan = none_plan()
+                expect(plan.mode).to_equal(DAMAGE_PLAN_NONE)
+                expect(plan.output_rect_count).to_equal(0)
+                val full_before = backend.present_full_readback_count
+                val noop_before = backend.present_noop_count
+                backend.present()
+                val receipt = backend.latest_frame_receipt()
+                expect(backend.present_full_readback_count).to_equal(full_before)
+                expect(backend.present_noop_count).to_equal(noop_before + 1)
+                expect(backend.present_readback_bytes).to_equal(0)
+                expect(backend.present_readback_rect_count).to_equal(0)
+                expect(receipt.present_mode).to_equal("none")
+                expect(receipt.present_attempted).to_equal(false)
+                expect(receipt.present_completed).to_equal(false)
+                expect(receipt.readback_requested).to_equal(false)
+                expect(receipt.readback_completed).to_equal(false)
+                expect(receipt.readback_bytes).to_equal(0)
+                expect(receipt.no_readback).to_equal(true)
+                expect(receipt.device_present).to_equal(false)
                 backend.shutdown()
             else:
                 expect(backend.last_error == "").to_equal(false)
@@ -112,17 +128,23 @@ describe "Vulkan damaged present":
                 backend.draw_rect_filled(1, 1, 2, 2, foreground)
                 step("Offer local damage before any full mirror seed exists")
                 expect(backend.host_mirror_valid).to_equal(false)
-                expect(backend.present_damage_plan(
-                    local_plan([1, 1, 2, 2], 4))).to_equal(true)
+                val plan = local_plan([1, 1, 2, 2], 4)
+                expect(backend.stage_present_damage(plan.rects)).to_equal(true)
+                backend.present()
+                val receipt = backend.latest_frame_receipt()
                 expect(backend.host_mirror_valid).to_equal(true)
-                expect(backend.damage_full_fallbacks).to_equal(1)
-                expect(backend.damage_readback_calls).to_equal(0)
-                expect(backend.present_mode).to_equal("host_cache")
-                expect(backend.present_attempted).to_equal(true)
-                expect(backend.present_completed).to_equal(true)
-                expect(backend.present_transfer_bytes).to_equal(64)
-                expect(backend.present_full_frame).to_equal(true)
-                expect(backend.present_device_present).to_equal(false)
+                expect(backend.present_full_readback_count).to_equal(1)
+                expect(backend.present_readback_bytes).to_equal(64)
+                expect(receipt.present_mode).to_equal("host-cache")
+                expect(receipt.readback_requested).to_equal(true)
+                expect(receipt.readback_completed).to_equal(true)
+                expect(receipt.host_cache_refresh_completed).to_equal(true)
+                expect(receipt.present_attempted).to_equal(false)
+                expect(receipt.present_completed).to_equal(false)
+                expect(receipt.readback_bytes).to_equal(64)
+                expect(receipt.full_frame_fallback).to_equal(true)
+                expect(receipt.fallback_reason).to_equal("host-mirror-seed")
+                expect(receipt.device_present).to_equal(false)
                 expect(backend.host_buf[5]).to_equal(foreground)
                 expect(backend.host_buf[10]).to_equal(foreground)
                 backend.shutdown()
