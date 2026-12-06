@@ -1,0 +1,530 @@
+# Split Release Tag Policy v1 (`compiler-v*` / `tools-v*`) & Draft-Verify-Publish State Machine
+#
+# Implements the M6 split release policy contract for Simple 1.0:
+#   - Strict tag-family parser/validator for `compiler-vX.Y.Z[-rc.N]` and
+#     `tools-vX.Y.Z[-rc.N]`
+#   - Tools-to-compiler immutable digest and runtime ABI compatibility gate
+#   - Compiler promotion coupling rule (failed tool blocks stable `compiler-v*`
+#     promotion while RC `compiler-v*-rc.N` explicitly surfaces warnings)
+#   - Fail-closed draft-verify-publish state machine with idempotent draft
+#     resume and immutable-tag conflict rejection
+#   - Canonical `simple-split-release-manifest/1` SDN serialization
+
+val SPLIT_RELEASE_MANIFEST_SCHEMA_V1 = "simple-split-release-manifest/1"
+
+val DECISION_ADMITTED = "ADMITTED"
+val DECISION_ADMITTED_RC_WITH_TOOL_WARNINGS = "ADMITTED_RC_WITH_TOOL_WARNINGS"
+val DECISION_BLOCKED_BY_FAILED_TOOL = "BLOCKED_BY_FAILED_TOOL"
+val DECISION_TOOL_QUALIFICATION_FAILED = "TOOL_QUALIFICATION_FAILED"
+val DECISION_COMPILER_DIGEST_MISMATCH = "COMPILER_DIGEST_MISMATCH"
+val DECISION_RUNTIME_ABI_MISMATCH = "RUNTIME_ABI_MISMATCH"
+val DECISION_INVALID_TAG = "INVALID_TAG"
+val DECISION_MISSING_COMPILER_DIGEST = "MISSING_COMPILER_DIGEST"
+val DECISION_PRERELEASE_CHANNEL_REQUIRED = "PRERELEASE_CHANNEL_REQUIRED"
+val DECISION_CREATE_DRAFT_AND_PUBLISH = "CREATE_DRAFT_AND_PUBLISH"
+val DECISION_CREATE_DRAFT_ONLY = "CREATE_DRAFT_ONLY"
+val DECISION_RESUME_DRAFT_AND_PUBLISH = "RESUME_DRAFT_AND_PUBLISH"
+val DECISION_RESUME_DRAFT_ONLY = "RESUME_DRAFT_ONLY"
+val DECISION_ALREADY_PUBLISHED_NOOP = "ALREADY_PUBLISHED_NOOP"
+val DECISION_TAG_DIGEST_CONFLICT = "TAG_DIGEST_CONFLICT"
+val DECISION_IMMUTABLE_TAG_CONFLICT = "IMMUTABLE_TAG_CONFLICT"
+val DECISION_INVALID_PUBLISH_STATE = "INVALID_PUBLISH_STATE"
+
+struct SplitReleaseTagV1:
+    raw: text
+    family: text
+    channel: text
+    major: i64
+    minor: i64
+    patch: i64
+    rc_num: i64
+    valid: bool
+    reason: text
+
+struct ToolsReleaseBindingV1:
+    tools_tag: text
+    compiler_tag: text
+    compiler_digest: text
+    runtime_abi: text
+    tool_names: [text]
+    failed_tools: [text]
+    asset_digests: [text]
+
+struct SplitReleasePublishStateV1:
+    tag: text
+    source_commit: text
+    existing_state: text
+    existing_digest: text
+    candidate_digest: text
+    all_assets_verified: bool
+    allow_prerelease_only: bool
+
+struct SplitReleaseDecisionV1:
+    admitted: bool
+    code: text
+    reasons: [text]
+    warnings: [text]
+    failed_tools: [text]
+
+struct SplitReleaseManifestV1:
+    schema: text
+    tag: text
+    source_commit: text
+    artifact_digest: text
+    compiler_tag: text
+    compiler_digest: text
+    runtime_abi: text
+    target_triples: [text]
+    tool_names: [text]
+    failed_tools: [text]
+    asset_digests: [text]
+    publish_action: text
+    admitted: bool
+
+struct _ParsedUintV1:
+    ok: bool
+    value: i64
+    reason: text
+
+fn _invalid_tag(raw: text, reason: text) -> SplitReleaseTagV1:
+    SplitReleaseTagV1(
+        raw: raw,
+        family: "",
+        channel: "",
+        major: 0,
+        minor: 0,
+        patch: 0,
+        rc_num: 0,
+        valid: false,
+        reason: reason
+    )
+
+fn _parse_strict_ascii_uint(raw: text, allow_zero: bool) -> _ParsedUintV1:
+    if raw.len() == 0:
+        return _ParsedUintV1(ok: false, value: 0, reason: "empty numeric segment")
+    if raw.len() > 18:
+        return _ParsedUintV1(ok: false, value: 0, reason: "numeric segment exceeds 18 digits: " + raw)
+    if raw.len() > 1 and raw.char_code_at(0) == 48:
+        return _ParsedUintV1(ok: false, value: 0, reason: "leading zero is not allowed in semver integer: " + raw)
+    var acc: i64 = 0
+    var i = 0
+    while i < raw.len():
+        val code = raw.char_code_at(i)
+        if code < 48 or code > 57:
+            return _ParsedUintV1(ok: false, value: 0, reason: "non-ASCII digit in semver integer: " + raw)
+        acc = acc * 10 + (code - 48)
+        i = i + 1
+    if not allow_zero and acc <= 0:
+        return _ParsedUintV1(ok: false, value: 0, reason: "rc number must be >= 1: " + raw)
+    _ParsedUintV1(ok: true, value: acc, reason: "")
+
+fn _find_first_char(s: text, target_code: i64) -> i64:
+    var i = 0
+    while i < s.len():
+        if s.char_code_at(i) == target_code:
+            return i
+        i = i + 1
+    -1
+
+fn _copy_text_list(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    out
+
+fn _sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+fn _append_sdn_list(lines: [text], key: text, items: [text]) -> [text]:
+    var out = lines
+    if items.len() == 0:
+        out.push("  " + key + ": []")
+        return out
+    out.push("  " + key + ":")
+    for item in items:
+        out.push("    - " + _sdn_quote(item))
+    out
+
+fn parse_split_release_tag_v1(tag: text) -> SplitReleaseTagV1:
+    if tag == "":
+        return _invalid_tag(tag, "release tag is empty")
+    if tag != tag.trim():
+        return _invalid_tag(tag, "release tag must not have leading or trailing whitespace")
+
+    var family = ""
+    var rest = ""
+    if tag.starts_with("compiler-v"):
+        family = "compiler"
+        rest = tag[10:tag.len()]
+    elif tag.starts_with("tools-v"):
+        family = "tools"
+        rest = tag[7:tag.len()]
+    else:
+        return _invalid_tag(tag, "release tag must start with 'compiler-v' or 'tools-v'")
+
+    if rest == "":
+        return _invalid_tag(tag, "missing semver version after tag prefix")
+
+    val dash_idx = _find_first_char(rest, 45)
+    var core = rest
+    var channel = "stable"
+    var rc_num: i64 = 0
+
+    if dash_idx >= 0:
+        core = rest[0:dash_idx]
+        val suffix = rest[dash_idx + 1:rest.len()]
+        if not suffix.starts_with("rc."):
+            return _invalid_tag(tag, "unsupported prerelease suffix; expected '-rc.<N>'")
+        val rc_raw = suffix[3:suffix.len()]
+        val rc_parsed = _parse_strict_ascii_uint(rc_raw, false)
+        if not rc_parsed.ok:
+            return _invalid_tag(tag, "invalid rc suffix: " + rc_parsed.reason)
+        rc_num = rc_parsed.value
+        channel = "rc"
+
+    val parts = core.split(".")
+    if parts.len() != 3:
+        return _invalid_tag(tag, "semver version must have exactly three dot-separated parts (X.Y.Z)")
+
+    val major_parsed = _parse_strict_ascii_uint(parts[0], true)
+    if not major_parsed.ok:
+        return _invalid_tag(tag, "invalid major version: " + major_parsed.reason)
+
+    val minor_parsed = _parse_strict_ascii_uint(parts[1], true)
+    if not minor_parsed.ok:
+        return _invalid_tag(tag, "invalid minor version: " + minor_parsed.reason)
+
+    val patch_parsed = _parse_strict_ascii_uint(parts[2], true)
+    if not patch_parsed.ok:
+        return _invalid_tag(tag, "invalid patch version: " + patch_parsed.reason)
+
+    SplitReleaseTagV1(
+        raw: tag,
+        family: family,
+        channel: channel,
+        major: major_parsed.value,
+        minor: minor_parsed.value,
+        patch: patch_parsed.value,
+        rc_num: rc_num,
+        valid: true,
+        reason: ""
+    )
+
+fn validate_tools_compiler_binding_v1(
+    binding: ToolsReleaseBindingV1,
+    expected_compiler_digest: text,
+    expected_runtime_abi: text
+) -> SplitReleaseDecisionV1:
+    var reasons: [text] = []
+    var primary_code = ""
+
+    val tools_parsed = parse_split_release_tag_v1(binding.tools_tag)
+    if not tools_parsed.valid:
+        reasons.push("invalid tools_tag '" + binding.tools_tag + "': " + tools_parsed.reason)
+        if primary_code == "":
+            primary_code = DECISION_INVALID_TAG
+    elif tools_parsed.family != "tools":
+        reasons.push("tools_tag must belong to 'tools' family, got '" + tools_parsed.family + "'")
+        if primary_code == "":
+            primary_code = DECISION_INVALID_TAG
+
+    val compiler_parsed = parse_split_release_tag_v1(binding.compiler_tag)
+    if not compiler_parsed.valid:
+        reasons.push("invalid compiler_tag '" + binding.compiler_tag + "': " + compiler_parsed.reason)
+        if primary_code == "":
+            primary_code = DECISION_INVALID_TAG
+    elif compiler_parsed.family != "compiler":
+        reasons.push("compiler_tag must belong to 'compiler' family, got '" + compiler_parsed.family + "'")
+        if primary_code == "":
+            primary_code = DECISION_INVALID_TAG
+    elif tools_parsed.valid and tools_parsed.channel == "stable" and compiler_parsed.channel != "stable":
+        reasons.push("stable tools release '" + binding.tools_tag + "' cannot bind to non-stable compiler '" + binding.compiler_tag + "'")
+        if primary_code == "":
+            primary_code = DECISION_INVALID_TAG
+
+    if expected_compiler_digest.trim() == "":
+        reasons.push("expected_compiler_digest is required")
+        if primary_code == "":
+            primary_code = DECISION_COMPILER_DIGEST_MISMATCH
+    elif binding.compiler_digest.trim() == "":
+        reasons.push("binding compiler_digest is required")
+        if primary_code == "":
+            primary_code = DECISION_COMPILER_DIGEST_MISMATCH
+    elif binding.compiler_digest != expected_compiler_digest:
+        reasons.push("compiler_digest mismatch: expected '" + expected_compiler_digest + "', got '" + binding.compiler_digest + "'")
+        if primary_code == "":
+            primary_code = DECISION_COMPILER_DIGEST_MISMATCH
+
+    if expected_runtime_abi.trim() == "":
+        reasons.push("expected_runtime_abi is required")
+        if primary_code == "":
+            primary_code = DECISION_RUNTIME_ABI_MISMATCH
+    elif binding.runtime_abi.trim() == "":
+        reasons.push("binding runtime_abi is required")
+        if primary_code == "":
+            primary_code = DECISION_RUNTIME_ABI_MISMATCH
+    elif binding.runtime_abi != expected_runtime_abi:
+        reasons.push("runtime_abi mismatch: expected '" + expected_runtime_abi + "', got '" + binding.runtime_abi + "'")
+        if primary_code == "":
+            primary_code = DECISION_RUNTIME_ABI_MISMATCH
+
+    if binding.tool_names.len() == 0:
+        reasons.push("tool_names must declare at least one tool")
+        if primary_code == "":
+            primary_code = DECISION_TOOL_QUALIFICATION_FAILED
+
+    for asset_digest in binding.asset_digests:
+        if asset_digest.trim() == "":
+            reasons.push("asset_digests must not contain blank entries")
+            if primary_code == "":
+                primary_code = DECISION_TOOL_QUALIFICATION_FAILED
+
+    val failed_copy = _copy_text_list(binding.failed_tools)
+    if failed_copy.len() > 0:
+        reasons.push("required tool qualification failed: " + failed_copy.join(", "))
+        if primary_code == "":
+            primary_code = DECISION_TOOL_QUALIFICATION_FAILED
+
+    if reasons.len() > 0:
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: primary_code,
+            reasons: reasons,
+            warnings: [],
+            failed_tools: failed_copy
+        )
+
+    SplitReleaseDecisionV1(
+        admitted: true,
+        code: DECISION_ADMITTED,
+        reasons: [],
+        warnings: [],
+        failed_tools: []
+    )
+
+fn evaluate_compiler_promotion_v1(
+    compiler_tag: text,
+    compiler_digest: text,
+    tools_matrix_passed: bool,
+    failed_tools: [text]
+) -> SplitReleaseDecisionV1:
+    val parsed = parse_split_release_tag_v1(compiler_tag)
+    if not parsed.valid:
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_INVALID_TAG,
+            reasons: ["invalid compiler_tag '" + compiler_tag + "': " + parsed.reason],
+            warnings: [],
+            failed_tools: _copy_text_list(failed_tools)
+        )
+    if parsed.family != "compiler":
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_INVALID_TAG,
+            reasons: ["compiler_tag must belong to 'compiler' family, got '" + parsed.family + "'"],
+            warnings: [],
+            failed_tools: _copy_text_list(failed_tools)
+        )
+    if compiler_digest.trim() == "":
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_MISSING_COMPILER_DIGEST,
+            reasons: ["compiler_digest is required for compiler promotion"],
+            warnings: [],
+            failed_tools: _copy_text_list(failed_tools)
+        )
+
+    val failed_copy = _copy_text_list(failed_tools)
+    val has_tool_failure = (not tools_matrix_passed) or (failed_copy.len() > 0)
+
+    if parsed.channel == "stable":
+        if has_tool_failure:
+            var reasons: [text] = []
+            if failed_copy.len() > 0:
+                reasons.push("stable compiler promotion blocked by failed tools: " + failed_copy.join(", "))
+            else:
+                reasons.push("stable compiler promotion blocked: downstream tools matrix did not pass")
+            return SplitReleaseDecisionV1(
+                admitted: false,
+                code: DECISION_BLOCKED_BY_FAILED_TOOL,
+                reasons: reasons,
+                warnings: [],
+                failed_tools: failed_copy
+            )
+        return SplitReleaseDecisionV1(
+            admitted: true,
+            code: DECISION_ADMITTED,
+            reasons: [],
+            warnings: [],
+            failed_tools: []
+        )
+
+    if has_tool_failure:
+        var warnings: [text] = []
+        if failed_copy.len() > 0:
+            warnings.push("compiler RC admitted with failing downstream tools: " + failed_copy.join(", "))
+        else:
+            warnings.push("compiler RC admitted while downstream tools matrix has not passed")
+        return SplitReleaseDecisionV1(
+            admitted: true,
+            code: DECISION_ADMITTED_RC_WITH_TOOL_WARNINGS,
+            reasons: [],
+            warnings: warnings,
+            failed_tools: failed_copy
+        )
+
+    SplitReleaseDecisionV1(
+        admitted: true,
+        code: DECISION_ADMITTED,
+        reasons: [],
+        warnings: [],
+        failed_tools: []
+    )
+
+fn evaluate_draft_publish_step_v1(state: SplitReleasePublishStateV1) -> SplitReleaseDecisionV1:
+    val parsed = parse_split_release_tag_v1(state.tag)
+    if not parsed.valid:
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_INVALID_TAG,
+            reasons: ["invalid release tag '" + state.tag + "': " + parsed.reason],
+            warnings: [],
+            failed_tools: []
+        )
+
+    if state.candidate_digest.trim() == "":
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_INVALID_PUBLISH_STATE,
+            reasons: ["candidate_digest is required"],
+            warnings: [],
+            failed_tools: []
+        )
+
+    if state.allow_prerelease_only and parsed.channel != "rc":
+        return SplitReleaseDecisionV1(
+            admitted: false,
+            code: DECISION_PRERELEASE_CHANNEL_REQUIRED,
+            reasons: ["stable tag '" + state.tag + "' is rejected when allow_prerelease_only is true"],
+            warnings: [],
+            failed_tools: []
+        )
+
+    if state.existing_state == "none":
+        if state.all_assets_verified:
+            return SplitReleaseDecisionV1(
+                admitted: true,
+                code: DECISION_CREATE_DRAFT_AND_PUBLISH,
+                reasons: [],
+                warnings: [],
+                failed_tools: []
+            )
+        return SplitReleaseDecisionV1(
+            admitted: true,
+            code: DECISION_CREATE_DRAFT_ONLY,
+            reasons: [],
+            warnings: ["assets not yet verified; keeping new release in draft state"],
+            failed_tools: []
+        )
+
+    if state.existing_state == "draft":
+        if state.existing_digest.trim() == "" or state.existing_digest != state.candidate_digest:
+            return SplitReleaseDecisionV1(
+                admitted: false,
+                code: DECISION_TAG_DIGEST_CONFLICT,
+                reasons: [
+                    "existing draft for '" + state.tag + "' is bound to digest '" + state.existing_digest +
+                    "', refusing overwrite with '" + state.candidate_digest + "'"
+                ],
+                warnings: [],
+                failed_tools: []
+            )
+        if state.all_assets_verified:
+            return SplitReleaseDecisionV1(
+                admitted: true,
+                code: DECISION_RESUME_DRAFT_AND_PUBLISH,
+                reasons: [],
+                warnings: [],
+                failed_tools: []
+            )
+        return SplitReleaseDecisionV1(
+            admitted: true,
+            code: DECISION_RESUME_DRAFT_ONLY,
+            reasons: [],
+            warnings: ["existing matching draft retained pending asset verification"],
+            failed_tools: []
+        )
+
+    if state.existing_state == "published":
+        if state.existing_digest.trim() == "" or state.existing_digest != state.candidate_digest:
+            return SplitReleaseDecisionV1(
+                admitted: false,
+                code: DECISION_IMMUTABLE_TAG_CONFLICT,
+                reasons: [
+                    "published tag '" + state.tag + "' is immutable (existing digest '" + state.existing_digest +
+                    "' != candidate digest '" + state.candidate_digest + "')"
+                ],
+                warnings: [],
+                failed_tools: []
+            )
+        return SplitReleaseDecisionV1(
+            admitted: true,
+            code: DECISION_ALREADY_PUBLISHED_NOOP,
+            reasons: [],
+            warnings: [],
+            failed_tools: []
+        )
+
+    SplitReleaseDecisionV1(
+        admitted: false,
+        code: DECISION_INVALID_PUBLISH_STATE,
+        reasons: ["unsupported existing_state: " + state.existing_state],
+        warnings: [],
+        failed_tools: []
+    )
+
+fn render_split_release_manifest_sdn_v1(m: SplitReleaseManifestV1) -> text:
+    val parsed = parse_split_release_tag_v1(m.tag)
+    val family = if parsed.valid: parsed.family else: "invalid"
+    val channel = if parsed.valid: parsed.channel else: "invalid"
+    val schema = if m.schema.trim() != "": m.schema else: SPLIT_RELEASE_MANIFEST_SCHEMA_V1
+    val admitted_str = if m.admitted: "true" else: "false"
+
+    var lines: [text] = [
+        "# Simple split release manifest (SDN)",
+        "manifest:",
+        "  schema: " + schema,
+        "  tag: " + _sdn_quote(m.tag),
+        "  product_family: " + _sdn_quote(family),
+        "  channel: " + _sdn_quote(channel),
+        "  source_commit: " + _sdn_quote(m.source_commit),
+        "  artifact_digest: " + _sdn_quote(m.artifact_digest),
+        "  compiler_tag: " + _sdn_quote(m.compiler_tag),
+        "  compiler_digest: " + _sdn_quote(m.compiler_digest),
+        "  runtime_abi: " + _sdn_quote(m.runtime_abi),
+        "  publish_action: " + _sdn_quote(m.publish_action),
+        "  admitted: " + admitted_str
+    ]
+    lines = _append_sdn_list(lines, "target_triples", m.target_triples)
+    lines = _append_sdn_list(lines, "tool_names", m.tool_names)
+    lines = _append_sdn_list(lines, "failed_tools", m.failed_tools)
+    lines = _append_sdn_list(lines, "asset_digests", m.asset_digests)
+    lines.join("\n") + "\n"
+
+export SPLIT_RELEASE_MANIFEST_SCHEMA_V1
+export DECISION_ADMITTED, DECISION_ADMITTED_RC_WITH_TOOL_WARNINGS, DECISION_BLOCKED_BY_FAILED_TOOL
+export DECISION_TOOL_QUALIFICATION_FAILED, DECISION_COMPILER_DIGEST_MISMATCH, DECISION_RUNTIME_ABI_MISMATCH
+export DECISION_INVALID_TAG, DECISION_MISSING_COMPILER_DIGEST, DECISION_PRERELEASE_CHANNEL_REQUIRED
+export DECISION_CREATE_DRAFT_AND_PUBLISH, DECISION_CREATE_DRAFT_ONLY
+export DECISION_RESUME_DRAFT_AND_PUBLISH, DECISION_RESUME_DRAFT_ONLY
+export DECISION_ALREADY_PUBLISHED_NOOP, DECISION_TAG_DIGEST_CONFLICT
+export DECISION_IMMUTABLE_TAG_CONFLICT, DECISION_INVALID_PUBLISH_STATE
+export SplitReleaseTagV1, ToolsReleaseBindingV1, SplitReleasePublishStateV1
+export SplitReleaseDecisionV1, SplitReleaseManifestV1
+export parse_split_release_tag_v1, validate_tools_compiler_binding_v1
+export evaluate_compiler_promotion_v1, evaluate_draft_publish_step_v1
+export render_split_release_manifest_sdn_v1
