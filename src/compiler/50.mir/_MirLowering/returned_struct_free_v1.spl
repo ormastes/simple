@@ -3009,8 +3009,9 @@ impl MirLowering:
         Fresh overwrite (seed #14446 `fresh_array_overwrite`): a plain `sid = [..]` statement whose literal is
         empty or of primitive elements (`typed_prim`: the local's declared element type says so).
 
-        Only `if` / `match` arms, loop bodies and nested blocks in statement position are entered: a push or an
-        overwrite anywhere else stays an escape."""
+        Only `if` arms, loop bodies and nested blocks in statement position are entered for overwrites;
+        `match` arms are additionally entered for dead pushes only (overwrites in `match` arms stay
+        excluded). A push or an overwrite anywhere else stays an escape."""
         var pushes: i64 = 0
         var overwrites: i64 = 0
         val n = blk.stmts.len()
@@ -3055,6 +3056,7 @@ impl MirLowering:
         # discard it through `maybe_free_discarded_block_value_v1`), so a push there is dead even when the
         # loop is a function's tail (todo 897 N3, `pv_loop_tail`).
         var loop_body = false
+        var allow_overwrites = true
         match expr.kind:
             case HirExprKind.If(_, then_, else_):
                 blocks.push(then_)
@@ -3066,7 +3068,9 @@ impl MirLowering:
                 if val else_block = else_:
                     blocks.push(else_block)
             case HirExprKind.MatchCase(_, arms):
-                # Each arm's last evaluation is dropped when the match is (todo 897 N1).
+                # Each arm's last evaluation is dropped when the match is (todo 897 N1),
+                # for dead pushes only (`x = [..]` overwrites inside match arms remain excluded).
+                allow_overwrites = false
                 for arm in arms:
                     blocks.push(arm.body)
             case HirExprKind.While(_, body, _):
@@ -3084,7 +3088,8 @@ impl MirLowering:
         for inner in blocks:
             val inner_events = self.rsf_array_stmt_events_v1(fn_, inner, sid, dead or loop_body, typed_prim)
             pushes = pushes + inner_events.0
-            overwrites = overwrites + inner_events.1
+            if allow_overwrites:
+                overwrites = overwrites + inner_events.1
         (pushes, overwrites)
 
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
