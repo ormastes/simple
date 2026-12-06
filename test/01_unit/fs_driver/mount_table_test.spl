@@ -21,14 +21,15 @@ Tests for MountTable lifecycle:
 """
 
 use std.spipe.*
-use std.fs_driver.mount_table.{MountTable, MountId}
-use std.fs_driver.types.{Path, MountOptions}
-use std.fs_driver.instance.{DriverInstance, RamFsStub}
+use std.fs_driver.mount_table.{MountTable, MountId, PositionedDriverKind}
+use std.fs_driver.types.{ExecuteTrust, FileHandle, OpenFlags, Path, MountOptions}
+use std.fs_driver.instance.{DriverInstance}
+use std.fs_driver.ramfs.{RamFsDriver}
 use std.fs_driver.error.{FsError}
 
 
 fn make_driver() -> DriverInstance:
-    DriverInstance.RamFs(driver: RamFsStub(name: "test_ramfs"))
+    DriverInstance.RamFs(driver: RamFsDriver.new())
 
 fn make_opts() -> MountOptions:
     MountOptions.default()
@@ -111,16 +112,15 @@ describe "MountTable — execute-open policy and ownership":
     it "detects a stale execute generation snapshot":
         var mt = MountTable.new()
         val id = mt.mount("/", real_driver(), MountOptions.default()).unwrap()
-        val binding = ExecuteOpenBinding(
-            mount_id: id,
-            _owner_nonce: 0u64,
-            backend_name: "ramfs",
-            file_handle: FileHandle(id: 1),
-            mount_generation: 1u64,
-            namespace_generation: 1u64,
-            content_generation: 1u64,
-            size: 0
-        )
+        # Execute bindings are only issued for real retained opens, so create
+        # a file with content first and take a genuine execute binding.
+        val created = mt.open("/program", OpenFlags.create_write())
+        expect(created.is_ok()).to_be(true)
+        expect(mt.positioned_write_bytes(
+            created.unwrap().id, PositionedDriverKind.Ramfs, 0u64, [1u8]).is_ok()).to_be(true)
+        expect(mt.close(created.unwrap()).is_ok()).to_be(true)
+        val binding = mt.open_for_execute("/program", ExecuteTrust.Trusted).unwrap()
+        expect(mt.execute_binding_is_current(binding)).to_be(true)
         mt.bump_content_generation(id)
         expect(mt.execute_binding_is_current(binding)).to_be(false)
 
@@ -135,6 +135,14 @@ describe "MountTable — execute-open policy and ownership":
         var mt = MountTable.new()
         mt.mount("/", real_driver(), MountOptions.default())
         mt.mount("/other", real_driver(), MountOptions.default())
+        # RamFS opens never manufacture handles for missing paths, so create
+        # both files first; each backend then issues its own first handle.
+        val left_created = mt.open("/left", OpenFlags.create_write())
+        val right_created = mt.open("/other/right", OpenFlags.create_write())
+        expect(left_created.is_ok()).to_be(true)
+        expect(right_created.is_ok()).to_be(true)
+        expect(mt.close(left_created.unwrap()).is_ok()).to_be(true)
+        expect(mt.close(right_created.unwrap()).is_ok()).to_be(true)
         val left = mt.open("/left", OpenFlags.read_only())
         val right = mt.open("/other/right", OpenFlags.read_only())
         expect(left.is_ok()).to_be(true)
@@ -147,17 +155,14 @@ describe "MountTable — execute-open policy and ownership":
 
     it "automatically invalidates execute snapshots after namespace mutations":
         var mt = MountTable.new()
-        val id = mt.mount("/", real_driver(), MountOptions.default()).unwrap()
-        val snapshot = ExecuteOpenBinding(
-            mount_id: id,
-            _owner_nonce: 0u64,
-            backend_name: "ramfs",
-            file_handle: FileHandle(id: 1),
-            mount_generation: 1u64,
-            namespace_generation: 1u64,
-            content_generation: 1u64,
-            size: 0
-        )
+        mt.mount("/", real_driver(), MountOptions.default())
+        val created = mt.open("/program", OpenFlags.create_write())
+        expect(created.is_ok()).to_be(true)
+        expect(mt.positioned_write_bytes(
+            created.unwrap().id, PositionedDriverKind.Ramfs, 0u64, [1u8]).is_ok()).to_be(true)
+        expect(mt.close(created.unwrap()).is_ok()).to_be(true)
+        val snapshot = mt.open_for_execute("/program", ExecuteTrust.Trusted).unwrap()
+        expect(mt.execute_binding_is_current(snapshot)).to_be(true)
         expect(mt.mkdir("/dir", 0o755).is_ok()).to_be(true)
         expect(mt.execute_binding_is_current(snapshot)).to_be(false)
 
@@ -172,9 +177,10 @@ describe "MountTable — execute-open policy and ownership":
     it "fails handle allocation before opening at exhaustion":
         var mt = MountTable.new()
         mt.mount("/", real_driver(), MountOptions.default())
-        mt.next_file_handle = 0xFFFFFFFFFFFFFFFFu64
-        expect(mt.open("/blocked", OpenFlags.read_only()).is_err()).to_be(true)
-        mt.next_dir_handle = 0xFFFFFFFFFFFFFFFFu64
+        # The generational handle registry has no settable file-handle counter
+        # (file rows are bounded by MOUNT_TABLE_MAX_OPEN_FILES = 65536), so the
+        # cheaply injectable exhaustion knob is the directory capacity limit.
+        mt.dir_capacity_limit = 0
         expect(mt.opendir("/").is_err()).to_be(true)
 
     it "fails mount allocation before registering at exhaustion":
