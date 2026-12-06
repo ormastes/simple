@@ -5,17 +5,24 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 python3 - "$root" <<'PY'
 import tempfile,pathlib,subprocess,sys
 source=(pathlib.Path(sys.argv[1])/'scripts/setup/materialize-symlinks-windows.shs').read_text()
-a=source.index('placeholder_looks_like_target() {');b=source.index('\n}\n',a)+3
-predicate=source[a:b]
-assert 'cmp -s -- "$abs_link" "$blob_file" ||' in source
+def extract_fn(name):
+ a=source.index(f'{name}() {{');b=source.index('\n}\n',a)+3
+ return source[a:b]
+predicate=extract_fn('file_equals_blob')+'\n'+extract_fn('placeholder_looks_like_target')
+blob_read='{ IFS= read -r -d \'\' target_rel; IFS= read -r -N 1 twp_more && twp_more=1; } <"$blob_file"'
+assert blob_read in source
+assert 'placeholder_looks_like_target "$abs_link" ||' in source
+assert 'file_equals_blob "$abs_link" ||' in source
 with tempfile.TemporaryDirectory() as tmp:
  r=pathlib.Path(tmp)
  def git(*a,input=None):return subprocess.check_output(['git','-C',str(r),*a],input=input)
  git('init','-q');(r/'target').write_text('actual source content');blob=git('hash-object','-w','--stdin',input=b'target').decode().strip();git('update-index','--add','--cacheinfo','120000',blob,'alias');(r/'blob').write_bytes(b'target')
  def guard():
-  return subprocess.run(['bash','-c',predicate+'\nabs_link=$1;blob_file=$2;placeholder_looks_like_target "$abs_link" && cmp -s -- "$abs_link" "$blob_file"','guard',str(r/'alias'),str(r/'blob')]).returncode
+  script=predicate+'\nabs_link=$1;blob_file=$2;target_rel=;twp_more=;\n'+blob_read+'\n[ -z "$twp_more" ] && placeholder_looks_like_target "$abs_link" && file_equals_blob "$abs_link"'
+  return subprocess.run(['bash','-c',script,'guard',str(r/'alias'),str(r/'blob')]).returncode
  git('-c','core.symlinks=true','checkout-index','--force','alias');assert (r/'alias').is_symlink();assert guard()!=0;(r/'alias').unlink()
  git('-c','core.symlinks=false','checkout-index','--force','alias');assert not (r/'alias').is_symlink();assert guard()==0
- (r/'alias').write_bytes(b'target\n');assert guard()!=0
+ for tampered in (b'target\n',b'target\x00',b'tar\x00get',b'',b'a'*4096):
+  (r/'alias').write_bytes(tampered);assert guard()!=0
 print('PASS: real Git checkout true fails actual placeholder predicate; false passes; tampered bytes fail')
 PY
