@@ -1,0 +1,311 @@
+# CLI command handler for `simple pkg tools <list|install|status>` and `simple pkg install-tools`.
+
+use app.pkg.tools_gh.{
+    DEFAULT_TOOLS_GH_REPO,
+    GithubToolsReleaseEntry,
+    InstalledToolEntry,
+    TOOLS_INSTALL_RECEIPT_FILE,
+    ToolsInstallRequest,
+    ToolsInstallResult,
+    default_tools_cache_dir,
+    default_tools_install_dir,
+    default_tools_repo,
+    detect_host_tools_platform,
+    download_and_install_github_tools,
+    list_github_tools_releases,
+    read_tools_install_receipt_text,
+    tools_archive_name,
+    tools_version_from_tag
+}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize, json_value_str_array}
+use std.log.{error}
+
+pub fn print_pkg_tools_help():
+    print "Simple Package Manager - GitHub Tools Releases"
+    print ""
+    print "Usage: simple pkg tools <command> [options]"
+    print "Alias: simple pkg install-tools [TOOL...] [options]"
+    print ""
+    print "Commands:"
+    print "  list [options]               List Simple tool releases published on GitHub"
+    print "  install [TOOL...] [options]  Download, SHA-256 verify, and install Simple tools from GitHub"
+    print "  status [options]             Show installed tools receipt in the tools bin directory"
+    print ""
+    print "Options:"
+    print "  --repo=OWNER/REPO            GitHub repository (default: {DEFAULT_TOOLS_GH_REPO} or SIMPLE_TOOLS_GITHUB_REPO)"
+    print "  --tag=TAG                    Exact GitHub tools release tag (e.g. tools-1.0.0-rc.77, tools-v1.0.0)"
+    print "  --version=VER                Tool release version (e.g. 1.0.0-rc.77)"
+    print "  --bundle=tools|mcp           Archive bundle to download (default: tools)"
+    print "  --platform=PLATFORM          Target platform (default: auto-detected host platform)"
+    print "  --variant=release|debug      Binary variant (default: release)"
+    print "  --install-dir=DIR            Destination bin dir (default: SIMPLE_TOOL_DIR or ~/.local/share/simple/tools/bin)"
+    print "  --cache-dir=DIR              Download cache directory"
+    print "  --archive=FILE               Install from a local .tar.gz archive (requires .sha256 sidecar)"
+    print "  --sha256-file=FILE           Explicit .sha256 sidecar for --archive"
+    print "  --github-cli=PATH            Explicit path to gh executable"
+    print "  --limit=N                    Max releases to query in list (default: 20)"
+    print "  --dry-run                    Resolve release and show plan without downloading or installing"
+    print "  --force                      Re-download even when verified cache archive exists"
+    print "  --json                       Output structured JSON"
+    print ""
+    print "Examples:"
+    print "  simple pkg tools list"
+    print "  simple pkg tools install"
+    print "  simple pkg tools install simple_test_runner simple_mcp_server"
+    print "  simple pkg tools install --bundle=mcp --tag=tools-1.0.0-rc.77"
+    print "  simple pkg tools status"
+
+fn _render_list_json(repo: text, platform: text, bundle: text, entries: [GithubToolsReleaseEntry]) -> text:
+    var rel_items: [JsonValue] = []
+    for e in entries:
+        val ver = tools_version_from_tag(e.tag)
+        val expected = tools_archive_name(bundle, ver, platform, "release")
+        val has_platform = e.assets.contains(expected)
+        rel_items.push(json_value_object_from([
+            ("tag", JsonValue.Str(e.tag)),
+            ("name", JsonValue.Str(e.name)),
+            ("version", JsonValue.Str(ver)),
+            ("prerelease", JsonValue.Bool(e.prerelease)),
+            ("published_at", JsonValue.Str(e.published_at)),
+            ("has_platform_asset", JsonValue.Bool(has_platform)),
+            ("expected_asset", JsonValue.Str(expected)),
+            ("assets", json_value_str_array(e.assets))
+        ]))
+    json_value_serialize(json_value_object_from([
+        ("command", JsonValue.Str("pkg tools list")),
+        ("status", JsonValue.Str("ok")),
+        ("repo", JsonValue.Str(repo)),
+        ("platform", JsonValue.Str(platform)),
+        ("bundle", JsonValue.Str(bundle)),
+        ("count", JsonValue.Int(entries.len())),
+        ("releases", JsonValue.Array(rel_items))
+    ]))
+
+fn _render_install_json(result: ToolsInstallResult) -> text:
+    var tools_arr: [JsonValue] = []
+    for item in result.installed:
+        tools_arr.push(json_value_object_from([
+            ("name", JsonValue.Str(item.name)),
+            ("path", JsonValue.Str(item.path)),
+            ("sha256", JsonValue.Str(item.sha256))
+        ]))
+    json_value_serialize(json_value_object_from([
+        ("command", JsonValue.Str("pkg tools install")),
+        ("status", JsonValue.Str(result.status)),
+        ("dry_run", JsonValue.Bool(result.dry_run)),
+        ("repo", JsonValue.Str(result.repo)),
+        ("tag", JsonValue.Str(result.tag)),
+        ("version", JsonValue.Str(result.version)),
+        ("bundle", JsonValue.Str(result.bundle)),
+        ("platform", JsonValue.Str(result.platform)),
+        ("variant", JsonValue.Str(result.variant)),
+        ("asset_name", JsonValue.Str(result.asset_name)),
+        ("archive_url", JsonValue.Str(result.archive_url)),
+        ("archive_sha256", JsonValue.Str(result.archive_sha256)),
+        ("install_dir", JsonValue.Str(result.install_dir)),
+        ("receipt_path", JsonValue.Str(result.receipt_path)),
+        ("installed_count", JsonValue.Int(result.installed.len())),
+        ("installed", JsonValue.Array(tools_arr))
+    ]))
+
+fn _run_tools_list(args: [text], as_json: bool) -> i64:
+    var repo = default_tools_repo()
+    var bundle = "tools"
+    var platform = ""
+    var github_cli = ""
+    var limit: i64 = 20
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            print_pkg_tools_help()
+            return 0
+        elif arg.starts_with("--repo="):
+            repo = arg.substring(7)
+        elif arg.starts_with("--bundle="):
+            bundle = arg.substring(9)
+        elif arg.starts_with("--platform="):
+            platform = arg.substring(11)
+        elif arg.starts_with("--github-cli="):
+            github_cli = arg.substring(13)
+        elif arg.starts_with("--limit="):
+            limit = arg.substring(8).to_int() ?? 20
+        else:
+            error("pkg", "pkg tools list: unsupported argument '{arg}'")
+            return 1
+        i = i + 1
+    if platform == "":
+        platform = match detect_host_tools_platform():
+            case Ok(p): p
+            case Err(_): "unknown"
+    val entries = match list_github_tools_releases(repo, limit, github_cli):
+        case Ok(xs): xs
+        case Err(reason):
+            error("pkg", "pkg tools list: {reason}")
+            return 1
+    if as_json:
+        print _render_list_json(repo, platform, bundle, entries)
+        return 0
+    if entries.len() == 0:
+        print "No Simple tools releases found on github.com/{repo}"
+        return 0
+    print "Simple tools releases on github.com/{repo} (host platform: {platform}, bundle: {bundle}):"
+    for e in entries:
+        val ver = tools_version_from_tag(e.tag)
+        val expected = tools_archive_name(bundle, ver, platform, "release")
+        val avail = if e.assets.contains(expected): "available" else: "no-host-asset"
+        val chan = if e.prerelease: "rc" else: "stable"
+        print "  {e.tag}  [{chan}]  {avail}  assets={e.assets.len()}  {e.published_at}"
+    0
+
+fn _run_tools_install(args: [text], as_json: bool) -> i64:
+    var repo = default_tools_repo()
+    var tag = ""
+    var version = ""
+    var bundle = "tools"
+    var platform = ""
+    var variant = "release"
+    var install_dir = default_tools_install_dir()
+    var cache_dir = default_tools_cache_dir()
+    var github_cli = ""
+    var local_archive = ""
+    var local_sha256 = ""
+    var dry_run = false
+    var force = false
+    var tool_names: [text] = []
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            print_pkg_tools_help()
+            return 0
+        elif arg == "--dry-run":
+            dry_run = true
+        elif arg == "--force":
+            force = true
+        elif arg.starts_with("--repo="):
+            repo = arg.substring(7)
+        elif arg.starts_with("--tag="):
+            tag = arg.substring(6)
+        elif arg.starts_with("--version="):
+            version = arg.substring(10)
+        elif arg.starts_with("--bundle="):
+            bundle = arg.substring(9)
+        elif arg.starts_with("--platform="):
+            platform = arg.substring(11)
+        elif arg.starts_with("--variant="):
+            variant = arg.substring(10)
+        elif arg.starts_with("--install-dir="):
+            install_dir = arg.substring(14)
+        elif arg.starts_with("--cache-dir="):
+            cache_dir = arg.substring(12)
+        elif arg.starts_with("--github-cli="):
+            github_cli = arg.substring(13)
+        elif arg.starts_with("--archive="):
+            local_archive = arg.substring(10)
+        elif arg.starts_with("--sha256-file="):
+            local_sha256 = arg.substring(14)
+        elif not arg.starts_with("-"):
+            tool_names.push(arg)
+        else:
+            error("pkg", "pkg tools install: unsupported argument '{arg}'")
+            return 1
+        i = i + 1
+
+    val req = ToolsInstallRequest(
+        repo: repo,
+        tag: tag,
+        version: version,
+        bundle: bundle,
+        platform: platform,
+        variant: variant,
+        tool_names: tool_names,
+        install_dir: install_dir,
+        cache_dir: cache_dir,
+        github_cli: github_cli,
+        local_archive: local_archive,
+        local_sha256_file: local_sha256,
+        dry_run: dry_run,
+        force: force
+    )
+    val result = match download_and_install_github_tools(req):
+        case Ok(res): res
+        case Err(reason):
+            error("pkg", "pkg tools install: {reason}")
+            return 1
+    if as_json:
+        print _render_install_json(result)
+        return 0
+    if result.dry_run:
+        print "Would download and install Simple {result.bundle} ({result.variant}):"
+        print "  repo:        {result.repo}"
+        print "  tag:         {result.tag}"
+        print "  platform:    {result.platform}"
+        print "  asset:       {result.asset_name}"
+        print "  url:         {result.archive_url}"
+        print "  install_dir: {result.install_dir}"
+        return 0
+    print "Installed {result.installed.len()} Simple {result.bundle} binaries from {result.repo}@{result.tag}:"
+    for entry in result.installed:
+        print "  {entry.name} -> {entry.path}"
+    print "Archive SHA-256: {result.archive_sha256}"
+    print "Receipt:         {result.receipt_path}"
+    0
+
+fn _run_tools_status(args: [text], as_json: bool) -> i64:
+    var install_dir = default_tools_install_dir()
+    var i = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "-h" or arg == "--help":
+            print_pkg_tools_help()
+            return 0
+        elif arg.starts_with("--install-dir="):
+            install_dir = arg.substring(14)
+        else:
+            error("pkg", "pkg tools status: unsupported argument '{arg}'")
+            return 1
+        i = i + 1
+    val receipt = match read_tools_install_receipt_text(install_dir):
+        case Ok(txt): txt
+        case Err(reason):
+            error("pkg", "pkg tools status: {reason}")
+            return 1
+    if as_json:
+        print json_value_serialize(json_value_object_from([
+            ("command", JsonValue.Str("pkg tools status")),
+            ("status", JsonValue.Str("ok")),
+            ("install_dir", JsonValue.Str(install_dir)),
+            ("receipt_path", JsonValue.Str(install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE)),
+            ("receipt_sdn", JsonValue.Str(receipt))
+        ]))
+        return 0
+    print receipt
+    0
+
+# reason: CLI exit status code matches app.pkg subcommand contract
+@allow(primitive_api)
+pub fn run_pkg_tools_command(args: [text], as_json: bool) -> i64:
+    if args.len() == 0:
+        print_pkg_tools_help()
+        return 0
+    val action = args[0]
+    val rest = if args.len() > 1: args[1:] else: []
+    match action:
+        case "list" | "ls":
+            _run_tools_list(rest, as_json)
+        case "install" | "i" | "download" | "get":
+            _run_tools_install(rest, as_json)
+        case "status" | "info":
+            _run_tools_status(rest, as_json)
+        case "help" | "-h" | "--help":
+            print_pkg_tools_help()
+            0
+        case _:
+            error("pkg", "pkg tools: unknown subcommand '{action}' (expected list, install, status)")
+            1
+
+# reason: CLI exit status code matches app.pkg subcommand contract
+@allow(primitive_api)
+pub fn run_pkg_install_tools_command(args: [text], as_json: bool) -> i64:
+    _run_tools_install(args, as_json)

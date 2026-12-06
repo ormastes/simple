@@ -1,0 +1,832 @@
+# GitHub Releases downloader and installer for Simple tools & MCP binaries.
+#
+# Consumes immutable platform archives published by `platform-wide-tools-rc.yml`
+# (`tools-<version>` / `tools-v<version>`):
+#   - simple-tools-<version>-<platform>[-debug].tar.gz (+ .sha256)
+#   - simple-mcp-<version>-<platform>[-debug].tar.gz (+ .sha256)
+#
+# Uses sanctioned env/process/fs facades only (no local rt_* declarations).
+
+use app.io.env_ops.{env_get}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_as_array,
+    json_value_as_bool, json_value_as_text, json_value_field}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.string_core.{str_to_lower}
+use std.nogc_sync_mut.env.platform.{detect_os}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_copy, file_delete, file_exists,
+    file_is_regular_no_follow, file_read_regular_no_follow_bounded,
+    file_read_regular_no_follow_bounded_bytes, file_rename, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run, process_run_bounded}
+
+pub val DEFAULT_TOOLS_GH_REPO = "ormastes/simple"
+pub val TOOLS_INSTALL_RECEIPT_SCHEMA = "simple-pkg-tools-install/1"
+pub val TOOLS_INSTALL_RECEIPT_FILE = "tools-install.sdn"
+
+pub struct GithubToolsReleaseEntry:
+    tag: text
+    name: text
+    prerelease: bool
+    published_at: text
+    assets: [text]
+
+pub struct ToolsInstallRequest:
+    repo: text
+    tag: text
+    version: text
+    bundle: text
+    platform: text
+    variant: text
+    tool_names: [text]
+    install_dir: text
+    cache_dir: text
+    github_cli: text
+    local_archive: text
+    local_sha256_file: text
+    dry_run: bool
+    force: bool
+
+pub struct InstalledToolEntry:
+    name: text
+    path: text
+    sha256: text
+
+pub struct ToolsInstallResult:
+    status: text
+    repo: text
+    tag: text
+    version: text
+    bundle: text
+    platform: text
+    variant: text
+    asset_name: text
+    archive_url: text
+    archive_sha256: text
+    install_dir: text
+    receipt_path: text
+    installed: [InstalledToolEntry]
+    dry_run: bool
+
+pub fn supported_tools_platforms() -> [text]:
+    [
+        "linux-x86_64",
+        "linux-aarch64",
+        "linux-riscv64",
+        "darwin-arm64",
+        "darwin-x86_64",
+        "windows-x86_64",
+        "windows-x86_64-msvc",
+        "windows-aarch64",
+        "freebsd-x86_64",
+        "freebsd-aarch64",
+        "freebsd-riscv64"
+    ]
+
+fn _is_allowed_ident_char(byte: i64, allow_dot: bool, allow_dash: bool, allow_underscore: bool, allow_plus: bool) -> bool:
+    if (byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or (byte >= 48 and byte <= 57):
+        return true
+    if allow_dot and byte == 46: return true
+    if allow_dash and byte == 45: return true
+    if allow_underscore and byte == 95: return true
+    if allow_plus and byte == 43: return true
+    false
+
+pub fn validate_gh_repo(repo: text) -> Result<text, text>:
+    val clean = repo.trim()
+    if clean == "" or clean.byte_len() > 140:
+        return Err("GitHub repository must be 'owner/repo'")
+    val parts = clean.split("/")
+    if parts.len() != 2:
+        return Err("GitHub repository must be 'owner/repo', got '{clean}'")
+    val owner = parts[0]
+    val name = parts[1]
+    if owner == "" or name == "" or owner == "." or owner == ".." or name == "." or name == ".." or
+            owner.byte_len() > 39 or name.byte_len() > 100:
+        return Err("Invalid GitHub repository owner or name in '{clean}'")
+    for i in 0..owner.byte_len():
+        if not _is_allowed_ident_char(owner.byte_at(i) as i64, true, true, true, false):
+            return Err("Unsupported character in GitHub repository owner '{owner}'")
+    for i in 0..name.byte_len():
+        if not _is_allowed_ident_char(name.byte_at(i) as i64, true, true, true, false):
+            return Err("Unsupported character in GitHub repository name '{name}'")
+    Ok(clean)
+
+pub fn validate_gh_tools_tag(tag: text) -> Result<text, text>:
+    val clean = tag.trim()
+    if clean == "" or clean.byte_len() > 128 or clean.starts_with(".") or clean.starts_with("-") or
+            clean.contains("..") or clean.contains("/") or clean.contains("\\"):
+        return Err("Invalid GitHub release tag '{tag}'")
+    for i in 0..clean.byte_len():
+        if not _is_allowed_ident_char(clean.byte_at(i) as i64, true, true, true, true):
+            return Err("Unsupported character in GitHub release tag '{clean}'")
+    Ok(clean)
+
+pub fn is_tools_release_tag(tag: text) -> bool:
+    if validate_gh_tools_tag(tag).is_err():
+        return false
+    tag.starts_with("tools-") or tag.starts_with("tools-v")
+
+pub fn tools_version_from_tag(tag: text) -> text:
+    if tag.starts_with("tools-v"):
+        return tag.substring(7)
+    if tag.starts_with("tools-"):
+        return tag.substring(6)
+    if tag.starts_with("compiler-v"):
+        return tag.substring(10)
+    if tag.starts_with("rc-"):
+        return tag.substring(3)
+    if tag.starts_with("v"):
+        return tag.substring(1)
+    tag
+
+pub fn validate_tools_platform(platform: text) -> Result<text, text>:
+    val clean = str_to_lower(platform.trim())
+    if supported_tools_platforms().contains(clean):
+        return Ok(clean)
+    Err("Unsupported platform '{platform}'; expected one of: " + supported_tools_platforms().join(", "))
+
+pub fn validate_tools_bundle(bundle: text) -> Result<text, text>:
+    val clean = str_to_lower(bundle.trim())
+    if clean == "tools" or clean == "mcp":
+        return Ok(clean)
+    Err("Unsupported bundle '{bundle}'; expected 'tools' or 'mcp'")
+
+pub fn validate_tools_variant(variant: text) -> Result<text, text>:
+    val clean = str_to_lower(variant.trim())
+    if clean == "release" or clean == "debug":
+        return Ok(clean)
+    Err("Unsupported variant '{variant}'; expected 'release' or 'debug'")
+
+pub fn validate_tool_binary_name(name: text) -> Result<text, text>:
+    val clean = name.trim()
+    if clean == "" or clean.byte_len() > 128 or clean == "." or clean == ".." or
+            clean.contains("..") or clean.contains("/") or clean.contains("\\"):
+        return Err("Invalid tool binary name '{name}'")
+    for i in 0..clean.byte_len():
+        if not _is_allowed_ident_char(clean.byte_at(i) as i64, true, true, true, false):
+            return Err("Unsupported character in tool binary name '{clean}'")
+    Ok(clean)
+
+pub fn tools_archive_name(bundle: text, version: text, platform: text, variant: text) -> text:
+    val prefix = if bundle == "mcp": "simple-mcp" else: "simple-tools"
+    val suffix = if variant == "debug": "-debug" else: ""
+    "{prefix}-{version}-{platform}{suffix}.tar.gz"
+
+pub fn tools_github_download_url(repo: text, tag: text, asset_name: text) -> Result<text, text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val clean_tag = validate_gh_tools_tag(tag)?
+    val clean_asset = validate_tool_binary_name(asset_name)?
+    Ok("https://github.com/{clean_repo}/releases/download/{clean_tag}/{clean_asset}")
+
+pub fn platform_from_host_triple(triple: text) -> text:
+    val clean = str_to_lower(triple.trim())
+    match clean:
+        case "x86_64-unknown-linux-gnu": "linux-x86_64"
+        case "aarch64-unknown-linux-gnu": "linux-aarch64"
+        case "riscv64gc-unknown-linux-gnu" | "riscv64-unknown-linux-gnu": "linux-riscv64"
+        case "aarch64-apple-darwin": "darwin-arm64"
+        case "x86_64-apple-darwin": "darwin-x86_64"
+        case "x86_64-pc-windows-gnu" | "x86_64-w64-windows-gnu": "windows-x86_64"
+        case "x86_64-pc-windows-msvc": "windows-x86_64-msvc"
+        case "aarch64-pc-windows-gnu" | "aarch64-w64-windows-gnu": "windows-aarch64"
+        case "x86_64-unknown-freebsd": "freebsd-x86_64"
+        case "aarch64-unknown-freebsd": "freebsd-aarch64"
+        case "riscv64gc-unknown-freebsd" | "riscv64-unknown-freebsd": "freebsd-riscv64"
+        case _: ""
+
+pub fn detect_host_tools_platform() -> Result<text, text>:
+    val os_name = detect_os()
+    var arch_name = "unknown"
+    if os_name == "windows":
+        val pa = str_to_lower((env_get("PROCESSOR_ARCHITECTURE") ?? "").trim())
+        if pa == "amd64" or pa == "x64" or pa == "x86_64": arch_name = "x86_64"
+        elif pa == "arm64" or pa == "aarch64": arch_name = "aarch64"
+    else:
+        val (out, _, code) = process_run("uname", ["-m"])
+        if code == 0:
+            val m = str_to_lower(out.trim())
+            if m == "x86_64" or m == "amd64": arch_name = "x86_64"
+            elif m == "aarch64" or m == "arm64": arch_name = "aarch64"
+            elif m == "riscv64": arch_name = "riscv64"
+        if arch_name == "unknown":
+            val ht = str_to_lower((env_get("HOSTTYPE") ?? "").trim())
+            if ht == "x86_64" or ht == "amd64": arch_name = "x86_64"
+            elif ht == "aarch64" or ht == "arm64": arch_name = "aarch64"
+            elif ht == "riscv64": arch_name = "riscv64"
+    val candidate = match os_name:
+        case "linux": "linux-{arch_name}"
+        case "macos":
+            if arch_name == "aarch64": "darwin-arm64"
+            else: "darwin-{arch_name}"
+        case "freebsd": "freebsd-{arch_name}"
+        case "windows":
+            if arch_name == "x86_64":
+                val abi = str_to_lower((env_get("SIMPLE_WINDOWS_ABI") ?? "").trim())
+                if abi == "msvc": "windows-x86_64-msvc" else: "windows-x86_64"
+            else:
+                "windows-{arch_name}"
+        case _: ""
+    if candidate != "" and supported_tools_platforms().contains(candidate):
+        return Ok(candidate)
+    Err("Could not detect a supported host platform (os={os_name}, arch={arch_name}); specify --platform=<platform>")
+
+pub fn default_tools_repo() -> text:
+    val env_repo = (env_get("SIMPLE_TOOLS_GITHUB_REPO") ?? "").trim()
+    if env_repo != "":
+        return env_repo
+    DEFAULT_TOOLS_GH_REPO
+
+fn _host_data_dir() -> text:
+    val os_name = detect_os()
+    if os_name == "windows":
+        val appdata = (env_get("APPDATA") ?? "").trim()
+        if appdata != "":
+            return appdata
+        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim()
+        if home != "":
+            return home + "/AppData/Roaming"
+        return ""
+    if os_name == "macos":
+        val home = (env_get("HOME") ?? "").trim()
+        if home != "":
+            return home + "/Library/Application Support"
+        return ""
+    val xdg = (env_get("XDG_DATA_HOME") ?? "").trim()
+    if xdg != "":
+        return xdg
+    val home = (env_get("HOME") ?? "").trim()
+    if home != "":
+        return home + "/.local/share"
+    ""
+
+fn _host_cache_dir() -> text:
+    val os_name = detect_os()
+    if os_name == "windows":
+        val local_app = (env_get("LOCALAPPDATA") ?? "").trim()
+        if local_app != "":
+            return local_app
+        val home = (env_get("USERPROFILE") ?? env_get("HOME") ?? "").trim()
+        if home != "":
+            return home + "/AppData/Local"
+        return ""
+    if os_name == "macos":
+        val home = (env_get("HOME") ?? "").trim()
+        if home != "":
+            return home + "/Library/Caches"
+        return ""
+    val xdg = (env_get("XDG_CACHE_HOME") ?? "").trim()
+    if xdg != "":
+        return xdg
+    val home = (env_get("HOME") ?? "").trim()
+    if home != "":
+        return home + "/.cache"
+    ""
+
+pub fn default_tools_install_dir() -> text:
+    val env_dir = (env_get("SIMPLE_TOOL_DIR") ?? "").trim()
+    if env_dir != "":
+        val sep = if detect_os() == "windows": ";" else: ":"
+        val parts = env_dir.split(sep)
+        if parts.len() > 0 and parts[0].trim() != "":
+            return parts[0].trim()
+    val data_root = _host_data_dir()
+    if data_root != "":
+        return data_root + "/simple/tools/bin"
+    ".simple/tools/bin"
+
+pub fn default_tools_cache_dir() -> text:
+    val cache_root = _host_cache_dir()
+    if cache_root != "":
+        return cache_root + "/simple/tools-downloads"
+    ".simple/cache/tools-downloads"
+
+fn _parse_nonneg_int(s: text) -> i64:
+    val clean = s.trim()
+    if clean == "":
+        return -1
+    var acc: i64 = 0
+    for i in 0..clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+    acc
+
+# Parse version key as (major, minor, patch, is_stable(1/0), rc_num, suffix_num)
+fn _tools_version_sort_key(tag: text) -> [i64]:
+    val ver = tools_version_from_tag(tag)
+    val dash = ver.index_of("-")
+    val core = if dash >= 0: ver.substring(0, dash) else: ver
+    val prerelease = if dash >= 0: ver.substring(dash + 1) else: ""
+    val core_parts = core.split(".")
+    val major = if core_parts.len() > 0: _parse_nonneg_int(core_parts[0]) else: -1
+    val minor = if core_parts.len() > 1: _parse_nonneg_int(core_parts[1]) else: -1
+    val patch = if core_parts.len() > 2: _parse_nonneg_int(core_parts[2]) else: -1
+    if prerelease == "":
+        return [major, minor, patch, 1, 0, 0]
+    var rc_num: i64 = 0
+    var sub_num: i64 = 0
+    if prerelease.starts_with("rc."):
+        val rest = prerelease.substring(3)
+        val rparts = rest.split(".")
+        rc_num = if rparts.len() > 0: _parse_nonneg_int(rparts[0]) else: 0
+        sub_num = if rparts.len() > 1: _parse_nonneg_int(rparts[1]) else: 0
+    [major, minor, patch, 0, rc_num, sub_num]
+
+# Returns >0 if tag a is newer than tag b, <0 if older, 0 if equal.
+@allow(primitive_api) # reason: standard tri-state comparator integer for tag version ordering
+pub fn compare_tools_tags(a: text, b: text) -> i64:
+    val ka = _tools_version_sort_key(a)
+    val kb = _tools_version_sort_key(b)
+    var i = 0
+    while i < ka.len() and i < kb.len():
+        if ka[i] != kb[i]:
+            return if ka[i] > kb[i]: 1 else: -1
+        i = i + 1
+    if a == b: return 0
+    if a > b: 1 else: -1
+
+fn _sort_releases_newest_first(entries: [GithubToolsReleaseEntry]) -> [GithubToolsReleaseEntry]:
+    var out: [GithubToolsReleaseEntry] = []
+    for item in entries:
+        out.push(item)
+    var i = 1
+    while i < out.len():
+        val current = out[i]
+        var j = i - 1
+        while j >= 0 and compare_tools_tags(current.tag, out[j].tag) > 0:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = current
+        i = i + 1
+    out
+
+pub fn parse_sha256_sidecar(content: text, expected_filename: text) -> Result<text, text>:
+    val lines = content.split("\n")
+    var first_line = ""
+    for line in lines:
+        val trimmed = line.trim()
+        if trimmed != "":
+            first_line = trimmed
+            break
+    if first_line == "":
+        return Err("Empty SHA-256 sidecar file")
+    val tokens = first_line.split(" ")
+    var digest = ""
+    var recorded = ""
+    for tok in tokens:
+        val part = tok.trim()
+        if part == "":
+            continue
+        if digest == "":
+            digest = str_to_lower(part)
+        elif recorded == "":
+            recorded = part
+            break
+    if not sha256_lower_hex_valid(digest):
+        return Err("Malformed SHA-256 digest in sidecar")
+    if recorded.starts_with("*"):
+        recorded = recorded.substring(1)
+    if expected_filename != "" and recorded != "" and recorded != expected_filename:
+        return Err("SHA-256 sidecar filename mismatch: expected '{expected_filename}', got '{recorded}'")
+    Ok(digest)
+
+pub fn compute_file_sha256(path: text) -> Result<text, text>:
+    if not file_exists(path):
+        return Err("Cannot hash missing file: {path}")
+    # Fast native OS digest tools handle multi-megabyte tool archives without
+    # interpreter byte-loop overhead; fall back to pure-Simple SHA-256.
+    val (out1, _, code1) = process_run("sha256sum", [path])
+    if code1 == 0:
+        val parsed = parse_sha256_sidecar(out1, "")
+        if parsed.is_ok():
+            return parsed
+    val (out2, _, code2) = process_run("shasum", ["-a", "256", path])
+    if code2 == 0:
+        val parsed = parse_sha256_sidecar(out2, "")
+        if parsed.is_ok():
+            return parsed
+    val (out3, _, code3) = process_run("sha256", ["-q", path])
+    if code3 == 0:
+        val d = str_to_lower(out3.trim())
+        if sha256_lower_hex_valid(d):
+            return Ok(d)
+    val bytes = file_read_regular_no_follow_bounded_bytes(path, 536870912)?
+    package_bytes_sha256(bytes)
+
+pub fn validate_tar_listing(listing: text) -> Result<[text], text>:
+    var entries: [text] = []
+    for raw in listing.split("\n"):
+        val entry = raw.trim()
+        if entry == "":
+            continue
+        if entry.starts_with("/") or entry.starts_with("\\") or entry.contains("\\"):
+            return Err("Archive member uses disallowed absolute or backslash path: '{entry}'")
+        for idx in 0..entry.byte_len():
+            val b = entry.byte_at(idx) as i64
+            if b < 32 or b == 127:
+                return Err("Archive member contains control character")
+        val segments = entry.split("/")
+        for seg in segments:
+            if seg == "..":
+                return Err("Archive member contains parent traversal '..': '{entry}'")
+        entries.push(entry)
+    if entries.len() == 0:
+        return Err("Archive contains no entries")
+    Ok(entries)
+
+fn _basename_of(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    val slash = norm.rfind("/")
+    if slash < 0:
+        return norm
+    norm.substring(slash + 1)
+
+fn _parse_github_releases_json(raw: text) -> Result<[GithubToolsReleaseEntry], text>:
+    val root = json_parse_value_strict(raw)?
+    val items = match json_value_as_array(root):
+        case Some(arr): arr
+        case None: return Err("GitHub releases API did not return a JSON array")
+    var out: [GithubToolsReleaseEntry] = []
+    for item in items:
+        val is_draft = json_value_as_bool(json_value_field(item, "draft")) ?? false
+        if is_draft:
+            continue
+        val tag = (json_value_as_text(json_value_field(item, "tag_name")) ?? "").trim()
+        if not is_tools_release_tag(tag):
+            continue
+        val title = json_value_as_text(json_value_field(item, "name")) ?? tag
+        val prerelease = json_value_as_bool(json_value_field(item, "prerelease")) ?? false
+        val published = json_value_as_text(json_value_field(item, "published_at")) ?? ""
+        var asset_names: [text] = []
+        match json_value_as_array(json_value_field(item, "assets")):
+            case Some(assets):
+                for asset in assets:
+                    val aname = (json_value_as_text(json_value_field(asset, "name")) ?? "").trim()
+                    if aname != "":
+                        asset_names.push(aname)
+            case None: ()
+        out.push(GithubToolsReleaseEntry(tag: tag, name: title, prerelease: prerelease,
+            published_at: published, assets: asset_names))
+    Ok(_sort_releases_newest_first(out))
+
+fn _gh_binary(explicit: text) -> text:
+    val clean = explicit.trim()
+    if clean != "":
+        return clean
+    "gh"
+
+@allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
+pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text) -> Result<[GithubToolsReleaseEntry], text>:
+    val clean_repo = validate_gh_repo(repo)?
+    val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
+    val endpoint = "repos/{clean_repo}/releases?per_page={bounded_limit}"
+    val gh_cmd = _gh_binary(github_cli)
+    val (gh_out, gh_err, gh_code) = process_run_bounded(gh_cmd,
+        ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
+    if gh_code == 0:
+        return _parse_github_releases_json(gh_out)
+    if github_cli.trim() != "":
+        val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
+        return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
+    val api_url = "https://api.github.com/{endpoint}"
+    val (curl_out, curl_err, curl_code) = process_run_bounded("curl",
+        ["-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: simple-pkg-tools", api_url],
+        30000, 4194304)
+    if curl_code != 0:
+        val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
+        return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
+    _parse_github_releases_json(curl_out)
+
+pub fn select_tools_release_from_entries(
+    entries: [GithubToolsReleaseEntry],
+    requested_tag: text,
+    requested_version: text,
+    bundle: text,
+    platform: text,
+    variant: text
+) -> Result<(text, text, text), text>:
+    val sorted = _sort_releases_newest_first(entries)
+    if requested_tag.trim() != "":
+        val tag = validate_gh_tools_tag(requested_tag)?
+        val ver = tools_version_from_tag(tag)
+        val asset = tools_archive_name(bundle, ver, platform, variant)
+        for entry in sorted:
+            if entry.tag == tag:
+                if entry.assets.len() > 0 and not entry.assets.contains(asset):
+                    return Err("Release '{tag}' does not publish asset '{asset}'")
+                return Ok((tag, ver, asset))
+        return Ok((tag, ver, asset))
+    if requested_version.trim() != "":
+        val ver = requested_version.trim()
+        val asset = tools_archive_name(bundle, ver, platform, variant)
+        for entry in sorted:
+            if tools_version_from_tag(entry.tag) == ver:
+                if entry.assets.len() > 0 and not entry.assets.contains(asset):
+                    return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{asset}'")
+                return Ok((entry.tag, ver, asset))
+        return Err("No GitHub tools release found for version '{ver}'")
+    for entry in sorted:
+        val ver = tools_version_from_tag(entry.tag)
+        val asset = tools_archive_name(bundle, ver, platform, variant)
+        if entry.assets.contains(asset):
+            return Ok((entry.tag, ver, asset))
+    Err("No published GitHub tools release contains '{bundle}' archive for platform '{platform}' ({variant})")
+
+fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
+    val dest_path = dest_dir + "/" + asset_name
+    val gh_cmd = _gh_binary(github_cli)
+    val (_, gh_err, gh_code) = process_run(gh_cmd,
+        ["release", "download", tag, "--repo", repo, "--pattern", asset_name, "--dir", dest_dir, "--clobber"])
+    if gh_code == 0 and file_exists(dest_path):
+        return Ok(dest_path)
+    if github_cli.trim() != "":
+        val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
+        return Err("GitHub CLI '{gh_cmd}' failed downloading '{asset_name}' from {repo}@{tag}: {detail}")
+    val url = tools_github_download_url(repo, tag, asset_name)?
+    val (_, curl_err, curl_code) = process_run("curl",
+        ["-fsSL", "--retry", "3", "-o", dest_path, url])
+    if curl_code != 0 or not file_exists(dest_path):
+        val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
+        return Err("Failed downloading '{asset_name}' from {url}: {detail}")
+    Ok(dest_path)
+
+fn _find_extracted_bin_dir(stage_root: text) -> Result<text, text>:
+    if dir_is_real_no_follow(stage_root + "/bin"):
+        return Ok(stage_root + "/bin")
+    val entries = dir_list(stage_root)
+    for name in entries:
+        val candidate = stage_root + "/" + name + "/bin"
+        if dir_is_real_no_follow(candidate):
+            return Ok(candidate)
+    Err("Extracted tools archive does not contain a top-level bin/ directory")
+
+fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool) -> bool:
+    if requested.len() == 0:
+        return true
+    val stem = if is_windows and filename.ends_with(".exe"):
+        filename.substring(0, filename.byte_len() - 4)
+    else:
+        filename
+    for req in requested:
+        if req == filename or req == stem:
+            return true
+    false
+
+fn _write_tools_install_receipt(result: ToolsInstallResult) -> Result<text, text>:
+    var tool_nodes: [SdnValue] = []
+    for entry in result.installed:
+        tool_nodes.push(SdnValue.Dict({
+            "name": SdnValue.String(entry.name),
+            "path": SdnValue.String(entry.path),
+            "sha256": SdnValue.String(entry.sha256)
+        }))
+    val doc = SdnValue.Dict({
+        "schema": SdnValue.String(TOOLS_INSTALL_RECEIPT_SCHEMA),
+        "repo": SdnValue.String(result.repo),
+        "tag": SdnValue.String(result.tag),
+        "version": SdnValue.String(result.version),
+        "bundle": SdnValue.String(result.bundle),
+        "platform": SdnValue.String(result.platform),
+        "variant": SdnValue.String(result.variant),
+        "asset_name": SdnValue.String(result.asset_name),
+        "archive_url": SdnValue.String(result.archive_url),
+        "archive_sha256": SdnValue.String(result.archive_sha256),
+        "install_dir": SdnValue.String(result.install_dir),
+        "tools": SdnValue.Array(tool_nodes)
+    })
+    val receipt_path = result.install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE
+    val encoded = sdn_encode_canonical(doc) + "\n"
+    if not file_atomic_write(receipt_path, encoded):
+        return Err("Failed writing tools install receipt at '{receipt_path}'")
+    Ok(receipt_path)
+
+pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<ToolsInstallResult, text>:
+    val repo = validate_gh_repo(if req.repo.trim() == "": default_tools_repo() else: req.repo)?
+    val bundle = validate_tools_bundle(if req.bundle.trim() == "": "tools" else: req.bundle)?
+    val variant = validate_tools_variant(if req.variant.trim() == "": "release" else: req.variant)?
+    val platform = if req.platform.trim() == "":
+        detect_host_tools_platform()?
+    else:
+        validate_tools_platform(req.platform)?
+    var clean_tools: [text] = []
+    for tname in req.tool_names:
+        clean_tools.push(validate_tool_binary_name(tname)?)
+    val install_dir = if req.install_dir.trim() == "": default_tools_install_dir() else: req.install_dir.trim()
+    val cache_dir = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
+    val is_win_target = platform.starts_with("windows-")
+
+    var resolved_tag = ""
+    var resolved_ver = ""
+    var asset_name = ""
+    var archive_url = ""
+    var archive_path = ""
+    var sha_path = ""
+
+    if req.local_archive.trim() != "":
+        archive_path = req.local_archive.trim()
+        if not file_exists(archive_path):
+            return Err("Local tools archive not found: {archive_path}")
+        asset_name = _basename_of(archive_path)
+        sha_path = if req.local_sha256_file.trim() != "":
+            req.local_sha256_file.trim()
+        else:
+            archive_path + ".sha256"
+        if not file_exists(sha_path):
+            return Err("Missing SHA-256 sidecar for local archive: {sha_path}")
+        resolved_tag = if req.tag.trim() != "": validate_gh_tools_tag(req.tag)? else: "tools-local"
+        resolved_ver = if req.version.trim() != "": req.version.trim() else: tools_version_from_tag(resolved_tag)
+        archive_url = "file://" + archive_path
+    else:
+        val (tag, ver, asset) = if req.tag.trim() != "" and req.dry_run:
+            val t = validate_gh_tools_tag(req.tag)?
+            val v = tools_version_from_tag(t)
+            (t, v, tools_archive_name(bundle, v, platform, variant))
+        else:
+            val releases = list_github_tools_releases(repo, 50, req.github_cli)?
+            select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant)?
+        resolved_tag = tag
+        resolved_ver = ver
+        asset_name = asset
+        archive_url = tools_github_download_url(repo, resolved_tag, asset_name)?
+
+        if req.dry_run:
+            return Ok(ToolsInstallResult(
+                status: "dry_run",
+                repo: repo,
+                tag: resolved_tag,
+                version: resolved_ver,
+                bundle: bundle,
+                platform: platform,
+                variant: variant,
+                asset_name: asset_name,
+                archive_url: archive_url,
+                archive_sha256: "unchecked",
+                install_dir: install_dir,
+                receipt_path: install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
+                installed: [],
+                dry_run: true
+            ))
+
+        val dl_dir = cache_dir + "/" + resolved_tag
+        if not dir_is_real_no_follow(dl_dir):
+            if not dir_create_all(dl_dir):
+                return Err("Cannot create tools download cache directory: {dl_dir}")
+        val cached_archive = dl_dir + "/" + asset_name
+        val cached_sha = dl_dir + "/" + asset_name + ".sha256"
+        var reuse_cached = false
+        if not req.force and file_exists(cached_archive) and file_exists(cached_sha):
+            val sha_txt = file_read_regular_no_follow_bounded(cached_sha, 4096)
+            if sha_txt.is_ok():
+                val exp = parse_sha256_sidecar(sha_txt.unwrap(), asset_name)
+                if exp.is_ok():
+                    val act = compute_file_sha256(cached_archive)
+                    if act.is_ok() and act.unwrap() == exp.unwrap():
+                        reuse_cached = true
+        if not reuse_cached:
+            sha_path = _download_github_asset(repo, resolved_tag, asset_name + ".sha256", dl_dir, req.github_cli)?
+            archive_path = _download_github_asset(repo, resolved_tag, asset_name, dl_dir, req.github_cli)?
+        else:
+            archive_path = cached_archive
+            sha_path = cached_sha
+
+    if req.dry_run:
+        return Ok(ToolsInstallResult(
+            status: "dry_run",
+            repo: repo,
+            tag: resolved_tag,
+            version: resolved_ver,
+            bundle: bundle,
+            platform: platform,
+            variant: variant,
+            asset_name: asset_name,
+            archive_url: archive_url,
+            archive_sha256: "unchecked",
+            install_dir: install_dir,
+            receipt_path: install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE,
+            installed: [],
+            dry_run: true
+        ))
+
+    val sidecar_text = file_read_regular_no_follow_bounded(sha_path, 4096)?
+    val expected_sha = parse_sha256_sidecar(sidecar_text, asset_name)?
+    val actual_sha = compute_file_sha256(archive_path)?
+    if actual_sha != expected_sha:
+        return Err("SHA-256 verification failed for '{asset_name}': expected {expected_sha}, got {actual_sha}")
+
+    val (list_out, list_err, list_code) = process_run_bounded("tar", ["-tzf", archive_path], 30000, 1048576)
+    if list_code != 0:
+        val detail = if list_err.trim() != "": list_err.trim() else: "exit {list_code}"
+        return Err("Failed listing tools archive '{asset_name}': {detail}")
+    validate_tar_listing(list_out)?
+
+    if not dir_is_real_no_follow(install_dir):
+        if not dir_create_all(install_dir) or not dir_is_real_no_follow(install_dir):
+            return Err("Cannot create tools install directory: {install_dir}")
+
+    val stage_dir = secure_temp_dir(install_dir, ".simple-tools-stage-")?
+    val (_, extract_err, extract_code) = process_run("tar", ["-xzf", archive_path, "-C", stage_dir])
+    if extract_code != 0:
+        dir_remove_all(stage_dir)
+        val detail = if extract_err.trim() != "": extract_err.trim() else: "exit {extract_code}"
+        return Err("Failed extracting tools archive '{asset_name}': {detail}")
+
+    val bin_dir = match _find_extracted_bin_dir(stage_dir):
+        case Ok(d): d
+        case Err(reason):
+            dir_remove_all(stage_dir)
+            return Err(reason)
+
+    val bin_entries = dir_list(bin_dir)
+    var installed: [InstalledToolEntry] = []
+    var matched_names: [text] = []
+    for entry_name in bin_entries:
+        if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
+            continue
+        if not _matches_requested_tool(entry_name, clean_tools, is_win_target):
+            continue
+        val src_path = bin_dir + "/" + entry_name
+        if not file_is_regular_no_follow(src_path):
+            dir_remove_all(stage_dir)
+            return Err("Refusing non-regular file in tools archive bin/: '{entry_name}'")
+        val tool_sha = match compute_file_sha256(src_path):
+            case Ok(h): h
+            case Err(reason):
+                dir_remove_all(stage_dir)
+                return Err(reason)
+        val tool_sidecar = src_path + ".sha256"
+        if file_exists(tool_sidecar):
+            val ts_text = match file_read_regular_no_follow_bounded(tool_sidecar, 4096):
+                case Ok(t): t
+                case Err(reason):
+                    dir_remove_all(stage_dir)
+                    return Err(reason)
+            val ts_expected = match parse_sha256_sidecar(ts_text, entry_name):
+                case Ok(h): h
+                case Err(reason):
+                    dir_remove_all(stage_dir)
+                    return Err(reason)
+            if ts_expected != tool_sha:
+                dir_remove_all(stage_dir)
+                return Err("Per-tool SHA-256 mismatch for '{entry_name}': expected {ts_expected}, got {tool_sha}")
+        val tmp_dst = install_dir + "/." + entry_name + ".tmp"
+        val final_dst = install_dir + "/" + entry_name
+        file_delete(tmp_dst)
+        if not file_copy(src_path, tmp_dst):
+            dir_remove_all(stage_dir)
+            return Err("Failed staging tool binary '{entry_name}' into '{install_dir}'")
+        if detect_os() != "windows":
+            val (_, _, chmod_code) = process_run("chmod", ["+x", tmp_dst])
+            if chmod_code != 0:
+                file_delete(tmp_dst)
+                dir_remove_all(stage_dir)
+                return Err("Failed setting executable mode on '{entry_name}'")
+        if not file_rename(tmp_dst, final_dst):
+            file_delete(tmp_dst)
+            dir_remove_all(stage_dir)
+            return Err("Failed publishing tool binary '{final_dst}'")
+        installed.push(InstalledToolEntry(name: entry_name, path: final_dst, sha256: tool_sha))
+        val stem = if is_win_target and entry_name.ends_with(".exe"):
+            entry_name.substring(0, entry_name.byte_len() - 4)
+        else:
+            entry_name
+        matched_names.push(entry_name)
+        matched_names.push(stem)
+
+    dir_remove_all(stage_dir)
+
+    if installed.len() == 0:
+        return Err("No matching tool binaries found in archive '{asset_name}'")
+    for req_name in clean_tools:
+        if not matched_names.contains(req_name):
+            return Err("Requested tool '{req_name}' was not found in archive '{asset_name}'")
+
+    var result = ToolsInstallResult(
+        status: "installed",
+        repo: repo,
+        tag: resolved_tag,
+        version: resolved_ver,
+        bundle: bundle,
+        platform: platform,
+        variant: variant,
+        asset_name: asset_name,
+        archive_url: archive_url,
+        archive_sha256: actual_sha,
+        install_dir: install_dir,
+        receipt_path: "",
+        installed: installed,
+        dry_run: false
+    )
+    val receipt_path = _write_tools_install_receipt(result)?
+    result.receipt_path = receipt_path
+    Ok(result)
+
+pub fn read_tools_install_receipt_text(install_dir: text) -> Result<text, text>:
+    val dir = if install_dir.trim() == "": default_tools_install_dir() else: install_dir.trim()
+    val path = dir + "/" + TOOLS_INSTALL_RECEIPT_FILE
+    if not file_exists(path):
+        return Err("No tools installation receipt found at '{path}'; run 'simple pkg tools install'")
+    file_read_regular_no_follow_bounded(path, 1048576)
