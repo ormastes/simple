@@ -308,4 +308,14 @@ Open pure-Simple work carried forward:
    the exclusions (30 seed-std single-decl + probe + metal proof 8 +
    basis_ptr), the Rust-lane seed-side phrases, `transient_note`
    (needs owner semantics), and the ~15 heavily-untagged multi-decl rows
-   (4d3u/3d1u classes) for a future tag+wrap batch.
+   (4d3u/3d1u classes) for a future tag+wrap batch. Batch 15 (2026-12-07,
+   #15017) took the last 3 workable light symbols (`rt_string_builder_len`
+   and `rt_time_now_nanos` -> evidence_required; `rt_thread_local_new`
+   half-migrated, seed partner); `migration` 3760 -> 3758 expected; 7 of
+   the 12 light symbols turned out exclusion-bound (probe x6, metal proof
+   x1). THE SCOPED SET'S REMAINDER IS NOW EXACTLY: the standing exclusions,
+   the Rust-lane items (seed-side phrases x5, seed-std duals), the owner
+   item (`transient_note` semantics), and the HEAVY per-family lanes
+   (`rt_file_read_text` 10 untagged decls, `rt_alloc`/`rt_env_get` 7-decl,
+   `rt_file_read_bytes` 5, `rt_thread_*` family, `rt_channel_is_closed`,
+   `calloc`/`free`) — each a multi-file tag+wrap campaign of its own.
