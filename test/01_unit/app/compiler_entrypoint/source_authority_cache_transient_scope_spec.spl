@@ -1,0 +1,91 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/source_authority_read_cache_transient_uaf_2026-12-05.md (fix #14367, todo 878)
+#
+# The source-authority read cache is a process-lifetime global. A lookup inside
+# a transient scope used to rebind it to an array built in that scope (the LRU
+# reorder); `transient_scope_end` freed that array and the next lookup read
+# freed memory (Stage 2 SEGV in `_source_authority_cache_entry_matches_v1`).
+# Since #14367 a lookup or an invalidation inside a scope only reads.
+#
+# The interpreter never frees transient arrays, so only the JIT lane can show
+# the use-after-free: with the fix reverted the lookup after the scope reads a
+# freed and reused array and misses, reports a wrong entry, or crashes.
+#
+# @jit_spec_entry
+
+use std.spec.step
+use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
+    compiler_source_authority_cache_reset_v1, compiler_source_authority_cache_stats_v1,
+    _source_authority_cache_store_v1, _source_authority_cache_lookup_v1,
+    _source_authority_cache_invalidate_stale_v1}
+use std.scv.compile_snapshot_values_v1.{ScvCompileSnapshotV1}
+use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+
+val ROOT = "/fixture/source-authority-root"
+
+fn fixture_authority(tag: text) -> CompilerSourceAuthorityV1:
+    CompilerSourceAuthorityV1(
+        valid: true,
+        reason: "",
+        snapshot: ScvCompileSnapshotV1(
+            valid: true, reason: "", revision_id: "rev-{tag}", commit_id: "commit-{tag}",
+            tree_id: "tree-{tag}", inventory_digest: "inventory-{tag}", inventory_count: 2,
+            snapshot_root: "/fixture/snapshot-{tag}", provenance_path: "", receipt_path: "",
+            source_drifted: false),
+        source_inventory_digest: "source-{tag}",
+        inventory_generation: 1)
+
+fn fixture_inventory() -> CompileSourceInventoryV1:
+    CompileSourceInventoryV1(schema_version: 1, generation: 1, entries: [])
+
+fn fill_cache():
+    compiler_source_authority_cache_reset_v1()
+    for tag in ["a", "b", "c", "d"]:
+        _source_authority_cache_store_v1(ROOT, fixture_authority(tag), fixture_inventory(),
+            ["{tag}/one.spl", "{tag}/two.spl"])
+
+# Allocates and drops many arrays so a freed cache array is reused.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 4000:
+        val junk = [-1, -2, -3, -4, -5, -6, -7, -8]
+        acc = acc + junk[7]
+        k = k + 1
+    acc
+
+fn rows_of(tag: text) -> text:
+    match _source_authority_cache_lookup_v1(ROOT, fixture_authority(tag)):
+        case Some(entry): entry.rows.join(",")
+        case None: "miss"
+
+describe "source-authority read cache across a transient scope (#14367)":
+    it "a lookup inside a scope leaves the cache readable after the scope ends":
+        step("Given four entries stored outside any scope")
+        fill_cache()
+        step("When a scope looks up an older entry and then ends")
+        expect(transient_scope_begin()).to_equal(true)
+        expect(rows_of("a")).to_equal("a/one.spl,a/two.spl")
+        expect(rows_of("b")).to_equal("b/one.spl,b/two.spl")
+        transient_scope_end()
+        churn()
+        step("Then every entry is still found with its own rows")
+        expect(rows_of("c")).to_equal("c/one.spl,c/two.spl")
+        expect(rows_of("d")).to_equal("d/one.spl,d/two.spl")
+        expect(rows_of("a")).to_equal("a/one.spl,a/two.spl")
+        expect(rows_of("b")).to_equal("b/one.spl,b/two.spl")
+
+    it "an invalidation inside a scope does not rebind the cache":
+        step("Given four entries stored outside any scope")
+        fill_cache()
+        val before = compiler_source_authority_cache_stats_v1().invalidations
+        step("When a scope invalidates a stale snapshot root and then ends")
+        expect(transient_scope_begin()).to_equal(true)
+        _source_authority_cache_invalidate_stale_v1(ROOT, fixture_authority("a"))
+        transient_scope_end()
+        churn()
+        step("Then nothing was dropped and the entries still read back")
+        expect(compiler_source_authority_cache_stats_v1().invalidations).to_equal(before)
+        expect(rows_of("a")).to_equal("a/one.spl,a/two.spl")
+        expect(rows_of("d")).to_equal("d/one.spl,d/two.spl")

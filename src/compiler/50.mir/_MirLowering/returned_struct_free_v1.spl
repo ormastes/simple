@@ -416,6 +416,12 @@ fn rsf_assign_value_v1(k: HirStmtKind, fallback: HirExpr) -> HirExpr:
         case HirStmtKind.Assign(_, _, value): value
         case _: fallback
 
+fn rsf_returns_unit_v1(fn_: HirFunction) -> bool:
+    """`fn_` declares no result: only an explicit `Unit`, never a type still to be inferred."""
+    match fn_.return_type.kind:
+        case HirTypeKind.Unit: true
+        case _: false
+
 fn rsf_iterated_v1(body: HirBlock, sid: i64) -> bool:
     """`for e in sid` anywhere in `body`: the loop reads the buffer across its whole body."""
     var work: [HirNode] = hir_children_of_block(body)
@@ -2526,7 +2532,18 @@ impl MirLowering:
 
     fn rsf_expr_array_call_link_v1(expr: HirExpr) -> text:
         """Resolved link name if `expr` is a direct Call targeting `fresh_array_returns`."""
-        match expr.kind:
+        self.rsf_kind_array_call_link_v1(expr.kind)
+
+    fn rsf_prim_array_call_link_v1(kind: HirExprKind) -> text:
+        """Link name of a direct call to a function returning a fresh primitive-element array, else ""."""
+        val link = self.rsf_kind_array_call_link_v1(kind)
+        if link != "" and self.fresh_array_returns[link] == RSF_PRIM_LAYOUT_V1:
+            return link
+        ""
+
+    fn rsf_kind_array_call_link_v1(kind: HirExprKind) -> text:
+        """`rsf_expr_array_call_link_v1` on an expression kind."""
+        match kind:
             case HirExprKind.Call(callee, _, _):
                 var direct_symbol = SymbolId(id: -1)
                 var direct_name = ""
@@ -2998,6 +3015,9 @@ impl MirLowering:
                     val elems = rsf_array_literal_elems_v1(assigned)
                     if elems.len() == 0 or typed_prim or self.rsf_array_lit_mode_v1(fn_, assigned, elems) == 3:
                         overwrites = overwrites + 1
+                elif self.rsf_prim_array_call_link_v1(assigned.kind) != "":
+                    # `x = fresh(..)`: a plain call to a function returning a fresh primitive array (todo 878).
+                    overwrites = overwrites + 1
             match stmt.kind:
                 case HirStmtKind.Expr(stmt_expr):
                     val stmt_events = self.rsf_array_expr_events_v1(fn_, stmt_expr, sid, dead, typed_prim)
@@ -3116,7 +3136,10 @@ impl MirLowering:
         var typed_prim = false
         if rsf_let_type_present_v1(stmt.kind):
             typed_prim = self.rsf_array_prim_elem_v1(rsf_let_type_v1(stmt.kind, rsf_dummy_type_v1()))
-        val events = self.rsf_array_stmt_events_v1(fn_, fn_.body, sid, false, typed_prim)
+        # A function that returns nothing drops its body's tail value (`lower_function` ends it with
+        # `terminate_return(None)`), so a push there leaves no reader of the array (todo 878).
+        val body_value_dead = rsf_returns_unit_v1(fn_)
+        val events = self.rsf_array_stmt_events_v1(fn_, fn_.body, sid, body_value_dead, typed_prim)
         # A push evaluates to the array: every counted push must be one whose value is dropped (seed #14463).
         if push_count != events.0:
             return
@@ -3239,21 +3262,24 @@ impl MirLowering:
         _ = b.emit_call(free_array_fn, [mir_operand_copy(array)], MirType.unit())
         self.builder = b
 
-    me maybe_free_overwritten_array_v1(symbol_id: i64, local: LocalId, value_local: LocalId):
-        """`x = [..]` into a released primitive-array local (seed #14446 `release_old_array`): the scan
-        admitted every write to `x` only as a fresh literal and the `Let` registered a fresh buffer, so the
-        buffer the slot holds has no other holder. The new value is already evaluated, so the old buffer is
-        freed just before the store. The stored value must be this literal's own aggregate
-        (`array_lit_owned`); any other value would be freed unchecked by the next overwrite or the scope
-        end, so it revokes the local's release instead."""
+    me maybe_free_overwritten_array_v1(symbol_id: i64, local: LocalId, value_local: LocalId, value_kind: HirExprKind):
+        """`x = [..]` / `x = fresh(..)` into a released primitive-array local (seed #14446 `release_old_array`,
+        todo 878): the scan admitted every write to `x` only as a fresh literal or a plain call to a function
+        returning a fresh primitive array, and the `Let` registered a fresh buffer, so the buffer the slot holds
+        has no other holder. The new value is already evaluated, so the old buffer is freed just before the
+        store. The stored value must be this literal's own aggregate (`array_lit_owned`) or that plain call's
+        result (`last_plain_struct_call_local`); any other value would be freed unchecked by the next overwrite
+        or the scope end, so it revokes the local's release instead."""
         if not self.free_returned_structs or not self.array_overwrite_syms.has(symbol_id) or not self.array_release_owned.has(symbol_id):
             return
         if self.array_release_owned[symbol_id] or self.object_release_revoked_syms.has(symbol_id):
             return
         if not self.returned_struct_bound_locals.has(symbol_id) or self.returned_struct_bound_locals[symbol_id] != local.id:
             return
-        if not self.array_lit_owned.has(value_local.id):
-            self.revoke_object_release_v1(symbol_id, "array overwrite value is not its literal's aggregate")
+        val call_link = self.rsf_prim_array_call_link_v1(value_kind)
+        val fresh_call = call_link != "" and self.last_plain_struct_call_local == value_local.id and self.last_plain_struct_call_name == call_link
+        if not self.array_lit_owned.has(value_local.id) and not fresh_call:
+            self.revoke_object_release_v1(symbol_id, "array overwrite value is not its literal's aggregate or fresh call result")
             return
         self.object_release_emitted_syms[symbol_id] = true
         self.emit_fresh_array_release_v1(local, false)

@@ -8,7 +8,9 @@ Two rules on top of the fresh-array release of `array_literal_release_spec`.
 **Overwrite (#14446).** A primitive-array local that only ever holds a fresh literal may be
 overwritten by another: `var x: [i64] = []` then `x = [a, b]`. Before, any assignment kept the
 local, so its last buffer and every replaced one leaked. Now each plain `x = [..]` statement frees
-the buffer it replaces and the scope end frees the last one. Not admitted: a non-literal value, a
+the buffer it replaces and the scope end frees the last one. A plain call to a function that
+returns a fresh primitive array (`x = fresh(n)`) is admitted the same way (todo 878). Not
+admitted: any other non-literal value (`x = ident(p)` hands back the caller's buffer), a
 struct / class element array, an array a `for e in x` iterates, an overwrite that is not a
 statement of a block, `if` arm or loop body (a `match` arm is not entered).
 
@@ -17,8 +19,8 @@ harmless mention wherever it stood, so a push that is the function's result, or 
 bound and returned, released the array the caller then received. A push is now counted only
 where its value is dropped: an expression statement that is not its block's last evaluation, or
 the last evaluation of an `if` arm or loop body in statement position whose own value is dead.
-The tail of a function body always counts as its result, also for a function that returns
-nothing: that local is kept (a leak, never a wrong free).
+The tail of a value-returning function body counts as its result. A function declared to return
+nothing drops its tail value (todo 878), so a push there is released.
 
 Counts are `rt_array_free` calls in the named MIR function. Opt-in: `free_returned_structs`.
 MIR level only: not a native-build result. Narrower than the seed: `[v; n]` literals and lends to
@@ -46,6 +48,9 @@ struct Memo:
 
 fn fresh(n: i64) -> [i64]:
     [n]
+
+fn ident(a: [i64]) -> [i64]:
+    a
 
 fn total(a: [i64]) -> i64:
     a.len()
@@ -96,10 +101,20 @@ fn keep_aliased(n: i64) -> i64:
     x = [n + 1]
     y.len()
 
-fn keep_nonliteral_overwrite(n: i64) -> i64:
+fn overwrite_fresh_call(n: i64) -> i64:
     var x: [i64] = [n]
     x = fresh(n)
     x.len()
+
+fn keep_nonfresh_call_overwrite(n: i64, p: [i64]) -> i64:
+    var x: [i64] = [n]
+    x = ident(p)
+    x.len()
+
+fn keep_fresh_call_overwrite_returned(n: i64) -> [i64]:
+    var x: [i64] = [n]
+    x = fresh(n)
+    x
 
 fn overwrite_with_break(n: i64) -> i64:
     var x: [i64] = []
@@ -111,7 +126,7 @@ fn overwrite_with_break(n: i64) -> i64:
         i = i + 1
     x.len()
 
-fn keep_mixed_overwrite(n: i64) -> i64:
+fn overwrite_mixed_fresh(n: i64) -> i64:
     var x: [i64] = [n]
     x = [n + 1]
     x = fresh(n)
@@ -200,12 +215,24 @@ fn keep_push_if_value(n: i64) -> [i64]:
     else:
         x.push(0)
 
-fn keep_push_loop_value(n: i64):
+fn push_loop_tail_unit(n: i64):
     var x: [i64] = []
     var i = 0
     while i < n:
         i = i + 1
         x.push(i)
+
+fn push_tail_unit(n: i64):
+    var x: [i64] = []
+    x.push(n)
+    x.push(n + 1)
+
+fn push_if_tail_unit(n: i64):
+    var x: [i64] = []
+    if n > 0:
+        x.push(n)
+    else:
+        x.push(0)
 """
 
 fn array_local_mir_with(enabled: bool) -> MirModule:
@@ -269,8 +296,12 @@ describe "primitive-array local overwritten by a fresh literal (#14446 twin)":
     it "frees across pushes around an overwrite":
         expect(array_frees("push_then_overwrite")).to_equal(2)
 
-    it "keeps a local that is aliased, captured or overwritten by a non-literal, even beside a literal overwrite":
-        for name in ["keep_aliased", "keep_nonliteral_overwrite", "keep_mixed_overwrite", "keep_overwrite_captured"]:
+    it "frees at an overwrite by a fresh-array call, beside a literal overwrite (todo 878)":
+        expect(array_frees("overwrite_fresh_call")).to_equal(2)
+        expect(array_frees("overwrite_mixed_fresh")).to_equal(3)
+
+    it "keeps a local that is aliased, captured, overwritten by a non-fresh call or returned after a fresh one":
+        for name in ["keep_aliased", "keep_nonfresh_call_overwrite", "keep_fresh_call_overwrite_returned", "keep_overwrite_captured"]:
             expect(array_frees(name)).to_equal(0)
 
     it "keeps a local overwritten while a for loop iterates it":
@@ -296,8 +327,11 @@ describe "array local grown by push: only a push whose value is dropped (#14463 
             expect(array_frees(name)).to_equal(0)
 
     it "keeps a local whose push is the function tail through an if arm or a loop body":
-        for name in ["keep_push_if_value", "keep_push_loop_value"]:
-            expect(array_frees(name)).to_equal(0)
+        expect(array_frees("keep_push_if_value")).to_equal(0)
+
+    it "frees a local pushed at the tail of a function that returns nothing (todo 878)":
+        for name in ["push_loop_tail_unit", "push_tail_unit", "push_if_tail_unit"]:
+            expect(array_frees(name)).to_equal(1)
 
 describe "overwrite release is opt-in":
     it "emits nothing without free_returned_structs":

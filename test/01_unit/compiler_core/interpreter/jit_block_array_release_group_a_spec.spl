@@ -1,0 +1,270 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (Option A, slice S1)
+# bug: doc/08_tracking/bug/seed_jit_annotated_array_let_never_freed_2026-12-05.md (todo 878, group A)
+#
+# Three scalar-array local shapes that leaked on the seed JIT before todo 878
+# group A (measured on the base seed, 1,000 calls):
+#
+# - overwritten by an empty literal (`a = []`) or by the result of a function
+#   that returns a fresh array (`a = fresh(..)`): 2 arrays per call;
+# - grown by a `push` at the tail of a function that returns nothing (`-> ()`,
+#   or unannotated with a body ending in a loop): 1 per call;
+# - iterated by a `for` and also grown or overwritten: 1 per call (4 when
+#   overwritten inside the loop).
+#
+# Positive examples: 1,000 calls leave at most 2 live arrays and every value
+# read back is the expected one, also after `churn()` reuses freed blocks.
+# Negative examples: the array escapes (returned, stored in a global) or the
+# overwrite value is not fresh (`ident(p)` hands back the caller's buffer), so
+# every holder still reads its own values.
+#
+# @jit_spec_entry
+# The heap counters only observe runtime heap objects, i.e. the JIT lane.
+
+use std.spec.step
+
+extern fn rt_heap_live_count_by_kind(kind: i64) -> i64
+extern fn rt_heap_free_count() -> i64
+
+val HEAP_KIND_ARRAY: i64 = 2
+
+var g_slot: [i64] = [0]
+var g_sum: i64 = 0
+
+fn live_arrays() -> i64:
+    rt_heap_live_count_by_kind(HEAP_KIND_ARRAY)
+
+# Reuses freed blocks with other values, so a read of a wrongly freed buffer
+# shows different bytes.
+fn churn() -> i64:
+    var k = 0
+    var acc = 0
+    while k < 2000:
+        val junk = [-1, -2, -3, -4]
+        acc = acc + junk[3]
+        k = k + 1
+    acc
+
+fn fresh_pair_878a(x: i64) -> [i64]:
+    [x, x + 1]
+
+fn ident_878a(xs: [i64]) -> [i64]:
+    xs
+
+# ---- positive ------------------------------------------------------------------
+
+fn p_overwrite_empty(x: i64) -> i64:
+    var a: [i64] = [x, 2]
+    a = []
+    a.push(x)
+    a.len() + a[0]
+
+fn p_overwrite_fresh_call(x: i64) -> i64:
+    var a: [i64] = [x]
+    a = fresh_pair_878a(x)
+    a[1]
+
+fn p_overwrite_fresh_call_loop(n: i64) -> i64:
+    var a: [i64] = []
+    var acc = 0
+    var i = 0
+    while i < n:
+        a = fresh_pair_878a(i)
+        acc = acc + a[1]
+        i = i + 1
+    acc + a.len()
+
+fn p_void_tail_push(x: i64) -> ():
+    var a = [x]
+    g_sum = g_sum + a[0]
+    a.push(x)
+
+fn p_void_tail_loop(n: i64):
+    var a: [i64] = []
+    var i = 0
+    while i < n:
+        a.push(i)
+        i = i + 1
+
+fn p_iter_push(x: i64) -> i64:
+    var a = [x, 1, 2]
+    for v in a:
+        a.push(v)
+    a.len() * 1000 + a[3]
+
+fn p_iter_then_push(x: i64) -> i64:
+    var a = [x, 1, 2]
+    var k = 0
+    for v in a:
+        k = k + v
+    a.push(k)
+    a[3]
+
+fn p_iter_overwrite(x: i64) -> i64:
+    var a = [x, 1, 2]
+    var k = 0
+    for v in a:
+        a = fresh_pair_878a(v)
+        k = k + v
+    k * 10 + a[1]
+
+# ---- negative ------------------------------------------------------------------
+
+fn n_fresh_call_returned(x: i64) -> [i64]:
+    var a: [i64] = [x]
+    a = fresh_pair_878a(x)
+    a
+
+fn n_fresh_call_stored(x: i64) -> i64:
+    var a: [i64] = [x]
+    a = fresh_pair_878a(x)
+    g_slot = a
+    a.len()
+
+fn n_nonfresh_overwrite(x: i64, p: [i64]) -> i64:
+    var a: [i64] = [x]
+    a = ident_878a(p)
+    a.len()
+
+fn n_iter_push_returned(x: i64) -> [i64]:
+    var a = [x, 1]
+    for v in a:
+        a.push(v + 10)
+    a
+
+describe "seed JIT releases group A scalar-array shapes (todo 878)":
+    it "var a = [..]; a = []":
+        step("Verify: the replaced and the last buffer are released")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_overwrite_empty(i)
+            i = i + 1
+        expect(acc).to_equal(500500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 2000).to_equal(true)
+
+    it "var a = [..]; a = fresh(x)":
+        step("Verify: the replaced buffer is freed, the fresh one at the list end")
+        val before = live_arrays()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_overwrite_fresh_call(i)
+            i = i + 1
+        expect(acc).to_equal(500500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "a = fresh(i) in a loop":
+        step("Verify: one buffer per iteration is freed")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        val total = p_overwrite_fresh_call_loop(500)
+        expect(total).to_equal(125252)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 500).to_equal(true)
+
+    it "push at the tail of a function that returns nothing":
+        step("Verify: the pushed array is released")
+        g_sum = 0
+        val before = live_arrays()
+        var i = 0
+        while i < 1000:
+            p_void_tail_push(i)
+            p_void_tail_loop(5)
+            i = i + 1
+        expect(g_sum).to_equal(499500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "for over an array that the loop body grows":
+        step("Verify: the loop walks its entry snapshot and the array is released")
+        val before = live_arrays()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_iter_push(i)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(6499500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "for over an array grown after the loop":
+        step("Verify: released at the list end")
+        val before = live_arrays()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_iter_then_push(i)
+            i = i + 1
+        expect(acc).to_equal(502500)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "for over an array the body overwrites with a fresh result":
+        step("Verify: every replaced buffer and the snapshot are released")
+        val before = live_arrays()
+        var acc = 0
+        var i = 0
+        while i < 1000:
+            acc = acc + p_iter_overwrite(i)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(5028000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+
+    it "negative: a fresh overwrite that is returned":
+        step("Verify: every returned array keeps its values")
+        var rows: [[i64]] = []
+        var i = 0
+        while i < 300:
+            rows.push(n_fresh_call_returned(i))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 300:
+            if rows[j].len() != 2 or rows[j][0] != j or rows[j][1] != j + 1:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
+
+    it "negative: a fresh overwrite stored into a global":
+        step("Verify: the global holds the last fresh array")
+        var i = 0
+        while i < 300:
+            n_fresh_call_stored(i)
+            i = i + 1
+        churn()
+        expect(g_slot.len()).to_equal(2)
+        expect(g_slot[0]).to_equal(299)
+        expect(g_slot[1]).to_equal(300)
+
+    it "negative: an overwrite by a call that returns its argument":
+        step("Verify: the caller's array is never freed")
+        val p = [7, 8, 9]
+        var acc = 0
+        var i = 0
+        while i < 300:
+            acc = acc + n_nonfresh_overwrite(i, p)
+            i = i + 1
+        churn()
+        expect(acc).to_equal(900)
+        expect(p.len()).to_equal(3)
+        expect(p[0] + p[1] + p[2]).to_equal(24)
+
+    it "negative: an array grown by its own for loop and returned":
+        step("Verify: the returned array holds the grown values")
+        var rows: [[i64]] = []
+        var i = 0
+        while i < 300:
+            rows.push(n_iter_push_returned(i))
+            i = i + 1
+        churn()
+        var bad = 0
+        var j = 0
+        while j < 300:
+            if rows[j].len() != 4 or rows[j][0] != j or rows[j][1] != 1 or rows[j][2] != j + 10 or rows[j][3] != 11:
+                bad = bad + 1
+            j = j + 1
+        expect(bad).to_equal(0)
