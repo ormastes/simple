@@ -1,0 +1,93 @@
+"""
+## Purpose and audience
+Purpose: Pin the intrinsic width of letter- and word-spaced controls and
+shrink-to-fit boxes against Chrome 159.
+- Blink adds letter-spacing after every glyph (the last one too) and
+  word-spacing after each space, and a control's or a shrink-to-fit box's
+  max-content width is that spaced width. A spaced submit / `type=button`
+  input and a `<select>` kept their unspaced width (a `<button>` was
+  already widened through its spaced `#text` run).
+- A shrink-to-fit box whose line is several runs (`Under gypsy
+  <span>strike</span>`) sized itself without the spacing and wrapped the
+  last run; a collapsed space between two spaced runs takes the spacing too.
+Audience: web renderer layout (control intrinsic width, shrink-to-fit).
+
+Chrome oracle (Chrome for Testing 159 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, k = 1 and 4). Probes are device pixels where
+base 373601fddc8 differed from Chrome by more than 50 (1x) / 80 (4x) on a
+channel; the expected (r,g,b) is Chrome's. Tolerance 8 per channel (the
+catalog's mismatch threshold).
+
+| AC | page | base px |
+|----|------|-------------------|
+| 1 | spaced submit / button / select rows, 1x | 5548 |
+| 2 | the same at 4x | 69519 |
+| 3 | spaced shrink-to-fit lines, 1x | 5617 |
+| 4 | the same at 4x | 78076 |
+"""
+
+"""
+Traceability: REQ-WEB-SPACED-INTRINSIC-WIDTH-001 — letter- and word-spacing widen a control's and a shrink-to-fit box's intrinsic width as Chrome 159 does.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_CONTROLS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} .r{{height:30px}}</style></head><body><div class=r><input type=submit value=\"Go now\" style=\"letter-spacing:2px\"><button style=\"letter-spacing:2px\">Press me</button><select style=\"letter-spacing:2px\"><option>Choice A</option></select></div><div class=r><input type=submit value=\"Go now\" style=\"word-spacing:6px\"><button style=\"word-spacing:6px\">Press me</button><select style=\"word-spacing:6px\"><option>Choice A</option></select></div><div class=r><input type=submit value=\"Go now\" style=\"letter-spacing:1.3px\"><input type=button value=\"Push\" style=\"letter-spacing:3px\"><input type=submit value=\"Go now\"><button>Press me</button></div></body></html>"
+
+val PAGE_SHRINK: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:15px Arial}} .a{{position:absolute;left:10px;background:#ddd}}</style></head><body><div class=a style=\"top:0;letter-spacing:1.3px\">Under gypsy <span>strike</span></div><div class=a style=\"top:30px;word-spacing:2.5px\">Under gypsy <span>strike</span></div><div class=a style=\"top:60px;letter-spacing:2px\">Wi <span>Blpha</span> Beta</div><div class=a style=\"top:90px;word-spacing:5px;letter-spacing:0.5px\">Yo <span>frac</span> end</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "col@row=(r,g,b)" for each probe: Chrome's value when every channel is
+# within 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, css_w: i32, css_h: i32, k: i32, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, css_w, css_h, k, "cpu_simd")
+    expect(px.len()).to_equal((css_w * k * css_h * k) as i64)
+    expect(_probe_text(px, css_w * k, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "A spaced control is as wide as its spaced label (Chrome 159)":
+    it "AC-1: 1x, letter- and word-spaced submit, button, select and button input":
+        _check(PAGE_CONTROLS, 400, 130, 1, [[61, 0], [63, 8], [213, 9], [233, 14], [147, 37], [156, 39], [67, 49], [145, 67], [124, 72], [248, 80]], [[118, 118, 118], [37, 59, 134], [31, 87, 159], [119, 55, 31], [255, 255, 255], [255, 255, 255], [162, 162, 162], [126, 194, 224], [239, 239, 239], [118, 118, 118]])
+
+    it "AC-2: 4x, the same controls":
+        _check(PAGE_CONTROLS, 400, 130, 4, [[241, 0], [710, 40], [375, 49], [587, 132], [732, 165], [250, 244], [912, 272], [992, 287], [1029, 324]], [[118, 118, 118], [255, 255, 255], [0, 0, 0], [118, 118, 118], [255, 255, 255], [239, 239, 239], [0, 0, 0], [0, 0, 0], [118, 118, 118]])
+
+describe "A spaced shrink-to-fit line keeps one line at its spaced width (Chrome 159)":
+    it "AC-3: 1x, spaced lines of several runs":
+        _check(PAGE_SHRINK, 400, 130, 1, [[135, 3], [136, 10], [46, 23], [15, 28], [27, 55], [41, 59], [66, 66], [107, 72], [35, 68], [39, 97], [52, 99]], [[172, 103, 41], [13, 41, 103], [255, 255, 255], [255, 255, 255], [255, 255, 255], [255, 255, 255], [138, 62, 20], [96, 145, 179], [221, 221, 221], [82, 34, 20], [0, 0, 0]])
+
+    it "AC-4: 4x, the same lines":
+        _check(PAGE_SHRINK, 400, 130, 4, [[497, 33], [543, 47], [53, 94], [179, 106], [488, 153], [170, 213], [428, 264], [185, 284], [374, 290], [376, 386]], [[0, 0, 0], [0, 0, 0], [255, 255, 255], [255, 255, 255], [0, 0, 0], [255, 255, 255], [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]])

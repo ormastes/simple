@@ -23,12 +23,12 @@ use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_is_monospac
 use std.nogc_sync_mut.text_layout.font_renderer.{browser_normal_line_height_px, browser_face_ascent_descent_px, browser_normal_line_height_milli_px, browser_face_ascent_descent_milli_px, browser_face_ascent_descent_device_px}
 use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, svg_number_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{svg_view_box_milli, font_milli_of, svg_number_milli, spaced_extra_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_decl_apply.{css_layout_unit_device_scale_set}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{IntrinsicWidthResult, LineWrapRanges, char_w, text_advance, style_char_w, style_text_advance, style_space_advance, line_h, style_line_h, style_used_face_line, _lay_style_run_byte_advances_inner, utf8_encoded_len, next_codepoint_start, byte_advances_range_width, style_text_line_advance_width_with, style_font_is_monospace, grid_item_is_replaced, replaced_default_box_w, FORM_CONTROL_UA_FONT_TRUNCATED_PX, FORM_CONTROL_UA_FONT_NUM, FORM_CONTROL_UA_FONT_DEN, FORM_CONTROL_MEASURE_MAX_PX, FORM_CONTROL_MEASURE_OVERSAMPLE, form_control_label_width_px, form_control_text_children_label_px, form_control_button_label_correction_px, form_control_first_text_child, form_control_label_text_node, replaced_default_is_content_size, replaced_specified_box_h, SVG_RATIO_MAX_BOX_PX, svg_ratio_view_box_milli, svg_ratio_scaled_px, replaced_auto_box_w, INPUT_COL_ADVANCE_PX, INPUT_CONTENT_INTERCEPT_PX, TEXTAREA_COL_ADVANCE_PX, TEXTAREA_CONTENT_INTERCEPT_PX, form_control_face_identity, form_control_intrinsic_content_w, form_control_intrinsic_content_device_w, form_control_content_w_for_face, form_control_cols, inline_replaced_predicted_width, _lay_intrinsic_text_width_inner, inline_subtree_edge_is_space, text_control_auto_outer_w, _lay_flex_item_max_content_width_inner, _table_text_min_content_width, _lay_flex_wrap_auto_base_width_inner, _lay_style_measured_run_advance_inner, codepoint_is_space, text_starts_with_collapsible_space, text_ends_with_collapsible_space, resolved_space_advance, _lay_inline_text_advance_width_inner, text_ink_y_offset, text_ink_x_offset, web_wrap_line_end, text_line_advance_width, style_text_line_advance_width, html_text_paint_fully_transparent, text_line_aligned_x, text_line_needs_paint_width, text_rtl_run_starts_box, _lay_ellipsize_text_for_width_inner, text_first_line_dx_at, text_line_box_dx, text_line_box_w, text_run_aligns_line_left, text_last_line_advance, compute_style_wrap_ranges_float_band, _lay_compute_wrap_ranges_inner, _lay_compute_style_wrap_ranges_inner, compute_style_wrap_ranges_first_line, compute_style_wrap_ranges_exact, _lay_compute_style_wrap_ranges_first_inner, first_word_advance_width, word_end_byte, css_outer_width, constrained_outer_width, cursor_advance_px, cursor_advance_frac, style_run_byte_advances, style_measured_run_advance, inline_text_advance_width, inline_text_width_after_lead, compute_style_wrap_ranges, compute_wrap_ranges, intrinsic_text_width, flex_item_max_content_width, inline_line_exact_milli, flex_wrap_auto_base_width, ellipsize_text_for_width, layout_set_images, img_resource_auto_outer_h, img_resource_auto_outer_w, lay_iw_begin, lay_iw_finish, lay_iw_in_place, lay_iw_at, lay_iw_set}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text, input_button_label_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text, spaced_run_exact_milli, input_button_label_exact_milli, input_button_label_spaced_exact_milli}
 
 # Build a LayoutNG-style ConstraintSpace for a CSS node, isolating available
 # size from percentage resolution size (`REQ-WEB-002`).
@@ -1323,6 +1323,17 @@ pub val SELECT_INNER_BLOCK_PADDING_PX: i32 = 2
 # (1/30 px steps drifted a fifth button's left edge over the .5 boundary).
 val FORM_CONTROL_MILLI_OVERSAMPLE: i32 = 12
 
+# Milli-px that letter- and word-spacing add to a control label, never
+# negative: Blink adds letter-spacing after every glyph (the last one too)
+# and word-spacing after each space, and a control sizes to that spaced
+# width (Chrome 159: a `letter-spacing:2px` `Go now` submit is 12 px wider
+# than an unspaced one, a `<select>` the same over its widest option).
+fn _control_label_spacing_milli(st: Style, label: text) -> i64:
+    if st.letter_spacing_milli == 0 and st.word_spacing_milli == 0:
+        return 0
+    val extra = spaced_extra_milli(text_codepoints(label), st.letter_spacing_milli, st.word_spacing_milli)
+    if extra > 0: extra else: 0
+
 fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -> i32:
     var num = st.font_size
     var den = 1
@@ -1330,14 +1341,16 @@ fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -
         num = FORM_CONTROL_UA_FONT_NUM
         den = FORM_CONTROL_UA_FONT_DEN
     val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val spacing = _control_label_spacing_milli(st, label)
     # Device scale k > 1: Chrome shapes the label at the device font size
     # (13.3333 px x k) and keeps the sum in LayoutUnits of a DEVICE px, capped
     # at FORM_CONTROL_MEASURE_MAX_PX so huge fonts fall back to oversampling.
+    # The spacing is k x the CSS spacing in device px, inside that sum.
     val k = g_layout_device_scale
     if k > 1 and (num as i64) * (k as i64) <= (FORM_CONTROL_MEASURE_MAX_PX as i64) * (den as i64):
         val device = resolve_font_metrics_with_language_milli(family, label, num * 1000 * k / den, "")
         if device.valid and device.width_milli > 0:
-            val device64 = (device.width_milli * 64 + 999) / 1000
+            val device64 = ((device.width_milli + spacing * (k as i64)) * 64 + 999) / 1000
             return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
     var over = FORM_CONTROL_MILLI_OVERSAMPLE
     if num * over > FORM_CONTROL_MEASURE_MAX_PX:
@@ -1353,10 +1366,11 @@ fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -
     # of a device px: Chrome 159 `font-size:200px` `Go` is 266.797 CSS px at
     # k = 1 and k = 4 (1067.19 device px), where the whole 400 px run gave 267.
     if over < FORM_CONTROL_MILLI_OVERSAMPLE and metrics.width_milli > 0:
-        val device_milli = metrics.width_milli * (k as i64) / (scale as i64)
+        val device_milli = (metrics.width_milli * (k as i64) / (scale as i64)) + spacing * (k as i64)
         val device64 = (device_milli * 64 + 999) / 1000
         return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
-    ((metrics.width * 64) / scale) * 1000 / 64
+    val w64 = ((metrics.width as i64) * 64000 + spacing * 64 * (scale as i64)) / ((scale as i64) * 1000)
+    (w64 * 1000 / 64) as i32
 
 fn form_control_label_width_milli_px(st: Style, label: text) -> i32:
     """Width of one control label in milli-px (1/1000 px), NOT rounded up:
@@ -2121,7 +2135,11 @@ fn inline_button_width_err_milli(nodes: [HNode], styles: [Style], child_index: H
             return INLINE_PEN_ERR_UNKNOWN
         val tst = styles[t]
         if nodes[t].text_trimmed.len() > 0:
-            if tst.resolved_font_width <= 0 or tst.resolved_font_width_milli < 0:
+            # A spaced run has no exact width of its own (its advances carry the
+            # spacing): its exact width is the face's plus the spacing.
+            val spaced = tst.letter_spacing_milli != 0 or tst.word_spacing_milli != 0
+            val exact_milli: i64 = if spaced: input_button_label_spaced_exact_milli(tst, nodes[t].text_trimmed) else: tst.resolved_font_width_milli
+            if tst.resolved_font_width <= 0 or exact_milli < 0:
                 return INLINE_PEN_ERR_UNKNOWN
             val real_w = form_control_label_width_px(tst, nodes[t].text_trimmed)
             val used_w = if real_w > tst.resolved_font_width: real_w else: tst.resolved_font_width
@@ -2129,7 +2147,7 @@ fn inline_button_width_err_milli(nodes: [HNode], styles: [Style], child_index: H
             # (`OK` 21.257 px is 21.2656): a later edge can round past it. At
             # k > 1 the label is shaped at the device font size, a LayoutUnit
             # of a device px (`Exercise controls` 101.508, not 101.484).
-            val label_milli: i64 = if g_layout_device_scale > 1: form_control_label_width_milli_px(tst, nodes[t].text_trimmed) as i64 else: layout_unit_ceil_milli(tst.resolved_font_width_milli)
+            val label_milli: i64 = if g_layout_device_scale > 1: form_control_label_width_milli_px(tst, nodes[t].text_trimmed) as i64 else: layout_unit_ceil_milli(exact_milli)
             delta = delta + label_milli - (used_w as i64) * 1000
         t = child_index.next_sibling[t]
     delta
@@ -2227,6 +2245,11 @@ pub fn layout_unit_ceil_q20_milli(q: i64) -> i64:
 # reason: milli-px scalar out, the same unit every inline width field uses.
 # @allow(primitive_api)
 pub fn lead_space_exact_milli(st: Style) -> i64:
+    # A spaced run keeps no face space: the face's plus the letter- and
+    # word-spacing Blink gives the collapsed space.
+    if st.resolved_space_milli <= 0 and (st.letter_spacing_milli != 0 or st.word_spacing_milli != 0):
+        val spaced = spaced_run_exact_milli("", st)[1]
+        return if spaced > 0: spaced else: 0
     val kerned = st.resolved_lead_space_milli > 0
     if g_layout_device_scale > 1:
         val q = if kerned: st.resolved_lead_space_q20 else: st.resolved_space_q20
@@ -2300,14 +2323,38 @@ pub fn auto_width_min_max_unclamped(nodes: [HNode], styles: [Style], c: i32, bw:
         return false
     true
 
+# `inline_item_width_err_milli_with_lead` for a letter- or word-spaced run,
+# which keeps no exact width of its own (its advances carry the spacing in
+# whole px): its exact width is the face's plus the spacing
+# (`spaced_run_exact_milli`), its box the trimmed run plus none, one or two
+# edge spaces, rounded once as a single LayoutUnit item. Without it the pen
+# error was lost after every spaced run and the next run sat on the whole-px
+# pen (Chrome 159, eight `Yo <span>frac</span> end` spacing variants at
+# 15px Arial, 1x: 1039 px off without it, 0 with it).
+fn _spaced_item_width_err_milli(node: HNode, rst: Style, bw_run: i32, wrap_lines: i32, collapsed_lead: i64, lead_exact_milli: i64) -> i64:
+    if wrap_lines > 1 or collapsed_lead > 0:
+        return INLINE_PEN_ERR_UNKNOWN
+    val run = spaced_run_exact_milli(node.text_trimmed, rst)
+    if run[0] < 0 or run[1] <= 0:
+        return INLINE_PEN_ERR_UNKNOWN
+    val space_px = ((run[1] + 500) / 1000) as i32
+    var k = 0
+    while k <= 2:
+        val exact = run[0] + (k as i64) * run[1]
+        val whole = rst.resolved_font_width + k * space_px
+        if bw_run == whole or (bw_run as i64) == (exact + 500) / 1000 or (bw_run as i64) == (layout_unit_ceil_milli(exact) + 500) / 1000:
+            return layout_unit_ceil_milli(lead_exact_milli + exact) - lead_exact_milli - (bw_run as i64) * 1000
+        k = k + 1
+    INLINE_PEN_ERR_UNKNOWN
+
 # Exact-minus-integer width (milli-px) of inline item `c` as the inline loop
 # advanced past it, or INLINE_PEN_ERR_UNKNOWN. Exact only for what this
 # layout measures from the face: a one-line `#text` run, and a plain inline
 # element (no padding/border) holding exactly one such run -- `<code>audio
 # </code>` is 48.17 px in Chrome, 48 here -- and a default checkbox / radio
-# (a whole 13 px box). Anything else (other atomic boxes,
-# wrapped runs, spacing-adjusted runs) is unknown, so later runs on the line
-# keep the integer pen.
+# (a whole 13 px box); a letter- or word-spaced run through
+# `_spaced_item_width_err_milli`. Anything else (other atomic boxes,
+# wrapped runs) is unknown, so later runs on the line keep the integer pen.
 #
 # A text item's width is rounded UP to a LayoutUnit ONCE, over everything the
 # item holds: the run, the edge spaces in its box, and the lead space the
@@ -2346,7 +2393,7 @@ pub fn inline_item_width_err_milli_with_lead(nodes: [HNode], styles: [Style], ch
         if nodes[c].tag == "input" and st.width_px == 0 and not st.width_zero and auto_width_min_max_unclamped(nodes, styles, c, bw):
             val input_label = input_button_label_text(nodes[c])
             if input_label != "":
-                val label_milli: i64 = if g_layout_device_scale > 1: input_button_label_width_milli_px(st, input_label) as i64 else: layout_unit_ceil_milli(input_button_label_exact_milli(st, input_label))
+                val label_milli: i64 = if g_layout_device_scale > 1: input_button_label_width_milli_px(st, input_label) as i64 else: layout_unit_ceil_milli(input_button_label_spaced_exact_milli(st, input_label))
                 if label_milli > 0:
                     val content_px = _lay_bw_or(bw, c) - st.pad_l - st.pad_r - st.border_l - st.border_r
                     return label_milli - (content_px as i64) * 1000
@@ -2398,6 +2445,8 @@ pub fn inline_item_width_err_milli_with_lead(nodes: [HNode], styles: [Style], ch
                 return INLINE_PEN_ERR_UNKNOWN
         run = first
     val rst = styles[run]
+    if rst.resolved_font_width_milli < 0 and (rst.letter_spacing_milli != 0 or rst.word_spacing_milli != 0):
+        return _spaced_item_width_err_milli(nodes[run], rst, _lay_bw_or(bw, run), _lay_ws_len_or(wrap_starts, run), nowrap_collapsed_lead_milli_at(run), lead_exact_milli)
     if _lay_ws_len_or(wrap_starts, run) > 1 or rst.resolved_font_width_milli < 0:
         return INLINE_PEN_ERR_UNKNOWN
     val collapsed_lead = nowrap_collapsed_lead_milli_at(run)
