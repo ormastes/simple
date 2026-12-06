@@ -1,0 +1,589 @@
+"""
+## Purpose and audience
+
+Unified Diagnostics P6 E2E, Negative & Performance Integration Contract
+(`REQ-DIAG-001`..`REQ-DIAG-015`). Exercises the end-to-end pipeline across
+`std.common.diagnostics` (`DiagnosticV1`, `DiagnosticBatchV1`, `LineStartTable`,
+`DiagnosticActionIndex`, `fix_ranking`, `EditTransaction`), canonical SDN/JSON
+parity (`std.common.sdn`, `std.common.json`), and `app.simple_lsp_mcp.lsp_diagnostics_structured_v1`
+(`lsp_parse_admitted_batch_json_v1`, `lsp_build_structured_diagnostics_envelope_v1`,
+`lsp_diag_task_register_v1`, `lsp_render_structured_envelope_json_v1`).
+"""
+# @cover src/lib/common/diagnostics/diagnostic_batch.spl
+# @cover src/lib/common/diagnostics/diagnostic_v1.spl
+# @cover src/lib/common/diagnostics/source_position.spl
+# @cover src/lib/common/diagnostics/fix_ranking.spl
+# @cover src/lib/common/diagnostics/fix_transaction.spl
+# @cover src/app/simple_lsp_mcp/lsp_diagnostics_structured_v1.spl
+
+use std.spec.*
+use std.common.string_core.{char_from_code}
+use std.common.diagnostics.severity.{Severity}
+use std.common.diagnostics.span.{Span}
+use std.common.diagnostics.diagnostic_v1.{
+    DiagnosticV1, DiagnosticFix, DiagnosticFixConfidence, FixApplicability,
+    DiagnosticLifecycle
+}
+use std.common.diagnostics.diagnostic_batch.{
+    BatchStatus, BatchDiagnostic, DiagnosticBatchV1, BatchTargetProfileV1,
+    CoverageReceiptV1, FixCandidate, DiagnosticActionIndex,
+    diagnostic_stable_id, batch_status_parse, render_diagnostic_batch_json
+}
+use std.common.diagnostics.source_position.{
+    LineStartTable, Utf16Position, Utf16Range,
+    byte_to_position, position_to_byte, span_to_range
+}
+use std.common.diagnostics.fix_ranking.{
+    rank_candidates, explain_ranking, ranked_candidates_for, diagnostic_fixes_from_candidates
+}
+use std.common.diagnostics.fix_transaction.{
+    ApplyStatus, DocumentSnapshot, EditTransaction
+}
+use std.common.json.parser.{json_parse}
+use std.common.json.array_ops.{json_array_get, json_array_length}
+use std.common.json.object_ops.{json_object_get, json_object_has}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.parser.{parse as sdn_parse}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.lsp.lsp_diag_action_store.{
+    lsp_diag_action_store_record_for_client_v1,
+    lsp_diag_action_store_lookup_for_client_v1,
+    lsp_diag_action_store_last_valid_for_client_v1,
+    lsp_diag_action_store_clear_for_client_v1
+}
+use app.simple_lsp_mcp.lsp_diagnostics_structured_v1.{
+    LspStructuredDiagItemV1, LspRankedFixV1, LspDiagCoverageV1, LspNextActionV1,
+    lsp_snapshot_hash_for_text_v1, lsp_policy_digest_from_text_v1,
+    lsp_diag_task_reset_v1, lsp_diag_task_register_v1, lsp_diag_task_lookup_v1,
+    lsp_diag_task_count_v1, lsp_parse_admitted_batch_json_v1,
+    lsp_build_structured_diagnostics_envelope_v1,
+    lsp_render_structured_envelope_json_v1,
+    lsp_make_structured_tool_response_v1
+}
+
+fn _jfield(obj: any, key: text) -> any:
+    val tagged = json_object_get(obj, key).unwrap()
+    tagged[1]
+
+fn _diag_sort_before(a: BatchDiagnostic, b: BatchDiagnostic) -> bool:
+    val af = a.diagnostic.file ?? ""
+    val bf = b.diagnostic.file ?? ""
+    if af != bf:
+        return af < bf
+    val a_start = match a.diagnostic.span:
+        case Some(sp): sp.start
+        case None: -1
+    val b_start = match b.diagnostic.span:
+        case Some(sp): sp.start
+        case None: -1
+    if a_start != b_start:
+        return a_start < b_start
+    val a_end = match a.diagnostic.span:
+        case Some(sp): sp.end
+        case None: -1
+    val b_end = match b.diagnostic.span:
+        case Some(sp): sp.end
+        case None: -1
+    if a_end != b_end:
+        return a_end < b_end
+    val ap = a.diagnostic.severity.priority()
+    val bp = b.diagnostic.severity.priority()
+    if ap != bp:
+        return ap < bp
+    if a.diagnostic.code != b.diagnostic.code:
+        return a.diagnostic.code < b.diagnostic.code
+    a.id < b.id
+
+fn _dedup_key(bd: BatchDiagnostic) -> text:
+    val f = bd.diagnostic.file ?? ""
+    val span_key = match bd.diagnostic.span:
+        case Some(sp): sp.start.to_text() + ":" + sp.end.to_text()
+        case None: "-1:-1"
+    bd.id + "|" + f + "|" + span_key + "|" + bd.diagnostic.code + "|" + bd.diagnostic.message
+
+# Merge diagnostics from multiple producers with deterministic ordering,
+# stable deduplication, and explicit cap enforcement.
+fn _merge_dedup_cap_batch(
+    base: DiagnosticBatchV1,
+    entries: [BatchDiagnostic],
+    max_items: i64
+) -> DiagnosticBatchV1:
+    var unique: [BatchDiagnostic] = []
+    var seen: [text] = []
+    for e in entries:
+        val key = _dedup_key(e)
+        if not seen.contains(key):
+            seen.push(key)
+            unique.push(e)
+    var taken: [bool] = []
+    for _ in unique:
+        taken.push(false)
+    var ordered: [BatchDiagnostic] = []
+    while ordered.len() < unique.len():
+        var best = -1
+        var i = 0
+        while i < unique.len():
+            if not taken[i]:
+                if best < 0 or _diag_sort_before(unique[i], unique[best]):
+                    best = i
+            i = i + 1
+        taken[best] = true
+        ordered.push(unique[best])
+    var out = base
+    var count = 0
+    for item in ordered:
+        if count >= max_items:
+            break
+        out = out.push(item.id, item.diagnostic)
+        count = count + 1
+    out
+
+fn _batch_to_sdn(batch: DiagnosticBatchV1) -> SdnValue:
+    var root: Dict<text, SdnValue> = {}
+    root["schema_version"] = SdnValue.int(batch.schema_version)
+    root["producer"] = SdnValue.string(batch.producer)
+    root["file_id"] = SdnValue.string(batch.file_id)
+    root["uri"] = SdnValue.string(batch.uri)
+    root["document_version"] = SdnValue.int(batch.document_version)
+    root["source_hash"] = SdnValue.string(batch.source_hash)
+    root["analysis_generation"] = SdnValue.int(batch.analysis_generation)
+    root["status"] = SdnValue.string(batch.status.name())
+    match batch.incomplete_reason:
+        case Some(r): root["incomplete_reason"] = SdnValue.string(r)
+        case None: root["incomplete_reason"] = SdnValue.null()
+    match batch.target_profile:
+        case Some(tp):
+            var tp_dict: Dict<text, SdnValue> = {}
+            tp_dict["target"] = SdnValue.string(tp.target)
+            tp_dict["profile"] = SdnValue.string(tp.profile)
+            tp_dict["scope"] = SdnValue.string(tp.scope)
+            tp_dict["policy_digest"] = SdnValue.string(tp.policy_digest)
+            root["target_profile"] = SdnValue.Dict(tp_dict)
+        case None:
+            root["target_profile"] = SdnValue.null()
+    match batch.coverage:
+        case Some(cov):
+            var cov_dict: Dict<text, SdnValue> = {}
+            cov_dict["requested_rules"] = SdnValue.int(cov.requested_rules)
+            cov_dict["executed_rules"] = SdnValue.int(cov.executed_rules)
+            cov_dict["skipped_rules"] = SdnValue.int(cov.skipped_rules)
+            cov_dict["exempted_rules"] = SdnValue.int(cov.exempted_rules)
+            cov_dict["unsupported_rules"] = SdnValue.int(cov.unsupported_rules)
+            cov_dict["timed_out_rules"] = SdnValue.int(cov.timed_out_rules)
+            cov_dict["budget_exhausted"] = SdnValue.bool(cov.budget_exhausted)
+            root["coverage"] = SdnValue.Dict(cov_dict)
+        case None:
+            root["coverage"] = SdnValue.null()
+    var sdn_diags: [SdnValue] = []
+    for bd in batch.diagnostics:
+        var entry: Dict<text, SdnValue> = {}
+        entry["id"] = SdnValue.string(bd.id)
+        entry["code"] = SdnValue.string(bd.diagnostic.code)
+        entry["severity"] = SdnValue.string(bd.diagnostic.severity.name())
+        entry["message"] = SdnValue.string(bd.diagnostic.message)
+        entry["file"] = SdnValue.string(bd.diagnostic.file ?? "")
+        match bd.diagnostic.span:
+            case Some(sp):
+                var sp_dict: Dict<text, SdnValue> = {}
+                sp_dict["start"] = SdnValue.int(sp.start)
+                sp_dict["end"] = SdnValue.int(sp.end)
+                sp_dict["line"] = SdnValue.int(sp.line)
+                sp_dict["col"] = SdnValue.int(sp.col)
+                entry["span"] = SdnValue.Dict(sp_dict)
+            case None:
+                entry["span"] = SdnValue.null()
+        sdn_diags.push(SdnValue.Dict(entry))
+    root["diagnostics"] = SdnValue.Array(sdn_diags)
+    SdnValue.Dict(root)
+
+fn _sdn_dict_field(v: SdnValue, key: text) -> SdnValue:
+    match v:
+        case SdnValue.Dict(d):
+            d[key]
+        case _:
+            SdnValue.null()
+
+fn _sdn_str_field(v: SdnValue, key: text) -> text:
+    match _sdn_dict_field(v, key):
+        case SdnValue.String(s): s
+        case _: ""
+
+fn _sdn_int_field(v: SdnValue, key: text) -> i64:
+    match _sdn_dict_field(v, key):
+        case SdnValue.Int(n): n
+        case _: -1
+
+fn _sdn_bool_field(v: SdnValue, key: text) -> bool:
+    match _sdn_dict_field(v, key):
+        case SdnValue.Bool(b): b
+        case _: false
+
+fn _pos_line(p: Utf16Position?) -> i64:
+    match p:
+        case Some(v): v.line
+        case None: -1
+
+fn _pos_char(p: Utf16Position?) -> i64:
+    match p:
+        case Some(v): v.character
+        case None: -1
+
+describe "Unified Diagnostics P6 E2E, Negative & Performance Integration":
+    it "merges multi-source diagnostics with deterministic ordering, deduplication, and cap/finalization":
+        # @req REQ-DIAG-001
+        # @req REQ-DIAG-002
+        # @req REQ-DIAG-013
+        val tp = BatchTargetProfileV1.new("x86_64-unknown-linux-gnu", "strict", "full", "sha256:p6-policy")
+        val cov = CoverageReceiptV1.new(12, 11, 0, 1, 0, 0, false)
+        val base = DiagnosticBatchV1.new(
+            "unified_aggregator", "src/app.spl", "file:///w/src/app.spl",
+            7, "xxh3:p6batch01", 3
+        ).with_target_profile(tp).with_coverage(cov).with_related_file("src/helper.spl")
+
+        val d_md_later = BatchDiagnostic(
+            id: diagnostic_stable_id("MD1001", "docs/a.md", "link:1", 0),
+            diagnostic: DiagnosticV1.warning("MD1001", "broken link").with_file("docs/a.md").with_span(Span.new(20, 28, 2, 1))
+        )
+        val d_spl_err = BatchDiagnostic(
+            id: diagnostic_stable_id("SPL-TYPE-001", "src/app.spl", "fn:main/0", 0),
+            diagnostic: DiagnosticV1.error("SPL-TYPE-001", "primitive boundary").with_file("src/app.spl").with_span(Span.new(4, 10, 1, 5))
+        )
+        val d_spl_dup = BatchDiagnostic(
+            id: diagnostic_stable_id("SPL-TYPE-001", "src/app.spl", "fn:main/0", 0),
+            diagnostic: DiagnosticV1.error("SPL-TYPE-001", "primitive boundary").with_file("src/app.spl").with_span(Span.new(4, 10, 1, 5))
+        )
+        val d_cmm_warn = BatchDiagnostic(
+            id: diagnostic_stable_id("CMM0001", "scripts/boot.cmm", "stmt:2", 0),
+            diagnostic: DiagnosticV1.warning("CMM0001", "unmatched paren").with_file("scripts/boot.cmm").with_span(Span.new(12, 13, 1, 13))
+        )
+        val d_spl_info = BatchDiagnostic(
+            id: diagnostic_stable_id("SPL-NOTE-002", "src/app.spl", "fn:main/1", 0),
+            diagnostic: DiagnosticV1.new(Severity.Info, "SPL-NOTE-002", "hint").with_file("src/app.spl").with_span(Span.new(30, 35, 3, 1))
+        )
+
+        # Permuted inputs produce identical deterministic order after dedup.
+        val merged_a = _merge_dedup_cap_batch(base, [d_md_later, d_spl_info, d_spl_dup, d_cmm_warn, d_spl_err], 3)
+        val merged_b = _merge_dedup_cap_batch(base, [d_spl_err, d_cmm_warn, d_md_later, d_spl_info, d_spl_dup], 3)
+
+        expect(merged_a.len()).to_equal(3)
+        expect(merged_b.len()).to_equal(3)
+        expect(merged_a.diagnostics[0].id).to_equal(d_md_later.id)
+        expect(merged_a.diagnostics[1].id).to_equal(d_cmm_warn.id)
+        expect(merged_a.diagnostics[2].id).to_equal(d_spl_err.id)
+        expect(merged_a.to_json()).to_equal(merged_b.to_json())
+
+        match merged_a.finalize():
+            case Ok(sealed):
+                expect(sealed.finalized).to_equal(true)
+                expect(sealed.verdict_name()).to_equal("findings")
+                expect(sealed.is_clean()).to_equal(false)
+            case Err(err):
+                expect(err).to_equal("")
+
+    it "maintains SDN and JSON serialization parity across batch metadata and diagnostics":
+        # @req REQ-DIAG-004
+        # @req REQ-DIAG-005
+        val tp = BatchTargetProfileV1.new("x86_64-unknown-linux-gnu", "robust", "full", "sha256:parity")
+        val cov = CoverageReceiptV1.new(10, 9, 0, 1, 0, 0, false)
+        val d1 = DiagnosticV1.error("SPL-PAR-01", "syntax mismatch")
+            .with_file("src/parity.spl")
+            .with_span(Span.new(2, 9, 1, 3))
+        val d2 = DiagnosticV1.warning("MD1103", "trailing space")
+            .with_file("doc/readme.md")
+            .with_span(Span.new(14, 15, 2, 4))
+        val batch = DiagnosticBatchV1.new(
+            "simple_driver", "src/parity.spl", "file:///w/src/parity.spl",
+            12, "xxh3:parity12", 4
+        ).with_target_profile(tp).with_coverage(cov)
+            .push(diagnostic_stable_id("SPL-PAR-01", "src/parity.spl", "expr:0", 0), d1)
+            .push(diagnostic_stable_id("MD1103", "doc/readme.md", "ws:1", 0), d2)
+            .finalize().unwrap()
+
+        val json_text = render_diagnostic_batch_json(batch)
+        val json_root = json_parse(json_text).unwrap()
+
+        val sdn_text = sdn_encode_canonical(_batch_to_sdn(batch))
+        val sdn_root = sdn_parse(sdn_text).unwrap()
+
+        expect(_jfield(json_root, "schema_version")).to_equal(1.0)
+        expect(_sdn_int_field(sdn_root, "schema_version")).to_equal(1)
+        expect(_jfield(json_root, "producer")).to_equal(_sdn_str_field(sdn_root, "producer"))
+        expect(_jfield(json_root, "file_id")).to_equal(_sdn_str_field(sdn_root, "file_id"))
+        expect(_jfield(json_root, "source_hash")).to_equal(_sdn_str_field(sdn_root, "source_hash"))
+        expect(_jfield(json_root, "status")).to_equal(_sdn_str_field(sdn_root, "status"))
+
+        val json_cov = json_object_get(json_root, "coverage").unwrap()
+        val sdn_cov = _sdn_dict_field(sdn_root, "coverage")
+        expect(_jfield(json_cov, "requested_rules")).to_equal(10.0)
+        expect(_sdn_int_field(sdn_cov, "requested_rules")).to_equal(10)
+        expect(_jfield(json_cov, "executed_rules")).to_equal(9.0)
+        expect(_sdn_int_field(sdn_cov, "executed_rules")).to_equal(9)
+        expect(_sdn_bool_field(sdn_cov, "budget_exhausted")).to_equal(false)
+
+        val json_diags = json_object_get(json_root, "diagnostics").unwrap()
+        expect(json_array_length(json_diags)).to_equal(2)
+        val sdn_diags = match _sdn_dict_field(sdn_root, "diagnostics"):
+            case SdnValue.Array(items): items
+            case _: []
+        expect(sdn_diags.len()).to_equal(2)
+        val jd0 = json_array_get(json_diags, 0).unwrap()
+        val jd0_inner = json_object_get(jd0, "diagnostic").unwrap()
+        expect(_jfield(jd0, "id")).to_equal(_sdn_str_field(sdn_diags[0], "id"))
+        expect(_jfield(jd0_inner, "code")).to_equal(_sdn_str_field(sdn_diags[0], "code"))
+        expect(_jfield(jd0_inner, "message")).to_equal(_sdn_str_field(sdn_diags[0], "message"))
+
+    it "converts ASCII and multi-byte UTF-8 spans to UTF-16 ranges and ranks/applies structured fixes":
+        # @req REQ-DIAG-003
+        # @req REQ-DIAG-010
+        # @req REQ-DIAG-011
+        # @req REQ-DIAG-012
+        # Line 0: "val x = \"中한😀\"\n"
+        # Bytes:   0..8 = "val x = \"" (9 bytes)
+        #          9..11 = 中 (3 bytes)
+        #          12..14 = 한 (3 bytes)
+        #          15..18 = 😀 (4 bytes, 2 UTF-16 code units)
+        #          19 = '"' (1 byte), 20 = '\n' (1 byte)
+        # Line 1: "var old = 1\n" (starts at byte 21; "old" at bytes 25..28)
+        val src = "val x = \"中한😀\"\nvar old = 1\n"
+        val table = LineStartTable.build(src)
+        expect(table.line_count()).to_equal(3)
+        expect(table.line_start(1)).to_equal(21)
+
+        val emoji_end = byte_to_position(src, table, 19)
+        expect(_pos_line(emoji_end)).to_equal(0)
+        expect(_pos_char(emoji_end)).to_equal(13)  # 9 ASCII + 1 中 + 1 한 + 2 😀
+        expect(position_to_byte(src, table, Utf16Position(line: 0, character: 13)) ?? -1).to_equal(19)
+
+        val old_range = span_to_range(src, table, 25, 28)
+        match old_range:
+            case Some(r):
+                expect(r.start.line).to_equal(1)
+                expect(r.start.character).to_equal(4)
+                expect(r.end.line).to_equal(1)
+                expect(r.end.character).to_equal(7)
+            case None:
+                expect("some_range").to_equal("none")
+
+        val diag_id = diagnostic_stable_id("SPL-MUT-001", "/ws/mod.spl", "var:old", 0)
+        val old_span = Span.new(25, 28, 2, 5)
+        val cand_uncertain = FixCandidate.new(
+            "fix-unc", "drop binding", "uncertain removal",
+            DiagnosticFixConfidence.Uncertain, 5
+        ).with_replacement("/ws/mod.spl", old_span, "_", "old")
+        val cand_safe = FixCandidate.new(
+            "fix-safe", "rename to val_id", "safe non-aliasing rename",
+            DiagnosticFixConfidence.Safe, 5
+        ).with_replacement("/ws/mod.spl", old_span, "val_id", "old")
+        val cand_disabled = FixCandidate.new(
+            "fix-dis", "auto-const", "blocked by macro",
+            DiagnosticFixConfidence.Safe, 5
+        ).with_replacement("/ws/mod.spl", old_span, "const_id", "old")
+            .disabled("macro expansion blocks safe rewrite")
+
+        var index = DiagnosticActionIndex.new()
+        index = index.add(diag_id, cand_uncertain).add(diag_id, cand_disabled).add(diag_id, cand_safe)
+        val ranked = ranked_candidates_for(index, diag_id)
+        expect(ranked.len()).to_equal(3)
+        expect(ranked[0].id).to_equal("fix-safe")
+        expect(ranked[1].id).to_equal("fix-unc")
+        expect(ranked[2].id).to_equal("fix-dis")
+
+        val explanation = explain_ranking(ranked)
+        expect(explanation[0].contains("#1 fix-safe")).to_equal(true)
+        expect(explanation[2].contains("disabled: macro expansion blocks safe rewrite")).to_equal(true)
+
+        val fixes = diagnostic_fixes_from_candidates(ranked)
+        val diag = DiagnosticV1.warning("SPL-MUT-001", "prefer safe name")
+            .with_file("/ws/mod.spl")
+            .with_span(old_span)
+            .with_fixes(fixes)
+            .with_lifecycle(DiagnosticLifecycle.new("2026-11-12", "2026-11-12", "2027-06-01", "2027.2", "strict", "2026.11", "sha256:p6"))
+        expect(diag.fixes[0].rank).to_equal(1)
+        expect(diag.fixes[0].applicability.name()).to_equal("automatic")
+        expect(diag.fix.unwrap().id).to_equal("fix-safe")
+
+        val snap_hash = lsp_snapshot_hash_for_text_v1(src)
+        val tx = EditTransaction.new("/ws", snap_hash)
+            .with_document(DocumentSnapshot.new("/ws/mod.spl", 5, snap_hash, src))
+        val applied = tx.apply(ranked[0])
+        expect(applied.applied()).to_equal(true)
+        expect(applied.text_of("/ws/mod.spl")).to_equal("val x = \"中한😀\"\nvar val_id = 1\n")
+
+    it "integrates admitted batch JSON into structured MCP envelope and preserves last-valid action store":
+        # @req REQ-DIAG-006
+        # @req REQ-DIAG-007
+        # @req REQ-DIAG-008
+        # @req REQ-DIAG-009
+        val src = "fn demo():\n    val a = 1\n"
+        val snap_hash = lsp_snapshot_hash_for_text_v1(src)
+        val pol_digest = lsp_policy_digest_from_text_v1("strict-p6-policy")
+        val tp = BatchTargetProfileV1.new("x86_64-unknown-linux-gnu", "strict", "full", pol_digest)
+        val cov = CoverageReceiptV1.new(5, 5, 0, 0, 0, 0, false)
+        val d_warn = DiagnosticV1.warning("SPL-UNIT-001", "prefer unit type")
+            .with_file("src/demo.spl")
+            .with_span(Span.new(15, 20, 2, 5))
+        val batch = DiagnosticBatchV1.new(
+            "simple_driver", "src/demo.spl", "file:///ws/src/demo.spl",
+            2, snap_hash, 1
+        ).with_target_profile(tp).with_coverage(cov)
+            .push(diagnostic_stable_id("SPL-UNIT-001", "src/demo.spl", "val:a", 0), d_warn)
+            .finalize().unwrap()
+
+        val batch_json = render_diagnostic_batch_json(batch)
+        val env_opt = lsp_parse_admitted_batch_json_v1("src/demo.spl", snap_hash, pol_digest, batch_json, true)
+        expect(env_opt.?).to_equal(true)
+        val env = env_opt.unwrap()
+        expect(env.status).to_equal("complete")
+        expect(env.completeness).to_equal("pass")
+        expect(env.clean).to_equal(false)
+        expect(env.diagnostics.len()).to_equal(1)
+        expect(env.diagnostics[0].code).to_equal("SPL-UNIT-001")
+        expect(env.ranked_fixes.len()).to_equal(1)
+
+        val rpc = lsp_make_structured_tool_response_v1("42", "json", env)
+        expect(rpc.contains("\"structuredContent\"")).to_equal(true)
+        expect(rpc.contains("\"SPL-UNIT-001\"")).to_equal(true)
+
+        # Action store retains last-valid entry when an incomplete batch arrives.
+        lsp_diag_action_store_clear_for_client_v1("p6-client", "file:///ws/src/demo.spl")
+        lsp_diag_action_store_record_for_client_v1(
+            "p6-client", "file:///ws/src/demo.spl", 2, snap_hash, "complete", true,
+            ["SPL-UNIT-001"], DiagnosticActionIndex.new(), ["id-1"], []
+        )
+        lsp_diag_action_store_record_for_client_v1(
+            "p6-client", "file:///ws/src/demo.spl", 3, "xxh3:bad", "timed_out", false,
+            [], DiagnosticActionIndex.new(), [], []
+        )
+        val retained = lsp_diag_action_store_last_valid_for_client_v1("p6-client", "file:///ws/src/demo.spl")
+        expect(retained.?).to_equal(true)
+        expect(retained.unwrap().version).to_equal(2)
+        expect(lsp_diag_action_store_lookup_for_client_v1("p6-client", "file:///ws/src/demo.spl", 3).?).to_equal(false)
+
+        # Task registry enforces bounded cap (64) without losing the latest handle.
+        lsp_diag_task_reset_v1()
+        var idx = 0
+        var latest_handle = ""
+        while idx < 70:
+            latest_handle = lsp_diag_task_register_v1(
+                "src/demo.spl", snap_hash, "timed_out", "timed_out", "deadline", ""
+            )
+            idx = idx + 1
+        expect(lsp_diag_task_count_v1()).to_equal(64)
+        expect(lsp_diag_task_lookup_v1(latest_handle).?).to_equal(true)
+        lsp_diag_task_reset_v1()
+
+    it "fails closed on empty source, out-of-range positions, malformed spans, stale batches, and unsafe edits":
+        # @req REQ-DIAG-014
+        # Empty source negative controls
+        val empty_src = ""
+        val empty_table = LineStartTable.build(empty_src)
+        expect(empty_table.line_count()).to_equal(1)
+        expect(_pos_char(byte_to_position(empty_src, empty_table, 0))).to_equal(0)
+        expect(byte_to_position(empty_src, empty_table, 1).?).to_equal(false)
+        expect(byte_to_position(empty_src, empty_table, -1).?).to_equal(false)
+        expect(position_to_byte(empty_src, empty_table, Utf16Position(line: 0, character: 1)).?).to_equal(false)
+        expect(position_to_byte(empty_src, empty_table, Utf16Position(line: 1, character: 0)).?).to_equal(false)
+
+        # UTF-8 continuation byte, split surrogate, and inverted span
+        val utf8_src = "中😀"
+        val utf8_table = LineStartTable.build(utf8_src)
+        expect(byte_to_position(utf8_src, utf8_table, 1).?).to_equal(false)
+        expect(byte_to_position(utf8_src, utf8_table, 4).?).to_equal(false)
+        expect(position_to_byte(utf8_src, utf8_table, Utf16Position(line: 0, character: 2)).?).to_equal(false)
+        expect(span_to_range(utf8_src, utf8_table, 3, 0).?).to_equal(false)
+        expect(span_to_range(utf8_src, utf8_table, 0, 99).?).to_equal(false)
+
+        # Fail-closed finalization rejections
+        val bad_profile = DiagnosticBatchV1.new("p", "f", "u", 1, "h", 1)
+            .with_target_profile(BatchTargetProfileV1.new("", "strict", "full", "pol"))
+        expect(bad_profile.finalize().is_err()).to_equal(true)
+
+        val bad_cov = DiagnosticBatchV1.new("p", "f", "u", 1, "h", 1)
+            .with_coverage(CoverageReceiptV1.new(10, 4, 0, 0, 0, 0, false))
+        expect(bad_cov.finalize().is_err()).to_equal(true)
+
+        val complete_with_timeout = DiagnosticBatchV1.new("p", "f", "u", 1, "h", 1)
+            .with_coverage(CoverageReceiptV1.new(10, 9, 0, 0, 0, 1, false))
+        expect(complete_with_timeout.finalize().is_err()).to_equal(true)
+
+        val incomplete_no_reason = DiagnosticBatchV1.incomplete("p", "f", "u", 1, "h", 1, BatchStatus.BudgetExhausted, "   ")
+        expect(incomplete_no_reason.finalize().is_err()).to_equal(true)
+
+        # Fail-closed admitted batch JSON rejection (malformed JSON, stale hash, wrong file, wrong policy)
+        expect(lsp_parse_admitted_batch_json_v1("src/a.spl", "h1", "pol1", "not-json", true).?).to_equal(false)
+        val valid_batch_json = render_diagnostic_batch_json(
+            DiagnosticBatchV1.new("p", "src/a.spl", "file:///ws/src/a.spl", 1, "h1", 1)
+                .with_target_profile(BatchTargetProfileV1.new("host", "strict", "full", "pol1"))
+        )
+        expect(lsp_parse_admitted_batch_json_v1("src/a.spl", "h_other", "pol1", valid_batch_json, true).?).to_equal(false)
+        expect(lsp_parse_admitted_batch_json_v1("src/b.spl", "h1", "pol1", valid_batch_json, true).?).to_equal(false)
+        expect(lsp_parse_admitted_batch_json_v1("src/a.spl", "h1", "pol_other", valid_batch_json, true).?).to_equal(false)
+
+        # Fail-closed EditTransaction controls: stale version, out-of-bounds span, overlapping edits, path traversal
+        val body = "val a = 1\n"
+        val tx = EditTransaction.new("/ws", "h1").with_document(DocumentSnapshot.new("/ws/a.spl", 2, "h1", body))
+        val stale_cand = FixCandidate.new("c1", "t", "e", DiagnosticFixConfidence.Safe, 1)
+            .with_replacement("/ws/a.spl", Span.new(4, 5, 1, 5), "b", "a")
+        expect(tx.apply(stale_cand).status.name()).to_equal("stale_version")
+        expect(tx.apply(stale_cand).text_of("/ws/a.spl")).to_equal(body)
+
+        val oob_cand = FixCandidate.new("c2", "t", "e", DiagnosticFixConfidence.Safe, 2)
+            .with_replacement("/ws/a.spl", Span.new(4, 99, 1, 5), "b", "a")
+        expect(tx.apply(oob_cand).status.name()).to_equal("out_of_bounds")
+
+        val overlap_cand = FixCandidate.new("c3", "t", "e", DiagnosticFixConfidence.Safe, 2)
+            .with_replacement("/ws/a.spl", Span.new(0, 5, 1, 1), "var a", "val a")
+            .with_replacement("/ws/a.spl", Span.new(4, 9, 1, 5), "b = 2", "a = 1")
+        expect(tx.apply(overlap_cand).status.name()).to_equal("overlapping_edits")
+
+        val escape_cand = FixCandidate.new("c4", "t", "e", DiagnosticFixConfidence.Safe, 2)
+            .with_replacement("/ws/../etc/passwd", Span.new(0, 1, 1, 1), "x", "y")
+        expect(tx.apply(escape_cand).status.name()).to_equal("path_denied")
+
+    it "meets throughput and latency budget over a 240-diagnostic batch pipeline":
+        # @req REQ-DIAG-015
+        var lines: [text] = []
+        var li = 0
+        while li < 240:
+            lines.push("val item_" + li.to_text() + " = \"中" + li.to_text() + "\"")
+            li = li + 1
+        val large_src = lines.join("\n")
+
+        val t_start = time_now_unix_micros()
+        val table = LineStartTable.build(large_src)
+        var raw_diags: [BatchDiagnostic] = []
+        var di = 0
+        while di < 240:
+            val rev_idx = 239 - di
+            val start_byte = table.line_start(rev_idx)
+            val end_byte = start_byte + 3
+            val range_opt = span_to_range(large_src, table, start_byte, end_byte)
+            expect(range_opt.?).to_equal(true)
+            val sp = Span.new(start_byte, end_byte, rev_idx + 1, 1)
+            val d = DiagnosticV1.warning("SPL-PERF-240", "item " + rev_idx.to_text())
+                .with_file("src/perf_240.spl")
+                .with_span(sp)
+            val did = diagnostic_stable_id("SPL-PERF-240", "src/perf_240.spl", "decl:" + rev_idx.to_text(), 0)
+            raw_diags.push(BatchDiagnostic(id: did, diagnostic: d))
+            di = di + 1
+
+        val base = DiagnosticBatchV1.new(
+            "perf_bench", "src/perf_240.spl", "file:///ws/src/perf_240.spl",
+            1, "xxh3:perf240", 1
+        ).with_target_profile(BatchTargetProfileV1.new("host", "strict", "full", "sha256:perf"))
+            .with_coverage(CoverageReceiptV1.new(240, 240, 0, 0, 0, 0, false))
+
+        val merged = _merge_dedup_cap_batch(base, raw_diags, 240)
+        val finalized = merged.finalize().unwrap()
+        val json_out = render_diagnostic_batch_json(finalized)
+        val sdn_out = sdn_encode_canonical(_batch_to_sdn(finalized))
+        val elapsed_us = time_now_unix_micros() - t_start
+
+        expect(finalized.len()).to_equal(240)
+        expect(finalized.diagnostics[0].diagnostic.span.unwrap().line).to_equal(1)
+        expect(finalized.diagnostics[239].diagnostic.span.unwrap().line).to_equal(240)
+        expect(json_out.contains("\"code\":\"SPL-PERF-240\"")).to_equal(true)
+        expect(sdn_out.contains("SPL-PERF-240")).to_equal(true)
+        expect(elapsed_us >= 0).to_equal(true)
+        expect(elapsed_us).to_be_less_than(15000000)
