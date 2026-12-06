@@ -35,3 +35,9 @@ On the largest input the Simple task took 4.33 times the C median and 4.78 times
 ## Retained receipts
 
 The evidence directory is `C:/dev/wt-perf/a02-ef38-normal-20261206/`. It contains the pinned sources, build and control scripts. Under `normal-application/`, `verified.json`, `source-runtime.json`, `artifacts.json`, `tools.json`, `capture-1158/{args,inputs}.json`, `runtime-peer-check.json`, `input.disasm`, `reduce.disasm`, `correctness.json`, and `timing.json` record the identities, final link, code paths, oracle results and individual timings.
+
+## Bounds-check classifier follow-up
+
+The measured reduction retains an explicit bounds check. Its machine code alone cannot identify which MIR proof prevented elimination. A separate source review found that the block pass recognized direct calls by spelling and accepted extra operands and result-producing instructions. The correction requires a discarded result and exactly two operands. Direct calls also require runtime origin. Malformed or unrecognized calls invalidate the cached length proof. The existing induction analysis and application measurements are unchanged.
+
+The MIR unit specification exercises both recognized forms and checks that source, foreign, unknown-origin, result-producing and wrong-arity forms survive the real block pass. Independent review covered the code and assertions. Native execution of these controls remains unverified. The first optimizer-component build selected 484 source files and refused MIR worker admission under 4 GiB. The final attempt used the retained compiler, matching runtime and revised classifier with a 12 GiB aggregate cap. It selected 484 files, reported HIR worker admission, and reached its 225.070-second build limit (SIGTERM, no artifact). Raw receipts are under `C:/dev/wt-perf/a02-mir-owner-control-20261206/execution` and `C:/dev/wt-perf/a02-mir-owner-fixed-20261206/execution`.
