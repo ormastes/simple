@@ -521,3 +521,29 @@ source defect; retain the exact control and repro with current admitted compiler
 attributing it. No list source was changed. The U02 combined scene, real input delivery,
 terminal diff writes, resize presentation, restoration and useful frame/startup/memory
 qualification all remain open. Do not substitute this component test for U02 system acceptance.
+
+### Tiny GUI U03/U04 focus receipt component (2026-12-06)
+
+The bounded native control used the exact common/gui/pane sources from
+`0cae8438a15941b2604571b432cd639b9f34f6c8` and retained historical Linux P1
+producer SHA-256 `765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`.
+With button focus established, pointer-down on the text input returned
+unsupported (3), focus index 1, changed false; repeated click likewise returned
+unsupported. In a one-input scene, repeated Tab incorrectly reported changed true.
+The red executable exited 1. A scoped event-dispatch fix reports successful text
+input focus and marks pointer/Tab focus changes only for real focus transitions.
+Green executable exited 0 with exact output and empty stderr: first Tab success,
+pointer selection success/changed true, typed A, repeat success/changed false,
+outside invalid/unchanged, and single-input repeated Tab success/changed false.
+No other component actions change.
+
+Immutable control and receipts: `C:/dev/wt-perf/tiny-gui-focus-evidence-20261206`
+(`source.tar`, `control.spl`, `build.py`, `event-after.spl`, `before-result.sdn`,
+`after-result.sdn`, build logs and ELFs). Red ELF SHA-256
+`065206d0e19eba04464ca072a1621297e88fdb716977b1a98e6a21bffdfc5fc0`;
+green `2f41402aac9162ad4e165af2c1f31f28b34719895de4b6202bcd2fb2812ec1e2`.
+Diagnostic component build durations 73.605 and 72.530 seconds, sampled group
+peak RSS 454652 and 454448 KiB, respectively. These are not comparative performance
+qualifications. The new SSpec is pending execution on the integrated admitted
+runner. A changed bit is not proof of actual redraw or presentation. Actual OS
+input, useful-frame delivery, startup, closure and memory qualification remain open.
