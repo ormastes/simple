@@ -252,3 +252,19 @@ Owner decisions and defaults:
 - D3 row 516: apply, vulkan before cuda off Linux (done in R4).
 - D4 row 520: one run after R3. D5 web `auto` at 4K: software until R6.
 - D6 `cuda` tuning: stop; it is a correctness lane. D7 in-guest GPU (517): cut.
+
+## Progress 2026-12-06: R10 bootstrap triaged — deploy blocked by a new P1
+
+The R10 self-hosted bootstrap (todo 879, the last open item gating the
+self-hosted GPU-toolchain deploy) ran unattended from 2026-12-05. Stage 1+2
+built and admitted (candidate `b8004a63c5b2`, pin `a58f16192e14` = release
+`d9c2d48b1fb` + #14367), but the Stage 2 compiler-test matrix row
+`compiler_cli_build` FAILED deterministically: the file-worker pool owner
+exits 1 with no error text after its first 64-module HIR shard (978 modules
+BLOCKED as cascade), reproduced across two ~12 h attempts. All other rows
+(compiler_version, test_runner_build) passed; per-module diagnostic re-runs
+pass, so this is a compiler/pool defect, not module sources or memory.
+No deploy happened. Todo 879 is closed via its triage path; the blocker is
+filed as `stage2_cli_build_file_worker_silent_exit_2026-12-06` (P1). The R10
+worktree `/home/yoon/dev/simple-r10-boot` and `build/r10-out-2` evidence are
+preserved for the fix lane; rerun the R10 driver after the fix lands.
