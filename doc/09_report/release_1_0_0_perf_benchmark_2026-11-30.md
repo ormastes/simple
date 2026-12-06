@@ -214,3 +214,18 @@ Tracked in `doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`:
    - Default `MI_DEFAULT_ALLOW_LARGE_OS_PAGES=0` (`§ 2a`) and the landed seed JIT/native fixes (`#13970`..`#14093`) require a seed redeploy to take effect in `bin/simple`.
    - **Done 2026-12-04 (owner decision):** seed redeployed to `bin/local/simple` via `scripts/setup/build-seed.shs` from release tip `e7aeb58e535` (features `vulkan,cuda`, sha256 `4f7a0c54d2a87bbccd9f69e43924c029039c5e998134179592a326f238ef817a`; previous seed `0ddecf0d828` carried neither `#13922` nor `#13925`). It includes `#13922`, `#13925`, the JIT/native fixes through `#14127`, and `#14140` (`SIMPLE_JIT_SCRIPT_ENTRY` default-on, `=0` opts out). On the new seed `test/05_perf/compiler/script_entry_jit_admission_spec.spl` passes 4/4; mainless `fib(28)` 4.12 s wall interpreter (`=0`) vs 0.10 s JIT default, 2M-iteration LCG loop 2.62 s vs 0.02 s user.
    - **Correction 2026-12-04:** the 4 "parse blockers" (§ 4) were an artifact of the stale Stage 2 snapshot (`2026-11-06`). A fresh admitted Stage 2 built from `53a2456158e` (aarch64, sha256 `a044af0f55459bfb46a963035427707ff3481a2ff7fb5cfbbae75c0d91f38252`, receipts `stage2-provenance`/`stage2-sanity: pass`) parses and compiles all four with `stage2 compile <file> --format=smf` (rc=0): `src/lib/common/types.spl`, `src/compiler/80.driver/driver_build/native_staged_codegen.spl`, `src/compiler/50.mir/portable_mir_contract_codec_v1.spl`, `src/compiler/10.frontend/core/ast.spl`. A full Stage 3 build was not completed by this check; only the parse blockers are retired. The 70 GB RAM / 70 GB disk requirement still applies.
+
+### 2026-12-06 Follow-up Status
+
+- **Landed on `release/1.0.0`:**
+  - `#14627` (rows `896`, `899`): reduced seed interpreter `T?` per-binding `String` key churn and fixed same-module class construction resolution + `receiver_declared_optional` identity.
+  - `#14629` (rows `898(c)`, `901`): prioritized builtin `rt_*` names ahead of user definitions / wrapped-array release checks and threaded `array_push_returns_header` across `linker/native_binary/result.rs` and `pipeline/lowering.rs`.
+  - `#14657` (row `898(b)`): preserved local non-generic UFCS free-function return types in seed HIR lowering/inference so Cranelift boxes identically to the interpreter.
+  - `#14679` (row `897`): handled `MatchCase` arm bodies and `HirStmtKind.Block` trailing values in pure-Simple twin MIR release walkers while keeping `MatchCase` overwrites scoped, updated `N3` loop-tail assertions, and released discarded else-less `if`/`if_chain` body values.
+  - `#14691`: reconciled `doc/08_tracking/todo/todo_db.sdn` (`896`, `897`, `899`, `901` closed; `898(b)/(c)` marked fixed) and filed review follow-ups `924`–`927`.
+  - `#14742` (row `900`, code + unit/parity): enforced by-value value-struct parameter semantics on lambdas across seed interpreter, seed HIR/MIR, and pure-Simple twin MIR.
+- **Remaining tracked in `doc/08_tracking/todo/todo_db.sdn`:**
+  - Row `880` (`blocked`): Stage 3 self-bootstrap resume from pinned `e816c36e78f` (`/home/yoon/dev/simple-stage3v-20261205b`) and `!` lowering / exit-1 verification for § 6 items 1 & 4 (concurrent `simple-r10-boot` and `p4rel-lane-20261205` builds held the host bootstrap slot).
+  - Row `900` (`blocked`): Stage 2/3 bootstrap verification gate for the landed `#14742` lambda by-value changes.
+  - Row `898(a)` (`open`): `r.push(x)` native alias vs interpreter copy (pending owner decision).
+  - Rows `924`–`927` (`open`): review follow-ups from `#14627` / `#14629`.
