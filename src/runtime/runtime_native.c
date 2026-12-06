@@ -1561,12 +1561,16 @@ typedef struct RtCoreEnum {
 
 typedef struct RtCoreClosure {
     uint8_t kind;
-    uint8_t reserved[3];
+    uint8_t returns_native_i64_v1;
+    uint8_t reserved[2];
     uint32_t transient_scope_id;
     int64_t func_ptr;
     int64_t capture_count;
     int64_t captures[];
 } RtCoreClosure;
+_Static_assert(offsetof(RtCoreClosure, transient_scope_id) == 4, "closure scope ABI");
+_Static_assert(offsetof(RtCoreClosure, func_ptr) == 8, "closure entry ABI");
+_Static_assert(offsetof(RtCoreClosure, captures) == 24, "closure capture ABI");
 
 /* RtCore-native dictionary: open-addressing hash table over the tagged-int64
  * value representation. Keys and values are stored as tagged RtCore values, so
@@ -14420,7 +14424,7 @@ int64_t rt_at(int64_t receiver, int64_t index) {
     return rt_string_char_at(receiver, index);
 }
 
-int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
+static int64_t rt_core_closure_create(int64_t func_ptr, int64_t capture_count, uint8_t returns_native_i64) {
     if (!func_ptr || capture_count < 0) return rt_core_nil();
     size_t count = (size_t)capture_count;
     if (count > (SIZE_MAX - sizeof(RtCoreClosure)) / sizeof(int64_t)) return rt_core_nil();
@@ -14428,6 +14432,7 @@ int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
         (RtCoreClosure*)rt_observed_calloc_v1(1, sizeof(RtCoreClosure) + count * sizeof(int64_t));
     if (!closure) return rt_core_nil();
     closure->kind = RT_VALUE_HEAP_CLOSURE;
+    closure->returns_native_i64_v1 = returns_native_i64;
     closure->func_ptr = func_ptr;
     closure->capture_count = capture_count;
     if (!rt_core_register_closure(closure)) {
@@ -14435,6 +14440,21 @@ int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
         return rt_core_nil();
     }
     return (int64_t)(((uint64_t)(uintptr_t)closure) | RT_VALUE_TAG_HEAP);
+}
+
+int64_t rt_closure_new(int64_t func_ptr, int64_t capture_count) {
+    return rt_core_closure_create(func_ptr, capture_count, 0);
+}
+
+/* Only a producer that emits (original_closure) -> raw i64 may opt in. */
+int64_t rt_core_closure_new_native_i64_0_v1(int64_t func_ptr, int64_t capture_count, int64_t pool_abi) {
+    if (pool_abi != 1) return rt_core_nil();
+    return rt_core_closure_create(func_ptr, capture_count, 1);
+}
+
+int64_t rt_closure_returns_native_i64_0_v1(int64_t closure_value) {
+    RtCoreClosure* closure = rt_core_as_closure(closure_value);
+    return closure && closure->returns_native_i64_v1 == 1;
 }
 
 int64_t rt_closure_set_capture(int64_t closure_value, int64_t index, int64_t value) {

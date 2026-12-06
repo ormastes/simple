@@ -10848,17 +10848,32 @@ impl MirLowering:
                 if capture_syms.len() == 0:
                     return Some(lifted_operand)
 
-                val closure_new = MirOperand(kind: MirOperandKind.Const(
-                    MirConstValue.Str("rt_closure_new"),
-                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-                ), call_origin: MirCallOrigin.Runtime)
                 var host_closure_b = self.builder
                 val capture_count = host_closure_b.emit_const_int(capture_syms.len())
-                val closure_result = host_closure_b.emit_call(
-                    closure_new,
-                    [lifted_operand, mir_operand_copy(capture_count)],
-                    MirType.i64()
-                )
+                var constructor_name = "rt_closure_new"
+                var constructor_params = [MirType.i64(), MirType.i64()]
+                var constructor_args = [lifted_operand, mir_operand_copy(capture_count)]
+                if arity == 0 and not runtime_any_abi and declared_return != None:
+                    match declared_return.unwrap().kind:
+                        case HirTypeKind.Int(64, true):
+                            if (mir_expr_env_get("SIMPLE_NATIVE_POOL_I64_RETURN_ABI") ?? "") == "1":
+                                # Both strong relocations are required. An older core or
+                                # pool cannot silently run an opted-in object as boxed.
+                                val capability = MirOperand(kind: MirOperandKind.Const(
+                                    MirConstValue.Str("rt_pool_native_i64_0_abi_v1"),
+                                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.i64(), is_variadic: false)))
+                                ), call_origin: MirCallOrigin.Runtime)
+                                val version = host_closure_b.emit_call(capability, [], MirType.i64())
+                                if version == None: return None
+                                constructor_name = "rt_core_closure_new_native_i64_0_v1"
+                                constructor_params = constructor_params.push(MirType.i64())
+                                constructor_args = constructor_args.push(mir_operand_copy(version.unwrap()))
+                        case _: ()
+                val closure_new = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str(constructor_name),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: constructor_params, return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                val closure_result = host_closure_b.emit_call(closure_new, constructor_args, MirType.i64())
                 self.builder = host_closure_b
                 if closure_result == None:
                     return None
