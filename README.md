@@ -1,7 +1,8 @@
 # Simple Language
 
 [![Release Support](https://img.shields.io/badge/release-1.0.0--rc.1%20(see%20support%20policy)-blue)](release/support.sdn)
-[![Tests](https://img.shields.io/badge/tests%20(2026--02--14)-4067%2F4067-brightgreen)](doc/09_report/session/full_test_suite_results_2026-02-14.md)
+[![Historical Test Snapshot](https://img.shields.io/badge/snapshot%20(2026--02--14)-4067%2F4067-blue)](doc/09_report/session/full_test_suite_results_2026-02-14.md)
+[![Install Guide](https://img.shields.io/badge/install-1.0%20guide-green)](doc/07_guide/install/simple_1_0_install.md)
 [![License](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
 
 Simple is a self-hosted language and toolchain that combines a readable Python-like surface with compiler-integrated testing, documentation, architecture rules, and baremetal-oriented execution paths.
@@ -45,7 +46,7 @@ Implemented and safe to advertise:
 Implemented, but best described with qualifiers:
 - LLVM full-family closure is complete for the declared public matrix: every `llvm-lib` and `llvm` backend row is now explicitly `stable` or `unsupported`, with no ambiguous middle states. `rust-llvm` remains a bootstrap-only seed path outside the public family claim
 - Lean verification workflow is complete for the supported verification subset: deterministic Lean generation, proof artifact inventory, Lean/Lake checking, cache invalidation, and verification-state reporting. Contract: [doc/04_architecture/infra/misc/lean_verification_contract.md](doc/04_architecture/infra/misc/lean_verification_contract.md). Report: [doc/09_report/lean_verification_complete_2026-04-04.md](doc/09_report/lean_verification_complete_2026-04-04.md)
-- GC and no-GC runtime families: 5 public families (`common`, `nogc_sync_mut`, `nogc_async_mut`, `gc_async_mut`, `nogc_async_mut_noalloc`) with compiler boundary enforcement, interpreter warnings, and target preset mapping. Support matrix: [doc/04_architecture/runtime_family_support_matrix.md](doc/04_architecture/runtime_family_support_matrix.md)
+- GC and no-GC runtime families: 5 public families (`common`, `nogc_sync_mut`, `nogc_async_mut`, `gc_async_mut`, `nogc_async_mut_noalloc`) with compiler boundary enforcement, interpreter warnings, and target preset mapping. Support matrix: [doc/04_architecture/runtime/runtime_family_support_matrix.md](doc/04_architecture/runtime/runtime_family_support_matrix.md)
 - Shared UI contract across web backend and TUI-web proxy (Protocol V1): shared handler, structured error model, stable element IDs, cross-surface contract suite — but this is a shared test protocol, not a full unified UI rendering layer
 - Remote baremetal execution has 8 authoritative lanes (3 stable + 5 host-aware including both GHDL semihost and mailbox simulation), but hardware-dependent lanes remain host- and board-aware rather than universally complete. Lane matrix: [doc/08_tracking/lane_matrix.md](doc/08_tracking/lane_matrix.md)
 
@@ -77,7 +78,7 @@ The compiler enforces family boundaries: importing a GC module from a no-GC cont
 
 For advanced use: `nogc_async_immut` provides persistent data structures with lock-free concurrency.
 
-See [Runtime Family Support Matrix](doc/04_architecture/runtime_family_support_matrix.md) for full contracts, and [Known Limitations](doc/08_tracking/bug/gc_runtime_limitations.md) for current caveats.
+See [Runtime Family Support Matrix](doc/04_architecture/runtime/runtime_family_support_matrix.md) for full contracts, and [Known Limitations](doc/08_tracking/bug/gc_runtime_limitations.md) for current caveats.
 
 ---
 
@@ -90,8 +91,7 @@ See [Runtime Family Support Matrix](doc/04_architecture/runtime_family_support_m
 - Standard library and generated spec manuals
 - Development tools, including MCP server, LSP, and debugger surfaces
 
-Use a source checkout for the current beta. It also initializes the example and
-tooling submodules used by the docs and tests:
+Use a release-candidate package (see [Simple 1.0 Install & Qualification Guide](doc/07_guide/install/simple_1_0_install.md) and [release/support.sdn](release/support.sdn)) or a source checkout of `release/1.0.0` (which initializes the example and tooling submodules used by docs and tests). Note that the badge above links to the February 2026 historical test snapshot; candidate-specific qualification receipts are published per release artifact:
 
 ```bash
 git clone --recurse-submodules https://github.com/ormastes/simple.git
