@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–7 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–9 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -60,6 +60,16 @@
 | `#14825` | Export `build_damage_frame_plan` in `damage_plan.spl`, implement `Engine2D.present_retained_schedule` with guard-ordered validation in `engine.spl`, and graduate `retained_frame_schedule_engine2d_consumer_contract_spec` (`3/3` PASS; 11+ Engine2D specs PASS, `@tag:in-development` dropped) |
 | `#14836` | Preserve exact whole-px columns & mixed prefix/trailing edges in `explicit_auto_table_column_offsets` and `table_column_edge_frac_milli` (`table_mixed_exact_column_edge_4x_chrome159_spec` 5/5 PASS; 5 table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
 | `#14837` | Implement full HTML `rowspan` table layout + `k > 1` fractional height carry (`layout_table.spl` + `layout_engine.spl`; `table_rowspan_height_fraction_4x_chrome159_spec` 3/3 PASS; 7 table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14840` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Waves 1–7) |
+| `#14847` | Preserve U+00A0 in `decode_html_entities` and ASCII-trim generated content in `foundation.spl` so lone `&nbsp;` lines keep full `line-height` (`lone_nbsp_height_chrome159_spec` 5/5 PASS; 4 regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14848` | Propagate `box_frac_w` across `float`, `inline-block`, and nested/negative-spaced `<span>` runs (`spaced_float_inline_block_wrap_chrome159_spec` 2/2 PASS at 1x/4x; 8 regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14851` | Split size-invariant SFNT AF-Latin glyph prepare, hoist allocs, fuse vertical bounds, and add bounded 1024-entry LCD outline memo (`sfnt_af_latin_perf_equivalence_spec` 4/4 PASS; warm JIT `12.7x–13.1x` faster, `1,508/1,508` bit-exact; 6 font specs + 1x/4x Chrome catalog `worst=0.00`) |
+| `#14852` | Add fractional caret/selection anchor scaling (`k > 1`), `<textarea>` overlay fallback, and `::selection` CSS matching (`caret_selection_fractional_anchor_chrome159_spec` 5/5 PASS; 3 regressions + 1x/4x Chrome catalog `worst=0.00`) |
+| `#14894` | Update `sfnt_glyf_public_api_spec` (`13/13` PASS) & `sfnt_batch_glyph_advances_equivalence_spec` (`4/4` PASS) bounds from obsolete `513` to `SFNT_RASTER_MAX_SIZE_PX + 1` (`2049`); all 19 SFNT/font encoding specs PASS |
+| `#14895` | Export `rt_vulkan_selected_device_index`, adopt selected device metadata in `vulkan_session.spl`, and guard shutdown on active `engine2d_presenters` (`cargo test` `13/13` default + `24/24` `--features vulkan`; `vulkan_presenter_device_adoption_contract_spec` 2/2 PASS, `@tag:in-development` dropped) |
+| `#14896` | Align & graduate 3 live Engine2D/WM contract specs (`backend_software_damage_8k` 2/2, `draw_ir_damage_present_route` 3/3, `wm_retained_damage` 2/2 PASS) and update exact gap reasons on 6 unimplemented specs |
+| `#14897` | Add Linux Wayland (`kind=2`) + Xlib (`kind=1`) external-window surface adoption in `vulkan/instance.rs`, `vulkan/surface.rs`, `vulkan_graphics_runtime_swapchain.rs`, and `spl_winit/src/lib.rs`, and graduate `hosted_winit_vulkan_existing_window_contract_spec` (`4/4` PASS, `@tag:in-development` dropped; **0** Vulkan `@tag:in-development` specs left) |
+| `#14900` | Propagate `Style.height_milli` and `size_fold_h_milli` across CSS `scale`/`transform` and layout (`css_scale_fractional_height_chrome159_spec` 3/3 PASS at 1x/4x; 10 regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -82,7 +92,7 @@
 
 </details>
 
-## Wave 8 Backlog (Next Lanes)
+## Wave 10 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -90,14 +100,17 @@
   - `build-linux.shs` is currently blocked on `verify-skia-deps.shs` because `third_party/externals/swiftshader` and `unicodetools` were pruned for disk space, and `libskia.a` has `skia_use_fontconfig=false` / `skia_use_system_freetype2=false` (no text support). Extending `provider.cpp` for rounded rects/text/shadows/images requires restoring those external deps (or rebuilding `libskia.a` with freetype/fontconfig) and coordinating `provider.spl` + `vulkan_2d_qualification`.
   - `corpus-case02` fails deterministically at 4 corner pixels (`(47,40)`, `(214,161)`, `(290,40)`, `(290,320)`) due to Ganesh `QuadPerEdgeAA::Tessellator` miter interpolation (`min(cov_x, cov_y)` vs exact area `cov_x * cov_y`); `worker-engine2d-corpus-case02` passes on GB10 and owner policy keeps the strict oracle.
 
-### 2. Vulkan Engine2D Contract & Feature Gaps (2 `@tag:in-development` Specs Remaining, Down from 12)
-- **`hosted_winit_vulkan_existing_window_contract_spec.spl`:** `src/lib/nogc_sync_mut/gpu/engine2d/vulkan_presenter.spl` was removed; `spl_winit/src/lib.rs` exports Xlib handles only (no `RawWindowHandle::Wayland` or `rt_winit_window_vulkan_*`); compositor/hosted_entry use `Engine2dCompositorBackend.create_vulkan_external_window_present` rather than DynLib presenter.
-- **`vulkan_presenter_device_adoption_contract_spec.spl`:** `rt_vulkan_selected_device_index` missing in `vulkan_graphics_runtime_device.rs`; `vulkan_session.spl` queries index `0` metadata instead of selected device; `engine2d_presenters` shutdown guard absent in `vulkan_graphics_runtime_core.rs`.
+### 2. Vulkan Engine2D Contract & Feature Gaps (**0** `@tag:in-development` Specs Remaining, Down from 12)
+- All 12 Vulkan Engine2D `@tag:in-development` contract specs have been aligned and graduated through `#14638`, `#14655`, `#14666`, `#14719`, `#14739`, `#14817`, `#14825`, `#14895`, and `#14897`.
 
-### 3. Web Rendering Parity Residuals
-- **Spaced runs & inline edges:**
-  - Floats and inline-blocks holding multiple fractional spaced runs / nested `<span>`s wrapping early (requires `box_frac_w` handover in `layout_engine.spl:6880,7692`, `float_mode != 0` in `layout_foundation.spl:1572` `flex_item_text_frac_delta_milli_px`, nested `<span>` `run_fits_exact` / `inline_box_exact_milli_with_edges` in `layout_engine.spl:7135,7358`, and `spaced_run_exact_milli` negative-space + `_lay_intrinsic_text_width_inner` exact-run alignment in `layout_text.spl`).
-- **Paint, Caret / Selection, Typography & CSS:**
-  - Caret / selection fractional anchor (`4x` Chrome 159 focused `<input>` caret at `x=95..98` vs `24*4=96`; input selection & `<textarea>` & `::selection` CSS support) — requires coordinated edits in `paint_text_control.spl`, `paint_layout.spl` (overlay vector-font gate), `core_selectors.spl` (`::` rejection), `Style` / `decl_apply.spl`, and an overlay hook in `simple_web_layout_engine2d_fast.spl`.
-  - CSS `scale` fractional `height_milli` precision (requires adding `height_milli` to `Style` in `simple_web_html_layout_renderer_style.spl` + `layout_engine.spl`).
-  - Remaining open CSS items: lone `&nbsp;` height, `af_latin` A/B perf.
+### 3. Engine2D / GUI / WM Contract Feature Gaps (6 `@tag:in-development` Remaining after `#14896`)
+- **`backend_software_blend_span_contract_spec.spl` & `simd_isa_span_dispatch_contract_spec.spl`:** missing `engine2d_simd_fill_span_u32` (`simd_isa_fill_const` still calls row-allocating `engine2d_simd_fill_row_u32`) and `simd_isa_blend_const_span`/`simd_isa_blend_span` dispatch + `backend_software.spl` direct `self.buf` blend paths.
+- **`gui_8k_cache_budget_contract_spec.spl` & `gui_persistent_target_contract_spec.spl`:** missing `GUI_CONTENT_TARGET_PIXEL_BUDGET = 7680 * 4320`, oldest-target eviction / oversized-target decline, `composition_damage_between` LOCAL replay, and `gui_content_frame_invalidate` in `gui_content_renderer.spl` + `compositor.spl`.
+- **`retained_compositor_schedule_contract_spec.spl` & `wm_multiscale_retained_damage_consumer_contract_spec.spl`:** missing `render_draw_ir_composition_scheduled`, `WmRetainedDamageConsumer` / `RetainedFrameSchedule` admission wiring in `compositor_engine2d.spl`, `perf_stats_p95` calibration gating, and `retained_damage_resource_manifest`.
+
+### 4. Remaining Web Rendering Parity `@tag:in-development` Specs
+- **`negative_end_insets_chrome159_spec.spl`:** negative `text-indent` on atomic inlines (`inline-block`) in `simple_web_html_layout_renderer_layout_engine.spl` inline flow.
+- **`underscore_bottom_row_chrome159_spec.spl`:** partial bottom row of 16px `1x` glyphs (`sfnt_glyf.spl` vertical raster frame).
+- **`glyph_vertical_raster_phase_chrome159_spec.spl`:** `k=1` / `k=4` vertical raster phase for Arabic & Devanagari runs.
+- **Devanagari shaping/hinting suite (`devanagari_corpus_chrome159_spec.spl`, `devanagari_glyph_hint_chrome159_spec.spl`, `devanagari_mark_position_chrome159_spec.spl`, `devanagari_render_k4_chrome159_spec.spl`):** Devanagari script blue-zone hinting knots, GPOS mark edge tuning, empty glyph 785 fallback, and `k=4` ink bounds.
+- **`border_radius_antialias_spec.spl`:** requires `rt_engine2d_blend_const_span_pct_u32` / coordinated CPU-Metal-Vulkan shared-raster corner AA.
