@@ -83,3 +83,12 @@ All 10 acceptance suites from the proposal map to executable specs under `test/0
 | Load, save, migration | `save_migration_spec.spl` | `save_migration_spec.md` | `GAME-L2` |
 | Profile closure | `profile_closure_spec.spl` | `profile_closure_spec.md` | `GAME-L5` |
 | Performance | `performance_baseline_spec.spl` | `performance_baseline_spec.md` | `GAME-L6` |
+| Network loopback session | `network_session_spec.spl` | `network_session_spec.md` | `GAME-L6` |
+
+---
+
+## 5. Landed Wave Receipt (`2026-12-06`)
+
+- **Status:** Waves 1–4 implemented, reviewed, and merged onto `release/1.0.0` (`#14824` `7ac4f9bf3eb`, `#14849` `113c977d49b`, `#14853` `345cb540f26`, `#14856` `f270662705c`, `#14860` `4aa567f71a8`).
+- **Interface note:** `Handle<T>` in `src/lib/common/game/ids.spl` was disambiguated to `GameHandle<T>` to avoid colliding with `std.common.types.Handle` in the interpreter global class table.
+- **Verification mode note:** Interpreter runs used the diagnostic Rust seed (`bin/local/simple --mode=interpreter`, `SIMPLE_LIB=src/lib`). All 11 `spipe-docgen` manuals generated with `0` stubs and `0` `sspec-maintain` blockers.

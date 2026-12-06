@@ -75,3 +75,19 @@ After this replan lands, four waves have **zero file overlap** and can execute i
 - **Wave 1B (`GAME-W0` · G2 pure contracts):** `src/lib/common/game/` (`ids.spl`, `units.spl`, `errors.spl`, `schema_sdn.spl`, `prefab_recipe.spl`, `actions.spl`) + unit SSpecs (zero `nogc_*`/`gc_*` imports).
 - **Wave 1C (`GAME-L1` · G1):** `game2d/{__init__,app/run,loop/driver,input/*,render/{image,font,canvas},audio/*}` continuous loop + per-world input + `common/image`/`SoundEngine` wiring + media/loop SSpecs.
 - **Wave 1D (`GAME-L3` prep · G3 physics):** `src/lib/nogc_sync_mut/engine/physics/world3d.spl` (and `collision3d.spl`/`query3d.spl`) capsule–box/ramp/plane, depenetration, moving-platform carry, and filtered `raycast`/`sweep_capsule` unit SSpecs.
+
+---
+
+## 5. Landed Delivery Status (`release/1.0.0`, 2026-12-06)
+
+All 5 implementation waves (`G0`–`G6` scope) have landed on `release/1.0.0` via reviewed PRs:
+
+| Wave | PR | Merge Commit on `release/1.0.0` | Scope Delivered |
+|---|---|---|---|
+| Planning & Master Links | `#14824` | `7ac4f9bf3eb` | Proposal, Carbon Review & Replan, Carbon Architecture v1, Carbon Agent Tasks |
+| Wave 1 (`G0` / `G2` Contracts + CLI) | `#14849` | `113c977d49b` | SPipe research/reqs/arch/TUI/plan, `std.game` contracts (`GameHandle<T>`), `src/app/game` CLI (`new`/`run`/`test`/`inspect`/`export`), Coin Garden & Sky Steps templates, `installed_cli_spec` |
+| Wave 2 (`G1` / `G2` 2D Runtime + Coin Garden) | `#14853` | `345cb540f26` | `pixel_store`, `Image.load`, `Canvas.draw_transformed`, `HeadlessBackend` rotated sampling, 48 kHz WAV/cue audio mixer, windowed loop, `Game2D`/`Scene2D`/`SaveSlot` (`FiberSchedV1`), 5 Wave-2 specs + manuals |
+| Wave 3 (`G3` 3D Physics + Sky Steps) | `#14856` | `f270662705c` | `capsule3d.spl`, `world3d_queries.spl`, `PhysicsWorld3D` collider resize, `std.game3d` (`Game3D`, `Scene3D`, `CharacterMotor3D`, `CameraRig3D`, `GameTest3D`), `world3d_capsule_sweep_spec` + `sky_steps_spec` + manual |
+| Wave 4 (`G4`–`G6` Editor, GLB, Net, Perf, Docs) | `#14860` | `4aa567f71a8` | `EditorSceneDocument` Play-Here/gizmo undo, `glb_minimal` GLB v2 subset, `AuthoritativeSession` loopback netcode, 4 Wave-4 specs + manuals, perf baseline report, author getting-started guide |
+
+All 11 system specifications (`test/03_system/app/game/feature/*.spl`) and 11 generated manuals (`doc/06_spec/03_system/app/game/feature/*.md`) passed under the diagnostic Rust-seed interpreter (`bin/local/simple --mode=interpreter`) with `0` docgen stubs and `0` `sspec_maintain` blockers; native AOT compilation and pure-Simple binary qualification remain follow-on release steps when `bin/release/` artifacts are built.
