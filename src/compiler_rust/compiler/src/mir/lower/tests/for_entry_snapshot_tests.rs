@@ -361,3 +361,153 @@ fn text_loop_keeps_an_escaping_character_string() {
         assert_eq!(jit("s"), jit("ts"), "{body}");
     }
 }
+
+/// Todo 878: a `break` out of the text loop and a `return` inside it skip the
+/// latch, so each frees the iteration string on its own edge. Counted as the
+/// extra `Drop { STRING }` over the same body walking a `[text]` (no drops).
+#[test]
+fn text_loop_frees_the_character_string_on_break_and_return() {
+    for (body, extra) in [
+        // latch + break
+        ("        if ch == \"/\":\n            break\n        n = n + ch.len()\n", 2),
+        // latch + return
+        ("        if ch == \"/\":\n            return n + ch.len()\n        n = n + 1\n", 2),
+        // a `break` out of an inner `while` keeps the outer string: latch only
+        ("        var k = 0\n        while k < 3:\n            if ch == \"/\":\n                break\n            k = k + 1\n        n = n + k\n", 1),
+        // a `return` inside an inner `while` still leaves the text loop
+        ("        var k = 0\n        while k < 3:\n            if ch == \"/\":\n                return k\n            k = k + 1\n        n = n + k\n", 2),
+        // `continue` reaches the latch: no extra edge drop
+        ("        if ch == \"/\":\n            continue\n        n = n + 1\n", 1),
+    ] {
+        let src = |it: &str| format!("fn f(s: text, ts: [text]) -> i64:\n    var n = 0\n    for ch in {it}:\n{body}    n\n");
+        let jit = |it: &str| string_drops(&lower(&src(it), true));
+        assert_eq!(jit("s.chars()"), jit("ts") + extra, "{body}");
+        assert_eq!(jit("s"), jit("ts") + extra, "{body}");
+        assert_eq!(string_drops(&lower(&src("s"), false)), string_drops(&lower(&src("ts"), false)), "{body}");
+    }
+}
+
+/// Todo 878: nested text loops. A `return` in the inner body frees both
+/// iteration strings; a `break` out of the inner loop frees only the inner.
+#[test]
+fn nested_text_loops_free_each_character_string_on_exit() {
+    let src = |exit: &str| {
+        format!(
+            "fn f(s: text, u: text) -> i64:\n    var n = 0\n    for a in s:\n        for b in u:\n            if a == b:\n                {exit}\n            n = n + b.len()\n        n = n + a.len()\n    n\n"
+        )
+    };
+    // two latches
+    let base = string_drops(&lower(&src("n = n + 1"), true));
+    assert_eq!(base, 2);
+    assert_eq!(string_drops(&lower(&src("break"), true)), base + 1);
+    assert_eq!(string_drops(&lower(&src("return n"), true)), base + 2);
+}
+
+/// A text loop whose character escapes frees it nowhere, not on its
+/// `break` / `return` edges either.
+#[test]
+fn text_loop_keeps_an_escaping_character_on_break_and_return() {
+    for body in [
+        "        if ch == \"z\":\n            return ch\n",
+        "        last = ch\n        if ch == \"z\":\n            break\n",
+        "        out.push(ch)\n        if ch == \"z\":\n            break\n",
+    ] {
+        let src = |it: &str| {
+            format!("fn f(s: text, ts: [text]) -> text:\n    var out: [text] = []\n    var last = \"\"\n    for ch in {it}:\n{body}    last\n")
+        };
+        let jit = |it: &str| string_drops(&lower(&src(it), true));
+        assert_eq!(jit("s.chars()"), jit("ts"), "{body}");
+        assert_eq!(jit("s"), jit("ts"), "{body}");
+    }
+}
+
+/// Todo 878: a fresh-or-literal string accumulator (`string_overwrite_locals`)
+/// frees its last value at the fallthrough end of its declaring list, unless
+/// that value is returned. A `Let` in a nested list (an `if` arm, a loop
+/// body) qualifies like a top-level one.
+#[test]
+fn string_accumulator_final_value_freed_unless_returned() {
+    let drops = |src: &str| string_drops(&lower(src, true));
+    // top level, not returned: the overwrite drop and the final drop
+    assert_eq!(
+        drops("fn f(n: i64) -> i64:\n    var t = \"\"\n    var i = 0\n    while i < n:\n        t = t + \"é\"\n        i = i + 1\n    t.len()\n"),
+        2
+    );
+    // nested in an `if` arm and read mid-loop
+    assert_eq!(
+        drops("fn f(n: i64) -> i64:\n    var total = 0\n    if n > 0:\n        var t = \"\"\n        var i = 0\n        while i < n:\n            t = t + \"é\"\n            total = total + t.len()\n            i = i + 1\n    total\n"),
+        2
+    );
+    // declared in a loop body: freed at the end of every iteration
+    assert_eq!(
+        drops("fn f(xs: [text]) -> i64:\n    var n = 0\n    for x in xs:\n        var t = \"<\"\n        t = t + x\n        n = n + t.len()\n    n\n"),
+        2
+    );
+    // returned by the tail: overwrite drop only
+    assert_eq!(
+        drops("fn f(n: i64) -> text:\n    var t = \"\"\n    var i = 0\n    while i < n:\n        t = t + \"é\"\n        i = i + 1\n    t\n"),
+        1
+    );
+    // returned from a nested list: overwrite drop only
+    assert_eq!(
+        drops("fn f(n: i64) -> text:\n    if n > 0:\n        var t = \"\"\n        t = t + \"é\"\n        return t\n    \"\"\n"),
+        1
+    );
+    // the off-JIT lane emits neither
+    assert_eq!(
+        string_drops(&lower("fn f(n: i64) -> i64:\n    var t = \"\"\n    t = t + \"é\"\n    t.len()\n", false)),
+        0
+    );
+}
+
+/// The final drop is refused where the slot can still be read or was never
+/// written on the path to the list's end.
+#[test]
+fn string_accumulator_final_value_kept() {
+    let drops = |src: &str| string_drops(&lower(src, true));
+    // (source, expected drops): at most the overwrite drop, never a final one
+    for (src, expected) in [
+        // a `defer` runs after the list ends (its body's read of `t` also
+        // disqualifies the overwrite drop)
+        ("fn f(n: i64) -> i64:\n    var t = \"\"\n    defer:\n        print t\n    t = t + \"é\"\n    t.len()\n", 0),
+        // an expression block's tail value is the slot
+        ("fn f(n: i64) -> i64:\n    val u = if n > 0:\n        var t = \"\"\n        t = t + \"é\"\n        t\n    else:\n        \"x\"\n    u.len()\n", 0),
+        // aliased by another local
+        ("fn f(n: i64) -> text:\n    var t = \"\"\n    t = t + \"é\"\n    val u = t\n    u\n", 0),
+        // pushed into an array
+        ("fn f(out: [text]) -> i64:\n    var t = \"\"\n    t = t + \"é\"\n    out.push(t)\n    0\n", 0),
+    ] {
+        assert_eq!(drops(src), expected, "{src}");
+    }
+}
+
+#[test]
+fn text_loop_exit_frees_the_unvisited_characters_before_the_array() {
+    // The exit edge walks the characters array from the current index; the
+    // `return` path then releases that array. No walk may follow a release.
+    let src = "fn f(s: text) -> i64:\n    for ch in s:\n        if ch == \"ü\":\n            return 1\n    0\n";
+    let mir = lower(src, true);
+    let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
+    let is_walk = |b: &crate::mir::MirBlock| {
+        b.instructions.iter().any(|i| matches!(i, MirInst::IndexGet { .. }))
+            && b.instructions
+                .iter()
+                .any(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == hir::TypeId::STRING))
+    };
+    let frees_array = |b: &crate::mir::MirBlock| {
+        b.instructions.iter().any(
+            |i| matches!(i, MirInst::Call { target, .. } if *target == CallTarget::from_name("rt_array_free")),
+        )
+    };
+    assert!(f.blocks.iter().any(is_walk), "the return edge walks the unvisited characters");
+    let mut seen = std::collections::HashSet::new();
+    let mut work: Vec<_> = f.blocks.iter().filter(|b| frees_array(b)).flat_map(|b| b.terminator.successors()).collect();
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let b = f.block(id).unwrap();
+        assert!(!is_walk(b), "a characters walk follows the array release:\n{src}");
+        work.extend(b.terminator.successors());
+    }
+}

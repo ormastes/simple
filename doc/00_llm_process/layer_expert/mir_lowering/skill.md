@@ -1670,7 +1670,9 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   after it.
 - Kept (never miscompiled): pushed (`rt_interp_cstr` again, then `rt_string_new`), stored, returned,
   passed to a user function, captured, copied into a reassigned variable, a named `val cs = s.chars()`.
-  `break` / `return` skip that iteration's free.
+  `break` / `return` free the element at the end of their own block (`tlc_exit_blocks`, 2026-12-06):
+  a block the element's block dominates whose terminator is `Ret` or a `Goto` out of that region. A
+  conditional exit (`If` / `Switch`) keeps the string.
 - A `defer` in a loop body, the seed's last negative, cannot be written in the twin (top-level `defer` is
   replayed as statements, any other placement is a build error).
 - Runtime contract read in `src/runtime/runtime_native.c` only: `rt_string_free` refuses shared cache

@@ -262,10 +262,13 @@ impl<'a> MirLowerer<'a> {
         // A `for` loop of the enclosing body owns its entry array; a
         // `return` in the outlined body must not release it (todo 878).
         let for_entry_snapshots = std::mem::take(&mut self.for_entry_snapshots);
+        // Same for the iteration strings of the enclosing text loops.
+        let text_loop_char_drops = std::mem::take(&mut self.text_loop_char_drops);
         let result = self.lower_expr(body);
         self.lambda_frames = lambda_frames;
         self.example_scopes = example_scopes;
         self.for_entry_snapshots = for_entry_snapshots;
+        self.text_loop_char_drops = text_loop_char_drops;
         result
     }
 }

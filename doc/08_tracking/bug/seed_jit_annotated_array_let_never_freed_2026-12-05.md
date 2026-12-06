@@ -167,6 +167,32 @@ Still open for text concat:
 - An accumulator declared in a nested block and read mid-loop still leaks
   its old value each iteration (40 strings per call at n=40).
   `string_overwrite_locals` admits only top-level `Let`s.
+
+## Status update (2026-12-06, lane leak878b)
+
+- Text loop exits: a `break` out of a text loop and a `return` inside it
+  skipped the latch and leaked the current character string. The seed now
+  frees it on that edge (`text_loop_char_drops`, mirroring
+  `for_entry_snapshots`: same lambda frame, innermost loop only for
+  `break`, saved across outlined bodies, example-scope base). On that edge
+  it frees the current AND the unvisited strings of the owned characters
+  array (`emit_text_tail_free`, index to end; the latch freed the earlier
+  ones). The twin frees only the current one, at the end of a block the element's block dominates that ends in `Ret`
+  or a `Goto` out of that region (`tlc_exit_blocks`). A conditional exit in
+  the twin still keeps that one string, and the twin still leaks the
+  unvisited tail (a free loop inserted into finished MIR; not done).
+- Final accumulator: `string_final_drop_locals` frees the last value at the
+  fallthrough end of the declaring list when no `return` / tail hands it
+  out, with no `defer` and no inlined sspec example in the function. Early
+  exits after the `Let` keep it (one string).
+- Nested `Let`: `string_overwrite_locals` no longer requires a top-level
+  `Let`. `rt_value_to_string` (returns a string argument unchanged) is no
+  longer a pure read for that proof. The twin already handled nested
+  accumulators (MIR has no block scopes); spec examples added.
+- Twin final accumulator: not done. MIR has no scope ends, so a final free
+  needs a definite-assignment dataflow (the slot may be unwritten on a path
+  to a `Ret`) plus a no-escape admission stricter than `text_accum_release_v1`
+  rule 3 (which is sound only because an escaped value is never freed).
 - The two LLVM-backend boxing sites (`llvm/functions.rs`,
   `llvm/functions/calls.rs`) made the same unfreed copy. Fixed in lane
   leak878b: both free the copy after `rt_string_builder_push`

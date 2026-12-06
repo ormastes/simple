@@ -1709,6 +1709,10 @@ impl<'a> MirLowerer<'a> {
                 // array locals this edge leaves.
                 self.emit_exit_array_releases(stmt)?;
 
+                // Todo 878: free the current and unvisited strings of each text
+                // loop whose latch would have freed them. This reads the
+                // characters array, so it runs before that array's release.
+                self.emit_text_loop_char_drops(0)?;
                 // A `return` out of a `for` body leaves the loop without
                 // passing its exit block: release the entry snapshots of the
                 // loops this function is inside.
@@ -2409,6 +2413,16 @@ impl<'a> MirLowerer<'a> {
                 // defers run at its exit, not here)
                 self.emit_deferred_blocks_from(loop_ctx.defer_depth, contract)?;
                 self.emit_exit_array_releases(stmt)?;
+                // Todo 878: a `break` out of a text loop skips its latch; free
+                // the current and unvisited strings here. Only when the
+                // innermost loop IS that text loop: a `break` out of a nested
+                // loop keeps them.
+                let frame = (self.lambda_frames.len(), self.state.loop_depth());
+                if let Some(&(chars, index_local, _, _)) =
+                    self.text_loop_char_drops.last().filter(|(_, _, d, l)| (*d, *l) == frame)
+                {
+                    self.emit_text_tail_free(chars, index_local)?;
+                }
 
                 self.with_func(|func, current_block| {
                     let block = func.block_mut(current_block).unwrap();
@@ -2672,8 +2686,9 @@ impl<'a> MirLowerer<'a> {
                 // leaves no holder of the iteration's string, so the iteration
                 // frees it when it completes or continues. Single-byte
                 // characters are shared cache entries, which `rt_string_free`
-                // leaves alone. A `break` / `return` skips that iteration's
-                // free (one string), never frees early.
+                // leaves alone. A `break` out of this loop and a `return` in it
+                // skip the latch and free the string on their own edge
+                // (`text_loop_char_drops`).
                 let drop_char_local = pattern_local.as_ref().filter(|idx| {
                     !body_may_change_iterable
                         && self.block_array_release
@@ -3025,10 +3040,22 @@ impl<'a> MirLowerer<'a> {
 
                 // Execute body statements
                 self.emit_runtime_pool_safepoint()?;
+                if drop_char_local.is_some() {
+                    let entry = (
+                        collection_reg,
+                        index_local_idx,
+                        self.lambda_frames.len(),
+                        self.state.loop_depth(),
+                    );
+                    self.text_loop_char_drops.push(entry);
+                }
                 for stmt in body {
                     self.lower_stmt(stmt, contract)?;
                 }
                 self.close_defer_scope(defer_depth, contract)?;
+                if drop_char_local.is_some() {
+                    self.text_loop_char_drops.pop();
+                }
                 self.emit_block_array_releases(body)?;
 
                 // Body falls through to increment block
@@ -3037,24 +3064,7 @@ impl<'a> MirLowerer<'a> {
                 // Increment block: increment index, then jump back to header
                 self.set_current_block(increment_id)?;
                 if let Some(&char_local) = drop_char_local {
-                    self.with_func(|func, current_block| {
-                        let addr = func.new_vreg();
-                        let value = func.new_vreg();
-                        let block = func.block_mut(current_block).unwrap();
-                        block.instructions.push(MirInst::LocalAddr {
-                            dest: addr,
-                            local_index: char_local,
-                        });
-                        block.instructions.push(MirInst::Load {
-                            dest: value,
-                            addr,
-                            ty: TypeId::STRING,
-                        });
-                        block.instructions.push(MirInst::Drop {
-                            value,
-                            ty: TypeId::STRING,
-                        });
-                    })?;
+                    self.emit_string_local_drop(char_local)?;
                 }
                 self.with_func(|func, current_block| {
                     // Allocate all vregs first
@@ -3328,6 +3338,7 @@ impl<'a> MirLowerer<'a> {
     // doc/03_plan/compiler/memory_model/unified_memory_model_plan.md
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
         self.emit_block_struct_releases(stmts)?;
+        self.emit_block_string_final_drops(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -3343,6 +3354,27 @@ impl<'a> MirLowerer<'a> {
                 continue;
             };
             self.emit_array_release_of_local(local_index, ty)?;
+        }
+        Ok(())
+    }
+
+    /// Todo 878: the fallthrough end of a statement list frees the last value
+    /// of each `string_final_drop_locals` local the list declares. Every write
+    /// of the slot stored a literal or a fresh string that nothing else holds
+    /// (`string_overwrite_locals`), no `return` / tail hands it out, and the
+    /// slot is out of scope after the list. The `Let` ran on this path: it is
+    /// in the list, and the only jump past it (an inlined sspec example's
+    /// `return`) disqualifies the function.
+    fn emit_block_string_final_drops(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if !self.block_array_release || self.array_move_sites.string_final_drop_locals.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            if let HirStmt::Let { local_index, .. } = stmt {
+                if self.array_move_sites.string_final_drop_locals.contains(local_index) {
+                    self.emit_string_local_drop(*local_index)?;
+                }
+            }
         }
         Ok(())
     }
@@ -3454,13 +3486,14 @@ impl<'a> MirLowerer<'a> {
             })?),
             None => None,
         };
-        // Entry snapshots of the `for` loops inside this lambda body (the
-        // return value is computed).
-        self.emit_for_snapshot_releases(0)?;
         // The lambda's own defers; its locals are outside the S2 array-release
         // analysis (`array_move.rs` disqualifies lambda bodies) and its
         // return-edge drops would only be scalar no-ops, so neither is emitted.
         self.emit_deferred_blocks_from(frame.defer_depth, None)?;
+        // Entry snapshots of the `for` loops inside this lambda body (the
+        // return value is computed), after the defers that may read them.
+        self.emit_text_loop_char_drops(0)?;
+        self.emit_for_snapshot_releases(0)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.terminator = Terminator::Return(ret_reg);
@@ -3473,6 +3506,162 @@ impl<'a> MirLowerer<'a> {
     /// an entry snapshot: release those copies, innermost first. Only the
     /// snapshots of this lambda depth from stack position `from` on belong to
     /// the frame being left; the loop exits release the rest.
+    /// Todo 878: free the current and unvisited strings of the text loops in
+    /// `text_loop_char_drops[from..]` opened in this lambda frame, innermost
+    /// first. Called where a `return` leaves those loops without their latch.
+    fn emit_text_loop_char_drops(&mut self, from: usize) -> MirLowerResult<()> {
+        let depth = self.lambda_frames.len();
+        let loops: Vec<(VReg, usize)> = self
+            .text_loop_char_drops
+            .iter()
+            .skip(from)
+            .filter(|(_, _, d, _)| *d == depth)
+            .map(|(chars, index_local, _, _)| (*chars, *index_local))
+            .collect();
+        for (chars, index_local) in loops.into_iter().rev() {
+            self.emit_text_tail_free(chars, index_local)?;
+        }
+        Ok(())
+    }
+
+    /// Todo 878: `rt_string_free` every string of the owned characters array
+    /// `chars` from the loop's current index (`index_local`) to its end. The
+    /// latch already freed the earlier ones; nothing reads the array again
+    /// before its own release. Shared (cached) strings are left alone.
+    fn emit_text_tail_free(&mut self, chars: VReg, index_local: usize) -> MirLowerResult<()> {
+        let (cursor, head, body, done) = self.with_func(|func, current_block| {
+            let cursor = func.params.len() + func.locals.len();
+            func.locals.push(crate::mir::function::MirLocal {
+                name: "__text_tail_index".to_string(),
+                ty: TypeId::I64,
+                kind: crate::mir::effects::LocalKind::Local,
+                is_ghost: false,
+            });
+            let (head, body, done) = (func.new_block(), func.new_block(), func.new_block());
+            let (from_addr, start, to_addr) = (func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: from_addr,
+                local_index: index_local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: start,
+                addr: from_addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::LocalAddr {
+                dest: to_addr,
+                local_index: cursor,
+            });
+            block.instructions.push(MirInst::Store {
+                addr: to_addr,
+                value: start,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(head);
+            (cursor, head, body, done)
+        })?;
+        self.set_current_block(head)?;
+        self.with_func(|func, current_block| {
+            let (addr, index, len, more) = (func.new_vreg(), func.new_vreg(), func.new_vreg(), func.new_vreg());
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: cursor,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: index,
+                addr,
+                ty: TypeId::I64,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(len),
+                target: CallTarget::from_name("rt_array_len"),
+                args: vec![chars],
+            });
+            block.instructions.push(MirInst::BinOp {
+                dest: more,
+                op: BinOp::Lt,
+                left: index,
+                right: len,
+            });
+            block.terminator = Terminator::Branch {
+                cond: more,
+                then_block: body,
+                else_block: done,
+            };
+        })?;
+        self.set_current_block(body)?;
+        self.with_func(|func, current_block| {
+            let (addr, index, boxed, element, one, next) = (
+                func.new_vreg(),
+                func.new_vreg(),
+                func.new_vreg(),
+                func.new_vreg(),
+                func.new_vreg(),
+                func.new_vreg(),
+            );
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: cursor,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: index,
+                addr,
+                ty: TypeId::I64,
+            });
+            // Same element read as the loop header (`IndexGet`, boxed index).
+            block.instructions.push(MirInst::BoxInt { dest: boxed, value: index });
+            block.instructions.push(MirInst::IndexGet {
+                dest: element,
+                collection: chars,
+                index: boxed,
+            });
+            block.instructions.push(MirInst::Drop {
+                value: element,
+                ty: TypeId::STRING,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: next,
+                op: BinOp::Add,
+                left: index,
+                right: one,
+            });
+            block.instructions.push(MirInst::Store {
+                addr,
+                value: next,
+                ty: TypeId::I64,
+            });
+            block.terminator = Terminator::Jump(head);
+        })?;
+        self.set_current_block(done)
+    }
+
+    /// `Drop { STRING }` of the value in `local` (`rt_string_free`, which
+    /// leaves shared strings alone).
+    fn emit_string_local_drop(&mut self, local: usize) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index: local,
+            });
+            block.instructions.push(MirInst::Load {
+                dest: value,
+                addr,
+                ty: TypeId::STRING,
+            });
+            block.instructions.push(MirInst::Drop {
+                value,
+                ty: TypeId::STRING,
+            });
+        })
+    }
+
     fn emit_for_snapshot_releases(&mut self, from: usize) -> MirLowerResult<()> {
         let depth = self.lambda_frames.len();
         let snapshots: Vec<VReg> = self
@@ -3513,6 +3702,7 @@ impl<'a> MirLowerer<'a> {
             self.lower_expr(v)?;
         }
         // Entry snapshots of the `for` loops opened inside this example.
+        self.emit_text_loop_char_drops(scope.char_drop_base)?;
         self.emit_for_snapshot_releases(scope.snapshot_base)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
@@ -3545,6 +3735,7 @@ impl<'a> MirLowerer<'a> {
             exit,
             lambda_depth: self.lambda_frames.len(),
             snapshot_base: self.for_entry_snapshots.len(),
+            char_drop_base: self.text_loop_char_drops.len(),
         });
         Ok(())
     }
