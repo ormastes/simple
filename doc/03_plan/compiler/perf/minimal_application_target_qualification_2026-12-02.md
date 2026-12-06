@@ -224,3 +224,35 @@ Against the 10,752-byte Windows C control, the 18,944-byte LLD Simple M00 adds 2
 Import sets matched within each pair. Both M00 files contain 6,656 raw bytes of .text. The pure writer emits separate aligned .xdata, .gehcont and .rtc sections that together account for 1,536 bytes. Its .rdata plus .idata totals the same 9,216 bytes as LLD's .rdata. In separate checkpoint controls, both linkers loaded seven images for M00 and ten for the IOCP consumer. The two networking DLLs were present at both IOCP checkpoints. These are historical RC71 application and startup inputs with selected runtime-object replacements. Integrated current-source size and startup qualification remains open.
 
 The pure and LLD M00 hashes are `f645d5d41e46e324969385c1fc3b559cc4a5a273a9b138e1fc6e5df3e770a0d5` and `9487f31bbe5598cd96caeaa8f06ba31e116615908ee884d7fc01e8da6b142820`. The corresponding IOCP hashes are `6282ed7c4eccab512888189dc54ca11094e0f0965a8147fa1d11e2ce261f5723` and `964976a7327277e305c11d140e19e791e8ee3d2bb0316ada7452f3129c06ff4c`.
+
+### Linux smoke candidate, current C runtime and matched ELF linkers (2026-12-06)
+
+Run 47627857821 built compiler SHA-256 `ef38c16477aaa12d54fcde760335fa43f397b8c1b30602e6fb5e4a5b696874cd` from `676eb35feeaf2c7c35576942681accd2d67ea7b5`. Stage2 rejected it when the full CLI build timed out at status 124. The separately retained compiler and runtime receipts matched on run, attempt, commit, snapshot, seed, candidate and capsule identities. The four existing entry fixtures matched their earlier SHA-256 values. This is application-level diagnostic evidence.
+
+The first M00 build supplied the explicit frozen archive pair and stopped at runtime source discovery. The successful build used that same pair plus the normal linker’s C sources, backend plugin ABI headers and counterpart SDK headers from the exact commit (Git archive SHA-256 `c3d71682224dab931502639cf5c974fb879299c752cc53099602765aa952d480`). Each compiler process opened both archives. The captured M20 final mold command linked 53 cached C runtime objects, 9 application objects, a generated entry object, 5 system CRT objects and system libraries. Neither retained archive was a final M20 linker input.
+
+The C comparison used clang 18.1.3 with `-O2 -Wl,--gc-sections -s`. The Simple sizes are from normal `--profile=prod --opt-level=standard` builds without an explicit strip flag. Each median covers nine direct warm process launches under WSL Linux x86-64, alternating the Simple and C executables. Each peak is a separate GNU time lifecycle observation in KiB. Small-process peaks include a collector-dependent floor.
+
+| Fixture | Simple / C file bytes | Simple / C spawn-to-exit median ms | Simple / C peak KiB |
+|---|---:|---:|---:|
+| M00 empty main | 49,504 / 14,360 | 1.443 / 1.205 | 1,308 / 668 |
+| M10 checked Hello World | 84,752 / 14,520 | 1.496 / 1.290 | 1,312 / 1,336 |
+| M20 validate one argument | 91,088 / 14,528 | 1.419 / 1.253 | 1,324 / 1,320 |
+| M30 greet one argument | 91,976 / 14,528 | 1.608 / 1.327 | 1,332 / 668 |
+
+All applications passed byte-exact stdout, stderr and exit checks. M20/M30 also passed missing-argument checks. M20 rejected a wrong argument, M30 greeted the alternate name, and M10/M30 returned status 1 for unwritable stdout.
+
+M10 took 92.945 s with a cold C cache. M20 and M30 each started with a fresh application cache and reused the same C cache. Their 54 cached C objects kept the same inode, size and mtime. The full builds took 41.332 and 41.037 s. M20 spent 20.953 s compiling the first eight library modules. Its final worker reported 268 ms for the link phase. The HIR pool fell back when it encountered `SIMPLE_WORKTREE_STORAGE_ROOT`. These durations describe distinct application builds.
+
+The M20 linker arguments and inputs were captured from the live process. Replaying them with the recovered compiler-generated entry object reproduced the normal SHA-256. For M00, replacing the application objects with the same compiler’s M00 object also reproduced its normal SHA-256. In both comparisons only the ELF linker executable changed. Each pair passed the native program oracle, including the M20 wrong-argument case.
+
+| Fixture and engine | File bytes | Undefined dynamic names | Names referenced by a dynamic relocation | ELF needed libraries |
+|---|---:|---:|---:|---|
+| M00 mold 2.30.0 | 49,504 | 334 | 39 | libc, ELF loader, libm |
+| M00 LLD 18.1.3 | 23,080 | 44 | 43 | libc, ELF loader |
+| M20 mold 2.30.0 | 91,088 | 334 | 57 | libc, ELF loader, libm |
+| M20 LLD 18.1.3 | 63,488 | 62 | 61 | libc, ELF loader |
+
+Both the normal current mold M00 and historical LLD M00 have 4,640 bytes in .text and zero defined dynamic exports. Against the historical file, the normal current mold result has 10,344 more bytes in .symtab, 6,960 in .dynsym, 4,629 in .strtab and 3,326 in .dynstr. Standalone stripped copies of the current and historical files measured 27,536 and 16,096 bytes and both exited 0. The existing POSIX linker selector accepts `SIMPLE_LINKER=lld` when LLD is available. The matched numbers above come from direct final-link replay.
+
+The normal M00 and M20 mold SHA-256 values are `e0226e5e482a02af7c37a5c8fbef6477eaa1e67d258278f8667247bc41dcaf48` and `6611abb0295663fd3ef166fe887184d9782e8d0be0734da181ef51014bd23885`. The corresponding LLD outputs are `030c8fbe5a0c8923a35d3f55df5bf221baca5b6563888339b983a50e7da18b74` and `b05b57f29b484606322ee1de00e120b4081fef112d2de432cfd1cb2d17d6a557`.
