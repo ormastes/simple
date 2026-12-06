@@ -1,12 +1,8 @@
-# @tag:in-development
-# Reason: source contract assertions out of sync with vulkan transfer completion ownership sources
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @req REQ-SSPEC-UNIT
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
 
-
-use std.spec.step
 
 use std.spec
 use std.spec.step
@@ -18,34 +14,53 @@ describe "Vulkan transfer completion ownership contract":
     it "uses a real fence and poisons transfer cleanup after an unknown wait":
         # @req REQ-SSPEC-UNIT
         step("uses a real fence and poisons transfer cleanup after an unknown wait")
-        val device = file_read("src/compiler_rust/runtime/src/vulkan/device.rs")
+        val device = file_read("src/compiler_rust/runtime/src/vulkan/device.rs").replace("\r\n", "\n")
 
+        expect(device).to_contain("transfer_gate: Mutex<RecoveryGate<TransferOwner>>")
         expect(device).to_contain("fn submit_transfer_command_with_fence")
-        expect(device).to_contain("let fence = match Fence::new(Arc::clone(self), false)")
+        expect(device).to_contain("let fence = match self.acquire_fence()")
+        expect(device).to_contain("Fence::new(Arc::clone(self), false)")
         expect(device).to_contain("fence.handle()")
         expect(device).to_contain("fence.wait(u64::MAX)")
-        expect(device).to_contain("if let Err(error) = fence.wait(u64::MAX) {\n            self.transfer_completion_unknown.store(true, Ordering::Release);\n            return Err(FencedSubmitError::CompletionUnknown(error));")
-        expect(device).to_contain("std::mem::forget(fence)")
-        expect(device).to_contain("let queue = self.compute_queue.lock();\n        if let Err(error) = self.ensure_transfer_available()")
-        expect(device).to_contain("self.transfer_completion_unknown.store(true, Ordering::Release);\n            return Err(FencedSubmitError::CompletionUnknown(VulkanError::CommandBufferError")
+        expect(device).to_contain("if let Err(error) = fence.wait(u64::MAX) {\n            transfer_gate.admit_unknown(TransferOwner::Submission {\n                fence: fence.into_raw(),\n                command_buffer: cmd,\n            });\n            return Err(FencedSubmitError::CompletionUnknown(error));")
+        expect(device).to_contain("if transfer_gate.is_blocked() {\n            unsafe {\n                self.handle().free_command_buffers(*self.transfer_pool.lock(), &[cmd]);\n            }\n            return Err(VulkanError::SyncError(\n                \"transfer queue completion is unknown\".to_string(),")
+        expect(device).to_contain("self.ensure_transfer_available()?;")
+        expect(device).to_contain("transfer_gate.admit_unknown(TransferOwner::Submission {\n                fence: fence.into_raw(),\n                command_buffer: cmd,\n            });\n            return Err(FencedSubmitError::CompletionUnknown(VulkanError::CommandBufferError(\n                format!(\"Submit transfer: {:?}\", e)")
 
     it "retains transfer resources and rejects before new staging allocation":
         # @req REQ-SSPEC-UNIT
         step("retains transfer resources and rejects before new staging allocation")
+        val device = file_read("src/compiler_rust/runtime/src/vulkan/device.rs").replace("\r\n", "\n")
         val buffer = file_read("src/compiler_rust/runtime/src/vulkan/buffer.rs").replace("\r\n", "\n")
         val image = file_read("src/compiler_rust/runtime/src/vulkan/image.rs").replace("\r\n", "\n")
 
-        expect(buffer).to_contain("Leaking Vulkan buffer after unknown transfer completion")
-        expect(buffer).to_contain("Leaking Vulkan staging buffer after unknown transfer completion")
-        expect(buffer).to_contain("if self.device.transfer_completion_unknown()")
-        expect(buffer).to_contain("std::mem::forget(allocation)")
-        expect(buffer).to_contain("self.device.ensure_transfer_available()")
-        expect(buffer).to_contain("let staging = StagingBuffer::new")
-        expect(image).to_contain("Leaking Vulkan image after unknown transfer completion")
-        expect(image).to_contain("if self.device.transfer_completion_unknown()")
-        expect(image).to_contain("std::mem::forget(allocation)")
-        expect(image).to_contain("self.device.ensure_transfer_available()")
-        expect(image).to_contain("let staging = StagingBuffer::new")
+        expect(device).to_contain("struct RecoveryGate<T>")
+        expect(device).to_contain("enum TransferOwner")
+        expect(device).to_contain("fn admit_or_release_resource(&self, owner: TransferOwner)")
+        expect(device).to_contain("gate.retain_if_closed(owner)")
+        expect(device).to_contain("Leaking poisoned Vulkan lifetime with unreleased transfer owners")
+        expect(device).to_contain("transfer_gate.leak_all();")
+        expect(device).to_contain("std::mem::forget(Arc::clone(&self._instance));")
+        expect(device).to_contain("pub fn ensure_buffer_io_available(&self) -> VulkanResult<()>")
+        expect(device).to_contain("self.ensure_direct_compute_available()?;\n        self.ensure_transfer_available()")
+
+        expect(buffer).to_contain("TransferOwner::ExternalBuffer")
+        expect(buffer).to_contain("TransferOwner::Buffer")
+        expect(buffer).to_contain("self.lifetime.admit_or_release_resource(owner);")
+        expect(buffer).to_contain("self.device.lifetime().admit_or_release_resource(owner);")
+        expect(buffer).to_contain("device.ensure_buffer_io_available()?;")
+        expect(buffer).to_contain("StagingBuffer::new(")
+        expect(buffer).to_contain("StagingBuffer::new_download(")
+        expect(buffer.index_of("device.ensure_buffer_io_available()?")).to_be_less_than(buffer.index_of("StagingBuffer::new("))
+        expect(buffer.index_of("device.ensure_buffer_io_available()?")).to_be_less_than(buffer.index_of("StagingBuffer::new_download("))
+
+        expect(image).to_contain("TransferOwner::Image")
+        expect(image).to_contain("self.device.lifetime().admit_or_release_resource(owner);")
+        expect(image).to_contain("self.device.ensure_buffer_io_available()?;")
+        expect(image).to_contain("let staging = StagingBuffer::new(")
+        expect(image).to_contain("let staging = StagingBuffer::new_download(")
+        expect(image.index_of("self.device.ensure_buffer_io_available()?")).to_be_less_than(image.index_of("let staging = StagingBuffer::new("))
+        expect(image.index_of("self.device.ensure_buffer_io_available()?")).to_be_less_than(image.index_of("let staging = StagingBuffer::new_download("))
 
     it "retains exact legacy compute owners until device idle cleanup":
         # @req REQ-SSPEC-UNIT
