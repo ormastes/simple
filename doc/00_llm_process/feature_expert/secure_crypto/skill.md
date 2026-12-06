@@ -18,6 +18,13 @@ one developer guide (`doc/07_guide/crypto/secure_coding.md`) govern every choice
   - [x25519mlkem768_acceleration](../x25519mlkem768_acceleration/skill.md)
   - [secure_pure_simple_servers](../secure_pure_simple_servers/skill.md)
   - [server_transport_security](../../layer_expert/server_transport_security/skill.md)
+- ARM64 benchmark baseline: `doc/09_report/pure_simple_crypto_aarch64_baseline_2026-12-06.md`
+- Qualifying SPipe manuals (`doc/06_spec/`):
+  - `doc/06_spec/01_unit/lib/crypto/purpose_crypto_facade_spec.md`
+  - `doc/06_spec/01_unit/lib/crypto/streaming_hashes_and_shake_spec.md`
+  - `doc/06_spec/01_unit/lib/crypto/ml_kem_1024_checked_spec.md`
+  - `doc/06_spec/01_unit/lib/crypto/slh_dsa_256s_fips205_spec.md`
+  - `doc/06_spec/01_unit/os/nvfs/nvfs_encryption_v2_spec.md`
 
 ## SEQ Procedure (Mandatory for Every Secure-Code Change)
 
