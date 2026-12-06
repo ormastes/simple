@@ -286,4 +286,13 @@ Open pure-Simple work carried forward:
    newly-stale rows pruned (11266 -> 11258); spec witness 8/14
    SPEC_FAILURES_IDENTICAL vs base. Remaining in the 45-class:
    `concurrent_wrappers_spec` 16 (spec-internal wraps) and the two
-   exclusions above; then the ~40 smaller multi-decl classes.
+   exclusions above; then the ~40 smaller multi-decl classes. Batch 13b-iii
+   (2026-12-07, #15011) cleared `concurrent_wrappers_spec` (the 16-symbol
+   atomic bool/int family: tags + 50 spec call-site wraps incl. 8 hoists
+   out of `expect(...)` args + 16 partner notes in `sffi/concurrent.spl`);
+   `migration` 3787 -> 3771 expected; 32 stale baseline rows pruned
+   (11258 -> 11226); the spec runs 40/41 identically on edited and base.
+   THE WORKABLE 45-CLASS IS COMPLETE — remaining are the two exclusions
+   (`metal_readback_proof_spec` 8 macOS lane, packed-bytes probe 5) and the
+   4 seed-paired half-migrations (Rust lane). Next: the ~40 smaller
+   multi-decl classes, then fresh scoped inventories for the wider backlog.
