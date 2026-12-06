@@ -91,6 +91,8 @@ use std.gc_async_mut.gpu.engine2d.font_owner.{
 }
 use std.common.encoding.font_registry.{selected_font_asset_local_path_for_identity}
 use std.common.ui.draw_ir.{DrawIrGlyphRunPayload}
+use std.common.ui.render_opt.damage_plan.{DamagePlan, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL}
+use std.common.ui.render_opt.retained_frame_schedule.{RetainedFrameSchedule, RETAINED_SCHEDULE_EXECUTE}
 use std.gc_async_mut.gpu.engine2d.draw_ir_target.{
     DrawIrRenderTarget,
     DrawIrTargetFontEvidence
@@ -6737,6 +6739,81 @@ class Engine2D with DrawIrRenderTarget:
             self.backend = vulkan
             return ok
         false
+
+    me present_retained_schedule(schedule: RetainedFrameSchedule) -> bool:
+        """Validate a retained frame schedule and dispatch it to the active backend.
+
+        Rejects state-rejected, deferred/non-executable, out-of-bounds,
+        overlapping, or pixel-mismatched schedules before touching backend state."""
+        if not schedule.state_accepted:
+            return false
+        if schedule.status != RETAINED_SCHEDULE_EXECUTE or not schedule.execute_now:
+            return false
+        if schedule.plan_mode != DAMAGE_PLAN_LOCAL and schedule.plan_mode != DAMAGE_PLAN_FULL:
+            return false
+        val rects = schedule.plan_rects
+        if rects.len() == 0 or rects.len() % 4 != 0 or rects.len() > 4096:
+            return false
+        val fb_w = self.w.to_i64()
+        val fb_h = self.h.to_i64()
+        if fb_w <= 0 or fb_h <= 0:
+            return false
+        var pixels: i64 = 0
+        var i = 0
+        while i < rects.len():
+            val x = rects[i]
+            val y = rects[i + 1]
+            val width = rects[i + 2]
+            val height = rects[i + 3]
+            if x < 0 or y < 0 or width <= 0 or height <= 0:
+                return false
+            if x > fb_w or y > fb_h:
+                return false
+            if width > fb_w - x or height > fb_h - y:
+                return false
+            var j = 0
+            while j < i:
+                val ox = rects[j]
+                val oy = rects[j + 1]
+                val ow = rects[j + 2]
+                val oh = rects[j + 3]
+                if ox < x + width and x < ox + ow and oy < y + height and y < oy + oh:
+                    return false
+                j += 4
+            pixels += width * height
+            i += 4
+        if pixels != schedule.planned_pixels:
+            return false
+        if self._cuda_vulkan_frame_lost():
+            return false
+        val plan = DamagePlan(
+            rects: schedule.plan_rects, mode: schedule.plan_mode,
+            source_tile_count: schedule.plan.source_tile_count,
+            output_rect_count: rects.len().to_i64() / 4,
+            merged_tile_count: schedule.plan.merged_tile_count,
+            dirty_pixels: schedule.planned_pixels,
+            planned_pixels: schedule.planned_pixels,
+            full_fallback_count: schedule.plan.full_fallback_count,
+            fallback_reason: schedule.plan.fallback_reason,
+            tiles_examined: schedule.plan.tiles_examined)
+        if val Some(vulkan) = self._vulkan_primitive_target():
+            if plan.mode == DAMAGE_PLAN_LOCAL:
+                if not vulkan.stage_present_damage(plan.rects):
+                    self.vulkan_backend = Some(vulkan)
+                    self.backend = vulkan
+                    return false
+            else:
+                vulkan._clear_present_damage()
+            vulkan.present()
+            val ok = (not vulkan.completion_unknown and
+                vulkan.frame_fallback_reason != "compute-finalize-failed" and
+                vulkan.frame_fallback_reason != "damaged-host-cache-refresh-failed" and
+                vulkan.frame_fallback_reason != "full-host-cache-refresh-failed")
+            self.vulkan_backend = Some(vulkan)
+            self.backend = vulkan
+            return ok
+        self.present()
+        true
 
     me present_window_device() -> bool:
         """Present via the Vulkan window swapchain. False without Vulkan."""
