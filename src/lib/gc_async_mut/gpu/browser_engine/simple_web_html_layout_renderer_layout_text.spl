@@ -863,6 +863,17 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
     # textarea holding a 71-column value on its label's line).
     if nodes[i].tag == "textarea":
         return IntrinsicWidthResult(width: text_control_auto_outer_w(nodes[i], styles[i]), widths: widths)
+    if nodes[i].tag != "#text" and nodes[i].tag != "button" and inline_subtree_has_spacing(nodes, styles, child_index, i):
+        val spaced_exact = inline_line_exact_milli(nodes, styles, child_index, i)
+        if spaced_exact >= 0:
+            val spaced_ceil = layout_unit_ceil_milli(spaced_exact)
+            val spaced_px = ((spaced_ceil + 500) / 1000) as i32
+            val exact_w = spaced_px + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
+            if g_lay_iw_active:
+                g_lay_iw[i] = exact_w
+                return IntrinsicWidthResult(width: exact_w, widths: [])
+            out_widths[i] = exact_w
+            return IntrinsicWidthResult(width: exact_w, widths: out_widths)
     var out_widths = if g_lay_iw_active: [] else: widths
     var width = 0
     # One collapsed space separates two inline items when the white space
@@ -873,20 +884,23 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
     # <code>cd</code> ef</legend>` is 63 px, and 54 without the two spaces.
     var gap_pending = false
     var gap_advance = 0
+    var has_gap_advance = false
     var c = child_index.first_child[i]
     while c >= 0:
         if nodes[c].tag == "#text":
             val txt: text = nodes[c].text_trimmed
             if txt.len() > 0:
                 if width > 0 and (gap_pending or text_starts_with_collapsible_space(nodes[c].text_data)) and not styles[c].white_space_nowrap:
-                    val text_gap = if gap_pending and gap_advance > 0: gap_advance else: resolved_space_advance(styles[c], text_codepoints(txt))
+                    val text_gap = if gap_pending and has_gap_advance: gap_advance else: resolved_space_advance(styles[c], text_codepoints(txt))
                     width = width + text_gap
                 if text_ends_with_collapsible_space(nodes[c].text_data) and not styles[c].white_space_nowrap:
                     gap_pending = true
                     gap_advance = resolved_space_advance(styles[c], text_codepoints(txt))
+                    has_gap_advance = true
                 else:
                     gap_pending = false
                     gap_advance = 0
+                    has_gap_advance = false
                 val resolved = styles[c].resolved_font_width
                 if resolved > 0:
                     width = width + resolved
@@ -921,13 +935,16 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
                 child_w = replaced_w
             if child_w > 0:
                 val edge_open = styles[c].display == "inline" and not grid_item_is_replaced(nodes[c])
-                val lead_sp = if edge_open: inline_subtree_edge_space_advance(nodes, styles, child_index, c, true, styles[i], true) else: 0
-                if width > 0 and (gap_pending or lead_sp > 0):
-                    val gap_w = if lead_sp > 0: lead_sp elif gap_advance > 0: gap_advance else: style_space_advance(styles[i])
+                val has_lead = edge_open and inline_subtree_edge_is_space(nodes, styles, child_index, c, true)
+                val lead_sp = if has_lead: inline_subtree_edge_space_advance(nodes, styles, child_index, c, true, styles[i], true) else: 0
+                if width > 0 and (gap_pending or has_lead):
+                    val gap_w = if has_lead: lead_sp elif has_gap_advance: gap_advance else: style_space_advance(styles[i])
                     width = width + gap_w
-                val trail_sp = if edge_open: inline_subtree_edge_space_advance(nodes, styles, child_index, c, false, styles[i], true) else: 0
-                gap_pending = trail_sp > 0
+                val has_trail = edge_open and inline_subtree_edge_is_space(nodes, styles, child_index, c, false)
+                val trail_sp = if has_trail: inline_subtree_edge_space_advance(nodes, styles, child_index, c, false, styles[i], true) else: 0
+                gap_pending = has_trail
                 gap_advance = trail_sp
+                has_gap_advance = has_trail
             width = width + child_w
         c = child_index.next_sibling[c]
     if nodes[i].tag != "#text":
@@ -1125,9 +1142,9 @@ fn _table_shrink_to_fit_max_content_width(nodes: [HNode], styles: [Style], child
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
     if styles[i].display == "table" and styles[i].width_px <= 0:
         return _table_shrink_to_fit_max_content_width(nodes, styles, child_index, i)
-    if styles[i].display != "inline" and inline_subtree_has_spacing(nodes, styles, child_index, i):
+    if (styles[i].display != "inline" or styles[i].float_mode != 0 or styles[i].position_absolute or styles[i].position_fixed) and nodes[i].tag != "button" and inline_subtree_has_spacing(nodes, styles, child_index, i):
         val spaced_exact = inline_line_exact_milli(nodes, styles, child_index, i)
-        if spaced_exact > 0:
+        if spaced_exact >= 0:
             val spaced_ceil = layout_unit_ceil_milli(spaced_exact)
             val spaced_px = ((spaced_ceil + 500) / 1000) as i32
             return spaced_px + styles[i].pad_l + styles[i].pad_r + styles[i].border_l + styles[i].border_r
@@ -1142,6 +1159,7 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
     # and two spaces), as in `intrinsic_text_width`.
     var gap_pending = false
     var gap_advance = 0
+    var has_gap_advance = false
     var c = child_index.first_child[i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over this item's children during flex base sizing, bounded by the child list, not on any paint path
         val cst = styles[c]
@@ -1156,14 +1174,17 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                     row_items = row_items + 1
                 else:
                     if inline_run > 0 and (gap_pending or text_starts_with_collapsible_space(nodes[c].text_data)) and not cst.white_space_pre:
-                        val t_gap = if gap_pending and gap_advance > 0: gap_advance else: resolved_space_advance(cst, text_codepoints(txt))
+                        val t_gap = if gap_pending and has_gap_advance: gap_advance else: resolved_space_advance(cst, text_codepoints(txt))
                         inline_run = inline_run + t_gap
                     if text_ends_with_collapsible_space(nodes[c].text_data) and not cst.white_space_pre:
                         gap_pending = true
-                        gap_advance = if cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0: resolved_space_advance(cst, text_codepoints(txt)) else: 0
+                        val has_sp = cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0
+                        gap_advance = if has_sp: resolved_space_advance(cst, text_codepoints(txt)) else: 0
+                        has_gap_advance = has_sp
                     else:
                         gap_pending = false
                         gap_advance = 0
+                        has_gap_advance = false
                 # A row-flex text child is its own anonymous flex item, so its
                 # width is ceiled. Inline pieces of one line are not: ceiling
                 # "ab ", "cd" and " ef" one by one grew a shrink-to-fit table
@@ -1228,13 +1249,17 @@ fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child
                     # `ab<button> cd </button>ef` collapses those spaces INSIDE
                     # the button, so they add nothing to this line.
                     val edge_open = cst.display == "inline" and not grid_item_is_replaced(nodes[c])
-                    val lead_sp = if edge_open: inline_subtree_edge_space_advance(nodes, styles, child_index, c, true, styles[i], false) else: 0
-                    if inline_run > 0 and (gap_pending or lead_sp > 0):
-                        val gap_w = if lead_sp > 0: lead_sp elif gap_advance > 0: gap_advance else: style_space_advance(styles[i])
+                    val has_lead = edge_open and inline_subtree_edge_is_space(nodes, styles, child_index, c, true)
+                    val lead_sp = if has_lead: inline_subtree_edge_space_advance(nodes, styles, child_index, c, true, styles[i], false) else: 0
+                    if inline_run > 0 and (gap_pending or has_lead):
+                        val gap_w = if has_lead: lead_sp elif has_gap_advance: gap_advance else: style_space_advance(styles[i])
                         inline_run = inline_run + gap_w
-                    val trail_sp = if edge_open: inline_subtree_edge_space_advance(nodes, styles, child_index, c, false, styles[i], false) else: 0
-                    gap_pending = trail_sp > 0
-                    gap_advance = if trail_sp > 0 and (cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0): trail_sp else: 0
+                    val has_trail = edge_open and inline_subtree_edge_is_space(nodes, styles, child_index, c, false)
+                    val trail_sp = if has_trail: inline_subtree_edge_space_advance(nodes, styles, child_index, c, false, styles[i], false) else: 0
+                    gap_pending = has_trail
+                    val trail_spaced = has_trail and (cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0)
+                    gap_advance = if trail_spaced: trail_sp else: 0
+                    has_gap_advance = trail_spaced
                 inline_run = inline_run + child_w
             else:
                 if inline_run > widest:
@@ -1274,59 +1299,71 @@ pub fn spaced_run_exact_milli(txt: text, cst: Style) -> [i64]:
     if not sp.valid or sp.width_milli <= 0:
         return [-1, -1]
     val space = sp.width_milli + spaced_extra_milli([32], cst.letter_spacing_milli, cst.word_spacing_milli)
-    if space <= 0:
-        return [-1, -1]
     if txt.len() == 0:
         return [0, space]
     val m = resolve_font_metrics_with_language_milli(family, txt, font_milli, "")
     if not m.valid or m.width_milli < 0:
         return [-1, -1]
-    [m.width_milli + spaced_extra_milli(text_codepoints(txt), cst.letter_spacing_milli, cst.word_spacing_milli), space]
+    val run_w = m.width_milli + spaced_extra_milli(text_codepoints(txt), cst.letter_spacing_milli, cst.word_spacing_milli)
+    [if run_w < 0: 0 else: run_w, space]
 
 # Walk of `inline_line_exact_milli` over the children of `i`. State and result
-# are [sum, pending edge space, pieces] in milli-px; [-1, 0, 0] = not one
-# line of exactly measured inline text.
+# are [sum, pending edge space, pieces, has_pending] in milli-px;
+# [-1, 0, -1, 0] = not one line of exactly measured inline text.
 fn _inline_line_exact_walk(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, state: [i64]) -> [i64]:
     var sum = state[0]
     var pending = state[1]
     var pieces = state[2]
+    var has_pending = state[3]
     var c = child_index.first_child[i]
     while c >= 0:  # cpu-lane-loop-ok: one pass over one inline box's children while sizing a shrink-to-fit box, not on any paint path
         val cst = styles[c]
         if nodes[c].tag == "#text":
             if cst.white_space_pre or html_kept_newlines(nodes[c], cst.white_space_newline) > 0:
-                return [-1, 0, 0]
+                return [-1, 0, -1, 0]
             if nodes[c].text_trimmed.len() == 0:
-                if nodes[c].text_data.byte_len() > 0 and pieces > 0 and pending == 0:
-                    val ws = if cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0: spaced_run_exact_milli("", cst)[1] else: cst.resolved_space_milli
-                    if ws <= 0:
-                        return [-1, 0, 0]
+                if nodes[c].text_data.byte_len() > 0 and pieces > 0 and has_pending == 0:
+                    val spaced = cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0
+                    val ws = if spaced:
+                        val sr = spaced_run_exact_milli("", cst)
+                        if sr[0] < 0:
+                            return [-1, 0, -1, 0]
+                        sr[1]
+                    else:
+                        if cst.resolved_space_milli <= 0:
+                            return [-1, 0, -1, 0]
+                        cst.resolved_space_milli
                     pending = ws
+                    has_pending = 1
             else:
                 val spaced = cst.letter_spacing_milli != 0 or cst.word_spacing_milli != 0
                 val run = if spaced: spaced_run_exact_milli(nodes[c].text_trimmed, cst) else: [cst.resolved_font_width_milli, cst.resolved_space_milli]
-                if run[0] < 0 or run[1] <= 0:
-                    return [-1, 0, 0]
-                if pieces > 0 and pending == 0 and text_starts_with_collapsible_space(nodes[c].text_data):
+                if run[0] < 0 or (not spaced and run[1] <= 0):
+                    return [-1, 0, -1, 0]
+                if pieces > 0 and has_pending == 0 and text_starts_with_collapsible_space(nodes[c].text_data):
                     pending = if cst.resolved_lead_space_milli > 0: cst.resolved_lead_space_milli else: run[1]
-                sum = sum + pending + run[0]
+                    has_pending = 1
+                sum = sum + (if has_pending != 0: pending else: 0) + run[0]
                 pieces = pieces + 1
                 pending = 0
+                has_pending = 0
                 if text_ends_with_collapsible_space(nodes[c].text_data):
                     pending = if cst.resolved_trail_space_milli > 0: cst.resolved_trail_space_milli else: run[1]
+                    has_pending = 1
         elif cst.display == "none":
             pass
         elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]) and nodes[c].tag != "br" and not cst.position_absolute and not cst.position_fixed and cst.float_mode == 0 and cst.pad_l == 0 and cst.pad_r == 0 and cst.border_l == 0 and cst.border_r == 0 and cst.margin_l == 0 and cst.margin_r == 0:
-            val sub = _inline_line_exact_walk(nodes, styles, child_index, c, [sum, pending, pieces])
-            if sub[0] < 0:
+            val sub = _inline_line_exact_walk(nodes, styles, child_index, c, [sum, pending, pieces, has_pending])
+            if sub[2] < 0:
                 return sub
             sum = sub[0]
             pending = sub[1]
             pieces = sub[2]
+            has_pending = sub[3]
         else:
-            return [-1, 0, 0]
+            return [-1, 0, -1, 0]
         c = child_index.next_sibling[c]
-    [sum, pending, pieces]
+    [sum, pending, pieces, has_pending]
 
 # Exact max-content width (milli-px) of box `i` whose content is ONE line of
 # text runs and plain inline elements around them (`Under gypsy
@@ -1339,18 +1376,19 @@ fn _inline_line_exact_walk(nodes: [HNode], styles: [Style], child_index: HtmlChi
 # reason: a node index into the layout tables and a milli-px width
 # @allow(primitive_api)
 pub fn inline_line_exact_milli(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i64:
-    val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, 0])
-    if walked[0] < 0 or walked[2] == 0:
+    val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, 0, 0])
+    if walked[2] <= 0:
         return -1
-    walked[0]
+    if walked[0] < 0: 0 else: walked[0]
 
 # reason: node index into the layout tables, edge flags, and milli-px width matching inline_line_exact_milli
 # @allow(primitive_api)
 pub fn inline_box_exact_milli_with_edges(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, include_lead: bool, include_trail: bool) -> i64:
-    val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, if include_lead: 1 else: 0])
-    if walked[0] < 0:
+    val walked = _inline_line_exact_walk(nodes, styles, child_index, i, [0, 0, if include_lead: 1 else: 0, 0])
+    if walked[2] < 0:
         return -1
-    if include_trail: walked[0] + walked[1] else: walked[0]
+    val total = if include_trail and walked[3] != 0: walked[0] + walked[1] else: walked[0]
+    if total < 0: 0 else: total
 
 # Min-content width of one text run: its longest unbreakable word. Character
 # counting rather than `text_cell_width` is deliberate and approximate — a word
@@ -1443,6 +1481,11 @@ pub fn text_ends_with_collapsible_space(raw: text) -> bool:
 # Prefer a real space advance out of the measured array; only when the measured
 # string carries no space at all does the flat estimate stand in.
 fn resolved_space_advance(st: Style, measured_cps: [i64]) -> i32:
+    if st.letter_spacing_milli < 0 or st.word_spacing_milli < 0:
+        val spaced = spaced_run_exact_milli("", st)
+        if spaced[0] >= 0:
+            val sp_m = spaced[1]
+            return (if sp_m >= 0: (sp_m + 500) / 1000 else: 0 - ((500 - sp_m) / 1000)) as i32
     var i = 0
     val n = measured_cps.len()
     while i < n:
@@ -1461,9 +1504,10 @@ fn resolved_space_advance(st: Style, measured_cps: [i64]) -> i32:
     # letter- and word-spacing Blink gives it (`Wi <span>Alpha</span> Beta`
     # at `letter-spacing:2px`: the face's space plus 2 px before `Beta`).
     if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
-        val spaced = spaced_run_exact_milli("", st)[1]
-        if spaced > 0:
-            return ((spaced + 500) / 1000) as i32
+        val spaced = spaced_run_exact_milli("", st)
+        if spaced[0] >= 0:
+            val sp_m = spaced[1]
+            return (if sp_m >= 0: (sp_m + 500) / 1000 else: 0 - ((500 - sp_m) / 1000)) as i32
     style_space_advance(st)
 
 # Box width of a one-line mid-line run whose lead space the inline loop
