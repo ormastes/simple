@@ -84,6 +84,14 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+/* On Darwin, _POSIX_C_SOURCE alone locks <termios.h> and <unistd.h> into
+ * strict POSIX mode, hiding BSD baud-rate macros (B57600/B115200/B230400).
+ * Mirror runtime.c and runtime_core_host_services.c by defining
+ * _DARWIN_C_SOURCE before any system/runtime headers are included. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "runtime.h"
 #include "runtime_utf8_strict_private.h"
 #include "runtime_core_text_arg.h"
@@ -688,12 +696,20 @@ static speed_t core_serial_baud_to_speed(int64_t baud) {
         case 9600: return B9600;
         case 19200: return B19200;
         case 38400: return B38400;
+#ifdef B57600
         case 57600: return B57600;
+#endif
+#ifdef B115200
         case 115200: return B115200;
+#endif
 #ifdef B230400
         case 230400: return B230400;
 #endif
+#ifdef B115200
         default: return B115200;
+#else
+        default: return B38400;
+#endif
     }
 }
 
