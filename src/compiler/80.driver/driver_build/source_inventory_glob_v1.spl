@@ -5,13 +5,19 @@
 # number of whole segments (including none). Output feeds
 # source_inventory_receipt_v1 after the caller attaches content digests.
 
-use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
-
 fn _glob_segments_v1(s: text) -> [text]:
     s.split("/")
 
 # Match one segment pattern against one segment, with `*` and `?`.
 fn _glob_seg_match_v1(pat: text, seg: text) -> bool:
+    if pat == "*":
+        return true
+    if not pat.contains("*") and not pat.contains("?"):
+        return pat == seg
+    if pat.starts_with("*."):
+        val rest = pat.substring(2)
+        if not rest.contains("*") and not rest.contains("?"):
+            return seg.ends_with("." + rest)
     val p = pat.chars()
     val s = seg.chars()
     var pi = 0
@@ -40,6 +46,8 @@ fn _glob_match_from_v1(ps: [text], pi: i64, ss: [text], si: i64) -> bool:
     if pi == ps.len():
         return si == ss.len()
     if ps[pi] == "**":
+        if pi + 1 == ps.len():
+            return true
         var k = si
         while k <= ss.len():
             if _glob_match_from_v1(ps, pi + 1, ss, k):
@@ -55,21 +63,30 @@ fn _glob_match_from_v1(ps: [text], pi: i64, ss: [text], si: i64) -> bool:
 pub fn source_inventory_glob_match_v1(pattern: text, path: text) -> bool:
     _glob_match_from_v1(_glob_segments_v1(pattern), 0, _glob_segments_v1(path), 0)
 
-fn _glob_any_v1(patterns: [text], path: text) -> bool:
+fn _glob_compile_patterns_v1(patterns: [text]) -> [[text]]:
+    var compiled: [[text]] = []
     for pat in patterns:
-        if source_inventory_glob_match_v1(pat, path):
+        compiled.push(_glob_segments_v1(pat))
+    compiled
+
+fn _glob_any_compiled_v1(compiled_patterns: [[text]], path_segs: [text]) -> bool:
+    for ps in compiled_patterns:
+        if _glob_match_from_v1(ps, 0, path_segs, 0):
             return true
     false
 
 # Paths matching any include and no exclude; sorted, exact duplicates dropped.
 pub fn source_inventory_resolve_unit_v1(includes: [text], excludes: [text],
         scanned: [text]) -> [text]:
+    val inc_segs = _glob_compile_patterns_v1(includes)
+    val exc_segs = _glob_compile_patterns_v1(excludes)
     var seen: {text: bool} = {}
     var kept: [text] = []
     for path in scanned:
         if seen.contains_key(path):
             continue
         seen[path] = true
-        if _glob_any_v1(includes, path) and not _glob_any_v1(excludes, path):
+        val path_segs = _glob_segments_v1(path)
+        if _glob_any_compiled_v1(inc_segs, path_segs) and not _glob_any_compiled_v1(exc_segs, path_segs):
             kept.push(path)
-    canonical_identity_sort_texts(kept)
+    kept.sorted()
