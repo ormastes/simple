@@ -365,8 +365,15 @@ jobs:
             xxhsum -V
             sh scripts/check/check-bootstrap-path-matrix-windows.shs
           else
+            brew_bin="$(brew --prefix)/bin"
+            case ":$PATH:" in
+              *":$brew_bin:"*) ;;
+              *) export PATH="$brew_bin:$PATH"; echo "$brew_bin" >> "$GITHUB_PATH" ;;
+            esac
             command -v xxhsum >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xxhash
             xxhsum -V
+            command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install coreutils
+            command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1
             sh scripts/check/check-bootstrap-path-matrix-unix.shs
           fi
           sh scripts/check/check-bootstrap-unified-scripts-contract.shs --selftest
@@ -1154,7 +1161,7 @@ jobs:
             grep -q '/latest' /usr/local/etc/pkg/repos/FreeBSD.conf
             pkg update -f
             pkg install -y bash coreutils curl git gmake llvm23 pkgconf libffi zstd perl5 rsync python3
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
           run: |
             set -eu
             . "$HOME/.cargo/env"
@@ -1165,6 +1172,25 @@ jobs:
             git config --global --add safe.directory "$GITHUB_WORKSPACE"
             git config --global --add safe.directory "$(pwd -P)"
             git rev-parse --verify HEAD >/dev/null
+            # Install and activate the exact channel pinned by rust-toolchain.toml
+            # so bootstrap_stage3_seed_inputs_fingerprint finds it in .rustup/toolchains.
+            toolchain_toml="src/compiler_rust/rust-toolchain.toml"
+            [ -f "$toolchain_toml" ] || toolchain_toml="rust-toolchain.toml"
+            rust_channel=$(awk -F= '
+              /^[[:space:]]*channel[[:space:]]*=/ {
+                value = $2
+                gsub(/^[[:space:]]*"/, "", value)
+                gsub(/"[[:space:]]*$/, "", value)
+                print value
+                count += 1
+              }
+              END { if (count != 1) exit 1 }
+            ' "$toolchain_toml")
+            [ -n "$rust_channel" ]
+            rustup toolchain install "$rust_channel" --component rustfmt --component clippy
+            rustup default "$rust_channel"
+            rustc -vV
+            cargo -V
             sh scripts/check/check-freebsd-selfhost-ci.shs
 
       - name: Upload FreeBSD self-host evidence
