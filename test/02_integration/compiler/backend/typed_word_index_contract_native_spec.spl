@@ -1,0 +1,76 @@
+# @req REQ-SSPEC-INTEGRATION
+# Requires an admitted pure-Simple producer selected by SIMPLE_BINARY.
+# This native regression deliberately launches fatal index cases in separate children.
+use std.spec.*
+use std.io_runtime.{env_get_opt, env_set, env_remove_process, file_exists, dir_create_all}
+use app.io.process_ops.{process_run_timeout}
+use app.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.spec.{skip}
+
+fn restore_setting(key: text, previous: text?) -> bool:
+    if val value = previous:
+        return env_set(key, value)
+    env_remove_process(key)
+
+fn check_index_ok(output: text, mode: text, size: i64, index: i64, expected: i64):
+    val run = process_run_timeout(output, [mode, "{size}", "{index}", "{expected}"], 30000)
+    expect(run.2).to_equal(0)
+    expect(run.0).to_equal("")
+    expect(run.1).to_equal("")
+
+fn check_index_panic(output: text, mode: text, size: i64, index: i64):
+    val run = process_run_timeout(output, [mode, "{size}", "{index}", "0"], 30000)
+    expect(run.2).to_equal(1)
+    expect(run.0).to_equal("")
+    val message = "PANIC: bounds_check intrinsic index={index} len={size}"
+    # A target's text stderr may supply LF or CRLF; no other bytes are accepted.
+    expect(run.1 == message + "\n" or run.1 == message + "\r\n").to_equal(true)
+
+describe "checked typed word indexing native contract":
+    slow_it "retains explicit fatal bounds with value-copy and zero-trip semantics":
+        val producer = env_get_opt("SIMPLE_BINARY") ?? ""
+        if producer == "":
+            skip("retains explicit fatal bounds with value-copy and zero-trip semantics", "SIMPLE_BINARY must select an admitted pure-Simple producer")
+            return
+        expect(file_exists(producer)).to_equal(true)
+        val identity = process_run_timeout(producer, ["--version"], 10000)
+        expect(identity.2).to_equal(0)
+        if (identity.0 + identity.1).contains("bootstrap seed only") or (identity.0 + identity.1).contains("Simple Language v"):
+            skip("retains explicit fatal bounds with value-copy and zero-trip semantics", "selected producer is the Rust bootstrap seed")
+            return
+        step("Build the runtime-index fixture through the admitted native producer")
+        val fixture = "test/fixtures/compiler/typed_word_index_contract"
+        val root = "build/tmp/typed_word_index_{getpid()}"
+        expect(dir_create_all(root)).to_equal(true)
+        val output = root + "/index_contract.exe"
+        val old_delegate = env_get_opt("SIMPLE_NO_BOOTSTRAP_DELEGATE")
+        val old_stub = env_get_opt("SIMPLE_NO_STUB_FALLBACK")
+        val no_delegate = env_set("SIMPLE_NO_BOOTSTRAP_DELEGATE", "1")
+        val no_stub = env_set("SIMPLE_NO_STUB_FALLBACK", "1")
+        val build = if no_delegate and no_stub:
+            process_run_timeout(producer, ["native-build", "--backend", "llvm", "--runtime-bundle", "core-c-bootstrap", "--source", fixture, "--entry-closure", "--entry", fixture + "/main.spl", "--cache-dir", root + "/cache", "--output", output], 300000)
+        else:
+            ("", "could not configure native compiler environment", -1)
+        val restore_delegate = restore_setting("SIMPLE_NO_BOOTSTRAP_DELEGATE", old_delegate)
+        val restore_stub = restore_setting("SIMPLE_NO_STUB_FALLBACK", old_stub)
+        expect(restore_delegate and restore_stub).to_equal(true)
+        expect(build.2).to_equal(0)
+        expect(file_exists(output)).to_equal(true)
+        step("A valid zero must not be confused with the out-of-range sentinel")
+        for mode in ["u32", "u64"]:
+            check_index_ok(output, mode, 3, 0, 0)
+            check_index_ok(output, mode, 3, 1, 77)
+            check_index_ok(output, mode, 3, 2, 4294967295)
+            check_index_panic(output, mode, 3, -1)
+            check_index_panic(output, mode, 3, 3)
+            check_index_panic(output, mode, 0, 0)
+        step("The legacy U8 read keeps negative indexing and zero-on-OOB semantics")
+        check_index_ok(output, "u8", 3, -1, 255)
+        check_index_ok(output, "u8", 3, 3, 0)
+        check_index_ok(output, "u8", 0, -1, 0)
+        step("Observed length must be current after growth; untaken reads never trap")
+        check_index_ok(output, "grow", 0, 0, 99)
+        check_index_ok(output, "grow", 3, 3, 99)
+        check_index_ok(output, "skip", 0, -1, 17)
+        check_index_ok(output, "skip", 3, 3, 17)
+        check_index_panic(output, "conditional", 3, 3)
