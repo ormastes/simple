@@ -7,9 +7,11 @@
 # reads before allocation. Reconstructing/copying a session loses replay state.
 
 use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
+use std.common.binary_inspect.{bytes_to_hex, hex_char_value}
 use std.common.crypto.hmac.{hmac_sha256_bytes}
 use std.common.crypto.types.{crypto_text_to_bytes}
 use std.common.crypto.constant_time.{black_box}
+use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_async_mut.container.providers.macos.native_admission_v1.{MACOS_NATIVE_SANDBOX_ENGINE_V1}
 
 pub const MAC_WORKER_MAX_PAYLOAD_V1: i64 = 65536
@@ -28,6 +30,20 @@ pub struct MacWorkerRequestV1:
     operation: i64
     sequence: i64
     payload: [u8]
+
+# reason: Authenticated HMAC-SHA256 worker receipt wire struct carrying exit code, native PID, and sandbox status.
+@allow(primitive_api)
+pub struct MacWorkerReceiptV1:
+    phase: text
+    exit_code: i64
+    native_pid: i64
+    sandbox_active: bool
+    payload: [u8]
+
+pub const MAC_WORKER_RECEIPT_HEADER_V1: i64 = 60
+pub const MAC_WORKER_RECEIPT_MIN_FRAME_V1: i64 = 93
+pub const MAC_WORKER_RECEIPT_MAX_FRAME_V1: i64 = 65692
+pub const MAC_WORKER_MAX_PHASE_V1: i64 = 64
 
 fn _mac_worker_token(value: text) -> bool:
     if value == "" or value.len() > 128:
@@ -50,6 +66,17 @@ fn _mac_worker_context(identity: RuntimeIdentityV1) -> Result<[u8], text>:
         identity.operation_id + "|" + identity.node_boot_id + "|" + identity.engine + "|"
     Ok(crypto_text_to_bytes(context))
 
+fn _mac_worker_receipt_context(identity: RuntimeIdentityV1) -> Result<[u8], text>:
+    if (not _mac_worker_token(identity.pod_uid) or identity.attempt <= 0 or
+            identity.provider_generation <= 0 or not _mac_worker_token(identity.operation_id) or
+            not _mac_worker_token(identity.node_boot_id) or identity.native_id != "" or
+            identity.engine != MACOS_NATIVE_SANDBOX_ENGINE_V1):
+        return Err("mac-worker-invalid-attempt-identity")
+    val context = "simple.mac.worker.receipt.v1|" + identity.pod_uid + "|" +
+        identity.attempt.to_text() + "|" + identity.provider_generation.to_text() + "|" +
+        identity.operation_id + "|" + identity.node_boot_id + "|" + identity.engine + "|"
+    Ok(crypto_text_to_bytes(context))
+
 fn _mac_worker_key(key: [u8], nonce: [u8]) -> Result<[u8], text>:
     if key.len() != 32 or nonce.len() != 32:
         return Err("mac-worker-key-and-nonce-must-be-32-bytes")
@@ -58,9 +85,24 @@ fn _mac_worker_key(key: [u8], nonce: [u8]) -> Result<[u8], text>:
         result.push(byte)
     Ok(result)
 
+fn _mac_worker_u16(frame: [u8], offset: i64) -> i64:
+    ((frame[offset] as i64) | ((frame[offset + 1] as i64) << 8))
+
 fn _mac_worker_u32(frame: [u8], offset: i64) -> i64:
     ((frame[offset] as i64) | ((frame[offset + 1] as i64) << 8) |
         ((frame[offset + 2] as i64) << 16) | ((frame[offset + 3] as i64) << 24))
+
+fn _mac_worker_i64(frame: [u8], offset: i64) -> i64:
+    var value: i64 = 0
+    for shift in 0..8:
+        value = value | ((frame[offset + shift] as i64) << (shift * 8))
+    value
+
+fn _mac_worker_push_le(frame: [u8], value: i64, byte_count: i64) -> [u8]:
+    var out = frame
+    for shift in 0..byte_count:
+        out.push(((value >> (shift * 8)) & 255) as u8)
+    out
 
 fn _mac_worker_shape(operation: i64, sequence: i64, length: i64) -> Result<bool, text>:
     if sequence < 1 or sequence > MAC_WORKER_MAX_SEQUENCE_V1:
@@ -105,6 +147,103 @@ pub fn mac_worker_encode_request_v1(identity: RuntimeIdentityV1, key: [u8],
         frame.push(byte)
     Ok(frame)
 
+# Worker-side authenticated receipt framing.
+# Wire: version:u8(2), sandbox_active:u8, sequence:u32le, exit_code:i64le,
+# native_pid:i64le, phase_len:u16le, payload_len:u32le, nonce:32 bytes,
+# phase:phase_len bytes, payload:payload_len bytes, HMAC-SHA256:32 bytes.
+# reason: Worker wire protocol encoder accepting monotonic u32le sequence index.
+@allow(primitive_api)
+pub fn mac_worker_encode_receipt_v1(identity: RuntimeIdentityV1, key: [u8],
+        nonce: [u8], sequence: i64, receipt: MacWorkerReceiptV1) -> Result<[u8], text>:
+    val context = _mac_worker_receipt_context(identity)?
+    val secret = _mac_worker_key(key, nonce)?
+    if sequence < 1 or sequence > MAC_WORKER_MAX_SEQUENCE_V1:
+        return Err("mac-worker-receipt-sequence-out-of-range")
+    if receipt.native_pid < 0:
+        return Err("mac-worker-receipt-pid-invalid")
+    if receipt.phase.len() < 1 or receipt.phase.len() > MAC_WORKER_MAX_PHASE_V1 or not _mac_worker_token(receipt.phase):
+        return Err("mac-worker-receipt-phase-invalid")
+    val phase_bytes = crypto_text_to_bytes(receipt.phase)
+    if phase_bytes.len() < 1 or phase_bytes.len() > MAC_WORKER_MAX_PHASE_V1:
+        return Err("mac-worker-receipt-phase-invalid")
+    if receipt.payload.len() < 0 or receipt.payload.len() > MAC_WORKER_MAX_PAYLOAD_V1:
+        return Err("mac-worker-receipt-payload-too-large")
+    var frame: [u8] = [2, if receipt.sandbox_active: 1 else: 0]
+    frame = _mac_worker_push_le(frame, sequence, 4)
+    frame = _mac_worker_push_le(frame, receipt.exit_code, 8)
+    frame = _mac_worker_push_le(frame, receipt.native_pid, 8)
+    frame = _mac_worker_push_le(frame, phase_bytes.len(), 2)
+    frame = _mac_worker_push_le(frame, receipt.payload.len(), 4)
+    for byte in nonce:
+        frame.push(byte)
+    for byte in phase_bytes:
+        frame.push(byte)
+    for byte in receipt.payload:
+        frame.push(byte)
+    val tag = _mac_worker_tag(secret, context, frame, frame.len())
+    for byte in tag:
+        frame.push(byte)
+    Ok(frame)
+
+fn _mac_worker_verify_receipt_v1(secret: [u8], receipt_context: [u8], nonce: [u8],
+        expected_sequence: i64, frame: [u8]) -> Result<MacWorkerReceiptV1, text>:
+    if secret.len() != 32 or nonce.len() != 32:
+        return Err("mac-worker-session-closed")
+    if frame.len() < MAC_WORKER_RECEIPT_MIN_FRAME_V1 or frame.len() > MAC_WORKER_RECEIPT_MAX_FRAME_V1:
+        return Err("mac-worker-receipt-frame-size-invalid")
+    if frame[0] != 2:
+        return Err("mac-worker-receipt-version-unsupported")
+    if frame[1] != 0 and frame[1] != 1:
+        return Err("mac-worker-receipt-flags-invalid")
+    val sequence = _mac_worker_u32(frame, 2)
+    if sequence < 1 or sequence > MAC_WORKER_MAX_SEQUENCE_V1:
+        return Err("mac-worker-receipt-sequence-out-of-range")
+    val exit_code = _mac_worker_i64(frame, 6)
+    val native_pid = _mac_worker_i64(frame, 14)
+    if native_pid < 0:
+        return Err("mac-worker-receipt-pid-invalid")
+    val phase_len = _mac_worker_u16(frame, 22)
+    val payload_len = _mac_worker_u32(frame, 24)
+    if phase_len < 1 or phase_len > MAC_WORKER_MAX_PHASE_V1:
+        return Err("mac-worker-receipt-phase-invalid")
+    if payload_len < 0 or payload_len > MAC_WORKER_MAX_PAYLOAD_V1:
+        return Err("mac-worker-receipt-payload-too-large")
+    if frame.len() != MAC_WORKER_RECEIPT_HEADER_V1 + phase_len + payload_len + 32:
+        return Err("mac-worker-receipt-frame-length-mismatch")
+    if sequence != expected_sequence:
+        return Err("mac-worker-receipt-replay-or-sequence-gap")
+    val tag_offset = MAC_WORKER_RECEIPT_HEADER_V1 + phase_len + payload_len
+    val tag = _mac_worker_tag(secret, receipt_context, frame, tag_offset)
+    var difference: i64 = 0
+    for index in 0..32:
+        difference = difference | ((frame[28 + index] as i64) ^ (nonce[index] as i64))
+        difference = difference | ((frame[tag_offset + index] as i64) ^ (tag[index] as i64))
+    if black_box(difference) != 0:
+        return Err("mac-worker-receipt-authentication-failed")
+    var phase_bytes: [u8] = []
+    for index in 0..phase_len:
+        phase_bytes.push(frame[MAC_WORKER_RECEIPT_HEADER_V1 + index])
+    val phase = match bytes_to_text_checked(phase_bytes):
+        case Ok(value): value
+        case Err(_): return Err("mac-worker-receipt-phase-invalid")
+    if not _mac_worker_token(phase):
+        return Err("mac-worker-receipt-phase-invalid")
+    var payload: [u8] = []
+    for index in 0..payload_len:
+        payload.push(frame[MAC_WORKER_RECEIPT_HEADER_V1 + phase_len + index])
+    Ok(MacWorkerReceiptV1(phase: phase, exit_code: exit_code, native_pid: native_pid,
+        sandbox_active: frame[1] == 1, payload: payload))
+
+# reason: Standalone HMAC-SHA256 receipt verifier validating expected monotonic u32le sequence index.
+@allow(primitive_api)
+pub fn receive_receipt_v1(identity: RuntimeIdentityV1, key: [u8], nonce: [u8],
+        expected_sequence: i64, frame: [u8]) -> Result<MacWorkerReceiptV1, text>:
+    val context = _mac_worker_receipt_context(identity)?
+    val secret = _mac_worker_key(key, nonce)?
+    if expected_sequence < 1 or expected_sequence > MAC_WORKER_MAX_SEQUENCE_V1:
+        return Err("mac-worker-receipt-sequence-out-of-range")
+    _mac_worker_verify_receipt_v1(secret, context, nonce, expected_sequence, frame)
+
 pub class MacWorkerSessionV1:
     secret: [u8]
     context: [u8]
@@ -113,13 +252,19 @@ pub class MacWorkerSessionV1:
     submitted: bool
     cancelled: bool
     closed: bool
+    receipt_context: [u8]
+    # reason: Monotonic receipt replay-guard sequence counter (1..MAC_WORKER_MAX_SEQUENCE_V1).
+    @allow(primitive_api)
+    next_receipt_sequence: i64
 
     pub static fn provision(identity: RuntimeIdentityV1, key: [u8],
             nonce: [u8]) -> Result<MacWorkerSessionV1, text>:
         val context = _mac_worker_context(identity)?
+        val receipt_context = _mac_worker_receipt_context(identity)?
         val secret = _mac_worker_key(key, nonce)?
         Ok(MacWorkerSessionV1(secret: secret, context: context, nonce: nonce,
-            next_sequence: 1, submitted: false, cancelled: false, closed: false))
+            next_sequence: 1, submitted: false, cancelled: false, closed: false,
+            receipt_context: receipt_context, next_receipt_sequence: 1))
 
     # Valid messages are consumed exactly once. All rejection paths preserve
     # sequence and protocol state. Submit payload stays opaque: the worker
@@ -166,6 +311,40 @@ pub class MacWorkerSessionV1:
         self.next_sequence = sequence + 1
         Ok(MacWorkerRequestV1(operation: operation, sequence: sequence, payload: payload))
 
-export MacWorkerSessionV1, MacWorkerRequestV1, mac_worker_encode_request_v1
+    pub me receive_receipt_v1(frame: [u8]) -> Result<MacWorkerReceiptV1, text>:
+        if self.closed:
+            return Err("mac-worker-session-closed")
+        val receipt = _mac_worker_verify_receipt_v1(
+            self.secret, self.receipt_context, self.nonce,
+            self.next_receipt_sequence, frame)?
+        self.next_receipt_sequence = self.next_receipt_sequence + 1
+        if receipt.phase == "destroyed":
+            self.closed = true
+            self.secret = []
+        Ok(receipt)
+
+pub fn mac_worker_bytes_to_hex(bytes: [u8]) -> text:
+    bytes_to_hex(bytes)
+
+pub fn mac_worker_hex_to_bytes(hex: text) -> Result<[u8], text>:
+    val hex_bytes = hex.byte_len()
+    if hex_bytes % 2 != 0:
+        return Err("mac-worker-hex-odd-length")
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < hex_bytes:
+        val hi = hex_char_value(hex.substring(i, i + 1))
+        val lo = hex_char_value(hex.substring(i + 1, i + 2))
+        if hi < 0 or lo < 0:
+            return Err("mac-worker-hex-invalid-digit")
+        out.push(((hi << 4) | lo) as u8)
+        i = i + 2
+    Ok(out)
+
+export MacWorkerSessionV1, MacWorkerRequestV1, MacWorkerReceiptV1
+export mac_worker_encode_request_v1, mac_worker_encode_receipt_v1, receive_receipt_v1
+export mac_worker_bytes_to_hex, mac_worker_hex_to_bytes
 export MAC_WORKER_MAX_PAYLOAD_V1, MAC_WORKER_MAX_FRAME_V1, MAC_WORKER_MAX_SEQUENCE_V1
+export MAC_WORKER_RECEIPT_HEADER_V1, MAC_WORKER_RECEIPT_MIN_FRAME_V1, MAC_WORKER_RECEIPT_MAX_FRAME_V1
+export MAC_WORKER_MAX_PHASE_V1
 export MAC_WORKER_SUBMIT_V1, MAC_WORKER_STATUS_V1, MAC_WORKER_CANCEL_V1, MAC_WORKER_CLOSE_V1

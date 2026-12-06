@@ -1,0 +1,249 @@
+# Pure-Simple macOS App Sandbox worker entrypoint.
+#
+# Runs inside a signed `.app` bundle (`com.apple.security.app-sandbox=true`, zero
+# network entitlements). Verifies authenticated `MacWorkerRequestV1` ingress,
+# runs inheriting workloads (`com.apple.security.inherit=true`), and emits
+# HMAC-SHA256 `MacWorkerReceiptV1` frames bound to the attempt identity.
+
+use app.io.mod.{get_args, home, getpid, file_exists, file_read_bytes, file_write_bytes, eprint, thread_sleep}
+use app.io.minimal_runtime_ops.{stdin_read_line_text}
+use std.nogc_sync_mut.sffi.env.{env_set_cwd_raw}
+use std.nogc_sync_mut.sffi.diag.{print_raw, print_err, println, stdout_flush}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes, process_bounded_timed_out}
+use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_async_mut.container.providers.macos.native_admission_v1.{MACOS_NATIVE_SANDBOX_ENGINE_V1}
+use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
+    MacWorkerSessionV1, MacWorkerReceiptV1, mac_worker_encode_receipt_v1,
+    mac_worker_bytes_to_hex, mac_worker_hex_to_bytes, MAC_WORKER_SUBMIT_V1}
+
+fn _sandbox_container_active() -> bool:
+    val h = home()
+    h.contains("/Library/Containers/")
+
+fn _parse_positive_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    for ch in trimmed.chars():
+        val code = ch.char_code_at(0)
+        if code < 48 or code > 57:
+            return -1
+        acc = acc * 10 + (code - 48)
+    acc
+
+fn _emit_receipt(identity: RuntimeIdentityV1, key: [u8], nonce: [u8],
+        sequence: i64, phase: text, exit_code: i64, native_pid: i64,
+        sandbox_active: bool, payload: [u8]) -> bool:
+    val receipt = MacWorkerReceiptV1(
+        phase: phase,
+        exit_code: exit_code,
+        native_pid: native_pid,
+        sandbox_active: sandbox_active,
+        payload: payload)
+    match mac_worker_encode_receipt_v1(identity, key, nonce, sequence, receipt):
+        case Ok(frame):
+            println("RECEIPT_HEX:" + mac_worker_bytes_to_hex(frame))
+            stdout_flush()
+            true
+        case Err(reason):
+            println("WORKER_ERR:receipt-encode:" + reason)
+            stdout_flush()
+            false
+
+fn _run_probe(args: [text], start: i64) -> i64:
+    if start >= args.len():
+        println("WORKER_ERR:probe-missing-sentinel")
+        return 2
+    val sentinel = args[start]
+    var workspace_file = ""
+    var exit_code: i64 = 0
+    var idx = start + 1
+    while idx < args.len():
+        val arg = args[idx]
+        if arg == "--exit" and idx + 1 < args.len():
+            val parsed = _parse_positive_int(args[idx + 1])
+            if parsed >= 0:
+                exit_code = parsed
+            idx = idx + 2
+        elif arg == "--workspace" and idx + 1 < args.len():
+            workspace_file = args[idx + 1]
+            idx = idx + 2
+        elif workspace_file == "" and not arg.starts_with("--"):
+            workspace_file = arg
+            idx = idx + 1
+        else:
+            idx = idx + 1
+
+    val active = _sandbox_container_active()
+    println("SANDBOX_ACTIVE=" + (if active: "1" else: "0"))
+    val sentinel_bytes = file_read_bytes(sentinel)
+    if sentinel_bytes.is_none():
+        println("SENTINEL_STATUS=DENIED")
+    else:
+        val raw = sentinel_bytes.unwrap()
+        if raw.len() > 0:
+            println("SENTINEL_STATUS=ALLOWED")
+        else:
+            println("SENTINEL_STATUS=DENIED")
+
+    if workspace_file != "":
+        val marker = text_to_utf8_bytes("sandbox-workspace-ok")
+        val wrote = file_write_bytes(workspace_file, marker)
+        val read_back = file_read_bytes(workspace_file)
+        var ok = false
+        if wrote and read_back.is_some():
+            val decoded = bytes_to_text_checked(read_back.unwrap()).unwrap_or("")
+            ok = decoded == "sandbox-workspace-ok"
+        println("WORKSPACE_STATUS=" + (if ok: "OK" else: "FAILED"))
+    stdout_flush()
+    exit_code
+
+fn _run_workload(args: [text], start: i64) -> i64:
+    if start + 1 >= args.len():
+        eprint("WORKER_ERR:run-workload-requires-exe-and-cwd")
+        return 2
+    val workload_exe = args[start]
+    val staged_cwd = args[start + 1]
+    if staged_cwd != "":
+        val _cwd_ok = env_set_cwd_raw(staged_cwd)
+    var wl_args: [text] = []
+    var i = start + 2
+    while i < args.len():
+        wl_args.push(args[i])
+        i = i + 1
+    val (out_bytes, err_bytes, exit_code) = process_run_bounded_bytes(
+        workload_exe, wl_args, 600000, 1048576)
+    val out_text = bytes_to_text_checked(out_bytes).unwrap_or("")
+    val err_text = bytes_to_text_checked(err_bytes).unwrap_or("")
+    if out_text != "":
+        print_raw(out_text)
+        stdout_flush()
+    if err_text != "":
+        print_err(err_text)
+    if process_bounded_timed_out(exit_code, err_text):
+        return 124
+    exit_code
+
+fn _run_authenticated() -> i64:
+    val key_hex = stdin_read_line_text().trim()
+    val nonce_hex = stdin_read_line_text().trim()
+    val pod_uid = stdin_read_line_text().trim()
+    val attempt_str = stdin_read_line_text().trim()
+    val gen_str = stdin_read_line_text().trim()
+    val operation_id = stdin_read_line_text().trim()
+    val node_boot_id = stdin_read_line_text().trim()
+    val req_hex = stdin_read_line_text().trim()
+    val timeout_str = stdin_read_line_text().trim()
+    val staged_cwd = stdin_read_line_text().trim()
+    val workload_exe = stdin_read_line_text().trim()
+
+    var wl_args: [text] = []
+    while true:
+        val line = stdin_read_line_text().trim()
+        if line == "" or line == "END_ARGS":
+            break
+        if line.starts_with("ARG_HEX:"):
+            val arg_hex = line.substring(8, line.byte_len())
+            val arg_bytes_res = mac_worker_hex_to_bytes(arg_hex)
+            if arg_bytes_res.is_err():
+                println("WORKER_ERR:bad-arg-hex")
+                return 2
+            val decoded = bytes_to_text_checked(arg_bytes_res.unwrap())
+            if decoded.is_err():
+                println("WORKER_ERR:bad-arg-utf8")
+                return 2
+            wl_args.push(decoded.unwrap())
+        else:
+            wl_args.push(line)
+
+    val key_res = mac_worker_hex_to_bytes(key_hex)
+    val nonce_res = mac_worker_hex_to_bytes(nonce_hex)
+    val req_res = mac_worker_hex_to_bytes(req_hex)
+    if key_res.is_err() or nonce_res.is_err() or req_res.is_err():
+        println("WORKER_ERR:invalid-hex-frame")
+        return 1
+    val key = key_res.unwrap()
+    val nonce = nonce_res.unwrap()
+    val req_frame = req_res.unwrap()
+    val attempt = _parse_positive_int(attempt_str)
+    val generation = _parse_positive_int(gen_str)
+    val timeout_ms = _parse_positive_int(timeout_str)
+    if attempt <= 0 or generation <= 0 or timeout_ms <= 0:
+        println("WORKER_ERR:invalid-numeric-coordinate")
+        return 1
+
+    val identity = RuntimeIdentityV1(
+        pod_uid: pod_uid,
+        attempt: attempt,
+        provider_generation: generation,
+        operation_id: operation_id,
+        engine: MACOS_NATIVE_SANDBOX_ENGINE_V1,
+        native_id: "",
+        node_boot_id: node_boot_id)
+    val session_res = MacWorkerSessionV1.provision(identity, key, nonce)
+    if session_res.is_err():
+        println("WORKER_ERR:provision:" + session_res.unwrap_err())
+        return 1
+    var session = session_res.unwrap()
+    val recv_res = session.receive(req_frame)
+    if recv_res.is_err():
+        println("WORKER_ERR:receive:" + recv_res.unwrap_err())
+        return 1
+    val req = recv_res.unwrap()
+    if req.operation != MAC_WORKER_SUBMIT_V1:
+        println("WORKER_ERR:unsupported-op")
+        return 1
+
+    val active = _sandbox_container_active()
+    if not active:
+        println("WORKER_ERR:sandbox-container-inactive")
+        return 1
+    val self_pid = getpid()
+    if not _emit_receipt(identity, key, nonce, 1, "created", -1, self_pid, active, []):
+        return 1
+    if not _emit_receipt(identity, key, nonce, 2, "running", -1, self_pid, active, []):
+        return 1
+
+    if staged_cwd != "":
+        val _cwd_ok = env_set_cwd_raw(staged_cwd)
+    val (out_bytes, err_bytes, wl_exit) = process_run_bounded_bytes(
+        workload_exe, wl_args, timeout_ms, 1048576)
+    val err_text = bytes_to_text_checked(err_bytes).unwrap_or("")
+    val timed_out = process_bounded_timed_out(wl_exit, err_text)
+    val reported_exit = if timed_out: -1 else: wl_exit
+    val phase = if timed_out: "stopped" else: "exited"
+    val payload = if timed_out: text_to_utf8_bytes("timeout") else: []
+    if not _emit_receipt(identity, key, nonce, 3, phase, reported_exit, self_pid, active, payload):
+        return 1
+    println("TIMED_OUT=" + (if timed_out: "1" else: "0"))
+    println("WORKLOAD_OUT_HEX:" + mac_worker_bytes_to_hex(out_bytes))
+    println("WORKLOAD_ERR_HEX:" + mac_worker_bytes_to_hex(err_bytes))
+    println("WORKER_DONE")
+    stdout_flush()
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    var i: i64 = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--probe-sandbox":
+            return _run_probe(args, i + 1)
+        if arg == "--run-workload":
+            return _run_workload(args, i + 1)
+        if arg == "--exec-authenticated":
+            return _run_authenticated()
+        if arg == "--sleep" and i + 1 < args.len():
+            val ms = _parse_positive_int(args[i + 1])
+            if ms > 0:
+                thread_sleep(ms)
+            return 0
+        if arg == "--exit" and i + 1 < args.len():
+            val code = _parse_positive_int(args[i + 1])
+            return if code >= 0: code else: 1
+        i = i + 1
+    println("WORKER_ERR:usage")
+    2

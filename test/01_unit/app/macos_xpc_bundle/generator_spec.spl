@@ -1,9 +1,12 @@
 # Pure generation/validation specs. These do not execute or attest a sandbox.
 use std.spec.{describe, it, expect}
 use app.macos_xpc_bundle.generator.{MacXpcBundleRequest,
+    MacAppSandboxBundleRequest,
     validate_macos_xpc_bundle, macos_xpc_bundle_info,
     macos_xpc_bundle_entitlements, macos_xpc_signing_commands,
-    macos_xpc_mach_headers_executable}
+    macos_xpc_mach_headers_executable,
+    validate_macos_appsandbox_bundle, macos_appsandbox_bundle_info,
+    macos_appsandbox_entitlements, macos_appsandbox_signing_commands}
 
 fn bundle_request() -> MacXpcBundleRequest:
     MacXpcBundleRequest(host_executable: "/tmp/input host", service_executable: "/tmp/input worker",
@@ -87,3 +90,28 @@ describe "Native Mac XPC bundle generator":
             expect(validate_macos_xpc_bundle(request).is_err()).to_equal(true)
         expect(validate_macos_xpc_bundle(bundle_request()).is_ok()).to_equal(true)
         expect(macos_xpc_signing_commands(bundle_request(), "relative/stage").is_err()).to_equal(true)
+
+    it "renders App Sandbox launcher and inheriting workload bundle metadata and signing order":
+        val sb_req = MacAppSandboxBundleRequest(
+            launcher_executable: "/tmp/launcher",
+            workload_executable: "/tmp/workload",
+            bundle_identifier: "org.simple.appsandbox.0123456789abcdef01234567",
+            signing_identity: "-")
+        expect(validate_macos_appsandbox_bundle(sb_req).is_ok()).to_equal(true)
+        val info = macos_appsandbox_bundle_info(sb_req.bundle_identifier).unwrap()
+        expect(info).to_contain("<key>CFBundleExecutable</key><string>SimpleLauncher</string>")
+        expect(info).to_contain("<key>CFBundlePackageType</key><string>APPL</string>")
+        val launcher_ent = macos_appsandbox_entitlements(false)
+        val workload_ent = macos_appsandbox_entitlements(true)
+        expect(launcher_ent).to_contain("<key>com.apple.security.app-sandbox</key><true/>")
+        expect(launcher_ent.contains("com.apple.security.inherit")).to_equal(false)
+        expect(launcher_ent.contains("network")).to_equal(false)
+        expect(workload_ent).to_contain("<key>com.apple.security.app-sandbox</key><true/>")
+        expect(workload_ent).to_contain("<key>com.apple.security.inherit</key><true/>")
+        expect(workload_ent.contains("network")).to_equal(false)
+        val cmds = macos_appsandbox_signing_commands("/private/tmp/sbstage", "-", true).unwrap()
+        expect(cmds.len()).to_equal(4)
+        expect(cmds[0].arguments[7]).to_equal("/private/tmp/sbstage/SimpleSandbox.app/Contents/MacOS/SimpleWorkload")
+        expect(cmds[1].arguments).to_equal(["--verify", "--strict", "/private/tmp/sbstage/SimpleSandbox.app/Contents/MacOS/SimpleWorkload"])
+        expect(cmds[2].arguments[7]).to_equal("/private/tmp/sbstage/SimpleSandbox.app")
+        expect(cmds[3].arguments).to_equal(["--verify", "--deep", "--strict", "/private/tmp/sbstage/SimpleSandbox.app"])

@@ -1,0 +1,404 @@
+# Pure-Simple macOS App Sandbox host supervisor entrypoint.
+#
+# Runs unsandboxed as the host supervisor for signed `.app` App Sandbox workers.
+# Enforces `local_ipc_v1` `DarwinKernelObservedPeer` UID/PID verification,
+# `codesign --verify --deep --strict` + Mach-O SHA-256 pinning, and HMAC-SHA256
+# `worker_protocol_v1` request/receipt framing.
+
+use app.io.mod.{get_args, file_read_bytes, file_hash_sha256, thread_sleep, process_kill}
+use app.macos_xpc_bundle.generator.{verify_macos_appsandbox_bundle}
+use std.nogc_sync_mut.sffi.diag.{println, stdout_flush}
+use std.nogc_sync_mut.io.time_ops.{time_sample_monotonic_nanos_or_failure}
+use std.nogc_sync_mut.io.process_ops.{
+    process_spawn_piped_result, process_write_stdin_result,
+    process_read_stdout_timeout_result, process_piped_exit_status_v1,
+    process_close_piped_result, PipedReadV1}
+use std.nogc_sync_mut.io.local_ipc_v1.{
+    LocalUnixPeerIdentityClassV1, LocalUnixConnectionV1, LocalUnixListenerV1,
+    local_unix_peer_identity_class_v1, local_unix_listen_v1, local_unix_accept_v1,
+    local_unix_connect_v1, local_unix_peer_v1, local_unix_read_v1,
+    local_unix_write_some_v1, local_unix_shutdown_write_v1,
+    local_unix_close_v1, local_unix_listener_close_v1}
+use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_async_mut.container.providers.macos.native_admission_v1.{MACOS_NATIVE_SANDBOX_ENGINE_V1}
+use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
+    MacWorkerSessionV1, MacWorkerReceiptV1, mac_worker_encode_request_v1,
+    mac_worker_encode_receipt_v1, mac_worker_bytes_to_hex,
+    mac_worker_hex_to_bytes, MAC_WORKER_SUBMIT_V1, MAC_WORKER_MAX_FRAME_V1}
+
+fn _host_parse_int(s: text) -> i64:
+    val trimmed = s.trim()
+    if trimmed == "":
+        return -1
+    var acc: i64 = 0
+    for ch in trimmed.chars():
+        val code = ch.char_code_at(0)
+        if code < 48 or code > 57:
+            return -1
+        acc = acc * 10 + (code - 48)
+    acc
+
+fn _host_monotonic_ms() -> i64:
+    val ns = time_sample_monotonic_nanos_or_failure()
+    if ns < 0:
+        return -1
+    ns / 1000000
+
+fn _host_verify_pinned_bundle(app_path: text, launcher_path: text, workload_path: text,
+        expected_launcher_sha: text, expected_workload_sha: text) -> Result<bool, text>:
+    verify_macos_appsandbox_bundle(app_path, workload_path)?
+    val launcher_sha = file_hash_sha256(launcher_path)
+    if launcher_sha.is_none() or launcher_sha.unwrap() != expected_launcher_sha:
+        return Err("macos-native-launcher-sha256-mismatch")
+    if workload_path != "":
+        val workload_sha = file_hash_sha256(workload_path)
+        if workload_sha.is_none() or workload_sha.unwrap() != expected_workload_sha:
+            return Err("macos-native-workload-sha256-mismatch")
+    Ok(true)
+
+fn _host_write_all(conn: LocalUnixConnectionV1, data: [u8],
+        deadline_ms: i64) -> Result<LocalUnixConnectionV1, text>:
+    var current = conn
+    var offset: i64 = 0
+    while offset < data.len():
+        val rem = data.len() - offset
+        val chunk = if rem > 65536: 65536 else: rem
+        val wr = local_unix_write_some_v1(current, data, offset, chunk, deadline_ms)
+        current = wr.owner
+        if wr.error != "":
+            val _cl = local_unix_close_v1(current)
+            return Err("ipc-write:" + wr.error)
+        if wr.accepted_bytes <= 0:
+            val _cl = local_unix_close_v1(current)
+            return Err("ipc-write-stalled")
+        offset = offset + wr.accepted_bytes
+    Ok(current)
+
+fn _host_read_all(conn: LocalUnixConnectionV1, max_bytes: i64,
+        deadline_ms: i64) -> Result<(LocalUnixConnectionV1, [u8]), text>:
+    var current = conn
+    var buf: [u8] = []
+    while true:
+        val rd = local_unix_read_v1(current, 65536, deadline_ms)
+        current = rd.owner
+        if rd.error != "":
+            val _cl = local_unix_close_v1(current)
+            return Err("ipc-read:" + rd.error)
+        for b in rd.bytes:
+            if buf.len() >= max_bytes:
+                val _cl = local_unix_close_v1(current)
+                return Err("ipc-read-frame-exceeds-max")
+            buf.push(b)
+        if rd.eof:
+            break
+    Ok((current, buf))
+
+fn _host_run_sandbox(control_path: text) -> i64:
+    val raw_opt = file_read_bytes(control_path)
+    if raw_opt.is_none():
+        println("HOST_ERR:control-file-unreadable")
+        return 1
+    val text_res = bytes_to_text_checked(raw_opt.unwrap())
+    if text_res.is_err():
+        println("HOST_ERR:control-file-invalid-utf8")
+        return 1
+    val lines = text_res.unwrap().split("\n")
+    if lines.len() < 15:
+        println("HOST_ERR:control-file-truncated")
+        return 1
+    val key_hex = lines[0].trim()
+    val nonce_hex = lines[1].trim()
+    val pod_uid = lines[2].trim()
+    val attempt_str = lines[3].trim()
+    val gen_str = lines[4].trim()
+    val operation_id = lines[5].trim()
+    val node_boot_id = lines[6].trim()
+    val req_hex = lines[7].trim()
+    val app_path = lines[8].trim()
+    val launcher_path = lines[9].trim()
+    val workload_path = lines[10].trim()
+    val launcher_sha = lines[11].trim()
+    val workload_sha = lines[12].trim()
+    val timeout_str = lines[13].trim()
+    val staged_cwd = lines[14].trim()
+    val timeout_ms = _host_parse_int(timeout_str)
+    if timeout_ms <= 0:
+        println("HOST_ERR:invalid-timeout")
+        return 1
+
+    val pre_verify = _host_verify_pinned_bundle(
+        app_path, launcher_path, workload_path, launcher_sha, workload_sha)
+    if pre_verify.is_err():
+        println("HOST_ERR:preflight:" + pre_verify.unwrap_err())
+        return 1
+
+    var stdin_payload = key_hex + "\n" + nonce_hex + "\n" + pod_uid + "\n" +
+        attempt_str + "\n" + gen_str + "\n" + operation_id + "\n" +
+        node_boot_id + "\n" + req_hex + "\n" + timeout_str + "\n" +
+        staged_cwd + "\n" + workload_path + "\n"
+    var idx: i64 = 15
+    while idx < lines.len():
+        val line = lines[idx].trim()
+        if line == "END_ARGS":
+            break
+        if line != "":
+            stdin_payload = stdin_payload + line + "\n"
+        idx = idx + 1
+    stdin_payload = stdin_payload + "END_ARGS\n"
+
+    val pid_res = process_spawn_piped_result(launcher_path, ["--exec-authenticated"])
+    if pid_res.is_err():
+        println("HOST_ERR:spawn:" + pid_res.unwrap_err())
+        return 1
+    val pid = pid_res.unwrap()
+    val write_res = process_write_stdin_result(pid, stdin_payload)
+    if write_res.is_err():
+        val _k = process_kill(pid)
+        val _c = process_close_piped_result(pid)
+        println("HOST_ERR:stdin:" + write_res.unwrap_err())
+        return 1
+
+    val now0 = _host_monotonic_ms()
+    val deadline = if now0 >= 0: now0 + timeout_ms + 5000 else: 0
+    var collected = ""
+    var timed_out = false
+    while true:
+        var wait_ms: i64 = 5000
+        if deadline > 0:
+            val rem = deadline - _host_monotonic_ms()
+            if rem <= 0:
+                timed_out = true
+                break
+            wait_ms = if rem > 5000: 5000 else: rem
+        match process_read_stdout_timeout_result(pid, wait_ms):
+            case Ok(PipedReadV1.Data(chunk)):
+                collected = collected + chunk
+                if collected.contains("\nWORKER_DONE\n") or collected.ends_with("\nWORKER_DONE"):
+                    break
+            case Ok(PipedReadV1.Eof):
+                break
+            case Ok(PipedReadV1.Timeout):
+                if deadline > 0 and _host_monotonic_ms() >= deadline:
+                    timed_out = true
+                    break
+            case Err(reason):
+                val _k = process_kill(pid)
+                val _c = process_close_piped_result(pid)
+                println("HOST_ERR:read:" + reason)
+                return 1
+
+    if timed_out:
+        val _k = process_kill(pid)
+    var exit_code: i64 = -1
+    var polls: i64 = 0
+    while polls < 100:
+        match process_piped_exit_status_v1(pid):
+            case Ok(code_opt):
+                if code_opt.is_some():
+                    exit_code = code_opt.unwrap()
+                    break
+            case Err(_):
+                break
+        thread_sleep(20)
+        polls = polls + 1
+    val _closed = process_close_piped_result(pid)
+
+    val post_verify = _host_verify_pinned_bundle(
+        app_path, launcher_path, workload_path, launcher_sha, workload_sha)
+    if post_verify.is_err():
+        println("HOST_ERR:post-verify:" + post_verify.unwrap_err())
+        return 1
+
+    for line in collected.split("\n"):
+        val trimmed = line.trim()
+        if trimmed != "":
+            println(trimmed)
+    println("HOST_WORKER_EXIT=" + exit_code.to_text())
+    println("HOST_TIMED_OUT=" + (if timed_out: "1" else: "0"))
+    println("HOST_DONE")
+    stdout_flush()
+    0
+
+fn _host_ipc_serve(args: [text], start: i64) -> i64:
+    if start + 1 >= args.len():
+        println("HOST_ERR:ipc-serve-usage")
+        return 2
+    val socket_path = args[start]
+    val expected_uid = _host_parse_int(args[start + 1])
+    if expected_uid < 0:
+        println("HOST_ERR:invalid-uid")
+        return 2
+    if local_unix_peer_identity_class_v1() != LocalUnixPeerIdentityClassV1.DarwinKernelObservedPeer:
+        println("HOST_ERR:darwin-kernel-peer-required")
+        return 1
+    val lturn = local_unix_listen_v1(socket_path, expected_uid, 4)
+    if lturn.error != "" or lturn.owner.is_none():
+        println("HOST_ERR:listen:" + lturn.error)
+        return 1
+    var listener = lturn.owner.unwrap()
+    println("IPC_LISTENING")
+    stdout_flush()
+
+    var conn_opt: LocalUnixConnectionV1? = None
+    var peer_uid: i64 = -1
+    var peer_pid: i64 = -1
+    var attempts: i64 = 0
+    while attempts < 500:
+        val aturn = local_unix_accept_v1(listener, expected_uid)
+        listener = aturn.listener
+        if aturn.error == "" and aturn.connection.is_some():
+            conn_opt = aturn.connection
+            if aturn.peer.is_some():
+                peer_uid = aturn.peer.unwrap().uid
+                peer_pid = aturn.peer.unwrap().pid
+            break
+        if aturn.error != "local_unix_would_block" and aturn.error != "local_unix_busy":
+            val _cl = local_unix_listener_close_v1(listener)
+            println("HOST_ERR:accept:" + aturn.error)
+            return 1
+        thread_sleep(10)
+        attempts = attempts + 1
+
+    if conn_opt.is_none():
+        val _cl = local_unix_listener_close_v1(listener)
+        println("HOST_ERR:accept-timeout")
+        return 1
+    var conn = conn_opt.unwrap()
+    val pturn = local_unix_peer_v1(conn)
+    conn = pturn.owner
+    if pturn.error != "" or pturn.peer.is_none():
+        val _cc = local_unix_close_v1(conn)
+        val _cl = local_unix_listener_close_v1(listener)
+        println("HOST_ERR:peer:" + pturn.error)
+        return 1
+    val observed = pturn.peer.unwrap()
+    if observed.uid != expected_uid or observed.pid <= 0:
+        val _cc = local_unix_close_v1(conn)
+        val _cl = local_unix_listener_close_v1(listener)
+        println("HOST_ERR:peer-identity-mismatch")
+        return 1
+
+    val now_ms = _host_monotonic_ms()
+    val deadline = if now_ms >= 0: now_ms + 10000 else: 0
+    val read_res = _host_read_all(conn, MAC_WORKER_MAX_FRAME_V1, deadline)
+    if read_res.is_err():
+        val _cl = local_unix_listener_close_v1(listener)
+        println("HOST_ERR:" + read_res.unwrap_err())
+        return 1
+    conn = read_res.unwrap().0
+    val frame = read_res.unwrap().1
+
+    # Echo authenticated acknowledgement when invoked in IPC peer verification mode.
+    val wr_res = _host_write_all(conn, frame, deadline)
+    if wr_res.is_err():
+        val _cl = local_unix_listener_close_v1(listener)
+        println("HOST_ERR:" + wr_res.unwrap_err())
+        return 1
+    conn = wr_res.unwrap()
+    val sht = local_unix_shutdown_write_v1(conn)
+    conn = sht.owner
+    val _cc = local_unix_close_v1(conn)
+    val _cl = local_unix_listener_close_v1(listener)
+    println("IPC_PEER_CLASS=DarwinKernelObservedPeer")
+    println("IPC_PEER_UID=" + observed.uid.to_text())
+    println("IPC_PEER_PID=" + observed.pid.to_text())
+    println("IPC_FRAME_BYTES=" + frame.len().to_text())
+    println("IPC_STATUS=OK")
+    stdout_flush()
+    0
+
+fn _host_ipc_client(args: [text], start: i64) -> i64:
+    if start + 8 >= args.len():
+        println("HOST_ERR:ipc-client-usage")
+        return 2
+    val socket_path = args[start]
+    val expected_uid = _host_parse_int(args[start + 1])
+    val key_hex = args[start + 2]
+    val nonce_hex = args[start + 3]
+    val pod_uid = args[start + 4]
+    val attempt = _host_parse_int(args[start + 5])
+    val gen = _host_parse_int(args[start + 6])
+    val op_id = args[start + 7]
+    val boot_id = args[start + 8]
+    if expected_uid < 0 or attempt <= 0 or gen <= 0:
+        println("HOST_ERR:ipc-client-invalid-args")
+        return 2
+    if local_unix_peer_identity_class_v1() != LocalUnixPeerIdentityClassV1.DarwinKernelObservedPeer:
+        println("HOST_ERR:darwin-kernel-peer-required")
+        return 1
+    val key = mac_worker_hex_to_bytes(key_hex).unwrap_or([])
+    val nonce = mac_worker_hex_to_bytes(nonce_hex).unwrap_or([])
+    val identity = RuntimeIdentityV1(
+        pod_uid: pod_uid, attempt: attempt, provider_generation: gen,
+        operation_id: op_id, engine: MACOS_NATIVE_SANDBOX_ENGINE_V1,
+        native_id: "", node_boot_id: boot_id)
+    val req_res = mac_worker_encode_request_v1(
+        identity, key, nonce, MAC_WORKER_SUBMIT_V1, 1, text_to_utf8_bytes("ipc-ping"))
+    if req_res.is_err():
+        println("HOST_ERR:" + req_res.unwrap_err())
+        return 1
+    val frame = req_res.unwrap()
+
+    val now_ms = _host_monotonic_ms()
+    val deadline = if now_ms >= 0: now_ms + 10000 else: 0
+    val cturn = local_unix_connect_v1(socket_path, expected_uid, deadline)
+    if cturn.error != "" or cturn.owner.is_none() or cturn.peer.is_none():
+        if cturn.owner.is_some():
+            val _cc = local_unix_close_v1(cturn.owner.unwrap())
+        println("HOST_ERR:connect:" + cturn.error)
+        return 1
+    var conn = cturn.owner.unwrap()
+    val peer = cturn.peer.unwrap()
+    if peer.uid != expected_uid or peer.pid <= 0:
+        val _cc = local_unix_close_v1(conn)
+        println("HOST_ERR:client-peer-mismatch")
+        return 1
+
+    val wr_res = _host_write_all(conn, frame, deadline)
+    if wr_res.is_err():
+        println("HOST_ERR:" + wr_res.unwrap_err())
+        return 1
+    conn = wr_res.unwrap()
+    val sht = local_unix_shutdown_write_v1(conn)
+    conn = sht.owner
+    val rd_res = _host_read_all(conn, MAC_WORKER_MAX_FRAME_V1, deadline)
+    if rd_res.is_err():
+        println("HOST_ERR:" + rd_res.unwrap_err())
+        return 1
+    conn = rd_res.unwrap().0
+    val reply = rd_res.unwrap().1
+    val _cc = local_unix_close_v1(conn)
+
+    val session_res = MacWorkerSessionV1.provision(identity, key, nonce)
+    if session_res.is_err():
+        println("HOST_ERR:" + session_res.unwrap_err())
+        return 1
+    var session = session_res.unwrap()
+    val recv_res = session.receive(reply)
+    if recv_res.is_err():
+        println("HOST_ERR:verify:" + recv_res.unwrap_err())
+        return 1
+
+    println("IPC_CLIENT_PEER_CLASS=DarwinKernelObservedPeer")
+    println("IPC_CLIENT_PEER_UID=" + peer.uid.to_text())
+    println("IPC_CLIENT_PEER_PID=" + peer.pid.to_text())
+    println("IPC_CLIENT_STATUS=OK")
+    stdout_flush()
+    0
+
+fn main() -> i64:
+    val args = get_args()
+    var i: i64 = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--run-sandbox" and i + 1 < args.len():
+            return _host_run_sandbox(args[i + 1])
+        if arg == "--ipc-serve":
+            return _host_ipc_serve(args, i + 1)
+        if arg == "--ipc-client":
+            return _host_ipc_client(args, i + 1)
+        i = i + 1
+    println("HOST_ERR:usage")
+    2

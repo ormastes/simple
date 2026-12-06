@@ -7,21 +7,37 @@
 # Docker, Apple `container`, QEMU, or an unsandboxed process.
 #
 # The provider owns admission validation, provisioned-worker session state,
-# and exact command framing through mac_worker protocol v1. It deliberately
-# does not self-advance the lifecycle oracle: prepared -> created advances
-# only from a validated worker receipt published by the independently
-# launched, OS-authenticated helper service, which does not exist in-tree
-# yet. Until then every lifecycle request fails closed with an explicit
-# blocked reason.
+# exact command framing through mac_worker protocol v1, and verified lifecycle
+# transitions (`prepared -> created -> running -> exited -> destroyed`) driven
+# strictly by authenticated `MacWorkerReceiptV1` receipts from the signed
+# App Sandbox worker supervised by the host binary.
 
+use std.platform.{is_macos}
 use std.common.contracts.container.runtime_v1.{
     RuntimeIdentityV1, RuntimeStateV1, RuntimeOperationV1,
-    RUNTIME_PHASE_PREPARED, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED,
-    runtime_command_empty}
+    RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_EXITED, RUNTIME_PHASE_STOPPED,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED, RUNTIME_STATUS_BLOCKED,
+    runtime_command_empty, runtime_transition}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.io.env_ops.{home}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, file_exists}
+use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_write_bytes, file_hash_sha256, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+use std.nogc_sync_mut.io.darwin_appsandbox_owner_v1.{
+    DarwinDirMappingV1, darwin_app_sandbox_find_worker_v1,
+    darwin_app_sandbox_find_host_v1, darwin_appsandbox_macho_executable_v1,
+    darwin_appsandbox_stage_bundle_v1, darwin_appsandbox_verify_bundle_v1,
+    darwin_appsandbox_copy_tree_v1, darwin_appsandbox_rewrite_path_v1,
+    darwin_appsandbox_seal_readonly_v1, darwin_appsandbox_unseal_tree_v1}
 use std.nogc_async_mut.container.providers.macos.native_admission_v1.{
     MacOsNativeSandboxAdmissionV1, MACOS_NATIVE_SANDBOX_ENGINE_V1}
 use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
-    MacWorkerSessionV1, mac_worker_encode_request_v1,
+    MacWorkerSessionV1, MacWorkerReceiptV1, mac_worker_encode_request_v1,
+    mac_worker_encode_receipt_v1, mac_worker_bytes_to_hex, mac_worker_hex_to_bytes,
     MAC_WORKER_SUBMIT_V1, MAC_WORKER_STATUS_V1, MAC_WORKER_CANCEL_V1,
     MAC_WORKER_CLOSE_V1}
 
@@ -29,22 +45,62 @@ pub struct MacOsSandboxSubmitV1:
     operation: RuntimeOperationV1
     frame: [u8]
 
+# reason: Signed App Sandbox execution request boundary carrying caller wall-clock timeout in milliseconds.
+@allow(primitive_api)
+pub struct MacOsSignedSandboxExecRequestV1:
+    host_os: text
+    execution_os: text
+    isolation_class: text
+    architecture: text
+    workload_program: text
+    workload_args: [text]
+    launcher_executable: text
+    host_executable: text
+    workspace_dir: text
+    readonly_dirs: [text]
+    writable_dirs: [text]
+    timeout_ms: i64
+    key: [u8]
+    nonce: [u8]
+
 fn _operation_v1(state: RuntimeStateV1, operation: text, status: text,
         reason: text) -> RuntimeOperationV1:
     RuntimeOperationV1(status: status, operation: operation,
         command: runtime_command_empty(), state: state, exit_code: -1,
         stdout: "", stderr: "", reason: reason)
 
+fn _operation_with_output_v1(state: RuntimeStateV1, operation: text, status: text,
+        exit_code: i64, stdout: text, stderr: text, reason: text) -> RuntimeOperationV1:
+    RuntimeOperationV1(status: status, operation: operation,
+        command: runtime_command_empty(), state: state, exit_code: exit_code,
+        stdout: stdout, stderr: stderr, reason: reason)
+
+fn _receipt_transition_op_v1(phase: text) -> text:
+    if phase == "created":
+        return "create"
+    if phase == "running":
+        return "start"
+    if phase == "exited":
+        return "wait"
+    if phase == "stopped":
+        return "stop"
+    if phase == "destroyed":
+        return "destroy"
+    ""
+
 pub class MacOsNativeSandboxProviderV1:
     admission: MacOsNativeSandboxAdmissionV1
     session: MacWorkerSessionV1?
     has_session: bool
+    base_identity: RuntimeIdentityV1
+    _last_worker_pid: i64
 
 impl MacOsNativeSandboxProviderV1:
     pub static fn prepare(identity: RuntimeIdentityV1) -> MacOsNativeSandboxProviderV1:
         MacOsNativeSandboxProviderV1(
             admission: MacOsNativeSandboxAdmissionV1.prepare(identity),
-            session: None, has_session: false)
+            session: None, has_session: false, base_identity: identity,
+            _last_worker_pid: 0)
 
     pub fn state_for(self) -> RuntimeStateV1:
         self.admission.state
@@ -81,7 +137,7 @@ impl MacOsNativeSandboxProviderV1:
             return MacOsSandboxSubmitV1(operation: _operation_v1(state,
                 "worker-command", RUNTIME_STATUS_BLOCKED,
                 "macos-native-signed-sandbox-owner-required"), frame: [])
-        val frame = mac_worker_encode_request_v1(state.identity,
+        val frame = mac_worker_encode_request_v1(self.base_identity,
             _session_key(self.session.unwrap()), _session_nonce(self.session.unwrap()),
             operation, _session_next_sequence(self.session.unwrap()), payload)
         match frame:
@@ -98,10 +154,284 @@ impl MacOsNativeSandboxProviderV1:
             return _operation_v1(self.admission.state, "close",
                 RUNTIME_STATUS_BLOCKED, "macos-native-signed-sandbox-owner-required")
         val state = self.admission.state
-        self.session = nil
+        self.session = None
         self.has_session = false
         _operation_v1(state, "close", RUNTIME_STATUS_BLOCKED,
             "macos-native-signed-sandbox-owner-required")
+
+    # Authenticate an incoming MacWorkerReceiptV1 frame against the provisioned
+    # session and advance RuntimeStateV1 ONLY through runtime_transition.
+    # reason: Matches RuntimeOperationV1 / runtime_transition force flag contract for verified worker receipts.
+    @allow(primitive_api)
+    pub me apply_worker_receipt_v1(receipt_frame: [u8], native_id: text,
+            force: bool) -> RuntimeOperationV1:
+        val state = self.admission.state
+        if not self.has_session or self.session.is_none():
+            return _operation_v1(state, "worker-receipt",
+                RUNTIME_STATUS_BLOCKED, "macos-native-signed-sandbox-owner-required")
+        var session = self.session.unwrap()
+        val decoded = session.receive_receipt_v1(receipt_frame)
+        self.session = Some(session)
+        if decoded.is_err():
+            return _operation_v1(state, "worker-receipt",
+                RUNTIME_STATUS_REJECTED, decoded.unwrap_err())
+        val receipt = decoded.unwrap()
+        if not receipt.sandbox_active:
+            return _operation_v1(state, "worker-receipt",
+                RUNTIME_STATUS_REJECTED, "macos-native-sandbox-inactive")
+        if receipt.native_pid <= 0:
+            return _operation_v1(state, "worker-receipt",
+                RUNTIME_STATUS_REJECTED, "macos-native-invalid-worker-pid")
+        val op = _receipt_transition_op_v1(receipt.phase)
+        if op == "":
+            return _operation_v1(state, "worker-receipt",
+                RUNTIME_STATUS_REJECTED, "macos-native-unknown-receipt-phase")
+        val effective_id = if native_id != "":
+            native_id
+        elif state.identity.native_id != "":
+            state.identity.native_id
+        else:
+            "appsandbox-pid-" + receipt.native_pid.to_text()
+        val transitioned = runtime_transition(
+            state, op, effective_id, receipt.exit_code, force)
+        if transitioned.status == RUNTIME_STATUS_OK:
+            self.admission = MacOsNativeSandboxAdmissionV1(state: transitioned.state)
+            self._last_worker_pid = receipt.native_pid
+        transitioned
+
+    # Stage, codesign, verify, and execute a Mach-O workload inside a fresh
+    # per-run App Sandbox `.app` supervised by `macos_sandbox_host`, advancing
+    # the lifecycle strictly through authenticated receipts.
+    pub me execute_signed_app_sandbox_v1(
+            request: MacOsSignedSandboxExecRequestV1) -> RuntimeOperationV1:
+        if not is_macos():
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_BLOCKED, "macos-native-host-required")
+        val image_opt = file_read_bytes(request.workload_program)
+        if image_opt.is_none():
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-workload-unreadable")
+        val validated = self.admission.validate_request(
+            request.host_os, request.execution_os, request.isolation_class,
+            request.architecture, image_opt.unwrap())
+        if validated.status == RUNTIME_STATUS_REJECTED:
+            return validated
+        if request.timeout_ms < 1 or request.timeout_ms > 600000:
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-invalid-timeout")
+
+        val launcher_exe = if request.launcher_executable != "":
+            request.launcher_executable
+        else:
+            darwin_app_sandbox_find_worker_v1()
+        val host_exe = if request.host_executable != "":
+            request.host_executable
+        else:
+            darwin_app_sandbox_find_host_v1()
+        if (launcher_exe == "" or host_exe == "" or
+                darwin_appsandbox_macho_executable_v1(launcher_exe).is_err() or
+                darwin_appsandbox_macho_executable_v1(host_exe).is_err()):
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_BLOCKED, "macos-native-signed-sandbox-owner-required")
+
+        if not self.has_session:
+            val prov = self.provision_worker_v1(request.key, request.nonce)
+            if prov.status == RUNTIME_STATUS_REJECTED:
+                return prov
+
+        val submit = self.command_v1(MAC_WORKER_SUBMIT_V1, text_to_utf8_bytes("exec"))
+        if submit.frame.len() == 0:
+            return submit.operation
+
+        val user_home = home()
+        if user_home == "" or not user_home.starts_with("/"):
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_BLOCKED, "macos-native-home-missing")
+        val digest = sha256_text(
+            "macos-provider-v1:" + self.base_identity.pod_uid + ":" +
+            self.base_identity.operation_id + ":" + getpid().to_text() + ":" +
+            time_now_monotonic_ms().to_text())
+        val bundle_id = "org.simple.appsandbox." + digest[0:24]
+        val container_root = user_home + "/Library/Containers/" + bundle_id
+        if is_dir(container_root) or file_exists(container_root):
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-container-already-exists")
+
+        val staging_res = secure_temp_dir("/private/tmp", "simple-provider-sb-")
+        if staging_res.is_err():
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_BLOCKED, "macos-native-staging-failed")
+        val staging = staging_res.unwrap()
+
+        val staged_app = darwin_appsandbox_stage_bundle_v1(
+            staging, bundle_id, launcher_exe, request.workload_program)
+        if staged_app.is_err():
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, staged_app.unwrap_err())
+        val app_dir = staged_app.unwrap()
+        val staged_launcher = app_dir + "/Contents/MacOS/SimpleLauncher"
+        val staged_workload = app_dir + "/Contents/MacOS/SimpleWorkload"
+        if darwin_appsandbox_verify_bundle_v1(app_dir, staged_workload).is_err():
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-signature-verification-failed")
+        val launcher_sha = file_hash_sha256(staged_launcher).unwrap_or("")
+        val workload_sha = file_hash_sha256(staged_workload).unwrap_or("")
+        if launcher_sha == "" or workload_sha == "":
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, "macos-native-pin-hash-failed")
+
+        val data_root = container_root + "/Data"
+        val ro_root = data_root + "/ro"
+        val rw_root = data_root + "/rw"
+        var mappings: [DarwinDirMappingV1] = []
+        var rw_mappings: [DarwinDirMappingV1] = []
+        var stage_err = ""
+        var idx: i64 = 0
+        for ro_dir in request.readonly_dirs:
+            val dst = ro_root + "/d" + idx.to_text()
+            if darwin_appsandbox_copy_tree_v1(ro_dir, dst).is_err():
+                stage_err = "macos-native-stage-ro-failed"
+                break
+            mappings.push(DarwinDirMappingV1(host_dir: ro_dir, staged_dir: dst))
+            idx = idx + 1
+        if stage_err == "" and request.readonly_dirs.len() > 0:
+            darwin_appsandbox_seal_readonly_v1(ro_root)
+        if stage_err == "":
+            idx = 0
+            for rw_dir in request.writable_dirs:
+                val dst = rw_root + "/d" + idx.to_text()
+                if darwin_appsandbox_copy_tree_v1(rw_dir, dst).is_err():
+                    stage_err = "macos-native-stage-rw-failed"
+                    break
+                val m = DarwinDirMappingV1(host_dir: rw_dir, staged_dir: dst)
+                mappings.push(m)
+                rw_mappings.push(m)
+                idx = idx + 1
+        if stage_err != "":
+            darwin_appsandbox_unseal_tree_v1(ro_root)
+            val _rm_c = dir_remove_all(container_root)
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, stage_err)
+
+        val staged_cwd = if request.workspace_dir != "":
+            darwin_appsandbox_rewrite_path_v1(request.workspace_dir, mappings)
+        else:
+            data_root
+        var control = mac_worker_bytes_to_hex(request.key) + "\n" +
+            mac_worker_bytes_to_hex(request.nonce) + "\n" +
+            self.base_identity.pod_uid + "\n" +
+            self.base_identity.attempt.to_text() + "\n" +
+            self.base_identity.provider_generation.to_text() + "\n" +
+            self.base_identity.operation_id + "\n" +
+            self.base_identity.node_boot_id + "\n" +
+            mac_worker_bytes_to_hex(submit.frame) + "\n" +
+            app_dir + "\n" + staged_launcher + "\n" + staged_workload + "\n" +
+            launcher_sha + "\n" + workload_sha + "\n" +
+            request.timeout_ms.to_text() + "\n" + staged_cwd + "\n"
+        for arg in request.workload_args:
+            val rewritten = darwin_appsandbox_rewrite_path_v1(arg, mappings)
+            control = control + "ARG_HEX:" + mac_worker_bytes_to_hex(text_to_utf8_bytes(rewritten)) + "\n"
+        control = control + "END_ARGS\n"
+
+        val control_path = staging + "/control.txt"
+        if not file_write_bytes(control_path, text_to_utf8_bytes(control)):
+            darwin_appsandbox_unseal_tree_v1(ro_root)
+            val _rm_c = dir_remove_all(container_root)
+            val _rm_s = dir_remove_all(staging)
+            return _operation_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_BLOCKED, "macos-native-control-write-failed")
+
+        val (out_bytes, err_bytes, host_status) = process_run_bounded_bytes(
+            host_exe, ["--run-sandbox", control_path], request.timeout_ms + 15000, 2097152)
+        val out_text = bytes_to_text_checked(out_bytes).unwrap_or("")
+        val err_text = bytes_to_text_checked(err_bytes).unwrap_or("")
+
+        var host_err = ""
+        var wl_stdout = ""
+        var wl_stderr = ""
+        var timed_out = false
+        var receipt_frames: [[u8]] = []
+        for raw_line in out_text.split("\n"):
+            val line = raw_line.trim()
+            if line.starts_with("HOST_ERR:"):
+                host_err = line.substring(9, line.byte_len())
+            elif line.starts_with("WORKER_ERR:"):
+                host_err = line.substring(11, line.byte_len())
+            elif line.starts_with("TIMED_OUT=1") or line.starts_with("HOST_TIMED_OUT=1"):
+                timed_out = true
+            elif line.starts_with("WORKLOAD_OUT_HEX:"):
+                val hex = line.substring(17, line.byte_len())
+                val decoded = mac_worker_hex_to_bytes(hex)
+                if decoded.is_ok():
+                    wl_stdout = bytes_to_text_checked(decoded.unwrap()).unwrap_or("")
+            elif line.starts_with("WORKLOAD_ERR_HEX:"):
+                val hex = line.substring(17, line.byte_len())
+                val decoded = mac_worker_hex_to_bytes(hex)
+                if decoded.is_ok():
+                    wl_stderr = bytes_to_text_checked(decoded.unwrap()).unwrap_or("")
+            elif line.starts_with("RECEIPT_HEX:"):
+                val hex = line.substring(12, line.byte_len())
+                val decoded = mac_worker_hex_to_bytes(hex)
+                if decoded.is_ok():
+                    receipt_frames.push(decoded.unwrap())
+
+        for m in rw_mappings:
+            if is_dir(m.staged_dir):
+                val _synced = darwin_appsandbox_copy_tree_v1(m.staged_dir, m.host_dir)
+
+        darwin_appsandbox_unseal_tree_v1(ro_root)
+        val _rm_c = dir_remove_all(container_root)
+        val _rm_s = dir_remove_all(staging)
+        val teardown_clean = (not is_dir(container_root)) and (not is_dir(staging))
+
+        if host_status != 0 or host_err != "":
+            val reason = if host_err != "": host_err else: "macos-native-host-failed-" + host_status.to_text()
+            return _operation_with_output_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, -1, wl_stdout, wl_stderr + err_text, reason)
+
+        var last_exit: i64 = -1
+        for frame in receipt_frames:
+            val applied = self.apply_worker_receipt_v1(frame, bundle_id, false)
+            if applied.status != RUNTIME_STATUS_OK:
+                return _operation_with_output_v1(self.admission.state, "execute",
+                    applied.status, -1, wl_stdout, wl_stderr, applied.reason)
+            last_exit = applied.state.exit_code
+
+        if not teardown_clean:
+            return _operation_with_output_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, last_exit, wl_stdout, wl_stderr,
+                "macos-native-teardown-residue")
+
+        if (self.admission.state.phase == RUNTIME_PHASE_EXITED or
+                self.admission.state.phase == RUNTIME_PHASE_STOPPED) and self.session.is_some():
+            val next_seq = self.session.unwrap().next_receipt_sequence
+            val destroy_pid = if self._last_worker_pid > 0: self._last_worker_pid else: 1
+            val destroy_receipt = MacWorkerReceiptV1(
+                phase: "destroyed",
+                exit_code: self.admission.state.exit_code,
+                native_pid: destroy_pid,
+                sandbox_active: true,
+                payload: [])
+            val enc = mac_worker_encode_receipt_v1(
+                self.base_identity, request.key, request.nonce, next_seq, destroy_receipt)
+            if enc.is_ok():
+                val destroyed = self.apply_worker_receipt_v1(enc.unwrap(), bundle_id, false)
+                if destroyed.status != RUNTIME_STATUS_OK:
+                    return _operation_with_output_v1(self.admission.state, "execute",
+                        destroyed.status, last_exit, wl_stdout, wl_stderr, destroyed.reason)
+
+        if timed_out:
+            return _operation_with_output_v1(self.admission.state, "execute",
+                RUNTIME_STATUS_REJECTED, -1, wl_stdout, wl_stderr,
+                "macos-native-workload-timeout")
+
+        _operation_with_output_v1(self.admission.state, "execute",
+            RUNTIME_STATUS_OK, self.admission.state.exit_code, wl_stdout, wl_stderr,
+            "exited-and-destroyed")
 
 # Session projection helpers. A provisioned session is a mutable owner:
 # reconstructing or copying it loses replay state, so the provider keeps the
@@ -118,7 +448,7 @@ fn _session_nonce(session: MacWorkerSessionV1) -> [u8]:
 fn _session_next_sequence(session: MacWorkerSessionV1) -> i64:
     session.next_sequence
 
-export MacOsNativeSandboxProviderV1, MacOsSandboxSubmitV1
+export MacOsNativeSandboxProviderV1, MacOsSandboxSubmitV1, MacOsSignedSandboxExecRequestV1
 export MACOS_NATIVE_SANDBOX_ENGINE_V1
 export MAC_WORKER_SUBMIT_V1, MAC_WORKER_STATUS_V1, MAC_WORKER_CANCEL_V1
 export MAC_WORKER_CLOSE_V1

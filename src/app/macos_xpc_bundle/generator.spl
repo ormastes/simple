@@ -1,7 +1,10 @@
 # Packages caller-supplied native app/XPC entrypoints. This does not generate
 # xpc_main, a client connection, workload ownership, or sandbox proof.
 use app.io.mod.{file_is_regular_no_follow, file_create_exclusive,
-    secure_temp_dir, dir_create_all, process_run_bounded}
+    file_exists, file_write_bytes, secure_temp_dir, dir_create_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
 
 pub struct MacXpcBundleRequest:
     host_executable: text
@@ -18,6 +21,19 @@ pub struct MacXpcBundleArtifact:
 pub struct MacXpcBundleCommand:
     program: text
     arguments: [text]
+
+pub struct MacAppSandboxBundleRequest:
+    launcher_executable: text
+    workload_executable: text
+    bundle_identifier: text
+    signing_identity: text
+
+pub struct MacAppSandboxBundleArtifact:
+    staging_directory: text
+    app_path: text
+    launcher_path: text
+    workload_path: text
+    bundle_identifier: text
 
 fn mac_xpc_identifier_valid(value: text) -> bool:
     if value.byte_len() < 3 or value.byte_len() > 200 or not value.contains("."):
@@ -38,6 +54,21 @@ fn mac_xpc_source_path_valid(value: text) -> bool:
         if code < 32 or code == 127: return false
     true
 
+fn _mac_signing_identity_valid(identity: text) -> Result<bool, text>:
+    # Explicit '-' enables local ad-hoc development signing. This is not a
+    # distribution identity or proof that this host will launch the sandbox.
+    if identity == "-":
+        return Ok(true)
+    # Explicit certificate SHA-1 avoids ambiguous name selection.
+    # The keychain and codesign determine whether it is usable.
+    if identity.byte_len() != 40:
+        return Err("Signing identity must be '-' for local development or a 40-digit certificate SHA-1")
+    for index in 0..40:
+        val code = identity.char_code_at(index)
+        if not ((code >= 48 and code <= 57) or (code >= 65 and code <= 70) or (code >= 97 and code <= 102)):
+            return Err("Signing identity must contain only hexadecimal digits")
+    Ok(true)
+
 pub fn validate_macos_xpc_bundle(request: MacXpcBundleRequest) -> Result<bool, text>:
     """Reject ambiguous identities and unsafe source arguments before staging."""
     if not mac_xpc_source_path_valid(request.host_executable) or not mac_xpc_source_path_valid(request.service_executable):
@@ -46,19 +77,7 @@ pub fn validate_macos_xpc_bundle(request: MacXpcBundleRequest) -> Result<bool, t
         return Err("XPC bundle identifiers must contain safe reverse-DNS components")
     if request.host_identifier == request.service_identifier:
         return Err("App and XPC service require distinct bundle identifiers")
-    # Explicit '-' enables local ad-hoc development signing. This is not a
-    # distribution identity or proof that this host will launch the sandbox.
-    if request.signing_identity == "-":
-        return Ok(true)
-    # Explicit certificate SHA-1 avoids ambiguous name selection.
-    # The keychain and codesign determine whether it is usable.
-    if request.signing_identity.byte_len() != 40:
-        return Err("Signing identity must be '-' for local development or a 40-digit certificate SHA-1")
-    for index in 0..40:
-        val code = request.signing_identity.char_code_at(index)
-        if not ((code >= 48 and code <= 57) or (code >= 65 and code <= 70) or (code >= 97 and code <= 102)):
-            return Err("Signing identity must contain only hexadecimal digits")
-    Ok(true)
+    _mac_signing_identity_valid(request.signing_identity)
 
 fn mac_xpc_plist(body: text) -> text:
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n{body}</dict></plist>\n"
@@ -99,14 +118,23 @@ pub fn macos_xpc_signing_commands(request: MacXpcBundleRequest, staging: text) -
     ])
 
 fn mac_xpc_run(program: text, arguments: [text]) -> Result<text, text>:
-    val (stdout, stderr, status) = process_run_bounded(program, arguments, 30000, 1048576)
+    val (out_bytes, err_bytes, status) = process_run_bounded_bytes(program, arguments, 30000, 1048576)
+    val stdout = match bytes_to_text_checked(out_bytes):
+        case Ok(value): value
+        case Err(_): ""
+    val stderr = match bytes_to_text_checked(err_bytes):
+        case Ok(value): value
+        case Err(_): ""
     if status != 0:
         return Err("XPC bundle command failed: {program}, status={status}: {stderr}")
     Ok(stdout)
 
 fn mac_xpc_write(path: text, contents: text) -> Result<bool, text>:
-    if not file_create_exclusive(path, contents):
+    if file_exists(path):
         return Err("Could not exclusively create XPC bundle file: {path}")
+    if not file_create_exclusive(path, contents):
+        if file_exists(path) or not file_write_bytes(path, text_to_utf8_bytes(contents)):
+            return Err("Could not exclusively create XPC bundle file: {path}")
     mac_xpc_run("/usr/bin/plutil", ["-lint", path])?
     Ok(true)
 
@@ -175,3 +203,116 @@ pub fn generate_macos_xpc_bundle(request: MacXpcBundleRequest) -> Result<MacXpcB
     match mac_xpc_materialize(request, staging):
         case Ok(artifact): Ok(artifact)
         case Err(message): Err("{message}; retained private staging directory: {staging}")
+
+# reason: App Sandbox bundle validator boundary; returns Result<bool, text> across CLI and provider callers.
+@allow(primitive_api)
+pub fn validate_macos_appsandbox_bundle(request: MacAppSandboxBundleRequest) -> Result<bool, text>:
+    """Validate host-launcher + inheriting-workload App Sandbox bundle request."""
+    if not mac_xpc_source_path_valid(request.launcher_executable):
+        return Err("App Sandbox launcher must be an absolute executable path without control characters")
+    if request.workload_executable != "" and not mac_xpc_source_path_valid(request.workload_executable):
+        return Err("App Sandbox workload must be an absolute executable path without control characters")
+    if not mac_xpc_identifier_valid(request.bundle_identifier):
+        return Err("App Sandbox bundle identifier must contain safe reverse-DNS components")
+    _mac_signing_identity_valid(request.signing_identity)
+
+pub fn macos_appsandbox_bundle_info(bundle_id: text) -> Result<text, text>:
+    if not mac_xpc_identifier_valid(bundle_id):
+        return Err("App Sandbox bundle identifier must contain safe reverse-DNS components")
+    Ok(mac_xpc_plist("<key>CFBundleIdentifier</key><string>{bundle_id}</string>\n<key>CFBundleExecutable</key><string>SimpleLauncher</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n<key>CFBundleShortVersionString</key><string>1.0</string>\n<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n<key>LSUIElement</key><true/>\n"))
+
+# reason: App Sandbox entitlement plist generator boundary selecting inheriting child vs app launcher plist.
+@allow(primitive_api)
+pub fn macos_appsandbox_entitlements(inherit: bool) -> text:
+    """App Sandbox entitlements with zero network or temporary-exception grants."""
+    if inherit:
+        return mac_xpc_plist("<key>com.apple.security.app-sandbox</key><true/>\n<key>com.apple.security.inherit</key><true/>\n")
+    mac_xpc_plist("<key>com.apple.security.app-sandbox</key><true/>\n")
+
+# reason: App Sandbox codesign command builder boundary; bool distinguishes app-with-workload vs standalone bundle.
+@allow(primitive_api)
+pub fn macos_appsandbox_signing_commands(staging: text, signing_identity: text, has_workload: bool) -> Result<[MacXpcBundleCommand], text>:
+    if not mac_xpc_source_path_valid(staging):
+        return Err("Staging directory must be absolute")
+    _mac_signing_identity_valid(signing_identity)?
+    val app = "{staging}/SimpleSandbox.app"
+    val workload = "{app}/Contents/MacOS/SimpleWorkload"
+    var commands: [MacXpcBundleCommand] = []
+    if has_workload:
+        commands.push(MacXpcBundleCommand(program: "/usr/bin/codesign", arguments: ["--force", "--sign", signing_identity, "--options", "runtime", "--entitlements", "{staging}/workload.entitlements.plist", workload]))
+        commands.push(MacXpcBundleCommand(program: "/usr/bin/codesign", arguments: ["--verify", "--strict", workload]))
+    commands.push(MacXpcBundleCommand(program: "/usr/bin/codesign", arguments: ["--force", "--sign", signing_identity, "--options", "runtime", "--entitlements", "{staging}/launcher.entitlements.plist", app]))
+    commands.push(MacXpcBundleCommand(program: "/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app]))
+    Ok(commands)
+
+fn mac_appsandbox_materialize(request: MacAppSandboxBundleRequest, staging: text) -> Result<MacAppSandboxBundleArtifact, text>:
+    val app = "{staging}/SimpleSandbox.app"
+    val macos_dir = "{app}/Contents/MacOS"
+    if not dir_create_all(macos_dir):
+        return Err("Could not create App Sandbox bundle directory: {macos_dir}")
+    val launcher_target = "{macos_dir}/SimpleLauncher"
+    mac_xpc_run("/bin/cp", [request.launcher_executable, launcher_target])?
+    mac_xpc_run("/bin/chmod", ["755", launcher_target])?
+    mac_xpc_check_executable(launcher_target)?
+    val has_workload = request.workload_executable != ""
+    var workload_target = ""
+    if has_workload:
+        workload_target = "{macos_dir}/SimpleWorkload"
+        mac_xpc_run("/bin/cp", [request.workload_executable, workload_target])?
+        mac_xpc_run("/bin/chmod", ["755", workload_target])?
+        mac_xpc_check_executable(workload_target)?
+        mac_xpc_write("{staging}/workload.entitlements.plist", macos_appsandbox_entitlements(true))?
+    mac_xpc_write("{app}/Contents/Info.plist", macos_appsandbox_bundle_info(request.bundle_identifier)?)?
+    mac_xpc_write("{staging}/launcher.entitlements.plist", macos_appsandbox_entitlements(false))?
+    val commands = macos_appsandbox_signing_commands(staging, request.signing_identity, has_workload)?
+    for command in commands:
+        mac_xpc_run(command.program, command.arguments)?
+    Ok(MacAppSandboxBundleArtifact(
+        staging_directory: staging,
+        app_path: app,
+        launcher_path: launcher_target,
+        workload_path: workload_target,
+        bundle_identifier: request.bundle_identifier))
+
+pub fn generate_macos_appsandbox_bundle(request: MacAppSandboxBundleRequest) -> Result<MacAppSandboxBundleArtifact, text>:
+    """Stage and sign a per-run App Sandbox .app with an optional inheriting workload."""
+    validate_macos_appsandbox_bundle(request)?
+    val platform = mac_xpc_run("/usr/bin/uname", ["-s"])?
+    if platform.trim() != "Darwin":
+        return Err("App Sandbox bundle generation requires macOS")
+    mac_xpc_check_executable(request.launcher_executable)?
+    if request.workload_executable != "":
+        mac_xpc_check_executable(request.workload_executable)?
+    val staging = secure_temp_dir("/private/tmp", "simple-appsandbox-bundle-")?
+    match mac_appsandbox_materialize(request, staging):
+        case Ok(artifact): Ok(artifact)
+        case Err(message): Err("{message}; retained private staging directory: {staging}")
+
+# reason: App Sandbox signature/entitlement verifier boundary across CLI and host launcher.
+@allow(primitive_api)
+pub fn verify_macos_appsandbox_bundle(app_path: text, workload_path: text) -> Result<bool, text>:
+    """Verify strict deep code signature and App Sandbox entitlements without network grants."""
+    if not mac_xpc_source_path_valid(app_path):
+        return Err("App Sandbox bundle path must be absolute")
+    mac_xpc_run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app_path])?
+    val (ent_out_bytes, ent_err_bytes, ent_status) = process_run_bounded_bytes(
+        "/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", app_path], 30000, 1048576)
+    if ent_status != 0:
+        return Err("Failed to inspect App Sandbox entitlements")
+    val ent_out = (bytes_to_text_checked(ent_out_bytes).unwrap_or("")) + (bytes_to_text_checked(ent_err_bytes).unwrap_or(""))
+    if not ent_out.contains("com.apple.security.app-sandbox"):
+        return Err("App Sandbox bundle missing com.apple.security.app-sandbox entitlement")
+    if ent_out.contains("com.apple.security.network") or ent_out.contains("temporary-exception"):
+        return Err("App Sandbox bundle contains forbidden network or temporary-exception entitlement")
+    if workload_path != "":
+        if not mac_xpc_source_path_valid(workload_path):
+            return Err("App Sandbox workload path must be absolute")
+        mac_xpc_run("/usr/bin/codesign", ["--verify", "--strict", workload_path])?
+        val (wl_out_bytes, wl_err_bytes, wl_status) = process_run_bounded_bytes(
+            "/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", workload_path], 30000, 1048576)
+        if wl_status != 0:
+            return Err("Failed to inspect App Sandbox workload entitlements")
+        val wl_out = (bytes_to_text_checked(wl_out_bytes).unwrap_or("")) + (bytes_to_text_checked(wl_err_bytes).unwrap_or(""))
+        if not wl_out.contains("com.apple.security.app-sandbox") or not wl_out.contains("com.apple.security.inherit"):
+            return Err("App Sandbox workload missing com.apple.security.inherit entitlement")
+    Ok(true)

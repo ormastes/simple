@@ -1,0 +1,374 @@
+# @cover src/lib/nogc_async_mut/container/providers/macos/native_sandbox_provider_v1.spl 80%
+# @cover src/lib/nogc_sync_mut/io/darwin_appsandbox_owner_v1.spl 80%
+# @cover src/lib/nogc_async_mut/container/providers/macos/worker_protocol_v1.spl 80%
+# @cover src/app/macos_xpc_bundle/generator.spl 80%
+# @req REQ-NMC-001 REQ-NMC-002 REQ-NMC-003 REQ-NMC-005
+# @manual: primary
+# Live macOS App Sandbox container qualification spec.
+# Exercises real Apple App Sandbox (`com.apple.security.app-sandbox=true`),
+# inheriting child workloads (`com.apple.security.inherit=true`), codesign
+# strict verification and tamper rejection, `local_ipc_v1` DarwinKernelObservedPeer
+# verification, host sentinel denial, provisioned workspace read/write, chosen
+# nonzero exit (37), timeout/cancel, `sosix_app_sandbox_run_v1` confinement,
+# clean teardown/absence, lifecycle receipts, and SDN capability round-trip.
+
+use std.spec.*
+use std.platform.{is_macos}
+use std.common.contracts.container.host_capability_v1.{
+    ContainerHostCapabilityV1, ContainerHostRequirementV1,
+    container_host_admission_reason_v1,
+    CONTAINER_ISOLATION_NATIVE_V1, CONTAINER_ISOLATION_NATIVE_SANDBOX_V1,
+    CONTAINER_ISOLATION_VM_V1, CONTAINER_CLIENT_PRIVILEGE_USER_V1}
+use std.common.contracts.container.host_capability_sdn_v1.{
+    format_container_host_capability_sdn_v1,
+    parse_container_host_capability_sdn_v1}
+use std.common.contracts.container.runtime_v1.{
+    RuntimeIdentityV1, RUNTIME_PHASE_PREPARED, RUNTIME_PHASE_CREATED,
+    RUNTIME_PHASE_RUNNING, RUNTIME_PHASE_EXITED, RUNTIME_PHASE_DESTROYED,
+    RUNTIME_STATUS_OK, RUNTIME_STATUS_REJECTED}
+use std.common.contracts.sosix.containment_v1.{SosixContainMillisV1}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.io.env_ops.{home}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io_runtime.{time_now_monotonic_ms, file_exists}
+use std.nogc_sync_mut.io.file_ops.{
+    file_read_bytes, file_write_bytes, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_list, is_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded_bytes}
+use std.nogc_sync_mut.io.darwin_appsandbox_owner_v1.{
+    darwin_app_sandbox_find_worker_v1, darwin_app_sandbox_find_host_v1}
+use std.nogc_sync_mut.sosix.app_container_types_v1.{SosixAppSandboxRequestV1}
+use std.nogc_sync_mut.sosix.app_container_v1.{
+    sosix_app_sandbox_identity_v1, sosix_app_sandbox_run_v1}
+use std.nogc_async_mut.container.providers.macos.native_sandbox_provider_v1.{
+    MacOsNativeSandboxProviderV1, MacOsSignedSandboxExecRequestV1,
+    MACOS_NATIVE_SANDBOX_ENGINE_V1}
+use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
+    MacWorkerReceiptV1, mac_worker_encode_receipt_v1, mac_worker_bytes_to_hex}
+use app.macos_xpc_bundle.generator.{
+    MacAppSandboxBundleRequest, generate_macos_appsandbox_bundle,
+    verify_macos_appsandbox_bundle}
+
+fn _live_identity(op: text) -> RuntimeIdentityV1:
+    RuntimeIdentityV1(
+        pod_uid: "mac-live-pod",
+        attempt: 1,
+        provider_generation: 1,
+        operation_id: op,
+        engine: MACOS_NATIVE_SANDBOX_ENGINE_V1,
+        native_id: "",
+        node_boot_id: "mac-boot-1")
+
+fn _live_key() -> [u8]:
+    var k: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        k.push((i + 17).to_u8())
+        i = i + 1
+    k
+
+fn _live_nonce() -> [u8]:
+    var n: [u8] = []
+    var i: i64 = 0
+    while i < 32:
+        n.push((240 - i).to_u8())
+        i = i + 1
+    n
+
+fn _push_le32(buf: [u8], value: i64) -> [u8]:
+    var out = buf
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out
+
+fn _macho_arm64_header() -> [u8]:
+    var image: [u8] = []
+    image = _push_le32(image, 0xfeedfacf)
+    image = _push_le32(image, 0x0100000c)
+    image = _push_le32(image, 0)
+    image = _push_le32(image, 2)
+    image = _push_le32(image, 1)
+    image = _push_le32(image, 24)
+    image = _push_le32(image, 0)
+    image = _push_le32(image, 0)
+    image = _push_le32(image, 0x32)
+    image = _push_le32(image, 24)
+    image = _push_le32(image, 1)
+    image = _push_le32(image, 0)
+    image = _push_le32(image, 0)
+    image = _push_le32(image, 0)
+    image
+
+fn _appsandbox_container_count() -> i64:
+    val containers_dir = home() + "/Library/Containers"
+    if not is_dir(containers_dir):
+        return 0
+    var count: i64 = 0
+    for entry in dir_list(containers_dir):
+        if entry.starts_with("org.simple.appsandbox."):
+            count = count + 1
+    count
+
+fn _current_uid() -> text:
+    val (out_bytes, _err, status) = process_run_bounded_bytes("/usr/bin/id", ["-u"], 5000, 256)
+    if status != 0:
+        return ""
+    bytes_to_text_checked(out_bytes).unwrap_or("").trim()
+
+fn _skipped_non_macos() -> bool:
+    if not is_macos():
+        print("SKIP: live macOS App Sandbox spec requires macOS")
+        return true
+    false
+
+describe "live macOS App Sandbox container qualification":
+    describe "REQ-NMC-001 macos/macos/native-sandbox admission":
+        it "admits macos/macos/native-sandbox and rejects Linux, VM, and cross-OS tuples":
+            step("Validate native-sandbox admission on macOS host contract and provider gate")
+            val mac_cap = ContainerHostCapabilityV1(
+                host_os: "macos", guest_os: "macos",
+                provider_id: "macos-native-sandbox-v1",
+                isolation_class: CONTAINER_ISOLATION_NATIVE_SANDBOX_V1,
+                client_privilege: CONTAINER_CLIENT_PRIVILEGE_USER_V1,
+                admin_setup: false, launch_capable: true, reason: "live")
+            val exact_req = ContainerHostRequirementV1(
+                host_os: "macos", guest_os: "macos",
+                isolation_class: CONTAINER_ISOLATION_NATIVE_SANDBOX_V1,
+                require_unprivileged_client: false)
+            expect(container_host_admission_reason_v1(mac_cap, exact_req)).to_equal("")
+            val vm_req = ContainerHostRequirementV1(
+                host_os: "macos", guest_os: "macos",
+                isolation_class: CONTAINER_ISOLATION_VM_V1,
+                require_unprivileged_client: false)
+            val vm_cap = ContainerHostCapabilityV1(
+                host_os: "macos", guest_os: "macos",
+                provider_id: "vm", isolation_class: CONTAINER_ISOLATION_VM_V1,
+                client_privilege: CONTAINER_CLIENT_PRIVILEGE_USER_V1,
+                admin_setup: false, launch_capable: true, reason: "vm")
+            expect(container_host_admission_reason_v1(vm_cap, vm_req)).to_equal(
+                "virtual-machine-not-simple-container")
+
+            val provider = MacOsNativeSandboxProviderV1.prepare(_live_identity("op-adm"))
+            expect(provider.admission.validate_request(
+                "linux", "linux", "native-container", "x86_64", _macho_arm64_header()).status).to_equal(
+                RUNTIME_STATUS_REJECTED)
+            expect(provider.admission.validate_request(
+                "macos", "linux", "native-sandbox", "arm64", _macho_arm64_header()).status).to_equal(
+                RUNTIME_STATUS_REJECTED)
+            expect(provider.admission.validate_request(
+                "macos", "macos", "native-container", "arm64", _macho_arm64_header()).status).to_equal(
+                RUNTIME_STATUS_REJECTED)
+            expect(provider.admission.validate_request(
+                "macos", "macos", "native-sandbox", "arm64", _macho_arm64_header()).status).to_equal(
+                "blocked")
+
+    describe "REQ-NMC-002 signed bundle verification, tamper rejection, and kernel peer IPC":
+        it "stages and signs .app + inheriting workload, verifies codesign, and rejects tampered binaries":
+            if _skipped_non_macos():
+                return
+            step("Locate built pure-Simple worker binary and stage signed App Sandbox bundle")
+            val worker_bin = darwin_app_sandbox_find_worker_v1()
+            expect(worker_bin != "").to_equal(true)
+            expect(file_exists(worker_bin)).to_equal(true)
+            val bundle_id = "org.simple.appsandbox.livecheck001"
+            val artifact = generate_macos_appsandbox_bundle(MacAppSandboxBundleRequest(
+                launcher_executable: worker_bin,
+                workload_executable: worker_bin,
+                bundle_identifier: bundle_id,
+                signing_identity: "-")).unwrap()
+            expect(verify_macos_appsandbox_bundle(artifact.app_path, artifact.workload_path).is_ok()).to_equal(true)
+            step("Tamper signed workload binary and verify codesign rejects the modified image")
+            val orig = file_read_bytes(artifact.workload_path).unwrap()
+            var tampered = orig
+            tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0xFF.to_u8()
+            expect(file_write_bytes(artifact.workload_path, tampered)).to_equal(true)
+            expect(verify_macos_appsandbox_bundle(artifact.app_path, artifact.workload_path).is_err()).to_equal(true)
+            expect(dir_remove_all(artifact.staging_directory)).to_equal(true)
+
+        it "authenticates host and peer over local_ipc_v1 DarwinKernelObservedPeer":
+            if _skipped_non_macos():
+                return
+            step("Run compiled macos_sandbox_host local_ipc_v1 server/client peer check")
+            val host_bin = darwin_app_sandbox_find_host_v1()
+            expect(host_bin != "").to_equal(true)
+            val uid = _current_uid()
+            expect(uid != "").to_equal(true)
+            val ipc_dir = secure_temp_dir("/private/tmp", "sbipc-").unwrap()
+            val sock = ipc_dir + "/p.sock"
+            val key_hex = mac_worker_bytes_to_hex(_live_key())
+            val nonce_hex = mac_worker_bytes_to_hex(_live_nonce())
+            val srv_out = ipc_dir + "/srv.out"
+            val cli_out = ipc_dir + "/cli.out"
+            val script = "'" + host_bin + "' --ipc-serve '" + sock + "' '" + uid + "' > '" + srv_out + "' 2>&1 & " +
+                "spid=$!; i=0; while [ ! -S '" + sock + "' ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; " +
+                "'" + host_bin + "' --ipc-client '" + sock + "' '" + uid + "' '" + key_hex + "' '" + nonce_hex + "' " +
+                "'mac-live-pod' 1 1 'op-ipc' 'mac-boot-1' > '" + cli_out + "' 2>&1; " +
+                "crc=$?; wait $spid; src=$?; echo \"SRV_RC=$src CLI_RC=$crc\""
+            val (out_b, _err_b, rc) = process_run_bounded_bytes("/bin/sh", ["-c", script], 15000, 65536)
+            val summary = bytes_to_text_checked(out_b).unwrap_or("")
+            val srv_txt = bytes_to_text_checked(file_read_bytes(srv_out).unwrap_or([])).unwrap_or("")
+            val cli_txt = bytes_to_text_checked(file_read_bytes(cli_out).unwrap_or([])).unwrap_or("")
+            val _rm_ipc = dir_remove_all(ipc_dir)
+            expect(rc).to_equal(0)
+            expect(summary).to_contain("SRV_RC=0")
+            expect(summary).to_contain("CLI_RC=0")
+            expect(srv_txt).to_contain("IPC_PEER_CLASS=DarwinKernelObservedPeer")
+            expect(srv_txt).to_contain("IPC_PEER_UID=" + uid)
+            expect(srv_txt).to_contain("IPC_STATUS=OK")
+            expect(cli_txt).to_contain("IPC_CLIENT_PEER_CLASS=DarwinKernelObservedPeer")
+            expect(cli_txt).to_contain("IPC_CLIENT_STATUS=OK")
+
+    describe "REQ-NMC-003 live App Sandbox confinement, exit, timeout, and teardown":
+        it "denies host sentinel, permits workspace RW, observes exit 37, enforces timeout, and leaves zero residue":
+            if _skipped_non_macos():
+                return
+            step("Prepare private host sentinel, readonly dir, and writable workspace")
+            val worker_bin = darwin_app_sandbox_find_worker_v1()
+            val host_bin = darwin_app_sandbox_find_host_v1()
+            expect(worker_bin != "").to_equal(true)
+            expect(host_bin != "").to_equal(true)
+            val base = secure_temp_dir("/private/tmp", "sblive-").unwrap()
+            val outside_dir = base + "/outside"
+            val ro_dir = base + "/ro"
+            val rw_dir = base + "/rw"
+            expect(dir_create_all(outside_dir)).to_equal(true)
+            expect(dir_create_all(ro_dir)).to_equal(true)
+            expect(dir_create_all(rw_dir)).to_equal(true)
+            val sentinel = outside_dir + "/host-sentinel.txt"
+            expect(file_write_bytes(sentinel, text_to_utf8_bytes("host-secret-value"))).to_equal(true)
+            expect(file_write_bytes(ro_dir + "/ro.txt", text_to_utf8_bytes("readonly-data"))).to_equal(true)
+            expect(file_read_bytes(sentinel).is_some()).to_equal(true)
+
+            val before_containers = _appsandbox_container_count()
+
+            step("Execute signed App Sandbox workload checking sentinel denial, workspace RW, and exit 37")
+            var provider = MacOsNativeSandboxProviderV1.prepare(_live_identity("op-live-37"))
+            val res = provider.execute_signed_app_sandbox_v1(MacOsSignedSandboxExecRequestV1(
+                host_os: "macos",
+                execution_os: "macos",
+                isolation_class: "native-sandbox",
+                architecture: "arm64",
+                workload_program: worker_bin,
+                workload_args: ["--probe-sandbox", sentinel, rw_dir + "/out.txt", "--exit", "37"],
+                launcher_executable: worker_bin,
+                host_executable: host_bin,
+                workspace_dir: rw_dir,
+                readonly_dirs: [ro_dir],
+                writable_dirs: [rw_dir],
+                timeout_ms: 15000,
+                key: _live_key(),
+                nonce: _live_nonce()))
+            expect(res.status).to_equal(RUNTIME_STATUS_OK)
+            expect(res.exit_code).to_equal(37)
+            expect(res.stdout).to_contain("SANDBOX_ACTIVE=1")
+            expect(res.stdout).to_contain("SENTINEL_STATUS=DENIED")
+            expect(res.stdout).to_contain("WORKSPACE_STATUS=OK")
+            expect(provider.state_for().phase).to_equal(RUNTIME_PHASE_DESTROYED)
+            expect(provider.state_for().exit_code).to_equal(37)
+            val synced = file_read_bytes(rw_dir + "/out.txt")
+            expect(synced.is_some()).to_equal(true)
+            expect(bytes_to_text_checked(synced.unwrap()).unwrap_or("")).to_equal("sandbox-workspace-ok")
+            expect(file_read_bytes(sentinel).is_some()).to_equal(true)
+
+            step("Verify timeout kills sleeping workload and tears down container")
+            var timeout_provider = MacOsNativeSandboxProviderV1.prepare(_live_identity("op-live-to"))
+            val to_res = timeout_provider.execute_signed_app_sandbox_v1(MacOsSignedSandboxExecRequestV1(
+                host_os: "macos",
+                execution_os: "macos",
+                isolation_class: "native-sandbox",
+                architecture: "arm64",
+                workload_program: worker_bin,
+                workload_args: ["--sleep", "5000"],
+                launcher_executable: worker_bin,
+                host_executable: host_bin,
+                workspace_dir: rw_dir,
+                readonly_dirs: [ro_dir],
+                writable_dirs: [rw_dir],
+                timeout_ms: 700,
+                key: _live_key(),
+                nonce: _live_nonce()))
+            expect(to_res.status).to_equal(RUNTIME_STATUS_REJECTED)
+            expect(to_res.reason).to_equal("macos-native-workload-timeout")
+            expect(timeout_provider.state_for().phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
+            step("Verify sosix_app_sandbox_run_v1 confinement, exit 37, timeout, and fresh absence")
+            expect(sosix_app_sandbox_identity_v1()).to_equal("app-sandbox")
+            val sosix_out = base + "/sosix.out"
+            val sosix_err = base + "/sosix.err"
+            val s_res = sosix_app_sandbox_run_v1(SosixAppSandboxRequestV1(
+                scope: "live-nmc-003",
+                program: worker_bin,
+                args: ["--probe-sandbox", sentinel, rw_dir + "/sosix_wrote.txt", "--exit", "37"],
+                directory: rw_dir,
+                readonly_dirs: [ro_dir],
+                writable_dirs: [rw_dir],
+                stdout_path: sosix_out,
+                stderr_path: sosix_err,
+                wall: SosixContainMillisV1(15000)))
+            expect(s_res.reason).to_equal("")
+            expect(s_res.exit_code.value).to_equal(37)
+            expect(s_res.timed_out.value).to_equal(false)
+            val s_stdout = bytes_to_text_checked(file_read_bytes(sosix_out).unwrap_or([])).unwrap_or("")
+            expect(s_stdout).to_contain("SANDBOX_ACTIVE=1")
+            expect(s_stdout).to_contain("SENTINEL_STATUS=DENIED")
+            expect(s_stdout).to_contain("WORKSPACE_STATUS=OK")
+            expect(file_exists(rw_dir + "/sosix_wrote.txt")).to_equal(true)
+
+            val s_to = sosix_app_sandbox_run_v1(SosixAppSandboxRequestV1(
+                scope: "live-nmc-to",
+                program: worker_bin,
+                args: ["--sleep", "5000"],
+                directory: rw_dir,
+                readonly_dirs: [ro_dir],
+                writable_dirs: [rw_dir],
+                stdout_path: base + "/to.out",
+                stderr_path: base + "/to.err",
+                wall: SosixContainMillisV1(700)))
+            expect(s_to.timed_out.value).to_equal(true)
+            expect(s_to.reason).to_equal("app-sandbox-timeout")
+
+            expect(_appsandbox_container_count()).to_equal(before_containers)
+            expect(dir_remove_all(base)).to_equal(true)
+            expect(is_dir(base)).to_equal(false)
+
+    describe "REQ-NMC-005 runtime lifecycle contract and SDN capability receipt":
+        it "transitions RuntimeIdentityV1/RuntimeOperationV1 through receipts and round-trips SDN capability":
+            step("Verify receipt-driven lifecycle state transitions")
+            val id = _live_identity("op-contract")
+            var p = MacOsNativeSandboxProviderV1.prepare(id)
+            val _prov = p.provision_worker_v1(_live_key(), _live_nonce())
+            val c_f = mac_worker_encode_receipt_v1(id, _live_key(), _live_nonce(), 1,
+                MacWorkerReceiptV1(phase: "created", exit_code: -1, native_pid: 123,
+                    sandbox_active: true, payload: [])).unwrap()
+            val r_f = mac_worker_encode_receipt_v1(id, _live_key(), _live_nonce(), 2,
+                MacWorkerReceiptV1(phase: "running", exit_code: -1, native_pid: 123,
+                    sandbox_active: true, payload: [])).unwrap()
+            val e_f = mac_worker_encode_receipt_v1(id, _live_key(), _live_nonce(), 3,
+                MacWorkerReceiptV1(phase: "exited", exit_code: 0, native_pid: 123,
+                    sandbox_active: true, payload: [])).unwrap()
+            val d_f = mac_worker_encode_receipt_v1(id, _live_key(), _live_nonce(), 4,
+                MacWorkerReceiptV1(phase: "destroyed", exit_code: 0, native_pid: 123,
+                    sandbox_active: true, payload: [])).unwrap()
+            expect(p.apply_worker_receipt_v1(c_f, "native-123", false).state.phase).to_equal(RUNTIME_PHASE_CREATED)
+            expect(p.apply_worker_receipt_v1(r_f, "native-123", false).state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+            expect(p.apply_worker_receipt_v1(e_f, "native-123", false).state.phase).to_equal(RUNTIME_PHASE_EXITED)
+            expect(p.apply_worker_receipt_v1(d_f, "native-123", false).state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+
+            step("Round-trip macOS native-sandbox capability receipt through SDN codec")
+            val cap = ContainerHostCapabilityV1(
+                host_os: "macos", guest_os: "macos",
+                provider_id: "macos-native-sandbox-v1",
+                isolation_class: CONTAINER_ISOLATION_NATIVE_SANDBOX_V1,
+                client_privilege: CONTAINER_CLIENT_PRIVILEGE_USER_V1,
+                admin_setup: false, launch_capable: true,
+                reason: "signed-app-sandbox")
+            val encoded = format_container_host_capability_sdn_v1(cap).unwrap()
+            val parsed = parse_container_host_capability_sdn_v1(encoded).unwrap()
+            expect(parsed.host_os).to_equal("macos")
+            expect(parsed.guest_os).to_equal("macos")
+            expect(parsed.isolation_class).to_equal(CONTAINER_ISOLATION_NATIVE_SANDBOX_V1)
+            expect(parsed.launch_capable).to_equal(true)
+            expect(parsed.reason).to_equal("signed-app-sandbox")

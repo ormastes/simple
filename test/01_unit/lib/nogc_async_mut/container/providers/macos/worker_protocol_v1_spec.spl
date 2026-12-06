@@ -2,7 +2,8 @@
 use std.spec.{describe, it, expect}
 use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
 use std.nogc_async_mut.container.providers.macos.worker_protocol_v1.{
-    MacWorkerSessionV1, mac_worker_encode_request_v1,
+    MacWorkerSessionV1, MacWorkerReceiptV1,
+    mac_worker_encode_request_v1, mac_worker_encode_receipt_v1, receive_receipt_v1,
     MAC_WORKER_MAX_PAYLOAD_V1, MAC_WORKER_MAX_FRAME_V1}
 
 fn _mac_protocol_identity() -> RuntimeIdentityV1:
@@ -139,3 +140,40 @@ describe "Mac worker authenticated bounded ingress":
         expect(frame.len()).to_equal(MAC_WORKER_MAX_FRAME_V1)
         var session = _mac_protocol_session()
         expect(session.receive(frame).unwrap().payload).to_equal(payload)
+
+    it "encodes and authenticates worker receipts bound to identity, nonce and sequence":
+        val identity = _mac_protocol_identity()
+        val key = _mac_protocol_repeat(11, 32)
+        val nonce = _mac_protocol_repeat(1, 32)
+        val receipt = MacWorkerReceiptV1(
+            phase: "exited", exit_code: 37, native_pid: 4242,
+            sandbox_active: true, payload: [9, 10])
+        val frame = mac_worker_encode_receipt_v1(identity, key, nonce, 1, receipt).unwrap()
+        val stateless = receive_receipt_v1(identity, key, nonce, 1, frame).unwrap()
+        expect(stateless.phase).to_equal("exited")
+        expect(stateless.exit_code).to_equal(37)
+        expect(stateless.native_pid).to_equal(4242)
+        expect(stateless.sandbox_active).to_equal(true)
+        expect(stateless.payload).to_equal([9, 10])
+        var session = _mac_protocol_session()
+        val verified = session.receive_receipt_v1(frame).unwrap()
+        expect(verified.exit_code).to_equal(37)
+        expect(session.receive_receipt_v1(frame).is_err()).to_equal(true)
+
+    it "rejects tampered, cross-identity, and wrong-sequence worker receipts":
+        val identity = _mac_protocol_identity()
+        val key = _mac_protocol_repeat(11, 32)
+        val nonce = _mac_protocol_repeat(1, 32)
+        val receipt = MacWorkerReceiptV1(
+            phase: "created", exit_code: -1, native_pid: 5150,
+            sandbox_active: true, payload: [1, 2])
+        val frame = mac_worker_encode_receipt_v1(identity, key, nonce, 1, receipt).unwrap()
+        var other_id = _mac_protocol_identity()
+        other_id.pod_uid = "other-pod"
+        expect(receive_receipt_v1(other_id, key, nonce, 1, frame).is_err()).to_equal(true)
+        expect(receive_receipt_v1(identity, key, nonce, 2, frame).is_err()).to_equal(true)
+        var forged = frame
+        forged[frame.len() - 1] = forged[frame.len() - 1] ^ 1
+        var session = _mac_protocol_session()
+        expect(session.receive_receipt_v1(forged).is_err()).to_equal(true)
+        expect(session.receive_receipt_v1(frame).is_ok()).to_equal(true)
