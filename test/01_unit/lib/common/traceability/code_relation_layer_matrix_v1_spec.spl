@@ -1,0 +1,181 @@
+# @cover src/lib/common/traceability/code_relation_fact_v1.spl
+# @cover src/lib/common/traceability/layer_matrix_v1.spl
+"""
+# CodeRelationFactV1 and Sparse Layer Matrix v1
+
+Verifies source extraction of module relation facts (`use`, `import`, `impl`,
+`inherit`, `export`), canonical deduplication and sorting, sparse layer-to-layer
+adjacency matrix construction, upward-dependency violation detection, cross-layer
+cycle detection, and deterministic SDN serialization.
+"""
+
+use std.spec.*
+use std.common.traceability.code_relation_fact_v1.{
+    CodeRelationKind, CodeRelationFactV1,
+    code_relation_kind_name, code_relation_kind_parse,
+    code_relation_facts_from_source, code_relation_facts_normalize,
+    code_relation_facts_to_sdn
+}
+use std.common.traceability.layer_matrix_v1.{
+    LayerMatrixEntryV1, LayerViolationV1, LayerMatrixV1,
+    layer_matrix_build_v1, layer_matrix_entry_for, layer_matrix_to_sdn
+}
+
+describe "CodeRelationFactV1 source extraction":
+    it "extracts use, import, trait impl, inherit, and export while skipping comments and docstrings":
+        val src = "\"\"\"\nuse fake.in.docstring.{{Ignored}}\n\"\"\"\n# use fake.in.comment\nuse app.config.{{Settings, Loader as ConfigLoader}}\nimport domain.repo.*\nimport core.ids\nuse std.log.{{\n  info,\n  warn\n}}\nimpl core.fmt.Display for Settings:\n    fn fmt() -> text: \"ok\"\nclass SpecialRepo extends domain.BaseRepo:\n    id: text\nexport Settings, SpecialRepo\nexport core.ids.{{Id}}\n"
+        val facts = code_relation_facts_from_source("app.main", src)
+        expect(facts.len()).to_equal(11)
+
+        expect(facts[0].target_module).to_equal("app.config")
+        expect(facts[0].relation_kind).to_equal(CodeRelationKind.Use)
+        expect(facts[0].symbol).to_equal("Settings")
+        expect(facts[0].line).to_equal(5)
+
+        expect(facts[1].target_module).to_equal("app.config")
+        expect(facts[1].symbol).to_equal("Loader")
+        expect(facts[1].line).to_equal(5)
+
+        expect(facts[2].target_module).to_equal("domain.repo")
+        expect(facts[2].relation_kind).to_equal(CodeRelationKind.Import)
+        expect(facts[2].symbol).to_equal("*")
+        expect(facts[2].line).to_equal(6)
+
+        expect(facts[3].target_module).to_equal("core.ids")
+        expect(facts[3].relation_kind).to_equal(CodeRelationKind.Import)
+        expect(facts[3].symbol).to_equal("")
+        expect(facts[3].line).to_equal(7)
+
+        expect(facts[4].target_module).to_equal("std.log")
+        expect(facts[4].symbol).to_equal("info")
+        expect(facts[4].line).to_equal(8)
+        expect(facts[5].target_module).to_equal("std.log")
+        expect(facts[5].symbol).to_equal("warn")
+        expect(facts[5].line).to_equal(8)
+
+        expect(facts[6].target_module).to_equal("core.fmt")
+        expect(facts[6].relation_kind).to_equal(CodeRelationKind.Implement)
+        expect(facts[6].symbol).to_equal("Display")
+        expect(facts[6].line).to_equal(12)
+
+        expect(facts[7].target_module).to_equal("domain")
+        expect(facts[7].relation_kind).to_equal(CodeRelationKind.Inherit)
+        expect(facts[7].symbol).to_equal("BaseRepo")
+        expect(facts[7].line).to_equal(14)
+
+        expect(facts[8].target_module).to_equal("app.main")
+        expect(facts[8].relation_kind).to_equal(CodeRelationKind.Export)
+        expect(facts[8].symbol).to_equal("Settings")
+        expect(facts[9].symbol).to_equal("SpecialRepo")
+        expect(facts[10].target_module).to_equal("core.ids")
+        expect(facts[10].relation_kind).to_equal(CodeRelationKind.Export)
+        expect(facts[10].symbol).to_equal("Id")
+
+    it "parses and formats CodeRelationKind names":
+        expect(code_relation_kind_name(CodeRelationKind.Call)).to_equal("call")
+        expect(code_relation_kind_parse("implement").is_ok()).to_be(true)
+        expect(code_relation_kind_parse("unknown").is_err()).to_be(true)
+
+describe "CodeRelationFactV1 normalization and SDN export":
+    it "deduplicates repeated relations keeping earliest line and sorts deterministically":
+        val f1 = CodeRelationFactV1(source_module: "b.mod", target_module: "a.mod", relation_kind: CodeRelationKind.Use, symbol: "Z", line: 20)
+        val f2 = CodeRelationFactV1(source_module: "a.mod", target_module: "c.mod", relation_kind: CodeRelationKind.Import, symbol: "B", line: 12)
+        val f3 = CodeRelationFactV1(source_module: "a.mod", target_module: "c.mod", relation_kind: CodeRelationKind.Import, symbol: "B", line: 5)
+        val f4 = CodeRelationFactV1(source_module: "a.mod", target_module: "c.mod", relation_kind: CodeRelationKind.Import, symbol: "A", line: 9)
+
+        val norm_a = code_relation_facts_normalize([f1, f2, f3, f4])
+        val norm_b = code_relation_facts_normalize([f4, f3, f1, f2])
+
+        expect(norm_a.len()).to_equal(3)
+        expect(norm_a[0].source_module).to_equal("a.mod")
+        expect(norm_a[0].symbol).to_equal("A")
+        expect(norm_a[1].symbol).to_equal("B")
+        expect(norm_a[1].line).to_equal(5)
+        expect(norm_a[2].source_module).to_equal("b.mod")
+
+        val sdn_a = code_relation_facts_to_sdn([f1, f2, f3, f4])
+        val sdn_b = code_relation_facts_to_sdn([f4, f3, f1, f2])
+        expect(sdn_a).to_equal(sdn_b)
+        expect(sdn_a).to_contain("schema: \"simple.code-relation-facts/v1\"")
+        expect(sdn_a).to_contain("count: 3")
+        expect(sdn_a).to_contain("facts |source_module, target_module, relation_kind, symbol, line|")
+        expect(sdn_a).to_contain("\"a.mod\", \"c.mod\", \"import\", \"B\", 5")
+
+describe "Sparse LayerMatrixV1 construction and violation detection":
+    it "builds sparse entries and allows downward and same-layer edges without violations":
+        val layers = ["core", "domain", "app"]
+        val map: Dict<text, text> = {
+            "core": "core",
+            "domain": "domain",
+            "app": "app"
+        }
+        val facts = [
+            CodeRelationFactV1(source_module: "app.cli", target_module: "app.ui", relation_kind: CodeRelationKind.Use, symbol: "Panel", line: 2),
+            CodeRelationFactV1(source_module: "app.cli", target_module: "domain.order", relation_kind: CodeRelationKind.Use, symbol: "Order", line: 3),
+            CodeRelationFactV1(source_module: "app.cli", target_module: "domain.repo", relation_kind: CodeRelationKind.Call, symbol: "save", line: 10),
+            CodeRelationFactV1(source_module: "domain.order", target_module: "core.id", relation_kind: CodeRelationKind.Import, symbol: "Id", line: 1),
+            CodeRelationFactV1(source_module: "app.cli", target_module: "std.io", relation_kind: CodeRelationKind.Use, symbol: "print", line: 4)
+        ]
+
+        val matrix = layer_matrix_build_v1(facts, layers, map)
+        expect(matrix.violations.len()).to_equal(0)
+        expect(matrix.cycles.len()).to_equal(0)
+        # Only 3 non-zero layer pairs exist: domain->core, app->domain, app->app
+        expect(matrix.entries.len()).to_equal(3)
+
+        match layer_matrix_entry_for(matrix, "app", "domain"):
+            case Some(e):
+                expect(e.edge_count).to_equal(2)
+                expect(e.is_violation).to_be(false)
+            case nil:
+                fail("expected app -> domain entry")
+
+        match layer_matrix_entry_for(matrix, "app", "app"):
+            case Some(e):
+                expect(e.edge_count).to_equal(1)
+                expect(e.is_violation).to_be(false)
+            case nil:
+                fail("expected app -> app same-layer entry")
+
+        # Absent cells are omitted from sparse representation
+        expect(layer_matrix_entry_for(matrix, "core", "app")).to_be_nil()
+
+    it "detects upward-dependency violations and cross-layer cycles with deterministic SDN output":
+        val layers = ["core", "domain", "app"]
+        val map: Dict<text, text> = {
+            "core": "core",
+            "domain": "domain",
+            "app": "app"
+        }
+        val facts = [
+            CodeRelationFactV1(source_module: "app.web", target_module: "domain.svc", relation_kind: CodeRelationKind.Use, symbol: "Service", line: 4),
+            CodeRelationFactV1(source_module: "domain.svc", target_module: "core.util", relation_kind: CodeRelationKind.Use, symbol: "hash", line: 6),
+            CodeRelationFactV1(source_module: "core.util", target_module: "app.web", relation_kind: CodeRelationKind.Import, symbol: "Config", line: 9),
+            CodeRelationFactV1(source_module: "domain.repo", target_module: "app.web", relation_kind: CodeRelationKind.Use, symbol: "Handler", line: 11)
+        ]
+
+        val m1 = layer_matrix_build_v1(facts, layers, map)
+        val m2 = layer_matrix_build_v1([facts[3], facts[1], facts[0], facts[2]], layers, map)
+
+        expect(m1.violations.len()).to_equal(2)
+        expect(m1.violations[0].from_layer).to_equal("core")
+        expect(m1.violations[0].to_layer).to_equal("app")
+        expect(m1.violations[0].from_rank).to_equal(0)
+        expect(m1.violations[0].to_rank).to_equal(2)
+        expect(m1.violations[1].from_layer).to_equal("domain")
+        expect(m1.violations[1].to_layer).to_equal("app")
+
+        # Two cycles: app -> domain -> app, and app -> domain -> core -> app
+        expect(m1.cycles.len()).to_equal(2)
+        expect(m1.cycles[0]).to_equal(["app", "domain", "app"])
+        expect(m1.cycles[1]).to_equal(["app", "domain", "core", "app"])
+
+        val sdn1 = layer_matrix_to_sdn(m1)
+        val sdn2 = layer_matrix_to_sdn(m2)
+        expect(sdn1).to_equal(sdn2)
+        expect(sdn1).to_contain("schema: \"simple.layer-matrix/v1\"")
+        expect(sdn1).to_contain("violation_count: 2")
+        expect(sdn1).to_contain("cycle_count: 2")
+        expect(sdn1).to_contain("\"core\", \"app\", 0, 2, 1, true")
+        expect(sdn1).to_contain("\"app -> domain -> app\"")
+        expect(sdn1).to_contain("\"app -> domain -> core -> app\"")
