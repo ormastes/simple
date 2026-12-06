@@ -1,5 +1,7 @@
 # Game Platform Master Plan — TLDR
 
+> **2026-12-06 Carbon Update (`release/1.0.0`):** July 2026 P0 foundations (`byte_cursor.spl`, `png_encode.spl`, `wav_encode.spl`) have landed. Active execution is now the Carbon-reviewed `G0`–`G6` vertical-slice plan for **Coin Garden (2D)** and **Sky Steps (3D)**: see [simple_game_framework_proposal_2026-12-06.md](simple_game_framework_proposal_2026-12-06.md), [simple_game_framework_carbon_review_replan_2026-12-06.md](simple_game_framework_carbon_review_replan_2026-12-06.md), [simple_game_framework_carbon_architecture_v1.md](../../../05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md), and [simple_game_framework_carbon.md](../../agent_tasks/simple_game_framework_carbon.md).
+
 Six research lanes (opus/sonnet/haiku, fable-reviewed) → one phased plan.
 Full doc: `game_platform_master_plan.md` (per-lane docs linked there).
 
