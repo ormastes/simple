@@ -17,7 +17,7 @@ use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{collapse_margins_signe
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
 use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style, text_indent_round_px}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, box_device_dx_at, box_device_dx_total, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, cell_content_exact_record, cell_content_exact_at, box_device_top_add_milli, input_fractional_width_text_field, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, summary_marker_inline_milli_k1, textarea_value_device_lines_record}
@@ -95,6 +95,10 @@ var g_origin_frac_milli: i32 = 0
 var g_inline_enter_after_space: bool = false
 var g_inline_enter_at_line_start: bool = true
 var g_inline_enter_err_milli: i64 = 0
+var g_inline_enter_indent_px: i32 = 0
+var g_inline_enter_indent_err: i64 = 0
+var g_inline_enter_rtl_indent_px: i32 = 0
+var g_text_first_line_indent_pending: i32 = 0
 # Containing block of the abspos boxes laid out right now (CSS 2.2 10.1): the
 # node of the nearest box that establishes one (-1: the initial containing
 # block). layout_with_style saves, sets and restores it around each such box,
@@ -113,6 +117,7 @@ var g_abs_fixed_x: [i32] = []
 var g_abs_fixed_y: [i32] = []
 var g_inline_exit_after_space: bool = false
 var g_inline_exit_nowrap_collapsed: bool = false
+var g_inline_exit_broke_line: bool = false
 
 # The last left float placed: its index and
 # the milli-px its whole-px `g_float_x1` drops. A left float placed against
@@ -778,6 +783,11 @@ fn col_flex_basis_auto_min_milli(nodes: [HNode], styles: [Style], child_index: H
     val saved_enter_after = g_inline_enter_after_space
     val saved_enter_start = g_inline_enter_at_line_start
     val saved_enter_err = g_inline_enter_err_milli
+    val saved_enter_indent_px = g_inline_enter_indent_px
+    val saved_enter_indent_err = g_inline_enter_indent_err
+    val saved_enter_rtl_indent_px = g_inline_enter_rtl_indent_px
+    val saved_exit_broke = g_inline_exit_broke_line
+    val saved_first_indent = g_text_first_line_indent_pending
     g_origin_frac_milli = origin_frac
     val trial = layout_with_style(nodes, styles, child_index, c, x, y, w, viewport_w, viewport_h, [], [], [], [], [], [], [], style_with_height(st, 0))
     float_ctx_truncate(saved_float_n)
@@ -786,6 +796,11 @@ fn col_flex_basis_auto_min_milli(nodes: [HNode], styles: [Style], child_index: H
     g_inline_enter_after_space = saved_enter_after
     g_inline_enter_at_line_start = saved_enter_start
     g_inline_enter_err_milli = saved_enter_err
+    g_inline_enter_indent_px = saved_enter_indent_px
+    g_inline_enter_indent_err = saved_enter_indent_err
+    g_inline_enter_rtl_indent_px = saved_enter_rtl_indent_px
+    g_inline_exit_broke_line = saved_exit_broke
+    g_text_first_line_indent_pending = saved_first_indent
     val outer_is_box = nodes[c].has_widget_class or nodes[c].has_icon_image_class or st.border_box
     val basis_outer = if outer_is_box: st.flex_basis_px else: st.flex_basis_px + st.pad_t + st.pad_b + st.border_t + st.border_b
     val height_milli = item_height_outer_milli(nodes, styles, c, st)
@@ -966,6 +981,11 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 val saved_enter_after = g_inline_enter_after_space
                 val saved_enter_start = g_inline_enter_at_line_start
                 val saved_enter_err = g_inline_enter_err_milli
+                val saved_enter_indent_px = g_inline_enter_indent_px
+                val saved_enter_indent_err = g_inline_enter_indent_err
+                val saved_enter_rtl_indent_px = g_inline_enter_rtl_indent_px
+                val saved_exit_broke = g_inline_exit_broke_line
+                val saved_first_indent = g_text_first_line_indent_pending
                 val trial_k = layout_with_style(nodes, styles, child_index, c, 0, 0, k_child_w, viewport_w, viewport_h, [], [], [], [], [], [], [], rst)
                 float_ctx_truncate(saved_float_n)
                 g_float_max_y1 = saved_float_max
@@ -973,6 +993,11 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 g_inline_enter_after_space = saved_enter_after
                 g_inline_enter_at_line_start = saved_enter_start
                 g_inline_enter_err_milli = saved_enter_err
+                g_inline_enter_indent_px = saved_enter_indent_px
+                g_inline_enter_indent_err = saved_enter_indent_err
+                g_inline_enter_rtl_indent_px = saved_enter_rtl_indent_px
+                g_inline_exit_broke_line = saved_exit_broke
+                g_text_first_line_indent_pending = saved_first_indent
                 kbase = trial_k.height
                 if rst.max_height_px > 0:
                     val kmax = css_outer_height(nodes[c], rst, rst.max_height_px)
@@ -1204,6 +1229,15 @@ fn inline_line_end_text_edge_px(nodes: [HNode], styles: [Style], line_nodes: [i3
 # Shifts placed inline items on a closing line for `text-align: center | right`
 # (and logical `end` / RTL `start`). Widened sole `#text` runs already fill to
 # `line_iw`, giving `free_w <= 0` and zero double shift.
+# Effective line-end x passed to `align_inline_line_horizontal`: includes
+# the first-line `text-indent` except on a widened sole `#text` child (which
+# already fills `line_iw` and aligns at paint).
+fn _inline_line_align_x(is_first_line: bool, sole_widened_text: bool, inline_x: i32, indent_px: i32, rtl_indent_px: i32) -> i32:
+    if is_first_line and not sole_widened_text:
+        inline_x + indent_px + rtl_indent_px
+    else:
+        inline_x
+
 fn align_inline_line_horizontal(
     nodes: [HNode], styles: [Style],
     child_index: HtmlChildIndex, st: Style,
@@ -1645,6 +1679,11 @@ pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlCh
     abs_fixed_placed_reset()
     g_abs_cb_node = -1
     g_fixed_cb_node = -1
+    g_inline_enter_indent_px = 0
+    g_inline_enter_indent_err = 0
+    g_inline_enter_rtl_indent_px = 0
+    g_inline_exit_broke_line = false
+    g_text_first_line_indent_pending = 0
     g_lay_saw_marker = false
     g_lay_saw_button = false
     g_lay_saw_fixed_cb = false
@@ -4182,9 +4221,15 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     val enter_after_space = if st.display == "inline": g_inline_enter_after_space else: false
     val enter_at_line_start = if st.display == "inline": g_inline_enter_at_line_start else: true
     val enter_err_milli: i64 = if st.display == "inline": g_inline_enter_err_milli else: 0
+    val enter_indent_px = if st.display == "inline": g_inline_enter_indent_px else: 0
+    val enter_indent_err: i64 = if st.display == "inline": g_inline_enter_indent_err else: 0
+    val enter_rtl_indent_px = if st.display == "inline": g_inline_enter_rtl_indent_px else: 0
     g_inline_enter_after_space = false
     g_inline_enter_at_line_start = true
     g_inline_enter_err_milli = 0
+    g_inline_enter_indent_px = 0
+    g_inline_enter_indent_err = 0
+    g_inline_enter_rtl_indent_px = 0
     box_frac_w_take(nodes.len() as i32, i)
     lay_set_bx(i, x)
     lay_set_by(i, y)
@@ -4396,6 +4441,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # later line the whole line box. Consumed here, for this node only.
         val first_dx = g_text_first_line_dx_pending
         g_text_first_line_dx_pending = 0
+        val first_indent = g_text_first_line_indent_pending
+        g_text_first_line_indent_pending = 0
         val first_err = g_text_first_line_err_pending
         g_text_first_line_err_pending = INLINE_PEN_ERR_UNKNOWN
         val first_frac_w = if parent_frac_w == BOX_FRAC_W_UNSET or first_err == INLINE_PEN_ERR_UNKNOWN: 0 else: ((parent_frac_w as i64) + first_err) as i32
@@ -4419,7 +4466,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         elif st.white_space_nowrap:
             lay_set_wraps(i, [0; 1], [txt_len; 1])
         elif first_dx > 0:
-            val first_ranges = compute_style_wrap_ranges_exact(txt, node_w - first_dx, node_w, wrap_frac_w, first_frac_w, st, cpl)
+            val first_ranges = compute_style_wrap_ranges_exact(txt, node_w - first_dx - first_indent, node_w, wrap_frac_w, first_frac_w, st, cpl)
             lay_set_wraps(i, first_ranges.starts, first_ranges.ends)
         elif band_boxes.len() > 0:
             val band_ranges = compute_style_wrap_ranges_float_band(txt, node_w, band_boxes, st)
@@ -7281,6 +7328,20 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     var inline_baseline_nodes: [i32] = []
     var inline_baseline_margin_ts: [i32] = []
     var inline_baseline_margin_bs: [i32] = []
+    # Enclosing block's first-line text-indent (rounded CSS px and sub-px err),
+    # applied to atomic inline boxes starting on the first line. Plain `#text`
+    # runs already apply text-indent at paint, so only atomic boxes shift here.
+    val block_indent_exact: i64 = if st.display != "inline" and (st.text_indent_px != 0 or st.text_indent_milli != 0 or st.text_indent_pct_x1000 != 0):
+        (st.text_indent_px as i64) * 1000 + (st.text_indent_milli as i64) + (st.text_indent_pct_x1000 as i64) * (iw as i64) / 100
+    else:
+        0
+    val block_indent_px = if block_indent_exact != 0: text_indent_round_px(block_indent_exact) else: 0
+    val block_indent_err: i64 = block_indent_exact - (block_indent_px as i64) * 1000
+    var is_first_line = if st.display == "inline": (enter_at_line_start or enter_indent_px != 0 or enter_indent_err != 0 or enter_rtl_indent_px != 0) else: true
+    var line0_indent_px = if st.display == "inline": enter_indent_px elif st.direction_rtl: 0 else: block_indent_px
+    var line0_indent_err: i64 = if st.display == "inline": enter_indent_err elif st.direction_rtl: 0 else: block_indent_err
+    var line0_rtl_indent_px = if st.display == "inline": enter_rtl_indent_px elif st.direction_rtl: block_indent_px else: 0
+    var line_has_sole_widened_text = false
     # Exact one-line width of this box's content (`inline_line_exact_milli`),
     # taken once and only for a line with a letter- or word-spaced run; -2 =
     # not yet taken.
@@ -7574,9 +7635,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     lay_set_bw(c, 0)
                     lay_set_bh(c, br_content_h)
                     val h_aligned = align_inline_line_horizontal(
-                        nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                        nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                         [], []
                     )
+                    is_first_line = false
+                    line0_indent_px = 0
+                    line0_indent_err = 0
+                    line0_rtl_indent_px = 0
+                    line_has_sole_widened_text = false
                     val aligned = align_inline_line_baselines(
                         child_index, st, nodes, inline_baseline_nodes,
                         inline_baseline_margin_ts, inline_baseline_margin_bs,
@@ -7645,9 +7711,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         val wbr_next_w = first_word_advance_width(nodes[wbr_next], styles[wbr_next])
                         if wbr_next_w > 0 and inline_x + wbr_next_w > line_iw:
                             val wbr_h_aligned = align_inline_line_horizontal(
-                                nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                                nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                                 [], []
                             )
+                            is_first_line = false
+                            line0_indent_px = 0
+                            line0_indent_err = 0
+                            line0_rtl_indent_px = 0
+                            line_has_sole_widened_text = false
                             val wbr_aligned = align_inline_line_baselines(
                                 child_index, st, nodes, inline_baseline_nodes,
                                 inline_baseline_margin_ts, inline_baseline_margin_bs,
@@ -7917,8 +7988,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # float is left). Only for an EMPTY line.
                 if inline_x == inline_start_x and (inline_start_x > inline_base_x or line_iw < iw):
                     val line_need = inline_first_fit_w(nodes, styles, child_index, c, inline_margin_l + inline_w + inline_margin_r)
+                    val line_need_indent = if is_first_line and st.display != "inline": line0_indent_px + line0_rtl_indent_px else: 0
                     var line_drop_guard = float_ctx_count() + 1
-                    while line_drop_guard > 0 and line_need > line_iw - inline_start_x:
+                    while line_drop_guard > 0 and line_need + line_need_indent > line_iw - inline_start_x:
                         val line_drop_y = float_ctx_next_bottom_span(cy, cy + line_probe_h)
                         if line_drop_y <= cy:
                             line_drop_guard = 0
@@ -7986,7 +8058,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         )
                     else:
                         0
-                    val line_remainder = line_iw - inline_x - run_lead_space
+                    val line_rem_indent = if is_first_line and st.display != "inline": line0_indent_px + line0_rtl_indent_px else: 0
+                    val line_remainder = line_iw - inline_x - line_rem_indent - run_lead_space
                     val run_trimmed = nodes[run_node].text_trimmed
                     if (
                         not run_fits_exact and
@@ -7996,9 +8069,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     ):
                         if first_word_advance_width(nodes[run_node], rst) > line_remainder:
                             val broken_h = align_inline_line_horizontal(
-                                nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                                nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                                 [], []
                             )
+                            is_first_line = false
+                            line0_indent_px = 0
+                            line0_indent_err = 0
+                            line0_rtl_indent_px = 0
+                            line_has_sole_widened_text = false
                             val broken = align_inline_line_baselines(
                                 child_index, st, nodes, inline_baseline_nodes,
                                 inline_baseline_margin_ts, inline_baseline_margin_bs,
@@ -8127,6 +8205,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     val full_inline = line_iw - inline_x
                     if full_inline > inline_w:
                         inline_w = full_inline
+                        line_has_sole_widened_text = true
                 val inline_outer_w = (
                     inline_margin_l + inline_w + inline_margin_r
                 )
@@ -8142,15 +8221,21 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # An inline REPLACED box is atomic exactly like an inline-block:
                 # it cannot be split across lines, so it wraps whole when it no
                 # longer fits the remainder of the current line.
+                val line0_wrap_adj = if is_first_line and st.display != "inline": line0_indent_px + line0_rtl_indent_px else: 0
                 if (
                     (inline_block or inline_replaced or inline_atomic_span) and
                     inline_x > inline_start_x and
-                    inline_x + inline_outer_w > line_iw
+                    inline_x + line0_wrap_adj + inline_outer_w > line_iw
                 ):
                     val h_aligned = align_inline_line_horizontal(
-                        nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                        nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                         [], []
                     )
+                    is_first_line = false
+                    line0_indent_px = 0
+                    line0_indent_err = 0
+                    line0_rtl_indent_px = 0
+                    line_has_sole_widened_text = false
                     val aligned = align_inline_line_baselines(
                         child_index, st, nodes, inline_baseline_nodes,
                         inline_baseline_margin_ts, inline_baseline_margin_bs,
@@ -8189,9 +8274,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 elif cst.vertical_align == "sub" or cst.vertical_align == "super":
                     val baseline_shift = st.font_size / 4
                     inline_y = inline_y + if cst.vertical_align == "sub": baseline_shift else: 0 - baseline_shift
+                val atomic_box = nodes[c].tag != "#text" and (cst.display != "inline" or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea")
+                val atomic_indent_px = if atomic_box and is_first_line: line0_indent_px else: 0
+                val atomic_indent_err: i64 = if atomic_box and is_first_line: line0_indent_err else: 0
                 # A mid-line run that wraps owns the whole line box; line 0 is
                 # inset by `text_first_dx` (see above).
-                var inline_box_x = ix + inline_x + inline_margin_l
+                var inline_box_x = ix + inline_x + atomic_indent_px + inline_margin_l
                 var text_line_boxes: [i32] = []
                 if nodes[c].tag == "#text" and g_text_line_boxes_pending.len() > 0:
                     text_line_boxes = g_text_line_boxes_pending
@@ -8218,6 +8306,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         inline_box_x = ix + inline_start_x
                         inline_w = line_iw - inline_start_x
                         g_text_first_line_dx_pending = text_first_dx
+                        g_text_first_line_indent_pending = if is_first_line and st.display != "inline": line0_indent_px + line0_rtl_indent_px else: 0
                 # A run that opens a line while floats are beside it or below
                 # it, and does not fit that line: the run owns the whole line
                 # box of its block and wraps into per-line boxes, each bounded
@@ -8271,10 +8360,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     g_inline_enter_after_space = after_space
                     g_inline_enter_at_line_start = not line_has_inline_item
                     g_inline_enter_err_milli = if run_pen_err != INLINE_PEN_ERR_UNKNOWN: run_pen_err else: 0
+                    g_inline_enter_indent_px = if is_first_line: line0_indent_px else: 0
+                    g_inline_enter_indent_err = if is_first_line: line0_indent_err else: 0
+                    g_inline_enter_rtl_indent_px = if is_first_line: line0_rtl_indent_px else: 0
                 else:
                     g_inline_enter_after_space = false
                     g_inline_enter_at_line_start = true
                     g_inline_enter_err_milli = 0
+                    g_inline_enter_indent_px = 0
+                    g_inline_enter_indent_err = 0
+                    g_inline_enter_rtl_indent_px = 0
                 # An atomic inline box starts at its exact pen plus its own
                 # margin-left fraction, snapped to whole (device) px (Chrome
                 # 159: `margin-left:10.5px` paints from 11, an inline-block
@@ -8282,10 +8377,9 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # is its content's line-start error: a `width:80px;
                 # margin-left:99.25px` button pens its label from 99.25 + 8 +
                 # 14.953, not 99 + 8 + 14.953.
-                val atomic_box = nodes[c].tag != "#text" and (cst.display != "inline" or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea")
                 val atomic_known = atomic_box and run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st)
                 val atomic_ml_err: i64 = if atomic_known and inline_takes_margin: margin_l_err_milli(cst, iw) as i64 else: 0
-                val atomic_origin: i64 = if atomic_known: run_pen_err + atomic_ml_err else: 0
+                val atomic_origin: i64 = if atomic_known: run_pen_err + atomic_ml_err + atomic_indent_err else: 0
                 val atomic_k = layout_device_scale() as i64
                 val atomic_dx = inline_pen_err_carry_px(atomic_origin * atomic_k)
                 val atomic_resid = ((atomic_origin * atomic_k - (atomic_dx as i64) * 1000) / atomic_k) as i32
@@ -8310,9 +8404,17 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val child = layout_with_style(nodes, styles, child_index, c, inline_box_x, inline_y, child_inline_w, viewport_w, viewport_h, [], [], [], [], [], [], [], resolved_inline_style)
                 val child_exit_after_space = if cst.display == "inline": g_inline_exit_after_space else: false
                 val child_exit_nowrap_collapsed = if cst.display == "inline": g_inline_exit_nowrap_collapsed else: false
+                val child_exit_broke_line = if cst.display == "inline": g_inline_exit_broke_line else: false
                 g_inline_exit_after_space = false
                 g_inline_exit_nowrap_collapsed = false
+                g_inline_exit_broke_line = false
                 g_text_line_boxes_pending = []
+                if child_exit_broke_line:
+                    is_first_line = false
+                    line0_indent_px = 0
+                    line0_indent_err = 0
+                    line0_rtl_indent_px = 0
+                    line_has_sole_widened_text = false
                 if child_exit_nowrap_collapsed:
                     any_nowrap_collapsed = true
                 var post_collapse_bw = lay_bw_at(c)
@@ -8340,7 +8442,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # Only the LINE's alignment gates it: a box's own
                     # text-align (a `<button>` centres its label) says nothing
                     # about where the box starts.
-                    val box_pen_err: i64 = if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st): run_pen_err + atomic_ml_err else: 0
+                    val box_pen_err: i64 = if run_pen_err != INLINE_PEN_ERR_UNKNOWN and text_run_aligns_line_left(st): run_pen_err + atomic_ml_err + atomic_indent_err else: 0
                     val box_dx = inline_pen_err_carry_px(box_pen_err * (layout_device_scale() as i64))
                     box_device_dx_record(nodes.len() as i32, c, box_dx)
                     # An auto-width button's right edge is round(k x its exact
@@ -8429,6 +8531,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                     if adj_w > 0:
                                         lay_set_bw(c, adj_w)
                         g_text_first_line_dx_pending = 0
+                        g_text_first_line_indent_pending = 0
                         text_first_line_dx_record(nodes.len() as i32, c, run_first_dx)
                         val c_origin_adj: i32 = if nowrap_lead_collapsed: ((nowrap_lead_px as i64) * 1000 - nowrap_lead_milli) as i32 else: 0
                         text_pen_origin_record(nodes.len() as i32, c, run_pen_origin + c_origin_adj)
@@ -8500,6 +8603,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         inline_baseline_margin_ts = []
                         inline_baseline_margin_bs = []
                         prev_margin_b = 0
+                        is_first_line = false
+                        line0_indent_px = 0
+                        line0_indent_err = 0
+                        line0_rtl_indent_px = 0
+                        line_has_sole_widened_text = false
                         child_count = child_count + 1
                         c = run_next
                         continue
@@ -8603,7 +8711,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         # A button this loop moved by `atomic_dx` snaps its right
                         # edge from the moved box (`padding-left:99.5px` +
                         # `width:80px` paints 100..180, not 100..181).
-                        (if atomic_moves and nodes[c].tag == "button": inline_control_k1_snap_px(nodes[c], styles[c], inline_x + atomic_dx, item_err + atomic_ml_err - (atomic_dx as i64) * 1000, lay_bw_at(c), item_delta) else: inline_control_k1_snap_px(nodes[c], styles[c], inline_x, item_err, lay_bw_at(c), item_delta))
+                        (if atomic_moves and nodes[c].tag == "button": inline_control_k1_snap_px(nodes[c], styles[c], inline_x + atomic_indent_px + atomic_dx, item_err + atomic_ml_err + atomic_indent_err - (atomic_dx as i64) * 1000, lay_bw_at(c), item_delta) else: inline_control_k1_snap_px(nodes[c], styles[c], inline_x + atomic_indent_px, item_err + atomic_indent_err, lay_bw_at(c), item_delta))
                     else:
                         0
                     box_device_extra_w_record(nodes.len() as i32, c, k1_snap)
@@ -8673,7 +8781,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 continue
             if in_inline_run:
                 val end_run_h = align_inline_line_horizontal(
-                    nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                    nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                     [], []
                 )
                 val aligned = align_inline_line_baselines(
@@ -8701,6 +8809,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 line_has_inline_item = false
                 inline_baseline_margin_ts = []
                 inline_baseline_margin_bs = []
+            is_first_line = false
+            line0_indent_px = 0
+            line0_indent_err = 0
+            line0_rtl_indent_px = 0
+            line_has_sole_widened_text = false
             if child_count > 0:
                 cy = cy + st.gap_px
             val prev_margin_b_before_child = prev_margin_b
@@ -9086,7 +9199,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     if child_count > 0:
         if in_inline_run:
             val tail_h_aligned = align_inline_line_horizontal(
-                nodes, styles, child_index, st, line_nodes, line_iw, inline_x, line_end_hang, line_hang_from,
+                nodes, styles, child_index, st, line_nodes, line_iw, _inline_line_align_x(is_first_line, line_has_sole_widened_text, inline_x, line0_indent_px, line0_rtl_indent_px), line_end_hang, line_hang_from,
                 [], []
             )
             val aligned = align_inline_line_baselines(
@@ -9174,9 +9287,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             lay_set_bw(i, if shrunk_inline_w >= 0: shrunk_inline_w else: 0)
         g_inline_exit_nowrap_collapsed = any_nowrap_collapsed
         g_inline_exit_after_space = after_space
+        g_inline_exit_broke_line = not is_first_line
     else:
         g_inline_exit_nowrap_collapsed = false
         g_inline_exit_after_space = false
+        g_inline_exit_broke_line = false
     val placed = relative_layout_result(child_index, i, st, [], [], [], [], [], [], [], h)
     # A clamped height makes the bottom edge start + h exactly, so the residual
     # is the start fraction; an authored height adds its own sub-pixel part
