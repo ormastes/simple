@@ -1533,10 +1533,20 @@ separators or `..` and equal comparisons are rejected without publishing.
     k > 1, and 0 at k = 1. Blocks of 3-4 wrapped lines went from 18000 px
     to 0 px.
 
-  Measured, open: a table's height is whole px at k > 1, and it returns no
-  end residual. A 2-line 13.333px cell is 31 px (Chrome 30.5) and a
-  1-line cell is 15 px (Chrome 15.25), so content below a table is off by
-  that much. Before the line fix the 2-line cell was 30 px. The `Beta` run
+  Row and table heights keep their fraction at k > 1 (2026-12-06, fixed):
+  Chrome rows are LayoutUnit tall (a 2-line 13.333px cell row 30.5, a
+  1-line row 15.25; rows of 30.5 / 15.25 / 30.5 end at 76.25). The row takes
+  the largest `cell_content_exact_at(cell) - cell height` of its tallest
+  no-`height` cells, adds it to `table_resid` (milli px the true row top is
+  past the whole-px `table_y`, normalised to [-500, 500) by moving
+  `table_y`), and each row's cells are laid out with `g_origin_frac_milli =
+  table_resid` so their content starts at the true edge. The table returns
+  `end_frac_milli = table_resid` (valid only without an authored table
+  `height`), so the following block continues from 76.25, not 77. Probe
+  (2026-12-06, table_row_height_fraction_4x_chrome159_spec): bars after
+  three stacked tables were at 308 / 456 / 540 device px and are 305 / 451 /
+  536 (Chrome). Rows with an authored `height`, a row-span or `table_resid`
+  outside the cursor window keep whole px. The `Beta` run
   in the second auto column of the valign page is a horizontal glyph phase
   (512 px), which has been there since the base.
 - A child with a percent width (2026-12-06) does not fill its parent: it
