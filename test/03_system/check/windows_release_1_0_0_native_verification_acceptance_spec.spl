@@ -1,0 +1,212 @@
+# @cover scripts/bootstrap/build-phase3-phase4.shs 80%
+# @req: REQ-WIN-REL-100-001
+"""
+## Purpose and audience
+Purpose: Verify Windows release/1.0.0 native self-hosted full-CLI P3/P4 readiness
+and run live Windows-executable post-deploy checks when bound to a deployed native candidate.
+Audience: Release, bootstrap, and platform engineers qualifying release/1.0.0 on Windows.
+
+# Windows release/1.0.0 native verification acceptance
+
+Static contract checks run unconditionally to pin the Windows P3/P4 builder
+markers, the Unix-host vs Windows-executable native verification inventories,
+and fail-closed candidate validation.
+
+Live verification cases bind through environment variables:
+- `WINDOWS_REL_1_0_0_NATIVE_BINARY`: path to deployed native `simple.exe` candidate.
+- `WINDOWS_REL_1_0_0_RUNTIME_PATH` (optional): explicit runtime library directory/path.
+- `WINDOWS_REL_1_0_0_BACKEND` (optional): `native-build --backend` value (default `llvm`).
+- `WINDOWS_REL_1_0_0_TARGET` (optional): explicit `native-build --target` triple.
+- `WINDOWS_REL_1_0_0_TEMP_DIR` (optional): directory for temporary smoke `.exe` outputs (default `build`).
+
+When `WINDOWS_REL_1_0_0_NATIVE_BINARY` is unset, live cases report
+`pending("BLOCKED: ...")`. When set to a nonexistent path, validation fails closed.
+"""
+# @tag: system, bootstrap, windows, release, acceptance
+use std.io_runtime.{process_run, env_get, file_exists, file_read, file_delete, dir_create_all}
+use std.spec.*
+
+fn unix_host_native_specs() -> [text]:
+    [
+        "test/03_system/feature/usage/multicore_green_channel_struct_send_native_blocker_spec.spl",
+        "test/03_system/feature/usage/multicore_green_channel_struct_send_native_regression_spec.spl",
+        "test/03_system/feature/usage/multicore_green_handle_array_join_native_blocker_spec.spl",
+        "test/03_system/feature/usage/multicore_green_helper_handles_return_native_blocker_spec.spl",
+        "test/03_system/feature/usage/multicore_green_post_join_array_return_native_blocker_spec.spl",
+        "test/03_system/feature/usage/multicore_green_resumable_stepper_native_blocker_spec.spl",
+        "test/03_system/feature/usage/multicore_green_resumable_stepper_native_regression_spec.spl",
+        "test/03_system/feature/usage/multicore_green_worker_callback_registry_native_blocker_spec.spl",
+        "test/03_system/feature/usage/native_channel_any_equality_regression_spec.spl",
+        "test/03_system/feature/usage/native_function_value_array_literal_regression_spec.spl",
+        "test/03_system/feature/usage/native_function_value_helper_return_regression_spec.spl",
+        "test/03_system/feature/usage/native_function_value_loop_return_blocker_spec.spl",
+        "test/03_system/feature/usage/native_function_value_loop_return_regression_spec.spl",
+        "test/03_system/feature/usage/native_function_value_param_array_regression_spec.spl",
+        "test/03_system/feature/usage/native_helper_print_return_blocker_spec.spl",
+        "test/03_system/feature/usage/native_struct_array_runtime_blocker_spec.spl",
+        "test/03_system/feature/usage/thread_spawn_native_zero_join_blocker_spec.spl"
+    ]
+
+fn windows_native_specs() -> [text]:
+    [
+        "test/03_system/feature/usage/pool_state_i64_native_spec.spl"
+    ]
+
+fn validate_candidate_binary(candidate: text) -> text:
+    if candidate == "":
+        return "BLOCKED: WINDOWS_REL_1_0_0_NATIVE_BINARY is unset"
+    if not file_exists(candidate):
+        return "INVALID: candidate binary does not exist: " + candidate
+    ""
+
+fn require_live_candidate() -> (text, text):
+    val candidate = env_get("WINDOWS_REL_1_0_0_NATIVE_BINARY")
+    val check_msg = validate_candidate_binary(candidate)
+    if check_msg != "":
+        return ("", check_msg)
+    (candidate, "")
+
+fn check_candidate_or_gate() -> text:
+    val (candidate, gate_msg) = require_live_candidate()
+    if gate_msg != "":
+        if gate_msg.starts_with("BLOCKED:"):
+            pending(gate_msg)
+            return ""
+        fail(gate_msg)
+        return ""
+    candidate
+
+fn native_build_and_run_smoke(candidate: text, source_path: text, temp_exe: text, expected_stdout: text):
+    if file_exists(temp_exe):
+        file_delete(temp_exe)
+    var backend = env_get("WINDOWS_REL_1_0_0_BACKEND")
+    if backend == "":
+        backend = "llvm"
+    val rt_path = env_get("WINDOWS_REL_1_0_0_RUNTIME_PATH")
+    val target_triple = env_get("WINDOWS_REL_1_0_0_TARGET")
+    var build_args: [text] = [
+        "native-build",
+        "--backend", backend,
+        "--runtime-bundle", "core-c-bootstrap",
+        "--mode", "one-binary",
+        "--threads", "1"
+    ]
+    if target_triple != "":
+        build_args.push("--target")
+        build_args.push(target_triple)
+    if rt_path != "":
+        build_args.push("--runtime-path")
+        build_args.push(rt_path)
+    build_args.push(source_path)
+    build_args.push("-o")
+    build_args.push(temp_exe)
+
+    val (bout, berr, bcode) = process_run(candidate, build_args)
+    if bcode != 0:
+        if file_exists(temp_exe):
+            file_delete(temp_exe)
+        fail("native-build failed for " + source_path + " (exit " + bcode.to_text() + "): stdout=" + bout + " stderr=" + berr)
+        return
+    expect(file_exists(temp_exe)).to_equal(true)
+    val (hout, herr, hcode) = process_run(temp_exe, [])
+    file_delete(temp_exe)
+    if hcode != 0:
+        fail("smoke binary failed for " + source_path + " (exit " + hcode.to_text() + "): stdout=" + hout + " stderr=" + herr)
+        return
+    expect(hout).to_contain(expected_stdout)
+
+describe "Windows release/1.0.0 native verification acceptance":
+    it "pins Windows P3/P4 build-phase3-phase4 contract markers":
+        step("Read scripts/bootstrap/build-phase3-phase4.shs")
+        val script_path = "scripts/bootstrap/build-phase3-phase4.shs"
+        expect(file_exists(script_path)).to_equal(true)
+        val content = file_read(script_path)
+        step("Verify Windows and P3/P4 stage-5 markers are present")
+        expect(content).to_contain("windows")
+        expect(content).to_contain("p4a_then_p4b")
+        expect(content).to_contain("phase3-a")
+        expect(content).to_contain("phase3-b")
+        expect(content).to_contain("simple_test_runner")
+        expect(content).to_contain("simple_build_runner")
+        expect(content).to_contain("simple_mcp_server")
+        expect(content).to_contain("simple_lsp_mcp_server")
+
+    it "pins Unix-host and Windows-executable native spec/smoke/MCP inventories":
+        step("Inspect all 17 Unix-host native specs and Windows-executable smoke/spec/MCP targets")
+        val unix_specs = unix_host_native_specs()
+        val win_specs = windows_native_specs()
+        expect(unix_specs.len()).to_equal(17)
+        expect(win_specs.len()).to_equal(1)
+        var missing: [text] = []
+        for sp in unix_specs:
+            if not file_exists(sp):
+                missing.push(sp)
+        for sp in win_specs:
+            if not file_exists(sp):
+                missing.push(sp)
+        if not file_exists("test/04_smoke/bootstrap_hello_world.spl"):
+            missing.push("test/04_smoke/bootstrap_hello_world.spl")
+        if not file_exists("test/04_smoke/windows_native_hello.spl"):
+            missing.push("test/04_smoke/windows_native_hello.spl")
+        if not file_exists("test/02_integration/app/mcp_stdio_integration_spec.spl"):
+            missing.push("test/02_integration/app/mcp_stdio_integration_spec.spl")
+        expect(missing.len()).to_equal(0)
+
+    it "fails closed when candidate path is empty or missing":
+        step("Validate empty candidate returns BLOCKED")
+        expect(validate_candidate_binary("")).to_start_with("BLOCKED:")
+        step("Validate nonexistent candidate returns INVALID")
+        expect(validate_candidate_binary("build/nonexistent/simple.exe")).to_start_with("INVALID:")
+
+    it "verifies candidate --version and native-build/run of Windows smoke fixtures":
+        step("Resolve deployed Windows native candidate from WINDOWS_REL_1_0_0_NATIVE_BINARY")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        step("Run candidate --version")
+        val (ver_out, ver_err, ver_code) = process_run(candidate, ["--version"])
+        expect(ver_code).to_equal(0)
+        expect(ver_out.len()).to_be_greater_than(0)
+        expect(ver_err).to_equal("")
+        step("Prepare temp output directory and run native-build smoke fixtures")
+        var temp_dir = env_get("WINDOWS_REL_1_0_0_TEMP_DIR")
+        if temp_dir == "":
+            temp_dir = "build"
+        dir_create_all(temp_dir)
+        native_build_and_run_smoke(candidate, "test/04_smoke/bootstrap_hello_world.spl", temp_dir + "/tmp_win_rel100_hello.exe", "hello")
+        native_build_and_run_smoke(candidate, "test/04_smoke/windows_native_hello.spl", temp_dir + "/tmp_win_rel100_win_hello.exe", "windows native hello")
+
+    it "passes compiler, stdlib, and MCP package type checks on deployed candidate":
+        step("Resolve deployed Windows native candidate")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        step("Run <candidate> check on src/compiler, src/lib, src/app/mcp, src/app/simple_lsp_mcp")
+        val targets = ["src/compiler", "src/lib", "src/app/mcp", "src/app/simple_lsp_mcp"]
+        var check_failures: [text] = []
+        for target in targets:
+            val (out, err, code) = process_run(candidate, ["check", target])
+            if code != 0:
+                check_failures.push(target + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        if check_failures.len() > 0:
+            fail(check_failures.join("\n"))
+        expect(check_failures.len()).to_equal(0)
+
+    it "passes Windows-executable native spec and MCP stdio integration spec":
+        step("Resolve deployed Windows native candidate")
+        val candidate = check_candidate_or_gate()
+        if candidate == "":
+            return
+        step("Execute Windows-executable native specs")
+        var failures: [text] = []
+        for sp in windows_native_specs():
+            val (out, err, code) = process_run(candidate, ["test", sp])
+            if code != 0:
+                failures.push(sp + " exited " + code.to_text() + ": stdout=" + out + " stderr=" + err)
+        step("Execute mcp_stdio_integration_spec.spl --mode=interpreter")
+        val (mout, merr, mcode) = process_run(candidate, ["test", "test/02_integration/app/mcp_stdio_integration_spec.spl", "--mode=interpreter"])
+        if mcode != 0:
+            failures.push("mcp_stdio_integration_spec exited " + mcode.to_text() + ": stdout=" + mout + " stderr=" + merr)
+        if failures.len() > 0:
+            fail(failures.join("\n"))
+        expect(failures.len()).to_equal(0)
