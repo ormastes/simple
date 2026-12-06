@@ -533,3 +533,16 @@ fn extern_rt_variant_test_declaration_keeps_wrapped_releases() {
     assert_eq!(releases(&source, "probe_some"), (1, 1, 1));
     assert_eq!(releases(&source, "probe_ok"), (1, 1, 1));
 }
+
+/// An `extern fn` declaration next to a same-named BODY does not make the
+/// body the runtime: codegen still binds the body (`has_defined_local_function`),
+/// so the module frees no wrapped value (review of todo 898 c).
+#[test]
+fn extern_declaration_beside_a_body_still_disables_wrapped_releases() {
+    let source = format!(
+        "{USER_RT_PREFIX}\nextern fn rt_is_some(value: i64) -> bool\n\nfn rt_is_some(o: [Memo]?) -> bool:\n    KEEP = o\n    true\n"
+    );
+    for probe in ["probe_some", "probe_ok", "probe_struct"] {
+        assert_eq!(releases(&source, probe), (0, 0, 0), "{probe}");
+    }
+}

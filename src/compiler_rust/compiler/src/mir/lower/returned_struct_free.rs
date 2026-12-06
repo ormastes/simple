@@ -1860,13 +1860,15 @@ const VARIANT_TESTS: &[&str] = &["rt_enum_check_variant", "rt_is_some", "rt_is_n
 /// the box only, so such a module frees no wrapped value. Binding the runtime
 /// first instead would break the modules that ARE the implementation
 /// (`src/runtime/simple_core/core_values.spl`,
-/// `src/os/kernel/arch/arm32/runtime_value_shims.spl`). An `extern fn`
-/// declaration is the runtime symbol itself and changes nothing. Todo 898 (c).
-pub(crate) fn defines_variant_test_body(functions: &[HirFunction], is_extern: &dyn Fn(&str) -> bool) -> bool {
+/// `src/os/kernel/arch/arm32/runtime_value_shims.spl`). Decided from the
+/// functions themselves: an `extern fn` declaration is never a `HirFunction`
+/// (it stays the runtime symbol), while a body is one even when an `extern fn`
+/// of the same name sits beside it, and codegen binds that body. Todo 898 (c).
+pub(crate) fn defines_variant_test_body(functions: &[HirFunction]) -> bool {
     functions.iter().any(|f| {
         VARIANT_TESTS
             .iter()
-            .any(|t| (f.name == *t || f.name.ends_with(&format!("__{t}"))) && !is_extern(&f.name))
+            .any(|t| f.name == *t || f.name.ends_with(&format!("__{t}")))
     })
 }
 

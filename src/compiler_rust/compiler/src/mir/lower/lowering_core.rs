@@ -3324,9 +3324,7 @@ impl<'a> MirLowerer<'a> {
         // A module defining a body for `rt_is_some` / `rt_is_none` /
         // `rt_enum_check_variant` hijacks the variant tests the wrapped lanes
         // trust (todo 898 c): it frees no wrapped value.
-        let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions, &|name| {
-            self.extern_fn_name_set.contains(name)
-        });
+        let variant_tests_shadowed = super::returned_struct_free::defines_variant_test_body(&hir.functions);
         (self.fresh_struct_returns, self.fresh_array_returns, self.fresh_wrapped_returns, self.fresh_wrapped_array_returns, self.entry_copy_params, self.literal_lend_params) = if hir.aop_advices.is_empty() && self.struct_releases {
             let this = &self;
             // Same exclusions as the S2 summary, plus co-compiled same-name
