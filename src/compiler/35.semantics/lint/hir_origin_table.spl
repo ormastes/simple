@@ -50,6 +50,8 @@ pub struct HirOriginTable:
     # Expression ids in fill order (source order within a function).
     order: [i64]
     permits: [BoundaryPermit]
+    # Function name -> return origin ("extern_return") for cross-module SIF summary.
+    fn_ret_by_name: Dict<text, text>
 
 @allow(primitive_api)
 pub fn hir_decl_expr_id(symbol_id: i64) -> i64:
@@ -62,9 +64,14 @@ pub fn hir_origin_table_facts(table: HirOriginTable) -> [ValueSemanticOrigin]:
             out.push(f)
     out
 
+pub fn hir_origin_table_fn_returns(table: HirOriginTable) -> Dict<text, text>:
+    table.fn_ret_by_name
+
 struct _HotFill:
     hir: HirModule
+    source: text
     externs: Dict<i64, bool>
+    local_fns: Dict<i64, bool>
     # symbol id -> resolved root origin, for copy-chain resolution
     sym_root: Dict<i64, text>
     by_expr: Dict<i64, ValueSemanticOrigin>
@@ -74,6 +81,8 @@ struct _HotFill:
     # function symbol id -> root origin of its returned value, only when that
     # origin is foreign (`extern_return`). Multi-hop summary, see hir_origin_table_for_module.
     fn_ret: Dict<i64, text>
+    # imported function name -> return origin ("extern_return" or "param:<k>")
+    imported_ret: Dict<text, text>
 
 fn _hot_name(hir: HirModule, id: i64) -> text:
     if val s = hir.symbols.symbols.get(id):
@@ -95,8 +104,70 @@ fn _hot_callee_symbol(callee: HirExpr) -> i64:
         case _:
             -1
 
+fn _hot_callee_name(hir: HirModule, source: text, callee: HirExpr) -> text:
+    match callee.kind:
+        case HirExprKind.NamedVar(_, name):
+            name
+        case HirExprKind.Var(symbol):
+            if val s = hir.symbols.symbols.get(symbol.id):
+                return s.name
+            ""
+        case HirExprKind.Field(_, field, _):
+            field
+        case HirExprKind.Error:
+            if source != "" and callee.span.start >= 0 and callee.span.end > callee.span.start and callee.span.end <= source.byte_len():
+                return source.substring(callee.span.start, callee.span.end).trim()
+            ""
+        case _:
+            ""
+
 fn _hot_var_symbol(e: HirExpr) -> i64:
     _hot_callee_symbol(e)
+
+fn _hot_imported_call_root_for_name(st: _HotFill, name: text, args: [HirCallArg]) -> text:
+    if name == "":
+        return ""
+    if val ret = st.imported_ret.get(name):
+        if ret == "extern_return":
+            return "extern_return"
+        if ret.starts_with("param:"):
+            val k = ret.substring(6, ret.byte_len()).to_int() ?? -1
+            if k >= 0 and k < args.len():
+                if _hot_value_foreign(st, args[k].value):
+                    return "extern_return"
+    ""
+
+fn _hot_imported_call_root(st: _HotFill, callee: HirExpr, args: [HirCallArg]) -> text:
+    _hot_imported_call_root_for_name(st, _hot_callee_name(st.hir, st.source, callee), args)
+
+fn _hot_resolved_call_root(st: _HotFill, sym: i64, name: text, args: [HirCallArg]) -> text:
+    if sym >= 0:
+        if st.externs.contains_key(sym):
+            return "extern_return"
+        if val r = st.fn_ret.get(sym):
+            return r
+        if st.local_fns.contains_key(sym):
+            return ""
+    _hot_imported_call_root_for_name(st, name, args)
+
+fn _hot_call_root(st: _HotFill, e: HirExpr) -> text:
+    match e.kind:
+        case HirExprKind.Call(callee, args, _):
+            val sym = _hot_callee_symbol(callee)
+            val name = _hot_callee_name(st.hir, st.source, callee)
+            _hot_resolved_call_root(st, sym, name, args)
+        case HirExprKind.MethodCall(_, method, args, resolution):
+            var sym = -1
+            if val rs = resolution.get_symbol_id():
+                sym = rs.id
+            _hot_resolved_call_root(st, sym, method, args)
+        case HirExprKind.StaticCall(_, method, args, resolution):
+            var sym = -1
+            if val rs = resolution.get_symbol_id():
+                sym = rs.id
+            _hot_resolved_call_root(st, sym, method, args)
+        case _:
+            ""
 
 fn _hot_numeric_lit(e: HirExpr) -> bool:
     match e.kind:
@@ -152,12 +223,13 @@ fn _hot_push(st: _HotFill, f: ValueSemanticOrigin) -> _HotFill:
     by_expr[f.expr_id] = f
     var sym_root = st.sym_root
     sym_root[f.symbol_id] = f.root_origin
-    _HotFill(hir: st.hir, externs: st.externs, sym_root: sym_root, by_expr: by_expr, order: order, tuple_tmp: st.tuple_tmp, fn_ret: st.fn_ret)
+    _HotFill(hir: st.hir, source: st.source, externs: st.externs, local_fns: st.local_fns, sym_root: sym_root, by_expr: by_expr, order: order, tuple_tmp: st.tuple_tmp, fn_ret: st.fn_ret, imported_ret: st.imported_ret)
 
 fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64, init: HirExpr) -> _HotFill:
     val name = _hot_name(st.hir, symbol)
     var origin = _hot_origin(st, init)
     var row_line = line
+    var tuple_root = ""
     # `val (x, y) = rhs` lowers to a hidden `__tuple_destr*` temp bound to rhs,
     # then `x = temp[0]`, ...: the temp gets no row, its names inherit its origin.
     match init.kind:
@@ -165,26 +237,29 @@ fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64,
             if val t = st.tuple_tmp.get(_hot_var_symbol(base)):
                 origin = t.origin
                 row_line = t.line_num
+                tuple_root = t.root_origin
         case HirExprKind.Index(base, _):
             if val t = st.tuple_tmp.get(_hot_var_symbol(base)):
                 origin = t.origin
                 row_line = t.line_num
+                tuple_root = t.root_origin
         case _:
             ()
-    var root = origin
+    var root = if tuple_root != "": tuple_root else: origin
     if origin == "copy":
         val src = _hot_var_symbol(init)
         if val r = st.sym_root.get(src):
             root = r
     if origin == "call":
         # Typed-HIR summary: a call to a function whose returned value is foreign
-        # keeps the foreign root through any number of wrapper hops.
-        match init.kind:
-            case HirExprKind.Call(callee, _, _):
-                if val r = st.fn_ret.get(_hot_callee_symbol(callee)):
-                    root = r
-            case _:
-                ()
+        # keeps the foreign root through any number of wrapper hops (local or imported).
+        val r = _hot_call_root(st, init)
+        if r != "":
+            root = r
+    if origin == "expr":
+        val r = _hot_foreign_root(st, init)
+        if r != "":
+            root = r
     var expr_id = init.span.start
     if st.by_expr.contains_key(expr_id):
         expr_id = hir_decl_expr_id(symbol)
@@ -192,7 +267,7 @@ fn _hot_let(st: _HotFill, fn_name: text, boundary: bool, line: i64, symbol: i64,
     if name.starts_with("__tuple_destr"):
         var tuple_tmp = st.tuple_tmp
         tuple_tmp[symbol] = row
-        return _HotFill(hir: st.hir, externs: st.externs, sym_root: st.sym_root, by_expr: st.by_expr, order: st.order, tuple_tmp: tuple_tmp, fn_ret: st.fn_ret)
+        return _HotFill(hir: st.hir, source: st.source, externs: st.externs, local_fns: st.local_fns, sym_root: st.sym_root, by_expr: st.by_expr, order: st.order, tuple_tmp: tuple_tmp, fn_ret: st.fn_ret, imported_ret: st.imported_ret)
     _hot_push(st, row)
 
 fn _hot_block(st0: _HotFill, fn_name: text, boundary: bool, block: HirBlock) -> _HotFill:
@@ -242,12 +317,21 @@ fn _hot_expr(st0: _HotFill, fn_name: text, boundary: bool, e: HirExpr) -> _HotFi
 # Root origin of an expression when it is foreign, else "".
 fn _hot_foreign_root(st: _HotFill, e: HirExpr) -> text:
     match e.kind:
-        case HirExprKind.Call(callee, _, _):
-            val sym = _hot_callee_symbol(callee)
-            if st.externs.contains_key(sym):
+        case HirExprKind.Call(_, _, _):
+            _hot_call_root(st, e)
+        case HirExprKind.MethodCall(_, _, _, _):
+            _hot_call_root(st, e)
+        case HirExprKind.StaticCall(_, _, _, _):
+            _hot_call_root(st, e)
+        case HirExprKind.Field(base, _, resolved):
+            if val rs = resolved:
+                if val r = st.fn_ret.get(rs.id):
+                    return r
+                if val r = st.sym_root.get(rs.id):
+                    if r == "extern_return":
+                        return r
+            if _hot_value_foreign(st, base):
                 return "extern_return"
-            if val r = st.fn_ret.get(sym):
-                return r
             ""
         case HirExprKind.NamedVar(_, _):
             if val r = st.sym_root.get(_hot_var_symbol(e)):
@@ -370,14 +454,18 @@ fn _hot_returns_foreign(st: _HotFill, f: HirFunction) -> bool:
         return true
     _hot_returns_in_block(st, f.body)
 
-# Fill the origin side table for one lowered file (semantics phase).
-pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
+# Fill the origin side table for one lowered file (semantics phase),
+# seeded with imported function return summaries (`fn_name -> return_origin`).
+pub fn hir_origin_table_for_module_with_imports(hir: HirModule, source: text, imported_ret: Dict<text, text>) -> HirOriginTable:
     var externs: Dict<i64, bool> = {}
+    var local_fns: Dict<i64, bool> = {}
     var fns: [HirFunction] = []
     for f in hir.functions.values():
         fns.push(f)
         if f.is_extern:
             externs[f.symbol.id] = true
+        else:
+            local_fns[f.symbol.id] = true
     # Source order, so copy chains resolve against earlier bindings.
     var i = 1
     while i < fns.len():
@@ -392,12 +480,13 @@ pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
     # functions stops growing (at most one new function per round, so fns.len()+1 rounds;
     # monotone, hence cycle-safe).
     var fn_ret: Dict<i64, text> = {}
+    var fn_ret_by_name: Dict<text, text> = {}
     var round = 0
-    var st = _HotFill(hir: hir, externs: externs, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret)
+    var st = _HotFill(hir: hir, source: source, externs: externs, local_fns: local_fns, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret, imported_ret: imported_ret)
     var permits: [BoundaryPermit] = []
     while round <= fns.len():
         round = round + 1
-        st = _HotFill(hir: hir, externs: externs, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret)
+        st = _HotFill(hir: hir, source: source, externs: externs, local_fns: local_fns, sym_root: {}, by_expr: {}, order: [], tuple_tmp: {}, fn_ret: fn_ret, imported_ret: imported_ret)
         permits = []
         val before = fn_ret.len()
         for f in fns:
@@ -414,6 +503,11 @@ pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
             st = _hot_block(st, f.name, boundary, f.body)
             if not boundary and _hot_returns_foreign(st, f):
                 fn_ret[f.symbol.id] = "extern_return"
+                fn_ret_by_name[f.name] = "extern_return"
         if fn_ret.len() == before:
             break
-    HirOriginTable(by_expr: st.by_expr, order: st.order, permits: permits)
+    HirOriginTable(by_expr: st.by_expr, order: st.order, permits: permits, fn_ret_by_name: fn_ret_by_name)
+
+# Fill the origin side table for one lowered file (semantics phase).
+pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
+    hir_origin_table_for_module_with_imports(hir, "", {})
