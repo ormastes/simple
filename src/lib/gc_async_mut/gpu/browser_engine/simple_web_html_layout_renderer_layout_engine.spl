@@ -23,7 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_f
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{line_h_frac_milli, inline_element_union_text_line_h, text_line_frac_record, text_line_steps_table, text_line_steps_restore}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_line_start_err_reset, box_line_start_err_record, box_line_start_err_at, box_right_edge_err_record, box_right_edge_err_at, absolute_child_x_frac_milli, absolute_child_y_frac_milli, style_establishes_abs_containing_block, style_establishes_fixed_containing_block, style_with_resolved_percent_insets, absolute_margin_l, absolute_margin_r, absolute_margin_b, absolute_auto_inset_shift, absolute_containing_block_rtl, box_device_top_inherited_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{grid_fr_track_floor, grid_fr_track_factor, button_device_extra_w, button_has_inline_follower, box_device_extra_w_at, inline_button_k1_snap_px, inline_control_k1_snap_px, auto_width_min_max_unclamped, GridTrackLayout, grid_track_layout, grid_px_track_exact_milli}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_auto_content_w, input_button_label_text, input_button_label_exact_milli, input_button_label_spaced_exact_milli, inline_subtree_edge_space_advance, inline_subtree_has_spacing, inline_line_exact_milli, inline_box_exact_milli_with_edges}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_button_label_width_milli_px, inline_control_device_delta_milli, css_flex_row_shrink_frozen, css_style_constraint_space, css_style_min_max_bounds}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{absolute_percent_inset_style, percent_inset_part_px, relative_percent_inset_style, relative_offset_y}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{lay_in_place, lay_begin_pass, lay_abort_pass, lay_finish_result, lay_bx_at, lay_by_at, lay_bw_at, lay_bh_at, lay_set_bx, lay_set_by, lay_set_bw, lay_set_bh, lay_set_xy, lay_set_wraps, lay_wrap_len_at, lay_wrap_starts_at, lay_wrap_ends_at, lay_iw_set}
@@ -41,6 +41,25 @@ fn _le_bh(bh: [i32], idx: i32) -> i32:
 
 fn _le_ws_len(ws: [[i32]], idx: i32) -> i32:
     if lay_in_place(): lay_wrap_len_at(idx) else: ws[idx].len()
+
+fn _inline_has_following_content_on_line(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32) -> bool:
+    var s = child_index.next_sibling[c]
+    while s >= 0:
+        val sst = styles[s]
+        if sst.display == "none":
+            s = child_index.next_sibling[s]
+            continue
+        if nodes[s].tag == "#text":
+            if nodes[s].text_trimmed.len() > 0 or sst.white_space_spaces_kept:
+                return true
+            s = child_index.next_sibling[s]
+            continue
+        if nodes[s].tag == "br" or (sst.display != "inline" and sst.display != "inline-block"):
+            return false
+        if not inline_subtree_is_empty(nodes, styles, child_index, s):
+            return true
+        s = child_index.next_sibling[s]
+    false
 
 
 
@@ -7096,10 +7115,29 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # value's max-content. A button does shrink to its content.
                 if inline_block and cst.width_px == 0 and not cst.width_zero and (nodes[c].tag == "button" or not grid_item_is_replaced(nodes[c])):
                     var ib_fit = flex_item_max_content_width(nodes, styles, child_index, c)
+                    if inline_subtree_has_spacing(nodes, styles, child_index, c):
+                        val exact_line = inline_line_exact_milli(nodes, styles, child_index, c)
+                        if exact_line > 0:
+                            val exact_fit = ((layout_unit_ceil_milli(exact_line) + 500) / 1000) as i32 + cst.pad_l + cst.pad_r + cst.border_l + cst.border_r
+                            if exact_fit > ib_fit:
+                                ib_fit = exact_fit
                     if ib_fit > iw - inline_margin_l - inline_margin_r:
                         ib_fit = iw - inline_margin_l - inline_margin_r
                     if ib_fit > inline_w:
                         inline_w = ib_fit
+                if inline_box_is_plain_element(nodes[c], cst):
+                    val take_lead = line_has_inline_item and not after_space
+                    val take_trail = _inline_has_following_content_on_line(nodes, styles, child_index, c)
+                    val edge_lead_sp = if take_lead: inline_subtree_edge_space_advance(nodes, styles, child_index, c, true, cst, true) else: 0
+                    val edge_trail_sp = if take_trail: inline_subtree_edge_space_advance(nodes, styles, child_index, c, false, cst, true) else: 0
+                    if edge_lead_sp > 0 or edge_trail_sp > 0:
+                        inline_w = inline_w + edge_lead_sp + edge_trail_sp
+                        if inline_subtree_has_spacing(nodes, styles, child_index, c):
+                            val span_exact = inline_box_exact_milli_with_edges(nodes, styles, child_index, c, take_lead and edge_lead_sp > 0, take_trail and edge_trail_sp > 0)
+                            if span_exact > 0:
+                                val exact_span_w = ((layout_unit_ceil_milli(span_exact) + 500) / 1000) as i32
+                                if exact_span_w > inline_w:
+                                    inline_w = exact_span_w
                 # The intrinsic walk reads the authored style, where a percent
                 # padding is still 0; add what resolved against this line box.
                 inline_w = inline_w + percent_padding_extra_w(styles[c], cst)
@@ -7417,7 +7455,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 elif (
                     nodes[c].tag == "#text" and
                     not cst.white_space_nowrap and
-                    inline_x > inline_start_x and
+                    (inline_x > inline_start_x or (inline_on_parent_line and line_has_inline_item)) and
                     text_starts_with_collapsible_space(nodes[c].text_data)
                 ):
                     lead_charged = true
@@ -7913,6 +7951,21 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # run took its own pen origin from the exact advance.
                 val item_err = inline_pen_err(inline_x, inline_start_x, cy, inline_err_x, inline_err_y, inline_err_milli, float_line_start_err(ix + inline_start_x, ix + inline_base_x, if cy == summary_line0_y: line_start_err + summary_err else: line_start_err))
                 val item_delta = inline_item_width_err_milli_with_lead(nodes, styles, child_index, c, [], [], lead_item_exact_milli)
+                if (
+                    layout_device_scale() > 1 and nodes[c].tag != "#text" and
+                    inline_box_is_plain_element(nodes[c], cst) and
+                    inline_subtree_has_spacing(nodes, styles, child_index, c) and
+                    run_pen_err != INLINE_PEN_ERR_UNKNOWN and item_delta != INLINE_PEN_ERR_UNKNOWN and
+                    text_run_aligns_line_left(st)
+                ):
+                    val sk = layout_device_scale()
+                    val span_dx = box_device_top_px((run_pen_err as i32) * sk)
+                    val span_end_dx = box_device_top_px(((run_pen_err + item_delta) as i32) * sk)
+                    if span_dx != 0:
+                        box_device_dx_record(nodes.len() as i32, c, span_dx)
+                    val span_extra_w = span_end_dx - span_dx
+                    if span_extra_w != 0:
+                        box_device_extra_w_record(nodes.len() as i32, c, span_extra_w)
                 if layout_device_scale() == 1 and (nodes[c].tag == "button" or (nodes[c].tag == "input" and input_button_label_text(nodes[c]) != "")):
                     # Chrome paints an auto-width button between its two
                     # fractional edges snapped to whole pixels: `Submit`
