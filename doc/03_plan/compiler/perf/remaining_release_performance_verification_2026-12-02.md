@@ -844,3 +844,27 @@ smoke. Only an admitted product compiler qualifies SSpec, native/JIT/interp,
 MCP/LSP, platform matrix, UI presentation/input, startup/memory and
 ≤500 ms warm-user-library target. Retained diagnostic artifacts can
 exercise exact targeted controls but cannot establish that admission.
+
+### Checked byte reads and writes remain open (TODO 759)
+
+In the retained 676eb35f A03 sieve, the three marking sites call
+`rt_array_set` with tagged integer arguments after a discarded bounds guard.
+The summary calls `rt_bytes_u8_at` without a separate panic guard. A native
+control linked the 53 individually SHA-256-verified C runtime objects from
+the application's final link capture 10183. Across all 256 bytes, generic
+tagged and typed raw writes agreed when each received its own argument
+encoding. On packed byte storage the same argument 448 stored 56 via the
+generic setter and 192 via the typed setter. The typed operations accept a
+negative index and return zero for index 2 on a two-element array. On a
+one-element packed f64 array at index 1, the bounds guard first exited 1
+with the index/length panic. Entering the C typed setter first exited 70
+with the element-type error.
+
+Qualify reads and writes separately. Require a discarded dominating guard
+on the same receiver, canonical length and index, with no intervening
+effects. Confirm exact linked provider behavior, raw/tagged argument and
+result conventions, fallback, mutation and first failure. Compiler-produced
+controls must cover ordinary and packed layouts, aliases and lifetime,
+negative/out-of-range indices, invalid handles, wrong kinds and noninteger
+values. Preserve standalone lenient reads. Full application timing remains
+pending these controls.
