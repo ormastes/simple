@@ -241,4 +241,11 @@ Open pure-Simple work carried forward:
    in-file owner verification — `time_utils`, `thread_local`); batch 12c =
    the misc cluster (~11: `file_bytes`, `asm_constraints`, spec/fixture/
    compiler singles); batch 13 = the dual-decl classes (45 one-untagged +
-   21 tagged).
+   21 tagged). Batch 12b (2026-12-07, #14985) cleared the core/runtime
+   cluster (24 symbols, in-file owner verification: array_reserve 1/0 at
+   core_array.spl:936, rt_native_eq 1/0 at core_string.spl:1549, scope
+   readers mechanism-true fuel phrasing, progress-TLS 0-when-unset,
+   usleep POSIX, exit never-returns); `migration` 3855 -> 3831 expected;
+   9 stale rows pruned (11300 -> 11291). Only batch 12c (~11 misc:
+   `file_bytes` 3, `asm_constraints` 3, spec/fixture/compiler singles)
+   remains of the 93-tail before batch 13.
