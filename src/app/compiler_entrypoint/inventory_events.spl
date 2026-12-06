@@ -24,7 +24,7 @@ use std.scv.compile_source_inventory.{compile_source_inventory_cache_root_valid_
     COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1,
     compile_source_inventory_publish_blob_v1, compile_source_inventory_gc_generations_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp_v1}
-use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list, dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
     file_read_regular_no_follow_bounded, file_modified_time, file_hash_sha256
@@ -33,6 +33,15 @@ use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1}
 use app.compiler_entrypoint.inventory_binding_scratch.{compiler_inventory_binding_reason_v1}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    WIN_STAT_RACY_WINDOW_NS_V1,
+    WinStatCacheEntryV1,
+    WinStatCacheV1,
+    win_stat_cache_now_ns_v1,
+    win_stat_cache_entry_settled_v1,
+    win_stat_cache_read_v1,
+    win_stat_cache_write_v1
+}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_git_event_cost_v1}
 use app.compiler_entrypoint.inventory_aliases.{CompilerInventoryAliasesV1,
     compiler_inventory_aliases_checked_v1}
@@ -847,22 +856,130 @@ fn compiler_inventory_membership_merge_v1(
                 if compiler_inventory_family_v1(path) == family: merged.push(path)
     merged
 
+@allow(primitive_api) # reason: internal diagnostic counters for Windows SCV stat-cache verification
+struct CompilerInventoryContentCheckV1:
+    events: [CompileSourceEventV1]
+    hashed_count: i64
+    stat_skipped_count: i64
+    racy_hashed_count: i64
+    cache_loaded: bool
+    cache_written: bool
+
+fn _compiler_inventory_root_prefix_v1(root: text) -> text:
+    if root.ends_with("/"): root else: root + "/"
+
+fn _compiler_inventory_prefix_selected_v1(
+    path: text, want_src: bool, want_test: bool, want_examples: bool
+) -> bool:
+    if want_src and path.starts_with("src/"):
+        return true
+    if want_test and path.starts_with("test/"):
+        return true
+    if want_examples and path.starts_with("examples/10_tooling/"):
+        return true
+    false
+
+fn _compiler_inventory_seed_win_stat_cache_v1(
+    root: text, cache_root: text, events: [CompileSourceEventV1], snapshot_ns: i64
+):
+    if cache_root == "" or snapshot_ns <= WIN_STAT_RACY_WINDOW_NS_V1:
+        return
+    val root_prefix = _compiler_inventory_root_prefix_v1(root)
+    var seeded: Dict<text, WinStatCacheEntryV1> = {}
+    for ev in events:
+        if ev.operation == "delete" or ev.byte_count < 0:
+            continue
+        val abs = root_prefix + ev.source_identity
+        val mt_s = file_modified_time(abs)
+        if mt_s > 0:
+            seeded[ev.source_identity] = WinStatCacheEntryV1(
+                content_digest: ev.content_digest,
+                byte_count: ev.byte_count,
+                mtime_ns: mt_s * 1_000_000_000,
+                snapshot_ns: snapshot_ns
+            )
+    val _wrote = win_stat_cache_write_v1(cache_root, seeded)
+
 # Git for Windows can omit a tracked edit that preserves its size and mtime.
-# Recheck admitted bytes and feed missed changes through the normal event path.
-fn compiler_inventory_content_changes_v1(
-    root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
+# Recheck admitted bytes using a persisted sealed (size, mtime_ns) stat cache
+# guarded by a 2s racy-clean window; anything missing, changed, or inside the
+# racy window is hashed via file_hash_sha256 and fed through the normal event path.
+fn compiler_inventory_content_changes_cached_v1(
+    root: text, cache_root: text, source_roots: [text],
+    entries: [CompileSourceInventoryEntryV1],
     observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
-) -> Result<[CompileSourceEventV1], text>:
+) -> Result<CompilerInventoryContentCheckV1, text>:
     var seen: Dict<text, bool> = {}
     for event in observed: seen[event.source_identity] = true
+    val scan_started_ns = win_stat_cache_now_ns_v1()
+    val clock_ok = scan_started_ns > WIN_STAT_RACY_WINDOW_NS_V1
+    val loaded_cache = if cache_root != "" and clock_ok:
+        win_stat_cache_read_v1(cache_root)
+    else:
+        WinStatCacheV1(false, {})
+    var cache_entries = loaded_cache.entries
+    var removed_from_cache: Dict<text, bool> = {}
+    var has_removed = false
+    var cache_dirty = false
+    if seen.len() > 0 and cache_entries.len() > 0:
+        for path in seen.keys():
+            if cache_entries.has(path):
+                removed_from_cache[path] = true
+                has_removed = true
+                cache_dirty = true
+    val want_src = source_roots.contains("src")
+    val want_test = source_roots.contains("test")
+    val want_examples = source_roots.contains("examples/10_tooling")
+    val root_prefix = _compiler_inventory_root_prefix_v1(root)
     var changes: [CompileSourceEventV1] = []
+    var hashed_count: i64 = 0
+    var stat_skipped_count: i64 = 0
+    var racy_hashed_count: i64 = 0
     for entry in entries:
         val path = entry.source_identity
-        if seen.has(path) or not compiler_inventory_path_selected_v1(path, source_roots):
+        if seen.has(path) or not _compiler_inventory_prefix_selected_v1(
+                path, want_src, want_test, want_examples):
             continue
-        val absolute = root + "/" + path
+        if not compiler_inventory_path_selected_v1(path, source_roots):
+            continue
+        val absolute = root_prefix + path
+        var live_size: i64 = -1
+        var live_mtime_s: i64 = 0
+        var stat_matched_racy = false
+        if clock_ok:
+            live_size = file_size(absolute)
+            if live_size >= 0 and live_size == entry.byte_count:
+                live_mtime_s = file_modified_time(absolute)
+                if cache_entries.has(path) and not removed_from_cache.has(path):
+                    val cached = cache_entries[path]
+                    if win_stat_cache_entry_settled_v1(
+                            cached, entry.content_digest, entry.byte_count,
+                            live_size, live_mtime_s, scan_started_ns):
+                        stat_skipped_count = stat_skipped_count + 1
+                        continue
+                    if (live_mtime_s > 0 and
+                            cached.byte_count == entry.byte_count and
+                            cached.content_digest == entry.content_digest and
+                            live_mtime_s * 1_000_000_000 == cached.mtime_ns):
+                        stat_matched_racy = true
+        hashed_count = hashed_count + 1
+        if stat_matched_racy:
+            racy_hashed_count = racy_hashed_count + 1
         val digest = file_hash_sha256(absolute)
-        if digest.is_some() and digest! == entry.content_digest: continue
+        if digest.is_some() and digest! == entry.content_digest:
+            if cache_root != "" and clock_ok and live_size >= 0 and live_mtime_s > 0:
+                cache_entries[path] = WinStatCacheEntryV1(
+                    content_digest: entry.content_digest,
+                    byte_count: live_size,
+                    mtime_ns: live_mtime_s * 1_000_000_000,
+                    snapshot_ns: scan_started_ns
+                )
+                cache_dirty = true
+            continue
+        if cache_entries.has(path) and not removed_from_cache.has(path):
+            removed_from_cache[path] = true
+            has_removed = true
+            cache_dirty = true
         if digest.is_none() and file_exists(absolute):
             return Err("content-read-failed:" + path)
         val operation = if digest.is_none(): "delete" else: "modify"
@@ -871,7 +988,38 @@ fn compiler_inventory_content_changes_v1(
                 if event.is_none(): return Err("content-event-missing:" + path)
                 changes.push(event!)
             case Err(reason): return Err(reason)
-    Ok(changes)
+    var cache_written = false
+    if cache_root != "" and clock_ok and cache_dirty:
+        if has_removed:
+            var filtered: Dict<text, WinStatCacheEntryV1> = {}
+            for key in cache_entries.keys():
+                if not removed_from_cache.has(key):
+                    filtered[key] = cache_entries[key]
+            cache_written = win_stat_cache_write_v1(cache_root, filtered)
+        else:
+            cache_written = win_stat_cache_write_v1(cache_root, cache_entries)
+    Ok(CompilerInventoryContentCheckV1(
+        events: changes,
+        hashed_count: hashed_count,
+        stat_skipped_count: stat_skipped_count,
+        racy_hashed_count: racy_hashed_count,
+        cache_loaded: loaded_cache.valid,
+        cache_written: cache_written
+    ))
+
+fn compiler_inventory_content_changes_v1(
+    root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    val default_cache_root = _compiler_inventory_root_prefix_v1(root) + "build/scv"
+    val cache_root = if dir_is_real_no_follow(default_cache_root + "/compile-events"):
+        default_cache_root
+    else:
+        ""
+    match compiler_inventory_content_changes_cached_v1(
+            root, cache_root, source_roots, entries, observed, cost):
+        case Ok(res): Ok(res.events)
+        case Err(reason): Err(reason)
 
 fn compiler_inventory_untracked_deletions_v1(
     root: text, previous: [text], current: [text], source_roots: [text]
@@ -1067,6 +1215,10 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         if detail != "":
             return compiler_inventory_invalid_v1(
                 "compile-event-inventory-binding-mismatch:" + detail)
+    val cold_scan_started_ns = if cold_init and host_os() == "windows":
+        win_stat_cache_now_ns_v1()
+    else:
+        0
     var working: CompilerInventoryWorkingStatusV1? = None
     if not cold_init:
         working = compiler_inventory_working_status_v1(root, source_roots)
@@ -1129,9 +1281,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         if val admitted_inv = admitted.inventory:
             if admitted_inv.generation != cursor.inventory_generation:
                 return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
-            match compiler_inventory_content_changes_v1(
-                    root, source_roots, admitted_inv.entries, reported, cost):
-                case Ok(events): rechecked_events = events
+            match compiler_inventory_content_changes_cached_v1(
+                    root, cache_root, source_roots, admitted_inv.entries, reported, cost):
+                case Ok(result): rechecked_events = result.events
                 case Err(reason):
                     return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
         else:
@@ -1342,6 +1494,8 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             "observed-event-apply:" + inventory.reason)
     if trace.is_some(): trace!.published(inventory.digest, inventory.inventory!.generation)
     compiler_inventory_dirty_write_v1(cache_root, inventory.digest, next_dirty)
+    if cold_init and host_os() == "windows" and cold_scan_started_ns > WIN_STAT_RACY_WINDOW_NS_V1:
+        _compiler_inventory_seed_win_stat_cache_v1(root, cache_root, git_events, cold_scan_started_ns)
     # CURRENT names membership_digest now. A sweeper that read the OLD pointer
     # may have just reclaimed a record we reused; put it back from the paths
     # in hand rather than leave a pointer at a missing record.
@@ -1614,6 +1768,8 @@ export compiler_inventory_refresh_traced_v1
 export compiler_inventory_refresh_traced_cost_v1
 export CompilerInventoryRefreshV1
 export compiler_inventory_refresh_v1
+export CompilerInventoryContentCheckV1
+export compiler_inventory_content_changes_cached_v1
 export compiler_inventory_content_changes_v1
 export compiler_inventory_parse_name_status_v1
 export compiler_inventory_listed_row_refusal_v1

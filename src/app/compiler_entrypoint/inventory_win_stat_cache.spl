@@ -1,0 +1,166 @@
+# Persisted Windows stat-fingerprint cache with racy-clean window guard for SCV.
+#
+# Stores verified (path, content_digest, byte_count, mtime_ns, snapshot_ns) rows
+# sealed by a SHA-256 digest over the cache body. An entry only authorizes
+# skipping file_hash_sha256 when:
+#   - live size and mtime match the cached snapshot,
+#   - content_digest and byte_count match the admitted inventory entry, and
+#   - mtime_ns is strictly older than 2s before BOTH the entry's recorded
+#     snapshot_ns AND the current scan timestamp (classic Git racy-clean guard).
+# Any missing, corrupt, symlinked, or racy-window entry fails closed to hashing.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.scv.compile_source_inventory.{
+    compile_source_inventory_digest_valid_v1,
+    compile_source_inventory_path_valid_v1
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{
+    file_is_regular_no_follow, file_size, file_atomic_write,
+    file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+
+val WIN_STAT_CACHE_HEADER_V1: text = "simple-win-stat-cache-v1"
+val WIN_STAT_RACY_WINDOW_NS_V1: i64 = 2_000_000_000
+val WIN_STAT_CACHE_MAX_BYTES_V1: i64 = 64 * 1024 * 1024
+
+@allow(primitive_api) # reason: persisted stat-fingerprint record holding byte_count and nanosecond timestamps for SCV racy-clean verification
+struct WinStatCacheEntryV1:
+    content_digest: text
+    byte_count: i64
+    mtime_ns: i64
+    snapshot_ns: i64
+
+@allow(primitive_api) # reason: internal stat-cache read result carrier with explicit validity flag
+struct WinStatCacheV1:
+    valid: bool
+    entries: Dict<text, WinStatCacheEntryV1>
+
+fn win_stat_cache_path_v1(cache_root: text) -> text:
+    "{cache_root}/compile-events/win-stat-cache.v1"
+
+@allow(primitive_api) # reason: samples current wall clock in nanoseconds or returns 0 sentinel on provider failure
+fn win_stat_cache_now_ns_v1() -> i64:
+    val micros = time_sample_unix_micros_or_failure()
+    if micros <= 0:
+        return 0
+    micros * 1000
+
+@allow(primitive_api) # reason: pure predicate checking size, mtime, digest, and 2s racy-clean window against integer stats
+fn win_stat_cache_entry_settled_v1(
+    cached: WinStatCacheEntryV1, expected_digest: text, expected_bytes: i64,
+    live_size: i64, live_mtime_s: i64, now_ns: i64
+) -> bool:
+    if expected_bytes < 0 or live_size < 0 or live_mtime_s <= 0:
+        return false
+    if now_ns <= WIN_STAT_RACY_WINDOW_NS_V1:
+        return false
+    if live_size != expected_bytes or cached.byte_count != expected_bytes:
+        return false
+    if cached.content_digest != expected_digest:
+        return false
+    if cached.mtime_ns <= 0 or cached.snapshot_ns <= WIN_STAT_RACY_WINDOW_NS_V1:
+        return false
+    if cached.snapshot_ns > now_ns:
+        return false
+    val live_mtime_ns = live_mtime_s * 1_000_000_000
+    if live_mtime_ns != cached.mtime_ns:
+        return false
+    val cached_cutoff = cached.snapshot_ns - WIN_STAT_RACY_WINDOW_NS_V1
+    val now_cutoff = now_ns - WIN_STAT_RACY_WINDOW_NS_V1
+    cached.mtime_ns < cached_cutoff and live_mtime_ns < now_cutoff
+
+fn win_stat_cache_read_v1(cache_root: text) -> WinStatCacheV1:
+    if cache_root == "":
+        return WinStatCacheV1(false, {})
+    val event_root = cache_root + "/compile-events"
+    if not dir_is_real_no_follow(event_root):
+        return WinStatCacheV1(false, {})
+    val path = win_stat_cache_path_v1(cache_root)
+    if not file_is_regular_no_follow(path):
+        return WinStatCacheV1(false, {})
+    val size = file_size(path)
+    if size <= 0 or size > WIN_STAT_CACHE_MAX_BYTES_V1:
+        return WinStatCacheV1(false, {})
+    val content = match file_read_regular_no_follow_bounded(path, size):
+        case Err(_): return WinStatCacheV1(false, {})
+        case Ok(value): value
+    val sep1 = content.index_of("\n")
+    if sep1 < 0:
+        return WinStatCacheV1(false, {})
+    if content.substring(0, sep1) != WIN_STAT_CACHE_HEADER_V1:
+        return WinStatCacheV1(false, {})
+    val rest1 = content.substring(sep1 + 1)
+    val sep2 = rest1.index_of("\n")
+    if sep2 < 0:
+        return WinStatCacheV1(false, {})
+    val seal_line = rest1.substring(0, sep2)
+    if not seal_line.starts_with("sha256="):
+        return WinStatCacheV1(false, {})
+    val seal = seal_line.substring(7)
+    if not compile_source_inventory_digest_valid_v1(seal):
+        return WinStatCacheV1(false, {})
+    val body = rest1.substring(sep2 + 1)
+    if body == "" or sha256_text(body) != seal:
+        return WinStatCacheV1(false, {})
+    val lines = body.split("\n")
+    if lines.len() < 1 or not lines[0].starts_with("count="):
+        return WinStatCacheV1(false, {})
+    val count = lines[0].substring(6).to_i64() ?? -1
+    if count < 0 or lines.len() != count + 1:
+        return WinStatCacheV1(false, {})
+    var entries: Dict<text, WinStatCacheEntryV1> = {}
+    var index = 1
+    while index < lines.len():
+        val row = lines[index]
+        val fields = row.split("\t")
+        if fields.len() != 5:
+            return WinStatCacheV1(false, {})
+        val rel_path = fields[0]
+        val digest = fields[1]
+        val byte_count = fields[2].to_i64() ?? -1
+        val mtime_ns = fields[3].to_i64() ?? -1
+        val snapshot_ns = fields[4].to_i64() ?? -1
+        if (not compile_source_inventory_path_valid_v1(rel_path) or
+                not compile_source_inventory_digest_valid_v1(digest) or
+                byte_count < 0 or mtime_ns <= 0 or snapshot_ns <= 0 or
+                entries.has(rel_path)):
+            return WinStatCacheV1(false, {})
+        entries[rel_path] = WinStatCacheEntryV1(
+            content_digest: digest,
+            byte_count: byte_count,
+            mtime_ns: mtime_ns,
+            snapshot_ns: snapshot_ns
+        )
+        index = index + 1
+    WinStatCacheV1(true, entries)
+
+@allow(primitive_api) # reason: atomic write of sealed stat-fingerprint cache returning boolean success
+fn win_stat_cache_write_v1(cache_root: text, entries: Dict<text, WinStatCacheEntryV1>) -> bool:
+    if cache_root == "":
+        return false
+    val event_root = cache_root + "/compile-events"
+    if not dir_create(event_root, true) or not dir_is_real_no_follow(event_root):
+        return false
+    var valid_keys: [text] = []
+    for key in entries.keys():
+        val e = entries[key]
+        if (compile_source_inventory_path_valid_v1(key) and
+                compile_source_inventory_digest_valid_v1(e.content_digest) and
+                e.byte_count >= 0 and e.mtime_ns > 0 and e.snapshot_ns > 0):
+            valid_keys.push(key)
+    valid_keys.sort()
+    var body_lines: [text] = ["count={valid_keys.len()}"]
+    for key in valid_keys:
+        val e = entries[key]
+        body_lines.push("{key}\t{e.content_digest}\t{e.byte_count}\t{e.mtime_ns}\t{e.snapshot_ns}")
+    val body = body_lines.join("\n")
+    val seal = sha256_text(body)
+    val payload = "{WIN_STAT_CACHE_HEADER_V1}\nsha256={seal}\n{body}"
+    file_atomic_write(win_stat_cache_path_v1(cache_root), payload)
+
+export WIN_STAT_CACHE_HEADER_V1, WIN_STAT_RACY_WINDOW_NS_V1, WIN_STAT_CACHE_MAX_BYTES_V1
+export WinStatCacheEntryV1, WinStatCacheV1
+export win_stat_cache_path_v1, win_stat_cache_now_ns_v1
+export win_stat_cache_entry_settled_v1, win_stat_cache_read_v1, win_stat_cache_write_v1
