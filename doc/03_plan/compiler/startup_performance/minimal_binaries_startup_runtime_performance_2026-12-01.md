@@ -1948,6 +1948,117 @@ Merged #14405 adds a bounded field-category detail to the existing mismatch rece
 **M10 companion and argv closure.** The actual hosted P1 Linux M10 leaf-output companion compared against ordinary M10 retains exact Hello World LF bytes and successful exit; writing to /dev/full fails with exit 1. Ordinary executable 84,032 B (SHA-256 483f9a9b0542933aac47eca6a1ed334d4a116ed2012a94b48e29377ec5cbef59); leaf executable 83,192 B (SHA-256 eba9c27e29d7eb5a9d170a99c2ee9e2dfdb3c81750660683705130369f055c38), 840 B smaller, including 112 B less .text. Both retain identical loader imports (libc.so.6, ld-linux-x86-64.so.2, libm.so.6), .bss 533,505 B, allocator guard, enum table and renderer startup check. Current ordinary output is already routed through the leaf owner, so this historical companion does not establish a remaining current formatter defect. A borrowed-argv M30 companion was not available: the public API materializes owned strings and the runtime getter copies the argument, so a new lifetime-aware borrowed contract is required instead of an unsafe cast. These are diagnostic artifacts, not current-release size qualification.
 
 Retained raw evidence (host-local, not release artifacts): C:/dev/wt-perf/linux-warm-library-p1-diagnostic-20261205/{compare.py,provenance.json,receipts.json,prime.build.log,fresh.build.log,shared/runtime}, C:/dev/wt-perf/linux-warm-library-same-project-p1-20261205/{compare.py,receipts.json,retained-cache,retained-storage-cache,prime.build.log,fresh.build.log}, C:/dev/wt-perf/native-witness-mismatch-diagnostics-20261205/{result.json,inputs.json,build.log}, and C:/dev/wt-perf/linux-marker-leaf-1205/{check.log,check.py}. The historical artifacts and actual receipts are retained; no same-source rerun is required for this report.
+#### 19.4.1 Follow-up: separate acquired SCV authority from per-object semantic identity (2026-12-06)
+
+The historical same-project receipts now identify a sufficient source-level
+contributor to the observed `configuration` mismatch. The two retained
+`retained-storage-cache/native-build/noop-v1/*/generations/*.receipt` records
+bind `greeting.spl` to the same SHA-256
+`16cda57ea51aed5030bc9b5538557c9dc6f0205d078a9df63730494b67eba044`,
+but different acquired snapshot roots, whose revision identities end in
+`e56f1b6959e0f754a83137ee8404ac1d48ebbc334796447fb1d35fe5c071854a`
+(prime) and
+`e7158276f5656c45a5add728290a92cc3d3f84a09b096a30da9b68519679bfb6`
+(edited app). Raw receipts are respectively
+`a01e05c1d7f92f68407f8b7dd1d2b9ce3b01d28b41934edaee11f6cadba05fcb.receipt`
+and
+`9313e329b313fadb4e354343a561b2161668f3cbfdf1aaee130ef2eb6c8279b8.receipt`.
+No runtime cache substitution or new timing was performed for this follow-up.
+
+At the actual diagnostic producer `0420ce10`, the existing
+`native_build_warm_receipt.spl` acquisition owner binds
+`SIMPLE_SCV_REVISION_ID` and `SIMPLE_SCV_INVENTORY_DIGEST` from the verified
+snapshot (alongside its root/commit/tree metadata). Its
+`native_build_environment_identity.spl` module-semantic allowlist includes those
+revision/inventory fields and does not exclude them from per-module projection.
+Consequently a new bound revision changes the projected environment digest,
+which is folded into `NativeModuleConfigFactV1.options_identity` and the native
+cache scope. The current source inspected at `72771496a3ba7bf7f18f42f065e42624932f25f8`
+retains this arrangement, including the separate whole-run environment key.
+This is a sufficient contributor on the bound snapshot route, not proof that
+it was the only changed config subcomponent: historical witness records stored
+the combined hash, not complete old/new preimages. The existing bounded mismatch
+classifier reports `configuration`, not specific secret config values.
+
+The existing `build_cache_rebind_scv_snapshot_all_v1` correctly rebases physical
+snapshot paths in one pass while keeping the recorded fingerprint, witness,
+dependency-interface fold and object receipts. It does not grant object admission
+or resolve the config mismatch. Rebinding is necessary but not sufficient.
+The existing `driver_native_prelower_cache.spl` producer identity also folds the
+same module environment digest. Its `native_prelower_object_key.spl` conservatively
+uses all-build interface rows and full-source fallback for non-body-opaque
+features (macros, generic instances, trait/default methods, inline and comptime),
+and refuses unsupported instance layout. That source explicitly warns that
+`SIMPLE_NATIVE_PRELOWER_CACHE=1` has not passed end-to-end native hit/miss
+qualification. Do not enable it or weaken its authority to obtain a warm number.
+
+**Proposed first implementation boundary: post-MIR object reuse only.** Keep the
+full acquired revision/manifest/generation/content authority and exact producer
+bound to the run, workers and published final build receipt. Do not remove them
+from the whole-run fingerprint, resume guard, snapshot validation, or cache
+publication protocol. Instead, only after the current snapshot is independently
+admitted, define a versioned per-module semantic action identity in the existing
+native witness/configuration owner. Record the current acquisition authority
+separately from that action identity. Never reinterpret a historical combined
+hash as the new key or allow an old scope/path alone to authorize a hit.
+
+The versioned action must bind all facts proven to affect the emitted module:
+
+- Stable logical module identity with exact current authenticated source bytes;
+  canonical path resolution and unique owner, not unchanged filename or digest
+  of only a top-level application file. Physical rebind is allowed only through
+  the existing current-source authority checks.
+- Actual MIR identity from the current lowering owner and complete current
+  dependency/resolution/layout folds, including transitive imports, reexports,
+  specializations/generics, default methods, callbacks/registries, initializers,
+  globally applied macro/aspect/comptime actions, and any externally copied body.
+  Require safe conservative closure when a narrower interface/ownership proof
+  is unavailable; unknown facts are a miss, not an empty dependency set.
+- Keep the existing full frozen storage-registry identity unless a separately
+  validated per-module storage/layout closure is proven equivalent. Retain
+  exact compiler producer, emitter symbol scheme, target ABI/CPU, backend,
+  optimization, debug/strip/XRay, runtime/provider generation, feature and
+  semantic environment configuration. Only acquisition-specific fields proven
+  to be redundant to the current semantic closure may differ; no blanket
+  environment allowlist exclusion. Required global initializers/aspects or
+  opaque effectful providers remain conservative.
+- Verify each stored object/required sidecar length/digest, complete terminal
+  output state and current final link/provider/export requirements. No stale
+  partial checkpoint, source generation transport or mixed-emitter witness can
+  become a hit. Publication remains atomic through the existing owner.
+
+Before implementing a split, trace each proposed acquisition-only field's actual
+consumers and produce a proof that changing it cannot alter codegen while the
+above facts remain equal. Keep unknown or missing config framing fail-closed.
+Use bounded fixed mismatch categories or authenticated digest comparisons in
+private receipts, without logging environment contents. An early HIR/MIR skip
+is a separate later optimization: it requires a proven current prelower semantic
+key and full proof that skipped actions are body/initializer/layout opaque.
+Post-MIR reuse alone cannot meet the sub-500 ms target by assertion.
+
+**Modern SSpec / actual acceptance matrix (not yet implemented or passed):**
+
+| Case | Expected cache decision and correctness proof |
+|---|---|
+| Prime and identical unchanged build | Admitted current source authority; exact complete library/app action keys, object/sidecar digests and actual hit receipts; equivalent final output. |
+| Same project, edit only app literal, immutable greeting | New acquired revision and run identity; exactly one fresh app object miss and real unchanged library object hit under the proven action key, with app output changed and greeting unchanged. Distinct fresh artifact path; no preexisting-output shortcut. |
+| Change library source or transitive dependency body/interface | Miss the library and every affected consumer; if body opacity is not proven, take conservative miss. Verify final behavior, not just key inequality. |
+| Change reexport resolution, default method, generic instance, macro/aspect/comptime or global initializer/layout effect | Recompute complete current action facts and miss affected objects; missing proof or opaque/global changes fail closed. |
+| Change compiler/emitter, target/ABI/CPU, runtime provider/options or semantic environment | Distinct native action or admission refusal; no old object hit despite unchanged source text. |
+| Changed acquisition generation only, exact same semantic closure | Whole-run authority/resume comparison remains distinct; a hit is allowed only after current source acquisition and complete separately versioned per-module action equality plus artifact verification. |
+| Missing, truncated, forged or old-schema witness/object/sidecar; ambiguous logical path; source drift during acquisition | Refuse reuse and rebuild or report typed failure; do not create a synthetic complete receipt. |
+| No proven prelower semantic action key | Continue actual HIR/MIR and post-MIR admission; do not count a late object hit as an early skip. |
+
+For each case retain actual selected producer identity, current acquired snapshot,
+versioned action input digests, phase counters, cache decision/reason and exact
+artifacts/behavior. First execute through the admitted current compiler (or label
+an exact native diagnostic component as such); the historical same-project
+witness and source audit alone cannot validate a production cache change. An
+object-only diagnostic can establish structure and reuse witnesses but not
+executed output; complete warm-library build qualification additionally needs the
+actual runtime/link capsule and exact program output. No cache identity has been
+weakened, and this follow-up is not an implementation or speed claim.
+
 ### 19.5 Recorded portable native build reference (2026-12-05)
 
 Historical Linux x86-64 WSL reference only, separate from the current
