@@ -28,6 +28,21 @@ impl Surface {
         Ok(Arc::new(Self::from_handle(instance, surface)))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn new_wayland(instance: Arc<VulkanInstance>, display: i64, surface: i64) -> VulkanResult<Arc<Self>> {
+        if display == 0 || surface == 0 {
+            return Err(VulkanError::SurfaceError("invalid Wayland window descriptor".to_string()));
+        }
+        instance.require_enabled_extensions(&[ash::khr::surface::NAME, ash::khr::wayland_surface::NAME])?;
+        let loader = ash::khr::wayland_surface::Instance::new(instance.entry(), instance.instance());
+        let info = vk::WaylandSurfaceCreateInfoKHR::default()
+            .display(display as *mut vk::wl_display)
+            .surface(surface as *mut vk::wl_surface);
+        let vk_surface = unsafe { loader.create_wayland_surface(&info, None) }
+            .map_err(|e| VulkanError::SurfaceError(format!("Failed to adopt Wayland surface: {:?}", e)))?;
+        Ok(Arc::new(Self::from_handle(instance, vk_surface)))
+    }
+
     /// Create a headless presentation surface for same-device swapchain tests.
     pub fn new_headless(instance: Arc<VulkanInstance>) -> VulkanResult<Arc<Self>> {
         if !instance.has_headless_surface() {

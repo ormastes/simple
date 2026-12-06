@@ -1058,7 +1058,8 @@ pub extern "C" fn rt_winit_window_inner_height(win: i64) -> i64 {
     })
 }
 
-/// Platform descriptor for same-window Vulkan adoption. 1 = Linux Xlib.
+/// Platform descriptor for same-window Vulkan adoption.
+/// 1 = Linux Xlib, 2 = Linux Wayland.
 /// Unsupported window systems return zero and must retain the buffer presenter.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_surface_kind(win: i64) -> i64 {
@@ -1073,6 +1074,12 @@ pub extern "C" fn rt_winit_window_surface_kind(win: i64) -> i64 {
                     && matches!(window.as_raw(), RawWindowHandle::Xlib(_)) =>
             {
                 1
+            }
+            (Ok(display), Ok(window))
+                if matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
+                    && matches!(window.as_raw(), RawWindowHandle::Wayland(_)) =>
+            {
+                2
             }
             _ => 0,
         }
@@ -1090,6 +1097,7 @@ pub extern "C" fn rt_winit_window_surface_display(win: i64) -> i64 {
             Ok(RawDisplayHandle::Xlib(handle)) => {
                 handle.display.map(|p| p.as_ptr() as i64).unwrap_or(0)
             }
+            Ok(RawDisplayHandle::Wayland(handle)) => handle.display.as_ptr() as i64,
             _ => 0,
         }
     })
@@ -1104,6 +1112,7 @@ pub extern "C" fn rt_winit_window_surface_window(win: i64) -> i64 {
         };
         match slot.window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Xlib(handle)) => handle.window as i64,
+            Ok(RawWindowHandle::Wayland(handle)) => handle.surface.as_ptr() as i64,
             _ => 0,
         }
     })

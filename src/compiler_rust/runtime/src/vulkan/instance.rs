@@ -213,17 +213,16 @@ impl VulkanInstance {
 
             #[cfg(target_os = "linux")]
             {
-                // Prefer Wayland when the session advertises it, fall back to
-                // X11 -- but only ever request one the loader actually has. A
-                // headless host has neither, and that is not an error: the
+                // Enable both Wayland and Xlib surface extensions when the
+                // loader advertises them so Wayland and XWayland sessions can
+                // adopt either kind without an extension mismatch. A headless
+                // host has neither, and that is not an error: the
                 // compute/offscreen paths do not need a window surface.
-                let want_wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
-                if want_wayland && has_ext(ash::khr::wayland_surface::NAME) {
+                if has_ext(ash::khr::wayland_surface::NAME) {
                     extension_names_raw.push(ash::khr::wayland_surface::NAME.to_owned());
-                } else if has_ext(ash::khr::xlib_surface::NAME) {
+                }
+                if has_ext(ash::khr::xlib_surface::NAME) {
                     extension_names_raw.push(ash::khr::xlib_surface::NAME.to_owned());
-                } else if has_ext(ash::khr::wayland_surface::NAME) {
-                    extension_names_raw.push(ash::khr::wayland_surface::NAME.to_owned());
                 }
             }
 
