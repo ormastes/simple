@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–13 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–15 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -93,6 +93,16 @@
 | `#14964` | Complete `render_scene` / `frame_checksum` / `mismatch_count` and graduate `engine2d_x86_simd_execution_spec` (`1/1` PASS; `fill_hits`/`copy_hits`/`alpha_hits > 0`, `mismatch_count == 0`; SIMD span contract specs `4/4` PASS) |
 | `#14965` | Implement & export `shared_wm_nested_content_frames` and recursive nested content-frame DrawIR projection/clipping/cycle-protection in `window_scene_draw_ir.spl`; graduate `wm_nested_content_frame_spec` (`11/11` PASS; `19/19` sibling `window_scene*`/`wm_retained_damage*` specs `114/114` PASS) |
 | `#14966` | Add `_upload_host_rect` partial host-mirror upload telemetry (`damage_upload_calls`/`rects`/`bytes`/`full_fallbacks`) in `backend_vulkan.spl` and align/graduate `vulkan_damage_present_spec` (`4/4` PASS on live Vulkan; `44/44` `backend_vulkan_drawing`, `6/6` `engine2d_vulkan_damage_scoped_mirror`, `7/7` `vulkan_clear_and_damage_readback`, 4 Vulkan contracts PASS) |
+| `#14970` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 13 + Wave 14 backlog triage) |
+| `#14971` | Fix `detect_arch()` in `platform.spl` (`compiled_host_arch_v1()` + `uname -m` fallback); `cross_env_2d_web_gui_acceptance_spec` **7/7 PASS** (+ 4/4 platform specs PASS) |
+| `#14973` | Restore `BrowserSession.dispatch_dom_event` in `browser_session_runtime.spl` and set `margin:0` on `<body>` in `request_animation_frame_alignment_spec` (**3/3 PASS**; `timer_api` `14/14`, `timer_api_clock_snapshot` `5/5`, `event_loop` `12/12`, `animation_revision_hot_path` `1/1`) |
+| `#14976` | Export `JsError` from `browser_js_host.spl` and align `script_runner.spl` imports to eliminate `JsError` class-owner mismatch (`complete_simple_web_browser_spec` **4/4 PASS**, `page_scripts_bom_globals_spec` **19/19 PASS**) |
+| `#14982` | Add `_worker_clip_damage_rects` in `hosted_browser_renderer_worker.spl` (keeping strict capability enforcement) and align capability/DOM-route helpers in `hosted_browser_renderer_worker_spec` (`10/44 -> 32/44`) and `simple_web_browser_engine_production_hardening_spec` (`4/24 -> 6/24`) |
+| `#14991` | Implement FreeType `cyrl`-first GSUB priority + AAA `sfnt_hinted_gray_4x4_raster` in `sfnt_glyf.spl` and pass `"device-glyph-pen-q4"` -> `"glyph-pen-q4"` across `paint_draw_ir.spl` + `draw_ir_device_scale.spl`; graduate `devanagari_render_k4_chrome159_spec` (**10/10 PASS**, **0** active `@tag:in-development` specs left in `test/01_unit/browser_engine/`); `15/15` SFNT specs + 1x/4x Chrome catalog `8/8 PASS, worst=0.00` |
+| `#14992` | Preserve `simple-renderer://document` and `simple://` in `normalize_browser_url` / `_normalize_network_navigation_url_checked` (`browser_session_url_spec` **6/6 PASS**, `hosted_browser_renderer_worker_spec` `32/44 -> 34/44` before combined merge) |
+| `#14993` | Bump `ui_access_revision` on dirty `document.title`, prevent stale `host_document_cookie_value` resync overwriting ordered cookie writes, and reclaim `SimpleScript` owners via `publish_dom_snapshot` on `close()` (`browser_session_runtime_regression_spec` **7/7 PASS**, `hosted_browser_renderer_worker_revision_counters_spec` **1/1**, `animation_revision_hot_path_spec` **1/1**) |
+| `#14994` | Update `BrowserProfileStore` DDL/queries in `browser_profile_store.spl` for `PureDatabase` compatibility (`browser_profile_store_spec` `1/7 -> 3/7`, focused profile slice **2/2 PASS**, unblocked bookmark persistence in `hardening_spec`) |
+| `#14997` | Preserve active `SimpleScriptExecutor` callbacks/state across same-document `body_html`/`body_text` updates (`simple_script.spl` + `browser_session_loading.spl`) and sync `_set_simple_script_title` to JS runtime (`hosted_browser_renderer_worker_spec` **36/44 PASS** combined, `simple_web_browser_engine_production_hardening_spec` **8/24 PASS** combined) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -115,7 +125,7 @@
 
 </details>
 
-## Wave 14 Backlog (Next Lanes)
+## Remaining Backlog (Post-Wave 15)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -123,15 +133,16 @@
   - `build-linux.shs` is currently blocked on `verify-skia-deps.shs` because `third_party/externals/swiftshader` and `unicodetools` were pruned for disk space, and `libskia.a` has `skia_use_fontconfig=false` / `skia_use_system_freetype2=false` (no text support). Extending `provider.cpp` for rounded rects/text/shadows/images requires restoring those external deps (or rebuilding `libskia.a` with freetype/fontconfig) and coordinating `provider.spl` + `vulkan_2d_qualification`.
   - `corpus-case02` fails deterministically at 4 corner pixels (`(47,40)`, `(214,161)`, `(290,40)`, `(290,320)`) due to Ganesh `QuadPerEdgeAA::Tessellator` miter interpolation (`min(cov_x, cov_y)` vs exact area `cov_x * cov_y`); `worker-engine2d-corpus-case02` passes on GB10 and owner policy keeps the strict oracle.
 
-### 2. All Contract Specs Under `test/01_unit/check/` (**0** `@tag:in-development` Specs Remaining)
-- All Vulkan, Engine2D, GUI, WM, and compiler-profile contract specs under `test/01_unit/check/` are aligned, implemented, and graduated.
+### 2. Contract & Browser-Engine Unit Specs (`0` Active `@tag:in-development` Remaining)
+- **0** active `# @tag:in-development` specs remain under `test/01_unit/check/` or `test/01_unit/browser_engine/` (`devanagari_render_k4_chrome159_spec.spl` graduated `10/10` in `#14991`; 1x/4x Chrome 159 catalogs `8/8 PASS, worst=0.00`).
 
-### 3. Remaining Web / UI / Compositor `@tag:in-development` Specs (3 Unit Specs + 1 Hardware Integration Spec)
-- **`devanagari_render_k4_chrome159_spec.spl` (`8/10` PASS; `AC-3 नहीं`, `AC-6 र्कं`):** Wave 13 Lane 4 (`NotoSansDevanagari` GSUB inspection) proved FreeType `cyrl`-first GSUB lookup coverage + AAA `sfnt_hinted_gray_4x4_raster` reaches `9/10` (fixing `AC-3` and `AC-6`), and reaching `10/10` cleanly requires passing quarter-pixel `"glyph-pen-q4"` at `device_k > 1` in `simple_web_html_layout_renderer_paint_draw_ir.spl:910` + `font_renderer.spl:4985` so `AC-5 कर्म` (`gid=80`) renders at `phase_q = 1`.
+### 3. Remaining External-Dependency `@tag:in-development` Specs (2 Unit Specs + 1 CUDA Hardware Spec)
 - **`test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_http_transport_spec.spl`:** missing `std.gc_async_mut.gpu.browser_engine.net.browser_http_transport`.
 - **`test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`:** seed JIT lowering blocker (`cap_read_pixel` untyped receiver).
 - **`test/02_integration/rendering/processing_cuda_hal_live_spec.spl`:** CUDA hardware + missing `ProcessingCudaExecutor` buffer methods (`vulkan_damage_present`, `wm_nested_content_frame`, and `engine2d_x86_simd_execution` all graduated in Wave 13).
 
-### 4. SPipe System / Acceptance Verification Sweep (Verified Wave 13 Lane 5 on `origin/release/1.0.0`)
-- **PASS (5 specs, 13/13 examples):** `gui_content_consumer_backend_spec` (`3/3`), `gui_content_retained_engine_spec` (`5/5`), `browser_webgpu_chrome_compute_evidence_spec` (`2/2`), `browser_webgpu_chrome_draw_evidence_spec` (`2/2`), `animation_revision_hot_path_spec` (`1/1`).
-- **Remaining SPipe failures (4 specs, 14/38 passed, 24 failed):** `cross_env_2d_web_gui_acceptance_spec` (`6/7`), `complete_simple_web_browser_spec` (`3/4`, `_script_js_err_msg` overload), `request_animation_frame_alignment_spec` (`1/3`, `dispatch_dom_event` + staggered callback alignment), `simple_web_browser_engine_production_hardening_spec` (`4/24`, `dispatch_dom_event`, `BrowserRendererMessage.root_command_request_id`, unimplemented evidence fixtures/binary hash).
+### 4. SPipe System / Acceptance Verification Status (Verified Post-Wave 15 on `origin/release/1.0.0`)
+- **PASS (8 of 9 specs, 27/27 examples):** `cross_env_2d_web_gui_acceptance_spec` (`7/7`), `complete_simple_web_browser_spec` (`4/4`), `request_animation_frame_alignment_spec` (`3/3`), `gui_content_consumer_backend_spec` (`3/3`), `gui_content_retained_engine_spec` (`5/5`), `browser_webgpu_chrome_compute_evidence_spec` (`2/2`), `browser_webgpu_chrome_draw_evidence_spec` (`2/2`), `animation_revision_hot_path_spec` (`1/1`).
+- **Remaining in `simple_web_browser_engine_production_hardening_spec` (`8/24` passed, `16` failed) and `hosted_browser_renderer_worker_spec` (`36/44` passed, `8` failed):**
+  - `production_hardening_spec` (`8/24`): `4` intentional `_require_production_browser_evidence()` placeholders (`REQ-WEB-BROWSER-001..009`); `4` gated on `HOSTED_WM_ARTIFACT` + `HOSTED_WM_ARTIFACT_SHA256`; `2` blocked only by spec callsites passing empty `styled.pixels` (`[u8]`) instead of `styled.pixel_data` (`[u32]`) at lines 1213/1370/1373; `6` remaining layout/hit-test/`ui_access_snapshot` items (`check_restarted_bookmark_listing` `ui.nodes[8].props[2]`, two-URL CSS background layer lowering, dirty-stage hit-test index, 4096-span DrawIR batch, `<br>` line-height `17` vs `20`, wrapped `"tree-visible"` command).
+  - `hosted_browser_renderer_worker_spec` (`36/44`): `2` blocked by `HostedBrowserRendererProcess` (`hosted_browser_renderer_process.spl:484,2607-2609`) comparing `document_url: ""` against `"simple-renderer://document"`, plus `6` remaining scroll/cookie-broker/focus/UTF-8 seed/font-baseline items.
