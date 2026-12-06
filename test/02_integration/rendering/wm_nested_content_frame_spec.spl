@@ -1,4 +1,3 @@
-# @tag:in-development  # shared_wm_nested_content_frames not yet exported by window_scene_draw_ir
 # @cover src/lib/common/ui/window_scene_draw_ir.spl 70%
 use common.ui.wm_chrome_theme.{active_wm_theme_id}
 use std.nogc_sync_mut.ui.theme_package.{default_theme_id}
@@ -16,9 +15,10 @@ Audience: WM/GUI compositor engineers touching the content-frame projection
 or the shared executor.
 
 ## Operator workflow
-Run the single file with the seed runner (`simple run
-test/02_integration/rendering/wm_nested_content_frame_spec.spl`). Every
-scenario drives the in-memory TestPixelBackend — no host window system.
+Run the single file with the seed runner (`simple test
+test/02_integration/rendering/wm_nested_content_frame_spec.spl --mode=interpreter`).
+The pixel-backend scenarios drive the in-memory TestPixelBackend and the
+Draw IR scenarios drive the CPU Engine2D mirror — no host window system.
 
 This spec pins:
   (a) a child GUI frame renders at the parent's content rect + offset;
@@ -30,21 +30,24 @@ This spec pins:
   (e) origin "gui" is accepted like "simple_web"; an unrecognized origin is
       rejected (fail-closed, same as an invalid checksum);
   (f) a scene with no nested content frames renders byte-identical to the
-      pre-nesting executor behavior (regression).
+      pre-nesting executor behavior (regression);
+  (g) canonical Draw IR + CPU Engine2D readback contains the nested pixels
+      with no unsupported command skip or fallback;
+  (h) invalid nested metadata stays in canonical composition long enough to
+      produce the magenta fail-closed rectangle without an image resource.
 
 ## Compatibility and limitations
-The Draw IR projection scenarios (`shared_wm_nested_content_frames` /
-Draw IR image cases) currently FAIL against the shipped window_scene_draw_ir
-sources — that is the legitimately-RED part of this file and must stay RED
-until the projection contract lands. The pixel-backend scenarios are
-host-neutral and always run.
+All pixel-backend and Draw IR projection scenarios are host-neutral and run
+without a host window system (Draw IR scenarios execute on Engine2D's CPU
+mirror backend).
 
 ## Verification guidance and troubleshooting
-A failure in the offset/clip scenarios means the recursive executor lost the
-parent content rect or the offset accumulation; a magenta scenario failure
-means the fail-closed path stopped isolating to the child's own area; the
-known-failing Draw IR projection scenarios fail with unresolved bindings —
-see the Compatibility section before treating them as a new regression.
+A failure in the offset/clip scenarios means the recursive executor or Draw IR
+projection lost the parent content rect or offset accumulation; a magenta
+scenario failure means the fail-closed path stopped isolating to the child's
+own area; a Draw IR readback failure points at
+`shared_wm_nested_content_frames` or `_wm_draw_ir_child_content_batches_recursive`
+in `common.ui.window_scene_draw_ir`.
 """
 
 use std.spec.{describe, context, it, expect, step, assert_not_equal}
@@ -64,9 +67,11 @@ use common.ui.window_scene.{
 }
 use common.ui.taskbar_model.{TaskbarModel}
 use common.ui.draw_ir.{DRAW_IR_COMMAND_IMAGE}
-use common.ui.window_scene_draw_ir.{shared_wm_content_frame_image_uri, shared_wm_scene_render_context_to_backend, shared_wm_scene_draw_ir_composition_with_content}
+use common.ui.window_scene_draw_ir.{shared_wm_content_frame_image_uri, shared_wm_nested_content_frames, shared_wm_scene_render_context_to_backend, shared_wm_scene_draw_ir_composition_with_content}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use os.compositor.display_backend.{CompositorBackend, CompositorGlassCapable}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{engine2d_draw_ir_adv_composition_with_images, engine2d_resolved_draw_ir_image}
 
 # Minimal in-memory CompositorBackend test double (same shape as the one in
 # window_scene_render_executor_spec.spl) — a fake in-memory backend that
@@ -340,12 +345,11 @@ describe "Nested content frames (Lane C: rendering inside rendering)":
     it "renders a linked nested Draw IR image through real CPU Engine2D readback":
         # @req REQ-WMNESTED-008
         # @capture(gui_image): nested Draw IR CPU readback retained
-        # NOTE: legitimately RED today — shared_wm_nested_content_frames is not
-        # yet exported by window_scene_draw_ir; this scenario pins the target
-        # contract and must stay RED until that projection lands.
         step("Build a scene whose window has a nested GUI content frame")
         val window = _borderless_window("win-parent", 10, 10, 100, 70)
         val scene = simple_gui_internal_window_scene(140, 140, "nested-g", [window])
+        val parent_pixels = _solid_pixels(100 * 70, 0xFF112233u32)
+        val parent_frame = WmContentFrame(window_id: "win-parent", scene_revision: 7, content_revision: 1, origin_kind: WM_CONTENT_ORIGIN_GUI, width: 100, height: 70, pixels: parent_pixels, checksum: wm_content_frame_checksum(parent_pixels), parent_window_id: "", offset_x: 0, offset_y: 0)
         val child_pixels = _solid_pixels(20 * 15, 0xFF222222u32)
         val child_frame = wm_gui_content_frame_from_pixels("win-child", "win-parent", 10, 10, 20, 15, child_pixels, 7, 1, _gui_frame_test_theme())
         val taskbar = TaskbarModel(pinned: [], running: [], tray: [])
@@ -405,8 +409,6 @@ describe "Nested content frames (Lane C: rendering inside rendering)":
     it "projects an authoritative top-level content frame as a resolved Draw IR image":
         # @req REQ-WMNESTED-010
         # @capture(bit_table): resolved image projection flags retained
-        # NOTE: legitimately RED today — the Draw IR image projection contract
-        # is not fully wired in window_scene_draw_ir; pinned here fail-closed.
         step("Compose a scene with one authoritative top-level frame and look for its resolved image command")
         val window = _borderless_window("win-image", 10, 10, 20, 20)
         val scene = simple_gui_internal_window_scene(80, 80, "image-projection", [window])
@@ -423,8 +425,6 @@ describe "Nested content frames (Lane C: rendering inside rendering)":
     it "rejects a top-level Draw IR image whose nonzero checksum is incorrect":
         # @req REQ-WMNESTED-011
         # @capture(bit_table): bad-checksum rejection flags retained
-        # NOTE: legitimately RED today — pins the fail-closed rejection of a
-        # wrong nonzero checksum; stays RED until the projection contract lands.
         step("Compose a scene whose frame carries a wrong nonzero checksum and require no image command")
         val window = _borderless_window("win-bad-image", 10, 10, 20, 20)
         val scene = simple_gui_internal_window_scene(80, 80, "bad-image-projection", [window])
