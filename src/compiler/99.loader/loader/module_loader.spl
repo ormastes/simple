@@ -77,7 +77,7 @@ export use .module_loader_semantic.{
 # Loaded Module
 # ============================================================================
 
-struct LoadedModule:
+struct LazyLoadedModule:
     """A loaded SMF module."""
     path: text
     reader: SmfReaderImpl
@@ -105,7 +105,7 @@ struct LoadedDataSection:
 
 
 # ============================================================================
-# LoadedModule Methods (was: impl LoadedModule:)
+# LazyLoadedModule Methods (was: impl LazyLoadedModule:)
 # ============================================================================
 
 # ============================================================================
@@ -113,8 +113,8 @@ struct LoadedDataSection:
 # ============================================================================
 
 enum LoadResult:
-    Success(module: LoadedModule)
-    AlreadyLoaded(module: LoadedModule)
+    Success(module: LazyLoadedModule)
+    AlreadyLoaded(module: LazyLoadedModule)
     Error(message: text)
 
 enum SymbolResult:
@@ -180,7 +180,7 @@ struct LazyModuleLoader:
     # Per-module GOT allocations for segment-mapped modules: path -> [base, size, ...]
     segment_gots: Dict<text, [i64]>
     # Loaded modules cache: path -> module
-    modules: Dict<text, LoadedModule>
+    modules: Dict<text, LazyLoadedModule>
     # Semantic/public-ABI/accessor fingerprint for each loaded artifact.
     semantic_fingerprints: Dict<text, text>
     # Per-module dependency fingerprints: dependent path -> dependency path -> fingerprint.
@@ -334,12 +334,26 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
         val reader = mem_reader_result.unwrap()
 
         # The ordinary loader maps Code functions only. v1.2 relocation
-        # sources may be Data/RoData, so reject before publishing mappings.
+        # sources may be Data/RoData, so reject before publishing mappings
+        # when Data/RoData/Bss sections exist; Code + Note loads here.
         val (_, minor) = reader.header.version
         if minor >= 2:
-            lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
-            return LoadResult.Error(message:
-                "SMF v1.2 requires native batch section loading")
+            val data_res = reader.find_section_by_type(2)
+            if data_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: data_res.unwrap_err())
+            val rodata_res = reader.find_section_by_type(3)
+            if rodata_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: rodata_res.unwrap_err())
+            val bss_res = reader.find_section_by_type(4)
+            if bss_res.is_err():
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message: bss_res.unwrap_err())
+            if data_res.unwrap() >= 0 or rodata_res.unwrap() >= 0 or bss_res.unwrap() >= 0:
+                lifecycle_unload_module(lifecycle, jit.exec_mapper, path)
+                return LoadResult.Error(message:
+                    "SMF v1.2 requires native batch section loading")
 
         val reader_exports = reader.exported_symbols()
         val ordered_result = reader.symbols_in_table_order()
@@ -467,7 +481,7 @@ fn moduleloader_load(self: LazyModuleLoader, path: text) -> LoadResult:
 
         self.segment_mapper_cell[0] = seg_mapper
 
-        val module = LoadedModule(
+        val module = LazyLoadedModule(
             path: path,
             reader: reader,
             symbols: symbols,
@@ -1063,7 +1077,7 @@ fn moduleloader_try_unload_v1(self: LazyModuleLoader, path: text) -> Result<bool
     # natively (rt_dict_remove); assigning it back destroys the map on the
     # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
     # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
-    var _kept_self_modules: Dict<text, LoadedModule> = {}
+    var _kept_self_modules: Dict<text, LazyLoadedModule> = {}
     for _k in self.modules.keys():
         if _k != path:
             _kept_self_modules[_k] = self.modules[_k]

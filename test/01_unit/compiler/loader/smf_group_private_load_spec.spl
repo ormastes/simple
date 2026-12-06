@@ -2,7 +2,7 @@
 # @req: REQ-COMPILER-LINKER-001
 
 use compiler.backend.linker.smf_writer.{SmfWriter, SmfWriterSymbol,
-    SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation, RelocationType}
+    SmfWriterSymbolBinding, SmfWriterSymbolType, SmfRelocation, RelocationType, DataSectionKind}
 use compiler.backend.linker.smf_enums.{Platform, Arch}
 use compiler.loader.module_loader.{LoadResult,
     lazymoduleloader_with_defaults, moduleloader_load, moduleloader_unload}
@@ -64,3 +64,23 @@ describe "native group private SMF loader acceptance":
             case _:
                 fail("native group private load returned unexpected status")
         moduleloader_unload(loader, path)
+
+    it "rejects v1.2 SMF containing a Data section via ordinary moduleloader_load":
+        val platform = if get_host_os() == "windows": Platform.Windows
+            else: Platform.Linux
+        var writer = SmfWriter.create_target(platform, Arch.X86_64)
+        writer.add_code_section(".text", [195, 0, 0, 0, 0, 0, 0, 0])
+        writer.add_data_section(".data", [1, 2, 3, 4], DataSectionKind.Mutable)
+        writer.add_symbol(group_private_symbol("native_group_with_data",
+            SmfWriterSymbolBinding.Global, 0))
+        val image = writer.write()
+        expect(image.is_ok()).to_equal(true)
+        val _ = mkdir_p("build/test")
+        val path = "build/test/native_group_v12_data_reject.smf"
+        expect(file_write_bytes(path, group_private_bytes(image.unwrap()))).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        match moduleloader_load(loader, path):
+            case LoadResult.Error(message):
+                expect(message).to_contain("SMF v1.2 requires native batch section loading")
+            case _:
+                fail("expected v1.2 Data-section SMF to require native batch section loading")
