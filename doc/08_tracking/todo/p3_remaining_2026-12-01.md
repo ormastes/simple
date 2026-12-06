@@ -349,4 +349,17 @@ Open pure-Simple work carried forward:
    axes (one untagged decl in the macOS `metal_readback_proof_spec`, one
    tagged decl seed-std) — recorded with `calloc`/`free`/`basis_ptr` in the
    blocked list. Remaining workable heavy lanes: the `rt_thread_*` family
-   (sleep/yield/id/is_done/free) and `rt_channel_is_closed`.
+   (sleep/yield/id/is_done/free) and `rt_channel_is_closed`. Batch 19
+   (2026-12-07, #15036) COMPLETED that lane: `rt_channel_is_closed`,
+   `rt_thread_free`, `rt_thread_is_done` -> evidence_required (18 spec tags,
+   14 wraps/hoists, 6 partner notes); `rt_thread_sleep`/`id`/`yield`
+   half-migrated, blocked only on the seed-std side (sleep needs a
+   Rust-lane contract note on its tagged seed decl; id/yield need seed-side
+   tags) — added to the Rust-lane list. `migration` 3755 -> 3752 expected;
+   baseline -18 (11212 -> 11194). THE WORKABLE HEAVY LANES ARE COMPLETE:
+   every remaining scoped-set row is a standing exclusion, a recorded
+   blocked symbol (`rt_alloc`, `calloc`/`free`, `basis_ptr`), a Rust-lane
+   item (seed-side tags/notes: the 3 thread symbols + 5 earlier
+   half-migrations + the ~30 seed-std duals), or an owner item
+   (`transient_note`, libc camp, `<=`/`>=`, census, CSS). The lane's next
+   step is a FRESH scoped inventory over a wider file set.
