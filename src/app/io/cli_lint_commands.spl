@@ -266,6 +266,44 @@ val LINT_CHILD_STATS_PREFIX = "@@LINT-CHILD-STATS"
 val LINT_CHILD_RSS_ESTIMATE_KIB: i64 = 2097152
 val LINT_FANOUT_MAX_WORKERS: i64 = 12
 val LINT_CHILD_TIMEOUT_S: i64 = 900
+val LINT_CHUNK_TIMEOUT_MAX_S: i64 = 3600
+
+# reason: CLI fan-out chunk partitioner bounded by worker count
+@allow(primitive_api)
+pub fn cli_lint_partition_chunks_v1(files: [text], workers: i64) -> [[text]]:
+    val n = files.len()
+    if n == 0:
+        return []
+    var k = if workers > 1: workers else: 1
+    if k > n:
+        k = n
+    val base = n / k
+    val rem = n % k
+    var chunks: [[text]] = []
+    var offset = 0
+    var ci = 0
+    while ci < k:
+        val sz = base + (if ci < rem: 1 else: 0)
+        chunks.push(files[offset:offset + sz])
+        offset = offset + sz
+        ci = ci + 1
+    chunks
+
+# reason: CLI fan-out child timeout scaling helper at the CLI boundary
+@allow(primitive_api)
+pub fn cli_lint_chunk_timeout_s_v1(per_file_s: i64, chunk_len: i64) -> i64:
+    val base = if per_file_s > 0: per_file_s else: LINT_CHILD_TIMEOUT_S
+    val count = if chunk_len > 1: chunk_len else: 1
+    val cap = if base > LINT_CHUNK_TIMEOUT_MAX_S: base else: LINT_CHUNK_TIMEOUT_MAX_S
+    if count > cap / base:
+        return cap
+    val scaled = base * count
+    if scaled < base:
+        base
+    elif scaled > cap:
+        cap
+    else:
+        scaled
 
 # reason: child process stdout and exit-code parser at the CLI fan-out boundary
 @allow(primitive_api)
@@ -617,7 +655,7 @@ pub fn run_lint_command(args: [text]) -> i64:
     set_active_cli_perf_profile_v1(lint_policy.perf_profile)
     # Command-scoped linter and invariant CLI policy parsed once per run.
     var lint_session = Linter.new(false)
-    # Fan out one child per file under per-child timeout; exit 124 marks timeout.
+    # Fan out contiguous file chunks across workers under scaled chunk timeout; exit 124 marks timeout.
     val baseline_cfg = lint_baseline_config_for_policy_v1(lint_policy)
     val fan_exe = if child_stats_mode or lint_policy.fix_safe or lint_files.len() < 2: "" else: cli_kernel_executable_path()
     val fan_workers = if fan_exe == "": 1 else: lint_fanout_workers(jobs_requested, lint_files)
@@ -631,9 +669,16 @@ pub fn run_lint_command(args: [text]) -> i64:
             not_linted_files = not_linted_files + (lint_files.len() - budget.max_files)
             if exit_code == 0:
                 exit_code = 1
-        val supervisor = lint_child_supervisor_with_timeout(fan_exe, budget.child_timeout_s)
+        val fan_chunks = cli_lint_partition_chunks_v1(scheduled_fan_files, fan_workers)
+        var max_chunk_len: i64 = 1
+        for ch in fan_chunks:
+            if ch.len() > max_chunk_len:
+                max_chunk_len = ch.len()
+        val max_chunk_timeout_s = cli_lint_chunk_timeout_s_v1(budget.child_timeout_s, max_chunk_len)
+        val supervisor = lint_child_supervisor_with_timeout(fan_exe, max_chunk_timeout_s)
         var fan_argvs: [[text]] = []
-        for fan_file in scheduled_fan_files:
+        var fan_chunk_sizes: [i64] = []
+        for chunk in fan_chunks:
             var fan_args: [text] = []
             for sup_arg in supervisor.1:
                 fan_args.push(sup_arg)
@@ -643,10 +688,16 @@ pub fn run_lint_command(args: [text]) -> i64:
             fan_args.push("--lint-child-stats")
             fan_args.push("--jobs")
             fan_args.push("1")
-            fan_args.push(fan_file)
+            for cf in chunk:
+                fan_args.push(cf)
             fan_argvs.push(fan_args)
+            fan_chunk_sizes.push(chunk.len())
         val fan_runs = cli_run_children_ordered(supervisor.0, fan_argvs, fan_workers)
-        for fan_run in fan_runs:
+        var ri = 0
+        while ri < fan_runs.len():
+            val fan_run = fan_runs[ri]
+            val chunk_sz = fan_chunk_sizes[ri]
+            ri = ri + 1
             val parsed = cli_lint_parse_child_stats_v1(fan_run.stdout, fan_run.exit)
             if parsed.cleaned_stdout.len() > 0:
                 print(parsed.cleaned_stdout)
@@ -655,15 +706,15 @@ pub fn run_lint_command(args: [text]) -> i64:
             if not parsed.has_stats:
                 if parsed.timed_out:
                     _cli_eprint("Error: lint child timed out (exit {fan_run.exit})")
-                    timed_out_files = timed_out_files + 1u32
+                    timed_out_files = timed_out_files + (chunk_sz as u32)
                     budget_exhausted = true
                 else:
                     _cli_eprint("Error: lint child produced no result (exit {fan_run.exit})")
-                    failed_files = failed_files + 1
-                    hard_failed_files = hard_failed_files + 1u32
+                    failed_files = failed_files + chunk_sz
+                    hard_failed_files = hard_failed_files + (chunk_sz as u32)
                 if exit_code == 0:
                     exit_code = 1
-                not_linted_files = not_linted_files + 1
+                not_linted_files = not_linted_files + chunk_sz
                 continue
             diagnostic_files = diagnostic_files + parsed.diagnostic_files
             error_files = error_files + parsed.error_files
@@ -671,7 +722,9 @@ pub fn run_lint_command(args: [text]) -> i64:
             completed_files = completed_files + parsed.completed_files
             not_linted_files = not_linted_files + parsed.not_linted_files
             failed_files = failed_files + parsed.failed_files
-            if parsed.failed_files > 0 and parsed.not_linted_files == 0:
+            if parsed.failed_files > parsed.not_linted_files:
+                hard_failed_files = hard_failed_files + ((parsed.failed_files - parsed.not_linted_files) as u32)
+            elif parsed.failed_files > 0 and parsed.not_linted_files == 0:
                 hard_failed_files = hard_failed_files + (parsed.failed_files as u32)
             exempt_mask_lo = exempt_mask_lo | parsed.exempt_mask_lo
             exempt_mask_hi = exempt_mask_hi | parsed.exempt_mask_hi
