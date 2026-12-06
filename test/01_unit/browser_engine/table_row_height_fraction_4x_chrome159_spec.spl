@@ -1,0 +1,50 @@
+"""
+## Purpose and audience
+Purpose: At device scale k > 1 a table row keeps its exact height and hands
+the fraction to what follows the table (Chrome 159, k=4, 13.333px Arial, td
+padding 0, collapsed, spacing 0): a 2-line cell row is 30.5 px, a 1-line row
+15.25, the next row starts at the true edge (30.5, 45.75) and the block after
+the table starts at 76.25 / 112.75 / 134 (DOM `getBoundingClientRect`).
+Audience: web renderer table and block layout.
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-008 — row and table heights keep their LayoutUnit fraction at k > 1.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_ROWS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}} .b{{height:6px;background:#000;width:60px}}</style></head><body><table><tr><td style=\"width:40px\">aa bb cc dd</td></tr><tr><td style=\"width:40px\">aa</td></tr><tr><td style=\"width:40px\">aa bb cc dd</td></tr></table><div class=b></div><table><tr><td style=\"width:40px\">aa bb cc dd</td></tr></table><div class=b></div><table><tr><td style=\"width:40px\">aa</td></tr></table><div class=b></div></body></html>"
+
+val PAGE_REL: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}} .b{{height:6px;background:#000;width:60px}} .h{{height:10.5px}}</style></head><body><div class=h></div><table><tr><td style=\"width:40px\">aa</td></tr></table><div class=b id=b1></div><div class=h></div><table style=\"position:relative;top:1px\"><tr><td style=\"width:40px\">aa bb cc dd</td></tr></table><div class=b id=b2></div>"
+
+val PAGE_PASS: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}} .b{{height:6px;background:#000;width:60px}} .h{{height:10.5px}}</style></head><body><div class=h></div><table><tr><td style=\"width:40px;height:20px\">aa</td></tr></table><div class=b id=b1></div><div class=h></div><table><tr><td style=\"width:40px;height:20px\">aa</td></tr></table><div class=b id=b2></div>"
+
+
+fn _dark(px: [u32], y: i32) -> bool:
+    (px[y * 1600 + 2] & 0xFFu32) < 64u32
+
+# "y=D|L" per probe row: Chrome has a bar edge between each (y-1, y) pair.
+fn _edges_of(page: text, ys: [i32]) -> text:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, 400, 200, 4, "cpu_simd")
+    var s = ""
+    for y in ys:
+        s = s + "{y}={if _dark(px, y - 1): 'D' else: 'L'}{if _dark(px, y): 'D' else: 'L'} "
+    s
+
+fn _edges(ys: [i32]) -> text:
+    _edges_of(PAGE_ROWS, ys)
+
+describe "A table keeps its fractional row heights at k > 1 (Chrome 159)":
+    it "AC-1: 4x, the bars after 76.25 / 112.75 / 134 px of tables start at 305 / 451 / 536":
+        expect(_edges([305, 329, 451, 475, 536, 560])).to_equal("305=LD 329=DL 451=LD 475=DL 536=LD 560=DL ")
+
+    it "AC-2: a fractional block, a position:relative table, then a bar: 25.75 / 72.75 px (bars at 103 / 291)":
+        expect(_edges_of(PAGE_REL, [103, 127, 291, 315])).to_equal("103=LD 127=DL 291=LD 315=DL ")
+
+    it "AC-3: a table with no row residual passes the block's fraction on: bars at 122 / 268":
+        expect(_edges_of(PAGE_PASS, [122, 146, 268, 292])).to_equal("122=LD 146=DL 268=LD 292=DL ")

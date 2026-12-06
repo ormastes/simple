@@ -4079,6 +4079,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             table_y = table_y + table_spacing_y + collapse_outer_y
         var last_table_group = -1
         var table_row_index = 0
+        # k > 1: Chrome keeps a row's exact height (a 2-line 13.333px cell is
+        # 30.5, not 31). `table_resid` is the milli px the true row top is past
+        # the whole-px `table_y`; each row's cells start at it, and the table
+        # hands what is left to the cursor that follows.
+        var table_resid = if layout_device_scale() > 1: origin_frac else: 0
         while table_row_index < table_rows.rows.len():
             val table_row = table_rows.rows[table_row_index]
             val table_group = table_rows.groups[table_row_index]
@@ -4094,6 +4099,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             var row_h = 1
             var used_columns = 0
             var cell = child_index.first_child[table_row]
+            if layout_device_scale() > 1:
+                g_origin_frac_milli = table_resid
             while cell >= 0:
                 if styles[cell].display == "table-cell":
                     val span = simple_web_fixed_table_cell_span(
@@ -4186,10 +4193,17 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 cell = child_index.next_sibling[cell]
             if collapse_row_shave > 0 and row_h > collapse_row_shave:
                 row_h = row_h - collapse_row_shave
+            g_origin_frac_milli = origin_frac
+            var row_exact_resid = -2000
             cell = child_index.first_child[table_row]
             while cell >= 0:
                 if styles[cell].display == "table-cell":
                     val prev_cell_h = lay_bh_at(cell)
+                    if layout_device_scale() > 1 and prev_cell_h == row_h + collapse_row_shave and styles[cell].height_px <= 0:
+                        val cell_rec = cell_content_exact_at(cell)
+                        val cell_dev = cell_rec - prev_cell_h * 1000
+                        if cell_rec > 0 and cell_dev > -1000 and cell_dev < 1000 and cell_dev > row_exact_resid:
+                            row_exact_resid = cell_dev
                     val target_cell_h = if table_collapse:
                         (
                             row_h + (styles[cell].border_t + 1) / 2 +
@@ -4277,6 +4291,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 cell = child_index.next_sibling[cell]
             lay_set_bh(table_row, row_h)
             table_y = table_y + row_h + table_spacing_y
+            if layout_device_scale() > 1 and row_exact_resid > -2000:
+                table_resid = table_resid + row_exact_resid
+                if table_resid >= 500:
+                    table_y = table_y + 1
+                    table_resid = table_resid - 1000
+                elif table_resid < -500:
+                    table_y = table_y - 1
+                    table_resid = table_resid + 1000
             if table_group >= 0:
                 lay_set_bh(table_group, (
                     table_y - table_spacing_y -
@@ -4310,6 +4332,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         if st.height_px > 0:
             table_h = css_outer_height(node, st, st.height_px)
         lay_set_bh(i, table_h)
+        if layout_device_scale() > 1 and st.height_px <= 0 and table_resid >= -500 and table_resid < 500:
+            val table_placed = relative_layout_result(
+                child_index, i, st, [], [], [], [],
+                [], [], [],
+                table_h
+            )
+            return LayoutResult(bx: table_placed.bx, by: table_placed.by, bw: table_placed.bw, bh: table_placed.bh, wrap_starts: table_placed.wrap_starts, wrap_ends: table_placed.wrap_ends, intrinsic_widths: table_placed.intrinsic_widths, height: table_placed.height, end_frac_milli: table_resid, end_frac_valid: true)
         return relative_layout_result(
             child_index, i, st, [], [], [], [],
             [], [], [],
