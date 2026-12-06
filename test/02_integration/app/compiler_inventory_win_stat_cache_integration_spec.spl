@@ -1,0 +1,107 @@
+# @req REQ-SCV-WIN-STAT-CACHE-INTEGRATION
+use std.spec.{describe, it, expect, step, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_delete, file_exists}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.scv.compile_source_inventory.{compile_source_inventory_read_current_v1}
+use app.compiler_entrypoint.inventory_events.{
+    compiler_inventory_refresh_v1,
+    compiler_inventory_content_changes_cached_v1
+}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    win_stat_cache_path_v1,
+    win_stat_cache_read_v1
+}
+
+fn int_git_ok(root: text, args: [text]) -> bool:
+    val (_out, _err, status) = process_run_bounded(
+        "git", ["-C", root] + args, 300000, 1024 * 1024)
+    status == 0
+
+describe "compiler inventory Windows stat cache integration":
+    it "seeds on cold init, skips settled files on warm check, detects stealth edits, and heals corrupted cache":
+        val root = secure_temp_dir_raw(".", ".scv-win-stat-int-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache = root + "/build/scv"
+        if not dir_create_all(root + "/src"):
+            dir_remove_all(root)
+            fail("could not create src directory")
+            return
+        val settled_v1 = "export fn alpha(): 1\n"
+        val racy_v1 = "export fn beta(): 1\n"
+        val racy_v2 = "export fn beta(): 2\n"
+        expect(racy_v1.len()).to_equal(racy_v2.len())
+        if not file_write(root + "/src/alpha.spl", settled_v1) or
+                not file_write(root + "/src/beta.spl", racy_v1):
+            dir_remove_all(root)
+            fail("could not write fixture sources")
+            return
+        expect(int_git_ok(root, ["init", "-q"])).to_equal(true)
+        expect(int_git_ok(root, ["add", "src"])).to_equal(true)
+        expect(int_git_ok(root, [
+            "-c", "user.name=Simple Test",
+            "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-qm", "seed"
+        ])).to_equal(true)
+
+        step("Wait past the 2s racy-clean window, then run cold init")
+        sleep_ms(3100)
+        val cold = compiler_inventory_refresh_v1(root, cache, ["src"], true)
+        expect(cold.valid).to_equal(true)
+        val current_cold = compile_source_inventory_read_current_v1(cache)
+        expect(current_cold.valid).to_equal(true)
+        val inv_entries = current_cold.inventory!.entries
+        expect(inv_entries.len()).to_equal(2)
+
+        step("Verify warm refresh succeeds and settled stat check skips hashing")
+        val warm1 = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+        expect(warm1.valid).to_equal(true)
+        expect(warm1.inventory_digest).to_equal(cold.inventory_digest)
+        val settled_check = compiler_inventory_content_changes_cached_v1(
+            root, cache, ["src"], inv_entries, [])
+        expect(settled_check.is_ok()).to_equal(true)
+        if settled_check.is_ok():
+            val res = settled_check.unwrap()
+            expect(res.events.len()).to_equal(0)
+            expect(res.stat_skipped_count).to_equal(2)
+            expect(res.hashed_count).to_equal(0)
+
+        step("Corrupt win-stat-cache.v1 and verify fail-closed fallback heals the cache")
+        val cache_path = win_stat_cache_path_v1(cache)
+        if file_exists(cache_path):
+            expect(file_atomic_write(cache_path, "corrupt-header\n")).to_equal(true)
+            val bad_read = win_stat_cache_read_v1(cache)
+            expect(bad_read.valid).to_equal(false)
+            val warm_healed = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+            expect(warm_healed.valid).to_equal(true)
+            val healed_read = win_stat_cache_read_v1(cache)
+            expect(healed_read.valid).to_equal(true)
+
+        step("Write a same-size same-second edit to beta.spl and verify detection")
+        expect(file_write(root + "/src/beta.spl", racy_v2)).to_equal(true)
+        val warm_edit = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+        expect(warm_edit.valid).to_equal(true)
+        val current_after_edit = compile_source_inventory_read_current_v1(cache)
+        expect(current_after_edit.valid).to_equal(true)
+        var beta_digest = ""
+        for e in current_after_edit.inventory!.entries:
+            if e.source_identity == "src/beta.spl":
+                beta_digest = e.content_digest
+        expect(beta_digest).to_equal(sha256_text(racy_v2))
+
+        step("Delete alpha.spl and verify deletion is admitted")
+        expect(file_delete(root + "/src/alpha.spl")).to_equal(true)
+        val warm_del = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+        expect(warm_del.valid).to_equal(true)
+        val current_after_del = compile_source_inventory_read_current_v1(cache)
+        expect(current_after_del.valid).to_equal(true)
+        expect(current_after_del.inventory!.entries.len()).to_equal(1)
+        expect(current_after_del.inventory!.entries[0].source_identity).to_equal("src/beta.spl")
+
+        dir_remove_all(root)

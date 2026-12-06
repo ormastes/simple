@@ -1,0 +1,193 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_size, file_modified_time, file_atomic_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, sleep_ms}
+use std.scv.compile_source_inventory.{
+    CompileSourceInventoryEntryV1,
+    compile_source_inventory_git_event_v1
+}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    WIN_STAT_RACY_WINDOW_NS_V1,
+    WinStatCacheEntryV1,
+    WinStatCacheV1,
+    win_stat_cache_path_v1,
+    win_stat_cache_read_v1,
+    win_stat_cache_write_v1,
+    win_stat_cache_entry_settled_v1
+}
+use app.compiler_entrypoint.inventory_events.{
+    CompilerInventoryContentCheckV1,
+    compiler_inventory_content_changes_cached_v1,
+    compiler_inventory_content_changes_v1
+}
+
+describe "Windows SCV persisted stat cache":
+    it "roundtrips sealed stat entries and fails closed on corruption or truncation":
+        val root = secure_temp_dir_raw(".", ".win-stat-cache-unit-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create compile-events directory")
+            return
+        val digest_a = sha256_text("fn a() -> i64: 1\n")
+        val snap_ns: i64 = 1_750_000_010_000_000_000
+        var entries: Dict<text, WinStatCacheEntryV1> = {}
+        entries["src/a.spl"] = WinStatCacheEntryV1(
+            content_digest: digest_a,
+            byte_count: 18,
+            mtime_ns: 1_750_000_000_000_000_000,
+            snapshot_ns: snap_ns
+        )
+        expect(win_stat_cache_write_v1(cache_root, entries)).to_equal(true)
+        val loaded = win_stat_cache_read_v1(cache_root)
+        expect(loaded.valid).to_equal(true)
+        expect(loaded.entries.has("src/a.spl")).to_equal(true)
+        val got = loaded.entries["src/a.spl"]
+        expect(got.content_digest).to_equal(digest_a)
+        expect(got.byte_count).to_equal(18)
+        expect(got.mtime_ns).to_equal(1_750_000_000_000_000_000)
+        expect(got.snapshot_ns).to_equal(snap_ns)
+
+        # Corrupt one byte in the body -> seal mismatch must fail closed
+        val cache_path = win_stat_cache_path_v1(cache_root)
+        val raw = file_read(cache_path)
+        expect(file_atomic_write(cache_path, raw.replace("18", "19"))).to_equal(true)
+        val tampered = win_stat_cache_read_v1(cache_root)
+        expect(tampered.valid).to_equal(false)
+        expect(tampered.entries.len()).to_equal(0)
+
+        # Truncate -> must fail closed
+        expect(file_atomic_write(cache_path, "simple-win-stat-cache-v1\n")).to_equal(true)
+        val truncated = win_stat_cache_read_v1(cache_root)
+        expect(truncated.valid).to_equal(false)
+
+        dir_remove_all(root)
+
+    it "enforces the 2s racy-clean window guard and rejects backwards clocks or stat mismatches":
+        val digest = sha256_text("val x = 1\n")
+        val snap_ns: i64 = 1_750_000_010_000_000_000
+        val now_ns: i64 = 1_750_000_020_000_000_000
+        val settled_mtime_s: i64 = 1_750_000_007
+        val racy_mtime_s: i64 = 1_750_000_008
+        val settled_entry = WinStatCacheEntryV1(
+            content_digest: digest,
+            byte_count: 10,
+            mtime_ns: settled_mtime_s * 1_000_000_000,
+            snapshot_ns: snap_ns
+        )
+        # Strictly older than snap_ns - 2s -> settled
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, digest, 10, 10, settled_mtime_s, now_ns)).to_equal(true)
+        # Boundary: equal to snap_ns - 2s (not strictly less) -> racy, must hash
+        val boundary_entry = WinStatCacheEntryV1(
+            content_digest: digest,
+            byte_count: 10,
+            mtime_ns: racy_mtime_s * 1_000_000_000,
+            snapshot_ns: snap_ns
+        )
+        expect(win_stat_cache_entry_settled_v1(
+            boundary_entry, digest, 10, 10, racy_mtime_s, now_ns)).to_equal(false)
+        # Size mismatch -> must hash
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, digest, 10, 11, settled_mtime_s, now_ns)).to_equal(false)
+        # Digest mismatch -> must hash
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, sha256_text("other"), 10, 10, settled_mtime_s, now_ns)).to_equal(false)
+        # Clock jumped backwards (now_ns < snapshot_ns) -> must hash
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, digest, 10, 10, settled_mtime_s, snap_ns - 1)).to_equal(false)
+        # Missing stat (live_size < 0 or live_mtime_s <= 0) -> must hash
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, digest, 10, -1, settled_mtime_s, now_ns)).to_equal(false)
+        expect(win_stat_cache_entry_settled_v1(
+            settled_entry, digest, 10, 10, 0, now_ns)).to_equal(false)
+
+    it "skips re-hashing settled files while still detecting same-size same-second edits and deletes":
+        val root = secure_temp_dir_raw(".", ".win-stat-cache-check-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(root + "/src") or not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create fixture directories")
+            return
+        val rel_settled = "src/settled.spl"
+        val rel_racy = "src/racy.spl"
+        val settled_text = "val s = 100\n"
+        val racy_v1 = "val r = 1\n"
+        val racy_v2 = "val r = 2\n"
+        expect(racy_v1.len()).to_equal(racy_v2.len())
+        if not file_write(root + "/" + rel_settled, settled_text) or
+                not file_write(root + "/" + rel_racy, racy_v1):
+            dir_remove_all(root)
+            fail("could not write fixture files")
+            return
+
+        # Wait past the 2s racy-clean window so rel_settled settles
+        sleep_ms(3100)
+
+        val ev_s = compile_source_inventory_git_event_v1("create", rel_settled, settled_text)
+        val ev_r = compile_source_inventory_git_event_v1("create", rel_racy, racy_v1)
+        val inv_entries = [
+            CompileSourceInventoryEntryV1(
+                source_identity: rel_settled, content_digest: ev_s.content_digest,
+                semantic_digest: ev_s.semantic_digest, export_digest: ev_s.export_digest,
+                initializer_digest: ev_s.initializer_digest, provider_digest: ev_s.provider_digest,
+                byte_count: ev_s.byte_count),
+            CompileSourceInventoryEntryV1(
+                source_identity: rel_racy, content_digest: ev_r.content_digest,
+                semantic_digest: ev_r.semantic_digest, export_digest: ev_r.export_digest,
+                initializer_digest: ev_r.initializer_digest, provider_digest: ev_r.provider_digest,
+                byte_count: ev_r.byte_count)
+        ]
+
+        # Touch rel_racy right now so it is inside the racy-clean window
+        expect(file_write(root + "/" + rel_racy, racy_v1)).to_equal(true)
+
+        # First warm check: cache empty -> hashes both, writes cache
+        val check1 = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], inv_entries, [])
+        expect(check1.is_ok()).to_equal(true)
+        if check1.is_ok():
+            val res1 = check1.unwrap()
+            expect(res1.events.len()).to_equal(0)
+            expect(res1.hashed_count).to_equal(2)
+            expect(res1.stat_skipped_count).to_equal(0)
+            expect(res1.cache_written).to_equal(true)
+
+        # Stealth same-size same-second edit to rel_racy immediately after check1
+        expect(file_write(root + "/" + rel_racy, racy_v2)).to_equal(true)
+
+        # Second warm check: rel_settled MUST skip hashing; rel_racy MUST be hashed & detected!
+        val check2 = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], inv_entries, [])
+        expect(check2.is_ok()).to_equal(true)
+        if check2.is_ok():
+            val res2 = check2.unwrap()
+            expect(res2.stat_skipped_count).to_equal(1)
+            expect(res2.hashed_count).to_equal(1)
+            expect(res2.events.len()).to_equal(1)
+            if res2.events.len() == 1:
+                expect(res2.events[0].source_identity).to_equal(rel_racy)
+                expect(res2.events[0].operation).to_equal("modify")
+                expect(res2.events[0].content_digest).to_equal(sha256_text(racy_v2))
+
+        # Delete rel_settled -> must be detected as delete
+        expect(file_delete(root + "/" + rel_settled)).to_equal(true)
+        val check3 = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [inv_entries[0]], [])
+        expect(check3.is_ok()).to_equal(true)
+        if check3.is_ok():
+            val res3 = check3.unwrap()
+            expect(res3.events.len()).to_equal(1)
+            if res3.events.len() == 1:
+                expect(res3.events[0].source_identity).to_equal(rel_settled)
+                expect(res3.events[0].operation).to_equal("delete")
+
+        dir_remove_all(root)

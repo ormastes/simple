@@ -1,0 +1,182 @@
+# @cover src/app/compiler_entrypoint/inventory_events.spl 80%
+"""
+## Purpose and audience
+Verifies the Windows warm SCV inventory stat-fingerprint cache and its 2-second racy-clean window guard so unchanged source trees avoid re-hashing every tracked file while preserving sound detection of same-size, same-second edits and deletions.
+Feature IDs: #941. Category: Infrastructure.
+## Operator workflow
+bin/simple test test/03_system/app/compiler_entrypoint/windows_scv_warm_stat_cache_spec.spl
+## Compatibility and limitations
+Pure-Simple stat-cache verification runs across all host platforms using `compiler_inventory_content_changes_cached_v1` and `compiler_inventory_refresh_v1`; end-to-end `check_windows_bytes` triggers automatically when `host_os() == "windows"`.
+## Verification guidance and troubleshooting
+A RED in the racy-clean edit scenario means a same-size same-second modification was skipped without hashing (`WIN_STAT_RACY_WINDOW_NS_V1` regression). A RED in the settled fast-path scenario means unchanged older files are still being hashed (`hashed_count > 0` or `stat_skipped_count == 0`).
+"""
+# Lifecycle: doc/08_tracking/bug/stage2_one_module_build_276s_vs_10s_first_object_2026-11-19.md
+# @manual_section: primary
+
+use std.spec.{describe, it, expect, step, fail, assert_not_equal}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, file_delete, file_read}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.scv.compile_source_inventory.{
+    CompileSourceInventoryEntryV1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_read_current_v1
+}
+use app.compiler_entrypoint.inventory_events.{
+    CompilerInventoryRefreshV1,
+    CompilerInventoryContentCheckV1,
+    compiler_inventory_refresh_v1,
+    compiler_inventory_content_changes_cached_v1
+}
+use app.compiler_entrypoint.inventory_win_stat_cache.{
+    win_stat_cache_path_v1,
+    win_stat_cache_read_v1
+}
+
+# @step: Create a tracked Git source tree with settled and fresh files
+fn create_scv_git_fixture(root: text, count: i64) -> bool:
+    if not dir_create_all(root + "/src"):
+        return false
+    var i = 0
+    while i < count:
+        val padded = if i < 10: "00{i}" elif i < 100: "0{i}" else: "{i}"
+        if not file_write(root + "/src/mod_{padded}.spl", "export fn val_{padded}() -> i64: {i}\n"):
+            return false
+        i = i + 1
+    val (_o1, _e1, c1) = process_run_bounded("git", ["-C", root, "init", "-q"], 300000, 1024 * 1024)
+    if c1 != 0:
+        return false
+    val (_o2, _e2, c2) = process_run_bounded("git", ["-C", root, "add", "src"], 300000, 1024 * 1024)
+    if c2 != 0:
+        return false
+    val (_o3, _e3, c3) = process_run_bounded("git", [
+        "-C", root, "-c", "user.name=SCV Spec", "-c", "user.email=scv@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "seed"
+    ], 300000, 1024 * 1024)
+    c3 == 0
+
+# @step: Run cold inventory admission after files have settled
+fn run_cold_inventory_admission(root: text, cache_root: text) -> CompilerInventoryRefreshV1:
+    compiler_inventory_refresh_v1(root, cache_root, ["src"], true)
+
+# @step: Measure warm content recheck against the persisted stat cache
+fn run_cached_content_check(root: text, cache_root: text, entries: [CompileSourceInventoryEntryV1]) -> Result<CompilerInventoryContentCheckV1, text>:
+    compiler_inventory_content_changes_cached_v1(root, cache_root, ["src"], entries, [])
+
+describe "Windows warm SCV stat-fingerprint cache":
+
+    it "skips re-hashing unchanged settled files on warm SCV recheck":
+        # @req REQ-SCV-WIN-001
+        val root = secure_temp_dir_raw(".", ".scv-spipe-settled-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        val fixture_count: i64 = 24  # oracle: 24 synthetic module files created by fixture
+        step("Create a 24-file tracked Git checkout and let timestamps settle past the 2s racy window")
+        expect(create_scv_git_fixture(root, fixture_count)).to_equal(true)
+        sleep_ms(3100)
+        step("Run cold inventory admission to populate the admitted generation and stat cache")
+        val cold = run_cold_inventory_admission(root, cache_root)
+        expect(cold.valid).to_equal(true)
+        val admitted = compile_source_inventory_read_current_v1(cache_root)
+        expect(admitted.valid).to_equal(true)
+        val entries = admitted.inventory!.entries
+        expect(entries.len()).to_equal(fixture_count)
+        step("Prime and recheck the persisted stat cache on the unchanged tree")
+        val first_check = run_cached_content_check(root, cache_root, entries)
+        expect(first_check.is_ok()).to_equal(true)
+        # @capture(exec): warm stat-cache hit counts with zero files hashed
+        step("Verify the subsequent warm recheck skips every settled file without hashing")
+        val second_check = run_cached_content_check(root, cache_root, entries)
+        expect(second_check.is_ok()).to_equal(true)
+        if second_check.is_ok():
+            val stats = second_check.unwrap()
+            expect(stats.events.len()).to_equal(0)       # oracle: unchanged tree emits zero change events
+            expect(stats.stat_skipped_count).to_equal(fixture_count)  # oracle: all 24 settled files skip sha256
+            expect(stats.hashed_count).to_equal(0)       # oracle: zero files hashed on settled warm tree
+            expect(stats.cache_loaded).to_equal(true)
+        dir_remove_all(root)
+
+    it "still hashes and detects same-size same-second edits inside the 2s racy-clean window":
+        # @req REQ-SCV-WIN-002
+        val root = secure_temp_dir_raw(".", ".scv-spipe-racy-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        expect(dir_create_all(root + "/src")).to_equal(true)
+        expect(dir_create_all(cache_root + "/compile-events")).to_equal(true)
+        val rel = "src/racy_probe.spl"
+        val original = "val counter = 10\n"
+        val stealth_edit = "val counter = 20\n"
+        expect(stealth_edit.len()).to_equal(original.len())
+        val base_ev = compile_source_inventory_git_event_v1("create", rel, original)
+        val entry = CompileSourceInventoryEntryV1(
+            source_identity: rel, content_digest: base_ev.content_digest,
+            semantic_digest: base_ev.semantic_digest, export_digest: base_ev.export_digest,
+            initializer_digest: base_ev.initializer_digest, provider_digest: base_ev.provider_digest,
+            byte_count: base_ev.byte_count)
+        step("Write the initial file and record a stat-cache snapshot while inside the 2s racy window")
+        expect(file_write(root + "/" + rel, original)).to_equal(true)
+        val prime = run_cached_content_check(root, cache_root, [entry])
+        expect(prime.is_ok()).to_equal(true)
+        if prime.is_ok():
+            expect(prime.unwrap().hashed_count).to_equal(1)  # oracle: uncached entry must be hashed once
+        step("Perform a same-size same-second edit missing from any Git batch")
+        expect(file_write(root + "/" + rel, stealth_edit)).to_equal(true)
+        # @capture(exec): detected modify event for the racy-window same-size edit
+        step("Verify the warm recheck hashes the racy-window entry and emits the updated digest")
+        val recheck = run_cached_content_check(root, cache_root, [entry])
+        expect(recheck.is_ok()).to_equal(true)
+        if recheck.is_ok():
+            val res = recheck.unwrap()
+            expect(res.hashed_count).to_equal(1)         # oracle: racy-window file must be re-hashed
+            expect(res.stat_skipped_count).to_equal(0)   # oracle: racy-window file cannot skip hashing
+            expect(res.events.len()).to_equal(1)         # oracle: one modify event emitted
+            if res.events.len() == 1:
+                expect(res.events[0].operation).to_equal("modify")
+                expect(res.events[0].content_digest).to_equal(sha256_text(stealth_edit))
+                assert_not_equal(res.events[0].content_digest, base_ev.content_digest)
+        dir_remove_all(root)
+
+    it "rejects a tampered stat cache and detects deleted files instead of trusting stale metadata":
+        # @req REQ-SCV-WIN-003
+        val root = secure_temp_dir_raw(".", ".scv-spipe-adverse-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        expect(create_scv_git_fixture(root, 2)).to_equal(true)
+        sleep_ms(3100)
+        step("Initialize inventory and verify the sealed stat cache exists")
+        val cold = run_cold_inventory_admission(root, cache_root)
+        expect(cold.valid).to_equal(true)
+        val admitted = compile_source_inventory_read_current_v1(cache_root)
+        expect(admitted.valid).to_equal(true)
+        val entries = admitted.inventory!.entries
+        val primed = run_cached_content_check(root, cache_root, entries)
+        expect(primed.is_ok()).to_equal(true)
+        step("Tamper with the persisted stat cache file to invalidate its SHA-256 seal")
+        val cache_path = win_stat_cache_path_v1(cache_root)
+        val original_cache = file_read(cache_path)
+        expect(file_atomic_write(cache_path, original_cache + "\ntampered-row")).to_equal(true)
+        val rejected = win_stat_cache_read_v1(cache_root)
+        expect(rejected.valid).to_equal(false)
+        # @capture(exec): fail-closed fallback hashes all entries and reports deletion after tamper
+        step("Delete one tracked file and verify fail-closed recheck falls back to hashing and emits delete")
+        expect(file_delete(root + "/src/mod_000.spl")).to_equal(true)
+        val recovered = run_cached_content_check(root, cache_root, entries)
+        expect(recovered.is_ok()).to_equal(true)
+        if recovered.is_ok():
+            val res = recovered.unwrap()
+            expect(res.cache_loaded).to_equal(false)
+            expect(res.hashed_count).to_equal(2)         # oracle: tampered cache forces all 2 files to hash
+            expect(res.events.len()).to_equal(1)         # oracle: 1 delete event emitted for mod_000.spl
+            if res.events.len() == 1:
+                expect(res.events[0].operation).to_equal("delete")
+                expect(res.events[0].source_identity).to_equal("src/mod_000.spl")
+        dir_remove_all(root)
