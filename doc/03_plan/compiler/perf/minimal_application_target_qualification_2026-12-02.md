@@ -176,3 +176,27 @@ All 18 supplied archive hashes matched their original installed copies. The pure
 In the historical map, 53,400 TLS bytes came from the process runtime, including two pipe-read buffers with 24,592-byte symbol intervals. The native and dynamic-loading runtimes contributed another 4,464 and 4,352 TLS bytes. The .data section's 14,004,440-byte virtual size includes two 4 MiB GPU queue text arrays and a 1.5 MiB thread-pool handle table. Only 3,072 .data bytes occupy the file. Resident memory and process-startup cost require separate measurement.
 
 SHA-256 identities for the historical Simple and C PE files are `0292f3ade80b9483180522499e83cb7ca1fdffbe1acb5a6303267e21e2689854` and `fa4e3ddfbc0e577f6f8e466bfd79346b23e399971a8ea63d9d8651c4b410cb81`. The matched /Gw LLD and pure outputs are `b9dc5499da3743c7a2b1d2c4466837eb5605471768c1eefe604ad378dcd3c53b` and `454bd24f6dd3278dd1efeae83bafacc92dd4298ca1447cdf831dc593aeaa110f`. The retained pure linker harness is `e1c3e2dde3b12fb08afd8bbf20e545a68ab239e21a37f119118d21c3bb4680ce`.
+
+### Windows and Linux resident pages in the minimal program (2026-12-06)
+
+The Windows replay used the RC71 M00 application, startup object and historical runtime inputs. It substituted the five runtime owners `runtime_native`, `runtime_process`, `runtime_thread`, `runtime_dynload` and `platform/async_driver` compiled from `a7ab41bb` with clang-cl 23.1.2 and the core-C MSVC `/O2 /Gy /Gw /MD` settings. The sixth substitution was the preceding `/Gw` audio object, whose source blob also matches `a7ab41bb`. The pure writer was built from the component reviewed at `7752febc`. Each linker received the same 47 objects for each program and the same 18 sealed library files. The rebuilt LLD outputs matched the installed-library replay except for the COFF timestamp. This is a mixed-source component comparison. Full current-compiler qualification remains open.
+
+| Native Windows program | LLD file bytes | Pure file bytes | TLS template bytes in both | LLD / pure TLS raw bytes |
+|---|---:|---:|---:|---:|
+| M00 | 27,648 | 29,184 | 128 | 512 / 512 |
+| Split-pipe consumer | 99,840 | 52,736 | 49,400 | 49,664 / 512 |
+
+All four launched and exited zero. The pipe consumer spawned a child with independent stdout and stderr. The child split a three-byte UTF-8 character on stdout and a four-byte character on stderr across writes, waiting for a parent acknowledgement between them. The parent verified both decoded strings and closed the child. Both stream buffers appeared in its LLD map. In M00 neither stream buffer, the PTY read buffer, either 4 MiB GPU queue text array, nor the 1.5 MiB pool handle table survived. The pure M00 image has a 145,272-byte virtual .bss with zero raw bytes. LLD combines the remaining data into a 145,656-byte virtual .data with 512 raw bytes.
+
+**Working-set observations.** Separate, instrumented Windows controls paused in a CRT initializer and at Simple main. An external parent called `QueryWorkingSetEx` while the child waited. Counts below cover complete 4 KiB pages inside the specified intervals unless marked otherwise. The original executable sizes in the table above exclude instrumentation.
+
+| Windows checkpoint at Simple main | Complete .data pages resident / covered | Active main-thread TLS |
+|---|---:|---|
+| Historical owners with the /Gw audio object and GPU positive control | 3 / 3,414 | All 14 complete template pages resident and private |
+| Six substitutions with an empty checkpoint and no GPU calls | 2 / 38 | The 128-byte template intersected one private resident page |
+
+At the historical checkpoint each 4 MiB GPU queue had **0 / 1,023** complete interior pages resident. After the control enqueued and submitted 16 packets, each had **15 / 1,023** resident. The thread-pool table stayed at **0 / 383**. Both pipe buffers already had all five of their complete interior pages private and resident at the CRT checkpoint. A separate aligned two-page control gained exactly one resident page after a single deliberate write. Working-set membership measures residency at that instant. Static buffer declarations alone do not establish process RSS or a count of reads.
+
+The retained Linux M00 contains a 49,467-byte .bss and an ELF TLS segment with four initialized bytes and 48 virtual bytes. A preload observer bracketed the existing hosted main. The parent inspected page presence, cleared soft-dirty flags before the call, and inspected them again after it returned. Of 11 complete .bss pages, zero were present before the call and one was present and newly written afterward. The only nonzero bytes on that page (RVA 0xa000) belonged to `rt_core_argv` and `rt_core_argc`. The seven complete pages of `core_float_slab_dir` and the complete interior page of each 8 KiB immortal registry table remained absent. A deliberate write to the observer's own control page set both its present and soft-dirty flags. The observer's memory is outside these application-section counts.
+
+SHA-256 of the pure M00 is `1b493c2250df201be09ed481f82d852bf51eaa89fdae8100c7bf3be68ae235cb`. The pure pipe consumer is `fc1786347c5761fb5e9f2291e4062973eaea508462dd8aa4e99756e42d09b7e6`. The ordered input-object digest lists, hashed as concatenated binary SHA-256 values, identify the M00 and pipe replays as `4fc5ac3dc9c0a862d6b23244982cef7f0e208a0901502e2547e13024a84e0f72` and `63bce0e68c534663bf517360a6e38b8c35cbb91232382e9006032f94d18e2be0`.
