@@ -23,7 +23,7 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.backend.runtime_compiler.{find_runtime_source_dir}
-use compiler.backend.runtime_object_cache_windows.{runtime_cached_file_sha256_v1}
+use std.nogc_sync_mut.io.held_file_digest_v1.{held_file_digest_supported_v1, held_file_digest_v1}
 use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
 use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
@@ -461,14 +461,21 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".",
         env_set("SIMPLE_SCV_SOURCE_DRIFTED", "")
     bound
 
+fn _warm_frontend_compiler_digest(simple_bin: text) -> text:
+    # A replacement compiler can have the same size and modification time.
+    if process_runtime_is_aot_native_v1() and held_file_digest_supported_v1() and file_exists("/proc/self/exe"):
+        val measured = held_file_digest_v1(simple_bin)
+        if measured.is_none(): return ""
+        return measured.unwrap().digest
+    file_hash_sha256_or_shell(simple_bin)
+
 fn _warm_frontend_identity(
     args: [text], simple_bin: text, environment_variant_policy_identity: text,
     index_binding: text, runtime_source_identity: text
 ) -> (text, text):
     if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return ("", "")
-    val cached_bin_digest = runtime_cached_file_sha256_v1(_warm_cache_dir(args) + "/warm-artifact-v2", simple_bin)
-    val binary_digest = if _warm_valid_digest(cached_bin_digest): cached_bin_digest else: file_hash_sha256_or_shell(simple_bin)
+    val binary_digest = _warm_frontend_compiler_digest(simple_bin)
     if not _warm_valid_digest(binary_digest):
         return ("", "")
     val scv_binding = _warm_scv_binding()

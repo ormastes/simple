@@ -2,8 +2,9 @@
 
 use std.io_runtime.{
     dir_create_all, dir_remove_all, file_delete, file_exists, file_read,
-    file_write, getpid
+    file_write, file_rename, getpid
 }
+use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.spec.*
 use app.io.env_ops.{env_get, env_set, cwd}
 use app.startup.launch_metadata.{launch_metadata_for_native_build,
@@ -99,6 +100,10 @@ describe "native-build exact final-artifact receipt":
         val output_path = root + "/out"
         expect(file_write(source_path, "fn main(): 0\n")).to_equal(true)
         expect(file_write(binary_path, "compiler-fixture\n")).to_equal(true)
+        @when(os="linux"):
+        val (_, _, stamp_status) = process_run("/usr/bin/touch", ["-t", "200001010000", binary_path])
+        expect(stamp_status).to_equal(0)
+        @end
         expect(file_write(backend_plugin_path, "provider-build-42\n")).to_equal(true)
         expect(file_write(output_path, "output-fixture\n")).to_equal(true)
         val object_path = root + "/cache/object.main.o"
@@ -166,6 +171,19 @@ describe "native-build exact final-artifact receipt":
 
         val warm = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
         expect(warm.hit).to_equal(true)
+        @when(os="linux"):
+        step("reject an existing receipt after replacing the compiler at the same size and mtime")
+        val replacement = binary_path + ".replacement"
+        expect(file_write(replacement, "COMPILER-fixture\n")).to_equal(true)
+        val (_, _, copy_stamp) = process_run("/usr/bin/touch", ["-r", binary_path, replacement])
+        expect(copy_stamp).to_equal(0)
+        expect(file_rename(replacement, binary_path)).to_equal(true)
+        val replaced = native_build_warm_receipt_prepare(args, binary_path, "", Some(authority))
+        expect(replaced.eligible).to_equal(true)
+        expect(replaced.hit).to_equal(false)
+        expect(replaced.key == warm.key).to_equal(false)
+        expect(file_write(binary_path, "compiler-fixture\n")).to_equal(true)
+        @end
         expect(file_delete(output_path)).to_equal(true)
         expect(native_build_warm_artifact_restore(warm)).to_equal(true)
         expect(file_read(output_path)).to_equal("output-fixture\n")
