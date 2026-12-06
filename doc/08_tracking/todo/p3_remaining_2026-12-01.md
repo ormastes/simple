@@ -166,3 +166,12 @@ Open pure-Simple work carried forward:
    `rt_cuda_stream_create`), `migration` 4163 -> 4159 expected; baseline
    pruned 5 rows. The same tag+contract pattern applies to the remaining
    `migration_required` backlog (617 over the frozen 3546) in future lanes.
+   Batch 5 (2026-12-06, #14930) scaled the pattern's cheapest form: 35
+   already-tagged `sffi/cli.spl` externs gained truthful contract notes only
+   (33 uniform exit-status handlers + 2 `(bool, text)` compile twins),
+   `migration` 4159 -> 4124 expected; 35 pre-existing stale baseline rows
+   pruned. Mining: 368 tagged-but-contract-missing single-decl symbols sit
+   in the scoped candidate set (`sffi_vulkan` 96, `simd` 47, `simple_glfw`
+   37, `cuda/sffi` 33, `rocm_sffi` 16, `metal_lane_session` 13, `ffi_rocm`
+   8) for future note-only batches; 30 more are in seed-std files (Rust
+   lane).
