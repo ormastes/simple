@@ -341,4 +341,12 @@ Open pure-Simple work carried forward:
    3757 -> 3756 expected; baseline -3 (11218 -> 11215). Remaining heavy
    lanes: `rt_alloc` (7-decl, 4 untagged, 7 contract-missing),
    `rt_file_read_bytes` (5 untagged), the `rt_thread_*` family,
-   `rt_channel_is_closed`.
+   `rt_channel_is_closed`. Batch 18 (2026-12-07, #15029) COMPLETED
+   `rt_file_read_bytes` (5 decls tagged, 6 wraps; the llvm_backend grep
+   straggler is an LLVM IR string literal, correctly untouched): um 5 -> 0,
+   `migration_required -> evidence_required`; `migration` 3756 -> 3755
+   expected; baseline -3 (11215 -> 11212). `rt_alloc` is BLOCKED on both
+   axes (one untagged decl in the macOS `metal_readback_proof_spec`, one
+   tagged decl seed-std) — recorded with `calloc`/`free`/`basis_ptr` in the
+   blocked list. Remaining workable heavy lanes: the `rt_thread_*` family
+   (sleep/yield/id/is_done/free) and `rt_channel_is_closed`.
