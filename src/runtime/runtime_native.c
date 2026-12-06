@@ -24685,6 +24685,7 @@ typedef struct {
     pthread_cond_t  not_empty;
     int64_t*        queue;
     int             capacity;
+    int             max_capacity; /* 0 = unbounded, >0 = finite bounded capacity */
     int             head, tail, count;
     int             closed, in_use;
 } RtChannel;
@@ -24692,20 +24693,22 @@ typedef struct {
 static RtChannel rt_channels[RT_CHAN_MAX];
 static int rt_chan_init_done = 0;
 
-int64_t rt_channel_new(void) {
+static int64_t rt_channel_alloc_with_limit(int max_capacity) {
     if (!rt_chan_init_done) { rt_chan_init_done = 1; memset(rt_channels, 0, sizeof(rt_channels)); }
     for (int i = 0; i < RT_CHAN_MAX; i++) {
         if (!rt_channels[i].in_use) {
             RtChannel* ch = &rt_channels[i];
             pthread_mutex_init(&ch->lock, NULL);
             pthread_cond_init(&ch->not_empty, NULL);
-            ch->queue = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * RT_CHAN_QSIZE);
+            int init_cap = (max_capacity > 0 && max_capacity < RT_CHAN_QSIZE) ? max_capacity : RT_CHAN_QSIZE;
+            ch->queue = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * init_cap);
             if (!ch->queue) {
                 pthread_cond_destroy(&ch->not_empty);
                 pthread_mutex_destroy(&ch->lock);
                 return -1;
             }
-            ch->capacity = RT_CHAN_QSIZE;
+            ch->capacity = init_cap;
+            ch->max_capacity = max_capacity > 0 ? max_capacity : 0;
             ch->head = ch->tail = ch->count = 0;
             ch->closed = 0; ch->in_use = 1;
             return (int64_t)i;
@@ -24714,18 +24717,37 @@ int64_t rt_channel_new(void) {
     return -1;
 }
 
-/* Returns 1 when the value was queued, 0 when the channel id was invalid,
- * unused, or already closed. runtime_sffi.rs:811 declares `-> &[I64]` and
- * src/compiler_rust/lib/std/src/async/sffi/channel.spl:7 declares
- * `-> bool` and is a LIVE consumer, so the void form handed that caller an
- * uninitialised register as "the send succeeded". */
-int64_t rt_channel_send(int64_t id, int64_t value) {
+int64_t rt_channel_new(void) {
+    return rt_channel_alloc_with_limit(0);
+}
+
+int64_t rt_channel_new_bounded(int64_t max_capacity) {
+    if (max_capacity <= 0 || max_capacity > 1073741824LL) return -1;
+    return rt_channel_alloc_with_limit((int)max_capacity);
+}
+
+/* Checked send returning authoritative status at the enqueue decision point:
+ *   1 = Accepted
+ *   2 = Full (bounded open channel at max_capacity)
+ *   0 = Closed or invalid handle */
+int64_t rt_channel_send_checked(int64_t id, int64_t value) {
     if (id < 0 || id >= RT_CHAN_MAX) return 0;
     RtChannel* ch = &rt_channels[id];
-    if (!ch->in_use || ch->closed) return 0;
+    if (!ch->in_use) return 0;
     pthread_mutex_lock(&ch->lock);
+    if (!ch->in_use || ch->closed) {
+        pthread_mutex_unlock(&ch->lock);
+        return 0;
+    }
+    if (ch->max_capacity > 0 && ch->count >= ch->max_capacity) {
+        pthread_mutex_unlock(&ch->lock);
+        return 2;
+    }
     if (ch->count == ch->capacity) {
         int new_capacity = ch->capacity * 2;
+        if (ch->max_capacity > 0 && new_capacity > ch->max_capacity) {
+            new_capacity = ch->max_capacity;
+        }
         int64_t* grown = (int64_t*)rt_observed_malloc_v1(sizeof(int64_t) * new_capacity);
         if (!grown) {
             pthread_mutex_unlock(&ch->lock);
@@ -24747,6 +24769,12 @@ int64_t rt_channel_send(int64_t id, int64_t value) {
     pthread_cond_signal(&ch->not_empty);
     pthread_mutex_unlock(&ch->lock);
     return 1;
+}
+
+/* Returns 1 when the value was queued, 0 when the channel id was invalid,
+ * unused, full, or already closed. Preserves legacy scalar ABI. */
+int64_t rt_channel_send(int64_t id, int64_t value) {
+    return rt_channel_send_checked(id, value) == 1 ? 1 : 0;
 }
 
 int64_t rt_channel_recv(int64_t id) {
@@ -24798,6 +24826,8 @@ int64_t rt_channel_is_closed(int64_t id) {
 
 #else
 int64_t rt_channel_new(void) { return -1; }
+int64_t rt_channel_new_bounded(int64_t max_capacity) { (void)max_capacity; return -1; }
+int64_t rt_channel_send_checked(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
 int64_t rt_channel_send(int64_t id, int64_t v) { (void)id; (void)v; return 0; }
 int64_t rt_channel_recv(int64_t id) { (void)id; return 0; }
 int64_t rt_channel_try_recv(int64_t id) { (void)id; return 0; }

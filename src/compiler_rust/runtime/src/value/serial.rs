@@ -31,6 +31,14 @@ pub extern "C" fn rt_serial_open(device: RuntimeValue, baud: i64) -> i64 {
             Err(_) => return 0,
         };
 
+        let baud_rate = match int_to_baud(baud) {
+            Some(rate) => rate,
+            None => {
+                eprintln!("rt_serial_open: unsupported baud rate {}", baud);
+                return 0;
+            }
+        };
+
         let fd = unsafe { libc::open(dev_c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK) };
 
         if fd < 0 {
@@ -48,7 +56,6 @@ pub extern "C" fn rt_serial_open(device: RuntimeValue, baud: i64) -> i64 {
         }
 
         // Configure termios: raw mode at specified baud rate
-        let baud_rate = int_to_baud(baud);
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         if let Err(e) = configure_serial(&owned, baud_rate) {
             eprintln!("rt_serial_open: configure_serial failed: {}", e);
@@ -357,30 +364,27 @@ fn runtime_value_to_string(val: RuntimeValue) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn int_to_baud(baud: i64) -> BaudRate {
+fn int_to_baud(baud: i64) -> Option<BaudRate> {
     match baud {
-        50 => BaudRate::B50,
-        75 => BaudRate::B75,
-        110 => BaudRate::B110,
-        134 => BaudRate::B134,
-        150 => BaudRate::B150,
-        200 => BaudRate::B200,
-        300 => BaudRate::B300,
-        600 => BaudRate::B600,
-        1200 => BaudRate::B1200,
-        1800 => BaudRate::B1800,
-        2400 => BaudRate::B2400,
-        4800 => BaudRate::B4800,
-        9600 => BaudRate::B9600,
-        19200 => BaudRate::B19200,
-        38400 => BaudRate::B38400,
-        57600 => BaudRate::B57600,
-        115200 => BaudRate::B115200,
-        230400 => BaudRate::B230400,
-        _ => {
-            eprintln!("rt_serial_open: unsupported baud rate {}, defaulting to 115200", baud);
-            BaudRate::B115200
-        }
+        50 => Some(BaudRate::B50),
+        75 => Some(BaudRate::B75),
+        110 => Some(BaudRate::B110),
+        134 => Some(BaudRate::B134),
+        150 => Some(BaudRate::B150),
+        200 => Some(BaudRate::B200),
+        300 => Some(BaudRate::B300),
+        600 => Some(BaudRate::B600),
+        1200 => Some(BaudRate::B1200),
+        1800 => Some(BaudRate::B1800),
+        2400 => Some(BaudRate::B2400),
+        4800 => Some(BaudRate::B4800),
+        9600 => Some(BaudRate::B9600),
+        19200 => Some(BaudRate::B19200),
+        38400 => Some(BaudRate::B38400),
+        57600 => Some(BaudRate::B57600),
+        115200 => Some(BaudRate::B115200),
+        230400 => Some(BaudRate::B230400),
+        _ => None,
     }
 }
 
@@ -440,5 +444,16 @@ mod tests {
             assert_eq!(rt_serial_flush(fd), RuntimeValue::FALSE);
             assert_eq!(rt_serial_relay(fd), RuntimeValue::FALSE);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_serial_rejects_unsupported_baud_rate() {
+        assert_eq!(int_to_baud(115200), Some(BaudRate::B115200));
+        assert_eq!(int_to_baud(0), None);
+        assert_eq!(int_to_baud(-9600), None);
+        assert_eq!(int_to_baud(12345), None);
+        let dev = string_to_runtime_value("/dev/null");
+        assert_eq!(rt_serial_open(dev, 12345), 0);
     }
 }

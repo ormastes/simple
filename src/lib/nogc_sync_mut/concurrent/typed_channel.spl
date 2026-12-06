@@ -1,12 +1,23 @@
-# Typed Channel Endpoints (Stronger Types P4)
+# Typed Channel Endpoints (Stronger Types P4 + Simple 1.0 Checked Outcomes)
 # Splits MPMC Channel into typed Sender<T> and Receiver<T> handles
 # with explicit typed errors instead of silent no-ops or raw nil.
-# Keeps concurrent/channel.spl intact and backward-compatible.
+# Keeps concurrent/channel.spl and legacy SendError<T> intact and backward-compatible,
+# while exposing CheckedSendError<T> and bounded_typed_channel<T> to distinguish
+# temporary backpressure (Full) from permanent closure (Closed).
 
-use std.nogc_sync_mut.concurrent.channel.{Channel, channel_new}
+use std.nogc_sync_mut.concurrent.channel.{Channel, ChannelSendStatus, channel_new}
+use std.nogc_sync_mut.concurrent.mutex.{mutex_new_gate_handle, mutex_lock_gate_handle, mutex_unlock_gate_handle}
 
 pub enum SendError<T>:
     Closed(value: T)
+
+# Non-breaking checked send error distinguishing full-queue backpressure,
+# channel closure, and provider transfer rejection while preserving ownership
+# of the unsent value.
+pub enum CheckedSendError<T>:
+    Full(value: T)
+    Closed(value: T)
+    UnsupportedTransfer(value: T)
 
 pub enum TryRecvError:
     Empty
@@ -17,13 +28,43 @@ pub enum RecvError:
 
 pub class Sender<T>:
     _channel: Channel
+    _capacity: i64
+    _inflight_gate: i64
+
+    pub fn try_send_checked(value: T) -> Result<(), CheckedSendError<T>>:
+        if self._capacity > 0 and self._inflight_gate != 0:
+            val cur = mutex_lock_gate_handle(self._inflight_gate) ?? 0
+            if self._channel.is_closed():
+                mutex_unlock_gate_handle(self._inflight_gate, cur)
+                return Err(CheckedSendError.Closed(value: value))
+            if cur >= self._capacity:
+                mutex_unlock_gate_handle(self._inflight_gate, cur)
+                return Err(CheckedSendError.Full(value: value))
+            match self._channel.try_send_status(value):
+                case ChannelSendStatus.Accepted:
+                    mutex_unlock_gate_handle(self._inflight_gate, cur + 1)
+                    return Ok(())
+                case ChannelSendStatus.Full:
+                    mutex_unlock_gate_handle(self._inflight_gate, cur)
+                    return Err(CheckedSendError.Full(value: value))
+                case ChannelSendStatus.Closed:
+                    mutex_unlock_gate_handle(self._inflight_gate, cur)
+                    return Err(CheckedSendError.Closed(value: value))
+                case ChannelSendStatus.UnsupportedTransfer:
+                    mutex_unlock_gate_handle(self._inflight_gate, cur)
+                    return Err(CheckedSendError.UnsupportedTransfer(value: value))
+        match self._channel.try_send_status(value):
+            case ChannelSendStatus.Accepted: Ok(())
+            case ChannelSendStatus.Full: Err(CheckedSendError.Full(value: value))
+            case ChannelSendStatus.Closed: Err(CheckedSendError.Closed(value: value))
+            case ChannelSendStatus.UnsupportedTransfer: Err(CheckedSendError.UnsupportedTransfer(value: value))
 
     pub fn send(value: T) -> Result<(), SendError<T>>:
-        if self._channel.is_closed():
-            return Err(SendError.Closed(value: value))
-        if self._channel.try_send(value):
-            return Ok(())
-        Err(SendError.Closed(value: value))
+        match self.try_send_checked(value):
+            case Ok(_): Ok(())
+            case Err(CheckedSendError.Closed(v)): Err(SendError.Closed(value: v))
+            case Err(CheckedSendError.Full(v)): Err(SendError.Closed(value: v))
+            case Err(CheckedSendError.UnsupportedTransfer(v)): Err(SendError.Closed(value: v))
 
     pub fn try_send(value: T) -> Result<(), SendError<T>>:
         self.send(value)
@@ -39,12 +80,33 @@ pub class Sender<T>:
     pub fn id() -> i64:
         self._channel.id()
 
+    # @allow(primitive_api): configured finite capacity (0 means unbounded)
+    pub fn capacity() -> i64:
+        self._capacity
+
+    # @allow(primitive_api): current queued count for bounded channels (0 for unbounded)
+    pub fn len() -> i64:
+        if self._capacity <= 0 or self._inflight_gate == 0:
+            return 0
+        val cur = mutex_lock_gate_handle(self._inflight_gate) ?? 0
+        mutex_unlock_gate_handle(self._inflight_gate, cur)
+        cur
+
 pub class Receiver<T>:
     _channel: Channel
+    _capacity: i64
+    _inflight_gate: i64
+
+    fn _release_slot():
+        if self._capacity > 0 and self._inflight_gate != 0:
+            val cur = mutex_lock_gate_handle(self._inflight_gate) ?? 0
+            val next = if cur > 0: cur - 1 else: 0
+            mutex_unlock_gate_handle(self._inflight_gate, next)
 
     pub fn try_recv() -> Result<T, TryRecvError>:
         val item: T? = self._channel.try_recv()
         if val v = item:
+            self._release_slot()
             return Ok(v)
         if self._channel.is_closed():
             return Err(TryRecvError.Disconnected)
@@ -53,6 +115,7 @@ pub class Receiver<T>:
     pub fn recv() -> Result<T, RecvError>:
         val item: T? = self._channel.recv()
         if val v = item:
+            self._release_slot()
             return Ok(v)
         Err(RecvError.Disconnected)
 
@@ -67,6 +130,30 @@ pub class Receiver<T>:
     pub fn id() -> i64:
         self._channel.id()
 
+    # @allow(primitive_api): configured finite capacity (0 means unbounded)
+    pub fn capacity() -> i64:
+        self._capacity
+
+    # @allow(primitive_api): current queued count for bounded channels (0 for unbounded)
+    pub fn len() -> i64:
+        if self._capacity <= 0 or self._inflight_gate == 0:
+            return 0
+        val cur = mutex_lock_gate_handle(self._inflight_gate) ?? 0
+        mutex_unlock_gate_handle(self._inflight_gate, cur)
+        cur
+
 pub fn typed_channel<T>() -> (Sender<T>, Receiver<T>):
     val ch = channel_new()
-    (Sender(_channel: ch), Receiver(_channel: ch))
+    (Sender(_channel: ch, _capacity: 0, _inflight_gate: 0),
+     Receiver(_channel: ch, _capacity: 0, _inflight_gate: 0))
+
+# Creates a finite-capacity typed channel whose Sender.try_send_checked
+# distinguishes CheckedSendError.Full(value) from CheckedSendError.Closed(value).
+# @allow(primitive_api): positive integer capacity matching standard bounded queue constructors
+pub fn bounded_typed_channel<T>(capacity: i64) -> Result<(Sender<T>, Receiver<T>), text>:
+    if capacity <= 0:
+        return Err("bounded_typed_channel capacity must be > 0")
+    val ch = channel_new()
+    val gate = mutex_new_gate_handle(0)
+    Ok((Sender(_channel: ch, _capacity: capacity, _inflight_gate: gate),
+        Receiver(_channel: ch, _capacity: capacity, _inflight_gate: gate)))

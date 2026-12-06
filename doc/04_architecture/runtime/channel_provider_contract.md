@@ -41,3 +41,20 @@ Its isolated targeted Cargo run compiled dependencies and reached the
 `simple-compiler` final build, then produced no progress for several minutes;
 it was interrupted under the repository runaway guard. No scalar-test PASS is
 claimed from that run.
+
+## Checked Send Outcomes (Simple 1.0, 2026-12-06)
+
+To prevent service workers from misclassifying temporary backpressure as
+permanent channel closure while keeping `rt_channel_send` and `SendError<T>`
+backward-compatible:
+
+- `Channel.try_send_status<T>(value) -> ChannelSendStatus` (`Accepted`, `Full`,
+  `Closed`, `UnsupportedTransfer`) and `rt_channel_send_checked` (`1=Accepted`,
+  `2=Full`, `0=Closed/Invalid`) report the authoritative decision atomically.
+- `bounded_typed_channel<T>(capacity)` creates a finite-capacity typed channel
+  whose `Sender<T>.try_send_checked(value) -> Result<(), CheckedSendError<T>>`
+  distinguishes `CheckedSendError.Full(value)`, `CheckedSendError.Closed(value)`,
+  and `CheckedSendError.UnsupportedTransfer(value)`, returning ownership of the
+  unsent value on every rejection.
+- Legacy `Sender<T>.send` and `Channel.try_send` remain unchanged for existing
+  exhaustive-match callers.
