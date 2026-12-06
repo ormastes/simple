@@ -880,6 +880,11 @@ int64_t  rt_typed_bytes_u64_le_at(SplArray* array, int64_t idx);
 int64_t  rt_typed_bytes_u64_le_unchecked(SplArray* array, int64_t idx);
 int8_t   rt_typed_bytes_u32_le_set(SplArray* array, int64_t idx, int64_t value);
 int8_t   rt_typed_bytes_u64_le_set(SplArray* array, int64_t idx, int64_t value);
+/* Hosted C provider's internal strict word index leaves; not in the common
+ * compiler SFFI ABI until provider identity, panic and pure/seed parity are
+ * admitted.  Existing permissive *_at contracts remain unchanged. */
+int64_t  rt_typed_words_u32_checked_at(SplArray* array, int64_t idx);
+int64_t  rt_typed_words_u64_checked_at(SplArray* array, int64_t idx);
 int64_t  rt_typed_words_u32_at(SplArray* array, int64_t idx);
 int8_t   rt_typed_words_u32_push(SplArray* array, int64_t value);
 int8_t   rt_typed_words_u32_set(SplArray* array, int64_t idx, int64_t value);

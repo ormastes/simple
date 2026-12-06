@@ -45,6 +45,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
+#include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
 #include "runtime_startup_args.h"
 #include "runtime_utf8_strict_private.h"
@@ -13700,17 +13701,34 @@ static inline __attribute__((always_inline)) int64_t* rt_typed_words_slot_at(
     return &((int64_t*)array->data)[idx];
 }
 
+static inline __attribute__((always_inline)) int64_t rt_typed_words_slot_value(
+        const RtCoreArray* array, int64_t idx) {
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return ((const uint8_t*)array->data)[idx];
+    return ((const int64_t*)array->data)[idx];
+}
+
 static inline __attribute__((always_inline)) RtCoreArray* rt_typed_words_read_at(
         SplArray* a, int64_t idx, int64_t* value) {
     RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return NULL;
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return NULL;
-    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
-        *value = ((const uint8_t*)array->data)[idx];
-    } else {
-        *value = ((const int64_t*)array->data)[idx];
+    *value = rt_typed_words_slot_value(array, idx);
+    return array;
+}
+
+/* Strict source-index read for the hosted provider only.  Resolve once and
+ * check the original signed index against that same descriptor.  Unlike the
+ * existing permissive getter, a negative or excessive index is fatal. */
+static inline __attribute__((always_inline)) RtCoreArray* rt_typed_words_read_checked_at(
+        SplArray* a, int64_t idx, int64_t* value) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    int64_t len = array ? array->len : 0;
+    if (idx < 0 || idx >= len) {
+        rt_bounds_panic_private(idx, len);
+        return NULL; /* Never read a rejected index. */
     }
+    *value = rt_typed_words_slot_value(array, idx);
     return array;
 }
 
@@ -13726,13 +13744,23 @@ static int64_t* rt_typed_words_slot_push(SplArray* a, RtCoreArray** out_array) {
     return &((int64_t*)array->data)[array->len++];
 }
 
-int64_t rt_typed_words_u32_at(SplArray* a, int64_t idx) {
-    int64_t value;
-    RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
-    if (!array) return 0;
+static inline __attribute__((always_inline)) int64_t rt_typed_words_decode_u32(
+        const RtCoreArray* array, int64_t value) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
     if (!(array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) value = rt_core_numeric_arg(value);
     return value & 0xffffffffLL;
+}
+
+int64_t rt_typed_words_u32_at(SplArray* a, int64_t idx) {
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
+    return array ? rt_typed_words_decode_u32(array, value) : 0;
+}
+
+int64_t rt_typed_words_u32_checked_at(SplArray* a, int64_t idx) {
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_checked_at(a, idx, &value);
+    return array ? rt_typed_words_decode_u32(array, value) : 0;
 }
 
 int8_t rt_typed_words_u32_push(SplArray* a, int64_t val) {
@@ -13754,12 +13782,22 @@ int8_t rt_typed_words_u32_set(SplArray* a, int64_t idx, int64_t val) {
     return 1;
 }
 
+static inline __attribute__((always_inline)) int64_t rt_typed_words_decode_u64(
+        const RtCoreArray* array, int64_t value) {
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
+    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? value : rt_value_as_u64(value);
+}
+
 int64_t rt_typed_words_u64_at(SplArray* a, int64_t idx) {
     int64_t value;
     RtCoreArray* array = rt_typed_words_read_at(a, idx, &value);
-    if (!array) return 0;
-    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) return value;
-    return (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? value : rt_value_as_u64(value);
+    return array ? rt_typed_words_decode_u64(array, value) : 0;
+}
+
+int64_t rt_typed_words_u64_checked_at(SplArray* a, int64_t idx) {
+    int64_t value;
+    RtCoreArray* array = rt_typed_words_read_checked_at(a, idx, &value);
+    return array ? rt_typed_words_decode_u64(array, value) : 0;
 }
 
 int8_t rt_typed_words_u64_push(SplArray* a, int64_t val) {
