@@ -61,3 +61,15 @@ Found on the way, filed separately:
 `cuda_module_load_data_unterminated_ptx_and_bad_handle_segv_2026-11-26`
 (fixed), `cuda_launch_kernel_ex_text_abi_unregistered_2026-11-26`,
 `native_text_literal_brace_escape_unprocessed_2026-11-26`.
+
+## Addendum 2026-12-06 (lane p3-k2) — verified; remainder is owner/bootstrap lockstep
+
+Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): the core-C forwarder is
+at tip (`src/runtime/runtime_dynload.c:2514`) and the VERIFIED 2026-11-26
+resolution on the GB10 (aarch64) CUDA host stands — the existing Rust
+`*const c_char` signature matches what native callers emit. The only open
+remainder is the optional move to a `(bytes, len)` ABI: it needs a
+`text_extern_abi.spl` row that takes effect only in a compiler rebuilt from
+that source, so it must land in lockstep with a bootstrap — an **owner
+decision**, not a lane fix — and it needs the GB10 CUDA host for
+re-verification if taken up.

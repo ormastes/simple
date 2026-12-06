@@ -23,3 +23,18 @@ while imported bodies are lowered; `option_pattern_shape_diag.rs` reads
 
 Carry the defining module path on the lowered function (or swap
 `current_file` around imported-body lowering) and render that.
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked
+
+- Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): all four SPL-PAT-001
+  `DiagLocation` sites still read the raw `self.current_file`
+  (`expr/control.rs:1240,1354`, `stmt_lowering.rs:3871,4019`), which stays the
+  entry file while import flattening lowers imported bodies.
+- The fix helper already exists: `body_diagnostic_file()`
+  (`hir/lower/lowerer.rs:1471`) resolves the defining module through the
+  flattener's owner attribute — added for the sibling attribution bug
+  `seed_lowering_error_names_entry_file_not_defining_module_2026-11-26` — but
+  the SPL-PAT-001 sites were never switched to it.
+- Next action: point the four sites at `body_diagnostic_file()` in the Rust
+  seed, cargo rebuild, redeploy. No pure-Simple lane can change seed
+  diagnostics.

@@ -17,3 +17,20 @@ Following the file's own header recipe, the Linux dynamic-ELF pin selfcheck no l
 
 ## Needed
 Add the `runtime_fork.c` dependency (include it or link stubs) to the selfcheck and update its header recipe; consider a CI gate that compiles+links each selfcheck.
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked (needs a Linux host)
+
+Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): the selfcheck still
+`#include`s only `runtime_process.c` / `runtime_process_owned.c` (now lines
+108-109) and never `runtime_fork.c`, while `runtime_process.c:3058,3066,3067`
+still calls `rt_fork_parent_peak_rss_bytes()` /
+`rt_fork_parent_user_cpu_micros()` / `rt_fork_parent_system_cpu_micros()`. The
+POSIX definitions live in `runtime_fork_capture_context_private.h:98` (reached
+through `runtime_fork.c`'s POSIX branch); the only stubs are Windows-side
+(`runtime_fork.c:50-52`). Blocking host: **Linux with clang** — the failing
+recipe is a POSIX dynamic-ELF link, so neither the fix's compile+link check
+nor its verification can run on a Windows lane (no cargo seed rebuild is
+involved; this is a C selfcheck recipe fix). Next action: on a Linux host, add
+the `runtime_fork.c` dependency (include it or link stubs) to the selfcheck,
+update its header recipe, and consider a CI gate that compiles+links each
+selfcheck.

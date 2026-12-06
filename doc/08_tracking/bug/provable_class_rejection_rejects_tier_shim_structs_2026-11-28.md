@@ -41,3 +41,17 @@ A call passing a `ShaderSource` from any tier shim to
 `create_shader_program` resolves (per the overload set's intent), pinned by
 gpu_bridge_spec returning to green and a regression spec for the
 tier-shim exemption.
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked
+
+Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): `provable_class_rejection`
+(`src/compiler_rust/compiler/src/interpreter_call/mod.rs:1219`) still treats
+owner-exact identity (`FLATTEN_OWNER_SYMBOL_PREFIX` /
+`flatten_owner_source_name`) as conclusive, and the three byte-identical
+tier-shim `struct ShaderSource` declarations still exist
+(`src/lib/{gc_async_mut,nogc_async_mut,nogc_sync_mut}/engine/render/shader.spl`).
+The pure-Simple alternative — deduplicating the three shims into one canonical
+struct — violates tier isolation, so the seed is the right fix site. Blocked on
+a Rust seed change plus a cargo rebuild of the deployed binary. Next action:
+the owner-exact exemption (or first-wins resolution) for same-name same-layout
+tier-shim classes, then `gpu_bridge_spec` back to green.

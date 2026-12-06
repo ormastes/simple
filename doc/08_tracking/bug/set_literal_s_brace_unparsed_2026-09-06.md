@@ -104,3 +104,27 @@ Concurs with the recorded status: OPEN feature gap — seed has no s{...} produc
 ## Lane disposition 2026-11-13 (live-p3-l4, work/live-p3-l4-20261113, base f790f7f266e)
 
 Concurs with p3-comp1: still an OPEN feature gap — the Rust seed has no `SetLit` token/AST/production (`grep SetLit src/compiler_rust` = 0), and the pure-Simple frontend still has everything downstream of the parser with the lexer/parser productions missing (no `EXPR_SET_LIT` flat tag anywhere in `src/compiler`). Implementing it end-to-end is the six-plus shared-frontend-file change the record lists, needs grammar-owner sign-off, and is unobservable from any spec until a seed rebuild redeploys — seed-lane work first per the record's own unblock ordering. `Set.from([...])` remains the complete substitute; the type and all five operators stay exercised (13/13 in `test/03_system/feature/usage/set_literal_spec.spl`). No in-lane change. Owner: seed grammar lane, then self-hosted frontend lane.
+
+## Addendum 2026-12-06 (lane p3-k2) — blocking claim outdated: implemented in both parsers
+
+The body above is no longer accurate at `origin/release/1.0.0`
+(`c8f2ea06adc`). The owner decision this doc was waiting for was made
+2026-11-09, and the feature landed the same day in BOTH compilers as parse-time
+lowering to `Set.from([a, b, c])` — no new AST/HIR/MIR nodes by design:
+
+- Seed: `TokenKind::SetLitStart` (`parser/src/lexer/identifiers.rs:60`),
+  production `parse_set_literal`
+  (`parser/src/expressions/primary/collections.rs:215`), lexer test
+  (`lexer_tests_syntax.rs:227`); commits `718204635d5` + `91931d0a424`
+  (2026-11-09).
+- Self-hosted: `TOK_SET_LIT_START` production building the identical
+  `Set.from` shape (`10.frontend/core/_ParserPrimary/primary_expr.spl:1110`,
+  `core/lexer_struct.spl:1444`, `core/lexer_types.spl:153`).
+
+The recorded "grep `SetLit` in `src/compiler_rust` = 0 hits" and
+"parser/lexer productions MISSING" statements are therefore wrong at tip. What
+may still be true: a deployed `bin/simple` older than the 2026-11-09 seed
+would still reject `s{...}`. Next action: run a 3-line `s{1, 2, 3}` probe on
+the current deployed binary; if it parses, close this doc and refresh the two
+linked specs' retained TODO comments. No scope decision remains — the 1.0
+answer was the 2026-11-09 owner decision.
