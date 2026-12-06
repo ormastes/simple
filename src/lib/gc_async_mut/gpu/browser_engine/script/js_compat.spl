@@ -376,16 +376,66 @@ pub fn js_array_slice(arr: [text], start: i32, end_idx: i32) -> [text]:
     result
 
 # =========================================================================
-# JSON (stubs)
+# JSON
 # =========================================================================
 
 pub fn js_json_parse(s: text) -> text:
-    """Parse a JSON string. # STUB: returns input as-is."""
-    s
+    """Parse and validate RFC 8259 JSON.
+
+    Returns unescaped content for a top-level JSON string, canonical compact
+    JSON for objects, arrays, numbers, booleans, and null, and "" on malformed
+    or trailing-token input.
+    """
+    val n = s.byte_len()
+    val start = _json_skip_ws(s, 0, n)
+    if start >= n:
+        return ""
+    var step = _JsonParseStep(ok: false, value: "", next_pos: start)
+    if (s.byte_at(start) as i64) == 34:
+        step = _json_parse_string(s, start, n)
+    else:
+        step = _json_parse_value(s, start, n, 0)
+    if not step.ok:
+        return ""
+    val end_pos = _json_skip_ws(s, step.next_pos, n)
+    if end_pos != n:
+        return ""
+    step.value
 
 pub fn js_json_stringify(v: text) -> text:
-    """Stringify a value to JSON. # STUB: returns input as-is."""
-    v
+    """Serialize a string to a quoted, escaped RFC 8259 JSON string."""
+    val n = v.byte_len()
+    var out = "\""
+    var run_start = 0
+    var i = 0
+    while i < n:
+        val b = v.byte_at(i) as i64
+        var esc = ""
+        if b == 34:
+            esc = "\\\""
+        elif b == 92:
+            esc = "\\\\"
+        elif b == 8:
+            esc = "\\b"
+        elif b == 12:
+            esc = "\\f"
+        elif b == 10:
+            esc = "\\n"
+        elif b == 13:
+            esc = "\\r"
+        elif b == 9:
+            esc = "\\t"
+        elif b >= 0 and b < 32:
+            esc = "\\u00" + _json_hex_byte_lower(b)
+        if esc != "":
+            if i > run_start:
+                out = out + v.slice(run_start, i)
+            out = out + esc
+            run_start = i + 1
+        i = i + 1
+    if n > run_start:
+        out = out + v.slice(run_start, n)
+    out + "\""
 
 # =========================================================================
 # URI Encoding
@@ -555,4 +605,291 @@ fn _uri_utf8_width(lead: i64) -> i64:
     if lead >= 240 and lead <= 244:
         return 4
     0
+
+val _JSON_MAX_DEPTH: i64 = 128
+
+class _JsonParseStep:
+    ok: bool
+    value: text
+    next_pos: i64
+
+fn _json_err(pos: i64) -> _JsonParseStep:
+    _JsonParseStep(ok: false, value: "", next_pos: pos)
+
+fn _json_skip_ws(s: text, pos: i64, n: i64) -> i64:
+    var i = pos
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 32 or b == 9 or b == 10 or b == 13:
+            i = i + 1
+        else:
+            break
+    i
+
+fn _json_hex_byte_lower(code: i64) -> text:
+    val digits = "0123456789abcdef"
+    val hi = code / 16
+    val lo = code % 16
+    digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+
+fn _json_parse_hex4(s: text, pos: i64, n: i64) -> i64:
+    if pos + 4 > n:
+        return -1
+    var acc = 0
+    var k = 0
+    while k < 4:
+        val d = _uri_hex_value(s.byte_at(pos + k) as i64)
+        if d < 0:
+            return -1
+        acc = acc * 16 + d
+        k = k + 1
+    acc
+
+fn _json_match_literal(s: text, pos: i64, n: i64, lit: text) -> bool:
+    val m = lit.byte_len()
+    if pos + m > n:
+        return false
+    s.slice(pos, pos + m) == lit
+
+fn _json_parse_string(s: text, pos: i64, n: i64) -> _JsonParseStep:
+    var i = pos + 1
+    var run_start = i
+    var out = ""
+    while i < n:
+        val b = s.byte_at(i) as i64
+        if b == 34:
+            if i > run_start:
+                out = out + s.slice(run_start, i)
+            return _JsonParseStep(ok: true, value: out, next_pos: i + 1)
+        if b >= 0 and b < 32:
+            return _json_err(i)
+        if b == 92:
+            if i > run_start:
+                out = out + s.slice(run_start, i)
+            i = i + 1
+            if i >= n:
+                return _json_err(i)
+            val esc = s.byte_at(i) as i64
+            if esc == 34:
+                out = out + "\""
+                i = i + 1
+            elif esc == 92:
+                out = out + "\\"
+                i = i + 1
+            elif esc == 47:
+                out = out + "/"
+                i = i + 1
+            elif esc == 98:
+                out = out + char_from_code(8)
+                i = i + 1
+            elif esc == 102:
+                out = out + char_from_code(12)
+                i = i + 1
+            elif esc == 110:
+                out = out + "\n"
+                i = i + 1
+            elif esc == 114:
+                out = out + "\r"
+                i = i + 1
+            elif esc == 116:
+                out = out + "\t"
+                i = i + 1
+            elif esc == 117:
+                val code = _json_parse_hex4(s, i + 1, n)
+                if code < 0:
+                    return _json_err(i)
+                i = i + 5
+                if code >= 0xD800 and code <= 0xDBFF:
+                    if i + 5 < n and (s.byte_at(i) as i64) == 92 and (s.byte_at(i + 1) as i64) == 117:
+                        val lo = _json_parse_hex4(s, i + 2, n)
+                        if lo >= 0xDC00 and lo <= 0xDFFF:
+                            val cp = 0x10000 + ((code - 0xD800) * 1024) + (lo - 0xDC00)
+                            val ch = char_from_code(cp)
+                            if ch == "":
+                                return _json_err(i)
+                            out = out + ch
+                            i = i + 6
+                        else:
+                            return _json_err(i)
+                    else:
+                        return _json_err(i)
+                elif code >= 0xDC00 and code <= 0xDFFF:
+                    return _json_err(i)
+                else:
+                    val ch = char_from_code(code)
+                    if ch == "":
+                        return _json_err(i)
+                    out = out + ch
+            else:
+                return _json_err(i)
+            run_start = i
+        else:
+            i = i + 1
+    _json_err(i)
+
+fn _json_parse_number(s: text, pos: i64, n: i64) -> _JsonParseStep:
+    var i = pos
+    if i < n and (s.byte_at(i) as i64) == 45:
+        i = i + 1
+    if i >= n:
+        return _json_err(i)
+    val first_digit = s.byte_at(i) as i64
+    if first_digit == 48:
+        i = i + 1
+        if i < n:
+            val next_d = s.byte_at(i) as i64
+            if next_d >= 48 and next_d <= 57:
+                return _json_err(i)
+    elif first_digit >= 49 and first_digit <= 57:
+        i = i + 1
+        while i < n:
+            val d = s.byte_at(i) as i64
+            if d >= 48 and d <= 57:
+                i = i + 1
+            else:
+                break
+    else:
+        return _json_err(i)
+    if i < n and (s.byte_at(i) as i64) == 46:
+        i = i + 1
+        if i >= n:
+            return _json_err(i)
+        val frac_first = s.byte_at(i) as i64
+        if frac_first < 48 or frac_first > 57:
+            return _json_err(i)
+        while i < n:
+            val d = s.byte_at(i) as i64
+            if d >= 48 and d <= 57:
+                i = i + 1
+            else:
+                break
+    if i < n:
+        val exp_b = s.byte_at(i) as i64
+        if exp_b == 101 or exp_b == 69:
+            i = i + 1
+            if i < n:
+                val sign_b = s.byte_at(i) as i64
+                if sign_b == 43 or sign_b == 45:
+                    i = i + 1
+            if i >= n:
+                return _json_err(i)
+            val exp_first = s.byte_at(i) as i64
+            if exp_first < 48 or exp_first > 57:
+                return _json_err(i)
+            while i < n:
+                val d = s.byte_at(i) as i64
+                if d >= 48 and d <= 57:
+                    i = i + 1
+                else:
+                    break
+    _JsonParseStep(ok: true, value: s.slice(pos, i), next_pos: i)
+
+fn _json_parse_array(s: text, pos: i64, n: i64, depth: i64) -> _JsonParseStep:
+    if depth > _JSON_MAX_DEPTH:
+        return _json_err(pos)
+    var i = _json_skip_ws(s, pos + 1, n)
+    if i >= n:
+        return _json_err(i)
+    if (s.byte_at(i) as i64) == 93:
+        return _JsonParseStep(ok: true, value: "[]", next_pos: i + 1)
+    var out = "["
+    var first = true
+    while i < n:
+        val elem = _json_parse_value(s, i, n, depth)
+        if not elem.ok:
+            return _json_err(elem.next_pos)
+        if not first:
+            out = out + ","
+        out = out + elem.value
+        first = false
+        i = _json_skip_ws(s, elem.next_pos, n)
+        if i >= n:
+            return _json_err(i)
+        val sep = s.byte_at(i) as i64
+        if sep == 93:
+            return _JsonParseStep(ok: true, value: out + "]", next_pos: i + 1)
+        if sep == 44:
+            i = _json_skip_ws(s, i + 1, n)
+            if i >= n:
+                return _json_err(i)
+            if (s.byte_at(i) as i64) == 93:
+                return _json_err(i)
+        else:
+            return _json_err(i)
+    _json_err(i)
+
+fn _json_parse_object(s: text, pos: i64, n: i64, depth: i64) -> _JsonParseStep:
+    if depth > _JSON_MAX_DEPTH:
+        return _json_err(pos)
+    var i = _json_skip_ws(s, pos + 1, n)
+    if i >= n:
+        return _json_err(i)
+    if (s.byte_at(i) as i64) == 125:
+        return _JsonParseStep(ok: true, value: "{}", next_pos: i + 1)
+    var out = "{"
+    var first = true
+    while i < n:
+        if (s.byte_at(i) as i64) != 34:
+            return _json_err(i)
+        val key_step = _json_parse_string(s, i, n)
+        if not key_step.ok:
+            return _json_err(key_step.next_pos)
+        i = _json_skip_ws(s, key_step.next_pos, n)
+        if i >= n or (s.byte_at(i) as i64) != 58:
+            return _json_err(i)
+        i = _json_skip_ws(s, i + 1, n)
+        val val_step = _json_parse_value(s, i, n, depth)
+        if not val_step.ok:
+            return _json_err(val_step.next_pos)
+        if not first:
+            out = out + ","
+        out = out + js_json_stringify(key_step.value) + ":" + val_step.value
+        first = false
+        i = _json_skip_ws(s, val_step.next_pos, n)
+        if i >= n:
+            return _json_err(i)
+        val sep = s.byte_at(i) as i64
+        if sep == 125:
+            return _JsonParseStep(ok: true, value: out + "}", next_pos: i + 1)
+        if sep == 44:
+            i = _json_skip_ws(s, i + 1, n)
+            if i >= n:
+                return _json_err(i)
+            if (s.byte_at(i) as i64) == 125:
+                return _json_err(i)
+        else:
+            return _json_err(i)
+    _json_err(i)
+
+fn _json_parse_value(s: text, pos: i64, n: i64, depth: i64) -> _JsonParseStep:
+    if depth > _JSON_MAX_DEPTH:
+        return _json_err(pos)
+    val p = _json_skip_ws(s, pos, n)
+    if p >= n:
+        return _json_err(p)
+    val b = s.byte_at(p) as i64
+    if b == 34:
+        val str_step = _json_parse_string(s, p, n)
+        if not str_step.ok:
+            return _json_err(str_step.next_pos)
+        return _JsonParseStep(ok: true, value: js_json_stringify(str_step.value), next_pos: str_step.next_pos)
+    if b == 123:
+        return _json_parse_object(s, p, n, depth + 1)
+    if b == 91:
+        return _json_parse_array(s, p, n, depth + 1)
+    if b == 116:
+        if _json_match_literal(s, p, n, "true"):
+            return _JsonParseStep(ok: true, value: "true", next_pos: p + 4)
+        return _json_err(p)
+    if b == 102:
+        if _json_match_literal(s, p, n, "false"):
+            return _JsonParseStep(ok: true, value: "false", next_pos: p + 5)
+        return _json_err(p)
+    if b == 110:
+        if _json_match_literal(s, p, n, "null"):
+            return _JsonParseStep(ok: true, value: "null", next_pos: p + 4)
+        return _json_err(p)
+    if b == 45 or (b >= 48 and b <= 57):
+        return _json_parse_number(s, p, n)
+    _json_err(p)
 
