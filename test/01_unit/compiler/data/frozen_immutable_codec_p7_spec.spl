@@ -1,0 +1,405 @@
+# @cover src/compiler/00.common/data/frozen_immutable_codec_v1.spl 90%
+"""
+## Purpose and audience
+P7 unit specification for the generic revision-pinned `FrozenImmutableSnapshotV1`
+canonical SDN codec (`frozen_immutable_codec_v1.spl`):
+- `IMM-01..04`: immutable capability rules and zero mutation leaks across
+  detached snapshots and decoded values.
+- `ASY-01..08` and `REV-01..02`: async-init revision/epoch gating and generic
+  `type_args_digest` separation.
+- Fail-closed refusals on schema mismatch, stale/mismatched `revision_id`,
+  wrong `type_args_digest`, seal/payload tampering, and malformed SDN.
+"""
+use std.spec
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.{HirLowering, LoweringError}
+use compiler.hir.hir_lowering.items.*
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use compiler.common.data.data_semantic_type_identity_v1.*
+use compiler.common.data.frozen_immutable_codec_v1.*
+
+struct SnapshotRecord:
+    id: i64
+    label: text
+
+fn encode_snapshot_record(r: SnapshotRecord) -> SdnValue:
+    var d: Dict<text, SdnValue> = {}
+    d["id"] = SdnValue.Int(r.id)
+    d["label"] = SdnValue.String(r.label)
+    SdnValue.Dict(d)
+
+fn decode_snapshot_record(v: SdnValue) -> Result<SnapshotRecord, text>:
+    match v.as_dict():
+        case None: Err("expected record dict")
+        case Some(d):
+            if not d.contains_key("id") or not d.contains_key("label"):
+                return Err("missing record field")
+            val id = match d["id"].as_i64():
+                case Some(n): n
+                case None: return Err("id must be int")
+            val label = match d["label"].as_str():
+                case Some(s): s
+                case None: return Err("label must be text")
+            Ok(SnapshotRecord(id: id, label: label))
+
+fn encode_i64_payload(n: i64) -> SdnValue:
+    SdnValue.Int(n)
+
+fn decode_i64_payload(v: SdnValue) -> Result<i64, text>:
+    match v.as_i64():
+        case Some(n): Ok(n)
+        case None: Err("expected i64 payload")
+
+fn encode_text_payload(s: text) -> SdnValue:
+    SdnValue.String(s)
+
+fn decode_text_payload(v: SdnValue) -> Result<text, text>:
+    match v.as_str():
+        case Some(s): Ok(s)
+        case None: Err("expected text payload")
+
+fn count_lowering_code(errors: [LoweringError], code: text) -> i64:
+    var n = 0
+    for e in errors:
+        if e.message.starts_with(code):
+            n = n + 1
+    n
+
+describe "IMM-01..04 frozen snapshot immutability and zero mutation leaks":
+    it "enforces E_IMMUTABLE_WRITE and E_FROZEN_ALIAS across Immutable, RevisionImmutable and FrozenImmutable":
+        val src = "class Boxed:\n" +
+            "    value: i64\n" +
+            "\n" +
+            "fn write_live(v: Immutable<Boxed>):\n" +
+            "    v.value = 1\n" +
+            "\n" +
+            "fn write_rev(v: RevisionImmutable<Boxed>):\n" +
+            "    v.value = 2\n" +
+            "\n" +
+            "fn alias_frozen(v: FrozenImmutable<Boxed>):\n" +
+            "    var leak: Boxed = v\n" +
+            "    leak.value = 3\n"
+        val parsed = parse_full_frontend(src, "testdata/p7_imm01_04.spl", "p7_imm01_04", Logger(level: 0))
+        var hir_lowering = HirLowering.with_filename("testdata/p7_imm01_04.spl")
+        val _hir = hir_lowering.lower_module(parsed)
+        expect(count_lowering_code(hir_lowering.errors, "E_IMMUTABLE_WRITE")).to_equal(2)
+        expect(count_lowering_code(hir_lowering.errors, "E_FROZEN_ALIAS")).to_equal(1)
+
+    it "detaches encoded frozen snapshot from later mutations to the live source value":
+        var live = SnapshotRecord(id: 42, label: "pinned")
+        val frozen_handle: FrozenImmutable<SnapshotRecord> = live
+        val pin = frozen_immutable_pin_v1(
+            FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1,
+            ["SnapshotRecord"],
+            "rev:1"
+        )
+        val encoded = frozen_immutable_encode_v1<SnapshotRecord>(pin, live, encode_snapshot_record).unwrap()
+        live.id = 999
+        live.label = "mutated"
+        expect(frozen_handle.id).to_equal(42)
+        expect(frozen_handle.label).to_equal("pinned")
+        val decoded = frozen_immutable_decode_v1<SnapshotRecord>(encoded, pin, decode_snapshot_record).unwrap()
+        expect(decoded.value.id).to_equal(42)
+        expect(decoded.value.label).to_equal("pinned")
+
+    it "isolates decoded values so mutating one decoded copy never leaks into another decode":
+        val pin = frozen_immutable_pin_v1(
+            FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1,
+            ["SnapshotRecord"],
+            "rev:2"
+        )
+        val encoded = frozen_immutable_encode_v1<SnapshotRecord>(
+            pin,
+            SnapshotRecord(id: 7, label: "stable"),
+            encode_snapshot_record
+        ).unwrap()
+        var first = frozen_immutable_decode_value_v1<SnapshotRecord>(encoded, pin, decode_snapshot_record).unwrap()
+        first.id = 888
+        first.label = "leaked"
+        val second = frozen_immutable_decode_value_v1<SnapshotRecord>(encoded, pin, decode_snapshot_record).unwrap()
+        expect(second.id).to_equal(7)
+        expect(second.label).to_equal("stable")
+
+describe "ASY-01..08 and REV-01..02 async-init revision gating and generic type_args_digest separation":
+    it "keeps zero async slots when frozen snapshots have no pending fields (ASY-01, ASY-08)":
+        val reg = async_init_registry_new_v1(5)
+        expect(async_init_slot_count_v1(reg)).to_equal(0)
+        val rev_id = frozen_revision_id_from_registry_v1("compiler.ast", reg)
+        val pin = frozen_immutable_pin_v1(
+            FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1,
+            ["SnapshotRecord"],
+            rev_id
+        )
+        val encoded = frozen_immutable_encode_v1<SnapshotRecord>(
+            pin,
+            SnapshotRecord(id: 10, label: "sync"),
+            encode_snapshot_record
+        ).unwrap()
+        val decoded = frozen_immutable_decode_v1<SnapshotRecord>(encoded, pin, decode_snapshot_record).unwrap()
+        expect(decoded.snapshot.revision_id).to_equal("compiler.ast:epoch:5")
+        expect(async_init_slot_count_v1(reg)).to_equal(0)
+
+    it "publishes a revision-pinned snapshot through a claimed async-init cell and wakes readers (ASY-02..05)":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 100).unwrap()
+        val reg0 = async_init_registry_new_v1(5)
+        val claimed = async_init_claim_v1(
+            reg0,
+            owner,
+            node,
+            "frozen_surface",
+            "FrozenImmutableSnapshotV1",
+            "FrozenImmutableSnapshotV1",
+            1
+        ).unwrap()
+        val pending = async_init_await_owned_field_v1(
+            claimed.0,
+            owner,
+            node,
+            "frozen_surface",
+            "reader:lsp"
+        ).unwrap()
+        expect(phase_await_outcome_code_v1(pending.1)).to_equal(1)
+
+        val rev_id = frozen_revision_id_from_registry_v1("compiler.hir", pending.0)
+        val pin = frozen_immutable_pin_v1(
+            FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1,
+            ["SnapshotRecord"],
+            rev_id
+        )
+        val encoded = frozen_immutable_encode_v1<SnapshotRecord>(
+            pin,
+            SnapshotRecord(id: 55, label: "ready"),
+            encode_snapshot_record
+        ).unwrap()
+        val settled = async_init_publish_claimed_v1(pending.0, owner, claimed.1, encoded).unwrap()
+        expect(settled.1).to_equal(["reader:lsp"])
+
+        val ready = async_init_await_owned_field_v1(
+            settled.0,
+            owner,
+            node,
+            "frozen_surface",
+            "reader:query"
+        ).unwrap()
+        expect(phase_await_outcome_code_v1(ready.1)).to_equal(2)
+        val decoded = frozen_immutable_decode_v1<SnapshotRecord>(
+            phase_await_value_v1(ready.1),
+            pin,
+            decode_snapshot_record
+        ).unwrap()
+        expect(decoded.value.id).to_equal(55)
+        expect(decoded.value.label).to_equal("ready")
+
+    it "rejects mismatched async producer types, stale epochs/attempts, and superseded registry revisions (ASY-06, ASY-07)":
+        var owner = NodeRegionTableV1.create(1)
+        val region = owner.alloc_region()
+        val node = owner.alloc_node(region, 101).unwrap()
+        val reg_epoch5 = async_init_registry_new_v1(5)
+        val bad_type = async_init_declare_v1(
+            reg_epoch5,
+            node.table_id,
+            node.node_generation,
+            node.node_id,
+            "frozen_surface",
+            "FrozenImmutableSnapshotV1",
+            "text"
+        )
+        expect(bad_type.unwrap_err()).to_start_with("E_ASYNC_INIT_TYPE")
+
+        val claimed = async_init_claim_v1(
+            reg_epoch5,
+            owner,
+            node,
+            "frozen_surface",
+            "FrozenImmutableSnapshotV1",
+            "FrozenImmutableSnapshotV1",
+            2
+        ).unwrap()
+        val stale_attempt = async_init_claim_v1(
+            reg_epoch5,
+            owner,
+            node,
+            "frozen_surface",
+            "FrozenImmutableSnapshotV1",
+            "FrozenImmutableSnapshotV1",
+            1
+        ).unwrap().1
+        expect(async_init_publish_claimed_v1(claimed.0, owner, stale_attempt, "stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
+
+        val rev5 = frozen_revision_id_from_registry_v1("compiler.hir", reg_epoch5)
+        val pin5 = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["i64"], rev5)
+        val encoded5 = frozen_immutable_encode_v1<i64>(pin5, 123, encode_i64_payload).unwrap()
+        val snap5 = frozen_snapshot_decode_sdn_v1(
+            encoded5,
+            pin5.schema_id,
+            pin5.type_args_digest,
+            pin5.revision_id
+        ).unwrap()
+        val reg_epoch6 = async_init_registry_new_v1(6)
+        val verified_old = frozen_snapshot_verify_against_registry_v1(snap5, "compiler.hir", reg_epoch5)
+        expect(verified_old.is_ok()).to_equal(true)
+        val verified_new = frozen_snapshot_verify_against_registry_v1(snap5, "compiler.hir", reg_epoch6)
+        expect(verified_new.unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+
+    it "pins multiple named revisions independently and refuses cross-revision decode (REV-01)":
+        val pin_r1 = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["text"], "rev:doc:1")
+        val pin_r2 = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["text"], "rev:doc:2")
+        val sdn_r1 = frozen_immutable_encode_v1<text>(pin_r1, "doc-v1", encode_text_payload).unwrap()
+        val sdn_r2 = frozen_immutable_encode_v1<text>(pin_r2, "doc-v2", encode_text_payload).unwrap()
+        expect(frozen_immutable_decode_value_v1<text>(sdn_r1, pin_r1, decode_text_payload).unwrap()).to_equal("doc-v1")
+        expect(frozen_immutable_decode_value_v1<text>(sdn_r2, pin_r2, decode_text_payload).unwrap()).to_equal("doc-v2")
+        val stale = frozen_immutable_decode_v1<text>(sdn_r1, pin_r2, decode_text_payload)
+        expect(stale.unwrap_err()).to_start_with("E_FROZEN_REVISION_STALE")
+
+    it "separates generic instantiations via length-framed type_args_digest (REV-02)":
+        val d_i64 = frozen_type_args_digest_v1(["i64"])
+        val d_text = frozen_type_args_digest_v1(["text"])
+        expect(d_i64 == d_text).to_equal(false)
+
+        val d_split1 = frozen_type_args_digest_v1(["a:b", "c"])
+        val d_split2 = frozen_type_args_digest_v1(["a", "b:c"])
+        expect(d_split1 == d_split2).to_equal(false)
+
+        val t_int = data_semantic_type_identity_v1(
+            data_semantic_type_node_v1("int", ["64", "signed"], [])
+        ).unwrap()
+        val t_str = data_semantic_type_identity_v1(
+            data_semantic_type_node_v1("text", [], [])
+        ).unwrap()
+        val sd_int = frozen_semantic_type_args_digest_v1([t_int]).unwrap()
+        val sd_str = frozen_semantic_type_args_digest_v1([t_str]).unwrap()
+        expect(sd_int == sd_str).to_equal(false)
+
+        val bad_sem = DataSemanticTypeIdentityV1(version: 99, canonical: "bad", byte_len: 3)
+        expect(frozen_semantic_type_args_digest_v1([bad_sem]).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+
+        val pin_i64 = frozen_immutable_pin_with_digest_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, d_i64, "rev:1")
+        val pin_text = frozen_immutable_pin_with_digest_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, d_text, "rev:1")
+        val encoded_i64 = frozen_immutable_encode_v1<i64>(pin_i64, 404, encode_i64_payload).unwrap()
+        val mismatch = frozen_immutable_decode_v1<text>(encoded_i64, pin_text, decode_text_payload)
+        expect(mismatch.unwrap_err()).to_start_with("E_FROZEN_TYPE_ARGS_MISMATCH")
+
+describe "Fail-closed tamper, stale revision, schema mismatch, and malformed SDN refusals":
+    it "refuses wrong schema_id with E_FROZEN_SCHEMA_MISMATCH":
+        val write_pin = frozen_immutable_pin_v1("other.schema/v1", ["i64"], "rev:1")
+        val read_pin = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["i64"], "rev:1")
+        val sdn_text = frozen_immutable_encode_v1<i64>(write_pin, 11, encode_i64_payload).unwrap()
+        val res = frozen_immutable_decode_v1<i64>(sdn_text, read_pin, decode_i64_payload)
+        expect(res.unwrap_err()).to_start_with("E_FROZEN_SCHEMA_MISMATCH")
+
+    it "refuses tampered payload_sdn or tampered seal_sha256 with E_FROZEN_TAMPERED":
+        val pin = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["i64"], "rev:9")
+        val base = frozen_snapshot_build_v1(
+            pin.schema_id,
+            pin.type_args_digest,
+            pin.revision_id,
+            SdnValue.Int(100)
+        ).unwrap()
+
+        val tampered_payload = FrozenImmutableSnapshotV1(
+            schema_id: base.schema_id,
+            type_args_digest: base.type_args_digest,
+            revision_id: base.revision_id,
+            payload_sdn: "999",
+            seal_sha256: base.seal_sha256
+        )
+        expect(frozen_snapshot_encode_sdn_v1(tampered_payload).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+        expect(frozen_snapshot_verify_v1(
+            tampered_payload,
+            pin.schema_id,
+            pin.type_args_digest,
+            pin.revision_id
+        ).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+        var forged_dict: Dict<text, SdnValue> = {}
+        forged_dict["schema_id"] = SdnValue.String(base.schema_id)
+        forged_dict["type_args_digest"] = SdnValue.String(base.type_args_digest)
+        forged_dict["revision_id"] = SdnValue.String(base.revision_id)
+        forged_dict["payload_sdn"] = SdnValue.String("999")
+        forged_dict["seal_sha256"] = SdnValue.String(base.seal_sha256)
+        val forged_sdn = sdn_encode_canonical(SdnValue.Dict(forged_dict))
+        expect(frozen_immutable_decode_v1<i64>(forged_sdn, pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+        var bad_seal_dict: Dict<text, SdnValue> = {}
+        bad_seal_dict["schema_id"] = SdnValue.String(base.schema_id)
+        bad_seal_dict["type_args_digest"] = SdnValue.String(base.type_args_digest)
+        bad_seal_dict["revision_id"] = SdnValue.String(base.revision_id)
+        bad_seal_dict["payload_sdn"] = SdnValue.String(base.payload_sdn)
+        bad_seal_dict["seal_sha256"] = SdnValue.String("0000000000000000000000000000000000000000000000000000000000000000")
+        val bad_seal_sdn = sdn_encode_canonical(SdnValue.Dict(bad_seal_dict))
+        expect(frozen_immutable_decode_v1<i64>(bad_seal_sdn, pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_TAMPERED")
+
+    it "refuses malformed SDN, unexpected fields, non-canonical payload_sdn, and payload type mismatch":
+        val pin = frozen_immutable_pin_v1(FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1, ["i64"], "rev:1")
+        expect(frozen_immutable_decode_v1<i64>("", pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+        expect(frozen_immutable_decode_v1<i64>("{bad", pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+        expect(frozen_immutable_decode_v1<i64>("[1, 2]", pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+
+        val base = frozen_snapshot_build_v1(
+            pin.schema_id,
+            pin.type_args_digest,
+            pin.revision_id,
+            SdnValue.String("not-an-int")
+        ).unwrap()
+        val wrong_type_sdn = frozen_snapshot_encode_sdn_v1(base).unwrap()
+        expect(frozen_immutable_decode_v1<i64>(wrong_type_sdn, pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_PAYLOAD_TYPE")
+
+        val non_canon_payload = "{b: 2, a: 1}"
+        val non_canon_seal = frozen_snapshot_seal_v1(
+            pin.schema_id,
+            pin.type_args_digest,
+            pin.revision_id,
+            non_canon_payload
+        )
+        var non_canon_dict: Dict<text, SdnValue> = {}
+        non_canon_dict["schema_id"] = SdnValue.String(pin.schema_id)
+        non_canon_dict["type_args_digest"] = SdnValue.String(pin.type_args_digest)
+        non_canon_dict["revision_id"] = SdnValue.String(pin.revision_id)
+        non_canon_dict["payload_sdn"] = SdnValue.String(non_canon_payload)
+        non_canon_dict["seal_sha256"] = SdnValue.String(non_canon_seal)
+        val non_canon_sdn = sdn_encode_canonical(SdnValue.Dict(non_canon_dict))
+        expect(frozen_immutable_decode_v1<i64>(non_canon_sdn, pin, decode_i64_payload).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+
+        var extra_dict: Dict<text, SdnValue> = {}
+        extra_dict["schema_id"] = SdnValue.String(base.schema_id)
+        extra_dict["type_args_digest"] = SdnValue.String(base.type_args_digest)
+        extra_dict["revision_id"] = SdnValue.String(base.revision_id)
+        extra_dict["payload_sdn"] = SdnValue.String(base.payload_sdn)
+        extra_dict["seal_sha256"] = SdnValue.String(base.seal_sha256)
+        extra_dict["extra"] = SdnValue.String("forged")
+        val extra_sdn = sdn_encode_canonical(SdnValue.Dict(extra_dict))
+        expect(frozen_immutable_decode_v1<text>(extra_sdn, pin, decode_text_payload).unwrap_err()).to_start_with("E_FROZEN_CODEC_INVALID")
+
+    it "produces deterministic canonical SDN across runs and decodes raw payload via frozen_snapshot_decode_payload_v1":
+        val pin = frozen_immutable_pin_v1(
+            FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1,
+            ["SnapshotRecord"],
+            "rev:canon:1"
+        )
+        val sdn_a = frozen_immutable_encode_v1<SnapshotRecord>(
+            pin,
+            SnapshotRecord(id: 3, label: "canonical: \"ok\"\nline2"),
+            encode_snapshot_record
+        ).unwrap()
+        val sdn_b = frozen_immutable_encode_v1<SnapshotRecord>(
+            pin,
+            SnapshotRecord(id: 3, label: "canonical: \"ok\"\nline2"),
+            encode_snapshot_record
+        ).unwrap()
+        expect(sdn_a).to_equal(sdn_b)
+        val snap = frozen_snapshot_decode_sdn_v1(
+            sdn_a,
+            pin.schema_id,
+            pin.type_args_digest,
+            pin.revision_id
+        ).unwrap()
+        val raw_payload = frozen_snapshot_decode_payload_v1(snap).unwrap()
+        val rec = decode_snapshot_record(raw_payload).unwrap()
+        expect(rec.id).to_equal(3)
+        expect(rec.label).to_equal("canonical: \"ok\"\nline2")

@@ -1,0 +1,287 @@
+# Generic revision-pinned FrozenImmutable<T> canonical SDN snapshot codec (B6-04 / P7).
+#
+# Provides deterministic canonical SDN encode/decode for revision-pinned frozen
+# immutable snapshots with SHA-256 seal integrity, generic `type_args_digest`
+# separation, and fail-closed typed refusals for schema mismatch, type-arg
+# mismatch, stale/mismatched revision_id, seal tampering, and malformed SDN.
+#
+# Pure values only: no file I/O, no OS/env calls, no mutable global state.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1, sdn_strict_limits_v1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_v1}
+use compiler.common.data.async_init_registry_v1.{AsyncInitRegistryV1}
+use compiler.common.data.data_semantic_type_identity_v1.{
+    DataSemanticTypeIdentityV1, data_semantic_type_identity_valid_v1
+}
+
+pub const FROZEN_IMMUTABLE_SNAPSHOT_SCHEMA_V1: text = "simple.frozen-immutable-snapshot/v1"
+pub const FROZEN_IMMUTABLE_SEAL_DOMAIN_V1: text = "simple.frozen-immutable-seal/v1"
+pub const FROZEN_IMMUTABLE_TYPE_ARGS_DOMAIN_V1: text = "simple.frozen-immutable-type-args/v1"
+
+val FROZEN_IMMUTABLE_MAX_SDN_BYTES_V1: i64 = 1048576
+
+pub struct FrozenImmutableSnapshotV1:
+    schema_id: text
+    type_args_digest: text
+    revision_id: text
+    payload_sdn: text
+    seal_sha256: text
+
+pub struct FrozenImmutablePinV1:
+    schema_id: text
+    type_args_digest: text
+    revision_id: text
+
+pub struct FrozenImmutableTypedSnapshotV1<T>:
+    snapshot: FrozenImmutableSnapshotV1
+    value: T
+
+fn _frozen_lp_v1(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn _frozen_is_sha256_hex_v1(digest: text) -> bool:
+    if digest.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val b = digest.byte_at(i)
+        val is_digit = b >= 48 and b <= 57
+        val is_lower_hex = b >= 97 and b <= 102
+        if not is_digit and not is_lower_hex:
+            return false
+        i = i + 1
+    true
+
+fn _frozen_contains_table_v1(value: SdnValue) -> bool:
+    match value:
+        case SdnValue.Table(_, _): true
+        case SdnValue.Array(items):
+            for item in items:
+                if _frozen_contains_table_v1(item):
+                    return true
+            false
+        case SdnValue.Dict(entries):
+            for key in entries.keys():
+                if _frozen_contains_table_v1(entries[key]):
+                    return true
+            false
+        case _: false
+
+fn _frozen_validate_canonical_payload_v1(payload_sdn: text) -> Result<SdnValue, text>:
+    if payload_sdn == "":
+        return Err("E_FROZEN_CODEC_INVALID: payload_sdn must not be empty")
+    if payload_sdn.byte_len() > FROZEN_IMMUTABLE_MAX_SDN_BYTES_V1:
+        return Err("E_FROZEN_CODEC_INVALID: payload_sdn exceeds byte budget")
+    val parsed = match sdn_parse_strict_v1(payload_sdn, sdn_strict_limits_v1()):
+        case Ok(doc): doc.value
+        case Err(issue):
+            return Err("E_FROZEN_CODEC_INVALID: invalid payload SDN ({issue.code}): {issue.message}")
+    if _frozen_contains_table_v1(parsed):
+        return Err("E_FROZEN_CODEC_INVALID: SDN tables are not supported inside canonical frozen payloads")
+    val canonical = sdn_encode_canonical(parsed)
+    if canonical != payload_sdn:
+        return Err("E_FROZEN_CODEC_INVALID: payload_sdn is not in canonical SDN form")
+    Ok(parsed)
+
+fn _frozen_validate_header_fields_v1(schema_id: text, type_args_digest: text, revision_id: text) -> Result<text, text>:
+    if schema_id == "":
+        return Err("E_FROZEN_CODEC_INVALID: schema_id must not be empty")
+    if not _frozen_is_sha256_hex_v1(type_args_digest):
+        return Err("E_FROZEN_CODEC_INVALID: type_args_digest must be 64 lowercase hex chars")
+    if revision_id == "":
+        return Err("E_FROZEN_CODEC_INVALID: revision_id must not be empty")
+    Ok("ok")
+
+pub fn frozen_type_args_digest_v1(type_args: [text]) -> text:
+    """Compute a length-framed SHA-256 digest separating generic instantiations."""
+    var parts: [text] = [FROZEN_IMMUTABLE_TYPE_ARGS_DOMAIN_V1, "{type_args.len()}"]
+    for arg in type_args:
+        parts.push(_frozen_lp_v1(arg))
+    sha256_text(parts.join("\n"))
+
+pub fn frozen_semantic_type_args_digest_v1(type_args: [DataSemanticTypeIdentityV1]) -> Result<text, text>:
+    """Validate bound semantic type identities and hash their canonical frames."""
+    var canonical_args: [text] = []
+    for arg in type_args:
+        if not data_semantic_type_identity_valid_v1(arg):
+            return Err("E_FROZEN_CODEC_INVALID: invalid semantic type identity in type_args")
+        canonical_args.push(arg.canonical)
+    Ok(frozen_type_args_digest_v1(canonical_args))
+
+pub fn frozen_immutable_pin_v1(schema_id: text, type_args: [text], revision_id: text) -> FrozenImmutablePinV1:
+    """Build a revision and generic-type pin for frozen snapshot encode/decode."""
+    FrozenImmutablePinV1(
+        schema_id: schema_id,
+        type_args_digest: frozen_type_args_digest_v1(type_args),
+        revision_id: revision_id
+    )
+
+pub fn frozen_immutable_pin_with_digest_v1(schema_id: text, type_args_digest: text, revision_id: text) -> FrozenImmutablePinV1:
+    """Build a pin from an already-computed type_args_digest."""
+    FrozenImmutablePinV1(
+        schema_id: schema_id,
+        type_args_digest: type_args_digest,
+        revision_id: revision_id
+    )
+
+pub fn frozen_revision_id_from_registry_v1(namespace: text, reg: AsyncInitRegistryV1) -> text:
+    """Derive a canonical revision_id pinned to an AsyncInitRegistryV1 epoch."""
+    "{namespace}:epoch:{reg.epoch}"
+
+pub fn frozen_snapshot_seal_v1(schema_id: text, type_args_digest: text, revision_id: text, payload_sdn: text) -> text:
+    """Compute the SHA-256 integrity seal over all snapshot fields."""
+    val canonical = FROZEN_IMMUTABLE_SEAL_DOMAIN_V1 + "\n" +
+        _frozen_lp_v1(schema_id) + "\n" +
+        _frozen_lp_v1(type_args_digest) + "\n" +
+        _frozen_lp_v1(revision_id) + "\n" +
+        _frozen_lp_v1(payload_sdn)
+    sha256_text(canonical)
+
+pub fn frozen_snapshot_build_v1(schema_id: text, type_args_digest: text, revision_id: text, payload: SdnValue) -> Result<FrozenImmutableSnapshotV1, text>:
+    """Construct and seal a canonical FrozenImmutableSnapshotV1 from an SdnValue payload."""
+    _frozen_validate_header_fields_v1(schema_id, type_args_digest, revision_id)?
+    if _frozen_contains_table_v1(payload):
+        return Err("E_FROZEN_CODEC_INVALID: SDN tables are not supported inside canonical frozen payloads")
+    val payload_sdn = sdn_encode_canonical(payload)
+    _frozen_validate_canonical_payload_v1(payload_sdn)?
+    val seal = frozen_snapshot_seal_v1(schema_id, type_args_digest, revision_id, payload_sdn)
+    Ok(FrozenImmutableSnapshotV1(
+        schema_id: schema_id,
+        type_args_digest: type_args_digest,
+        revision_id: revision_id,
+        payload_sdn: payload_sdn,
+        seal_sha256: seal
+    ))
+
+pub fn frozen_snapshot_verify_v1(snapshot: FrozenImmutableSnapshotV1, expected_schema_id: text, expected_type_args_digest: text, expected_revision_id: text) -> Result<FrozenImmutableSnapshotV1, text>:
+    """Fail-closed verification of schema, generic type args, revision pin, seal, and canonical payload."""
+    if snapshot.schema_id == "" or snapshot.type_args_digest == "" or snapshot.revision_id == "" or snapshot.payload_sdn == "" or snapshot.seal_sha256 == "":
+        return Err("E_FROZEN_CODEC_INVALID: snapshot header or payload field is empty")
+    if snapshot.schema_id != expected_schema_id:
+        return Err("E_FROZEN_SCHEMA_MISMATCH: expected schema '{expected_schema_id}', got '{snapshot.schema_id}'")
+    if snapshot.type_args_digest != expected_type_args_digest:
+        return Err("E_FROZEN_TYPE_ARGS_MISMATCH: expected type_args_digest '{expected_type_args_digest}', got '{snapshot.type_args_digest}'")
+    if snapshot.revision_id != expected_revision_id:
+        return Err("E_FROZEN_REVISION_STALE: expected revision_id '{expected_revision_id}', got '{snapshot.revision_id}'")
+    if not _frozen_is_sha256_hex_v1(snapshot.type_args_digest) or not _frozen_is_sha256_hex_v1(snapshot.seal_sha256):
+        return Err("E_FROZEN_TAMPERED: snapshot digest format is invalid")
+    val expected_seal = frozen_snapshot_seal_v1(
+        snapshot.schema_id,
+        snapshot.type_args_digest,
+        snapshot.revision_id,
+        snapshot.payload_sdn
+    )
+    if snapshot.seal_sha256 != expected_seal:
+        return Err("E_FROZEN_TAMPERED: seal_sha256 mismatch")
+    _frozen_validate_canonical_payload_v1(snapshot.payload_sdn)?
+    Ok(snapshot)
+
+pub fn frozen_snapshot_encode_sdn_v1(snapshot: FrozenImmutableSnapshotV1) -> Result<text, text>:
+    """Encode a verified FrozenImmutableSnapshotV1 into canonical SDN text."""
+    frozen_snapshot_verify_v1(
+        snapshot,
+        snapshot.schema_id,
+        snapshot.type_args_digest,
+        snapshot.revision_id
+    )?
+    var entries: Dict<text, SdnValue> = {}
+    entries["schema_id"] = SdnValue.String(snapshot.schema_id)
+    entries["type_args_digest"] = SdnValue.String(snapshot.type_args_digest)
+    entries["revision_id"] = SdnValue.String(snapshot.revision_id)
+    entries["payload_sdn"] = SdnValue.String(snapshot.payload_sdn)
+    entries["seal_sha256"] = SdnValue.String(snapshot.seal_sha256)
+    Ok(sdn_encode_canonical(SdnValue.Dict(entries)))
+
+fn _frozen_require_string_field_v1(entries: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not entries.contains_key(key):
+        return Err("E_FROZEN_CODEC_INVALID: missing required field '{key}'")
+    match entries[key].as_str():
+        case Some(s):
+            if s == "":
+                return Err("E_FROZEN_CODEC_INVALID: field '{key}' must not be empty")
+            Ok(s)
+        case None:
+            Err("E_FROZEN_CODEC_INVALID: field '{key}' must be a string")
+
+pub fn frozen_snapshot_decode_sdn_v1(sdn_text: text, expected_schema_id: text, expected_type_args_digest: text, expected_revision_id: text) -> Result<FrozenImmutableSnapshotV1, text>:
+    """Strictly decode canonical SDN into FrozenImmutableSnapshotV1, refusing any mismatch or tamper."""
+    _frozen_validate_header_fields_v1(expected_schema_id, expected_type_args_digest, expected_revision_id)?
+    if sdn_text == "":
+        return Err("E_FROZEN_CODEC_INVALID: empty snapshot SDN input")
+    if sdn_text.byte_len() > FROZEN_IMMUTABLE_MAX_SDN_BYTES_V1:
+        return Err("E_FROZEN_CODEC_INVALID: snapshot SDN input exceeds byte budget")
+    val doc = match sdn_parse_strict_v1(sdn_text, sdn_strict_limits_v1()):
+        case Ok(parsed): parsed
+        case Err(issue):
+            return Err("E_FROZEN_CODEC_INVALID: strict SDN parse error ({issue.code}): {issue.message}")
+    val entries = match doc.value.as_dict():
+        case Some(d): d
+        case None:
+            return Err("E_FROZEN_CODEC_INVALID: snapshot root must be an SDN mapping")
+    val allowed = ["schema_id", "type_args_digest", "revision_id", "payload_sdn", "seal_sha256"]
+    for key in entries.keys():
+        if not allowed.contains(key):
+            return Err("E_FROZEN_CODEC_INVALID: unexpected snapshot field '{key}'")
+    val schema_id = _frozen_require_string_field_v1(entries, "schema_id")?
+    val type_args_digest = _frozen_require_string_field_v1(entries, "type_args_digest")?
+    val revision_id = _frozen_require_string_field_v1(entries, "revision_id")?
+    val payload_sdn = _frozen_require_string_field_v1(entries, "payload_sdn")?
+    val seal_sha256 = _frozen_require_string_field_v1(entries, "seal_sha256")?
+    val snap = FrozenImmutableSnapshotV1(
+        schema_id: schema_id,
+        type_args_digest: type_args_digest,
+        revision_id: revision_id,
+        payload_sdn: payload_sdn,
+        seal_sha256: seal_sha256
+    )
+    frozen_snapshot_verify_v1(snap, expected_schema_id, expected_type_args_digest, expected_revision_id)
+
+pub fn frozen_snapshot_decode_payload_v1(snapshot: FrozenImmutableSnapshotV1) -> Result<SdnValue, text>:
+    """Verify snapshot integrity and parse its canonical SDN payload."""
+    _frozen_validate_header_fields_v1(snapshot.schema_id, snapshot.type_args_digest, snapshot.revision_id)?
+    frozen_snapshot_verify_v1(
+        snapshot,
+        snapshot.schema_id,
+        snapshot.type_args_digest,
+        snapshot.revision_id
+    )?
+    _frozen_validate_canonical_payload_v1(snapshot.payload_sdn)
+
+pub fn frozen_snapshot_verify_against_registry_v1(snapshot: FrozenImmutableSnapshotV1, namespace: text, reg: AsyncInitRegistryV1) -> Result<FrozenImmutableSnapshotV1, text>:
+    """Verify a snapshot is still pinned to the current AsyncInitRegistryV1 epoch."""
+    val expected_revision = frozen_revision_id_from_registry_v1(namespace, reg)
+    frozen_snapshot_verify_v1(
+        snapshot,
+        snapshot.schema_id,
+        snapshot.type_args_digest,
+        expected_revision
+    )
+
+pub fn frozen_immutable_encode_v1<T>(pin: FrozenImmutablePinV1, value: T, encode_fn: fn(T) -> SdnValue) -> Result<text, text>:
+    """Encode a typed value T under a revision and generic-type pin into canonical SDN."""
+    val payload = encode_fn(value)
+    val snap = frozen_snapshot_build_v1(pin.schema_id, pin.type_args_digest, pin.revision_id, payload)?
+    frozen_snapshot_encode_sdn_v1(snap)
+
+pub fn frozen_immutable_decode_v1<T>(sdn_text: text, pin: FrozenImmutablePinV1, decode_fn: fn(SdnValue) -> Result<T, text>) -> Result<FrozenImmutableTypedSnapshotV1<T>, text>:
+    """Decode and verify canonical SDN into a detached typed FrozenImmutableTypedSnapshotV1<T>."""
+    val snap = frozen_snapshot_decode_sdn_v1(
+        sdn_text,
+        pin.schema_id,
+        pin.type_args_digest,
+        pin.revision_id
+    )?
+    val payload = _frozen_validate_canonical_payload_v1(snap.payload_sdn)?
+    match decode_fn(payload):
+        case Ok(typed_val):
+            Ok(FrozenImmutableTypedSnapshotV1(snapshot: snap, value: typed_val))
+        case Err(reason):
+            Err("E_FROZEN_PAYLOAD_TYPE: " + reason)
+
+pub fn frozen_immutable_decode_value_v1<T>(sdn_text: text, pin: FrozenImmutablePinV1, decode_fn: fn(SdnValue) -> Result<T, text>) -> Result<T, text>:
+    """Decode and verify canonical SDN directly into a detached typed value T."""
+    val decoded = frozen_immutable_decode_v1<T>(sdn_text, pin, decode_fn)?
+    Ok(decoded.value)
