@@ -287,8 +287,8 @@ pub use actors::{
 
 // Re-export channel SFFI functions
 pub use channels::{
-    rt_channel_close, rt_channel_free, rt_channel_id, rt_channel_is_closed, rt_channel_new, rt_channel_recv,
-    rt_channel_recv_timeout, rt_channel_send, rt_channel_try_recv,
+    rt_channel_close, rt_channel_free, rt_channel_id, rt_channel_is_closed, rt_channel_new, rt_channel_new_bounded,
+    rt_channel_recv, rt_channel_recv_timeout, rt_channel_send, rt_channel_send_checked, rt_channel_try_recv,
 };
 
 // Re-export synchronization primitives SFFI functions

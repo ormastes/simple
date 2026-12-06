@@ -4,7 +4,7 @@
 //! actors or async tasks.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +13,14 @@ use super::heap::{register_heap_ptr, unregister_heap_ptr_checked, with_typed_ptr
 use super::transfer::{RuntimeEncodedCopy, RuntimeTransferPacket, TransferDomain};
 
 const DEFAULT_CHANNEL_CAPACITY: usize = 256;
+const MAX_BOUNDED_CHANNEL_CAPACITY: i64 = 1_073_741_824;
+
+/// Authoritative checked-send status codes matching `src/runtime/runtime_native.c`
+/// and `ChannelSendStatus` in `src/lib/nogc_sync_mut/concurrent/channel.spl`.
+pub const CHANNEL_SEND_CLOSED: i64 = 0;
+pub const CHANNEL_SEND_ACCEPTED: i64 = 1;
+pub const CHANNEL_SEND_FULL: i64 = 2;
+pub const CHANNEL_SEND_UNSUPPORTED_TRANSFER: i64 = 3;
 
 // ============================================================================
 // Channel Types
@@ -77,10 +85,8 @@ static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
 // Channel SFFI Functions
 // ============================================================================
 
-/// Create a new channel. Returns a channel pair with sender and receiver.
-#[no_mangle]
-pub extern "C" fn rt_channel_new() -> RuntimeValue {
-    let (tx, rx) = mpsc::sync_channel::<RuntimeChannelPacket>(DEFAULT_CHANNEL_CAPACITY);
+fn channel_new_with_capacity(capacity: usize) -> RuntimeValue {
+    let (tx, rx) = mpsc::sync_channel::<RuntimeChannelPacket>(capacity);
     let channel_id = NEXT_CHANNEL_ID.fetch_add(1, Ordering::SeqCst);
 
     let state = Box::into_raw(Box::new(Arc::new(RuntimeChannelState {
@@ -109,6 +115,22 @@ pub extern "C" fn rt_channel_new() -> RuntimeValue {
     }
 }
 
+/// Create a new channel with default capacity. Returns a channel pair with sender and receiver.
+#[no_mangle]
+pub extern "C" fn rt_channel_new() -> RuntimeValue {
+    channel_new_with_capacity(DEFAULT_CHANNEL_CAPACITY)
+}
+
+/// Create a new bounded channel with explicit finite capacity (`1..=1_073_741_824`).
+/// Returns `RuntimeValue::NIL` when capacity is non-positive or exceeds the maximum bound.
+#[no_mangle]
+pub extern "C" fn rt_channel_new_bounded(capacity: i64) -> RuntimeValue {
+    if capacity <= 0 || capacity > MAX_BOUNDED_CHANNEL_CAPACITY {
+        return RuntimeValue::NIL;
+    }
+    channel_new_with_capacity(capacity as usize)
+}
+
 fn channel_state(value: RuntimeValue) -> Option<(Arc<RuntimeChannelState>, u64)> {
     with_typed_ptr::<RuntimeChannel, _>(value, HeapObjectType::Channel, |ptr| unsafe {
         let state = (*ptr).state;
@@ -116,33 +138,51 @@ fn channel_state(value: RuntimeValue) -> Option<(Arc<RuntimeChannelState>, u64)>
     })?
 }
 
+/// Send a value through the channel with explicit checked status:
+/// - `1` (`CHANNEL_SEND_ACCEPTED`): value was queued
+/// - `2` (`CHANNEL_SEND_FULL`): open bounded channel is currently at capacity
+/// - `0` (`CHANNEL_SEND_CLOSED`): closed, disconnected, or invalid channel handle
+/// - `3` (`CHANNEL_SEND_UNSUPPORTED_TRANSFER`): non-transferable value refused before enqueue
+#[no_mangle]
+pub extern "C" fn rt_channel_send_checked(channel: RuntimeValue, value: RuntimeValue) -> i64 {
+    let Some((state, _)) = channel_state(channel) else {
+        return CHANNEL_SEND_CLOSED;
+    };
+    if state.closed.load(Ordering::Acquire) {
+        return CHANNEL_SEND_CLOSED;
+    }
+    // The legacy channel API has no endpoint-role metadata. Until typed channel
+    // endpoints land, its admitted compatibility route is parent -> thread.
+    // Text and boxed numeric leaves travel as an encoded copy; every other
+    // non-transferable value is refused (status 3) rather than silently
+    // dropped, so callers can distinguish transfer refusal from closure or full.
+    let Some(packet) = channel_packet_for_value(value) else {
+        return CHANNEL_SEND_UNSUPPORTED_TRANSFER;
+    };
+
+    let result = match state.sender.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(sender) => match sender.try_send(packet) {
+                Ok(()) => CHANNEL_SEND_ACCEPTED,
+                Err(TrySendError::Full(_)) => CHANNEL_SEND_FULL,
+                Err(TrySendError::Disconnected(_)) => CHANNEL_SEND_CLOSED,
+            },
+            None => CHANNEL_SEND_CLOSED,
+        },
+        Err(_) => CHANNEL_SEND_CLOSED,
+    };
+    result
+}
+
 /// Send a value through the channel.
 /// Returns 1 on success, 0 when full, closed, disconnected, or non-transferable.
 #[no_mangle]
 pub extern "C" fn rt_channel_send(channel: RuntimeValue, value: RuntimeValue) -> i64 {
-    let Some((state, _)) = channel_state(channel) else {
-        return 0;
-    };
-    // The legacy channel API has no endpoint-role metadata. Until typed channel
-    // endpoints land, its admitted compatibility route is parent -> thread.
-    // Text and boxed numeric leaves travel as an encoded copy; every other
-    // non-transferable value is refused (returns 0) rather than silently
-    // dropped, so callers can tell admission from loss.
-    let Some(packet) = channel_packet_for_value(value) else {
-        return 0;
-    };
-
-    if state.closed.load(Ordering::Acquire) {
-        return 0;
+    if rt_channel_send_checked(channel, value) == CHANNEL_SEND_ACCEPTED {
+        1
+    } else {
+        0
     }
-    let result = match state.sender.lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(sender) if sender.try_send(packet).is_ok() => 1,
-            _ => 0,
-        },
-        Err(_) => 0,
-    };
-    result
 }
 
 /// Receive a value from the channel (blocking with timeout).
@@ -509,6 +549,77 @@ mod tests {
 
         assert_eq!(rt_channel_send(ch, RuntimeValue::from_int(1)), 0);
         assert_eq!(rt_channel_is_closed(ch), 1);
+        rt_channel_free(ch);
+    }
+
+    #[test]
+    fn test_channel_new_bounded_rejects_invalid_capacity() {
+        let zero = rt_channel_new_bounded(0);
+        assert!(zero.is_nil());
+        assert_eq!(rt_channel_send_checked(zero, RuntimeValue::from_int(1)), 0);
+
+        let negative = rt_channel_new_bounded(-8);
+        assert!(negative.is_nil());
+        assert_eq!(rt_channel_send_checked(negative, RuntimeValue::from_int(1)), 0);
+
+        let too_large = rt_channel_new_bounded(MAX_BOUNDED_CHANNEL_CAPACITY + 1);
+        assert!(too_large.is_nil());
+    }
+
+    #[test]
+    fn test_channel_send_checked_distinguishes_accepted_full_closed_and_unsupported() {
+        let ch = rt_channel_new_bounded(2);
+        assert!(ch.is_heap());
+        assert_eq!(rt_channel_is_closed(ch), 0);
+
+        // Accepted (1), including real zero payload
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(0)), 1);
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(10)), 1);
+
+        // Full (2) when open channel reaches bounded capacity
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(20)), 2);
+        // Legacy send still returns 0 when full
+        assert_eq!(rt_channel_send(ch, RuntimeValue::from_int(20)), 0);
+        assert_eq!(rt_channel_is_closed(ch), 0);
+
+        // UnsupportedTransfer (3) for non-transferable payloads while open
+        let forged_payload = RuntimeValue::from_raw(0x1001);
+        assert_eq!(rt_channel_send_checked(ch, forged_payload), 3);
+        let mutable_array = rt_array_new(1);
+        assert_eq!(rt_channel_send_checked(ch, mutable_array), 3);
+        assert_eq!(rt_channel_send(ch, mutable_array), 0);
+        rt_array_free(mutable_array);
+
+        // Drain one item, then retry previously full payload -> Accepted (1)
+        let first = rt_channel_try_recv(ch);
+        assert!(first.is_int());
+        assert_eq!(first.as_int(), 0);
+
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(20)), 1);
+        // Full again at capacity 2
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(30)), 2);
+
+        // Drain remaining items in strict FIFO order
+        let second = rt_channel_try_recv(ch);
+        assert!(second.is_int());
+        assert_eq!(second.as_int(), 10);
+        let third = rt_channel_try_recv(ch);
+        assert!(third.is_int());
+        assert_eq!(third.as_int(), 20);
+        assert!(rt_channel_try_recv(ch).is_nil());
+
+        // Close channel -> Closed (0)
+        rt_channel_close(ch);
+        assert_eq!(rt_channel_is_closed(ch), 1);
+        assert_eq!(rt_channel_send_checked(ch, RuntimeValue::from_int(40)), 0);
+        assert_eq!(rt_channel_send(ch, RuntimeValue::from_int(40)), 0);
+
+        // Invalid / forged handle -> Closed (0)
+        assert_eq!(
+            rt_channel_send_checked(RuntimeValue::from_raw(0x1001), RuntimeValue::from_int(1)),
+            0
+        );
+
         rt_channel_free(ch);
     }
 }
