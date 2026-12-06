@@ -17,6 +17,7 @@ use std.nogc_sync_mut.io.external_text_io.{io_text_error_message}
 # test file and compiler module that needs I/O.
 
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _resolve_posix_tool}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk as _dir_ops_dir_walk}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.nogc_sync_mut.sffi.file_bytes.{file_write_bytes_tagged_native}
 use std.nogc_sync_mut.sffi.cli_args.{cli_arg_count, cli_arg_at}
@@ -672,18 +673,22 @@ pub fn dir_list_optional(path: text) -> [text]?:
     unsafe(capabilities: [ffi]):
         rt_dir_list(host_path_native(path))
 
-# Lower-level contract (deliberate): returns provider paths in native spelling
-# (backslashes on Windows) in raw enumeration order. The canonical walk --
-# separator-normalized and sorted -- is std.nogc_sync_mut.io.dir_ops.dir_walk
-# (PR #14674 made it the single app.io implementation); std.io_runtime facade
-# consumers normalize separators and sort for themselves. Do not add
-# canonicalize/sort here without auditing every std.io_runtime.dir_walk
-# consumer (~40 app files) and the gc_sync_mut/gc_async_mut/nogc_async_mut
-# io_runtime twins, which share this raw contract.
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in dir_walk", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# Unified contract (2026-12-06, resolving the deferral documented in PR
+# #14752): this IS the canonical walk -- separator-normalized
+# (host_path_canonical: "\" -> "/" on Windows, identity elsewhere) and sorted --
+# delegated to std.nogc_sync_mut.io.dir_ops.dir_walk (PR #14674's single
+# implementation). Every io_runtime facade (std.io_runtime, the
+# nogc_async_mut/gc_async_mut/gc_sync_mut io_runtime twins, and both
+# file_system.dir_ops re-exports) chains to this one function, so the whole
+# family shares the canonical contract. The consumer audit (PR for this
+# change) found no std.io_runtime.dir_walk caller depending on raw enumeration
+# order or native spelling: consumers filter/read/stat each entry through the
+# host_path_native boundary, self-normalize, or self-sort; several already
+# assumed "/" spellings and were silently wrong on Windows under the raw
+# contract. The raw provider stays available for explicit raw-ABI users as
+# rt_dir_walk, io.dir_ops.dir_walk_native, and sffi.io.dir_walk.
 pub fn dir_walk(path: text) -> [text]:
-    unsafe(capabilities: [ffi]):
-        rt_dir_walk(host_path_native(path))
+    _dir_ops_dir_walk(path)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in dir_remove", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn dir_remove(path: text, recursive: bool) -> bool:
