@@ -1,0 +1,70 @@
+# @req REQ-STRONGER-TYPES-P5-TCP-ENDPOINT
+use std.spec.*
+use std.nogc_sync_mut.tcp.typed_endpoint.*
+
+describe "Typestate TCP Lifecycle Endpoint":
+    it "supports full-duplex loopback writes, reads, half-close shutdowns, and close":
+        val pair = tcp_endpoint_pair()
+        val a0 = pair.0
+        val b0 = pair.1
+        expect(a0.is_read_open()).to_equal(true)
+        expect(a0.is_write_open()).to_equal(true)
+
+        val a1_res = tcp_endpoint_write(a0, "SYN-DATA")
+        expect(a1_res.is_ok()).to_equal(true)
+        val a1 = a1_res.unwrap()
+        expect(a0.is_consumed()).to_equal(true)
+
+        val b_read_res = tcp_endpoint_read(b0)
+        expect(b_read_res.is_ok()).to_equal(true)
+        val b_read = b_read_res.unwrap()
+        expect(b_read.0).to_equal("SYN-DATA")
+        val b1 = b_read.1
+
+        # Half-close write on A while read remains open
+        val a2_res = tcp_endpoint_shutdown_write(a1)
+        expect(a2_res.is_ok()).to_equal(true)
+        val a2 = a2_res.unwrap()
+        expect(a2.is_write_open()).to_equal(false)
+        expect(a2.is_read_open()).to_equal(true)
+
+        # B can still write a response while B's write is open
+        val b2_res = tcp_endpoint_write(b1, "ACK-DATA")
+        expect(b2_res.is_ok()).to_equal(true)
+        val b2 = b2_res.unwrap()
+        val a_read_res = tcp_endpoint_read(a2)
+        expect(a_read_res.is_ok()).to_equal(true)
+        val a_read = a_read_res.unwrap()
+        expect(a_read.0).to_equal("ACK-DATA")
+        val a3 = a_read.1
+
+        # Half-close read then full close
+        val a4_res = tcp_endpoint_shutdown_read(a3)
+        expect(a4_res.is_ok()).to_equal(true)
+        val a4 = a4_res.unwrap()
+        expect(a4.is_read_open()).to_equal(false)
+        expect(tcp_endpoint_close(a4).is_ok()).to_equal(true)
+        expect(a4.is_closed()).to_equal(true)
+        expect(tcp_endpoint_close(b2).is_ok()).to_equal(true)
+
+    it "rejects double-use of consumed endpoints with AlreadyConsumed":
+        val ep0 = tcp_endpoint_open()
+        val ep1_res = tcp_endpoint_write(ep0, "first")
+        expect(ep1_res.is_ok()).to_equal(true)
+        val ep1 = ep1_res.unwrap()
+        expect(tcp_endpoint_write(ep0, "reuse")).to_equal(Err(TcpEndpointError.AlreadyConsumed))
+        val r_res = tcp_endpoint_read(ep1)
+        expect(r_res.is_ok()).to_equal(true)
+        val r_pair = r_res.unwrap()
+        expect(r_pair.0).to_equal("first")
+        expect(tcp_endpoint_close(r_pair.1).is_ok()).to_equal(true)
+        expect(tcp_endpoint_close(r_pair.1)).to_equal(Err(TcpEndpointError.AlreadyConsumed))
+
+    it "returns Empty on non-blocking read while peer is open without consuming handle":
+        val pair = tcp_endpoint_pair()
+        val a0 = pair.0
+        val b0 = pair.1
+        expect(tcp_endpoint_try_read(a0)).to_equal(Err(TcpEndpointError.Empty))
+        expect(a0.is_consumed()).to_equal(false)
+        expect(tcp_endpoint_close(a0).is_ok()).to_equal(true)
+        expect(tcp_endpoint_close(b0).is_ok()).to_equal(true)
