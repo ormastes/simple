@@ -2703,6 +2703,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_vulkan_create_offscreen_render_pass",
     "rt_vulkan_discard_graphics_command",
     "rt_vulkan_end_graphics",
+    "rt_vulkan_selected_device_index",
     "rt_vulkan_selected_device_name",
     "rt_vulkan_selected_device_identity_v1",
     "rt_vulkan_selected_device_core_api_versions_v1",

@@ -2117,6 +2117,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_shutdown", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_select_device", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_get_device", &[], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_index", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_alloc_buffer", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_alloc_external_buffer", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_export_buffer_fd", &[I64], &[I64]),

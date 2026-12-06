@@ -204,6 +204,7 @@ pub const VULKAN_FNS: &[(&str, Ret, &str)] = &[
     ("rt_vulkan_selected_device_resource_bounds_v1", Ret::I, "ii"),
     ("rt_vulkan_async_session_static_origin_v1", Ret::I, "ii"),
     ("rt_vulkan_selected_device_fp32_controls_v1", Ret::I, "i"),
+    ("rt_vulkan_selected_device_index", Ret::I, ""),
     ("rt_vulkan_selected_device_name", Ret::T, ""),
     ("rt_vulkan_selected_device_type", Ret::T, ""),
     ("rt_vulkan_set_scissor", Ret::I, "iiiii"),
@@ -507,12 +508,12 @@ mod tests {
         );
     }
 
-    /// Cross-validated against the runtime crate's exports (132 as of 2026-11-05; 131 after the u32
-    /// array readback exports were registered on 2026-09-19); hold that
-    /// number so a silent drop is a failure.
+    /// Cross-validated against the runtime crate's exports (150 after adding
+    /// `rt_vulkan_selected_device_index` and syncing the 5 processing exports);
+    /// hold that number so a silent drop is a failure.
     #[test]
     fn family_size_is_pinned() {
-        assert_eq!(VULKAN_FNS.len(), 144);
+        assert_eq!(VULKAN_FNS.len(), 150);
     }
 
     /// A duplicated registry row can satisfy source coverage while inflating
