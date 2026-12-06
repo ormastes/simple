@@ -1,5 +1,5 @@
 # Actual snapshot metadata exercises validation and compact-authority lifetime.
-use std.spec.{describe, it, assert_equal, assert_true}
+use std.spec.{describe, it, assert_equal, assert_true, expect, step}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1,
     scv_compile_snapshot_revision_id_v1, scv_compile_snapshot_provenance_v1,
@@ -140,3 +140,41 @@ describe("snapshot open scratch owner", fn():
         assert_equal(state, 2, "callee leaves paused caller state")
     )
 )
+
+# A successful compact read is historical evidence, not authority for another
+# reader context. Future same-reader row handoff must not cross this boundary.
+describe "snapshot open reader-context revalidation":
+    it "rejects changed selected manifest after a successful earlier open":
+        step("Prepare and admit a genuine snapshot in the first reader context")
+        val (root, expected) = snapshot_open_fixture("reopen-manifest")
+        val first = open_fixture(root, expected)
+        expect(first.valid).to_equal(true)
+        expect(first.inventory_digest).to_equal(expected.inventory_digest)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        step("Change on-disk selected manifest while keeping the first authority and expected digest")
+        expect(file_write_exact(expected.snapshot_root + "/SCV_COMPILE_INVENTORY", "changed")).to_equal(true)
+
+        step("Verify a new reader rechecks the exact bytes rather than adopting the earlier rows")
+        val second = open_fixture(root, expected)
+        expect(second.valid).to_equal(false)
+        expect(second.reason).to_equal("snapshot-open-inventory-mismatch")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(first.inventory_digest).to_equal(expected.inventory_digest)
+
+    it "rejects changed owner receipt after a successful earlier open":
+        step("Admit the original snapshot and retire the first reader scratch")
+        val (root, expected) = snapshot_open_fixture("reopen-receipt")
+        val first = open_fixture(root, expected)
+        expect(first.valid).to_equal(true)
+        expect(first.receipt_path).to_equal(expected.receipt_path)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        step("Change the actual receipt without replacing the expected source authority")
+        expect(file_write_exact(expected.receipt_path, "changed")).to_equal(true)
+
+        step("Verify a new reader refuses the altered owner receipt despite the previous success")
+        val second = open_fixture(root, expected)
+        expect(second.valid).to_equal(false)
+        expect(second.reason).to_equal("snapshot-open-receipt-mismatch")
+        expect(transient_array_scope_state_v1()).to_equal(0)
