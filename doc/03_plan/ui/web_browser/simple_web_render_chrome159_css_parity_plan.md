@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 fixture scenes pass hash compare (`corpus-case02` blocked: 4 of 914 edge px over 16-channel bound) |
 
-## Landed (2026-12-06 Waves 1–4 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–5 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -46,6 +46,10 @@
 | `#14680` | Fix `'avar'` tag `1634492786` -> `1635148146` (`0x61766172`) in `ot_parser_fvar.spl` (`ot_parser_layout_selector_spec` 28/28 PASS, `ot_parser_spec` 50/53 PASS) |
 | `#14685` | Align remaining 5 Skia OT/shaper unit specs with current layout engine (`ot_parser_spec` 53/53, `ot_layout_gpos_spec` 28/28, `ot_layout_apply_spec` 22/22, `selected_arabic_spec` 1/1, `shaper_spec` 65/65; full sweep `87/87` PASS, `0` FAIL) |
 | `#14697` | Keep interior edge spaces inside `<span>` children (`foo<span> Yeta</span>`, `<span>Yeta </span>bar`) in spaced runs and sync `inline_element_ua_display_table_spec` AC-2 to Chrome 159 `17px` (`8/8` PASS; `spaced_run_span_interior_edge_chrome159_spec` 2/2 PASS at 1x/4x; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14699` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 4 + 12-spec `@tag:in-development` triage) |
+| `#14706` | Allow negative `letter-spacing` / `word-spacing` in form control measurers with non-negative intermediate clamp (`spaced_control_negative_spacing_chrome159_spec` 2/2 PASS at 1x/4x; spacing regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14718` | Honor cell child `min-width`, `max-width`, and `box-sizing: border-box` in auto-table column sizing (`table_auto_child_min_max_width_chrome159_spec` 2/2 PASS at 1x/4x; table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14719` | Align & graduate 3 Engine2D/Vulkan contract specs (`engine2d_readback_mirror_abi`, `vulkan_async_session_lifecycle`, `vulkan_direct_compute_ownership`; all 3 + 2 batch regressions PASS, `@tag:in-development` dropped) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -68,29 +72,26 @@
 
 </details>
 
-## Wave 5 Backlog (Next Lanes)
+## Wave 6 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Upstream Ganesh Vulkan provider (`tools/upstream-skia-ganesh-vulkan/provider.cpp`):**
   - Currently `render()` draws only solid rects with rect clip + affine; extend for text, rounded rects, shadows, and images so `check-skia-web-reference-compare.shs` can run catalog pages against Chrome 1x/4x and rebuild qualification binary.
   - Resolve `corpus-case02` (4 of 914 edge px over 16-channel bound: align coverage vs tolerance decision).
 
-### 2. Vulkan Engine2D Contract & Performance Gaps (12 `@tag:in-development` Specs Triaged)
-- **Load/compile errors before execution (2 specs):**
-  - `test/01_unit/check/engine2d_readback_mirror_abi_contract_spec.spl`: `outcome=ERROR declared>=2 executed=0`
-  - `test/01_unit/check/retained_frame_schedule_engine2d_consumer_contract_spec.spl`: `outcome=ERROR declared>=3 executed=0`
-- **Source-snippet / assertion drift specs (10 specs):**
+### 2. Vulkan Engine2D Contract & Performance Gaps (9 `@tag:in-development` Specs Remaining)
+- **Load/compile error before execution (1 spec):**
+  - `test/01_unit/check/retained_frame_schedule_engine2d_consumer_contract_spec.spl`: `outcome=ERROR declared>=3 executed=0` (`Engine2D.present_retained_schedule` is not yet implemented in `src/lib/gc_async_mut/gpu/engine2d/engine.spl`, and `build_damage_frame_plan` is not exported by `common.ui.render_opt.damage_plan`).
+- **Source-snippet / assertion drift specs (8 specs):**
   - `vulkan_engine2d_readback_mode_contract_spec.spl` (2/6 PASS): shell/Rust/command-buffer string assertions + `expected 0 to equal 2`, `expected 47563 to be less than 44454` (`runtime_compute.rs` `dst_stage`, `device.rs` wait ordering, `command.rs`).
-  - `vulkan_async_session_lifecycle_contract_spec.spl` (4/5 PASS): 1 dual-lane ABI check (`#if defined(__linux__) && !defined(_GNU_SOURCE)`).
-  - `vulkan_direct_compute_ownership_contract_spec.spl` (1/2 PASS): device/queue Rust source assertions + `expected 0 to equal 2`.
   - `vulkan_transfer_completion_ownership_contract_spec.spl` (2/4 PASS): device/buffer/image/compute Rust code-snippet assertions.
   - `hosted_winit_vulkan_existing_window_contract_spec.spl` (0/3), `vulkan_damage_transfer_contract_spec.spl` (0/2), `vulkan_draw_ir_no_readback_present_contract_spec.spl` (0/4), `vulkan_engine2d_swapchain_bridge_contract_spec.spl` (0/4), `vulkan_presenter_device_adoption_contract_spec.spl` (0/2, `-1 < -1`), `web_draw_ir_vulkan_damage_present_contract_spec.spl` (0/3).
 
 ### 3. Web Rendering Parity Residuals
 - **Spaced runs & inline edges:**
-  - Negative `letter-spacing` / `word-spacing` clamped to 0 in control measurers.
+  - Pre-existing `table_cell_max_content_inline_chrome159_spec.spl` `AC-9` regression (`<span>ab </span>cd` wrapping to `54px` vs `30px` since `#14697`).
   - Floats or inline-blocks of multiple spaced runs wrapping in whole-px max-content walk; spaced span on parent line wrapping early.
 - **Tables & Layout:**
-  - `rowspan` fractional height carry at `k > 1`.
-  - Auto-table column sizing ignoring a cell's block child `min-width` / `max-width`.
+  - Full HTML `rowspan` table layout + `k > 1` fractional height carry (`layout_table.spl:327` currently notes `NOT modelled: rowspan`).
+  - Un-sized `position:absolute` container wrapping a multi-column `<table>` (`flex_item_max_content_width` currently takes widest `<td>` rather than summing row columns), plus `table_column_edge_frac_milli` right-border delta on mixed exact/non-exact columns.
   - Remaining open CSS items: `<select>` 1px width (`76` vs `77`), flex `flex:1` grow whole-px rounding at 4x, `scale:1.5` float parsing, `dir=auto`, lone `&nbsp;` height, caret/selection fractional anchor, `af_latin` A/B perf.
