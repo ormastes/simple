@@ -92,8 +92,13 @@ pub fn library_unit_mode_enabled_v1(args: [text], env_value: text) -> bool:
 
 # Select flat shard/object linking, static `.a` units, or shared `.dylib`/`.so`/`.dll`
 # units. Phase 3 (`SIMPLE_BOOTSTRAP_STAGE3=1`) `--mode dynload` defaults to
-# `DynLibUnits` (`SIMPLE_STAGE3_LIB_DYNLIB` unset or `"1"`). `SIMPLE_STAGE3_LIB_DYNLIB=0`
-# or `--mode one-binary` (including Stage 4 `--mode one-binary`) opts out cleanly.
+# `DynLibUnits` (`SIMPLE_STAGE3_LIB_DYNLIB` unset or `"1"`). `--mode one-binary`
+# selects `StaticUnits` when `--library-units` is passed or when
+# `SIMPLE_NATIVE_LIBRARY_UNITS=1` is set without an inherited Stage 3 dynlib
+# environment (`SIMPLE_STAGE3_LIB_DYNLIB != "1"`), and otherwise stays on
+# `FlatObjects`. `--no-library-units`, `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`,
+# `SIMPLE_LINKER=internal` (without explicit `--library-units`), and explicit
+# emit modes always resolve to `FlatObjects`.
 pub fn library_unit_select_build_mode_v1(inputs: LibraryUnitModeInputsV1) -> LibraryUnitBuildModeV1:
     if inputs.explicit_emit_mode != "":
         return LibraryUnitBuildModeV1.FlatObjects
@@ -106,14 +111,18 @@ pub fn library_unit_select_build_mode_v1(inputs: LibraryUnitModeInputsV1) -> Lib
         return LibraryUnitBuildModeV1.FlatObjects
     val explicit_dynlib_flag = inputs.args.contains(LIBRARY_UNITS_DYNLIB_FLAG_V1)
     val explicit_static_flag = inputs.args.contains(LIBRARY_UNITS_FLAG_V1)
-    if explicit_dynlib_flag:
-        return LibraryUnitBuildModeV1.DynLibUnits
+    val effective_mode = _args_extract_build_mode_v1(inputs.args, inputs.build_mode)
     if explicit_static_flag:
         return LibraryUnitBuildModeV1.StaticUnits
-    val effective_mode = _args_extract_build_mode_v1(inputs.args, inputs.build_mode)
-    if effective_mode == "one-binary":
-        return LibraryUnitBuildModeV1.FlatObjects
+    if explicit_dynlib_flag:
+        if effective_mode == "one-binary":
+            return LibraryUnitBuildModeV1.FlatObjects
+        return LibraryUnitBuildModeV1.DynLibUnits
     if inputs.linker_env.trim().lower().starts_with("internal"):
+        return LibraryUnitBuildModeV1.FlatObjects
+    if effective_mode == "one-binary":
+        if inputs.library_units_env == "1" and inputs.stage3_dynlib_env != "1":
+            return LibraryUnitBuildModeV1.StaticUnits
         return LibraryUnitBuildModeV1.FlatObjects
     if inputs.library_units_env == "0" and inputs.stage3_env != "1" and inputs.stage4_env != "1" and inputs.stage3_dynlib_env != "1":
         return LibraryUnitBuildModeV1.FlatObjects

@@ -40,6 +40,8 @@ Main:
   --path-check         verify alive action traversal without building and exit 0
   --output=<dir>       output root forwarded to every phase (writes summary.sdn)
   --jobs=<N>           parallel build jobs forwarded to every phase
+  --product=slim-compiler|all-libs|all-tools|all
+                       typed bootstrap product selection (default all)
   --bootstrap-receipt=<path>     typed-reason receipt validated once and forwarded
   --validate-bootstrap-receipt   validate --bootstrap-receipt and exit without building
   --produce-receipt=<reason>     typed reason for P2 (//bootstrap:stage3) or P4 (//bootstrap:stage4)
@@ -50,7 +52,7 @@ EOF
 
 from=4 to=5 explicit_from=0 explicit_to=0 with_p6=0 with_p7=0
 dry_run=0 path_check=0 simulate_host=''
-debug_only=0 release_only=0 build_mode=file backend=llvm output='' jobs=''
+debug_only=0 release_only=0 build_mode=file backend=llvm product=all output='' jobs=''
 bootstrap_receipt='' validate_bootstrap_receipt=0
 produce_receipt='' produce_receipt_seen=0
 produce_stage3_receipt='' produce_managed_receipt=''
@@ -81,7 +83,7 @@ while [ "$argc" -gt 0 ]; do
   shift
   argc=$((argc - 1))
   case "$arg" in
-    --from|--to|--backend|--build-mode|--compile-mode|--output|--jobs|--threads|\
+    --from|--to|--backend|--build-mode|--compile-mode|--product|--output|--jobs|--threads|\
     --arch|--target|--profile|--p2-bin|--p3a-bin|--p3b-bin|--source-root|\
     --cache-dir|--build-root|--timeout-seconds|--diagnostic-child-compiler|\
     --seed|--seed-dir|--cargo-bin|--cargo-features|--win-config|--strategy|\
@@ -144,6 +146,11 @@ while [ "$#" -gt 0 ]; do
       esac ;;
     --backend=*) backend=${1#*=}
       case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
+    --product=*) product=${1#*=}
+      case "$product" in
+        slim-compiler|all-libs|all-tools|all) ;;
+        *) arg_error "--product must be slim-compiler, all-libs, all-tools, or all (got '$product')" ;;
+      esac ;;
     --output=*) output=${1#*=} ;;
     --jobs=*) jobs=${1#*=}; append_pt "$1" ;;
     --bootstrap-receipt=*) bootstrap_receipt=${1#*=} ;;
@@ -207,6 +214,9 @@ if [ "$debug_only" -eq 1 ] && { [ "$from" -gt 4 ] || [ "$to" -lt 4 ]; }; then
   arg_error "--debug-only applies to phase 4, which is outside $from..$to"
 fi
 [ "$dry_run" -eq 1 ] && [ "$path_check" -eq 1 ] && arg_error "--dry-run and --path-check exclude each other"
+
+SIMPLE_BOOTSTRAP_PRODUCT=$product
+export SIMPLE_BOOTSTRAP_PRODUCT
 
 plan=''
 has_p2=0 has_p3=0 has_p4=0
@@ -372,7 +382,7 @@ phase_argv() {
   IFS=$_pa_old
   "$@"
 }
-print_plan_row() { pr_phase=$1; shift; printf 'PHASE_PLAN|phase=%s|%s\n' "$pr_phase" "$*"; }
+print_plan_row() { pr_phase=$1; shift; printf 'PHASE_PLAN|phase=%s|product=%s|%s\n' "$pr_phase" "$product" "$*"; }
 
 if [ "$dry_run" -eq 1 ]; then
   for p in $plan; do phase_argv "$p" print_plan_row "$p"; done
@@ -457,13 +467,13 @@ if [ "$path_check" -eq 1 ]; then
         3) _lm=one-binary ;;
         4) _rel=1; _lm=one-binary ;;
       esac
-      printf 'PATH_ACTION|script=bootstrap.shs|platform=%s|cpu=%s|win_config=%s|phase=p%s|step=phase-%s-planned|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
-        "$hm_plat" "$hm_arch" "$hm_wcfg" "$p" "$p" "$build_mode" "$_lm" "$_xray" "$_rel"
+      printf 'PATH_ACTION|script=bootstrap.shs|platform=%s|cpu=%s|win_config=%s|phase=p%s|step=phase-%s-planned|product=%s|compile_mode=%s|link_mode=%s|xray=%s|release=%s|status=ALIVE\n' \
+        "$hm_plat" "$hm_arch" "$hm_wcfg" "$p" "$p" "$product" "$build_mode" "$_lm" "$_xray" "$_rel"
       pc_actions=$((pc_actions + 1))
     fi
   done
-  printf 'PATH_SUMMARY|script=bootstrap.shs|platform=%s|cpu=%s|target=%s|actions=%s|status=PASS\n' \
-    "$hm_plat" "$hm_arch" "$hm_target" "$pc_actions"
+  printf 'PATH_SUMMARY|script=bootstrap.shs|platform=%s|cpu=%s|target=%s|product=%s|actions=%s|status=PASS\n' \
+    "$hm_plat" "$hm_arch" "$hm_target" "$product" "$pc_actions"
   exit 0
 fi
 
@@ -494,6 +504,7 @@ write_summary() {
     printf '  to_phase: %s\n' "$to"
     printf '  backend: %s\n' "$backend"
     printf '  build_mode: %s\n' "$build_mode"
+    printf '  product: %s\n' "$product"
     printf '  host_os: %s\n' "$_ws_os"
     printf '  host_arch: %s\n' "$_ws_arch"
     printf '  phases |phase, status, exit_code, reason|\n'
