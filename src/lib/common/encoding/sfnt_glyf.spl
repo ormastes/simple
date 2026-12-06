@@ -5,7 +5,7 @@ use std.common.encoding.sfnt_af_latin.{
     AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
     af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
     af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
-    af_style_hint_points
+    af_style_prepare_glyph, af_style_hint_prepared
 }
 
 pub val SFNT_GLYPH_SELECTOR_CODEPOINT: i64 = 0
@@ -402,7 +402,10 @@ var _sfnt_memo_blob: [u8] = []
 var _sfnt_memo_fonts: [OtFont] = []
 var _sfnt_memo_outlines: Dict<i64, SfntGlyfOutline> = {}
 var _sfnt_memo_outline_count: i64 = 0
+var _sfnt_memo_af_map: [_AfFontStyleMap] = []
+var _sfnt_memo_lcd_outlines: Dict<i64, SfntLcdOutline> = {}
 val _SFNT_MEMO_OUTLINE_LIMIT: i64 = 4096
+val _SFNT_MEMO_LCD_LIMIT: i64 = 1024
 
 fn _sfnt_memo_holds(blob: [u8]) -> bool:
     _sfnt_memo_fonts.len() == 1 and blob.len() == _sfnt_memo_blob.len() and blob == _sfnt_memo_blob
@@ -417,6 +420,8 @@ fn _sfnt_font_memo(blob: [u8]) -> Option<OtFont>:
     _sfnt_memo_fonts = [font]
     _sfnt_memo_outlines = {}
     _sfnt_memo_outline_count = 0
+    _sfnt_memo_af_map = []
+    _sfnt_memo_lcd_outlines = {}
     Some(font)
 
 fn _sfnt_outline_memo(font: OtFont, glyph_id: u32) -> Option<SfntGlyfOutline>:
@@ -1470,17 +1475,55 @@ fn _scale_commands_x(commands: [SfntGlyfCommand], ratio: f64) -> [SfntGlyfComman
             out = out.push(_command_mid(c.verb, c.x1 * ratio, c.y1, c.x2 * ratio, c.y2, c.mid))
     out
 
-var _af_face_memo: Dict<text, [i64]> = {}
-var _af_scaled_memo: Dict<text, [i64]> = {}
+class _AfFontStyleMap:
+    fid: text
+    scanned: bool
+    default_style: i64
+    glyph_meta: Dict<i64, i64>
+    glyph_prep: Dict<i64, [[i64]]>
+    faces: [[i64]]
+    face_ready: [bool]
+    scaled: Dict<i64, [i64]>
+    last_scaled_key: i64
+    last_scaled: [i64]
+
+var _af_font_maps: Dict<text, _AfFontStyleMap> = {}
+
+# Caller `_glyph_outline` has just synced `_sfnt_font_memo(blob)` (which
+# clears `_sfnt_memo_af_map` whenever the active blob changes), so if
+# `_sfnt_memo_af_map` is populated it holds the active font's style map
+# without re-comparing the full `font.blob` byte array.
+fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _AfFontStyleMap:
+    if _sfnt_memo_af_map.len() == 1:
+        return _sfnt_memo_af_map[0]
+    val fid = "{font.blob.len()}|{blob_u32(font.blob, head_offset + 8)}|{units_per_em}"
+    if val Some(hit) = _af_font_maps.get(fid):
+        _sfnt_memo_af_map = [hit]
+        return hit
+    var faces: [[i64]] = []
+    var face_ready: [bool] = []
+    var si: i64 = 0
+    while si < 7:
+        faces.push([])
+        face_ready.push(false)
+        si = si + 1
+    val created = _AfFontStyleMap(
+        fid: fid, scanned: false, default_style: AF_STYLE_LATN,
+        glyph_meta: {}, glyph_prep: {}, faces: faces, face_ready: face_ready,
+        scaled: {}, last_scaled_key: -1, last_scaled: [])
+    if _af_font_maps.len() >= 32:
+        _af_font_maps = {}
+    _af_font_maps[fid] = created
+    _sfnt_memo_af_map = [created]
+    created
 
 # The autohinter's per-font metrics (standard width, blue zones) of font
-# `fid` for `style`; empty when the font has no blue zone for a scripted style
+# `fmap.fid` for `style`; empty when the font has no blue zone for a scripted style
 # (`AF_STYLE_NONE` returns 0 blue zones for neutral stem hinting).
 # One cmap pass for the standard character(s) and blue characters.
-fn _af_face(font: OtFont, fid: text, units_per_em: i64, style: i64) -> [i64]:
-    val key = "{fid}|{style}"
-    if val Some(hit) = _af_face_memo.get(key):
-        return hit
+fn _af_face(font: OtFont, fmap: _AfFontStyleMap, units_per_em: i64, style: i64) -> [i64]:
+    if style >= 0 and style < 7 and fmap.face_ready[style]:
+        return fmap.faces[style]
     val std_chars = af_style_standard_chars(style)
     val blue_chars = af_style_blue_codepoints(style)
     var codepoints: [i64] = []
@@ -1511,21 +1554,24 @@ fn _af_face(font: OtFont, fid: text, units_per_em: i64, style: i64) -> [i64]:
         blue_pts.push(pts)
         gi = gi + 1
     val face = af_style_face_metrics(style, units_per_em, std_pts, blue_pts)
-    _af_face_memo[key] = face
+    if style >= 0 and style < 7:
+        fmap.faces[style] = face
+        fmap.face_ready[style] = true
     face
 
-fn _af_scaled(face: [i64], fid: text, style: i64, size64: i64) -> [i64]:
-    val key = "{fid}|{style}|{size64}"
-    if val Some(hit) = _af_scaled_memo.get(key):
+fn _af_scaled(face: [i64], fmap: _AfFontStyleMap, style: i64, size64: i64) -> [i64]:
+    val key = (size64 << 4) + style
+    if fmap.last_scaled_key == key:
+        return fmap.last_scaled
+    if val Some(hit) = fmap.scaled.get(key):
+        fmap.last_scaled_key = key
+        fmap.last_scaled = hit
         return hit
     val scaled = af_latin_scaled_metrics(face, size64)
-    _af_scaled_memo[key] = scaled
+    fmap.scaled[key] = scaled
+    fmap.last_scaled_key = key
+    fmap.last_scaled = scaled
     scaled
-
-var _af_style_scanned: Dict<text, bool> = {}
-var _af_glyph_style_memo: Dict<text, i64> = {}
-var _af_default_style_memo: Dict<text, i64> = {}
-var _af_nonbase_memo: Dict<text, bool> = {}
 
 fn _af_append_range(mut codepoints: [i64], start_cp: i64, end_cp: i64):
     var cp = start_cp
@@ -1536,8 +1582,8 @@ fn _af_append_range(mut codepoints: [i64], start_cp: i64, end_cp: i64):
 # One lazy cmap pass per font when glyphs are selected by glyph ID (e.g.
 # shaped runs): maps each cmap glyph to its style and non-base mark status,
 # and records the font's dominant script as fallback for GSUB ligature IDs.
-fn _af_ensure_glyph_style_map(font: OtFont, fid: text):
-    if _af_style_scanned.has(fid):
+fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
+    if fmap.scanned:
         return
     var codepoints: [i64] = []
     # Dominant-script probes (5 representative letters per script).
@@ -1564,9 +1610,7 @@ fn _af_ensure_glyph_style_map(font: OtFont, fid: text):
     _af_append_range(codepoints, 0x1FBD, 0x1FFE)
     # Devanagari main + nonbase ranges.
     _af_append_range(codepoints, 0x0900, 0x097F)
-    var glyph_ids: [i64] = []
-    while glyph_ids.len() < codepoints.len():
-        glyph_ids.push(0)
+    var glyph_ids: [i64] = [0; codepoints.len()]
     sfnt_cmap_glyph_ids_into(font, codepoints, glyph_ids)
     var latn_n: i64 = 0
     var cyrl_n: i64 = 0
@@ -1578,11 +1622,15 @@ fn _af_ensure_glyph_style_map(font: OtFont, fid: text):
         if gid > 0:
             val c = codepoints[i]
             val st = af_style_for_codepoint(c)
-            val key = "{fid}|{gid}"
-            if st != AF_STYLE_NONE or not _af_glyph_style_memo.has(key):
-                _af_glyph_style_memo[key] = st
-            if af_style_is_nonbase(st, c):
-                _af_nonbase_memo[key] = true
+            val prev_opt = fmap.glyph_meta.get(gid)
+            var prev_st: i64 = -1
+            var prev_nb: i64 = 0
+            if val Some(prev) = prev_opt:
+                prev_st = prev >> 1
+                prev_nb = prev & 1
+            val next_st = if st != AF_STYLE_NONE or prev_st < 0: st else: prev_st
+            val next_nb = if prev_nb != 0 or af_style_is_nonbase(st, c): 1 else: 0
+            fmap.glyph_meta[gid] = (next_st << 1) | next_nb
             if i < 5:
                 latn_n = latn_n + 1
             else if st == AF_STYLE_CYRL:
@@ -1600,30 +1648,28 @@ fn _af_ensure_glyph_style_map(font: OtFont, fid: text):
             dom = AF_STYLE_CYRL
         else if grek_n > 0:
             dom = AF_STYLE_GREK
-    _af_default_style_memo[fid] = dom
-    _af_style_scanned[fid] = true
+    fmap.default_style = dom
+    fmap.scanned = true
 
-fn _af_glyph_style(font: OtFont, fid: text, glyph_id: i64) -> i64:
-    _af_ensure_glyph_style_map(font, fid)
-    if val Some(st) = _af_glyph_style_memo.get("{fid}|{glyph_id}"):
-        return st
-    if val Some(dom) = _af_default_style_memo.get(fid):
-        return dom
-    AF_STYLE_LATN
-
-fn _af_glyph_nonbase(font: OtFont, fid: text, glyph_id: i64) -> bool:
-    _af_ensure_glyph_style_map(font, fid)
-    _af_nonbase_memo.has("{fid}|{glyph_id}")
+fn _af_glyph_meta(font: OtFont, fmap: _AfFontStyleMap, glyph_id: i64) -> i64:
+    _af_ensure_glyph_style_map(font, fmap)
+    if val Some(meta) = fmap.glyph_meta.get(glyph_id):
+        return meta
+    fmap.default_style << 1
 
 # The hinted outline as commands in font units of `scale` (hinted 26.6 px /
 # (64 scale)), decomposed like FT_Outline_Decompose: an implied on-curve point
-# is the truncating midpoint of its two HINTED controls.
-fn _af_commands(pts: [i64], hinted: [i64], scale: f64) -> [SfntGlyfCommand]:
+# is the truncating midpoint of its two HINTED controls. Also records vertical
+# bounds `[has_any, top, bottom]` in `y_bounds` to avoid a second pass over `out`.
+fn _af_commands(pts: [i64], hinted: [i64], scale: f64, mut y_bounds: [f64]) -> [SfntGlyfCommand]:
     val unit = 64.0 * scale
     var out: [SfntGlyfCommand] = []
     val n = pts.len() / 3
     var first: i64 = 0
     var i: i64 = 0
+    var has_y = false
+    var y_top: f64 = 0.0
+    var y_bot: f64 = 0.0
     while i < n:
         if (pts[i * 3 + 2] & 2) != 0:
             var limit = i
@@ -1639,33 +1685,61 @@ fn _af_commands(pts: [i64], hinted: [i64], scale: f64) -> [SfntGlyfCommand]:
                     sx = (sx + hinted[i * 2]) / 2
                     sy = (sy + hinted[i * 2 + 1]) / 2
                 point = first
-            out = out.push(_command(SFNT_GLYF_MOVE, sx as f64 / unit, sy as f64 / unit, 0.0, 0.0))
+            val my = sy as f64 / unit
+            if not has_y:
+                y_top = my
+                y_bot = my
+                has_y = true
+            else:
+                if my < y_top: y_top = my
+                if my > y_bot: y_bot = my
+            out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_MOVE, x1: sx as f64 / unit, y1: my, x2: 0.0, y2: 0.0, mid: false))
             while point <= limit:
                 if (pts[point * 3 + 2] & 1) != 0:
-                    out = out.push(_command(SFNT_GLYF_LINE, hinted[point * 2] as f64 / unit, hinted[point * 2 + 1] as f64 / unit, 0.0, 0.0))
+                    val ly = hinted[point * 2 + 1] as f64 / unit
+                    if ly < y_top: y_top = ly
+                    if ly > y_bot: y_bot = ly
+                    out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_LINE, x1: hinted[point * 2] as f64 / unit, y1: ly, x2: 0.0, y2: 0.0, mid: false))
                 else:
                     var cx = hinted[point * 2]
                     var cy = hinted[point * 2 + 1]
                     var open = true
                     while open:
+                        val cyf = cy as f64 / unit
+                        if cyf < y_top: y_top = cyf
+                        if cyf > y_bot: y_bot = cyf
                         if point < limit:
                             point = point + 1
                             val vx = hinted[point * 2]
                             val vy = hinted[point * 2 + 1]
                             if (pts[point * 3 + 2] & 1) != 0:
-                                out = out.push(_command(SFNT_GLYF_QUAD, cx as f64 / unit, cy as f64 / unit, vx as f64 / unit, vy as f64 / unit))
+                                val vyf = vy as f64 / unit
+                                if vyf < y_top: y_top = vyf
+                                if vyf > y_bot: y_bot = vyf
+                                out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_QUAD, x1: cx as f64 / unit, y1: cyf, x2: vx as f64 / unit, y2: vyf, mid: false))
                                 open = false
                             else:
-                                out = out.push(_command(SFNT_GLYF_QUAD, cx as f64 / unit, cy as f64 / unit, ((cx + vx) / 2) as f64 / unit, ((cy + vy) / 2) as f64 / unit))
+                                val vyf = ((cy + vy) / 2) as f64 / unit
+                                if vyf < y_top: y_top = vyf
+                                if vyf > y_bot: y_bot = vyf
+                                out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_QUAD, x1: cx as f64 / unit, y1: cyf, x2: ((cx + vx) / 2) as f64 / unit, y2: vyf, mid: false))
                                 cx = vx
                                 cy = vy
                         else:
-                            out = out.push(_command(SFNT_GLYF_QUAD, cx as f64 / unit, cy as f64 / unit, sx as f64 / unit, sy as f64 / unit))
+                            if my < y_top: y_top = my
+                            if my > y_bot: y_bot = my
+                            out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_QUAD, x1: cx as f64 / unit, y1: cyf, x2: sx as f64 / unit, y2: my, mid: false))
                             open = false
                 point = point + 1
-            out = out.push(_command(SFNT_GLYF_CLOSE, 0.0, 0.0, 0.0, 0.0))
+            out = out.push(SfntGlyfCommand(verb: SFNT_GLYF_CLOSE, x1: 0.0, y1: 0.0, x2: 0.0, y2: 0.0, mid: false))
             first = i + 1
         i = i + 1
+    if has_y:
+        y_bounds[0] = 1.0
+        y_bounds[1] = y_top
+        y_bounds[2] = y_bot
+    else:
+        y_bounds[0] = 0.0
     out
 
 # reason: SFNT selector/size/phase scalars are the font-table domain;
@@ -1834,40 +1908,64 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
         height = frame.height
         raster_top = 0.0 - frame.top
         bearing_y = frame.bearing_y
-    # Font identity (blob length, head checkSumAdjustment): the key of the
-    # per-font hint memos.
-    val fid = "{font.blob.len()}|{blob_u32(font.blob, head_table.offset as i64 + 8)}"
+    val fmap = _af_active_font_map(font, head_table.offset as i64, units_per_em)
     # Chrome hints a glyf outline with the autohinter in light mode at its
     # 26.6 size, routed by script style (`latn`, `latb`, `latp`, `cyrl`,
     # `grek`, `deva`, or neutral `none`).
     val area = false
-    var hinted = false
+    var lcd_cache_key: i64 = -1
     if not gray and parsed_outline.sgo_points.len() > 0:
-        val style = if selector_kind == SFNT_GLYPH_SELECTOR_CODEPOINT: af_style_for_codepoint(selector_value) else: _af_glyph_style(font, fid, glyph_id as i64)
-        val face = _af_face(font, fid, units_per_em, style)
+        var style = AF_STYLE_LATN
+        var nonbase = false
+        if selector_kind == SFNT_GLYPH_SELECTOR_CODEPOINT:
+            style = af_style_for_codepoint(selector_value)
+            nonbase = af_style_is_nonbase(style, selector_value)
+        else:
+            val meta = _af_glyph_meta(font, fmap, glyph_id as i64)
+            style = meta >> 1
+            nonbase = (meta & 1) != 0
+        val gid_i = glyph_id as i64
+        if not anchor_all and not lcd_ft26 and gid_i > 0 and gid_i < 65536 and size_px < 1024 and x_milli < 1048576 and style >= 0 and style < 8:
+            val nb_bit = if nonbase: 1 else: 0
+            lcd_cache_key = (gid_i << 34) | (size_px << 24) | (x_milli << 4) | (style << 1) | nb_bit
+            if val Some(cached_outline) = _sfnt_memo_lcd_outlines.get(lcd_cache_key):
+                return Some(cached_outline)
+        val face = _af_face(font, fmap, units_per_em, style)
         if face.len() > 0:
             # `x_milli` is the 26.6 size rounded to milli-px (the callers derive it
             # from sfnt_font_cache_key_size_26_6), so this recovers it exactly.
             val size64 = if x_frac: (x_milli * 64 + 500) / 1000 else: size_px * 64
-            val nonbase = if selector_kind == SFNT_GLYPH_SELECTOR_CODEPOINT: af_style_is_nonbase(style, selector_value) else: _af_glyph_nonbase(font, fid, glyph_id as i64)
-            draw_commands = _af_commands(parsed_outline.sgo_points, af_style_hint_points(style, parsed_outline.sgo_points, face, _af_scaled(face, fid, style, size64), not nonbase), scale)
-            hinted = true
-    if hinted:
-        val hinted_bounds = match _outline_bounds(draw_commands):
-            Some(value): value
-            None: return None
-        val bottom_px = _floor_glyf(hinted_bounds.top * scale + 0.0001)
-        val top_px = _ceil_glyf(hinted_bounds.bottom * scale - 0.0001)
-        height = if top_px > bottom_px: top_px - bottom_px else: 1
-        raster_top = 0.0 - (bottom_px + height) as f64
-        bearing_y = bottom_px
-    Some(SfntLcdOutline(
+            val pkey = (gid_i << 4) + style
+            var prep = match fmap.glyph_prep.get(pkey):
+                Some(hit): hit
+                None:
+                    val built = af_style_prepare_glyph(parsed_outline.sgo_points, face)
+                    if fmap.glyph_prep.len() >= 2048:
+                        fmap.glyph_prep = {}
+                    fmap.glyph_prep[pkey] = built
+                    built
+            var y_bounds: [f64] = [0.0, 0.0, 0.0]
+            draw_commands = _af_commands(parsed_outline.sgo_points, af_style_hint_prepared(style, prep, face, _af_scaled(face, fmap, style, size64), not nonbase), scale, y_bounds)
+            if y_bounds[0] == 0.0:
+                return None
+            val bottom_px = _floor_glyf(y_bounds[1] * scale + 0.0001)
+            val top_px = _ceil_glyf(y_bounds[2] * scale - 0.0001)
+            height = if top_px > bottom_px: top_px - bottom_px else: 1
+            raster_top = 0.0 - (bottom_px + height) as f64
+            bearing_y = bottom_px
+    val key_suffix = if anchor_all and lcd_ft26: "|a|u" else if anchor_all: "|a" else if lcd_ft26: "|u" else: ""
+    val built_outline = SfntLcdOutline(
         slo_commands: draw_commands, slo_scale: scale, slo_ft_scale: ft_scale,
         slo_left: bounds.left, slo_right: bounds.right,
         slo_height: height, slo_raster_top: raster_top, slo_bearing_y: bearing_y,
         slo_advance: _round_glyf_metric(horizontal[0] as f64 * scale * x_ratio), slo_area: area,
         slo_ft26: lcd_ft26,
-        slo_key: "{fid}|{glyph_id}|{size_px}|{x_milli}|{gray}" + (if anchor_all: "|a" else: "") + (if lcd_ft26: "|u" else: "")))
+        slo_key: "{fmap.fid}|{glyph_id}|{size_px}|{x_milli}|{gray}{key_suffix}")
+    if lcd_cache_key >= 0:
+        if _sfnt_memo_lcd_outlines.len() >= _SFNT_MEMO_LCD_LIMIT:
+            _sfnt_memo_lcd_outlines = {}
+        _sfnt_memo_lcd_outlines[lcd_cache_key] = built_outline
+    Some(built_outline)
 
 # --- Skia analytic AA LCD mask (SkScan_AAAPath) ---------------------------------
 # Chrome 159 renders an LCD glyph (SkScalerContext::GenerateImageFromPath) by

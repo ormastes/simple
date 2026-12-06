@@ -170,28 +170,31 @@ fn _contours(pts: [i64]) -> [i64]:
     val n = pts.len() / 3
     var first: i64 = 0
     var i: i64 = 0
+    var p: i64 = 2
     while i < n:
-        if (pts[i * 3 + 2] & 2) != 0:
+        if (pts[p] & 2) != 0:
             out.push(first)
             first = i + 1
         i = i + 1
+        p = p + 3
     out
 
 # FT_Outline_Get_Orientation: -1 for a fill-left (PostScript) outline, 1 else.
 # The major direction of the vertical axis: right for PostScript, left else.
-fn _major_dir(pts: [i64], contours: [i64]) -> i64:
-    val n = pts.len() / 3
+fn _major_dir_xy(fx: [i64], fy: [i64], contours: [i64]) -> i64:
+    val n = fx.len()
+    val nc = contours.len()
     var area: i64 = 0
     var c: i64 = 0
-    while c < contours.len():
+    while c < nc:
         val first = contours[c]
-        val last = if c + 1 < contours.len(): contours[c + 1] - 1 else: n - 1
-        var px = pts[last * 3]
-        var py = pts[last * 3 + 1]
+        val last = if c + 1 < nc: contours[c + 1] - 1 else: n - 1
+        var px = fx[last]
+        var py = fy[last]
         var i = first
         while i <= last:
-            val cx = pts[i * 3]
-            val cy = pts[i * 3 + 1]
+            val cx = fx[i]
+            val cy = fy[i]
             area = area + (cy - py) * (cx + px)
             px = cx
             py = cy
@@ -213,22 +216,23 @@ fn _reload(pts: [i64], contours: [i64], upem: i64, mut fx: [i64], mut fy: [i64],
     var pv: [i64] = [0; n]
     val near_limit = 20 * upem / 2048
     val near_limit2 = 2 * near_limit - 1
+    val nc = contours.len()
     var c: i64 = 0
-    while c < contours.len():
+    while c < nc:
         val start = contours[c]
-        val last = if c + 1 < contours.len(): contours[c + 1] - 1 else: n - 1
+        val last = if c + 1 < nc: contours[c + 1] - 1 else: n - 1
         var prev = last
         var i = start
+        var p = start * 3
         while i <= last:
-            fx[i] = pts[i * 3]
-            fy[i] = pts[i * 3 + 1]
-            pf[i] = if (pts[i * 3 + 2] & 1) != 0: 0 else: _F_CONTROL
-            pin[i] = _DIR_NONE
-            pout[i] = _DIR_NONE
+            fx[i] = pts[p]
+            fy[i] = pts[p + 1]
+            pf[i] = if (pts[p + 2] & 1) != 0: 0 else: _F_CONTROL
             pprev[i] = prev
             pnext[prev] = i
             prev = i
             i = i + 1
+            p = p + 3
         var first = start
         var point = first
         prev = pprev[first]
@@ -309,8 +313,9 @@ fn _reload(pts: [i64], contours: [i64], upem: i64, mut fx: [i64], mut fy: [i64],
 
 # FT_MulFix of every y: the scaled position `oy` and the position to hint `py`.
 fn _scale_points(fy: [i64], y_scale: i64, mut oy: [i64], mut py: [i64]):
+    val n = fy.len()
     var i: i64 = 0
-    while i < fy.len():
+    while i < n:
         val sy = fy[i] * y_scale
         val scaled_y = if sy >= 0: (sy + 32768) >> 16 else: 0 - ((32768 - sy) >> 16)
         oy[i] = scaled_y
@@ -321,19 +326,35 @@ fn _scale_points(fy: [i64], y_scale: i64, mut oy: [i64], mut py: [i64]):
 fn _new_segment(mut g: [i64], count: i64) -> i64:
     val b = count * _GS
     if g.len() < b + _GS:
-        var k: i64 = 0
-        while k < _GS:
-            g.push(0)
-            k = k + 1
-    var j: i64 = 0
-    while j < _GS:
-        g[b + j] = 0
-        j = j + 1
-    g[b + _G_SCORE] = 32000
-    g[b + _G_EDGE] = 0 - 1
-    g[b + _G_EDGE_NEXT] = 0 - 1
-    g[b + _G_LINK] = 0 - 1
-    g[b + _G_SERIF] = 0 - 1
+        g.push(0)
+        g.push(0)
+        g.push(0)
+        g.push(0)
+        g.push(0)
+        g.push(0)
+        g.push(0)
+        g.push(0 - 1)
+        g.push(0 - 1)
+        g.push(0 - 1)
+        g.push(0 - 1)
+        g.push(32000)
+        g.push(0)
+        g.push(0)
+    else:
+        g[b] = 0
+        g[b + 1] = 0
+        g[b + 2] = 0
+        g[b + 3] = 0
+        g[b + 4] = 0
+        g[b + 5] = 0
+        g[b + 6] = 0
+        g[b + _G_EDGE] = 0 - 1
+        g[b + _G_EDGE_NEXT] = 0 - 1
+        g[b + _G_LINK] = 0 - 1
+        g[b + _G_SERIF] = 0 - 1
+        g[b + _G_SCORE] = 32000
+        g[b + _G_FIRST] = 0
+        g[b + _G_LAST] = 0
     b
 
 fn _seg_close(mut g: [i64], sb: i64, st: [i64], flat_threshold: i64, keep_round: bool):
@@ -359,13 +380,30 @@ fn _compute_segments(fx: [i64], fy: [i64], pf: [i64], pin: [i64], pout: [i64], p
     # the major direction of the vertical axis is horizontal: right 1 / left -1
     var segment_dir: i64 = 1
     var count: i64 = 0
+    val nc = contours.len()
+    var st: [i64] = [0; 8]
+    var held: [i64] = [0; 8]
     var c: i64 = 0
-    while c < contours.len():
+    while c < nc:
         var point = contours[c]
         var last = pprev[point]
         var on_edge = false
-        var st: [i64] = [32000, 0 - 32000, 32000, 0 - 32000, 0, 0, 32000, 0 - 32000]
-        var held: [i64] = [32000, 0 - 32000, 32000, 0 - 32000, 0, 0, 32000, 0 - 32000]
+        st[0] = 32000
+        st[1] = 0 - 32000
+        st[2] = 32000
+        st[3] = 0 - 32000
+        st[4] = 0
+        st[5] = 0
+        st[6] = 32000
+        st[7] = 0 - 32000
+        held[0] = 32000
+        held[1] = 0 - 32000
+        held[2] = 32000
+        held[3] = 0 - 32000
+        held[4] = 0
+        held[5] = 0
+        held[6] = 32000
+        held[7] = 0 - 32000
         var prev_segment: i64 = 0 - 1
         var segment: i64 = 0 - 1
         if (pout[last] == 1 or pout[last] == 0 - 1) and (pout[point] == 1 or pout[point] == 0 - 1):
@@ -387,13 +425,14 @@ fn _compute_segments(fx: [i64], fy: [i64], pf: [i64], pin: [i64], pout: [i64], p
                 if u < st[0]: st[0] = u
                 if u > st[1]: st[1] = u
                 val v = fx[point]
+                val pfp = pf[point]
                 if v < st[2]:
                     st[2] = v
-                    st[4] = pf[point]
+                    st[4] = pfp
                 if v > st[3]:
                     st[3] = v
-                    st[5] = pf[point]
-                if (pf[point] & _F_CONTROL) == 0:
+                    st[5] = pfp
+                if (pfp & _F_CONTROL) == 0:
                     if v < st[6]: st[6] = v
                     if v > st[7]: st[7] = v
                 if pout[point] != segment_dir or point == last:
@@ -401,10 +440,14 @@ fn _compute_segments(fx: [i64], fy: [i64], pf: [i64], pin: [i64], pout: [i64], p
                         g[segment + _G_LAST] = point
                         _seg_close(g, segment, st, flat_threshold, true)
                         prev_segment = segment
-                        var k: i64 = 0
-                        while k < 8:
-                            held[k] = st[k]
-                            k = k + 1
+                        held[0] = st[0]
+                        held[1] = st[1]
+                        held[2] = st[2]
+                        held[3] = st[3]
+                        held[4] = st[4]
+                        held[5] = st[5]
+                        held[6] = st[6]
+                        held[7] = st[7]
                     else:
                         val prev_last = g[prev_segment + _G_LAST]
                         if pin[prev_last] == pin[point]:
@@ -436,10 +479,14 @@ fn _compute_segments(fx: [i64], fy: [i64], pf: [i64], pin: [i64], pout: [i64], p
                                 while k < _GS:
                                     g[prev_segment + k] = g[segment + k]
                                     k = k + 1
-                                k = 0
-                                while k < 8:
-                                    held[k] = st[k]
-                                    k = k + 1
+                                held[0] = st[0]
+                                held[1] = st[1]
+                                held[2] = st[2]
+                                held[3] = st[3]
+                                held[4] = st[4]
+                                held[5] = st[5]
+                                held[6] = st[6]
+                                held[7] = st[7]
                         count = count - 1
                     on_edge = false
                     segment = 0 - 1
@@ -511,46 +558,57 @@ fn _link_segments(mut g: [i64], count: i64, major_dir: i64, upem: i64, max_width
     var len_threshold = 8 * upem / 2048
     if len_threshold == 0: len_threshold = 1
     val len_score = 6000 * upem / 2048
+    val opp_dir = 0 - major_dir
     var a: i64 = 0
+    var ab: i64 = 0
     while a < count:
-        val ab = a * _GS
         if g[ab + _G_DIR] == major_dir:
+            val pos1 = g[ab + _G_POS]
+            val min1 = g[ab + _G_MIN]
+            val max1 = g[ab + _G_MAX]
+            var score1 = g[ab + _G_SCORE]
+            var link1 = g[ab + _G_LINK]
             var b: i64 = 0
+            var bb: i64 = 0
             while b < count:
-                val bb = b * _GS
-                val pos1 = g[ab + _G_POS]
-                val pos2 = g[bb + _G_POS]
-                if g[ab + _G_DIR] + g[bb + _G_DIR] == 0 and pos2 > pos1:
-                    var lo = g[ab + _G_MIN]
-                    var hi = g[ab + _G_MAX]
-                    if lo < g[bb + _G_MIN]: lo = g[bb + _G_MIN]
-                    if hi > g[bb + _G_MAX]: hi = g[bb + _G_MAX]
-                    val len = hi - lo
-                    if len >= len_threshold:
-                        val dist = pos2 - pos1
-                        var dist_demerit = dist
-                        if max_width != 0:
-                            val delta = (dist << 10) / max_width - 1024
-                            if delta > 10000: dist_demerit = 32000
-                            else if delta > 0: dist_demerit = delta * delta / 3000
-                            else: dist_demerit = 0
-                        val score = dist_demerit + len_score / len
-                        if score < g[ab + _G_SCORE]:
-                            g[ab + _G_SCORE] = score
-                            g[ab + _G_LINK] = b
-                        if score < g[bb + _G_SCORE]:
-                            g[bb + _G_SCORE] = score
-                            g[bb + _G_LINK] = a
+                if g[bb + _G_DIR] == opp_dir:
+                    val pos2 = g[bb + _G_POS]
+                    if pos2 > pos1:
+                        val bmin = g[bb + _G_MIN]
+                        val bmax = g[bb + _G_MAX]
+                        val lo = if min1 < bmin: bmin else: min1
+                        val hi = if max1 > bmax: bmax else: max1
+                        val len = hi - lo
+                        if len >= len_threshold:
+                            val dist = pos2 - pos1
+                            var dist_demerit = dist
+                            if max_width != 0:
+                                val delta = (dist << 10) / max_width - 1024
+                                if delta > 10000: dist_demerit = 32000
+                                else if delta > 0: dist_demerit = delta * delta / 3000
+                                else: dist_demerit = 0
+                            val score = dist_demerit + len_score / len
+                            if score < score1:
+                                score1 = score
+                                link1 = b
+                            if score < g[bb + _G_SCORE]:
+                                g[bb + _G_SCORE] = score
+                                g[bb + _G_LINK] = a
                 b = b + 1
+                bb = bb + _GS
+            g[ab + _G_SCORE] = score1
+            g[ab + _G_LINK] = link1
         a = a + 1
+        ab = ab + _GS
     a = 0
+    ab = 0
     while a < count:
-        val ab = a * _GS
         val other = g[ab + _G_LINK]
         if other >= 0 and g[other * _GS + _G_LINK] != a:
             g[ab + _G_LINK] = 0 - 1
             g[ab + _G_SERIF] = g[other * _GS + _G_LINK]
         a = a + 1
+        ab = ab + _GS
 
 # af_latin_hints_compute_edges, vertical dimension. Returns the edge count.
 fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i64, top_to_bottom: bool, mut e: [i64]) -> i64:
@@ -560,48 +618,63 @@ fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i6
     if edge_distance_threshold > 16: edge_distance_threshold = 16
     edge_distance_threshold = _div_fix(edge_distance_threshold, scale)
     var s: i64 = 0
+    var sb: i64 = 0
     while s < count:
-        val sb = s * _GS
-        if g[sb + _G_HEIGHT] >= 0 and g[sb + _G_DELTA] <= segment_width_threshold and g[sb + _G_DIR] != _DIR_NONE and not (g[sb + _G_SERIF] >= 0 and 2 * g[sb + _G_HEIGHT] < 0):
+        val sb_height = g[sb + _G_HEIGHT]
+        val sb_dir = g[sb + _G_DIR]
+        if sb_height >= 0 and g[sb + _G_DELTA] <= segment_width_threshold and sb_dir != _DIR_NONE and not (g[sb + _G_SERIF] >= 0 and 2 * sb_height < 0):
+            val fpos = g[sb + _G_POS]
             var found: i64 = 0 - 1
             var ee: i64 = 0
+            var eb_s: i64 = 0
             while ee < edges and found < 0:
-                if _abs(g[sb + _G_POS] - e[ee * _ES + _E_FPOS]) < edge_distance_threshold and e[ee * _ES + _E_DIR] == g[sb + _G_DIR]:
+                if _abs(fpos - e[eb_s + _E_FPOS]) < edge_distance_threshold and e[eb_s + _E_DIR] == sb_dir:
                     found = ee
                 ee = ee + 1
+                eb_s = eb_s + _ES
             if found < 0:
-                val fpos = g[sb + _G_POS]
-                var k: i64 = 0
-                while k < _ES:
-                    e.push(0)
-                    k = k + 1
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
+                e.push(0)
                 var at = edges
                 var shift = true
                 while at > 0 and shift:
-                    val before = e[(at - 1) * _ES + _E_FPOS]
+                    val prev_b = (at - 1) * _ES
+                    val before = e[prev_b + _E_FPOS]
                     val in_order = if top_to_bottom: before > fpos else: before < fpos
-                    if in_order or (before == fpos and g[sb + _G_DIR] == major_dir):
+                    if in_order or (before == fpos and sb_dir == major_dir):
                         shift = false
                     else:
-                        k = 0
+                        val cur_b = at * _ES
+                        var k: i64 = 0
                         while k < _ES:
-                            e[at * _ES + k] = e[(at - 1) * _ES + k]
+                            e[cur_b + k] = e[prev_b + k]
                             k = k + 1
                         at = at - 1
                 edges = edges + 1
                 val eb = at * _ES
-                k = 0
-                while k < _ES:
-                    e[eb + k] = 0
-                    k = k + 1
-                e[eb + _E_FIRST] = s
-                e[eb + _E_LAST] = s
-                e[eb + _E_DIR] = g[sb + _G_DIR]
+                val opos = _mul_fix(fpos, scale)
                 e[eb + _E_FPOS] = fpos
-                e[eb + _E_OPOS] = _mul_fix(fpos, scale)
-                e[eb + _E_POS] = e[eb + _E_OPOS]
+                e[eb + _E_OPOS] = opos
+                e[eb + _E_POS] = opos
+                e[eb + _E_FLAGS] = 0
+                e[eb + _E_DIR] = sb_dir
+                e[eb + _E_SCALE] = 0
+                e[eb + _E_BLUE] = 0
+                e[eb + _E_HAS_BLUE] = 0
                 e[eb + _E_LINK] = 0 - 1
                 e[eb + _E_SERIF] = 0 - 1
+                e[eb + _E_FIRST] = s
+                e[eb + _E_LAST] = s
                 g[sb + _G_EDGE_NEXT] = s
             else:
                 val fb = found * _ES
@@ -609,22 +682,27 @@ fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i6
                 g[e[fb + _E_LAST] * _GS + _G_EDGE_NEXT] = s
                 e[fb + _E_LAST] = s
         s = s + 1
+        sb = sb + _GS
     s = 0
+    sb = 0
     while s < count:
-        val sb = s * _GS
         if g[sb + _G_DIR] == _DIR_NONE:
+            val fpos = g[sb + _G_POS]
             var found: i64 = 0 - 1
             var ee: i64 = 0
+            var eb_s: i64 = 0
             while ee < edges and found < 0:
-                if _abs(g[sb + _G_POS] - e[ee * _ES + _E_FPOS]) < edge_distance_threshold:
+                if _abs(fpos - e[eb_s + _E_FPOS]) < edge_distance_threshold:
                     found = ee
                 ee = ee + 1
+                eb_s = eb_s + _ES
             if found >= 0:
                 val fb = found * _ES
                 g[sb + _G_EDGE_NEXT] = e[fb + _E_FIRST]
                 g[e[fb + _E_LAST] * _GS + _G_EDGE_NEXT] = s
                 e[fb + _E_LAST] = s
         s = s + 1
+        sb = sb + _GS
     var ed: i64 = 0
     while ed < edges:
         val first = e[ed * _ES + _E_FIRST]
@@ -683,40 +761,45 @@ fn _compute_edges(mut g: [i64], count: i64, major_dir: i64, scale: i64, stdw: i6
 fn _blue_edges(mut e: [i64], edges: i64, major_dir: i64, upem: i64, scaled: [i64]):
     val scale = scaled[1]
     val blues = scaled[_Z_BLUES]
+    var init_best_dist = _mul_fix(upem / 40, scale)
+    if init_best_dist > 32: init_best_dist = 32
+    val zb_end = _Z_BLUES + 1 + blues * _ZB
     var ed: i64 = 0
+    var eb: i64 = 0
     while ed < edges:
-        val eb = ed * _ES
-        var best_dist = _mul_fix(upem / 40, scale)
-        if best_dist > 32: best_dist = 32
+        var best_dist = init_best_dist
         var best_is_neutral = false
-        var bb: i64 = 0
-        while bb < blues:
-            val zb = _Z_BLUES + 1 + bb * _ZB
+        val fpos = e[eb + _E_FPOS]
+        val is_round = (e[eb + _E_FLAGS] & _EDGE_ROUND) != 0
+        val is_major = e[eb + _E_DIR] == major_dir
+        var zb = _Z_BLUES + 1
+        while zb < zb_end:
             val flags = scaled[zb + 4]
             if (flags & _BLUE_ACTIVE) != 0:
                 val is_top = (flags & _BLUE_TOP) != 0
                 val is_neutral = (flags & _BLUE_NEUTRAL) != 0
-                val is_major = e[eb + _E_DIR] == major_dir
                 if is_top != is_major or is_neutral:
-                    var dist = (_abs(e[eb + _E_FPOS] - scaled[zb]) * scale + 32768) >> 16
+                    val ref_org = scaled[zb]
+                    var dist = (_abs(fpos - ref_org) * scale + 32768) >> 16
                     if dist < best_dist:
                         best_dist = dist
                         e[eb + _E_BLUE] = scaled[zb + 2]
                         e[eb + _E_HAS_BLUE] = 1
                         best_is_neutral = is_neutral
-                    if (e[eb + _E_FLAGS] & _EDGE_ROUND) != 0 and dist != 0 and not is_neutral:
-                        val is_under_ref = e[eb + _E_FPOS] < scaled[zb]
+                    if is_round and dist != 0 and not is_neutral:
+                        val is_under_ref = fpos < ref_org
                         if is_top != is_under_ref:
-                            dist = (_abs(e[eb + _E_FPOS] - scaled[zb + 1]) * scale + 32768) >> 16
+                            dist = (_abs(fpos - scaled[zb + 1]) * scale + 32768) >> 16
                             if dist < best_dist:
                                 best_dist = dist
                                 e[eb + _E_BLUE] = scaled[zb + 3]
                                 e[eb + _E_HAS_BLUE] = 1
                                 best_is_neutral = false
-            bb = bb + 1
+            zb = zb + _ZB
         if e[eb + _E_HAS_BLUE] != 0 and best_is_neutral:
             e[eb + _E_FLAGS] = e[eb + _E_FLAGS] | _EDGE_NEUTRAL
         ed = ed + 1
+        eb = eb + _ES
 
 # Keep fitted edge monotonic with its already-fitted predecessor.
 fn _keep_order(mut e: [i64], ed: i64, top_to_bottom: bool):
@@ -890,42 +973,52 @@ fn _hint_edges(mut e: [i64], edges: i64, top_to_bottom: bool):
 # @allow(too_many_arguments)
 fn _align_edge_and_strong_points(fx: [i64], fy: [i64], oy: [i64], mut py: [i64], mut pf: [i64], pnext: [i64], g: [i64], count: i64, mut e: [i64], edges: i64):
     var s: i64 = 0
+    var sb: i64 = 0
     while s < count:
-        val sb = s * _GS
         val edge = g[sb + _G_EDGE]
         if edge >= 0:
+            val edge_pos = e[edge * _ES + _E_POS]
             val last = g[sb + _G_LAST]
             var point = g[sb + _G_FIRST]
             var again = true
             while again:
-                py[point] = e[edge * _ES + _E_POS]
+                py[point] = edge_pos
                 pf[point] = pf[point] | _F_TOUCH_Y
                 again = point != last
                 point = pnext[point]
         s = s + 1
+        sb = sb + _GS
     if edges == 0:
         return
     val n = fx.len()
     val top = (edges - 1) * _ES
+    val e0_fpos = e[_E_FPOS]
+    val e0_opos = e[_E_OPOS]
+    val e0_pos = e[_E_POS]
+    val etop_fpos = e[top + _E_FPOS]
+    val etop_opos = e[top + _E_OPOS]
+    val etop_pos = e[top + _E_POS]
     var i: i64 = 0
     while i < n:
         if (pf[i] & (_F_TOUCH_Y | _F_WEAK)) == 0:
             val fu = fy[i]
             val ou = oy[i]
             var u: i64 = 0
-            if e[_E_FPOS] - fu >= 0:
-                u = e[_E_POS] - (e[_E_OPOS] - ou)
-            else if fu - e[top + _E_FPOS] >= 0:
-                u = e[top + _E_POS] + (ou - e[top + _E_OPOS])
+            if e0_fpos - fu >= 0:
+                u = e0_pos - (e0_opos - ou)
+            else if fu - etop_fpos >= 0:
+                u = etop_pos + (ou - etop_opos)
             else:
                 var lo: i64 = 0
                 var hi = edges
                 var hit: i64 = 0 - 1
                 if hi <= 8:
                     var nn: i64 = 0
-                    while nn < hi and e[nn * _ES + _E_FPOS] < fu:
+                    var eb_nn: i64 = 0
+                    while nn < hi and e[eb_nn + _E_FPOS] < fu:
                         nn = nn + 1
-                    if e[nn * _ES + _E_FPOS] == fu: hit = nn
+                        eb_nn = eb_nn + _ES
+                    if e[eb_nn + _E_FPOS] == fu: hit = nn
                     lo = nn
                 else:
                     while lo < hi and hit < 0:
@@ -939,9 +1032,12 @@ fn _align_edge_and_strong_points(fx: [i64], fy: [i64], oy: [i64], mut py: [i64],
                 else:
                     val bb = (lo - 1) * _ES
                     val ab = lo * _ES
-                    if e[bb + _E_SCALE] == 0:
-                        e[bb + _E_SCALE] = _div_fix(e[ab + _E_POS] - e[bb + _E_POS], e[ab + _E_FPOS] - e[bb + _E_FPOS])
-                    u = e[bb + _E_POS] + _mul_fix(fu - e[bb + _E_FPOS], e[bb + _E_SCALE])
+                    var e_scale = e[bb + _E_SCALE]
+                    if e_scale == 0:
+                        e_scale = _div_fix(e[ab + _E_POS] - e[bb + _E_POS], e[ab + _E_FPOS] - e[bb + _E_FPOS])
+                        e[bb + _E_SCALE] = e_scale
+                    val p = (fu - e[bb + _E_FPOS]) * e_scale
+                    u = e[bb + _E_POS] + (if p >= 0: (p + 32768) >> 16 else: 0 - ((32768 - p) >> 16))
             py[i] = u
             pf[i] = pf[i] | _F_TOUCH_Y
         i = i + 1
@@ -962,17 +1058,26 @@ fn _iup_interp(oy: [i64], mut py: [i64], p1: i64, p2: i64, ref1_in: i64, ref2_in
     val u2 = py[ref2]
     val d1 = u1 - v1
     val d2 = u2 - v2
-    val flat = u1 == u2 or v1 == v2
-    val scale = if flat: 0 else: _div_fix(u2 - u1, v2 - v1)
     var i = p1
-    while i <= p2:
-        var u = oy[i]
-        if u <= v1: u = u + d1
-        else if u >= v2: u = u + d2
-        else if flat: u = u1
-        else: u = u1 + _mul_fix(u - v1, scale)
-        py[i] = u
-        i = i + 1
+    if u1 == u2 or v1 == v2:
+        while i <= p2:
+            var u = oy[i]
+            if u <= v1: u = u + d1
+            else if u >= v2: u = u + d2
+            else: u = u1
+            py[i] = u
+            i = i + 1
+    else:
+        val scale = _div_fix(u2 - u1, v2 - v1)
+        while i <= p2:
+            var u = oy[i]
+            if u <= v1: u = u + d1
+            else if u >= v2: u = u + d2
+            else:
+                val p = (u - v1) * scale
+                u = u1 + (if p >= 0: (p + 32768) >> 16 else: 0 - ((32768 - p) >> 16))
+            py[i] = u
+            i = i + 1
 
 # af_glyph_hints_align_weak_points: interpolate untouched points per contour.
 fn _align_weak_points(oy: [i64], mut py: [i64], pf: [i64], pprev: [i64], contours: [i64]):
@@ -1317,14 +1422,14 @@ pub fn af_style_face_metrics(style: i64, upem: i64, std_pts: [i64], blue_pts: [[
         var fx: [i64] = [0; n]
         var fy: [i64] = [0; n]
         var pf: [i64] = [0; n]
-        var pin: [i64] = [0; n]
-        var pout: [i64] = [0; n]
+        var pin: [i64] = [_DIR_NONE; n]
+        var pout: [i64] = [_DIR_NONE; n]
         var pnext: [i64] = [0; n]
         var pprev: [i64] = [0; n]
         _reload(std_pts, contours, upem, fx, fy, pf, pin, pout, pnext, pprev)
         var g: [i64] = []
         val count = _compute_segments(fx, fy, pf, pin, pout, pnext, pprev, contours, upem, g)
-        _link_segments(g, count, _major_dir(std_pts, contours), upem, 0)
+        _link_segments(g, count, _major_dir_xy(fx, fy, contours), upem, 0)
         var widths: [i64] = [0; 16]
         var s: i64 = 0
         while s < count:
@@ -1492,30 +1597,38 @@ pub fn af_latin_scaled_metrics(face: [i64], size64: i64) -> [i64]:
         bb = bb + 1
     z
 
-# af_latin_hints_apply, light mode for `style`: the hinted (x, y) of every
-# point in 26.6. `base`: not an `af_style_is_nonbase` glyph.
+# Precomputed size-invariant glyph data as `[[i64]]` (slot 0 = [n, upem,
+# major_dir, seg_count], slots 1..7 = contours, fx, fy, pf, pnext, pprev, g)
+# for reusing across multiple font sizes or device scales of the same glyph.
 # reason: flat integer arrays are the hinter's data model (see file header).
 # @allow(primitive_api)
-pub fn af_style_hint_points(style: i64, pts: [i64], face: [i64], scaled: [i64], base: bool) -> [i64]:
-    val upem = face[_M_UPEM]
-    val contours = _contours(pts)
+pub fn af_style_prepare_glyph(pts: [i64], face: [i64]) -> [[i64]]:
     val n = pts.len() / 3
+    val upem = face[_M_UPEM]
+    if n == 0:
+        return [[0, upem, 1, 0], [], [], [], [], [], [], []]
+    val contours = _contours(pts)
     var fx: [i64] = [0; n]
     var fy: [i64] = [0; n]
-    var oy: [i64] = [0; n]
-    var py: [i64] = [0; n]
     var pf: [i64] = [0; n]
-    var pin: [i64] = [0; n]
-    var pout: [i64] = [0; n]
+    var pin: [i64] = [_DIR_NONE; n]
+    var pout: [i64] = [_DIR_NONE; n]
     var pnext: [i64] = [0; n]
     var pprev: [i64] = [0; n]
     _reload(pts, contours, upem, fx, fy, pf, pin, pout, pnext, pprev)
-    _scale_points(fy, scaled[1], oy, py)
-    val major_dir = _major_dir(pts, contours)
+    val major_dir = _major_dir_xy(fx, fy, contours)
     var g: [i64] = []
     val count = _compute_segments(fx, fy, pf, pin, pout, pnext, pprev, contours, upem, g)
     val width_count = face[_M_WIDTHS]
     _link_segments(g, count, major_dir, upem, if width_count > 0: face[_M_WIDTHS + width_count] else: 0)
+    [[n, upem, major_dir, count], contours, fx, fy, pf, pnext, pprev, g]
+
+# reason: one array per point field is the interpreter-cheap layout (see file header).
+# @allow(too_many_arguments)
+fn _hint_stage2(style: i64, n: i64, upem: i64, major_dir: i64, contours: [i64], fx: [i64], fy: [i64], mut pf: [i64], pnext: [i64], pprev: [i64], mut g: [i64], count: i64, face: [i64], scaled: [i64], base: bool) -> [i64]:
+    var oy: [i64] = [0; n]
+    var py: [i64] = [0; n]
+    _scale_points(fy, scaled[1], oy, py)
     val top_to_bottom = af_style_top_to_bottom(style)
     var e: [i64] = []
     val edges = _compute_edges(g, count, major_dir, scaled[1], face[_M_STDW], top_to_bottom, e)
@@ -1524,13 +1637,69 @@ pub fn af_style_hint_points(style: i64, pts: [i64], face: [i64], scaled: [i64], 
     _hint_edges(e, edges, top_to_bottom)
     _align_edge_and_strong_points(fx, fy, oy, py, pf, pnext, g, count, e, edges)
     _align_weak_points(oy, py, pf, pprev, contours)
-    var out: [i64] = []
+    val x_scale = scaled[0]
+    var out: [i64] = [0; n * 2]
+    var i: i64 = 0
+    var o: i64 = 0
+    while i < n:
+        val sx = fx[i] * x_scale
+        out[o] = if sx >= 0: (sx + 32768) >> 16 else: 0 - ((32768 - sx) >> 16)
+        out[o + 1] = py[i]
+        i = i + 1
+        o = o + 2
+    out
+
+# af_latin_hints_apply from precomputed `prep` (reuses size-invariant
+# contours, reload, segments, and links across sizes).
+# reason: flat integer arrays are the hinter's data model (see file header).
+# @allow(primitive_api)
+pub fn af_style_hint_prepared(style: i64, prep: [[i64]], face: [i64], scaled: [i64], base: bool) -> [i64]:
+    val meta = prep[0]
+    val n = meta[0]
+    if n == 0:
+        return []
+    val upem = meta[1]
+    val major_dir = meta[2]
+    val seg_count = meta[3]
+    val src_pf = prep[4]
+    var pf: [i64] = [0; n]
     var i: i64 = 0
     while i < n:
-        out.push(_mul_fix(fx[i], scaled[0]))
-        out.push(py[i])
+        pf[i] = src_pf[i]
         i = i + 1
-    out
+    val glen = seg_count * _GS
+    val src_g = prep[7]
+    var g: [i64] = [0; glen]
+    i = 0
+    while i < glen:
+        g[i] = src_g[i]
+        i = i + 1
+    _hint_stage2(style, n, upem, major_dir, prep[1], prep[2], prep[3], pf, prep[5], prep[6], g, seg_count, face, scaled, base)
+
+# af_latin_hints_apply, light mode for `style`: the hinted (x, y) of every
+# point in 26.6. `base`: not an `af_style_is_nonbase` glyph.
+# reason: flat integer arrays are the hinter's data model (see file header).
+# @allow(primitive_api)
+pub fn af_style_hint_points(style: i64, pts: [i64], face: [i64], scaled: [i64], base: bool) -> [i64]:
+    val n = pts.len() / 3
+    if n == 0:
+        return []
+    val upem = face[_M_UPEM]
+    val contours = _contours(pts)
+    var fx: [i64] = [0; n]
+    var fy: [i64] = [0; n]
+    var pf: [i64] = [0; n]
+    var pin: [i64] = [_DIR_NONE; n]
+    var pout: [i64] = [_DIR_NONE; n]
+    var pnext: [i64] = [0; n]
+    var pprev: [i64] = [0; n]
+    _reload(pts, contours, upem, fx, fy, pf, pin, pout, pnext, pprev)
+    val major_dir = _major_dir_xy(fx, fy, contours)
+    var g: [i64] = []
+    val count = _compute_segments(fx, fy, pf, pin, pout, pnext, pprev, contours, upem, g)
+    val width_count = face[_M_WIDTHS]
+    _link_segments(g, count, major_dir, upem, if width_count > 0: face[_M_WIDTHS + width_count] else: 0)
+    _hint_stage2(style, n, upem, major_dir, contours, fx, fy, pf, pnext, pprev, g, count, face, scaled, base)
 
 # af_latin_hints_apply, light mode: the hinted (x, y) of every point in 26.6.
 # `base`: not an `af_latin_is_nonbase` glyph.
