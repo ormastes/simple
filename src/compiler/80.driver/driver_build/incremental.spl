@@ -6,6 +6,9 @@
 
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 use std.io_runtime.{file_read_nullable}
+@when(os="linux"):
+use std.nogc_sync_mut.io.held_file_digest_v1.{held_file_digest_v1, held_file_digest_supported_v1}
+@end
 use std.common.sdn.parser (parse)
 use std.common.sdn.value.{SdnValue}
 @when(feature = "cache_shadow"):
@@ -480,6 +483,12 @@ fn _native_build_bin_fp_cache_dir_v1() -> text:
         return xdg.replace("\\", "/") + "/simple/bin-fp-v1"
     "/tmp/simple-bin-fp-v1"
 
+fn _native_build_store_binary_row_v1(cache_dir: text, memo_path: text, seal_path: text, ref_ns: i64, row: text):
+    if dir_create_all(cache_dir):
+        val payload = "simple-bin-fp-memo-v1\n{ref_ns}\n{row}\n"
+        if file_atomic_write(memo_path, payload):
+            file_atomic_write(seal_path, sha256_text(payload))
+
 fn _native_build_cached_binary_sha256_v1(path: text) -> text:
     val norm = path.replace("\\", "/")
     if _compiler_exe_hash_path_memo == norm and native_build_canonical_sha256_v1(_compiler_exe_hash_memo):
@@ -514,18 +523,42 @@ fn _native_build_cached_binary_sha256_v1(path: text) -> text:
                                 if native_build_canonical_sha256_v1(cached):
                                     spl_fp_stat_buffer_free_v1(stat_buffer)
                                     return cached
+    @when(os="linux"):
+    if use_memo and held_file_digest_supported_v1():
+        val measured = held_file_digest_v1(norm, _running_image_hash_memo == "@@unset@@")
+        if measured.is_some():
+            val result = measured.unwrap()
+            if native_build_canonical_sha256_v1(result.digest):
+                val meta = result.metadata
+                if stat_buffer != 0 and spl_fp_stat_into_v1(norm, stat_buffer):
+                    val row = spl_fp_memo_row_v1(norm,
+                        meta.identity.filesystem_id as i64, meta.identity.object_id_low as i64,
+                        meta.identity.object_id_high as i64, meta.size as i64,
+                        meta.modified_time_ns as i64, meta.change_time_ns as i64, result.digest)
+                    val path_row = spl_fp_memo_row_v1(norm,
+                        spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
+                        spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
+                        spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5), result.digest)
+                    if path_row == row:
+                        _native_build_store_binary_row_v1(cache_dir, memo_path, seal_path, ref_ns, row)
+                if result.running_image: _running_image_hash_memo = result.digest
+                spl_fp_stat_buffer_free_v1(stat_buffer)
+                return result.digest
+        # A provider without a stable snapshot can supply a digest for this invocation.
+        # A persistent row also needs the measured file's identity.
+        spl_fp_stat_buffer_free_v1(stat_buffer)
+        stat_buffer = 0
+    @end
     if val digest = rt_file_hash_sha256(norm):
         if native_build_canonical_sha256_v1(digest):
             if stat_buffer != 0 and memo_path != "":
-                if dir_create_all(cache_dir) and spl_fp_stat_into_v1(norm, stat_buffer):
+                if spl_fp_stat_into_v1(norm, stat_buffer):
                     val row = spl_fp_memo_row_v1(norm,
                         spl_fp_stat_field_v1(stat_buffer, 0), spl_fp_stat_field_v1(stat_buffer, 1),
                         spl_fp_stat_field_v1(stat_buffer, 2), spl_fp_stat_field_v1(stat_buffer, 3),
                         spl_fp_stat_field_v1(stat_buffer, 4), spl_fp_stat_field_v1(stat_buffer, 5),
                         digest)
-                    val payload = "simple-bin-fp-memo-v1\n{ref_ns}\n{row}\n"
-                    if file_atomic_write(memo_path, payload):
-                        file_atomic_write(seal_path, sha256_text(payload))
+                    _native_build_store_binary_row_v1(cache_dir, memo_path, seal_path, ref_ns, row)
             if stat_buffer != 0:
                 spl_fp_stat_buffer_free_v1(stat_buffer)
             return digest
