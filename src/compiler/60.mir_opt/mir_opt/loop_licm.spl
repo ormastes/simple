@@ -11,7 +11,7 @@ use compiler.mir.mir_instruction_kinds.{MirInstKind}
 use compiler.mir.mir_instruction_support.{
     MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, MirTerminator
 }
-use compiler.mir.mir_types.{LocalKind, MirConstValue}
+use compiler.mir.mir_types.{LocalKind, MirConstValue, MirType, MirTypeKind}
 use compiler.mir_opt.loop_detect.{LoopDetector, LoopInfo}
 use compiler.mir_opt.perf_facts.{
     perf_fact_request_verification, perf_facts_build_requested,
@@ -115,18 +115,40 @@ fn _licm_inst_mutates_array_structure(inst: MirInst) -> bool:
         case _:
             false
 
+# LLVM boxes Opaque("str") text at evaluation, including inline operands.
+# The provider may allocate, fail, or return a scope-owned handle.
+fn _licm_boxes_literal(value: MirConstValue, ty: MirType) -> bool:
+    match value:
+        case MirConstValue.Str(_):
+            match ty.kind:
+                case MirTypeKind.Opaque(name): name == "str"
+                case _: false
+        case _: false
+
+fn _licm_operand_boxes_literal(operand: MirOperand) -> bool:
+    match operand.kind:
+        case MirOperandKind.Const(value, ty): _licm_boxes_literal(value, ty)
+        case _: false
+
 fn _licm_inst_may_trap(inst: MirInst) -> bool:
     match inst.kind:
-        case MirInstKind.Const(_, _, _): false
+        case MirInstKind.Const(_, value, ty): _licm_boxes_literal(value, ty)
         case MirInstKind.Copy(_, _): false
         case MirInstKind.Move(_, _): false
-        case MirInstKind.UnaryOp(_, _, _): false
-        case MirInstKind.Cast(_, _, _): false
-        case MirInstKind.Bitcast(_, _, _): false
-        case MirInstKind.GetElementPtr(_, _, _): false
+        case MirInstKind.UnaryOp(_, _, operand) | MirInstKind.Cast(_, operand, _) | MirInstKind.Bitcast(_, operand, _):
+            _licm_operand_boxes_literal(operand)
+        case MirInstKind.GetElementPtr(_, base, indices):
+            if _licm_operand_boxes_literal(base):
+                return true
+            for idx in indices:
+                if _licm_operand_boxes_literal(idx):
+                    return true
+            false
         case MirInstKind.DebugValue(_, _): false
         case MirInstKind.Nop: false
-        case MirInstKind.BinOp(_, op, _, right):
+        case MirInstKind.BinOp(_, op, left, right):
+            if _licm_operand_boxes_literal(left) or _licm_operand_boxes_literal(right):
+                return true
             if _licm_is_pure_binop(op):
                 return false
             if _licm_is_shift_binop(op):
@@ -159,6 +181,8 @@ fn _licm_is_pure_non_trapping_hoistable(
 ) -> i64:
     # Returns destination local id (>= 0) if this is a pure, non-trapping
     # instruction whose operands are all loop-invariant, else -1.
+    if _licm_inst_may_trap(inst):
+        return -1
     match inst.kind:
         case MirInstKind.Const(dest, _, _):
             dest.id
@@ -166,16 +190,7 @@ fn _licm_is_pure_non_trapping_hoistable(
             if (not loop_defs.has(src.id)) or hoisted_locals.has(src.id):
                 return dest.id
             -1
-        case MirInstKind.BinOp(dest, op, left, right):
-            var safe_op = _licm_is_pure_binop(op)
-            if not safe_op and _licm_is_shift_binop(op):
-                match right.kind:
-                    case MirOperandKind.Const(MirConstValue.Int(v), _):
-                        safe_op = v >= 0 and v < 64
-                    case _:
-                        safe_op = false
-            if not safe_op:
-                return -1
+        case MirInstKind.BinOp(dest, _, left, right):
             if (_licm_operand_is_invariant_copy_or_const(left, loop_defs, hoisted_locals) and
                 _licm_operand_is_invariant_copy_or_const(right, loop_defs, hoisted_locals)):
                 return dest.id
