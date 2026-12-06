@@ -362,4 +362,18 @@ Open pure-Simple work carried forward:
    item (seed-side tags/notes: the 3 thread symbols + 5 earlier
    half-migrations + the ~30 seed-std duals), or an owner item
    (`transient_note`, libc camp, `<=`/`>=`, census, CSS). The lane's next
-   step is a FRESH scoped inventory over a wider file set.
+   step is a FRESH scoped inventory over a wider file set. Global
+   re-measurement 2026-12-07 (lane p3-k1): the FULL-TREE source-only
+   inventory (`SFFI_SOURCE_ONLY=1`, no file list) COMPLETED on this Windows
+   host in ~17 min — the earlier >40-min intractability was the backing
+   census, which source-only skips. True gate numbers: `source_variants`
+   356/399 — THE VARIANT HALF OF THE RATCHET NOW PASSES (the 12-03
+   correction's 414/399 is stale); `migration` 3968/3546 per-declaration
+   debt (422 over; the gate counts DECLARATIONS, not symbols — 2354 symbols
+   sit in migration_required state). Global composition for future lanes:
+   1361 single-decl tagged contract-missing symbols (the note-only recipe;
+   top clusters `nogc_sync_mut/io` 588, `torch` 138, `nogc_sync_mut/sffi`
+   121, `nogc_async_mut/io` 62, `simple_core` 46, seed-std infra 40,
+   `engine2d` 38, `app/interpreter/ffi` 17) and 1614 untouched symbols
+   (tag+wrap recipe). Future lanes should run the full-tree source-only
+   inventory directly (~17 min) instead of scoped file lists.
