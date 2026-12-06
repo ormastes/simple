@@ -37,3 +37,19 @@ All runs executed 20 warmup ticks followed by 80 measured fixed ticks (`60 Hz` s
 1. **Flat SoA Scene Layout:** `Scene2D` and `Scene3D` store positions, half-extents, solid flags, and slot generations in flat parallel arrays without per-entity heap polymorphism, enabling `0` allocations during steady-state fixed ticks and O(slots) ray/overlap scans.
 2. **Primary 3D Hot Spot:** In interpreter mode, `collide_capsule_obb_3d` performs ternary refinement per solid platform box; adding broadphase AABB rejection prior to OBB local transform or running compiled AOT code is expected to drop 3D step times well below `1 ms`.
 3. **Qualification Caveat:** Measurements above were captured under the diagnostic Rust-seed interpreter (`bin/local/simple`), not an optimized pure-Simple release build. Native-compiled benchmarks remain a release qualification step once the pure-Simple toolchain binary is staged.
+
+---
+
+## 4. Starter Static Check, Clean-Host Export & Host Builder Qualification
+
+Measured on host `Linux aarch64` in the qualification worktree using `/home/yoon/dev/simple/bin/simple` (`SIMPLE_LIB=<worktree>/src/lib`) with wall-clock timing via Python `time.perf_counter`:
+
+| Check / Qualification Step | Command / Scope | Exit Code | Measured Wall Time | Observed Status |
+|---|---|---:|---:|---|
+| Starter static check (semantic) | `SIMPLE_LIB=src/lib bin/simple check examples/11_advanced/game2d/coin_garden/src/main.spl examples/11_advanced/game3d/sky_steps/src/main.spl` | `1` | `19.132 s` | Fails single-file HIR lowering (`missing module surface for std.game`, `std.game2d`, `std.game3d`) |
+| Starter static check (syntax-only) | `SIMPLE_LIB=src/lib bin/simple check --syntax-only examples/11_advanced/game2d/coin_garden/src/main.spl examples/11_advanced/game3d/sky_steps/src/main.spl` | `0` | `6.709 s` | `Syntax-only check passed (2 file(s)); semantic coverage was not requested` |
+| Coin Garden desktop export | `simple game export --target desktop --out <tmp_2d>` | `0` | `0.812 s` | Portable bundle emitted (`aot_compiled: false`, `cpu-renderer-2d`) |
+| Coin Garden clean-host launch | `(cd /tmp && env SIMPLE_GAME_HEADLESS=1 <tmp_2d>/run_game.sh)` | `0` | `1.002 s` | Clean-host headless execution passed from `/tmp` |
+| Sky Steps desktop export | `simple game export --target desktop --out <tmp_3d>` | `0` | `0.814 s` | Portable bundle emitted (`aot_compiled: false`, `forward-renderer-3d`) |
+| Sky Steps clean-host launch | `(cd /tmp && env SIMPLE_GAME_HEADLESS=1 <tmp_3d>/run_game.sh)` | `0` | `0.877 s` | Clean-host headless execution passed from `/tmp` |
+| Host AOT builder selection | `sh scripts/lib/simple-compiler-select.shs --builder-target aarch64-unknown-linux-gnu` | `1` | `0.005 s` | `error: no Simple compiler passed the capability probe`; `--aot` export fails closed with `GAME-EXPORT-004` (exit `2`) |
