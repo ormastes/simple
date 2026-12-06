@@ -262,24 +262,113 @@ fn _hot_foreign_root(st: _HotFill, e: HirExpr) -> text:
         case _:
             ""
 
-# A non-boundary function whose tail value or top-level `return` is foreign
-# returns a foreign value; an ffi adapter is the boundary and breaks the chain.
-fn _hot_returns_foreign(st: _HotFill, f: HirFunction) -> bool:
-    if f.body.has and _hot_foreign_root(st, f.body.value) == "extern_return":
-        return true
-    for stmt in f.body.stmts:
+# Value-position foreign test: casts are looked through (`raw() as i64` is
+# still the foreign value), and if/match/block values are foreign when any
+# branch value is.
+fn _hot_value_foreign(st: _HotFill, e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.Cast(inner, _):
+            _hot_value_foreign(st, inner)
+        case HirExprKind.If(_, then_, else_):
+            if _hot_block_value_foreign(st, then_):
+                return true
+            if val eb = else_:
+                return _hot_block_value_foreign(st, eb)
+            false
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms:
+                if _hot_block_value_foreign(st, arm.then_):
+                    return true
+            if val eb = else_:
+                return _hot_block_value_foreign(st, eb)
+            false
+        case HirExprKind.MatchCase(_, arms):
+            for arm in arms:
+                if _hot_block_value_foreign(st, arm.body):
+                    return true
+            false
+        case HirExprKind.Block(b):
+            _hot_block_value_foreign(st, b)
+        case HirExprKind.UnsafeBlock(b):
+            _hot_block_value_foreign(st, b)
+        case _:
+            _hot_foreign_root(st, e) == "extern_return"
+
+fn _hot_block_value_foreign(st: _HotFill, b: HirBlock) -> bool:
+    b.has and _hot_value_foreign(st, b.value)
+
+# True when a foreign `return` appears anywhere in `e`, including inside nested
+# if/match/loop/block bodies. Lambdas are not entered: their `return` belongs
+# to the lambda, not the enclosing function.
+fn _hot_returns_in_expr(st: _HotFill, e: HirExpr) -> bool:
+    match e.kind:
+        case HirExprKind.Return(v):
+            if val rv = v:
+                if _hot_value_foreign(st, rv):
+                    return true
+                return _hot_returns_in_expr(st, rv)
+            false
+        case HirExprKind.If(c, then_, else_):
+            if _hot_returns_in_expr(st, c) or _hot_returns_in_block(st, then_):
+                return true
+            if val eb = else_:
+                return _hot_returns_in_block(st, eb)
+            false
+        case HirExprKind.IfChain(arms, else_):
+            for arm in arms:
+                if _hot_returns_in_block(st, arm.then_):
+                    return true
+            if val eb = else_:
+                return _hot_returns_in_block(st, eb)
+            false
+        case HirExprKind.MatchCase(s, arms):
+            if _hot_returns_in_expr(st, s):
+                return true
+            for arm in arms:
+                if _hot_returns_in_block(st, arm.body):
+                    return true
+            false
+        case HirExprKind.Loop(body, _):
+            _hot_returns_in_block(st, body)
+        case HirExprKind.While(_, body, _):
+            _hot_returns_in_block(st, body)
+        case HirExprKind.For(_, _, body, _):
+            _hot_returns_in_block(st, body)
+        case HirExprKind.Block(b):
+            _hot_returns_in_block(st, b)
+        case HirExprKind.UnsafeBlock(b):
+            _hot_returns_in_block(st, b)
+        case HirExprKind.Cast(inner, _):
+            _hot_returns_in_expr(st, inner)
+        case _:
+            false
+
+fn _hot_returns_in_block(st: _HotFill, b: HirBlock) -> bool:
+    for stmt in b.stmts:
         match stmt.kind:
             case HirStmtKind.Expr(e):
-                match e.kind:
-                    case HirExprKind.Return(v):
-                        if val rv = v:
-                            if _hot_foreign_root(st, rv) == "extern_return":
-                                return true
-                    case _:
-                        ()
+                if _hot_returns_in_expr(st, e):
+                    return true
+            case HirStmtKind.Let(_, _, init):
+                if _hot_returns_in_expr(st, init):
+                    return true
+            case HirStmtKind.Block(inner):
+                if _hot_returns_in_block(st, inner):
+                    return true
             case _:
                 ()
+    if b.has:
+        return _hot_returns_in_expr(st, b.value)
     false
+
+# A non-boundary function returns a foreign value when its tail value or any
+# `return`, however deeply nested in if/match/loop bodies, is foreign (through
+# casts too); an ffi adapter is the boundary and breaks the chain. The caller's
+# fixpoint stays monotone and round-capped.
+fn _hot_returns_foreign(st: _HotFill, f: HirFunction) -> bool:
+    if _hot_block_value_foreign(st, f.body):
+        return true
+    _hot_returns_in_block(st, f.body)
 
 # Fill the origin side table for one lowered file (semantics phase).
 pub fn hir_origin_table_for_module(hir: HirModule) -> HirOriginTable:
