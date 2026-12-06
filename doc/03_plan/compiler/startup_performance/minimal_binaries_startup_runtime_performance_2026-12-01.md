@@ -2100,6 +2100,70 @@ executed output; complete warm-library build qualification additionally needs th
 actual runtime/link capsule and exact program output. No cache identity has been
 weakened, and this follow-up is not an implementation or speed claim.
 
+#### 19.4.2 Exact baseline-ISA rejected Stage 2 object/cache diagnostic (2026-12-06)
+
+The repaired baseline-ISA smoke `47595713519` retained the exact rejected Stage 2
+candidate from source `3be3083f5bd92d7294f273566c670a18811637d5`, SHA-256
+`d8bb13a0b0916711971208c3cea2474bbc2984f15163f8813e3e0060b227a985`.
+The receipt identifies `compiler_cli_build` status 124 and last observed full
+CLI MIR done 0 / total 4,252. It is explicitly diagnostic-only, not an admitted
+full CLI. The new candidate independently verified `--version` and `--help`
+(exit 0) and both bounded same-project object-only builds exited 0 without the
+prior AVX-512 `SIGILL`. No runtime capsule was retained or substituted; no final
+program execution or current product qualification is claimed.
+
+The controller prepared an unchanged greeting library (SHA-256
+`16cda57ea51aed5030bc9b5538557c9dc6f0205d078a9df63730494b67eba044`),
+changed only the app literal from prime to fresh, and required a distinct
+previously absent object path with exact private source/candidate identity.
+The resulting ELF relocatables were each 1,784 bytes, with distinct SHA-256
+`1a2c546f9d4dac5a96b29dadc57d032dae8904300d14fe0cadffbe8de2b90151`
+and `43c3c2c02ae86763b8c79c3f0c163e3f5f0fd3c35df73468f804c430e2e815a6`.
+Controller-observed traced direct process times were 24.968 s and 24.513 s.
+The internal native compile progress spans were 1,929–21,986 ms (20.057 s)
+and 2,009–22,244 ms (20.235 s), not separate end-to-end measurements; fresh
+per-module HIR profile reported main 2 ms and greeting 1 ms. This local
+single-observation diagnosis, with tracing enabled, is not a clean latency
+qualification or evidence of the full smoke's thousands-module MIR cost.
+
+Both attempts report frontend/HIR misses = 2 and native `reused 0 modules;
+rebuilt 2`. Fresh SCV path rebind reports two entries. The actual persisted
+`native-module-witness-shadow-v1.receipt` has matches 0/mismatches 2:
+`greeting reason=witness-mismatch detail=configuration`, and main `detail=multiple`.
+The greeting's MIR, dependency, resolution and cross-module layout witness fields
+are exactly unchanged; its configuration hash changes from
+`aa7604891737789696c30a004f6b750e2857720cc4c2892f69d7037a10109cc6`
+to `8d4654b372bc67896a002dbd79c5eb78a9c5c12e62d4eb077ccd67bdd5636cde`.
+The greeting cache output path is identical and its object SHA-256 remains
+`c54edd0d276af1a05bec0018efc50d74966546c393edea90ef59d72d4e975e08`,
+but the actual rebuild counter proves that byte equality is **not** a hit.
+The provider identity receipt is unchanged. Both attempts use the same actual
+cache scope `sf22b5dfb0074f1cb64652018ca2055b7`.
+
+The identical scope constrains the investigation. At the exact candidate
+source, `driver_native_build_cache_scope_for_compiler_id` explicitly excludes
+closure-specific storage identity (already in the per-module configuration),
+but folds actual compiler/symbol/environment/profile/target/CPU/backend/opt and
+provider identity into the directory key. Same scope and same flags are not
+complete config-preimage proof; the frozen storage-registry digest is now a
+separate subterm to inspect. Do not attribute this exact object-only mismatch
+to SCV revision fields alone, nor infer that the storage registry is necessarily
+the only changed term. The historical source-level contributor in §19.4.1 is
+conditional on the environment binding route and does not establish the actual
+subterm on this lane. Preserve all current identity terms until actual hashed
+subterm diagnostics and complete emitted-input proof identify a safe change.
+The next trace is diagnostic-only and emits bounded digest terms under existing
+explicit tracing, never raw configuration/environment values or new cache
+admission. Same-path equal object bytes do not authorize dropping a global
+storage ID or a semantic environment fact.
+
+Raw evidence: `C:/dev/wt-perf/baseline-stage2-object-cache-result-47595713519/`
+contains exact receipt, controller/source/fixture hashes, direct `.process.json`
+records, bounded traces/raw stdout/stderr, ELF objects/symbols and before/after
+cache manifest/metadata copies. No repeated same-source build is needed for
+these observations. The 500 ms goal remains unqualified; safe reuse requires
+actual current complete action/output proof, not a relabeled rejected candidate.
+
 ### 19.5 Recorded portable native build reference (2026-12-05)
 
 Historical Linux x86-64 WSL reference only, separate from the current
