@@ -1,0 +1,72 @@
+# Regression spec for Todo 943: no cross-module private `str_len` collision between
+# `compiler.frontend.core.types` and `std.nogc_sync_mut.lsp.lsp_code_action_handler`.
+# @cover src/compiler/10.frontend/core/types.spl 80%
+# @cover src/lib/nogc_sync_mut/lsp/lsp_code_action_handler.spl 80%
+"""
+## Purpose and audience
+Verifies that loading `compiler.frontend.core.types` alongside the LSP code-action
+handler (`std.nogc_sync_mut.lsp.lsp_code_action_handler`) does not shadow or block
+`std.common.string_core.str_len` visibility inside `lsp_code_action_output_error`.
+Audience: Compiler frontend and LSP maintainers verifying cross-module symbol resolution.
+## Operator workflow
+bin/simple test test/01_unit/app/lsp/code_action_strlen_collision_spec.spl
+## Compatibility and limitations
+Runs on both interpreter and compiled Simple runtimes without external fixtures.
+## Verification guidance and troubleshooting
+A visibility failure referencing `compiler/10.frontend/core/types.spl` indicates a
+duplicate private `str_len` definition collided with `std.common.string_core.str_len`.
+"""
+# @manual_section: primary
+
+use std.spec
+use std.spec.step
+use compiler.frontend.core.types.{TYPE_TEXT, type_tag_name}
+use std.common.string_core.{str_len}
+use std.nogc_sync_mut.lsp.lsp_code_action_handler.{lsp_code_action_output_error}
+
+fn repeat_power_of_two_text(seed: text, doublings: i64) -> text:
+    var acc = seed
+    var i = 0
+    while i < doublings:
+        acc = acc + acc
+        i = i + 1
+    acc
+
+describe "LSP code action str_len resolution alongside compiler.frontend.core.types":
+    it "evaluates short valid and malformed payloads without private str_len visibility collision":
+        # @req REQ-LSP-CODEACTION-STRLEN-001
+        # @capture(short_empty)
+        step("Verify short valid JSON action arrays pass lsp_code_action_output_error while core.types is imported")
+        val short_empty = lsp_code_action_output_error("[]")
+        expect(short_empty).to_equal("")
+        val short_titled = lsp_code_action_output_error("[{\"title\":\"Apply fix\"}]")
+        expect(short_titled).to_equal("")
+
+        # @capture(short_bad_json)
+        step("Verify malformed short payloads report explicit analyzer validation errors")
+        val short_bad_json = lsp_code_action_output_error("[malformed]")
+        expect(short_bad_json).to_contain("invalid action array")
+        val short_blank_title = lsp_code_action_output_error("[{\"title\":\"   \"}]")
+        expect(short_blank_title).to_contain("malformed action row")
+
+        # @capture(core_tag_name)
+        step("Confirm co-imported core.types and std.common.string_core.str_len remain functional")
+        val core_tag_name = type_tag_name(TYPE_TEXT)
+        expect(core_tag_name).to_equal("text")
+        expect(str_len("hello")).to_equal(5) # oracle: ASCII "hello" is 5 bytes
+
+    it "rejects payloads exceeding the 4 MiB result budget while admitting under-budget text to JSON validation":
+        # @req REQ-LSP-CODEACTION-STRLEN-002
+        # @capture(under_budget_err)
+        step("Verify an under-budget payload (1024 bytes) passes the str_len guard to JSON validation")
+        val under_budget = repeat_power_of_two_text("a", 10)
+        expect(str_len(under_budget)).to_equal(1024) # oracle: 2^10 = 1024 bytes under the 4 MiB ceiling
+        val under_budget_err = lsp_code_action_output_error(under_budget)
+        expect(under_budget_err).to_contain("invalid action array")
+
+        # @capture(oversize_err)
+        step("Verify 4 MiB + 1 byte payload (4194305 bytes) is rejected by the str_len budget guard")
+        val over_4mib = repeat_power_of_two_text("a", 22) + "b"
+        expect(str_len(over_4mib)).to_equal(4194305) # oracle: 2^22 + 1 = 4194305 bytes exceeds the 4194304 byte budget
+        val oversize_err = lsp_code_action_output_error(over_4mib)
+        expect(oversize_err).to_contain("exceeded the 4 MiB result budget")
