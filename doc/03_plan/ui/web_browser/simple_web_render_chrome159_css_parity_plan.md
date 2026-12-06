@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–15 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–16 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -103,6 +103,11 @@
 | `#14993` | Bump `ui_access_revision` on dirty `document.title`, prevent stale `host_document_cookie_value` resync overwriting ordered cookie writes, and reclaim `SimpleScript` owners via `publish_dom_snapshot` on `close()` (`browser_session_runtime_regression_spec` **7/7 PASS**, `hosted_browser_renderer_worker_revision_counters_spec` **1/1**, `animation_revision_hot_path_spec` **1/1**) |
 | `#14994` | Update `BrowserProfileStore` DDL/queries in `browser_profile_store.spl` for `PureDatabase` compatibility (`browser_profile_store_spec` `1/7 -> 3/7`, focused profile slice **2/2 PASS**, unblocked bookmark persistence in `hardening_spec`) |
 | `#14997` | Preserve active `SimpleScriptExecutor` callbacks/state across same-document `body_html`/`body_text` updates (`simple_script.spl` + `browser_session_loading.spl`) and sync `_set_simple_script_title` to JS runtime (`hosted_browser_renderer_worker_spec` **36/44 PASS** combined, `simple_web_browser_engine_production_hardening_spec` **8/24 PASS** combined) |
+| `#15002` | Sync Chrome 159 / 2D / Web Wave 14–15 plan status |
+| `#15032` | Accept `simple-renderer://document` initial bootstrap history, handle empty-history `begin_resume_site_swap`, and gate `authorize_renderer_navigation` cleanly in `hosted_browser_renderer_process.spl` (`hosted_browser_renderer_worker_spec` `"brokers a clicked form submission..."` **PASS**) |
+| `#15034` | Add `_worker_cull_composition_to_viewport` offscreen non-fixed DrawIR culling in `hosted_browser_renderer_worker.spl` (`"scrolls pixels and hit testing together..."` **PASS**, `"should anchor fixed CSS image backgrounds to the viewport"` **PASS**) |
+| `#15035` | Sweep 39 `test/03_system/app/browser/feature/*_spec.spl` specs and migrate 11 API-drifted specs (`BrowserRendererCapabilityMessage`, `DomNodeRoute`, `layout_target_key_for_route`) (`16 -> 18` full PASS cleanly; remaining failures & timeouts cataloged below) |
+| `#15038` | Align `simple_web_browser_engine_production_hardening_spec` (`styled.pixel_data`, `margin:0`, key-based bookmark prop lookup -> **12/24 PASS** combined) and `hosted_browser_renderer_worker_spec` (`margin:0`, checkbox hit point, `entry.raster_closed` teardown reset -> **40/44 PASS** combined; zero assertion weakening) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -125,7 +130,7 @@
 
 </details>
 
-## Remaining Backlog (Post-Wave 15)
+## Remaining Backlog (Post-Wave 16)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -141,8 +146,16 @@
 - **`test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`:** seed JIT lowering blocker (`cap_read_pixel` untyped receiver).
 - **`test/02_integration/rendering/processing_cuda_hal_live_spec.spl`:** CUDA hardware + missing `ProcessingCudaExecutor` buffer methods (`vulkan_damage_present`, `wm_nested_content_frame`, and `engine2d_x86_simd_execution` all graduated in Wave 13).
 
-### 4. SPipe System / Acceptance Verification Status (Verified Post-Wave 15 on `origin/release/1.0.0`)
-- **PASS (8 of 9 specs, 27/27 examples):** `cross_env_2d_web_gui_acceptance_spec` (`7/7`), `complete_simple_web_browser_spec` (`4/4`), `request_animation_frame_alignment_spec` (`3/3`), `gui_content_consumer_backend_spec` (`3/3`), `gui_content_retained_engine_spec` (`5/5`), `browser_webgpu_chrome_compute_evidence_spec` (`2/2`), `browser_webgpu_chrome_draw_evidence_spec` (`2/2`), `animation_revision_hot_path_spec` (`1/1`).
-- **Remaining in `simple_web_browser_engine_production_hardening_spec` (`8/24` passed, `16` failed) and `hosted_browser_renderer_worker_spec` (`36/44` passed, `8` failed):**
-  - `production_hardening_spec` (`8/24`): `4` intentional `_require_production_browser_evidence()` placeholders (`REQ-WEB-BROWSER-001..009`); `4` gated on `HOSTED_WM_ARTIFACT` + `HOSTED_WM_ARTIFACT_SHA256`; `2` blocked only by spec callsites passing empty `styled.pixels` (`[u8]`) instead of `styled.pixel_data` (`[u32]`) at lines 1213/1370/1373; `6` remaining layout/hit-test/`ui_access_snapshot` items (`check_restarted_bookmark_listing` `ui.nodes[8].props[2]`, two-URL CSS background layer lowering, dirty-stage hit-test index, 4096-span DrawIR batch, `<br>` line-height `17` vs `20`, wrapped `"tree-visible"` command).
-  - `hosted_browser_renderer_worker_spec` (`36/44`): `2` blocked by `HostedBrowserRendererProcess` (`hosted_browser_renderer_process.spl:484,2607-2609`) comparing `document_url: ""` against `"simple-renderer://document"`, plus `6` remaining scroll/cookie-broker/focus/UTF-8 seed/font-baseline items.
+### 4. SPipe System / Acceptance & Hosted Worker Verification (Verified Post-Wave 16 on `origin/release/1.0.0`)
+- **Top-level acceptance/evidence SPipe specs (PASS):** `cross_env_2d_web_gui_acceptance_spec` (`7/7`), `complete_simple_web_browser_spec` (`4/4`), `request_animation_frame_alignment_spec` (`3/3`), `gui_content_consumer_backend_spec` (`3/3`), `gui_content_retained_engine_spec` (`5/5`), `browser_webgpu_chrome_compute_evidence_spec` (`2/2`), `browser_webgpu_chrome_draw_evidence_spec` (`2/2`), `animation_revision_hot_path_spec` (`1/1`).
+- **`hosted_browser_renderer_worker_spec.spl` (`40/44 PASS`, `4` failed):**
+  - `restarts a themed generation before replaying saved navigation`: `browser_renderer_protocol.spl` `"invalid-command-metadata"` on theme-installed HTML `bootstrap_frame`.
+  - `publishes chained retained animation rows only after a full base is consumed`: `registry._accept_polled_result` returns `"frame"` on all 3 frames (`full` passes), while delta/chained still emit full frames (`base_content_revision = 0`, `damage_rects = []`) instead of packed local delta rows (`hosted_browser_renderer_registry.spl:572-626`, `compositor_engine2d.spl:1270-1287`).
+  - `uses initial centered and right-aligned paint baselines for click x`: `56 vs 53`, `109 vs 102` (`paint_text_control.spl:471-513` 5px cell width vs `paint_draw_ir.spl:2846-2858` Liberation Sans 13.33px advance).
+  - `fails closed on malformed UTF-8 address drafts through Backspace actions`: blocked under Rust seed `rt_bytes_to_text` returning `nil` on invalid UTF-8 (`src/compiler_rust/compiler/src/interpreter_extern/conversion.rs:190-196`).
+- **`simple_web_browser_engine_production_hardening_spec.spl` (`12/24 PASS`, `12` failed):**
+  - `4` intentional `_require_production_browser_evidence()` placeholders (`REQ-WEB-BROWSER-001..009`), `4` `HOSTED_WM_ARTIFACT`-gated, `1` registry site-swap teardown (`retired.renderer.state == "failed"`), `1` `retained_command_count` (`103` vs `286`), `1` `<br>` inline box height (`17` vs `20` in `layout_engine.spl:7625-7636`), `1` hyphenated wrap (`"tree-visible"` wrapped as `"tree-"` + `"visible"` in `width:24px`).
+- **Full `test/03_system/app/browser/feature/*_spec.spl` sweep (39 specs excl. `hardening_spec`, Wave 16 Lane 5):**
+  - **PASS (18 specs):** `agent_script_structural_effect` (`8/8`), `animation_revision_hot_path` (`1/1`), `browser_address_url_reference` (`1/1`), `browser_cdp_debug_contract_slice` (`1/1`), `browser_checkable_control_rendering` (`1/1`), `browser_cookie_name_token` (`1/1`), `browser_csp_css_animation_clock` (`1/1`), `browser_disabled_fieldset_sequential_focus` (`1/1`), `browser_hosted_hsts_transport_boundary` (`1/1`), `browser_https_303_head_redirect` (`1/1`), `browser_input_button_keyboard_activation` (`1/1`), `browser_negative_tabindex_pointer_focus` (`1/1`), `browser_stop_partial_focus` (`1/1`), `browser_webgpu_chrome_compute_evidence` (`2/2`), `browser_webgpu_chrome_draw_evidence` (`2/2`), `complete_simple_web_browser` (`4/4`), `request_animation_frame_alignment` (`3/3`), `wasm_validate_general` (`14/14`).
+  - **FAIL (19 specs — `src/` / seed / `HOSTED_WM_ARTIFACT` bugs):** `browser_home_pending_address`, `browser_address_selection_backspace` (seed `rt_bytes_to_text`), `browser_checkable_canceled_pointer_focus` / `browser_pointer_compatibility_suppression` / `browser_space_modifier_activation_order` (`browser_session_runtime.spl:5342` `if title.len() > 0` empty-title URL fallback), `browser_text_edit_cancellation`, `browser_css_animation_equal_replacement`, `browser_hosted_disabled_control_pointer`, `browser_input_event_payload`, `browser_associated_form_controls` (`.pixels` empty), `browser_chrome_pointer_cancellation` (`HOSTED_WM_ARTIFACT`), `browser_eval_error_side_effects` (`"Uncaught: "` prefix), `browser_fieldset_disabled_controls`, `browser_focus_editability_order`, `browser_invalid_form_method` (`dom_accessors.spl:1324`), `browser_live_default_action` (`1/2`), `browser_script_history_traversal` (`6/7`), `browser_session_ui_access_controls` (`3/5`), `ss_event_turn_index` (`4/5`).
+  - **TIMEOUT (2 specs at 900s):** `browser_dom_identity_generation_spec.spl`, `webgpu_js_wasm_simple_spec.spl`.
