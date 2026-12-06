@@ -1391,6 +1391,19 @@ pub(crate) fn evaluate_method_call(
             match method {
                 "len" | "length" | "byte_len" => return Ok(Value::Int(bytes.len() as i64)),
                 "is_empty" => return Ok(Value::Bool(bytes.is_empty())),
+                "byte_at" => {
+                    // Byte-transparent like the Str arm's `byte_at`
+                    // (interpreter_method/string.rs): the raw byte at a byte
+                    // index, 0 for a negative or out-of-range index. Through
+                    // the lossy fallback below this would answer with the
+                    // U+FFFD replacement's bytes instead of the fragment's
+                    // own, defeating the point of keeping the fragment raw.
+                    let raw_idx = eval_arg_int(args, 0, 0, env, functions, classes, enums, impl_methods)?;
+                    if raw_idx < 0 {
+                        return Ok(Value::Int(0));
+                    }
+                    return Ok(Value::Int(bytes.get(raw_idx as usize).map_or(0, |b| *b as i64)));
+                }
                 "bytes" | "to_bytes" => {
                     let out: Vec<Value> = bytes.iter().map(|b| Value::Int(*b as i64)).collect();
                     return Ok(Value::array(out));
