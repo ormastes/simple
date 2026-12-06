@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–11 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–12 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -82,6 +82,13 @@
 | `#14932` | Implement `BrowserClockSnapshot`, `update_clock_snapshot`, `new_with_strict_clock_snapshot`, `set_timeout_at`, `set_interval_at`, and `request_animation_frame_at` in `event_loop.spl`/`timer_api.spl` (`timer_api_clock_snapshot_spec` 5/5, `timer_api_spec` 14/14, `event_loop_spec` 12/12 PASS, standalone `tid=1 pending=1`) |
 | `#14933` | Audit compiler profile contract specs and document absent durable `SIMPLE_COMPILER_PHASE_PROFILE_FILE` launch/worker/driver/`log_module_surface_released` writes + `driver_source_parse_streaming.spl` split (`native_build_phase_profile_launch` + `stage4_phase2_parse_profile` retain `@tag:in-development`) |
 | `#14939` | Add GDEF `GlyphClassDef` + GSUB coverage lookup propagation (`Single`/`Multiple`/`Alternate`/`Ligature`/`Extension`/`ReverseChaining`) and Arabic/Latin cmap style ranges in `sfnt_glyf.spl`; graduate `devanagari_corpus` (`11/11`), `devanagari_glyph_hint` (`1/1`), `devanagari_mark_position` (`9/9`); improve `glyph_vertical_raster_phase` (`1/5 -> 2/5`); `15/15` SFNT specs (`64/64`) + `10/10` `devanagari_render` + 1x/4x Chrome catalog `8/8 PASS, worst=0.00` |
+| `#14942` | Move pure-Simple `ml_dsa`, `ml_dsa_ntt`, `ml_dsa_sample` into `src/lib/common/crypto/` with explicit `os.crypto.ml_dsa*` re-export shims and switch `purpose.spl` to `std.common.crypto.ml_dsa` (`purpose_crypto_facade_spec` `11/11`, `ml_dsa_65_spec` `22/22` PASS; unblocked `push-lib-common-no-os-import`) |
+| `#14943` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 11) |
+| `#14944` | Promote `engine2d_wm_frame_executor_spec` (`5/5` PASS; `wm_retained_damage_contract_spec` `2/2` + `wm_retained_damage_behavior_spec` `8/8` PASS) |
+| `#14945` | Modernize `vulkan_present_damage_gate_branch_coverage_spec` onto `VulkanFrameReceipt` + `vulkan_present_damage_gate.spl` and graduate (`14/14` PASS; all Vulkan/hosted contract specs PASS) |
+| `#14947` | Persist `SIMPLE_COMPILER_PHASE_PROFILE_FILE` durable receipts (`native-build:worker-launch`, `worker-enter`, `driver-enter`, `phase2:surface:release`) via facades across `native_build_main.spl`/`native_build_worker.spl`/`compile_targets.spl`/`driver_log_helpers.spl` and graduate both compiler-profile specs (`2/2` + `2/2` PASS; **0** `@tag:in-development` specs left anywhere in `test/01_unit/check/`) |
+| `#14950` | Implement `NavigatorGpuBridge` / `NavigatorGpuAdapter` / `navigator_gpu_*` WebGPU APIs in `navigator_api.spl` and graduate `navigator_api_spec` (`7/7` PASS; `13/13` `canvas_chrome/*` `76/76`, `27/28` `webgpu*` specs `436/436` PASS) |
+| `#14958` | Add `AF_STYLE_ARAB = 7` + `sfnt_hinted_gray_4x4_raster` (`>48px` slight-hinted grayscale in `sfnt_glyf.spl` + `font_renderer.spl`); graduate `glyph_vertical_raster_phase_chrome159_spec` (`5/5` PASS); improve `devanagari_render_k4_chrome159_spec` (`6/10 -> 8/10`); `15/15` SFNT specs (`61/61`) + `10/10` `devanagari_render` + 1x/4x Chrome catalog `8/8 PASS, worst=0.00` |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -104,7 +111,7 @@
 
 </details>
 
-## Wave 12 Backlog (Next Lanes)
+## Wave 13 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -112,10 +119,10 @@
   - `build-linux.shs` is currently blocked on `verify-skia-deps.shs` because `third_party/externals/swiftshader` and `unicodetools` were pruned for disk space, and `libskia.a` has `skia_use_fontconfig=false` / `skia_use_system_freetype2=false` (no text support). Extending `provider.cpp` for rounded rects/text/shadows/images requires restoring those external deps (or rebuilding `libskia.a` with freetype/fontconfig) and coordinating `provider.spl` + `vulkan_2d_qualification`.
   - `corpus-case02` fails deterministically at 4 corner pixels (`(47,40)`, `(214,161)`, `(290,40)`, `(290,320)`) due to Ganesh `QuadPerEdgeAA::Tessellator` miter interpolation (`min(cov_x, cov_y)` vs exact area `cov_x * cov_y`); `worker-engine2d-corpus-case02` passes on GB10 and owner policy keeps the strict oracle.
 
-### 2. Vulkan / Engine2D / GUI / WM Contract & Feature Gaps (**0** `@tag:in-development` Specs Remaining under `test/01_unit/check/`)
-- All 12 Vulkan Engine2D `@tag:in-development` contract specs and all 9 Engine2D / GUI / WM `@tag:in-development` contract specs under `test/01_unit/check/` have been aligned, implemented, and graduated through Waves 1–10.
-- Remaining compiler-profile `@tag:in-development` specs in `test/01_unit/check/`: `native_build_phase_profile_launch_contract_spec.spl` & `stage4_phase2_parse_profile_contract_spec.spl` (absent durable `SIMPLE_COMPILER_PHASE_PROFILE_FILE` writes per `#14933`).
+### 2. All Contract Specs Under `test/01_unit/check/` (**0** `@tag:in-development` Specs Remaining)
+- All Vulkan, Engine2D, GUI, WM, and compiler-profile contract specs under `test/01_unit/check/` are aligned, implemented, and graduated.
 
-### 3. Remaining Web Rendering / Text / Compositor `@tag:in-development` Specs
-- **`devanagari_render_k4_chrome159_spec.spl` (`6/10` PASS, 4 off by 1 dev row)** & **`glyph_vertical_raster_phase_chrome159_spec.spl` (`2/5` PASS, 3 FAIL):** needs `>48px` hinting/AAA path in `_selected_glyph_index_cached` (`font_renderer.spl`) + `AF_STYLE_ARAB` in `sfnt_af_latin.spl`.
-- **Browser / Compositor tagged specs outside `browser_engine/`:** `test/01_unit/browser/script/navigator_api_spec.spl`, `test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_http_transport_spec.spl`, `test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`, `test/01_unit/os/compositor/engine2d_wm_frame_executor_spec.spl`, `test/01_unit/os/compositor/vulkan_present_damage_gate_branch_coverage_spec.spl`.
+### 3. Remaining Web / UI / Compositor `@tag:in-development` Specs (Only 3 Unit Specs Remaining)
+- **`devanagari_render_k4_chrome159_spec.spl` (`8/10` PASS; `AC-3 नहीं`, `AC-6 र्कं`):** FreeType+HarfBuzz `cyrl`-before-`deva` style coverage leaves GSUB `abvs` `635` and `506+100` ligature `510` unhinted at `57.344` (`_af_propagate_gsub_meta` assigns `AF_STYLE_DEVA`).
+- **`test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_http_transport_spec.spl`:** missing `std.gc_async_mut.gpu.browser_engine.net.browser_http_transport`.
+- **`test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`:** seed JIT lowering blocker (`cap_read_pixel` untyped receiver).
