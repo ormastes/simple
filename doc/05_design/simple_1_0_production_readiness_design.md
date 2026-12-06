@@ -1,9 +1,11 @@
 # Design – Simple 1.0 Production Readiness (Language, Runtime, and Developer Tools)
 
 **Date:** 2026-12-06  
-**Status:** Proposed  
-**Branch / Top Commit:** `release/1.0.0` (`19d78d052c3`; audited memo baseline `561151a99bb5`)  
-**Decision Memo & Implementation Plan:** [simple_1_0_production_readiness_2026-12-06.md](../03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md)
+**Status:** Carbon-Reviewed & Active  
+**Branch / Top Commit:** `release/1.0.0` (`c3b4c62ded5`; audited memo baseline `561151a99bb5`)  
+**Decision Memo & Implementation Plan:** [simple_1_0_production_readiness_2026-12-06.md](../03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md)  
+**Carbon Review & Replan:** [simple_1_0_production_readiness_carbon_review_replan_2026-12-06.md](../03_plan/release/1.0.0/simple_1_0_production_readiness_carbon_review_replan_2026-12-06.md)  
+**Architecture:** [simple_1_0_production_readiness_architecture.md](../04_architecture/release/simple_1_0_production_readiness_architecture.md)
 
 ---
 
@@ -131,6 +133,37 @@ Design:
 2. Complete the remaining exported-stdlib migration before flipping `SIMPLE_EXTREME_PUBLIC_API` default to `deny` under `robust`.
 3. Verify both fresh compilation and cached SMF/native no-op admission against the same violating fixture so cached admission never silently bypasses an active `deny` rule.
 
+### 3.6 Caret Qualification View (`simple-caret-qualification-view/1`)
+
+- Owner: `src/app/release/caret_qualification_view_v1.spl`.
+- Projects `QualificationReceiptV2` records into `CaretQualificationRowV1` (`product_role`, `target_triple`, `scenario_id`, `outcome`, `failing_phase`, `suites_executed`, `expected_suites`, `passed_suites`, `failed_suites`, `skipped_suites`, `command`, `log_ref`).
+- Any runner-resolution failure (`outcome == "blocked"` or `"unexecuted"` or `producer_phase < 3`) forces `suites_executed: 0` and `failing_phase: "runner_resolution"`; `fallback_occurred: true` resolves to `failing_phase: "backend_admission"`; `skipped > 0` resolves to `failing_phase: "mandatory_skip"`.
+- Emits canonical SDN (`format_caret_qualification_view_sdn_v1`) and Markdown summary tables (`format_caret_qualification_summary_md_v1`).
+
+### 3.7 Target Admitted-Backend Selection Policy (`simple-target-backend-policy/1`)
+
+- Owner: `src/app/release/target_backend_policy_v1.spl`.
+- Resolves defaults strictly from each target triple's admitted capability list:
+  - `x86_64-pc-windows-msvc` admits `["llvm"]` (never defaults to `cranelift`).
+  - `x86_64-pc-windows-gnu`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` admit `["llvm", "cranelift"]` with `"llvm"` default.
+- Explicit requests for an un-admitted backend (e.g., `cranelift` on `x86_64-pc-windows-msvc`) or unknown target triple fail closed (`admitted: false`, `selected_backend: ""`) with explicit diagnostics and zero silent fallback.
+
+### 3.8 Redacted Service Diagnostic Bundle & Spy Parity (`simple-service-diag-bundle/1`, `simple-service-spy-compare/1`)
+
+- Owner: `src/lib/nogc_sync_mut/trace/service_diag_bundle_v1.spl`.
+- Redacts `Bearer`/`Basic` credentials, URL userinfo (`://<userinfo>@`), sensitive key-value pairs (`token`, `access_token`, `refresh_token`, `api_key`, `apikey`, `secret`, `client_secret`, `password`, `passwd`, `pwd`, `authorization`, `private_key`, `session_id`, `cookie`), and host home prefixes (`/home/<user>/`, `/Users/<user>/`, `C:\Users\<user>\`) while preserving `build_id`, `runtime_family`, repo-relative paths, spans, and actionable error codes.
+- `compare_spy_on_off_v1` requires matching `build_id`, `runtime_family`, `target_triple`, `requests_completed`, and `result_checksum` across `spy_enabled=false` and `spy_enabled=true` bundles, computing `rss_delta_kib` and `alloc_delta` and failing closed on any divergence.
+
+### 3.9 Previous-Version C-Callback Consumer Corpus ABI Contract (`simple-c-callback-consumer-check/1`)
+
+- Owner: `test/fixtures/release_1_0/c_callback_consumer/{callback_lib.h,callback_lib.c,callback_consumer_harness.c}`.
+- Pins `SIMPLE_CONSUMER_ABI_V1` to `7u` matching `release/version.sdn` (`compiler_abi: 7`).
+- Verifies C11 struct layout/alignment (`sizeof(SimpleConsumerRecordV1) == 24`), fail-closed rejection of incompatible ABI versions before allocation, callback user-context ownership forwarding, exact-once `drop_fn` disposal, and rejection of post-dispose invoke or double dispose.
+
+### 3.10 Carbon DOD Constraints
+
+- All new modules keep zero slim-core closure impact on `src/app/cli/main.spl` and `bootstrap_main.spl`, keep `scripts/build/build-carbon-libs.shs --check-versions` (`16` packs, `0` cycles) and `scripts/check/check-api-arch-guard.shs` green, and route env/process operations exclusively through stdlib/app facades.
+
 ---
 
 ## 4. Key Architectural Decisions
@@ -167,8 +200,8 @@ Deliveries follow the 5-stage gate sequence in §4 of the [implementation plan](
 
 | Gate | Required Acceptance Scenarios | Verification Artifacts / Owners |
 |---|---|---|
-| Gate 1 · Trustworthy test execution | **Full CLI handoff** (Stage 3 producer -> Phase 4 build/validation or blocked diagnostic; actual counts + both digests); replay cited Linux whole-test, Windows MSVC backend/log, and macOS serial closure failures. | `.github/workflows/whole-test-lanes.yml`, `.github/workflows/platform-wide-rc.yml`, Caret product->target->scenario->phase view |
-| Gate 2 · Hosted language surface | **Native semantic parity** (struct value/ref extraction in list/dict across engines with fallback off); **MIR type-lowering** 5 existing specs executed on release runner + 10,000-field reconciliation; **Incremental build correctness** (macro/AOP edit + interrupted worker retry = clean build); cached vs. fresh `extreme_public_api` admission parity. | `test/01_unit/compiler/50.mir/*_spec.spl`, `test/03_system/app/compiler/feature/dir_tldr_aspect_*_spec.spl`, `doc/08_tracking/api_surface/README.md` |
-| Gate 3 · Installable SDK & tools | **Clean desktop install** (release/debug install, Unicode edit, idempotent format, DAP breakpoint/locals/continue, MCP child cleanup); **REPL effect isolation** (append-once + read-only expr + invalid syntax); **Offline upgrade failure** (A active, B interrupted/expired -> A still launches); **Portable deployment** (no compiler checkout). | `src/app/cli/dispatch/table.spl`, `src/app/lsp/main.spl`, `src/app/dap/adapter/local.spl`, `src/app/repl/main.spl`, `src/app/install/main.spl`, `src/app/pkg/registry_offline.spl`, `src/app/pkg/registry_graph_replay.spl` |
-| Gate 4 · Service & platform claims | **Channel overload** (finite provider full -> unique payload retained -> drain 1 -> retry delivers once -> close); steady-state service soak (RSS, FDs, threads/fibers, graceful shutdown, Spy on/off); native receipts for Linux x86-64, Linux ARM64 (with admitted LLVM/toolchain), macOS ARM64, Windows GNU, Windows MSVC. | `src/lib/nogc_sync_mut/concurrent/typed_channel.spl`, `config/ci_platform_tiers.sdn`, `doc/09_report/carbon_96_cross_language_matrix_2026-12-06.md` |
-| Gate 5 · Promote & sustain 1.x | Signed support matrix linked to exact tested `artifact_digest`s; compatibility & patch policy; previous-version consumer corpus + C callback build/test; defective-patch rollback drill. | `release/version.sdn`, `release/support.sdn`, `src/app/release/product_inventory.spl`, generated versioned install pages |
+| Gate 1 · Trustworthy test execution | **Full CLI handoff** (`whole_test_cli_handoff_spec`), Windows failure-log staging, Caret `product -> target -> scenario -> failing_phase` view & Windows MSVC vs. MinGW admitted-backend policy (`caret_view_and_backend_policy_spec`). | `.github/workflows/whole-test-lanes.yml`, `.github/workflows/windows-build.yml`, `src/app/release/{caret_qualification_view_v1,target_backend_policy_v1}.spl`, `doc/06_spec/03_system/app/release/feature/{whole_test_cli_handoff_spec,caret_view_and_backend_policy_spec}.md` |
+| Gate 2 · Hosted language surface | **Native semantic parity** (`language_contract_parity_spec`, `cross_engine_parity_receipt_spec`); **MIR type-lowering** 5 existing specs + 10k-field reconciliation; **Incremental build correctness** (`incremental_macro_aop_clean_parity_spec`); cached vs. fresh `extreme_public_api` parity (`robustness_cached_admission_parity_spec`, `e4_cache_identity_api_guard_spec`, `extreme_public_api_e3_progress_spec`). | `src/app/test/language_contract_runner.spl`, `src/compiler/80.driver/cache/compile_options_hash.spl`, `doc/08_tracking/api_surface/extreme_public_api_flip_readiness_2026-12-06.md`, `doc/06_spec/03_system/compiler/*.md` |
+| Gate 3 · Installable SDK & tools | **Clean desktop install & live tools** (`developer_tools_contract_spec`, `lsp_fmt_mcp_session_e2e_spec`, `cli_registry_projection_parity_spec`); **REPL effect isolation** (`repl_effect_isolation_spec`); **Offline upgrade failure** (`release_promotion_and_offline_deploy_spec`, `offline_frozen_diamond_drill_spec`). | `src/app/cli/command_registry.spl`, `src/app/lsp/main.spl`, `src/app/dap/adapter/local.spl`, `src/app/repl/session.spl`, `src/app/pkg/{registry_offline,registry_graph_replay}.spl`, `doc/06_spec/03_system/app/{tools,repl,release}/feature/*.md` |
+| Gate 4 · Service & platform claims | **Channel overload & service soak** (`channel_overload_spec`, `service_bounded_soak_spec`); **Redacted service diagnostic bundle & Spy parity** (`service_diag_bundle_and_spy_parity_spec`); **Fail-closed serial & native C selfcheck** (`native_c_channel_serial_selfcheck_spec`). | `src/lib/nogc_sync_mut/concurrent/typed_channel.spl`, `src/lib/nogc_sync_mut/trace/service_diag_bundle_v1.spl`, `src/runtime/{runtime_native,runtime_core_io_exports}.c`, `doc/06_spec/03_system/{lib/concurrent,runtime}/*.md` |
+| Gate 5 · Promote & sustain 1.x | `QualificationReceiptV2` + 5-triple matrix gate CLI (`qualification_receipt_v2.spl`, `qualification_receipt_v2_io.spl`, `promote_matrix_v2_cli.spl`, `release_matrix_projection_spec`, `promote_matrix_cli_e2e_spec`); dependency/license inventory (`release/dependency_license_inventory_v1.sdn`); compatibility policy, two-package CLI & rollback drill (`two_package_cli_and_rollback_spec`); C-callback consumer corpus ABI check (`consumer_corpus_c_callback_abi_spec`). | `release/{version,support,dependency_license_inventory_v1}.sdn`, `doc/07_guide/release/simple_1_x_compatibility_policy.md`, `test/fixtures/release_1_0/{two_pkg_cli,c_callback_consumer}/`, `doc/06_spec/03_system/app/release/feature/*.md` |

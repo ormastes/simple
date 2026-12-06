@@ -1,0 +1,64 @@
+# Unit tests for target admitted-backend selection policy.
+
+use std.spec.{describe, context, it, expect}
+use app.release.target_backend_policy_v1.{
+    TARGET_BACKEND_POLICY_SCHEMA_V1,
+    admitted_backends_for_target_v1,
+    resolve_target_backend_v1,
+    format_target_backend_decision_sdn_v1
+}
+
+describe "target_backend_policy_v1":
+    context "Windows MSVC vs MinGW backend admission":
+        it "defaults Windows MSVC to llvm and rejects explicit cranelift fail-closed":
+            val msvc_list = admitted_backends_for_target_v1("x86_64-pc-windows-msvc")
+            expect(msvc_list.len()).to_equal(1)
+            expect(msvc_list[0]).to_equal("llvm")
+
+            val d_default = resolve_target_backend_v1("x86_64-pc-windows-msvc", "")
+            expect(d_default.admitted).to_equal(true)
+            expect(d_default.selected_backend).to_equal("llvm")
+            expect(d_default.reason).to_equal("default_from_admitted_capabilities")
+
+            val d_auto = resolve_target_backend_v1("x86_64-pc-windows-msvc", "auto")
+            expect(d_auto.admitted).to_equal(true)
+            expect(d_auto.selected_backend).to_equal("llvm")
+
+            val d_llvm = resolve_target_backend_v1("x86_64-pc-windows-msvc", "llvm")
+            expect(d_llvm.admitted).to_equal(true)
+            expect(d_llvm.selected_backend).to_equal("llvm")
+
+            val d_cl = resolve_target_backend_v1("x86_64-pc-windows-msvc", "cranelift")
+            expect(d_cl.admitted).to_equal(false)
+            expect(d_cl.selected_backend).to_equal("")
+            expect(d_cl.reason).to_contain("no silent fallback")
+
+        it "resolves Windows MinGW independently and admits both llvm and cranelift":
+            val gnu_default = resolve_target_backend_v1("x86_64-pc-windows-gnu", "")
+            expect(gnu_default.admitted).to_equal(true)
+            expect(gnu_default.selected_backend).to_equal("llvm")
+
+            val gnu_cl = resolve_target_backend_v1("x86_64-pc-windows-gnu", "cranelift")
+            expect(gnu_cl.admitted).to_equal(true)
+            expect(gnu_cl.selected_backend).to_equal("cranelift")
+            expect(gnu_cl.reason).to_equal("explicit_admitted")
+
+    context "POSIX stable triples and unknown targets":
+        it "admits llvm default on Linux/macOS triples and rejects unknown backends or targets":
+            for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]:
+                val ok = resolve_target_backend_v1(triple, "")
+                expect(ok.admitted).to_equal(true)
+                expect(ok.selected_backend).to_equal("llvm")
+
+                val bad_backend = resolve_target_backend_v1(triple, "bogus")
+                expect(bad_backend.admitted).to_equal(false)
+                expect(bad_backend.selected_backend).to_equal("")
+
+            val bad_target = resolve_target_backend_v1("mips64-unknown-none", "")
+            expect(bad_target.admitted).to_equal(false)
+            expect(bad_target.reason).to_contain("unsupported target triple")
+
+            val sdn = format_target_backend_decision_sdn_v1(resolve_target_backend_v1("x86_64-pc-windows-msvc", "cranelift"))
+            expect(sdn).to_contain(TARGET_BACKEND_POLICY_SCHEMA_V1)
+            expect(sdn).to_contain("admitted: false")
+            expect(sdn).to_contain("no silent fallback")

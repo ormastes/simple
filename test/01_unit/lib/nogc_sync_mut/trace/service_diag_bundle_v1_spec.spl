@@ -1,0 +1,172 @@
+# Unit tests for redacted service diagnostic bundles and Spy-on/off parity.
+
+use std.spec.{describe, context, it, expect}
+use std.nogc_sync_mut.trace.service_diag_bundle_v1.{
+    SERVICE_DIAG_BUNDLE_SCHEMA_V1,
+    SERVICE_SPY_COMPARE_SCHEMA_V1,
+    ServiceResourceSnapshotV1,
+    redact_service_diagnostic_text_v1,
+    build_service_diag_bundle_v1,
+    format_service_diag_bundle_sdn_v1,
+    compare_spy_on_off_v1,
+    format_spy_comparison_sdn_v1
+}
+
+fn _sample_resources(rss_kib: i64, live_allocs: i64) -> ServiceResourceSnapshotV1:
+    ServiceResourceSnapshotV1(
+        rss_kib: rss_kib,
+        open_fds: 12,
+        live_allocations: live_allocs,
+        active_threads: 4,
+        active_fibers: 8,
+        worker_exits: 0,
+        queue_depth: 0,
+        queue_capacity: 8
+    )
+
+describe "service_diag_bundle_v1":
+    context "diagnostic secret and home-path redaction":
+        it "redacts auth schemes, sensitive kv pairs, URL userinfo, and user home directories while preserving actionable context":
+            val raw_auth = "header Bearer tok-bearer-991 and Basic dXNlcjpwYXNz at src/app/main.spl:42 [E-SVC-TIMEOUT]"
+            val red_auth = redact_service_diagnostic_text_v1(raw_auth)
+            expect(red_auth.contains("tok-bearer-991")).to_equal(false)
+            expect(red_auth.contains("dXNlcjpwYXNz")).to_equal(false)
+            expect(red_auth).to_contain("Bearer [REDACTED]")
+            expect(red_auth).to_contain("Basic [REDACTED]")
+            expect(red_auth).to_contain("src/app/main.spl:42")
+            expect(red_auth).to_contain("[E-SVC-TIMEOUT]")
+
+            val raw_kv = "token=abc12345 api_key: sk-live-98765 password=\"hunt3r2\" E-SVC-TIMEOUT"
+            val red_kv = redact_service_diagnostic_text_v1(raw_kv)
+            expect(red_kv.contains("abc12345")).to_equal(false)
+            expect(red_kv.contains("sk-live-98765")).to_equal(false)
+            expect(red_kv.contains("hunt3r2")).to_equal(false)
+            expect(red_kv).to_contain("token=[REDACTED]")
+            expect(red_kv).to_contain("api_key: [REDACTED]")
+            expect(red_kv).to_contain("password=[REDACTED]")
+            expect(red_kv).to_contain("E-SVC-TIMEOUT")
+
+            val raw_url = "https://alice:s3cr3t@api.example.com/v1?access_token=xyz&ok=1"
+            val red_url = redact_service_diagnostic_text_v1(raw_url)
+            expect(red_url.contains("alice:s3cr3t")).to_equal(false)
+            expect(red_url.contains("xyz")).to_equal(false)
+            expect(red_url).to_contain("https://[REDACTED]@api.example.com/v1?access_token=[REDACTED]&ok=1")
+
+            val red_linux = redact_service_diagnostic_text_v1("/home/yoon/dev/simple/src/app/main.spl:42")
+            expect(red_linux.contains("/home/yoon/")).to_equal(false)
+            expect(red_linux).to_contain("<home>/")
+            expect(red_linux).to_contain("src/app/main.spl:42")
+
+            val red_mac = redact_service_diagnostic_text_v1("/Users/dev/work/app.spl")
+            expect(red_mac.contains("/Users/dev/")).to_equal(false)
+            expect(red_mac).to_contain("<home>/work/app.spl")
+
+            val red_win = redact_service_diagnostic_text_v1("C:\\Users\\alice\\proj\\main.spl")
+            expect(red_win.contains("\\Users\\alice\\")).to_equal(false)
+            expect(red_win).to_contain("<home>\\proj\\main.spl")
+
+    context "SDN bundle formatting":
+        it "formats simple-service-diag-bundle/1 with zero leaked secrets":
+            val bundle = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-001",
+                "nogc_sync_mut",
+                "x86_64-unknown-linux-gnu",
+                false,
+                "degraded token=raw-secret-01",
+                120,
+                98765,
+                _sample_resources(4200, 16),
+                ["at /home/yoon/dev/simple/src/app/main.spl:42 [E-SVC-TIMEOUT]"],
+                ["upstream https://bob:pw99@svc.internal/api?api_key=k999&mode=ro"]
+            )
+            val sdn = format_service_diag_bundle_sdn_v1(bundle)
+            expect(sdn).to_contain(SERVICE_DIAG_BUNDLE_SCHEMA_V1)
+            expect(sdn).to_contain("build_id: \"build-1.0.0-rc1-001\"")
+            expect(sdn).to_contain("runtime_family: \"nogc_sync_mut\"")
+            expect(sdn).to_contain("rss_kib: 4200")
+            expect(sdn).to_contain("src/app/main.spl:42 [E-SVC-TIMEOUT]")
+            expect(sdn).to_contain("mode=ro")
+            expect(sdn.contains("raw-secret-01")).to_equal(false)
+            expect(sdn.contains("bob:pw99")).to_equal(false)
+            expect(sdn.contains("k999")).to_equal(false)
+            expect(sdn.contains("/home/yoon/")).to_equal(false)
+
+    context "matched Spy-off vs Spy-on comparison":
+        it "passes on matched bundles with exact deltas and fails closed on mismatches":
+            val spy_off = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-001",
+                "nogc_sync_mut",
+                "x86_64-unknown-linux-gnu",
+                false,
+                "ok",
+                500,
+                499500,
+                _sample_resources(4000, 10),
+                [],
+                []
+            )
+            val spy_on = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-001",
+                "nogc_sync_mut",
+                "x86_64-unknown-linux-gnu",
+                true,
+                "ok",
+                500,
+                499500,
+                _sample_resources(4320, 28),
+                [],
+                []
+            )
+            val cmp = compare_spy_on_off_v1(spy_off, spy_on)
+            expect(cmp.matched).to_equal(true)
+            expect(cmp.rss_delta_kib).to_equal(320)
+            expect(cmp.alloc_delta).to_equal(18)
+            expect(cmp.mismatch_reason).to_equal("")
+            val cmp_sdn = format_spy_comparison_sdn_v1(cmp)
+            expect(cmp_sdn).to_contain(SERVICE_SPY_COMPARE_SCHEMA_V1)
+            expect(cmp_sdn).to_contain("matched: true")
+
+            val wrong_build = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-OTHER",
+                "nogc_sync_mut",
+                "x86_64-unknown-linux-gnu",
+                true,
+                "ok",
+                500,
+                499500,
+                _sample_resources(4320, 28),
+                [],
+                []
+            )
+            expect(compare_spy_on_off_v1(spy_off, wrong_build).matched).to_equal(false)
+
+            val wrong_family = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-001",
+                "gc_async_mut",
+                "x86_64-unknown-linux-gnu",
+                true,
+                "ok",
+                500,
+                499500,
+                _sample_resources(4320, 28),
+                [],
+                []
+            )
+            expect(compare_spy_on_off_v1(spy_off, wrong_family).matched).to_equal(false)
+
+            val wrong_checksum = build_service_diag_bundle_v1(
+                "build-1.0.0-rc1-001",
+                "nogc_sync_mut",
+                "x86_64-unknown-linux-gnu",
+                true,
+                "ok",
+                500,
+                111111,
+                _sample_resources(4320, 28),
+                [],
+                []
+            )
+            expect(compare_spy_on_off_v1(spy_off, wrong_checksum).matched).to_equal(false)
+
+            # Inverted flags fail closed
+            expect(compare_spy_on_off_v1(spy_on, spy_off).matched).to_equal(false)

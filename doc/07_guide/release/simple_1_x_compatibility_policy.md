@@ -87,7 +87,7 @@ Compatibility does **not** guarantee preservation of behavior in the following c
   - `simple check` reports edition-scheduled diagnostics with rule IDs (e.g., `SPL-UNIT-001`) and replacements.
   - `simple fix` and `simple migrate` provide automated source migrations where mechanical rewrites exist.
   - `sh scripts/check/check-api-arch-guard.shs` verifies public symbol stability prior to merge and release.
-- **Previous-version consumer corpus:** Before promoting any `1.y` SDK candidate, release qualification builds and tests a frozen previous-version consumer corpus—including multi-package hosted CLI applications and a library exercising C callbacks over SFFI—against the new SDK candidate.
+- **Previous-version consumer corpus:** Before promoting any `1.y` SDK candidate, release qualification builds and tests a frozen previous-version consumer corpus—including multi-package hosted CLI applications (`test/fixtures/release_1_0/two_pkg_cli/`) and a library exercising C callbacks over SFFI (`test/fixtures/release_1_0/c_callback_consumer/`)—against the new SDK candidate.
 
 ---
 

@@ -72,4 +72,4 @@ Commands are projected from the canonical CLI registry (`src/app/cli/dispatch/ta
 - **LSP:** `simple lsp` (stdio JSON-RPC 2.0; see [lsp_revision_bound_code_actions.md](../tooling/lsp_revision_bound_code_actions.md))
 - **DAP:** `simple dap` (local interpreter adapter supports breakpoints, stepping, reset/reload; unsupported reverse-step/watchpoint/address-breakpoint capabilities are explicitly disabled)
 - **REPL:** `simple repl` (persistent effect-isolated session; `:reset` or `:clear` resets bindings)
-- **MCP:** `simple mcp` / `@simple-lang/mcp-server` (see [ai_cli_registration.md](../tooling/ai_cli_registration.md))
+- **MCP:** `simple mcp` / `@simple-lang/mcp-server` (see [ai_cli_registration.md](../app/llm/ai_cli_registration.md))
