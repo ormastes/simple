@@ -154,14 +154,18 @@ mod tests {
         let _lock = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _reset = ResetCapture;
         assert_eq!(capture_begin(&[s("x86_64-v3")]).unwrap(), Value::Int(1));
-        let sz = [s("a.spl:1"), s("x86_64-v3"), Value::Int(5)];
+        let sz = [s("ast://a.spl:1"), s("x86_64-v3"), Value::Int(5)];
         assert_eq!(capture_note_size(&sz).unwrap(), Value::Int(1));
-        let lk = [s("a.spl:2"), s("x86_64-v3"), Value::Int(1)];
+        let lk = [s("ast://a.spl:2"), s("x86_64-v3"), Value::Int(1)];
         assert_eq!(capture_note_lookup(&lk).unwrap(), Value::Int(1));
-        let lp = [s("a.spl:3"), s("x86_64-v3"), Value::Int(4)];
+        let lp = [s("ast://a.spl:1"), s("x86_64-v3"), Value::Int(4)];
         assert_eq!(capture_note_loop(&lp).unwrap(), Value::Int(1));
         match capture_finish(&[]).unwrap() {
-            Value::Str(text) => assert!(text.contains("a.spl:1"), "missing site in {text}"),
+            Value::Str(text) => {
+                assert!(text.contains("ast://a.spl:1"), "missing site in {text}");
+                assert!(text.contains("ast://a.spl:2"), "missing site in {text}");
+                assert!(text.contains("name=loop_trip_count;value=4"), "missing loop metric in {text}");
+            }
             other => panic!("finish must return text, got {other:?}"),
         }
     }
