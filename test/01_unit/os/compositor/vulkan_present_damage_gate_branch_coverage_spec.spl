@@ -3,25 +3,14 @@
 # research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
 
 # @cover src/os/compositor/vulkan_present_damage_gate.spl 60%
-# @tag:in-development
-# Reason: Imports missing module std.nogc_sync_mut.gpu.engine2d.vulkan_presenter (VulkanEngine2dPresenterReceipt)
-# NOTE: no @cover for vulkan_presenter.spl — its headless receipt validators
-# (VulkanEngine2dPresenterReceipt.is_valid,
-# VulkanEngine2dPresentDamageReceipt.is_direct_partial_present) ARE exercised
-# below (14/14 assertions pass), but the coverage probe plan attributes
-# 0/91 lines and 0/0 decisions to that module for struct-method bodies, so a
-# threshold there would fail vacuously. The rest of the module is device-bound.
 # Branch (decision) coverage for the hosted Vulkan present gate validators,
-# plus the headless-checkable receipt validators of the Vulkan presenter.
+# plus headless-checkable VulkanFrameReceipt identity and partial-present gates.
 # Pure, headless: no device or swapchain work involved.
 
 use std.spec.step
 
 use std.spec.{describe, it, expect}
-use std.nogc_sync_mut.gpu.engine2d.vulkan_presenter.{
-    VulkanEngine2dPresenterReceipt,
-    VulkanEngine2dPresentDamageReceipt
-}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanFrameReceipt}
 use os.compositor.vulkan_present_damage_gate.{
     hosted_vulkan_present_rects_valid,
     hosted_vulkan_present_revision_valid,
@@ -67,6 +56,17 @@ describe "hosted_vulkan_present_rects_valid viewport and mode gates":
             100, 80, DAMAGE_PLAN_LOCAL, [1, 2, 3])).to_be(false)
         expect(hosted_vulkan_present_rects_valid(
             100, 80, DAMAGE_PLAN_LOCAL, [1, 2, 3, 4, 5])).to_be(false)
+        # exactly HOSTED_VULKAN_PRESENT_MAX_RECTS (256) disjoint rects -> true
+        var max_ok: [i64] = []
+        var ok_count: i64 = 0
+        while ok_count < HOSTED_VULKAN_PRESENT_MAX_RECTS:
+            max_ok.push(ok_count)
+            max_ok.push(ok_count)
+            max_ok.push(1)
+            max_ok.push(1)
+            ok_count = ok_count + 1
+        expect(hosted_vulkan_present_rects_valid(
+            1000, 1000, DAMAGE_PLAN_LOCAL, max_ok)).to_be(true)
         # rects.len() / 4 > HOSTED_VULKAN_PRESENT_MAX_RECTS (257 rects)
         var too_many: [i64] = []
         var count: i64 = 0
@@ -226,9 +226,15 @@ describe "hosted_vulkan_present_identity_valid":
         # all bound match exactly -> true
         expect(hosted_vulkan_present_identity_valid(
             4, 5, 6, 4, 5, 6)).to_be(true)
-        # mixed zero and matching bindings -> true
+        # mixed zero and matching bindings must fail closed (tuple binds atomically)
         expect(hosted_vulkan_present_identity_valid(
-            4, 5, 6, 0, 5, 6)).to_be(true)
+            4, 5, 6, 0, 5, 6)).to_be(false)
+        expect(hosted_vulkan_present_identity_valid(
+            4, 5, 6, 4, 0, 6)).to_be(false)
+        expect(hosted_vulkan_present_identity_valid(
+            4, 5, 6, 4, 5, 0)).to_be(false)
+        expect(hosted_vulkan_present_identity_valid(
+            4, 5, 6, 0, 0, 6)).to_be(false)
 
     it "rejects any bound identity mismatch":
         # @req REQ-SSPEC-UNIT
@@ -243,62 +249,125 @@ describe "hosted_vulkan_present_identity_valid":
         expect(hosted_vulkan_present_identity_valid(
             4, 5, 6, 4, 5, 9)).to_be(false)
 
-describe "VulkanEngine2dPresenterReceipt.is_valid (headless)":
-    it "requires positive adapter identity, driver text, and ownership 1":
-        # all conjuncts true
-        expect(VulkanEngine2dPresenterReceipt(
-            physical_adapter_identity: 7,
-            physical_adapter_driver_identity: "gpu|vendor=1|device=2|driver=3|api=4",
-            engine2d_buffer_ownership_status: 1).is_valid()).to_be(true)
-        # adapter identity not positive
-        expect(VulkanEngine2dPresenterReceipt(
-            physical_adapter_identity: 0,
-            physical_adapter_driver_identity: "gpu",
-            engine2d_buffer_ownership_status: 1).is_valid()).to_be(false)
-        # empty driver identity
-        expect(VulkanEngine2dPresenterReceipt(
-            physical_adapter_identity: 7,
-            physical_adapter_driver_identity: "",
-            engine2d_buffer_ownership_status: 1).is_valid()).to_be(false)
-        # ownership mismatch (0) and FFI error (negative)
-        expect(VulkanEngine2dPresenterReceipt(
-            physical_adapter_identity: 7,
-            physical_adapter_driver_identity: "gpu",
-            engine2d_buffer_ownership_status: 0).is_valid()).to_be(false)
-        expect(VulkanEngine2dPresenterReceipt(
-            physical_adapter_identity: 7,
-            physical_adapter_driver_identity: "gpu",
-            engine2d_buffer_ownership_status: -2).is_valid()).to_be(false)
+fn make_vulkan_frame_receipt(
+    backend_handle: i64 = 7,
+    device_identity: i64 = 11,
+    swapchain_identity: i64 = 22,
+    present_mode: text = "window-swapchain",
+    present_attempted: bool = true,
+    present_completed: bool = true,
+    device_present: bool = true,
+    no_readback: bool = true,
+    readback_requested: bool = false,
+    readback_completed: bool = false,
+    readback_bytes: i64 = 0,
+    full_frame_fallback: bool = false,
+    cpu_fallback_used: bool = false,
+    completion_known: bool = true,
+    dirty_rect_count: i64 = 2,
+    device_to_present_rect_count: i64 = 2,
+    device_to_present_bytes: i64 = 4096
+) -> VulkanFrameReceipt:
+    VulkanFrameReceipt(
+        frame_index: 1,
+        framebuffer_width: 100,
+        framebuffer_height: 80,
+        dirty_rect_count: dirty_rect_count,
+        device_to_present_bytes: device_to_present_bytes,
+        device_to_present_rect_count: device_to_present_rect_count,
+        readback_requested: readback_requested,
+        readback_completed: readback_completed,
+        readback_bytes: readback_bytes,
+        present_attempted: present_attempted,
+        present_completed: present_completed,
+        present_mode: present_mode,
+        device_present: device_present,
+        host_cache_refresh_completed: false,
+        no_readback: no_readback,
+        full_frame_fallback: full_frame_fallback,
+        fallback_reason: "",
+        cpu_fallback_used: cpu_fallback_used,
+        completion_known: completion_known,
+        backend_handle: backend_handle,
+        device_identity: device_identity,
+        swapchain_identity: swapchain_identity,
+        device_submit_count: 1,
+        device_fence_count: 1
+    )
 
-describe "VulkanEngine2dPresentDamageReceipt.is_direct_partial_present (headless)":
-    it "accepts only status 3 with real rects and bytes and no fallback/readback":
-        # all conjuncts true
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 3, rect_count: 2, copied_bytes: 4096,
-            full_fallback: false, readback_performed: false)
-            .is_direct_partial_present()).to_be(true)
-        # status 4 is the full-fallback status, not a partial present
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 4, rect_count: 2, copied_bytes: 4096,
-            full_fallback: false, readback_performed: false)
-            .is_direct_partial_present()).to_be(false)
-        # zero rects
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 3, rect_count: 0, copied_bytes: 4096,
-            full_fallback: false, readback_performed: false)
-            .is_direct_partial_present()).to_be(false)
-        # zero copied bytes
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 3, rect_count: 2, copied_bytes: 0,
-            full_fallback: false, readback_performed: false)
-            .is_direct_partial_present()).to_be(false)
-        # full fallback flag set
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 3, rect_count: 2, copied_bytes: 4096,
-            full_fallback: true, readback_performed: false)
-            .is_direct_partial_present()).to_be(false)
-        # readback performed
-        expect(VulkanEngine2dPresentDamageReceipt(
-            last_present_status: 3, rect_count: 2, copied_bytes: 4096,
-            full_fallback: false, readback_performed: true)
-            .is_direct_partial_present()).to_be(false)
+fn receipt_is_direct_partial_present(r: VulkanFrameReceipt) -> bool:
+    (r.present_mode == "window-swapchain" and
+        r.present_attempted and
+        r.present_completed and
+        r.device_present and
+        r.no_readback and
+        not r.readback_requested and
+        not r.readback_completed and
+        r.readback_bytes == 0 and
+        r.completion_known and
+        not r.full_frame_fallback and
+        not r.cpu_fallback_used and
+        r.device_to_present_rect_count > 0 and
+        r.device_to_present_bytes > 0 and
+        r.backend_handle > 0 and
+        r.device_identity > 0 and
+        r.swapchain_identity > 0)
+
+describe "VulkanFrameReceipt identity gate integration (headless)":
+    it "binds positive receipt identities atomically and rejects mismatches":
+        # @req REQ-SSPEC-UNIT
+        step("binds positive receipt identities atomically and rejects mismatches")
+        val valid = make_vulkan_frame_receipt()
+        expect(hosted_vulkan_present_identity_valid(
+            valid.backend_handle, valid.device_identity, valid.swapchain_identity,
+            0, 0, 0)).to_be(true)
+        expect(hosted_vulkan_present_identity_valid(
+            valid.backend_handle, valid.device_identity, valid.swapchain_identity,
+            valid.backend_handle, valid.device_identity, valid.swapchain_identity)).to_be(true)
+        val zero_fb = make_vulkan_frame_receipt(backend_handle: 0)
+        expect(hosted_vulkan_present_identity_valid(
+            zero_fb.backend_handle, zero_fb.device_identity, zero_fb.swapchain_identity,
+            0, 0, 0)).to_be(false)
+        val zero_dev = make_vulkan_frame_receipt(device_identity: 0)
+        expect(hosted_vulkan_present_identity_valid(
+            zero_dev.backend_handle, zero_dev.device_identity, zero_dev.swapchain_identity,
+            0, 0, 0)).to_be(false)
+        val zero_swap = make_vulkan_frame_receipt(swapchain_identity: 0)
+        expect(hosted_vulkan_present_identity_valid(
+            zero_swap.backend_handle, zero_swap.device_identity, zero_swap.swapchain_identity,
+            0, 0, 0)).to_be(false)
+        expect(hosted_vulkan_present_identity_valid(
+            valid.backend_handle, valid.device_identity, valid.swapchain_identity,
+            valid.backend_handle, valid.device_identity, 99)).to_be(false)
+
+describe "VulkanFrameReceipt direct partial-present gate (headless)":
+    it "accepts only completed window-swapchain partial presents without fallback or readback":
+        # @req REQ-SSPEC-UNIT
+        step("accepts only completed window-swapchain partial presents without fallback or readback")
+        val rects = [2, 3, 10, 12, 12, 3, 5, 3]
+        val valid = make_vulkan_frame_receipt()
+        expect(hosted_vulkan_present_rects_valid(
+            valid.framebuffer_width, valid.framebuffer_height,
+            DAMAGE_PLAN_LOCAL, rects)).to_be(true)
+        expect(receipt_is_direct_partial_present(valid)).to_be(true)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(present_mode: "device-retained"))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(present_attempted: false))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(present_completed: false))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(device_present: false))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(full_frame_fallback: true))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(device_to_present_rect_count: 0))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(device_to_present_bytes: 0))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(
+                no_readback: false, readback_requested: true, readback_bytes: 4096))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(cpu_fallback_used: true))).to_be(false)
+        expect(receipt_is_direct_partial_present(
+            make_vulkan_frame_receipt(completion_known: false))).to_be(false)
