@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#if defined(__has_include)
+#if !defined(SIMPLE_CORE_HAS_OPENSSL) && defined(__has_include)
 #if __has_include(<openssl/ssl.h>) && __has_include(<openssl/x509v3.h>)
 #define SIMPLE_CORE_HAS_OPENSSL 1
 #endif
@@ -643,6 +643,21 @@ int64_t rt_tls_client_read_bytes_timeout_checked(
     return result;
 }
 
+/* Checked text read: nil on failure, empty text on clean EOF, otherwise the
+ * bytes as received (the Rust net_tls.rs contract). */
+int64_t rt_tls_client_read_timeout_checked(
+    int64_t handle, int64_t max_bytes, int64_t timeout_ms
+) {
+    uint8_t *buffer = NULL;
+    int64_t count = simple_tls_read_core(handle, max_bytes, timeout_ms, &buffer);
+    int64_t result;
+    if (count == SIMPLE_TLS_READ_FAILED) return rt_value_nil();
+    if (count == SIMPLE_TLS_READ_EOF) return rt_string_new(NULL, 0);
+    result = rt_string_new(buffer, (uint64_t)count);
+    free(buffer);
+    return result;
+}
+
 int64_t rt_tls_client_read(int64_t handle, int64_t max_bytes) {
     return simple_tls_read(handle, max_bytes, SIMPLE_TLS_TIMEOUT_MS);
 }
@@ -725,6 +740,9 @@ int64_t rt_tls_client_read(int64_t handle, int64_t max_bytes) {
 }
 int64_t rt_tls_client_read_timeout(int64_t handle, int64_t max_bytes, int64_t timeout_ms) {
     (void)handle; (void)max_bytes; (void)timeout_ms; return rt_string_new(NULL, 0);
+}
+int64_t rt_tls_client_read_timeout_checked(int64_t handle, int64_t max_bytes, int64_t timeout_ms) {
+    (void)handle; (void)max_bytes; (void)timeout_ms; return rt_value_nil();
 }
 int64_t rt_tls_client_read_bytes_timeout_checked(int64_t handle, int64_t max_bytes, int64_t timeout_ms) {
     (void)handle; (void)max_bytes; (void)timeout_ms; return rt_value_nil();

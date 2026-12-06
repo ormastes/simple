@@ -1,5 +1,5 @@
 use std.spec.*
-use compiler.backend.runtime_compiler.{runtime_core_c_sources_v1, runtime_core_c_platform_sources_v1, runtime_core_c_target_os_v1, runtime_object_basename_v1, runtime_object_paths_v1}
+use compiler.backend.runtime_compiler.{runtime_core_c_sources_v1, runtime_core_c_platform_sources_v1, runtime_core_c_target_os_v1, runtime_object_basename_v1, runtime_object_paths_v1, runtime_core_c_platform_link_flags_v1}
 
 # The phase-3 manual stage3 link (2026-11-02) needed runtime C owners that the
 # baked core-C runtime list omitted: runtime_cranelift_bridge_stub (75
@@ -15,7 +15,7 @@ fn list_has(names: [text], wanted: text) -> bool:
 
 fn ordinary_source_list_text() -> text:
     val source = file_read("src/compiler/70.backend/backend/runtime_compiler.spl")
-    val start = source.find("    var sources = [\"runtime\", ")
+    val start = source.find("    var sources: [text] = [\"runtime\", ")
     val tail = source.substring(start, source.len())
     tail.substring(0, tail.find("\n"))
 
@@ -37,9 +37,22 @@ describe "Runtime C source list completeness":
     # list was empty. async_driver.c dispatches to epoll, and probes io_uring
     # first, so the uring owner (its !SPL_HAS_IO_URING stub without liburing)
     # is required too.
-    it "core-C Linux platform list owns async_driver, epoll and io_uring":
+    it "core-C Linux platform list owns async_driver, epoll, io_uring and the TLS client":
         val linux = runtime_core_c_platform_sources_v1("linux")
-        expect(linux).to_equal(["platform/async_driver", "platform/async_linux_epoll", "platform/async_linux_uring"])
+        expect(linux).to_equal(["platform/async_driver", "platform/async_linux_epoll", "platform/async_linux_uring", "runtime_https_openssl_core"])
+
+    # B9 (2026-12-07): the llm_caret core-C link on Linux left 9 rt_tls_client_*
+    # symbols undefined because only Windows listed runtime_https_openssl_core.
+    # With OpenSSL headers present that owner compiles against libssl, so the
+    # Linux link needs -lssl/-lcrypto, under --as-needed so a program that never
+    # pulls the TLS member records no DT_NEEDED. Without the headers the owner
+    # compiles to its -1/nil stub and needs no library.
+    it "core-C Linux links OpenSSL only when its headers are present":
+        expect(runtime_core_c_platform_link_flags_v1("linux", true)).to_equal(["-Wl,--as-needed", "-lssl", "-lcrypto", "-Wl,--no-as-needed"])
+        expect(runtime_core_c_platform_link_flags_v1("linux", false).len()).to_equal(0)
+        expect(runtime_core_c_platform_link_flags_v1("windows", true).len()).to_equal(0)
+        expect(runtime_core_c_platform_link_flags_v1("macos", true).len()).to_equal(0)
+        expect(runtime_core_c_platform_link_flags_v1("freebsd", true).len()).to_equal(0)
 
     it "core-C macOS platform list owns async_driver and async_macos":
         val macos = runtime_core_c_platform_sources_v1("macos")
