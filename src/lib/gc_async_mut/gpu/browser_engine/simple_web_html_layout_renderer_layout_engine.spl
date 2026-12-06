@@ -3409,13 +3409,13 @@ fn margin_r_err_milli(cst: Style, cb_w: i32) -> i32:
 # below the div; `<div style="margin-bottom:6px"><div><p
 # style="margin-bottom:30px">` ends 30 px below. A padded / bordered / sized
 # box, or an inline last child, stops the chain.
-fn _block_collapsed_margin_b(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+fn _block_collapsed_margin_b(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, viewport_h: i32) -> i32:
     var pos = 0
     var neg = 0
     var cur = i
     # cpu-lane-loop-ok: one step per nesting level of the last-child chain
     while cur >= 0:
-        val m = styles[cur].margin_b
+        val m = resolve_vertical_margin_px(styles[cur].margin_b, viewport_h)
         if m > pos:
             pos = m
         if m < neg:
@@ -4220,7 +4220,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             # y 12.5), and so does one that collapses up
                             # through the child's last child (`<div><p
                             # style="margin-bottom:20px">` in 80 px: y 22.5).
-                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + _block_collapsed_margin_b(nodes, styles, child_index, cell_probe)
+                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + _block_collapsed_margin_b(nodes, styles, child_index, cell_probe, viewport_h)
                             if lay_bh_at(cell_probe) > 0 and probe_bottom > cell_content_bottom:
                                 cell_content_bottom = probe_bottom
                             cell_probe = child_index.next_sibling[cell_probe]
@@ -4244,6 +4244,16 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                                 val moved_cell_child = offset_layout_subtree(child_index, cell_child, 0, cell_dy, [], [])
                                 if cell_half:
                                     box_device_top_record(nodes.len() as i32, cell_child, 500)
+                                    # Nested blocks keep their own cursor
+                                    # tops, which paint prefers to the
+                                    # child's: they move by the half px too
+                                    # (Chrome 159: `<div><p>` in an 80 px
+                                    # cell with 45 px slack is at 90 device
+                                    # px at k = 4, not 88).
+                                    var cell_grand = child_index.first_child[cell_child]
+                                    while cell_grand >= 0:
+                                        box_device_top_shift(child_index, cell_grand, 500)
+                                        cell_grand = child_index.next_sibling[cell_grand]
                                 cell_child = child_index.next_sibling[cell_child]
                 cell = child_index.next_sibling[cell]
             lay_set_bh(table_row, row_h)

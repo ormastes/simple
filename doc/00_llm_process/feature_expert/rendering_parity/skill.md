@@ -905,15 +905,21 @@ separators or `..` and equal comparisons are rejected without publishing.
     ones that collapse through its last in-flow block chain
     (`block_bottom_margin_collapses_through`). The cell flow's own
     `trailing_margin_b` is 0 for a cell (a formatting-context root adds it
-    to its height), so it cannot be reused.
+    to its height), so it cannot be reused. A vh margin (`<= -1000`
+    sentinel) goes through `resolve_vertical_margin_px`.
+  - The odd-slack half px at k > 1 (`box_device_top_record(.., 500)` on
+    the cell's child) did not reach a nested block: paint takes a
+    descendant's OWN cursor top over its ancestor's
+    (`box_device_top_inherited_milli`), so `<div><p>` sat 2 device px high
+    (88 for 90). The grandchildren's records now move with
+    `box_device_top_shift(.., 500)`. Bisect trick: give the cell an even
+    slack (81 px instead of 80); if the row goes to 0, it is the half px.
   Probes (vwva), base 373601fddc8 -> fix, px at 1x / 4x: vw rows 9790 /
-  156824 -> 0 / 0; collapsed-margin cells 996 / 9952 -> 92 / 4094;
-  CSS-table / td vertical-align page 330 / 3106 -> 330 / 3106 (residuals
-  below; none in the changed rows). Residuals: the 80 / 90 px cells' text
-  sits 2 device px high at 4x and the sole-text `Bravo` cells differ by
-  92 px at 1x: the `normal` line-height gap already noted for #14514
-  (another lane owns line-height). An inline-block + span `<td>` in a
-  60 px row is off by 1 px at its edges (286 px at 1x), not looked at.
+  156824 -> 0 / 0; collapsed-margin cells 996 / 9952 -> 92 / 1654 (the
+  Alpha rows are 0 / 0; what remains is the sole-text `Bravo` cells, as
+  on base); CSS-table / td vertical-align page 330 / 3106 -> 330 / 3106
+  (none in the changed rows). Residual not looked at: an inline-block +
+  span `<td>` in a 60 px row is off by 1 px at its edges (286 px at 1x).
 - Shrink-to-fit line of several inline runs, and a fractional-width input
   (2026-12-05, shrink_fit_inline_runs_and_fractional_input_chrome159_spec,
   red 0/4 -> 4/4). (a) `Under gypsy <span>strike</span>` in an absolute
