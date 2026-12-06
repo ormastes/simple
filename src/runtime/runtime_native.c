@@ -12500,6 +12500,40 @@ int64_t rt_array_len_safe(int64_t value) {
     return rt_array_len((SplArray*)(uintptr_t)value);
 }
 
+/* The array owner, not a foreign provider, interprets registered native
+ * descriptors and their integer slots. Readers run only on the synchronous
+ * borrowed view; no retained pointer or legacy SplArray cast. */
+static bool rt_core_i64_view_read(const void* context, int64_t index, int64_t* out) {
+    const RtCoreArray* array = (const RtCoreArray*)context;
+    if (!array || !out || index < 0 || index >= array->len || !array->data) return false;
+    int64_t slot = ((const int64_t*)array->data)[index];
+    if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
+        *out = slot;
+    } else if (rt_core_is_int(slot)) {
+        *out = rt_core_as_int(slot);
+    } else {
+        RtCoreWideInt* wide = rt_core_as_heap_int(slot);
+        if (!wide) return false;
+        *out = wide->value;
+    }
+    return true;
+}
+
+bool rt_array_i64_view_checked(int64_t value, SplI64ArrayView* out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    RtCoreArray* array = rt_core_as_registered_array(value);
+    if (!array || array->len < 0 || array->cap < array->len ||
+        (array->len > 0 && !array->data) ||
+        (uint64_t)array->cap > SIZE_MAX / sizeof(int64_t) ||
+        (array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_F64_PACKED |
+                         RT_CORE_ARRAY_FLAG_TUPLE))) return false;
+    out->context = array;
+    out->count = array->len;
+    out->read = rt_core_i64_view_read;
+    return true;
+}
+
 /* Bytes-basis accessors for runtime_packed_span.c (SimplePackedSpanV1, F2).
  * They live here because RtCoreArray is private to this translation unit.
  * A non-bytes array is reported as "not a basis" (-1) and refused. */

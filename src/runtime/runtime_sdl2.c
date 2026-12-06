@@ -781,7 +781,7 @@ bool rt_sdl2_set_window_title(int64_t handle, const char* title) {
  * Converts to SDL surface format and blits to the window surface.
  */
 
-typedef int64_t (*SdlPixelAt)(const void*, int64_t);
+typedef bool (*SdlPixelAt)(const void*, int64_t, int64_t*);
 
 static bool sdl2_present_rgba_view(int64_t window_handle, const void* pixels,
                                   int64_t pixel_count, SdlPixelAt pixel_at,
@@ -805,7 +805,11 @@ static bool sdl2_present_rgba_view(int64_t window_handle, const void* pixels,
 
     /* Unpack i64 packed pixels to RGBA bytes */
     for (int64_t i = 0; i < expected; i++) {
-        int64_t packed = pixel_at(pixels, i);
+        int64_t packed;
+        if (!pixel_at(pixels, i, &packed)) {
+            free(rgba_buf);
+            return false;
+        }
         rgba_buf[i * 4 + 0] = (uint8_t)((packed >> 24) & 0xFF); /* R */
         rgba_buf[i * 4 + 1] = (uint8_t)((packed >> 16) & 0xFF); /* G */
         rgba_buf[i * 4 + 2] = (uint8_t)((packed >> 8)  & 0xFF); /* B */
@@ -855,8 +859,17 @@ static bool sdl2_present_rgba_view(int64_t window_handle, const void* pixels,
 }
 
 #if !defined(SIMPLE_RUNTIME_RUST_SDL_PROVIDER)
-static int64_t sdl2_core_pixel_at(const void* pixels, int64_t index) {
-    return spl_array_get_i64((SplArray*)pixels, index);
+#if defined(SIMPLE_RUNTIME_NATIVE_ARRAY_OWNER)
+bool rt_sdl2_present_rgba(int64_t window_handle, SplArray* pixels, int64_t width, int64_t height) {
+    SplI64ArrayView view;
+    if (!rt_array_i64_view_checked((int64_t)(uintptr_t)pixels, &view)) return false;
+    return sdl2_present_rgba_view(window_handle, view.context, view.count,
+                                 view.read, width, height);
+}
+#else
+static bool sdl2_core_pixel_at(const void* pixels, int64_t index, int64_t* out) {
+    *out = spl_array_get_i64((SplArray*)pixels, index);
+    return true;
 }
 
 bool rt_sdl2_present_rgba(int64_t window_handle, SplArray* pixels, int64_t width, int64_t height) {
@@ -866,9 +879,11 @@ bool rt_sdl2_present_rgba(int64_t window_handle, SplArray* pixels, int64_t width
                                  sdl2_core_pixel_at, width, height);
 }
 #endif
+#endif
 
-static int64_t sdl2_raw_pixel_at(const void* pixels, int64_t index) {
-    return ((const int64_t*)pixels)[index];
+static bool sdl2_raw_pixel_at(const void* pixels, int64_t index, int64_t* out) {
+    *out = ((const int64_t*)pixels)[index];
+    return true;
 }
 
 /* Borrowed, unboxed pixel view. The runtime owner validates its allocation
