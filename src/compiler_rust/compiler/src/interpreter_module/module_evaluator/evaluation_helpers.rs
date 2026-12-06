@@ -1001,15 +1001,25 @@ fn process_use_stmt(
                     }
                     ImportTarget::Group(items) => {
                         for item in items {
-                            let (local_name, source_name) = match item {
-                                ImportTarget::Single(name) => (name, name),
-                                ImportTarget::Aliased { name, alias } => (alias, name),
+                            let (local_name, source_name, aliased) = match item {
+                                ImportTarget::Single(name) => (name, name, false),
+                                ImportTarget::Aliased { name, alias } => (alias, name, true),
                                 _ => continue,
                             };
                             if let Some(export_value) = view.get(source_name) {
                                 record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
-                                env.insert(local_name.clone(), export_value.clone());
-                                exports.insert(local_name.clone(), export_value.clone());
+                                // Only ALIASED items get explicit env/export
+                                // entries (the historical behavior): an
+                                // explicit env entry snapshots the value, so
+                                // an unaliased `use m.{g}` of a module GLOBAL
+                                // must keep resolving `g` through the live
+                                // env layer pushed above, or a later write by
+                                // the defining module is invisible to the
+                                // importer.
+                                if aliased {
+                                    env.insert(local_name.clone(), export_value.clone());
+                                    exports.insert(local_name.clone(), export_value.clone());
+                                }
                             }
                         }
                     }
