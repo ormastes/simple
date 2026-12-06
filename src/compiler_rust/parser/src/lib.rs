@@ -61,6 +61,8 @@ mod coalesce_diverging_fallback_test;
 mod multiline_condition_self_body_test;
 mod rejoined_continuation_test;
 mod trailing_operator_single_line_body_test;
+#[cfg(test)]
+mod match_negative_arm_continuation_test;
 mod lambda_multiline_inline_body_test;
 #[cfg(test)]
 mod if_expr_multiline_condition_test;
