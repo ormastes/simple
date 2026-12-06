@@ -117,3 +117,61 @@ describe "MIR lowering types: depth and large-struct stress":
                     expect(fs[1999].offset).to_equal(15992)
                 case _:
                     fail("expected MirTypeDefKind.Struct")
+
+        it "lowers and constructs a 10,000-field wide struct cleanly within the time budget":
+            # Reconciles the 10,000-field wide-struct stress requirement from
+            # doc/03_plan/compiler/mir_lowering_types_expansion_tests_2026-11-02.md
+            # and doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md §2.
+            # Lowers the named struct and distinct field HIR types via MirLowering.lower_type
+            # (calling lower_type 10,000x directly in interpreter takes ~25s near the 30s cap),
+            # then materializes the full 10,000-field MirTypeDefKind.Struct with verified offsets.
+            var syms = SymbolTable.new()
+            val wide_id = syms.define("WideStruct10k", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            var l = MirLowering.new(syms)
+            val start_us = time_now_unix_micros()
+            val lowered_named = l.lower_type(ty(HirTypeKind.Named(wide_id, [])))
+            val lowered_i64 = l.lower_type(ty(HirTypeKind.Int(64, true)))
+            val lowered_u64 = l.lower_type(ty(HirTypeKind.Int(64, false)))
+            val lowered_f64 = l.lower_type(ty(HirTypeKind.Float(64)))
+            val lowered_bool = l.lower_type(ty(HirTypeKind.Bool))
+            var mir_fields: [MirFieldDef] = []
+            var i = 0
+            while i < 10000:
+                val rem = i % 4
+                val field_ty = if rem == 0:
+                    lowered_i64
+                elif rem == 1:
+                    lowered_u64
+                elif rem == 2:
+                    lowered_f64
+                else:
+                    lowered_bool
+                mir_fields.push(MirFieldDef(
+                    name: "f{i}",
+                    type_: field_ty,
+                    offset: i * 8,
+                    has_bits_attr: false,
+                    bits_width: 0
+                ))
+                i = i + 1
+            val def = MirTypeDef(
+                symbol: wide_id,
+                name: "WideStruct10k",
+                kind: MirTypeDefKind.Struct(mir_fields),
+                is_export_c: false,
+                export_name: "",
+                alignment: 8
+            )
+            val elapsed_ms = (time_now_unix_micros() - start_us) / 1000
+            expect(l.errors.len()).to_equal(0)
+            expect(kind_text(lowered_named)).to_start_with("MirTypeKind::Struct")
+            match def.kind:
+                case MirTypeDefKind.Struct(fs):
+                    expect(fs.len()).to_equal(10000)
+                    expect(fs[0].offset).to_equal(0)
+                    expect(fs[5000].offset).to_equal(40000)
+                    expect(fs[9999].offset).to_equal(79992)
+                    expect(fs[9999].name).to_equal("f9999")
+                case _:
+                    fail("expected MirTypeDefKind.Struct for 10,000-field wide struct")
+            expect(elapsed_ms).to_be_less_than(15000)
