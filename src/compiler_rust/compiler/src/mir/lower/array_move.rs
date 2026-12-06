@@ -88,6 +88,18 @@ pub(crate) struct ArrayMoveSites {
     pub captured_locals: HashSet<usize>,
 }
 
+/// The callee of a plain call `name(..)` to a global function: the shape a
+/// fresh-array result (`BorrowSummary::returns_fresh`) is admitted in.
+pub(super) fn fresh_array_call_name(e: &HirExpr) -> Option<&str> {
+    match &e.kind {
+        HirExprKind::Call { func, .. } => match &func.kind {
+            HirExprKind::Global(name) => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// True when `e` evaluates to a freshly heap-allocated `RuntimeString`
 /// not shared with any other slot or literal table.
 ///
@@ -2450,7 +2462,9 @@ impl ReleaseScan<'_, '_> {
 
     /// Todo 878: `x = [..]` / `x = [v; n]` overwriting a scalar-array local
     /// at its declared type with a literal of scalars of the same element
-    /// type. Every such write leaves the slot holding a fresh buffer; lowering
+    /// type, an empty literal, or the result of a plain call to a function
+    /// that returns a fresh array of that element type. Every such write
+    /// leaves the slot holding a fresh buffer; lowering
     /// frees the replaced one right after the store (`release_old_array` in
     /// the `Assign` arm), so the local stays the only holder. Plain release
     /// scan only: the summary modes keep their verdicts.
@@ -2458,15 +2472,20 @@ impl ReleaseScan<'_, '_> {
         let Some(elem) = self.scalar_array_elem(self.a.local_ty(idx)) else {
             return false;
         };
-        let literal = match &value.kind {
-            HirExprKind::Array(items) => items.iter().all(|it| is_release_scalar(it.ty)),
-            HirExprKind::ArrayRepeat { value: item, .. } => is_release_scalar(item.ty),
-            _ => false,
+        let same_elem = self.scalar_array_elem(value.ty) == Some(elem);
+        let fresh = match &value.kind {
+            // `x = []`: the empty literal holds no element, so its own
+            // (unannotated) element type does not matter.
+            HirExprKind::Array(items) if items.is_empty() => self.a.is_array(value.ty),
+            HirExprKind::Array(items) => same_elem && items.iter().all(|it| is_release_scalar(it.ty)),
+            HirExprKind::ArrayRepeat { value: item, .. } => same_elem && is_release_scalar(item.ty),
+            // `x = f(..)` where every definition of `f` returns a fresh
+            // array of the slot's element type (`BorrowSummary::returns_fresh`).
+            // Lowering confirms the stored register is that plain call's
+            // result (the `Assign` arm, `value_plain_call`).
+            _ => same_elem && fresh_array_call_name(value).is_some_and(|name| self.a.borrow.and_then(|b| b.returns_fresh(name)) == Some(elem)),
         };
-        self.object_mode()
-            && literal
-            && self.typed_as_local(target, idx)
-            && self.scalar_array_elem(value.ty) == Some(elem)
+        self.object_mode() && fresh && self.typed_as_local(target, idx)
     }
 
     /// Todo 878: `x.push(v)` as a statement on a scalar-array local at its
@@ -2501,6 +2520,24 @@ impl ReleaseScan<'_, '_> {
         admitted
     }
 
+    /// Todo 878: `for v in x` over a scalar-array local at its declared
+    /// type. The loop only reads `x` (the elements are scalars, so `v` holds
+    /// no part of the buffer). A body that may change `x` (a `push`, an
+    /// overwrite that frees the replaced buffer) makes the JIT lane walk a
+    /// private entry snapshot instead (`body_may_change_iterable` in the
+    /// `For` arm of lowering, the same `block_array_release` lane), so
+    /// nothing reads a buffer this proof frees. A `return` out of the body
+    /// releases `x` only after the loop's last read.
+    fn iterated_array_local(&self, iterable: &HirExpr) -> bool {
+        let HirExprKind::Local(idx) = &iterable.kind else {
+            return false;
+        };
+        self.object_mode()
+            && !self.is_object_local(*idx)
+            && self.typed_as_local(iterable, *idx)
+            && self.scalar_array_elem(self.a.local_ty(*idx)).is_some()
+    }
+
     fn stmts(&mut self, stmts: &[HirStmt]) {
         self.stmt_list(stmts, false, false);
     }
@@ -2511,7 +2548,8 @@ impl ReleaseScan<'_, '_> {
     /// or else the list end (`end_dead`: that value is never read); a
     /// `break` / `continue` before either carries it out of the innermost
     /// loop (`loop_dead`: that loop statement's value is never read).
-    /// Function bodies and block expressions are read.
+    /// Block expressions and the body of a value-returning function are
+    /// read; the body of a function that returns nothing is not.
     fn stmt_list(&mut self, stmts: &[HirStmt], end_dead: bool, loop_dead: bool) {
         for (i, stmt) in stmts.iter().enumerate() {
             let rest = &stmts[i + 1..];
@@ -2695,7 +2733,9 @@ impl ReleaseScan<'_, '_> {
                 if let Some(idx) = pattern_local {
                     self.bad.insert(*idx);
                 }
-                self.expr(iterable);
+                if !self.iterated_array_local(iterable) {
+                    self.expr(iterable);
+                }
                 self.stmt_list(body, dead, dead);
             }
             _ => {
@@ -3120,7 +3160,10 @@ impl Analysis<'_> {
             deps: None,
             fresh: None,
         };
-        scan.stmts(&func.body);
+        // Todo 878: a function that returns nothing drops its body's tail
+        // value (`lower_function` ends it with `Return(None)`), so a
+        // statement `push` there leaves no reader of the array.
+        scan.stmt_list(&func.body, func.return_type == TypeId::VOID, false);
         let mut total: HashMap<usize, usize> = HashMap::new();
         let mut uses = Vec::new();
         for stmt in &func.body {

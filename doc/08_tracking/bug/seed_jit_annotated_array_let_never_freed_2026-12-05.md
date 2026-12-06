@@ -1,6 +1,6 @@
 # Seed JIT: an annotated scalar-array `Let` is never released (2026-12-05)
 
-- **Status:** partly fixed (annotated `Let`, `s.chars()` loop, method lend). Push and reassigned-`var` shapes still open; see the status update below.
+- **Status:** partly fixed (annotated `Let`, `s.chars()` loop, method lend, push, reassigned `var`, group A 2026-12-06). Open: `[text]` overwrite, twin `for` snapshot, text concat; see the status updates below.
 - **Found:** 2026-12-05, attributing the IDE frame loop's per-frame retention
   (lane `gui-frame-mem`, PRs #14340 and #14347).
 - **Lane:** Rust seed JIT (`bin/simple run` / `@jit_spec_entry`), seed sha256
@@ -200,3 +200,64 @@ Still open for text concat:
   `boxed_text_copy_freed_after_builder_push_only`), and the pure-Simple twin
   (`box_text_abi_args` / `emit_boxed_text_copy_frees`, spec
   `boxed_text_push_copy_free_spec.spl`) does the same.
+
+## Status update (2026-12-06, lane leak878a, group A)
+
+Seeds built from release `373601fddc8`, features `''`: base sha256
+`055162cc6dcbdee1`, fix sha256 `4efab389f8123695`. Live arrays left by 1,000
+calls (`rt_heap_live_count_by_kind(2)`), spec
+`jit_block_array_release_group_a_spec.spl` (7 positive rows red on base, 11/11
+green on the fix):
+
+| shape | base | fix |
+|---|---|---|
+| `var a: [i64] = [x, 2]; a = []` | 2,000 | 0 |
+| `var a: [i64] = [x, 2]; a = fresh(x)` | 2,000 | 0 |
+| push at the tail of a `-> ()` function / unannotated loop tail | 1,000 | 0 |
+| `for v in a: a.push(v)` | 1,000 | 0 |
+| `for v in a: a = [v, k]` | 4,000 | 0 |
+| `var a: [text] = [..]; a = [..]` | 2,000 | 2,000 (deferred) |
+
+1. **Overwrite by `[]` or a fresh call (seed + twin).** `fresh_array_overwrite`
+   admits an empty literal whatever its own element type, and a plain call to
+   a function whose every definition returns a fresh array of the slot's
+   element type (`BorrowSummary::returns_fresh`). Lowering frees the replaced
+   buffer after the store; for a call it first confirms the stored register is
+   that plain call's result and fails closed with an internal error otherwise.
+   Twin: `rsf_array_stmt_events_v1` counts `x = fresh(..)` for a primitive
+   callee, `maybe_free_overwritten_array_v1` accepts the plain call's result
+   (`last_plain_struct_call_local`).
+2. **Push at the tail of a function that returns nothing (seed + twin).** The
+   body's tail value is dead when the function is `VOID`
+   (`lower_function` ends it with `Return(None)`). An unannotated seed function
+   whose body ends in the push is NOT void: HIR types it `Any`
+   (`body_produces_value`) and it returns the array, so it stays kept (the
+   caller holds it). Twin: an explicit `HirTypeKind.Unit` only.
+3. **Iterated array mutated in its own loop (seed only).** `for v in x` over a
+   scalar-array local is no longer an escape (`iterated_array_local`). Safe
+   because a body that may change `x` walks a private entry snapshot on the
+   same JIT lane (#14468 `body_may_change_iterable`), pinned by an
+   `rt_array_copy` count in `releases_iterated_array_that_is_mutated`. The
+   plain `for x in a` row of `jit_block_array_release_spec` and
+   `keeps_for_element_alias_and_for_iterable` (both failing on base because the
+   returned-struct pass already released that shape) now assert the release.
+   **Twin deferred:** the pure-Simple `for` lowering has no entry snapshot, so
+   a free or a relocating push inside the loop would be read by the loop
+   (`rsf_iterated_v1` gate kept).
+4. **`[text]` overwrite: deferred.** Text literal elements are interned (0
+   strings per call), so a buffer-only free would reclaim the whole 2 arrays
+   per call; with interpolated elements 2 strings per call stay as well. Not
+   done: S1 condition 4 excludes heap-element arrays, and the proof's element
+   reads (`a[i]`, `for s in a`) admit only scalars. A buffer-only release needs
+   those reads admitted as aliases of strings the array does not free (an owner
+   decision on condition 4); a deep free additionally needs a proof that no
+   element string escaped, since `a[i]` hands out the element without a count.
+5. **#14367 regression spec.**
+   `test/01_unit/app/compiler_entrypoint/source_authority_cache_transient_scope_spec.spl`
+   (JIT lane) passes on base and crashes (child died by signal) with
+   `_source_authority_cache_mutable_v1` forced to `true`.
+
+Cargo `mir::lower::tests` on the fix: 879 pass, 30 fail, all 30 also failing
+on base (the 7 pre-existing `array_release_tests` rows of item (4) above less
+`keeps_for_element_alias_and_for_iterable`, `heap_field_release_tests`, and
+`object_release_tests::keeps_module_init_array_local`).

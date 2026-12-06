@@ -770,6 +770,9 @@ impl<'a> MirLowerer<'a> {
                     self.record_array_capacity_local_source(*local_index, None);
                 }
                 let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
+                // Todo 878: the plain call (if any) whose result `value` is,
+                // taken before anything else is lowered.
+                let value_plain_call = self.last_plain_call.clone().filter(|(_, reg)| *reg == raw_val_reg);
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -1603,11 +1606,35 @@ impl<'a> MirLowerer<'a> {
                         // stored a confirmed fresh buffer (`block_release_ready`),
                         // so the slot's current buffer has no other holder:
                         // free it once the new one is stored.
-                        let release_old_array = self.block_array_release
-                            && matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. })
+                        // An empty literal, or the result of a plain call to a
+                        // fresh-array function, is admitted the same way;
+                        // the call is confirmed to be the register stored.
+                        let released_array_target = self.block_array_release
+                            && self
+                                .type_registry
+                                .and_then(|tr| tr.get_array_element(target.ty))
+                                .is_some()
                             && matches!(&target.kind, HirExprKind::Local(local_idx)
                                 if self.array_move_sites.block_release_locals.contains(local_idx)
                                     && self.block_release_ready.contains_key(local_idx));
+                        let fresh_call = super::array_move::fresh_array_call_name(value).filter(|_| released_array_target);
+                        if let Some(name) = fresh_call {
+                            // The proof admitted no other call shape for this
+                            // local (`ReleaseScan::fresh_array_overwrite`).
+                            let confirmed =
+                                store_val == raw_val_reg && value_plain_call.as_ref().is_some_and(|(n, _)| n == name);
+                            if !confirmed {
+                                return Err(super::lowering_core::MirLowerError::Unsupported(format!(
+                                    "internal: `{name}(..)` overwrites an array local that the release proof \
+                                     (todo 878) admitted as a fresh call result, but the stored value is not that \
+                                     plain call's result (lowered as {:?})",
+                                    value_plain_call.as_ref().map(|(n, _)| n.as_str())
+                                )));
+                            }
+                        }
+                        let release_old_array = released_array_target
+                            && (fresh_call.is_some()
+                                || matches!(value.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }));
                         let old_ty = target.ty;
                         let addr_reg = self.lower_lvalue(target)?;
                         self.with_func(|func, current_block| {

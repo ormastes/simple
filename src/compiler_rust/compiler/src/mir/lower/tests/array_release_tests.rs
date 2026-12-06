@@ -304,6 +304,97 @@ fn keeps_var_overwritten_by_non_fresh_or_escaping() {
     assert_eq!(frees_in(&mir, "f"), 2, "the copied local, not the parameter");
 }
 
+const FRESH_MK: &str = "fn mk(n: i64) -> [i64]:\n    [n, n + 1]\n\n";
+
+/// Todo 878 (group A): `x = []` (the empty literal carries no element type
+/// of its own) and `x = fresh(..)`, where every definition of `fresh`
+/// returns a fresh array of the slot's element type, free the replaced
+/// buffer like a scalar literal does.
+#[test]
+fn releases_var_overwritten_by_empty_literal_or_fresh_call() {
+    let mir = lower("fn f(n: i64) -> i64:\n    var a: [i64] = [n, n]\n    a = []\n    a.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+    let mir = lower("fn f(n: i64) -> i64:\n    var a = [n, n]\n    if n > 2:\n        a = []\n    a.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+    let mir = lower(
+        &format!("{FRESH_MK}fn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n)\n    a[1]\n"),
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+    let mir = lower(
+        &format!(
+            "{FRESH_MK}fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < n:\n        a = mk(i)\n        i = i + 1\n    a.len()\n"
+        ),
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 2, "assignment + block-end release");
+}
+
+/// Todo 878 (group A) negatives: a call that is not proven fresh, a fresh
+/// result that is then aliased, stored or returned, and an empty literal
+/// into a boxed-element array keep every buffer.
+#[test]
+fn keeps_var_overwritten_by_call_when_not_fresh_or_escaping() {
+    let kept = [
+        // `ident` returns its argument: the caller's buffer.
+        "fn f(n: i64, p: [i64]) -> i64:\n    var a: [i64] = [n]\n    a = ident(p)\n    a.len()\n".to_string(),
+        format!("{FRESH_MK}fn f(n: i64) -> [i64]:\n    var a: [i64] = [n]\n    a = mk(n)\n    a\n"),
+        format!("{FRESH_MK}fn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n)\n    g_slot = a\n    1\n"),
+        format!("{FRESH_MK}fn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n)\n    keep_global(a)\n"),
+        "fn f(n: i64) -> i64:\n    var a: [f64] = [1.5]\n    a = []\n    a.len()\n".to_string(),
+    ];
+    for src in kept {
+        assert_eq!(frees_in(&lower(&src, true), "f"), 0, "{src}");
+    }
+    // Aliased after the overwrite: `val b = a` stores a private copy, which
+    // is the only buffer released; `a` keeps both of its buffers.
+    let mir = lower(
+        &format!("{FRESH_MK}fn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n)\n    val b = a\n    b[0]\n"),
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1, "the copy `b` only");
+}
+
+/// Todo 878 (group A): a function that returns nothing (`-> ()`, or no
+/// annotation and a body that ends in a statement producing no value, such
+/// as a loop) drops its body's tail value, so a statement `push` there
+/// (directly, or as the last statement of an `if` arm or loop body at the
+/// tail) does not keep the array.
+#[test]
+fn releases_var_pushed_at_the_tail_of_a_void_function() {
+    for src in [
+        "fn f(n: i64) -> ():\n    var a = [n]\n    a.push(a[0] + 1)\n",
+        "fn f(n: i64):\n    var a: [i64] = [n]\n    var i = 0\n    while i < n:\n        a.push(i + a[0])\n        i = i + 1\n",
+        "fn f(n: i64) -> ():\n    var a = [n]\n    if n > 0:\n        a.push(a[0])\n    else:\n        a.push(0)\n",
+    ] {
+        assert_eq!(frees_in(&lower(src, true), "f"), 1, "{src}");
+    }
+    // A value-returning function still keeps an array its tail push yields
+    // (`keeps_var_grown_by_push_when_the_array_escapes`), and so does an
+    // unannotated function whose body ends in that push: it returns the
+    // array as `Any` (`body_produces_value`).
+    for src in [
+        "fn f(n: i64) -> [i64]:\n    var a = [n]\n    a.push(a[0] + 1)\n",
+        "fn f(n: i64):\n    var a = [n]\n    a.push(a[0] + 1)\n",
+    ] {
+        assert_eq!(frees_in(&lower(src, true), "f"), 0, "{src}");
+    }
+}
+
+/// Review of todo 878 group A: a packed `[u64]` local walked by `for` is
+/// claimed by at most one release mechanism (the packed `Let` paths return
+/// before the returned-struct pass can mark the slot), and an arity
+/// overload of a fresh callee (`$dupN`) is confirmed at the overwrite
+/// instead of failing the lowering.
+#[test]
+fn group_a_packed_for_and_overloaded_fresh_call() {
+    let packed = "fn f() -> i64:\n    val a: [u64] = [1, 2]\n    var s = 0\n    for v in a:\n        s = s + (v as i64)\n    s\n";
+    assert!(frees_in(&lower(packed, true), "f") <= 1, "{packed}");
+    let overloaded = "fn mk(n: i64) -> [i64]:\n    [n]\n\nfn mk(n: i64, m: i64) -> [i64]:\n    [n, m]\n\nfn f(n: i64) -> i64:\n    var a: [i64] = [n]\n    a = mk(n, n)\n    a.len()\n";
+    let frees = frees_in(&lower(overloaded, true), "f");
+    assert!(frees == 0 || frees == 2, "{overloaded}: {frees}");
+}
+
 /// Float and u64 elements are heap-boxed; a shallow free would leak the
 /// boxes, so those arrays are not on the allowlist (unified plan, S1
 /// condition 4).
@@ -574,7 +665,73 @@ fn keeps_tuple_array_dict_and_option_elements() {
 fn keeps_for_element_alias_and_for_iterable() {
     // A16
     keeps("", "        val rows = [[i, 1], [2, 3]]\n        for r in rows:\n            acc = acc + r[0]\n        acc = acc + rows[0][0]\n");
-    keeps("", "        val a = [i, 1, 2]\n        for x in a:\n            acc = acc + x\n");
+    // Todo 878: a scalar array a `for` only reads is released once
+    // (`ReleaseScan::iterated_array_local`; the returned-struct pass takes
+    // this shape first, never both).
+    releases("", "        val a = [i, 1, 2]\n        for x in a:\n            acc = acc + x\n");
+}
+
+/// Todo 878 (group A): a scalar array a `for` iterates and that is also
+/// grown or overwritten, inside the loop (the JIT lane walks an entry
+/// snapshot then) or after it, is released at the list end.
+#[test]
+fn releases_iterated_array_that_is_mutated() {
+    // Soundness rests on the snapshot: a body that grows or overwrites the
+    // iterated local walks a private `rt_array_copy`, never the buffer this
+    // proof frees or the push relocates.
+    let snapshots = |mir: &MirModule| {
+        let f = mir.functions.iter().find(|f| f.name == "f").expect("f");
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+            .count()
+    };
+    // Grown in the loop: the entry snapshot (released at the loop exit) and
+    // the local (at the list end).
+    let mir = lower("fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    for v in a:\n        a.push(v)\n    a.len()\n", true);
+    assert_eq!(frees_in(&mir, "f"), 2, "snapshot + block end");
+    assert_eq!(snapshots(&mir), 1);
+    // Overwritten in the loop by a fresh call result.
+    let mir = lower(
+        &format!("{FRESH_MK}fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    for v in a:\n        a = mk(v)\n    a.len()\n"),
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 3, "overwrite + snapshot + block end");
+    assert_eq!(snapshots(&mir), 1);
+    // Grown after the loop: no snapshot.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    var k = 0\n    for v in a:\n        k = k + v\n    a.push(k)\n    a.len()\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 1, "block end");
+    // Overwritten in the loop: the assignment frees the replaced buffer and
+    // the loop's entry snapshot is released at the loop exit.
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    var k = 0\n    for v in a:\n        a = [v, k]\n        k = k + 1\n    a.len() + k\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 3, "overwrite + snapshot + block end");
+    assert_eq!(snapshots(&mir), 1);
+}
+
+/// Todo 878 (group A) negatives: an iterated array that also escapes, or a
+/// `for` over something other than the local itself, keeps the local.
+#[test]
+fn keeps_iterated_array_that_escapes() {
+    // Only the loop's entry snapshot is released.
+    for src in [
+        "fn f(n: i64) -> [i64]:\n    var a = [n, 1, 2]\n    for v in a:\n        a.push(v)\n    a\n",
+        "fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    for v in a:\n        a.push(v)\n    g_slot = a\n    1\n",
+    ] {
+        let mir = lower(src, true);
+        assert_eq!(frees_in(&mir, "f"), 1, "{src}");
+    }
+    let mir = lower(
+        "fn f(n: i64) -> i64:\n    var a = [n, 1, 2]\n    var acc = 0\n    for v in ident(a):\n        acc = acc + v\n    a.push(acc)\n    acc\n",
+        true,
+    );
+    assert_eq!(frees_in(&mir, "f"), 0);
 }
 
 #[test]

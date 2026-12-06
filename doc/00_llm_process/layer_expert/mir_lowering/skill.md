@@ -1607,6 +1607,20 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Specs: `test/01_unit/compiler/50.mir/literal_object_owned_field_release_spec.spl`
   and `test/01_unit/compiler/backend/k1_jit_literal_object_owned_field_release_exec_spec.spl`.
 
+## 2026-12-06 — todo 878 group A: `x = []` / `x = fresh()`, void-tail push, iterated array
+
+- Seed `ReleaseScan::fresh_array_overwrite` admits an empty literal and a plain call whose every definition
+  returns a fresh array of the slot's element (`returns_fresh`); the `Assign` arm confirms the stored register
+  is that call's result (`value_plain_call`) or fails closed. Twin: `rsf_prim_array_call_link_v1` +
+  `last_plain_struct_call_local` in `maybe_free_overwritten_array_v1`.
+- Void tail: seed `block_release_locals` runs `stmt_list(body, return_type == VOID, ..)`; twin passes
+  `rsf_returns_unit_v1(fn_)`. Seed trap: an UNANNOTATED fn whose body ends in a value is `Any`, not void
+  (`body_produces_value`), and returns the array; twin defaults unannotated to `Unit`.
+- Seed `iterated_array_local`: `for v in x` over a scalar-array local is not an escape, because a body that may
+  change `x` walks the #14468 entry snapshot. Twin keeps `rsf_iterated_v1` (no snapshot there).
+- `[text]` arrays stay unreleased (S1 condition 4). Specs: `jit_block_array_release_group_a_spec.spl`,
+  `array_local_overwrite_push_release_spec.spl`, `source_authority_cache_transient_scope_spec.spl` (#14367).
+
 ## 2026-12-05 — pure-Simple twin: array local overwrite + dead-value push (seed #14446 / #14463)
 
 - Builds on the primitive / push-built array release of #14481 (`scan_array_release_let_v1`, modes 3-5).
