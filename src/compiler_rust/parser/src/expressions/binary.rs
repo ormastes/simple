@@ -80,6 +80,23 @@ macro_rules! parse_binary_multi {
                         }
                     };
                     if let Some(op) = found_op {
+                        // At a match arm's own column the leading operator
+                        // starts the NEXT arm (`-1: "m1"` after the previous
+                        // arm's inline body), not a continuation of the body
+                        // expression — same guard as the hand-written BitOr
+                        // level below. Consuming it folds the next arm's
+                        // pattern into this body and the arm's `:` then fails
+                        // with "expected pattern, found Colon" (verify_sweep
+                        // b3_multi, todo row 934 item b).
+                        let starts_next_arm = self.match_arm_column.is_some_and(|column| {
+                            self.pending_tokens
+                                .iter()
+                                .find(|token| !matches!(token.kind, TokenKind::Newline | TokenKind::Indent))
+                                .is_some_and(|token| token.span.column <= column)
+                        });
+                        if starts_next_arm {
+                            break;
+                        }
                         self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();
                         self.advance(); // consume the operator
                         self.binary_indent_count += self.skip_newlines_and_indents_for_method_chain();

@@ -136,6 +136,43 @@ pub(crate) fn call_method_on_value_with_args(
         );
     }
 
+    // Raw-byte text fragment in chained position (`x.slice(a, b).byte_at(i)`
+    // where the cut split a codepoint): same byte-transparent fast paths as
+    // the direct StrBytes arm in interpreter_method/mod.rs, then the same
+    // lossy display-boundary fallback for string-shaped methods. Without this
+    // arm every method on a nested StrBytes receiver fell to METHOD_NOT_FOUND.
+    if let Value::StrBytes(bytes) = &recv_val {
+        match method {
+            "len" | "length" | "byte_len" => return Ok(Value::Int(bytes.len() as i64)),
+            "is_empty" => return Ok(Value::Bool(bytes.is_empty())),
+            "byte_at" => {
+                // Raw byte at a byte index; negative/out-of-range read as 0,
+                // matching the direct arm (interpreter_method/string.rs).
+                let idx = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                if idx < 0 {
+                    return Ok(Value::Int(0));
+                }
+                return Ok(Value::Int(bytes.get(idx as usize).map_or(0, |b| *b as i64)));
+            }
+            "bytes" | "to_bytes" => {
+                return Ok(Value::array(bytes.iter().map(|b| Value::Int(*b as i64)).collect::<Vec<Value>>()));
+            }
+            _ => {}
+        }
+        let widened = Value::text(String::from_utf8_lossy(bytes).into_owned());
+        return call_method_on_value_with_args(
+            widened,
+            method,
+            _args,
+            arg_exprs,
+            _env,
+            _functions,
+            _classes,
+            _enums,
+            _impl_methods,
+        );
+    }
+
     // Handle common methods for chained calls
     match &recv_val {
         // String methods
@@ -144,6 +181,18 @@ pub(crate) fn call_method_on_value_with_args(
             // Mirrors interpreter_method/string.rs: UTF-8 byte count. Missing here,
             // `x.f().byte_len()` hit METHOD_NOT_FOUND "in nested call context".
             "byte_len" => return Ok(Value::Int(s.len() as i64)),
+            // Mirrors interpreter_method/string.rs: raw BYTE at a BYTE index,
+            // 0 for a negative or out-of-range index. Missing here,
+            // `value.slice(1, 4).byte_at(2)` hit METHOD_NOT_FOUND "in nested
+            // call context" (todo row 934 item a; the text_slice_substring_spec
+            // embedded-NUL case).
+            "byte_at" => {
+                let idx = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
+                if idx < 0 {
+                    return Ok(Value::Int(0));
+                }
+                return Ok(Value::Int(s.as_bytes().get(idx as usize).map_or(0, |b| *b as i64)));
+            }
             "char_at" | "at" => {
                 let idx = _args.first().and_then(|v| v.as_int().ok()).unwrap_or(-1);
                 if idx < 0 {
@@ -1500,6 +1549,43 @@ mod tests {
         assert_eq!(call(trimmed.clone(), "substring", &[Value::Int(-3)]), trimmed);
         // Byte offsets, matching `len`/`index_of` and native `rt_slice`.
         assert_eq!(call(Value::text("caféZ".to_string()), "substring", &[Value::Int(5)]), Value::text("Z".to_string()));
+    }
+
+    /// todo row 934 item (a): `value.slice(1, 4).byte_at(2)` died with
+    /// METHOD_NOT_FOUND "method 'byte_at' not found on value of type str in
+    /// nested call context" — `byte_at` existed only in the direct-receiver
+    /// table (the text_slice_substring_spec embedded-NUL case). The raw-byte
+    /// StrBytes fragment path had no nested arm at all.
+    #[test]
+    fn nested_byte_at_dispatches_on_temporary_and_fragment_text() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        let mut call = |recv: Value, method: &str, args: &[Value]| {
+            call_method_on_value(recv, method, args, &mut env, &mut functions, &mut classes, &enums, &impl_methods)
+                .expect("nested byte_at family should dispatch")
+        };
+
+        // Valid-UTF-8 slice result (Str): the exact spec shape.
+        let sliced = call(Value::text("ab\0cd".to_string()), "slice", &[Value::Int(1), Value::Int(4)]);
+        assert_eq!(call(sliced.clone(), "byte_len", &[]), Value::Int(3));
+        assert_eq!(call(sliced, "byte_at", &[Value::Int(2)]), Value::Int(99));
+
+        // Mid-codepoint cut (StrBytes fragment): byte-transparent reads keep
+        // the fragment's own bytes, not the U+FFFD replacement's.
+        let frag = call(Value::text("café".to_string()), "slice", &[Value::Int(3), Value::Int(4)]);
+        assert_eq!(call(frag.clone(), "byte_len", &[]), Value::Int(1));
+        assert_eq!(call(frag.clone(), "byte_at", &[Value::Int(0)]), Value::Int(195));
+        assert_eq!(
+            call(frag, "bytes", &[]),
+            Value::array(vec![Value::Int(195)])
+        );
+
+        // Negative and out-of-range indexes read as 0, matching the direct arm.
+        assert_eq!(call(Value::text("abc".to_string()), "byte_at", &[Value::Int(-1)]), Value::Int(0));
+        assert_eq!(call(Value::text("abc".to_string()), "byte_at", &[Value::Int(9)]), Value::Int(0));
     }
 
     #[test]

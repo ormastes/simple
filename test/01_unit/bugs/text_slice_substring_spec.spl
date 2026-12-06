@@ -461,8 +461,12 @@ describe "text.slice()/text.substring() with multi-byte UTF-8 content":
         it "slices individual CJK characters using known 3-byte width":
             val s = "日本語"
             # Every character here is in the 3-byte UTF-8 range, so byte
-            # offsets are simply 3 * (character index).
-            expect(s.len()).to_equal(9)
+            # offsets are simply 3 * (character index). ADR-005 / owner
+            # decision 2026-11-13: len() counts code points; the byte
+            # family is bounded by byte_len() (deliberate Stage-5 update
+            # of the pre-decision byte-count len() assertion).
+            expect(s.byte_len()).to_equal(9)
+            expect(s.len()).to_equal(3)
             expect(s.slice(0, 3)).to_equal("日")
             expect(s.slice(3, 6)).to_equal("本")
             expect(s.slice(6, 9)).to_equal("語")
@@ -471,15 +475,19 @@ describe "text.slice()/text.substring() with multi-byte UTF-8 content":
             val s = "日本語"
             val ben_at = s.index_of("本") ?? -1
             expect(ben_at).to_equal(3)
-            expect(s.slice(ben_at, s.len())).to_equal("本語")
+            # A same-receiver byte cut is bounded by byte_len(), never by
+            # the code-point len() (owner decision 2026-11-13).
+            expect(s.slice(ben_at, s.byte_len())).to_equal("本語")
             expect(s.substring(0, ben_at)).to_equal("日")
 
     context "4-byte codepoints (emoji, e.g. grinning face = U+1F600)":
         it "keeps an emoji whole using its known 4-byte width":
             val s = "abc\u{1F600}def"
             # "abc" = 3 bytes, the emoji = 4 bytes (U+10000+), "def" = 3
-            # bytes -- 10 bytes total.
-            expect(s.len()).to_equal(10)
+            # bytes -- 10 bytes total, 7 code points (ADR-005 / 2026-11-13,
+            # deliberate Stage-5 update of the len() assertion).
+            expect(s.byte_len()).to_equal(10)
+            expect(s.len()).to_equal(7)
             expect(s.slice(3, 7)).to_equal("😀")
             expect(s.substring(3, 7)).to_equal("😀")
 
@@ -488,34 +496,45 @@ describe "text.slice()/text.substring() with multi-byte UTF-8 content":
             expect(s.slice(0, 7)).to_equal("abc😀")
             expect(s.slice(3, 10)).to_equal("😀def")
 
-    context "codepoint-boundary safety (the byte-split / U+FFFD case)":
+    context "codepoint-boundary safety (the byte-split raw-fragment case)":
         """
         A byte range that lands inside a multi-byte codepoint's UTF-8
         encoding cannot be represented as valid text: slice()/substring()
-        substitute U+FFFD via Rust's `String::from_utf8_lossy` (see
+        keep the RAW bytes as a byte-transparent text fragment
+        (`Value::StrBytes` via `Value::text_from_bytes`, see
         src/compiler_rust/compiler/src/interpreter_method/string.rs, the
-        "slice"|"substring" arm). This is verified, current, intentional
-        behavior on the lane `bin/simple test` executes -- not hypothetical.
-        Pinning it here means any call site that hand-counts a character
-        position instead of deriving a byte offset is exactly one non-ASCII
-        input away from silently emitting U+FFFD.
+        "slice"|"substring" arm, and value_impl.rs). No U+FFFD substitution:
+        the fragment's byte length is the requested width and adjacent cuts
+        reassemble the original, matching `spl_str_slice` in the C runtime.
+        (Deliberate update: this context previously pinned U+FFFD
+        substitution, which predates the raw-byte contract and shredded
+        fragment-reassembly parsers.) Pinning the raw bytes here means any
+        call site that hand-counts a character position instead of deriving
+        a byte offset is exactly one non-ASCII input away from slicing a
+        codepoint in half -- and can SEE it via byte_len()/byte_at().
         """
-        it "splits a 2-byte codepoint (café) into a lossy replacement char":
+        it "splits a 2-byte codepoint (café) into a raw-byte fragment":
             val s = "café"
             # Byte 3 alone is 0xC3, the lead byte of 'é' without its
-            # continuation byte (0xA9) -- invalid UTF-8 on its own.
+            # continuation byte (0xA9) -- kept raw, not replaced.
             val bad = s.slice(3, 4)
-            expect(bad).to_equal("\u{FFFD}")
-            expect(bad.char_code_at(0)).to_equal(65533)
+            expect(bad.byte_len()).to_equal(1)
+            expect(bad.byte_at(0)).to_equal(195)
+            # Adjacent cuts reassemble the original.
+            expect(s.slice(0, 3) + bad + s.slice(4, 5)).to_equal("café")
 
-        it "splits a 3-byte codepoint (CJK) into a lossy replacement char":
+        it "splits a 3-byte codepoint (CJK) into a raw-byte fragment":
             val s = "a日b"
+            # Byte 1 is 0xE6, the lead byte of 日 (U+65E5 = E6 97 A5).
             val bad = s.slice(1, 2)
-            expect(bad).to_equal("\u{FFFD}")
-            expect(bad.char_code_at(0)).to_equal(65533)
+            expect(bad.byte_len()).to_equal(1)
+            expect(bad.byte_at(0)).to_equal(230)
+            expect(s.slice(0, 1) + bad + s.slice(2, 5)).to_equal("a日b")
 
-        it "splits a 4-byte codepoint (emoji) into a lossy replacement char":
+        it "splits a 4-byte codepoint (emoji) into a raw-byte fragment":
             val s = "a😀b"
+            # Byte 1 is 0xF0, the lead byte of 😀 (U+1F600 = F0 9F 98 80).
             val bad = s.slice(1, 2)
-            expect(bad).to_equal("\u{FFFD}")
-            expect(bad.char_code_at(0)).to_equal(65533)
+            expect(bad.byte_len()).to_equal(1)
+            expect(bad.byte_at(0)).to_equal(240)
+            expect(s.slice(0, 1) + bad + s.slice(2, 6)).to_equal("a😀b")
