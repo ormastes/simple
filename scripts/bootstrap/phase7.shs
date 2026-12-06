@@ -16,7 +16,7 @@ arg_error() { echo "error: $*" >&2; exit 2; }
 skip() { echo "SKIP: $*"; exit 75; }
 
 output='' build_root='' source_root="$repo_root" runtime_path='' cache_dir=''
-p4_bin='' p4_debug_bin='' backend='llvm' jobs='2' target_arg=''
+p4_bin='' p4_debug_bin='' backend='llvm' build_mode="${SIMPLE_P7_BUILD_MODE:-file}" jobs='2' target_arg=''
 composition="${SIMPLE_P4_COMPOSITION:-auto}"
 p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
 dry_run=0 path_check=0 simulate_host='' win_config=${SIMPLE_WIN_CONFIG:-mingw}
@@ -34,6 +34,7 @@ Usage: sh scripts/bootstrap/phase7.shs [options]
   --runtime-path=<dir>     Runtime archive directory containing libsimple_runtime.a
   --cache-dir=<dir>        Override phase-7 build root directory
   --backend=llvm|cranelift
+  --build-mode=file|phased   Build mode (default: file; phased -> shard)
   --composition=auto|default|core-host-slim
   --p4-stage5-tools=all|none
   --jobs=<N>|--threads=<N>
@@ -50,6 +51,36 @@ EOF
     --p4-bin=*) p4_bin=${1#*=} ;;
     --p4-debug-bin=*) p4_debug_bin=${1#*=} ;;
     --backend=*) backend=${1#*=} ;;
+    --build-mode=*)
+      build_mode=${1#*=}
+      case "$build_mode" in
+        file|phased) ;;
+        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+      esac ;;
+    --build-mode)
+      [ "$#" -ge 2 ] || arg_error "--build-mode requires a value"
+      build_mode=$2
+      case "$build_mode" in
+        file|phased) ;;
+        *) arg_error "--build-mode must be file or phased (got '$build_mode')" ;;
+      esac
+      shift ;;
+    --compile-mode=*)
+      _cm=${1#*=}
+      case "$_cm" in
+        file) build_mode=file ;;
+        shard|phase) build_mode=phased ;;
+        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+      esac ;;
+    --compile-mode)
+      [ "$#" -ge 2 ] || arg_error "--compile-mode requires a value"
+      _cm=$2
+      case "$_cm" in
+        file) build_mode=file ;;
+        shard|phase) build_mode=phased ;;
+        *) arg_error "--compile-mode must be file or shard (got '$_cm')" ;;
+      esac
+      shift ;;
     --composition=*)
       composition=${1#*=}
       case "$composition" in
@@ -78,7 +109,7 @@ EOF
     --msvc|/msvc) win_config=msvc ;;
     --mingw|/mingw) win_config=mingw ;;
     --win-config=*) win_config=${1#*=} ;;
-    --build-mode=*|--compile-mode=*|--needed-backends=*|--p4-needed-backends=*|\
+    --needed-backends=*|--p4-needed-backends=*|\
     --p4-link-mode=*|--link-mode=*|--verbose|--keep-going|--fail-fast|--keep-artifacts|\
     --clean|--fresh-cache|--no-cache|--clean-rebuild|--progress|--progress=*|\
     --progress-interval=*|--progress-log=*|--strategy=*|--max-rss-kib=*|--rss-cap-mode=*|\
@@ -103,7 +134,9 @@ if [ "$composition" = "auto" ]; then
 fi
 
 if [ "$path_check" -eq 1 ]; then
-  phase_host_action phase7.shs p7 pure-simple-linker-relink file one-binary 0 1
+  _pmode=file
+  [ "$build_mode" = "phased" ] && _pmode=shard
+  phase_host_action phase7.shs p7 pure-simple-linker-relink "$_pmode" one-binary 0 1
   phase_host_summary phase7.shs 1
   exit 0
 fi
@@ -142,8 +175,8 @@ p7_rel_bin="$p7_root/bin/simple$ph_exe"
 p7_dbg_bin="$p7_root/bin/simple-debug$ph_exe"
 
 if [ "$dry_run" -eq 1 ]; then
-  printf 'PHASE7_PLAN|target=%s|backend=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal\n' \
-    "$ph_target" "$backend" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root"
+  printf 'PHASE7_PLAN|target=%s|backend=%s|build_mode=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal\n' \
+    "$ph_target" "$backend" "$build_mode" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root"
   printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=prod --release --strip --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
     "$p4_bin" "$ph_target" "$backend" "$p7_rel_bin"
   if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
@@ -260,11 +293,28 @@ run_internal_native_build() {
     export SIMPLE_NATIVE_BUILD_CACHE_DIR="$_cache"
     export SIMPLE_RUNTIME_PATH="$runtime_path"
     export SIMPLE_BINARY="$_compiler"
-    export SIMPLE_FILE_WORKERS="0"
-    export SIMPLE_HIR_SHARDING="1"
-    export SIMPLE_MIR_SHARDING="1"
-    export SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-64}"
-    export SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-1}"
+    _fw="${SIMPLE_FILE_WORKERS:-}"
+    if [ -z "$_fw" ]; then
+      if [ "$build_mode" = "file" ]; then
+        _fw="1"
+      else
+        _fw="0"
+      fi
+    fi
+    if [ "$_fw" = "1" ]; then
+      export SIMPLE_FILE_WORKERS="1"
+      if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
+      export SIMPLE_FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-64}"
+      if [ "${jobs:-2}" -le 1 ]; then
+        export SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY="1"
+      fi
+    else
+      export SIMPLE_FILE_WORKERS="0"
+      export SIMPLE_HIR_SHARDING="1"
+      export SIMPLE_MIR_SHARDING="1"
+      export SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-64}"
+      export SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-1}"
+    fi
     exec "$_compiler" native-build "$@"
   )
 }

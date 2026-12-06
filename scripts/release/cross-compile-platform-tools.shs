@@ -45,8 +45,9 @@ Options:
   --tools <spec>             all (default) | core | mcp | caret | comma-separated tool names
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
+  --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 0 (phased, default) | 1 (per-file)
+  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory (shared frontend/HIR)
   --runtime-path <dir>       Prebuilt runtime library directory passed to native-build
@@ -512,9 +513,21 @@ run_selftest() {
     exit 1
   fi
   _dry_lin=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin" --tools core --dry-run)
+  printf '%s\n' "$_dry_lin" | grep -Fq 'FILE_WORKERS=1' || { echo "SELFTEST FAIL: expected default FILE_WORKERS=1" >&2; exit 1; }
+  printf '%s\n' "$_dry_lin" | grep -Fq 'LINK_MODE=one-binary' || { echo "SELFTEST FAIL: expected default LINK_MODE=one-binary" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server' || { echo "SELFTEST FAIL: missing simple_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_lsp_mcp_server' || { echo "SELFTEST FAIL: missing simple_lsp_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_test_runner' || { echo "SELFTEST FAIL: missing simple_test_runner" >&2; exit 1; }
+  _dry_fw0=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/fw0" --tools core --file-workers=0 --dry-run)
+  printf '%s\n' "$_dry_fw0" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: expected FILE_WORKERS=0 with --file-workers=0" >&2; exit 1; }
+  _dry_lmd=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lmd" --tools core --link-mode=dynlib --dry-run)
+  printf '%s\n' "$_dry_lmd" | grep -Fq 'LINK_MODE=dynlib' || { echo "SELFTEST FAIL: expected LINK_MODE=dynlib" >&2; exit 1; }
+  _dry_lms=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lms" --tools core --link-mode static --dry-run)
+  printf '%s\n' "$_dry_lms" | grep -Fq 'LINK_MODE=static' || { echo "SELFTEST FAIL: expected LINK_MODE=static" >&2; exit 1; }
+  if sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lmbogus" --tools core --link-mode=bogus --dry-run >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: accepted bogus --link-mode" >&2
+    exit 1
+  fi
   _dry_win=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/win" --tools mcp --dry-run)
   printf '%s\n' "$_dry_win" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server.exe' || { echo "SELFTEST FAIL: missing simple_mcp_server.exe" >&2; exit 1; }
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
@@ -548,8 +561,9 @@ SOURCE_ROOT="$DEFAULT_SOURCE_ROOT"
 TOOLS_SPEC="all"
 COMPOSITION="auto"
 VARIANT="release"
+LINK_MODE="${SIMPLE_TOOLS_LINK_MODE:-one-binary}"
 THREADS="2"
-FILE_WORKERS="${SIMPLE_FILE_WORKERS:-0}"
+FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
 RUNTIME_PATH=""
@@ -582,6 +596,8 @@ while [ "$#" -gt 0 ]; do
     --composition=*) COMPOSITION=${1#*=}; shift ;;
     --variant) VARIANT=${2:?}; shift 2 ;;
     --variant=*) VARIANT=${1#*=}; shift ;;
+    --link-mode) LINK_MODE=${2:?}; shift 2 ;;
+    --link-mode=*) LINK_MODE=${1#*=}; shift ;;
     --threads) THREADS=${2:?}; shift 2 ;;
     --threads=*) THREADS=${1#*=}; shift ;;
     --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
@@ -632,6 +648,10 @@ case "$VARIANT" in
   release|debug) ;;
   *) echo "cross-compile-platform-tools: unsupported --variant '$VARIANT' (expected release|debug)" >&2; exit 2 ;;
 esac
+case "$LINK_MODE" in
+  one-binary|dynlib|static) ;;
+  *) echo "cross-compile-platform-tools: unsupported --link-mode '$LINK_MODE' (expected one-binary|dynlib|static)" >&2; exit 2 ;;
+esac
 case "$COMPOSITION" in
   auto)
     if [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
@@ -656,6 +676,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "FAMILY=$T_FAMILY"
   echo "VARIANT=$VARIANT"
   echo "COMPOSITION=$COMPOSITION"
+  echo "LINK_MODE=$LINK_MODE"
+  echo "FILE_WORKERS=$FILE_WORKERS"
   echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -723,6 +745,26 @@ run_tool_build() {
       _mir_shards="64"
     fi
   fi
+  if [ "$FILE_WORKERS" -eq 1 ]; then
+    _msvc_mode_env="SIMPLE_FILE_WORKERS=1 SIMPLE_FILE_WORKER_BATCH=${SIMPLE_FILE_WORKER_BATCH:-64}"
+    _posix_mode_env="$_msvc_mode_env"
+  else
+    _msvc_mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-0} SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
+    _posix_mode_env="SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=${SIMPLE_HIR_SHARDING:-1} SIMPLE_MIR_SHARDING=1 SIMPLE_MIR_SHARD_COUNT=$_mir_shards SIMPLE_MIR_SHARD_INTERFACE_HIR=1"
+  fi
+  _link_unit_env=""
+  case "$LINK_MODE" in
+    dynlib)
+      if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+        _link_unit_env="SIMPLE_NATIVE_LIBRARY_UNITS=1 SIMPLE_STAGE3_LIB_DYNLIB=0"
+      else
+        _link_unit_env="SIMPLE_NATIVE_LIBRARY_UNITS=1 SIMPLE_STAGE3_LIB_DYNLIB=1"
+      fi
+      ;;
+    static)
+      _link_unit_env="SIMPLE_NATIVE_LIBRARY_UNITS=1 SIMPLE_STAGE3_LIB_DYNLIB=0"
+      ;;
+  esac
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
@@ -771,17 +813,12 @@ run_tool_build() {
           SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
           SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
           SIMPLE_NATIVE_BUILD_CACHE_DIR="$_np_cdir" \
-          SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-          SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-0}" \
-          SIMPLE_MIR_SHARDING="1" \
-          SIMPLE_MIR_SHARD_COUNT="$_mir_shards" \
-          SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
           SIMPLE_STAGE3_STREAMING_SURFACES="1" \
           SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
           SIMPLE_SHARD_MEM_CLAMP="1" \
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
           SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-          $_single_low_mem \
+          $_msvc_mode_env $_link_unit_env $_single_low_mem \
           "$COMPILER" native-build "$@"
         ;;
       darwin)
@@ -812,18 +849,13 @@ run_tool_build() {
           SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
           SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
           SIMPLE_NATIVE_BUILD_CACHE_DIR="$_tcdir" \
-          SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-          SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
-          SIMPLE_MIR_SHARDING="1" \
           SIMPLE_SHARD_MEM_CLAMP="1" \
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-536870912}" \
-          SIMPLE_MIR_SHARD_COUNT="$_mir_shards" \
-          SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
           SIMPLE_STAGE3_STREAMING_SURFACES="1" \
           SIMPLE_HIR_SHARD_WORKER_KB="2097152" \
           SIMPLE_MIR_SHARD_WORKER_KB="2097152" \
           SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-          $_single_low_mem \
+          $_posix_mode_env $_link_unit_env $_single_low_mem \
           "$COMPILER" native-build "$@"
         ;;
       *)
@@ -848,17 +880,12 @@ run_tool_build() {
           SIMPLE_NATIVE_BUILD_TARGET="$T_TRIPLE" \
           SIMPLE_NATIVE_BUILD_THREADS="$THREADS" \
           SIMPLE_NATIVE_BUILD_CACHE_DIR="$_tcdir" \
-          SIMPLE_FILE_WORKERS="$FILE_WORKERS" \
-          SIMPLE_HIR_SHARDING="${SIMPLE_HIR_SHARDING:-1}" \
-          SIMPLE_MIR_SHARDING="1" \
-          SIMPLE_MIR_SHARD_COUNT="$_mir_shards" \
-          SIMPLE_MIR_SHARD_INTERFACE_HIR="1" \
           SIMPLE_STAGE3_STREAMING_SURFACES="1" \
           SIMPLE_MIR_SHARD_WORKER_KB="4194304" \
           SIMPLE_SHARD_MEM_CLAMP="1" \
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-1073741824}" \
           SIMPLE_CACHE_MAX_BYTES="${SIMPLE_CACHE_MAX_BYTES:-17179869184}" \
-          $_win_env $_single_low_mem \
+          $_posix_mode_env $_link_unit_env $_win_env $_single_low_mem \
           "$COMPILER" native-build "$@"
         ;;
     esac
@@ -912,10 +939,23 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   if [ -n "$RUNTIME_PATH" ]; then
     set -- "$@" --runtime-path "$(native_path "$RUNTIME_PATH")"
   fi
+  _tool_mode_flags="--mode one-binary"
+  case "$LINK_MODE" in
+    dynlib)
+      if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
+        _tool_mode_flags="--mode one-binary --library-units"
+      else
+        _tool_mode_flags="--mode dynload --library-units-dynlib"
+      fi
+      ;;
+    static)
+      _tool_mode_flags="--mode one-binary --library-units"
+      ;;
+  esac
   # shellcheck disable=SC2086
   set -- "$@" \
     --entry-closure \
-    --mode one-binary \
+    $_tool_mode_flags \
     $PROFILE_ARGS \
     --threads "$THREADS" \
     --cache-dir "$(native_path "$_tcdir")" \
@@ -936,6 +976,11 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   if [ "$_trc" -eq 0 ] && [ -s "$_art_path" ]; then
     chmod +x "$_art_path" 2>/dev/null || true
     if [ "$T_FAMILY" = "darwin" ] && command -v codesign >/dev/null 2>&1; then
+      if [ "$LINK_MODE" = "dynlib" ] && [ -d "$OUT_DIR/bin/lib" ]; then
+        for _dylib in "$OUT_DIR/bin/lib"/*.dylib; do
+          [ -f "$_dylib" ] && codesign -s - --force "$_dylib"
+        done
+      fi
       codesign -s - --force "$_art_path"
     fi
     if [ "$VERIFY" -eq 1 ] && ! verify_tool_artifact "$_art_path"; then
@@ -982,6 +1027,7 @@ fi
   echo "platform: $T_PLATFORM"
   echo "target_triple: $T_TRIPLE"
   echo "variant: $VARIANT"
+  echo "link_mode: $LINK_MODE"
   echo "host_platform: $HOST_PLAT"
   echo "compiler_sha256: $COMPILER_SHA"
   echo "overall_status: $OVERALL_STATUS"
