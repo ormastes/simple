@@ -2524,6 +2524,22 @@ impl Lowerer {
                     // unannotated returns (Any must not inherit a trait owner).
                     let dispatch = f.return_type.as_ref().and_then(|t| self.declared_trait_dispatch(t));
                     self.declared_function_returns.insert(f.name.clone(), dispatch);
+                    if f.generic_params.is_empty()
+                        && !f.params.is_empty()
+                        && !f.params.iter().any(|p| p.variadic)
+                        && ret_ty != TypeId::ANY
+                    {
+                        let min_arity = f.params.iter().filter(|p| p.default.is_none()).count();
+                        let max_arity = f.params.len();
+                        let first_param_ty = self.resolve_type_opt(&f.params[0].ty).unwrap_or(TypeId::ANY);
+                        let sig = (min_arity, max_arity, first_param_ty, ret_ty);
+                        self.local_free_fn_ufcs_sigs
+                            .entry(f.name.clone())
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(sig));
+                    } else {
+                        self.local_free_fn_ufcs_sigs.insert(f.name.clone(), None);
+                    }
                 }
                 Node::Class(c) => {
                     for method in &c.methods {
