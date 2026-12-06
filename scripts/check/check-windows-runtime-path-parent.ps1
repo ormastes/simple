@@ -31,7 +31,7 @@ $sources = @(
 & $compiler /nologo /std:c11 /utf-8 /DSIMPLE_RUNTIME_TESTING /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_WARNINGS /Gy /Gw `
     "/I$(Join-Path $repo 'src\runtime')" `
     "/I$(Join-Path $repo 'src\runtime\platform')" `
-    $sources /link /opt:ref "/out:$exe"
+    $sources /link /opt:ref kernel32.lib user32.lib ws2_32.lib winhttp.lib mswsock.lib bcrypt.lib advapi32.lib userenv.lib ntdll.lib shell32.lib ole32.lib msvcrt.lib "/out:$exe"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 & $exe
