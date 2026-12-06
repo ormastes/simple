@@ -1013,7 +1013,118 @@ fn text_control_auto_outer_w(node: HNode, st: Style) -> i32:
 # nothing but its own padding. This walks EVERY in-flow child — inline children
 # accumulate along the current line, each block child starts a new one — and the
 # widest line wins, which is the max-content rule.
+fn _table_shrink_to_fit_cell_width(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32, collapse: bool) -> i32:
+    val cst = styles[cell]
+    var cw = if cst.width_px > 0:
+        css_outer_width(nodes[cell], cst, cst.width_px)
+    else:
+        flex_item_max_content_width(nodes, styles, child_index, cell)
+    if cst.max_width_px > 0 or cst.min_width_px > 0:
+        cw = constrained_outer_width(nodes[cell], cst, cw)
+    if collapse and cw > 1:
+        cw = cw - ((cst.border_l + cst.border_r) / 2)
+    cw
+
+fn _table_shrink_to_fit_max_content_width(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, table: i32) -> i32:
+    var rows: [i32] = []
+    var cap_max = 0
+    var tc = child_index.first_child[table]
+    while tc >= 0:  # cpu-lane-loop-ok: one pass over direct table children
+        val ttag = nodes[tc].tag
+        val tdisp = styles[tc].display
+        if tdisp == "table-caption":
+            val cap_w = flex_item_max_content_width(nodes, styles, child_index, tc)
+            if cap_w > cap_max:
+                cap_max = cap_w
+        elif tdisp == "table-row" or ttag == "tr":
+            rows.push(tc)
+        elif tdisp == "table-row-group" or tdisp == "table-header-group" or tdisp == "table-footer-group" or ttag == "tbody" or ttag == "thead" or ttag == "tfoot":
+            var rc = child_index.first_child[tc]
+            while rc >= 0:  # cpu-lane-loop-ok: rows inside one table row-group
+                if styles[rc].display == "table-row" or nodes[rc].tag == "tr":
+                    rows.push(rc)
+                rc = child_index.next_sibling[rc]
+        tc = child_index.next_sibling[tc]
+    val st = styles[table]
+    if rows.len() == 0:
+        val empty_w = st.pad_l + st.pad_r + st.border_l + st.border_r
+        return if cap_max > empty_w: cap_max else: empty_w
+    var column_count = 1
+    for row in rows:
+        var row_cols = 0
+        var cell = child_index.first_child[row]
+        while cell >= 0:  # cpu-lane-loop-ok: cells in one table row
+            if styles[cell].display == "table-cell":
+                val raw_span = parse_int(attr_value(nodes[cell].attrs_raw, "colspan"))
+                row_cols = row_cols + (if raw_span > 0: raw_span else: 1)
+            cell = child_index.next_sibling[cell]
+        if row_cols > column_count:
+            column_count = row_cols
+    val collapse = st.border_collapse == "collapse"
+    val spacing_x = if collapse: 0 else: st.border_spacing_x_px
+    var col_w: [i32] = [0; column_count]
+    var first_cell = -1
+    for row in rows:
+        var col = 0
+        var cell = child_index.first_child[row]
+        while cell >= 0:  # cpu-lane-loop-ok: single-column cells in one table row
+            if styles[cell].display == "table-cell":
+                if first_cell < 0:
+                    first_cell = cell
+                var span = parse_int(attr_value(nodes[cell].attrs_raw, "colspan"))
+                if span < 1:
+                    span = 1
+                if span > column_count:
+                    span = column_count
+                if span == 1 and col < column_count:
+                    val cw = _table_shrink_to_fit_cell_width(nodes, styles, child_index, cell, collapse)
+                    if cw > col_w[col]:
+                        col_w[col] = cw
+                col = col + span
+            cell = child_index.next_sibling[cell]
+    for row in rows:
+        var col = 0
+        var cell = child_index.first_child[row]
+        while cell >= 0:  # cpu-lane-loop-ok: spanning cells in one table row
+            if styles[cell].display == "table-cell":
+                var span = parse_int(attr_value(nodes[cell].attrs_raw, "colspan"))
+                if span < 1:
+                    span = 1
+                if span > column_count:
+                    span = column_count
+                val next_col = if col + span < column_count: col + span else: column_count
+                if span > 1 and col < column_count:
+                    val req = _table_shrink_to_fit_cell_width(nodes, styles, child_index, cell, collapse)
+                    var cur = spacing_x * (next_col - col - 1)
+                    var wk = col
+                    while wk < next_col:
+                        cur = cur + col_w[wk]
+                        wk = wk + 1
+                    if req > cur:
+                        val deficit = req - cur
+                        val span_n = next_col - col
+                        val each = deficit / span_n
+                        val rem = deficit - each * span_n
+                        var gk = col
+                        while gk < next_col:
+                            col_w[gk] = col_w[gk] + each + (if gk - col < rem: 1 else: 0)
+                            gk = gk + 1
+                col = next_col
+            cell = child_index.next_sibling[cell]
+    var grid_w = 0
+    var ck = 0
+    while ck < column_count:
+        grid_w = grid_w + col_w[ck]
+        ck = ck + 1
+    if grid_w < column_count:
+        grid_w = column_count
+    val collapse_outer = if collapse and first_cell >= 0: (styles[first_cell].border_l + 1) / 2 + styles[first_cell].border_r / 2 else: 0
+    val total_w = grid_w + spacing_x * (column_count + 1) + collapse_outer + st.pad_l + st.pad_r + st.border_l + st.border_r
+    if cap_max > total_w: cap_max else: total_w
+
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    if styles[i].display == "table" and styles[i].width_px <= 0:
+        return _table_shrink_to_fit_max_content_width(nodes, styles, child_index, i)
     if styles[i].display != "inline" and inline_subtree_has_spacing(nodes, styles, child_index, i):
         val spaced_exact = inline_line_exact_milli(nodes, styles, child_index, i)
         if spaced_exact > 0:
