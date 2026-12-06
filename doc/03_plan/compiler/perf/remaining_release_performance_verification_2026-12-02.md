@@ -477,3 +477,47 @@ Rust tests, source-aligned Stage2/Stage3 admission, actual baseline host native-
 execution and normal object/cache/ABI qualification remain required. Preserve explicit
 higher ISA opt-in and unqualified rejected candidate identity; no current compiler or
 performance pass claim follows from source merge or these component controls.
+
+
+## U02 input viewport boundary — 2026-12-06
+
+The canonical input widget emitted one row even for zero or negative viewport height,
+including both prompt-fit and truncated-prompt paths. This violates the U02 resize boundary:
+a collapsed region must not emit a row into a neighbor's allocated area. The scoped fix returns
+an empty row array before measuring/shaping text when height is nonpositive. Positive-height
+output, cursor and focus state retain their existing contracts.
+
+`test/01_unit/lib/nogc_sync_mut/tui/input_viewport_bounds_spec.spl` adds two step-based
+acceptance scenarios: all four nonpositive-height/prompt-width combinations; positive-width
+row and cursor oracle, collapse/focus transfer, then narrow reopen with exact padded rows and
+cursor. The integrated current release SSpec runner is unavailable; the executable source is
+not claimed as run.
+
+Actual red/green native component receipts (historical Linux P1 producer SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`, source archive
+from release `72771496a3ba7bf7f18f42f065e42624932f25f8`, normal historical
+core-c-bootstrap runtime source `0420ce10`) are under
+`C:/dev/wt-perf/u02-input-viewport-20261206`.
+
+| Diagnostic | Actual output and exit | Interpretation |
+|---|---|---|
+| `before-complete-result.sdn` | `collapsed=1,1,1,1\n`, exit 1 | Red: all four forbidden rows observed |
+| `after-result.sdn` | `collapsed=0,0,0,0\n`, exit 2 | Scoped fix succeeds; broader list component fails before later checks |
+| `after-diagnostic-result.sdn` | `collapsed=0,0,0,0\nrows=2,offset=0,selected=-1\nrow0=[      ],row1=[      ]\n`, exit 2 | Actual historical list state differs from independent selection/viewport oracle |
+| `after-narrow-result.sdn` | `collapsed=0,0,0,0\nvalue=[abc],cursor=3\ninitial_rows=1\nprompt=[> ],value=[abc ],col=5\nu02 input component exact\n`, exit 0 | Narrow input guard and all positive/focus/reopen oracle checks passed |
+
+The initial `before-result.sdn` is a failed setup (missing exact simd_crypto module;
+no artifact), corrected by adding its actual source to `source-complete.tar`. No
+source stub or fallback was used. `control*.spl`, `build*.py`, logs and emitted
+artifacts retain the exact separate boundaries. Historical red ELF SHA-256
+`da848ec41f28c7cd3bbf167e31b28f011f119834237e1c89bff2e5d9e0c58caa`;
+narrow green ELF SHA-256
+`0dffca8a11297a2c3ea94c62b7a15f4a700687277694d55f26a1653b9f2fb0f0`.
+The controller bounded compile time and sampled aggregate process-group RSS; this is
+component-build diagnostics, not product startup or running application memory.
+
+The separate historical list component failure is **not** a proven current compiler or UI
+source defect; retain the exact control and repro with current admitted compiler before
+attributing it. No list source was changed. The U02 combined scene, real input delivery,
+terminal diff writes, resize presentation, restoration and useful frame/startup/memory
+qualification all remain open. Do not substitute this component test for U02 system acceptance.
