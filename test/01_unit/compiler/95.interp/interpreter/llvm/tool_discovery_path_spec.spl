@@ -10,10 +10,11 @@
 #
 # PATH is restored and the fixture removed BEFORE any assertion.
 
-use std.spec.{describe, it, expect}
-use std.io_runtime.{env_get, env_set, cwd, host_os, file_write, file_exists,
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_get_nullable, env_remove_process, env_set, cwd, host_os, file_write, file_exists,
     dir_create_all, dir_remove_all, process_run}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.io_compat.backend_tool_on_path
 use compiler.interp.interpreter.llvm.tools.{_find_tool_discover}
 
 fn _windows() -> bool:
@@ -60,3 +61,51 @@ describe "LLVM tool discovery resolves PATH hits to absolute paths":
         expect(found_exists).to_equal(true)
         expect(_norm(found)).to_equal(_norm(tool_path))
         expect(absent).to_equal("")
+
+    @when(os="linux"):
+    it "observes each new single-name POSIX lookup in PATH order":
+        step("select a later executable after a missing directory and a non-executable file")
+        val root = "{cwd()}/build/test/llvm_posix_single_{getpid()}"
+        val early = "{root}/early"
+        val late = "{root}/late"
+        val name = "tool-{getpid()}"
+        val first = "{early}/{name}"
+        val second = "{late}/{name}"
+        val ready = dir_create_all(early) and dir_create_all(late) and file_write(first, "early") and file_write(second, "late")
+        val (out1, err1, mode1) = process_run("/bin/chmod", ["644", first])
+        val (out2, err2, mode2) = process_run("/bin/chmod", ["755", second])
+        val saved = env_get_nullable("PATH")
+        val configured = env_set("PATH", "{root}/missing:{early}:{late}")
+        val initial = backend_tool_on_path([name])
+        step("observe the earlier executable immediately after its mode changes")
+        val (out3, err3, mode3) = process_run("/bin/chmod", ["755", first])
+        val changed = backend_tool_on_path([name])
+        val explicit = backend_tool_on_path([second])
+        val absent = backend_tool_on_path(["{name}-absent"])
+        step("treat a trailing backslash as part of a POSIX directory name")
+        val literal = "{root}/literal\\"
+        val decoy = "{literal}{name}"
+        val real_tool = "{literal}/{name}"
+        val decoy_created = file_write(decoy, "sibling")
+        val (out4, err4, mode4) = process_run("/bin/chmod", ["755", decoy])
+        val literal_path = env_set("PATH", literal)
+        val decoy_lookup = backend_tool_on_path([name])
+        val real_created = dir_create_all(literal) and file_write(real_tool, "inside")
+        val (out5, err5, mode5) = process_run("/bin/chmod", ["755", real_tool])
+        val real_lookup = backend_tool_on_path([name])
+        val restored = if saved.is_some(): env_set("PATH", saved.unwrap()) else: env_remove_process("PATH")
+        val removed = dir_remove_all(root)
+        expect(ready and configured and restored and removed).to_equal(true)
+        expect(mode1).to_equal(0)
+        expect(mode2).to_equal(0)
+        expect(mode3).to_equal(0)
+        expect(initial).to_equal(second)
+        expect(changed).to_equal(first)
+        expect(explicit).to_equal(second)
+        expect(absent).to_equal("")
+        expect(decoy_created and literal_path and real_created).to_equal(true)
+        expect(mode4).to_equal(0)
+        expect(mode5).to_equal(0)
+        expect(decoy_lookup).to_equal("")
+        expect(real_lookup).to_equal(real_tool)
+    @end
