@@ -32,6 +32,7 @@ use compiler.backend.llvm_native_link_stage4_projection.{llvm_stage4_candidate_a
 fn llvm_stage4_cleanup_compiler_backfill_capsule(stage_dir: text, output_path: text, remove_output: bool) -> bool:
     var clean = true
     for path in [
+        stage_dir + "/compiler_backfill_nobitcode.a",
         stage_dir + "/compiler_backfill_closure.o",
         stage_dir + "/compiler_backfill_local.o",
         stage_dir + "/compiler_backfill_localize.syms"
@@ -99,6 +100,22 @@ fn llvm_stage4_build_compiler_backfill_capsule(runtime_path: text, target_os_nam
     if not dir_create_all(stage_dir):
         return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 compiler backfill staging directory creation failed")
 
+    var closure_input_archive = raw_archive
+    if target_os_name == "macos":
+        val nobitcode_archive = stage_dir + "/compiler_backfill_nobitcode.a"
+        val (_, strip_bc_err, strip_bc_code) = process_run(objcopy, [
+            "--remove-section=__LLVM,__bitcode",
+            "--remove-section=__LLVM,__cmdline",
+            raw_archive,
+            nobitcode_archive
+        ])
+        if strip_bc_code != 0:
+            return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 compiler backfill bitcode strip failed: " + strip_bc_err.trim())
+        val (_, ranlib_err, ranlib_code) = process_run(archiver, ["s", nobitcode_archive])
+        if ranlib_code != 0:
+            return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 compiler backfill bitcode index failed: " + ranlib_err.trim())
+        closure_input_archive = nobitcode_archive
+
     var closure_args: [text] = ["-nostdlib", "-r", "-Wl,-r"]
     if target_os_name == "linux":
         closure_args = closure_args.push("-no-pie")
@@ -110,7 +127,7 @@ fn llvm_stage4_build_compiler_backfill_capsule(runtime_path: text, target_os_nam
             closure_args = closure_args.push("-Wl,-u,_{symbol}")
     closure_args = closure_args.push("-o")
     closure_args = closure_args.push(closure_object)
-    closure_args = closure_args.push(raw_archive)
+    closure_args = closure_args.push(closure_input_archive)
     val (_, closure_err, closure_code) = process_run(hosted_cc, closure_args)
     if closure_code != 0:
         return llvm_stage4_compiler_backfill_failure(stage_dir, capsule_path, "Stage4 compiler backfill closure link failed: " + closure_err.trim())
