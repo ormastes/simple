@@ -14,13 +14,74 @@ JS Equivalent → Simple Function:
 
 #![allow(REQC001)]
 
-use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
+    ScriptEventLoop, EVENT_LOOP_MAX_PENDING_TASKS
+}
 
 use std.io_runtime.{time_now_unix_micros}
+
+val TIMER_I64_MAX: i64 = 9223372036854775807
+val TIMER_RAF_FRAME_MICROS: i64 = 16000
+
+# =========================================================================
+# Clock Snapshot
+# =========================================================================
+
+# reason: carries a validated host clock sample in microseconds across browser timer scheduling calls
+# @allow(primitive_api)
+pub struct BrowserClockSnapshot:
+    now_micros: i64
+    valid: bool
+
+# reason: constructs a BrowserClockSnapshot from a host microsecond timestamp and marks negative samples invalid
+# @allow(primitive_api)
+pub fn browser_clock_snapshot(now_micros: i64) -> BrowserClockSnapshot:
+    """Create an immutable host clock snapshot for one scheduling turn."""
+    BrowserClockSnapshot(now_micros: now_micros, valid: now_micros >= 0)
+
+fn _resolve_loop_clock_snapshot(loop_ref: ScriptEventLoop) -> BrowserClockSnapshot:
+    if loop_ref.has_clock_snapshot:
+        return browser_clock_snapshot(loop_ref.clock_snapshot_micros)
+    if loop_ref.strict_clock_snapshot:
+        return BrowserClockSnapshot(now_micros: -1, valid: false)
+    browser_clock_snapshot(time_now_unix_micros())
+
+fn _schedule_timer_at(
+    mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64,
+    repeating: bool, snapshot: BrowserClockSnapshot
+) -> i64:
+    if not snapshot.valid or snapshot.now_micros < 0:
+        return -1
+    val delay_ms = if ms > 0: ms else: 0
+    val max_delay_ms = (TIMER_I64_MAX - snapshot.now_micros) / 1000
+    if delay_ms > max_delay_ms:
+        return -1
+    val delay_micros = delay_ms * 1000
+    val deadline = snapshot.now_micros + delay_micros
+    val interval = if repeating: delay_micros else: 0
+    loop_ref.schedule_timer(callback_id, deadline, interval)
 
 # =========================================================================
 # Timeout / Interval
 # =========================================================================
+
+# reason: schedules a one-shot timer against an explicit microsecond clock snapshot and returns timer id or -1
+# @allow(primitive_api)
+pub fn set_timeout_at(
+    mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64,
+    snapshot: BrowserClockSnapshot
+) -> i64:
+    """Schedule a one-shot timer relative to an injected host clock snapshot."""
+    _schedule_timer_at(loop_ref, callback_id, ms, false, snapshot)
+
+# reason: schedules a repeating interval timer against an explicit microsecond clock snapshot and returns timer id or -1
+# @allow(primitive_api)
+pub fn set_interval_at(
+    mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64,
+    snapshot: BrowserClockSnapshot
+) -> i64:
+    """Schedule a repeating timer relative to an injected host clock snapshot."""
+    _schedule_timer_at(loop_ref, callback_id, ms, true, snapshot)
 
 pub fn set_timeout(mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64) -> i64:
     """Schedule a one-shot timer. Returns the timer id for cancellation.
@@ -28,26 +89,21 @@ pub fn set_timeout(mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64) -> 
     The callback_id is an opaque identifier the caller uses to map back
     to the actual callback to invoke when the timer fires.
 
-    `deadline_micros` is an ABSOLUTE wall-clock timestamp (same basis as
-    time_now_unix_micros(), which is what ScriptEventLoop.drain_expired()'s
-    `now_micros` argument is computed from by every real caller — see
-    script_host.spl / simple_script.spl `tick(now_micros)`). Storing a bare
-    relative `ms * 1000` here (the previous behavior) compared a
-    since-epoch-zero deadline against a since-epoch `now`, so every timer
-    looked already-expired and fired on the very next drain.
+    Uses the last injected clock snapshot on `loop_ref` when present. In strict
+    snapshot mode without an injected snapshot, fails closed (-1). Otherwise
+    falls back to `time_now_unix_micros()` for legacy non-snapshot callers.
     """
-    val deadline = time_now_unix_micros() + ms * 1000
-    loop_ref.schedule_timer(callback_id, deadline, 0)
+    val snapshot = _resolve_loop_clock_snapshot(loop_ref)
+    _schedule_timer_at(loop_ref, callback_id, ms, false, snapshot)
 
 pub fn set_interval(mut loop_ref: ScriptEventLoop, callback_id: i64, ms: i64) -> i64:
     """Schedule a repeating timer. Returns the timer id for cancellation.
 
     interval_micros is stored so the event loop can re-queue after each fire.
-    `deadline_micros` uses the same absolute wall-clock basis as set_timeout.
+    Uses the same clock-snapshot / compatibility basis as set_timeout.
     """
-    val deadline = time_now_unix_micros() + ms * 1000
-    val interval = ms * 1000
-    loop_ref.schedule_timer(callback_id, deadline, interval)
+    val snapshot = _resolve_loop_clock_snapshot(loop_ref)
+    _schedule_timer_at(loop_ref, callback_id, ms, true, snapshot)
 
 pub fn clear_timeout(mut loop_ref: ScriptEventLoop, timer_id: i64):
     """Cancel a pending timeout by timer id."""
@@ -61,7 +117,23 @@ pub fn clear_interval(mut loop_ref: ScriptEventLoop, timer_id: i64):
 # requestAnimationFrame
 # =========================================================================
 
+# reason: schedules one animation-frame callback against an explicit microsecond clock snapshot and returns handle or -1
+# @allow(primitive_api)
+pub fn request_animation_frame_at(
+    mut loop_ref: ScriptEventLoop, callback_id: i64,
+    snapshot: BrowserClockSnapshot
+) -> i64:
+    """Register an animation-frame callback relative to an injected clock snapshot."""
+    if not snapshot.valid or snapshot.now_micros < 0:
+        return -1
+    if loop_ref.pending_raf_count() >= EVENT_LOOP_MAX_PENDING_TASKS:
+        return -1
+    if snapshot.now_micros > TIMER_I64_MAX - TIMER_RAF_FRAME_MICROS:
+        return -1
+    loop_ref.schedule_raf(callback_id, snapshot.now_micros, snapshot.now_micros)
+    loop_ref.pending_raf_count().to_i64()
+
 pub fn request_animation_frame(mut loop_ref: ScriptEventLoop, callback_id: i64):
     """Register a callback for the next animation frame."""
-    val now = time_now_unix_micros()
-    loop_ref.schedule_raf(callback_id, now, now)
+    val snapshot = _resolve_loop_clock_snapshot(loop_ref)
+    val _ = request_animation_frame_at(loop_ref, callback_id, snapshot)
