@@ -11,6 +11,7 @@
 #   4. Server responds SUCCESS or FAILURE
 
 use os.apps.sshd.ssh_packet.{ssh_put_u32, ssh_put_text, ssh_put_string, ssh_put_bool, ssh_put_byte, ssh_get_u32, ssh_get_string, ssh_get_text, ssh_ascii_text_to_bytes, SshTextResult, SshStringResult}
+use os.crypto.ed25519.{ed25519_verify}
 
 # ============================================================================
 # Constants
@@ -201,6 +202,19 @@ impl SshUserDb:
 
         false
 
+    fn has_authorized_key() -> bool:
+        """True when at least one user has at least one authorized public key.
+
+        SshdCredentialProvider.is_valid uses this to refuse startup with an
+        identity database no client key could ever authenticate against.
+        """
+        var i: u64 = 0
+        while i < self.users.len():
+            if self.users[i].authorized_keys.len() > 0:
+                return true
+            i = i + 1
+        false
+
 fn sshd_create_default_users() -> SshUserDb:
     """Create default user database for SSH daemon.
 
@@ -299,13 +313,29 @@ fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
             Err(_):
                 pass_do_nothing("publickey auth request has no key blob")
         # Read signature if has_signature is true
-        if has_signature and off < data.len():
+        if has_signature:
+            if off >= data.len():
+                return Err("USERAUTH: missing publickey signature")
             match ssh_get_string(data, off):
                 Ok(sig_pair):
                     signature = sig_pair.data
                     off = sig_pair.next_offset
                 Err(_):
-                    pass_do_nothing("publickey auth request has no signature")
+                    return Err("USERAUTH: bad publickey signature")
+            # RFC 4252 wraps the signature as string algorithm + string
+            # signature. A well-formed envelope with an empty inner signature
+            # can never verify, so reject it at parse time; opaque legacy
+            # blobs stay parseable and are rejected by ssh_check_public_key_auth.
+            match ssh_get_text(signature, 0):
+                Ok(envelope_algo):
+                    match ssh_get_string(signature, envelope_algo.next_offset):
+                        Ok(envelope_sig):
+                            if envelope_sig.next_offset == signature.len() and envelope_sig.data.len() == 0:
+                                return Err("USERAUTH: empty publickey signature")
+                        Err(_):
+                            pass_do_nothing("opaque publickey signature blob")
+                Err(_):
+                    pass_do_nothing("opaque publickey signature blob")
 
     elif method == "keyboard-interactive":
         # string language tag
@@ -322,6 +352,9 @@ fn ssh_parse_auth_request(data: [u8]) -> Result<SshAuthRequest, text>:
                 pass_do_nothing("keyboard-interactive auth request has no submethods")
 
     # method == "none" has no additional fields
+
+    if off != data.len():
+        return Err("USERAUTH: trailing data after auth fields")
 
     Ok(SshAuthRequest(
         username: username,
@@ -434,10 +467,116 @@ fn ssh_parse_userauth_info_response(data: [u8]) -> Result<text, text>:
         Err(_):
             Err("USERAUTH_INFO_RESPONSE bad response")
 
-# NOTE: Public key authentication is currently DISABLED in ssh_session.spl.
-# To enable it, implement Ed25519 signature verification for userauth here.
-# The Ed25519 verify primitive is available at os.crypto.ed25519.ed25519_verify.
-# The signed data format is defined in RFC 4252 section 7.
+# ============================================================================
+# Public Key Authentication (RFC 4252 section 7)
+# ============================================================================
+
+fn _ssh_parse_ed25519_key_blob(key_blob: [u8]) -> [u8]?:
+    """Extract the 32-byte Ed25519 public key from an SSH key blob.
+
+    Blob format: string "ssh-ed25519", string public key. Returns nil when
+    the blob is not a canonical Ed25519 key blob.
+    """
+    val algo_pair = match ssh_get_text(key_blob, 0):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if algo_pair.value != "ssh-ed25519":
+        return nil
+    val key_pair = match ssh_get_string(key_blob, algo_pair.next_offset):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if key_pair.next_offset != key_blob.len():
+        return nil
+    if key_pair.data.len() != 32:
+        return nil
+    key_pair.data
+
+fn _ssh_decode_signature_envelope(envelope: [u8], expected_algo: text) -> [u8]?:
+    """Decode an RFC 4252 signature blob: string algorithm + string signature.
+
+    Returns nil when the envelope is malformed, names a different algorithm,
+    carries trailing data, or holds an empty signature.
+    """
+    val algo_pair = match ssh_get_text(envelope, 0):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if algo_pair.value != expected_algo:
+        return nil
+    val sig_pair = match ssh_get_string(envelope, algo_pair.next_offset):
+        Ok(pair):
+            pair
+        Err(_):
+            return nil
+    if sig_pair.next_offset != envelope.len():
+        return nil
+    if sig_pair.data.len() == 0:
+        return nil
+    sig_pair.data
+
+fn _ssh_publickey_signed_data(request: SshAuthRequest, session_id: [u8]) -> [u8]:
+    """Build the RFC 4252 section 7 signed data for a publickey request.
+
+    Format:
+      string  session identifier
+      byte    SSH_MSG_USERAUTH_REQUEST (50)
+      string  user name
+      string  service name
+      string  "publickey"
+      boolean TRUE
+      string  public key algorithm name
+      string  public key to be used for authentication
+    """
+    var data: [u8] = []
+    data = ssh_put_string(data, session_id)
+    data = ssh_put_byte(data, SSH_MSG_USERAUTH_REQUEST)
+    data = ssh_put_text(data, request.username)
+    data = ssh_put_text(data, request.service)
+    data = ssh_put_text(data, "publickey")
+    data = ssh_put_bool(data, true)
+    data = ssh_put_text(data, request.key_algo)
+    ssh_put_string(data, request.key_blob)
+
+fn _ssh_verify_publickey_signature(request: SshAuthRequest, session_id: [u8]) -> bool:
+    """Verify the Ed25519 signature of a signed publickey request."""
+    val public_key = _ssh_parse_ed25519_key_blob(request.key_blob)
+    if public_key == nil:
+        return false
+    val signature = _ssh_decode_signature_envelope(request.signature, request.key_algo)
+    if signature == nil:
+        return false
+    val signed_data = _ssh_publickey_signed_data(request, session_id)
+    ed25519_verify(public_key, signed_data, signature)
+
+fn ssh_check_public_key_auth(request: SshAuthRequest, session_id: [u8], user_db: SshUserDb) -> SshPublicKeyAuthCheck:
+    """Evaluate a parsed publickey USERAUTH_REQUEST (RFC 4252 section 7).
+
+    An unsigned probe (has_signature=false) yields probe_accepted when the
+    offered key is authorized; the caller answers SSH_MSG_USERAUTH_PK_OK and
+    the client retries with a signature. A signed request is valid only when
+    the key is authorized for the user AND the Ed25519 signature over the
+    session-bound signed data verifies. Authorization is checked before any
+    signature work so an unauthorized key never reaches the verifier.
+    """
+    var valid = false
+    var probe_accepted = false
+    if request.method == "publickey" and request.key_algo == "ssh-ed25519":
+        if user_db.authenticate_key(request.username, request.key_blob):
+            if not request.has_signature:
+                probe_accepted = true
+            else:
+                valid = _ssh_verify_publickey_signature(request, session_id)
+    SshPublicKeyAuthCheck(
+        valid: valid,
+        probe_accepted: probe_accepted,
+        algorithm: request.key_algo,
+        key_blob: request.key_blob
+    )
 
 # ============================================================================
 # Internal Helpers
