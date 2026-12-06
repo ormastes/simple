@@ -158,7 +158,7 @@ terminal_failures=3
         log.symlink_to(outside)
         self.assertIn("stage2-cli-progress entry=full phase=unobserved\n", self.step())
 
-    def make_bound_candidate(self, backfill=False, archive_magic=True):
+    def make_bound_candidate(self, backfill=False, archive_magic=True, continuation_fixture=False):
         # Exercise the real capsule publisher and resolver against a small source tree.
         for path in ("src/compiler", "src/app", "src/lib", "src/os", "src/runtime", "src/package_ownership",
                      "src/plugins", "src/compositions", "examples/10_tooling",
@@ -170,6 +170,29 @@ terminal_failures=3
             shutil.copyfile(REPO / name, self.root / name)
         shutil.copytree(REPO / "scripts/check/lib/bootstrap-stage3", self.root / "scripts/check/lib/bootstrap-stage3")
         (self.root / "scripts/bootstrap/stage2-build-input-app-dirs.txt").write_text("cli\n")
+        if continuation_fixture:
+            # The real binding publisher/resolver below runs unchanged. This
+            # fixture captures the continuation controller's exact invocation;
+            # it does not emulate compiler-test admission semantics.
+            (self.root / "scripts/bootstrap/admit-built-stage2-compiler-tests.shs").write_text(
+                'set -eu\nprintf "%s\\n" "$@" >>"$CONTINUATION_PROBE"\n'
+                'printf "threads=%s workers=%s internal=%s campaign=%s\\n" '
+                '"$BOOTSTRAP_VERIFY_BUILD_THREADS" "$BOOTSTRAP_VERIFY_TEST_WORKERS" '
+                '"$BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT" "$BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS" '
+                '>>"$CONTINUATION_PROBE"\n'
+                '[ "${CONTINUATION_TEST_RESULT:-1}" = 0 ] || exit 1\n'
+                'for a in "$@"; do case "$a" in --output=*) out=${a#*=};; esac; done\n'
+                'plat=x86_64-unknown-linux-gnu\nmatrix="$out/stage2-compiler-tests/$plat"\n'
+                'candidate="$out/stage3/$plat/stage2-admitted/simple"\n'
+                'sha=$(sha256sum "$candidate" | cut -d " " -f1)\n'
+                'source_sha=$(sed -n "s/^source_snapshot_sha256=//p" "$(dirname "$candidate")/admission.env")\n'
+                'printf "schema=bootstrap-phase-verification-v1\\nphase=stage2\\nhash_policy=canonical\\n'
+                'expected_compiler_sha256=%s\\nactual_compiler_sha256=%s\\noverall=PASS\\nterminal_failures=0\\n" '
+                '"$sha" "$sha" >"$matrix/verification/summary.env"\n'
+                'summary_sha=$(sha256sum "$matrix/verification/summary.env" | cut -d " " -f1)\n'
+                'printf "schema=simple-bootstrap-stage2-compiler-tests-v1\\nstatus=pass\\n'
+                'candidate=%s\\ncandidate_sha256=%s\\nsource_snapshot_sha256=%s\\nverification_summary_sha256=%s\\n" '
+                '"$candidate" "$sha" "$source_sha" "$summary_sha" >"$matrix/stage2-compiler-tests.env"\n')
         (self.root / "src/compiler/example.spl").write_text("fn main():\n    0\n")
         self.git("add", "--", "src", "scripts/bootstrap", "scripts/check/lib")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -231,6 +254,10 @@ sanity_evidence_sha256={digest(sanity)}
         parent.write_text("schema=simple-bootstrap-stage2-parent-provenance-v1\nauthority=explicit-full-bootstrap-stage2-trust-root\n"
             f"candidate_sha256={sha}\nadmission_receipt_sha256={digest(admission)}\nsource_snapshot_sha256={digest(source_snapshot)}\n")
         self.summary.write_text(self.summary.read_text().replace("a" * 64, sha))
+        if continuation_fixture:
+            self.summary.write_text(self.summary.read_text() +
+                                    f"target_source_snapshot_sha256={digest(source_snapshot)}\n"
+                                    f"tool_input_identity_sha256={'a' * 64}\n")
         self.rejection.write_text(self.rejection.read_text().replace("a" * 64, sha) + f"candidate={candidate}\n")
         return candidate, runtime / "simple"
 
@@ -403,6 +430,96 @@ sanity_evidence_sha256={digest(sanity)}
             self.assertEqual(output.read_text(), "")
         finally:
             os.chdir(old)
+
+    def test_same_run_continuation_requires_manual_exact_timeout_and_retained_cache(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        candidate, _ = self.make_bound_candidate(continuation_fixture=True)
+        sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        self.rejection.write_text(self.rejection.read_text().replace("verification_status=124", "verification_status=1"))
+        probe = self.root / "continuation-probe"
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        output = self.root / "github-output"
+        output.touch()
+        cached = self.fixture / "cache/compiler-tools/stage2" / sha / ("a" * 64) / "full-cli"
+        cached.mkdir(parents=True)
+        (cached / "retained.hir").write_bytes(b"retained fixture shard")
+        shutil.copyfile(candidate, self.fixture / "verification/compiler.snapshot")
+        env = dict(CONTINUE_REJECTED_STAGE2_TESTS="1", CONTINUATION_PROBE=str(probe),
+                   GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output),
+                   RETAIN_REJECTED_STAGE2="1")
+        self.step(**dict(env, GITHUB_EVENT_NAME="push"))
+        self.assertFalse(probe.exists())
+        shutil.rmtree(self.matrix)
+        self.step(**env)
+        self.assertTrue(probe.exists())
+        invocation = probe.read_text()
+        self.assertIn(f"--source-root={self.root}\n", invocation)
+        self.assertIn(f"--output={self.matrix.parents[1]}\n", invocation)
+        self.assertIn("--platform=x86_64-unknown-linux-gnu\n--backend=llvm\n--strategy=normal\n", invocation)
+        budget = int(next(line.split("=", 1)[1] for line in invocation.splitlines() if line.startswith("--timeout-seconds=")))
+        self.assertGreater(budget, 0)
+        self.assertLessEqual(budget, 5280)
+        self.assertIn(f"threads=2 workers=1 internal={budget} campaign={budget}", invocation)
+        self.assertTrue((self.matrix / "continuation-initial-summary.env").is_file())
+        self.assertEqual(output.read_text(), "retained_stage2=true\n")
+        # Running the reporter again cannot launch another continuation of
+        # the same original matrix (the exclusive initial-summary marker).
+        result = subprocess.run(["python3", REPORT, str(self.matrix)], cwd=self.root, text=True, capture_output=True,
+                                env=dict(self.env, **env))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("stage2-continuation result=unavailable", result.stdout)
+        self.assertEqual(probe.read_text(), invocation)
+
+    def test_same_run_continuation_never_runs_without_verified_cache(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        candidate, _ = self.make_bound_candidate(continuation_fixture=True)
+        sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        self.rejection.write_text(self.rejection.read_text().replace("verification_status=124", "verification_status=1"))
+        shutil.copyfile(candidate, self.fixture / "verification/compiler.snapshot")
+        probe = self.root / "continuation-probe"
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        output = self.root / "github-output"
+        output.touch()
+        text = self.step(CONTINUE_REJECTED_STAGE2_TESTS="1", CONTINUATION_PROBE=str(probe),
+                         GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        self.assertIn("stage2-continuation result=unavailable", text)
+        self.assertFalse(probe.exists())
+        self.assertFalse((self.matrix / "continuation-initial-summary.env").exists())
+        # Even a real payload under another sole 64-hex namespace must not
+        # trigger a cold retry of the original tool-input identity.
+        shutil.rmtree(self.matrix)
+        wrong = self.fixture / "cache/compiler-tools/stage2" / sha / ("b" * 64) / "full-cli"
+        wrong.mkdir(parents=True)
+        (wrong / "retained.hir").write_bytes(b"wrong tool identity")
+        text = self.step(CONTINUE_REJECTED_STAGE2_TESTS="1", CONTINUATION_PROBE=str(probe),
+                         GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        self.assertIn("stage2-continuation result=unavailable", text)
+        self.assertFalse(probe.exists())
+
+    def test_same_run_continuation_gate_pass_still_preserves_smoke_failure(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        candidate, _ = self.make_bound_candidate(continuation_fixture=True)
+        sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        self.rejection.write_text(self.rejection.read_text().replace("verification_status=124", "verification_status=1"))
+        cached = self.fixture / "cache/compiler-tools/stage2" / sha / ("a" * 64) / "full-cli"
+        cached.mkdir(parents=True)
+        (cached / "retained.hir").write_bytes(b"retained fixture shard")
+        shutil.copyfile(candidate, self.fixture / "verification/compiler.snapshot")
+        probe = self.root / "continuation-probe"
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        output = self.root / "github-output"
+        output.touch()
+        # The fixture exercises only reporter control flow. It never claims
+        # that a real compiler or gate was executed by this unit test.
+        text = self.step(CONTINUE_REJECTED_STAGE2_TESTS="1", CONTINUATION_PROBE=str(probe), CONTINUATION_TEST_RESULT="0",
+                         GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output),
+                         RETAIN_REJECTED_STAGE2="1", RETAIN_REJECTED_STAGE2_RUNTIME="1")
+        self.assertIn("stage2-continuation result=PASS status=0 stage2_gate_only=true", text)
+        self.assertEqual(list(temp.iterdir()), [])
+        self.assertEqual(output.read_text(), "")
 
 
 if __name__ == "__main__":
