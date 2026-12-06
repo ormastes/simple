@@ -5108,6 +5108,14 @@ pub fn rt_vulkan_get_device_fn(_args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(device))
 }
 
+/// `rt_vulkan_selected_device_index() -> i64` — returns selected physical device index or `-1`
+pub fn rt_vulkan_selected_device_index_fn(_args: &[Value]) -> Result<Value, CompileError> {
+    use vulkan_dlopen::VK_STATE;
+    let guard = VK_STATE.lock().unwrap();
+    let index = guard.as_ref().map(|s| s.selected_device_index as i64).unwrap_or(-1);
+    Ok(Value::Int(index))
+}
+
 /// `rt_vulkan_get_renderdoc_device_pointer() -> i64` — returns RenderDoc's Vulkan device pointer.
 ///
 /// RenderDoc's in-application API expects the dispatch table pointer stored at

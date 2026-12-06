@@ -3150,6 +3150,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_vulkan_free_buffer", gpu::rt_vulkan_free_buffer_fn);
     insert_simple!("rt_vulkan_get_device", gpu::rt_vulkan_get_device_fn);
     insert_simple!(
+        "rt_vulkan_selected_device_index",
+        gpu::rt_vulkan_selected_device_index_fn
+    );
+    insert_simple!(
         "rt_vulkan_get_renderdoc_device_pointer",
         gpu::rt_vulkan_get_renderdoc_device_pointer_fn
     );

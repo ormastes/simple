@@ -92,6 +92,7 @@ pub(in super::super) fn install(m: &mut HashMap<&'static str, ExternHandler>) {
         "rt_vulkan_device_count",
         "rt_vulkan_select_device",
         "rt_vulkan_get_device",
+        "rt_vulkan_selected_device_index",
         "rt_vulkan_device_name",
         "rt_vulkan_device_type",
         "rt_vulkan_device_driver_identity",
