@@ -3687,6 +3687,10 @@ fn explicit_auto_table_column_offsets(
                 )
                 val cell_style = styles[cell]
                 if span == 1 and column < column_count:
+                    val collapse_adj = if styles[table].border_collapse == "collapse":
+                        (cell_style.border_l + cell_style.border_r) / 2
+                    else:
+                        0
                     var cell_width = if cell_style.width_px > 0:
                         css_outer_width(
                             nodes[cell], cell_style, cell_style.width_px
@@ -3708,18 +3712,19 @@ fn explicit_auto_table_column_offsets(
                     # border to its column track (uniform-width borders only —
                     # per-edge winner widths stay outside this admission).
                     if styles[table].border_collapse == "collapse" and cell_width > 1:
-                        cell_width = cell_width - (
-                            (cell_style.border_l + cell_style.border_r) / 2
-                        )
+                        cell_width = cell_width - collapse_adj
+                    val pre_clamp_width = cell_width
+                    var max_width = 0
                     if cell_style.max_width_px > 0:
-                        val max_width = css_outer_width(
+                        max_width = css_outer_width(
                             nodes[cell], cell_style,
                             cell_style.max_width_px
                         )
                         if cell_width > max_width:
                             cell_width = max_width
+                    var min_width = 0
                     if cell_style.min_width_px > 0:
-                        val min_width = css_outer_width(
+                        min_width = css_outer_width(
                             nodes[cell], cell_style,
                             cell_style.min_width_px
                         )
@@ -3727,9 +3732,43 @@ fn explicit_auto_table_column_offsets(
                             cell_width = min_width
                     var cell_frac = 0
                     var cell_exact = false
-                    if cell_style.width_px <= 0 and cell_style.min_width_px <= 0 and cell_style.max_width_px <= 0:
+                    val cell_whole_px_lengths = (
+                        cell_style.width_milli == 0 and
+                        cell_style.min_width_milli == 0 and
+                        cell_style.max_width_milli == 0 and
+                        cell_style.pad_l_milli == 0 and
+                        cell_style.pad_r_milli == 0
+                    )
+                    val clamped_by_cell_min = (
+                        cell_style.min_width_px > 0 and
+                        (pre_clamp_width < min_width or (cell_style.max_width_px > 0 and min_width >= max_width))
+                    )
+                    val clamped_by_cell_max = (
+                        cell_style.max_width_px > 0 and
+                        not clamped_by_cell_min and
+                        pre_clamp_width > max_width
+                    )
+                    if cell_style.width_px > 0:
+                        if cell_whole_px_lengths:
+                            val raw_content = table_cell_max_content_width(
+                                nodes, styles, child_index, cell
+                            )
+                            val content_adj = if styles[table].border_collapse == "collapse" and raw_content > 1:
+                                raw_content - collapse_adj
+                            else:
+                                raw_content
+                            if content_adj <= cell_width:
+                                cell_exact = true
+                    elif clamped_by_cell_min or clamped_by_cell_max:
+                        if cell_whole_px_lengths:
+                            cell_exact = true
+                    else:
                         cell_frac = table_cell_text_frac_milli(nodes, styles, child_index, cell)
                         cell_exact = table_cell_text_width_exact(nodes, styles, child_index, cell)
+                        if not cell_exact and cell_whole_px_lengths:
+                            cell_exact = table_cell_child_exact_whole_px(
+                                nodes, styles, child_index, cell
+                            )
                     if cell_width > widths[column]:
                         widths[column] = cell_width
                         col_frac[column] = cell_frac
@@ -3897,13 +3936,13 @@ fn explicit_auto_table_column_offsets(
     offsets
 
 # Chrome 159 column edges minus the whole-pixel `offsets` (milli-px), one per
-# column's LEFT edge; empty when they are not known. Chrome sizes auto columns
-# in LayoutUnits (1/64 px): a table with room to spare gives column i
-# `floor(width * max_i / sum(max))` (the last one takes the rest), and a
-# shrink-to-fit table gives each its max-content width. Measured on
-# `width:61px` over cells 455/64, 228/64, 228/64 wide: edges 0, 1949, 2926
-# (table_cell_pen_origin_chrome159_spec). Known only when every column's
-# max-content width is exact and the columns are not being compressed.
+# column boundary (`column_count + 1` entries, including the trailing edge);
+# empty when not known. Chrome sizes auto columns in LayoutUnits (1/64 px): a
+# table with room to spare gives column i `floor(width * max_i / sum(max))` (the
+# last one takes the rest up to `target`), and a shrink-to-fit table (`target ==
+# 0`) gives each column its max-content width (and its trailing right edge carries
+# the sum's sub-pixel residual). For `target == 0`, exact prefix columns still
+# produce exact prefix edges before any non-exact column.
 # At device scale k Blink lays out zoomed (use-zoom-for-dsf), so the
 # LayoutUnit is 1/64 DEVICE px = 1/(64 k) CSS px: a 345 px table's second
 # column starts at 158.4140625 (40553/256), not at the 1/64 CSS floor
@@ -3915,6 +3954,25 @@ fn table_column_edge_frac_milli(max_milli: [i32], col_exact: [bool], target: i32
     val column_count = max_milli.len().to_i32()
     val k = layout_device_scale()
     val grid: i64 = 64 * (if k > 1: k as i64 else: 1)
+    if target == 0:
+        var fracs: [i32] = []
+        var edge64: i64 = 0
+        var column = 0
+        while column < column_count:
+            if not col_exact[column]:
+                if column == 0:
+                    return []
+                fracs.push(((edge64 * 1000) / grid - (offsets[column] as i64) * 1000) as i32)
+                var rest = column + 1
+                while rest <= column_count:
+                    fracs.push(0)
+                    rest = rest + 1
+                return fracs
+            fracs.push(((edge64 * 1000) / grid - (offsets[column] as i64) * 1000) as i32)
+            edge64 = edge64 + ((max_milli[column] as i64) * grid + 500) / 1000
+            column = column + 1
+        fracs.push(((edge64 * 1000) / grid - (offsets[column_count] as i64) * 1000) as i32)
+        return fracs
     var max64: [i64] = []
     var sum64: i64 = 0
     var column = 0
@@ -3926,16 +3984,97 @@ fn table_column_edge_frac_milli(max_milli: [i32], col_exact: [bool], target: i32
         sum64 = sum64 + unit
         column = column + 1
     val total64 = (target as i64) * grid
-    if sum64 <= 0 or (target != 0 and total64 < sum64):
+    if sum64 <= 0 or total64 < sum64:
         return []
     var fracs: [i32] = []
     var edge64: i64 = 0
     column = 0
     while column < column_count:
         fracs.push(((edge64 * 1000) / grid - (offsets[column] as i64) * 1000) as i32)
-        edge64 = edge64 + (if target == 0: max64[column] else: total64 * max64[column] / sum64)
+        edge64 = edge64 + total64 * max64[column] / sum64
         column = column + 1
+    fracs.push(0)
     fracs
+
+# Exact whole-px outer width of a table cell's block/inline-block child `c`
+# when constrained by an authored whole-px width, min-width, or max-width; -1
+# when its width is content-driven or sub-pixel.
+fn table_child_exact_whole_outer_w(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, c: i32) -> i32:
+    val cst = styles[c]
+    if cst.display == "inline" and not grid_item_is_replaced(nodes[c]):
+        return -1
+    if cst.width_milli != 0 or cst.min_width_milli != 0 or cst.max_width_milli != 0 or cst.pad_l_milli != 0 or cst.pad_r_milli != 0 or cst.margin_l_milli != 0 or cst.margin_r_milli != 0:
+        return -1
+    val atomic_box = cst.display == "inline-block" or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea"
+    if atomic_box and (cst.margin_l_pct or cst.margin_r_pct):
+        return -1
+    val margins = if atomic_box:
+        (if cst.margin_l > 0: cst.margin_l else: 0) + (if cst.margin_r > 0: cst.margin_r else: 0)
+    else:
+        0
+    if cst.width_px > 0 or cst.width_zero:
+        val base_w = if cst.width_px > 0: css_outer_width(nodes[c], cst, cst.width_px) else: css_outer_width(nodes[c], cst, 0)
+        return constrained_outer_width(nodes[c], cst, base_w) + margins
+    if cst.min_width_px <= 0 and cst.max_width_px <= 0:
+        return -1
+    var raw_w = flex_item_max_content_width(nodes, styles, child_index, c)
+    val replaced_w = inline_replaced_predicted_width(nodes[c], cst)
+    if replaced_w > raw_w:
+        raw_w = replaced_w
+    val control_w = text_control_auto_outer_w(nodes[c], cst)
+    if control_w > raw_w:
+        raw_w = control_w
+    val max_outer = if cst.max_width_px > 0: css_outer_width(nodes[c], cst, cst.max_width_px) else: -1
+    val min_outer = if cst.min_width_px > 0: css_outer_width(nodes[c], cst, cst.min_width_px) else: -1
+    if min_outer > 0 and (max_outer <= 0 or min_outer >= max_outer):
+        if raw_w < min_outer or (max_outer > 0 and min_outer >= max_outer):
+            return min_outer + margins
+        return -1
+    if max_outer > 0 and raw_w > max_outer:
+        return max_outer + margins
+    if min_outer > 0 and raw_w < min_outer:
+        return min_outer + margins
+    -1
+
+# True when `table_cell_max_content_width` equals an exact whole-px width
+# determined by constrained block/atomic child boxes inside `cell`.
+fn table_cell_child_exact_whole_px(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32) -> bool:
+    var max_exact = -1
+    var max_nonexact = 0
+    var inline_count = 0
+    var c = child_index.first_child[cell]
+    while c >= 0:  # cpu-lane-loop-ok: one pass over direct children of one table cell
+        val cst = styles[c]
+        if cst.display != "none" and cst.display != "marker":
+            if nodes[c].tag == "#text":
+                if nodes[c].text_trimmed.len() > 0:
+                    return false
+            elif cst.display == "inline" and not grid_item_is_replaced(nodes[c]):
+                return false
+            elif cst.display == "inline-block" or grid_item_is_replaced(nodes[c]) or nodes[c].tag == "input" or nodes[c].tag == "select" or nodes[c].tag == "textarea":
+                inline_count = inline_count + 1
+                if inline_count > 1:
+                    return false
+                val exact_w = table_child_exact_whole_outer_w(nodes, styles, child_index, c)
+                if exact_w < 0:
+                    return false
+                if exact_w > max_exact:
+                    max_exact = exact_w
+            else:
+                val exact_w = table_child_exact_whole_outer_w(nodes, styles, child_index, c)
+                if exact_w >= 0:
+                    if exact_w > max_exact:
+                        max_exact = exact_w
+                else:
+                    var child_w = flex_item_max_content_width(nodes, styles, child_index, c)
+                    if cst.max_width_px > 0 or cst.min_width_px > 0:
+                        child_w = constrained_outer_width(nodes[c], cst, child_w)
+                    if child_w > max_nonexact:
+                        max_nonexact = child_w
+        c = child_index.next_sibling[c]
+    if inline_count > 0 and (max_exact <= 0 or max_nonexact > 0):
+        return false
+    max_exact > 0 and max_exact > max_nonexact
 
 # The one `#text` run that is a table cell's whole max-content width: the
 # cell's only child, or the only child of its only child when that is a
