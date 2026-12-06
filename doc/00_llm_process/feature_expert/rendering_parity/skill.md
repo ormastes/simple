@@ -994,11 +994,16 @@ separators or `..` and equal comparisons are rejected without publishing.
   Probe px (1x / 4x): controls 5548 -> 164 / 69519 -> 2387; shrink lines
   (`Blpha` page) 5617 -> 0 / 78076 -> 699; with `Alpha` 5567 -> 611 /
   77403 -> 5434; eight `Yo frac end` variants 0 at 1x.
-  Catalog: 0 px on all 8 pages at 1x and 4x. Open: (1) a spaced run's
-  collapsed space does not kern across nodes (`Wi <span>Alpha</span> Beta`
-  at 2px: Liberation Sans kerns space + `A`, the box is 1 px wide, 611 px
-  at 1x; `cross_node_kern` skips spaced runs); a space kerned against the
-  run's OWN edge glyph is missed too (` Yeta`: 1 px wide). (3) A float or
+  Catalog: 0 px on all 8 pages at 1x and 4x. Space kerning follow-up
+  (2026-12-06, `spaced_run_space_kerning_chrome159_spec`, red 0/2 -> 2/2):
+  fixed (1) — spaced runs now populate `resolved_lead_space_milli` /
+  `resolved_trail_space_milli` (via `edge_space_kerned` + spacing delta) and
+  `_xnode_edge_leaf` / `_xnode_kern_pair` carry cross-node `(space, glyph)`
+  kerning onto the left spaced `#text` run's `resolved_trail_space_milli` so
+  `foo <span>A</span>` / `Under gypsy <span>At</span>` (`letter-spacing:1.3px`
+  and `word-spacing:2px`) match Chrome 159 at 1x and 4x. `lead_space_exact_milli`,
+  `_inline_line_exact_walk`, and `_spaced_item_width_err_milli` now read those
+  kerned edge spaces instead of overwriting with flat unkerned `run[1]`. (3) A float or
   inline-block of several spaced runs still wraps, as its unspaced twin
   does (the whole-px max-content walk, not this rule). A spaced span on its
   parent's line wraps its last word early (`xxxx <span>Under gypsy
