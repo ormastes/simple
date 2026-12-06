@@ -43,8 +43,7 @@ use std.tls.types.{
     CONTENT_TYPE_ALERT,
     CONTENT_TYPE_APPLICATION_DATA,
     TLS_VERSION_1_2,
-    TLS_RECORD_HEADER_SIZE,
-    TLS_MAX_FRAGMENT_LENGTH
+    TLS_RECORD_HEADER_SIZE
 }
 use std.tls.record.{is_fatal_alert}
 use std.nogc_async_mut.io.tls_common.{
@@ -53,11 +52,7 @@ use std.nogc_async_mut.io.tls_common.{
     TlsHandshakeState,
     wire_to_bytes,
     encode_u8,
-    encode_u16_be,
-    tls_aes_gcm_encrypt_hex,
-    tls_aes_gcm_decrypt_hex,
-    tls_wire_to_hex,
-    tls_hex_to_wire
+    encode_u16_be
 }
 use std.nogc_async_mut.io.tls_io.{
     read_tls_record,
@@ -68,33 +63,9 @@ use std.nogc_async_mut.io.tls_io.{
     tls_tcp_set_nonblocking
 }
 use std.nogc_async_mut.io.tls_handshake.{perform_server_handshake}
+use std.nogc_async_mut.io.tls12_gcm_record.{TLS12_GCM_MAX_RECORD_PAYLOAD, tls12_gcm_open_record, tls12_gcm_seal_record}
+use std.common.string_core.{bytes_to_text, text_to_bytes}
 use std.tls.utilities.{byte_at}
-
-# ============================================================================
-# Hex Helpers
-# ============================================================================
-
-val HEX_CHARS = "0123456789abcdef"
-
-fn hex_byte(v: i64) -> text:
-    """Convert a byte value (0-255) to a 2-character lowercase hex string."""
-    encode_u8(byte_at(HEX_CHARS, (v >> 4) & 15)) + encode_u8(byte_at(HEX_CHARS, v & 15))
-
-fn hex_u16_be(value: i64) -> text:
-    """Encode a 16-bit value as 4-char hex (big-endian)."""
-    hex_byte((value >> 8) & 255) + hex_byte(value & 255)
-
-fn hex_u64_be(value: i64) -> text:
-    """Encode a 64-bit value as 16-char hex (big-endian)."""
-    hex_byte((value >> 56) & 255) + hex_byte((value >> 48) & 255) + hex_byte((value >> 40) & 255) + hex_byte((value >> 32) & 255) + hex_byte((value >> 24) & 255) + hex_byte((value >> 16) & 255) + hex_byte((value >> 8) & 255) + hex_byte(value & 255)
-
-fn build_gcm_nonce_hex(implicit_iv_hex: text, seq_num: i64) -> text:
-    """Build 12-byte GCM nonce as hex: 4-byte implicit IV (8 hex chars) + 8-byte seq (16 hex chars)."""
-    implicit_iv_hex + hex_u64_be(seq_num)
-
-fn build_aead_aad_hex(seq_num: i64, content_type: i64, version: i64, length: i64) -> text:
-    """Build 13-byte AEAD AAD as hex: seq(8) + content_type(1) + version(2) + length(2)."""
-    hex_u64_be(seq_num) + hex_byte(content_type) + hex_u16_be(version) + hex_u16_be(length)
 
 # ============================================================================
 # AsyncTlsStream
@@ -127,7 +98,7 @@ class AsyncTlsStream:
         val content_type = byte_at(header_bytes, 0)
         val record_len = (byte_at(header_bytes, 3) * 256) + byte_at(header_bytes, 4)
 
-        if record_len > TLS_MAX_FRAGMENT_LENGTH:
+        if record_len > TLS12_GCM_MAX_RECORD_PAYLOAD:
             return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS record too large"))
 
         val payload_wire = recv_exact(self.driver, self.fd, record_len)
@@ -146,19 +117,16 @@ class AsyncTlsStream:
         if content_type != CONTENT_TYPE_APPLICATION_DATA:
             return Err(IoError(kind: IoErrorKind.InvalidData, message: "expected application data record"))
 
-        # Convert wire data to hex for binary-safe crypto
-        val key_hex = tls_wire_to_hex(self.session_keys.client_write_key, 16)
-        val iv_hex = tls_wire_to_hex(self.session_keys.client_write_iv, 4)
-        val payload_hex = tls_wire_to_hex(payload_wire, record_len)
-        val nonce_hex = build_gcm_nonce_hex(iv_hex, self.client_seq)
-        val aad_hex = build_aead_aad_hex(self.client_seq, content_type, TLS_VERSION_1_2, record_len)
-        val pt_hex = tls_aes_gcm_decrypt_hex(key_hex, nonce_hex, payload_hex, aad_hex)
+        # RFC 5288: the record payload is explicit_nonce(8) + ciphertext + tag;
+        # the AAD carries the plaintext length, not the record length.
+        val raw_record = text_to_bytes(header_wire + payload_wire)
+        val seq = self.client_seq
         self.client_seq = self.client_seq + 1
-
-        if pt_hex == nil:
+        val plain = tls12_gcm_open_record(raw_record, self.session_keys.client_write_key, self.session_keys.client_write_iv, seq)
+        if plain.is_none():
             return Err(IoError(kind: IoErrorKind.InvalidData, message: "AES-GCM decryption failed"))
 
-        Ok(tls_hex_to_wire(pt_hex))
+        Ok(bytes_to_text(plain ?? []))
 
     fn write(data: text) -> Result<i64, IoError>:
         """Encrypt and send application data over the TLS stream.
@@ -169,22 +137,15 @@ class AsyncTlsStream:
         if self.is_closed:
             return Err(IoError(kind: IoErrorKind.Other, message: "TLS stream is closed"))
 
-        val data_len = len(wire_to_bytes(data))
+        val plain_bytes = text_to_bytes(data)
+        val data_len = plain_bytes.len()
 
-        # Convert key/IV/plaintext to hex for binary-safe crypto
-        val key_hex = tls_wire_to_hex(self.session_keys.server_write_key, 16)
-        val iv_hex = tls_wire_to_hex(self.session_keys.server_write_iv, 4)
-        val data_hex = tls_wire_to_hex(data, data_len)
-        val nonce_hex = build_gcm_nonce_hex(iv_hex, self.server_seq)
-        val aad_hex = build_aead_aad_hex(self.server_seq, CONTENT_TYPE_APPLICATION_DATA, TLS_VERSION_1_2, data_len)
-        val ct_hex = tls_aes_gcm_encrypt_hex(key_hex, nonce_hex, data_hex, aad_hex)
+        # RFC 5288: explicit nonce in the clear, AAD over the plaintext length.
+        val record = tls12_gcm_seal_record(plain_bytes, self.session_keys.server_write_key, self.session_keys.server_write_iv, self.server_seq)
+        if record.len() == 0:
+            return Err(IoError(kind: IoErrorKind.InvalidData, message: "TLS record could not be sealed"))
         self.server_seq = self.server_seq + 1
-
-        # ct_hex is ASCII hex — len(ct_hex)/2 gives the wire byte count
-        val ct_len = len(ct_hex) / 2
-        val ct_wire = tls_hex_to_wire(ct_hex)
-        val record_header = encode_u8(CONTENT_TYPE_APPLICATION_DATA) + encode_u16_be(TLS_VERSION_1_2) + encode_u16_be(ct_len)
-        val record_wire = record_header + ct_wire
+        val record_wire = bytes_to_text(record)
 
         val send_result = send_all(self.driver, self.fd, record_wire)
         if not send_result:
