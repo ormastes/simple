@@ -1,6 +1,8 @@
 # Builtin sheets/slides registries unreachable after onCommand activation
 
-Status: verification-pending
+Status: CLOSED 2026-12-06 (lane p3-k1) — verified on release/1.0.0 tip `fa08a6360c9`,
+Windows seed `simple-local-20261202-carbon.exe`:
+`activation_hook_spec.spl` SPEC FILE VERDICT outcome=OK, executed=11 passed=11 failed=0.
 
 ## Root cause and fix (2026-11-15, branch work/caret-activation-bugdb-fix)
 
