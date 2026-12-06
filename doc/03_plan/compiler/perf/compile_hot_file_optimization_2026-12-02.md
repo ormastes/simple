@@ -436,7 +436,7 @@ A second bounded build of the identical fixture enabled the existing SIMPLE_MIR_
 | Registry promotion complete through transient scope end | 1,420 | 128,216 |
 | Remaining scope tail | 2 | 128,216 |
 
-Process RSS dropped by 215,332 KiB across the scope-end boundary. The candidate ELF exports rt_transient_array_scope_end at 0x43dcb7a. Its sampled symbols identify the Rust simple_runtime implementation in src/compiler_rust/runtime/src/value/collections.rs, alongside the raw scope-end runtime bridge. The C runtime_native.c component is a separate provider. Its standalone scope-cap selfcheck passed 12,856 assertions. Two synthetic array-and-float populations reclaimed 20,000 and 200,000 tracked entries in 1.778 and 23.599 ms, respectively, with zero raw entries. Those counts belong to the standalone C component.
+Process RSS dropped by 215,332 KiB across the scope-end boundary. The candidate ELF contains the global symbol rt_transient_array_scope_end at 0x43dcb7a. Its sampled symbols identify the Rust simple_runtime implementation in src/compiler_rust/runtime/src/value/collections.rs, alongside the raw scope-end runtime bridge. The C runtime_native.c component is a separate provider. Its standalone scope-cap selfcheck passed 12,856 assertions. Two synthetic array-and-float populations reclaimed 20,000 and 200,000 tracked entries in 1.778 and 23.599 ms, respectively, with zero raw entries. Those counts belong to the standalone C component.
 
 ### Native CPU samples during catalog scope teardown
 
