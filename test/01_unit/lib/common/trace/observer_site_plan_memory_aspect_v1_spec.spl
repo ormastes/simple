@@ -1,0 +1,252 @@
+# Purpose and audience: executable specification of D2 site->plan capture map
+# and D18 memory aspect + D6 boundary redaction contracts.
+# @cover src/lib/common/trace/observer_site_plan_map_v1.spl
+# @cover src/lib/common/trace/observer_memory_aspect_v1.spl
+
+use std.spec.*
+use std.common.trace.observer_contract_v1.{
+    TraceInstrumentationV1,
+    TraceSiteV1,
+    TraceFailureV1
+}
+use std.common.trace.observer_site_plan_map_v1.*
+use std.common.trace.observer_memory_aspect_v1.*
+
+fn make_site(module_instance: u64, site_id: u32) -> TraceSiteV1:
+    TraceSiteV1(module_instance: module_instance, site_id: site_id)
+
+fn make_plan(plan_id: u64, mode: SiteCaptureModeV1, aspect_kind: text, redaction: bool) -> CapturePlanV1:
+    CapturePlanV1(
+        plan_id: plan_id,
+        mode: mode,
+        aspect_kind: aspect_kind,
+        event_mask: 7u64,
+        sample_rate: 1u64,
+        redaction_required: redaction
+    )
+
+describe "D2 site->plan capture map (observer_site_plan_map_v1)":
+    it "aligns capture modes with observer_contract_v1 TraceInstrumentationV1":
+        expect(site_capture_mode_from_instrumentation_v1(TraceInstrumentationV1.Off)).to_equal(SiteCaptureModeV1.ERASED)
+        expect(site_capture_mode_from_instrumentation_v1(TraceInstrumentationV1.Dynamic)).to_equal(SiteCaptureModeV1.DYNAMIC_READY)
+        expect(site_capture_mode_from_instrumentation_v1(TraceInstrumentationV1.AlwaysOn)).to_equal(SiteCaptureModeV1.STATIC_ON)
+        expect(site_capture_mode_to_instrumentation_v1(SiteCaptureModeV1.ERASED)).to_equal(TraceInstrumentationV1.Off)
+        expect(site_capture_mode_to_instrumentation_v1(SiteCaptureModeV1.DYNAMIC_READY)).to_equal(TraceInstrumentationV1.Dynamic)
+        expect(site_capture_mode_to_instrumentation_v1(SiteCaptureModeV1.STATIC_ON)).to_equal(TraceInstrumentationV1.AlwaysOn)
+        expect(site_capture_mode_name_v1(SiteCaptureModeV1.ERASED)).to_equal("erased")
+        expect(site_capture_mode_name_v1(SiteCaptureModeV1.DYNAMIC_READY)).to_equal("dynamic_ready")
+        expect(site_capture_mode_name_v1(SiteCaptureModeV1.STATIC_ON)).to_equal("static_on")
+
+    it "registers sites, enforces epoch checks, and fails closed on unknown sites":
+        var map = SitePlanMapV1.create(4).unwrap()
+        val epoch1 = map.current_epoch()
+        expect(epoch1).to_equal(1u64)
+
+        val site_a = make_site(10u64, 2u32)
+        val plan_a = make_plan(101u64, SiteCaptureModeV1.DYNAMIC_READY, "memory", true)
+        val epoch2 = map.register_site(site_a, plan_a, epoch1).unwrap()
+        expect(epoch2).to_equal(2u64)
+
+        # Stale epoch 1 must fail closed with InvalidHandle
+        expect(map.lookup(site_a, epoch1).unwrap_err()).to_equal(TraceFailureV1.InvalidHandle)
+        expect(map.lookup(site_a, 0u64).unwrap_err()).to_equal(TraceFailureV1.InvalidHandle)
+
+        # Current epoch succeeds
+        val found = map.lookup(site_a, epoch2).unwrap()
+        expect(found.plan.plan_id).to_equal(101u64)
+        expect(found.bound_epoch).to_equal(epoch2)
+        expect(map.lookup_capturing(site_a, epoch2).unwrap().is_some()).to_equal(true)
+
+        # Unknown site fails closed with InvalidMap
+        val missing = make_site(10u64, 99u32)
+        expect(map.lookup(missing, epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+        expect(map.lookup_capturing(missing, epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+
+        # Invalid zero site fields fail with InvalidArgument
+        expect(map.lookup(make_site(0u64, 1u32), epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(map.lookup(make_site(1u64, 0u32), epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+
+    it "enforces valid and invalid ERASED/DYNAMIC_READY/STATIC_ON mode transitions":
+        var map = SitePlanMapV1.create(8).unwrap()
+        var epoch = map.current_epoch()
+
+        val dyn_site = make_site(1u64, 1u32)
+        val erased_site = make_site(1u64, 2u32)
+        val static_site = make_site(1u64, 3u32)
+
+        epoch = map.register_site(dyn_site, make_plan(1u64, SiteCaptureModeV1.DYNAMIC_READY, "perf", false), epoch).unwrap()
+        epoch = map.register_site(erased_site, make_plan(2u64, SiteCaptureModeV1.ERASED, "memory", true), epoch).unwrap()
+        epoch = map.register_site(static_site, make_plan(3u64, SiteCaptureModeV1.STATIC_ON, "trace", false), epoch).unwrap()
+
+        # ERASED site returns None on lookup_capturing and rejects activation
+        expect(map.lookup_capturing(erased_site, epoch).unwrap().is_none()).to_equal(true)
+        expect(map.transition_mode(erased_site, SiteCaptureModeV1.DYNAMIC_READY, epoch).unwrap_err()).to_equal(TraceFailureV1.InstrumentationAbsent)
+        expect(map.transition_mode(erased_site, SiteCaptureModeV1.STATIC_ON, epoch).unwrap_err()).to_equal(TraceFailureV1.InstrumentationAbsent)
+
+        # STATIC_ON rejects downgrade to DYNAMIC_READY or ERASED
+        expect(map.transition_mode(static_site, SiteCaptureModeV1.DYNAMIC_READY, epoch).unwrap_err()).to_equal(TraceFailureV1.UnsupportedConsistency)
+        expect(map.transition_mode(static_site, SiteCaptureModeV1.ERASED, epoch).unwrap_err()).to_equal(TraceFailureV1.UnsupportedConsistency)
+
+        # DYNAMIC_READY can transition to STATIC_ON (and another dynamic site can transition to ERASED)
+        val dyn_site2 = make_site(1u64, 4u32)
+        epoch = map.register_site(dyn_site2, make_plan(4u64, SiteCaptureModeV1.DYNAMIC_READY, "memory", true), epoch).unwrap()
+        val before_arm = epoch
+        epoch = map.transition_mode(dyn_site, SiteCaptureModeV1.STATIC_ON, epoch).unwrap()
+        expect(epoch).to_be_greater_than(before_arm)
+        expect(map.lookup(dyn_site, epoch).unwrap().plan.mode).to_equal(SiteCaptureModeV1.STATIC_ON)
+
+        epoch = map.transition_mode(dyn_site2, SiteCaptureModeV1.ERASED, epoch).unwrap()
+        expect(map.lookup(dyn_site2, epoch).unwrap().plan.mode).to_equal(SiteCaptureModeV1.ERASED)
+        expect(map.lookup_capturing(dyn_site2, epoch).unwrap().is_none()).to_equal(true)
+
+    it "bounds site table capacity and exports deterministic sorted SDN":
+        var map_a = SitePlanMapV1.create(2).unwrap()
+        var ea = map_a.current_epoch()
+        ea = map_a.register_site(make_site(20u64, 5u32), make_plan(205u64, SiteCaptureModeV1.STATIC_ON, "memory", true), ea).unwrap()
+        ea = map_a.register_site(make_site(10u64, 9u32), make_plan(109u64, SiteCaptureModeV1.DYNAMIC_READY, "perf", false), ea).unwrap()
+
+        # Third site exceeds bounded capacity of 2
+        expect(map_a.register_site(make_site(30u64, 1u32), make_plan(301u64, SiteCaptureModeV1.STATIC_ON, "trace", false), ea).unwrap_err()).to_equal(TraceFailureV1.ResourceExhausted)
+
+        # Register the same two sites in reverse order in map_b; SDN output must match identically
+        var map_b = SitePlanMapV1.create(2).unwrap()
+        var eb = map_b.current_epoch()
+        eb = map_b.register_site(make_site(10u64, 9u32), make_plan(109u64, SiteCaptureModeV1.DYNAMIC_READY, "perf", false), eb).unwrap()
+        eb = map_b.register_site(make_site(20u64, 5u32), make_plan(205u64, SiteCaptureModeV1.STATIC_ON, "memory", true), eb).unwrap()
+
+        # Deterministic snapshot export regardless of insertion order
+        val sdn_a = site_plan_map_to_sdn(map_a)
+        val sdn_a_repeat = map_a.to_sdn()
+        val sdn_b = site_plan_map_to_sdn(map_b)
+        expect(sdn_a).to_equal(sdn_a_repeat)
+        expect(sdn_a).to_start_with("site_plan_map:\n")
+        expect(sdn_a).to_contain("site_count: 2\n")
+        expect(sdn_a).to_contain("mode: dynamic_ready\n")
+        expect(sdn_a).to_contain("mode: static_on\n")
+        # Both maps sort module_instance 10 before module_instance 20
+        val idx10_a = sdn_a.index_of("module_instance: 10") ?? -1
+        val idx20_a = sdn_a.index_of("module_instance: 20") ?? -1
+        expect(idx10_a).to_be_greater_than(0)
+        expect(idx20_a).to_be_greater_than(idx10_a)
+        val idx10_b = sdn_b.index_of("module_instance: 10") ?? -1
+        val idx20_b = sdn_b.index_of("module_instance: 20") ?? -1
+        expect(idx10_b).to_be_greater_than(0)
+        expect(idx20_b).to_be_greater_than(idx10_b)
+
+        # Updating site 10's plan advances epoch and invalidates old epoch
+        val updated_plan = CapturePlanV1(
+            plan_id: 110u64,
+            mode: SiteCaptureModeV1.STATIC_ON,
+            aspect_kind: "perf",
+            event_mask: 15u64,
+            sample_rate: 2u64,
+            redaction_required: true
+        )
+        val ea_next = map_a.update_plan(make_site(10u64, 9u32), updated_plan, ea).unwrap()
+        expect(ea_next).to_equal(4u64)
+        expect(map_a.lookup(make_site(10u64, 9u32), ea).unwrap_err()).to_equal(TraceFailureV1.InvalidHandle)
+        expect(map_a.lookup(make_site(10u64, 9u32), ea_next).unwrap().plan.plan_id).to_equal(110u64)
+
+describe "D18 memory aspect and D6 redaction (observer_memory_aspect_v1)":
+    it "tracks allocator bytes, live counts, peak watermark, and rejects invalid sequences or underflows":
+        var tracker = MemoryAspectTrackerV1.create(4).unwrap()
+        val s1 = tracker.record_alloc(1u64, 1u64, 256u64).unwrap()
+        expect(s1.alloc_bytes).to_equal(256u64)
+        expect(s1.live_bytes).to_equal(256u64)
+        expect(s1.live_count).to_equal(1u64)
+        expect(s1.peak_bytes).to_equal(256u64)
+
+        val s2 = tracker.record_alloc(1u64, 2u64, 128u64).unwrap()
+        expect(s2.alloc_bytes).to_equal(384u64)
+        expect(s2.live_bytes).to_equal(384u64)
+        expect(s2.live_count).to_equal(2u64)
+        expect(s2.peak_bytes).to_equal(384u64)
+
+        # Non-monotonic sequence rejected without mutating state
+        expect(tracker.record_alloc(1u64, 2u64, 64u64).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(tracker.record_free(1u64, 1u64, 64u64).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(tracker.stats_for(1u64).unwrap().live_bytes).to_equal(384u64)
+
+        # Free 256 bytes: live drops to 128, peak remains 384
+        val s3 = tracker.record_free(1u64, 3u64, 256u64).unwrap()
+        expect(s3.free_bytes).to_equal(256u64)
+        expect(s3.live_bytes).to_equal(128u64)
+        expect(s3.live_count).to_equal(1u64)
+        expect(s3.peak_bytes).to_equal(384u64)
+
+        # Over-free and unknown allocator free fail closed
+        expect(tracker.record_free(1u64, 4u64, 200u64).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(tracker.record_free(99u64, 1u64, 16u64).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+        expect(tracker.stats_for(1u64).unwrap().sequence).to_equal(3u64)
+
+    it "computes snapshot checkpoint leak-deltas across allocators":
+        var tracker = MemoryAspectTrackerV1.create(8).unwrap()
+        tracker.record_alloc(1u64, 1u64, 100u64).unwrap()
+        val baseline = tracker.take_checkpoint("before-request")
+
+        # Allocator 1 allocates 64 and frees 64 (zero delta); allocator 2 leaks 512 bytes
+        tracker.record_alloc(1u64, 2u64, 64u64).unwrap()
+        tracker.record_free(1u64, 3u64, 64u64).unwrap()
+        tracker.record_alloc(2u64, 1u64, 512u64).unwrap()
+
+        val delta = tracker.leak_delta_since(baseline, "after-request")
+        expect(delta.leak_detected).to_equal(true)
+        expect(delta.total_leaked_bytes).to_equal(512)
+        expect(delta.total_leaked_count).to_equal(1)
+        expect(delta.entries.len()).to_equal(2)
+        expect(delta.entries[0].allocator_id).to_equal(1u64)
+        expect(delta.entries[0].has_leak).to_equal(false)
+        expect(delta.entries[0].leaked_bytes).to_equal(0)
+        expect(delta.entries[1].allocator_id).to_equal(2u64)
+        expect(delta.entries[1].has_leak).to_equal(true)
+        expect(delta.entries[1].leaked_bytes).to_equal(512)
+        expect(delta.entries[1].leaked_count).to_equal(1)
+
+        # Freeing allocator 2 clears the leak
+        tracker.record_free(2u64, 2u64, 512u64).unwrap()
+        val clean_delta = tracker.leak_delta_since(baseline, "after-cleanup")
+        expect(clean_delta.leak_detected).to_equal(false)
+        expect(clean_delta.total_leaked_bytes).to_equal(0)
+        expect(clean_delta.total_leaked_count).to_equal(0)
+
+    it "redacts D6 sensitive keys before emission and exports deterministic SDN":
+        val policy = default_d6_redaction_policy_v1()
+        expect(is_sensitive_key_v1(policy, "auth_token")).to_equal(true)
+        expect(is_sensitive_key_v1(policy, "CLIENT_SECRET")).to_equal(true)
+        expect(is_sensitive_key_v1(policy, "db_password")).to_equal(true)
+        expect(is_sensitive_key_v1(policy, "api_key")).to_equal(true)
+        expect(is_sensitive_key_v1(policy, "allocator_region")).to_equal(false)
+
+        var tracker = MemoryAspectTrackerV1.create(4).unwrap()
+        tracker.record_alloc(20u64, 1u64, 1024u64).unwrap()
+        tracker.record_alloc(10u64, 1u64, 256u64).unwrap()
+        val cp = tracker.take_checkpoint("emit-1")
+
+        val attrs = [
+            MemoryAttributeV1(attr_key: "auth_token", attr_value: "tok-super-secret"),
+            MemoryAttributeV1(attr_key: "region", attr_value: "heap-main"),
+            MemoryAttributeV1(attr_key: "CLIENT_SECRET", attr_value: "sec-12345"),
+            MemoryAttributeV1(attr_key: "db_password", attr_value: "pw-hunter2"),
+            MemoryAttributeV1(attr_key: "signing_key", attr_value: "priv-abc")
+        ]
+        val emission = emit_redacted_memory_snapshot_v1(cp, attrs, policy)
+        val sdn = memory_emission_to_sdn(emission)
+        expect(sdn).to_start_with("memory_checkpoint:\n")
+        expect(sdn).to_contain("label: emit-1\n")
+        expect(sdn).to_contain("total_live_bytes: 1280\n")
+        expect(sdn).to_contain("value: heap-main\n")
+        expect(sdn).to_contain("value: [REDACTED]\n")
+        expect(sdn.contains("tok-super-secret")).to_equal(false)
+        expect(sdn.contains("sec-12345")).to_equal(false)
+        expect(sdn.contains("pw-hunter2")).to_equal(false)
+        expect(sdn.contains("priv-abc")).to_equal(false)
+        # Allocator 10 is sorted before allocator 20
+        val idx10 = sdn.index_of("allocator_id: 10") ?? -1
+        val idx20 = sdn.index_of("allocator_id: 20") ?? -1
+        expect(idx10).to_be_greater_than(0)
+        expect(idx20).to_be_greater_than(idx10)
+
+        val delta = tracker.leak_delta_since(cp, "emit-2")
+        val delta_sdn = memory_leak_delta_to_sdn(delta)
+        expect(delta_sdn).to_start_with("memory_leak_delta:\n")
+        expect(delta_sdn).to_contain("leak_detected: false\n")
