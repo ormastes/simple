@@ -445,3 +445,22 @@ A third build of the same isolated fixture recorded the candidate's existing sec
 Polling the section events yielded a 1,485 ms observation window containing 297 instruction-pointer samples. Among those, 235 landed in libc, 31 in Rust unregister_heap_ptrs_batch and 15 in Rust free_transient_objects. Of the libc samples, 49 fell inside the exported free function, 13 inside read-write lock operations, six in madvise and one in malloc_trim. Another 166 fell outside exported function ranges. The busiest private file-relative PCs were 0xa9bbd (42 samples), 0xa9d21 (29) and 0xa9cc6 (19) in libc build ID 8cebda42d140fc2b09639f8b13a5d5f2e617ef09. The host lacked matching private debug symbols. PC samples measure where the CPU ran, and do not count allocations or capture inclusive call stacks.
 
 The Rust owner buckets candidates by registry shard, unregisters in batches and frees eligible objects. The allocation mix, exact number of catalog registrations and cost per freed object remain unmeasured. A change to reclaim or trim policy needs a representative integrated comparison covering execution time, peak and retained RSS, promoted references and pinned closures.
+
+## HIR cache cost on the retained Linux compiler from run 47627857821
+
+The full CLI smoke at source 676eb35feeaf2c7c35576942681accd2d67ea7b5 timed out with HIR progress 45/4,265 and 146 cache hits. The hit count accumulates successful cache reads separately from the module cursor. That last progress row does not identify which operation consumed the timeout.
+
+An isolated object-only control used the exact retained compiler (SHA-256 ef38c16477aaa12d54fcde760335fa43f397b8c1b30602e6fb5e4a5b696874cd), Linux tmpfs, LLVM and a two-module entry that calls val_count from the pinned src/compiler/10.frontend/core/interpreter/value.spl. Each row below reports one run. The outer interval pairs this module's HIR start and completion events. The inner interval comes from the compiler's HIR profiler. The post-lowering interval uses monotonic timestamps from an external observer sampling the worker spool every 5 ms.
+
+| Configuration | Outer HIR, ms | Profiled lowering, ms | Post-lowering, ms | Cache outcome across both modules |
+|---|---:|---:|---:|---|
+| Cold, default | 806 | 180 | 619 | 0 hits, 2 misses, 2 stores |
+| HIR cache disabled for diagnosis | 300 | 178 | 120 | Cache disabled |
+| Cold, decoder text interning disabled | 727 | 156 | 569 | 0 hits, 2 misses, 2 stores |
+| Readback of the preceding cache, default interning restored | 284 | — | — | 2 hits, 0 misses, 0 stores |
+
+All four builds exited 0 and produced the same 116,512-byte object, SHA-256 2f99edefd42775076cfd600235cff25851ff6b8b2893a8b398698e75325d8b6f. The cache-off comparison removed 499 ms from the post-lowering interval for this module. Ordinary HIR validation and object generation still ran. At the later MIR progress marker, cold default and cold interning-off both recorded 137 MiB RSS, compared with 135 MiB with the HIR cache disabled. These readings do not establish HIR peak RSS.
+
+The retained value.spl cache entry occupied 410,053 bytes. Its flat-pool payload yielded 126,600 lines, including 17,283 repeat occurrences eligible for interning. A native component compiled by the same retained compiler and diagnostically linked to the captured C runtime compared the production contains-plus-subscript path with a single optional dictionary lookup. Six fresh processes verified every resulting line, line order and the shared-line count. The three production times were 33, 33 and 43 ms. The alternative took 27, 31 and 33 ms. The overlapping ranges and two-millisecond median difference do not explain the cold-store interval.
+
+In the measured revision, registration shares one encoded body between cache and archive publication. The encoded-store path verifies the body and forwards its decode result as already verified, avoiding another normal admission decode. The generic store performs a normal admission decode of newly encoded bytes. Further attribution requires separate intervals for encoding, admission decode, publication and transient scope teardown while preserving the successful default-policy readback above.
