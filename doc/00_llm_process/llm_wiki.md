@@ -1408,3 +1408,11 @@ these hard contracts (full detail: the `release` skill and
 - Run `versioning-local-check` before pushing any `work/*` branch or opening a PR:
   `sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`, `direct-env-runtime-guard --staged`, `compiler-sync-io-audit --check`, `check-primitive-api-added`, `doc/06_spec` layout check, and (only on an enrolled host outside-repo key/salt) `scripts/check/ci-host-attest.shs --checks ... --note`. Never fabricate results or touch private keys/salts.
 - **Expert note:** `doc/00_llm_process/feature_expert/carbon_libs_and_ci_attest/skill.md`.
+
+## Choosing cryptography in Simple
+
+- **Canonical guide & task picker:** [secure_coding.md](../07_guide/crypto/secure_coding.md) — start here when adding hashing, passwords, AEAD, release verification, KEM, or signing.
+- **Machine-readable policy & maturity status:** `config/crypto/policy_registry_v1.sdn` (`version: 1`, target `release/1.0.0`).
+- **Architecture & C parity rules:** [pure_simple_cryptography_and_secure_coding.md](../04_architecture/crypto/pure_simple_cryptography_and_secure_coding.md).
+- **SEQ secure-coding expert skill:** [secure_crypto/skill.md](feature_expert/secure_crypto/skill.md) (`knowledge_registry.sdn` routes `secure_crypto`, `pure_simple_cryptography`, `src/lib/common/crypto/**`, and `src/os/crypto/**` here).
+- **Current status summary (`release/1.0.0`):** Purpose façade (`std.common.crypto.purpose`), `hkdf_sha512`, `dual_backend_verify_both_bytes`, ML-DSA FIPS 204 `c_tilde` widths (32/48/64) + external `ctx` framing, and `nvfs` legacy-write quarantine (`nvfs_production_writes_admitted() == false`) are landed; external NIST ACVP vector runs for ML-DSA-65/87 & SLH-DSA-256s, native SIMD/GPU parity benchmarks, TLS/SSH PQ handshakes, and M4 NVFS AES-256-GCM migration remain open.

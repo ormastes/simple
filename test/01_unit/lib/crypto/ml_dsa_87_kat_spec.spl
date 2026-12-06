@@ -30,7 +30,7 @@ use std.spec.step
 
 use std.spipe.*
 use os.crypto.ml_dsa_sample.{pk_size_87, sk_size_87, sig_size_87}
-use os.crypto.ml_dsa.{ml_dsa_keygen_87, ml_dsa_sign_87, ml_dsa_verify_87}
+use os.crypto.ml_dsa.{ml_dsa_keygen_87, ml_dsa_sign_87, ml_dsa_verify_87, ml_dsa_sign_external_87, ml_dsa_verify_external_87}
 
 
 # ----- module-level helpers ---------------------------------------------
@@ -59,29 +59,28 @@ fn _rnd() -> list:
         i = i + 1
     v
 
+fn _ctx_a_87() -> list:
+    [0x72, 0x65, 0x6c]
+
+val _KP_87 = ml_dsa_keygen_87(_xi())
+val _PK_87 = _KP_87[0]
+val _SK_87 = _KP_87[1]
+val _SIG_87 = ml_dsa_sign_87(_SK_87, _msg(), _rnd())
+val _EXT_SIG_87 = ml_dsa_sign_external_87(_SK_87, _msg(), _ctx_a_87(), _rnd())
+
 fn _keygen_pk_len() -> i64:
-    val pair = ml_dsa_keygen_87(_xi())
-    pair[0].len()
+    _PK_87.len()
 
 fn _keygen_sk_len() -> i64:
-    val pair = ml_dsa_keygen_87(_xi())
-    pair[1].len()
+    _SK_87.len()
 
 fn _sign_verify_round_trip() -> bool:
-    val kp = ml_dsa_keygen_87(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_87(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_87.len() == 0:
         return false
-    ml_dsa_verify_87(pk, _msg(), sig)
+    ml_dsa_verify_87(_PK_87, _msg(), _SIG_87)
 
 fn _verify_rejects_tampered_msg() -> bool:
-    val kp = ml_dsa_keygen_87(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_87(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_87.len() == 0:
         return false
     var bad = []
     val m = _msg()
@@ -90,23 +89,38 @@ fn _verify_rejects_tampered_msg() -> bool:
         bad.push(m.get(i))
         i = i + 1
     bad[0] = bad.get(0) ^ 0x01
-    not ml_dsa_verify_87(pk, bad, sig)
+    not ml_dsa_verify_87(_PK_87, bad, _SIG_87)
 
 fn _verify_rejects_tampered_sig() -> bool:
-    val kp = ml_dsa_keygen_87(_xi())
-    val pk = kp[0]
-    val sk = kp[1]
-    val sig = ml_dsa_sign_87(sk, _msg(), _rnd())
-    if sig.len() == 0:
+    if _SIG_87.len() == 0:
         return false
     var bad_sig = []
     var i = 0
-    while i < sig.len():
-        bad_sig.push(sig.get(i))
+    while i < _SIG_87.len():
+        bad_sig.push(_SIG_87.get(i))
         i = i + 1
     # Flip a bit in c_tilde (first 32 bytes of signature).
     bad_sig[0] = bad_sig.get(0) ^ 0x01
-    not ml_dsa_verify_87(pk, _msg(), bad_sig)
+    not ml_dsa_verify_87(_PK_87, _msg(), bad_sig)
+
+fn _fips204_sig87_ctilde_and_ctx_ok() -> bool:
+    val ctx_a = _ctx_a_87()
+    val ctx_b = [0x72, 0x65, 0x6d]
+    val sig = _EXT_SIG_87
+    if sig.len() != 4627 or sig.len() != sig_size_87():
+        return false
+    if not ml_dsa_verify_external_87(_PK_87, _msg(), ctx_a, sig):
+        return false
+    if ml_dsa_verify_external_87(_PK_87, _msg(), ctx_b, sig):
+        return false
+    # Flip a bit in the upper half of 64-byte c_tilde (index 63).
+    var bad_tail = []
+    var i = 0
+    while i < sig.len():
+        bad_tail.push(sig.get(i))
+        i = i + 1
+    bad_tail[63] = bad_tail.get(63) ^ 0x01
+    not ml_dsa_verify_external_87(_PK_87, _msg(), ctx_a, bad_tail)
 
 # ----- specs -------------------------------------------------------------
 
@@ -146,3 +160,8 @@ describe "ML-DSA-87 end-to-end Sign + Verify":
         # @req REQ-SSPEC-LIB
         step("Verify rejects bit-flipped signature (c_tilde)")
         expect(_verify_rejects_tampered_sig()).to_equal(true)
+
+    it "Enforces 64-byte c_tilde, 4627-byte sig, and external ctx framing":
+        # @req REQ-SSPEC-LIB
+        step("Verify ML-DSA-87 64-byte c_tilde and external ctx framing")
+        expect(_fips204_sig87_ctilde_and_ctx_ok()).to_equal(true)

@@ -1,0 +1,132 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, file_exists}
+use std.common.llm.knowledge_selector.{
+    KnowledgeFeatureRoute, KnowledgeLayerRoute, select_implementation_knowledge
+}
+use std.common.llm.task_skill_selector.{
+    GoalTaskClass, SkillProvider, GoalSkillOutcome, select_goal_skills
+}
+
+fn _parse_feature_routes(registry_text: text) -> [KnowledgeFeatureRoute]:
+    var routes: [KnowledgeFeatureRoute] = []
+    val lines = registry_text.split("\n")
+    var in_features = false
+    var fid = ""
+    var gid = ""
+    var gpath = ""
+    var epath = ""
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        val t = line.trim()
+        if t == "feature_routes:":
+            in_features = true
+        elif t == "layer_routes:" or t == "task_skills:":
+            if fid != "":
+                routes.push(KnowledgeFeatureRoute(feature_id: fid, group_id: gid, group_path: gpath, expert_path: epath))
+                fid = ""
+            in_features = false
+        elif in_features:
+            if t.starts_with("- feature_id:"):
+                if fid != "":
+                    routes.push(KnowledgeFeatureRoute(feature_id: fid, group_id: gid, group_path: gpath, expert_path: epath))
+                fid = t.substring(13).trim()
+                gid = ""
+                gpath = ""
+                epath = ""
+            elif t.starts_with("group_id:"):
+                gid = t.substring(9).trim()
+            elif t.starts_with("group_path:"):
+                gpath = t.substring(11).trim()
+            elif t.starts_with("expert_path:"):
+                epath = t.substring(12).trim()
+        i = i + 1
+    if fid != "":
+        routes.push(KnowledgeFeatureRoute(feature_id: fid, group_id: gid, group_path: gpath, expert_path: epath))
+    routes
+
+fn _parse_layer_routes(registry_text: text) -> [KnowledgeLayerRoute]:
+    var routes: [KnowledgeLayerRoute] = []
+    val lines = registry_text.split("\n")
+    var in_layers = false
+    var pfx = ""
+    var gid = ""
+    var gpath = ""
+    var epath = ""
+    var prof = ""
+    var i = 0
+    while i < lines.len():
+        val line = lines[i]
+        val t = line.trim()
+        if t == "layer_routes:":
+            in_layers = true
+        elif t == "task_skills:":
+            if pfx != "":
+                routes.push(KnowledgeLayerRoute(prefix: pfx, group_id: gid, group_path: gpath, expert_path: epath, architecture_profile: prof))
+                pfx = ""
+            in_layers = false
+        elif in_layers:
+            if t.starts_with("- prefix:"):
+                if pfx != "":
+                    routes.push(KnowledgeLayerRoute(prefix: pfx, group_id: gid, group_path: gpath, expert_path: epath, architecture_profile: prof))
+                pfx = t.substring(9).trim()
+                gid = ""
+                gpath = ""
+                epath = ""
+                prof = ""
+            elif t.starts_with("group_id:"):
+                gid = t.substring(9).trim()
+            elif t.starts_with("group_path:"):
+                gpath = t.substring(11).trim()
+            elif t.starts_with("expert_path:"):
+                epath = t.substring(12).trim()
+            elif t.starts_with("architecture_profile:"):
+                prof = t.substring(21).trim()
+        i = i + 1
+    if pfx != "":
+        routes.push(KnowledgeLayerRoute(prefix: pfx, group_id: gid, group_path: gpath, expert_path: epath, architecture_profile: prof))
+    routes
+
+describe "SEQ secure_crypto knowledge routing and documentation alignment":
+    it "routes secure_crypto feature and crypto source prefixes from the real knowledge_registry.sdn":
+        val reg_text = file_read("doc/00_llm_process/knowledge_registry.sdn")
+        val features = _parse_feature_routes(reg_text)
+        val layers = _parse_layer_routes(reg_text)
+
+        val app_sel = select_implementation_knowledge("2", "secure_crypto", ["src/app/pkg/install.spl"], features, layers)
+        expect(app_sel.valid).to_equal(true)
+        expect(app_sel.knowledge_paths).to_contain("doc/00_llm_process/feature_expert/secure_crypto/skill.md")
+
+        val common_sel = select_implementation_knowledge("2", "pure_simple_cryptography", ["src/lib/common/crypto/purpose.spl"], features, layers)
+        expect(common_sel.valid).to_equal(true)
+        expect(common_sel.path_selections[0].matched_prefix).to_equal("src/lib/common/crypto")
+        expect(common_sel.knowledge_paths).to_contain("doc/00_llm_process/feature_expert/secure_crypto/skill.md")
+
+        val os_sel = select_implementation_knowledge("2", "simple_xray_staged", ["src/os/crypto/ml_dsa.spl"], features, layers)
+        expect(os_sel.valid).to_equal(true)
+        expect(os_sel.path_selections[0].matched_prefix).to_equal("src/os/crypto")
+        expect(os_sel.knowledge_paths).to_contain("doc/00_llm_process/feature_expert/secure_crypto/skill.md")
+
+        val kernel_sel = select_implementation_knowledge("2", "secure_crypto", ["src/os/kernel/main.spl"], features, layers)
+        expect(kernel_sel.valid).to_equal(true)
+        expect(kernel_sel.architecture_profile).to_equal("mdsoc_only")
+
+    it "keeps all goal task skills valid and resolves every crypto doc anchor":
+        val reg_text = file_read("doc/00_llm_process/knowledge_registry.sdn")
+        var count = 0
+        for task in [GoalTaskClass.Dev, GoalTaskClass.Research, GoalTaskClass.Design,
+                GoalTaskClass.Impl, GoalTaskClass.Refactor, GoalTaskClass.Verify,
+                GoalTaskClass.Release]:
+            for provider in [SkillProvider.Claude, SkillProvider.Codex, SkillProvider.Gemini]:
+                val sel = select_goal_skills(reg_text, task, provider)
+                expect(sel.outcome == GoalSkillOutcome.Selected).to_equal(true)
+                count = count + 1
+        expect(count).to_equal(21)
+
+        expect(file_exists("config/crypto/policy_registry_v1.sdn")).to_equal(true)
+        expect(file_exists("doc/07_guide/crypto/secure_coding.md")).to_equal(true)
+        expect(file_exists("doc/04_architecture/crypto/pure_simple_cryptography_and_secure_coding.md")).to_equal(true)
+        expect(file_exists("doc/00_llm_process/feature_expert/secure_crypto/skill.md")).to_equal(true)
+        expect(file_read("doc/00_llm_process/llm_wiki.md")).to_contain("Choosing cryptography in Simple")
+        expect(file_read("config/crypto/policy_registry_v1.sdn")).to_contain("ml-dsa-87")
+        expect(file_read("doc/07_guide/crypto/secure_coding.md")).to_contain("Canonical Task Picker")

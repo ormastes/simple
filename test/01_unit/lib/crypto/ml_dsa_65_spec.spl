@@ -26,7 +26,7 @@
 use std.spipe.*
 use os.crypto.ml_dsa_ntt.{ntt, intt, ntt_multiply, modq, ml_dsa_q, ml_dsa_n, power2round_int, decompose_int, high_bits_int, make_hint_int, use_hint_int, ml_dsa_gamma2_65}
 use os.crypto.ml_dsa_sample.{shake128, shake256, simple_bit_pack, simple_bit_unpack, sample_in_ball, pk_size_65, sk_size_65, sig_size_65}
-use os.crypto.ml_dsa.{ml_dsa_keygen_65, ml_dsa_sign_65, ml_dsa_verify_65}
+use os.crypto.ml_dsa.{ml_dsa_keygen_65, ml_dsa_sign_65, ml_dsa_verify_65, ml_dsa_sign_external_65, ml_dsa_verify_external_65}
 
 # ----- module-level helpers ----------------------------------------------
 # Per feedback_it_block_var_mutation.md, push-loops inside `it` blocks lose
@@ -212,18 +212,6 @@ fn _sample_in_ball_only_pm1(tau: i64) -> bool:
         i = i + 1
     not bad
 
-fn _keygen_pk_len() -> i64:
-    val xi = _seed32(0)
-    val kp = ml_dsa_keygen_65(xi)
-    val pk = kp[0]
-    pk.len()
-
-fn _keygen_sk_len() -> i64:
-    val xi = _seed32(0)
-    val kp = ml_dsa_keygen_65(xi)
-    val sk = kp[1]
-    sk.len()
-
 fn _build_msg() -> list:
     var msg = []
     var m = 0
@@ -240,58 +228,93 @@ fn _zero_rnd() -> list:
         i = i + 1
     r
 
+fn _ctx_a_65() -> list:
+    [0x76, 0x31]
+
+val _KP_65 = ml_dsa_keygen_65(_seed32(0))
+val _PK_65 = _KP_65[0]
+val _SK_65 = _KP_65[1]
+val _SIG_65 = ml_dsa_sign_65(_SK_65, _build_msg(), _zero_rnd())
+val _EXT_SIG_65 = ml_dsa_sign_external_65(_SK_65, _build_msg(), _ctx_a_65(), _zero_rnd())
+
+fn _keygen_pk_len() -> i64:
+    _PK_65.len()
+
+fn _keygen_sk_len() -> i64:
+    _SK_65.len()
+
 # End-to-end Sign + Verify round-trip.  Fixed in W13-D (2026-05-02): _z_pack
 # was bit-packing z values in their [0, q) representation rather than the
 # centered representation, so q-aliased negatives encoded to garbage and
 # Verify could not reconstruct the same w1.  See bug doc.
 fn _sign_verify_round_trip() -> bool:
-    val xi = _seed32(0)
-    val kp = ml_dsa_keygen_65(xi)
-    val pk = kp[0]
-    val sk = kp[1]
-    val msg = _build_msg()
-    val rnd = _zero_rnd()
-    val sig = ml_dsa_sign_65(sk, msg, rnd)
-    if sig.len() == 0:
+    if _SIG_65.len() == 0:
         false
     else:
-        ml_dsa_verify_65(pk, msg, sig)
+        ml_dsa_verify_65(_PK_65, _build_msg(), _SIG_65)
 
 # Negative path: tampered message must fail verification.  Critical companion
 # to the positive-case test (per W13-D discipline note: a verify-everything
 # implementation would pass the positive test for the wrong reason).
 fn _verify_rejects_tampered_msg() -> bool:
-    val xi = _seed32(0)
-    val kp = ml_dsa_keygen_65(xi)
-    val pk = kp[0]
-    val sk = kp[1]
     val msg = _build_msg()
-    val rnd = _zero_rnd()
-    val sig = ml_dsa_sign_65(sk, msg, rnd)
     var msg2 = []
     var i = 0
     while i < msg.len():
         msg2.push(msg.get(i))
         i = i + 1
     msg2[0] = msg2.get(0) ^ 1
-    not ml_dsa_verify_65(pk, msg2, sig)
+    not ml_dsa_verify_65(_PK_65, msg2, _SIG_65)
 
 # Negative path: bit-flip in c_tilde (sig prefix) must fail verification.
 fn _verify_rejects_tampered_sig() -> bool:
-    val xi = _seed32(0)
-    val kp = ml_dsa_keygen_65(xi)
-    val pk = kp[0]
-    val sk = kp[1]
-    val msg = _build_msg()
-    val rnd = _zero_rnd()
-    val sig = ml_dsa_sign_65(sk, msg, rnd)
     var sig2 = []
     var i = 0
-    while i < sig.len():
-        sig2.push(sig.get(i))
+    while i < _SIG_65.len():
+        sig2.push(_SIG_65.get(i))
         i = i + 1
     sig2[0] = sig2.get(0) ^ 1
-    not ml_dsa_verify_65(pk, msg, sig2)
+    not ml_dsa_verify_65(_PK_65, _build_msg(), sig2)
+
+fn _fips204_sig65_bounds_and_ctx_ok() -> bool:
+    val msg = _build_msg()
+    val ctx_a = _ctx_a_65()
+    val ctx_b = [0x76, 0x32]
+    val sig = _EXT_SIG_65
+    if sig.len() != 3309 or sig.len() != sig_size_65():
+        return false
+    if not ml_dsa_verify_external_65(_PK_65, msg, ctx_a, sig):
+        return false
+    if ml_dsa_verify_external_65(_PK_65, msg, ctx_b, sig):
+        return false
+    # Corrupt tail c_tilde byte (index 47, exercising full 48-byte c_tilde width).
+    var bad_ctilde = []
+    var i = 0
+    while i < sig.len():
+        bad_ctilde.push(sig.get(i))
+        i = i + 1
+    bad_ctilde[47] = bad_ctilde.get(47) ^ 0x01
+    if ml_dsa_verify_external_65(_PK_65, msg, ctx_a, bad_ctilde):
+        return false
+    # Corrupt an unused hint padding slot when omega unused slots exist.
+    val h_off = 48 + 5 * 640
+    val used_hints = sig.get(h_off + 55 + 5)
+    if used_hints < 55:
+        var non_canon_h = []
+        var j = 0
+        while j < sig.len():
+            non_canon_h.push(sig.get(j))
+            j = j + 1
+        non_canon_h[h_off + 54] = 1
+        if ml_dsa_verify_external_65(_PK_65, msg, ctx_a, non_canon_h):
+            return false
+    # Truncated signature must fail closed.
+    var short_sig = []
+    var k = 0
+    while k < sig.len() - 1:
+        short_sig.push(sig.get(k))
+        k = k + 1
+    not ml_dsa_verify_external_65(_PK_65, msg, ctx_a, short_sig)
 
 # ----- specs -------------------------------------------------------------
 
@@ -393,3 +416,6 @@ describe "ML-DSA-65 end-to-end Sign + Verify":
 
     it "Verify rejects bit-flipped signature (c_tilde)":
         expect(_verify_rejects_tampered_sig()).to_equal(true)
+
+    it "Enforces 48-byte c_tilde, 3309-byte sig, canonical hint padding, and external ctx":
+        expect(_fips204_sig65_bounds_and_ctx_ok()).to_equal(true)

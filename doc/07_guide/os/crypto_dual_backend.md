@@ -19,10 +19,11 @@ Current default mode. **Fail-closed.**
   process via `rt_exit(70)` (`EX_SOFTWARE`) — it does **not** return to the
   caller. A divergence means one path is compromised or buggy, and returning a
   value would be fail-*open*.
-- **Absent-oracle degradation:** if exactly one side is empty (e.g. the runtime
+- **Absent-oracle degradation (alpha runtime selection):** if exactly one side is empty (e.g. the runtime
   oracle is stubbed/unavailable), alpha returns the present side and does **not**
   abort. Many callers have no real runtime backend yet (e.g. the typed hash
   layer) and rely on this; only a true both-present divergence halts.
+- **Differential verification proof (`dual_backend_verify_both_bytes`):** an absent-oracle fallback MUST NOT be recorded as differential verification. Use `dual_backend_verify_both_bytes` in verification harnesses so `both_ran == true` (both runtime and pure-Simple returned non-empty outputs) and `matched == true` are required before marking parity verified. Benchmark each implementation alone (never benchmark dual-run alpha/beta paths).
 
 Use this while maturing a pure-Simple implementation and proving parity against
 the existing runtime-backed path.

@@ -17,6 +17,10 @@
 #   hkdf_expand_sha384(prk, info, len)   -> len-byte OKM  (len <= 255*48)
 #   hkdf_sha384(salt, ikm, info, len)    -> len-byte OKM  (one-shot)
 #
+#   hkdf_extract_sha512(salt, ikm)       -> 64-byte PRK
+#   hkdf_expand_sha512(prk, info, len)   -> len-byte OKM  (len <= 255*64)
+#   hkdf_sha512(salt, ikm, info, len)    -> len-byte OKM  (one-shot)
+#
 #   hkdf_extract_sha512_256(salt, ikm)   -> 32-byte PRK
 #   hkdf_expand_sha512_256(prk, info, l) -> l-byte OKM    (l <= 255*32)
 #   hkdf_sha512_256(salt, ikm, info, l)  -> l-byte OKM    (one-shot)
@@ -24,7 +28,7 @@
 # All inputs/outputs are [u8] byte arrays.
 # Empty salt is treated as HashLen zero bytes per RFC 5869 §2.2.
 
-use std.common.crypto.hmac.{hmac_sha256_bytes, hmac_sha512_256_bytes, hmac_sha1_bytes, hmac_sha384_bytes, hmac_sha3_256_bytes, hmac_sha3_384_bytes, hmac_sha3_512_bytes}
+use std.common.crypto.hmac.{hmac_sha256_bytes, hmac_sha512_bytes, hmac_sha512_256_bytes, hmac_sha1_bytes, hmac_sha384_bytes, hmac_sha3_256_bytes, hmac_sha3_384_bytes, hmac_sha3_512_bytes}
 
 # ============================================================================
 # Helpers
@@ -301,3 +305,38 @@ fn hkdf_expand_sha3_512(prk: [u8], info: [u8], length: i64) -> [u8]:
 fn hkdf_sha3_512(salt: [u8], ikm: [u8], info: [u8], length: i64) -> [u8]:
     val prk = hkdf_extract_sha3_512(salt, ikm)
     hkdf_expand_sha3_512(prk, info, length)
+
+# ============================================================================
+# HKDF-SHA-512  (hash_len = 64, block = 128)
+# ============================================================================
+
+# HKDF-Extract (RFC 5869 §2.2) with SHA-512. Returns 64-byte PRK.
+pub fn hkdf_extract_sha512(salt: [u8], ikm: [u8]) -> [u8]:
+    if salt.len() == 0:
+        return hmac_sha512_bytes([0u8; 64], ikm)
+    hmac_sha512_bytes(salt, ikm)
+
+# HKDF-Expand (RFC 5869 §2.3) with SHA-512.
+# prk: PRK (>= 64 bytes); info: context bytes (may be empty); length: desired output bytes.
+# Returns length-byte OKM, or empty array if length < 0 or length > 255*64.
+pub fn hkdf_expand_sha512(prk: [u8], info: [u8], length: i64) -> [u8]:
+    val hash_len = 64
+    val max_len = 255 * hash_len
+    if length <= 0 or length > max_len:
+        return []
+    var okm: [u8] = [0u8; length]
+    var t_prev: [u8] = []
+    var offset = 0
+    var counter = 1
+    while offset < length:
+        # T(i) = HMAC-SHA-512(PRK, T(i-1) || info || byte(i))
+        t_prev = hmac_sha512_bytes(prk, _hkdf_u8_block_msg(t_prev, info, counter))
+        okm = _hkdf_u8_place(okm, offset, t_prev)
+        offset = offset + hash_len
+        counter = counter + 1
+    okm
+
+# HKDF one-shot with SHA-512: Extract then Expand.
+pub fn hkdf_sha512(salt: [u8], ikm: [u8], info: [u8], length: i64) -> [u8]:
+    val prk = hkdf_extract_sha512(salt, ikm)
+    hkdf_expand_sha512(prk, info, length)

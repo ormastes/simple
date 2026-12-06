@@ -1,0 +1,59 @@
+# Feature Expert: Secure Crypto Coding (`SEQ`)
+
+## Role
+
+Own secure-coding procedure, algorithm selection, and policy verification across
+application, service, OS, and cryptographic library changes on `release/1.0.0`.
+One authoritative decision table (`config/crypto/policy_registry_v1.sdn`) and
+one developer guide (`doc/07_guide/crypto/secure_coding.md`) govern every choice.
+
+## Canonical Links
+
+- Developer guide: [secure_coding.md](../../../07_guide/crypto/secure_coding.md)
+- Policy registry: [policy_registry_v1.sdn](../../../../config/crypto/policy_registry_v1.sdn)
+- Architecture: [pure_simple_cryptography_and_secure_coding.md](../../../04_architecture/crypto/pure_simple_cryptography_and_secure_coding.md)
+- Purpose façade: `src/lib/common/crypto/purpose.spl`
+- Policy audit: `src/lib/common/crypto/policy_audit.spl`
+- Companion experts:
+  - [x25519mlkem768_acceleration](../x25519mlkem768_acceleration/skill.md)
+  - [secure_pure_simple_servers](../secure_pure_simple_servers/skill.md)
+  - [server_transport_security](../../layer_expert/server_transport_security/skill.md)
+
+## SEQ Procedure (Mandatory for Every Secure-Code Change)
+
+1. **Classify the task.** Record asset, trust boundary, attacker control,
+   lifetime, operation, format/protocol, and target. Select the matching row of
+   `doc/07_guide/crypto/secure_coding.md` (`config/crypto/policy_registry_v1.sdn`).
+   For download/release hashing, verify where the expected digest comes from;
+   when authenticity matters, require a signed manifest.
+2. **Resolve the contract.** Load `secure_crypto` and affected layer knowledge.
+   Resolve the exported purpose façade (`std.common.crypto.purpose`,
+   `std.common.crypto.typed`), minimum policy, and qualified backend. Existing
+   wire formats keep their registered algorithms and transcript rules. If no
+   qualified path exists, fail closed and record the gap.
+3. **Write through the façade.** Audit entropy origin, nonce ownership,
+   authenticated fields (version, algo, key ID, AAD), peer/signer identity,
+   failure propagation, and secret lifetime/zeroization. Only primitive-owner
+   modules (`src/lib/common/crypto/**`, `src/os/crypto/**`) may implement
+   arithmetic or wire encoding.
+4. **Verify behavior.** Exercise the real entry point with:
+   - valid positive flow,
+   - malformed/truncated input,
+   - tampered ciphertext/tag/manifest/AAD or wrong key ID, and
+   - policy/rollback/exhaustion or entropy failure.
+   For dual-backend differential checks, require `dual_backend_verify_both_bytes`
+   (`both_ran == true` and `matched == true`).
+5. **Leave reproducible evidence.** Record the selected knowledge receipt,
+   policy registry version (`version: 1`), qualifying spec IDs, backends
+   exercised, and remaining gaps (never secrets or key material).
+
+## Enforcement Rules (`src/lib/common/crypto/policy_audit.spl`)
+
+- `SEQ-001`: Fast non-cryptographic hashes (`xxh3`, `gxhash`, `crc32`) must not
+  be used for release, manifest, or trust verification.
+- `SEQ-002`: Deterministic keygen (`_gen_key_bytes`) and hardcoded default
+  passphrases (`default_pass`) are prohibited outside exempted test fixtures.
+- `SEQ-003`: Application modules outside `src/lib/common/crypto/`,
+  `src/os/crypto/`, and `test/` must import `std.common.crypto.purpose` or
+  `std.common.crypto.typed`, not low-level primitive modules directly.
+- `SEQ-004`: Never discard authentication/open/verify results with `val _ =`.
