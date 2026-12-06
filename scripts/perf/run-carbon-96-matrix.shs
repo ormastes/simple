@@ -124,7 +124,7 @@ esac
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 cd "$ROOT"
-. "$ROOT/scripts/lib/host.shs"
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$ROOT/scripts/lib/host.shs"
 
 MODE_LABEL="full"
 [ "$SMOKE" -eq 1 ] && MODE_LABEL="smoke"
@@ -182,12 +182,15 @@ sha256_of() {
 }
 
 sha256_str() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        printf '%s' "$1" | sha256sum | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    _ss_tmp=$(mktemp "$SCRATCH/tmp/sha_str.XXXXXX") || { printf '%s' "$1" | cksum | awk '{print $1}'; return 0; }
+    printf '%s' "$1" >"$_ss_tmp"
+    if _ss_hex=$(host_sha256_file "$_ss_tmp" 2>/dev/null); then
+        rm -f "$_ss_tmp"
+        printf '%s\n' "$_ss_hex"
     else
-        printf '%s' "$1" | cksum | awk '{print $1}'
+        _ss_ck=$(cksum <"$_ss_tmp" | awk '{print $1}')
+        rm -f "$_ss_tmp"
+        printf '%s\n' "$_ss_ck"
     fi
 }
 
@@ -471,7 +474,7 @@ fi
 if [ "$RSS_METHOD" = "unavailable" ]; then
     if [ -x /usr/bin/time ] && /usr/bin/time -v true >/dev/null 2>&1; then
         RSS_METHOD="gnu-time"
-    elif [ -d /proc/self ]; then
+    elif host_proc_readable self status 2>/dev/null; then
         RSS_METHOD="proc-vmhwm"
     fi
 fi
@@ -521,7 +524,7 @@ run_once_measured() {
             _pid=$!
             _max_kib=0
             while kill -0 "$_pid" 2>/dev/null; do
-                _v=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$_pid/status" 2>/dev/null || :)
+                _v=$(host_proc_vmhwm "$_pid" 2>/dev/null || :)
                 if [ -n "$_v" ] && [ "$_v" -gt "$_max_kib" ] 2>/dev/null; then
                     _max_kib=$_v
                 fi

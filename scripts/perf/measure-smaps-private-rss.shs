@@ -33,6 +33,7 @@ set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$REPO_ROOT/scripts/lib/host.shs"
 SCHEMA="smaps_private_rss_v1"
 
 usage() {
@@ -88,8 +89,8 @@ MAPPINGS_TSV="$WORK_DIR/mappings.tsv"
 : > "$ENTRIES_TSV"
 : > "$MAPPINGS_TSV"
 
-HOST_ARCH=$(uname -m 2>/dev/null || echo unknown)
-HOST_KERNEL=$(uname -sr 2>/dev/null || echo unknown)
+HOST_ARCH=$(host_arch 2>/dev/null || echo unknown)
+HOST_KERNEL=$(host_kernel 2>/dev/null || echo unknown)
 MEASURED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)
 TAB=$(printf '\t')
 
@@ -167,42 +168,18 @@ record_entry() {
 sample_existing_pid() {
     _sep_pid=$1
     _sep_label=$2
-    [ -r "/proc/$_sep_pid/smaps_rollup" ] || die "cannot read /proc/$_sep_pid/smaps_rollup (missing PID or permissions)"
-    _sep_cmd=""
-    if [ -r "/proc/$_sep_pid/cmdline" ]; then
-        _sep_cmd=$(tr '\0' ' ' < "/proc/$_sep_pid/cmdline" 2>/dev/null | sed 's/ *$//')
-    fi
+    host_proc_readable "$_sep_pid" smaps_rollup 2>/dev/null || die "cannot read proc smaps_rollup for PID $_sep_pid (missing PID or permissions)"
+    _sep_cmd=$(host_proc_cmdline "$_sep_pid" 2>/dev/null || echo "")
     [ -n "$_sep_cmd" ] || _sep_cmd="pid:$_sep_pid"
-    _sep_exe=$(readlink "/proc/$_sep_pid/exe" 2>/dev/null || echo "")
+    _sep_exe=$(host_proc_exe "$_sep_pid" 2>/dev/null || echo "")
 
     _rss=0; _pss=0; _sc=0; _sd=0; _pc=0; _pd=0; _anon=0; _swap=0
-    {
-        while IFS=": 	" read -r _k _v _rest; do
-            case "$_k" in
-                Rss) _rss=$_v ;;
-                Pss) _pss=$_v ;;
-                Shared_Clean) _sc=$_v ;;
-                Shared_Dirty) _sd=$_v ;;
-                Private_Clean) _pc=$_v ;;
-                Private_Dirty) _pd=$_v ;;
-                Anonymous) _anon=$_v ;;
-                Swap) _swap=$_v ;;
-            esac
-        done < "/proc/$_sep_pid/smaps_rollup"
-    } 2>/dev/null
-
     _hwm=0; _vmrss=0; _ra=0; _rf=0; _rs=0
-    {
-        while IFS=": 	" read -r _k _v _rest; do
-            case "$_k" in
-                VmHWM) _hwm=$_v ;;
-                VmRSS) _vmrss=$_v ;;
-                RssAnon) _ra=$_v ;;
-                RssFile) _rf=$_v ;;
-                RssShmem) _rs=$_v ;;
-            esac
-        done < "/proc/$_sep_pid/status"
-    } 2>/dev/null
+    if _sep_sample=$(host_proc_smaps_sample "$_sep_pid" 2>/dev/null); then
+        IFS="$TAB" read -r _rss _pss _sc _sd _pc _pd _anon _swap _sep_sok _hwm _vmrss _ra _rf _rs _sep_comm <<EOF
+$_sep_sample
+EOF
+    fi
 
     _priv_tot=$(( _pc + _pd ))
     _file_backed=$(( _rss - _anon ))
@@ -212,9 +189,9 @@ sample_existing_pid() {
         "$_hwm" "$_vmrss" "$_rss" "$_pss" "$_pc" "$_pd" "$_priv_tot" \
         "$_sc" "$_sd" "$_anon" "$_file_backed" "$_ra" "$_rf" "$_rs" "$_swap" "$_sep_cmd"
 
-    if [ "$SMAPS_DETAIL" = "1" ] && [ -r "/proc/$_sep_pid/smaps" ]; then
+    if [ "$SMAPS_DETAIL" = "1" ] && host_proc_readable "$_sep_pid" smaps 2>/dev/null; then
         _smap_f="$WORK_DIR/smaps_pid_${_sep_pid}.txt"
-        cat "/proc/$_sep_pid/smaps" > "$_smap_f" 2>/dev/null || true
+        host_proc_copy "$_sep_pid" smaps "$_smap_f" || true
         aggregate_smaps_file "$_sep_label" "$_smap_f" "$_sep_exe"
     fi
 }
@@ -234,10 +211,7 @@ measure_command() {
         fi
     done
 
-    _parent_comm=""
-    if [ -r "/proc/$$/comm" ]; then
-        IFS= read -r _parent_comm < "/proc/$$/comm" 2>/dev/null || _parent_comm=""
-    fi
+    _parent_comm=$(host_proc_comm "$$" 2>/dev/null || echo "")
     _target_base=$(basename -- "$1" 2>/dev/null || echo "$1")
 
     _attempt=0
@@ -292,9 +266,11 @@ measure_command() {
         _b_swap=0
         _b_exe=""
 
-        while [ -r "/proc/$_pid/smaps_rollup" ]; do
-            _cur_comm=""
-            { IFS= read -r _cur_comm < "/proc/$_pid/comm"; } 2>/dev/null || _cur_comm=""
+        while host_proc_readable "$_pid" smaps_rollup 2>/dev/null; do
+            _sample=$(host_proc_smaps_sample "$_pid" 2>/dev/null) || break
+            IFS="$TAB" read -r _r_rss _r_pss _r_sc _r_sd _r_pc _r_pd _r_anon _r_swap _s_ok _s_hwm _s_vmrss _s_ra _s_rf _s_rs _cur_comm <<EOF
+$_sample
+EOF
             _is_post=0
             if [ -n "$_cur_comm" ]; then
                 if [ "$_cur_comm" != "$_parent_comm" ] || [ "$_target_base" = "$_parent_comm" ]; then
@@ -302,37 +278,8 @@ measure_command() {
                 fi
             fi
 
-            _r_rss=""; _r_pss=0; _r_sc=0; _r_sd=0; _r_pc=0; _r_pd=0; _r_anon=0; _r_swap=0
-            {
-                while IFS=": 	" read -r _k _v _rest; do
-                    case "$_k" in
-                        Rss) _r_rss=$_v ;;
-                        Pss) _r_pss=$_v ;;
-                        Shared_Clean) _r_sc=$_v ;;
-                        Shared_Dirty) _r_sd=$_v ;;
-                        Private_Clean) _r_pc=$_v ;;
-                        Private_Dirty) _r_pd=$_v ;;
-                        Anonymous) _r_anon=$_v ;;
-                        Swap) _r_swap=$_v ;;
-                    esac
-                done < "/proc/$_pid/smaps_rollup"
-            } 2>/dev/null || break
-
             is_uint "$_r_rss" || break
             _samples=$(( _samples + 1 ))
-
-            _s_ok=0; _s_hwm=0; _s_vmrss=0; _s_ra=0; _s_rf=0; _s_rs=0
-            {
-                while IFS=": 	" read -r _k _v _rest; do
-                    case "$_k" in
-                        VmHWM) _s_hwm=$_v; _s_ok=1 ;;
-                        VmRSS) _s_vmrss=$_v ;;
-                        RssAnon) _s_ra=$_v ;;
-                        RssFile) _s_rf=$_v ;;
-                        RssShmem) _s_rs=$_v ;;
-                    esac
-                done < "/proc/$_pid/status"
-            } 2>/dev/null || true
 
             _take=0
             if [ "$_is_post" = "1" ] && [ "$_post_exec_seen" = "0" ]; then
@@ -372,10 +319,10 @@ measure_command() {
                     # Throttle smaps snapshots so fast processes still yield many rollup samples.
                     if [ "$_last_smaps_rss" -lt 0 ] || [ "$_r_rss" -ge $(( _last_smaps_rss + 1024 )) ]; then
                         if [ -z "$_b_exe" ]; then
-                            _cur_exe=$(readlink "/proc/$_pid/exe" 2>/dev/null || echo "")
+                            _cur_exe=$(host_proc_exe "$_pid" 2>/dev/null || echo "")
                             [ -n "$_cur_exe" ] && _b_exe="$_cur_exe"
                         fi
-                        if cat "/proc/$_pid/smaps" > "$_smaps_tmp" 2>/dev/null && [ -s "$_smaps_tmp" ]; then
+                        if host_proc_copy "$_pid" smaps "$_smaps_tmp" && [ -s "$_smaps_tmp" ]; then
                             mv -f "$_smaps_tmp" "$_smaps_best"
                             _last_smaps_rss=$_r_rss
                         fi
@@ -619,7 +566,7 @@ emit_json() {
 }
 
 selftest() {
-    [ -r /proc/self/smaps_rollup ] || die "selftest requires Linux /proc/self/smaps_rollup"
+    host_proc_readable self smaps_rollup 2>/dev/null || die "selftest requires Linux procfs smaps_rollup"
     _st_sdn="$WORK_DIR/selftest.sdn"
     _st_json="$WORK_DIR/selftest.json"
 
@@ -684,7 +631,7 @@ if [ "$DO_SELFTEST" = "1" ]; then
     exit $?
 fi
 
-[ -d /proc/self ] || die "Linux /proc filesystem is required"
+host_proc_readable self 2>/dev/null || die "Linux /proc filesystem is required"
 
 if [ -n "$TARGET_PID" ]; then
     is_uint "$TARGET_PID" || die "--pid must be numeric"
