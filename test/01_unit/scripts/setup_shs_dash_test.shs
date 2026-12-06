@@ -9,7 +9,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/setup-shs-dash-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
-mkdir -p "$work/bin" "$work/scripts/setup" "$work/scripts/lib" "$work/scripts/hooks" "$work/scripts/check" "$work/config" "$work/src"
+mkdir -p "$work/bin" "$work/scripts/setup" "$work/scripts/lib" "$work/scripts/hooks" "$work/scripts/check" "$work/config" "$work/src/lib"
 cp -r "$root/scripts/setup/"* "$work/scripts/setup/"
 cp -r "$root/scripts/lib/"* "$work/scripts/lib/"
 cp -r "$root/scripts/hooks/"* "$work/scripts/hooks/"
@@ -24,7 +24,8 @@ elif command -v dash >/dev/null 2>&1; then
     shell_bin="dash"
 fi
 
-out=$(HOME="$work/home" "$shell_bin" "$work/scripts/setup/setup.shs" 2>&1) || {
+# 1. SEED_FEATURES unset and bin/local/simple.seed-features absent.
+out=$(env -u SEED_FEATURES HOME="$work/home" "$shell_bin" "$work/scripts/setup/setup.shs" 2>&1) || {
     echo "FAIL: setup.shs exited non-zero under $shell_bin: $out" >&2
     exit 1
 }
@@ -55,5 +56,39 @@ for w in simple_mcp_server simple_lsp_mcp_server t32_mcp_server t32_lsp_mcp_serv
         exit 1
     }
 done
+
+merge_driver_name=$(git -C "$work" config --get merge.sdn-rows.name || true)
+[ -n "$merge_driver_name" ] || {
+    echo "FAIL: setup.shs did not reach post-seed-check git config (merge.sdn-rows.name unset)" >&2
+    exit 1
+}
+
+# 2. SEED_FEATURES unset with bin/local/simple.seed-features present.
+mkdir -p "$work/bin/local"
+printf '%s\n' 'vulkan,cuda' > "$work/bin/local/simple.seed-features"
+out_file=$(env -u SEED_FEATURES HOME="$work/home" "$shell_bin" "$work/scripts/setup/setup.shs" 2>&1) || {
+    echo "FAIL: setup.shs with .seed-features exited non-zero under $shell_bin: $out_file" >&2
+    exit 1
+}
+case "$out_file" in
+    *"SEED_FEATURES=vulkan,cuda sh scripts/setup/build-seed.shs"*) : ;;
+    *)
+        echo "FAIL: setup.shs did not propagate bin/local/simple.seed-features: $out_file" >&2
+        exit 1
+        ;;
+esac
+
+# 3. Explicit empty SEED_FEATURES="" overrides bin/local/simple.seed-features.
+out_empty=$(SEED_FEATURES="" HOME="$work/home" "$shell_bin" "$work/scripts/setup/setup.shs" 2>&1) || {
+    echo "FAIL: setup.shs with empty SEED_FEATURES exited non-zero under $shell_bin: $out_empty" >&2
+    exit 1
+}
+case "$out_empty" in
+    *"SEED_FEATURES= sh scripts/setup/build-seed.shs"*) : ;;
+    *)
+        echo "FAIL: setup.shs did not honor explicit empty SEED_FEATURES: $out_empty" >&2
+        exit 1
+        ;;
+esac
 
 echo "PASS: setup.shs completes cleanly under $shell_bin and generates bin/ wrappers"
