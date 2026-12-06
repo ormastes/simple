@@ -6,29 +6,12 @@
 use std.io.net_backend.{NetBackendCapabilities, net_backend_static_file_route}
 use std.http_server.types.{HttpResponseData}
 use std.nogc_async_mut.io.file_ops.{file_read_text}
-use std.nogc_async_mut.io.tls_common.{
-    TlsSessionKeys,
-    tls_aes_gcm_encrypt_hex, tls_aes_gcm_decrypt_hex
+use std.nogc_async_mut.io.tls_common.{TlsSessionKeys}
+use std.nogc_async_mut.io.tls12_gcm_record.{
+    tls12_gcm_open_record, tls12_gcm_seal_record,
+    build_gcm_explicit_nonce_hex, build_aead_aad_hex
 }
 use std.common.string_core.{bytes_to_text, text_to_bytes}
-use std.common.net.tls_application_record_stream_v1.{
-    TLS_RECORD_HEADER_LENGTH_V1,
-    TLS_APPLICATION_DATA_TYPE_V1,
-    TLS_VERSION_MAJOR_V1,
-    TLS_VERSION_MINOR_V1,
-    TLS_AEAD_TAG_LENGTH_V1,
-    TLS_MAX_RECORD_PAYLOAD_LENGTH_V1,
-    TLS_MAX_FRAGMENT_LENGTH_V1
-}
-use std.tls.types.{
-    CONTENT_TYPE_APPLICATION_DATA,
-    TLS_VERSION_1_2
-}
-
-# RFC 5288 3: the GCM nonce_explicit travels in the clear, 8 bytes per record.
-val TLS_GCM_EXPLICIT_NONCE_LENGTH: i64 = 8
-val TLS_GCM_SALT_LENGTH: i64 = 4
-val TLS_AES128_KEY_LENGTH: i64 = 16
 
 pub(package) struct TlsSessionState:
     """Per-connection TLS session keys and sequence counters.
@@ -87,186 +70,22 @@ pub(package) fn tls_wire_to_bytes(wire: text) -> [u8]:
 pub(package) fn tls_decrypt_record(raw_bytes: [u8], session: TlsSessionState) -> text?:
     """Decrypt a TLS 1.2 AES-128-GCM application data record (RFC 5288).
 
-    The record payload is explicit_nonce(8) + ciphertext + tag(16). The GCM
-    nonce is the 4-byte implicit salt from the key block followed by the
-    explicit nonce read from the record. The AAD binds the record sequence
-    number, type, version and the PLAINTEXT length.
-
-    Args:
-        raw_bytes: Raw bytes received from the socket (header + payload)
-        session: Current TLS session state with keys and sequence counters
-
-    Returns:
-        Decrypted plaintext on success, nil on any failure
+    Delegates to the shared std.nogc_async_mut.io.tls12_gcm_record framing
+    (explicit nonce in the clear, AAD over the PLAINTEXT length) with the
+    client write keys. Returns the plaintext, or nil on any failure.
     """
-    if raw_bytes.len() < TLS_RECORD_HEADER_LENGTH_V1:
+    val plain = tls12_gcm_open_record(raw_bytes, session.keys.client_write_key, session.keys.client_write_iv, session.client_seq)
+    if plain.is_none():
         return nil
-
-    val content_type = raw_bytes[0].to_i64()
-    if content_type != TLS_APPLICATION_DATA_TYPE_V1:
-        return nil
-    if raw_bytes[1].to_i64() != TLS_VERSION_MAJOR_V1 or raw_bytes[2].to_i64() != TLS_VERSION_MINOR_V1:
-        return nil
-
-    val record_len = (raw_bytes[3].to_i64() * 256) + raw_bytes[4].to_i64()
-    # Too short to hold the explicit nonce plus the tag, or over the fragment bound.
-    if record_len < TLS_GCM_EXPLICIT_NONCE_LENGTH + TLS_AEAD_TAG_LENGTH_V1 or record_len > TLS_MAX_FRAGMENT_LENGTH_V1 + TLS_GCM_EXPLICIT_NONCE_LENGTH + TLS_AEAD_TAG_LENGTH_V1:
-        return nil
-    if raw_bytes.len() != TLS_RECORD_HEADER_LENGTH_V1 + record_len:
-        return nil
-
-    val ciphertext_len = record_len - TLS_GCM_EXPLICIT_NONCE_LENGTH
-    val plaintext_len = ciphertext_len - TLS_AEAD_TAG_LENGTH_V1
-    val explicit_start = TLS_RECORD_HEADER_LENGTH_V1
-    val ciphertext_start = explicit_start + TLS_GCM_EXPLICIT_NONCE_LENGTH
-    val key_bytes = text_to_bytes(session.keys.client_write_key)
-    val salt_bytes = text_to_bytes(session.keys.client_write_iv)
-    if key_bytes.len() != TLS_AES128_KEY_LENGTH or salt_bytes.len() != TLS_GCM_SALT_LENGTH:
-        return nil
-    val key_hex = bytes_to_hex_text(key_bytes)
-    val iv_hex = bytes_to_hex_text(salt_bytes)
-    val explicit_nonce_hex = bytes_to_hex_text(raw_bytes.slice(explicit_start, ciphertext_start))
-    val ciphertext_hex = bytes_to_hex_text(raw_bytes.slice(ciphertext_start, ciphertext_start + ciphertext_len))
-    val nonce_hex = iv_hex + explicit_nonce_hex
-    val aad_hex = build_aead_aad_hex(session.client_seq, content_type, TLS_VERSION_1_2, plaintext_len)
-    # Tag verification is inside the shared AES-GCM primitive (constant time);
-    # RFC 5246 requires a bad_record_mac failure, so a failed tag returns nil.
-    val pt_hex = tls_aes_gcm_decrypt_hex(key_hex, nonce_hex, ciphertext_hex, aad_hex)
-    if pt_hex == nil:
-        return nil
-    val decoded = hex_text_to_bytes(pt_hex)
-    if decoded.is_none():
-        return nil
-    val plaintext_bytes = decoded ?? []
-    if plaintext_bytes.len() != plaintext_len:
-        return nil
-    bytes_to_text(plaintext_bytes)
+    bytes_to_text(plain ?? [])
 
 pub(package) fn tls_encrypt_record(plaintext: text, session: TlsSessionState) -> [u8]:
     """Encrypt plaintext into a TLS 1.2 AES-128-GCM application data record.
 
-    The explicit nonce is the 64-bit server sequence number, carried in the
-    clear ahead of the ciphertext; a sequence is never reused under one key
-    because the caller advances it after every record.
-
-    Args:
-        plaintext: Response data to encrypt
-        session: Current TLS session state with keys and sequence counters
-
-    Returns:
-        Complete TLS record bytes (header + explicit nonce + ciphertext + tag)
+    Delegates to the shared tls12_gcm_record framing with the server write
+    keys; the caller advances server_seq after every record.
     """
-    val plain_bytes = text_to_bytes(plaintext)
-    val data_len = plain_bytes.len()
-    if data_len > TLS_MAX_FRAGMENT_LENGTH_V1:
-        return []
-    val key_bytes = text_to_bytes(session.keys.server_write_key)
-    val salt_bytes = text_to_bytes(session.keys.server_write_iv)
-    if key_bytes.len() != TLS_AES128_KEY_LENGTH or salt_bytes.len() != TLS_GCM_SALT_LENGTH:
-        return []
-    val key_hex = bytes_to_hex_text(key_bytes)
-    val iv_hex = bytes_to_hex_text(salt_bytes)
-    val explicit_nonce_hex = build_gcm_explicit_nonce_hex(session.server_seq)
-    val nonce_hex = iv_hex + explicit_nonce_hex
-    # AES-GCM appends a 16-byte tag; the AAD carries the plaintext length.
-    val ciphertext_len = data_len + TLS_AEAD_TAG_LENGTH_V1
-    val record_len = TLS_GCM_EXPLICIT_NONCE_LENGTH + ciphertext_len
-    val aad_hex = build_aead_aad_hex(session.server_seq, CONTENT_TYPE_APPLICATION_DATA, TLS_VERSION_1_2, data_len)
-    val data_hex = bytes_to_hex_text(plain_bytes)
-    val ct_hex = tls_aes_gcm_encrypt_hex(key_hex, nonce_hex, data_hex, aad_hex)
-
-    # Build TLS record: 1-byte type + 2-byte version + 2-byte length + explicit nonce + ciphertext
-    var record: [u8] = []
-    record.push(TLS_APPLICATION_DATA_TYPE_V1.to_u8())
-    record.push(TLS_VERSION_MAJOR_V1.to_u8())
-    record.push(TLS_VERSION_MINOR_V1.to_u8())
-    record.push((record_len / 256).to_u8())
-    record.push((record_len % 256).to_u8())
-
-    val payload = hex_text_to_bytes(explicit_nonce_hex + ct_hex)
-    if payload.is_none():
-        return []
-    val payload_bytes = payload ?? []
-    if payload_bytes.len() != record_len:
-        return []
-    for b in payload_bytes:
-        record.push(b)
-    record
-
-# reason: RFC 5288 wire framing helper; seq is a raw 64-bit record counter and the result is hex wire text
-# @allow(primitive_api)
-pub(package) fn build_gcm_explicit_nonce_hex(seq: i64) -> text:
-    """Build the 8-byte GCM explicit nonce (RFC 5288 3) as hex: the big-endian sequence number."""
-    be_bytes_hex(seq, 8)
-
-# reason: RFC 5246 AEAD AAD framing helper; fields are raw wire integers and the result is hex wire text
-# @allow(primitive_api)
-pub(package) fn build_aead_aad_hex(seq: i64, content_type: i64, version: i64, length: i64) -> text:
-    """Build the 13-byte AEAD additional data (RFC 5246 6.2.3.3) as hex.
-
-    Format: 8-byte seq + 1-byte content_type + 2-byte version + 2-byte
-    PLAINTEXT length.
-    """
-    be_bytes_hex(seq, 8) + be_bytes_hex(content_type, 1) + be_bytes_hex(version, 2) + be_bytes_hex(length, 2)
-
-fn bytes_to_hex_text(bytes: [u8]) -> text:
-    """Lowercase hex of raw bytes (pure; no runtime wire externs)."""
-    var out = ""
-    for b in bytes:
-        val v = b.to_i64()
-        out = out + hex_digit(v / 16) + hex_digit(v % 16)
-    out
-
-fn hex_nibble_value(code: i64) -> i64:
-    if code >= 48 and code <= 57:
-        return code - 48
-    if code >= 97 and code <= 102:
-        return code - 87
-    if code >= 65 and code <= 70:
-        return code - 55
-    -1
-
-fn hex_text_to_bytes(hex: text) -> [u8]?:
-    """Decode hex text into raw bytes; None on odd length or a non-hex digit."""
-    if hex.byte_len() % 2 != 0:
-        return None
-    var out: [u8] = []
-    var idx = 0
-    while idx < hex.byte_len():
-        val hi = hex_nibble_value(hex.char_code_at(idx))
-        val lo = hex_nibble_value(hex.char_code_at(idx + 1))
-        if hi < 0 or lo < 0:
-            return None
-        out.push((hi * 16 + lo).to_u8())
-        idx = idx + 2
-    Some(out)
-
-fn be_bytes_hex(value: i64, width: i64) -> text:
-    """Encode a non-negative integer as `width` big-endian bytes of lowercase hex."""
-    var out = ""
-    var shift_value = value
-    var idx = 0
-    while idx < width:
-        out = hex_digit((shift_value % 256) / 16) + hex_digit(shift_value % 16) + out
-        shift_value = shift_value / 256
-        idx = idx + 1
-    out
-
-fn hex_digit(n: i64) -> text:
-    """Convert 0-15 to hex character."""
-    if n < 10:
-        return "{n}"
-    if n == 10:
-        return "a"
-    if n == 11:
-        return "b"
-    if n == 12:
-        return "c"
-    if n == 13:
-        return "d"
-    if n == 14:
-        return "e"
-    "f"
+    tls12_gcm_seal_record(text_to_bytes(plaintext), session.keys.server_write_key, session.keys.server_write_iv, session.server_seq)
 
 # Strict same-package surface consumed by worker_owner and its extension.
 export TlsSessionState
