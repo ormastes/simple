@@ -52,8 +52,11 @@ use compiler.driver.driver_build.library_unit_dynlib_v1.{
 use compiler.driver.driver_build.library_unit_link_v1.{
     LIBRARY_UNITS_ENV_V1, STAGE3_LIB_DYNLIB_ENV_V1,
     LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1, LIBRARY_UNITS_DYNLIB_FLAG_V1,
+    LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, LIBRARY_UNITS_FLAG_V1,
     LibraryUnitBuildModeV1, LibraryUnitModeInputsV1,
     library_unit_select_build_mode_v1}
+use compiler.driver.driver_build.library_unit_static_v1.{
+    library_unit_partition_and_archive_closure_v1}
 use compiler.driver.driver_build.native_link_receipt_v1.{
     native_shared_link_with_receipt_v1}
 use compiler.driver.driver_collection_native_receipt.{
@@ -494,8 +497,10 @@ pub fn driver_aot_package_dynlib_units_v1(
     trace: bool
 ) -> Result<DriverDynlibUnitPlanV1, CompileResult>:
     val explicit_dynlib_requested = (env_get_nullable(LIBRARY_UNITS_DYNLIB_EXPLICIT_ENV_V1) ?? "") == "1"
+    val explicit_static_requested = (env_get_nullable(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1) ?? "") == "1"
+    val linker_env = env_get_nullable("SIMPLE_LINKER") ?? ""
     val selected_unit_link_mode = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
-        args: if explicit_dynlib_requested: [LIBRARY_UNITS_DYNLIB_FLAG_V1] else: [],
+        args: if explicit_dynlib_requested: [LIBRARY_UNITS_DYNLIB_FLAG_V1] elif explicit_static_requested: [LIBRARY_UNITS_FLAG_V1] else: [],
         build_mode: effective_driver_mode,
         stage3_env: env_get_nullable("SIMPLE_BOOTSTRAP_STAGE3") ?? "",
         stage4_env: env_get_nullable("SIMPLE_BOOTSTRAP_STAGE4") ?? "",
@@ -504,14 +509,15 @@ pub fn driver_aot_package_dynlib_units_v1(
         whole_program_env: env_get_nullable("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM") ?? "",
         explicit_emit_mode: if native_output_mode != "": native_output_mode else: "",
         target_or_os: if native_target != "": native_target else: host_os(),
-        linker_env: env_get_nullable("SIMPLE_LINKER") ?? ""
+        linker_env: linker_env
     ))
     var dynlib_unit_files: [text] = []
     var dynlib_unit_inits: [text] = []
     var dynlib_retained_syms: [text] = []
     var dynlib_extra_flags: [text] = []
     var effective_link_objects = object_files
-    if selected_unit_link_mode == LibraryUnitBuildModeV1.DynLibUnits and
+    if (selected_unit_link_mode == LibraryUnitBuildModeV1.DynLibUnits or
+            selected_unit_link_mode == LibraryUnitBuildModeV1.StaticUnits) and
             not collection_receipt_requested and not native_group_present:
         val entry_src_candidate = env_get_nullable("SIMPLE_NATIVE_BUILD_ENTRY") ?? (
             if ctx.options.input_files.len() > 0: ctx.options.input_files[ctx.options.input_files.len() - 1] else: "")
@@ -523,57 +529,79 @@ pub fn driver_aot_package_dynlib_units_v1(
                 source_path: mod_srcs[row_idx],
                 object_path: mod_objs[row_idx]))
             row_idx = row_idx + 1
-        val strict_dynlib_closure = explicit_dynlib_requested or
-            (env_get_nullable("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
-            (env_get_nullable("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1" or
-            effective_driver_mode == "dynload"
-        if strict_dynlib_closure and entry_src_candidate == "":
+        val closure_req = LibraryUnitClosurePackageRequestV1(
+            repo_root: "",
+            entry_source: entry_src_candidate,
+            output_path: output,
+            cache_root: base_cache_scope_root,
+            producer_identity: unit_producer,
+            scope_key: base_cache_scope_name,
+            target_or_os: if native_target != "": native_target else: host_os(),
+            rows: closure_rows)
+        val is_dynlib = selected_unit_link_mode == LibraryUnitBuildModeV1.DynLibUnits
+        val lane_label = if is_dynlib: "dyn-lib" else: "static"
+        val log_tag = if is_dynlib: "library-unit-dynlib" else: "library-unit-static"
+        val strict_closure = if is_dynlib:
+            explicit_dynlib_requested or
+                (env_get_nullable("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1" or
+                (env_get_nullable("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1" or
+                effective_driver_mode == "dynload"
+        else:
+            explicit_static_requested
+        if strict_closure and entry_src_candidate == "":
             return Err(driver_native_collection_link_cleanup_error_v1(
                 collection_link_input_dir,
                 CompileResult.CodegenError(
-                    "library-unit dyn-lib packaging requires a resolved entry source")))
+                    "library-unit {lane_label} packaging requires a resolved entry source")))
         if missing_source_modules.len() > 0 or closure_rows.len() != object_files.len():
             val first_missing = if missing_source_modules.len() > 0: missing_source_modules[0] else: "<untracked-object>"
-            if strict_dynlib_closure:
+            if strict_closure:
                 return Err(driver_native_collection_link_cleanup_error_v1(
                     collection_link_input_dir,
                     CompileResult.CodegenError(
-                        "library-unit dyn-lib closure row mismatch: rows={closure_rows.len()} objects={object_files.len()} missing_sources={missing_source_modules.len()} first={first_missing}")))
+                        "library-unit {lane_label} closure row mismatch: rows={closure_rows.len()} objects={object_files.len()} missing_sources={missing_source_modules.len()} first={first_missing}")))
             if trace:
-                print "[library-unit-dynlib] fallback=flat-objects reason=closure-row-mismatch rows={closure_rows.len()} objects={object_files.len()} first={first_missing}"
+                print "[{log_tag}] fallback=flat-objects reason=closure-row-mismatch rows={closure_rows.len()} objects={object_files.len()} first={first_missing}"
         elif closure_rows.len() > 0 and entry_src_candidate != "":
-            match library_unit_partition_and_package_closure_v1(LibraryUnitClosurePackageRequestV1(
-                    repo_root: "",
-                    entry_source: entry_src_candidate,
-                    output_path: output,
-                    cache_root: base_cache_scope_root,
-                    producer_identity: unit_producer,
-                    scope_key: base_cache_scope_name,
-                    target_or_os: if native_target != "": native_target else: host_os(),
-                    rows: closure_rows)):
-                case Ok(unit_plan):
-                    var reused_units = 0
-                    var built_units = 0
-                    for ua in unit_plan.unit_artifacts:
-                        if ua.reused:
-                            reused_units = reused_units + 1
+            if is_dynlib:
+                match library_unit_partition_and_package_closure_v1(closure_req):
+                    case Ok(unit_plan):
+                        var reused_units = 0
+                        var built_units = 0
+                        for ua in unit_plan.unit_artifacts:
+                            if ua.reused:
+                                reused_units = reused_units + 1
+                            else:
+                                built_units = built_units + 1
+                        print "[library-unit-dynlib] units={unit_plan.unit_artifacts.len()} reused={reused_units} built={built_units} entry_objects={unit_plan.entry_objects.len()} staged={unit_plan.staged_dynlibs.len()}"
+                        stdout_flush()
+                        effective_link_objects = unit_plan.entry_objects
+                        dynlib_unit_files = unit_plan.staged_dynlibs
+                        dynlib_unit_inits = unit_plan.unit_init_symbols
+                        dynlib_retained_syms = unit_plan.retained_symbols
+                        dynlib_extra_flags = unit_plan.linker_flags
+                    case Err(unit_err):
+                        if not explicit_dynlib_requested and unit_err.starts_with("no-library-units:"):
+                            if trace:
+                                print "[library-unit-dynlib] fallback=flat-objects reason={unit_err}"
                         else:
-                            built_units = built_units + 1
-                    print "[library-unit-dynlib] units={unit_plan.unit_artifacts.len()} reused={reused_units} built={built_units} entry_objects={unit_plan.entry_objects.len()} staged={unit_plan.staged_dynlibs.len()}"
-                    stdout_flush()
-                    effective_link_objects = unit_plan.entry_objects
-                    dynlib_unit_files = unit_plan.staged_dynlibs
-                    dynlib_unit_inits = unit_plan.unit_init_symbols
-                    dynlib_retained_syms = unit_plan.retained_symbols
-                    dynlib_extra_flags = unit_plan.linker_flags
-                case Err(unit_err):
-                    if not explicit_dynlib_requested and unit_err.starts_with("no-library-units:"):
-                        if trace:
-                            print "[library-unit-dynlib] fallback=flat-objects reason={unit_err}"
-                    else:
-                        return Err(driver_native_collection_link_cleanup_error_v1(
-                            collection_link_input_dir,
-                            CompileResult.CodegenError("library-unit dyn-lib packaging failed: {unit_err}")))
+                            return Err(driver_native_collection_link_cleanup_error_v1(
+                                collection_link_input_dir,
+                                CompileResult.CodegenError("library-unit dyn-lib packaging failed: {unit_err}")))
+            else:
+                match library_unit_partition_and_archive_closure_v1(closure_req, linker_env):
+                    case Ok(static_plan):
+                        effective_link_objects = static_plan.effective_link_objects
+                        dynlib_extra_flags = static_plan.extra_linker_flags
+                    case Err(unit_err):
+                        if unit_err.starts_with("no-library-units:"):
+                            effective_link_objects = object_files
+                            if trace:
+                                print "[library-unit-static] fallback=flat-objects reason={unit_err}"
+                        else:
+                            return Err(driver_native_collection_link_cleanup_error_v1(
+                                collection_link_input_dir,
+                                CompileResult.CodegenError("library-unit static packaging failed: {unit_err}")))
     Ok(DriverDynlibUnitPlanV1(
         effective_link_objects: effective_link_objects,
         dynlib_unit_files: dynlib_unit_files,

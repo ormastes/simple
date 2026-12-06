@@ -1,0 +1,120 @@
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_read, file_write, time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use compiler.driver.driver_hir_recovery.{hir_shard_recovery_claim, hir_shard_recovery_terminal}
+use compiler.driver.driver_worker_surface_closure_v1.{worker_unit_drained_path_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    CompileInvoker,
+    native_file_worker_hir_done_path_v1,
+    native_file_worker_hir_done_publish_v1,
+    native_file_worker_hir_done_read_v1,
+    native_file_worker_mir_done_publish_v1,
+    native_file_worker_receipt_path_v1,
+    native_file_worker_receipt_parse_v1
+}
+use compiler.driver.driver_build.native_file_unit_loop_v1.{native_file_unit_worker_loop_v1}
+
+struct StageReceiptUnitInvoker:
+    hir_queue: text
+    mir_queue: text
+    source_path: text
+    module_name: text
+    object_path: text
+    hir_done_ms: i64
+    mir_done_ms: i64
+
+impl CompileInvoker for StageReceiptUnitInvoker:
+    fn run_unit(hir_owner: text, mir_owner: text) -> i64:
+        val claim_path = "{self.hir_queue}/{sha256_text(self.source_path)}.claim"
+        if file_exists(claim_path):
+            val _d = file_write(worker_unit_drained_path_v1(self.hir_queue, hir_owner), hir_owner)
+            return 0
+        val _hc = hir_shard_recovery_claim(self.hir_queue, hir_owner, self.source_path, "k")
+        val _ht = hir_shard_recovery_terminal(self.hir_queue, hir_owner, self.source_path, "PASS", true)
+        val _hd = native_file_worker_hir_done_publish_v1(self.hir_queue, hir_owner, self.hir_done_ms)
+        val _mc = hir_shard_recovery_claim(self.mir_queue, mir_owner, self.module_name, "k")
+        val _md = native_file_worker_mir_done_publish_v1(self.mir_queue, mir_owner, self.mir_done_ms)
+        val obj_sidecar = "{self.mir_queue}/{sha256_text(self.module_name)}.object"
+        val _obj = file_write(obj_sidecar, "{self.object_path}\n1\n0\n\n")
+        val _mt = hir_shard_recovery_terminal(self.mir_queue, mir_owner, self.module_name, "PASS", true)
+        0
+
+fn make_stage_test_root() -> text:
+    val root = "build/test_tmp/stage_receipt_{getpid()}_{time_now_unix_micros()}"
+    expect(dir_create_all("{root}/hir")).to_equal(true)
+    expect(dir_create_all("{root}/mir")).to_equal(true)
+    root
+
+describe "native file unit stage receipt timestamps":
+    it "publishes and reads .hir-done timestamps and rejects missing or invalid args":
+        val root = make_stage_test_root()
+        val hir_queue = "{root}/hir"
+        val owner = "0/2~h0"
+        val stamp_ms: i64 = 424242
+
+        expect(native_file_worker_hir_done_read_v1(hir_queue, owner)).to_equal(-1)
+        expect(native_file_worker_hir_done_publish_v1("", owner, stamp_ms)).to_equal(false)
+        expect(native_file_worker_hir_done_publish_v1(hir_queue, "", stamp_ms)).to_equal(false)
+        expect(native_file_worker_hir_done_publish_v1(hir_queue, owner, -1)).to_equal(false)
+        expect(native_file_worker_hir_done_read_v1("", owner)).to_equal(-1)
+        expect(native_file_worker_hir_done_read_v1(hir_queue, "")).to_equal(-1)
+
+        expect(native_file_worker_hir_done_publish_v1(hir_queue, owner, stamp_ms)).to_equal(true)
+        expect(file_exists(native_file_worker_hir_done_path_v1(hir_queue, owner))).to_equal(true)
+        expect(native_file_worker_hir_done_read_v1(hir_queue, owner)).to_equal(stamp_ms)
+
+        expect(native_file_worker_hir_done_publish_v1(hir_queue, "0/2~h1", 0)).to_equal(true)
+        expect(native_file_worker_hir_done_read_v1(hir_queue, "0/2~h1")).to_equal(0)
+
+        val _clean = dir_remove_all(root)
+
+    it "records hir_done_ms on both HIR and MIR receipts from the unit worker loop":
+        val root = make_stage_test_root()
+        val hir_queue = "{root}/hir"
+        val mir_queue = "{root}/mir"
+        val src_path = "src/app/demo/a.spl"
+        val mod_name = "app.demo.a"
+        val obj_path = "{root}/a.o"
+        val now_ms = time_now_monotonic_ms()
+        val expected_hir_done = now_ms + 5
+        val expected_mir_done = now_ms + 10
+
+        val invoker = StageReceiptUnitInvoker(
+            hir_queue: hir_queue,
+            mir_queue: mir_queue,
+            source_path: src_path,
+            module_name: mod_name,
+            object_path: obj_path,
+            hir_done_ms: expected_hir_done,
+            mir_done_ms: expected_mir_done
+        )
+        val rc = native_file_unit_worker_loop_v1(invoker, "0/2", mir_queue, hir_queue)
+        expect(rc).to_equal(0)
+
+        val hir_receipt_path = native_file_worker_receipt_path_v1(hir_queue, src_path)
+        val mir_receipt_path = native_file_worker_receipt_path_v1(mir_queue, mod_name)
+        expect(file_exists(hir_receipt_path)).to_equal(true)
+        expect(file_exists(mir_receipt_path)).to_equal(true)
+
+        val hir_parsed = native_file_worker_receipt_parse_v1(file_read(hir_receipt_path))
+        expect(hir_parsed.is_ok()).to_equal(true)
+        val hir_r = hir_parsed.unwrap()
+        expect(hir_r.status).to_equal("PASS")
+        expect(hir_r.hir_start_ms >= 0).to_equal(true)
+        expect(hir_r.hir_done_ms).to_equal(expected_hir_done)
+        expect(hir_r.hir_done_ms >= 0).to_equal(true)
+
+        val mir_parsed = native_file_worker_receipt_parse_v1(file_read(mir_receipt_path))
+        expect(mir_parsed.is_ok()).to_equal(true)
+        val mir_r = mir_parsed.unwrap()
+        expect(mir_r.status).to_equal("PASS")
+        expect(mir_r.object).to_equal(obj_path)
+        expect(mir_r.hir_start_ms >= 0).to_equal(true)
+        expect(mir_r.hir_done_ms).to_equal(expected_hir_done)
+        expect(mir_r.hir_done_ms >= 0).to_equal(true)
+        expect(mir_r.mir_done_ms).to_equal(expected_mir_done)
+        expect(mir_r.mir_done_ms >= 0).to_equal(true)
+        expect(mir_r.obj_done_ms >= 0).to_equal(true)
+
+        val _clean = dir_remove_all(root)

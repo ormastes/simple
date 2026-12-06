@@ -39,7 +39,9 @@ Options:
   --skip-bin                 Do not build the simple binary (dynlibs only)
   --skip-dynlibs             Do not build backend dynlibs (binary only)
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default)
+  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default on POSIX)
+  --library-units            Enable static library-unit archive/cache linking
+  --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory
   --verify                   Verify Mach-O/PE32+ format and simple_backend_plugin_v1 export
@@ -199,6 +201,7 @@ run_selftest() {
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --variant both --backends c,wasm --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'FILE_WORKERS=1' || { echo "SELFTEST FAIL: expected default FILE_WORKERS=1" >&2; exit 1; }
+  printf '%s\n' "$_dry_mac" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing darwin-arm64 LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'BIN_ARTIFACT=simple' || { echo "SELFTEST FAIL: missing darwin-arm64 simple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug' || { echo "SELFTEST FAIL: missing darwin-arm64 simple-debug" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'DYNLIB_ARTIFACT=libbackend_c-aarch64-apple-darwin-v1.dylib' || { echo "SELFTEST FAIL: missing darwin-arm64 dylib" >&2; exit 1; }
@@ -206,7 +209,11 @@ run_selftest() {
   printf '%s\n' "$_dry_fw0" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: expected FILE_WORKERS=0 with --file-workers=0" >&2; exit 1; }
   _dry_msvc=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/msvc" --variant debug --backends none --dry-run)
   printf '%s\n' "$_dry_msvc" | grep -Fq 'TARGET_TRIPLE=x86_64-pc-windows-msvc' || { echo "SELFTEST FAIL: missing msvc triple" >&2; exit 1; }
+  printf '%s\n' "$_dry_msvc" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: msvc must default FILE_WORKERS=0" >&2; exit 1; }
+  printf '%s\n' "$_dry_msvc" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing msvc LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_msvc" | grep -Fq 'DEBUG_BIN_ARTIFACT=simple-debug.exe' || { echo "SELFTEST FAIL: missing msvc debug exe" >&2; exit 1; }
+  _dry_lib=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac-lib" --library-units --dry-run)
+  printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
   echo "PASS — native-platform-rc selftest (3 native platforms + release/debug dry-run verified)"
   exit 0
 }
@@ -224,7 +231,8 @@ BACKENDS="auto"
 BUILD_BIN=1
 BUILD_DYNLIBS=1
 THREADS="2"
-FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
+FILE_WORKERS="${SIMPLE_FILE_WORKERS:-}"
+LIBRARY_UNITS="${SIMPLE_RC_LIBRARY_UNITS:-0}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
 VERIFY=0
@@ -260,6 +268,8 @@ while [ "$#" -gt 0 ]; do
     --threads=*) THREADS=${1#*=}; shift ;;
     --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
     --file-workers=*) FILE_WORKERS=${1#*=}; shift ;;
+    --library-units) LIBRARY_UNITS="1"; shift ;;
+    --no-library-units) LIBRARY_UNITS="0"; shift ;;
     --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
@@ -295,6 +305,18 @@ case "$VARIANT" in
   both) WANT_RELEASE=1; WANT_DEBUG=1 ;;
 esac
 resolve_native_platform "$PLATFORM" || exit $?
+if [ -z "$FILE_WORKERS" ]; then
+  if [ "$T_FAMILY" = "windows-msvc" ]; then
+    FILE_WORKERS="0"
+  else
+    FILE_WORKERS="1"
+  fi
+fi
+case "$LIBRARY_UNITS" in
+  1|true) LIBRARY_UNITS="1"; LIBRARY_UNITS_FLAG="--library-units" ;;
+  0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="--no-library-units" ;;
+  *) echo "native-platform-rc: invalid library-units '$LIBRARY_UNITS' (expected 0 or 1)" >&2; exit 2 ;;
+esac
 case "$COMPOSITION" in
   auto|core-host-slim|default) ;;
   *) echo "native-platform-rc: unsupported --composition '$COMPOSITION' (expected auto|core-host-slim|default)" >&2; exit 2 ;;
@@ -353,6 +375,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "VARIANT=$VARIANT"
   echo "COMPOSITION=$COMPOSITION"
   echo "FILE_WORKERS=$FILE_WORKERS"
+  echo "LIBRARY_UNITS=$LIBRARY_UNITS"
   echo "CLOSURE_BUDGET=$CLOSURE_BUDGET"
   echo "ONE_BINARY_SOURCES=$ONE_BINARY_SOURCES"
   if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
@@ -494,6 +517,14 @@ run_native_build() {
         $_stage_env $_msvc_mode_env $_single_low_mem \
         "$COMPILER" native-build "$@"
     else
+      _hir_sharding="${SIMPLE_HIR_SHARDING:-}"
+      if [ -z "$_hir_sharding" ]; then
+        if [ "$FILE_WORKERS" = "0" ]; then
+          _hir_sharding="1"
+        else
+          _hir_sharding="0"
+        fi
+      fi
       # macOS clean env preserving Apple SDK + Homebrew LLVM variables
       env -i \
         HOME="$HOME" \
@@ -562,6 +593,7 @@ if [ "$WANT_RELEASE" -eq 1 ] && [ "$BUILD_BIN" -eq 1 ]; then
       --entry-closure \
       --mode dynload \
       --profile=prod --release --strip \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$(native_path "$CACHE_DIR/bin")" \
       --entry "$ENTRY" \
@@ -576,6 +608,7 @@ if [ "$WANT_RELEASE" -eq 1 ] && [ "$BUILD_BIN" -eq 1 ]; then
       --entry-closure \
       --mode one-binary \
       --profile=prod --release --strip \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$(native_path "$CACHE_DIR/bin")" \
       --entry "$ENTRY" \
@@ -623,6 +656,7 @@ if [ "$WANT_DEBUG" -eq 1 ] && [ "$BUILD_BIN" -eq 1 ]; then
       --entry-closure \
       --mode dynload \
       --profile=dev \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$(native_path "$CACHE_DIR/bin-debug")" \
       --entry "$ENTRY" \
@@ -637,6 +671,7 @@ if [ "$WANT_DEBUG" -eq 1 ] && [ "$BUILD_BIN" -eq 1 ]; then
       --entry-closure \
       --mode one-binary \
       --profile=dev \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$(native_path "$CACHE_DIR/bin-debug")" \
       --entry "$ENTRY" \
@@ -692,6 +727,7 @@ if [ "$BUILD_DYNLIBS" -eq 1 ] && [ -n "$BACKENDS_CSV" ]; then
       --entry-closure \
       --emit-shared \
       --profile=prod --release \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$(native_path "$CACHE_DIR/dynlib-$_b")" \
       --entry "$_entry" \

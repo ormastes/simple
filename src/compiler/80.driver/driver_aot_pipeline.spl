@@ -66,6 +66,7 @@ use compiler.driver.driver_mir_physical_owners.{driver_go_to_end_alias_rows_v1}
 use compiler.driver.driver_source_loading.{_driver_physical_source_key}
 use std.io_runtime.{exit}
 use compiler.driver.driver_build.native_file_worker_v1.{
+    native_file_worker_hir_done_publish_v1,
     native_file_worker_mir_done_publish_v1,
     native_file_worker_smf_sidecar_supported_for_target_v1}
 use std.io_runtime.{time_now_monotonic_ms}
@@ -947,6 +948,13 @@ impl CompilerDriver:
         var module_functions: {text: i64} = {}
         var module_statics: {text: i64} = {}
         var shard_borrow_failed = false
+        # File-worker unit receipts: HIR loading/lowering finished before MIR lowering begins.
+        if (env_get_opt("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1":
+            val unit_hir_queue = env_get_opt("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+            val hir_queue = if unit_hir_queue != "": unit_hir_queue else: (env_get_opt("SIMPLE_FILE_WORKER_HIR_QUEUE") ?? "")
+            val hir_owner = env_get_opt("SIMPLE_HIR_SHARD_OWNER") ?? ""
+            if hir_queue != "" and hir_owner != "":
+                val _hir_done = native_file_worker_hir_done_publish_v1(hir_queue, hir_owner, time_now_monotonic_ms())
         val shard_lowered = self.lower_to_mir()
         bootstrap_hir_modules_reset()
         val shard_hir_needed = self.ctx.options.backend == "vhdl" or (env_get_opt("SIMPLE_BOOTSTRAP_DIRECT_IR") ?? "") == "1"
@@ -957,7 +965,7 @@ impl CompilerDriver:
         val owner = native_mir_shard_owner_v1()
         # File-worker receipts: MIR-done is observable only here (lowering and
         # object emission share this child); the worker copies the stamp.
-        if shard_lowered and (env_get_opt("SIMPLE_FILE_WORKER_HIR_QUEUE") ?? "") != "":
+        if shard_lowered and ((env_get_opt("SIMPLE_FILE_WORKER_HIR_QUEUE") ?? "") != "" or (env_get_opt("SIMPLE_FILE_WORKER_UNIT") ?? "") == "1"):
             val _mir_done = native_file_worker_mir_done_publish_v1(queue, owner, time_now_monotonic_ms())
         if native_mir_fork_disarm_v1():
             # The fork point (the claim loop) was never reached: an early

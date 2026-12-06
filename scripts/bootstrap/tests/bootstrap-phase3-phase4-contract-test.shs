@@ -64,14 +64,22 @@ grep -q '^CMD_P4_RELEASE:' "$log" && fail "phase3 dry-run must not plan CMD_P4_R
 
 run_p4 --dry-run --simulate-host=linux-x86_64
 [ "$code" -eq 0 ] || fail "phase4 --dry-run default exit $code"
-grep -q '^PHASE4_PLAN|from_p3=0|debug_only=0|release_only=0|build_mode=file|compile_mode=file|backend=llvm|link_mode=one-binary|needed_backends=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl|' "$log" ||
+grep -q '^PHASE4_PLAN|from_p3=0|debug_only=0|release_only=0|build_mode=file|compile_mode=file|backend=llvm|link_mode=one-binary|needed_backends=c,wasm,vulkan,cuda,hip,opencl,lean,lua,vhdl|.*|library_units=0$' "$log" ||
   fail "phase4 default dry-run plan mismatch"
 grep -q 'COMPILE_MODE=file' "$log" || fail "phase4 default should map to COMPILE_MODE=file"
+grep -q 'P4_LIBRARY_UNITS=0' "$log" || fail "phase4 default should disable P4_LIBRARY_UNITS=0 (src -> .o)"
 grep -q 'P4_LINK_MODE=one-binary' "$log" || fail "phase4 default should use one-binary"
-grep -q '^CMD_P4_DEBUG_XRAY:' "$log" || fail "phase4 default missing CMD_P4_DEBUG_XRAY"
-grep -q '^CMD_P4_RELEASE:' "$log" || fail "phase4 default missing CMD_P4_RELEASE"
+grep -q '^CMD_P4_DEBUG_XRAY:.* --no-library-units ' "$log" || fail "phase4 default missing CMD_P4_DEBUG_XRAY --no-library-units"
+grep -q '^CMD_P4_RELEASE:.* --no-library-units ' "$log" || fail "phase4 default missing CMD_P4_RELEASE --no-library-units"
 grep -q '^PHASE4_CMD|.*check-gpu-provider-dynload-registry\.shs' "$log" || fail "phase4 dry-run missing gpu dynload registry check"
 grep -q '^PHASE4_CMD|.* lint .*/src/app/cli/lint_entry\.spl' "$log" || fail "phase4 dry-run missing lint_entry.spl"
+
+run_p4 --dry-run --library-units --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --library-units exit $code"
+grep -q '^PHASE4_PLAN|.*|library_units=1$' "$log" || fail "phase4 --library-units plan mismatch"
+grep -q 'P4_LIBRARY_UNITS=1' "$log" || fail "phase4 --library-units should set P4_LIBRARY_UNITS=1"
+grep -q '^CMD_P4_DEBUG_XRAY:.* --library-units ' "$log" || fail "phase4 --library-units missing flag on CMD_P4_DEBUG_XRAY"
+grep -q '^CMD_P4_RELEASE:.* --library-units ' "$log" || fail "phase4 --library-units missing flag on CMD_P4_RELEASE"
 
 run_p4 --dry-run --build-mode=phased --simulate-host=darwin-aarch64
 [ "$code" -eq 0 ] || fail "phase4 --build-mode=phased exit $code"
@@ -208,7 +216,19 @@ EOF_GPU
 chmod +x "$live_fx/scripts/check/check-gpu-provider-dynload-registry.shs"
 
 printf 'fn sample() -> i64:\n    1\n' >"$live_fx/src/compiler/sample.spl"
-printf 'fn main() -> i64:\n    0\n' >"$live_fx/src/app/cli/lint_entry.spl"
+for _t5_e in \
+  src/app/test_runner_new/main.spl \
+  src/app/buildrunner/main.spl \
+  src/app/mcp/main.spl \
+  src/app/simple_lsp_mcp/main.spl \
+  src/app/provider_cli/main.spl \
+  src/app/build_progress/main.spl \
+  src/app/startup/dynsmf_status_main.spl \
+  src/app/cli/lint_entry.spl \
+  src/app/smf_run/main.spl; do
+  mkdir -p "$live_fx/$(dirname -- "$_t5_e")"
+  printf 'fn main() -> i64:\n    0\n' >"$live_fx/$_t5_e"
+done
 printf 'fn c_entry():\n    0\n' >"$live_fx/src/plugins/backend_c/provider_entry.spl"
 printf 'fn llvm_lib_entry():\n    0\n' >"$live_fx/src/plugins/backend_llvm_lib/provider_entry.spl"
 printf '/* runtime */\n' >"$live_fx/src/runtime/runtime_native.c"
@@ -316,7 +336,7 @@ run_live_p4
 grep -q 'Skipping debug build (content-keyed key=' "$log" || fail "Step B: phase4 did not skip debug build on cache hit"
 grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step B: simple-debug must not rebuild on cache hit"
 grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" || fail "Step B: release simple not built"
-grep -q '^BUILD|.*/essentials/simple_test_runner' "$trace_file" || fail "Step B: simple_test_runner not built"
+grep -q '^BUILD|.*/essentials/simple_test_runner|.* --no-library-units ' "$trace_file" || fail "Step B: simple_test_runner not built with --no-library-units"
 grep -q '^LINT|lint .*/src/app/cli/lint_entry\.spl$' "$trace_file" || fail "Step B: in-CLI lint did not run"
 # H3: release provenance.env next to the release simple
 prov="$live_out/p4-from-p3b/bin/simple${exe_suf}.provenance.env"

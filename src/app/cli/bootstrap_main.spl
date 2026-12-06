@@ -65,7 +65,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     native_bootstrap_stage3_per_file_selected_v1, native_bootstrap_stage3_pool_result_accepts_v1,
     native_file_worker_single_unit_low_memory_admitted_from_env_v1}
 use compiler.driver.driver_build.library_unit_link_v1.{
-    LIBRARY_UNITS_ENV_V1, STAGE3_LIB_DYNLIB_ENV_V1,
+    LIBRARY_UNITS_ENV_V1, STAGE3_LIB_DYNLIB_ENV_V1, LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1,
     LibraryUnitBuildModeV1, LibraryUnitModeInputsV1,
     library_unit_select_build_mode_v1, library_unit_env_bindings_for_inputs_v1}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
@@ -601,6 +601,15 @@ pub fn run_native_build_bootstrap(args: [text]) -> i64:
         return 1
     code
 
+fn _bootstrap_file_workers_flag_v1(args: [text]) -> text:
+    var mode = ""
+    for arg in args:
+        if arg == "--file-workers":
+            mode = "1"
+        elif arg == "--no-file-workers":
+            mode = "0"
+    mode
+
 fn run_native_build_bootstrap_admitted_v1(args: [text]) -> i64:
     if not native_build_child_bind_parent_v1():
         val _r = native_build_worker_publish_failure_receipt_v1(args, 1, "native-build child failed parent death binding")
@@ -611,8 +620,15 @@ fn run_native_build_bootstrap_admitted_v1(args: [text]) -> i64:
             eprint(reason)
             val _r = native_build_worker_publish_failure_receipt_v1(args, 1, reason)
             return 1
+    val old_file_workers = native_build_env_saved_v1(NATIVE_FILE_WORKERS_ENV_V1)
+    val old_static_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT")
+    val req_file_workers = _bootstrap_file_workers_flag_v1(args)
+    if req_file_workers != "":
+        env_set(NATIVE_FILE_WORKERS_ENV_V1, req_file_workers)
     val may_sweep = native_build_coordinator_may_sweep(args)
     val code = run_native_build_bootstrap_profile_leased(args, lease, may_sweep)
+    native_build_env_restore_v1(NATIVE_FILE_WORKERS_ENV_V1, old_file_workers)
+    native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", old_static_explicit)
     native_build_coordinator_cache_finish(lease, args, code == 0 and may_sweep)
     if code != 0:
         val _r = native_build_worker_publish_failure_receipt_v1(args, code, "")
@@ -756,6 +772,7 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
             env_set(LIBRARY_UNITS_ENV_V1, stage3_bindings.library_units_env)
             env_set(STAGE3_LIB_DYNLIB_ENV_V1, stage3_bindings.stage3_dynlib_env)
             env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", stage3_bindings.dynlib_explicit_env)
+            env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, stage3_bindings.static_explicit_env)
             if stage3_bindings.mode == LibraryUnitBuildModeV1.DynLibUnits:
                 if not bootstrap_shard_child_active():
                     print "[stage3-route] library-unit dyn-lib build + thin executable link"
@@ -839,6 +856,7 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
         env_set(LIBRARY_UNITS_ENV_V1, stage4_bindings.library_units_env)
         env_set(STAGE3_LIB_DYNLIB_ENV_V1, stage4_bindings.stage3_dynlib_env)
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", stage4_bindings.dynlib_explicit_env)
+        env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, stage4_bindings.static_explicit_env)
         if stage4_bindings.mode == LibraryUnitBuildModeV1.DynLibUnits:
             if not bootstrap_shard_child_active():
                 print "[stage4-route] library-unit dyn-lib build + thin executable link"
@@ -1063,6 +1081,8 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     val old_pos_lib_units = native_build_env_saved_v1(LIBRARY_UNITS_ENV_V1)
     val old_pos_stage3_dynlib = native_build_env_saved_v1(STAGE3_LIB_DYNLIB_ENV_V1)
     val old_pos_dynlib_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT")
+    val old_pos_static_explicit = native_build_env_saved_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT")
+    val old_pos_file_workers = native_build_env_saved_v1(NATIVE_FILE_WORKERS_ENV_V1)
     val old_pos_linker = native_build_env_saved_v1("SIMPLE_LINKER")
     val old_pos_lto = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_LTO")
     val old_pos_dbg_storage = native_build_env_saved_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE")
@@ -1082,14 +1102,22 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
         env_set(LIBRARY_UNITS_ENV_V1, "0")
         env_set(STAGE3_LIB_DYNLIB_ENV_V1, "0")
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
+        env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
     elif args.contains("--library-units-dynlib"):
         env_set(LIBRARY_UNITS_ENV_V1, "1")
         env_set(STAGE3_LIB_DYNLIB_ENV_V1, "1")
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "1")
+        env_set("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", "")
     elif args.contains("--library-units"):
         env_set(LIBRARY_UNITS_ENV_V1, "1")
         env_set(STAGE3_LIB_DYNLIB_ENV_V1, "0")
         env_set("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", "")
+        env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, "1")
+    else:
+        env_set(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1, "")
+    val pos_file_workers_mode = _bootstrap_file_workers_flag_v1(args)
+    if pos_file_workers_mode != "":
+        env_set(NATIVE_FILE_WORKERS_ENV_V1, pos_file_workers_mode)
     val provider_route = bootstrap_driver_provider_route_v1()
     var compile_ok = false
     var compile_errors: [text] = []
@@ -1114,6 +1142,8 @@ fn run_native_build_bootstrap_leased(args: [text], lease: NativeCacheLease) -> i
     native_build_env_restore_v1(LIBRARY_UNITS_ENV_V1, old_pos_lib_units)
     native_build_env_restore_v1(STAGE3_LIB_DYNLIB_ENV_V1, old_pos_stage3_dynlib)
     native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_DYNLIB_EXPLICIT", old_pos_dynlib_explicit)
+    native_build_env_restore_v1("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT", old_pos_static_explicit)
+    native_build_env_restore_v1(NATIVE_FILE_WORKERS_ENV_V1, old_pos_file_workers)
     native_build_env_restore_v1("SIMPLE_LINKER", old_pos_linker)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_LTO", old_pos_lto)
     native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_DEBUG_STORAGE", old_pos_dbg_storage)
