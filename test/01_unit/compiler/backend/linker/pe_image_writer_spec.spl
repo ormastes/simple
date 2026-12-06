@@ -1,7 +1,7 @@
 use std.spec.*
 use std.spec.step
 use compiler.backend.linker.coff.pe_image_writer.{
-    PeImageSection, PE_AMD64_IMAGE_BASE, PE_ARM64_IMAGE_BASE,
+    PeImageSection, PeImagePolicy, PE_MACHINE_AMD64, pe_write_image_policy, PE_AMD64_IMAGE_BASE, PE_ARM64_IMAGE_BASE,
     pe_align_up, pe_write_amd64_console, pe_write_arm64_console, pe_write_console}
 use compiler.backend.linker.pe_inspect.{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
@@ -16,6 +16,10 @@ fn _u16_at(bytes: [u8], offset: i64) -> i64:
 
 fn _u32_at(bytes: [u8], offset: i64) -> i64:
     _u16_at(bytes, offset) | (_u16_at(bytes, offset + 2) << 16)
+
+fn _section_header_at(bytes: [u8], index: i64) -> i64:
+    val coff = _u32_at(bytes, 0x3c) + 4
+    coff + 20 + _u16_at(bytes, coff + 16) + index * 40
 
 describe "internal PE32+ image writer":
     it "emits a parseable deterministic AMD64 console image":
@@ -172,3 +176,80 @@ describe "internal PE32+ image writer":
         expect(bytes.len()).to_equal(start + 1024)
         expect(sections[2].raw_pointer).to_equal(0)
         expect(sections[2].raw_size).to_equal(0)
+
+    it "keeps the TLS directory and mapped extent while storing its initialized prefix":
+        step("Write a TLS template followed by initialized data containing its directory")
+        var payload: [u8] = [0u8; 2048]
+        payload[0] = 0x76 as u8
+        payload[512] = 0x52 as u8
+        val tls = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 2048,
+            data: payload, characteristics: 0xc0000040)
+        var directory: [u8] = [0u8; 40]
+        directory[1] = 0x20 as u8
+        directory[9] = 0x28 as u8
+        directory[38] = 0x50 as u8
+        val rdata = PeImageSection(name: ".rdata", virtual_address: 0x3000, virtual_size: 40,
+            data: directory, characteristics: 0x40000040, tls_directory_size: 40)
+        val bytes = pe_write_amd64_console([_tiny_text_section(), tls, rdata], 0x1000).unwrap()
+        val tls_header = _section_header_at(bytes, 1)
+        val tls_raw = _u32_at(bytes, tls_header + 20)
+        val rdata_raw = _u32_at(bytes, _section_header_at(bytes, 2) + 20)
+        expect(_u32_at(bytes, tls_header + 12)).to_equal(0x2000)
+        expect(_u32_at(bytes, tls_header + 8)).to_equal(2048)
+        expect(_u32_at(bytes, tls_header + 16)).to_equal(1024)
+        expect(_u32_at(bytes, tls_header + 36)).to_equal(0xc0000040)
+        expect(bytes[tls_raw] as i64).to_equal(0x76)
+        expect(bytes[tls_raw + 512] as i64).to_equal(0x52)
+        expect(rdata_raw).to_equal(tls_raw + 1024)
+        expect(_u32_at(bytes, 0x150)).to_equal(0x3000)
+        expect(_u32_at(bytes, 0x154)).to_equal(40)
+        for i in 0..40:
+            expect(bytes[rdata_raw + i]).to_equal(directory[i])
+        expect(bytes.len()).to_equal(rdata_raw + 512)
+
+    it "keeps a late nonzero TLS byte and preserves empty and all-zero file boundaries":
+        step("Check the last byte of a file block, an empty section and an all-zero template")
+        var tail: [u8] = [0u8; 1025]
+        tail[1024] = 0x41 as u8
+        val tls = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 1025,
+            data: tail, characteristics: 0xc0000040)
+        val full = pe_write_amd64_console([_tiny_text_section(), tls], 0x1000).unwrap()
+        val tls_header = _section_header_at(full, 1)
+        expect(_u32_at(full, tls_header + 16)).to_equal(1536)
+        expect(full[_u32_at(full, tls_header + 20) + 1024] as i64).to_equal(0x41)
+        val zero = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 1025,
+            data: [0u8; 1025], characteristics: 0xc0000040)
+        val zeros = pe_write_amd64_console([_tiny_text_section(), zero], 0x1000).unwrap()
+        expect(_u32_at(zeros, _section_header_at(zeros, 1) + 16)).to_equal(512)
+        val empty = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 0,
+            data: [], characteristics: 0xc0000040)
+        val absent = pe_write_amd64_console([_tiny_text_section(), empty], 0x1000).unwrap()
+        expect(_u32_at(absent, _section_header_at(absent, 1) + 16)).to_equal(0)
+        expect(_u32_at(absent, _section_header_at(absent, 1) + 20)).to_equal(0)
+
+    it "keeps file bytes for unusual TLS extents and other machine policies":
+        step("Inspect an undersized virtual extent and the ARM64 layout")
+        val short = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 4,
+            data: [0u8; 1024], characteristics: 0xc0000040)
+        val retained = pe_write_amd64_console([_tiny_text_section(), short], 0x1000).unwrap()
+        expect(_u32_at(retained, _section_header_at(retained, 1) + 16)).to_equal(1024)
+        val tls = PeImageSection(name: ".tls", virtual_address: 0x2000, virtual_size: 1024,
+            data: [0u8; 1024], characteristics: 0xc0000040)
+        val arm = pe_write_arm64_console([_tiny_text_section(), tls], 0x1000).unwrap()
+        expect(_u32_at(arm, _section_header_at(arm, 1) + 16)).to_equal(1024)
+
+    it "keeps following file offsets equal to RVAs in a sub-page Windows image":
+        step("Lay out a flat image with 512-byte file and section alignments")
+        var policy = PeImagePolicy.default()
+        policy.section_alignment = 512
+        val code = PeImageSection(name: ".text", virtual_address: 0x200, virtual_size: 0x200,
+            data: [0xc3 as u8], characteristics: 0x60000020)
+        val tls = PeImageSection(name: ".tls", virtual_address: 0x400, virtual_size: 0x800,
+            data: [0u8; 2048], characteristics: 0xc0000040)
+        val tail = PeImageSection(name: ".rdata", virtual_address: 0xc00, virtual_size: 1,
+            data: [0xab as u8], characteristics: 0x40000040)
+        val bytes = pe_write_image_policy([code, tls, tail], 0x200,
+            PE_MACHINE_AMD64, PE_AMD64_IMAGE_BASE, policy).unwrap()
+        expect(_u32_at(bytes, _section_header_at(bytes, 1) + 16)).to_equal(0x800)
+        expect(_u32_at(bytes, _section_header_at(bytes, 2) + 20)).to_equal(0xc00)
+        expect(bytes[0xc00] as i64).to_equal(0xab)
