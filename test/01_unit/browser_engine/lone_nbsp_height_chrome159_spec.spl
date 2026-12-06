@@ -1,0 +1,131 @@
+"""
+## Purpose and audience
+Purpose: Verify Chrome 159 1x and 4x layout and pixel parity for lone U+00A0
+(`&nbsp;`, `&#160;`, `&#xA0;`, and generated `content:"\u{00A0}"`) across block,
+inline, paragraph, table cell, and inline-block containers, contrasted with
+collapsible ASCII space (`<div> </div>`).
+Audience: browser-engine HTML entity/text projection and layout maintainers.
+
+Chrome oracle: Chrome 159 (`chromium-1255`, `--headless=new --no-sandbox
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text`),
+16px `sans-serif`, `margin:0`:
+- 1x: `<div>&nbsp;</div>`, `<p>&nbsp;</p>`, `<div>&#160;</div>`,
+  `<div>&#xA0;</div>`, `<div>a&nbsp;b</div>`, `<div>&nbsp;&nbsp;</div>`,
+  `.g::before{content:"\u{00A0}"}` -> `h=18`; `<span>&nbsp;</span>` ->
+  `w=4.453125, h=17`; `<td>&nbsp;</td>` -> `w=4.453125, h=18`;
+  `<div> </div>` -> `h=0`.
+- 4x: `<div>&nbsp;</div>`, `<p>&nbsp;</p>`, `<td>&nbsp;</td>`, `<div>&#160;</div>`,
+  `<div>&#xA0;</div>`, `<div>a&nbsp;b</div>`, `<div>&nbsp;&nbsp;</div>` ->
+  `h=18.5` (74 device px, `0..73`); `<span>&nbsp;</span>` -> `w=4.4453125, h=18`
+  (18x72 device px); `<div> </div>` -> `h=0`.
+"""
+
+"""
+Traceability: REQ-WEB-NBSP-001 — lone U+00A0 (&nbsp;/&#160;/&#xA0;/generated) preserves line height without .notdef ink at 1x and 4x as in Chrome 159.
+"""
+# @tag: unit, browser_engine, device_scale, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_foundation.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_geometry.{simple_web_layout_debug_layout_by_id}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val W: i32 = 200
+val H: i32 = 100
+
+val LAYOUT_PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;font:16px sans-serif}}.g::before{{content:\"\u{00A0}\"}}</style></head><body><div id=\"d_nbsp\">&nbsp;</div><span id=\"s_nbsp\">&nbsp;</span><p id=\"p_nbsp\" style=\"margin:0\">&nbsp;</p><table style=\"border-spacing:0\"><tr><td id=\"td_nbsp\" style=\"padding:0\">&nbsp;</td></tr></table><div id=\"d_160\">&#160;</div><div id=\"d_xa0\">&#xA0;</div><div id=\"d_anb\">a&nbsp;b</div><div id=\"d_2nbsp\">&nbsp;&nbsp;</div><div id=\"d_space\"> </div><span id=\"s_space\"> </span><div id=\"ib_nbsp\" style=\"display:inline-block\">&nbsp;</div><div id=\"ib_2nbsp\" style=\"display:inline-block\">&nbsp;&nbsp;</div><div id=\"g_nbsp\" class=\"g\"></div><div id=\"d_pad\">  &nbsp;  </div></body></html>"
+
+val P_DIV_NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"background:#aa0000\">&nbsp;</div></body></html>"
+val P_DIV_160: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"background:#aa0000\">&#160;</div></body></html>"
+val P_DIV_XA0: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"background:#aa0000\">&#xA0;</div></body></html>"
+val P_DIV_SPACE: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"background:#aa0000\"> </div></body></html>"
+val P_SPAN_NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><span style=\"background:#aa0000\">&nbsp;</span></body></html>"
+val P_P_NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><p style=\"margin:0;background:#aa0000\">&nbsp;</p></body></html>"
+val P_TD_NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><table style=\"border-spacing:0\"><tr><td style=\"padding:0;background:#aa0000\">&nbsp;</td></tr></table></body></html>"
+val P_DIV_2NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"background:#aa0000\">&nbsp;&nbsp;</div></body></html>"
+val P_IB_2NBSP: text = "<!doctype html><html><body style=\"margin:0;background:#fff;font:16px sans-serif\"><div style=\"display:inline-block;background:#aa0000\">&nbsp;&nbsp;</div></body></html>"
+val P_GEN_NBSP: text = "<!doctype html><html><head><style>body{{margin:0;background:#fff;font:16px sans-serif}}.g::before{{content:\"\u{00A0}\"}}</style></head><body><div class=\"g\" style=\"background:#aa0000\"></div></body></html>"
+
+fn _layout(id: text, field: text) -> i32:
+    simple_web_layout_debug_layout_by_id(LAYOUT_PAGE, 500, 400, id, field).to_int() ?? 0
+
+fn _bg_bbox(html: text, k: i32) -> text:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(html, W, H, k, "cpu_simd")
+    val dw = W * k
+    val dh = H * k
+    var x0 = 1000000
+    var x1 = -1
+    var y0 = 1000000
+    var y1 = -1
+    var n = 0
+    var ink = 0
+    var y = 0
+    while y < dh:
+        var x = 0
+        while x < dw:
+            val rgb = px[y * dw + x] & 0xFFFFFFu32
+            if rgb == 0xAA0000u32:
+                n = n + 1
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < y0:
+                    y0 = y
+                if y > y1:
+                    y1 = y
+            elif rgb != 0xFFFFFFu32:
+                ink = ink + 1
+            x = x + 1
+        y = y + 1
+    "{x0}..{x1} {y0}..{y1} n={n} ink={ink}"
+
+describe "Lone U+00A0 (&nbsp;) height and width parity (Chrome 159)":
+    it "AC-1: lone &nbsp;/&#160;/&#xA0; blocks keep line height while ASCII space collapses to 0":
+        expect(_layout("d_nbsp", "h")).to_equal(18)
+        expect(_layout("p_nbsp", "h")).to_equal(18)
+        expect(_layout("d_160", "h")).to_equal(18)
+        expect(_layout("d_xa0", "h")).to_equal(18)
+        expect(_layout("d_anb", "h")).to_equal(18)
+        expect(_layout("d_2nbsp", "h")).to_equal(18)
+        expect(_layout("d_pad", "h")).to_equal(18)
+        expect(_layout("d_space", "h")).to_equal(0)
+        expect(_layout("s_space", "h")).to_equal(0)
+
+    it "AC-2: inline span, table cell, and inline-block preserve nbsp width and height":
+        expect(_layout("s_nbsp", "w")).to_equal(4)
+        expect(_layout("s_nbsp", "h")).to_equal(17)
+        expect(_layout("td_nbsp", "w")).to_equal(4)
+        expect(_layout("td_nbsp", "h")).to_equal(18)
+        expect(_layout("ib_nbsp", "w")).to_equal(4)
+        expect(_layout("ib_nbsp", "h")).to_equal(18)
+        expect(_layout("ib_2nbsp", "w")).to_equal(9)
+        expect(_layout("ib_2nbsp", "h")).to_equal(18)
+
+    it "AC-3: generated ::before content U+00A0 keeps line height":
+        expect(_layout("g_nbsp", "h")).to_equal(18)
+
+    it "AC-4: 1x pixel render matches Chrome 159 boxes with zero .notdef ink":
+        expect(_bg_bbox(P_DIV_NBSP, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_DIV_160, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_DIV_XA0, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_P_NBSP, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_DIV_2NBSP, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_GEN_NBSP, 1)).to_equal("0..199 0..17 n=3600 ink=0")
+        expect(_bg_bbox(P_SPAN_NBSP, 1)).to_equal("0..3 0..16 n=68 ink=0")
+        expect(_bg_bbox(P_TD_NBSP, 1)).to_equal("0..3 0..17 n=72 ink=0")
+        expect(_bg_bbox(P_IB_2NBSP, 1)).to_equal("0..8 0..17 n=162 ink=0")
+        expect(_bg_bbox(P_DIV_SPACE, 1)).to_equal("1000000..-1 1000000..-1 n=0 ink=0")
+
+    it "AC-5: 4x pixel render matches Chrome 159 boxes with zero .notdef ink":
+        expect(_bg_bbox(P_DIV_NBSP, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_DIV_160, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_DIV_XA0, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_P_NBSP, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_DIV_2NBSP, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_GEN_NBSP, 4)).to_equal("0..799 0..73 n=59200 ink=0")
+        expect(_bg_bbox(P_SPAN_NBSP, 4)).to_equal("0..17 1..72 n=1296 ink=0")
+        expect(_bg_bbox(P_TD_NBSP, 4)).to_equal("0..15 0..73 n=1184 ink=0")
+        expect(_bg_bbox(P_IB_2NBSP, 4)).to_equal("0..35 0..73 n=2664 ink=0")
+        expect(_bg_bbox(P_DIV_SPACE, 4)).to_equal("1000000..-1 1000000..-1 n=0 ink=0")
