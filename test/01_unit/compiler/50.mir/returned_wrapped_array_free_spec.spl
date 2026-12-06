@@ -195,6 +195,43 @@ val WRAPPED_ARRAY_SOURCE = [
     "    local_payload(1)",
     "    empty_payload(1)",
     "    0",
+    "",
+    "fn match_arm_let(n: i64) -> i64:",
+    "    var k = 0",
+    "    match n:",
+    "        case 0:",
+    "            val r = opt_arr(n)",
+    "            if r.is_none():",
+    "                k = 1",
+    "        case _:",
+    "            k = 2",
+    "    k",
+    "",
+    "fn match_arm_let_bound(n: i64) -> i64:",
+    "    var k = 0",
+    "    match n:",
+    "        case 0:",
+    "            val r = opt_arr(n)",
+    "            if val Some(a) = r:",
+    "                k = a.len()",
+    "        case _:",
+    "            k = 2",
+    "    k",
+    "",
+    "fn if_body_drop(n: i64) -> i64:",
+    "    if n > 0:",
+    "        opt_arr(n)",
+    "    0",
+    "",
+    "fn if_else_returned(n: i64) -> Option<[P]>:",
+    "    if n > 0:",
+    "        opt_arr(n)",
+    "    else:",
+    "        None",
+    "",
+    "fn opt_if_tail(n: i64) -> Option<[P]>:",
+    "    if n > 0:",
+    "        opt_arr(n)",
     ""
 ].join("\n")
 
@@ -585,3 +622,54 @@ describe "freeing dropped or variant-tested fresh Option/Result array returns":
         val opt_mir = lower_resolved_source_to_mir(USER_VARIANT_OPT_SOURCE, true)
         expect(releases_in(opt_mir, "probe_some")).to_equal([0, 0, 0])
         expect(releases_in(opt_mir, "probe_none")).to_equal([0, 0, 0])
+
+describe "match-arm lets and else-less if bodies (todo 897)":
+    it "frees a variant-tested local bound inside a match arm":
+        expect(releases_in(wa_mir(true), "match_arm_let")).to_equal([1, 1, 1])
+
+    it "keeps a match-arm local whose payload is bound":
+        expect(releases_in(wa_mir(true), "match_arm_let_bound")).to_equal([0, 0, 0])
+
+    it "frees a fresh result dropped as the value of an else-less if body":
+        expect(releases_in(wa_mir(true), "if_body_drop")).to_equal([1, 1, 1])
+        expect(variant_gate_verdict(wa_mir(true), "if_body_drop")).to_equal("ok")
+
+    it "keeps a fresh result an if-else hands out":
+        expect(releases_in(wa_mir(true), "if_else_returned")).to_equal([0, 0, 0])
+
+fn ret_traces_to_call(mir: MirModule, mir_function_name: text, callee_suffix: text) -> bool:
+    """True when some `Ret` operand reaches, through `Copy` / `Move`, the destination of a call whose name
+    ends with `callee_suffix`."""
+    for function in mir.functions.values():
+        if fn_matches(function, mir_function_name):
+            var copy_src: Dict<i64, i64> = {}
+            var call_dest: Dict<i64, bool> = {}
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                            copy_src[dest.id] = src.id
+                        case _: ()
+                    if inst_call_name(inst).ends_with(callee_suffix) and inst_call_dest(inst) >= 0:
+                        call_dest[inst_call_dest(inst)] = true
+            for block in function.blocks:
+                match block.terminator:
+                    case MirTerminator.Ret(value):
+                        if val v = value:
+                            var lid = rsf_operand_local_id_v1(v)
+                            var steps = 0
+                            while lid >= 0 and steps < 32:
+                                if call_dest.has(lid):
+                                    return true
+                                lid = copy_src.get(lid) ?? -1
+                                steps = steps + 1
+                    case _: ()
+    false
+
+describe "else-less if in a value position (todo 897)":
+    it "never releases a wrapper an else-less if tail could hand out":
+        val mir = wa_mir(true)
+        val traces = ret_traces_to_call(mir, "opt_if_tail", "opt_arr")
+        val rel = releases_in(mir, "opt_if_tail")
+        # Use-after-free shape: the returned operand is the call result AND the box is released.
+        expect("traces={traces} unsafe={traces and rel[0] > 0}").to_equal("traces={traces} unsafe=false")

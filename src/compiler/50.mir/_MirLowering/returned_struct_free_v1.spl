@@ -237,6 +237,12 @@ fn rsf_dropped_push_count_expr_v1(expr: HirExpr, sid: i64, depth: i64) -> i64:
             if val eb = else_:
                 n = n + rsf_dropped_push_count_block_v1(eb, sid, depth + 1)
             n
+        case HirExprKind.MatchCase(_, arms):
+            # A match in a dropped position drops every arm's trailing value (todo 897 N1).
+            var n = 0
+            for arm in arms:
+                n = n + rsf_dropped_push_count_block_v1(arm.body, sid, depth + 1)
+            n
         case HirExprKind.Block(inner):
             rsf_dropped_push_count_block_v1(inner, sid, depth + 1)
         case _: 0
@@ -260,6 +266,9 @@ fn rsf_dropped_push_count_v1(body: HirBlock, sid: i64) -> i64:
                 match stmt.kind:
                     case HirStmtKind.Expr(e):
                         count = count + rsf_dropped_push_count_expr_v1(e, sid, 0)
+                    case HirStmtKind.Block(stmt_blk):
+                        # A block statement's trailing value is dropped (todo 897 N1).
+                        count = count + rsf_dropped_push_count_block_v1(stmt_blk, sid, 0)
                     case _: ()
             case HirNode.Expr(expr):
                 match expr.kind:
@@ -3000,8 +3009,9 @@ impl MirLowering:
         Fresh overwrite (seed #14446 `fresh_array_overwrite`): a plain `sid = [..]` statement whose literal is
         empty or of primitive elements (`typed_prim`: the local's declared element type says so).
 
-        Only `if` arms, loop bodies and nested blocks in statement position are entered: a push or an
-        overwrite anywhere else stays an escape."""
+        Only `if` arms, loop bodies and nested blocks in statement position are entered for overwrites;
+        `match` arms are additionally entered for dead pushes only (overwrites in `match` arms stay
+        excluded). A push or an overwrite anywhere else stays an escape."""
         var pushes: i64 = 0
         var overwrites: i64 = 0
         val n = blk.stmts.len()
@@ -3042,6 +3052,11 @@ impl MirLowering:
                 return (1, 0)
             return (0, 0)
         var blocks: [HirBlock] = []
+        # A loop body's last evaluation is always dropped: the loop never yields it (`lower_while` & co.
+        # discard it through `maybe_free_discarded_block_value_v1`), so a push there is dead even when the
+        # loop is a function's tail (todo 897 N3, `pv_loop_tail`).
+        var loop_body = false
+        var allow_overwrites = true
         match expr.kind:
             case HirExprKind.If(_, then_, else_):
                 blocks.push(then_)
@@ -3052,19 +3067,29 @@ impl MirLowering:
                     blocks.push(arm.then_)
                 if val else_block = else_:
                     blocks.push(else_block)
+            case HirExprKind.MatchCase(_, arms):
+                # Each arm's last evaluation is dropped when the match is (todo 897 N1),
+                # for dead pushes only (`x = [..]` overwrites inside match arms remain excluded).
+                allow_overwrites = false
+                for arm in arms:
+                    blocks.push(arm.body)
             case HirExprKind.While(_, body, _):
                 blocks.push(body)
+                loop_body = true
             case HirExprKind.Loop(body, _):
                 blocks.push(body)
+                loop_body = true
             case HirExprKind.For(_, _, body, _):
                 blocks.push(body)
+                loop_body = true
             case _: ()
         var pushes: i64 = 0
         var overwrites: i64 = 0
         for inner in blocks:
-            val inner_events = self.rsf_array_stmt_events_v1(fn_, inner, sid, dead, typed_prim)
+            val inner_events = self.rsf_array_stmt_events_v1(fn_, inner, sid, dead or loop_body, typed_prim)
             pushes = pushes + inner_events.0
-            overwrites = overwrites + inner_events.1
+            if allow_overwrites:
+                overwrites = overwrites + inner_events.1
         (pushes, overwrites)
 
     me scan_array_release_let_v1(fn_: HirFunction, blk: HirBlock, stmt_index: i64, stmt: HirStmt, sid: i64, init_expr: HirExpr):
@@ -3539,6 +3564,15 @@ impl MirLowering:
                                     case HirExprKind.Loop(lb, _):
                                         block_queue = block_queue.push(lb)
                                         step_into = false
+                                    case HirExprKind.MatchCase(m_scrut, m_arms):
+                                        # Lets inside a match arm (todo 897): each arm body is its own scope,
+                                        # lowered through lower_block_expected like an if arm.
+                                        stmt_work = stmt_work.push(HirNode.Expr(m_scrut))
+                                        for m_arm in m_arms:
+                                            if m_arm.has_guard:
+                                                stmt_work = stmt_work.push(HirNode.Expr(m_arm.guard))
+                                            block_queue = block_queue.push(m_arm.body)
+                                        step_into = false
                                     case HirExprKind.Block(lb):
                                         block_queue = block_queue.push(lb)
                                         step_into = false
@@ -3578,6 +3612,13 @@ impl MirLowering:
                                 match ex.kind:
                                     case HirExprKind.Block(inner_b):
                                         block_queue = block_queue.push(inner_b)
+                                        step_expr = false
+                                    case HirExprKind.MatchCase(m_scrut, m_arms):
+                                        expr_work = expr_work.push(HirNode.Expr(m_scrut))
+                                        for m_arm in m_arms:
+                                            if m_arm.has_guard:
+                                                expr_work = expr_work.push(HirNode.Expr(m_arm.guard))
+                                            block_queue = block_queue.push(m_arm.body)
                                         step_expr = false
                                     case HirExprKind.Lambda(_, _, _) | HirExprKind.TryCatch(_, _, _):
                                         step_expr = false

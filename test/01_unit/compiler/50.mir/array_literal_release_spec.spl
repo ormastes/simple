@@ -620,6 +620,152 @@ fn push_if_stmt(n: i64) -> i64:
         r.push(make(n))
     r.push(make(n + 1))
     r.len()
+
+fn push_match_stmt(n: i64) -> i64:
+    var r: [Memo] = []
+    match n:
+        case 0:
+            r.push(make(0))
+        case _:
+            r.push(make(n))
+    r.len()
+
+fn push_match_in_loop(n: i64) -> i64:
+    var r: [Memo] = []
+    for i in 0..n:
+        match i:
+            case 0:
+                r.push(make(0))
+            case _:
+                r.push(make(i))
+    r.len()
+
+fn push_block_stmt(n: i64) -> i64:
+    var r: [Memo] = []
+    if n > 0:
+        match n:
+            case 1:
+                r.push(make(1))
+            case _:
+                r.push(make(n))
+    r.len()
+
+fn pv_match_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    match n:
+        case 0:
+            r.push(0)
+        case _:
+            r.push(n)
+
+fn pv_match_arm_stored(n: i64) -> i64:
+    var r: [i64] = []
+    match n:
+        case 0:
+            KEEP_INTS.push(r.push(0))
+        case _:
+            r.push(n)
+    0
+
+fn pv_loop_tail(n: i64) -> [i64]:
+    var r: [i64] = []
+    var i = 0
+    while i < n:
+        i = i + 1
+        r.push(i)
+
+fn build_match_pushed(n: i64) -> [Memo]:
+    var r: [Memo] = []
+    match n:
+        case 0:
+            r.push(make(0))
+        case _:
+            r.push(make(n))
+    r
+
+fn drop_build_match_pushed(n: i64) -> i64:
+    val a = build_match_pushed(n)
+    a.len()
+
+fn match_arm_lit_let(n: i64) -> i64:
+    var k = 0
+    match n:
+        case 0:
+            val r = [Memo(length: n), Memo(length: n + 1)]
+            k = r.len()
+        case _:
+            k = 2
+    k
+
+fn match_or_arm_let(n: i64) -> i64:
+    var k = 0
+    match n:
+        case 0 | 1:
+            val r = lit2(n)
+            k = r.len()
+        case _:
+            k = 2
+    k
+
+fn match_enum_arm_let(o: Memo?, n: i64) -> i64:
+    var k = 0
+    match o:
+        case Some(x):
+            val r = pairc(x)
+            k = r.len()
+        case None:
+            k = n
+    k
+
+fn match_guard_arm_let(n: i64) -> i64:
+    var k = 0
+    match n:
+        case _ if n > 3:
+            val r = lit2(n)
+            k = r.len()
+        case _:
+            k = 2
+    k
+
+fn match_arm_let_break(n: i64) -> i64:
+    var k = 0
+    while k < n:
+        match k:
+            case 0:
+                val r = lit2(n)
+                if r.len() > 1:
+                    break
+                k = k + r.len()
+            case _:
+                k = k + 1
+    k
+
+fn match_arm_let_returned(n: i64) -> [Memo]:
+    match n:
+        case 0:
+            val r = lit2(n)
+            return r
+        case _:
+            lit2(1)
+
+fn if_body_drop_array(m: Memo, n: i64) -> i64:
+    if n > 0:
+        pairc(m)
+    0
+
+fn if_tail_lit2(n: i64) -> [Memo]:
+    if n > 0:
+        lit2(n)
+
+fn if_bound_pairc(m: Memo, n: i64) -> i64:
+    val q = if n > 0:
+        pairc(m)
+    0
+
+fn if_typed_bound_pairc(m: Memo, n: i64) -> i64:
+    val q: [Memo] = if n > 0:
+        pairc(m)
+    0
 """
 
 fn array_release_mir_with(enabled: bool) -> MirModule:
@@ -840,3 +986,95 @@ describe "arrays built by push (#14411 twin)":
     it "keeps the result of a callee that pushes a place":
         expect(array_release_pair("drop_build_pushed_place")).to_equal([0, 0])
         expect(array_release_pair("build_pushed_place")).to_equal([0, 0])
+
+fn op_local_id(op: MirOperand) -> i64:
+    match op.kind:
+        case MirOperandKind.Copy(local) | MirOperandKind.Move(local): local.id
+        case _: -1
+
+fn freed_vs_returned(mir_function_name: text) -> text:
+    """`freed=<rt_array_free calls> ret=<kinds>`: each `Ret` operand traced back through `Copy` / `Move` to
+    its defining instruction (`const`, `call`, `freed` when the chain reaches a local passed to
+    `rt_array_free`, else `unaliased`: no copy chain links it to a freed local), or `none` for a bare `Ret`."""
+    for function in array_release_mir().functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            var freed: Dict<i64, bool> = {}
+            var freed_calls = 0
+            var copy_src: Dict<i64, i64> = {}
+            var def_kind: Dict<i64, text> = {}
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Copy(dest, src) | MirInstKind.Move(dest, src):
+                            copy_src[dest.id] = src.id
+                        case MirInstKind.Const(dest, _, _):
+                            def_kind[dest.id] = "const"
+                        case MirInstKind.Call(dest, callee, args):
+                            if val d = dest:
+                                def_kind[d.id] = "call"
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_array_free" and args.len() == 1:
+                                        freed_calls = freed_calls + 1
+                                        freed[op_local_id(args[0])] = true
+                                case _: ()
+                        case _: ()
+            var kinds: [text] = []
+            for block in function.blocks:
+                match block.terminator:
+                    case MirTerminator.Ret(value):
+                        if val v = value:
+                            var lid = op_local_id(v)
+                            var kind = if lid < 0: "const" else: ""
+                            var steps = 0
+                            while kind == "" and steps < 32:
+                                if freed.has(lid):
+                                    kind = "freed"
+                                elif copy_src.has(lid):
+                                    lid = copy_src[lid]
+                                else:
+                                    kind = def_kind.get(lid) ?? "unaliased"
+                                steps = steps + 1
+                            kinds.push(kind)
+                        else:
+                            kinds.push("none")
+                    case _: ()
+            return "freed={freed_calls} ret={kinds.join(",")}"
+    "missing"
+
+describe "match-statement arms and loop tails (todo 897)":
+    it "frees a local pushed in every arm of a dropped match statement":
+        for name in ["push_match_stmt", "push_match_in_loop", "push_block_stmt"]:
+            expect(array_release_pair(name)).to_equal([1, 1])
+
+    it "keeps a local whose match-arm push value is used (match tail returned, or stored)":
+        for name in ["pv_match_tail", "pv_match_arm_stored"]:
+            expect(array_release_pair(name)).to_equal([0, 0])
+
+    it "frees the buffer of a local whose loop-tail push is dropped, never the returned value":
+        expect(array_release_pair("pv_loop_tail")).to_equal([1, 0])
+        expect(freed_vs_returned("pv_loop_tail")).to_equal("freed=1 ret=unaliased")
+
+    it "makes a callee pushing only fresh blocks in match arms a fresh-array callee":
+        expect(array_release_pair("drop_build_match_pushed")).to_equal([1, 1])
+        expect(array_release_pair("build_match_pushed")).to_equal([0, 0])
+
+    it "frees a fresh-array local bound inside a match arm (int, or-pattern, enum, guarded)":
+        for name in ["match_arm_lit_let", "match_enum_arm_let", "match_guard_arm_let"]:
+            expect(array_release_pair(name)).to_equal([1, 1])
+        # `case 0 | 1:` lowers the arm body once per alternative: each copy binds and frees its own local.
+        expect(array_release_pair("match_or_arm_let")).to_equal([2, 2])
+
+    it "frees a match-arm local on the break edge and at the arm end":
+        expect(array_release_pair("match_arm_let_break")).to_equal([2, 2])
+
+    it "keeps a match-arm local that is returned":
+        expect(array_release_pair("match_arm_let_returned")).to_equal([0, 0])
+
+    it "frees a fresh-array call result dropped as the value of an else-less if body":
+        expect(array_release_pair("if_body_drop_array")).to_equal([1, 1])
+
+    it "never frees a value an else-less if can hand out (function tail, bound, typed-bound)":
+        for name in ["if_tail_lit2", "if_bound_pairc", "if_typed_bound_pairc"]:
+            val trace = freed_vs_returned(name)
+            expect("{name} {trace.split(" ret=")[1].contains("freed")}").to_equal("{name} false")
