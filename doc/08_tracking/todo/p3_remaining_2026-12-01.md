@@ -183,4 +183,13 @@ Open pure-Simple work carried forward:
    families). Remaining note-only clusters in the scoped set: `sffi_vulkan`
    96 (mixed shapes — the bool family is uniform, the i64 handle/status
    ones need per-symbol semantics), `simple_glfw` 37, `rocm_sffi` 16,
-   `metal_lane_session` 13, `ffi_rocm` 8.
+   `metal_lane_session` 13, `ffi_rocm` 8. Batch 8 (2026-12-07, #14954)
+   cleared those three small GPU clusters (37 symbols; `migration` 4042 ->
+   4005 expected; 37 stale rows pruned, 11382 -> 11345) with per-twin
+   verified phrases (rocm 0-means-failed handles / false-means-failed bool
+   / engine2d negative-means-failed; metal 0-means-failed-or-unavailable /
+   empty-means-unavailable text). Remaining in the scoped set:
+   `simple_glfw` 37 (FOUR conventions — WINDOW_STATUS enum 0=OK with
+   POSITIVE error codes, window handles, void terminate, static event
+   text) and `sffi_vulkan` 96 (mixed bool/i64/[u8] shapes) — both need a
+   per-symbol semantics pass, not uniform family notes.
