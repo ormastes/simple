@@ -364,8 +364,8 @@ separators or `..` and equal comparisons are rejected without publishing.
   back. Spec: `background_clip_text_chrome159_spec` (5/5 red on base),
   `background_clip_text_vulkan_chrome159_spec`.
   Gaps found on the way, not fixed:
-  - The `text-lcd: 0` fixed-position gray lane is not Chrome A8: 1602 px
-    on a black "Light Bxg" probe at 1x. It could reuse `lcd_a8`.
+  - Fixed 2026-12-07 (see "Gray text raster" below): the `text-lcd: 0`
+    gray lane now reuses `lcd_a8`, with gray atlas cells.
   - `web_render_page_ppm.spl` loads no `url()` backgrounds (file or data
     URI). Test images through `..._with_images` and `image://` resources.
   - A plain repeated `url()` image is about 8400 px off at 4x (image
@@ -749,8 +749,29 @@ separators or `..` and equal comparisons are rejected without publishing.
   Traps: (a) probe labels must be identical, a shrink-to-fit `#fff` div is
   LCD or gray by the FRACTION of its text width (`Div one` 51.11 gray,
   `Div two` 52 LCD); (b) a right decision can cost px: the engine's 1x gray
-  glyph is not Chrome's light-hinted quarter-phase gray (`Go`: 102 px as
-  wrong-LCD, 108 px as gray), so count LCD / gray bands, not only px.
+  glyph WAS not Chrome's light-hinted quarter-phase gray (`Go`: 102 px as
+  wrong-LCD, 108 px as gray; fixed 2026-12-07, below), so count LCD / gray
+  bands, not only px.
+- Gray text raster (2026-12-07, gray_text_light_hint_quarter_phase_chrome159_spec,
+  red 0/5 -> 5/5). Chrome 159 draws gray text (`text-lcd: 0`: fixed boxes
+  whose layer is not opaque for text) with the SAME glyphs as its LCD lane --
+  light hinted (vertical only) at device scale 1, unhinted above, at
+  quarter-px x phases -- as an A8 mask through the luminance preblend. Base
+  turned `lcd_text` off for the run and drew the plain whole-px path:
+  x-hinted stems (`H` of Arial 16px a solid 0x00 column where Chrome has
+  0x54 / 0x35) and a cap height one row short. Fix: `draw_ir_adv` keeps the
+  run on the LCD lane with `set_lcd_a8(true, gray_cells)`; FontRenderer
+  `lcd_a8_gray` writes those cells as plain gray atlas cells (rgb 0xFFFFFF,
+  coverage in alpha; cache tag `|a8g`), so every composite takes the A8
+  path (`engine2d_gray_preblend`). Writing them LCD-shaped (r = g = b, the
+  `background-clip: text` mask form) went through the per-channel LCD s32
+  tables: coloured text kept 219 px at delta 14. Probes (400x120, px over
+  tol 8, base d45ca63b03c -> fix, seed 4782e31b6ea): Arial 12 / 13.333 / 16
+  1055 / 1228 / 1590 -> 0; system-ui 12 / 13.333 / 16 1108 / 1294 / 1725
+  -> 0; coloured 2277 -> 0; white on #1e293b 1654 -> 0; stacked fixed
+  submit `Go` 322 -> 0; at 4x, 10 / 11 / 12px 4815 / 5582 / 5552 -> 0
+  (max channel delta 1). The catalog has no gray text: byte-identical at 1x
+  and 4x.
 - Aligned line inside a flex / grid item, control margin fraction
   (2026-12-05, review follow-ups of #14450 / #14476 / #14485;
   flex_item_aligned_line_control_margin_chrome159_spec, red 0/4 -> 4/4):

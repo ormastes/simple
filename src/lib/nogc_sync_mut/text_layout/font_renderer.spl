@@ -1788,6 +1788,12 @@ class FontRenderer:
     # `background-clip: text` mask run (Blink PaintPhase::kTextClip into a
     # non-opaque DstIn layer, where Skia drops LCD). Set by `set_lcd_a8`.
     lcd_a8: bool = false
+    # With `lcd_a8`: store those cells as plain gray atlas cells (rgb
+    # 0xFFFFFF, coverage in alpha), so every composite takes the A8 path and
+    # its luminance preblend (Skia kA8). Grayscale TEXT (`text-lcd: 0`):
+    # Chrome draws it with the LCD lane's outlines and quarter phases as an A8
+    # mask. A `background-clip: text` mask run keeps the LCD-shaped cells.
+    lcd_a8_gray: bool = false
     # Set by `stage_text_with_advances_configured` around its own staging pass:
     # `get_glyph` may then answer an unrastered phase-0 LCD cell with its
     # metrics alone (`CachedGlyph.lcd_frame_only`). Never set between calls.
@@ -2136,12 +2142,15 @@ class FontRenderer:
         self.atlas_parks = []
         self._reset_font_atlas(self.atlas_face_generation, self.atlas_font_identity)
 
-    me set_lcd_a8(enabled: bool):
-        """Draw LCD-lane glyphs as A8 coverage (`lcd_a8`). A change drops
-        every cached glyph and atlas cell, as `set_lcd_hinting` does."""
-        if enabled == self.lcd_a8:
+    me set_lcd_a8(enabled: bool, gray_cells: bool = false):
+        """Draw LCD-lane glyphs as A8 coverage (`lcd_a8`), stored as gray
+        atlas cells when `gray_cells` (`lcd_a8_gray`). A change drops every
+        cached glyph and atlas cell, as `set_lcd_hinting` does."""
+        val gray = enabled and gray_cells
+        if enabled == self.lcd_a8 and gray == self.lcd_a8_gray:
             return
         self.lcd_a8 = enabled
+        self.lcd_a8_gray = gray
         var cache = self.cache
         cache.invalidate()
         self.cache = cache
@@ -2153,7 +2162,7 @@ class FontRenderer:
     # across renderers (raster keys, phase cells, outlines).
     fn _lcd_hint_tag() -> text:
         val hint = if self.lcd_hinting: "" else: "|u"
-        if self.lcd_a8: hint + "|a8" else: hint
+        if self.lcd_a8_gray: hint + "|a8g" elif self.lcd_a8: hint + "|a8" else: hint
 
     fn _lcd_applies(font_size: i32) -> bool:
         self.lcd_text and font_size <= FONT_LCD_MAX_SIZE_PX and self.selected_outline.bytes.len() > 0
@@ -4365,7 +4374,8 @@ class FontRenderer:
             row_height = 0
         if y + padded_height > FONT_ATLAS_HEIGHT:
             return -1
-        val lcd = glyph.lcd_pixels.len() == glyph.width.to_i64() * glyph.height.to_i64() * 3
+        # An `lcd_a8_gray` cell is written gray: its coverage alone.
+        val lcd = not self.lcd_a8_gray and glyph.lcd_pixels.len() == glyph.width.to_i64() * glyph.height.to_i64() * 3
         val _probe_glyph_nz = self.atlas_live.write_glyph_rows(glyph.pixels, glyph.lcd_pixels, lcd,
             glyph.width.to_i64(), glyph.height.to_i64(), x, y)
         if _VEC_ATLAS_PROBE and _vec_glyph_probe_count < 8:

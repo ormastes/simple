@@ -84,13 +84,17 @@ went from agree to disagree; 12554 -> 11353 px in total.
 
 ## Open
 
-- **1x gray glyph raster.** A gray run at 1x (any `text-lcd:0` text, also
-  before this change) is not Chrome's raster: about 110-130 px per short
-  label (`Go`: 108; `Div one`: 130). Chrome draws light-hinted gray glyphs at
-  quarter-px phases; the engine draws its whole-px gray glyph. Routing these
-  runs through the unhinted exact-area gray cells (`_gray_applies`) measured
-  99 / 300 px on two pages (from 108 / 502): closer, not equal, and it needs
-  a renderer flag that other non-LCD consumers do not set. Not shipped.
+- **Gray glyph raster: FIXED 2026-12-07** (`gray_text_light_hint_quarter_phase_chrome159_spec`,
+  red 0/5 -> 5/5). A gray run drew on the plain whole-px glyph path (about
+  110-130 px per short label; 1055-1725 px per 400x120 probe page at 1x).
+  Chrome draws gray text with its LCD lane's glyphs (light hinted at
+  device scale 1, unhinted above, quarter-px phases) as an A8 mask through
+  the luminance preblend. The run now stays on the LCD lane with `lcd_a8`
+  and gray atlas cells (`lcd_a8_gray`): every probe at 12 / 13.333 / 16px
+  (Arial, system-ui, coloured, white on dark, the stacked `Go`) is 0 px
+  over tol 8 at 1x, and 10-12px labels are 0 at 4x. The `_gray_applies`
+  route measured here before (99 / 300 px) was the wrong outline: it is
+  unhinted at 1x.
 - **Outside the model** (the page keeps the older "opaque ancestor" rule):
   a fixed `<textarea>` (Chrome: gray, LCD with `overflow:hidden`; the scroller
   chunks were not derived), fixed boxes with overflow clips, images, tables,
