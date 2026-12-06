@@ -1,7 +1,9 @@
 # Durable browser profile state. BrowserSession never performs profile I/O.
 
 use std.database.sql.connection.{Database}
-use std.database.sql.types.{DbValue, DbError}
+use std.database.sql.statement.{PreparedStatement}
+use std.database.sql.types.{DbError, DbRow, DbValue}
+use std.io.sqlite_sffi.{sqlite_error_message}
 use std.gc_async_mut.web.browser_session.{
     BrowserBookmarkSnapshot, BrowserHstsSnapshot, BrowserHstsSnapshotEntry,
     browser_bookmark_stored_title
@@ -82,31 +84,37 @@ impl BrowserProfileStore:
     me close() -> Result<(), DbError>:
         self.db.close()
 
+    fn _query_typed(sql: text) -> Result<[DbRow], DbError>:
+        if not self.db.is_open:
+            return Err(DbError.Closed)
+        var stmt = PreparedStatement.prepare(self.db.conn, sql)?
+        val res = stmt.query_rows()
+        stmt.finalize_stmt()
+        if res.is_ok():
+            val err_msg = sqlite_error_message(self.db.conn)
+            if err_msg != "":
+                return Err(DbError.QueryFailed(sql: sql, message: err_msg))
+        res
+
     me init_schema() -> Result<(), DbError>:
         self.db.exec_sql(
             "CREATE TABLE IF NOT EXISTS browser_profile_meta (" +
-            "id INTEGER PRIMARY KEY CHECK (id = 1)," +
+            "id INTEGER PRIMARY KEY," +
             "schema_version INTEGER NOT NULL," +
-            "home_url TEXT NOT NULL DEFAULT " +
-            "'{BROWSER_PROFILE_DEFAULT_HOME_URL}')"
+            "home_url TEXT NOT NULL)"
         )?
-        val meta_columns = self.db.query(
-            "PRAGMA table_info(browser_profile_meta)", []
-        )?
-        var has_home_url = false
-        for column in meta_columns:
-            if column.get_text("name") == "home_url":
-                has_home_url = true
-        if not has_home_url:
-            self.db.exec_sql(
-                "ALTER TABLE browser_profile_meta ADD COLUMN " +
-                "home_url TEXT NOT NULL DEFAULT " +
-                "'{BROWSER_PROFILE_DEFAULT_HOME_URL}'"
-            )?
+        match self.db.exec_sql(
+            "ALTER TABLE browser_profile_meta ADD COLUMN home_url TEXT"
+        ):
+            Ok(_):
+                pass_dn("migrated legacy browser_profile_meta without home_url")
+            Err(e):
+                if not e.message().contains("duplicate"):
+                    return Err(e)
         self.db.exec_sql(
             "CREATE TABLE IF NOT EXISTS browser_bookmarks (" +
             "position INTEGER PRIMARY KEY," +
-            "url TEXT NOT NULL UNIQUE," +
+            "url TEXT NOT NULL," +
             "title TEXT NOT NULL)"
         )?
         self.db.exec_sql(
@@ -114,25 +122,31 @@ impl BrowserProfileStore:
             "host TEXT PRIMARY KEY," +
             "received_at_unix_ms INTEGER NOT NULL," +
             "expires_at_unix_ms INTEGER NOT NULL," +
-            "include_subdomains INTEGER NOT NULL CHECK (include_subdomains IN (0, 1)))"
+            "include_subdomains INTEGER NOT NULL)"
         )?
-        self.db.exec(
-            "INSERT OR IGNORE INTO browser_profile_meta (id, schema_version) VALUES (?, ?)",
-            [
-                DbValue.Integer(value: 1),
-                DbValue.Integer(value: BROWSER_PROFILE_SCHEMA_VERSION)
-            ]
+        val existing_meta = self.db.query_one(
+            "SELECT schema_version FROM browser_profile_meta WHERE id = ?",
+            [DbValue.Integer(value: 1)]
         )?
+        if existing_meta.is_none():
+            self.db.exec(
+                "INSERT INTO browser_profile_meta (id, schema_version, home_url) VALUES (?, ?, ?)",
+                [
+                    DbValue.Integer(value: 1),
+                    DbValue.Integer(value: BROWSER_PROFILE_SCHEMA_VERSION),
+                    DbValue.Text(value: BROWSER_PROFILE_DEFAULT_HOME_URL)
+                ]
+            )?
         val row = self.db.query_one(
             "SELECT schema_version FROM browser_profile_meta WHERE id = ?",
             [DbValue.Integer(value: 1)]
         )?
-        if row == nil:
+        if row.is_none():
             return Err(DbError.MigrationFailed(
                 id: "browser-profile", reason: "schema version row missing"
             ))
         val version = row.unwrap().get_int("schema_version")
-        if version == nil or version.unwrap() != BROWSER_PROFILE_SCHEMA_VERSION:
+        if version.is_none() or version.unwrap() != BROWSER_PROFILE_SCHEMA_VERSION:
             return Err(DbError.MigrationFailed(
                 id: "browser-profile", reason: "unsupported schema version"
             ))
@@ -155,10 +169,10 @@ impl BrowserProfileStore:
             "SELECT home_url FROM browser_profile_meta WHERE id = ?",
             [DbValue.Integer(value: 1)]
         )?
-        if row == nil:
+        if row.is_none():
             return Ok(BROWSER_PROFILE_DEFAULT_HOME_URL)
         val stored = row.unwrap().get_text("home_url")
-        if stored == nil:
+        if stored.is_none():
             return Ok(BROWSER_PROFILE_DEFAULT_HOME_URL)
         val home_url = _browser_profile_home_url(stored.unwrap())
         Ok(if home_url == "":
@@ -171,6 +185,7 @@ impl BrowserProfileStore:
         if snapshot.entries.len() > BROWSER_PROFILE_MAX_BOOKMARKS:
             return Err(DbError.ConstraintViolation("too many browser bookmarks"))
         var normalized: [Pair<text, text>] = []
+        var seen_urls: Dict<text, bool> = {}
         for entry in snapshot.entries:
             if entry.first.len() > 2048:
                 return Err(DbError.ConstraintViolation("oversized browser bookmark"))
@@ -178,6 +193,9 @@ impl BrowserProfileStore:
                 Err(_):
                     return Err(DbError.ConstraintViolation("invalid browser bookmark URL"))
                 Ok(url):
+                    if seen_urls.contains_key(url):
+                        return Err(DbError.ConstraintViolation("duplicate browser bookmark URL"))
+                    seen_urls[url] = true
                     normalized.push(Pair(
                         first: url,
                         second: browser_bookmark_stored_title(entry.second)
@@ -219,98 +237,62 @@ impl BrowserProfileStore:
                 value
         val stored_title = browser_bookmark_stored_title(title)
         var tx = self.db.begin()?
-        if val Err(e) = self.db.exec(
-            "UPDATE browser_profile_meta SET schema_version = " +
-            "schema_version WHERE id = 1",
-            []
-        ):
-            tx.rollback()?
-            return Err(e)
-        val existing = match self.db.query_one(
-            "SELECT position FROM browser_bookmarks WHERE url = ?",
-            [DbValue.Text(value: url)]
+        val existing_rows = match self._query_typed(
+            "SELECT position, url FROM browser_bookmarks " +
+            "ORDER BY position LIMIT {BROWSER_PROFILE_MAX_BOOKMARKS + 1}"
         ):
             Err(e):
                 tx.rollback()?
                 return Err(e)
             Ok(value):
                 value
+        if existing_rows.len() > BROWSER_PROFILE_MAX_BOOKMARKS:
+            tx.rollback()?
+            return Err(DbError.ConstraintViolation(
+                "browser bookmark store exceeds limit"
+            ))
+        var existing_pos: i64? = None
+        var max_position: i64 = -1
+        for existing_row in existing_rows:
+            val row_pos = existing_row.get_int("position")
+            val row_url = existing_row.get_text("url")
+            if val Some(pos) = row_pos:
+                if pos > max_position:
+                    max_position = pos
+                if val Some(u) = row_url:
+                    if u == url and existing_pos.is_none():
+                        existing_pos = Some(pos)
         val enabled = if toggle:
-            existing == nil
+            existing_pos.is_none()
         else:
             requested_enabled
         if not enabled:
+            if val Some(pos) = existing_pos:
+                if val Err(e) = self.db.exec(
+                    "DELETE FROM browser_bookmarks WHERE position = ?",
+                    [DbValue.Integer(value: pos)]
+                ):
+                    tx.rollback()?
+                    return Err(e)
+        elif val Some(pos) = existing_pos:
             if val Err(e) = self.db.exec(
-                "DELETE FROM browser_bookmarks WHERE url = ?",
-                [DbValue.Text(value: url)]
-            ):
-                tx.rollback()?
-                return Err(e)
-        elif existing != nil:
-            if val Err(e) = self.db.exec(
-                "INSERT INTO browser_bookmarks (position, url, title) " +
-                "VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET " +
-                "title = excluded.title",
-                [
-                    DbValue.Integer(
-                        value: existing.unwrap().get_int(
-                            "position"
-                        ).unwrap()
-                    ),
-                    DbValue.Text(value: url),
-                    DbValue.Text(value: stored_title),
-                ]
+                "UPDATE browser_bookmarks SET title = ? " +
+                "WHERE position = {pos}",
+                [DbValue.Text(value: stored_title)]
             ):
                 tx.rollback()?
                 return Err(e)
         else:
-            val count = match self.db.query_one(
-                "SELECT COUNT(*) AS bookmark_count " +
-                "FROM browser_bookmarks",
-                []
-            ):
-                Err(e):
-                    tx.rollback()?
-                    return Err(e)
-                Ok(value):
-                    value
-            if (count == nil or
-                count.unwrap().get_int("bookmark_count") == nil):
-                tx.rollback()?
-                return Err(DbError.ConstraintViolation(
-                    "browser bookmark count unavailable"
-                ))
-            if count.unwrap().get_int("bookmark_count").unwrap() >= (
-                BROWSER_PROFILE_MAX_BOOKMARKS
-            ):
+            if existing_rows.len() >= BROWSER_PROFILE_MAX_BOOKMARKS:
                 tx.rollback()?
                 return Err(DbError.ConstraintViolation(
                     "too many browser bookmarks"
-                ))
-            val last = match self.db.query_one(
-                "SELECT COALESCE(MAX(position), -1) AS max_position " +
-                "FROM browser_bookmarks",
-                []
-            ):
-                Err(e):
-                    tx.rollback()?
-                    return Err(e)
-                Ok(value):
-                    value
-            if last == nil or last.unwrap().get_int("max_position") == nil:
-                tx.rollback()?
-                return Err(DbError.ConstraintViolation(
-                    "browser bookmark position unavailable"
                 ))
             if val Err(e) = self.db.exec(
                 "INSERT INTO browser_bookmarks (position, url, title) " +
                 "VALUES (?, ?, ?)",
                 [
-                    DbValue.Integer(
-                        value: last.unwrap().get_int(
-                            "max_position"
-                        ).unwrap() + 1
-                    ),
+                    DbValue.Integer(value: max_position + 1),
                     DbValue.Text(value: url),
                     DbValue.Text(value: stored_title)
                 ]
@@ -363,10 +345,9 @@ impl BrowserProfileStore:
         self._fail_next_bookmark_snapshot_read = true
 
     fn load_bookmarks() -> Result<BrowserBookmarkSnapshot, DbError>:
-        val rows = self.db.query(
+        val rows = self._query_typed(
             "SELECT position, url, title FROM browser_bookmarks " +
-            "ORDER BY position LIMIT ?",
-            [DbValue.Integer(value: BROWSER_PROFILE_MAX_BOOKMARKS + 1)]
+            "ORDER BY position LIMIT {BROWSER_PROFILE_MAX_BOOKMARKS + 1}"
         )?
         if rows.len() > BROWSER_PROFILE_MAX_BOOKMARKS:
             return Err(DbError.ConstraintViolation("browser bookmark store exceeds limit"))
@@ -374,7 +355,7 @@ impl BrowserProfileStore:
         for row in rows:
             val url = row.get_text("url")
             val title = row.get_text("title")
-            if url != nil and title != nil:
+            if url.is_some() and title.is_some():
                 if url.unwrap().len() <= 2048:
                     match normalize_network_navigation_url(url.unwrap()):
                         Ok(normalized):
@@ -430,10 +411,10 @@ impl BrowserProfileStore:
         Ok(())
 
     fn load_hsts(wall_clock_ms: i64) -> Result<BrowserHstsSnapshot, DbError>:
-        val rows = self.db.query(
+        val rows = self._query_typed(
             "SELECT host, received_at_unix_ms, expires_at_unix_ms, " +
-            "include_subdomains FROM browser_hsts ORDER BY host LIMIT ?",
-            [DbValue.Integer(value: BROWSER_PROFILE_MAX_HSTS + 1)]
+            "include_subdomains FROM browser_hsts ORDER BY host " +
+            "LIMIT {BROWSER_PROFILE_MAX_HSTS + 1}"
         )?
         if rows.len() > BROWSER_PROFILE_MAX_HSTS:
             return Err(DbError.ConstraintViolation("HSTS store exceeds limit"))
@@ -441,7 +422,7 @@ impl BrowserProfileStore:
         var duplicate_hosts: [text] = []
         for row in rows:
             val host = row.get_text("host")
-            if host != nil:
+            if host.is_some():
                 val raw_host = host.unwrap()
                 val normalized = raw_host.lower()
                 if (
@@ -465,8 +446,8 @@ impl BrowserProfileStore:
             val expires = row.get_int("expires_at_unix_ms")
             val include_subdomains = row.get_int("include_subdomains")
             if (
-                host != nil and received != nil and expires != nil and
-                include_subdomains != nil
+                host.is_some() and received.is_some() and expires.is_some() and
+                include_subdomains.is_some()
             ):
                 val raw_host = host.unwrap()
                 val normalized = raw_host.lower()
