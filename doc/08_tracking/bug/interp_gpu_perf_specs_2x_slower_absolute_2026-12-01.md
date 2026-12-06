@@ -31,3 +31,14 @@ Whether the step is the seed (between `fde4833268c47bdf` and
 `eece4cb598572b8f`), the tree, or the host. No A/B with the old seed on the
 current tree was run. JIT absolute times did not show the same step (2D
 software without checksum 0.45 ms in the 2026-12-01 sweep, 0.59-0.62 ms now).
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked (needs GB10 measurement setup; unclaimed)
+
+The isolation A/B is still undone and no lane has claimed it. Needed setup:
+the **GB10 (aarch64) host**, idle (the 2026-12-01 numbers were taken at load
+4.5-5), running `simple test --no-session-daemon` on the unchanged
+pre-correction specs under both the current tree's seed and the pre-step seed
+`fde4833268c47bdf` (with `8bbad247f3b46666` as the second reference), same GPU
+perf lock and alternating order, to decide whether the 2.1-2.4x step is the
+seed, the tree, or the host. This Windows lane cannot produce those numbers;
+the perf lock and the reference seeds live on GB10.

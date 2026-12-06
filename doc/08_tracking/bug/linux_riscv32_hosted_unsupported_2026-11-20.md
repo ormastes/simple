@@ -21,3 +21,15 @@ Bare-metal RV32 objects are supported.
 An owner decision on whether hosted rv32 Linux is in scope. If yes: a hosted rv32 C runtime/entry plus a cross C toolchain
 (`clang --target=riscv32-linux-gnu`, rv32 libc sysroot, compiler-rt), then flip the three gates above.
 No spec added: the existing rejection spec pins current behaviour.
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked (owner decision + Linux cross host)
+
+Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): hosted RV32 stays
+fail-closed — `llvm_native_link_orchestrator.spl:352` still emits `host C
+runtime/entry compilation unsupported` (the error moved from the recorded
+:253), with `check-llvm-simd-row-native-arch.shs` and the hosted-C-target
+guard spec still pinning the rejection. What is needed is unchanged: an
+**owner decision** on whether hosted rv32 Linux is in 1.0 scope; only if yes,
+a **Linux host** with the rv32 cross toolchain (`clang
+--target=riscv32-linux-gnu`, rv32 libc sysroot, compiler-rt) to build the
+hosted C runtime/entry and flip the three gates. Not a Windows-lane fix.

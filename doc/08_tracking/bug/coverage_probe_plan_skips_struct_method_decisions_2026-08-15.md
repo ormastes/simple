@@ -58,3 +58,17 @@ sibling modules, e.g. vulkan_present_damage_gate.spl 9/9).
 - Added `lower_to_mir_jit_with_coverage` in `src/compiler_rust/compiler/src/mir/lower/mod.rs`, wired `is_coverage_enabled()` + file path in `src/compiler_rust/driver/src/exec_core.rs`, and added `test_jit_struct_body_and_impl_method_coverage_probes_with_file` in `src/compiler_rust/compiler/src/mir/lower/tests/coverage_tests.rs`.
 - Rebuilt `C:/dev/lanes/p3-wb-target/release/simple.exe` and verified `SIMPLE_JIT_STRICT=1 SIMPLE_COVERAGE=1`: `total_decisions: 5, covered_decisions: 5` (covering free fn line 2, struct-body method `Receipt.is_valid` line 11, and impl method `Receipt.is_large` line 17) and `total_conditions: 4, covered_conditions: 2`. Note: `bin/simple.exe` / stage-2 self-hosted binaries still need rebuild (`fix-implemented-verification-pending`), and `vulkan_presenter.spl` has been removed from `src/lib/nogc_sync_mut/gpu/engine2d/`.
 
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked (on redeploy, not on the fix)
+
+Re-verified at `origin/release/1.0.0` (`c8f2ea06adc`): the 2026-11-29 seed fix
+is at tip (commit `83e556790bf`) — `lower_to_mir_jit_with_coverage`
+(`src/compiler_rust/compiler/src/mir/lower/mod.rs`) is wired into
+`driver/src/exec_core.rs`, and `mir/lower/lowering_coverage.rs` still owns
+probe attribution. What remains blocked is deployment, not code: the deployed
+`bin/simple.exe` and the stage-2 self-hosted binaries predate the fix
+(`fix-implemented-verification-pending`). Next action: redeploy the seed /
+rebuild stage-2, then re-run a `--coverage` struct-method spec — the original
+`vulkan_presenter.spl` repro module has been removed from
+`src/lib/nogc_sync_mut/gpu/engine2d/`, so pick a current struct-method module —
+and close.

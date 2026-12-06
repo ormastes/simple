@@ -34,3 +34,13 @@ lanes show no difference, and every run had 0 mismatches.
 
 Re-run on an idle host with a per-phase cuda timer (upload, launch, sync,
 readback) on both trees before attributing it to the holder change.
+
+## Addendum 2026-12-06 (lane p3-k2) — still blocked (needs idle GB10 CUDA host; unclaimed)
+
+Still unexplained; no lane has claimed the re-run. Needed setup: an **idle
+GB10 (aarch64) CUDA host** (the observations were taken at load 21-33 with
+another process on the GPU), a per-phase cuda timer (upload, launch, sync,
+readback), and alternating base (`f47ed73a8d1`) vs font-atlas holder
+(`61af667ac61`) runs under the GPU perf lock before the outliers can be
+attributed to the holder change or to device contention. Not reproducible from
+this Windows lane.
