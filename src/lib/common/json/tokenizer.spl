@@ -110,57 +110,76 @@ pub fn json_string_escapes_are_valid(s: text) -> bool:
                 i = i + 6
     true
 
-fn _json_number_span_is_valid(s: text, start: i64, end: i64) -> bool:
-    # Byte-indexed walk via byte_at.
-    # - 45, 0 48, 1 49, 9 57, . 46, e 101, E 69, + 43
-    var i = start
-    if i < end and s.byte_at(i) == 45:
-        i = i + 1
-    if i >= end:
-        return false
-    if s.byte_at(i) == 48:
-        i = i + 1
-    else:
-        val d = s.byte_at(i)
-        if d < 49 or d > 57:
-            return false
-        i = i + 1
-        while i < end:
-            val db = s.byte_at(i)
-            if db >= 48 and db <= 57:
-                i = i + 1
+# Scan the same maximal numeric-candidate span as the tokenizer used to
+# collect before validation. A positive endpoint is valid; a negative
+# endpoint is invalid, but its magnitude still identifies the full span.
+# With consume_invalid=false, a malformed endpoint may be early (only the sign matters).
+# Callers of this helper must provide a nonempty candidate starting with
+# a digit or a minus when using the sign to recover the endpoint.
+fn _json_scan_number(s: text, start: i64, end: i64, consume_invalid: bool) -> i64:
+    var p = start
+    # 0 initial, 1 sign, 2 zero, 3 nonzero integer, 4 decimal point,
+    # 5 fraction digits, 6 exponent marker, 7 exponent sign,
+    # 8 exponent digits, -1 malformed span.
+    var state = 0
+    while p < end:
+        val b = s.byte_at(p)
+        val digit = b >= 48 and b <= 57
+        if not digit and b != 45 and b != 46 and b != 101 and b != 69 and b != 43:
+            break
+        if state == 0:
+            if b == 45:
+                state = 1
+            elif b == 48:
+                state = 2
+            elif digit:
+                state = 3
             else:
-                break
-    if i < end and s.byte_at(i) == 46:
-        i = i + 1
-        val fraction_start = i
-        while i < end:
-            val fb = s.byte_at(i)
-            if fb >= 48 and fb <= 57:
-                i = i + 1
+                state = -1
+        elif state == 1:
+            if b == 48:
+                state = 2
+            elif digit:
+                state = 3
             else:
-                break
-        if i == fraction_start:
-            return false
-    if i < end and (s.byte_at(i) == 101 or s.byte_at(i) == 69):
-        i = i + 1
-        if i < end and (s.byte_at(i) == 43 or s.byte_at(i) == 45):
-            i = i + 1
-        val exponent_start = i
-        while i < end:
-            val eb = s.byte_at(i)
-            if eb >= 48 and eb <= 57:
-                i = i + 1
+                state = -1
+        elif state == 2 or state == 3:
+            if b == 46:
+                state = 4
+            elif b == 101 or b == 69:
+                state = 6
+            elif state != 3 or not digit:
+                state = -1
+        elif state == 4:
+            state = if digit: 5 else: -1
+        elif state == 5:
+            if b == 101 or b == 69:
+                state = 6
+            elif not digit:
+                state = -1
+        elif state == 6:
+            if b == 45 or b == 43:
+                state = 7
+            elif digit:
+                state = 8
             else:
-                break
-        if i == exponent_start:
-            return false
-    i == end
+                state = -1
+        elif state == 7:
+            state = if digit: 8 else: -1
+        elif state == 8 and not digit:
+            state = -1
+        p = p + 1
+        if state < 0 and not consume_invalid:
+            return 0 - p
+    if state == 2 or state == 3 or state == 5 or state == 8:
+        return p
+    0 - p
 
 # reason: legacy public JSON number validator predicate
 # @allow(primitive_api)
 pub fn json_number_is_valid(s: text) -> bool:
-    _json_number_span_is_valid(s, 0, s.byte_len())
+    val n = s.byte_len()
+    n > 0 and _json_scan_number(s, 0, n, false) == n
 
 fn _json_scan_string(text: text, start_after_quote: i64, n: i64) -> i64:
     """Scan a JSON string body starting after the opening quote.
@@ -198,16 +217,6 @@ fn _json_scan_string(text: text, start_after_quote: i64, n: i64) -> i64:
             p = p + 1
     -1
 
-fn _json_scan_number_end(text: text, start: i64, n: i64) -> i64:
-    var p = start
-    while p < n:
-        val nb = text.byte_at(p)
-        if nb == 45 or nb == 46 or nb == 101 or nb == 69 or nb == 43 or (nb >= 48 and nb <= 57):
-            p = p + 1
-        else:
-            break
-    p
-
 pub fn json_tokenize(text: text) -> [(text, text)]:
     """Tokenize JSON text.
 
@@ -227,15 +236,14 @@ pub fn json_tokenize(text: text) -> [(text, text)]:
     val tok_table = _json_tok_table()
     var pos = 0
     while pos < n:
-        while pos < n:
-            val wb = text.byte_at(pos)
-            if wb == 32 or wb == 10 or wb == 13 or wb == 9:
-                pos = pos + 1
-            else:
+        var b = text.byte_at(pos)
+        while b == 32 or b == 10 or b == 13 or b == 9:
+            pos = pos + 1
+            if pos >= n:
                 break
+            b = text.byte_at(pos)
         if pos >= n:
             break
-        val b = text.byte_at(pos)
         if b == 123: # '{'
             tokens.push(tok_table[_JSON_IDX_LBRACE])
             pos = pos + 1
@@ -287,12 +295,13 @@ pub fn json_tokenize(text: text) -> [(text, text)]:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
                 pos = pos + 1
         elif b == 45 or (b >= 48 and b <= 57):
-            val num_end = _json_scan_number_end(text, pos, n)
-            if _json_number_span_is_valid(text, pos, num_end):
+            val num_end = _json_scan_number(text, pos, n, true)
+            if num_end > 0:
                 tokens.push(("NUMBER", text.slice(pos, num_end)))
+                pos = num_end
             else:
                 tokens.push(("INVALID", "Invalid number"))
-            pos = num_end
+                pos = 0 - num_end
         else:
             tokens.push(("INVALID", text.slice(pos, pos + 1)))
             pos = pos + 1
@@ -311,17 +320,16 @@ pub fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64)
     val tok_table = _json_tok_table()
     var pos = 0
     while pos < n:
-        while pos < n:
-            val wb = text.byte_at(pos)
-            if wb == 32 or wb == 10 or wb == 13 or wb == 9:
-                pos = pos + 1
-            else:
+        var b = text.byte_at(pos)
+        while b == 32 or b == 10 or b == 13 or b == 9:
+            pos = pos + 1
+            if pos >= n:
                 break
+            b = text.byte_at(pos)
         if pos >= n:
             break
         if tokens.len() >= max_tokens:
             return (false, [], "JSON token count exceeds max_tokens budget")
-        val b = text.byte_at(pos)
         if b == 123: # '{'
             tokens.push(tok_table[_JSON_IDX_LBRACE])
             pos = pos + 1
@@ -368,8 +376,8 @@ pub fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64)
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))
         elif b == 45 or (b >= 48 and b <= 57):
-            val num_end = _json_scan_number_end(text, pos, n)
-            if not _json_number_span_is_valid(text, pos, num_end):
+            val num_end = _json_scan_number(text, pos, n, false)
+            if num_end <= 0:
                 return (false, [], "Invalid number")
             tokens.push(("NUMBER", text.slice(pos, num_end)))
             pos = num_end

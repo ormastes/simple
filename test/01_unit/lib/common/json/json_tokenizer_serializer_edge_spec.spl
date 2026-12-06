@@ -9,6 +9,40 @@ use std.common.json.parser.{json_parse, json_parse_with_error}
 use std.common.json.types.{json_object, json_array, json_string, json_number, json_boolean, json_null}
 
 describe "std.common.json tokenizer and serializer edge cases":
+    context "one-pass number token grammar":
+        it "preserves exact number spans and punctuation after whitespace":
+            # @req REQ-SSPEC-UNIT
+            step("validate every legal number state and retain raw token text")
+            val src = " \n[ -0, 12.5e-2, 1E+3, 0.005, -27 ] \t"
+            val expected = [("LBRACKET", "["), ("NUMBER", "-0"), ("COMMA", ","), ("NUMBER", "12.5e-2"), ("COMMA", ","), ("NUMBER", "1E+3"), ("COMMA", ","), ("NUMBER", "0.005"), ("COMMA", ","), ("NUMBER", "-27"), ("RBRACKET", "]")]
+            expect(json_tokenize(src)).to_equal(expected)
+            val bounded = json_tokenize_bounded(src, 64, 11)
+            expect(bounded.0).to_equal(true)
+            expect(bounded.1).to_equal(expected)
+            expect(bounded.2).to_equal("")
+
+        it "consumes each whole malformed number span without hiding following tokens":
+            # @req REQ-SSPEC-UNIT
+            step("preserve unbounded malformed tokens and bounded failure")
+            val src = "[01,1e+,2e+--4,1.2.3,3]"
+            val expected = [("LBRACKET", "["), ("INVALID", "Invalid number"), ("COMMA", ","), ("INVALID", "Invalid number"), ("COMMA", ","), ("INVALID", "Invalid number"), ("COMMA", ","), ("INVALID", "Invalid number"), ("COMMA", ","), ("NUMBER", "3"), ("RBRACKET", "]")]
+            expect(json_tokenize(src)).to_equal(expected)
+            val bounded = json_tokenize_bounded(src, 64, 11)
+            expect(bounded.0).to_equal(false)
+            expect(bounded.1).to_equal([])
+            expect(bounded.2).to_equal("Invalid number")
+
+        it "retains bound precedence and rejects incomplete public number grammar":
+            # @req REQ-SSPEC-UNIT
+            step("check source and token limits before admitting a number")
+            expect(json_tokenize_bounded("[1,01]", 4, 9).2).to_equal("JSON source exceeds max_source_bytes budget")
+            expect(json_tokenize_bounded("[1,01]", 64, 3).2).to_equal("JSON token count exceeds max_tokens budget")
+            expect(json_tokenize_bounded("[1,01]", 64, 4).2).to_equal("Invalid number")
+            for valid in ["0", "-0", "19", "-0.1", "1e-2", "1E+2"]:
+                expect(json_number_is_valid(valid)).to_equal(true)
+            for invalid in ["", "-", "+1", "01", "1.", "1e", "1e+", "1x", " 1"]:
+                expect(json_number_is_valid(invalid)).to_equal(false)
+
     context "json_escape_string":
         it "returns clean ASCII and UTF-8 strings untouched (fast path)":
             expect(json_escape_string("")).to_equal("")
