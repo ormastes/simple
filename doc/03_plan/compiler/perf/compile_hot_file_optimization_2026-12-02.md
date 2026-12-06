@@ -423,3 +423,17 @@ The descriptor function is the slowest measured body. Lines 124–411 construct 
 At revision 3be3083f, driver_pipeline_lowering.spl brackets lower_module_transient_scoped and reports 3,433 ms inside that call. In _MirLowering/module_lowering.spl the module-lowering path prepares or reuses the provider session index and processes module and symbol metadata before function bodies. The body-done marker in _MirLowering/function_lowering.spl precedes function finalization. On the scoped path, returned MIR, surviving owner state and registries can require promotion before transient scope teardown. These operations are inside the module timing. Downstream object serialization and staged native code generation occur outside this interval.
 
 The existing SIMPLE_MIR_SCOPE_TRACE_MODULE selector emits decision outcomes for one named module. Those outcomes do not separately time registry promotion or transient scope teardown. The next discriminating measurement on an integrated producer is a scoped interval around lower_module return and around the promotion and scope-end calls. Preserve their existing ownership and failure semantics until observations isolate the cost.
+
+A second bounded build of the identical fixture enabled the existing SIMPLE_MIR_SECTION_PROFILE_FILE sink. Its worker recorded monotonic time and process RSS at each module boundary. Exit was 0 and the object size was again 98,184 bytes. These intervals are from this second build.
+
+| Section boundary interval | Elapsed ms | RSS at end, KiB |
+|---|---:|---:|
+| Module start through globals | 27 | 83,724 |
+| Globals through lowered module | 1,489 | 336,348 |
+| Promote returned MIR | 78 | 343,544 |
+| Promote surviving owner | 6 | 343,548 |
+| Registry promotion markers combined | 0 at ms resolution | 343,548 |
+| Registry promotion complete through transient scope end | 1,420 | 128,216 |
+| Remaining scope tail | 2 | 128,216 |
+
+The scope-end interval released 215,332 KiB of process RSS. In runtime_native.c, rt_transient_array_scope_end checks the active scope and thread owner, resets the promotion share state, then reclaims tracked heap objects under the lifecycle lock. Per-entry reclamation checks registry membership before reading the object kind, checks scope and closure pins, erases registry membership and frees eligible storage. Raw allocation reclamation scans its table and batches frees of owned entries. The section sink records aggregate timing and RSS. It does not count registrations, reclaimed objects, borrowed roots, hash probes or allocator calls. Removing the membership check could dereference a stale entry. Disabling cleanup would retain substantial memory. To discriminate further, measure tracked-object reclamation and raw-allocation reclamation separately with counts on a native runtime component that verifies live, promoted, borrowed and pinned objects.
