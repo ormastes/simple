@@ -1,6 +1,7 @@
 """Exercise the Linux workflow step and its real provisioner with a failing bootstrap."""
 
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[3]
@@ -156,7 +158,7 @@ terminal_failures=3
         log.symlink_to(outside)
         self.assertIn("stage2-cli-progress entry=full phase=unobserved\n", self.step())
 
-    def make_bound_candidate(self):
+    def make_bound_candidate(self, backfill=False, archive_magic=True):
         # Exercise the real capsule publisher and resolver against a small source tree.
         for path in ("src/compiler", "src/app", "src/lib", "src/os", "src/runtime", "src/package_ownership",
                      "src/plugins", "src/compositions", "examples/10_tooling",
@@ -183,14 +185,24 @@ terminal_failures=3
         shutil.copy("/bin/false", runtime / "simple")
         digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
         seed_sha, sha = digest(runtime / "simple"), digest(candidate)
-        (runtime / "libsimple_native_all.a").write_bytes(b"native")
+        # Real non-thin archive container; the fixture tests copying and SHA,
+        # not the archive member's execution semantics.
+        def archive(label):
+            payload = label.encode("ascii")
+            header = f"fixture.o/      0           0     0     644     {len(payload):<10}`\n".encode("ascii")
+            return b"!<arch>\n" + header + payload + (b"\n" if len(payload) % 2 else b"")
+        (runtime / "libsimple_native_all.a").write_bytes(archive("native") if archive_magic else b"!<thin>\n")
         hosted = runtime / "deps/libspl_hosted_runtime-fixture.rlib"
-        hosted.write_bytes(b"hosted")
+        hosted.write_bytes(archive("hosted"))
+        backfill_file = runtime / "libsimple_compiler_backfill.a"
+        if backfill:
+            backfill_file.write_bytes(archive("backfill"))
         (runtime / "hosted-runtime.env").write_text(
             f"schema=simple-bootstrap-hosted-runtime-authority-v1\nstatus=frozen\nrelative_path=deps/{hosted.name}\nsha256={digest(hosted)}\n")
         (runtime / "simple.inputs.sha256").write_text("schema=simple-bootstrap-seed-artifact-stamp-v2\n"
             f"inputs_fingerprint=fixture\nseed_sha256={seed_sha}\nnative_all_sha256={digest(runtime / 'libsimple_native_all.a')}\n"
-            "backfill_status=absent\nbackfill_sha256=absent\n")
+            f"backfill_status={'present' if backfill else 'absent'}\n"
+            f"backfill_sha256={digest(backfill_file) if backfill else 'absent'}\n")
         source_snapshot, runtime_snapshot = prov / "source-inputs-before.txt", prov / "runtime-admitted.txt"
         subprocess.run(["sh", "-ec", '. scripts/check/lib/bootstrap-stage3/authority.shs; '
             '. scripts/check/lib/bootstrap-stage3/command-snapshot.shs; bootstrap_stage3_source_snapshot "$1" "$PWD"; '
@@ -264,6 +276,133 @@ sanity_evidence_sha256={digest(sanity)}
         self.assertIn("stage2-candidate retention=unavailable", self.step(**env))
         self.assertEqual(list(temp.iterdir()), [])
         self.assertEqual(output.read_text(), "")
+
+    def test_runtime_retention_is_separate_manual_opt_in(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        candidate, _ = self.make_bound_candidate(backfill=True)
+        output = self.root / "github-output"
+        output.touch()
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        env = dict(RETAIN_REJECTED_STAGE2="1", RETAIN_REJECTED_STAGE2_RUNTIME="1",
+                   GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        self.step(**dict(env, GITHUB_EVENT_NAME="push"))
+        self.assertEqual(list(temp.iterdir()), [])
+        shutil.rmtree(self.matrix)
+        self.step(**dict(env, RETAIN_REJECTED_STAGE2="0"))
+        self.assertEqual(list(temp.iterdir()), [])
+        shutil.rmtree(self.matrix)
+        self.step(**env)
+        runtime = temp / "stage2-rejected-runtime-123-2"
+        expected = {"runtime-diagnostic.sdn", "libsimple_native_all.a", "libsimple_compiler_backfill.a",
+                    "libspl_hosted_runtime-fixture.rlib"}
+        self.assertEqual({p.name for p in runtime.iterdir()}, expected)
+        manifest = (runtime / "runtime-diagnostic.sdn").read_text()
+        self.assertIn('status: "REJECTED"\ndiagnostic_only: true\n', manifest)
+        self.assertIn(hashlib.sha256(candidate.read_bytes()).hexdigest(), manifest)
+        self.assertIn(self.env["GITHUB_SHA"], manifest)
+        self.assertNotIn(str(self.root), manifest)
+        for name in expected - {"runtime-diagnostic.sdn"}:
+            archive = runtime / name
+            self.assertTrue(archive.read_bytes().startswith(b"!<arch>\n"))
+            self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest(), manifest)
+            self.assertFalse(archive.stat().st_mode & 0o111)
+        self.assertEqual(output.read_text(), "retained_stage2=true\nretained_stage2_runtime=true\n")
+
+    def test_runtime_retention_refuses_thin_archive_without_hiding_candidate(self):
+        self.make_cli_log().write_text("[codegen] 1/2 rss_mib=2 elapsed_s=1 module=private\n")
+        self.make_bound_candidate(archive_magic=False)
+        output = self.root / "github-output"
+        output.touch()
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        text = self.step(RETAIN_REJECTED_STAGE2="1", RETAIN_REJECTED_STAGE2_RUNTIME="1",
+                         GITHUB_EVENT_NAME="workflow_dispatch", RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output))
+        self.assertIn("stage2-runtime retention=unavailable", text)
+        self.assertEqual({p.name for p in temp.iterdir()}, {"stage2-rejected-123-2"})
+        self.assertEqual(output.read_text(), "retained_stage2=true\n")
+
+    def test_runtime_copy_rejects_budget_and_indirect_or_changed_leaves(self):
+        candidate, seed = self.make_bound_candidate()
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        capsule = self.matrix.parents[1] / "phase2-runtime-capsules" / digest(candidate)
+        native = capsule / "libsimple_native_all.a"
+        original = native.read_bytes()
+        spec = importlib.util.spec_from_file_location("reporter", REPO / REPORT)
+        reporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reporter)
+        values = reporter.selected(reporter.read_records(capsule / "phase2-runtime-capsule.env", 32768),
+                                   {"schema", "artifact_layout", "status", "compiler_sha256", "capsule_identity_sha256",
+                                    "native_all_sha256", "hosted_authority_receipt_sha256", "seed_authority_stamp_sha256"})
+        source = reporter.selected(reporter.read_records(candidate.parent / "admission.env", 32768),
+                                   {"source_snapshot_sha256"})
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        output = self.root / "github-output"
+        output.touch()
+        args = (capsule, values, digest(candidate), source["source_snapshot_sha256"],
+                digest(seed), "123", "2", self.env["GITHUB_SHA"], temp)
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+            # Real copies of verified fixture leaves, but a smaller aggregate
+            # test budget forces refusal partway through the two-file copy.
+            with patch.object(reporter, "RUNTIME_BUDGET", len(original) + 1):
+                with self.assertRaises(ValueError):
+                    reporter.retain_runtime(*args)
+            self.assertEqual(list(temp.iterdir()), [])
+            self.assertEqual(output.read_text(), "")
+            # Bypass the fixture's immutable mode only to model corruption;
+            # the actual source/capsule identity is unchanged.
+            capsule.chmod(0o700)
+            native.chmod(0o600)
+            native.write_bytes(original[:-1] + b"x")
+            with self.assertRaises(ValueError):
+                reporter.retain_runtime(*args)
+            native.unlink()
+            native.symlink_to(seed)
+            with self.assertRaises(ValueError):
+                reporter.retain_runtime(*args)
+            native.unlink()
+            native.write_bytes(original)
+            self.assertEqual(list(temp.iterdir()), [])
+            self.assertEqual(output.read_text(), "")
+            reporter.retain_runtime(*args)
+            runtime = temp / "stage2-rejected-runtime-123-2"
+            self.assertEqual({p.name for p in runtime.iterdir()},
+                             {"runtime-diagnostic.sdn", "libsimple_native_all.a", "libspl_hosted_runtime-fixture.rlib"})
+
+    def test_runtime_retention_pins_receipt_after_actual_resolve(self):
+        candidate, _ = self.make_bound_candidate()
+        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+        capsule = self.matrix.parents[1] / "phase2-runtime-capsules" / digest
+        receipt = capsule / "phase2-runtime-capsule.env"
+        spec = importlib.util.spec_from_file_location("reporter", REPO / REPORT)
+        reporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reporter)
+        temp = self.root / "runner-temp"
+        temp.mkdir()
+        output = self.root / "github-output"
+        output.touch()
+        actual = subprocess.check_output
+
+        def replace_after_resolve(argv, *args, **kwargs):
+            result = actual(argv, *args, **kwargs)
+            if "scripts/bootstrap/phase2-runtime-binding.shs" in argv:
+                receipt.chmod(0o600)
+                receipt.write_bytes(receipt.read_bytes() + b"# replacement after resolve\n")
+            return result
+
+        old = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with patch.dict(os.environ, {"RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(output),
+                                         "RETAIN_REJECTED_STAGE2_RUNTIME": "1"}), \
+                    patch.object(reporter.subprocess, "check_output", side_effect=replace_after_resolve):
+                with self.assertRaises(ValueError):
+                    reporter.retain_candidate(self.matrix, str(candidate), digest, "123", "2", self.env["GITHUB_SHA"])
+            self.assertEqual(list(temp.iterdir()), [])
+            self.assertEqual(output.read_text(), "")
+        finally:
+            os.chdir(old)
 
 
 if __name__ == "__main__":

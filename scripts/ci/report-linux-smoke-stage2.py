@@ -44,11 +44,13 @@ def open_regular(path):
     return os.fdopen(fd, "rb")
 
 
-def read_records(path, limit):
+def read_records(path, limit, expected_sha=None):
     with open_regular(path) as stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("oversize evidence")
+    if expected_sha is not None and hashlib.sha256(data).hexdigest() != expected_sha:
+        raise ValueError("evidence digest changed")
     return data.decode("utf-8", errors="replace").split("\n")
 
 
@@ -97,11 +99,15 @@ def last_cli_progress(log):
     return "phase=unobserved"
 
 
-def file_digest(path, destination=None):
+FILE_BUDGET = 512 * 1024 * 1024
+RUNTIME_BUDGET = 1024 * 1024 * 1024
+
+
+def file_digest(path, destination=None, limit=FILE_BUDGET):
     digest = hashlib.sha256()
     with open_regular(path) as stream:
         size = os.fstat(stream.fileno()).st_size
-        if not 0 < size <= 512 * 1024 * 1024:
+        if not 0 < size <= limit:
             raise ValueError("size outside diagnostic budget")
         remaining = size
         while remaining:
@@ -115,6 +121,70 @@ def file_digest(path, destination=None):
         if stream.read(1):
             raise ValueError("growing evidence")
     return digest.hexdigest()
+
+
+def retain_runtime(capsule, fields, candidate_sha, source_sha, seed_sha, run, attempt, commit, temp):
+    # Only the verified Linux POSIX capsule's declared compiled leaves. No
+    # admission, source, raw receipts, configuration, logs, or cache traversal.
+    # fields is the single receipt snapshot pinned to the resolver's binding.
+    capsule_sha = fields["capsule_identity_sha256"]
+    if (fields["schema"] != "simple-phase2-runtime-capsule-v2" or fields["artifact_layout"] != "posix"
+            or fields["status"] != "frozen" or fields["compiler_sha256"] != candidate_sha):
+        raise ValueError("unexpected runtime capsule")
+    hosted_receipt = capsule / "hosted-runtime.env"
+    seed_receipt = capsule / "simple.inputs.sha256"
+    hosted = selected(read_records(hosted_receipt, 16384, fields["hosted_authority_receipt_sha256"]),
+                      {"schema", "status", "relative_path", "sha256"})
+    if (hosted["schema"] != "simple-bootstrap-hosted-runtime-authority-v1" or hosted["status"] != "frozen"
+            or not re.fullmatch(r"deps/libspl_hosted_runtime[A-Za-z0-9_.-]*\.rlib", hosted["relative_path"])):
+        raise ValueError("unexpected hosted archive")
+    stamp = selected(read_records(seed_receipt, 16384, fields["seed_authority_stamp_sha256"]),
+                     {"seed_sha256", "native_all_sha256", "backfill_status", "backfill_sha256"})
+    if stamp["seed_sha256"] != seed_sha or stamp["native_all_sha256"] != fields["native_all_sha256"]:
+        raise ValueError("runtime stamp changed")
+    leaves = [("native_all", "libsimple_native_all.a", fields["native_all_sha256"]),
+              ("hosted_runtime", hosted["relative_path"], hosted["sha256"])]
+    if stamp["backfill_status"] == "present":
+        leaves.append(("compiler_backfill", "libsimple_compiler_backfill.a", stamp["backfill_sha256"]))
+    elif stamp["backfill_status"] != "absent" or stamp["backfill_sha256"] != "absent":
+        raise ValueError("unexpected backfill authority")
+    if not all(re.fullmatch(r"[0-9a-f]{64}", digest) for _, _, digest in leaves):
+        raise ValueError("invalid runtime digest")
+    target = temp / f"stage2-rejected-runtime-{run}-{attempt}"
+    target.mkdir(mode=0o700)
+    created = []
+    remaining = RUNTIME_BUDGET
+    receipt = ('schema: "linux-smoke-stage2-runtime-diagnostic-v1"\nstatus: "REJECTED"\ndiagnostic_only: true\n'
+               f'run: "{run}"\nattempt: "{attempt}"\nsource_commit: "{commit}"\n'
+               f'source_snapshot_sha256: "{source_sha}"\nseed_sha256: "{seed_sha}"\n'
+               f'candidate_sha256: "{candidate_sha}"\ncapsule_identity_sha256: "{capsule_sha}"\n')
+    try:
+        for role, relative, expected in leaves:
+            name = Path(relative).name
+            destination = target / name
+            created.append(destination)
+            with destination.open("xb") as output:
+                if file_digest(capsule / relative, output, min(FILE_BUDGET, remaining)) != expected:
+                    raise ValueError("runtime archive changed")
+            with open_regular(destination) as archive:
+                # Thin archives contain references to external files; they
+                # cannot be standalone retained compiled artifacts.
+                if archive.read(8) != b"!<arch>\n":
+                    raise ValueError("not a standalone archive")
+                size = os.fstat(archive.fileno()).st_size
+            remaining -= size
+            destination.chmod(0o400)
+            receipt += f'{role}_file: "{name}"\n{role}_bytes: {size}\n{role}_sha256: "{expected}"\n'
+        manifest = target / "runtime-diagnostic.sdn"
+        created.append(manifest)
+        manifest.write_text(receipt, encoding="ascii")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as outputs:
+            outputs.write("retained_stage2_runtime=true\n")
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        target.rmdir()
+        raise
 
 
 def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
@@ -137,6 +207,8 @@ def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
 
     # Resolve rechecks the existing publication, current source, candidate,
     # frozen runtime leaves and their binding. It cannot publish a new capsule.
+    binding_path = candidate.parent / "runtime-capsule.env"
+    binding_sha = file_digest(binding_path, limit=32768)
     with tempfile.TemporaryDirectory(dir=temp) as scratch:
         resolved = subprocess.check_output(
             ["sh", "scripts/bootstrap/phase2-runtime-binding.shs", "resolve", candidate, Path.cwd(), scratch],
@@ -146,18 +218,30 @@ def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
             raise ValueError("diagnostic requires identical source")
     if resolved != os.fsencode(capsule) + b"\n":
         raise ValueError("unexpected capsule")
+    # Snapshot the exact binding before and after resolve, then read the
+    # capsule receipt once against its bound digest. Do not trust a reread's
+    # declaration of the same capsule identity after validation.
+    binding = selected(read_records(binding_path, 32768, binding_sha),
+                       {"schema", "compiler_sha256", "admission_sha256", "capsule_path", "capsule_receipt_sha256"})
+    if (binding["schema"] != "simple-phase2-runtime-binding-v1" or binding["compiler_sha256"] != sha
+            or binding["admission_sha256"] != file_digest(admission) or binding["capsule_path"] != str(capsule)):
+        raise ValueError("runtime binding changed")
+    capsule_fields = selected(read_records(capsule / "phase2-runtime-capsule.env", 32768,
+                                           binding["capsule_receipt_sha256"]),
+                              {"schema", "artifact_layout", "status", "compiler_sha256", "capsule_identity_sha256",
+                               "native_all_sha256", "hosted_authority_receipt_sha256", "seed_authority_stamp_sha256"})
     parent = selected(read_records(bootstrap / "stage2" / matrix.name / "stage2-provenance.receipt", 8192),
                       {"schema", "authority", "candidate_sha256", "admission_receipt_sha256", "source_snapshot_sha256"})
     if parent != {"schema": "simple-bootstrap-stage2-parent-provenance-v1",
                   "authority": "explicit-full-bootstrap-stage2-trust-root", "candidate_sha256": sha,
                   "admission_receipt_sha256": file_digest(admission), "source_snapshot_sha256": source_sha}:
         raise ValueError("unbound Rust producer")
-    stamp = selected(read_records(capsule / "simple.inputs.sha256", 16384), {"schema", "seed_sha256"})
+    stamp = selected(read_records(capsule / "simple.inputs.sha256", 16384,
+                                  capsule_fields["seed_authority_stamp_sha256"]), {"schema", "seed_sha256"})
     seed_sha = file_digest(provenance / "stage2-runtime-authority/simple")
     if stamp != {"schema": "simple-bootstrap-seed-artifact-stamp-v2", "seed_sha256": seed_sha}:
         raise ValueError("unbound seed")
-    capsule_sha = selected(read_records(capsule / "phase2-runtime-capsule.env", 32768),
-                          {"capsule_identity_sha256"})["capsule_identity_sha256"]
+    capsule_sha = capsule_fields["capsule_identity_sha256"]
     if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (source_sha, capsule_sha)):
         raise ValueError("invalid lineage")
     receipt = ('schema: "linux-smoke-stage2-diagnostic-v1"\nstatus: "REJECTED"\ndiagnostic_only: true\n'
@@ -180,6 +264,13 @@ def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
             (target / name).unlink(missing_ok=True)
         target.rmdir()
         raise
+    if os.environ.get("RETAIN_REJECTED_STAGE2_RUNTIME") == "1":
+        try:
+            retain_runtime(capsule, capsule_fields, sha, source_sha, seed_sha, run, attempt, commit, temp)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            # Optional runtime evidence must not erase the exact candidate or
+            # turn its discovery into a successful smoke/admission.
+            print("stage2-runtime retention=unavailable")
 
 
 def report(matrix):
