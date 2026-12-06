@@ -1599,6 +1599,11 @@ pub(crate) fn evaluate_method_call(
                         impl_methods,
                     );
                 }
+                // The innermost block-local enum declares no such static: it
+                // masks the module enum of the same name.
+                if crate::interpreter::block_enum_visible(env, enum_name) {
+                    return Err(crate::error::factory::unknown_enum_variant_or_method(method, enum_name));
+                }
                 let local = format!("{enum_name}__{method}");
                 // A static of the enum is registered as `Enum__m`: dispatch it like
                 // `Enum__m(..)` so every overload is scored, not the first by name.

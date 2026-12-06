@@ -798,3 +798,128 @@ fn main() -> i64:
 ";
     assert_eq!(eval(source), 1);
 }
+
+fn eval_is_err(source: &str) -> bool {
+    clear_module_cache();
+    clear_interpreter_state();
+    let module = Parser::new(source).parse().expect("parse");
+    evaluate_module(&module.items).is_err()
+}
+
+/// Bug: doc/08_tracking/bug/db/block_enum_mask_falls_through_to_module_table_2026-12-05.sdn
+#[test]
+fn inner_enum_without_statics_does_not_fall_through_to_module_enum() {
+    let source = "enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn make() -> i64:
+            1
+    var r = 0
+    if true:
+        enum Opt:
+            Yes
+            No
+        r = Opt.make()
+    r
+
+fn main() -> i64:
+    local()
+";
+    assert!(eval_is_err(source), "inner statics-less Opt.make() reached the module enum");
+}
+
+#[test]
+fn block_enum_without_the_called_static_does_not_fall_through_to_module_enum() {
+    let source = "enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7
+
+fn local() -> i64:
+    enum Opt:
+        Yes
+        No
+        static fn other() -> i64:
+            1
+    Opt.make()
+
+fn main() -> i64:
+    local()
+";
+    assert!(eval_is_err(source), "block Opt without make() reached the module enum");
+}
+
+#[test]
+fn inner_enum_without_statics_over_module_only_enum_masks_it() {
+    let source = "enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7
+
+fn local() -> i64:
+    var r = 0
+    if true:
+        enum Opt:
+            Yes
+            No
+        r = Opt.make()
+    r
+
+fn main() -> i64:
+    local()
+";
+    assert!(eval_is_err(source), "inner statics-less Opt.make() reached the module-only enum");
+}
+
+#[test]
+fn mangled_static_call_is_masked_like_the_dotted_call() {
+    let source = "enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7
+
+fn local() -> i64:
+    var r = 0
+    if true:
+        enum Opt:
+            Yes
+            No
+        r = Opt__make()
+    r
+
+fn main() -> i64:
+    local()
+";
+    assert!(eval_is_err(source), "inner statics-less Opt__make() reached the module enum");
+}
+
+#[test]
+fn mask_ends_with_the_block_and_module_statics_come_back() {
+    let source = "enum Opt:
+    Yes
+    No
+    static fn make() -> i64:
+        7
+
+fn local() -> i64:
+    if true:
+        enum Opt:
+            Yes
+            No
+    Opt.make() * 10 + Opt__make()
+
+fn main() -> i64:
+    local()
+";
+    assert_eq!(eval(source), 77);
+}

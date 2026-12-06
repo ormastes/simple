@@ -1784,6 +1784,9 @@ pub(crate) fn evaluate_identifier_user_call(
                 impl_methods,
             );
         }
+        if let Some((enum_name, method)) = crate::interpreter::block_enum_masked_named(env, name) {
+            return Err(crate::error::factory::unknown_enum_variant_or_method(method, enum_name));
+        }
     }
 
     // `Opt__make(..)` where another module also declares an enum `Opt` and the

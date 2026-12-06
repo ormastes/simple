@@ -482,32 +482,31 @@ macro_rules! check_timeout {
 /// static). Not a valid identifier, so no program can name it.
 pub(crate) const BLOCK_ENUMS: &str = "\u{1}block_enums";
 
-/// Bind the statics of an enum declared in a function body or block into the
-/// scope's [`BLOCK_ENUMS`] table. They never enter the module-wide function
+/// Bind an enum declared in a function body or block into the scope's
+/// [`BLOCK_ENUMS`] table. Its statics never enter the module-wide function
 /// table: under the bare `Enum__m` they clobbered a module-level enum's
 /// statics and another scope's same-named enum, and outlived the scope.
 /// `Enum.m(..)` and `Enum__m(..)` resolve them with one env lookup and run
 /// them like a module static, in a frame that carries only this table
 /// ([`block_enum_frame`]); see [`block_enum_static`].
+///
+/// An enum without statics is bound with an empty group: an explicit shadow
+/// entry, so lookup stops at the innermost declaration instead of reaching an
+/// outer block enum or the module enum of the same name ([`block_enum_visible`]).
 pub(crate) fn bind_block_enum_statics(e: &simple_parser::ast::EnumDef, env: &mut Env) {
-    let Some(first) = e.methods.iter().find(|m| is_enum_static(m)) else {
-        // An enum without statics still hides an outer one of its name, so
-        // `Enum.m()` here never reaches the outer enum's statics.
-        if block_enum_visible(env, &e.name) {
-            if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
-                let mut table = (**table).clone();
-                table.shift_remove(&e.name);
-                env.insert_str(BLOCK_ENUMS, Value::Dict(Arc::new(table)));
-            }
-        }
-        return;
-    };
+    let first = e.methods.iter().find(|m| is_enum_static(m));
     // The block's pre-scan already bound this declaration: the statement
     // itself must not clone and rebuild the table a second time.
     if env.is_local(BLOCK_ENUMS) {
         if let Some(Value::Dict(table)) = env.get(BLOCK_ENUMS) {
             if let Some(Value::Dict(group)) = table.get(&e.name) {
-                if matches!(group.get(&first.name), Some(Value::Function { def, .. }) if def.span == first.span) {
+                let bound = match first {
+                    Some(first) => {
+                        matches!(group.get(&first.name), Some(Value::Function { def, .. }) if def.span == first.span)
+                    }
+                    None => group.is_empty(),
+                };
+                if bound {
                     return;
                 }
             }
@@ -550,7 +549,8 @@ pub(crate) fn block_enum_frame(table: &Arc<crate::value::DictMap>) -> Env {
     frame
 }
 
-/// Whether `env` sees a block-local enum named `name` with statics.
+/// Whether `env` sees a block-local enum named `name`, with or without statics
+/// (an enum without statics is an empty shadow entry).
 pub(crate) fn block_enum_visible(env: &Env, name: &str) -> bool {
     env.is_local(BLOCK_ENUMS) && matches!(env.get(BLOCK_ENUMS), Some(Value::Dict(table)) if table.contains_key(name))
 }
@@ -578,6 +578,17 @@ pub(crate) fn block_enum_static(
         Value::Function { def, .. } => Some((Arc::clone(def), Arc::clone(table))),
         _ => None,
     }
+}
+
+/// The enum of a mangled `Enum__m` name whose block-local declaration is
+/// visible from `env`: the name is masked, so it must not reach a module `Enum__m`.
+pub(crate) fn block_enum_masked_named<'a>(env: &Env, name: &'a str) -> Option<(&'a str, &'a str)> {
+    if !env.is_local(BLOCK_ENUMS) {
+        return None;
+    }
+    name.match_indices("__")
+        .map(|(at, _)| (&name[..at], &name[at + 2..]))
+        .find(|(enum_name, _)| block_enum_visible(env, enum_name))
 }
 
 /// [`block_enum_static`] for a mangled `Enum__m` name. Every `__` is tried as
