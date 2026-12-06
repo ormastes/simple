@@ -84,16 +84,24 @@ use std.common.debug.profile_target.{ProfileReport, PROFILE_ABSENT, profile_repo
 use std.common.debug.session_core.{AttachOpts}
 use std.nogc_sync_mut.src.time.{now_nanos}
 
+@unsafe(reason: "raw CUDA availability probe; contract: 1 means CUDA is available, 0 means unavailable", capabilities: [ffi])
 extern fn rt_cuda_available() -> i64
+@unsafe(reason: "raw CUDA init status; contract: 0 means initialized, non-zero means failure", capabilities: [ffi])
 extern fn rt_cuda_init() -> i64
+@unsafe(reason: "raw CUDA device lookup; contract: negative means no such device", capabilities: [ffi])
 extern fn rt_cuda_device_get(device_id: i64) -> i64
+@unsafe(reason: "raw CUDA context creation; contract: non-positive means creation failed", capabilities: [ffi])
 extern fn rt_cuda_ctx_create(device: i64) -> i64
+@unsafe(reason: "raw CUDA context bind; contract: 0 means the context is current, negative means failure", capabilities: [ffi])
 extern fn rt_cuda_ctx_set_current(ctx: i64) -> i64
 @unsafe(reason: "raw CUDA event ABI; contract: negative means creation failed, non-negative is an event handle", capabilities: [ffi])
 extern fn rt_cuda_event_create(flags: i64) -> i64
+@unsafe(reason: "raw CUDA event record; contract: 0 means recorded, non-zero means failure", capabilities: [ffi])
 extern fn rt_cuda_event_record(event: i64, stream: i64) -> i64
+@unsafe(reason: "raw CUDA event sync; contract: 0 means completed, non-zero means failure", capabilities: [ffi])
 extern fn rt_cuda_event_synchronize(event: i64) -> i64
 extern fn rt_cuda_event_elapsed_ns(start_event: i64, end_event: i64) -> i64
+@unsafe(reason: "raw CUDA event teardown; contract: 0 means destroyed, negative means failure", capabilities: [ffi])
 extern fn rt_cuda_event_destroy(event: i64) -> i64
 
 # The default (null) CUDA stream. The SVM-G lane launches on it.
@@ -151,17 +159,24 @@ pub fn cuda_native_ensure_context() -> bool:
     made here, otherwise a machine with live GPUs would truthfully-but-
     uselessly report Unavailable. Returns false when there is genuinely no
     usable CUDA device."""
-    if rt_cuda_available() != 1:
+    val cuda_avail = unsafe(capabilities: [ffi]):
+        rt_cuda_available()
+    if cuda_avail != 1:
         return false
-    if rt_cuda_init() != 0:
+    val init_status = unsafe(capabilities: [ffi]):
+        rt_cuda_init()
+    if init_status != 0:
         return false
-    val device = rt_cuda_device_get(0)
+    val device = unsafe(capabilities: [ffi]):
+        rt_cuda_device_get(0)
     if device < 0:
         return false
-    val ctx = rt_cuda_ctx_create(device)
+    val ctx = unsafe(capabilities: [ffi]):
+        rt_cuda_ctx_create(device)
     if ctx <= 0:
         return false
-    rt_cuda_ctx_set_current(ctx)
+    unsafe(capabilities: [ffi]):
+        rt_cuda_ctx_set_current(ctx)
     true
 
 pub fn cuda_native_events_available() -> bool:
@@ -175,7 +190,8 @@ pub fn cuda_native_events_available() -> bool:
         rt_cuda_event_create(0)
     if probe < 0:
         return false
-    rt_cuda_event_destroy(probe)
+    unsafe(capabilities: [ffi]):
+        rt_cuda_event_destroy(probe)
     true
 
 # ===========================================================================
@@ -240,7 +256,8 @@ pub class CudaNativeProfileTarget:
             val b = unsafe(capabilities: [ffi]):
                 rt_cuda_event_create(0)
             if b < 0:
-                rt_cuda_event_destroy(a)
+                unsafe(capabilities: [ffi]):
+                    rt_cuda_event_destroy(a)
                 return
             self.start_event = a
             self.end_event = b
@@ -249,7 +266,9 @@ pub class CudaNativeProfileTarget:
         # host window strictly encloses the device window. The plausibility
         # rule depends on this ordering.
         self.begin_wall_ns = now_nanos()
-        if rt_cuda_event_record(self.start_event, CUDA_NATIVE_DEFAULT_STREAM) != 0:
+        val rec_start = unsafe(capabilities: [ffi]):
+            rt_cuda_event_record(self.start_event, CUDA_NATIVE_DEFAULT_STREAM)
+        if rec_start != 0:
             return
         self.running = true
 
@@ -264,9 +283,13 @@ pub class CudaNativeProfileTarget:
         if not self.running:
             return profile_report_unavailable(cuda_native_detail_no_begin())
         self.running = false
-        if rt_cuda_event_record(self.end_event, CUDA_NATIVE_DEFAULT_STREAM) != 0:
+        val rec_end = unsafe(capabilities: [ffi]):
+            rt_cuda_event_record(self.end_event, CUDA_NATIVE_DEFAULT_STREAM)
+        if rec_end != 0:
             return profile_report_unavailable(cuda_native_detail_event_error("cuEventRecord(end)"))
-        if rt_cuda_event_synchronize(self.end_event) != 0:
+        val sync_end = unsafe(capabilities: [ffi]):
+            rt_cuda_event_synchronize(self.end_event)
+        if sync_end != 0:
             return profile_report_unavailable(cuda_native_detail_event_error("cuEventSynchronize"))
         # Host clock read AFTER the device window has been synchronised, so
         # wall_ns encloses device_ns.
@@ -292,8 +315,10 @@ pub class CudaNativeProfileTarget:
         created one."""
         if not self.events_ok:
             return
-        rt_cuda_event_destroy(self.start_event)
-        rt_cuda_event_destroy(self.end_event)
+        unsafe(capabilities: [ffi]):
+            rt_cuda_event_destroy(self.start_event)
+        unsafe(capabilities: [ffi]):
+            rt_cuda_event_destroy(self.end_event)
         self.start_event = 0
         self.end_event = 0
         self.events_ok = false
