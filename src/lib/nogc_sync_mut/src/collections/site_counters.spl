@@ -1,0 +1,306 @@
+# Lock-free owner-local per-site numeric counters for adaptive collections (C4).
+#
+# Stores flat SoA numeric counters indexed by site id using a private HashMap.
+# Designed for single-owner / thread-local collection telemetry without locks,
+# floating-point ambiguity, or global mutable state.
+
+use std.nogc_sync_mut.src.collections.hashmap.HashMap
+use std.common.sdn.encode.{sdn_canonical_key_order, sdn_encode_canonical}
+use std.common.sdn.value.SdnValue
+
+fn _permille(numerator: i64, denominator: i64) -> i64:
+    if denominator <= 0 or numerator <= 0:
+        return 0
+    (numerator * 1000) / denominator
+
+# @allow(primitive_api): Per-site numeric counter snapshot carrying integer metrics
+pub struct CollectionSiteCounter:
+    """Immutable snapshot of accumulated numeric telemetry for one collection site."""
+    site_id: text
+    size_samples: i64
+    size_sum: i64
+    size_max: i64
+    lookup_hits: i64
+    lookup_misses: i64
+    materializations: i64
+    hash_probes: i64
+    hash_collisions: i64
+    filter_evaluated: i64
+    filter_accepted: i64
+    loop_trips: i64
+
+    pub static fn empty(site_id: text) -> CollectionSiteCounter:
+        """Return a zeroed counter snapshot for `site_id`."""
+        CollectionSiteCounter(
+            site_id: site_id,
+            size_samples: 0,
+            size_sum: 0,
+            size_max: 0,
+            lookup_hits: 0,
+            lookup_misses: 0,
+            materializations: 0,
+            hash_probes: 0,
+            hash_collisions: 0,
+            filter_evaluated: 0,
+            filter_accepted: 0,
+            loop_trips: 0
+        )
+
+    pub fn lookup_total() -> i64:
+        """Total recorded lookups (`lookup_hits + lookup_misses`)."""
+        self.lookup_hits + self.lookup_misses
+
+    pub fn lookup_hit_rate_permille() -> i64:
+        """Lookup hit rate in permille (0..1000), returning 0 when no lookups occurred."""
+        _permille(self.lookup_hits, self.lookup_hits + self.lookup_misses)
+
+    pub fn filter_selectivity_permille() -> i64:
+        """Filter selectivity in permille (0..1000), returning 0 when no keys were evaluated."""
+        _permille(self.filter_accepted, self.filter_evaluated)
+
+    pub fn hash_collision_rate_permille() -> i64:
+        """Hash collision rate in permille relative to hash probes, returning 0 when unprobed."""
+        _permille(self.hash_collisions, self.hash_probes)
+
+    pub fn average_size() -> i64:
+        """Integer mean observed container size across samples, returning 0 when unsampled."""
+        if self.size_samples <= 0:
+            return 0
+        self.size_sum / self.size_samples
+
+pub class CollectionSiteCounterTable:
+    """Lock-free owner-local per-site numeric counter table backed by flat SoA arrays."""
+    _site_index: HashMap
+    _sites: [text]
+    _size_samples: [i64]
+    _size_sum: [i64]
+    _size_max: [i64]
+    _lookup_hits: [i64]
+    _lookup_misses: [i64]
+    _materializations: [i64]
+    _hash_probes: [i64]
+    _hash_collisions: [i64]
+    _filter_evaluated: [i64]
+    _filter_accepted: [i64]
+    _loop_trips: [i64]
+
+    pub static fn new() -> CollectionSiteCounterTable:
+        """Create an empty owner-local per-site counter table."""
+        CollectionSiteCounterTable(
+            _site_index: HashMap.new(),
+            _sites: [],
+            _size_samples: [],
+            _size_sum: [],
+            _size_max: [],
+            _lookup_hits: [],
+            _lookup_misses: [],
+            _materializations: [],
+            _hash_probes: [],
+            _hash_collisions: [],
+            _filter_evaluated: [],
+            _filter_accepted: [],
+            _loop_trips: []
+        )
+
+    # @allow(primitive_api): Initial site capacity hint for pre-sizing owner-local counter storage
+    pub static fn with_capacity(capacity: i64) -> CollectionSiteCounterTable:
+        """Create an empty counter table pre-sizing the site index for `capacity` sites."""
+        val cap = if capacity > 0: capacity * 2 + 1 else: 0
+        CollectionSiteCounterTable(
+            _site_index: HashMap.with_capacity(cap),
+            _sites: [],
+            _size_samples: [],
+            _size_sum: [],
+            _size_max: [],
+            _lookup_hits: [],
+            _lookup_misses: [],
+            _materializations: [],
+            _hash_probes: [],
+            _hash_collisions: [],
+            _filter_evaluated: [],
+            _filter_accepted: [],
+            _loop_trips: []
+        )
+
+    fn _find_site(site: text) -> i64:
+        if site == "":
+            return -1
+        val raw_idx = self._site_index.get(site) ?? ""
+        if raw_idx == "":
+            return -1
+        val idx = raw_idx.to_i64() ?? -1
+        if idx >= 0 and idx < self._sites.len():
+            return idx
+        -1
+
+    me _ensure_site(site: text) -> i64:
+        val existing = self._find_site(site)
+        if existing >= 0:
+            return existing
+        val idx = self._sites.len()
+        self._sites.push(site)
+        self._size_samples.push(0)
+        self._size_sum.push(0)
+        self._size_max.push(0)
+        self._lookup_hits.push(0)
+        self._lookup_misses.push(0)
+        self._materializations.push(0)
+        self._hash_probes.push(0)
+        self._hash_collisions.push(0)
+        self._filter_evaluated.push(0)
+        self._filter_accepted.push(0)
+        self._loop_trips.push(0)
+        var index = self._site_index
+        index.insert(site, "{idx}")
+        self._site_index = index
+        idx
+
+    fn _counter_at(idx: i64) -> CollectionSiteCounter:
+        CollectionSiteCounter(
+            site_id: self._sites[idx],
+            size_samples: self._size_samples[idx],
+            size_sum: self._size_sum[idx],
+            size_max: self._size_max[idx],
+            lookup_hits: self._lookup_hits[idx],
+            lookup_misses: self._lookup_misses[idx],
+            materializations: self._materializations[idx],
+            hash_probes: self._hash_probes[idx],
+            hash_collisions: self._hash_collisions[idx],
+            filter_evaluated: self._filter_evaluated[idx],
+            filter_accepted: self._filter_accepted[idx],
+            loop_trips: self._loop_trips[idx]
+        )
+
+    # @allow(primitive_api): Records an observed element count sample for a collection site
+    pub me record_size(site: text, size: i64):
+        """Record one observed container size sample for `site` (ignores empty sites or negative sizes)."""
+        if site == "" or size < 0:
+            return
+        val idx = self._ensure_site(site)
+        self._size_samples[idx] = self._size_samples[idx] + 1
+        self._size_sum[idx] = self._size_sum[idx] + size
+        if size > self._size_max[idx]:
+            self._size_max[idx] = size
+
+    # @allow(primitive_api): Records a lookup outcome (hit or miss) for a collection site
+    pub me record_lookup(site: text, hit: bool):
+        """Record a lookup hit or miss for `site`."""
+        if site == "":
+            return
+        val idx = self._ensure_site(site)
+        if hit:
+            self._lookup_hits[idx] = self._lookup_hits[idx] + 1
+        else:
+            self._lookup_misses[idx] = self._lookup_misses[idx] + 1
+
+    pub me record_materialization(site: text):
+        """Record one container materialization event for `site`."""
+        if site == "":
+            return
+        val idx = self._ensure_site(site)
+        self._materializations[idx] = self._materializations[idx] + 1
+
+    # @allow(primitive_api): Records raw hash probe and collision counts for a collection site
+    pub me record_hash_probe(site: text, probes: i64, collisions: i64):
+        """Record hash probes and collisions for `site` (ignores empty sites or negative counts)."""
+        if site == "" or probes < 0 or collisions < 0:
+            return
+        val idx = self._ensure_site(site)
+        self._hash_probes[idx] = self._hash_probes[idx] + probes
+        self._hash_collisions[idx] = self._hash_collisions[idx] + collisions
+
+    # @allow(primitive_api): Records filter evaluated and accepted counts for a collection site
+    pub me record_filter(site: text, evaluated: i64, accepted: i64):
+        """Record filter evaluated and accepted counts for `site` (clamps accepted <= evaluated)."""
+        if site == "" or evaluated < 0 or accepted < 0:
+            return
+        val bounded_accepted = if accepted > evaluated: evaluated else: accepted
+        val idx = self._ensure_site(site)
+        self._filter_evaluated[idx] = self._filter_evaluated[idx] + evaluated
+        self._filter_accepted[idx] = self._filter_accepted[idx] + bounded_accepted
+
+    # @allow(primitive_api): Records loop trip count for a collection site
+    pub me record_loop(site: text, trips: i64):
+        """Record completed loop trip count for `site` (ignores empty sites or negative trips)."""
+        if site == "" or trips < 0:
+            return
+        val idx = self._ensure_site(site)
+        self._loop_trips[idx] = self._loop_trips[idx] + trips
+
+    # @allow(primitive_api): Count of distinct collection sites tracked in this table
+    pub fn site_count() -> i64:
+        """Number of distinct sites currently tracked in this table."""
+        self._sites.len()
+
+    # @allow(primitive_api): Predicate checking whether a collection site has recorded counters
+    pub fn has_site(site: text) -> bool:
+        """Return true if `site` has at least one recorded metric."""
+        self._find_site(site) >= 0
+
+    pub fn sites() -> [text]:
+        """Return all tracked site ids in deterministic bytewise-sorted order."""
+        sdn_canonical_key_order(self._sites)
+
+    pub fn counter(site: text) -> CollectionSiteCounter:
+        """Return the accumulated counter snapshot for `site` (zeroed if unseen)."""
+        val idx = self._find_site(site)
+        if idx < 0:
+            return CollectionSiteCounter.empty(site)
+        self._counter_at(idx)
+
+    pub fn snapshot() -> [CollectionSiteCounter]:
+        """Return snapshots for all tracked sites in deterministic sorted order."""
+        var out: [CollectionSiteCounter] = []
+        for site in self.sites():
+            val idx = self._find_site(site)
+            if idx >= 0:
+                out.push(self._counter_at(idx))
+        out
+
+    # @allow(primitive_api): Integer permille (0..1000) lookup hit rate getter avoiding float ambiguity
+    pub fn lookup_hit_rate_permille(site: text) -> i64:
+        """Return lookup hit rate in permille (0..1000) for `site`, or 0 when unrecorded."""
+        self.counter(site).lookup_hit_rate_permille()
+
+    # @allow(primitive_api): Integer permille (0..1000) filter selectivity getter avoiding float ambiguity
+    pub fn filter_selectivity_permille(site: text) -> i64:
+        """Return filter selectivity in permille (0..1000) for `site`, or 0 when unrecorded."""
+        self.counter(site).filter_selectivity_permille()
+
+    # @allow(primitive_api): Integer permille (0..1000) hash collision rate getter avoiding float ambiguity
+    pub fn hash_collision_rate_permille(site: text) -> i64:
+        """Return hash collision rate in permille for `site`, or 0 when unprobed."""
+        self.counter(site).hash_collision_rate_permille()
+
+    # @allow(primitive_api): Integer mean observed size getter for a collection site
+    pub fn average_size(site: text) -> i64:
+        """Return integer mean observed size for `site`, or 0 when unsampled."""
+        self.counter(site).average_size()
+
+    pub me reset():
+        """Clear all tracked sites and reset every counter back to empty."""
+        self._site_index = HashMap.new()
+        self._sites = []
+        self._size_samples = []
+        self._size_sum = []
+        self._size_max = []
+        self._lookup_hits = []
+        self._lookup_misses = []
+        self._materializations = []
+        self._hash_probes = []
+        self._hash_collisions = []
+        self._filter_evaluated = []
+        self._filter_accepted = []
+        self._loop_trips = []
+
+    pub fn to_sdn() -> text:
+        """Serialize all tracked counters as a deterministic sorted SDN named table."""
+        var lines: [text] = [
+            "collection_site_counters |site, size_samples, size_sum, size_max, lookup_hits, lookup_misses, materializations, hash_probes, hash_collisions, filter_evaluated, filter_accepted, loop_trips|"
+        ]
+        for c in self.snapshot():
+            val encoded_site = sdn_encode_canonical(SdnValue.String(c.site_id))
+            lines.push("  {encoded_site}, {c.size_samples}, {c.size_sum}, {c.size_max}, {c.lookup_hits}, {c.lookup_misses}, {c.materializations}, {c.hash_probes}, {c.hash_collisions}, {c.filter_evaluated}, {c.filter_accepted}, {c.loop_trips}")
+        lines.join("\n")
+
+export CollectionSiteCounter, CollectionSiteCounterTable

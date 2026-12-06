@@ -1,0 +1,218 @@
+"""
+## Purpose and audience
+Executable unit contract for `CollectionSiteCounter` and `CollectionSiteCounterTable`
+in `src/lib/nogc_sync_mut/src/collections/site_counters.spl` (B3-04 Adaptive Collections C4).
+Verifies lock-free owner-local per-site numeric counter accumulation, permille ratio
+calculations, deterministic sorted SDN export, and table reset behavior.
+## Operator workflow
+Run:
+  SIMPLE_LIB=src bin/simple test test/01_unit/lib/collections/collection_site_counters_spec.spl --mode=interpreter
+## Compatibility and limitations
+Tests run single-owner in memory without global state or filesystem I/O. SDN export
+round-trip is verified via `std.common.sdn.parser.parse`.
+## Verification guidance and troubleshooting
+A failure in multi-site isolation indicates slot-index aliasing in `_site_index`.
+A failure in `to_sdn()` ordering indicates non-deterministic site iteration instead
+of canonical bytewise key ordering.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.sdn.parser.{parse}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.src.collections.site_counters.{
+    CollectionSiteCounter,
+    CollectionSiteCounterTable
+}
+
+describe "CollectionSiteCounterTable owner-local per-site counters":
+    it "isolates multiple sites and accumulates every metric deterministically":
+        step("Create a counter table and record operations interleaved across two sites")
+        var table = CollectionSiteCounterTable.with_capacity(4)
+        val site_a = "ast://compiler/50.mir/mir_lowering_types.spl/label/extern_fn_symbols"
+        val site_b = "ast://compiler/80.driver/driver_types.spl/label/native_parsed_classifications"
+
+        table.record_size(site_a, 4)
+        table.record_size(site_b, 12)
+        table.record_size(site_a, 10)
+        table.record_lookup(site_a, true)
+        table.record_lookup(site_a, false)
+        table.record_lookup(site_a, true)
+        table.record_lookup(site_b, false)
+        table.record_materialization(site_a)
+        table.record_materialization(site_a)
+        table.record_materialization(site_b)
+        table.record_hash_probe(site_a, 8, 2)
+        table.record_hash_probe(site_a, 2, 1)
+        table.record_hash_probe(site_b, 5, 0)
+        table.record_filter(site_a, 10, 3)
+        table.record_filter(site_a, 10, 7)
+        table.record_filter(site_b, 4, 4)
+        table.record_loop(site_a, 15)
+        table.record_loop(site_a, 5)
+        table.record_loop(site_b, 3)
+
+        step("Verify site count, membership, and exact accumulated counters per site")
+        expect(table.site_count()).to_equal(2)
+        expect(table.has_site(site_a)).to_be(true)
+        expect(table.has_site(site_b)).to_be(true)
+        expect(table.has_site("ast://missing")).to_be(false)
+
+        val a = table.counter(site_a)
+        expect(a.site_id).to_equal(site_a)
+        expect(a.size_samples).to_equal(2)
+        expect(a.size_sum).to_equal(14)
+        expect(a.size_max).to_equal(10)
+        expect(a.lookup_hits).to_equal(2)
+        expect(a.lookup_misses).to_equal(1)
+        expect(a.lookup_total()).to_equal(3)
+        expect(a.materializations).to_equal(2)
+        expect(a.hash_probes).to_equal(10)
+        expect(a.hash_collisions).to_equal(3)
+        expect(a.filter_evaluated).to_equal(20)
+        expect(a.filter_accepted).to_equal(10)
+        expect(a.loop_trips).to_equal(20)
+
+        val b = table.counter(site_b)
+        expect(b.site_id).to_equal(site_b)
+        expect(b.size_samples).to_equal(1)
+        expect(b.size_sum).to_equal(12)
+        expect(b.size_max).to_equal(12)
+        expect(b.lookup_hits).to_equal(0)
+        expect(b.lookup_misses).to_equal(1)
+        expect(b.lookup_total()).to_equal(1)
+        expect(b.materializations).to_equal(1)
+        expect(b.hash_probes).to_equal(5)
+        expect(b.hash_collisions).to_equal(0)
+        expect(b.filter_evaluated).to_equal(4)
+        expect(b.filter_accepted).to_equal(4)
+        expect(b.loop_trips).to_equal(3)
+
+    it "tracks max-size watermark, permille ratios, and zero-denominator safety":
+        step("Record non-monotonic size samples and partial lookup/filter/hash ratios")
+        var table = CollectionSiteCounterTable.new()
+        table.record_size("site_watermark", 5)
+        table.record_size("site_watermark", 42)
+        table.record_size("site_watermark", 13)
+        table.record_size("site_watermark", 0)
+
+        expect(table.counter("site_watermark").size_samples).to_equal(4)
+        expect(table.counter("site_watermark").size_sum).to_equal(60)
+        expect(table.counter("site_watermark").size_max).to_equal(42)
+        expect(table.average_size("site_watermark")).to_equal(15)
+
+        table.record_lookup("site_rates", true)
+        table.record_lookup("site_rates", true)
+        table.record_lookup("site_rates", true)
+        table.record_lookup("site_rates", false)
+        table.record_filter("site_rates", 8, 3)
+        table.record_hash_probe("site_rates", 25, 4)
+
+        expect(table.lookup_hit_rate_permille("site_rates")).to_equal(750)
+        expect(table.filter_selectivity_permille("site_rates")).to_equal(375)
+        expect(table.hash_collision_rate_permille("site_rates")).to_equal(160)
+
+        step("Verify zero-denominator safety on unseen sites and zero-count sites")
+        expect(table.lookup_hit_rate_permille("unseen")).to_equal(0)
+        expect(table.filter_selectivity_permille("unseen")).to_equal(0)
+        expect(table.hash_collision_rate_permille("unseen")).to_equal(0)
+        expect(table.average_size("unseen")).to_equal(0)
+
+        table.record_materialization("only_mat")
+        expect(table.lookup_hit_rate_permille("only_mat")).to_equal(0)
+        expect(table.filter_selectivity_permille("only_mat")).to_equal(0)
+        expect(table.hash_collision_rate_permille("only_mat")).to_equal(0)
+        expect(table.average_size("only_mat")).to_equal(0)
+
+        step("Verify invalid empty site or negative numeric inputs do not corrupt counters")
+        table.record_size("", 99)
+        table.record_size("site_watermark", -5)
+        table.record_hash_probe("site_rates", -1, 10)
+        table.record_filter("site_rates", -2, 1)
+        table.record_loop("site_rates", -3)
+        expect(table.has_site("")).to_be(false)
+        expect(table.counter("site_watermark").size_max).to_equal(42)
+        expect(table.counter("site_rates").hash_probes).to_equal(25)
+        expect(table.counter("site_rates").filter_evaluated).to_equal(8)
+        expect(table.counter("site_rates").loop_trips).to_equal(0)
+
+    it "exports deterministic bytewise-sorted SDN snapshots independent of insertion order":
+        step("Populate two tables with identical events in opposite insertion orders")
+        var t1 = CollectionSiteCounterTable.new()
+        var t2 = CollectionSiteCounterTable.new()
+
+        t1.record_size("ast://z_site", 10)
+        t1.record_lookup("ast://z_site", true)
+        t1.record_size("ast://a_site", 3)
+        t1.record_filter("ast://a_site", 10, 4)
+        t1.record_loop("ast://m_site", 9)
+
+        t2.record_loop("ast://m_site", 9)
+        t2.record_size("ast://a_site", 3)
+        t2.record_filter("ast://a_site", 10, 4)
+        t2.record_size("ast://z_site", 10)
+        t2.record_lookup("ast://z_site", true)
+
+        expect(t1.sites()).to_equal(["ast://a_site", "ast://m_site", "ast://z_site"])
+        expect(t2.sites()).to_equal(["ast://a_site", "ast://m_site", "ast://z_site"])
+
+        val sdn1 = t1.to_sdn()
+        val sdn2 = t2.to_sdn()
+        expect(sdn1).to_equal(sdn2)
+
+        val expected_sdn = [
+            "collection_site_counters |site, size_samples, size_sum, size_max, lookup_hits, lookup_misses, materializations, hash_probes, hash_collisions, filter_evaluated, filter_accepted, loop_trips|",
+            "  \"ast://a_site\", 1, 3, 3, 0, 0, 0, 0, 0, 10, 4, 0",
+            "  \"ast://m_site\", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9",
+            "  \"ast://z_site\", 1, 10, 10, 1, 0, 0, 0, 0, 0, 0, 0"
+        ].join("\n")
+        expect(sdn1).to_equal(expected_sdn)
+
+        step("Verify exported SDN parses cleanly back into a named table with 3 sorted rows")
+        val parsed = parse(sdn1)
+        expect(parsed.is_ok()).to_be(true)
+        match parsed.unwrap():
+            case SdnValue.Dict(root):
+                match root["collection_site_counters"]:
+                    case SdnValue.Table(headers, rows):
+                        expect(headers.len()).to_equal(12)
+                        expect(rows.len()).to_equal(3)
+                        expect(rows[0][0]).to_equal(SdnValue.String("ast://a_site"))
+                        expect(rows[0][9]).to_equal(SdnValue.Int(10))
+                        expect(rows[0][10]).to_equal(SdnValue.Int(4))
+                        expect(rows[1][0]).to_equal(SdnValue.String("ast://m_site"))
+                        expect(rows[1][11]).to_equal(SdnValue.Int(9))
+                        expect(rows[2][0]).to_equal(SdnValue.String("ast://z_site"))
+                        expect(rows[2][4]).to_equal(SdnValue.Int(1))
+                    case _:
+                        expect(false).to_be(true)
+            case _:
+                expect(false).to_be(true)
+
+    it "resets all sites and counters cleanly and supports fresh recording afterward":
+        step("Record counters, call reset(), and verify complete emptiness")
+        var table = CollectionSiteCounterTable.new()
+        table.record_size("site_one", 7)
+        table.record_lookup("site_one", true)
+        table.record_materialization("site_two")
+        expect(table.site_count()).to_equal(2)
+
+        table.reset()
+
+        expect(table.site_count()).to_equal(0)
+        expect(table.sites()).to_equal([])
+        expect(table.snapshot().len()).to_equal(0)
+        expect(table.has_site("site_one")).to_be(false)
+        expect(table.has_site("site_two")).to_be(false)
+        expect(table.counter("site_one").size_samples).to_equal(0)
+        expect(table.counter("site_one").lookup_hits).to_equal(0)
+        expect(table.to_sdn()).to_equal(
+            "collection_site_counters |site, size_samples, size_sum, size_max, lookup_hits, lookup_misses, materializations, hash_probes, hash_collisions, filter_evaluated, filter_accepted, loop_trips|"
+        )
+
+        step("Record fresh events after reset() and verify clean re-initialization")
+        table.record_size("site_one", 2)
+        expect(table.site_count()).to_equal(1)
+        expect(table.counter("site_one").size_samples).to_equal(1)
+        expect(table.counter("site_one").size_sum).to_equal(2)
+        expect(table.counter("site_one").size_max).to_equal(2)
+        expect(table.counter("site_one").lookup_hits).to_equal(0)
