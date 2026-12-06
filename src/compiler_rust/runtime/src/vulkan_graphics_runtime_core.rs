@@ -196,6 +196,7 @@ pub(super) struct VulkanState {
     pub framebuffer_attachments: HashMap<i64, Vec<Arc<VulkanImage>>>,
     pub swapchains: HashMap<i64, Arc<VulkanSwapchain>>,
     pub swapchain_windows: HashMap<i64, u64>,
+    pub engine2d_presenters: HashMap<i64, i64>,
     pub descriptor_pools: HashMap<i64, Arc<DescriptorPool>>,
     pub descriptor_set_layouts: HashMap<i64, Arc<DescriptorSetLayout>>,
     pub descriptor_sets: HashMap<i64, Arc<DescriptorSet>>,
@@ -242,6 +243,7 @@ impl VulkanState {
             framebuffer_attachments: HashMap::new(),
             swapchains: HashMap::new(),
             swapchain_windows: HashMap::new(),
+            engine2d_presenters: HashMap::new(),
             descriptor_pools: HashMap::new(),
             descriptor_set_layouts: HashMap::new(),
             descriptor_sets: HashMap::new(),
@@ -311,6 +313,7 @@ impl VulkanState {
             || !self.framebuffers.is_empty()
             || !self.swapchains.is_empty()
             || !self.swapchain_windows.is_empty()
+            || !self.engine2d_presenters.is_empty()
             || !self.descriptor_pools.is_empty()
             || !self.descriptor_set_layouts.is_empty()
             || !self.descriptor_sets.is_empty()
@@ -500,6 +503,11 @@ pub extern "C" fn rt_vulkan_init() -> i64 {
 
 // ──────────────────────────────────────────────────────────────────────────────
 
+#[cfg(any(feature = "vulkan", test))]
+fn presenter_registry_blocks_shutdown(presenter_count: usize) -> bool {
+    presenter_count > 0
+}
+
 #[no_mangle]
 #[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_shutdown() -> i64 {
@@ -510,6 +518,12 @@ pub extern "C" fn rt_vulkan_shutdown() -> i64 {
     }
     if state.async_compute_session_active {
         state.set_error("shutdown: async compute session is still active".to_string());
+        return 0;
+    }
+    if presenter_registry_blocks_shutdown(state.engine2d_presenters.len()) {
+        state.set_error(
+            "shutdown: external Vulkan presenters must be destroyed before the shared device".to_string(),
+        );
         return 0;
     }
     if let Some(device) = state.device.clone() {
@@ -544,6 +558,7 @@ pub extern "C" fn rt_vulkan_shutdown() -> i64 {
     }
     state.swapchain_windows.clear();
     state.swapchains.clear();
+    state.engine2d_presenters.clear();
     state.surfaces.clear();
     state.images.clear();
     state.samplers.clear();
@@ -736,6 +751,18 @@ pub extern "C" fn rt_vulkan_get_last_error() -> *const c_char {
 // ============================================================================
 // Tests: the feature-disabled stubs must fail LOUD, never silently return 0
 // ============================================================================
+
+#[cfg(test)]
+mod presenter_registry_shutdown_tests {
+    use super::presenter_registry_blocks_shutdown;
+
+    #[test]
+    fn presenter_registry_blocks_shutdown_only_when_non_empty() {
+        assert!(!presenter_registry_blocks_shutdown(0));
+        assert!(presenter_registry_blocks_shutdown(1));
+        assert!(presenter_registry_blocks_shutdown(3));
+    }
+}
 
 #[cfg(all(test, feature = "vulkan"))]
 mod selected_device_generation_tests {

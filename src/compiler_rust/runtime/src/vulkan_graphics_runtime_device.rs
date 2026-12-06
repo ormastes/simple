@@ -57,11 +57,25 @@ pub extern "C" fn rt_vulkan_select_device(id: i64) -> i64 {
         state.set_error("select_device: async compute session is still active".to_string());
         return 0;
     }
+    if id < 0 {
+        let dev_count = state.physical_devices.len();
+        state.set_error(format!("Device index {id} out of range (count={dev_count})"));
+        return 0;
+    }
     let idx = id as usize;
     let dev_count = state.physical_devices.len();
     if idx >= dev_count {
         state.set_error(format!("Device index {id} out of range (count={dev_count})"));
         return 0;
+    }
+    if state.device_generation_quarantined {
+        state.set_error("Cannot select a Vulkan device while device resources are live".to_string());
+        return 0;
+    }
+    if let Some(device) = state.device.as_ref() {
+        if device.physical_device().handle == state.physical_devices[idx].handle {
+            return 1;
+        }
     }
     if state.has_device_resources() {
         state.set_error("Cannot select a Vulkan device while device resources are live".to_string());
@@ -136,6 +150,30 @@ pub extern "C" fn rt_vulkan_get_device() -> i64 {
 #[cfg(not(feature = "vulkan"))]
 pub extern "C" fn rt_vulkan_get_device() -> i64 {
     0
+}
+
+#[no_mangle]
+#[cfg(feature = "vulkan")]
+pub extern "C" fn rt_vulkan_selected_device_index() -> i64 {
+    let state = STATE.lock();
+    if state.device_generation_quarantined {
+        return -1;
+    }
+    let Some(device) = state.device.as_ref() else {
+        return -1;
+    };
+    let selected_handle = device.physical_device().handle;
+    state
+        .physical_devices
+        .iter()
+        .position(|pd| pd.handle == selected_handle)
+        .map_or(-1, |idx| idx as i64)
+}
+
+#[no_mangle]
+#[cfg(not(feature = "vulkan"))]
+pub extern "C" fn rt_vulkan_selected_device_index() -> i64 {
+    -1
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
