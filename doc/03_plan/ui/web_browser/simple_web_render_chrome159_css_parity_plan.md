@@ -21,10 +21,10 @@
 | 4x Chrome 159 catalog (`cpu_simd`, 8 pages) | `0.00` worst row (all 8 pages) |
 | Vulkan 2D parity (NVIDIA GB10) | Byte-identical to `cpu_simd` on the 8 catalog pages (1x and 4x) and the 8 `canvas_chrome` probe pages |
 | RenderDoc verification | Verified on lavapipe |
-| Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 78/87 spec files PASS, 9 FAIL |
+| Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 81/87 spec files PASS, 6 FAIL (OT/shaper cluster only) |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 fixture scenes pass hash compare (`corpus-case02` blocked: 4 of 914 edge px over 16-channel bound) |
 
-## Landed (2026-12-06 Wave 1 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Wave 1 & Wave 2 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -38,6 +38,10 @@
 | `#14655` | Align 3 drifted Vulkan Engine2D contract specs (`image_source_pool`, `trace_hot_path`, `image_upload_scratch`) and drop `@tag:in-development` |
 | `#14660` | Carry authored `td`/`tr`/`table` height fractions at `k > 1` (`table_authored_height_fraction_4x_chrome159_spec` 2/2 PASS; preserves `relative_layout_result` and `box_device_extra_h_record`) |
 | `#14661` | Carry edge and cross-node `(space, glyph)` kerning in spaced runs (`spaced_run_space_kerning_chrome159_spec` 2/2 PASS at 1x and 4x) |
+| `#14662` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 1) |
+| `#14665` | Include `white_space_pre`, `white_space_newline`, and `white_space_spaces_kept` in `Style.inherited_digest` (`inline_whitespace_between_elements_chrome159_spec` 6/6 PASS) |
+| `#14666` | Batch `bench_2d_vulkan.spl` clear + 100 rects into 1 command buffer per frame (`compute_submits_per_frame=1`, live Vulkan `2038 us/frame`; `vulkan_2d_benchmark_batch_contract_spec` 1/1 PASS) |
+| `#14667` | Align 3 single-failure Skia specs (`upstream_ganesh_vulkan_provider_spec` 15/15, `pixel_font_stepped_alignment_spec` 5/5, `skia_simple2d_font_specimen_parity_spec` 4/4) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -60,31 +64,26 @@
 
 </details>
 
-## Wave 2 Backlog (Next Lanes)
+## Wave 3 Backlog (Next Lanes)
 
-### 1. Skia Unit Failures & Upstream Ganesh Oracle
-- **9 failing specs in `test/01_unit/lib/skia/`:**
-  - `ot_layout_apply_spec.spl` (12/22)
+### 1. Skia 6-Spec OT/Shaper Cluster & Upstream Ganesh Oracle
+- **6 remaining failing specs in `test/01_unit/lib/skia/`:**
+  - `ot_layout_apply_spec.spl` (12/22): `MultipleSubst`/`LigatureSubst` return `18446744073709551615` (`u64::MAX`) instead of `15`/`3`, plus `ContextSubst`/`ChainContextSubst`/cycle/rollback failures
   - `ot_layout_gpos_spec.spl` (24/28)
-  - `ot_parser_layout_selector_spec.spl` (26/28)
+  - `ot_parser_layout_selector_spec.spl` (26/28): 2 segment-map checks fail (`expected false to equal true`)
   - `ot_parser_spec.spl` (48/53)
-  - `pixel_font_stepped_alignment_spec.spl` (4/5)
-  - `selected_arabic_spec.spl` (0/1)
+  - `selected_arabic_spec.spl` (0/1): negative guards (`wrong_arabic_language`, `wrong_urdu_language`, `marked`, `wrong_axis`, `wrong_lookup`) return `true` instead of `false` for `substitution_complete`/`positioning_complete`/`valid`
   - `shaper_spec.spl` (59/65)
-  - `skia_simple2d_font_specimen_parity_spec.spl` (3/4)
-  - `upstream_ganesh_vulkan_provider_spec.spl` (14/15)
 - **Upstream Ganesh Vulkan provider (`tools/upstream-skia-ganesh-vulkan/provider.cpp`):**
   - Currently `render()` draws only solid rects with rect clip + affine; extend for text, rounded rects, shadows, and images so `check-skia-web-reference-compare.shs` can run catalog pages against Chrome 1x/4x and rebuild qualification binary.
   - Resolve `corpus-case02` (4 of 914 edge px over 16-channel bound: align coverage vs tolerance decision).
 
 ### 2. Vulkan Engine2D Contract & Performance Gaps
-- `vulkan_2d_benchmark_batch_contract_spec.spl`: `test/05_perf/graphics_2d/bench_2d_vulkan.spl` still uses unbatched `dispatch_compute`.
 - `vulkan_engine2d_readback_mode_contract_spec.spl`: `text.count` unimplemented in interpreter + `runtime_compute.rs` `dst_stage` (`TRANSFER` vs `HOST` in `gpu.rs`) + `device.rs` `queue_wait_idle` ordering + `command.rs` `.clone()`.
-- Triage remaining orphaned/drifted specs under `test/01_unit/check/` (e.g., `swapchain_bridge` presenter, `sffi_provider`, `engine2d_vulkan_2d_perf`).
+- Triage remaining `@tag:in-development` specs under `test/01_unit/check/` (e.g., `vulkan_engine2d_swapchain_bridge_contract_spec.spl`, `vulkan_async_session_lifecycle_contract_spec.spl`, `vulkan_damage_transfer_contract_spec.spl`, `vulkan_direct_compute_ownership_contract_spec.spl`, `vulkan_draw_ir_no_readback_present_contract_spec.spl`, `vulkan_presenter_device_adoption_contract_spec.spl`, `vulkan_sffi_completion_recovery_contract_spec.spl`, `vulkan_transfer_completion_ownership_contract_spec.spl`, `vulkan_window_device_creation_contract_spec.spl`, `web_draw_ir_vulkan_damage_present_contract_spec.spl`).
 
 ### 3. Web Rendering Parity Residuals
-- **Pre-existing failing specs on base:**
-  - `test/01_unit/browser_engine/inline_whitespace_between_elements_chrome159_spec.spl` AC-5/AC-6 (4/6 passed; `267` vs `243`, `451` vs `403`, reproduced on clean `fa08a6360c9`).
+- **Pre-existing failing spec on base:**
   - `test/01_unit/browser_engine/inline_element_ua_display_table_spec.spl` AC-2 (7/8 passed, reproduced on clean `fa08a6360c9`).
 - **Spaced runs & inline edges:**
   - `<span>` interior edge spaces in spaced runs (`foo<span> Yeta</span>` and `<span>Yeta </span>bar` drop edge space in `_lay_intrinsic_text_width_inner` and `layout_engine.spl` `inline_x > inline_start_x` guard).
