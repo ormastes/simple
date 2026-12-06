@@ -2,7 +2,9 @@ export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_l
 use std.gc_async_mut.gpu.browser_engine.layout_insets.{ancestor_bottom_inset}
 use std.gc_async_mut.gpu.browser_engine.layout_table.{
     simple_web_collect_table_rows, simple_web_fixed_table_cell_span,
-    simple_web_fixed_table_column_count, table_distribute_auto_columns
+    simple_web_fixed_table_cell_rowspan, simple_web_table_group_remaining_rows,
+    simple_web_table_has_rowspan, simple_web_fixed_table_column_count,
+    table_distribute_auto_columns, SimpleWebTableRows
 }
 use std.gc_async_mut.gpu.browser_engine.containment.{contain_value_contains_layout, contain_value_contains_paint}
 use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{collapse_margins_signed}
@@ -3530,6 +3532,640 @@ fn _adjust_positioned_container_abs_bottom_children(
                 ch = child_index.next_sibling[ch]
     PositionOffsetResult(bx: bx, by: by)
 
+class _RowspanAutoCols:
+    offsets: [i32]
+    edge_fracs: [i32]
+
+class _RowspanRowsResult:
+    table_y: i32
+    table_resid: i32
+    last_table_group: i32
+
+fn _rowspan_cell_sole_text_run(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, cell: i32
+) -> i32:
+    val only = child_index.first_child[cell]
+    if only < 0 or child_index.next_sibling[only] >= 0:
+        return -1
+    if nodes[only].tag == "#text":
+        return only
+    val bst = styles[only]
+    if bst.display != "block" or bst.width_px != 0 or bst.width_zero or bst.min_width_px != 0 or bst.max_width_px != 0 or bst.float_mode != 0 or bst.position_absolute or bst.position_fixed:
+        return -1
+    if bst.margin_l != 0 or bst.margin_r != 0 or bst.margin_l_milli != 0 or bst.margin_r_milli != 0 or bst.margin_l_pct or bst.margin_r_pct or bst.margin_l_auto or bst.margin_r_auto:
+        return -1
+    if bst.pad_l != 0 or bst.pad_r != 0 or bst.pad_l_milli != 0 or bst.pad_r_milli != 0 or bst.border_l != 0 or bst.border_r != 0:
+        return -1
+    val inner = child_index.first_child[only]
+    if inner < 0 or child_index.next_sibling[inner] >= 0 or nodes[inner].tag != "#text":
+        return -1
+    inner
+
+fn _rowspan_column_edge_frac_milli(
+    max_milli: [i32], col_exact: [bool], target: i32, offsets: [i32]
+) -> [i32]:
+    val column_count = max_milli.len().to_i32()
+    val k = layout_device_scale()
+    val grid: i64 = 64 * (if k > 1: k as i64 else: 1)
+    var max64: [i64] = []
+    var sum64: i64 = 0
+    var column = 0
+    while column < column_count:
+        if not col_exact[column]:
+            return []
+        val unit = ((max_milli[column] as i64) * grid + 500) / 1000
+        max64.push(unit)
+        sum64 = sum64 + unit
+        column = column + 1
+    val total64 = (target as i64) * grid
+    if sum64 <= 0 or (target != 0 and total64 < sum64):
+        return []
+    var fracs: [i32] = []
+    var edge64: i64 = 0
+    column = 0
+    while column < column_count:
+        fracs.push(((edge64 * 1000) / grid - (offsets[column] as i64) * 1000) as i32)
+        edge64 = edge64 + (if target == 0: max64[column] else: total64 * max64[column] / sum64)
+        column = column + 1
+    fracs
+
+fn _rowspan_auto_table_column_offsets(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    table: i32, rows: SimpleWebTableRows, inner_width: i32,
+    spacing_x: i32, fill_available: bool
+) -> _RowspanAutoCols:
+    val column_count = simple_web_fixed_table_column_count(
+        nodes, child_index, rows
+    )
+    var widths: [i32] = [0; column_count]
+    var col_min: [i32] = [0; column_count]
+    var col_frac: [i32] = [0; column_count]
+    var col_exact: [bool] = [false; column_count]
+    val num_rows = rows.rows.len().to_i32()
+    var active_rows: [i32] = [0; column_count]
+    var r = 0
+    while r < num_rows:
+        if r > 0 and rows.groups[r] != rows.groups[r - 1]:
+            var z = 0
+            while z < column_count:
+                active_rows[z] = 0
+                z = z + 1
+        elif r > 0:
+            var d = 0
+            while d < column_count:
+                if active_rows[d] > 0:
+                    active_rows[d] = active_rows[d] - 1
+                d = d + 1
+        val rem = simple_web_table_group_remaining_rows(rows, r)
+        var column = 0
+        var cell = child_index.first_child[rows.rows[r]]
+        while cell >= 0:
+            if styles[cell].display == "table-cell":
+                while column < column_count and active_rows[column] > 0:
+                    column = column + 1
+                val span = simple_web_fixed_table_cell_span(nodes[cell], column_count)
+                val next_col = if column + span < column_count: column + span else: column_count
+                val rspan = simple_web_fixed_table_cell_rowspan(nodes[cell], rem)
+                if rspan > 1 and column < column_count:
+                    var rk = column
+                    while rk < next_col:
+                        if rspan > active_rows[rk]:
+                            active_rows[rk] = rspan
+                        rk = rk + 1
+                val cell_style = styles[cell]
+                if span == 1 and column < column_count:
+                    var cell_width = if cell_style.width_px > 0:
+                        css_outer_width(nodes[cell], cell_style, cell_style.width_px)
+                    else:
+                        table_cell_max_content_width(nodes, styles, child_index, cell)
+                    if styles[table].border_collapse == "collapse" and cell_width > 1:
+                        cell_width = cell_width - ((cell_style.border_l + cell_style.border_r) / 2)
+                    if cell_style.max_width_px > 0:
+                        val max_width = css_outer_width(nodes[cell], cell_style, cell_style.max_width_px)
+                        if cell_width > max_width:
+                            cell_width = max_width
+                    if cell_style.min_width_px > 0:
+                        val min_width = css_outer_width(nodes[cell], cell_style, cell_style.min_width_px)
+                        if cell_width < min_width:
+                            cell_width = min_width
+                    var cell_frac = 0
+                    var cell_exact = false
+                    if cell_style.width_px <= 0 and cell_style.min_width_px <= 0 and cell_style.max_width_px <= 0:
+                        val sole = _rowspan_cell_sole_text_run(nodes, styles, child_index, cell)
+                        if sole >= 0 and nodes[sole].text_trimmed.len() > 0 and styles[sole].resolved_font_width > 0 and styles[sole].resolved_font_width_milli >= 0:
+                            cell_exact = true
+                            val frac = styles[sole].resolved_font_width_milli - (styles[sole].resolved_font_width as i64) * 1000
+                            cell_frac = if frac > 500 or frac < -500: 0 else: frac as i32
+                    if cell_width > widths[column]:
+                        widths[column] = cell_width
+                        col_frac[column] = cell_frac
+                        col_exact[column] = cell_exact
+                    elif cell_width == widths[column]:
+                        if cell_frac > col_frac[column]:
+                            col_frac[column] = cell_frac
+                        if not cell_exact:
+                            col_exact[column] = false
+                    var cell_min = if cell_style.width_px > 0:
+                        cell_width
+                    else:
+                        table_cell_min_content_width(nodes, styles, child_index, cell)
+                    if cell_style.min_width_px > 0:
+                        val floor_width = css_outer_width(nodes[cell], cell_style, cell_style.min_width_px)
+                        if cell_min < floor_width:
+                            cell_min = floor_width
+                    if cell_min > cell_width:
+                        cell_min = cell_width
+                    if cell_min > col_min[column]:
+                        col_min[column] = cell_min
+                column = next_col
+            cell = child_index.next_sibling[cell]
+        r = r + 1
+    active_rows = [0; column_count]
+    r = 0
+    while r < num_rows:
+        if r > 0 and rows.groups[r] != rows.groups[r - 1]:
+            var z = 0
+            while z < column_count:
+                active_rows[z] = 0
+                z = z + 1
+        elif r > 0:
+            var d = 0
+            while d < column_count:
+                if active_rows[d] > 0:
+                    active_rows[d] = active_rows[d] - 1
+                d = d + 1
+        val rem = simple_web_table_group_remaining_rows(rows, r)
+        var span_column = 0
+        var span_cell = child_index.first_child[rows.rows[r]]
+        while span_cell >= 0:
+            if styles[span_cell].display == "table-cell":
+                while span_column < column_count and active_rows[span_column] > 0:
+                    span_column = span_column + 1
+                val span = simple_web_fixed_table_cell_span(nodes[span_cell], column_count)
+                val next_column = if span_column + span < column_count: span_column + span else: column_count
+                val rspan = simple_web_fixed_table_cell_rowspan(nodes[span_cell], rem)
+                if rspan > 1 and span_column < column_count:
+                    var rk = span_column
+                    while rk < next_column:
+                        if rspan > active_rows[rk]:
+                            active_rows[rk] = rspan
+                        rk = rk + 1
+                if span > 1 and span_column < column_count:
+                    val span_style = styles[span_cell]
+                    var required_width = if span_style.width_px > 0:
+                        css_outer_width(nodes[span_cell], span_style, span_style.width_px)
+                    else:
+                        table_cell_max_content_width(nodes, styles, child_index, span_cell)
+                    if styles[table].border_collapse == "collapse" and required_width > 1:
+                        required_width = required_width - ((span_style.border_l + span_style.border_r) / 2)
+                    if span_style.min_width_px > 0:
+                        val span_min_width = css_outer_width(nodes[span_cell], span_style, span_style.min_width_px)
+                        if required_width < span_min_width:
+                            required_width = span_min_width
+                    var current_width = spacing_x * (next_column - span_column - 1)
+                    var width_column = span_column
+                    while width_column < next_column:
+                        current_width = current_width + widths[width_column]
+                        width_column = width_column + 1
+                    if required_width > current_width:
+                        val deficit = required_width - current_width
+                        val span_count = next_column - span_column
+                        val grow_each = deficit / span_count
+                        val grow_remainder = deficit - grow_each * span_count
+                        var grow_column = span_column
+                        while grow_column < next_column:
+                            val grow_share = grow_each + (if grow_column - span_column < grow_remainder: 1 else: 0)
+                            widths[grow_column] = widths[grow_column] + grow_share
+                            col_min[grow_column] = col_min[grow_column] + grow_share
+                            col_exact[grow_column] = false
+                            grow_column = grow_column + 1
+                span_column = next_column
+            span_cell = child_index.next_sibling[span_cell]
+        r = r + 1
+    var sum_max = 0
+    var c_i = 0
+    while c_i < column_count:
+        if widths[c_i] <= 0:
+            return _RowspanAutoCols(offsets: [], edge_fracs: [])
+        if col_min[c_i] > widths[c_i]:
+            col_min[c_i] = widths[c_i]
+        sum_max = sum_max + widths[c_i]
+        c_i = c_i + 1
+    var available = inner_width - spacing_x * (column_count + 1)
+    if available < column_count:
+        available = column_count
+    var capmin = 0
+    var cap_child = child_index.first_child[table]
+    while cap_child >= 0:
+        if styles[cap_child].display == "table-caption":
+            val cap_w = table_cell_min_content_width(nodes, styles, child_index, cap_child) - spacing_x * (column_count + 1)
+            if cap_w > capmin:
+                capmin = cap_w
+        cap_child = child_index.next_sibling[cap_child]
+    val target = if fill_available:
+        available
+    elif sum_max <= available:
+        if capmin > sum_max:
+            if capmin < available: capmin else: available
+        else:
+            0
+    else:
+        available
+    var max_milli: [i32] = []
+    var min_milli: [i32] = []
+    var milli_column = 0
+    while milli_column < column_count:
+        val hi_milli = widths[milli_column] * 1000 + col_frac[milli_column]
+        val lo_milli = col_min[milli_column] * 1000
+        max_milli.push(hi_milli)
+        min_milli.push(if lo_milli < hi_milli: lo_milli else: hi_milli)
+        milli_column = milli_column + 1
+    val used = table_distribute_auto_columns(min_milli, max_milli, target * 1000)
+    if used.len() != column_count:
+        return _RowspanAutoCols(offsets: [], edge_fracs: [])
+    var offsets: [i32] = [0; column_count + 1]
+    var offset_column = 0
+    var edge_milli = 0
+    while offset_column < column_count:
+        edge_milli = edge_milli + used[offset_column]
+        offsets[offset_column + 1] = (edge_milli + 500) / 1000
+        offset_column = offset_column + 1
+    val fracs = _rowspan_column_edge_frac_milli(max_milli, col_exact, target, offsets)
+    _RowspanAutoCols(offsets: offsets, edge_fracs: fracs)
+
+fn _table_layout_cell_at(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    st: Style, cell: i32, used_columns: i32, next_columns: i32,
+    column_count: i32, ix: i32, row_y: i32, viewport_w: i32, viewport_h: i32,
+    table_grid_width: i32, table_spacing_x: i32, table_collapse: bool,
+    collapse_outer_x: i32, auto_column_offsets: [i32], auto_column_edge_frac: [i32]
+) -> LayoutResult:
+    val cell_x = if (
+        st.table_layout == "auto" and
+        auto_column_offsets.len() > used_columns
+    ):
+        (
+            ix + collapse_outer_x +
+            table_spacing_x * (used_columns + 1) +
+            auto_column_offsets[used_columns]
+        )
+    else:
+        (
+            ix + collapse_outer_x +
+            table_spacing_x * (used_columns + 1) +
+            (table_grid_width * used_columns * 2 + column_count) /
+            (column_count * 2)
+        )
+    val cell_right = if (
+        st.table_layout == "auto" and
+        auto_column_offsets.len() > next_columns
+    ):
+        (
+            ix + collapse_outer_x +
+            table_spacing_x * next_columns +
+            auto_column_offsets[next_columns]
+        )
+    else:
+        (
+            ix + collapse_outer_x +
+            table_spacing_x * next_columns +
+            (table_grid_width * next_columns * 2 + column_count) /
+            (column_count * 2)
+        )
+    val lead_x = if table_collapse: (styles[cell].border_l + 1) / 2 else: 0
+    val lead_y = if table_collapse: (styles[cell].border_t + 1) / 2 else: 0
+    val box_x = cell_x - lead_x
+    val allocated_cell_width = (
+        cell_right - box_x +
+        (if table_collapse: styles[cell].border_r / 2 else: 0)
+    )
+    var cell_layout_style = styles[cell]
+    if st.table_layout == "auto":
+        var cell_layout_width = allocated_cell_width
+        if not styles[cell].border_box:
+            cell_layout_width = (
+                cell_layout_width -
+                styles[cell].pad_l - styles[cell].pad_r -
+                styles[cell].border_l - styles[cell].border_r
+            )
+        cell_layout_style = style_with_width(
+            styles[cell],
+            if cell_layout_width > 0: cell_layout_width else: 1
+        )
+    box_line_start_err_record(
+        nodes.len() as i32, cell,
+        if st.table_layout == "auto" and used_columns < auto_column_edge_frac.len().to_i32(): auto_column_edge_frac[used_columns] else: 0
+    )
+    box_right_edge_err_record(
+        nodes.len() as i32, cell,
+        if st.table_layout == "auto" and next_columns < auto_column_edge_frac.len().to_i32(): auto_column_edge_frac[next_columns] else: 0
+    )
+    layout_with_style(
+        nodes, styles, child_index, cell,
+        box_x, row_y - lead_y, allocated_cell_width,
+        viewport_w, viewport_h, [], [], [], [],
+        [], [],
+        [], cell_layout_style
+    )
+
+fn _table_align_cell_vertical(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    cell: i32, prev_cell_h: i32, target_cell_h: i32, target_cell_milli: i64,
+    viewport_h: i32
+):
+    val cell_va = styles[cell].vertical_align
+    var cell_content_h = prev_cell_h
+    if styles[cell].height_px > 0:
+        var cell_content_bottom = 0
+        var cell_probe = child_index.first_child[cell]
+        # cpu-lane-loop-ok: the direct children of one table cell
+        while cell_probe >= 0:
+            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + _block_collapsed_margin_b(nodes, styles, child_index, cell_probe, viewport_h)
+            if lay_bh_at(cell_probe) > 0 and probe_bottom > cell_content_bottom:
+                cell_content_bottom = probe_bottom
+            cell_probe = child_index.next_sibling[cell_probe]
+        val cell_natural_h = cell_content_bottom - lay_by_at(cell) + styles[cell].pad_b + styles[cell].border_b
+        if cell_content_bottom > 0 and cell_natural_h > 0 and cell_natural_h < prev_cell_h:
+            cell_content_h = cell_natural_h
+    val has_slack = target_cell_h > cell_content_h or (layout_device_scale() > 1 and target_cell_milli > (cell_content_h as i64) * 1000)
+    if has_slack and (cell_va == "middle" or cell_va == "bottom"):
+        val cell_own_h = cell_content_h != prev_cell_h
+        val cell_exact_rec = if layout_device_scale() > 1: cell_content_exact_at(cell) else: 0
+        val cell_exact = if cell_own_h or (cell_exact_rec > prev_cell_h * 1000 - 1000 and cell_exact_rec < prev_cell_h * 1000 + 1000): cell_exact_rec else: 0
+        val cell_exact_slack: i64 = if cell_exact > 0: target_cell_milli - (cell_exact as i64) else: 0
+        val cell_exact_dy = if cell_va == "bottom": cell_exact_slack else: cell_exact_slack / 2
+        val cell_half = cell_exact_slack <= 0 and cell_va == "middle" and cell_own_h and (target_cell_h - cell_content_h) % 2 == 1
+        val cell_dy = if cell_exact_slack > 0:
+            (cell_exact_dy / 1000) as i32
+        elif cell_va == "bottom":
+            target_cell_h - cell_content_h
+        elif cell_half and layout_device_scale() == 1:
+            (target_cell_h - cell_content_h + 1) / 2
+        else:
+            (target_cell_h - cell_content_h) / 2
+        val cell_dy_frac = if cell_exact_slack > 0: (cell_exact_dy % 1000) as i32 else: 0
+        if cell_dy > 0 or cell_dy_frac > 0:
+            var cell_child = child_index.first_child[cell]
+            while cell_child >= 0:
+                if cell_dy > 0:
+                    val moved_cell_child = offset_layout_subtree(child_index, cell_child, 0, cell_dy, [], [])
+                if cell_half:
+                    box_device_top_record(nodes.len() as i32, cell_child, 500)
+                    var cell_grand = child_index.first_child[cell_child]
+                    while cell_grand >= 0:
+                        box_device_top_shift(child_index, cell_grand, 500)
+                        cell_grand = child_index.next_sibling[cell_grand]
+                elif cell_dy_frac > 0:
+                    box_device_top_add_milli(nodes, child_index, cell, cell_child, cell_dy_frac)
+                cell_child = child_index.next_sibling[cell_child]
+
+fn _layout_table_rows_with_rowspan(
+    nodes: [HNode], styles: [Style], child_index: HtmlChildIndex,
+    st: Style, table_rows: SimpleWebTableRows, column_count: i32,
+    ix: i32, init_table_y: i32, init_table_resid: i32,
+    table_grid_width: i32, table_row_width: i32,
+    table_spacing_x: i32, table_spacing_y: i32,
+    table_collapse: bool, collapse_outer_x: i32, collapse_row_shave: i32,
+    auto_column_offsets: [i32], auto_column_edge_frac: [i32],
+    table_root_font_px: i32, viewport_w: i32, viewport_h: i32
+) -> _RowspanRowsResult:
+    val num_rows = table_rows.rows.len().to_i32()
+    var row_exact_milli: [i64] = [0; num_rows]
+    var row_prov_y: [i32] = [0; num_rows]
+    var row_start_y: [i32] = [0; num_rows]
+    var row_start_resid: [i32] = [0; num_rows]
+    var row_end_y: [i32] = [0; num_rows]
+    var row_end_resid: [i32] = [0; num_rows]
+    var row_final_h: [i32] = [0; num_rows]
+    var c_node: [i32] = []
+    var c_row: [i32] = []
+    var c_row_span: [i32] = []
+    var c_prev_h: [i32] = []
+    var c_req_milli: [i64] = []
+    var active_col_rows: [i32] = [0; column_count]
+    var prov_y = init_table_y
+    var max_row_span = 1
+    var r = 0
+    while r < num_rows:
+        if r > 0 and table_rows.groups[r] != table_rows.groups[r - 1]:
+            var z = 0
+            while z < column_count:
+                active_col_rows[z] = 0
+                z = z + 1
+        elif r > 0:
+            var d = 0
+            while d < column_count:
+                if active_col_rows[d] > 0:
+                    active_col_rows[d] = active_col_rows[d] - 1
+                d = d + 1
+        val table_row = table_rows.rows[r]
+        val rem_rows = simple_web_table_group_remaining_rows(table_rows, r)
+        row_prov_y[r] = prov_y
+        var row_h = 0
+        var has_single_row_cell = false
+        var single_cells: [i32] = []
+        var used_columns = 0
+        var cell = child_index.first_child[table_row]
+        g_origin_frac_milli = 0
+        while cell >= 0:
+            if styles[cell].display == "table-cell":
+                while used_columns < column_count and active_col_rows[used_columns] > 0:
+                    used_columns = used_columns + 1
+                if used_columns >= column_count:
+                    used_columns = column_count - 1
+                val span = simple_web_fixed_table_cell_span(nodes[cell], column_count)
+                var next_columns = used_columns + span
+                if next_columns > column_count:
+                    next_columns = column_count
+                val row_span = simple_web_fixed_table_cell_rowspan(nodes[cell], rem_rows)
+                if row_span > max_row_span:
+                    max_row_span = row_span
+                if row_span > 1:
+                    var ak = used_columns
+                    while ak < next_columns:
+                        if row_span > active_col_rows[ak]:
+                            active_col_rows[ak] = row_span
+                        ak = ak + 1
+                val cell_result = _table_layout_cell_at(
+                    nodes, styles, child_index, st, cell,
+                    used_columns, next_columns, column_count, ix, prov_y,
+                    viewport_w, viewport_h, table_grid_width, table_spacing_x,
+                    table_collapse, collapse_outer_x, auto_column_offsets,
+                    auto_column_edge_frac
+                )
+                val prev_h = lay_bh_at(cell)
+                var cell_exact: i64 = (prev_h as i64) * 1000
+                if layout_device_scale() > 1:
+                    val rec = cell_content_exact_at(cell)
+                    if rec > 0:
+                        val rec64 = rec as i64
+                        if rec64 > cell_exact - 1000 and rec64 < cell_exact + 1000:
+                            cell_exact = rec64
+                if styles[cell].height_px > 0:
+                    val auth_h = css_outer_height(nodes[cell], styles[cell], styles[cell].height_px)
+                    val auth_frac = authored_height_frac_milli(styles[cell], table_root_font_px) + (if styles[cell].border_box: 0 else: styles[cell].pad_t_milli + styles[cell].pad_b_milli)
+                    val auth_milli = (auth_h as i64) * 1000 + (auth_frac as i64)
+                    if auth_milli > cell_exact:
+                        cell_exact = auth_milli
+                    elif auth_frac > 0 and prev_h <= ((auth_milli / 1000) as i32) + 1:
+                        # At k == 1 cursor_advance_px rounded auth_milli up by 1px; keep exact milli.
+                        cell_exact = auth_milli
+                val c_border_v = if table_collapse: (styles[cell].border_t + 1) / 2 + styles[cell].border_b / 2 else: 0
+                var req_milli = cell_exact - (c_border_v as i64) * 1000 - ((row_span - 1) * table_spacing_y) as i64 * 1000
+                if req_milli < 0:
+                    req_milli = 0
+                val ci = c_node.len().to_i32()
+                c_node.push(cell)
+                c_row.push(r)
+                c_row_span.push(row_span)
+                c_prev_h.push(prev_h)
+                c_req_milli.push(req_milli)
+                if row_span == 1:
+                    has_single_row_cell = true
+                    if cell_result.height > row_h:
+                        row_h = cell_result.height
+                    single_cells.push(ci)
+                used_columns = next_columns
+            cell = child_index.next_sibling[cell]
+        if has_single_row_cell and row_h < 1:
+            row_h = 1
+        if collapse_row_shave > 0 and row_h > collapse_row_shave:
+            row_h = row_h - collapse_row_shave
+        var tr_authored_h = 0
+        if styles[table_row].height_px > 0:
+            tr_authored_h = css_outer_height(nodes[table_row], styles[table_row], styles[table_row].height_px)
+            if collapse_row_shave > 0 and tr_authored_h > collapse_row_shave:
+                tr_authored_h = tr_authored_h - collapse_row_shave
+            if tr_authored_h > row_h:
+                row_h = tr_authored_h
+        var row_exact_resid = -2000
+        if tr_authored_h == row_h and styles[table_row].height_px > 0:
+            val tr_frac = authored_height_frac_milli(styles[table_row], table_root_font_px)
+            if tr_frac > 0:
+                row_exact_resid = tr_frac
+        for sc_idx in single_cells:
+            val sc_prev = c_prev_h[sc_idx]
+            if sc_prev == row_h + collapse_row_shave:
+                val sc_exact = c_req_milli[sc_idx] + (collapse_row_shave as i64) * 1000
+                val sc_dev = (sc_exact - (sc_prev as i64) * 1000) as i32
+                if sc_exact > 0 and sc_dev > -1000 and sc_dev < 1000 and sc_dev > row_exact_resid:
+                    row_exact_resid = sc_dev
+        row_exact_milli[r] = (row_h as i64) * 1000 + (if row_exact_resid > -2000: row_exact_resid as i64 else: 0)
+        prov_y = prov_y + row_h + table_spacing_y
+        r = r + 1
+    var target_span = 2
+    while target_span <= max_row_span:
+        var ci = 0
+        while ci < c_node.len().to_i32():
+            if c_row_span[ci] == target_span:
+                val r0 = c_row[ci]
+                val r_end = r0 + target_span
+                var cur_sum: i64 = 0
+                var rk = r0
+                while rk < r_end:
+                    cur_sum = cur_sum + row_exact_milli[rk]
+                    rk = rk + 1
+                val req = c_req_milli[ci]
+                if req > cur_sum:
+                    val excess = req - cur_sum
+                    if cur_sum > 0:
+                        var cum_base: i64 = 0
+                        var prev_added: i64 = 0
+                        rk = r0
+                        while rk < r_end:
+                            val base_r = row_exact_milli[rk]
+                            cum_base = cum_base + base_r
+                            val cum_added = (excess * cum_base + cur_sum / 2) / cur_sum
+                            row_exact_milli[rk] = base_r + (cum_added - prev_added)
+                            prev_added = cum_added
+                            rk = rk + 1
+                    else:
+                        val each = excess / (target_span as i64)
+                        val rem = excess - each * (target_span as i64)
+                        var ok: i64 = 0
+                        while ok < (target_span as i64):
+                            val add = each + (if ok < rem: 1 else: 0)
+                            row_exact_milli[r0 + (ok as i32)] = row_exact_milli[r0 + (ok as i32)] + add
+                            ok = ok + 1
+            ci = ci + 1
+        target_span = target_span + 1
+    var cur_y = init_table_y
+    var cur_resid = init_table_resid
+    var last_table_group = -1
+    r = 0
+    while r < num_rows:
+        val table_row = table_rows.rows[r]
+        val table_group = table_rows.groups[r]
+        if table_group >= 0:
+            last_table_group = table_group
+        if table_group >= 0 and lay_bh_at(table_group) == 0:
+            lay_set_bx(table_group, ix + table_spacing_x + collapse_outer_x)
+            lay_set_by(table_group, cur_y)
+            lay_set_bw(table_group, table_row_width)
+        lay_set_bx(table_row, ix + table_spacing_x + collapse_outer_x)
+        lay_set_by(table_row, cur_y)
+        lay_set_bw(table_row, table_row_width)
+        row_start_y[r] = cur_y
+        row_start_resid[r] = cur_resid
+        val rm = row_exact_milli[r]
+        if layout_device_scale() > 1:
+            val base_px = (rm / 1000) as i32
+            val rem_milli = (rm % 1000) as i32
+            var end_y = cur_y + base_px
+            var end_resid = cur_resid + rem_milli
+            if end_resid >= 500:
+                end_y = end_y + 1
+                end_resid = end_resid - 1000
+            elif end_resid < -500:
+                end_y = end_y - 1
+                end_resid = end_resid + 1000
+            row_end_y[r] = end_y
+            row_end_resid[r] = end_resid
+            row_final_h[r] = base_px
+        else:
+            val snap_h = cursor_advance_px(cur_resid, rm as i32)
+            val next_resid = cursor_advance_frac(cur_resid, rm as i32)
+            row_end_y[r] = cur_y + snap_h
+            row_end_resid[r] = next_resid
+            row_final_h[r] = snap_h
+        lay_set_bh(table_row, row_final_h[r])
+        cur_y = row_end_y[r] + table_spacing_y
+        cur_resid = row_end_resid[r]
+        if table_group >= 0:
+            lay_set_bh(table_group, cur_y - table_spacing_y - lay_by_at(table_group))
+        r = r + 1
+    var ci = 0
+    while ci < c_node.len().to_i32():
+        val cell = c_node[ci]
+        val r0 = c_row[ci]
+        val r_last = r0 + c_row_span[ci] - 1
+        val start_y = row_start_y[r0]
+        val start_resid = row_start_resid[r0]
+        val end_y = row_end_y[r_last]
+        val end_resid = row_end_resid[r_last]
+        val dy = start_y - row_prov_y[r0]
+        if dy != 0:
+            val moved = offset_layout_subtree(child_index, cell, 0, dy, [], [])
+        if layout_device_scale() > 1 and start_resid != 0:
+            box_device_top_shift(child_index, cell, start_resid)
+            box_device_top_record(nodes.len() as i32, cell, start_resid)
+        val border_t_half = if table_collapse: (styles[cell].border_t + 1) / 2 else: 0
+        val border_b_half = if table_collapse: styles[cell].border_b / 2 else: 0
+        val target_cell_h = (end_y - start_y) + border_t_half + border_b_half
+        val target_cell_milli: i64 = ((end_y - start_y) as i64) * 1000 + ((end_resid - start_resid) as i64) + ((border_t_half + border_b_half) as i64) * 1000
+        lay_set_bh(cell, target_cell_h)
+        if layout_device_scale() > 1:
+            val k_dev = layout_device_scale()
+            val extra_dev_h = box_device_top_px(end_resid * k_dev) - box_device_top_px(start_resid * k_dev)
+            if extra_dev_h != 0:
+                box_device_extra_h_record(nodes.len() as i32, cell, extra_dev_h)
+        _table_align_cell_vertical(
+            nodes, styles, child_index, cell, c_prev_h[ci],
+            target_cell_h, target_cell_milli, viewport_h
+        )
+        ci = ci + 1
+    _RowspanRowsResult(table_y: cur_y, table_resid: cur_resid, last_table_group: last_table_group)
+
 fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32], st: Style) -> LayoutResult:
 
     val origin_frac = g_origin_frac_milli
@@ -4001,32 +4637,43 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 collapse_row_shave = (
                     styles[probe_cell].border_t + styles[probe_cell].border_b
                 ) / 2
-    val auto_column_offsets = if (
-        st.display == "table" and st.table_layout == "auto"
-    ):
-        # width:auto tables shrink to fit: pass 0 as the available inner
-        # width so no leftover space is distributed across the columns.
-        explicit_auto_table_column_offsets(
-            nodes, styles, child_index, i,
-            iw - collapse_outer_x - collapse_outer_r,
-            table_spacing_x, table_spacing_y,
-            # A table FILLS a width it states — and a PERCENTAGE width is stated
-            # too. `width_px` holds a percentage as a NEGATIVE value, so the
-            # obvious `width_px > 0` reads `table { width: 100% }` as
-            # `width: auto` and shrink-to-fits it. Measured on the `html`
-            # catalog page (whose stylesheet says exactly that at line 19),
-            # that single misread moved 21 elements away from Chrome.
-            st.width_px != 0
-        )
-    else:
-        []
-    # Chrome's fractional left edge of each column just resolved (empty when
-    # unknown); copied now, before a nested table overwrites the global.
-    val auto_column_edge_frac: [i32] = if auto_column_offsets.len() > 0: g_table_column_edge_frac_milli else: []
     val table_rows_pre = if st.display == "table":
         simple_web_collect_table_rows(nodes, child_index, i)
     else:
         simple_web_collect_table_rows(nodes, child_index, -1)
+    val table_has_rowspan = if st.display == "table":
+        simple_web_table_has_rowspan(nodes, child_index, table_rows_pre)
+    else:
+        false
+    var auto_column_offsets: [i32] = []
+    var auto_column_edge_frac: [i32] = []
+    if st.display == "table" and st.table_layout == "auto":
+        if table_has_rowspan:
+            val rs_cols = _rowspan_auto_table_column_offsets(
+                nodes, styles, child_index, i, table_rows_pre,
+                iw - collapse_outer_x - collapse_outer_r,
+                table_spacing_x, st.width_px != 0
+            )
+            auto_column_offsets = rs_cols.offsets
+            auto_column_edge_frac = rs_cols.edge_fracs
+        else:
+            # width:auto tables shrink to fit: pass 0 as the available inner
+            # width so no leftover space is distributed across the columns.
+            auto_column_offsets = explicit_auto_table_column_offsets(
+                nodes, styles, child_index, i,
+                iw - collapse_outer_x - collapse_outer_r,
+                table_spacing_x, table_spacing_y,
+                # A table FILLS a width it states — and a PERCENTAGE width is stated
+                # too. `width_px` holds a percentage as a NEGATIVE value, so the
+                # obvious `width_px > 0` reads `table { width: 100% }` as
+                # `width: auto` and shrink-to-fits it. Measured on the `html`
+                # catalog page (whose stylesheet says exactly that at line 19),
+                # that single misread moved 21 elements away from Chrome.
+                st.width_px != 0
+            )
+            # Chrome's fractional left edge of each column just resolved (empty when
+            # unknown); copied now, before a nested table overwrites the global.
+            auto_column_edge_frac = if auto_column_offsets.len() > 0: g_table_column_edge_frac_milli else: []
     if (
         st.display == "table" and (
             st.table_layout == "fixed" or
@@ -4104,245 +4751,115 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # the whole-px `table_y`; each row's cells start at it, and the table
         # hands what is left to the cursor that follows.
         var table_resid = if layout_device_scale() > 1: origin_frac else: 0
-        while table_row_index < table_rows.rows.len():
-            val table_row = table_rows.rows[table_row_index]
-            val table_group = table_rows.groups[table_row_index]
-            if table_group >= 0:
-                last_table_group = table_group
-            if table_group >= 0 and lay_bh_at(table_group) == 0:
-                lay_set_bx(table_group, ix + table_spacing_x + collapse_outer_x)
-                lay_set_by(table_group, table_y)
-                lay_set_bw(table_group, table_row_width)
-            lay_set_bx(table_row, ix + table_spacing_x + collapse_outer_x)
-            lay_set_by(table_row, table_y)
-            lay_set_bw(table_row, table_row_width)
-            var row_h = 1
-            var used_columns = 0
-            var cell = child_index.first_child[table_row]
-            if layout_device_scale() > 1:
-                g_origin_frac_milli = table_resid
-            while cell >= 0:
-                if styles[cell].display == "table-cell":
-                    val span = simple_web_fixed_table_cell_span(
-                        nodes[cell], column_count
-                    )
-                    val cell_x = if (
-                        st.table_layout == "auto" and
-                        auto_column_offsets.len() > used_columns
-                    ):
-                        (
-                            ix + collapse_outer_x +
-                            table_spacing_x * (used_columns + 1) +
-                            auto_column_offsets[used_columns]
-                        )
-                    else:
-                        (
-                            ix + collapse_outer_x +
-                            table_spacing_x * (used_columns + 1) +
-                            (table_grid_width * used_columns * 2 + column_count) /
-                            (column_count * 2)
-                        )
-                    var next_columns = used_columns + span
-                    if next_columns > column_count:
-                        next_columns = column_count
-                    val cell_right = if (
-                        st.table_layout == "auto" and
-                        auto_column_offsets.len() > next_columns
-                    ):
-                        (
-                            ix + collapse_outer_x +
-                            table_spacing_x * next_columns +
-                            auto_column_offsets[next_columns]
-                        )
-                    else:
-                        (
-                            ix + collapse_outer_x +
-                            table_spacing_x * next_columns +
-                            (table_grid_width * next_columns * 2 + column_count) /
-                            (column_count * 2)
-                        )
-                    # border-collapse: the tracks share each border half and
-                    # half, so a cell's box reaches out over the outer half of
-                    # its own borders -- (b+1)/2 before, b/2 after -- and
-                    # neighbouring boxes overlap on the one shared line, which
-                    # is where Chrome paints it and puts the content after it
-                    # (table_collapsed_border_paint_chrome159_spec.spl).
-                    val lead_x = if table_collapse: (styles[cell].border_l + 1) / 2 else: 0
-                    val lead_y = if table_collapse: (styles[cell].border_t + 1) / 2 else: 0
-                    val box_x = cell_x - lead_x
-                    val allocated_cell_width = (
-                        cell_right - box_x +
-                        (if table_collapse: styles[cell].border_r / 2 else: 0)
-                    )
-                    var cell_layout_style = styles[cell]
-                    if st.table_layout == "auto":
-                        var cell_layout_width = allocated_cell_width
-                        if not styles[cell].border_box:
-                            cell_layout_width = (
-                                cell_layout_width -
-                                styles[cell].pad_l - styles[cell].pad_r -
-                                styles[cell].border_l - styles[cell].border_r
-                            )
-                        cell_layout_style = style_with_width(
-                            styles[cell],
-                            if cell_layout_width > 0: cell_layout_width else: 1
-                        )
-                    # The cell's lines start at Chrome's fractional column edge
-                    # (the border and padding after it are whole pixels).
-                    box_line_start_err_record(
-                        nodes.len() as i32, cell,
-                        if st.table_layout == "auto" and used_columns < auto_column_edge_frac.len().to_i32(): auto_column_edge_frac[used_columns] else: 0
-                    )
-                    # ... and its right column edge (the next column's left;
-                    # the table's last edge has none): a collapsed rule sits
-                    # on that edge at every row, short rows included.
-                    box_right_edge_err_record(
-                        nodes.len() as i32, cell,
-                        if st.table_layout == "auto" and next_columns < auto_column_edge_frac.len().to_i32(): auto_column_edge_frac[next_columns] else: 0
-                    )
-                    val cell_result = layout_with_style(
-                        nodes, styles, child_index, cell,
-                        box_x, table_y - lead_y, allocated_cell_width,
-                        viewport_w, viewport_h, [], [], [], [],
-                        [], [],
-                        [], cell_layout_style
-                    )
-                    if cell_result.height > row_h:
-                        row_h = cell_result.height
-                    used_columns = next_columns
-                cell = child_index.next_sibling[cell]
-            if collapse_row_shave > 0 and row_h > collapse_row_shave:
-                row_h = row_h - collapse_row_shave
-            var tr_authored_h = 0
-            if styles[table_row].height_px > 0:
-                tr_authored_h = css_outer_height(nodes[table_row], styles[table_row], styles[table_row].height_px)
-                if collapse_row_shave > 0 and tr_authored_h > collapse_row_shave:
-                    tr_authored_h = tr_authored_h - collapse_row_shave
-                if tr_authored_h > row_h:
-                    row_h = tr_authored_h
+        if table_has_rowspan:
+            val rs_rows = _layout_table_rows_with_rowspan(
+                nodes, styles, child_index, st, table_rows, column_count,
+                ix, table_y, table_resid, table_grid_width, table_row_width,
+                table_spacing_x, table_spacing_y, table_collapse,
+                collapse_outer_x, collapse_row_shave, auto_column_offsets,
+                auto_column_edge_frac, table_root_font_px, viewport_w, viewport_h
+            )
+            table_y = rs_rows.table_y
+            table_resid = rs_rows.table_resid
+            last_table_group = rs_rows.last_table_group
             g_origin_frac_milli = origin_frac
-            var row_exact_resid = -2000
-            if layout_device_scale() > 1 and tr_authored_h == row_h and styles[table_row].height_px > 0:
-                val tr_frac = authored_height_frac_milli(styles[table_row], table_root_font_px)
-                if tr_frac > 0:
-                    row_exact_resid = tr_frac
-            cell = child_index.first_child[table_row]
-            while cell >= 0:
-                if styles[cell].display == "table-cell":
-                    val prev_cell_h = lay_bh_at(cell)
-                    if layout_device_scale() > 1 and prev_cell_h == row_h + collapse_row_shave:
-                        val cell_rec = cell_content_exact_at(cell)
-                        var cell_exact = cell_rec
-                        if styles[cell].height_px > 0:
-                            val cell_authored_h = css_outer_height(nodes[cell], styles[cell], styles[cell].height_px)
-                            val cell_authored_frac = authored_height_frac_milli(styles[cell], table_root_font_px) + (if styles[cell].border_box: 0 else: styles[cell].pad_t_milli + styles[cell].pad_b_milli)
-                            val cell_authored_exact = cell_authored_h * 1000 + cell_authored_frac
-                            if cell_authored_exact > cell_exact:
-                                cell_exact = cell_authored_exact
-                        val cell_dev = cell_exact - prev_cell_h * 1000
-                        if cell_exact > 0 and cell_dev > -1000 and cell_dev < 1000 and cell_dev > row_exact_resid:
-                            row_exact_resid = cell_dev
-                    val target_cell_h = if table_collapse:
-                        (
-                            row_h + (styles[cell].border_t + 1) / 2 +
-                            styles[cell].border_b / 2
+        else:
+            while table_row_index < table_rows.rows.len():
+                val table_row = table_rows.rows[table_row_index]
+                val table_group = table_rows.groups[table_row_index]
+                if table_group >= 0:
+                    last_table_group = table_group
+                if table_group >= 0 and lay_bh_at(table_group) == 0:
+                    lay_set_bx(table_group, ix + table_spacing_x + collapse_outer_x)
+                    lay_set_by(table_group, table_y)
+                    lay_set_bw(table_group, table_row_width)
+                lay_set_bx(table_row, ix + table_spacing_x + collapse_outer_x)
+                lay_set_by(table_row, table_y)
+                lay_set_bw(table_row, table_row_width)
+                var row_h = 1
+                var used_columns = 0
+                var cell = child_index.first_child[table_row]
+                if layout_device_scale() > 1:
+                    g_origin_frac_milli = table_resid
+                while cell >= 0:
+                    if styles[cell].display == "table-cell":
+                        val span = simple_web_fixed_table_cell_span(
+                            nodes[cell], column_count
                         )
-                    else:
-                        row_h
-                    lay_set_bh(cell, target_cell_h)
-                    # The UA sheet makes a cell `middle` (`tag_defaults`: `tr, td, th` inherit);
-                    # `bottom` takes all the slack. `top` and `baseline` stay:
-                    # in a row whose baseline cells all open with the same
-                    # line, baseline alignment is the top (Chrome 159:
-                    # `vertical-align:baseline` and `valign=top` cells in a
-                    # 60 px row keep their text at y 0).
-                    val cell_va = styles[cell].vertical_align
-                    # A cell with its own `height` aligns its CONTENT in it:
-                    # the box it laid out is already that tall (Chrome 159:
-                    # `td{height:30px}` puts a 15 px line at y 7.5, not 0).
-                    var cell_content_h = prev_cell_h
-                    if styles[cell].height_px > 0:
-                        var cell_content_bottom = 0
-                        var cell_probe = child_index.first_child[cell]
-                        # cpu-lane-loop-ok: the direct children of one table cell
-                        while cell_probe >= 0:
-                            # The cell is a formatting context: a child's bottom
-                            # margin stays inside it (Chrome 159: `<p
-                            # style="margin:0 0 20px">` in a 60 px cell is at
-                            # y 12.5), and so does one that collapses up
-                            # through the child's last child (`<div><p
-                            # style="margin-bottom:20px">` in 80 px: y 22.5).
-                            val probe_bottom = lay_by_at(cell_probe) + lay_bh_at(cell_probe) + _block_collapsed_margin_b(nodes, styles, child_index, cell_probe, viewport_h)
-                            if lay_bh_at(cell_probe) > 0 and probe_bottom > cell_content_bottom:
-                                cell_content_bottom = probe_bottom
-                            cell_probe = child_index.next_sibling[cell_probe]
-                        val cell_natural_h = cell_content_bottom - lay_by_at(cell) + styles[cell].pad_b + styles[cell].border_b
-                        if cell_content_bottom > 0 and cell_natural_h > 0 and cell_natural_h < prev_cell_h:
-                            cell_content_h = cell_natural_h
-                    if target_cell_h > cell_content_h and (cell_va == "middle" or cell_va == "bottom"):
-                        # Half a px of slack rounds down the page there at k = 1
-                        # (7.5 -> 8); at k > 1 it is k / 2 device px past the floor.
-                        val cell_own_h = cell_content_h != prev_cell_h
-                        # At k > 1 the slack is the cell's height less its EXACT
-                        # content (Chrome 159 at k=4: a 13.333px Arial line is
-                        # 15.25 px, so a bottom cell of 60 puts it at 44.75 and a
-                        # 1em-margin `<p>` (41.906 px of content) in 61 px sits at
-                        # 9.547 + 13.328), kept as a device-top residual. A cell sized
-                        # by its row (no own height) is its content when it laid out
-                        # within a px of it.
-                        val cell_exact_rec = if layout_device_scale() > 1: cell_content_exact_at(cell) else: 0
-                        val cell_exact = if cell_own_h or (cell_exact_rec > prev_cell_h * 1000 - 1000 and cell_exact_rec < prev_cell_h * 1000 + 1000): cell_exact_rec else: 0
-                        val cell_exact_slack = if cell_exact > 0: target_cell_h * 1000 - cell_exact else: 0
-                        val cell_exact_dy = if cell_va == "bottom": cell_exact_slack else: cell_exact_slack / 2
-                        val cell_half = cell_exact_slack <= 0 and cell_va == "middle" and cell_own_h and (target_cell_h - cell_content_h) % 2 == 1
-                        val cell_dy = if cell_exact_slack > 0:
-                            cell_exact_dy / 1000
-                        elif cell_va == "bottom":
-                            target_cell_h - cell_content_h
-                        elif cell_half and layout_device_scale() == 1:
-                            (target_cell_h - cell_content_h + 1) / 2
+                        var next_columns = used_columns + span
+                        if next_columns > column_count:
+                            next_columns = column_count
+                        val cell_result = _table_layout_cell_at(
+                            nodes, styles, child_index, st, cell,
+                            used_columns, next_columns, column_count, ix, table_y,
+                            viewport_w, viewport_h, table_grid_width, table_spacing_x,
+                            table_collapse, collapse_outer_x, auto_column_offsets,
+                            auto_column_edge_frac
+                        )
+                        if cell_result.height > row_h:
+                            row_h = cell_result.height
+                        used_columns = next_columns
+                    cell = child_index.next_sibling[cell]
+                if collapse_row_shave > 0 and row_h > collapse_row_shave:
+                    row_h = row_h - collapse_row_shave
+                var tr_authored_h = 0
+                if styles[table_row].height_px > 0:
+                    tr_authored_h = css_outer_height(nodes[table_row], styles[table_row], styles[table_row].height_px)
+                    if collapse_row_shave > 0 and tr_authored_h > collapse_row_shave:
+                        tr_authored_h = tr_authored_h - collapse_row_shave
+                    if tr_authored_h > row_h:
+                        row_h = tr_authored_h
+                g_origin_frac_milli = origin_frac
+                var row_exact_resid = -2000
+                if layout_device_scale() > 1 and tr_authored_h == row_h and styles[table_row].height_px > 0:
+                    val tr_frac = authored_height_frac_milli(styles[table_row], table_root_font_px)
+                    if tr_frac > 0:
+                        row_exact_resid = tr_frac
+                cell = child_index.first_child[table_row]
+                while cell >= 0:
+                    if styles[cell].display == "table-cell":
+                        val prev_cell_h = lay_bh_at(cell)
+                        if layout_device_scale() > 1 and prev_cell_h == row_h + collapse_row_shave:
+                            val cell_rec = cell_content_exact_at(cell)
+                            var cell_exact = cell_rec
+                            if styles[cell].height_px > 0:
+                                val cell_authored_h = css_outer_height(nodes[cell], styles[cell], styles[cell].height_px)
+                                val cell_authored_frac = authored_height_frac_milli(styles[cell], table_root_font_px) + (if styles[cell].border_box: 0 else: styles[cell].pad_t_milli + styles[cell].pad_b_milli)
+                                val cell_authored_exact = cell_authored_h * 1000 + cell_authored_frac
+                                if cell_authored_exact > cell_exact:
+                                    cell_exact = cell_authored_exact
+                            val cell_dev = cell_exact - prev_cell_h * 1000
+                            if cell_exact > 0 and cell_dev > -1000 and cell_dev < 1000 and cell_dev > row_exact_resid:
+                                row_exact_resid = cell_dev
+                        val target_cell_h = if table_collapse:
+                            (
+                                row_h + (styles[cell].border_t + 1) / 2 +
+                                styles[cell].border_b / 2
+                            )
                         else:
-                            (target_cell_h - cell_content_h) / 2
-                        val cell_dy_frac = if cell_exact_slack > 0: cell_exact_dy % 1000 else: 0
-                        if cell_dy > 0 or cell_dy_frac > 0:
-                            var cell_child = child_index.first_child[cell]
-                            while cell_child >= 0:
-                                if cell_dy > 0:
-                                    val moved_cell_child = offset_layout_subtree(child_index, cell_child, 0, cell_dy, [], [])
-                                if cell_half:
-                                    box_device_top_record(nodes.len() as i32, cell_child, 500)
-                                    # Nested blocks keep their own cursor
-                                    # tops, which paint prefers to the
-                                    # child's: they move by the half px too
-                                    # (Chrome 159: `<div><p>` in an 80 px
-                                    # cell with 45 px slack is at 90 device
-                                    # px at k = 4, not 88).
-                                    var cell_grand = child_index.first_child[cell_child]
-                                    while cell_grand >= 0:
-                                        box_device_top_shift(child_index, cell_grand, 500)
-                                        cell_grand = child_index.next_sibling[cell_grand]
-                                elif cell_dy_frac > 0:
-                                    # The exact slack (never with cell_half):
-                                    # the child's placed subtree moves by it.
-                                    box_device_top_add_milli(nodes, child_index, cell, cell_child, cell_dy_frac)
-                                cell_child = child_index.next_sibling[cell_child]
-                cell = child_index.next_sibling[cell]
-            lay_set_bh(table_row, row_h)
-            table_y = table_y + row_h + table_spacing_y
-            if layout_device_scale() > 1 and row_exact_resid > -2000:
-                table_resid = table_resid + row_exact_resid
-                if table_resid >= 500:
-                    table_y = table_y + 1
-                    table_resid = table_resid - 1000
-                elif table_resid < -500:
-                    table_y = table_y - 1
-                    table_resid = table_resid + 1000
-            if table_group >= 0:
-                lay_set_bh(table_group, (
-                    table_y - table_spacing_y -
-                    lay_by_at(table_group)
-                ))
-            table_row_index = table_row_index + 1
+                            row_h
+                        lay_set_bh(cell, target_cell_h)
+                        _table_align_cell_vertical(
+                            nodes, styles, child_index, cell, prev_cell_h,
+                            target_cell_h, (target_cell_h as i64) * 1000, viewport_h
+                        )
+                    cell = child_index.next_sibling[cell]
+                lay_set_bh(table_row, row_h)
+                table_y = table_y + row_h + table_spacing_y
+                if layout_device_scale() > 1 and row_exact_resid > -2000:
+                    table_resid = table_resid + row_exact_resid
+                    if table_resid >= 500:
+                        table_y = table_y + 1
+                        table_resid = table_resid - 1000
+                    elif table_resid < -500:
+                        table_y = table_y - 1
+                        table_resid = table_resid + 1000
+                if table_group >= 0:
+                    lay_set_bh(table_group, (
+                        table_y - table_spacing_y -
+                        lay_by_at(table_group)
+                    ))
+                table_row_index = table_row_index + 1
         # The last row's outer bottom half-border (rounded down) is part of
         # the table: a 2px collapsed border otherwise overhangs it by 1px.
         if table_rows.rows.len() > 0:
@@ -8570,7 +9087,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     if st.display == "table-cell":
         cell_content_exact_record(nodes.len() as i32, i, content_h * 1000 + cy_frac - origin_frac)
     val explicit_h = if legacy_widget_box or st.border_box: st.height_px else: st.height_px + st.pad_t + st.pad_b + border_y
-    if st.height_px > 0:
+    if st.height_px > 0 and (st.display != "table-cell" or explicit_h >= h):
         h = explicit_h
     # `contain: size` (bug browser_engine_css_contain_size_unimplemented_
     # 2026-08-08): the box's own height must not depend on its contents.
