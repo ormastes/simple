@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+Purpose: Pin Chrome 159's grayscale (non-LCD) glyph raster for text the
+renderer paints gray (`text-lcd: 0`: a fixed box whose cc layer is not opaque
+for text). Chrome draws such text with the glyphs of its LCD lane, light
+hinted at device scale 1 (vertical-only) and unhinted above it, at Skia's
+quarter-px x phases, as an A8 mask through the luminance preblend
+(SkScalerContext kA8, `applyLUTToA8Mask`). Base drew the run on the plain
+whole-px glyph path instead: x-hinted stems (`H` of Arial 16px a solid
+column where Chrome has 0x54 / 0x35), a cap height one row short, and no
+quarter phase.
+Audience: web renderer Draw IR text lane (`text-lcd`), font renderer A8 cells.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --disable-prefer-compositing-to-lcd-text
+--force-device-scale-factor=k`, 400x120). Probes are device pixels where base
+d45ca63b03c differed from Chrome by more than 50 on a channel; the expected
+(r,g,b) is Chrome's. Tolerance 8 per channel (the catalog's mismatch
+threshold). Base px over 8 per page:
+| AC | page | base px |
+|----|------|---------|
+| 1 | fixed Arial 12 / 13.333 / 16px, black and #333, 1x | 1055 / 1228 / 1590 |
+| 2 | fixed system-ui 13.333px, 1x | 1294 |
+| 3 | fixed coloured runs; white and #fde68a on #1e293b, 1x | 2277 / 1654 |
+| 4 | a fixed submit under a fixed input (gray `Go`), 1x | 322 |
+| 5 | fixed Arial 10 / 12px and red system-ui, 4x | 4815 / 5552 |
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-LCD-004 — grayscale text is rastered as Chrome's A8 glyphs: LCD-lane outlines (light hinted at device scale 1) at quarter-px phases through the luminance preblend.
+"""
+# @tag: unit, browser_engine, text, chrome159
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_adv.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_pixels_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val W: i32 = 400
+val H: i32 = 120
+val HEAD: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff}}</style></head><body>"
+val TAIL: text = "</body></html>"
+
+fn _two_runs(size: text, family: text, second_color: text) -> text:
+    HEAD + "<div style=\"position:fixed;left:20px;top:20px;font:" + size + "px " + family + ";color:#000\">Hamburgefonstiv Qy</div><div style=\"position:fixed;left:20.3px;top:60px;font:" + size + "px " + family + ";color:" + second_color + "\">Div one Wave 1234</div>" + TAIL
+
+val PAGE_COLOR: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}}</style></head><body><div style=\"position:fixed;left:20px;top:10px;color:#c00\">Red Hamburgefonstiv</div><div style=\"position:fixed;left:20.6px;top:40px;color:#2563eb;font-size:16px\">Blue Hamburgefonstiv</div><div style=\"position:fixed;left:20.2px;top:70px;color:#16a34a;font-size:12px\">Green Hamburgefonstiv</div></body></html>"
+val PAGE_WHITE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#1e293b;font:13.333px Arial}}</style></head><body><div style=\"position:fixed;left:20px;top:10px;color:#fff\">White Hamburgefonstiv</div><div style=\"position:fixed;left:20.4px;top:40px;color:#fde68a;font-size:16px\">Light Hamburgefonstiv</div></body></html>"
+val PAGE_GO: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}}</style></head><body><input class=f style=\"position:fixed;left:20px;top:10px\" value=\"Input one\"><input type=submit style=\"position:fixed;left:20px;top:50px\" value=\"Go\"><div style=\"position:fixed;left:20px;top:80px;background:#fff\">Div one</div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+# "x@y=(r,g,b)" for each probe: Chrome's value when every channel is within
+# 8, else ours.
+fn _probe_text(px: [u32], w: i32, probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        val x = probes[i][0]
+        val y = probes[i][1]
+        val got = _rgb(px[y * w + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > 8 or d < -8:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "{x}@{y}=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(probes: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < probes.len():
+        s = s + "{probes[i][0]}@{probes[i][1]}=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+fn _check(page: text, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_render_html_to_pixels_with_engine2d_backend(page, W, H, "cpu_simd")
+    expect(px.len()).to_equal((W * H) as i64)
+    expect(_probe_text(px, W, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+fn _check4(page: text, probes: [[i32]], chrome: [[i32]]):
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, W, H, 4, "cpu_simd")
+    expect(px.len()).to_equal((W * 4 * H * 4) as i64)
+    expect(_probe_text(px, W * 4, probes, chrome)).to_equal(_want_text(probes, chrome))
+
+describe "Gray text takes Chrome 159's light-hinted quarter-phase A8 glyphs":
+    it "AC-1: fixed Arial 12, 13.333 and 16px, black and #333, at 1x":
+        _check(_two_runs("12", "Arial", "#333"), [[100, 22], [73, 26], [73, 29], [67, 33], [57, 66], [120, 68]], [[164, 164, 164], [255, 255, 255], [243, 243, 243], [129, 129, 129], [255, 255, 255], [51, 51, 51]])
+        _check(_two_runs("13.333", "Arial", "#333"), [[49, 22], [109, 26], [28, 30], [81, 63], [90, 66], [57, 69]], [[255, 255, 255], [84, 84, 84], [122, 122, 122], [125, 125, 125], [139, 139, 139], [192, 192, 192]])
+        _check(_two_runs("16", "Arial", "#333"), [[21, 22], [146, 27], [52, 31], [159, 36], [137, 67], [142, 70]], [[84, 84, 84], [91, 91, 91], [61, 61, 61], [0, 0, 0], [253, 253, 253], [199, 199, 199]])
+
+    it "AC-2: fixed system-ui 13.333px at 1x":
+        _check(_two_runs("13.333", "system-ui", "#333"), [[52, 21], [57, 26], [96, 29], [80, 62], [60, 66], [39, 69]], [[118, 118, 118], [126, 126, 126], [16, 16, 16], [255, 255, 255], [159, 159, 159], [79, 79, 79]])
+
+    it "AC-3: coloured runs and light text on a dark page take the A8 luminance preblend":
+        _check(PAGE_COLOR, [[42, 12], [131, 17], [100, 21], [32, 48], [167, 51], [37, 76]], [[255, 255, 255], [233, 147, 147], [235, 156, 156], [105, 148, 241], [158, 186, 246], [255, 255, 255]])
+        _check(PAGE_WHITE, [[34, 12], [29, 17], [89, 20], [103, 45], [103, 48], [73, 51]], [[30, 41, 59], [46, 56, 73], [30, 41, 59], [196, 181, 117], [196, 181, 117], [76, 80, 75]])
+
+    it "AC-4: the gray label of a fixed submit stacked under a fixed input":
+        _check(PAGE_GO, [[31, 55], [33, 60], [40, 64], [33, 86], [31, 88], [27, 90]], [[239, 239, 239], [118, 118, 118], [86, 86, 86], [26, 26, 26], [53, 53, 53], [42, 42, 42]])
+
+    it "AC-5: at 4x a gray run up to 48 device px is unhinted, at quarter phases":
+        _check4(HEAD + "<div style=\"position:fixed;left:20px;top:20px;font:10px Arial;color:#000\">Hamburgefonstiv Qy</div><div style=\"position:fixed;left:20.3px;top:60px;font:10px system-ui;color:#c00\">Div one Wave 1234</div>" + TAIL, [[167, 85], [97, 98], [110, 108], [117, 245], [270, 258], [253, 268]], [[255, 255, 255], [255, 255, 255], [203, 203, 203], [229, 126, 126], [204, 0, 0], [230, 130, 130]])
+        _check4(HEAD + "<div style=\"position:fixed;left:20px;top:20px;font:12px Arial;color:#000\">Hamburgefonstiv Qy</div><div style=\"position:fixed;left:20.3px;top:60px;font:12px system-ui;color:#c00\">Div one Wave 1234</div>" + TAIL, [[184, 87], [397, 100], [159, 110], [471, 119], [124, 257], [212, 270]], [[255, 255, 255], [68, 68, 68], [68, 68, 68], [132, 132, 132], [242, 190, 190], [204, 0, 0]])
