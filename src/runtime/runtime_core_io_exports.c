@@ -679,37 +679,37 @@ extern int64_t rt_value_bool(int64_t value);
 #ifndef _WIN32
 #include <termios.h>
 
-static speed_t core_serial_baud_to_speed(int64_t baud) {
+static int core_serial_baud_to_speed(int64_t baud, speed_t* out_speed) {
+    if (!out_speed) return 0;
     switch (baud) {
-        case 50: return B50;
-        case 75: return B75;
-        case 110: return B110;
-        case 134: return B134;
-        case 150: return B150;
-        case 200: return B200;
-        case 300: return B300;
-        case 600: return B600;
-        case 1200: return B1200;
-        case 1800: return B1800;
-        case 2400: return B2400;
-        case 4800: return B4800;
-        case 9600: return B9600;
-        case 19200: return B19200;
-        case 38400: return B38400;
+        case 50: *out_speed = B50; return 1;
+        case 75: *out_speed = B75; return 1;
+        case 110: *out_speed = B110; return 1;
+        case 134: *out_speed = B134; return 1;
+        case 150: *out_speed = B150; return 1;
+        case 200: *out_speed = B200; return 1;
+        case 300: *out_speed = B300; return 1;
+        case 600: *out_speed = B600; return 1;
+        case 1200: *out_speed = B1200; return 1;
+        case 1800: *out_speed = B1800; return 1;
+        case 2400: *out_speed = B2400; return 1;
+        case 4800: *out_speed = B4800; return 1;
+        case 9600: *out_speed = B9600; return 1;
+        case 19200: *out_speed = B19200; return 1;
+        case 38400: *out_speed = B38400; return 1;
 #ifdef B57600
-        case 57600: return B57600;
+        case 57600: *out_speed = B57600; return 1;
 #endif
 #ifdef B115200
-        case 115200: return B115200;
+        case 115200: *out_speed = B115200; return 1;
 #endif
 #ifdef B230400
-        case 230400: return B230400;
+        case 230400: *out_speed = B230400; return 1;
 #endif
-#ifdef B115200
-        default: return B115200;
-#else
-        default: return B38400;
-#endif
+        default:
+            /* Fail closed on unsupported baud speeds instead of silently falling
+             * through to a default speed. */
+            return 0;
     }
 }
 
@@ -751,7 +751,11 @@ int64_t rt_serial_open(int64_t device_value, int64_t baud) {
         CloseHandle(h);
         return 0;
     }
-    dcb.BaudRate = (baud > 0 && baud <= 0xFFFFFFFFLL) ? (DWORD)baud : CBR_115200;
+    if (baud <= 0 || baud > 0xFFFFFFFFLL) {
+        CloseHandle(h);
+        return 0;
+    }
+    dcb.BaudRate = (DWORD)baud;
     dcb.ByteSize = 8;
     dcb.Parity = NOPARITY;
     dcb.StopBits = ONESTOPBIT;
@@ -784,6 +788,10 @@ int64_t rt_serial_open(int64_t device_value, int64_t baud) {
     }
     return h_val;
 #else
+    speed_t spd;
+    if (!core_serial_baud_to_speed(baud, &spd)) {
+        return 0;
+    }
     int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return 0;
     int flags = fcntl(fd, F_GETFL, 0);
@@ -802,9 +810,10 @@ int64_t rt_serial_open(int64_t device_value, int64_t baud) {
     tios.c_cflag |= (tcflag_t)(CS8 | CREAD | CLOCAL);
     tios.c_cc[VMIN] = 1;
     tios.c_cc[VTIME] = 0;
-    speed_t spd = core_serial_baud_to_speed(baud);
-    (void)cfsetispeed(&tios, spd);
-    (void)cfsetospeed(&tios, spd);
+    if (cfsetispeed(&tios, spd) != 0 || cfsetospeed(&tios, spd) != 0) {
+        close(fd);
+        return 0;
+    }
     if (tcsetattr(fd, TCSANOW, &tios) != 0) {
         close(fd);
         return 0;

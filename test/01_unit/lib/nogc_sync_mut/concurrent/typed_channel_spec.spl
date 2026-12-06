@@ -1,4 +1,4 @@
-# @req REQ-STRONGER-TYPES-P4-CHANNEL
+# @req REQ-STRONGER-TYPES-P4-CHANNEL REQ-PROD-005 NFR-PROD-003
 use std.spec.*
 use std.nogc_sync_mut.concurrent.typed_channel.*
 
@@ -37,3 +37,58 @@ describe "Typed Channel Endpoints (Sender<T> / Receiver<T>)":
         expect(rx.recv()).to_equal(Ok(202))
         expect(rx.try_recv()).to_equal(Err(TryRecvError.Disconnected))
         expect(rx.recv()).to_equal(Err(RecvError.Disconnected))
+
+    it "rejects non-positive capacity on bounded_typed_channel":
+        expect(bounded_typed_channel<i64>(0).is_err()).to_equal(true)
+        expect(bounded_typed_channel<i64>(-4).is_err()).to_equal(true)
+
+    it "distinguishes Full backpressure from Closed and retains ownership on retry":
+        val created = bounded_typed_channel<text>(2)
+        expect(created.is_ok()).to_equal(true)
+        val pair = created.unwrap()
+        val tx = pair.0
+        val rx = pair.1
+        expect(tx.capacity()).to_equal(2)
+        expect(tx.try_send_checked("first").is_ok()).to_equal(true)
+        expect(tx.try_send_checked("second").is_ok()).to_equal(true)
+        expect(tx.len()).to_equal(2)
+
+        # Third send on open full channel returns Full(value), NOT Closed(value)
+        var recovered = ""
+        match tx.try_send_checked("unique-third"):
+            case Err(CheckedSendError.Full(v)):
+                recovered = v
+            case Err(CheckedSendError.Closed(_)):
+                fail("full open channel must not report Closed")
+            case Err(CheckedSendError.UnsupportedTransfer(_)):
+                fail("full open channel must not report UnsupportedTransfer")
+            case Ok(_):
+                fail("full open channel must reject third item")
+        expect(recovered).to_equal("unique-third")
+        expect(tx.is_closed()).to_equal(false)
+
+        # Drain one item, retry recovered payload, and verify FIFO delivery
+        expect(rx.try_recv()).to_equal(Ok("first"))
+        expect(tx.len()).to_equal(1)
+        expect(tx.try_send_checked(recovered).is_ok()).to_equal(true)
+        expect(rx.try_recv()).to_equal(Ok("second"))
+        expect(rx.try_recv()).to_equal(Ok("unique-third"))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Empty))
+
+        # After close, checked send returns Closed(value)
+        tx.close()
+        match tx.try_send_checked("after-close"):
+            case Err(CheckedSendError.Closed(v)):
+                expect(v).to_equal("after-close")
+            case _:
+                fail("closed channel must return CheckedSendError.Closed")
+
+    it "round-trips a real zero integer payload through a bounded typed channel":
+        val pair = bounded_typed_channel<i64>(2).unwrap()
+        val tx = pair.0
+        val rx = pair.1
+        expect(tx.try_send_checked(0).is_ok()).to_equal(true)
+        expect(tx.try_send_checked(42).is_ok()).to_equal(true)
+        expect(rx.try_recv()).to_equal(Ok(0))
+        expect(rx.try_recv()).to_equal(Ok(42))
+        expect(rx.try_recv()).to_equal(Err(TryRecvError.Empty))
