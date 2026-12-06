@@ -49,6 +49,7 @@ Options:
   --p4-stage5-tools=all|none       Build Stage-5 essential tools during P4b (default: all)
   --library-units                  Enable static library-unit archive/cache linking
   --no-library-units               Use flat src -> .o per-file linking (default)
+  --file-worker-batch=<N>          Modules per file-worker unit when build-mode=file (default: 64)
   --linker=auto|internal|external  Native linker engine (default: auto)
   --link-mode=one-binary           CLI link mode (fixed: one-binary)
   --output=<dir>                   Output / build root
@@ -95,6 +96,7 @@ debug_only=0
 release_only=0
 build_mode="${SIMPLE_P4_BUILD_MODE:-file}"
 library_units="${SIMPLE_P4_LIBRARY_UNITS:-0}"
+file_worker_batch="${SIMPLE_FILE_WORKER_BATCH:-}"
 slim_first="${SIMPLE_P4_SLIM_FIRST:-0}"
 backend=llvm
 needed_backends="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
@@ -147,7 +149,7 @@ while [ "$argc" -gt 0 ]; do
   arg=$1; shift; argc=$((argc - 1))
   case "$arg" in
     --build-mode|--compile-mode|--backend|--needed-backends|--p4-needed-backends|\
-    --composition|--closure-budget|--p4-stage5-tools|--linker|\
+    --composition|--closure-budget|--p4-stage5-tools|--linker|--file-worker-batch|\
     --link-mode|--p4-link-mode|--output|--build-root|--source-root|--cache-dir|\
     --seed-dir|--runtime-path|--p2-bin|--p3a-bin|--p3b-bin|--jobs|--threads|\
     --target|--arch|--win-config|--profile|--bootstrap-receipt|--produce-receipt|\
@@ -222,6 +224,7 @@ while [ "$#" -gt 0 ]; do
       esac ;;
     --library-units) library_units=1 ;;
     --no-library-units) library_units=0 ;;
+    --file-worker-batch=*) file_worker_batch=${1#*=} ;;
     --linker=*)
       build_linker=${1#*=}
       case "$build_linker" in
@@ -316,6 +319,14 @@ case "$library_units" in
   0|false) library_units=0 ;;
   *) arg_error "SIMPLE_P4_LIBRARY_UNITS must be 0 or 1 (got '$library_units')" ;;
 esac
+if [ -n "$file_worker_batch" ]; then
+  case "$file_worker_batch" in
+    ''|*[!0-9]*) arg_error "--file-worker-batch must be a positive integer (got '$file_worker_batch')" ;;
+  esac
+  if [ "$file_worker_batch" -le 0 ] 2>/dev/null; then
+    arg_error "--file-worker-batch must be a positive integer (got '$file_worker_batch')"
+  fi
+fi
 
 . "$repo_root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
 
@@ -571,6 +582,7 @@ build_delegate_args() {
   [ "$slim_acceptance" = "0" ] && set -- "$@" --no-slim-acceptance
   [ -n "$target_arg" ] && set -- "$@" "--target=$target_arg"
   [ -n "$jobs" ] && set -- "$@" "--threads=$jobs"
+  [ -n "$file_worker_batch" ] && set -- "$@" "--file-worker-batch=$file_worker_batch"
   set -- "$@" "--source-root=$source_root" "--build-root=$build_root" "--runtime-path=$runtime_path"
   [ -n "$producer_bin" ] && set -- "$@" "--p3b-bin=$producer_bin"
   [ -n "$backend_plugin" ] && set -- "$@" "--backend-plugin=$backend_plugin"
@@ -914,7 +926,7 @@ write_debug_cache_stamp() {
 
 # Optional first-build slim bootstrap compiler (--slim-first): builds
 # core-host-slim release simple via src -> .o and promotes it as producer_bin.
-if [ "$slim_first" = "1" ] && [ "$debug_only" -eq 0 ] && [ "$release_only" -eq 0 ]; then
+if [ "$slim_first" = "1" ] && [ "$from_p3" -eq 0 ]; then
   _slim_stage_root="$build_root/slim-bootstrap-stage"
   _slim_bin="$_slim_stage_root/p4-from-p3b/bin/simple${p4_exe}"
   echo "=== [P4:slim-first] Building core-host-slim bootstrap compiler -> $_slim_bin ==="
@@ -926,15 +938,18 @@ if [ "$slim_first" = "1" ] && [ "$debug_only" -eq 0 ] && [ "$release_only" -eq 0
     "--source-root=$source_root" "--build-root=$_slim_stage_root" \
     "--runtime-path=$runtime_path" "--p3b-bin=$producer_bin" \
     ${target_arg:+"--target=$target_arg"} ${jobs:+"--threads=$jobs"} \
+    ${file_worker_batch:+"--file-worker-batch=$file_worker_batch"} \
     ${mem_guard:+"--mem-guard=$mem_guard"} || exit $?
   [ -x "$_slim_bin" ] || { echo "ERROR: [P4:slim-first] missing $_slim_bin" >&2; exit 1; }
   "$_slim_bin" --version >/dev/null || { echo "ERROR: [P4:slim-first] --version failed on $_slim_bin" >&2; exit 1; }
   producer_bin=$_slim_bin
-  compute_debug_cache_key || arg_error "cannot recompute phase4 debug cache key after slim-first build"
-  if [ "$from_p3" -eq 0 ] && debug_cache_is_valid; then
-    debug_cache_status='hit'
-  else
-    debug_cache_status='miss'
+  if [ "$release_only" -eq 0 ]; then
+    compute_debug_cache_key || arg_error "cannot recompute phase4 debug cache key after slim-first build"
+    if debug_cache_is_valid; then
+      debug_cache_status='hit'
+    else
+      debug_cache_status='miss'
+    fi
   fi
 fi
 
