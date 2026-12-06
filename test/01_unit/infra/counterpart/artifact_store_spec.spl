@@ -200,41 +200,38 @@ describe "Counterpart artifact manifest":
 # ============================================================================
 # @manual_section: Filesystem faults
 
-extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+use std.nogc_sync_mut.io.process_ops.{process_run}
 
 describe "Counterpart artifact store under real filesystem faults":
     it "fails a put when the artifact root cannot be created":
-        step("Make the store's parent directory read-only with the root absent")
+        step("Plant a regular file where the store's parent directory belongs, so the root can never be created")
         val parent = "build/counterparts"
-        val root = "build/counterparts/artifacts"
-        val (mk_out, mk_err, mk_code) = rt_process_run("/bin/mkdir", ["-p", parent])
+        val (mk_out, mk_err, mk_code) = process_run("/bin/mkdir", ["-p", "build"])
         assert_equal(mk_code, 0)
-        val (rm_out, rm_err, rm_code) = rt_process_run("/bin/rm", ["-rf", root])
+        val (rm_out, rm_err, rm_code) = process_run("/bin/rm", ["-rf", parent])
         assert_equal(rm_code, 0)
-        val (ro_out, ro_err, ro_code) = rt_process_run("/bin/chmod", ["555", parent])
-        assert_equal(ro_code, 0)
+        assert_true(rt_file_write_text(parent, "not a directory"))
         step("Attempt the put against the uncreatable root")
         val put = artifact_put("fault: uncreatable root", "run-fault-root")
-        step("Restore the directory before judging, so a failure cannot poison other specs")
-        val (rw_out, rw_err, rw_code) = rt_process_run("/bin/chmod", ["755", parent])
-        assert_equal(rw_code, 0)
+        step("Restore the parent before judging, so a failure cannot poison other specs")
+        assert_true(rt_file_delete(parent))
         assert_false(put.ok)
         assert_true(put.error.contains("cannot create artifact root"))
 
     it "fails a put when the final blob path cannot be written":
-        step("Compute the content's digest and make ONLY its shard directory read-only")
+        step("Compute the content's digest and plant a regular file where its shard directory belongs")
         val content = "fault: unwritable shard 2026-08-15"
         val staged = artifact_put(content, "run-fault-shard-probe")
         assert_true(staged.ok)
         val digest = staged.artifact.sha256
         val shard_dir = "build/counterparts/artifacts/" + artifact_shard(digest)
-        step("Remove the stored blob, then freeze the shard directory")
+        step("Remove the stored blob and its shard directory, then block the shard path with a file")
         assert_true(rt_file_delete(staged.artifact.path))
-        val (ro_out, ro_err, ro_code) = rt_process_run("/bin/chmod", ["555", shard_dir])
-        assert_equal(ro_code, 0)
+        val (rm_out, rm_err, rm_code) = process_run("/bin/rm", ["-rf", shard_dir])
+        assert_equal(rm_code, 0)
+        assert_true(rt_file_write_text(shard_dir, "not a directory"))
         step("Re-put the same content: staging succeeds, the final write cannot")
         val put = artifact_put(content, "run-fault-shard")
-        val (rw_out, rw_err, rw_code) = rt_process_run("/bin/chmod", ["755", shard_dir])
-        assert_equal(rw_code, 0)
+        assert_true(rt_file_delete(shard_dir))
         assert_false(put.ok)
         assert_true(put.error.contains("cannot write artifact to"))
