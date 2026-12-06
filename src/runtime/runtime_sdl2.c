@@ -862,7 +862,7 @@ static bool sdl2_present_rgba_view(int64_t window_handle, const void* pixels,
 #if defined(SIMPLE_RUNTIME_NATIVE_ARRAY_OWNER)
 bool rt_sdl2_present_rgba(int64_t window_handle, SplArray* pixels, int64_t width, int64_t height) {
     SplI64ArrayView view;
-    if (!rt_array_i64_view_checked((int64_t)(uintptr_t)pixels, &view)) return false;
+    if (!spl_array_i64_view_checked((int64_t)(uintptr_t)pixels, &view)) return false;
     return sdl2_present_rgba_view(window_handle, view.context, view.count,
                                  view.read, width, height);
 }

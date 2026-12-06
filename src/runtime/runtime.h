@@ -757,7 +757,7 @@ typedef struct SplI64ArrayView {
     int64_t count;
     bool (*read)(const void* context, int64_t index, int64_t* out);
 } SplI64ArrayView;
-bool rt_array_i64_view_checked(int64_t value, SplI64ArrayView* out);
+bool spl_array_i64_view_checked(int64_t value, SplI64ArrayView* out);
 /* Hosted twins of the arm64 freestanding byte helpers (byte_utils.spl):
  * unsigned index, out-of-bounds answers 0. Both return i64 per codegen's
  * RuntimeFuncSpec, never a bare u32 (upper x0 bits would be unspecified). */

@@ -12519,7 +12519,7 @@ static bool rt_core_i64_view_read(const void* context, int64_t index, int64_t* o
     return true;
 }
 
-bool rt_array_i64_view_checked(int64_t value, SplI64ArrayView* out) {
+bool spl_array_i64_view_checked(int64_t value, SplI64ArrayView* out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     RtCoreArray* array = rt_core_as_registered_array(value);
