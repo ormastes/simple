@@ -88,3 +88,67 @@ Landed in 2026-12-02 Carbon/Pro-reviewed closeout PRs: #13735 (W1), #13737 (Z1),
    All remaining files are owner, deleted-API, CSS or no-definition cases. Owner decision: flip the default only when the census reaches 0.
 7. **CSS/HTML/browser work**: postponed by the owner.
 8. ~~**MCP CLI passthrough argv conversion**~~ — **LANDED (#13179 + #13484)**: `src/app/mcp/cli_passthrough.spl` uses `mcp_run_argv`, contract spec `mcp_cli_argv_passthrough_contract_spec.spl` (7/7) landed in #13484, bug `mcp_app_vcs_tools_shell_injection_2026-12-01.md` is `fixed-verified`, and `todo_db.sdn` row 534 is `closed`.
+
+## Addendum 2026-12-06 (lane p3-k1, Kimi) — sweep continuation after the Claude session's spend-limit stop
+
+The p3_open list (32 bug docs, Claude scratchpad 2026-12-06 06:58) was
+re-triaged against tip `fa08a6360c9`. Actions landed:
+
+- **PR #14664**: `activation_hook_builtin_registry_unreachable_2026-11-15`
+  CLOSED (activation_hook_spec 11/11 on tip); `app_mcp_bugdb_resource_unloadable_2026-11-15`
+  CLOSED (bugdb_resource_loads_spec 2/2); `caret_launcher_ignores_caret_entry_2026-11-14`
+  header aligned to its 2026-11-29 shard closure;
+  `seed_byte_len_on_nested_slice_call_not_found_2026-11-12` corrected to
+  **partially fixed, open** — the p3d triage probe was ASCII-only; the
+  original multibyte repro still fails inside a spec `it` block (plain `run`
+  works; matrix in the doc addendum). New spec
+  `test/01_unit/compiler/interpreter/nested_str_call_byte_len_spec.spl`
+  pins the fixed ASCII chained dispatch (3/3).
+- **PR #14681**: `child_cwd_drive_root_bare_drive_2026-12-06` (the deferred
+  "child_cwd_spec C:/ root bug") FIXED — drive-root project resolved to the
+  drive-relative bare `Q:`; parent walk now returns `X:/`; pinned by a new
+  `child_cwd_spec` example (9/9) + subst-drive before/after matrix in the doc.
+
+Re-triage verdicts for the rest of p3_open (no code change this lane):
+
+- **Rust-seed-blocked** (need cargo build, out of pure-Simple lane scope):
+  `coverage_probe_plan_skips_struct_method_decisions_2026-08-15`,
+  `interpreter_it_block_dict_index_assign_not_persisted_2026-10-25`,
+  `provable_class_rejection_rejects_tier_shim_structs_2026-11-28`,
+  `worker_thread_panic_escapes_spec_catch_panic_2026-12-01`,
+  `seed_spl_pat_001_location_names_importer_file_2026-11-13`,
+  `seed_rust_build_not_reproducible_2026-11-02`, and the multibyte residual of
+  `seed_byte_len_on_nested_slice_call_not_found_2026-11-12`.
+- **lint_forced_jit_clean_target_unwrap_none_2026-11-27**: one symptom of the
+  known-wrong lint JIT lane (driver pins lint to the interpreter,
+  `lint-jit-parity-unproven`, see lint_jit_segv_text_as_string_array_2026-10-10).
+  Fixing the unwrap in `entry_and_fixes.spl` cannot meet the acceptance
+  (byte-identical diagnostics) while the lane miscompiles
+  `_collect_indexed_call_replacements`; treat as part of the lint-JIT parity
+  effort, not a point fix.
+- **Host/tool-blocked**: baremetal_* (QEMU/board lanes),
+  cuda_* / ide_cuda_* (CUDA host), linux_riscv32_hosted_unsupported,
+  runtime_process_pin_dynamic_elf (Linux), engine2d/interp perf pair
+  (perf isolation), lcd_text_hinted_at_dpr2_dpr3 (needs Chrome-parity
+  harness), string_interp_malformed_brace (18k-site codemod needs a frozen
+  lane), set_literal_s_brace (feature gap).
+- **Already closed upstream**: `jit_block_use_same_name_class_segv_2026-11-27`,
+  `rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26`,
+  `untagged_specs_for_unbuilt_features_2026-09-20`,
+  `engine2d_vulkan_software_showcase_frame_divergence_2026-07-02`
+  (not reproducible note).
+
+Open pure-Simple work carried forward:
+
+1. `mir_unit_ordering_non_i64_units_2026-11-30` — extend the same-unit
+   ordering lowering (`expr_dispatch.spl:7932-7970`,
+   `binary_operand_i64_unit_symbol_v1` is i64-only) to float-backed and
+   narrow-int units. Needs width/signedness-correct payload loads and a
+   float compare path plus native-tier verification; the refusal is
+   fail-closed and spec-pinned, so scope it as its own lane.
+2. **Strict `use` default**: the census stands at 31 (item 6 above, 2026-12-01;
+   down from 55 at the 2026-11-30 p3-y3 re-run). Remaining files are
+   owner-decision, deleted-API, CSS (postponed), or no-definition cases —
+   no mechanical repoints left; 2 stale-probe deletions are an owner call.
+3. **sffi-v2-authority** duplicate-extern unification (item 4 above)
+   still needs several lanes.
