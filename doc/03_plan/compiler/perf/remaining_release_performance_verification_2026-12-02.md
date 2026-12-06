@@ -868,3 +868,32 @@ controls must cover ordinary and packed layouts, aliases and lifetime,
 negative/out-of-range indices, invalid handles, wrong kinds and noninteger
 values. Preserve standalone lenient reads. Full application timing remains
 pending these controls.
+
+## A09 Adler32 native object-stage probe control (2026-12-07)
+
+Run 47656618817 supplied diagnostic compiler
+`335c9cb830129a3139f10ae7a2dba1eb20176c5590f69e26f081c13aeca94821`
+from source `3d830617f3b12c4a1a5bdb0c38fce6054ee97f5a`. Each arm rebuilt
+the same module from a fresh tmpfs project with a Linux-local PATH. The
+configuration change set `SIMPLE_RT_OBJ_CACHE_DIR` to a new private writable
+directory. The table counts traced child argv and uses the compiler's clock
+from native session open through post-codegen collection.
+
+| Runtime-object cache directory | clang-18 --version | clang-18 -c | Internal span |
+|---|---:|---:|---:|
+| No explicit directory | 2 | 1 | 172 ms |
+| Private writable directory | 1 | 1 | 141 ms |
+
+Both builds exited zero and produced the same 2,024-byte object, SHA-256
+`26df4fd83ee6d774dbcea8c9976537f73532f20b0a39c8dc7a596a8b2c5183e2`.
+The writable directory contained a `simple-tool-runs-stat-v2` entry for
+`/usr/bin/clang-18` whose SHA-256 matched its separate seal. The single
+traced observation per arm establishes one fewer version probe in this
+object build. Whole-build latency, compiler admission and the 500 ms
+fresh-application target remain open.
+
+Local receipts under `C:/dev/wt-perf/` are
+`stage2-3d830617-a05-native-phase/receipt.md` and
+`stage2-3d830617-a05-native-phase-disk-memo/receipt.md`. Each directory
+retains the child argv and emitted object. The second also retains the
+memo and seal under `keys/`.
