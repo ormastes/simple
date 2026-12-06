@@ -664,3 +664,56 @@ new trace controller prepared (not executed):
 MIR diagnostic: `C:/dev/wt-perf/jit-route-attribution-20261206/mir-scale-47595713519/tmpfs-result/`.
 Current integrated release targets remain unqualified. Do not infer duration or
 success for next remote stages from prior component results.
+
+### U03 optional hosted Tiny presentation adapter (2026-12-06)
+
+The selected hosted adapter implements the existing TinyPresentPortV1 in
+`os.compositor.host_services.tiny_sdl2_present`, without a Tiny-core dependency
+on hosted SDL or a second renderer. It borrows the caller-owned canonical
+Window/event-loop generation, binds bounded reusable i64 RGBA staging,
+validates TinyRenderedSurfaceV1 and capability bits, and checks shape before
+begin and finish. Full-frame submission is explicit, not partial damage.
+It rejects an old shape after resize, requires a new bind, and propagates
+the canonical checked SDL boolean. No eager provider is added to base profiles.
+
+Exact current selected source base 0644d43c9b31d430f23a5c4f19701c123410e95a and staged adapter; retained
+Linux P1 SHA-256 765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b,
+historical runtime0420ce10 with the same anchored owner correction and final
+private spl_array_i64_view_checked name from merged #14793. Only the SDL TU
+gets the explicit native-array owner define through the private diagnostic
+compiler wrapper. This is not current compiler admission. Selected closure
+14 files, one worker, final build 78.550 s, sampled group peak 624496 KiB
+(compile diagnostic, not application memory). Final ELF 122232 B, SHA-256
+4a331fa1745aed28104a9edf48515dbe0b75e2d646bc2ff8577ddfda9b103c52;
+DT_NEEDED libc.so.6, ld-linux-x86-64.so.2, libm.so.6. SDL2 is an on-demand
+dependency in this fixture, not omitted from total deployment accounting.
+Executed under SDL dummy, actual exit 0 and empty stderr:
+
+`	ext
+argb=0,0,305419904,305419904
+rgb565=0,0,16711935,16711935
+rejection=2,1,2,1,2,0,5,true
+tiny hosted bridge exact
+```
+
+This checks exact RGBA conversion from real software-rendered ARGB and
+RGB565, valid native submissions, unopened/duplicate transaction,
+excessive damage, corrupt pixel count, resize mismatch, explicit rebind,
+destroyed-window generation refusal and caller quit. The 2 x 2 staging
+array holds four i64 words (32 logical bytes); renderer holds four i32
+words (16 logical bytes), SDL owner has a temporary RGBA allocation.
+No lifecycle RSS claim. Provider false is mapped to explicit failure,
+but was not forced after a valid preflight; the earlier SDL prerequisite
+control separately exercised provider rejection. Actual desktop
+presentation and OS input remain open, and the previous useful offscreen
+label/button control does not prove actual window scanout.
+
+Retained exact source/control/adapter, actual build and receipt, ELF:
+C:/dev/wt-perf/tiny-hosted-present-evidence-20261206/
+(source.tar, adapter.spl, control.spl, history-edit.py, build.py, none-fixed.log,
+none-fixed-result.sdn, none-fixed). Provider-free modern SSpec admission cases and
+composition checks await the integrated admitted runner. Real host
+lifecycle/startup/deployment/memory qualification stays open.
+The first guarded push rejected four noncanonical return nil sites; these now
+use the correct None optional return. The modified native fixture passed again.
+Original failed guard is retained as failed-guard-nil.log.
