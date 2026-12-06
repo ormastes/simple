@@ -1,0 +1,181 @@
+# XRay resident startup consumer qualification binding & admission seam.
+# Issues an XrayResidentAdmissionTokenV1 only when a decoded, shape-validated
+# TraceQualificationRecordV1 matches the compiler-emitted section receipt,
+# loaded-image closure snapshot, verified startup export, and one-shot startup
+# ownership window. Never bypasses trace_resident_require_qualified_v1() when
+# no admission token is present.
+use std.common.trace.observer_contract_v1.{
+    TraceBackendV1,
+    TraceCapabilitiesV1,
+    TraceConfigV1,
+    TraceConsistencyV1,
+    TraceFailureV1,
+    TraceInstrumentationV1,
+    TracePatchModeV1
+}
+use std.common.trace.observer_qualification_record_v1.{
+    TraceQualificationRecordV1,
+    trace_qualification_record_decode_v1
+}
+use std.common.trace.observer_resident_admission_v1.{trace_resident_require_qualified_v1}
+use std.common.trace.observer_config_v1.{trace_config_validate_v1}
+
+pub enum XrayStartupWindowV1:
+    OneShotStartupOwner
+    PostStartup
+    SpawnedWorker
+
+pub enum XrayExportVerificationV1:
+    Verified
+    MissingExport
+    Unchecked
+
+pub enum XrayProfileKindV1:
+    Production
+    FixtureExperiment
+
+pub struct XrayQualifiedSectionReceiptV1:
+    section_name: text
+    record_digest: [u8]
+    linked_closure_digest: [u8]
+    startup_export_verified: XrayExportVerificationV1
+
+pub struct XrayLoadedImageSnapshotV1:
+    section_name: text
+    image_digest: [u8]
+
+pub struct XrayResidentAdmissionTokenV1:
+    profile_kind: XrayProfileKindV1
+    capabilities: TraceCapabilitiesV1
+    record_digest: [u8]
+    linked_closure_digest: [u8]
+
+pub fn xray_resident_section_name_v1() -> text:
+    "__simple_xray_qualified_profile_v1"
+
+fn _digests_equal_v1(lhs: [u8], rhs: [u8]) -> bool:
+    if lhs.len() != rhs.len():
+        return false
+    for index in 0..lhs.len():
+        if lhs[index] != rhs[index]:
+            return false
+    true
+
+fn _bytes_to_hex_v1(bytes: [u8]) -> text:
+    val digits = ["0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "a", "b", "c", "d", "e", "f"]
+    var out = ""
+    for byte in bytes:
+        val value = byte as i64
+        out = out + digits[(value >> 4) & 15] + digits[value & 15]
+    out
+
+fn _profile_kind_name_v1(kind: XrayProfileKindV1) -> text:
+    match kind:
+        case Production: "production"
+        case FixtureExperiment: "fixture_experiment"
+
+fn _backend_name_v1(backend: TraceBackendV1) -> text:
+    match backend:
+        case Auto: "auto"
+        case Llvm: "llvm"
+        case Simple: "simple"
+        case None: "none"
+
+pub fn xray_resident_bind_qualified_profile_v1(
+    encoded_record: [u8],
+    receipt: XrayQualifiedSectionReceiptV1,
+    loaded_image: XrayLoadedImageSnapshotV1,
+    window: XrayStartupWindowV1
+) -> Result<XrayResidentAdmissionTokenV1, TraceFailureV1>:
+    val record = trace_qualification_record_decode_v1(encoded_record)?
+    if window != XrayStartupWindowV1.OneShotStartupOwner:
+        return Err(TraceFailureV1.UnsupportedProfile)
+    if receipt.startup_export_verified != XrayExportVerificationV1.Verified:
+        return Err(TraceFailureV1.UnsupportedProfile)
+    val expected_section = xray_resident_section_name_v1()
+    if receipt.section_name != expected_section or loaded_image.section_name != expected_section:
+        return Err(TraceFailureV1.InvalidMap)
+    if (not _digests_equal_v1(receipt.record_digest, record.digests[0]) or
+            not _digests_equal_v1(receipt.linked_closure_digest, record.digests[6]) or
+            not _digests_equal_v1(loaded_image.image_digest, record.digests[6])):
+        return Err(TraceFailureV1.InvalidMap)
+
+    var profile_kind = XrayProfileKindV1.Production
+    var profiles: [text] = []
+    if record.profile == 1:
+        profile_kind = XrayProfileKindV1.Production
+        profiles = ["xray-llvm-prod-v1"]
+    elif record.profile == 2:
+        profile_kind = XrayProfileKindV1.FixtureExperiment
+        profiles = ["xray-llvm-fixture-v1"]
+    else:
+        return Err(TraceFailureV1.UnsupportedProfile)
+
+    val capabilities = TraceCapabilitiesV1(
+        backend: TraceBackendV1.Llvm,
+        target: "linux-x86_64",
+        abi_profiles: profiles,
+        event_mask: 255u64,
+        live_patching: false,
+        paired_spans: false,
+        instrumentation_present: true,
+        max_buffer_bytes: record.buffer_bytes,
+        max_contexts: record.max_contexts,
+        max_depth: 128u64,
+        max_resident_generations: record.max_generations,
+        diagnostic: "qualified resident startup profile bound"
+    )
+    Ok(XrayResidentAdmissionTokenV1(
+        profile_kind: profile_kind,
+        capabilities: capabilities,
+        record_digest: receipt.record_digest,
+        linked_closure_digest: receipt.linked_closure_digest
+    ))
+
+pub fn xray_resident_evaluate_admission_v1(
+    token: XrayResidentAdmissionTokenV1?,
+    config: TraceConfigV1
+) -> Result<TraceCapabilitiesV1, TraceFailureV1>:
+    match token:
+        case None:
+            trace_resident_require_qualified_v1()?
+            Err(TraceFailureV1.UnsupportedProfile)
+        case Some(bound):
+            trace_config_validate_v1(config)?
+            if config.instrumentation != TraceInstrumentationV1.Dynamic:
+                return Err(TraceFailureV1.InstrumentationAbsent)
+            if (config.consistency != TraceConsistencyV1.RawEdges or
+                    config.patch_mode != TracePatchModeV1.Quiescent):
+                return Err(TraceFailureV1.UnsupportedConsistency)
+            if not bound.capabilities.abi_profiles.contains(config.abi_profile):
+                return Err(TraceFailureV1.UnsupportedProfile)
+            if (config.max_contexts > bound.capabilities.max_contexts or
+                    config.buffer_bytes > bound.capabilities.max_buffer_bytes or
+                    config.max_resident_generations > bound.capabilities.max_resident_generations):
+                return Err(TraceFailureV1.ResourceExhausted)
+            Ok(bound.capabilities)
+
+pub fn xray_resident_admission_token_to_sdn_v1(token: XrayResidentAdmissionTokenV1) -> text:
+    var profiles_text = ""
+    for profile in token.capabilities.abi_profiles:
+        if profiles_text != "":
+            profiles_text = profiles_text + ", "
+        profiles_text = profiles_text + "\"" + profile + "\""
+    val profile_kind_name = _profile_kind_name_v1(token.profile_kind)
+    val backend_name = _backend_name_v1(token.capabilities.backend)
+    var out = "xray_resident_admission_token:\n"
+    out = out + "    schema: 1\n"
+    out = out + "    profile_kind: " + profile_kind_name + "\n"
+    out = out + "    backend: " + backend_name + "\n"
+    out = out + "    target: \"" + token.capabilities.target + "\"\n"
+    out = out + "    abi_profiles: [" + profiles_text + "]\n"
+    out = out + "    event_mask: " + token.capabilities.event_mask.to_string() + "\n"
+    out = out + "    max_buffer_bytes: " + token.capabilities.max_buffer_bytes.to_string() + "\n"
+    out = out + "    max_contexts: " + token.capabilities.max_contexts.to_string() + "\n"
+    out = out + "    max_depth: " + token.capabilities.max_depth.to_string() + "\n"
+    out = out + "    max_resident_generations: " + token.capabilities.max_resident_generations.to_string() + "\n"
+    out = out + "    record_digest: \"" + _bytes_to_hex_v1(token.record_digest) + "\"\n"
+    out = out + "    linked_closure_digest: \"" + _bytes_to_hex_v1(token.linked_closure_digest) + "\"\n"
+    out = out + "    diagnostic: \"" + token.capabilities.diagnostic + "\"\n"
+    out

@@ -1,0 +1,357 @@
+use std.spec.{describe, it, expect}
+use std.common.trace.observer_contract_v1.{
+    TraceBackendV1,
+    TraceConfigV1,
+    TraceConsistencyV1,
+    TraceFailureV1,
+    TraceInstrumentationV1,
+    TracePatchModeV1
+}
+use std.common.trace.observer_config_v1.{trace_config_defaults_v1}
+use std.common.trace.observer_qualification_record_v1.{
+    TRACE_QUALIFICATION_DIGEST_COUNT_V1,
+    TRACE_QUALIFICATION_REQUIRED_EVIDENCE_V1,
+    TRACE_QUALIFICATION_TEST_EVIDENCE_V1,
+    TraceQualificationRecordV1,
+    trace_qualification_record_encode_v1
+}
+use std.common.trace.observer_resident_admission_v1.{trace_resident_require_qualified_v1}
+use std.common.trace.observer_resident_profile_binding_v1.{
+    XrayExportVerificationV1,
+    XrayLoadedImageSnapshotV1,
+    XrayProfileKindV1,
+    XrayQualifiedSectionReceiptV1,
+    XrayResidentAdmissionTokenV1,
+    XrayStartupWindowV1,
+    xray_resident_admission_token_to_sdn_v1,
+    xray_resident_bind_qualified_profile_v1,
+    xray_resident_evaluate_admission_v1,
+    xray_resident_section_name_v1
+}
+
+fn make_digest(fill: u8) -> [u8]:
+    var out: [u8] = []
+    for index in 0..32:
+        out.push(((fill as i64 + index) & 255) as u8)
+    out
+
+fn make_zero_digest() -> [u8]:
+    var out: [u8] = []
+    for _ in 0..32:
+        out.push(0u8)
+    out
+
+fn make_digests(zero_slot7: bool) -> [[u8]]:
+    var digests: [[u8]] = []
+    for slot in 0..TRACE_QUALIFICATION_DIGEST_COUNT_V1:
+        if zero_slot7 and slot == 7:
+            digests.push(make_zero_digest())
+        else:
+            digests.push(make_digest((slot + 10) as u8))
+    digests
+
+fn make_encoded_record(profile: u64) -> ([u8], [[u8]]):
+    val is_fixture = profile == 2
+    val evidence = if is_fixture: TRACE_QUALIFICATION_TEST_EVIDENCE_V1 else: TRACE_QUALIFICATION_REQUIRED_EVIDENCE_V1
+    val digests = make_digests(is_fixture)
+    val record = TraceQualificationRecordV1(
+        target: 1u64,
+        profile: profile,
+        evidence_mask: evidence,
+        max_contexts: 8u64,
+        buffer_bytes: 98304u64,
+        resident_bytes: 40000000u64,
+        max_generations: 1u64,
+        metadata_reserve: 33554432u64,
+        word_bytes: 8u64,
+        digests: digests
+    )
+    (trace_qualification_record_encode_v1(record).unwrap(), digests)
+
+fn make_receipt(digests: [[u8]], verification: XrayExportVerificationV1) -> XrayQualifiedSectionReceiptV1:
+    XrayQualifiedSectionReceiptV1(
+        section_name: xray_resident_section_name_v1(),
+        record_digest: digests[0],
+        linked_closure_digest: digests[6],
+        startup_export_verified: verification
+    )
+
+fn make_snapshot(digests: [[u8]]) -> XrayLoadedImageSnapshotV1:
+    XrayLoadedImageSnapshotV1(
+        section_name: xray_resident_section_name_v1(),
+        image_digest: digests[6]
+    )
+
+fn make_admissible_config(abi_profile: text) -> TraceConfigV1:
+    var config = trace_config_defaults_v1()
+    config.instrumentation = TraceInstrumentationV1.Dynamic
+    config.backend = TraceBackendV1.Llvm
+    config.consistency = TraceConsistencyV1.RawEdges
+    config.patch_mode = TracePatchModeV1.Quiescent
+    config.abi_profile = abi_profile
+    config.buffer_bytes = 98304u64
+    config.max_contexts = 8u64
+    config.max_resident_generations = 1u64
+    config
+
+describe "XRay resident startup consumer qualification binding & admission":
+    it "binds Profile 1 production record and admits matching dynamic raw-edge quiescent config":
+        val pair = make_encoded_record(1u64)
+        val encoded = pair.0
+        val digests = pair.1
+        val receipt = make_receipt(digests, XrayExportVerificationV1.Verified)
+        val snapshot = make_snapshot(digests)
+        val bound = xray_resident_bind_qualified_profile_v1(
+            encoded, receipt, snapshot, XrayStartupWindowV1.OneShotStartupOwner)
+        expect(bound.is_ok()).to_equal(true)
+        val token = bound.unwrap()
+        expect(token.profile_kind).to_equal(XrayProfileKindV1.Production)
+        expect(token.capabilities.backend).to_equal(TraceBackendV1.Llvm)
+        expect(token.capabilities.target).to_equal("linux-x86_64")
+        expect(token.capabilities.abi_profiles.len()).to_equal(1)
+        expect(token.capabilities.abi_profiles[0]).to_equal("xray-llvm-prod-v1")
+        expect(token.capabilities.event_mask).to_equal(255u64)
+        expect(token.capabilities.live_patching).to_equal(false)
+        expect(token.capabilities.paired_spans).to_equal(false)
+        expect(token.capabilities.instrumentation_present).to_equal(true)
+        expect(token.capabilities.max_buffer_bytes).to_equal(98304u64)
+        expect(token.capabilities.max_contexts).to_equal(8u64)
+        expect(token.capabilities.max_depth).to_equal(128u64)
+        expect(token.capabilities.max_resident_generations).to_equal(1u64)
+        expect(token.capabilities.diagnostic).to_equal("qualified resident startup profile bound")
+
+        val admitted = xray_resident_evaluate_admission_v1(
+            Some(token), make_admissible_config("xray-llvm-prod-v1"))
+        expect(admitted.is_ok()).to_equal(true)
+        expect(admitted.unwrap().abi_profiles[0]).to_equal("xray-llvm-prod-v1")
+
+    it "binds Profile 2 fixture experiment with zero slot-7 digest and admits matching fixture config":
+        val pair = make_encoded_record(2u64)
+        val encoded = pair.0
+        val digests = pair.1
+        val receipt = make_receipt(digests, XrayExportVerificationV1.Verified)
+        val snapshot = make_snapshot(digests)
+        val bound = xray_resident_bind_qualified_profile_v1(
+            encoded, receipt, snapshot, XrayStartupWindowV1.OneShotStartupOwner)
+        expect(bound.is_ok()).to_equal(true)
+        val token = bound.unwrap()
+        expect(token.profile_kind).to_equal(XrayProfileKindV1.FixtureExperiment)
+        expect(token.capabilities.abi_profiles[0]).to_equal("xray-llvm-fixture-v1")
+
+        var config = make_admissible_config("xray-llvm-fixture-v1")
+        config.backend = TraceBackendV1.Auto
+        config.max_contexts = 4u64
+        config.buffer_bytes = 49152u64
+        val admitted = xray_resident_evaluate_admission_v1(Some(token), config)
+        expect(admitted.is_ok()).to_equal(true)
+        expect(admitted.unwrap().max_contexts).to_equal(8u64)
+
+    it "fails closed when admission token is None and preserves default admission closure":
+        val direct = trace_resident_require_qualified_v1()
+        expect(direct.is_err()).to_equal(true)
+        expect(direct.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val evaluated = xray_resident_evaluate_admission_v1(
+            None, make_admissible_config("xray-llvm-prod-v1"))
+        expect(evaluated.is_err()).to_equal(true)
+        expect(evaluated.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+    it "rejects binding outside the OneShotStartupOwner startup window":
+        val pair = make_encoded_record(1u64)
+        val encoded = pair.0
+        val digests = pair.1
+        val receipt = make_receipt(digests, XrayExportVerificationV1.Verified)
+        val snapshot = make_snapshot(digests)
+
+        val post = xray_resident_bind_qualified_profile_v1(
+            encoded, receipt, snapshot, XrayStartupWindowV1.PostStartup)
+        expect(post.is_err()).to_equal(true)
+        expect(post.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val worker = xray_resident_bind_qualified_profile_v1(
+            encoded, receipt, snapshot, XrayStartupWindowV1.SpawnedWorker)
+        expect(worker.is_err()).to_equal(true)
+        expect(worker.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+    it "rejects binding when startup export is MissingExport or Unchecked":
+        val pair = make_encoded_record(1u64)
+        val encoded = pair.0
+        val digests = pair.1
+        val snapshot = make_snapshot(digests)
+
+        val missing = xray_resident_bind_qualified_profile_v1(
+            encoded,
+            make_receipt(digests, XrayExportVerificationV1.MissingExport),
+            snapshot,
+            XrayStartupWindowV1.OneShotStartupOwner)
+        expect(missing.is_err()).to_equal(true)
+        expect(missing.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val unchecked = xray_resident_bind_qualified_profile_v1(
+            encoded,
+            make_receipt(digests, XrayExportVerificationV1.Unchecked),
+            snapshot,
+            XrayStartupWindowV1.OneShotStartupOwner)
+        expect(unchecked.is_err()).to_equal(true)
+        expect(unchecked.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+    it "rejects binding when receipt or loaded image section name mismatches":
+        expect(xray_resident_section_name_v1()).to_equal("__simple_xray_qualified_profile_v1")
+        val pair = make_encoded_record(1u64)
+        val encoded = pair.0
+        val digests = pair.1
+
+        var bad_receipt = make_receipt(digests, XrayExportVerificationV1.Verified)
+        bad_receipt.section_name = "__wrong_section"
+        val res_receipt = xray_resident_bind_qualified_profile_v1(
+            encoded, bad_receipt, make_snapshot(digests), XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_receipt.is_err()).to_equal(true)
+        expect(res_receipt.err().unwrap()).to_equal(TraceFailureV1.InvalidMap)
+
+        var bad_snapshot = make_snapshot(digests)
+        bad_snapshot.section_name = "__wrong_image_section"
+        val res_snapshot = xray_resident_bind_qualified_profile_v1(
+            encoded,
+            make_receipt(digests, XrayExportVerificationV1.Verified),
+            bad_snapshot,
+            XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_snapshot.is_err()).to_equal(true)
+        expect(res_snapshot.err().unwrap()).to_equal(TraceFailureV1.InvalidMap)
+
+    it "rejects binding on receipt record digest or linked closure image digest mismatch":
+        val pair = make_encoded_record(1u64)
+        val encoded = pair.0
+        val digests = pair.1
+        val tampered = make_digest(240u8)
+
+        var bad_rec_digest = make_receipt(digests, XrayExportVerificationV1.Verified)
+        bad_rec_digest.record_digest = tampered
+        val res_rec = xray_resident_bind_qualified_profile_v1(
+            encoded, bad_rec_digest, make_snapshot(digests), XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_rec.is_err()).to_equal(true)
+        expect(res_rec.err().unwrap()).to_equal(TraceFailureV1.InvalidMap)
+
+        var bad_closure_digest = make_receipt(digests, XrayExportVerificationV1.Verified)
+        bad_closure_digest.linked_closure_digest = tampered
+        val res_closure = xray_resident_bind_qualified_profile_v1(
+            encoded, bad_closure_digest, make_snapshot(digests), XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_closure.is_err()).to_equal(true)
+        expect(res_closure.err().unwrap()).to_equal(TraceFailureV1.InvalidMap)
+
+        var bad_image_digest = make_snapshot(digests)
+        bad_image_digest.image_digest = tampered
+        val res_image = xray_resident_bind_qualified_profile_v1(
+            encoded,
+            make_receipt(digests, XrayExportVerificationV1.Verified),
+            bad_image_digest,
+            XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_image.is_err()).to_equal(true)
+        expect(res_image.err().unwrap()).to_equal(TraceFailureV1.InvalidMap)
+
+    it "rejects config requests exceeding token context, buffer, or generation ceilings":
+        val pair = make_encoded_record(1u64)
+        val token = xray_resident_bind_qualified_profile_v1(
+            pair.0,
+            make_receipt(pair.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair.1),
+            XrayStartupWindowV1.OneShotStartupOwner).unwrap()
+
+        var too_many_ctx = make_admissible_config("xray-llvm-prod-v1")
+        too_many_ctx.max_contexts = 9u64
+        val res_ctx = xray_resident_evaluate_admission_v1(Some(token), too_many_ctx)
+        expect(res_ctx.is_err()).to_equal(true)
+        expect(res_ctx.err().unwrap()).to_equal(TraceFailureV1.ResourceExhausted)
+
+        var too_large_buf = make_admissible_config("xray-llvm-prod-v1")
+        too_large_buf.buffer_bytes = 98400u64
+        val res_buf = xray_resident_evaluate_admission_v1(Some(token), too_large_buf)
+        expect(res_buf.is_err()).to_equal(true)
+        expect(res_buf.err().unwrap()).to_equal(TraceFailureV1.ResourceExhausted)
+
+        var too_many_res_gens = make_admissible_config("xray-llvm-prod-v1")
+        too_many_res_gens.max_resident_generations = 2u64
+        val res_gen_err = xray_resident_evaluate_admission_v1(Some(token), too_many_res_gens)
+        expect(res_gen_err.is_err()).to_equal(true)
+        expect(res_gen_err.err().unwrap()).to_equal(TraceFailureV1.ResourceExhausted)
+
+    it "rejects mismatched ABI profile on admission":
+        val pair = make_encoded_record(1u64)
+        val token = xray_resident_bind_qualified_profile_v1(
+            pair.0,
+            make_receipt(pair.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair.1),
+            XrayStartupWindowV1.OneShotStartupOwner).unwrap()
+
+        val wrong_profile = xray_resident_evaluate_admission_v1(
+            Some(token), make_admissible_config("xray-llvm-fixture-v1"))
+        expect(wrong_profile.is_err()).to_equal(true)
+        expect(wrong_profile.err().unwrap()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+    it "rejects non-dynamic instrumentation and non-raw-edge or live patch modes":
+        val pair = make_encoded_record(1u64)
+        val token = xray_resident_bind_qualified_profile_v1(
+            pair.0,
+            make_receipt(pair.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair.1),
+            XrayStartupWindowV1.OneShotStartupOwner).unwrap()
+
+        var off_cfg = make_admissible_config("xray-llvm-prod-v1")
+        off_cfg.instrumentation = TraceInstrumentationV1.Off
+        val res_off = xray_resident_evaluate_admission_v1(Some(token), off_cfg)
+        expect(res_off.is_err()).to_equal(true)
+        expect(res_off.err().unwrap()).to_equal(TraceFailureV1.InstrumentationAbsent)
+
+        var always_cfg = make_admissible_config("xray-llvm-prod-v1")
+        always_cfg.instrumentation = TraceInstrumentationV1.AlwaysOn
+        val res_always = xray_resident_evaluate_admission_v1(Some(token), always_cfg)
+        expect(res_always.is_err()).to_equal(true)
+        expect(res_always.err().unwrap()).to_equal(TraceFailureV1.InstrumentationAbsent)
+
+        var paired_cfg = make_admissible_config("xray-llvm-prod-v1")
+        paired_cfg.consistency = TraceConsistencyV1.PairedSpans
+        val res_paired = xray_resident_evaluate_admission_v1(Some(token), paired_cfg)
+        expect(res_paired.is_err()).to_equal(true)
+        expect(res_paired.err().unwrap()).to_equal(TraceFailureV1.UnsupportedConsistency)
+
+        var live_cfg = make_admissible_config("xray-llvm-prod-v1")
+        live_cfg.patch_mode = TracePatchModeV1.Live
+        val res_live = xray_resident_evaluate_admission_v1(Some(token), live_cfg)
+        expect(res_live.is_err()).to_equal(true)
+        expect(res_live.err().unwrap()).to_equal(TraceFailureV1.UnsupportedConsistency)
+
+    it "rejects malformed qualification records before binding":
+        val pair = make_encoded_record(1u64)
+        val truncated: [u8] = [1u8, 2u8, 3u8]
+        val res_bad = xray_resident_bind_qualified_profile_v1(
+            truncated,
+            make_receipt(pair.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair.1),
+            XrayStartupWindowV1.OneShotStartupOwner)
+        expect(res_bad.is_err()).to_equal(true)
+        expect(res_bad.err().unwrap()).to_equal(TraceFailureV1.InvalidArgument)
+
+    it "renders deterministic SDN representation for bound admission tokens":
+        val pair_prod = make_encoded_record(1u64)
+        val prod_token = xray_resident_bind_qualified_profile_v1(
+            pair_prod.0,
+            make_receipt(pair_prod.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair_prod.1),
+            XrayStartupWindowV1.OneShotStartupOwner).unwrap()
+        val prod_sdn = xray_resident_admission_token_to_sdn_v1(prod_token)
+        expect(prod_sdn).to_contain("xray_resident_admission_token:")
+        expect(prod_sdn).to_contain("profile_kind: production")
+        expect(prod_sdn).to_contain("backend: llvm")
+        expect(prod_sdn).to_contain("abi_profiles: [\"xray-llvm-prod-v1\"]")
+        expect(prod_sdn).to_contain("max_contexts: 8")
+        expect(prod_sdn).to_contain("max_buffer_bytes: 98304")
+        expect(prod_sdn).to_contain("max_resident_generations: 1")
+
+        val pair_fix = make_encoded_record(2u64)
+        val fix_token = xray_resident_bind_qualified_profile_v1(
+            pair_fix.0,
+            make_receipt(pair_fix.1, XrayExportVerificationV1.Verified),
+            make_snapshot(pair_fix.1),
+            XrayStartupWindowV1.OneShotStartupOwner).unwrap()
+        val fix_sdn = xray_resident_admission_token_to_sdn_v1(fix_token)
+        expect(fix_sdn).to_contain("profile_kind: fixture_experiment")
+        expect(fix_sdn).to_contain("abi_profiles: [\"xray-llvm-fixture-v1\"]")
