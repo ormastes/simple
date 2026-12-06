@@ -268,8 +268,25 @@ the same under both forms.
   `interp_value_to_string(value, debug)`. `value_to_string` and its other
   callers are unchanged. `Result.ok()` / `.err()` were unresolved methods
   there; they now return `Value.Option`.
-- Open: native `bool?`, `f64?` and struct payloads keep the old lowering
-  under both forms. The Rust seed literalizes `{x:?}` (W-STR-BRACE-001) and
+- Native `bool?` / `f64?` handles: PR #14607. Follow-up (TODO 889, 2026-12-06):
+  - struct / class Optionals (`Pt?`, `Bx?`, `d.get(k)` over structs) SIGSEGVed
+    when absent and printed `(false, )` when present. Their MIR type is the
+    `(bool, T)` tuple, so `coerce_concat_operand` read fields off the Option
+    word. They now branch on `rt_is_none` and render the interpreter's label
+    (`<Pt>` / `<object>`) without reading the payload. A plain struct `{p}`
+    printed empty and now prints `<Pt>`, also matching the interpreter.
+  - a `d.get(k)` word over bool is the flat tagged 11 / 19 / 3 word, so a
+    present false printed 19. It is now promoted with
+    `normalize_flat_rv_optional_handle` and rendered as a `bool?` handle.
+  - `.ok()` / `.err()` over `Result<bool>` / `Result<f64>` arrive as handles
+    and were already fixed by #14607; specs now pin it.
+  - an `f32?` handle stores f64 bits and renders through the f64 renderer.
+- Still open: a `d.get(k)` over f64 is decoded to an F64 before any presence
+  test (`rt_value_as_float`, excluded from `dict_get_preserve_flat_nil`), so
+  its miss is lost at the producer and interpolation keeps the old lowering.
+  Fixing it needs a presence bit on F64 dict reads, which changes `== nil`,
+  `??` and `if val` for every f64 dict read. Enum payloads also keep the old
+  lowering. The Rust seed literalizes `{x:?}` (W-STR-BRACE-001) and
   still prints a typed `T?` in the Option form. The seed-lane specs
   (`jit_erased_option_text_form_spec`, `f64_option_some_print_sink_spec`,
   the `t_parse_int` row of `primitive_method_parity_spec`) pin that seed

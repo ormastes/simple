@@ -4134,29 +4134,59 @@ impl MirLowering:
         - a boxed text handle: branch on rt_is_none FIRST, then render the
           rt_unwrap_or_self payload (absence is never inferred from the
           payload word);
-        - a typed `bool?` / `f64?` Option handle: branch on rt_is_none, render
-          the unwrapped payload with its scalar renderer;
-        - any other payload type (structs, a `d.get(k)` word over bool/f64)
-          keeps the old lowering (recorded as open, TODO 889).
+        - a typed `bool?` / `f64?` / `f32?` Option handle, or a flat tagged
+          `bool?` word (`d.get(k)` over bool, promoted to the handle first):
+          branch on rt_is_none, render the unwrapped payload with its scalar
+          renderer;
+        - a struct / class Optional: branch on rt_is_none, render the
+          interpreter's constant `<Name>` / `<object>` label;
+        - any other payload type (a decoded `d.get(k)` F64 word, whose miss
+          is already lost at the decode; enums) keeps the old lowering
+          (recorded as open, TODO 889).
         A payload-typed `if val` binder is not Optional-typed and is skipped.
         doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
         var inner_kind = 0
+        var is_f32 = false
+        var nominal_label = ""
+        var option_type = HirType(kind: HirTypeKind.Error, span: Span.empty())
         match self.find_local_hir_type(local.id):
             case Some(found):
                 if found != None and found != 0:
                     match found.kind:
                         case HirTypeKind.Optional(inner):
+                            option_type = found
                             match inner.kind:
                                 case HirTypeKind.Int(_, signed):
                                     inner_kind = if signed: 1 else: 2
                                 case HirTypeKind.Str: inner_kind = 3
-                                case HirTypeKind.Bool | HirTypeKind.Float(64): inner_kind = 4  # f32? stays open: the f64 bitcast would mis-size it
+                                case HirTypeKind.Bool | HirTypeKind.Float(64): inner_kind = 4
+                                case HirTypeKind.Float(32):
+                                    inner_kind = 4
+                                    is_f32 = true
+                                case HirTypeKind.Named(_, _):
+                                    nominal_label = self.nominal_interp_label(inner)
+                                    if nominal_label != "":
+                                        inner_kind = 5
                                 case _: ()
                         case _: ()
             case None: ()
         if inner_kind == 0:
             return None
         val bare = not debug
+        if inner_kind == 5:
+            # A struct / class Optional (TODO 889 P1). Its MIR type is the
+            # `(bool, T)` tuple, so the generic render read fields off the
+            # Option word: `(false, )` when present, SIGSEGV when absent.
+            # Presence comes from rt_is_none -- the `== None` predicate,
+            # which accepts the canonical handle, the bare nil word and a
+            # raw record pointer (a `d.get(k)` over structs). The Some arm
+            # renders the interpreter's constant label and never reads the
+            # payload.
+            val nominal_absent = self.scalar_optional_is_none_v1(local)
+            var b_nominal = self.builder
+            val nominal_present = b_nominal.emit_unary(MirUnaryOp.Not, mir_operand_copy(nominal_absent), MirType.bool())
+            self.builder = b_nominal
+            return Some(mir_operand_copy(self.render_option_by_presence(nominal_present, local, 4, bare, nominal_label)))
         if inner_kind == 4:
             # A typed `bool?` / `f64?` Option HANDLE: the generic render read
             # it as a (tag, payload) tuple and printed `(false, false)` for
@@ -4168,21 +4198,42 @@ impl MirLowering:
             # its old lowering (open gap, TODO 889).
             if self.presence_word_bit(local.id) >= 0:
                 return None
-            val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
-            if not is_handle:
-                return None
             # An already-decoded scalar word (a `d.get(k)` over f64 is an F64
-            # local) is not a handle either.
+            # local) is not a handle; its absence is gone (open, TODO 889).
             if val word_ty = self.local_mir_type_of(local):
                 match word_ty.kind:
                     case MirTypeKind.Bool | MirTypeKind.F32 | MirTypeKind.F64: return None
                     case _: ()
-            val scalar_absent = self.scalar_optional_is_none_v1(local)
+            var handle = local
+            val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
+            if not is_handle:
+                # A flat tagged runtime word (`d.get(k)` over bool keeps the
+                # raw 11 / 19 / 3 word; a present false printed 19): promote
+                # it to the canonical handle, then render it like one.
+                if is_f32 or not self.is_runtime_value_local(local.id):
+                    return None
+                handle = self.normalize_flat_rv_optional_handle(local, option_type)
+                self.remember_local_hir_type(handle.id, option_type, 2, 0)
+            val scalar_absent = self.scalar_optional_is_none_v1(handle)
             var b_scalar = self.builder
             val scalar_present = b_scalar.emit_unary(MirUnaryOp.Not, mir_operand_copy(scalar_absent), MirType.bool())
             self.builder = b_scalar
-            val scalar_payload = self.option_scalar_payload_of(local)
-            return Some(mir_operand_copy(self.render_option_by_presence(scalar_present, scalar_payload, 3, bare)))
+            var scalar_payload = handle
+            if is_f32:
+                # An `f32?` handle stores its payload as f64 bits (the
+                # construction widens before the bitcast); an F32 bitcast of
+                # that word mis-sized it. Render it as the f64.
+                val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_unwrap_or_self"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_f32 = self.builder
+                val f32_word = b_f32.emit_call(unwrap_fn, [mir_operand_copy(handle)], MirType.i64()) ?? handle
+                scalar_payload = b_f32.emit_bitcast(mir_operand_copy(f32_word), MirType.f64())
+                self.builder = b_f32
+            else:
+                scalar_payload = self.option_scalar_payload_of(handle)
+            return Some(mir_operand_copy(self.render_option_by_presence(scalar_present, scalar_payload, 3, bare, "")))
         if inner_kind == 3:
             if self.is_decoded_text_option_local(local.id):
                 var present = LocalId(id: self.presence_word_bit(local.id))
@@ -4191,7 +4242,7 @@ impl MirLowering:
                     val nil_word = b_cmp.emit_const_int(3)
                     present = b_cmp.emit_binop(MirBinOp.Ne, mir_operand_copy(local), mir_operand_copy(nil_word), MirType.bool())
                     self.builder = b_cmp
-                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare)))
+                return Some(mir_operand_copy(self.render_option_by_presence(present, local, 0, bare, "")))
             if self.presence_word_bit(local.id) >= 0:
                 return None
             return Some(mir_operand_copy(self.render_boxed_option_text(local, bare)))
@@ -4203,7 +4254,33 @@ impl MirLowering:
         val present = b_not.emit_unary(MirUnaryOp.Not, mir_operand_copy(absent), MirType.bool())
         self.builder = b_not
         val payload = self.option_scalar_payload_of(local)
-        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare)))
+        Some(mir_operand_copy(self.render_option_by_presence(present, payload, inner_kind, bare, "")))
+
+    me nominal_interp_label(hir_type: HirType) -> text:
+        """The interpreter's interpolation text of a record value: `<Name>`
+        for a struct, `<object>` for a class, "" for anything else."""
+        match hir_type.kind:
+            case HirTypeKind.Named(owner, _):
+                val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
+                if nominal_kind == 1:
+                    return "<object>"
+                if nominal_kind == 2:
+                    val parts = self.symbols.symbol_name_scalar_raw(owner.id).split(".")
+                    val short = parts[parts.len() - 1]
+                    if short != "":
+                        return "<" + short + ">"
+            case _: ()
+        ""
+
+    me local_nominal_interp_label(local: LocalId) -> text:
+        """nominal_interp_label of a local whose HIR type is a plain struct
+        or class (not an Optional of one)."""
+        match self.find_local_hir_type(local.id):
+            case Some(found):
+                if found != None and found != 0:
+                    return self.nominal_interp_label(found)
+            case None: ()
+        ""
 
     me render_boxed_option_text(local: LocalId, bare: bool) -> LocalId:
         """A boxed `text?` handle: presence from rt_is_none (decided FIRST,
@@ -4218,13 +4295,15 @@ impl MirLowering:
         val payload_res = b.emit_call(unwrap_fn, [mir_operand_copy(local)], MirType.i64())
         self.builder = b
         val payload = payload_res ?? local
-        self.render_option_by_presence(present, payload, 0, bare)
+        self.render_option_by_presence(present, payload, 0, bare, "")
 
-    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool) -> LocalId:
+    me render_option_by_presence(present: LocalId, payload: LocalId, payload_kind: i64, bare: bool, label: text) -> LocalId:
         """Fresh tagged `Option::Some(<payload>)` when `present`, else
         `Option::None`. payload_kind: 0 = the payload word is text, 1 = a
         signed integer, 2 = an unsigned integer, 3 = a typed bool/f64 payload
-        rendered by coerce_concat_operand (all rendered in the Some arm).
+        rendered by coerce_concat_operand, 4 = the constant `label` (a
+        struct / class payload; the payload word is never read). All are
+        rendered in the Some arm.
         `bare` (plain `{x}`, owner decision 2026-12-05): the payload alone
         when present, `nil` when absent; `{x:?}` passes bare=false. The payload is still copied
         into a fresh string, so freeing the result never frees the stored
@@ -4239,7 +4318,11 @@ impl MirLowering:
         self.builder = b
         var payload_text = mir_operand_copy(payload)
         var payload_text_id = -1
-        if payload_kind == 3:
+        if payload_kind == 4:
+            val label_text = self.emit_interpolation_segment(label)
+            payload_text = mir_operand_copy(label_text)
+            payload_text_id = label_text.id
+        elif payload_kind == 3:
             payload_text = self.coerce_concat_operand(payload)
             match payload_text.kind:
                 case MirOperandKind.Copy(l):
@@ -4314,8 +4397,13 @@ impl MirLowering:
             var rendered = mir_operand_copy(interp_local)
             # `{x:?}` (has_format, format "?") selects the Option debug form.
             val debug = interp_item.has_format and interp_item.format == "?"
+            val plain_label = self.local_nominal_interp_label(interp_local)
             if val option_text = self.render_optional_interp_operand(interp_local, debug):
                 rendered = option_text
+            elif plain_label != "":
+                # A plain struct / class renders the interpreter's label; the
+                # raw record pointer read as text printed nothing.
+                rendered = mir_operand_copy(self.emit_interpolation_segment(plain_label))
             elif not self.is_tagged_text_local(interp_local.id):
                 rendered = self.coerce_concat_operand(interp_local)
             # The chain's own pieces (previous intermediate, segments, scalar

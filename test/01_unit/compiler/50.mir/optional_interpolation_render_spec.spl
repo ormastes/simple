@@ -21,8 +21,12 @@ handle branches on rt_is_none FIRST and renders the rt_unwrap_or_self
 payload; it never asks rt_opt_value_to_string, which decided absence by the
 payload word. A typed `bool?` / `f64?` handle branches on rt_is_none and
 renders its unwrapped payload with rt_raw_bool_to_string /
-rt_raw_f64_to_string (TODO 889). Struct payloads and `d.get(k)` words over
-bool/f64 keep their old lowering and are recorded as open.
+rt_raw_f64_to_string (TODO 889); an `f32?` handle stores f64 bits and
+renders through the f64 renderer; a flat `d.get(k)` word over bool is first
+promoted to the handle. A struct / class Optional branches on rt_is_none and
+renders the interpreter's `<Name>` / `<object>` label without reading the
+payload (it used to SIGSEGV when absent). A decoded `d.get(k)` word over f64
+keeps its old lowering: its miss is lost at the decode (recorded as open).
 The pure-Simple interpreter renders interpolation through
 `interp_value_to_string`; `value_to_string` keeps the Option form for its
 other callers. A payload-typed `if val` binder, `x ?? 0` and non-Optional
@@ -238,19 +242,63 @@ describe "native typed bool? / f64? Optional interpolation (TODO 889)":
     it "renders an f64? parameter in the Option form":
         expect(renders_scalar_handle_option("fn f(v: f64?) -> text:\n    \"x={{v:?}}\"\n", "rt_raw_f64_to_string", false)).to_equal(true)
 
+    it "renders an f32? parameter through the f64 renderer":
+        expect(renders_scalar_handle_option("fn f(v: f32?) -> text:\n    \"x={{v}}\"\n", "rt_raw_f64_to_string", true)).to_equal(true)
+
     it "renders a None bool? bare":
         expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    val b: bool? = None\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
 
     it "renders a boxed bool? call result bare":
         expect(renders_scalar_handle_option("fn mb(b: bool) -> bool?:\n    if b:\n        return Some(true)\n    None\nfn f(a: text) -> text:\n    val b = mb(a == \"x\")\n    \"x={{b}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
 
-    it "leaves a d.get(k) word over bool on its old lowering":
-        val s = shape_of("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    d[\"a\"] = false\n    \"x={{d.get(a)}}\"\n")
-        expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+    it "renders a d.get(k) flat word over bool bare by presence, not its raw word":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    d[\"a\"] = false\n    \"x={{d.get(a)}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+
+    it "renders a bound d.get(k) over bool in the Option form":
+        expect(renders_scalar_handle_option("fn f(a: text) -> text:\n    var d: Dict<text, bool> = {}\n    val g = d.get(a)\n    \"x={{g:?}}\"\n", "rt_raw_bool_to_string", false)).to_equal(true)
+
+    it "renders r.ok() over Result<bool> and Result<f64> by presence":
+        expect(renders_scalar_handle_option("fn f(r: Result<bool, text>) -> text:\n    \"x={{r.ok()}}\"\n", "rt_raw_bool_to_string", true)).to_equal(true)
+        expect(renders_scalar_handle_option("fn f(r: Result<f64, text>) -> text:\n    val o = r.ok()\n    \"x={{o:?}}\"\n", "rt_raw_f64_to_string", false)).to_equal(true)
 
     it "leaves a d.get(k) word over f64 on its old lowering":
         val s = shape_of("fn f(a: text) -> text:\n    var d: Dict<text, f64> = {}\n    d[\"a\"] = 0.0\n    \"x={{d.get(a)}}\"\n")
         expect(count_of(s.labels, "interp_opt_some")).to_equal(0)
+
+val PT = "struct Pt:\n    x: i64\n    y: i64\nclass Bx:\n    v: i64\n"
+
+fn renders_nominal_option(src: text, label: text, bare: bool) -> bool:
+    """A struct / class Optional (TODO 889 P1): presence from rt_is_none (the
+    `== None` predicate), and the Some arm renders the constant nominal label
+    (`<Pt>` / `<object>`, the interpreter's text) without ever reading the
+    payload. The tuple render read fields off the Option word: `(false, )`
+    when present, SIGSEGV when absent."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1 or count_of(s.callees, "rt_raw_bool_to_string") != 0:
+        return false
+    if count_of(s.strings, label) != 1 or count_of(s.strings, "(") != 0:
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+describe "native struct / class Optional interpolation (TODO 889 P1)":
+    it "renders a Pt? parameter bare by presence":
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p}}\"\n", "<Pt>", true)).to_equal(true)
+
+    it "renders a Pt? parameter in the Option form":
+        expect(renders_nominal_option(PT + "fn f(p: Pt?) -> text:\n    \"x={{p:?}}\"\n", "<Pt>", false)).to_equal(true)
+
+    it "renders an absent Bx? local without reading its payload":
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    val c: Bx? = None\n    \"x={{c}}\"\n", "<object>", true)).to_equal(true)
+
+    it "renders a d.get(k) over a struct by presence":
+        expect(renders_nominal_option(PT + "fn f(a: text) -> text:\n    var d: Dict<text, Pt> = {}\n    \"x={{d.get(a):?}}\"\n", "<Pt>", false)).to_equal(true)
+
+    it "renders a plain struct as its label, like the interpreter":
+        val s = shape_of(PT + "fn f(p: Pt) -> text:\n    \"x={{p}}\"\n")
+        expect(s.errors).to_equal(0)
+        expect(count_of(s.strings, "<Pt>")).to_equal(1)
 
 describe "non-Optional interpolation keeps its lowering":
     it "an if-val binder renders as the plain int":
@@ -302,8 +350,11 @@ describe "interpreter value_to_string of an Option":
 
 fn interp_run(body: text) -> text:
     """Run `fn main() -> text` on the pure-Simple HIR interpreter."""
+    interp_run_src("fn main() -> text:\n" + body)
+
+fn interp_run_src(src: text) -> text:
     val file = "testdata/optional_interpolation_interp_spec.spl"
-    val parsed = parse_full_frontend("fn main() -> text:\n" + body, file, "optional_interpolation_interp_spec", Logger(level: 0))
+    val parsed = parse_full_frontend(src, file, "optional_interpolation_interp_spec", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(file)
     val hir = hir_lowering.lower_module(parsed)
     var backend = InterpreterBackendImpl.new()
@@ -328,6 +379,10 @@ describe "interpreter interpolation of an Optional":
 
     it "prints .ok() and .err() bare and in the Option form":
         expect(interp_run("    val r: Result<i64, text> = Ok(5)\n    \"{{r.ok()}} {{r.err()}} {{r.ok():?}} {{r.err():?}}\"\n")).to_equal("5 nil Option::Some(5) Option::None")
+
+    it "prints a struct and class Optional bare and in the Option form":
+        expect(interp_run_src(PT + "fn main() -> text:\n    val p = Pt(x: 1, y: 2)\n    val p1: Pt? = Some(p)\n    val p0: Pt? = None\n    \"{{p}} {{p1}} {{p0}} {{p1:?}} {{p0:?}}\"\n")).to_equal("<Pt> <Pt> nil Option::Some(<Pt>) Option::None")
+        expect(interp_run_src(PT + "fn main() -> text:\n    val c1: Bx? = Some(Bx(v: 9))\n    val c0: Bx? = None\n    \"{{c1}} {{c0}} {{c1:?}}\"\n")).to_equal("<object> nil Option::Some(<object>)")
 
     it "prints a non-Optional the same under {{x}} and {{x:?}}":
         expect(interp_run("    val n = 7\n    val t = \"s\"\n    \"{{n}} {{n:?}} {{t}} {{t:?}}\"\n")).to_equal("7 7 s s")
