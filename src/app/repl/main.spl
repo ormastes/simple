@@ -1,7 +1,8 @@
 # Simple Language REPL
-# Interactive Read-Eval-Print Loop using temp-file accumulation + subprocess
+# Interactive Read-Eval-Print Loop backed by effect-isolated ReplSession.
 # Usage: bin/simple (no args) or bin/simple repl
-# No compiler imports — uses subprocess for fast startup
+# Statements and binding RHS execute exactly once; pure declarations and
+# committed binding values persist across submissions without replaying side effects.
 
 extern fn stdin_read_char() -> text
 extern fn print_raw(s: text)
@@ -9,7 +10,6 @@ extern fn print_raw(s: text)
 fn _repl_stdout_write(value: text):
     print_raw(value)
 use std.nogc_sync_mut.io.pipe.{stdout_flush}
-use std.io_runtime.{file_write}
 use std.io_runtime.{file_delete}
 use std.io_runtime.{file_exists}
 use std.io_runtime.{getpid}
@@ -17,18 +17,17 @@ use std.io_runtime.{read_file_text}
 use std.io_runtime.{platform_name}
 use std.io_runtime.{get_args}
 
-use app.io.mod.{env_get, process_run}
+use app.io.mod.{env_get}
+use app.repl.session.{ReplSession, repl_eval_submission}
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress}
 use std.log.{error}
 
-# Module-level state (avoids closure mutation bug)
-# Use text instead of arrays to avoid .len()/.push() path call issues
-var REPL_ACCUMULATED: text = ""
+# Module-level session state
+var REPL_SESSION: ReplSession = ReplSession.create("bin/simple", "/tmp/simple_repl_init.spl")
 var REPL_RUNNING: bool = true
 var REPL_LINE_NUM: i64 = 1
 var REPL_CONTINUATION: text = ""
 var REPL_IN_MULTILINE: bool = false
-var REPL_EXPR_COUNT: i64 = 0
 var REPL_TEMP_PATH: text = ""
 var REPL_HISTORY_TEXT: text = ""
 
@@ -70,6 +69,10 @@ fn repl_find_simple_binary() -> text:
             return "bin/release/darwin-aarch64/simple"
         if file_exists("bin/release/macos-x86_64/simple"):
             return "bin/release/macos-x86_64/simple"
+        if file_exists("bin/release/x86_64-unknown-linux-gnu/simple"):
+            return "bin/release/x86_64-unknown-linux-gnu/simple"
+        if file_exists("bin/release/aarch64-unknown-linux-gnu/simple"):
+            return "bin/release/aarch64-unknown-linux-gnu/simple"
         if file_exists("bin/release/linux-x86_64/simple"):
             return "bin/release/linux-x86_64/simple"
     if file_exists("bin/simple{ext}"):
@@ -159,23 +162,22 @@ fn repl_handle_command(line: text) -> bool:
         print "Commands:"
         print "  :help, :h          Show this help"
         print "  :quit, :q, :exit   Exit REPL"
-        print "  :clear             Clear accumulated state"
+        print "  :clear, :reset     Reset session declarations and bindings"
         print "  :history           Show command history"
-        print "  :load <file>       Load and execute a file"
-        print "  :show              Show accumulated definitions"
+        print "  :load <file>       Load declarations from a file"
+        print "  :show              Show active declarations and bindings"
         print ""
         print "Tips:"
         print "  - Lines ending with ':' start a multi-line block"
         print "  - Empty line in multi-line mode submits the block"
-        print "  - Expressions are auto-printed"
+        print "  - Statements execute once; bindings persist without replaying side effects"
         return true
     if line == ":quit" or line == ":q" or line == ":exit":
         REPL_RUNNING = false
         print "Goodbye!"
         return true
-    if line == ":clear":
-        REPL_ACCUMULATED = ""
-        REPL_EXPR_COUNT = 0
+    if line == ":clear" or line == ":reset":
+        REPL_SESSION.reset()
         print "State cleared."
         return true
     if line == ":history":
@@ -185,10 +187,7 @@ fn repl_handle_command(line: text) -> bool:
             print REPL_HISTORY_TEXT
         return true
     if line == ":show":
-        if REPL_ACCUMULATED == "":
-            print "(no definitions)"
-        else:
-            print REPL_ACCUMULATED
+        print REPL_SESSION.render_show()
         return true
     if line.starts_with(":load "):
         val file_path = line.substring(6).trim()
@@ -200,8 +199,13 @@ fn repl_handle_command(line: text) -> bool:
             return true
         val content = read_file_text(file_path)
         if content != "":
-            REPL_ACCUMULATED = REPL_ACCUMULATED + content + "\n"
-            print "Loaded: {file_path}"
+            val outcome = repl_eval_submission(REPL_SESSION, content)
+            if outcome.ok:
+                print "Loaded: {file_path}"
+                if outcome.output != "":
+                    print outcome.output
+            else:
+                print "Error: {outcome.error}"
         return true
     false
 
@@ -262,56 +266,15 @@ fn repl_evaluate(code: text):
     REPL_LINE_NUM = REPL_LINE_NUM + 1
     REPL_HISTORY_TEXT = REPL_HISTORY_TEXT + "  " + str(REPL_LINE_NUM) + ": " + trimmed + "\n"
 
-    if repl_is_declaration(trimmed) or repl_is_statement(trimmed):
-        repl_eval_code(trimmed)
-    else:
-        repl_eval_expression(trimmed)
-
-fn repl_is_non_stmt_declaration(line: text) -> bool:
-    val t = line.trim()
-    t.starts_with("fn ") or t.starts_with("class ") or t.starts_with("struct ") or
-        t.starts_with("enum ") or t.starts_with("trait ") or t.starts_with("use ") or
-        t.starts_with("extern ") or t.starts_with("type ") or t.starts_with("alias ")
-
-fn repl_eval_code(code: text):
-    # Try adding to accumulated state and running
-    val prev = REPL_ACCUMULATED
-    REPL_ACCUMULATED = REPL_ACCUMULATED + code + "\n"
-    val content_to_check = if repl_is_non_stmt_declaration(code):
-        REPL_ACCUMULATED + "val __repl_decl_check = 0\n"
-    else:
-        REPL_ACCUMULATED
-    file_write(REPL_TEMP_PATH, content_to_check)
-    val simple_bin = repl_find_simple_binary()
-    val (out, err, exit_code) = process_run(simple_bin, ["run", REPL_TEMP_PATH])
-    if exit_code != 0:
-        REPL_ACCUMULATED = prev
-        if err.trim() != "":
-            print "Error: {err.trim()}"
-        elif out.trim() != "":
-            print "Error: {out.trim()}"
-        else:
-            print "Error: could not evaluate"
-    else:
-        if out.trim() != "":
-            print out.trim()
-
-fn repl_eval_expression(code: text):
-    REPL_EXPR_COUNT = REPL_EXPR_COUNT + 1
-    val wrapper_name = "__repl_expr_{REPL_EXPR_COUNT}"
-    val wrapper = "fn {wrapper_name}():\n    val __r = ({code})\n    print __r\n{wrapper_name}()\n"
-    val full = REPL_ACCUMULATED + wrapper
-    file_write(REPL_TEMP_PATH, full)
-    val simple_bin = repl_find_simple_binary()
-    val (out, err, exit_code) = process_run(simple_bin, ["run", REPL_TEMP_PATH])
-    if exit_code == 0 and out.trim() != "":
-        print out.trim()
-    elif exit_code != 0:
-        # Try as statement instead
-        repl_eval_code(code)
+    val outcome = repl_eval_submission(REPL_SESSION, trimmed)
+    if not outcome.ok:
+        print "Error: {outcome.error}"
+    elif outcome.output != "":
+        print outcome.output
 
 fn run_repl() -> i64:
     repl_init_temp_path()
+    REPL_SESSION = ReplSession.create(repl_find_simple_binary(), REPL_TEMP_PATH)
     repl_print_banner()
 
     while REPL_RUNNING:

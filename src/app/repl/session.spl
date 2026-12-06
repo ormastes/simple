@@ -1,0 +1,315 @@
+# Persistent Effect-Isolated REPL Session
+#
+# Separates pure declarations, committed value bindings, and one-shot
+# statements/expressions so that:
+#   1. Side-effecting statements (file writes, network calls, mutations) execute
+#      EXACTLY ONCE and are never replayed by later evaluations.
+#   2. Binding right-hand sides (`val x = expr` / `var x = expr`) execute once
+#      and commit their evaluated value into the session binding table.
+#   3. Syntax and runtime errors preserve earlier declarations and bindings and
+#      never trigger an automatic retry of the failed input.
+#   4. `:reset` / `:clear` explicitly resets session state.
+
+use std.io_runtime.{file_write, file_delete, file_exists}
+use app.io.mod.{process_run}
+
+val REPL_BIND_SENTINEL = "__SIMPLE_REPL_BIND_VAL__:"
+
+pub struct ReplBinding:
+    name: text
+    is_mut: bool
+    literal_source: text
+
+pub struct ReplEvalResult:
+    ok: bool
+    output: text
+    error: text
+    kind: text
+
+pub class ReplSession:
+    declarations: [text]
+    bindings: [ReplBinding]
+    expr_count: i64
+    simple_bin: text
+    temp_path: text
+
+    pub static fn create(simple_bin: text, temp_path: text) -> ReplSession:
+        ReplSession(
+            declarations: [],
+            bindings: [],
+            expr_count: 0,
+            simple_bin: simple_bin,
+            temp_path: temp_path
+        )
+
+    pub me reset():
+        self.declarations = []
+        self.bindings = []
+        self.expr_count = 0
+
+    pub fn render_preamble() -> text:
+        var lines: [text] = []
+        for decl in self.declarations:
+            lines.push(decl)
+        for b in self.bindings:
+            val kw = if b.is_mut: "var" else: "val"
+            lines.push("{kw} {b.name} = {b.literal_source}")
+        if lines.len() == 0:
+            return ""
+        lines.join("\n") + "\n"
+
+    pub fn render_show() -> text:
+        val p = self.render_preamble()
+        if p == "":
+            return "(no definitions)"
+        p
+
+    pub fn has_binding(name: text) -> bool:
+        for b in self.bindings:
+            if b.name == name:
+                return true
+        false
+
+    pub fn binding_value(name: text) -> text?:
+        for b in self.bindings:
+            if b.name == name:
+                return Some(b.literal_source)
+        None
+
+    pub me set_binding(name: text, is_mut: bool, literal_source: text):
+        var updated: [ReplBinding] = []
+        var replaced = false
+        for b in self.bindings:
+            if b.name == name:
+                updated.push(ReplBinding(name: name, is_mut: is_mut, literal_source: literal_source))
+                replaced = true
+            else:
+                updated.push(b)
+        if not replaced:
+            updated.push(ReplBinding(name: name, is_mut: is_mut, literal_source: literal_source))
+        self.bindings = updated
+
+    pub me cleanup():
+        if self.temp_path != "" and file_exists(self.temp_path):
+            file_delete(self.temp_path)
+
+pub fn repl_is_pure_declaration(code: text) -> bool:
+    val t = code.trim()
+    t.starts_with("fn ") or t.starts_with("pub fn ") or
+        t.starts_with("class ") or t.starts_with("pub class ") or
+        t.starts_with("struct ") or t.starts_with("pub struct ") or
+        t.starts_with("enum ") or t.starts_with("pub enum ") or
+        t.starts_with("trait ") or t.starts_with("pub trait ") or
+        t.starts_with("impl ") or t.starts_with("use ") or
+        t.starts_with("extern ") or t.starts_with("type ") or
+        t.starts_with("alias ")
+
+pub fn repl_is_binding_line(code: text) -> bool:
+    val t = code.trim()
+    (t.starts_with("val ") or t.starts_with("var ")) and t.contains("=") and not t.contains("\n")
+
+pub fn repl_is_oneshot_statement(code: text) -> bool:
+    val t = code.trim()
+    t.starts_with("if ") or t.starts_with("while ") or t.starts_with("for ") or
+        t.starts_with("match ") or t.starts_with("print ") or t.starts_with("print(") or
+        t.contains("\n")
+
+fn _is_ident_char(ch: text) -> bool:
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or
+        (ch >= "0" and ch <= "9") or ch == "_"
+
+fn _is_valid_ident(name: text) -> bool:
+    if name == "":
+        return false
+    for ch in name:
+        if not _is_ident_char(ch):
+            return false
+    true
+
+fn _find_first_eq(s: text) -> i64:
+    var i = 0
+    while i < s.len():
+        if s.substring(i, i + 1) == "=":
+            if i + 1 < s.len() and s.substring(i + 1, i + 2) == "=":
+                i = i + 2
+                continue
+            return i
+        i = i + 1
+    -1
+
+fn _strip_type_annotation(lhs: text) -> text:
+    val t = lhs.trim()
+    val colon = t.index_of(":") ?? -1
+    if colon >= 0:
+        return t.substring(0, colon).trim()
+    t
+
+fn _escape_simple_string(s: text) -> text:
+    var out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    "\"" + out + "\""
+
+fn _is_int_text(s: text) -> bool:
+    val t = s.trim()
+    if t == "":
+        return false
+    var i = 0
+    if t.starts_with("-"):
+        if t.len() == 1:
+            return false
+        i = 1
+    while i < t.len():
+        val ch = t.substring(i, i + 1)
+        if ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    true
+
+fn _is_float_text(s: text) -> bool:
+    val t = s.trim()
+    if not t.contains("."):
+        return false
+    var seen_dot = false
+    var i = 0
+    if t.starts_with("-"):
+        i = 1
+    while i < t.len():
+        val ch = t.substring(i, i + 1)
+        if ch == ".":
+            if seen_dot:
+                return false
+            seen_dot = true
+        elif ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    seen_dot
+
+fn _literal_from_captured_value(raw: text) -> text:
+    val t = raw
+    if t == "true" or t == "false" or t == "nil":
+        return t
+    if _is_int_text(t) or _is_float_text(t):
+        return t.trim()
+    _escape_simple_string(t)
+
+fn _split_sentinel_output(stdout_text: text) -> (text, text?):
+    var user_lines: [text] = []
+    var captured: text? = None
+    for line in stdout_text.split("\n"):
+        if line.starts_with(REPL_BIND_SENTINEL):
+            captured = Some(line.substring(REPL_BIND_SENTINEL.len()))
+        else:
+            user_lines.push(line)
+    val joined = user_lines.join("\n").trim()
+    (joined, captured)
+
+fn _format_error(out: text, err: text) -> text:
+    val e = err.trim()
+    if e != "":
+        return e
+    val o = out.trim()
+    if o != "":
+        return o
+    "could not evaluate submission"
+
+pub fn repl_classify_input(session: ReplSession, code: text) -> text:
+    val t = code.trim()
+    if repl_is_pure_declaration(t):
+        return "declaration"
+    if repl_is_binding_line(t):
+        return "binding"
+    val eq_idx = _find_first_eq(t)
+    if eq_idx > 0 and not t.contains("\n"):
+        val lhs = t.substring(0, eq_idx).trim()
+        if _is_valid_ident(lhs) and session.has_binding(lhs):
+            return "assignment"
+    if repl_is_oneshot_statement(t):
+        return "statement"
+    # Function/method calls like file_write(...) or append_line(...) may return unit
+    # and carry side effects; run them once as statements without wrapping in `val __r = (...)`
+    # when they have a call shape at top level and are not pure arithmetic/comparison.
+    if t.ends_with(")") and t.contains("(") and not t.starts_with("("):
+        val open_idx = t.index_of("(") ?? -1
+        if open_idx > 0:
+            val callee = t.substring(0, open_idx).trim()
+            if _is_valid_ident(callee.replace(".", "_")):
+                return "call_or_expr"
+    "expression"
+
+pub fn repl_eval_submission(session: ReplSession, code: text) -> ReplEvalResult:
+    val trimmed = code.trim()
+    if trimmed == "":
+        return ReplEvalResult(ok: true, output: "", error: "", kind: "empty")
+
+    val kind = repl_classify_input(session, trimmed)
+    val preamble = session.render_preamble()
+
+    if kind == "declaration":
+        val script = preamble + trimmed + "\nval __repl_decl_ok = 0\n"
+        file_write(session.temp_path, script)
+        val (out, err, rc) = process_run(session.simple_bin, ["run", session.temp_path])
+        if rc != 0:
+            return ReplEvalResult(ok: false, output: "", error: _format_error(out, err), kind: kind)
+        session.declarations.push(trimmed)
+        return ReplEvalResult(ok: true, output: out.trim(), error: "", kind: kind)
+
+    if kind == "binding" or kind == "assignment":
+        val is_var = if kind == "binding": trimmed.starts_with("var ") else: true
+        val body = if kind == "binding": trimmed.substring(4).trim() else: trimmed
+        val eq_idx = _find_first_eq(body)
+        if eq_idx <= 0:
+            return ReplEvalResult(ok: false, output: "", error: "invalid binding syntax", kind: kind)
+        val name = _strip_type_annotation(body.substring(0, eq_idx))
+        val rhs = body.substring(eq_idx + 1).trim()
+        if not _is_valid_ident(name) or rhs == "":
+            return ReplEvalResult(ok: false, output: "", error: "invalid binding name or value", kind: kind)
+        val script = preamble +
+            "fn __repl_bind_eval():\n" +
+            "    val __v = ({rhs})\n" +
+            "    print \"{REPL_BIND_SENTINEL}\" + str(__v)\n" +
+            "__repl_bind_eval()\n"
+        file_write(session.temp_path, script)
+        val (out, err, rc) = process_run(session.simple_bin, ["run", session.temp_path])
+        if rc != 0:
+            return ReplEvalResult(ok: false, output: "", error: _format_error(out, err), kind: kind)
+        val (user_out, captured_opt) = _split_sentinel_output(out)
+        if val raw_val = captured_opt:
+            val lit = _literal_from_captured_value(raw_val)
+            session.set_binding(name, is_var, lit)
+            return ReplEvalResult(ok: true, output: user_out, error: "", kind: kind)
+        return ReplEvalResult(ok: false, output: "", error: "binding evaluation produced no value", kind: kind)
+
+    if kind == "statement":
+        val script = preamble + trimmed + "\n"
+        file_write(session.temp_path, script)
+        val (out, err, rc) = process_run(session.simple_bin, ["run", session.temp_path])
+        if rc != 0:
+            return ReplEvalResult(ok: false, output: "", error: _format_error(out, err), kind: kind)
+        return ReplEvalResult(ok: true, output: out.trim(), error: "", kind: kind)
+
+    if kind == "call_or_expr":
+        # Execute once: prints any stdout from the call; never replayed in future steps,
+        # never retried on runtime failure.
+        val script = preamble + trimmed + "\n"
+        file_write(session.temp_path, script)
+        val (out, err, rc) = process_run(session.simple_bin, ["run", session.temp_path])
+        if rc != 0:
+            return ReplEvalResult(ok: false, output: "", error: _format_error(out, err), kind: kind)
+        return ReplEvalResult(ok: true, output: out.trim(), error: "", kind: kind)
+
+    # Pure expression: execute once, print result, NEVER auto-retry on error.
+    session.expr_count = session.expr_count + 1
+    val fn_name = "__repl_expr_{session.expr_count}"
+    val script = preamble +
+        "fn {fn_name}():\n" +
+        "    val __r = ({trimmed})\n" +
+        "    print __r\n" +
+        "{fn_name}()\n"
+    file_write(session.temp_path, script)
+    val (out, err, rc) = process_run(session.simple_bin, ["run", session.temp_path])
+    if rc != 0:
+        return ReplEvalResult(ok: false, output: "", error: _format_error(out, err), kind: kind)
+    ReplEvalResult(ok: true, output: out.trim(), error: "", kind: kind)

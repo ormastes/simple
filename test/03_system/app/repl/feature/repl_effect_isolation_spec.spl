@@ -1,0 +1,107 @@
+# @manual_section: primary
+# @req REQ-PROD-006 NFR-PROD-004
+"""
+# Persistent REPL Effect Isolation
+
+**Feature ID:** #PROD-006
+**Category:** Developer Tools
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 3 interactive REPL effect isolation: side-effecting statements
+(such as appending a line to a file) execute exactly once rather than being
+replayed on subsequent expressions, variable bindings persist across
+submissions, syntax errors preserve earlier bindings without crashing the
+session, and `:reset` clears session state cleanly.
+
+## Syntax
+```simple
+use app.repl.session.{ReplSession, repl_eval_submission}
+
+val session = ReplSession.create(simple_bin, temp_path)
+val r1 = repl_eval_submission(session, "val label = \"alpha\"")
+val r2 = repl_eval_submission(session, "1 + 2")
+session.reset()
+```
+
+## Operator workflow
+```bash
+bin/simple test test/03_system/app/repl/feature/repl_effect_isolation_spec.spl
+```
+
+## Compatibility and limitations
+Uses `SIMPLE_BINARY` when set, falling back to `bin/local/simple` or `bin/simple`
+for live execution of `ReplSession` submissions.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use app.repl.session.{ReplSession, repl_eval_submission}
+use app.io.mod.{env_get}
+use std.io_runtime.{file_exists, file_delete, read_file_text, getpid}
+
+fn _resolve_repl_runner() -> text:
+    val override_bin = env_get("SIMPLE_BINARY") ?? ""
+    if override_bin != "":
+        return override_bin
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+describe "Persistent REPL effect isolation":
+    context "side-effecting statement followed by read-only expression and syntax error":
+        it "executes a file append exactly once, preserves bindings, and recovers from invalid syntax":
+            step("Initialize an isolated ReplSession and a clean probe file")
+            val pid = getpid()
+            val probe_file = "/tmp/simple_repl_effect_probe_{pid}.txt"
+            val session_tmp = "/tmp/simple_repl_session_probe_{pid}.spl"
+            if file_exists(probe_file):
+                file_delete(probe_file)
+            val session = ReplSession.create(_resolve_repl_runner(), session_tmp)
+
+            step("Load file I/O import and define a pure line-append helper")
+            val r_use = repl_eval_submission(session, "use std.io_runtime.{file_write, file_exists, read_file_text}")
+            expect(r_use.ok).to_equal(true)
+            val helper = "fn append_once(path: text, line: text):\n    val prev = if file_exists(path): read_file_text(path) else: \"\"\n    file_write(path, prev + line + \"\\n\")"
+            val r_fn = repl_eval_submission(session, helper)
+            expect(r_fn.ok).to_equal(true)
+
+            step("Bind a session value and execute a single file-append statement")
+            val r_bind = repl_eval_submission(session, "val label = \"line-one\"")
+            expect(r_bind.ok).to_equal(true)
+            expect(session.has_binding("label")).to_equal(true)
+
+            val r_append = repl_eval_submission(session, "append_once(\"{probe_file}\", label)")
+            expect(r_append.ok).to_equal(true)
+
+            step("Evaluate an unrelated read-only expression and verify no replay")
+            val r_expr = repl_eval_submission(session, "20 + 22")
+            expect(r_expr.ok).to_equal(true)
+            expect(r_expr.output).to_contain("42")
+
+            step("Submit invalid syntax and verify diagnostic without corrupting session bindings")
+            val r_bad = repl_eval_submission(session, "fn broken_syntax( :")
+            expect(r_bad.ok).to_equal(false)
+            expect(r_bad.error != "").to_equal(true)
+
+            step("Evaluate an expression referencing earlier bindings to confirm session remains usable")
+            val r_after = repl_eval_submission(session, "label + \"-ok\"")
+            expect(r_after.ok).to_equal(true)
+            expect(r_after.output).to_contain("line-one-ok")
+
+            step("Read probe file and assert exactly one line was appended")
+            val content = read_file_text(probe_file)
+            expect(content).to_equal("line-one\n")
+
+            step("Reset session and verify bindings and declarations are cleared")
+            session.reset()
+            expect(session.has_binding("label")).to_equal(false)
+            expect(session.render_show()).to_equal("(no definitions)")
+
+            session.cleanup()
+            if file_exists(probe_file):
+                file_delete(probe_file)

@@ -1,0 +1,100 @@
+# @manual_section: primary
+# @req REQ-PROD-007 REQ-PROD-008 NFR-PROD-004
+"""
+# Developer Tools Capability Honesty, Onboarding Links & Robustness Profile
+
+**Feature ID:** #PROD-008
+**Category:** Developer Tools
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 3 developer-tooling and onboarding contracts:
+1. `LocalAdapter` DAP capabilities accurately hide unsupported watchpoints,
+   reverse stepping, and address breakpoints while advertising reset/reload.
+2. `simple lsp --help` references the canonical `ormastes/simple` repository
+   and versioned documentation paths.
+3. `README.md` links resolve to real in-tree files (including the runtime
+   family support matrix and clean-host 1.0 install guide).
+4. `extreme_public_api_effective_profile_summary_v1()` reports the effective
+   profile, flag state, disposition, and cached admission refusal setting.
+
+## Syntax
+```simple
+use app.dap.adapter.local.{LocalAdapter}
+use compiler.common.api_publication_activation_v1.{extreme_public_api_effective_profile_summary_v1}
+```
+
+## Operator workflow
+```bash
+bin/simple test test/03_system/app/tools/feature/developer_tools_contract_spec.spl
+```
+
+## Compatibility and limitations
+Pure in-process checks plus repository file validation; runs cleanly without
+requiring a live editor client or external network.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use app.dap.adapter.local.{LocalAdapter}
+use std.nogc_sync_mut.dap.adapter.mod.{AdapterConfig}
+use compiler.common.api_publication_activation_v1.{
+    extreme_public_api_active_v1,
+    extreme_public_api_effective_profile_summary_v1
+}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
+
+describe "Developer tools contract, onboarding links, and robustness visibility":
+    context "DAP local interpreter adapter capability honesty":
+        it "hides unsupported watchpoints, reverse-step, and memory/address breakpoints":
+            step("Create LocalAdapter with a minimal AdapterConfig")
+            val cfg = AdapterConfig.local("sample.spl")
+            val adapter = LocalAdapter.create(cfg)
+            val caps = adapter.get_capabilities()
+
+            step("Assert supported interpreter capabilities are advertised")
+            expect(caps.can_reset).to_equal(true)
+            expect(caps.can_reload).to_equal(true)
+            expect(caps.can_clear_context).to_equal(true)
+
+            step("Assert unimplemented capabilities are explicitly false")
+            expect(caps.supports_watchpoints).to_equal(false)
+            expect(caps.max_watchpoints).to_equal(0)
+            expect(caps.supports_reverse).to_equal(false)
+            expect(caps.supports_memory).to_equal(false)
+
+            step("Verify unsupported operations return explicit errors")
+            expect(adapter.reverse_step().is_err()).to_equal(true)
+            expect(adapter.set_breakpoint_at_addr(4096).is_err()).to_equal(true)
+            expect(adapter.set_watchpoint("x", "write").is_err()).to_equal(true)
+
+    context "LSP help and README onboarding links":
+        it "points LSP help and README to valid in-tree documentation and install guide":
+            step("Inspect src/app/lsp/main.spl usage documentation links")
+            val lsp_src = file_read("src/app/lsp/main.spl")
+            expect(lsp_src).to_contain("https://github.com/ormastes/simple/blob/release/1.0.0/")
+            expect(lsp_src.contains("simple-lang/simple/doc/status")).to_equal(false)
+
+            step("Inspect README.md runtime matrix and install guide links")
+            val readme = file_read("README.md")
+            expect(readme).to_contain("doc/04_architecture/runtime/runtime_family_support_matrix.md")
+            expect(readme).to_contain("doc/07_guide/install/simple_1_0_install.md")
+            expect(readme.contains("(doc/04_architecture/runtime_family_support_matrix.md)")).to_equal(false)
+
+            step("Confirm both linked documentation targets exist on disk")
+            expect(file_exists("doc/04_architecture/runtime/runtime_family_support_matrix.md")).to_equal(true)
+            expect(file_exists("doc/07_guide/install/simple_1_0_install.md")).to_equal(true)
+
+    context "robustness rule effective profile visibility":
+        it "publishes profile, flag, disposition, and cached admission refusal in summary":
+            step("Query extreme_public_api_effective_profile_summary_v1()")
+            val summary = extreme_public_api_effective_profile_summary_v1()
+            expect(extreme_public_api_active_v1()).to_equal(true)
+            expect(summary).to_contain("profile=")
+            expect(summary).to_contain("flag=")
+            expect(summary).to_contain("disposition=")
+            expect(summary).to_contain("denies_cached_admission=")
