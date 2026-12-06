@@ -280,10 +280,21 @@ the same under both forms.
     `rt_unwrap_or_self`, the 1/11 true decode), allocating no handle.
   - `.ok()` / `.err()` over `Result<bool>` / `Result<f64>` arrive as handles
     and were already fixed by #14607; specs now pin it.
-  - an `f32?` handle stores f64 bits and renders through the f64 renderer.
-    Known divergence: `Some(0.1)` prints `0.10000000149011612` natively and
-    `0.1` on the interpreter (which stores f32 as f64), the same gap as a
-    plain native f32 `{x}`; closing it needs a shortest-f32 renderer.
+  - an `f32?` handle stores f64 bits. It rendered through the f64 renderer,
+    so `Some(0.1)` printed `0.10000000149011612` natively, the same gap as a
+    plain native f32 `{x}`. Closed 2026-12-07 (work/889-f32-shortest-print):
+    plain f32 `{x}`, `print`, `.to_text()` and the `f32?` Some arm call the
+    new `rt_raw_f32_to_string(double)` (C `runtime_native.c` + Rust twin in
+    `io_print.rs`), which narrows to `float` and prints the fewest digits
+    (1..9) that `strtof` round-trips, laid out like the f64 renderer: fixed
+    point, never scientific, `.0` on integral values (`0.1`, `1.5`,
+    `340282350000000000000000000000000000000.0` for FLT_MAX,
+    `0.000000000000000000000000000000000000000000001` for 1e-45, `-0.0`;
+    NaN/inf delegate to `rt_raw_f64_to_string`). Evidence: MIR-shape spec
+    `optional_interpolation_render_spec` (4 new cases red -> green) plus a
+    clang harness over the C function (fixed cases + strtof round-trip over a
+    stride of every finite float). Not executed end to end natively: the
+    deployed `bin/simple` is the Rust seed, which does not run this lowering.
   - the interpreter prints `<Name>` for a struct even when it defines
     `to_string()`, and a generic struct by its bare name (`<Gb>`); native
     now matches both.
