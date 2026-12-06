@@ -175,9 +175,10 @@ use compiler.driver.driver_ice_boundary.{
     ice_boundary_merge_receipt,
     ice_skip_list_extend, ice_crash_retry_budget,
     ice_crash_retry_allowed, IceBreadcrumb}
+use app.cli.native_build_selected_compiler_v1.{NativeBuildSelectedCompilerV1}
 use app.cli.native_build_warm_receipt.{
     NATIVE_BUILD_WARM_CANDIDATE_ENV, NativeBuildWarmReceiptState,
-    native_build_warm_receipt_prepare,
+    native_build_warm_receipt_prepare, native_build_warm_receipt_prepare_selected_v1,
     native_build_warm_artifact_restore, native_build_warm_receipt_finish
 }
 use app.cli.environment_variant_policy_handoff_owner_v1.{
@@ -3288,16 +3289,16 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         pre_warm_bin == simple_bin and pre_warm_policy == policy.handoff.cache_identity and
         pre_warm_args_key == _native_build_args_handoff_key_v1(args)
     val receipt_prepare_start_ms = native_build_coordinator_span_start_v1()
-    val warm_receipt = if native_build_manifest_requested(args):
-        NativeBuildWarmReceiptState(
+    val (warm_receipt, selected_compiler) = if native_build_manifest_requested(args):
+        (NativeBuildWarmReceiptState(
             eligible: false, hit: false, key: "", receipt_path: "",
             candidate_path: "", artifact_path: "", artifact_digest: "",
             collection_profile_digest: "", index_binding: "",
-            output_path: "", args: [], closure_count: 0, runtime_source_identity: "")
+            output_path: "", args: [], closure_count: 0, runtime_source_identity: ""), None)
     elif pre_warm_matches:
-        pre_warm_state
+        (pre_warm_state, None)
     else:
-        native_build_warm_receipt_prepare(
+        native_build_warm_receipt_prepare_selected_v1(
             args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
     native_build_coordinator_span_end_v1("warm_receipt_prepare", receipt_prepare_start_ms)
     if warm_receipt.hit:
@@ -3334,7 +3335,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         return 1
     if not tldr_imports_enabled_v1():
         val _closure_reused = match native_build_closure_publish_once_v1(args, frontend_cache_dir,
-                policy.handoff.policy_digest, simple_bin, library_policy.mode):
+                policy.handoff.policy_digest, simple_bin, library_policy.mode, selected_compiler):
             case Ok(value): value
             case Err(reason):
                 eprint "error: " + reason
@@ -3840,7 +3841,8 @@ fn native_build_has_entry(args: [text]) -> bool:
 # Err: missing/mismatched inherited request or failed publication; never a
 # silent re-walk. Must run after the source-authority step.
 pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: text,
-        policy_digest: text, simple_bin: text, library_mode: text) -> Result<bool, text>:
+        policy_digest: text, simple_bin: text, library_mode: text,
+        selected_compiler: NativeBuildSelectedCompilerV1? = None) -> Result<bool, text>:
     # Publisher marks itself and descendants consumers; SIMPLE_*_SHARD is set
     # inside the child (compile_targets), too late to be the only signal.
     val closure_child = (env_get(NATIVE_BUILD_PARSE_CLOSURE_CONSUMER_ENV_V1) ?? "") == "1" or
@@ -3890,7 +3892,7 @@ pub fn native_build_closure_publish_once_v1(args: [text], frontend_cache_dir: te
             publish_error = "parse-shard closure entry outside source authority"
         elif not native_build_publish_parse_closure_v1(source_root, roots,
                 absolute_entry.substring(source_root.len() + 1),
-                policy_digest, simple_bin, closure_request_dir, library_mode):
+                policy_digest, simple_bin, closure_request_dir, library_mode, selected_compiler):
             publish_error = "parse-shard closure request publication failed"
     if publish_error != "":
         env_set("SIMPLE_PARSE_CLOSURE_REQUEST", "")

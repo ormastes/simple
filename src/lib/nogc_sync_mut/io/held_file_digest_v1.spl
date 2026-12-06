@@ -92,3 +92,28 @@ pub fn held_file_digest_v1(path: text, compare_running_image: bool = false) -> H
     @else:
     None
     @end
+
+# reason: predicate checks the previously measured identity against both current descriptors
+# @allow(primitive_api)
+@unsafe(reason: "Reopens the selected file and the pinned running image and closes both before returning", capabilities: [ffi, raw_ptr])
+pub fn held_running_file_matches_v1(path: text, measured: HeldFileDigestV1) -> bool:
+    @when(os="linux"):
+    if not measured.running_image: return false
+    val fd = held_file_open_v1(path)
+    if fd < 0: return false
+    val running = held_file_open_v1("/proc/self/exe")
+    var matches = false
+    if running >= 0:
+        val first = descriptor_stat_snapshot_v1(fd as i64)
+        val image = descriptor_stat_snapshot_v1(running as i64)
+        val last = descriptor_stat_snapshot_v1(fd as i64)
+        val closed_image = close(running)
+        matches = closed_image == 0 and first.is_ok() and image.is_ok() and last.is_ok() and
+            held_file_stable_v1(measured.metadata, first.unwrap()) and
+            held_file_stable_v1(measured.metadata, image.unwrap()) and
+            held_file_stable_v1(measured.metadata, last.unwrap())
+    val closed = close(fd)
+    closed == 0 and matches
+    @else:
+    false
+    @end
