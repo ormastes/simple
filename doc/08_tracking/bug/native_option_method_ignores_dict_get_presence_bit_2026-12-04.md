@@ -276,11 +276,17 @@ the same under both forms.
     (`<Pt>` / `<object>`) without reading the payload. A plain struct `{p}`
     printed empty and now prints `<Pt>`, also matching the interpreter.
   - a `d.get(k)` word over bool is the flat tagged 11 / 19 / 3 word, so a
-    present false printed 19. It is now promoted with
-    `normalize_flat_rv_optional_handle` and rendered as a `bool?` handle.
+    present false printed 19. It is now read in place (`rt_is_none`,
+    `rt_unwrap_or_self`, the 1/11 true decode), allocating no handle.
   - `.ok()` / `.err()` over `Result<bool>` / `Result<f64>` arrive as handles
     and were already fixed by #14607; specs now pin it.
   - an `f32?` handle stores f64 bits and renders through the f64 renderer.
+    Known divergence: `Some(0.1)` prints `0.10000000149011612` natively and
+    `0.1` on the interpreter (which stores f32 as f64), the same gap as a
+    plain native f32 `{x}`; closing it needs a shortest-f32 renderer.
+  - the interpreter prints `<Name>` for a struct even when it defines
+    `to_string()`, and a generic struct by its bare name (`<Gb>`); native
+    now matches both.
 - Still open: a `d.get(k)` over f64 is decoded to an F64 before any presence
   test (`rt_value_as_float`, excluded from `dict_get_preserve_flat_nil`), so
   its miss is lost at the producer and interpolation keeps the old lowering.

@@ -4135,7 +4135,7 @@ impl MirLowering:
           rt_unwrap_or_self payload (absence is never inferred from the
           payload word);
         - a typed `bool?` / `f64?` / `f32?` Option handle, or a flat tagged
-          `bool?` word (`d.get(k)` over bool, promoted to the handle first):
+          `bool?` word (`d.get(k)` over bool, decoded in place, no handle):
           branch on rt_is_none, render the unwrapped payload with its scalar
           renderer;
         - a struct / class Optional: branch on rt_is_none, render the
@@ -4204,25 +4204,48 @@ impl MirLowering:
                 match word_ty.kind:
                     case MirTypeKind.Bool | MirTypeKind.F32 | MirTypeKind.F64: return None
                     case _: ()
-            var handle = local
+            val handle = local
             val is_handle = self.option_value_locals.has(local.id) or (self.local_declared_hir_type_is_optional(local.id) and not self.is_runtime_value_local(local.id))
+            var flat_bool = false
             if not is_handle:
-                # A flat tagged runtime word (`d.get(k)` over bool keeps the
-                # raw 11 / 19 / 3 word; a present false printed 19): promote
-                # it to the canonical handle, then render it like one.
-                if is_f32 or not self.is_runtime_value_local(local.id):
+                # A flat tagged runtime `bool?` word (`d.get(k)` over bool
+                # keeps the raw 11 / 19 / 3 word; a present false printed 19).
+                # Read it in place, allocating nothing: rt_is_none answers 3
+                # (and a None handle), rt_unwrap_or_self leaves the flat word
+                # (or unwraps a handle's 0/1), and enum_payload_value takes
+                # both true forms (1, 11). Flat f64/f32 words stay open.
+                if not self.is_runtime_value_local(local.id):
                     return None
-                handle = self.normalize_flat_rv_optional_handle(local, option_type)
-                self.remember_local_hir_type(handle.id, option_type, 2, 0)
+                match option_type.kind:
+                    case HirTypeKind.Optional(flat_inner):
+                        match flat_inner.kind:
+                            case HirTypeKind.Bool: flat_bool = true
+                            case _: ()
+                    case _: ()
+                if not flat_bool:
+                    return None
             val scalar_absent = self.scalar_optional_is_none_v1(handle)
             var b_scalar = self.builder
             val scalar_present = b_scalar.emit_unary(MirUnaryOp.Not, mir_operand_copy(scalar_absent), MirType.bool())
             self.builder = b_scalar
             var scalar_payload = handle
-            if is_f32:
+            if flat_bool:
+                val flat_unwrap_fn = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_unwrap_or_self"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_flat = self.builder
+                val flat_word = b_flat.emit_call(flat_unwrap_fn, [mir_operand_copy(handle)], MirType.i64()) ?? handle
+                self.builder = b_flat
+                scalar_payload = self.enum_payload_value(flat_word, MirType.bool())
+            elif is_f32:
                 # An `f32?` handle stores its payload as f64 bits (the
                 # construction widens before the bitcast); an F32 bitcast of
-                # that word mis-sized it. Render it as the f64.
+                # that word mis-sized it. Render it as the f64. Known
+                # divergence (TODO 889): no shortest-f32 renderer exists, so
+                # `Some(0.1)` prints 0.10000000149011612 natively where the
+                # interpreter (f64 storage) prints 0.1 -- the same as a plain
+                # native f32 `{x}`.
                 val unwrap_fn = MirOperand(kind: MirOperandKind.Const(
                     MirConstValue.Str("rt_unwrap_or_self"),
                     MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
