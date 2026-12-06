@@ -198,6 +198,16 @@ fn _pe_base_of_data(sections: [PeImageSection]) -> i64:
         if (section.characteristics & 0x20) == 0: return section.virtual_address
     0
 
+fn _pe_file_payload_size(section: PeImageSection, trim_tls: bool, file_alignment: i64) -> i64:
+    val data = section.data
+    var count = data.len()
+    # The loader zero-fills the mapped section through VirtualSize. Keep the
+    # first file block and every nonzero byte, including applied relocations.
+    if trim_tls and section.name == ".tls" and section.characteristics == 0xc0000040 and section.virtual_size >= count:
+        while count > file_alignment and data[count - 1] == 0:
+            count = count - 1
+    count
+
 fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
         machine: i64, image_base: i64, policy: PeImagePolicy) -> Result<[u8], text>:
     """Emit a deterministic PE32+ (AMD64, ARM64) or PE32 (i386, ARM/Thumb) image."""
@@ -225,6 +235,10 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     val headers_end = pe_offset + 4 + 20 + optional_header_size + sections.len() * 40
     val size_of_headers = pe_align_up(headers_end, policy.file_alignment)
 
+    # Sub-page PE policies require file and section alignment to match.
+    val trim_tls = machine == PE_MACHINE_AMD64 and policy.section_alignment >= 0x1000 and
+        policy.subsystem != PE_SUBSYSTEM_EFI_APPLICATION
+    var payload_sizes: [i64] = []
     var raw_pointers: [i64] = []
     var next_raw = size_of_headers
     var size_of_code: i64 = 0
@@ -232,7 +246,9 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     var size_of_uninitialized_data: i64 = 0
     var base_of_code: i64 = 0
     for section in sections:
-        val raw_size = pe_align_up(section.data.len(), policy.file_alignment)
+        val payload_size = _pe_file_payload_size(section, trim_tls, policy.file_alignment)
+        payload_sizes = payload_sizes.push(payload_size)
+        val raw_size = pe_align_up(payload_size, policy.file_alignment)
         if raw_size > 0:
             raw_pointers = raw_pointers.push(next_raw)
             next_raw = next_raw + raw_size
@@ -369,7 +385,7 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
             ni = ni + 1
         pos = pos + 8
         val sec_vals = [section.virtual_size, section.virtual_address,
-            pe_align_up(section.data.len(), policy.file_alignment),
+            pe_align_up(payload_sizes[section_index], policy.file_alignment),
             raw_pointers[section_index], 0, 0, 0, section.characteristics]
         for hv in sec_vals:
             for sh in [0, 8, 16, 24]:
@@ -384,7 +400,7 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
             section_index = section_index + 1
             continue
         val sec_data = sections[section_index].data
-        val count = sec_data.len()
+        val count = payload_sizes[section_index]
         if output.write_span(sec_data, raw_ptr, 0, count) != count:
             return Err("PE section payload copy failed for '{sections[section_index].name}'")
         section_index = section_index + 1
