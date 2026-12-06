@@ -1,7 +1,7 @@
 # Per-file worker loop over compile units (CompileInvoker,
 # native_file_worker_v1.spl). Written once against the invoker: the worker
 # only runs units, seals their ledger rows and records receipts.
-use std.io_runtime.{file_exists, file_read, time_now_monotonic_ms}
+use std.io_runtime.{file_exists, file_read, getpid, time_now_monotonic_ms}
 use std.nogc_sync_mut.io_runtime.{env_get_nullable}
 use compiler.driver.driver_hir_recovery.{hir_shard_recovery_seal, hir_shard_recovery_complete,
     HIR_SHARD_FORK_OWNER_MARK_V1}
@@ -32,6 +32,7 @@ pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir
         rank_requested = forks == "" or forks == "0" or forks == "1"
     var round: i64 = 0
     var units: i64 = 0
+    val pid = getpid()
     while true:
         val hir_owner = "{owner}~h{round}"
         val mir_owner = "{owner}{HIR_SHARD_FORK_OWNER_MARK_V1}-m{round}"
@@ -60,7 +61,8 @@ pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir
                 status = "CLOSURE-INCOMPLETE"
             val _hir_receipt = native_file_worker_receipt_publish_v1(hir_queue, NativeFileWorkerReceiptV1(
                 module: path, hir_start_ms: unit_start, hir_done_ms: hir_done, deps_ready_ms: -1,
-                mir_done_ms: -1, obj_done_ms: -1, status: status, object: ""))
+                mir_done_ms: -1, obj_done_ms: -1, status: status, object: "",
+                worker_pid: pid))
         val one = hir_claimed.len() == 1
         val mir_claimed = native_file_worker_owner_claims_v1(mir_queue, mir_owner)
         for name in mir_claimed:
@@ -73,10 +75,10 @@ pub fn native_file_unit_worker_loop_v1(invoker: CompileInvoker, owner: text, mir
                 val recorded = file_read(native_file_worker_source_path_record_v1(mir_queue, name))
                 source_path = native_file_worker_rank_source_v1(hir_claimed, mir_claimed, name, recorded, true)
             val _published = native_file_worker_receipt_publish_v1(mir_queue, NativeFileWorkerReceiptV1(
-                module: name, hir_start_ms: if one: unit_start else: -1, hir_done_ms: hir_done, deps_ready_ms: -1,
+                module: name, hir_start_ms: unit_start, hir_done_ms: hir_done, deps_ready_ms: -1,
                 mir_done_ms: mir_done, obj_done_ms: obj_done,
                 status: if passed: "PASS" else: "FAILED", object: if passed: object_path else: "",
-                source_path: source_path))
+                source_path: source_path, worker_pid: pid))
         if code != 0 or closure_incomplete or hir_sealed < 0 or mir_sealed < 0 or orphan_picks != 0:
             val reason = "unit exit={code} hir_claimed={hir_claimed.len()} mir_claimed={mir_claimed.len()} closure_incomplete={closure_incomplete} orphan_picks={orphan_picks}"
             eprint "[file-worker] owner={owner} {reason}"
