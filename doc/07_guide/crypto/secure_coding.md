@@ -6,8 +6,8 @@
 
 > **Status separation (`release/1.0.0`):**
 > - **Normative target (post-qualification):** New Simple-controlled formats target `SHA-512`, `HMAC-SHA-512`, `HKDF-SHA-512`, `ML-KEM-1024`, `ML-DSA-87`, `AES-256-GCM`, and `Argon2id` (with `ML-KEM-768` and `ML-DSA-65` as explicit balanced options).
-> - **Observed on `release/1.0.0`:** Pure-Simple scalar cores exist for hashes, MAC/KDF (`hkdf_sha512`), `Argon2id`, `AES-256-GCM`, `Ed25519`, `ML-KEM-768/1024`, `ML-DSA-44/65/87`, and `SLH-DSA`. Purpose wrappers live in `std.common.crypto.purpose` and `std.common.crypto.typed`.
-> - **Open before production promotion (M1–M5):** External NIST ACVP vector verification for `ML-DSA-65/87` and full `SLH-DSA-SHA2-256s`, native CPU SIMD / GPU parity benchmarks, TLS 1.3 / SSH PQ handshake wiring, and M4 NVFS AES-256-GCM migration (legacy NVFS writes are quarantined via `nvfs_production_writes_admitted() == false`).
+> - **Observed on `release/1.0.0`:** Pure-Simple scalar cores and purpose wrappers are implemented for streaming/one-shot hashes (`Sha256Hasher`, `Sha512Hasher`, `Blake3Hasher`, `shake128_bytes`, `shake256_bytes`), MAC/KDF (`hkdf_sha512`, `derive_session_key_sha512`), `Argon2id` (`password_hash_argon2id`, `password_verify_argon2id`), `AES-256-GCM` (`NonceCounterSealer`), `Ed25519`, checked `ML-KEM-512/768/1024`, `ML-DSA-44/65/87` (`verify_release_manifest_ml_dsa_87`, `verify_release_manifest_dual_ed25519_mldsa87`), `SLH-DSA` (FIPS 205 §11.2.1 SHA-2 separation + `H_msg` + external `ctx`), `NVFS v2` (`encryption_v2.spl`), and `TUF v2` (`tuf_versioned_v2.spl`).
+> - **Open before production promotion (M1–M5):** External NIST ACVP vector runs for `ML-DSA-65/87` and full-parameter `SLH-DSA-SHA2-256s`, ARM64/x86-64 native AOT parity benchmarks (blocked on host `llc`/`clang` + MIR shard ICE per `doc/09_report/pure_simple_crypto_aarch64_baseline_2026-12-06.md`), TLS 1.3 / SSH PQ handshake wiring, and OS VFS/update cutover to `encryption_v2`/`tuf_versioned_v2` (legacy `encryption.spl` writes remain quarantined via `nvfs_production_writes_admitted() == false`).
 
 ## Canonical Task Picker
 
@@ -101,9 +101,71 @@ match sealer_seal(s0, plaintext, aad):
         pass_do_nothing
 ```
 
-### 6. Key Derivation (`HKDF-SHA-512`)
+### 6. Domain-Separated Session Key Derivation (`HKDF-SHA-512`)
 
 ```simple
-use std.common.crypto.hkdf.{hkdf_sha512}
-val session_key = hkdf_sha512(salt, shared_ikm, context_info, 32)
+use std.common.crypto.purpose.{derive_session_key_sha512, DeriveKeyResult}
+
+match derive_session_key_sha512(salt, shared_ikm, "v1", "client-traffic", context_bytes, 32):
+    case DeriveKeyResult.Ok(session_key):
+        pass_do_nothing
+    case DeriveKeyResult.Err(err):
+        pass_do_nothing
 ```
+
+### 7. Argon2id Password Hash & Verify (`$argon2id$v=19$...`)
+
+```simple
+use std.common.crypto.purpose.{
+    password_policy_default_v1, password_hash_argon2id, password_verify_argon2id,
+    PasswordHashResult, PasswordVerifyResult
+}
+
+val policy = password_policy_default_v1()
+match password_hash_argon2id(policy, password_bytes, random_salt16):
+    case PasswordHashResult.Ok(encoded):
+        match password_verify_argon2id(policy, encoded, password_bytes):
+            case PasswordVerifyResult.Matched(needs_rehash):
+                pass_do_nothing
+            case PasswordVerifyResult.Rejected(reason):
+                pass_do_nothing
+    case PasswordHashResult.Err(reason):
+        pass_do_nothing
+```
+
+### 8. Streaming Hashing & SHAKE-256 (`Sha512Hasher`, `Blake3Hasher`, `shake256_bytes`)
+
+```simple
+use std.common.crypto.sha512.{sha512_hasher_new}
+use std.common.crypto.blake3.{blake3_hasher_new}
+use std.common.crypto.sha3.{shake256_bytes}
+
+var h512 = sha512_hasher_new()
+h512.update(chunk1)
+h512.update(chunk2)
+val digest512 = h512.finalize()
+
+var hb3 = blake3_hasher_new()
+hb3.update(chunk1)
+val digest_b3 = hb3.finalize()
+
+val xof32 = shake256_bytes(seed_bytes, 32)
+```
+
+### 9. Checked ML-KEM-1024 Encapsulation (`FIPS 203`)
+
+```simple
+use os.crypto.ml_kem.{ml_kem_1024_encaps_checked}
+
+match ml_kem_1024_encaps_checked(peer_ek1568, random_m32):
+    case Ok((shared_secret32, ciphertext1568)):
+        pass_do_nothing
+    case Err(reason):
+        # Rejects wrong-length or non-canonical ek (coeff >= 3329) fail closed
+        pass_do_nothing
+```
+
+### 10. NVFS v2 Encryption & TUF v2 Versioned Verification
+
+- **Storage encryption (`src/os/services/nvfs/core/encryption_v2.spl`):** Requires 32-byte non-zero CSPRNG entropy (`nvfs_v2_accept_entropy`), derives keys via `hkdf_sha512`, seals blocks with `nvfs_v2_seal_record` (`AES-256-GCM` + partitioned writer nonce counters + snapshot-rollback detection), and supports resumable journaled migration (`NvfsMigrationJournalV2`).
+- **Update authentication (`src/os/services/update/tuf_versioned_v2.spl`):** Reads v1 (`Ed25519` + `SHA-256`), v2 (`ML-DSA-87` + `SHA-512`), and dual-root rotation (`tuf_v2_verify_dual_root_rotation`), enforces monotonic `TufRollbackFloor`, and rejects schema `> 2` with `TUF_V2_UPGRADE_REQUIRED`.

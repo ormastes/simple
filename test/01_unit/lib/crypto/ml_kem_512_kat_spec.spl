@@ -22,9 +22,13 @@ use std.spipe.*
 use os.crypto.ml_kem_ntt.{ml_kem_q,
     ml_kem_k_512, ml_kem_eta1_512, ml_kem_eta2_512,
     ml_kem_du_512, ml_kem_dv_512}
+use os.crypto.ml_kem_kpke.{ml_kem_j}
 use os.crypto.ml_kem.{ml_kem_512_ek_bytes, ml_kem_512_dk_bytes,
     ml_kem_512_ct_bytes, ml_kem_512_ss_bytes,
-    ml_kem_keygen_512, ml_kem_encaps_512, ml_kem_decaps_512}
+    ml_kem_keygen_512, ml_kem_encaps_512, ml_kem_decaps_512,
+    ml_kem_512_encapsulation_key_valid, ml_kem_512_decapsulation_key_valid,
+    ml_kem_512_keygen_checked, ml_kem_512_encaps_checked,
+    ml_kem_512_decaps_checked}
 
 describe "ML-KEM-512 size invariants (FIPS 203 §8 Table 3)":
 
@@ -73,13 +77,60 @@ describe "ML-KEM-512 size invariants (FIPS 203 §8 Table 3)":
 # silent green; the it-block below records the outcome flag.
 # ----------------------------------------------------------------------------
 
-fn _zeros32() -> list:
+fn _zero_list(n: i64) -> list:
     var out = []
-    var i = 0
-    while i < 32:
+    var i: i64 = 0
+    while i < n:
         out.push(0)
         i = i + 1
     out
+
+fn _zeros32() -> list:
+    _zero_list(32)
+
+fn _copy_list(src: list) -> list:
+    var out = []
+    var i: i64 = 0
+    while i < src.len():
+        out.push(src.get(i))
+        i = i + 1
+    out
+
+fn _concat_lists(a: list, b: list) -> list:
+    var out = _copy_list(a)
+    var i: i64 = 0
+    while i < b.len():
+        out.push(b.get(i))
+        i = i + 1
+    out
+
+fn _flip_byte_copy(src: list, index: i64) -> list:
+    var out = _copy_list(src)
+    out[index] = out.get(index) ^ 1
+    out
+
+fn _set_byte_copy(src: list, index: i64, value: i64) -> list:
+    var out = _copy_list(src)
+    out[index] = value
+    out
+
+fn _make_non_canonical_ek_512(offset: i64, second_in_pair: bool) -> list:
+    var ek = _zero_list(800)
+    if second_in_pair:
+        ek[offset + 1] = 0x10
+        ek[offset + 2] = 0xD0
+    else:
+        ek[offset] = 0x01
+        ek[offset + 1] = 0x0D
+    ek
+
+fn _make_max_canonical_ek_512() -> list:
+    var ek = _zero_list(800)
+    ek[0] = 0x00
+    ek[1] = 0x0D
+    ek[2] = 0xD0
+    ek[799] = 255
+    ek
 
 fn _bytes_eq_i64(a: list, b: list) -> i64:
     if a.len() != b.len():
@@ -91,6 +142,112 @@ fn _bytes_eq_i64(a: list, b: list) -> i64:
         i = i + 1
     1
 
+fn _run_checked_512_roundtrip_and_rejection() -> list:
+    val d = _zeros32()
+    val z = _zeros32()
+    val m = _zeros32()
+    val kp = match ml_kem_512_keygen_checked(d, z):
+        case Ok(pair): pair
+        case Err(_): return [0, 0, 0, 0]
+    val (ek, dk) = kp
+    val valid_keys = if ml_kem_512_encapsulation_key_valid(ek) and
+            ml_kem_512_decapsulation_key_valid(dk): 1 else: 0
+    val enc = match ml_kem_512_encaps_checked(ek, m):
+        case Ok(res): res
+        case Err(_): return [0, valid_keys, 0, 0]
+    val (ss_enc, ct) = enc
+    val ss_dec = match ml_kem_512_decaps_checked(dk, ct):
+        case Ok(ss): ss
+        case Err(_): return [0, valid_keys, 0, 0]
+    val roundtrip_ok = _bytes_eq_i64(ss_enc, ss_dec)
+
+    # Tampered same-length ciphertext must produce implicit rejection J(z || c).
+    val ct_tampered = _flip_byte_copy(ct, 0)
+    val expected_implicit = ml_kem_j(_concat_lists(z, ct_tampered))
+    val implicit_ok = match ml_kem_512_decaps_checked(dk, ct_tampered):
+        case Ok(ss_rej):
+            val matches_j = _bytes_eq_i64(ss_rej, expected_implicit)
+            val differs_real = if _bytes_eq_i64(ss_rej, ss_enc) == 0: 1 else: 0
+            if matches_j == 1 and differs_real == 1: 1 else: 0
+        case Err(_): 0
+
+    # Corrupted H(ek) inside dk at offset 768*2 + 32 = 1568 must fail closed.
+    val bad_dk_h = _flip_byte_copy(dk, 1568)
+    val bad_dk_h_invalid = if not ml_kem_512_decapsulation_key_valid(bad_dk_h): 1 else: 0
+    val bad_dk_h_err = match ml_kem_512_decaps_checked(bad_dk_h, ct):
+        case Ok(_): 0
+        case Err(_): 1
+    val corrupted_h_ok = if bad_dk_h_invalid == 1 and bad_dk_h_err == 1: 1 else: 0
+
+    [roundtrip_ok, valid_keys, implicit_ok, corrupted_h_ok]
+
+fn _check_512_wrong_lengths() -> i64:
+    val z32 = _zeros32()
+    val ek_ok = _zero_list(800)
+    val dk_ok = _zero_list(1632)
+    val ct_ok = _zero_list(768)
+    val r1 = match ml_kem_512_keygen_checked([], z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val r2 = match ml_kem_512_keygen_checked(z32, _zero_list(31)):
+        case Ok(_): 0
+        case Err(_): 1
+    val r3 = match ml_kem_512_encaps_checked([], z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val r4 = match ml_kem_512_encaps_checked(_zero_list(799), z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val r5 = match ml_kem_512_encaps_checked(ek_ok, []):
+        case Ok(_): 0
+        case Err(_): 1
+    val r6 = match ml_kem_512_decaps_checked([], ct_ok):
+        case Ok(_): 0
+        case Err(_): 1
+    val r7 = match ml_kem_512_decaps_checked(_zero_list(1631), ct_ok):
+        case Ok(_): 0
+        case Err(_): 1
+    val r8 = match ml_kem_512_decaps_checked(dk_ok, []):
+        case Ok(_): 0
+        case Err(_): 1
+    val r9 = match ml_kem_512_decaps_checked(dk_ok, _zero_list(769)):
+        case Ok(_): 0
+        case Err(_): 1
+    val r10 = if not ml_kem_512_encapsulation_key_valid([]): 1 else: 0
+    val r11 = if not ml_kem_512_decapsulation_key_valid([]): 1 else: 0
+    if r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 == 11: 1 else: 0
+
+fn _check_512_non_canonical_ek() -> i64:
+    val z32 = _zeros32()
+    val max_valid = _make_max_canonical_ek_512()
+    val ek_p0_c0 = _make_non_canonical_ek_512(0, false)
+    val ek_p0_c1 = _make_non_canonical_ek_512(0, true)
+    val ek_p1_c1 = _make_non_canonical_ek_512(765, true)
+    val ek_non_octet_poly = _set_byte_copy(max_valid, 0, 256)
+    val ek_non_octet_rho = _set_byte_copy(max_valid, 799, -1)
+    # Non-canonical embedded ek inside dk at offset 384*2 = 768.
+    var bad_dk_ek = _zero_list(1632)
+    bad_dk_ek[768] = 0x01
+    bad_dk_ek[769] = 0x0D
+
+    val ok0 = if ml_kem_512_encapsulation_key_valid(max_valid): 1 else: 0
+    val ok1 = if not ml_kem_512_encapsulation_key_valid(ek_p0_c0): 1 else: 0
+    val ok2 = if not ml_kem_512_encapsulation_key_valid(ek_p0_c1): 1 else: 0
+    val ok3 = if not ml_kem_512_encapsulation_key_valid(ek_p1_c1): 1 else: 0
+    val ok4 = if not ml_kem_512_encapsulation_key_valid(ek_non_octet_poly): 1 else: 0
+    val ok5 = if not ml_kem_512_encapsulation_key_valid(ek_non_octet_rho): 1 else: 0
+    val ok6 = match ml_kem_512_encaps_checked(ek_p0_c0, z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val ok7 = match ml_kem_512_encaps_checked(ek_p1_c1, z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val ok8 = match ml_kem_512_encaps_checked(ek_non_octet_rho, z32):
+        case Ok(_): 0
+        case Err(_): 1
+    val ok9 = if not ml_kem_512_decapsulation_key_valid(bad_dk_ek): 1 else: 0
+    if ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 == 10: 1 else: 0
+
 val _ml_kem_512_keypair = ml_kem_keygen_512(_zeros32(), _zeros32())
 val _ml_kem_512_ek = _ml_kem_512_keypair[0]
 val _ml_kem_512_dk = _ml_kem_512_keypair[1]
@@ -101,6 +258,14 @@ val _ml_kem_512_ss_dec = ml_kem_decaps_512(_ml_kem_512_dk, _ml_kem_512_ct)
 
 val ml_kem_512_round_trip_ok = _bytes_eq_i64(_ml_kem_512_ss_enc, _ml_kem_512_ss_dec)
 
+val _ml_kem_512_checked_outcomes = _run_checked_512_roundtrip_and_rejection()
+val ml_kem_512_checked_roundtrip_ok = _ml_kem_512_checked_outcomes[0]
+val ml_kem_512_checked_keys_valid_ok = _ml_kem_512_checked_outcomes[1]
+val ml_kem_512_implicit_reject_ok = _ml_kem_512_checked_outcomes[2]
+val ml_kem_512_corrupted_h_ok = _ml_kem_512_checked_outcomes[3]
+val ml_kem_512_wrong_lengths_ok = _check_512_wrong_lengths()
+val ml_kem_512_non_canonical_ek_ok = _check_512_non_canonical_ek()
+
 describe "ML-KEM-512 deterministic round-trip (top-level harness)":
 
     it "ITEM-3 KeyGen + Encaps + Decaps round-trip with d = z = m = 0^32":
@@ -109,3 +274,26 @@ describe "ML-KEM-512 deterministic round-trip (top-level harness)":
         # outcome flag; if loading succeeded with a wrong shared secret,
         # the flag is 0 and this assertion fails.
         expect(ml_kem_512_round_trip_ok).to_equal(1)
+
+describe "ML-KEM-512 checked FIPS 203 validation and implicit rejection":
+
+    it "ITEM-4 valid checked keygen/encaps/decaps round-trip":
+        step("Verify checked ML-KEM-512 key validation and round-trip")
+        expect(ml_kem_512_checked_keys_valid_ok).to_equal(1)
+        expect(ml_kem_512_checked_roundtrip_ok).to_equal(1)
+
+    it "ITEM-5 tampered same-length ciphertext produces implicit-rejection key J(z || c)":
+        step("Verify ML-KEM-512 tampered ciphertext yields J(z || c)")
+        expect(ml_kem_512_implicit_reject_ok).to_equal(1)
+
+    it "ITEM-6 wrong-length ek, dk, ciphertext, and seeds rejected with Err":
+        step("Verify ML-KEM-512 checked APIs fail closed on wrong lengths")
+        expect(ml_kem_512_wrong_lengths_ok).to_equal(1)
+
+    it "ITEM-7 non-canonical ek (coeff == 3329) and non-octet values rejected":
+        step("Verify ML-KEM-512 rejects non-canonical polynomial coefficients")
+        expect(ml_kem_512_non_canonical_ek_ok).to_equal(1)
+
+    it "ITEM-8 corrupted H(ek) inside dk rejected by validator and decaps_checked":
+        step("Verify ML-KEM-512 rejects corrupted H(ek) inside dk")
+        expect(ml_kem_512_corrupted_h_ok).to_equal(1)

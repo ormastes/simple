@@ -359,3 +359,110 @@ pub fn blake3_hex_lf(s: text) -> text:
             out.push(raw[i])
         i = i + 1
     blake3_hex(blake3_hash(out))
+
+# ---------------------------------------------------------------------------
+# Incremental Streaming Hasher
+# ---------------------------------------------------------------------------
+
+pub struct Blake3Hasher:
+    key: [u32]
+    flags: u32
+    cv_stack: [[u32]]
+    chunk_cv: [u32]
+    chunk_counter: u64
+    chunk_blocks_compressed: i64
+    buf: [u8]
+    buf_len: i64
+
+    me reset():
+        self.cv_stack = []
+        self.chunk_cv = self.key
+        self.chunk_counter = 0u64
+        self.chunk_blocks_compressed = 0
+        var i = 0
+        while i < _B3_BLOCK_LEN:
+            self.buf[i] = 0u8
+            i = i + 1
+        self.buf_len = 0
+
+    me update(data: [u8]):
+        val n = data.len() as i64
+        var i = 0
+        while i < n:
+            if self.buf_len == _B3_BLOCK_LEN:
+                val block_words = _b3_block_words(self.buf, 0, _B3_BLOCK_LEN)
+                if self.chunk_blocks_compressed < 15:
+                    var bf = self.flags
+                    if self.chunk_blocks_compressed == 0:
+                        bf = bf | _B3_CHUNK_START
+                    self.chunk_cv = _b3_compress(self.chunk_cv, block_words, self.chunk_counter, 64u32, bf)[0:8]
+                    self.chunk_blocks_compressed = self.chunk_blocks_compressed + 1
+                else:
+                    val lf = self.flags | _B3_CHUNK_END
+                    var cv = _b3_compress(self.chunk_cv, block_words, self.chunk_counter, 64u32, lf)[0:8]
+                    self.chunk_counter = self.chunk_counter + 1u64
+                    var stack: [[u32]] = []
+                    var si = 0
+                    val slen = self.cv_stack.len() as i64
+                    while si < slen:
+                        stack.push(self.cv_stack[si])
+                        si = si + 1
+                    var total = self.chunk_counter
+                    while total % 2u64 == 0u64:
+                        val left = stack.pop().unwrap()
+                        cv = _b3_node_cv(_b3_parent(self.key, left, cv, self.flags))
+                        total = total / 2u64
+                    stack.push(cv)
+                    self.cv_stack = stack
+                    self.chunk_cv = self.key
+                    self.chunk_blocks_compressed = 0
+                self.buf_len = 0
+            var room = _B3_BLOCK_LEN - self.buf_len
+            if room > n - i:
+                room = n - i
+            var j = 0
+            while j < room:
+                self.buf[self.buf_len + j] = data[i + j]
+                j = j + 1
+            self.buf_len = self.buf_len + room
+            i = i + room
+
+    fn finalize() -> [u8]:
+        var lf = self.flags | _B3_CHUNK_END
+        if self.chunk_blocks_compressed == 0:
+            lf = lf | _B3_CHUNK_START
+        var node = _b3_node(
+            self.chunk_cv,
+            _b3_block_words(self.buf, 0, self.buf_len),
+            self.chunk_counter,
+            self.buf_len.to_u32(),
+            lf
+        )
+        var idx = (self.cv_stack.len() as i64) - 1
+        while idx >= 0:
+            node = _b3_parent(self.key, self.cv_stack[idx], _b3_node_cv(node), self.flags)
+            idx = idx - 1
+        val words = _b3_node_run(node, 0u64, _B3_ROOT)
+        var out: [u8] = []
+        var w = 0
+        while w < 8:
+            val x = words[w]
+            out.push((x & 255u32).to_u8())
+            out.push(((x >> 8u32) & 255u32).to_u8())
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            out.push((x >> 24u32).to_u8())
+            w = w + 1
+        out
+
+pub fn blake3_hasher_new() -> Blake3Hasher:
+    val iv = _b3_iv()
+    Blake3Hasher(
+        key: iv,
+        flags: 0u32,
+        cv_stack: [],
+        chunk_cv: iv,
+        chunk_counter: 0u64,
+        chunk_blocks_compressed: 0,
+        buf: [0u8; 64],
+        buf_len: 0
+    )

@@ -1,21 +1,28 @@
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use std.common.bytes.span.{ByteSpan}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
 use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.crypto.argon2.{argon2id_bytes}
 use std.common.crypto.hkdf.{hkdf_extract_sha512, hkdf_sha512}
 use std.common.crypto.typed.{hkdf_sha512 as typed_hkdf_sha512}
 use std.common.crypto.purpose.{
     LocalFingerprint128, ContentIdentity256, ReleaseDigest512,
     ReleaseManifestV1, VerifyReleaseResult,
     NonceCounterSealer, SealResult, OpenRecordResult,
-    PasswordPolicyV1, PasswordPolicyCheckResult, CryptoPolicyProfile,
+    PasswordPolicyV1, PasswordPolicyCheckResult, PasswordHashResult, PasswordVerifyResult,
+    DeriveKeyResult, CryptoPolicyProfile,
     lookup_fingerprint, content_identity_blake3, content_identity_verify,
-    release_digest_sha512, release_manifest_canonical_bytes, verify_release_manifest_ed25519,
+    release_digest_sha512, release_manifest_canonical_bytes,
+    verify_release_manifest_ed25519, verify_release_manifest_ml_dsa_87,
+    verify_release_manifest_ml_dsa_65, verify_release_manifest_dual_ed25519_mldsa87,
     sealer_new, sealer_seal, sealer_open,
     password_policy_default_v1, password_policy_validate, password_needs_rehash,
+    password_hash_argon2id, password_verify_argon2id,
+    derive_session_key_sha512,
     resolve_purpose_algorithm
 }
 use std.common.crypto.policy_audit.{audit_source_for_crypto_policy}
+use os.crypto.ml_dsa.{ml_dsa_encode_external_msg}
 use os.services.nvfs.core.encryption.{nvfs_production_writes_admitted, nvfs_production_admission_blocker}
 
 fn _seed32(base: i64) -> [u8]:
@@ -199,8 +206,247 @@ fn _policy_validate_is_ok(res: PasswordPolicyCheckResult) -> bool:
         case PasswordPolicyCheckResult.Ok: true
         case PasswordPolicyCheckResult.Err(_): false
 
+fn _fast_pw_policy(memory_kib: i64) -> PasswordPolicyV1:
+    PasswordPolicyV1(
+        version: 19,
+        memory_kib: memory_kib,
+        time_cost: 1,
+        lanes: 1,
+        salt_bytes: 16,
+        tag_bytes: 32,
+        max_memory_kib: 1048576,
+        max_time_cost: 20,
+        max_lanes: 16
+    )
+
+fn _zero_bytes(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < n:
+        out.push(0u8)
+        i = i + 1
+    out
+
+fn _tamper_last_hex_char(record: text) -> text:
+    val n = record.byte_len()
+    if n == 0:
+        return record
+    val last = record.byte_at(n - 1)
+    val repl = if last == 48: "1" else: "0"
+    var prefix = ""
+    var i = 0
+    while i < n - 1:
+        val b = record.byte_at(i)
+        prefix = prefix + record[i:i + 1]
+        i = i + 1
+    prefix + repl
+
+fn _argon2id_password_roundtrip_and_guards_ok() -> bool:
+    val pol32 = _fast_pw_policy(32)
+    val pol64 = _fast_pw_policy(64)
+    val pwd = crypto_text_to_bytes("correct-horse-battery-staple")
+    val wrong_pwd = crypto_text_to_bytes("correct-horse-battery-stapl3")
+    val salt = [0x10u8, 0x21u8, 0x32u8, 0x43u8, 0x54u8, 0x65u8, 0x76u8, 0x87u8,
+                0x98u8, 0xa9u8, 0xbau8, 0xcbu8, 0xdcu8, 0xedu8, 0xfeu8, 0x0fu8]
+
+    # Undersized salt fails closed before Argon2id runs
+    val short_salt = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    match password_hash_argon2id(pol32, pwd, short_salt):
+        case PasswordHashResult.Ok(_): return false
+        case PasswordHashResult.Err(_): pass_do_nothing
+
+    # Hash under fast 32 KiB policy
+    var encoded = ""
+    match password_hash_argon2id(pol32, pwd, salt):
+        case PasswordHashResult.Ok(rec):
+            encoded = rec
+        case PasswordHashResult.Err(_):
+            return false
+
+    if not encoded.starts_with("$argon2id$v=19$m=32,t=1,p=1$"):
+        return false
+
+    # Matching password under same policy -> Matched(needs_rehash: false)
+    match password_verify_argon2id(pol32, encoded, pwd):
+        case PasswordVerifyResult.Matched(needs_rehash):
+            if needs_rehash:
+                return false
+        case PasswordVerifyResult.Rejected(_):
+            return false
+
+    # Wrong password -> Rejected
+    match password_verify_argon2id(pol32, encoded, wrong_pwd):
+        case PasswordVerifyResult.Matched(_): return false
+        case PasswordVerifyResult.Rejected(_): pass_do_nothing
+
+    # Tampered tag -> Rejected
+    val tampered = _tamper_last_hex_char(encoded)
+    match password_verify_argon2id(pol32, tampered, pwd):
+        case PasswordVerifyResult.Matched(_): return false
+        case PasswordVerifyResult.Rejected(_): pass_do_nothing
+
+    # Oversized m=99999999 DoS guard rejects before allocation
+    val dos_rec = "$argon2id$v=19$m=99999999,t=1,p=1$102132435465768798a9bacbdcedfe0f$000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    match password_verify_argon2id(pol32, dos_rec, pwd):
+        case PasswordVerifyResult.Matched(_): return false
+        case PasswordVerifyResult.Rejected(_): pass_do_nothing
+
+    # Below 8*p floor rejects before allocation
+    val underfloor_rec = "$argon2id$v=19$m=4,t=1,p=1$102132435465768798a9bacbdcedfe0f$000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    match password_verify_argon2id(pol32, underfloor_rec, pwd):
+        case PasswordVerifyResult.Matched(_): return false
+        case PasswordVerifyResult.Rejected(_): pass_do_nothing
+
+    # Stored under weaker policy (32 KiB) verified against stronger policy (64 KiB) -> Matched(needs_rehash: true)
+    match password_verify_argon2id(pol64, encoded, pwd):
+        case PasswordVerifyResult.Matched(needs_rehash):
+            needs_rehash
+        case PasswordVerifyResult.Rejected(_):
+            false
+
+fn _derive_session_key_guards_ok() -> bool:
+    val salt = _a1_salt()
+    val ikm = _a1_ikm()
+    val ctx_a = crypto_text_to_bytes("channel-a")
+    val ctx_b = crypto_text_to_bytes("channel-b")
+
+    var k_client_a: [u8] = []
+    match derive_session_key_sha512(salt, ikm, "v1", "client-tx", ctx_a, 32):
+        case DeriveKeyResult.Ok(k): k_client_a = k
+        case DeriveKeyResult.Err(_): return false
+    if k_client_a.len() != 32:
+        return false
+
+    var k_server_a: [u8] = []
+    match derive_session_key_sha512(salt, ikm, "v1", "server-tx", ctx_a, 32):
+        case DeriveKeyResult.Ok(k): k_server_a = k
+        case DeriveKeyResult.Err(_): return false
+    if bytes_to_hex(k_client_a) == bytes_to_hex(k_server_a):
+        return false
+
+    var k_client_b: [u8] = []
+    match derive_session_key_sha512(salt, ikm, "v1", "client-tx", ctx_b, 32):
+        case DeriveKeyResult.Ok(k): k_client_b = k
+        case DeriveKeyResult.Err(_): return false
+    if bytes_to_hex(k_client_a) == bytes_to_hex(k_client_b):
+        return false
+
+    # Empty secret fails closed
+    val empty: [u8] = []
+    match derive_session_key_sha512(salt, empty, "v1", "client-tx", ctx_a, 32):
+        case DeriveKeyResult.Ok(_): return false
+        case DeriveKeyResult.Err(_): pass_do_nothing
+
+    # Empty protocol_version or role fails closed
+    match derive_session_key_sha512(salt, ikm, "", "client-tx", ctx_a, 32):
+        case DeriveKeyResult.Ok(_): return false
+        case DeriveKeyResult.Err(_): pass_do_nothing
+    match derive_session_key_sha512(salt, ikm, "v1", "", ctx_a, 32):
+        case DeriveKeyResult.Ok(_): return false
+        case DeriveKeyResult.Err(_): pass_do_nothing
+
+    # Out-of-bounds out_len fails closed
+    match derive_session_key_sha512(salt, ikm, "v1", "client-tx", ctx_a, 15):
+        case DeriveKeyResult.Ok(_): return false
+        case DeriveKeyResult.Err(_): pass_do_nothing
+    match derive_session_key_sha512(salt, ikm, "v1", "client-tx", ctx_a, 16321):
+        case DeriveKeyResult.Ok(_): return false
+        case DeriveKeyResult.Err(_): true
+
+fn _pq_release_verifier_failclosed_ok() -> bool:
+    val image = crypto_text_to_bytes("simple-release-1.0.0-pq-payload")
+    val dig = release_digest_sha512(image)
+    val m87 = ReleaseManifestV1(
+        schema_version: 1, product: "simple-cli", release_version: "1.0.0",
+        rollback_epoch: 10, digest_algo: "sha512", digest_hex: dig.hex,
+        byte_length: image.len() as i64, signer_role: "release-authority",
+        sig_algo: "ml-dsa-87", key_id: "rel-pq-2026"
+    )
+    val m65 = ReleaseManifestV1(
+        schema_version: 1, product: "simple-cli", release_version: "1.0.0",
+        rollback_epoch: 10, digest_algo: "sha512", digest_hex: dig.hex,
+        byte_length: image.len() as i64, signer_role: "release-authority",
+        sig_algo: "ml-dsa-65", key_id: "rel-pq-2026"
+    )
+    val m_dual = ReleaseManifestV1(
+        schema_version: 1, product: "simple-cli", release_version: "1.0.0",
+        rollback_epoch: 10, digest_algo: "sha512", digest_hex: dig.hex,
+        byte_length: image.len() as i64, signer_role: "release-authority",
+        sig_algo: "ed25519+ml-dsa-87", key_id: "rel-dual-2026"
+    )
+
+    val pk87_z = _zero_bytes(2592)
+    val sig87_z = _zero_bytes(4627)
+    val pk65_z = _zero_bytes(1952)
+    val sig65_z = _zero_bytes(3309)
+
+    # 1. Wrong pk/sig length rejects before ML-DSA decode
+    match verify_release_manifest_ml_dsa_87(_zero_bytes(32), "rel-pq-2026", 10, m87, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_87(pk87_z, "rel-pq-2026", 10, m87, _zero_bytes(64), image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_65(_zero_bytes(32), "rel-pq-2026", 10, m65, sig65_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_65(pk65_z, "rel-pq-2026", 10, m65, _zero_bytes(64), image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 2. Policy checks: rollback_epoch, wrong key_id, wrong sig_algo, wrong digest_algo
+    match verify_release_manifest_ml_dsa_87(pk87_z, "rel-pq-2026", 11, m87, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_87(pk87_z, "other-key", 10, m87, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_87(pk87_z, "rel-pq-2026", 10, m65, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    val bad_dig_m = ReleaseManifestV1(
+        schema_version: 1, product: "simple-cli", release_version: "1.0.0",
+        rollback_epoch: 10, digest_algo: "xxh3-128", digest_hex: dig.hex,
+        byte_length: image.len() as i64, signer_role: "release-authority",
+        sig_algo: "ml-dsa-87", key_id: "rel-pq-2026"
+    )
+    match verify_release_manifest_ml_dsa_87(pk87_z, "rel-pq-2026", 10, bad_dig_m, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 3. Zeroed ML-DSA-87 / ML-DSA-65 signatures fail cryptographic verification
+    match verify_release_manifest_ml_dsa_87(pk87_z, "rel-pq-2026", 10, m87, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+    match verify_release_manifest_ml_dsa_65(pk65_z, "rel-pq-2026", 10, m65, sig65_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # 4. Dual verifier requires BOTH valid Ed25519 AND valid ML-DSA-87
+    val seed = _seed32(23)
+    val kp = pure_ed25519_keypair_from_seed(seed)
+    val ed_pk = kp.1
+    val ed_sig = pure_ed25519_sign(seed, ed_pk, release_manifest_canonical_bytes(m_dual))
+    # Valid Ed25519 + zeroed ML-DSA-87 must reject
+    match verify_release_manifest_dual_ed25519_mldsa87(ed_pk, pk87_z, "rel-dual-2026", 10, m_dual, ed_sig, sig87_z, image):
+        case VerifyReleaseResult.Ok(_): return false
+        case VerifyReleaseResult.Err(_): pass_do_nothing
+
+    # Verify FIPS 204 external domain-separation prefix framing: 0x00 || len("simple-release-v1")=17 || ctx || msg
+    var ctx_bytes: [i64] = []
+    val raw_ctx = crypto_text_to_bytes("simple-release-v1")
+    var ci: u64 = 0
+    while ci < raw_ctx.len():
+        ctx_bytes.push(raw_ctx[ci].to_i64() & 0xFF)
+        ci = ci + 1
+    val framed = ml_dsa_encode_external_msg([0x41, 0x42], ctx_bytes)
+    framed.len() == 2 + 17 + 2 and framed[0] == 0 and framed[1] == 17
+
 describe "Purpose-based cryptography facade (M2)":
     it "distinguishes non-cryptographic lookup from BLAKE3-256 content identity":
+        # @req REQ-LIB-CRYPTO-001
+        step("Compute non-cryptographic XXH3-128 lookup fingerprint and BLAKE3-256 content identity")
         val data = crypto_text_to_bytes("hello-simple-crypto")
         val fp = lookup_fingerprint(data)
         expect(fp.algo).to_equal("xxh3-128")
@@ -214,13 +460,24 @@ describe "Purpose-based cryptography facade (M2)":
         expect(content_identity_verify(cid, crypto_text_to_bytes("hello-simple-cryptp"))).to_equal(false)
 
     it "verifies signed SHA-512 release manifests and rejects downgrade, tamper, or fast hash":
+        # @req REQ-LIB-CRYPTO-001
+        step("Verify Ed25519 SHA-512 release manifest and reject downgrade, wrong key_id, fast hash, or tamper")
         expect(_verify_release_case_ok()).to_equal(true)
         expect(_verify_release_rejects_bad_cases()).to_equal(true)
 
+    it "fails closed for ML-DSA-87, ML-DSA-65, and dual Ed25519+ML-DSA-87 release verification":
+        # @req REQ-LIB-CRYPTO-001
+        step("Reject invalid lengths, policy mismatches, and unauthenticated PQ or dual release signatures")
+        expect(_pq_release_verifier_failclosed_ok()).to_equal(true)
+
     it "owns AES-256-GCM nonce counters, binds AAD/key_id, and enforces exhaustion":
+        # @req REQ-LIB-CRYPTO-001
+        step("Seal and open records with NonceCounterSealer and enforce AAD, key_id, tag, and counter bounds")
         expect(_sealer_roundtrip_and_guards_ok()).to_equal(true)
 
     it "bounds Argon2id password parameters before allocation and flags stale hashes":
+        # @req REQ-LIB-CRYPTO-001
+        step("Validate Argon2id password_policy_default_v1 (19456/2/1) bounds and rehash checks")
         val pol = password_policy_default_v1()
         expect(_policy_validate_is_ok(password_policy_validate(pol, 19456, 2, 1, 16, 32))).to_equal(true)
         expect(_policy_validate_is_ok(password_policy_validate(pol, 4096, 2, 1, 16, 32))).to_equal(false)
@@ -230,7 +487,25 @@ describe "Purpose-based cryptography facade (M2)":
         expect(password_needs_rehash(pol, 19, 4096, 2, 1)).to_equal(true)
         expect(password_needs_rehash(pol, 18, 19456, 2, 1)).to_equal(true)
 
+    it "hashes and verifies Argon2id password records with DoS bounds and rehash signaling":
+        # @req REQ-LIB-CRYPTO-001
+        step("Exercise password_hash_argon2id and password_verify_argon2id with fast 32 KiB policy")
+        expect(_argon2id_password_roundtrip_and_guards_ok()).to_equal(true)
+        val pwd = crypto_text_to_bytes("pwd")
+        val salt = _zero_bytes(16)
+        expect(argon2id_bytes(pwd, salt, 0, 32, 1, 32).len()).to_equal(0)
+        expect(argon2id_bytes(pwd, salt, 1, 4, 1, 32).len()).to_equal(0)
+        expect(argon2id_bytes(pwd, salt, 1, 32, 0, 32).len()).to_equal(0)
+        expect(argon2id_bytes(pwd, salt, 1, 32, 1, 3).len()).to_equal(0)
+
+    it "derives domain-separated HKDF-SHA-512 session keys and rejects empty inputs or bad lengths":
+        # @req REQ-LIB-CRYPTO-001
+        step("Verify derive_session_key_sha512 domain separation and fail-closed parameter checks")
+        expect(_derive_session_key_guards_ok()).to_equal(true)
+
     it "resolves canonical task-picker algorithms across profiles":
+        # @req REQ-LIB-CRYPTO-001
+        step("Check resolve_purpose_algorithm across HighMargin and Balanced profiles")
         expect(resolve_purpose_algorithm("lookup-ephemeral", CryptoPolicyProfile.HighMargin)).to_equal("xxh3-64")
         expect(resolve_purpose_algorithm("lookup-persistent", CryptoPolicyProfile.HighMargin)).to_equal("xxh3-128")
         expect(resolve_purpose_algorithm("untrusted-hashtable", CryptoPolicyProfile.HighMargin)).to_equal("siphash-2-4")
@@ -244,11 +519,15 @@ describe "Purpose-based cryptography facade (M2)":
         expect(resolve_purpose_algorithm("offline-root-sign", CryptoPolicyProfile.HighMargin)).to_equal("slh-dsa-sha2-256s")
 
     it "quarantines legacy NVFS encryption writes until M4":
+        # @req REQ-LIB-CRYPTO-001
+        step("Confirm legacy NVFS production writes remain quarantined until M4")
         expect(nvfs_production_writes_admitted()).to_equal(false)
         expect(nvfs_production_admission_blocker()).to_contain("AES-256-GCM")
 
 describe "HKDF-SHA-512 (M1, Python hmac/hashlib reference vector)":
     it "matches independently derived SHA-512 PRK and 80-byte OKM":
+        # @req REQ-LIB-CRYPTO-001
+        step("Compare hkdf_extract_sha512, hkdf_sha512, and typed hkdf_sha512 against RFC vector")
         val prk = hkdf_extract_sha512(_a1_salt(), _a1_ikm())
         expect(bytes_to_hex(prk)).to_equal(
             "665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237"
@@ -269,6 +548,8 @@ describe "HKDF-SHA-512 (M1, Python hmac/hashlib reference vector)":
 
 describe "SEQ crypto policy source audit (§8 enforcement)":
     it "detects SEQ-001..004 in application code and allows compliant facade or annotated fixtures":
+        # @req REQ-LIB-CRYPTO-001
+        step("Run audit_source_for_crypto_policy on bad, good, and annotated application snippets")
         val bad_src = "use os.crypto.ml_dsa.{{ml_dsa_sign_87}}\n" +
             "val h = verify_release(xxh3_128_hex(data))\n" +
             "val k = _gen_key_bytes(1)\n" +

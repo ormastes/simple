@@ -283,26 +283,30 @@ fn sha3_update(ctx: ([i64], [u8], i64, i64), data: [u8]) -> ([i64], [u8], i64, i
         i = i + 1
     (state, buffer, buffer_len, rate_bytes)
 
-# Finalize: pad with FIPS 202 `0x06 ... 0x80`, absorb, then squeeze the
-# requested `output_bytes`. For fixed-length SHA3-256/384/512, output_bytes
-# never exceeds rate_bytes, so a single squeeze suffices — we still loop in
-# case future SHAKE-style callers pass a longer length.
-fn sha3_finalize(ctx: ([i64], [u8], i64, i64), output_bytes: i64) -> [u8]:
+# Finalize a sponge context with domain separation byte `domain_sep` and
+# squeeze `output_bytes` bytes. Guards `output_bytes <= 0` by returning `[]`.
+fn _sponge_finalize(ctx: ([i64], [u8], i64, i64), domain_sep: u8, output_bytes: i64) -> [u8]:
+    if output_bytes <= 0:
+        val empty: [u8] = []
+        return empty
     var state: [i64] = ctx[0]
-    var buffer: [u8] = ctx[1]
-    var buffer_len = ctx[2]
+    val src_buf: [u8] = ctx[1]
+    var buffer: [u8] = []
+    var bi = 0
+    val src_len = ctx[2]
+    while bi < src_len:
+        buffer.push(src_buf[bi])
+        bi = bi + 1
+    var buffer_len = src_len
     val rate_bytes = ctx[3]
 
-    # Multi-rate padding: domain byte 0x06 followed by zero bytes; final byte
-    # has 0x80 OR'd into its MSB. When buffer_len == rate_bytes - 1, the same
-    # byte carries both → 0x86 (handled by OR'ing 0x80 onto whichever byte
-    # ends up at index rate_bytes - 1).
-    buffer.push(0x06u8)
+    # Multi-rate padding: domain byte (`0x06` for SHA-3, `0x1F` for SHAKE)
+    # followed by zero bytes; final byte has `0x80` OR'd into its MSB.
+    buffer.push(domain_sep)
     buffer_len = buffer_len + 1
     while buffer_len < rate_bytes:
         buffer.push(0u8)
         buffer_len = buffer_len + 1
-    # OR 0x80 into the last byte.
     val last = buffer[rate_bytes - 1] as i64
     buffer[rate_bytes - 1] = (last | 0x80).to_u8()
     state = _absorb_block(state, buffer, rate_bytes)
@@ -310,9 +314,8 @@ fn sha3_finalize(ctx: ([i64], [u8], i64, i64), output_bytes: i64) -> [u8]:
     # Squeeze.
     var out: [u8] = []
     var produced = 0
+    val lane_count = rate_bytes / 8
     while produced < output_bytes:
-        # Emit lanes from state up to rate_bytes or until output_bytes is met.
-        val lane_count = rate_bytes / 8
         var lane_i = 0
         while lane_i < lane_count and produced < output_bytes:
             var tmp: [u8] = []
@@ -323,10 +326,14 @@ fn sha3_finalize(ctx: ([i64], [u8], i64, i64), output_bytes: i64) -> [u8]:
                 produced = produced + 1
                 k = k + 1
             lane_i = lane_i + 1
-        # If more output is needed, run another permutation.
         if produced < output_bytes:
             state = keccak_f1600(state)
     out
+
+# Finalize: pad with FIPS 202 `0x06 ... 0x80`, absorb, then squeeze the
+# requested `output_bytes`.
+fn sha3_finalize(ctx: ([i64], [u8], i64, i64), output_bytes: i64) -> [u8]:
+    _sponge_finalize(ctx, 0x06u8, output_bytes)
 
 # Aliases matching FIPS 202 wording.
 fn sha3_init(rate_bytes: i64) -> ([i64], [u8], i64, i64):
@@ -346,16 +353,55 @@ pub fn sha3_256_bytes(data: [u8]) -> [u8]:
     sha3_finalize(updated, 32)
 
 # SHA3-384 of a byte array (returns 48 bytes).
-fn sha3_384_bytes(data: [u8]) -> [u8]:
+pub fn sha3_384_bytes(data: [u8]) -> [u8]:
     val ctx = create_sha3_384_context()
     val updated = sha3_update(ctx, data)
     sha3_finalize(updated, 48)
 
 # SHA3-512 of a byte array (returns 64 bytes).
-fn sha3_512_bytes(data: [u8]) -> [u8]:
+pub fn sha3_512_bytes(data: [u8]) -> [u8]:
     val ctx = create_sha3_512_context()
     val updated = sha3_update(ctx, data)
     sha3_finalize(updated, 64)
+
+# =============================================================================
+# Public streaming + one-shot XOF API — SHAKE-128 / SHAKE-256 (FIPS 202 §6.2)
+# =============================================================================
+
+# Create a SHAKE-128 streaming context (rate=168 bytes, capacity=256 bits).
+pub fn create_shake128_context() -> ([i64], [u8], i64, i64):
+    create_sha3_context(168)
+
+# Create a SHAKE-256 streaming context (rate=136 bytes, capacity=512 bits).
+pub fn create_shake256_context() -> ([i64], [u8], i64, i64):
+    create_sha3_context(136)
+
+# Append data to a SHAKE context; absorbs full blocks as they fill up.
+pub fn shake_update(ctx: ([i64], [u8], i64, i64), data: [u8]) -> ([i64], [u8], i64, i64):
+    sha3_update(ctx, data)
+
+# Finalize SHAKE with FIPS 202 domain byte 0x1F and squeeze `out_len` bytes.
+# Returns `[]` when `out_len <= 0`.
+pub fn shake_finalize(ctx: ([i64], [u8], i64, i64), out_len: i64) -> [u8]:
+    _sponge_finalize(ctx, 0x1Fu8, out_len)
+
+# SHAKE-128 one-shot XOF over `data`, producing `out_len` bytes.
+pub fn shake128_bytes(data: [u8], out_len: i64) -> [u8]:
+    if out_len <= 0:
+        val empty: [u8] = []
+        return empty
+    val ctx = create_shake128_context()
+    val updated = shake_update(ctx, data)
+    shake_finalize(updated, out_len)
+
+# SHAKE-256 one-shot XOF over `data`, producing `out_len` bytes.
+pub fn shake256_bytes(data: [u8], out_len: i64) -> [u8]:
+    if out_len <= 0:
+        val empty: [u8] = []
+        return empty
+    val ctx = create_shake256_context()
+    val updated = shake_update(ctx, data)
+    shake_finalize(updated, out_len)
 
 # Streaming convenience: feed `chunks` (list of byte arrays) and finalize.
 fn sha3_256_stream(chunks: [[u8]]) -> [u8]:
@@ -388,3 +434,5 @@ export create_sha3_context, create_sha3_256_context, create_sha3_384_context, cr
 export sha3_update, sha3_finalize, sha3_init, sha3_final
 export sha3_256_bytes, sha3_384_bytes, sha3_512_bytes
 export sha3_256_stream, sha3_384_stream, sha3_512_stream
+export create_shake128_context, create_shake256_context
+export shake_update, shake_finalize, shake128_bytes, shake256_bytes

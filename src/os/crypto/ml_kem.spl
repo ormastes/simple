@@ -538,7 +538,7 @@ fn ml_kem_decaps_1024(dk: list, c: list) -> list:
         ml_kem_du_1024(), ml_kem_dv_1024())
 
 # ============================================================================
-# Validated ML-KEM-768 boundary
+# Validated ML-KEM boundaries (FIPS 203 §7.1 / §7.2 / §7.3, k=2, 3, 4)
 # ============================================================================
 
 fn _ml_kem_slice(values: list, start: i64, count: i64) -> list:
@@ -563,7 +563,7 @@ fn _ml_kem_octets_valid(values: list) -> bool:
         index = index + 1
     valid
 
-fn _ml_kem_768_encoded_poly_valid(values: list, offset: i64) -> i64:
+fn _ml_kem_encoded_poly_valid(values: list, offset: i64) -> i64:
     # FIPS 203 ByteDecode_12 reduces each 12-bit coefficient modulo q. Its
     # required re-encode equality is therefore equivalent to requiring every
     # packed coefficient to be below q. Decode the two coefficients in each
@@ -591,110 +591,163 @@ fn _ml_kem_768_encoded_poly_valid(values: list, offset: i64) -> i64:
         pair = pair + 1
     valid
 
-fn ml_kem_768_encapsulation_key_valid(ek: list) -> bool:
-    if ek.len() != ml_kem_768_ek_bytes():
+fn _ml_kem_encapsulation_key_valid_params(ek: list, k_param: i64) -> bool:
+    val expected_ek_bytes = 384 * k_param + 32
+    if ek.len() != expected_ek_bytes:
         return false
     # `list` is not element-typed. Reject non-octet integer values before the
     # low-byte equality helper can make (for example) 256 look equal to 0.
     # Scan the complete key because rho is unrestricted as an octet string,
     # not unrestricted as an arbitrary list of integers.
     var valid: i64 = if _ml_kem_octets_valid(ek): 0xFF else: 0
-    # The first 1152 bytes are k=3 canonically packed 12-bit polynomials. The
-    # remaining 32-byte rho seed accepts every octet value.
+    # The first 384 * k_param bytes are k canonically packed 12-bit polynomials.
+    # The remaining 32-byte rho seed accepts every octet value.
     var poly: i64 = 0
-    while poly < 3:
-        valid = valid & _ml_kem_768_encoded_poly_valid(ek, poly * 384)
+    while poly < k_param:
+        valid = valid & _ml_kem_encoded_poly_valid(ek, poly * 384)
         poly = poly + 1
     valid == 0xFF
 
-fn ml_kem_768_decapsulation_key_valid(dk: list) -> bool:
-    if dk.len() != ml_kem_768_dk_bytes():
+fn _ml_kem_decapsulation_key_valid_params(dk: list, k_param: i64) -> bool:
+    val dk_pke_bytes = 384 * k_param
+    val ek_bytes = 384 * k_param + 32
+    val expected_dk_bytes = 768 * k_param + 96
+    if dk.len() != expected_dk_bytes:
         return false
     if not _ml_kem_octets_valid(dk):
         return false
-    val embedded_ek = _ml_kem_slice(dk, 1152, 1184)
-    if not ml_kem_768_encapsulation_key_valid(embedded_ek):
+    val embedded_ek = _ml_kem_slice(dk, dk_pke_bytes, ek_bytes)
+    if not _ml_kem_encapsulation_key_valid_params(embedded_ek, k_param):
         return false
-    val stored_hash = _ml_kem_slice(dk, 2336, 32)
+    val stored_hash = _ml_kem_slice(dk, dk_pke_bytes + ek_bytes, 32)
     _ct_bytes_eq(stored_hash, ml_kem_h(embedded_ek)) == 0xFF
 
-fn ml_kem_keygen_checked(d: list, z: list) -> Result<tuple, text>:
+fn ml_kem_512_encapsulation_key_valid(ek: list) -> bool:
+    _ml_kem_encapsulation_key_valid_params(ek, ml_kem_k_512())
+
+fn ml_kem_512_decapsulation_key_valid(dk: list) -> bool:
+    _ml_kem_decapsulation_key_valid_params(dk, ml_kem_k_512())
+
+fn ml_kem_768_encapsulation_key_valid(ek: list) -> bool:
+    _ml_kem_encapsulation_key_valid_params(ek, ml_kem_k_768())
+
+fn ml_kem_768_decapsulation_key_valid(dk: list) -> bool:
+    _ml_kem_decapsulation_key_valid_params(dk, ml_kem_k_768())
+
+fn ml_kem_1024_encapsulation_key_valid(ek: list) -> bool:
+    _ml_kem_encapsulation_key_valid_params(ek, ml_kem_k_1024())
+
+fn ml_kem_1024_decapsulation_key_valid(dk: list) -> bool:
+    _ml_kem_decapsulation_key_valid_params(dk, ml_kem_k_1024())
+
+fn _ml_kem_keygen_checked_params(d: list, z: list,
+        label: text, k_param: i64, eta1: i64,
+        ek_bytes: i64, dk_bytes: i64, use_simd: bool) -> Result<tuple, text>:
     if d.len() != 32 or z.len() != 32 or
             not _ml_kem_octets_valid(d) or not _ml_kem_octets_valid(z):
-        return Err("ML-KEM-768 key generation seeds must be 32 bytes")
-    val pair = ml_kem_keygen(d, z)
+        return Err("{label} key generation seeds must be 32 bytes")
+    val pair = _ml_kem_keygen_params_mode(d, z, k_param, eta1, use_simd)
     val (ek, dk) = pair
-    if ek.len() != ml_kem_768_ek_bytes() or
-            dk.len() != ml_kem_768_dk_bytes():
-        return Err("ML-KEM-768 key generation returned invalid sizes")
-    if not ml_kem_768_encapsulation_key_valid(ek):
-        return Err("ML-KEM-768 key generation returned an invalid encapsulation key")
-    if not ml_kem_768_decapsulation_key_valid(dk):
-        return Err("ML-KEM-768 key generation returned an invalid decapsulation key")
+    if ek.len() != ek_bytes or dk.len() != dk_bytes:
+        return Err("{label} key generation returned invalid sizes")
+    if not _ml_kem_encapsulation_key_valid_params(ek, k_param):
+        return Err("{label} key generation returned an invalid encapsulation key")
+    if not _ml_kem_decapsulation_key_valid_params(dk, k_param):
+        return Err("{label} key generation returned an invalid decapsulation key")
     Ok(pair)
+
+fn _ml_kem_encaps_checked_params(ek: list, m: list,
+        label: text, k_param: i64, eta1: i64, eta2: i64, du: i64, dv: i64,
+        ct_bytes: i64, use_simd: bool) -> Result<tuple, text>:
+    if m.len() != 32 or not _ml_kem_octets_valid(m):
+        return Err("{label} encapsulation message must be 32 bytes")
+    if not _ml_kem_encapsulation_key_valid_params(ek, k_param):
+        return Err("{label} encapsulation key is invalid")
+    val result = _ml_kem_encaps_params_mode(
+        ek, m, k_param, eta1, eta2, du, dv, use_simd)
+    val (shared, ciphertext) = result
+    if shared.len() != 32 or ciphertext.len() != ct_bytes or
+            not _ml_kem_octets_valid(shared) or
+            not _ml_kem_octets_valid(ciphertext):
+        return Err("{label} encapsulation returned invalid sizes")
+    Ok(result)
+
+fn _ml_kem_decaps_checked_params(dk: list, c: list,
+        label: text, k_param: i64, eta1: i64, eta2: i64, du: i64, dv: i64,
+        ct_bytes: i64, ss_bytes: i64, use_simd: bool) -> Result<list, text>:
+    if c.len() != ct_bytes or not _ml_kem_octets_valid(c):
+        return Err("{label} ciphertext must be {ct_bytes} bytes")
+    if not _ml_kem_decapsulation_key_valid_params(dk, k_param):
+        return Err("{label} decapsulation key is invalid")
+    val shared = _ml_kem_decaps_params_mode(
+        dk, c, k_param, eta1, eta2, du, dv, use_simd)
+    if shared.len() != ss_bytes or not _ml_kem_octets_valid(shared):
+        return Err("{label} decapsulation returned an invalid shared secret")
+    Ok(shared)
+
+fn ml_kem_512_keygen_checked(d: list, z: list) -> Result<tuple, text>:
+    _ml_kem_keygen_checked_params(d, z, "ML-KEM-512",
+        ml_kem_k_512(), ml_kem_eta1_512(),
+        ml_kem_512_ek_bytes(), ml_kem_512_dk_bytes(), false)
+
+fn ml_kem_512_encaps_checked(ek: list, m: list) -> Result<tuple, text>:
+    _ml_kem_encaps_checked_params(ek, m, "ML-KEM-512",
+        ml_kem_k_512(), ml_kem_eta1_512(), ml_kem_eta2_512(),
+        ml_kem_du_512(), ml_kem_dv_512(), ml_kem_512_ct_bytes(), false)
+
+fn ml_kem_512_decaps_checked(dk: list, c: list) -> Result<list, text>:
+    _ml_kem_decaps_checked_params(dk, c, "ML-KEM-512",
+        ml_kem_k_512(), ml_kem_eta1_512(), ml_kem_eta2_512(),
+        ml_kem_du_512(), ml_kem_dv_512(),
+        ml_kem_512_ct_bytes(), ml_kem_512_ss_bytes(), false)
+
+fn ml_kem_keygen_checked(d: list, z: list) -> Result<tuple, text>:
+    _ml_kem_keygen_checked_params(d, z, "ML-KEM-768",
+        ml_kem_k_768(), ml_kem_eta1_768(),
+        ml_kem_768_ek_bytes(), ml_kem_768_dk_bytes(), false)
 
 fn ml_kem_encaps_checked(ek: list, m: list) -> Result<tuple, text>:
-    if m.len() != 32 or not _ml_kem_octets_valid(m):
-        return Err("ML-KEM-768 encapsulation message must be 32 bytes")
-    if not ml_kem_768_encapsulation_key_valid(ek):
-        return Err("ML-KEM-768 encapsulation key is invalid")
-    val result = ml_kem_encaps(ek, m)
-    val (shared, ciphertext) = result
-    if shared.len() != 32 or ciphertext.len() != 1088 or
-            not _ml_kem_octets_valid(shared) or
-            not _ml_kem_octets_valid(ciphertext):
-        return Err("ML-KEM-768 encapsulation returned invalid sizes")
-    Ok(result)
+    _ml_kem_encaps_checked_params(ek, m, "ML-KEM-768",
+        ml_kem_k_768(), ml_kem_eta1_768(), ml_kem_eta2_768(),
+        ml_kem_du_768(), ml_kem_dv_768(), ml_kem_768_ct_bytes(), false)
 
 fn ml_kem_decaps_checked(dk: list, c: list) -> Result<list, text>:
-    if c.len() != ml_kem_768_ct_bytes() or not _ml_kem_octets_valid(c):
-        return Err("ML-KEM-768 ciphertext must be 1088 bytes")
-    if not ml_kem_768_decapsulation_key_valid(dk):
-        return Err("ML-KEM-768 decapsulation key is invalid")
-    val shared = ml_kem_decaps(dk, c)
-    if shared.len() != ml_kem_768_ss_bytes() or
-            not _ml_kem_octets_valid(shared):
-        return Err("ML-KEM-768 decapsulation returned an invalid shared secret")
-    Ok(shared)
+    _ml_kem_decaps_checked_params(dk, c, "ML-KEM-768",
+        ml_kem_k_768(), ml_kem_eta1_768(), ml_kem_eta2_768(),
+        ml_kem_du_768(), ml_kem_dv_768(),
+        ml_kem_768_ct_bytes(), ml_kem_768_ss_bytes(), false)
+
+fn ml_kem_1024_keygen_checked(d: list, z: list) -> Result<tuple, text>:
+    _ml_kem_keygen_checked_params(d, z, "ML-KEM-1024",
+        ml_kem_k_1024(), ml_kem_eta1_1024(),
+        ml_kem_1024_ek_bytes(), ml_kem_1024_dk_bytes(), false)
+
+fn ml_kem_1024_encaps_checked(ek: list, m: list) -> Result<tuple, text>:
+    _ml_kem_encaps_checked_params(ek, m, "ML-KEM-1024",
+        ml_kem_k_1024(), ml_kem_eta1_1024(), ml_kem_eta2_1024(),
+        ml_kem_du_1024(), ml_kem_dv_1024(), ml_kem_1024_ct_bytes(), false)
+
+fn ml_kem_1024_decaps_checked(dk: list, c: list) -> Result<list, text>:
+    _ml_kem_decaps_checked_params(dk, c, "ML-KEM-1024",
+        ml_kem_k_1024(), ml_kem_eta1_1024(), ml_kem_eta2_1024(),
+        ml_kem_du_1024(), ml_kem_dv_1024(),
+        ml_kem_1024_ct_bytes(), ml_kem_1024_ss_bytes(), false)
 
 fn ml_kem_keygen_checked_simd(d: list, z: list) -> Result<tuple, text>:
-    if d.len() != 32 or z.len() != 32 or
-            not _ml_kem_octets_valid(d) or not _ml_kem_octets_valid(z):
-        return Err("ML-KEM-768 SIMD key generation seeds must be 32 bytes")
-    val pair = ml_kem_keygen_simd(d, z)
-    val (ek, dk) = pair
-    if ek.len() != ml_kem_768_ek_bytes() or
-            dk.len() != ml_kem_768_dk_bytes():
-        return Err("ML-KEM-768 SIMD key generation returned invalid sizes")
-    if not ml_kem_768_encapsulation_key_valid(ek):
-        return Err("ML-KEM-768 SIMD key generation returned an invalid encapsulation key")
-    if not ml_kem_768_decapsulation_key_valid(dk):
-        return Err("ML-KEM-768 SIMD key generation returned an invalid decapsulation key")
-    Ok(pair)
+    _ml_kem_keygen_checked_params(d, z, "ML-KEM-768 SIMD",
+        ml_kem_k_768(), ml_kem_eta1_768(),
+        ml_kem_768_ek_bytes(), ml_kem_768_dk_bytes(), true)
 
 fn ml_kem_encaps_checked_simd(ek: list, m: list) -> Result<tuple, text>:
-    if m.len() != 32 or not _ml_kem_octets_valid(m):
-        return Err("ML-KEM-768 SIMD encapsulation message must be 32 bytes")
-    if not ml_kem_768_encapsulation_key_valid(ek):
-        return Err("ML-KEM-768 SIMD encapsulation key is invalid")
-    val result = ml_kem_encaps_simd(ek, m)
-    val (shared, ciphertext) = result
-    if shared.len() != 32 or ciphertext.len() != 1088 or
-            not _ml_kem_octets_valid(shared) or
-            not _ml_kem_octets_valid(ciphertext):
-        return Err("ML-KEM-768 SIMD encapsulation returned invalid sizes")
-    Ok(result)
+    _ml_kem_encaps_checked_params(ek, m, "ML-KEM-768 SIMD",
+        ml_kem_k_768(), ml_kem_eta1_768(), ml_kem_eta2_768(),
+        ml_kem_du_768(), ml_kem_dv_768(), ml_kem_768_ct_bytes(), true)
 
 fn ml_kem_decaps_checked_simd(dk: list, c: list) -> Result<list, text>:
-    if c.len() != ml_kem_768_ct_bytes() or not _ml_kem_octets_valid(c):
-        return Err("ML-KEM-768 SIMD ciphertext must be 1088 bytes")
-    if not ml_kem_768_decapsulation_key_valid(dk):
-        return Err("ML-KEM-768 SIMD decapsulation key is invalid")
-    val shared = ml_kem_decaps_simd(dk, c)
-    if shared.len() != ml_kem_768_ss_bytes() or
-            not _ml_kem_octets_valid(shared):
-        return Err("ML-KEM-768 SIMD decapsulation returned an invalid shared secret")
-    Ok(shared)
+    _ml_kem_decaps_checked_params(dk, c, "ML-KEM-768 SIMD",
+        ml_kem_k_768(), ml_kem_eta1_768(), ml_kem_eta2_768(),
+        ml_kem_du_768(), ml_kem_dv_768(),
+        ml_kem_768_ct_bytes(), ml_kem_768_ss_bytes(), true)
 
 fn ml_kem_keygen_checked_provider(d: list, z: list,
         provider: MlKemNttBatchProvider) -> Result<tuple, text>:
@@ -744,9 +797,15 @@ fn ml_kem_decaps_checked_provider(dk: list, c: list,
         return Err("ML-KEM-768 provider decapsulation returned invalid shared secret")
     Ok(shared)
 
+export ml_kem_512_encapsulation_key_valid, ml_kem_512_decapsulation_key_valid
+export ml_kem_512_keygen_checked, ml_kem_512_encaps_checked
+export ml_kem_512_decaps_checked
 export ml_kem_768_encapsulation_key_valid, ml_kem_768_decapsulation_key_valid
 export ml_kem_keygen_checked, ml_kem_encaps_checked, ml_kem_decaps_checked
 export ml_kem_keygen_checked_simd, ml_kem_encaps_checked_simd
 export ml_kem_decaps_checked_simd
 export ml_kem_keygen_checked_provider, ml_kem_encaps_checked_provider
 export ml_kem_decaps_checked_provider
+export ml_kem_1024_encapsulation_key_valid, ml_kem_1024_decapsulation_key_valid
+export ml_kem_1024_keygen_checked, ml_kem_1024_encaps_checked
+export ml_kem_1024_decaps_checked

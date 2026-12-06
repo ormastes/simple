@@ -49,7 +49,9 @@ use os.crypto.sha512.{sha512}
 # ============================================================================
 #
 # SLH-DSA-SHA2-128s uses SHA-256 for all tweakable hash functions.
-# SLH-DSA-SHA2-192s and 256s use SHA-512 (FIPS 205 §11.2.1 Table 4).
+# SLH-DSA-SHA2-192s and 256s use SHA-256 (64-byte prefix) for F and PRF,
+# and SHA-512 (128-byte prefix) for H, T_l, PRF_msg, and H_msg
+# (FIPS 205 §11.2.1 Table 4).
 # We dispatch via an integer tag (enum not needed — simple if/else).
 
 fn _slh_hash_sha256() -> i64:
@@ -220,15 +222,18 @@ fn adrs_compressed(adrs: [u8]) -> [u8]:
 #
 #   F(PK.seed, ADRS, M_1)        = Trunc_n( SHA-256( PK.seed || toByte(0, 64-n)
 #                                                    || ADRSc || M_1 ) )
-#   H(PK.seed, ADRS, M_2)        = same, M_2 has length 2n
-#   T_l(PK.seed, ADRS, M)        = same, M has length l*n
 #   PRF(PK.seed, SK.seed, ADRS)  = Trunc_n( SHA-256( PK.seed || toByte(0, 64-n)
 #                                                    || ADRSc || SK.seed ) )
+#   H(PK.seed, ADRS, M_2)        = Trunc_n( H_hash(  PK.seed || toByte(0, B-n)
+#                                                    || ADRSc || M_2 ) )
+#   T_l(PK.seed, ADRS, M)        = Trunc_n( H_hash(  PK.seed || toByte(0, B-n)
+#                                                    || ADRSc || M ) )
 #
-# For SLH-DSA-128s, n = 16 and the prefix is PK.seed (16B) || 48 zero bytes,
-# producing exactly one SHA-256 message block before the ADRSc/M tail.
+# For SLH-DSA-128s, n = 16 and H_hash = SHA-256 (B = 64).
+# For SLH-DSA-192s / 256s, n = 24 / 32: F and PRF still use SHA-256 (B = 64),
+# while H and T_l use SHA-512 (B = 128).
 
-fn _slh_n_128s() -> u64:
+fn _slh_wots_n_128s() -> u64:
     16u64
 
 # Build PK.seed-padding prefix.
@@ -247,10 +252,10 @@ fn _hash_prefix(pk_seed: [u8], n: u64, hash_id: i64) -> [u8]:
     out
 
 fn _hash_prefix_128s(pk_seed: [u8]) -> [u8]:
-    _hash_prefix(pk_seed, _slh_n_128s(), _slh_hash_sha256())
+    _hash_prefix(pk_seed, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # Concatenate two byte arrays.
-fn _concat(a: [u8], b: [u8]) -> [u8]:
+fn _slh_wots_concat(a: [u8], b: [u8]) -> [u8]:
     val a_len = a.len()
     val b_len = b.len()
     var out: [u8] = [0u8; 0]
@@ -266,11 +271,11 @@ fn _concat(a: [u8], b: [u8]) -> [u8]:
     out
 
 # Concatenate three byte arrays in one shot.
-fn _concat3(a: [u8], b: [u8], c: [u8]) -> [u8]:
-    _concat(_concat(a, b), c)
+fn _slh_wots_concat3(a: [u8], b: [u8], c: [u8]) -> [u8]:
+    _slh_wots_concat(_slh_wots_concat(a, b), c)
 
 # Truncate hash output to n bytes.
-fn _trunc_n(h: [u8], n: u64) -> [u8]:
+fn _slh_wots_trunc_n(h: [u8], n: u64) -> [u8]:
     var out: [u8] = [0u8; 0]
     var i: u64 = 0u64
     while i < n:
@@ -282,34 +287,38 @@ fn _trunc_n(h: [u8], n: u64) -> [u8]:
 # Parameterized tweakable hash functions (FIPS 205 §11.2.1)
 # ============================================================================
 
-# F(PK.seed, ADRS, M_1) — parameterized by n and hash family.
+# F(PK.seed, ADRS, M_1) — FIPS 205 §11.2.1: ALWAYS uses SHA-256 with 64-byte
+# prefix PK.seed || toByte(0, 64-n) across all SHA-2 parameter sets (128s/192s/256s).
 fn slh_F(pk_seed: [u8], adrs: [u8], m1: [u8], n: u64, hash_id: i64) -> [u8]:
-    val prefix  = _hash_prefix(pk_seed, n, hash_id)
-    val adrs_c  = adrs_compressed(adrs)
-    val message = _concat3(prefix, adrs_c, m1)
-    _trunc_n(_slh_hash(hash_id, message), n)
+    val sha256_id = _slh_hash_sha256()
+    val prefix    = _hash_prefix(pk_seed, n, sha256_id)
+    val adrs_c    = adrs_compressed(adrs)
+    val message   = _slh_wots_concat3(prefix, adrs_c, m1)
+    _slh_wots_trunc_n(_slh_hash(sha256_id, message), n)
 
 # H(PK.seed, ADRS, M_2) — parameterized.
 fn slh_H(pk_seed: [u8], adrs: [u8], left: [u8], right: [u8], n: u64, hash_id: i64) -> [u8]:
     val prefix  = _hash_prefix(pk_seed, n, hash_id)
     val adrs_c  = adrs_compressed(adrs)
-    val m2      = _concat(left, right)
-    val message = _concat3(prefix, adrs_c, m2)
-    _trunc_n(_slh_hash(hash_id, message), n)
+    val m2      = _slh_wots_concat(left, right)
+    val message = _slh_wots_concat3(prefix, adrs_c, m2)
+    _slh_wots_trunc_n(_slh_hash(hash_id, message), n)
 
 # T_l(PK.seed, ADRS, M) — parameterized.
 fn slh_T_l(pk_seed: [u8], adrs: [u8], m: [u8], n: u64, hash_id: i64) -> [u8]:
     val prefix  = _hash_prefix(pk_seed, n, hash_id)
     val adrs_c  = adrs_compressed(adrs)
-    val message = _concat3(prefix, adrs_c, m)
-    _trunc_n(_slh_hash(hash_id, message), n)
+    val message = _slh_wots_concat3(prefix, adrs_c, m)
+    _slh_wots_trunc_n(_slh_hash(hash_id, message), n)
 
-# PRF(PK.seed, SK.seed, ADRS) — parameterized.
+# PRF(PK.seed, SK.seed, ADRS) — FIPS 205 §11.2.1: ALWAYS uses SHA-256 with 64-byte
+# prefix PK.seed || toByte(0, 64-n) across all SHA-2 parameter sets (128s/192s/256s).
 fn slh_PRF(pk_seed: [u8], sk_seed: [u8], adrs: [u8], n: u64, hash_id: i64) -> [u8]:
-    val prefix  = _hash_prefix(pk_seed, n, hash_id)
-    val adrs_c  = adrs_compressed(adrs)
-    val message = _concat3(prefix, adrs_c, sk_seed)
-    _trunc_n(_slh_hash(hash_id, message), n)
+    val sha256_id = _slh_hash_sha256()
+    val prefix    = _hash_prefix(pk_seed, n, sha256_id)
+    val adrs_c    = adrs_compressed(adrs)
+    val message   = _slh_wots_concat3(prefix, adrs_c, sk_seed)
+    _slh_wots_trunc_n(_slh_hash(sha256_id, message), n)
 
 # ============================================================================
 # 128s thin wrappers (SHA-256, n=16)
@@ -317,19 +326,19 @@ fn slh_PRF(pk_seed: [u8], sk_seed: [u8], adrs: [u8], n: u64, hash_id: i64) -> [u
 
 # F(PK.seed, ADRS, M_1)  — M_1 is n bytes.
 fn slh_F_128s(pk_seed: [u8], adrs: [u8], m1: [u8]) -> [u8]:
-    slh_F(pk_seed, adrs, m1, _slh_n_128s(), _slh_hash_sha256())
+    slh_F(pk_seed, adrs, m1, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # H(PK.seed, ADRS, M_2)  — M_2 is 2n bytes (left || right).
 fn slh_H_128s(pk_seed: [u8], adrs: [u8], left: [u8], right: [u8]) -> [u8]:
-    slh_H(pk_seed, adrs, left, right, _slh_n_128s(), _slh_hash_sha256())
+    slh_H(pk_seed, adrs, left, right, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # T_l(PK.seed, ADRS, M)  — M is l*n bytes (already concatenated).
 fn slh_T_l_128s(pk_seed: [u8], adrs: [u8], m: [u8]) -> [u8]:
-    slh_T_l(pk_seed, adrs, m, _slh_n_128s(), _slh_hash_sha256())
+    slh_T_l(pk_seed, adrs, m, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # PRF(PK.seed, SK.seed, ADRS) — n-byte secret-key material derivation.
 fn slh_PRF_128s(pk_seed: [u8], sk_seed: [u8], adrs: [u8]) -> [u8]:
-    slh_PRF(pk_seed, sk_seed, adrs, _slh_n_128s(), _slh_hash_sha256())
+    slh_PRF(pk_seed, sk_seed, adrs, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # ============================================================================
 # WOTS+ chain (FIPS 205 Algorithm 5) — parameterized
@@ -347,7 +356,7 @@ fn wots_chain_p(x: [u8], i: i64, s: i64, pk_seed: [u8], adrs: [u8], n: u64, hash
     tmp
 
 fn wots_chain(x: [u8], i: i64, s: i64, pk_seed: [u8], adrs: [u8]) -> [u8]:
-    wots_chain_p(x, i, s, pk_seed, adrs, _slh_n_128s(), _slh_hash_sha256())
+    wots_chain_p(x, i, s, pk_seed, adrs, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # ============================================================================
 # Message-to-base_w conversion (FIPS 205 Algorithm 4 — base_2^b)
@@ -423,10 +432,10 @@ fn wots_msg_to_digits_p(message_n_bytes: [u8], n: u64) -> list:
 
 # 128s thin wrappers
 fn wots_checksum_digits_128s(msg_digits: list) -> list:
-    wots_checksum_digits_p(msg_digits, _slh_n_128s())
+    wots_checksum_digits_p(msg_digits, _slh_wots_n_128s())
 
 fn wots_msg_to_digits_128s(message_n_bytes: [u8]) -> list:
-    wots_msg_to_digits_p(message_n_bytes, _slh_n_128s())
+    wots_msg_to_digits_p(message_n_bytes, _slh_wots_n_128s())
 
 # ============================================================================
 # WOTS+_genPK (FIPS 205 Algorithm 6) — parameterized
@@ -466,7 +475,7 @@ fn wots_pk_gen_p(sk_seed: [u8], pk_seed: [u8], adrs_in: [u8], n: u64, hash_id: i
     slh_T_l(pk_seed, adrs_pk, tmp, n, hash_id)
 
 fn wots_pk_gen_128s(sk_seed: [u8], pk_seed: [u8], adrs_in: [u8]) -> [u8]:
-    wots_pk_gen_p(sk_seed, pk_seed, adrs_in, _slh_n_128s(), _slh_hash_sha256())
+    wots_pk_gen_p(sk_seed, pk_seed, adrs_in, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # ============================================================================
 # WOTS+_sign (FIPS 205 Algorithm 7) — parameterized
@@ -503,7 +512,7 @@ fn wots_sign_p(message_n_bytes: [u8], sk_seed: [u8], pk_seed: [u8], adrs_in: [u8
     sig
 
 fn wots_sign_128s(message_n_bytes: [u8], sk_seed: [u8], pk_seed: [u8], adrs_in: [u8]) -> [u8]:
-    wots_sign_p(message_n_bytes, sk_seed, pk_seed, adrs_in, _slh_n_128s(), _slh_hash_sha256())
+    wots_sign_p(message_n_bytes, sk_seed, pk_seed, adrs_in, _slh_wots_n_128s(), _slh_hash_sha256())
 
 # ============================================================================
 # WOTS+_pkFromSig (FIPS 205 Algorithm 8) — parameterized
@@ -544,4 +553,4 @@ fn wots_pk_from_sig_p(message_n_bytes: [u8], signature: [u8], pk_seed: [u8], adr
     slh_T_l(pk_seed, adrs_pk, tmp, n, hash_id)
 
 fn wots_pk_from_sig_128s(message_n_bytes: [u8], signature: [u8], pk_seed: [u8], adrs_in: [u8]) -> [u8]:
-    wots_pk_from_sig_p(message_n_bytes, signature, pk_seed, adrs_in, _slh_n_128s(), _slh_hash_sha256())
+    wots_pk_from_sig_p(message_n_bytes, signature, pk_seed, adrs_in, _slh_wots_n_128s(), _slh_hash_sha256())

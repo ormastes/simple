@@ -58,22 +58,23 @@ use os.crypto.slh_dsa_hypertree.{
 use os.crypto.sha256.{sha256, sha256_hmac}
 use os.crypto.sha512.{sha512, sha512_hmac}
 
-fn _slh_n_128s() -> u64:
+fn _slh_dsa_n_128s() -> u64:
     16u64
 
 # ============================================================================
 # Tweakable hash family — message-digest helpers (FIPS 205 §11.2.1)
 # ============================================================================
 #
-# PRF_msg(SK.prf, opt_rand, M)  = HMAC-SHA-256(SK.prf, opt_rand || M) [trunc n]
-# H_msg(R, PK.seed, PK.root, M) = MGF1-SHA-256(R || PK.seed || PK.root || M, m)
+# PRF_msg(SK.prf, opt_rand, M)  = Trunc_n( HMAC-H(SK.prf, opt_rand || M) )
+# H_msg(R, PK.seed, PK.root, M) = MGF1-H(R || PK.seed || H(R || PK.seed || PK.root || M), m)
 #
-# For SHA2-128s, m = 30 bytes (see §11.2.1 Table 4).
+# where H = SHA-256 for SHA2-128s (m = 30), and H = SHA-512 for
+# SHA2-192s (m = 39) and SHA2-256s (m = 47) per FIPS 205 §11.2.1 Table 4.
 
 fn _slh_m_128s() -> i64:
     30
 
-fn _trunc_n(b: [u8], n: u64) -> [u8]:
+fn _slh_dsa_trunc_n(b: [u8], n: u64) -> [u8]:
     var out: [u8] = [0u8; 0]
     var i: u64 = 0u64
     while i < n:
@@ -81,7 +82,7 @@ fn _trunc_n(b: [u8], n: u64) -> [u8]:
         i = i + 1
     out
 
-fn _concat(a: [u8], b: [u8]) -> [u8]:
+fn _slh_dsa_concat(a: [u8], b: [u8]) -> [u8]:
     var out: [u8] = [0u8; 0]
     var i: u64 = 0u64
     while i < a.len():
@@ -96,16 +97,16 @@ fn _concat(a: [u8], b: [u8]) -> [u8]:
 # PRF_msg: HMAC truncated to n bytes.
 # 128s uses HMAC-SHA-256; 192s/256s use HMAC-SHA-512 (FIPS 205 §11.2.1 Table 4).
 fn slh_prf_msg_p(sk_prf: [u8], opt_rand: [u8], message: [u8], n: u64, hash_id: i64) -> [u8]:
-    val full_msg = _concat(opt_rand, message)
+    val full_msg = _slh_dsa_concat(opt_rand, message)
     var mac: [u8] = [0u8; 0]
     if hash_id == _slh_hash_sha256():
         mac = sha256_hmac(sk_prf, full_msg)
     else:
         mac = sha512_hmac(sk_prf, full_msg)
-    _trunc_n(mac, n)
+    _slh_dsa_trunc_n(mac, n)
 
 fn slh_prf_msg(sk_prf: [u8], opt_rand: [u8], message: [u8]) -> [u8]:
-    slh_prf_msg_p(sk_prf, opt_rand, message, _slh_n_128s(), _slh_hash_sha256())
+    slh_prf_msg_p(sk_prf, opt_rand, message, _slh_dsa_n_128s(), _slh_hash_sha256())
 
 # MGF1 (PKCS#1 §B.2.1): produce `out_len` bytes from seed, parameterized by hash.
 fn _mgf1(seed: [u8], out_len: i64, hash_id: i64) -> [u8]:
@@ -137,26 +138,17 @@ fn _mgf1(seed: [u8], out_len: i64, hash_id: i64) -> [u8]:
 fn _mgf1_sha256(seed: [u8], out_len: i64) -> [u8]:
     _mgf1(seed, out_len, _slh_hash_sha256())
 
-# H_msg: MGF1 over (R || PK.seed || PK.root || M), m bytes out — parameterized.
+# H_msg(R, PK.seed, PK.root, M) — FIPS 205 §11.2.1 Table 4:
+#   MGF1-H(R || PK.seed || H(R || PK.seed || PK.root || M), m)
+#   where H = SHA-256 (128s) or SHA-512 (192s/256s).
 fn slh_h_msg_p(r: [u8], pk_seed: [u8], pk_root: [u8], message: [u8], m: i64, hash_id: i64) -> [u8]:
-    var seed: [u8] = [0u8; 0]
-    var i: u64 = 0u64
-    while i < r.len():
-        seed.push(r[i])
-        i = i + 1
-    var j: u64 = 0u64
-    while j < pk_seed.len():
-        seed.push(pk_seed[j])
-        j = j + 1
-    var k: u64 = 0u64
-    while k < pk_root.len():
-        seed.push(pk_root[k])
-        k = k + 1
-    var l: u64 = 0u64
-    while l < message.len():
-        seed.push(message[l])
-        l = l + 1
-    _mgf1(seed, m, hash_id)
+    val r_pk_seed = _slh_dsa_concat(r, pk_seed)
+    val inner_input = _slh_dsa_concat(r_pk_seed, _slh_dsa_concat(pk_root, message))
+    val inner_digest: [u8] = if hash_id == _slh_hash_sha256():
+        sha256(inner_input)
+    else:
+        sha512(inner_input)
+    _mgf1(_slh_dsa_concat(r_pk_seed, inner_digest), m, hash_id)
 
 fn slh_h_msg(r: [u8], pk_seed: [u8], pk_root: [u8], message: [u8], m: i64) -> [u8]:
     slh_h_msg_p(r, pk_seed, pk_root, message, m, _slh_hash_sha256())
@@ -212,6 +204,8 @@ fn slh_split_digest(digest: [u8], h: i64, d: i64, a: i64, k: i64) -> tuple:
 
 fn slh_keygen_internal_p(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8],
                           d: i64, h_prime: i64, n: u64, hash_id: i64) -> tuple:
+    if sk_seed.len() != n or sk_prf.len() != n or pk_seed.len() != n:
+        return ([0u8; 0], [0u8; 0])
     val pk_root = ht_pk_root_p(sk_seed, pk_seed, d, h_prime, n, hash_id)
     var pk: [u8] = [0u8; 0]
     var i: u64 = 0u64
@@ -244,6 +238,9 @@ fn slh_keygen_internal_p(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8],
 
 fn slh_keygen_internal(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8],
                         d: i64, h_prime: i64) -> tuple:
+    val n = _slh_dsa_n_128s()
+    if sk_seed.len() != n or sk_prf.len() != n or pk_seed.len() != n:
+        return ([0u8; 0], [0u8; 0])
     val pk_root = ht_pk_root(sk_seed, pk_seed, d, h_prime)
     var pk: [u8] = [0u8; 0]
     var i: u64 = 0u64
@@ -294,6 +291,8 @@ fn slh_keygen_internal(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8],
 fn slh_sign_internal_p(message: [u8], sk: [u8], opt_rand: [u8],
                         d: i64, h_prime: i64, a: i64, k: i64,
                         n: u64, m_len: i64, hash_id: i64) -> [u8]:
+    if sk.len() != 4u64 * n or opt_rand.len() != n:
+        return [0u8; 0]
     # Slice SK fields.
     var sk_seed: [u8] = [0u8; 0]
     var i: u64 = 0u64
@@ -350,7 +349,9 @@ fn slh_sign_internal_p(message: [u8], sk: [u8], opt_rand: [u8],
 
 fn slh_sign_internal(message: [u8], sk: [u8], opt_rand: [u8],
                       d: i64, h_prime: i64, a: i64, k: i64) -> [u8]:
-    val n = _slh_n_128s()
+    val n = _slh_dsa_n_128s()
+    if sk.len() != 4u64 * n or opt_rand.len() != n:
+        return [0u8; 0]
     val m = _slh_m_128s()
     # Slice SK fields.
     var sk_seed: [u8] = [0u8; 0]
@@ -415,6 +416,7 @@ fn slh_sign_internal(message: [u8], sk: [u8], opt_rand: [u8],
 fn slh_verify_internal_p(message: [u8], signature: [u8], pk: [u8],
                           d: i64, h_prime: i64, a: i64, k: i64,
                           n: u64, m_len: i64, hash_id: i64) -> bool:
+    if pk.len() != 2u64 * n: return false
     val wots_len = _slh_wots_len(n)
     val fors_bytes: u64 = (k.to_u64()) * (1u64 + a.to_u64()) * n
     val ht_bytes: u64 = (d.to_u64()) * ((wots_len + h_prime).to_u64()) * n
@@ -466,7 +468,8 @@ fn slh_verify_internal_p(message: [u8], signature: [u8], pk: [u8],
 
 fn slh_verify_internal(message: [u8], signature: [u8], pk: [u8],
                         d: i64, h_prime: i64, a: i64, k: i64) -> bool:
-    val n = _slh_n_128s()
+    val n = _slh_dsa_n_128s()
+    if pk.len() != 2u64 * n: return false
     val m = _slh_m_128s()
     val fors_bytes: u64 = (k.to_u64()) * (1u64 + a.to_u64()) * n
     val ht_bytes: u64 = (d.to_u64()) * ((35 + h_prime).to_u64()) * n
@@ -519,6 +522,73 @@ fn slh_verify_internal(message: [u8], signature: [u8], pk: [u8],
               d, h_prime)
 
 # ============================================================================
+# Parameter size accessors (FIPS 205 §11 Table 2)
+# ============================================================================
+
+fn slh_dsa_128s_pk_bytes() -> i64:
+    32
+
+fn slh_dsa_128s_sk_bytes() -> i64:
+    64
+
+fn slh_dsa_128s_sig_bytes() -> i64:
+    7856
+
+fn slh_dsa_192s_pk_bytes() -> i64:
+    48
+
+fn slh_dsa_192s_sk_bytes() -> i64:
+    96
+
+fn slh_dsa_192s_sig_bytes() -> i64:
+    16224
+
+fn slh_dsa_256s_pk_bytes() -> i64:
+    64
+
+fn slh_dsa_256s_sk_bytes() -> i64:
+    128
+
+fn slh_dsa_256s_sig_bytes() -> i64:
+    29792
+
+# ============================================================================
+# FIPS 205 §10.2 External Context Framing (M' = 0x00 || |ctx| || ctx || M)
+# ============================================================================
+
+fn slh_dsa_encode_external_msg(msg: [u8], ctx: [u8]) -> [u8]:
+    if ctx.len() > 255u64:
+        return [0u8; 0]
+    var out: [u8] = [0u8; 0]
+    out.push(0u8)
+    out.push((ctx.len() & 0xffu64).to_u8())
+    var ci: u64 = 0u64
+    while ci < ctx.len():
+        out.push(ctx[ci])
+        ci = ci + 1
+    var mi: u64 = 0u64
+    while mi < msg.len():
+        out.push(msg[mi])
+        mi = mi + 1
+    out
+
+fn slh_sign_external_p(sk: [u8], msg: [u8], ctx: [u8], opt_rand: [u8],
+                       d: i64, h_prime: i64, a: i64, k: i64,
+                       n: u64, m_len: i64, hash_id: i64) -> [u8]:
+    if ctx.len() > 255u64:
+        return [0u8; 0]
+    slh_sign_internal_p(slh_dsa_encode_external_msg(msg, ctx), sk, opt_rand,
+                        d, h_prime, a, k, n, m_len, hash_id)
+
+fn slh_verify_external_p(pk: [u8], msg: [u8], ctx: [u8], sig: [u8],
+                         d: i64, h_prime: i64, a: i64, k: i64,
+                         n: u64, m_len: i64, hash_id: i64) -> bool:
+    if ctx.len() > 255u64:
+        return false
+    slh_verify_internal_p(slh_dsa_encode_external_msg(msg, ctx), sig, pk,
+                          d, h_prime, a, k, n, m_len, hash_id)
+
+# ============================================================================
 # Public API — SLH-DSA-SHA2-128s with frozen FIPS 205 §11 Table 2 params
 # ============================================================================
 #
@@ -532,7 +602,9 @@ fn slh_dsa_128s_keygen(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8]) -> tuple:
     slh_keygen_internal(sk_seed, sk_prf, pk_seed, 7, 9)
 
 fn slh_dsa_128s_sign(sk: [u8], message: [u8]) -> [u8]:
-    val n = _slh_n_128s()
+    if sk.len() != slh_dsa_128s_sk_bytes().to_u64():
+        return [0u8; 0]
+    val n = _slh_dsa_n_128s()
     var pk_seed: [u8] = [0u8; 0]
     var i: u64 = 0u64
     while i < n:
@@ -541,6 +613,8 @@ fn slh_dsa_128s_sign(sk: [u8], message: [u8]) -> [u8]:
     slh_sign_internal(message, sk, pk_seed, 7, 9, 12, 14)
 
 fn slh_dsa_128s_verify(pk: [u8], message: [u8], signature: [u8]) -> bool:
+    if pk.len() != slh_dsa_128s_pk_bytes().to_u64() or signature.len() != slh_dsa_128s_sig_bytes().to_u64():
+        return false
     slh_verify_internal(message, signature, pk, 7, 9, 12, 14)
 
 # ============================================================================
@@ -549,7 +623,8 @@ fn slh_dsa_128s_verify(pk: [u8], message: [u8], signature: [u8]) -> bool:
 #
 # Parameters: n=24, h=63, d=7, h'=9, a=14, k=17, m=39, hash=SHA-512
 #
-# FIPS 205 §11.2.1 Table 4: 192s uses SHA-512 for F/H/T_l/PRF/PRF_msg/H_msg.
+# FIPS 205 §11.2.1 Table 4: 192s uses SHA-256 (64-byte prefix) for F/PRF and
+# SHA-512 (128-byte prefix) for H/T_l/PRF_msg/H_msg.
 
 fn _slh_n_192s() -> u64:
     24u64
@@ -561,6 +636,8 @@ fn slh_dsa_192s_keygen(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8]) -> tuple:
     slh_keygen_internal_p(sk_seed, sk_prf, pk_seed, 7, 9, _slh_n_192s(), _slh_hash_sha512())
 
 fn slh_dsa_192s_sign(sk: [u8], message: [u8]) -> [u8]:
+    if sk.len() != slh_dsa_192s_sk_bytes().to_u64():
+        return [0u8; 0]
     val n = _slh_n_192s()
     var pk_seed: [u8] = [0u8; 0]
     var i: u64 = 0u64
@@ -570,6 +647,8 @@ fn slh_dsa_192s_sign(sk: [u8], message: [u8]) -> [u8]:
     slh_sign_internal_p(message, sk, pk_seed, 7, 9, 14, 17, n, _slh_m_192s(), _slh_hash_sha512())
 
 fn slh_dsa_192s_verify(pk: [u8], message: [u8], signature: [u8]) -> bool:
+    if pk.len() != slh_dsa_192s_pk_bytes().to_u64() or signature.len() != slh_dsa_192s_sig_bytes().to_u64():
+        return false
     slh_verify_internal_p(message, signature, pk, 7, 9, 14, 17, _slh_n_192s(), _slh_m_192s(), _slh_hash_sha512())
 
 # ============================================================================
@@ -577,6 +656,9 @@ fn slh_dsa_192s_verify(pk: [u8], message: [u8], signature: [u8]) -> bool:
 # ============================================================================
 #
 # Parameters: n=32, h=64, d=8, h'=8, a=14, k=22, m=47, hash=SHA-512
+#
+# FIPS 205 §11.2.1 Table 4: 256s uses SHA-256 (64-byte prefix) for F/PRF and
+# SHA-512 (128-byte prefix) for H/T_l/PRF_msg/H_msg.
 
 fn _slh_n_256s() -> u64:
     32u64
@@ -588,6 +670,8 @@ fn slh_dsa_256s_keygen(sk_seed: [u8], sk_prf: [u8], pk_seed: [u8]) -> tuple:
     slh_keygen_internal_p(sk_seed, sk_prf, pk_seed, 8, 8, _slh_n_256s(), _slh_hash_sha512())
 
 fn slh_dsa_256s_sign(sk: [u8], message: [u8]) -> [u8]:
+    if sk.len() != slh_dsa_256s_sk_bytes().to_u64():
+        return [0u8; 0]
     val n = _slh_n_256s()
     var pk_seed: [u8] = [0u8; 0]
     var i: u64 = 0u64
@@ -597,4 +681,18 @@ fn slh_dsa_256s_sign(sk: [u8], message: [u8]) -> [u8]:
     slh_sign_internal_p(message, sk, pk_seed, 8, 8, 14, 22, n, _slh_m_256s(), _slh_hash_sha512())
 
 fn slh_dsa_256s_verify(pk: [u8], message: [u8], signature: [u8]) -> bool:
+    if pk.len() != slh_dsa_256s_pk_bytes().to_u64() or signature.len() != slh_dsa_256s_sig_bytes().to_u64():
+        return false
     slh_verify_internal_p(message, signature, pk, 8, 8, 14, 22, _slh_n_256s(), _slh_m_256s(), _slh_hash_sha512())
+
+fn slh_dsa_256s_sign_external(sk: [u8], msg: [u8], ctx: [u8]) -> [u8]:
+    if ctx.len() > 255u64 or sk.len() != slh_dsa_256s_sk_bytes().to_u64():
+        return [0u8; 0]
+    slh_dsa_256s_sign(sk, slh_dsa_encode_external_msg(msg, ctx))
+
+fn slh_dsa_256s_verify_external(pk: [u8], msg: [u8], ctx: [u8], sig: [u8]) -> bool:
+    if ctx.len() > 255u64:
+        return false
+    if pk.len() != slh_dsa_256s_pk_bytes().to_u64() or sig.len() != slh_dsa_256s_sig_bytes().to_u64():
+        return false
+    slh_dsa_256s_verify(pk, slh_dsa_encode_external_msg(msg, ctx), sig)
