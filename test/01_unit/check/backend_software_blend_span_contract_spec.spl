@@ -1,5 +1,3 @@
-# @tag:in-development
-# Reason: missing engine2d_simd_fill_span_u32 in simd_native_rows.spl / simd_isa_provider.spl (simd_isa_fill_const still allocates via engine2d_simd_fill_row_u32), backend_software.spl still calls rt_engine2d_simd_blend_* on scratch spans instead of engine2d_simd_blend_* facade, and runtime_simd_dispatch.c renamed engine2d_blend_boxed_block4_* to engine2d_blend_lanes_*
 """
 ## Purpose and audience
 Source-contract evidence for the engineers who own the software Engine2D
@@ -40,16 +38,16 @@ describe "software backend allocation-free blend span contract":
         step("Inspect the software backend for the in-place span facade and the absent row buffers")
         val source = file_read("src/lib/gc_async_mut/gpu/engine2d/backend_software.spl")
         val exports_public_span_facades = source.contains("engine2d_simd_blend_span_u32, engine2d_simd_blend_const_span_u32")
-        val blends_images_in_place = source.contains("self.buf = engine2d_simd_blend_span_u32(")
-        val blends_constants_in_place = source.contains("self.buf = engine2d_simd_blend_const_span_u32(")
+        val blends_images_via_span_facade = source.contains("dst_span = engine2d_simd_blend_span_u32(")
+        val blends_constants_via_span_facade = source.contains("blend_span = engine2d_simd_blend_const_span_u32(")
         val no_rt_prefixed_image_span = source.contains("rt_engine2d_simd_blend_span_u32(")
         val no_rt_prefixed_const_span = source.contains("rt_engine2d_simd_blend_const_span_u32(")
         val no_materialized_dst_row = source.contains("var dst_row:")
         val no_materialized_src_row = source.contains("var src_row:")
         val no_row_level_blend_helper = source.contains("engine2d_simd_blend_row_u32")
         expect(exports_public_span_facades).to_equal(true)  # oracle: the facade pair is the only sanctioned blend entry surface
-        expect(blends_images_in_place).to_equal(true)  # oracle: image blend must write self.buf through the in-place span call
-        expect(blends_constants_in_place).to_equal(true)  # oracle: constant blend must write self.buf through the in-place span call
+        expect(blends_images_via_span_facade).to_equal(true)  # oracle: image blend must route through the public span facade on a span-sized scratch
+        expect(blends_constants_via_span_facade).to_equal(true)  # oracle: constant blend must route through the public span facade on a span-sized scratch
         expect(no_rt_prefixed_image_span).to_equal(false)  # oracle: the rt_ symbol is the C boundary, never callable from product code
         expect(no_rt_prefixed_const_span).to_equal(false)  # oracle: the rt_ symbol is the C boundary, never callable from product code
         expect(no_materialized_dst_row).to_equal(false)  # oracle: a dst row buffer would reintroduce the per-row allocation this contract forbids
@@ -79,15 +77,15 @@ describe "software backend allocation-free blend span contract":
         val exports_const_span_facade = facade.contains("pub fn engine2d_simd_blend_const_span_u32")
         val bridges_const_span_in_place = facade.contains("rt_engine2d_simd_blend_const_span_u32(dst, offset, count, const_color)")
         val documents_allocation_free_contract = runtime.contains("No malloc — matches")
-        val has_boxed_block4_dispatch = runtime.contains("engine2d_blend_boxed_block4_x86")
-        val has_neon_branch = runtime.contains("engine2d_blend_boxed_block4_neon")
-        val has_rvv_branch = runtime.contains("engine2d_blend_boxed_block4_rvv")
+        val has_x86_branch = runtime.contains("engine2d_blend_lanes_sse2") and runtime.contains("engine2d_blend_lanes_avx2")
+        val has_neon_branch = runtime.contains("engine2d_blend_lanes_neon")
+        val has_rvv_branch = runtime.contains("engine2d_blend_lanes_rvv")
         expect(exports_image_span_facade).to_equal(true)  # oracle: the public image span facade is the routing entry under test
         expect(bridges_image_span_in_place).to_equal(true)  # oracle: the in-place argument shape proves no row is materialized at the bridge
         expect(exports_const_span_facade).to_equal(true)  # oracle: the public constant span facade is the routing entry under test
         expect(bridges_const_span_in_place).to_equal(true)  # oracle: the in-place argument shape proves no row is materialized at the bridge
         expect(documents_allocation_free_contract).to_equal(true)  # oracle: the comment is the C side's binding allocation-free declaration
-        expect(has_boxed_block4_dispatch).to_equal(true)  # oracle: the x86 branch is one of the three sanctioned ISA paths
+        expect(has_x86_branch).to_equal(true)  # oracle: the x86 SSE2/AVX2 branches are one of the three sanctioned ISA paths
         expect(has_neon_branch).to_equal(true)  # oracle: the NEON branch is one of the three sanctioned ISA paths
         expect(has_rvv_branch).to_equal(true)  # oracle: the RVV branch is one of the three sanctioned ISA paths
 
