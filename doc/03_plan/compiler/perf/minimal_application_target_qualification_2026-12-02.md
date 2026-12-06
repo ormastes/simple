@@ -137,3 +137,42 @@ Linux M00 (`eca460a8`) contains a three-byte application main. Its hosted entry 
 The retained Linux P1 also built the checked M10 from source dependencies at `561151a9` using the core-C runtime from `0420ce10`. Ordinary `.bytes()` creates tagged integer slots. The descriptor writer packs and validates them before writing. Replacing the fixture's extraction with `boxed_text_bytes_checked` preserved successful and failed writes but increased ELF size from 83,552 to 84,752 bytes. Both ELFs retained the generic write fallback, guard slots and enum table, with 533,505 bytes of virtual `.bss`.
 
 A separate native workload wrote the same payload to a descriptor in both modes. After two warmups, fifteen alternating launches of ten 2,048-byte writes had median/p95 times of 2.188/2.462 ms for `.bytes()` and 1.530/1.747 ms for packed extraction. Both registered 41 heap objects across those writes. An experimental writer that bypassed its buffer-selection helper for packed data increased ordinary M10 to 85,000 bytes and failed its first packed 12-byte write. The existing writer passed that control.
+
+### Windows x64 empty executable size attribution (2026-12-06)
+
+The historical RC71 Windows M00 was 488,960 bytes and its C peer was 10,752 bytes. Both PE32+ images use 1,024-byte headers, 512-byte file alignment and 4,096-byte section alignment. Neither contains a debug directory, COFF symbol table or appended overlay. RC71 linked through the Microsoft CRT startup entry point and LLVM LLD with `/OPT:REF,ICF /DEBUG:NONE`.
+
+| On-disk section | RC71 M00 bytes | C M00 bytes | Difference |
+|---|---:|---:|---:|
+| .text | 349,184 | 4,608 | +344,576 |
+| .rdata | 66,560 | 3,584 | +62,976 |
+| .data | 3,072 | 512 | +2,560 |
+| .pdata | 4,608 | 512 | +4,096 |
+| .tls | 62,464 | 0 | +62,464 |
+| .reloc | 2,048 | 512 | +1,536 |
+| **Total difference** | | | **+478,208** |
+
+Recompiling the one-function M00 with RC71 reused all 45 runtime cache entries. Replaying the 47 captured COFF inputs with LLD maps reproduced the original executable byte for byte apart from the COFF timestamp. Simple imported 103 names across 11 DLLs and had 345 unwind records. C imported 32 names across nine DLLs and had 15 unwind records.
+
+The largest contributor was `runtime_audio.obj`, with 332,776 bytes of code, 30,288 bytes of read-only data and 3,468 bytes of unwind entries. Ordinary read-only and writable data sections of 18,408 and 1,376 bytes contained 506 and 99 relocations. These roots retained a 24,211-byte FLAC decoder routine through `ma_flac_ds_read` and a 15,413-byte MP3 decoder through `ma_mp3_ds_seek`. The empty program had no audio calls.
+
+| Audio object experiment with the other RC71 inputs fixed | Empty M00 bytes | Audio consumer bytes |
+|---|---:|---:|
+| Historical loose object | 488,960 | — |
+| Historical object in a one-member archive | 97,280 | 595,456 |
+| Audio source recompiled with clang-cl 23.1.2, /O2 /Gy /Gw- /MD /std:c11, loose | 488,960 | — |
+| Same compilation with /Gw, loose | 97,280 | 536,576 |
+| Same /Gw object in an archive | 97,280 | 536,576 |
+
+The release source at `eda01420` already passes `/Gy /Gw` in the MSVC runtime compilation path. The audio source blob `152bbe8a6d4a415376c3557f65cbb24c83fa31ce` matched the fixture and release trees. Switching only `/Gw` removed 391,680 bytes (80.1%) from the historical link. Every populated cell launched on Windows and returned zero. The native audio consumer checked the uninitialized state, initialized the engine, set and read master volume 0.375, shut down, and verified the backend returned to its uninitialized state. Omitting the historical provider yielded an empty executable identical to the archived-provider result and failed the audio consumer link on undefined audio symbols. Full current-compiler qualification remains open.
+
+| Same 47 M00 objects with /Gw audio and 18 sealed libraries | PE bytes | Sections | Unwind records | Native M00 |
+|---|---:|---:|---:|---|
+| LLD | 97,280 | 6 | 56 | exit 0, empty output |
+| Retained pure-Simple COFF linker | 98,816 | 11 | 56 | exit 0, empty output |
+
+All 18 supplied archive hashes matched their original installed copies. The pure writer used separate .xdata, .gehcont, .rtc, .idata and zero-raw .bss sections. Its file was 1,536 bytes larger. Both images had a 62,336-byte TLS template with 21 nonzero bytes and 57,744 trailing zero bytes. LLD recorded TLS directory characteristics 0x500000 and the pure writer recorded zero. Both recorded zero in SizeOfZeroFill. TLS callback and alignment parity require independent threaded controls.
+
+In the historical map, 53,400 TLS bytes came from the process runtime, including two pipe-read buffers with 24,592-byte symbol intervals. The native and dynamic-loading runtimes contributed another 4,464 and 4,352 TLS bytes. The .data section's 14,004,440-byte virtual size includes two 4 MiB GPU queue text arrays and a 1.5 MiB thread-pool handle table. Only 3,072 .data bytes occupy the file. Resident memory and process-startup cost require separate measurement.
+
+SHA-256 identities for the historical Simple and C PE files are `0292f3ade80b9483180522499e83cb7ca1fdffbe1acb5a6303267e21e2689854` and `fa4e3ddfbc0e577f6f8e466bfd79346b23e399971a8ea63d9d8651c4b410cb81`. The matched /Gw LLD and pure outputs are `b9dc5499da3743c7a2b1d2c4466837eb5605471768c1eefe604ad378dcd3c53b` and `454bd24f6dd3278dd1efeae83bafacc92dd4298ca1447cdf831dc593aeaa110f`. The retained pure linker harness is `e1c3e2dde3b12fb08afd8bbf20e545a68ab239e21a37f119118d21c3bb4680ce`.
