@@ -1,0 +1,335 @@
+# @cover src/lib/common/traceability/git_changeset_freshness_v1.spl
+"""
+# Git Changeset Freshness and Caret Worktree Overlay v1
+
+Verifies pure Git OID validation (40-char SHA-1 and 64-char SHA-256),
+changeset freshness evaluation against HEAD, base/merge-base, and moved-base
+histories, Caret worktree overlay merging and path safety validation, and
+deterministic SDN serialization.
+"""
+
+use std.spec.*
+use std.common.traceability.git_changeset_freshness_v1.{
+    GitOidV1, GitFileChangeKindV1, GitChangedFileV1, GitChangesetV1,
+    TraceFreshnessStateV1, TraceChangesetFreshnessReportV1,
+    CaretWorktreeEntryV1, TraceOverlayPathStateV1,
+    TraceWorktreeOverlayEntryV1, TraceWorktreeOverlayResolutionV1,
+    git_file_change_kind_name_v1, trace_freshness_state_name_v1,
+    trace_overlay_path_state_name_v1,
+    git_oid_parse_v1, trace_evaluate_changeset_freshness_v1,
+    trace_resolve_worktree_overlay_v1,
+    trace_changeset_freshness_to_sdn_v1, trace_worktree_overlay_to_sdn_v1
+}
+
+val OID_A40 = "0123456789abcdef0123456789abcdef01234567"
+val OID_B40 = "abcdef0123456789abcdef0123456789abcdef01"
+val OID_C40 = "1111111111111111111111111111111111111111"
+val OID_D40 = "2222222222222222222222222222222222222222"
+val OID_A64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+describe "GitOidV1 parsing and validation":
+    it "parses valid 40-char SHA-1 OID and trims surrounding whitespace":
+        val res = git_oid_parse_v1("  " + OID_A40 + "\n")
+        match res:
+            case Ok(oid):
+                expect(oid.value).to_equal(OID_A40)
+            case Err(msg):
+                fail("expected Ok for 40-char OID, got: " + msg)
+
+    it "parses valid 64-char SHA-256 OID":
+        val res = git_oid_parse_v1(OID_A64)
+        match res:
+            case Ok(oid):
+                expect(oid.value).to_equal(OID_A64)
+            case Err(msg):
+                fail("expected Ok for 64-char OID, got: " + msg)
+
+    it "rejects uppercase hex characters":
+        val upper = "0123456789ABCDEF0123456789abcdef01234567"
+        val res = git_oid_parse_v1(upper)
+        match res:
+            case Ok(_):
+                fail("expected Err for uppercase hex OID")
+            case Err(msg):
+                expect(msg).to_start_with("GIT_OID_INVALID: ")
+                expect(msg).to_contain(upper)
+
+    it "rejects invalid lengths and non-hex characters":
+        val short_res = git_oid_parse_v1("0123456789abcdef")
+        match short_res:
+            case Ok(_):
+                fail("expected Err for short OID")
+            case Err(msg):
+                expect(msg).to_start_with("GIT_OID_INVALID: ")
+
+        val non_hex = "0123456789abcdef0123456789abcdef0123456z"
+        val non_hex_res = git_oid_parse_v1(non_hex)
+        match non_hex_res:
+            case Ok(_):
+                fail("expected Err for non-hex OID")
+            case Err(msg):
+                expect(msg).to_start_with("GIT_OID_INVALID: ")
+
+describe "Trace changeset freshness evaluation":
+    it "reports Fresh with empty affected_paths when snapshot matches HEAD":
+        val changeset = GitChangesetV1(
+            base_oid: GitOidV1(value: OID_A40),
+            head_oid: GitOidV1(value: OID_B40),
+            merge_base_oid: GitOidV1(value: OID_C40),
+            changed_files: [
+                GitChangedFileV1(path: "src/app/main.spl", change_kind: GitFileChangeKindV1.Modified)
+            ]
+        )
+        val report = trace_evaluate_changeset_freshness_v1(
+            GitOidV1(value: OID_B40),
+            changeset,
+            ["src/app/main.spl"]
+        )
+        expect(report.state).to_equal(TraceFreshnessStateV1.Fresh)
+        expect(report.affected_paths.len()).to_equal(0)
+        expect(report.head_oid.value).to_equal(OID_B40)
+
+    it "remains Fresh at merge-base when only untracked paths changed":
+        val changeset = GitChangesetV1(
+            base_oid: GitOidV1(value: OID_A40),
+            head_oid: GitOidV1(value: OID_B40),
+            merge_base_oid: GitOidV1(value: OID_C40),
+            changed_files: [
+                GitChangedFileV1(path: "README.md", change_kind: GitFileChangeKindV1.Modified),
+                GitChangedFileV1(path: "doc/notes.md", change_kind: GitFileChangeKindV1.Added)
+            ]
+        )
+        val report = trace_evaluate_changeset_freshness_v1(
+            GitOidV1(value: OID_C40),
+            changeset,
+            ["src/core/a.spl", "src/core/b.spl"]
+        )
+        expect(report.state).to_equal(TraceFreshnessStateV1.Fresh)
+        expect(report.affected_paths.len()).to_equal(0)
+
+    it "reports StaleChangedInputs with unique sorted affected_paths when merge-base or base touches tracked paths":
+        val changeset = GitChangesetV1(
+            base_oid: GitOidV1(value: OID_A40),
+            head_oid: GitOidV1(value: OID_B40),
+            merge_base_oid: GitOidV1(value: OID_C40),
+            changed_files: [
+                GitChangedFileV1(path: "src/z_mod.spl", change_kind: GitFileChangeKindV1.Modified),
+                GitChangedFileV1(path: "doc/unrelated.md", change_kind: GitFileChangeKindV1.Deleted),
+                GitChangedFileV1(path: "src/a_mod.spl", change_kind: GitFileChangeKindV1.Renamed),
+                GitChangedFileV1(path: "src/z_mod.spl", change_kind: GitFileChangeKindV1.Modified)
+            ]
+        )
+        val tracked = ["src/z_mod.spl", "src/a_mod.spl", "src/untouched.spl"]
+        val mb_report = trace_evaluate_changeset_freshness_v1(GitOidV1(value: OID_C40), changeset, tracked)
+        expect(mb_report.state).to_equal(TraceFreshnessStateV1.StaleChangedInputs)
+        expect(mb_report.affected_paths).to_equal(["src/a_mod.spl", "src/z_mod.spl"])
+
+        val base_report = trace_evaluate_changeset_freshness_v1(GitOidV1(value: OID_A40), changeset, tracked)
+        expect(base_report.state).to_equal(TraceFreshnessStateV1.StaleChangedInputs)
+        expect(base_report.affected_paths).to_equal(["src/a_mod.spl", "src/z_mod.spl"])
+
+    it "reports StaleBaseMoved when snapshot OID does not match head, base, or merge-base":
+        val changeset = GitChangesetV1(
+            base_oid: GitOidV1(value: OID_A40),
+            head_oid: GitOidV1(value: OID_B40),
+            merge_base_oid: GitOidV1(value: OID_C40),
+            changed_files: [
+                GitChangedFileV1(path: "src/b.spl", change_kind: GitFileChangeKindV1.Added),
+                GitChangedFileV1(path: "src/a.spl", change_kind: GitFileChangeKindV1.Modified)
+            ]
+        )
+        val report_with_hits = trace_evaluate_changeset_freshness_v1(
+            GitOidV1(value: OID_D40),
+            changeset,
+            ["src/b.spl", "src/a.spl"]
+        )
+        expect(report_with_hits.state).to_equal(TraceFreshnessStateV1.StaleBaseMoved)
+        expect(report_with_hits.affected_paths).to_equal(["src/a.spl", "src/b.spl"])
+
+        val report_empty_hits = trace_evaluate_changeset_freshness_v1(
+            GitOidV1(value: OID_D40),
+            changeset,
+            ["src/other.spl"]
+        )
+        expect(report_empty_hits.state).to_equal(TraceFreshnessStateV1.StaleBaseMoved)
+        expect(report_empty_hits.affected_paths.len()).to_equal(0)
+
+describe "Caret worktree overlay resolution":
+    it "merges and sorts base and dirty paths with OverlaidDirty, OverlaidAdded, and InheritedBase":
+        val wt_main = CaretWorktreeEntryV1(
+            worktree_id: "wt-main",
+            root_path: "/repo/main",
+            branch_name: "main",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        val wt_feat = CaretWorktreeEntryV1(
+            worktree_id: "wt-feat",
+            root_path: "/tmp/wt-feat",
+            branch_name: "work/feat",
+            head_oid: GitOidV1(value: OID_B40),
+            dirty_paths: ["src/z_new.spl", "src/m_base.spl", "src/z_new.spl"]
+        )
+        val res = trace_resolve_worktree_overlay_v1(
+            ["src/m_base.spl", "src/a_base.spl"],
+            [wt_main, wt_feat],
+            "wt-feat"
+        )
+        match res:
+            case Ok(overlay):
+                expect(overlay.worktree_id).to_equal("wt-feat")
+                expect(overlay.branch_name).to_equal("work/feat")
+                expect(overlay.head_oid.value).to_equal(OID_B40)
+                expect(overlay.freshness).to_equal(TraceFreshnessStateV1.StaleChangedInputs)
+                expect(overlay.entries.len()).to_equal(3)
+                expect(overlay.entries[0].path).to_equal("src/a_base.spl")
+                expect(overlay.entries[0].state).to_equal(TraceOverlayPathStateV1.InheritedBase)
+                expect(overlay.entries[1].path).to_equal("src/m_base.spl")
+                expect(overlay.entries[1].state).to_equal(TraceOverlayPathStateV1.OverlaidDirty)
+                expect(overlay.entries[2].path).to_equal("src/z_new.spl")
+                expect(overlay.entries[2].state).to_equal(TraceOverlayPathStateV1.OverlaidAdded)
+            case Err(msg):
+                fail("expected Ok overlay, got: " + msg)
+
+    it "reports Fresh when target worktree has no dirty paths":
+        val wt_clean = CaretWorktreeEntryV1(
+            worktree_id: "wt-clean",
+            root_path: "/tmp/wt-clean",
+            branch_name: "release/1.0.0",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        val res = trace_resolve_worktree_overlay_v1(
+            ["src/b.spl", "src/a.spl"],
+            [wt_clean],
+            "wt-clean"
+        )
+        match res:
+            case Ok(overlay):
+                expect(overlay.freshness).to_equal(TraceFreshnessStateV1.Fresh)
+                expect(overlay.entries.len()).to_equal(2)
+                expect(overlay.entries[0].path).to_equal("src/a.spl")
+                expect(overlay.entries[0].state).to_equal(TraceOverlayPathStateV1.InheritedBase)
+                expect(overlay.entries[1].path).to_equal("src/b.spl")
+                expect(overlay.entries[1].state).to_equal(TraceOverlayPathStateV1.InheritedBase)
+            case Err(msg):
+                fail("expected Ok clean overlay, got: " + msg)
+
+    it "rejects duplicate worktree_id":
+        val wt1 = CaretWorktreeEntryV1(
+            worktree_id: "wt-dup",
+            root_path: "/tmp/wt1",
+            branch_name: "b1",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        val wt2 = CaretWorktreeEntryV1(
+            worktree_id: "wt-dup",
+            root_path: "/tmp/wt2",
+            branch_name: "b2",
+            head_oid: GitOidV1(value: OID_B40),
+            dirty_paths: []
+        )
+        val res = trace_resolve_worktree_overlay_v1(["src/a.spl"], [wt1, wt2], "wt-dup")
+        match res:
+            case Ok(_):
+                fail("expected Err for duplicate worktree_id")
+            case Err(msg):
+                expect(msg).to_equal("WORKTREE_DUPLICATE_ID: wt-dup")
+
+    it "rejects empty root_path, dotdot traversal paths, and unknown target worktree_id":
+        val wt_empty_root = CaretWorktreeEntryV1(
+            worktree_id: "wt-empty",
+            root_path: "   ",
+            branch_name: "b1",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        match trace_resolve_worktree_overlay_v1(["src/a.spl"], [wt_empty_root], "wt-empty"):
+            case Ok(_):
+                fail("expected Err for empty root_path")
+            case Err(msg):
+                expect(msg).to_start_with("WORKTREE_INVALID_PATH: ")
+
+        val wt_trav_root = CaretWorktreeEntryV1(
+            worktree_id: "wt-trav-root",
+            root_path: "/tmp/wt/../escape",
+            branch_name: "b1",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        match trace_resolve_worktree_overlay_v1(["src/a.spl"], [wt_trav_root], "wt-trav-root"):
+            case Ok(_):
+                fail("expected Err for .. in root_path")
+            case Err(msg):
+                expect(msg).to_equal("WORKTREE_INVALID_PATH: /tmp/wt/../escape")
+
+        val wt_trav_dirty = CaretWorktreeEntryV1(
+            worktree_id: "wt-trav-dirty",
+            root_path: "/tmp/wt-ok",
+            branch_name: "b1",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: ["../secret.spl"]
+        )
+        match trace_resolve_worktree_overlay_v1(["src/a.spl"], [wt_trav_dirty], "wt-trav-dirty"):
+            case Ok(_):
+                fail("expected Err for .. in dirty_paths")
+            case Err(msg):
+                expect(msg).to_equal("WORKTREE_INVALID_PATH: ../secret.spl")
+
+        val wt_valid = CaretWorktreeEntryV1(
+            worktree_id: "wt-known",
+            root_path: "/tmp/wt-known",
+            branch_name: "b1",
+            head_oid: GitOidV1(value: OID_A40),
+            dirty_paths: []
+        )
+        match trace_resolve_worktree_overlay_v1(["src/a.spl"], [wt_valid], "wt-missing"):
+            case Ok(_):
+                fail("expected Err for unknown target worktree_id")
+            case Err(msg):
+                expect(msg).to_equal("WORKTREE_NOT_FOUND: wt-missing")
+
+describe "SDN serialization for changeset freshness and worktree overlay":
+    it "serializes changeset freshness report deterministically to SDN":
+        val report = TraceChangesetFreshnessReportV1(
+            snapshot_oid: GitOidV1(value: OID_C40),
+            head_oid: GitOidV1(value: OID_B40),
+            state: TraceFreshnessStateV1.StaleChangedInputs,
+            affected_paths: ["src/z.spl", "src/a.spl"]
+        )
+        val sdn = trace_changeset_freshness_to_sdn_v1(report)
+        expect(sdn).to_contain("schema: \"simple.trace-changeset-freshness/v1\"")
+        expect(sdn).to_contain("snapshot_oid: \"" + OID_C40 + "\"")
+        expect(sdn).to_contain("head_oid: \"" + OID_B40 + "\"")
+        expect(sdn).to_contain("state: \"stale_changed_inputs\"")
+        expect(sdn).to_contain("affected_count: 2")
+        expect(sdn).to_contain("affected_paths |path|")
+        expect(sdn).to_contain("  \"src/a.spl\"\n  \"src/z.spl\"")
+
+    it "serializes worktree overlay resolution deterministically to SDN":
+        val res = TraceWorktreeOverlayResolutionV1(
+            worktree_id: "wt-s4",
+            branch_name: "work/nov-b102",
+            head_oid: GitOidV1(value: OID_B40),
+            entries: [
+                TraceWorktreeOverlayEntryV1(path: "src/a.spl", state: TraceOverlayPathStateV1.InheritedBase),
+                TraceWorktreeOverlayEntryV1(path: "src/b.spl", state: TraceOverlayPathStateV1.OverlaidDirty),
+                TraceWorktreeOverlayEntryV1(path: "src/c.spl", state: TraceOverlayPathStateV1.OverlaidAdded)
+            ],
+            freshness: TraceFreshnessStateV1.StaleChangedInputs
+        )
+        val sdn = trace_worktree_overlay_to_sdn_v1(res)
+        expect(sdn).to_contain("schema: \"simple.trace-worktree-overlay/v1\"")
+        expect(sdn).to_contain("worktree_id: \"wt-s4\"")
+        expect(sdn).to_contain("branch_name: \"work/nov-b102\"")
+        expect(sdn).to_contain("head_oid: \"" + OID_B40 + "\"")
+        expect(sdn).to_contain("freshness: \"stale_changed_inputs\"")
+        expect(sdn).to_contain("entry_count: 3")
+        expect(sdn).to_contain("entries |path, state|")
+        expect(sdn).to_contain("  \"src/a.spl\", \"inherited_base\"")
+        expect(sdn).to_contain("  \"src/b.spl\", \"overlaid_dirty\"")
+        expect(sdn).to_contain("  \"src/c.spl\", \"overlaid_added\"")
+        expect(git_file_change_kind_name_v1(GitFileChangeKindV1.Renamed)).to_equal("renamed")
+        expect(trace_freshness_state_name_v1(TraceFreshnessStateV1.StaleBaseMoved)).to_equal("stale_base_moved")
+        expect(trace_overlay_path_state_name_v1(TraceOverlayPathStateV1.OverlaidDirty)).to_equal("overlaid_dirty")
