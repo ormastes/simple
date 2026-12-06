@@ -333,4 +333,12 @@ Open pure-Simple work carried forward:
    `migration_required -> evidence_required`; `migration` 3758 -> 3757
    expected; baseline -2 (11220 -> 11218). Remaining heavy lanes:
    `rt_alloc`/`rt_env_get` (7-decl), `rt_file_read_bytes` (5), the
-   `rt_thread_*` family, `rt_channel_is_closed`.
+   `rt_thread_*` family, `rt_channel_is_closed`. Batch 17 (2026-12-07,
+   #15024) COMPLETED `rt_env_get` (4 decls tagged, all 31 call sites
+   wrapped across 4 files — incl. the parenthesized-chain and
+   if-condition forms in `llvm_backend_tools` via hoist-and-rebind);
+   um 4 -> 0, `migration_required -> evidence_required`; `migration`
+   3757 -> 3756 expected; baseline -3 (11218 -> 11215). Remaining heavy
+   lanes: `rt_alloc` (7-decl, 4 untagged, 7 contract-missing),
+   `rt_file_read_bytes` (5 untagged), the `rt_thread_*` family,
+   `rt_channel_is_closed`.
