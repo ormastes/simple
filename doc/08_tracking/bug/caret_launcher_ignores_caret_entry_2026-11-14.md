@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-14
 - **Severity:** P3
-- **Status:** fix-implemented-verification-pending
+- **Status:** closed (2026-11-29, see Update below; header normalized 2026-12-06 lane p3-k1)
 
 ## Symptom
 

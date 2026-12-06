@@ -1,6 +1,8 @@
 # src/app/mcp/bugdb_resource.spl cannot load
 
-Status: verification-pending
+Status: CLOSED 2026-12-06 (lane p3-k1) — verified on release/1.0.0 tip `fa08a6360c9`,
+Windows seed `simple-local-20261202-carbon.exe`:
+`bugdb_resource_loads_spec.spl` SPEC FILE VERDICT outcome=OK, executed=2 passed=2 failed=0.
 Severity: P3
 Found: 2026-11-15
 
