@@ -6341,10 +6341,19 @@ int64_t rt_i64_to_hex(int64_t raw) {
 }
 
 int64_t rt_raw_i64_to_string(int64_t raw) {
-    char buf[32];
-    /* %lld handles INT64_MIN correctly (no manual negation needed). */
-    int len = snprintf(buf, sizeof(buf), "%lld", (long long)raw);
-    return rt_string_new((const uint8_t*)buf, len > 0 ? (uint64_t)len : 0);
+    /* Match the pure core_string signed decimal algorithm: extract digits
+     * on the non-positive side so INT64_MIN never needs negation. */
+    uint8_t buf[20];
+    uint8_t* end = buf + sizeof(buf);
+    uint8_t* cursor = end;
+    int negative = raw < 0;
+    int64_t n = negative ? raw : -raw;
+    do {
+        *--cursor = (uint8_t)('0' - (n % 10));
+        n /= 10;
+    } while (n < 0);
+    if (negative) *--cursor = '-';
+    return rt_string_new(cursor, (uint64_t)(end - cursor));
 }
 
 /* rt_opt_i64_to_string / rt_opt_bool_to_string / rt_opt_f64_to_string — P1
