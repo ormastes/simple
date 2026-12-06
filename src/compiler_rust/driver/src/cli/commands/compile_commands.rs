@@ -352,7 +352,13 @@ fn resolve_native_build_policy(
             .parse::<TargetCpu>()
             .map_err(|e| format!("invalid configured cpu '{}': {}", value, e))?
     } else {
-        TargetCpu::builtin_default_for_arch(target.arch)
+        TargetCpu::portable_artifact_default_for_arch(target.arch)
+    };
+
+    let cpu = if cpu == TargetCpu::Default {
+        TargetCpu::portable_artifact_default_for_arch(target.arch)
+    } else {
+        cpu
     };
 
     let backend = if let Some(value) = cli_backend {
@@ -669,7 +675,7 @@ backend = "llvm"
     }
 
     #[test]
-    fn test_resolve_native_build_policy_defaults_to_builtin_backend_and_x86_64_v3_for_host_x86_64() {
+    fn test_resolve_native_build_policy_defaults_to_builtin_backend_and_x86_64_v1_for_host_x86_64() {
         let project = tempfile::tempdir().unwrap();
         let src = project.path().join("main.spl");
         fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();
@@ -678,7 +684,23 @@ backend = "llvm"
 
         assert_eq!(policy.backend, default_native_codegen_backend());
         if policy.target.arch == simple_common::target::TargetArch::X86_64 {
-            assert_eq!(policy.cpu, TargetCpu::X86_64V3);
+            assert_eq!(policy.cpu, TargetCpu::X86_64V1);
+        }
+    }
+
+    #[test]
+    fn test_resolve_native_build_policy_default_and_explicit_cpu() {
+        let project = tempfile::tempdir().unwrap();
+        let src = project.path().join("main.spl");
+        fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();
+        let target = Target::new(TargetArch::X86_64, simple_common::target::TargetOS::Linux);
+        for (cpu, expected) in [
+            (TargetCpu::Default, TargetCpu::X86_64V1),
+            (TargetCpu::Native, TargetCpu::Native),
+            (TargetCpu::X86_64V4, TargetCpu::X86_64V4),
+        ] {
+            let policy = resolve_native_build_policy(&src, Some(target), Some(cpu), None).unwrap();
+            assert_eq!(policy.cpu, expected);
         }
     }
 

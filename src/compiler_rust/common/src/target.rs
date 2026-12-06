@@ -259,6 +259,14 @@ pub enum TargetCpu {
 }
 
 impl TargetCpu {
+    /// Portable executable default. Builder CPUID is not target ISA authority.
+    pub const fn portable_artifact_default_for_arch(arch: TargetArch) -> Self {
+        match arch {
+            TargetArch::X86_64 => Self::X86_64V1,
+            _ => Self::Default,
+        }
+    }
+
     pub const fn builtin_default_for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::X86_64 => Self::X86_64V3,
