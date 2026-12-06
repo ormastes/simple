@@ -18,7 +18,8 @@ use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1
 use app.io.time_ops (time_now_unix_micros)
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_resolve_v1,
     driver_library_mode_native_owner_v1}
-use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_snapshot_source_roots_v1,
+    native_build_scv_inherited_snapshot_action_v1}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use compiler.driver.driver_entry_closure_core.{
@@ -210,6 +211,7 @@ fn _nb_scv_freeze_v1(entry: text, source_dirs: [text]) -> (bool, text, [text]):
     val key = _nb_scv_key_v1(
         entry, effective_roots, env_get("SIMPLE_SCV_REVISION_ID") ?? "")
     if _nb_scv_snapshot_key_v1 != key:
+        var action = "acquire"
         val inherited_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
         if inherited_root != "":
             _nb_scv_snapshot_revision_v1 = env_get("SIMPLE_SCV_REVISION_ID") ?? ""
@@ -230,12 +232,27 @@ fn _nb_scv_freeze_v1(entry: text, source_dirs: [text]) -> (bool, text, [text]):
                 _cli_eprint("SCV-E-SOURCE-AUTHORITY: {authority.reason}")
                 return (false, "", [])
             _nb_scv_snapshot_root_v1 = opened.snapshot_root
-            _nb_scv_snapshot_key_v1 = _nb_scv_key_v1(
-                entry, effective_roots, opened.revision_id)
-            if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
+            # A `run`-mode shard worker inherits the snapshot its own script
+            # admission published; that snapshot may not carry the build
+            # entry's roots. Keep it only when it covers the entry, else take
+            # the authenticated acquire path instead of failing closed.
+            val inherited_entry = _nb_scv_snapshot_path_v1(entry)
+            action = native_build_scv_inherited_snapshot_action_v1(
+                inherited_root, inherited_entry != "",
+                inherited_entry != "" and _nb_file_exists_raw(inherited_entry))
+            if action == "inherit":
+                _nb_scv_snapshot_key_v1 = _nb_scv_key_v1(
+                    entry, effective_roots, opened.revision_id)
+                if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
+                    _cli_eprint(
+                        "SCV-W-DRIFT: frozen revision retained; schedule a new build")
+            else:
+                compiler_source_authority_clear_v1()
+                _nb_scv_snapshot_root_v1 = ""
+                _nb_scv_snapshot_key_v1 = ""
                 _cli_eprint(
-                    "SCV-W-DRIFT: frozen revision retained; schedule a new build")
-        else:
+                    "SCV-W-INHERITED-SCOPE: inherited snapshot does not cover the build entry; acquiring a fresh source authority")
+        if action == "acquire":
             var inventory_roots = effective_roots
             if not inventory_roots.contains(entry):
                 inventory_roots = inventory_roots.push(entry)
