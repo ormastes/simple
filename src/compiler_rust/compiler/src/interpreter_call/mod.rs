@@ -160,8 +160,9 @@ fn value_type_matches_name(value: &Value, expected: &str) -> bool {
         };
     if debug_overload_select() {
         println!(
-            "[type-match] expected={expected} runtime={} display={} matched={matched}",
+            "[type-match] expected={expected} runtime={} class={:?} display={} matched={matched}",
             value.type_name(),
+            value.aggregate_class(),
             value.to_display_string()
         );
     }

@@ -102,8 +102,18 @@ pub(crate) fn owner_bindings(owner: &str) -> Option<Arc<ModuleBindings>> {
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| cell.borrow().get(owner).cloned())
 }
 
+/// Cached `SIMPLE_DEBUG_DUPDISPATCH` flag for the binding-write traces below:
+/// read once, like `interpreter_call`'s `debug_dupdispatch`.
+fn bind_trace_enabled() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("SIMPLE_DEBUG_DUPDISPATCH").is_some())
+}
+
 pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, binding: (Arc<str>, String)) {
     crate::interpreter::bump_registry_generation();
+    if bind_trace_enabled() {
+        eprintln!("[bind] importer={importer} local={local_name} -> ({}, {})", binding.0, binding.1);
+    }
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
         let mut by_owner = cell.borrow_mut();
         let bindings = by_owner.entry(importer).or_default();
@@ -118,6 +128,9 @@ pub(crate) fn record_owner_binding(importer: Arc<str>, local_name: String, bindi
 /// per-name copy would have recorded at this point.
 pub(crate) fn record_owner_binding_layer(importer: Arc<str>, source_owner: Arc<str>, names: Arc<crate::value::ModuleTable>) {
     crate::interpreter::bump_registry_generation();
+    if bind_trace_enabled() {
+        eprintln!("[bind-layer] importer={importer} source={source_owner}");
+    }
     let source = owner_bindings(&source_owner);
     MODULE_GLOBAL_BINDINGS_BY_OWNER.with(|cell| {
         let mut by_owner = cell.borrow_mut();
