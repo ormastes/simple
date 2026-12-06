@@ -4080,7 +4080,9 @@ impl BrowserSession:
             self.drag_data_transfer_keys = vm.data_transfer_keys
             self.drag_data_transfer_vals = vm.data_transfer_vals
             if vm.title_dirty:
-                self.current_title = vm.title
+                if self.current_title != vm.title:
+                    self.current_title = vm.title
+                    self._advance_ui_access_revision()
                 vm.title_dirty = false
             if vm.dom_dirty:
                 val next_vm_dom = vm.dom
@@ -4974,26 +4976,15 @@ impl BrowserSession:
         self.current_body_html = ""
         self.current_style_html = ""
         self.source_html = blank_page_html()
-        val closed_generation = match self.dom_generation.next():
-            Ok(next): next
-            Err(_): self.dom_generation
         val closed_dom = form_capture_defaults(html_tree_builder_build(
             blank_page_html()
         ))
-        match dom_identity_index_build(closed_dom, closed_generation):
-            Ok(index):
-                self.dom_revision = self.dom_revision + 1
-                self.current_dom = closed_dom
-                self.dom_generation = closed_generation
-                self.dom_identity_index = Some(index)
-            Err(_):
-                self._append_warning("DOM identity publication failed")
-        var old_ss_vm = self.simple_script_executor.dom_vm
-        old_ss_vm.close()
-        self.simple_script_executor = SimpleScriptExecutor.new(
-            ScriptEventLoop.new(), ConsoleBuffer.new()
-        )
-        self.ss_vm_dom_revision = -1
+        if self.publish_dom_snapshot(closed_dom, true, None).is_err():
+            self._append_warning("DOM identity publication failed")
+            var old_ss_vm = self.simple_script_executor.dom_vm
+            old_ss_vm.close()
+            self.simple_script_executor.dom_vm = old_ss_vm
+            self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0
@@ -5701,20 +5692,19 @@ impl BrowserSession:
                 cookie_write, active_document_url, false
             )
 
-        var cookie_val = state.runtime.interpreter.host_document_cookie_value
-        if strict_equals(cookie_val, JsValue.Undefined):
-            cookie_val = state.runtime.get_host_property(
+        if strict_equals(state.runtime.interpreter.host_document_cookie_value, JsValue.Undefined):
+            val cookie_val = state.runtime.get_host_property(
                 state.document_id,
                 "cookie"
             )
-        match cookie_val:
-            JsValue.String(cookie_text):
-                val visible_cookie_before_sync = self._script_cookie_for_url(active_document_url)
-                if (cookie_writes.len() == 0 and
-                    cookie_text != visible_cookie_before_sync):
-                    self._store_cookie_text(cookie_text, active_document_url, false)
-            _:
-                pass_dn
+            match cookie_val:
+                JsValue.String(cookie_text):
+                    val visible_cookie_before_sync = self._script_cookie_for_url(active_document_url)
+                    if (cookie_writes.len() == 0 and
+                        cookie_text != visible_cookie_before_sync):
+                        self._store_cookie_text(cookie_text, active_document_url, false)
+                _:
+                    pass_dn
 
         val visible_cookie_text = self._script_cookie_for_url(active_document_url)
         var runtime = state.runtime
@@ -5794,6 +5784,8 @@ impl BrowserSession:
                 self._reconcile_dynamic_image_sources(nil)
         else:
             self.runtime_state = Some(state)
+            if self.current_title != previous_title:
+                self._advance_ui_access_revision()
         self._sync_element_scroll_tops_from_js()
         Ok(true)
 
