@@ -1,0 +1,147 @@
+# std.game.save_slot — Versioned SaveState Codec, Revision Ordering & Authored ID Migration
+
+use std.common.sdn.parser.{parse_with_spans}
+use std.common.sdn.value.{SdnValue}
+use std.common.game.ids.{SceneAssetId, ObjectId}
+use std.common.game.units.{Revision, Points}
+use std.common.game.errors.{SaveError}
+
+class SaveState:
+    schema_version: i64
+    revision: Revision
+    scene_id: SceneAssetId
+    checkpoint_id: ObjectId
+    score: Points
+    claimed_ids: [text]
+
+    static fn create(
+        revision: Revision,
+        scene_id: SceneAssetId,
+        checkpoint_id: ObjectId,
+        score: Points,
+        claimed_ids: [text]
+    ) -> SaveState:
+        SaveState(
+            schema_version: 1,
+            revision: revision,
+            scene_id: scene_id,
+            checkpoint_id: checkpoint_id,
+            score: score,
+            claimed_ids: claimed_ids
+        )
+
+enum LoadOutcome:
+    NewGame
+    Loaded(SaveState)
+
+fn _sdn_str(s: text) -> text:
+    val escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"{escaped}\""
+
+fn encode_save_state_sdn(state: SaveState) -> text:
+    var quoted_claims: [text] = []
+    var i: i64 = 0
+    while i < state.claimed_ids.len():
+        quoted_claims.push(_sdn_str(state.claimed_ids[i]))
+        i = i + 1
+    val claims_arr = "[" + quoted_claims.join(", ") + "]"
+    var lines: [text] = [
+        "save:",
+        "  schema_version: {state.schema_version}",
+        "  revision: {state.revision.value}",
+        "  scene_id: " + _sdn_str(state.scene_id.as_text()),
+        "  checkpoint_id: " + _sdn_str(state.checkpoint_id.as_text()),
+        "  score: {state.score.value}",
+        "  claimed_ids: {claims_arr}"
+    ]
+    lines.join("\n") + "\n"
+
+fn decode_save_state_sdn(slot_path: text, source: text) -> Result<SaveState, SaveError>:
+    val parsed_res = parse_with_spans(source)
+    match parsed_res:
+        case Err(msg):
+            return Err(SaveError.corrupt(slot_path, msg))
+        case Ok(pair):
+            match pair.0:
+                case SdnValue.Dict(top):
+                    if not top.contains("save"):
+                        return Err(SaveError.corrupt(slot_path, "missing 'save' block"))
+                    match top["save"]:
+                        case SdnValue.Dict(sd):
+                            var ver: i64 = 0
+                            if sd.contains("schema_version"):
+                                match sd["schema_version"]:
+                                    case SdnValue.Int(v): ver = v
+                                    case _: pass_do_nothing
+                            if ver != 1:
+                                return Err(SaveError.unsupported_version(slot_path, ver))
+                            var rev: i64 = 0
+                            if sd.contains("revision"):
+                                match sd["revision"]:
+                                    case SdnValue.Int(r): rev = r
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid revision"))
+                            else:
+                                return Err(SaveError.corrupt(slot_path, "missing revision"))
+                            var scene_str = ""
+                            if sd.contains("scene_id"):
+                                match sd["scene_id"]:
+                                    case SdnValue.String(s): scene_str = s
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid scene_id"))
+                            var cp_str = ""
+                            if sd.contains("checkpoint_id"):
+                                match sd["checkpoint_id"]:
+                                    case SdnValue.String(s): cp_str = s
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid checkpoint_id"))
+                            var score_val: i64 = 0
+                            if sd.contains("score"):
+                                match sd["score"]:
+                                    case SdnValue.Int(n): score_val = n
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid score"))
+                            var claimed: [text] = []
+                            if sd.contains("claimed_ids"):
+                                match sd["claimed_ids"]:
+                                    case SdnValue.Array(arr):
+                                        var i: i64 = 0
+                                        while i < arr.len():
+                                            match arr[i]:
+                                                case SdnValue.String(cid): claimed.push(cid)
+                                                case _: return Err(SaveError.corrupt(slot_path, "non-string claimed_id"))
+                                            i = i + 1
+                                    case _: return Err(SaveError.corrupt(slot_path, "invalid claimed_ids"))
+                            Ok(SaveState.create(
+                                Revision.of(rev),
+                                SceneAssetId.of(scene_str),
+                                ObjectId.literal(cp_str),
+                                Points.of(score_val),
+                                claimed
+                            ))
+                        case _:
+                            Err(SaveError.corrupt(slot_path, "'save' must be a mapping"))
+                case _:
+                    Err(SaveError.corrupt(slot_path, "expected SDN mapping"))
+
+fn _remap_id(id_str: text, old_ids: [text], new_ids: [text]) -> text:
+    var i: i64 = 0
+    while i < old_ids.len() and i < new_ids.len():
+        if old_ids[i] == id_str:
+            return new_ids[i]
+        i = i + 1
+    id_str
+
+fn migrate_save_object_ids(state: SaveState, old_ids: [text], new_ids: [text]) -> SaveState:
+    val mapped_cp = _remap_id(state.checkpoint_id.as_text(), old_ids, new_ids)
+    var mapped_claims: [text] = []
+    var i: i64 = 0
+    while i < state.claimed_ids.len():
+        mapped_claims.push(_remap_id(state.claimed_ids[i], old_ids, new_ids))
+        i = i + 1
+    SaveState.create(
+        state.revision,
+        state.scene_id,
+        ObjectId.literal(mapped_cp),
+        state.score,
+        mapped_claims
+    )
+
+export SaveState, LoadOutcome
+export encode_save_state_sdn, decode_save_state_sdn, migrate_save_object_ids

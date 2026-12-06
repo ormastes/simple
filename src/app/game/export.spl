@@ -1,0 +1,131 @@
+# `simple game export --target desktop [--out <dir>]`
+#
+# Resolves dependency closure of manifest, startup scene, entry script, and
+# referenced assets, packages only required providers, and emits export_manifest.sdn
+# with SHA-256 content hashes plus a clean-host launcher script.
+
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, file_hash_sha256_or_empty}
+use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write, file_copy, package_chmod}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.crypto.sha256.{sha256_text}
+use std.game.{parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash}
+use app.game.run.{resolve_simple_runtime, resolve_simple_lib}
+
+fn _game_export_parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return ""
+    path.substring(0, idx)
+
+fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> [text]:
+    val dst = "{out_dir}/{src_rel}"
+    val parent = _game_export_parent_dir(dst)
+    if parent != "":
+        val _ = dir_create_all(parent)
+    val content = file_read_text(src_rel)
+    val _ = file_atomic_write(dst, content)
+    val digest = sha256_text(content)
+    var next = hashes
+    next.push("    {src_rel}, {digest}")
+    next
+
+fn cmd_export(target: text, out_dir: text) -> i64:
+    if target != "desktop":
+        print "error: unsupported export target '{target}' (only --target desktop is supported)"
+        return 2
+    if not file_exists("data/game.sdn"):
+        print "error: missing data/game.sdn in project directory (exit 2)"
+        return 2
+    val g_src = file_read_text("data/game.sdn")
+    val manifest = match parse_game_manifest_sdn("data/game.sdn", g_src):
+        case Err(err):
+            print "error: {err.to_string()}"
+            return 2
+        case Ok(m): m
+
+    if not file_exists(manifest.startup_scene):
+        print "error: missing startup_scene '{manifest.startup_scene}' (exit 2)"
+        return 2
+    val s_src = file_read_text(manifest.startup_scene)
+    val scene = match parse_scene_sdn(manifest.startup_scene, s_src, manifest.dimension):
+        case Err(err):
+            print "error: {err.to_string()}"
+            return 2
+        case Ok(sc): sc
+
+    val entry_spl = if file_exists("src/main.spl"): "src/main.spl" else: ""
+    if entry_spl == "":
+        print "error: missing src/main.spl entry point (exit 2)"
+        return 2
+
+    val dest = if out_dir.trim() == "": "dist/desktop" else: out_dir
+    if not dir_create_all(dest):
+        print "error: cannot create export directory '{dest}'"
+        return 2
+
+    var rows: [text] = []
+    if file_exists("simple.toml"):
+        rows = _copy_project_file("simple.toml", dest, rows)
+    rows = _copy_project_file("data/game.sdn", dest, rows)
+    rows = _copy_project_file(manifest.startup_scene, dest, rows)
+    rows = _copy_project_file(entry_spl, dest, rows)
+    if file_exists("data/assets.sdn"):
+        rows = _copy_project_file("data/assets.sdn", dest, rows)
+    if dir_exists("asset"):
+        val asset_files = dir_list_or_empty("asset")
+        var ai: i64 = 0
+        while ai < asset_files.len():
+            val af = asset_files[ai]
+            if af != ".gitkeep":
+                val src_a = "asset/{af}"
+                val dst_a = "{dest}/asset/{af}"
+                val _ = dir_create_all("{dest}/asset")
+                val _ = file_copy(src_a, dst_a)
+                val a_digest = file_hash_sha256_or_empty(src_a)
+                rows.push("    {src_a}, {a_digest}")
+            ai = ai + 1
+
+    val renderer = if manifest.dimension == 3: "forward-renderer-3d" else: "cpu-renderer-2d"
+    val scene_hash = scene_content_hash(scene)
+    var manifest_lines: [text] = [
+        "export:",
+        "  schema_version: 1",
+        "  target: \"desktop\"",
+        "  title: \"{manifest.title}\"",
+        "  dimension: {manifest.dimension}",
+        "  renderer_provider: \"{renderer}\"",
+        "  presentation_provider: \"windowed-desktop\"",
+        "  editor_linked: false",
+        "  game_net_linked: false",
+        "  scene_content_hash: \"{scene_hash}\"",
+        "  files |path, sha256|"
+    ]
+    var ri: i64 = 0
+    while ri < rows.len():
+        manifest_lines.push(rows[ri])
+        ri = ri + 1
+    val _ = file_atomic_write("{dest}/export_manifest.sdn", manifest_lines.join("\n") + "\n")
+
+    val runtime = resolve_simple_runtime()
+    val lib_dir = resolve_simple_lib(runtime)
+    val lib_export = if lib_dir != "": "export SIMPLE_LIB=\"${{SIMPLE_LIB:-{lib_dir}}}\"" else: ":"
+    var launcher_lines: [text] = [
+        "#!/bin/sh",
+        "set -eu",
+        "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
+        "cd \"$SCRIPT_DIR\"",
+        lib_export,
+        "SDK_LIB=\"${{SIMPLE_LIB:-}}\"",
+        "LIB_CREATED=0",
+        "if [ -d src ] && [ ! -e src/lib ] && [ -n \"$SDK_LIB\" ] && [ -d \"$SDK_LIB\" ]; then",
+        "  ln -s \"$SDK_LIB\" src/lib && LIB_CREATED=1",
+        "fi",
+        "trap 'if [ \"$LIB_CREATED\" -eq 1 ]; then rm -f src/lib; fi' EXIT",
+        "RUNTIME=\"${{SIMPLE_BINARY:-{runtime}}}\"",
+        "exec \"$RUNTIME\" \"{entry_spl}\" \"$@\""
+    ]
+    val launcher_path = "{dest}/run_game.sh"
+    val _ = file_atomic_write(launcher_path, launcher_lines.join("\n") + "\n")
+    val _ = package_chmod(launcher_path, 493)
+    print "Exported desktop bundle to '{dest}' (provider={renderer}, scene_hash={scene_hash})."
+    0

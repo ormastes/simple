@@ -1,24 +1,14 @@
-# `simple game inspect <target>` — diagnostics about the project (AC-7).
-#
-# Supported targets:
-#   assets — parse `data/assets.sdn`, list every declared asset, warn on
-#            files in `asset/` not referenced.
+# `simple game inspect <target>` — inspect assets or validate startup scene.
 
-use std.io_runtime.{file_exists}
-extern fn rt_file_read_text(path: text) -> text?
-use std.io_runtime.{dir_list_or_empty}
-
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.game.{parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash}
 
 fn _read(path: text) -> text:
     if file_exists(path):
-        rt_file_read_text(path) ?? ""
+        file_read_text(path)
     else:
         ""
-
-
-fn _list(path: text) -> [text]?:
-    rt_dir_list(path)
-
 
 fn _inspect_assets() -> i64:
     val src = _read("data/assets.sdn")
@@ -28,29 +18,52 @@ fn _inspect_assets() -> i64:
     print "Declared assets (data/assets.sdn):"
     val lines = src.split("\n")
     var i: i64 = 0
-    var declared: [text] = []
-    while i < (lines.len() as i64):
-        val line = lines[i as i32].trim()
+    while i < lines.len():
+        val line = lines[i].trim()
         if line.starts_with("image ") or line.starts_with("sound ") or line.starts_with("font "):
             print "  {line}"
-            declared = declared.push(line)
         i = i + 1
-    val listed = _list("asset")
-    if listed.is_none():
+    if not dir_exists("asset"):
         print "note: no readable `asset/` directory; skipped the unreferenced-file check"
         return 0
-    val files: [text] = listed.unwrap()
+    val files = dir_list_or_empty("asset")
     var j: i64 = 0
-    while j < (files.len() as i64):
-        val f = files[j as i32]
-        if not src.contains(f):
+    while j < files.len():
+        val f = files[j]
+        if f != ".gitkeep" and not src.contains(f):
             print "warn: `asset/{f}` exists but is not referenced in assets.sdn"
         j = j + 1
     0
 
+fn _inspect_scene() -> i64:
+    if not file_exists("data/game.sdn"):
+        print "error: no `data/game.sdn` in current directory (exit 2)"
+        return 2
+    val g_src = file_read_text("data/game.sdn")
+    match parse_game_manifest_sdn("data/game.sdn", g_src):
+        case Err(err):
+            print "error: {err.to_string()}"
+            return 2
+        case Ok(manifest):
+            if not file_exists(manifest.startup_scene):
+                print "error: missing startup_scene '{manifest.startup_scene}' (exit 2)"
+                return 2
+            val s_src = file_read_text(manifest.startup_scene)
+            match parse_scene_sdn(manifest.startup_scene, s_src, manifest.dimension):
+                case Err(serr):
+                    print "error: {serr.to_string()}"
+                    return 2
+                case Ok(scene):
+                    val h = scene_content_hash(scene)
+                    print "Game: {manifest.title} ({manifest.dimension}D)"
+                    print "Scene: {manifest.startup_scene} ({scene.objects.len()} objects)"
+                    print "Content-Hash: {h}"
+                    return 0
 
 fn cmd_inspect(target: text) -> i64:
     if target == "assets":
         return _inspect_assets()
-    print "error: unknown inspect target `{target}` (try: assets)"
+    if target == "scene":
+        return _inspect_scene()
+    print "error: unknown inspect target `{target}` (try: assets, scene)"
     2

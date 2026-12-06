@@ -1,35 +1,71 @@
-# `simple game test [--headless]` — run game2d system specs (AC-7).
-#
-# When `--headless` is passed, sets `SIMPLE_GAME_HEADLESS=1` and runs
-# the AC-5 replay/golden specs without window/GPU. Otherwise runs all
-# `test/03_system/game2d_*_spec.spl` against the default backend.
+# `simple game test [--headless]` — discover and run project specs or repo game suite.
 
 use app.io.mod.{process_run}
+use std.io_runtime.{env_set, dir_exists, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_walk}
+use app.game.run.{resolve_simple_runtime, resolve_simple_lib, ensure_sdk_lib_link, cleanup_sdk_lib_link}
 
-use std.io_runtime.{env_set}
-use std.io_runtime.{dir_exists}
+fn _discover_project_specs() -> [text]:
+    if not dir_exists("test"):
+        return []
+    val walked = dir_walk("test")
+    var specs: [text] = []
+    var i: i64 = 0
+    while i < walked.len():
+        val p = walked[i]
+        if p.ends_with("_spec.spl"):
+            specs.push(p)
+        i = i + 1
+    specs
 
-
-fn _spec_dir() -> text:
-    if dir_exists("test"):
-        "test"
-    else:
-        "test/03_system"
-
+fn _repo_default_specs() -> [text]:
+    val candidates = [
+        "test/03_system/engine/game2d_hello_demo_spec.spl",
+        "test/03_system/engine/game2d_canvas_api_spec.spl",
+        "test/03_system/engine/game2d_input_snapshot_spec.spl",
+        "test/03_system/engine/game2d_deterministic_loop_spec.spl",
+        "test/03_system/engine/game2d_replay_spec.spl",
+        "test/03_system/engine/game2d_golden_spec.spl",
+        "test/03_system/engine/game2d_sdn_assets_spec.spl",
+        "test/03_system/engine/game2d_archtest_spec.spl",
+        "test/03_system/engine/game2d_cli_spec.spl"
+    ]
+    var out: [text] = []
+    var i: i64 = 0
+    while i < candidates.len():
+        if file_exists(candidates[i]):
+            out.push(candidates[i])
+        i = i + 1
+    out
 
 fn cmd_test(headless: bool) -> i64:
     if headless:
         env_set("SIMPLE_GAME_HEADLESS", "1")
-    val (_stdout, _stderr, code) = process_run("bin/simple", [
-        "test",
-        "test/03_system/game2d_hello_demo_spec.spl",
-        "test/03_system/game2d_canvas_api_spec.spl",
-        "test/03_system/game2d_input_snapshot_spec.spl",
-        "test/03_system/game2d_deterministic_loop_spec.spl",
-        "test/03_system/game2d_replay_spec.spl",
-        "test/03_system/game2d_golden_spec.spl",
-        "test/03_system/game2d_sdn_assets_spec.spl",
-        "test/03_system/game2d_archtest_spec.spl",
-        "test/03_system/game2d_cli_spec.spl"
-    ])
-    code
+    val runtime = resolve_simple_runtime()
+    val lib_dir = resolve_simple_lib(runtime)
+    if lib_dir != "":
+        env_set("SIMPLE_LIB", lib_dir)
+    var specs: [text] = []
+    if file_exists("simple.toml") and dir_exists("test"):
+        specs = _discover_project_specs()
+    else:
+        specs = _repo_default_specs()
+    if specs.len() == 0:
+        print "error: no *_spec.spl files found to run"
+        return 2
+    val linked = ensure_sdk_lib_link(lib_dir)
+    var final_code: i64 = 0
+    var i: i64 = 0
+    while i < specs.len():
+        val spec_path = specs[i]
+        val (stdout, stderr, code) = process_run(runtime, ["test", spec_path, "--mode=interpreter"])
+        if stdout != "":
+            print stdout
+        if stderr != "":
+            print stderr
+        if code != 0:
+            print "FAILED SPEC: {spec_path} (exit {code})"
+            final_code = code
+        i = i + 1
+    cleanup_sdk_lib_link(linked)
+    final_code

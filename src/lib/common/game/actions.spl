@@ -1,0 +1,250 @@
+# std.game.actions — Device-Agnostic Logical Actions, Contexts & Tick Frames
+#
+# Translates keyboard, controller, and touch inputs into tick-indexed ActionFrames.
+# Consumes press edges once per frame even when a rendered frame spans multiple fixed ticks.
+
+use std.common.game.units.{Axis2}
+
+enum Action:
+    Jump
+    Interact
+    Pause
+
+enum InputContext:
+    Gameplay
+    Menu
+
+enum DeviceKind:
+    Keyboard
+    Controller
+    Touch
+
+struct ActionFrame:
+    move_x: f64
+    move_y: f64
+    jump_held: bool
+    jump_pressed: bool
+    interact_held: bool
+    interact_pressed: bool
+    pause_pressed: bool
+    context: InputContext
+    device: DeviceKind
+
+impl ActionFrame:
+    static fn neutral() -> ActionFrame:
+        ActionFrame(
+            move_x: 0.0,
+            move_y: 0.0,
+            jump_held: false,
+            jump_pressed: false,
+            interact_held: false,
+            interact_pressed: false,
+            pause_pressed: false,
+            context: InputContext.Gameplay,
+            device: DeviceKind.Keyboard
+        )
+
+    static fn create(
+        move_x: f64,
+        move_y: f64,
+        jump_held: bool,
+        jump_pressed: bool,
+        interact_held: bool,
+        interact_pressed: bool
+    ) -> ActionFrame:
+        ActionFrame(
+            move_x: move_x,
+            move_y: move_y,
+            jump_held: jump_held,
+            jump_pressed: jump_pressed,
+            interact_held: interact_held,
+            interact_pressed: interact_pressed,
+            pause_pressed: false,
+            context: InputContext.Gameplay,
+            device: DeviceKind.Keyboard
+        )
+
+    fn with_context(ctx: InputContext) -> ActionFrame:
+        ActionFrame(
+            move_x: self.move_x,
+            move_y: self.move_y,
+            jump_held: self.jump_held,
+            jump_pressed: self.jump_pressed,
+            interact_held: self.interact_held,
+            interact_pressed: self.interact_pressed,
+            pause_pressed: self.pause_pressed,
+            context: ctx,
+            device: self.device
+        )
+
+    fn with_device(dev: DeviceKind) -> ActionFrame:
+        ActionFrame(
+            move_x: self.move_x,
+            move_y: self.move_y,
+            jump_held: self.jump_held,
+            jump_pressed: self.jump_pressed,
+            interact_held: self.interact_held,
+            interact_pressed: self.interact_pressed,
+            pause_pressed: self.pause_pressed,
+            context: self.context,
+            device: dev
+        )
+
+    fn with_pause_pressed(pressed: bool) -> ActionFrame:
+        ActionFrame(
+            move_x: self.move_x,
+            move_y: self.move_y,
+            jump_held: self.jump_held,
+            jump_pressed: self.jump_pressed,
+            interact_held: self.interact_held,
+            interact_pressed: self.interact_pressed,
+            pause_pressed: pressed,
+            context: self.context,
+            device: self.device
+        )
+
+class Actions:
+    frame: ActionFrame
+    jump_edge_pending: bool
+    interact_edge_pending: bool
+    pause_edge_pending: bool
+
+    static fn from_frame(frame: ActionFrame) -> Actions:
+        Actions(
+            frame: frame,
+            jump_edge_pending: frame.jump_pressed,
+            interact_edge_pending: frame.interact_pressed,
+            pause_edge_pending: frame.pause_pressed
+        )
+
+    me load_frame(frame: ActionFrame):
+        self.frame = frame
+        self.jump_edge_pending = frame.jump_pressed
+        self.interact_edge_pending = frame.interact_pressed
+        self.pause_edge_pending = frame.pause_pressed
+
+    fn active_context() -> InputContext:
+        self.frame.context
+
+    fn active_device() -> DeviceKind:
+        self.frame.device
+
+    fn move() -> Axis2:
+        match self.frame.context:
+            case InputContext.Menu:
+                Axis2.zero()
+            case InputContext.Gameplay:
+                Axis2.of(self.frame.move_x, self.frame.move_y)
+
+    me pressed(action: Action) -> bool:
+        match self.frame.context:
+            case InputContext.Menu:
+                match action:
+                    case Action.Pause:
+                        if self.pause_edge_pending:
+                            self.pause_edge_pending = false
+                            return true
+                        false
+                    case Action.Interact:
+                        if self.interact_edge_pending:
+                            self.interact_edge_pending = false
+                            return true
+                        false
+                    case Action.Jump:
+                        false
+            case InputContext.Gameplay:
+                match action:
+                    case Action.Jump:
+                        if self.jump_edge_pending:
+                            self.jump_edge_pending = false
+                            return true
+                        false
+                    case Action.Interact:
+                        if self.interact_edge_pending:
+                            self.interact_edge_pending = false
+                            return true
+                        false
+                    case Action.Pause:
+                        if self.pause_edge_pending:
+                            self.pause_edge_pending = false
+                            return true
+                        false
+
+    fn held(action: Action) -> bool:
+        match self.frame.context:
+            case InputContext.Menu:
+                false
+            case InputContext.Gameplay:
+                match action:
+                    case Action.Jump: self.frame.jump_held
+                    case Action.Interact: self.frame.interact_held
+                    case Action.Pause: false
+
+    fn prompt_glyph(action: Action) -> text:
+        match self.frame.device:
+            case DeviceKind.Keyboard:
+                match action:
+                    case Action.Jump: "[Space]"
+                    case Action.Interact: "[E]"
+                    case Action.Pause: "[Esc]"
+            case DeviceKind.Controller:
+                match action:
+                    case Action.Jump: "(A)"
+                    case Action.Interact: "(X)"
+                    case Action.Pause: "(Start)"
+            case DeviceKind.Touch:
+                match action:
+                    case Action.Jump: "TAP JUMP"
+                    case Action.Interact: "TAP ACT"
+                    case Action.Pause: "MENU"
+
+# Maps raw SDL/Winit keysyms to logical ActionFrame.
+# SDL keysyms: A=97, D=100, W=119, S=115, Space=32, E=101, Esc=27,
+# Left=1073741904, Right=1073741903, Up=1073741906, Down=1073741905.
+fn _has_code(codes: [i64], target: i64) -> bool:
+    var i: i64 = 0
+    while i < codes.len():
+        if codes[i] == target:
+            return true
+        i = i + 1
+    false
+
+fn action_frame_from_keyboard(keys_down: [i64], keys_pressed: [i64], ctx: InputContext) -> ActionFrame:
+    var mx: f64 = 0.0
+    var my: f64 = 0.0
+    if _has_code(keys_down, 97) or _has_code(keys_down, 1073741904):
+        mx = mx - 1.0
+    if _has_code(keys_down, 100) or _has_code(keys_down, 1073741903):
+        mx = mx + 1.0
+    if _has_code(keys_down, 119) or _has_code(keys_down, 1073741906):
+        my = my + 1.0
+    if _has_code(keys_down, 115) or _has_code(keys_down, 1073741905):
+        my = my - 1.0
+    val jump_h = _has_code(keys_down, 32)
+    val jump_p = _has_code(keys_pressed, 32)
+    val int_h = _has_code(keys_down, 101)
+    val int_p = _has_code(keys_pressed, 101)
+    val pause_p = _has_code(keys_pressed, 27)
+    ActionFrame.create(mx, my, jump_h, jump_p, int_h, int_p)
+        .with_context(ctx)
+        .with_device(DeviceKind.Keyboard)
+        .with_pause_pressed(pause_p)
+
+fn action_frame_from_controller(stick_x: f64, stick_y: f64, a_held: bool, a_pressed: bool, x_held: bool, x_pressed: bool, ctx: InputContext) -> ActionFrame:
+    var mx = stick_x
+    if mx > -0.15 and mx < 0.15:
+        mx = 0.0
+    var my = stick_y
+    if my > -0.15 and my < 0.15:
+        my = 0.0
+    ActionFrame.create(mx, my, a_held, a_pressed, x_held, x_pressed)
+        .with_context(ctx)
+        .with_device(DeviceKind.Controller)
+
+fn action_frame_from_touch(pad_x: f64, pad_y: f64, jump_held: bool, jump_pressed: bool, act_held: bool, act_pressed: bool, ctx: InputContext) -> ActionFrame:
+    ActionFrame.create(pad_x, pad_y, jump_held, jump_pressed, act_held, act_pressed)
+        .with_context(ctx)
+        .with_device(DeviceKind.Touch)
+
+export Action, InputContext, DeviceKind, ActionFrame, Actions
+export action_frame_from_keyboard, action_frame_from_controller, action_frame_from_touch

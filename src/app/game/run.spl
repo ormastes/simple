@@ -1,28 +1,118 @@
-# `simple game run [--scene X]` — boot a project (AC-7).
-#
-# Runs `bin/simple <project>/src/main.spl` with `SIMPLE_GAME_HEADLESS=0`.
-# Defaults the project root to the current working directory.
+# `simple game run [--scene X] [--headless]` — resolve manifest entry & runtime and boot project.
 
 use app.io.mod.{process_run}
+use std.io_runtime.{file_exists, dir_exists, env_get, env_set, cwd}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.cli.cli_util.{get_cli_args}
 
-use std.io_runtime.{file_exists}
-use std.io_runtime.{env_set}
+fn _parent_n(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return ""
+    path.substring(0, idx)
 
+fn _abs_path(p: text) -> text:
+    if p.starts_with("/"):
+        return p
+    val cur_wd = cwd()
+    "{cur_wd}/{p}"
+
+fn resolve_simple_lib(runtime: text) -> text:
+    val cur = env_get("SIMPLE_LIB")
+    if cur != "":
+        if dir_exists("{cur}/common"):
+            return _abs_path(cur)
+        if dir_exists("{cur}/lib/common"):
+            return _abs_path("{cur}/lib")
+    if dir_exists("src/lib/common"):
+        return _abs_path("src/lib")
+    var dir = _parent_n(runtime)
+    var steps: i64 = 0
+    while dir != "" and steps < 4:
+        if dir_exists("{dir}/src/lib/common"):
+            return _abs_path("{dir}/src/lib")
+        if dir_exists("{dir}/lib/common"):
+            return _abs_path("{dir}/lib")
+        dir = _parent_n(dir)
+        steps = steps + 1
+    ""
+
+fn ensure_sdk_lib_link(lib_dir: text) -> bool:
+    if lib_dir == "" or not dir_exists("src") or dir_exists("src/lib"):
+        return false
+    val (_o, _e, rc) = process_run("/bin/ln", ["-s", lib_dir, "src/lib"])
+    rc == 0
+
+fn cleanup_sdk_lib_link(created: bool):
+    if created:
+        val (_o, _e, _rc) = process_run("/bin/rm", ["-f", "src/lib"])
+        pass_do_nothing
+
+fn resolve_simple_runtime() -> text:
+    val env_bin = env_get("SIMPLE_BINARY")
+    if env_bin != "":
+        if file_exists(env_bin):
+            return env_bin
+    val argv = get_cli_args()
+    if argv.len() > 0:
+        val exe0 = argv[0]
+        if exe0.contains("/") and file_exists(exe0):
+            return exe0
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "simple"
+
+fn _entry_from_toml(toml_path: text) -> text:
+    if not file_exists(toml_path):
+        return ""
+    val content = file_read_text(toml_path)
+    var in_entry = false
+    for raw_line in content.split("\n"):
+        val line = raw_line.trim()
+        if line == "[entry]":
+            in_entry = true
+        elif line.starts_with("["):
+            in_entry = false
+        elif in_entry and line.starts_with("main"):
+            val idx = line.index_of("=")
+            if idx >= 0:
+                var rhs = line.substring(idx + 1, line.byte_len()).trim()
+                if rhs.starts_with("\"") and rhs.ends_with("\"") and rhs.byte_len() >= 2:
+                    rhs = rhs.substring(1, rhs.byte_len() - 1)
+                return rhs
+    ""
 
 fn _project_main() -> text:
+    val from_toml = _entry_from_toml("simple.toml")
+    if from_toml != "" and file_exists(from_toml):
+        return from_toml
     if file_exists("src/main.spl"):
         return "src/main.spl"
     if file_exists("examples/11_advanced/game2d/hello/main.spl"):
         return "examples/11_advanced/game2d/hello/main.spl"
     ""
 
+fn cmd_run_with_opts(scene: text, headless: bool) -> i64:
+    val main_spl = _project_main()
+    if main_spl == "":
+        print "error: no project entry (`simple.toml` or `src/main.spl`) in current directory (exit 2)"
+        return 2
+    val runtime = resolve_simple_runtime()
+    val lib_dir = resolve_simple_lib(runtime)
+    if lib_dir != "":
+        env_set("SIMPLE_LIB", lib_dir)
+    val linked = ensure_sdk_lib_link(lib_dir)
+    env_set("SIMPLE_GAME_HEADLESS", if headless: "1" else: "0")
+    env_set("SIMPLE_GAME_SCENE", scene)
+    val (stdout, stderr, code) = process_run(runtime, [main_spl])
+    cleanup_sdk_lib_link(linked)
+    if stdout != "":
+        print stdout
+    if stderr != "":
+        print stderr
+    code
 
 fn cmd_run(scene: text) -> i64:
-    val main_spl = _project_main()
-    if main_spl.len() == 0:
-        print "error: no `src/main.spl` in current directory (exit 2)"
-        return 2
-    env_set("SIMPLE_GAME_HEADLESS", "0")
-    env_set("SIMPLE_GAME_SCENE", scene)
-    val (_stdout, _stderr, code) = process_run("bin/simple", [main_spl])
-    code
+    cmd_run_with_opts(scene, false)
