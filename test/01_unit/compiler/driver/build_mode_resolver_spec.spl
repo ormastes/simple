@@ -1,6 +1,7 @@
 use std.spec
 use compiler.common.build_mode_resolver.*
 use compiler.common.driver_compile_options.*
+use compiler.driver.driver_xray_policy.{spy_mode_resolve_v1}
 use compiler.driver.project.{ProjectContext}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_strip}
 use app.cli.bootstrap_focused_native_build.{focused_native_build_error}
@@ -342,10 +343,16 @@ describe "Unified native build mode resolver":
         ]
         val boot_space_cap = build_mode_capability_with_bootstrap_args_v1(base_cap, boot_space_args)
         expect(boot_space_cap.cranelift_qualified).to_equal("true")
+        expect(boot_space_cap.cranelift_spy_qualified).to_equal("false")
         val boot_space_res = _must_ok_mode(build_mode_resolve_with_cap_from_args_v1(
             boot_space_args, "", "", "linux", boot_space_cap, "true", "dev", "true"
         ))
         expect(boot_space_res.backend).to_equal("cranelift")
+        expect(boot_space_res.spy).to_equal("off")
+        expect(boot_space_res.fallback_reason).to_contain("cranelift-xray-spy-unsupported")
+        match spy_mode_resolve_v1(boot_space_res.spy, "aot", boot_space_res.backend, TargetBuildProfileV1.Development, "native"):
+            case Ok(pol): expect(pol.enabled).to_equal(false)
+            case Err(e): fail("Expected spy_mode_resolve_v1 to succeed for fallback spy=off, got Err: " + e)
 
         val boot_eq_args = [
             "native-build", "--backend=cranelift", "--runtime-bundle=core-c-bootstrap",
@@ -355,6 +362,33 @@ describe "Unified native build mode resolver":
             boot_eq_args, "", "", "linux", "dev"
         ))
         expect(boot_eq_res.backend).to_equal("cranelift")
+        expect(boot_eq_res.spy).to_equal("off")
+
+        val boot_explicit_spy_args = [
+            "native-build", "--backend", "cranelift", "--runtime-bundle", "core-c-bootstrap",
+            "--spy=balanced", "--entry", "src/compiler/bootstrap_admission/p2_add.spl"
+        ]
+        val boot_explicit_spy_res = _must_ok_mode(build_mode_resolve_from_args_v1(
+            boot_explicit_spy_args, "", "", "linux", "dev"
+        ))
+        expect(boot_explicit_spy_res.backend).to_equal("cranelift")
+        expect(boot_explicit_spy_res.spy).to_equal("balanced")
+        match spy_mode_resolve_v1(boot_explicit_spy_res.spy, "aot", boot_explicit_spy_res.backend, TargetBuildProfileV1.Development, "native"):
+            case Ok(_): fail("Expected explicit --spy=balanced on cranelift to fail closed")
+            case Err(msg): expect(msg).to_contain("XRAY-E-UNSUPPORTED-TARGET")
+
+        val boot_explicit_xray_args = [
+            "native-build", "--backend", "cranelift", "--runtime-bundle", "core-c-bootstrap",
+            "--xray", "--entry", "src/compiler/bootstrap_admission/p2_add.spl"
+        ]
+        val boot_explicit_xray_res = _must_ok_mode(build_mode_resolve_from_args_v1(
+            boot_explicit_xray_args, "", "", "linux", "dev"
+        ))
+        expect(boot_explicit_xray_res.backend).to_equal("cranelift")
+        expect(boot_explicit_xray_res.spy).to_equal("full_functions")
+        match spy_mode_resolve_v1(boot_explicit_xray_res.spy, "aot", boot_explicit_xray_res.backend, TargetBuildProfileV1.Development, "native"):
+            case Ok(_): fail("Expected explicit --xray on cranelift to fail closed")
+            case Err(msg): expect(msg).to_contain("XRAY-E-UNSUPPORTED-TARGET")
 
         val prior_linker = env_get("SIMPLE_LINKER") ?? ""
         env_set("SIMPLE_LINKER", "")
@@ -363,8 +397,10 @@ describe "Unified native build mode resolver":
             case Err(msg): expect(msg).to_contain("BUILD-MODE-E-CAPABILITY")
         val cli_boot_res = _must_ok_mode(cli_native_build_resolve_mode_v1(boot_space_args, "", "true"))
         expect(cli_boot_res.backend).to_equal("cranelift")
+        expect(cli_boot_res.spy).to_equal("off")
         val cli_boot_eq_res = _must_ok_mode(cli_native_build_resolve_mode_v1(boot_eq_args, "", "true"))
         expect(cli_boot_eq_res.backend).to_equal("cranelift")
+        expect(cli_boot_eq_res.spy).to_equal("off")
         expect(focused_native_build_error(ord_args)).to_contain("BUILD-MODE-E-CAPABILITY")
         expect(focused_native_build_error(boot_space_args)).to_equal("")
         env_set("SIMPLE_LINKER", prior_linker)
