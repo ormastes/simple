@@ -142,17 +142,31 @@ fn windows_redirected_spawn_checked_with_memory(cmd: text, args: [text], stdout_
                 transport_digest: transport_digest))
             return Ok(WINDOWS_REDIRECTED_TOKEN_BASE + slot)
 
-fn windows_redirected_capture_digest(path: text) -> text:
+fn _windows_redirected_digest_retry(path: text, budget: i64) -> (text, i64):
     # The digest open is read-shared only, so a transient writer (AV scan,
     # indexer, a just-exited child's handle still draining) makes it fail under
-    # parallel load. Retry briefly; a permanent failure still yields "".
-    var attempt = 0
-    while attempt < 40:
+    # parallel load. Retry within `budget` extra attempts; a permanent failure
+    # yields "". Returns the digest and the budget left.
+    var left = budget
+    while true:
         val digest = windows_process_file_digest_v1(path)
-        if digest.len() == 64: return digest
+        if digest.len() == 64: return (digest, left)
+        if left <= 0: return ("", 0)
         thread_sleep(25)
-        attempt = attempt + 1
-    ""
+        left = left - 1
+    ("", 0)
+
+fn windows_redirected_capture_digest(path: text, budget: i64) -> text:
+    val (digest, _left) = _windows_redirected_digest_retry(path, budget)
+    digest
+
+# One budget covers stdout and stderr, and stderr is skipped once stdout has
+# failed, so this poll loop never blocks more than `budget` * 25 ms per child.
+fn _windows_redirected_capture_digests(stdout_path: text, stderr_path: text, budget: i64) -> (text, text):
+    val (stdout_digest, left) = _windows_redirected_digest_retry(stdout_path, budget)
+    if stdout_digest.len() != 64: return ("", "")
+    val (stderr_digest, _unused) = _windows_redirected_digest_retry(stderr_path, left)
+    (stdout_digest, stderr_digest)
 
 fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
     val slot = windows_redirected_token_slot(token, _windows_redirected_states.len())
@@ -206,11 +220,8 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                             # Hash the closed capture handles' files before the test
                             # collector deletes them. Retain exact owner identity,
                             # never the facade's opaque token as a PID.
-                            val stdout_digest = windows_redirected_capture_digest(state.stdout_path)
-                            val stderr_digest = windows_redirected_capture_digest(state.stderr_path)
-                            if stdout_digest.len() != 64 or stderr_digest.len() != 64:
-                                if state.failure_reason == "":
-                                    state.failure_reason = "capture file digest unavailable after retries"
+                            val (stdout_digest, stderr_digest) = _windows_redirected_capture_digests(
+                                state.stdout_path, state.stderr_path, 40)
                             if stdout_digest.len() == 64 and stderr_digest.len() == 64:
                                 state.completion = Some(ProcessCompletionV1(
                                     pid: collected.pid, process_generation: collected.process_generation,
@@ -219,6 +230,9 @@ fn windows_redirected_wait(token: i64, timeout_ms: i64) -> i64:
                                     timed_out: collected.timed_out, cancelled: collected.cancelled,
                                     stdout_digest: stdout_digest, stderr_digest: stderr_digest,
                                     transport_execution_digest: state.transport_digest))
+                            else:
+                                if state.failure_reason == "":
+                                    state.failure_reason = "capture file digest unavailable after retries"
                             if not _windows_redirected_cleanup(state.stdout_path):
                                 state.failed = true
                                 state.failure_reason = "private child scope cleanup failed; further admission blocked"
@@ -273,6 +287,8 @@ fn windows_redirected_kill(token: i64) -> bool:
 @else:
 # These functions are unreachable off Windows; no foreign Win32 closure leaks
 # into POSIX builds. The POSIX runner retains its argv-safe shell redirect.
+fn windows_redirected_capture_digest(path: text, budget: i64) -> text:
+    ""
 fn windows_redirected_token_slot(token: i64, count: i64) -> i64:
     -1
 fn windows_redirected_spawn_checked_with_memory(cmd: text, args: [text], stdout_path: text,
@@ -321,3 +337,15 @@ export windows_redirected_completion
 export windows_redirected_quarantine
 export windows_redirected_spawn_with_memory
 export windows_redirected_spawn_checked_with_memory
+
+# How the scheduler treats an owned child's completion receipt:
+# "ok" (valid, tree reaped), "contained" (child collected, only the receipt is
+# missing: fail that spec), "sticky" (ownership unresolved: block all admission).
+fn owned_completion_disposition(has_receipt: bool, tree_reaped: bool, still_running: bool) -> text:
+    if has_receipt:
+        if tree_reaped: return "ok"
+        return "sticky"
+    if still_running: return "sticky"
+    "contained"
+
+export windows_redirected_capture_digest, owned_completion_disposition

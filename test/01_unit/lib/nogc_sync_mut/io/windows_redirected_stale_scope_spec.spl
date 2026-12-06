@@ -6,7 +6,13 @@ use std.nogc_sync_mut.io.process_ops.{process_spawn_redirected, process_wait}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_delete}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
-use std.nogc_sync_mut.io.windows_redirected_process.{windows_redirected_completion, windows_redirected_failure_reason}
+use std.nogc_sync_mut.io.windows_redirected_process.{WINDOWS_REDIRECTED_TOKEN_BASE, windows_redirected_completion, windows_redirected_failure_reason, windows_redirected_capture_digest, owned_completion_disposition}
+use std.nogc_sync_mut.test_runner.test_runner_types.{TestFileResult}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.test_runner.test_runner_async.{AsyncTestRun, create_temp_files, cleanup_temp_files, _test_exit_is_crash_v1, _apply_owned_completion_disposition, _collect_scheduled_async_result_v1, _collect_dedicated_async_result_v1}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.common.task_runner.execution_schedule.{task_execution_schedule_v1, task_execution_dispatch_v1}
 
 val OUT = "build/probe/stale_scope_spec.out"
 val ERR = "build/probe/stale_scope_spec.err"
@@ -66,3 +72,125 @@ describe "windows redirected completion receipt":
         if host_is_windows_host():
             expect(windows_redirected_completion(1).is_err()).to_equal(true)
             expect(windows_redirected_failure_reason(1)).to_equal("unknown owned Windows token")
+
+describe "owned completion disposition":
+    it "accepts a receipt whose tree is reaped":
+        expect(owned_completion_disposition(true, true, false)).to_equal("ok")
+
+    it "blocks all admission when the tree is not reaped or the child still runs":
+        expect(owned_completion_disposition(true, false, false)).to_equal("sticky")
+        expect(owned_completion_disposition(false, false, true)).to_equal("sticky")
+
+    it "contains a missing receipt to its own spec once the child is collected":
+        expect(owned_completion_disposition(false, false, false)).to_equal("contained")
+
+    it "yields an empty capture digest for a missing file without retrying forever":
+        if host_is_windows_host():
+            expect(windows_redirected_capture_digest("build/probe/no_such_capture_file.out", 0)).to_equal("")
+
+fn _sample_result(error_text: text, timed_out: bool = false) -> TestFileResult:
+    TestFileResult(
+        path: "sample_spec.spl",
+        passed: 0,
+        failed: 1,
+        skipped: 0,
+        pending: 0,
+        duration_ms: 12,
+        setup_ms: 0,
+        error: error_text,
+        timed_out: timed_out,
+        cached: false
+    )
+
+describe "owned completion scheduler containment":
+    it "excludes OWNED-COMPLETION-MISSING and SHARED-SCHEDULER-FAILED from crash failover":
+        val missing = _sample_result("OWNED-COMPLETION-MISSING: receipt unavailable\nchild crashed")
+        val scheduler = _sample_result("SHARED-SCHEDULER-FAILED: owned Windows child tree is not reaped")
+        val cleanup = _sample_result("NATIVE-CACHE-CLEANUP-FAILED: quarantined")
+        val receipt = _sample_result("RECEIPT-PERSISTENCE-FAILED: retained")
+        val real_crash = _sample_result("child exited unexpectedly")
+        expect(_test_exit_is_crash_v1(-1, missing)).to_equal(false)
+        expect(_test_exit_is_crash_v1(139, missing)).to_equal(false)
+        expect(_test_exit_is_crash_v1(-1, scheduler)).to_equal(false)
+        expect(_test_exit_is_crash_v1(-1, cleanup)).to_equal(false)
+        expect(_test_exit_is_crash_v1(-1, receipt)).to_equal(false)
+        expect(_test_exit_is_crash_v1(139, real_crash)).to_equal(true)
+        expect(_test_exit_is_crash_v1(-1, real_crash)).to_equal(true)
+
+    it "applies contained vs sticky disposition and preserves original error":
+        val with_err = _sample_result("assertion failed in child")
+        val (contained, contained_sticky) = _apply_owned_completion_disposition(
+            "sample_spec.spl", with_err, false, false, false, "digest unavailable")
+        expect(contained_sticky).to_equal("")
+        expect(contained.error).to_start_with("OWNED-COMPLETION-MISSING: ")
+        expect(contained.error).to_contain("digest unavailable")
+        expect(contained.error).to_contain("\nassertion failed in child")
+
+        val no_err = _sample_result("")
+        val (contained_plain, plain_sticky) = _apply_owned_completion_disposition(
+            "sample_spec.spl", no_err, false, false, false, "digest unavailable")
+        expect(plain_sticky).to_equal("")
+        expect(contained_plain.error).to_equal("OWNED-COMPLETION-MISSING: owned Windows child completion evidence is unavailable: digest unavailable")
+
+        val (_sticky_res1, sticky_running) = _apply_owned_completion_disposition(
+            "sample_spec.spl", with_err, false, false, true, "child still active")
+        expect(sticky_running).to_contain("completion evidence is unavailable")
+        expect(sticky_running).to_contain("child still active")
+
+        val (_sticky_res2, sticky_unreaped) = _apply_owned_completion_disposition(
+            "sample_spec.spl", with_err, true, false, false, "")
+        expect(sticky_unreaped).to_equal("owned Windows child tree is not reaped")
+
+        val (ok_res, ok_sticky) = _apply_owned_completion_disposition(
+            "sample_spec.spl", with_err, true, true, false, "")
+        expect(ok_sticky).to_equal("")
+        expect(ok_res.error).to_equal("assertion failed in child")
+
+    it "contains missing receipts in both scheduled and dedicated collection without poisoning schedule":
+        val receipt_dir = "build/probe/owned_containment_receipts"
+        dir_remove_all(receipt_dir)
+        expect(dir_create_all(receipt_dir)).to_equal(true)
+        val options = parse_test_args(["--no-db"])
+        val token = WINDOWS_REDIRECTED_TOKEN_BASE + 99999
+
+        val (sched_out, sched_err) = create_temp_files("sched_contained_spec.spl")
+        file_write(sched_out, "")
+        file_write(sched_err, "child failure detail")
+        val sched_run = AsyncTestRun(
+            pid: token,
+            file_path: "sched_contained_spec.spl",
+            start_time: time_now_unix_micros(),
+            stdout_file: sched_out,
+            stderr_file: sched_err,
+            timeout_ms: 5000,
+            inventory_index: 0
+        )
+        var schedule = task_execution_schedule_v1(["PENDING", "PENDING"], ["", ""])
+        schedule = task_execution_dispatch_v1(schedule, 0, "test-workers", 2)
+        val scheduled = _collect_scheduled_async_result_v1(schedule, sched_run, 1, options, false, receipt_dir)
+        expect(scheduled.schedule.error).to_equal("")
+        expect(scheduled.result.failed).to_equal(1)
+        expect(scheduled.result.error).to_start_with("OWNED-COMPLETION-MISSING: ")
+        expect(scheduled.result.error).to_contain("\nProcess exited with code 1")
+
+        val (ded_out, ded_err) = create_temp_files("ded_contained_spec.spl")
+        file_write(ded_out, "")
+        file_write(ded_err, "dedicated failure detail")
+        val ded_run = AsyncTestRun(
+            pid: token,
+            file_path: "ded_contained_spec.spl",
+            start_time: time_now_unix_micros(),
+            stdout_file: ded_out,
+            stderr_file: ded_err,
+            timeout_ms: 5000,
+            inventory_index: 1,
+            dedicated_retry: true,
+            attempt: 2
+        )
+        val ded_result = _collect_dedicated_async_result_v1(ded_run, 1, options, false, receipt_dir)
+        cleanup_temp_files(sched_out, sched_err)
+        cleanup_temp_files(ded_out, ded_err)
+        dir_remove_all(receipt_dir)
+        expect(ded_result.failed).to_equal(1)
+        expect(ded_result.error).to_start_with("OWNED-COMPLETION-MISSING: ")
+        expect(ded_result.error).to_contain("\nProcess exited with code 1")
