@@ -3,6 +3,7 @@ use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px, SFNT_RASTER_MAX_SIZE_PX}
 use std.common.encoding.sfnt_af_latin.{
     AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
+    AF_STYLE_ARAB,
     af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
     af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
     af_style_prepare_glyph, af_style_hint_prepared
@@ -1504,7 +1505,7 @@ fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _Af
     var faces: [[i64]] = []
     var face_ready: [bool] = []
     var si: i64 = 0
-    while si < 7:
+    while si < 8:
         faces.push([])
         face_ready.push(false)
         si = si + 1
@@ -1523,7 +1524,7 @@ fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _Af
 # (`AF_STYLE_NONE` returns 0 blue zones for neutral stem hinting).
 # One cmap pass for the standard character(s) and blue characters.
 fn _af_face(font: OtFont, fmap: _AfFontStyleMap, units_per_em: i64, style: i64) -> [i64]:
-    if style >= 0 and style < 7 and fmap.face_ready[style]:
+    if style >= 0 and style < 8 and fmap.face_ready[style]:
         return fmap.faces[style]
     val std_chars = af_style_standard_chars(style)
     val blue_chars = af_style_blue_codepoints(style)
@@ -1555,7 +1556,7 @@ fn _af_face(font: OtFont, fmap: _AfFontStyleMap, units_per_em: i64, style: i64) 
         blue_pts.push(pts)
         gi = gi + 1
     val face = af_style_face_metrics(style, units_per_em, std_pts, blue_pts)
-    if style >= 0 and style < 7:
+    if style >= 0 and style < 8:
         fmap.faces[style] = face
         fmap.face_ready[style] = true
     face
@@ -1809,7 +1810,7 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     _af_append_range(codepoints, 0x1FBD, 0x1FFE)
     # Devanagari main + nonbase ranges.
     _af_append_range(codepoints, 0x0900, 0x097F)
-    # Arabic main + presentation ranges (`AF_STYLE_NONE`, keeps GSUB shapes unwarped by Latin zones).
+    # Arabic main + presentation ranges (`AF_STYLE_ARAB`).
     _af_append_range(codepoints, 0x0600, 0x06FF)
     _af_append_range(codepoints, 0x0750, 0x077F)
     _af_append_range(codepoints, 0x08A0, 0x08FF)
@@ -1826,6 +1827,7 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     var cyrl_n: i64 = 0
     var grek_n: i64 = 0
     var deva_n: i64 = 0
+    var arab_n: i64 = 0
     var i: i64 = 0
     while i < codepoints.len():
         val gid = glyph_ids[i]
@@ -1857,14 +1859,18 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
                 grek_n = grek_n + 1
             else if st == AF_STYLE_DEVA:
                 deva_n = deva_n + 1
+            else if st == AF_STYLE_ARAB:
+                arab_n = arab_n + 1
         i = i + 1
     if meta_arr.len() > 0:
         _af_propagate_gsub_meta(font, meta_arr, meta_arr.len())
         fmap.glyph_meta_arr = meta_arr
     var dom = AF_STYLE_LATN
     if latn_n == 0:
-        if deva_n > 0 and deva_n >= cyrl_n and deva_n >= grek_n:
+        if deva_n > 0 and deva_n >= cyrl_n and deva_n >= grek_n and deva_n >= arab_n:
             dom = AF_STYLE_DEVA
+        else if arab_n > 0 and arab_n >= cyrl_n and arab_n >= grek_n:
+            dom = AF_STYLE_ARAB
         else if cyrl_n > 0 and cyrl_n >= grek_n:
             dom = AF_STYLE_CYRL
         else if grek_n > 0:
@@ -4871,6 +4877,24 @@ fn _gray_aaa_replay(rec: [i64], shift: i64, aw: i64, h: i64, irl: i64, irr: i64,
             i = i + 1
     _aaa_flush(o)
     o
+
+# 4x4 supersampled grayscale raster of a slight-hinted `SfntLcdOutline`,
+# preserving `sfnt_render_glyph_into`'s rounded `bearing_x` (`slo_left * scale`)
+# when callers pass whole-px device pens (`device-glyph-xs`) without quarter phases.
+pub fn sfnt_hinted_gray_4x4_raster(outline: SfntLcdOutline) -> Option<SfntLcdGlyph>:
+    val scale = outline.slo_scale
+    val width = _ceil_glyf_dimension((outline.slo_right - outline.slo_left) * scale)
+    val height = outline.slo_height
+    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+        return None
+    val edges = _outline_edges(outline.slo_commands, scale, outline.slo_left * scale, outline.slo_raster_top)
+    val alpha_buf = _glyf_raster_alpha(edges, width, height)
+    Some(SfntLcdGlyph(
+        slg_width: width, slg_height: height,
+        slg_advance: outline.slo_advance,
+        slg_bearing_x: _round_glyf_metric(outline.slo_left * scale),
+        slg_bearing_y: outline.slo_bearing_y,
+        slg_gray: alpha_buf, slg_rgb: []))
 
 # reason: SFNT selector/size scalars and Skia's quarter-pixel index are the
 # font-table domain; consumed by text_layout/font_renderer.spl.

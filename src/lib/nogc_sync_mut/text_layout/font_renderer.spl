@@ -547,7 +547,7 @@ use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
 use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
-use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
+use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_glyph_outline_unhinted, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, sfnt_hinted_gray_4x4_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
 use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, selected_font_asset_candidates, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_local_path_for_identity, selected_font_language_ranks, selected_font_simple_tuple_accepted}
 use std.nogc_sync_mut.encoding.font_registry_io.{register_selected_font_fixture, selected_font_asset_candidate_for_path, selected_font_asset_identity_for_path, selected_font_asset_physical_path, validate_selected_font_asset_host}
@@ -2235,13 +2235,13 @@ class FontRenderer:
 
     # Gray cell of the selected-outline glyph above the LCD cutoff (no LCD
     # pixels); `fallback` when the outline cannot be rasterised.
-    fn _gray_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, font_size: i32, fallback: CachedGlyph, phase_q: i64, x_milli: i64) -> CachedGlyph:
+    fn _gray_glyph(selector_kind: i64, selector_value: i64, codepoint: i32, glyph_index: i32, font_size: i32, fallback: CachedGlyph, phase_q: i64, x_milli: i64, face_generation: i64 = 0) -> CachedGlyph:
         if val Some(outline) = self._lcd_outline(selector_kind, selector_value, font_size, x_milli, true):
             if val Some(g) = sfnt_gray_outline_raster(outline, phase_q):
                 val w = g.slg_width
                 val h = g.slg_height
                 if w > 0 and h > 0 and g.slg_gray.len() == w * h:
-                    return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: 0,
+                    return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: face_generation,
                         glyph_index: glyph_index, font_size: font_size,
                         width: w.to_i32(), height: h.to_i32(),
                         advance: fallback.advance, bearing_x: g.slg_bearing_x.to_i32(),
@@ -4980,6 +4980,20 @@ class FontRenderer:
             glyph_index.to_i64(), font_size.to_i64(), meta)
         meta[7] == 310031 and meta[5] == 0 and meta[0] == 0 and meta[1] == 0
 
+    me _selected_gray_hinted_glyph(glyph_index: i32, generation: i64, font_size: i32, fallback: CachedGlyph, phase_q: i64 = 0, codepoint: i32 = -1) -> CachedGlyph:
+        if val Some(outline) = sfnt_lcd_glyph_outline(self.selected_outline.bytes, SFNT_GLYPH_SELECTOR_INDEX, glyph_index.to_i64(), font_size.to_i64(), 0):
+            val raster = if phase_q == 0: sfnt_hinted_gray_4x4_raster(outline) else: sfnt_gray_outline_raster(outline, phase_q)
+            if val Some(g) = raster:
+                val w = g.slg_width
+                val h = g.slg_height
+                if w > 0 and h > 0 and g.slg_gray.len() == w * h:
+                    return CachedGlyph(codepoint: codepoint, face_id: 0, face_generation: generation,
+                        glyph_index: glyph_index, font_size: font_size,
+                        width: w.to_i32(), height: h.to_i32(),
+                        advance: fallback.advance, bearing_x: g.slg_bearing_x.to_i32(),
+                        bearing_y: g.slg_bearing_y.to_i32(), pixels: g.slg_gray)
+        fallback
+
     me _selected_glyph_index_cached(generation: i64, glyph_index: i32, font_size: i32) -> CachedGlyph:
         var cache = self.cache
         val cached = cache.lookup_index(0, generation, glyph_index, font_size)
@@ -5012,6 +5026,8 @@ class FontRenderer:
             bearing_y: meta[4].to_i32(), pixels: pixels)
         if self._lcd_applies(font_size) and glyph.width > 0 and glyph.height > 0:
             glyph = self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_index.to_i64(), -1, glyph_index, generation, font_size, glyph)
+        elif self._gray_applies(font_size) and glyph.width > 0 and glyph.height > 0:
+            glyph = self._selected_gray_hinted_glyph(glyph_index, generation, font_size, glyph)
         if glyph.width > 0 and glyph.height > 0 and glyph.pixels.len() == glyph.width.to_i64() * glyph.height.to_i64():
             cache.insert(glyph)
         self.cache = cache
@@ -5060,7 +5076,8 @@ class FontRenderer:
                 ascent = ascent_meta[17].to_i32()
         if ascent <= 0:
             return self._stage_batch(FontRenderBatch(program_version: FONT_ATLAS_COMPOSITE_PROGRAM_VERSION, transform_identity: FONT_RENDER_TRANSFORM_IDENTITY, font_identity: identity, face_generation: generation, valid: false, atlas_width: FONT_ATLAS_WIDTH, atlas_height: FONT_ATLAS_HEIGHT, atlas_pixels: self.atlas_live.pixels, quads: [], atlas_generation: self.atlas_generation, dirty_rects: []))
-        val lcd_phases = pen_q4.len() == payload.glyph_ids.len() and self._lcd_applies(font_size)
+        val gray_phases = self._gray_applies(font_size)
+        val lcd_phases = pen_q4.len() == payload.glyph_ids.len() and (self._lcd_applies(font_size) or gray_phases)
         var attempt = 0
         while attempt < 2:
             var quads: [FontRenderQuad] = []
@@ -5097,13 +5114,13 @@ class FontRenderer:
                     if whole - pen_x <= 1 and pen_x - whole <= 1:
                         pen_x = whole
                         val phase = q - whole * 4
-                        if phase != 0 and glyph.lcd_pixels.len() > 0:
+                        if phase != 0 and (glyph.lcd_pixels.len() > 0 or (gray_phases and glyph.width > 0)):
                             cell_cp = -2 - phase
-                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}" + self._lcd_hint_tag()
+                            val key = "sel|{identity}|{generation}|{glyph_id}|{font_size}|{phase}" + (if gray_phases: "|gh" else: self._lcd_hint_tag())
                             if val Some(hit) = _lcd_phase_glyphs.get(key):
                                 cell = hit
                             else:
-                                cell = self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_id.to_i64(), cell_cp, glyph_id, generation, font_size, glyph, phase)
+                                cell = if gray_phases: self._selected_gray_hinted_glyph(glyph_id, generation, font_size, glyph, phase, cell_cp) else: self._lcd_glyph(SFNT_GLYPH_SELECTOR_INDEX, glyph_id.to_i64(), cell_cp, glyph_id, generation, font_size, glyph, phase)
                                 _lcd_phase_glyphs[key] = cell
                             if cell.codepoint != cell_cp:
                                 cell = glyph
