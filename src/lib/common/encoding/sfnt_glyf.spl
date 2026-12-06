@@ -1,4 +1,4 @@
-use std.common.encoding.sfnt.{OtFont, OtTable, read_u16_be, read_i16_be, find_table, parse_offset_table}
+use std.common.encoding.sfnt.{OtFont, OtTable, read_u16_be, read_i16_be, read_u32_be, find_table, parse_offset_table}
 use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px, SFNT_RASTER_MAX_SIZE_PX}
 use std.common.encoding.sfnt_af_latin.{
@@ -1480,6 +1480,7 @@ class _AfFontStyleMap:
     scanned: bool
     default_style: i64
     glyph_meta: Dict<i64, i64>
+    glyph_meta_arr: [i64]
     glyph_prep: Dict<i64, [[i64]]>
     faces: [[i64]]
     face_ready: [bool]
@@ -1509,7 +1510,7 @@ fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _Af
         si = si + 1
     val created = _AfFontStyleMap(
         fid: fid, scanned: false, default_style: AF_STYLE_LATN,
-        glyph_meta: {}, glyph_prep: {}, faces: faces, face_ready: face_ready,
+        glyph_meta: {}, glyph_meta_arr: [], glyph_prep: {}, faces: faces, face_ready: face_ready,
         scaled: {}, last_scaled_key: -1, last_scaled: [])
     if _af_font_maps.len() >= 32:
         _af_font_maps = {}
@@ -1579,9 +1580,203 @@ fn _af_append_range(mut codepoints: [i64], start_cp: i64, end_cp: i64):
         codepoints.push(cp)
         cp = cp + 1
 
-# One lazy cmap pass per font when glyphs are selected by glyph ID (e.g.
+fn _af_gdef_glyph_class_def(font: OtFont) -> [i64]:
+    val gdef_opt = find_table(font, 1195656518)
+    val gdef = match gdef_opt:
+        Some(t): t
+        None: return []
+    if not _table_is_bounded(font, gdef, 12):
+        return []
+    val base = gdef.offset as i64
+    val end = base + (gdef.length as i64)
+    val cd_off = read_u16_be(font.blob, base + 4) as i64
+    if cd_off <= 0 or base + cd_off + 4 > end:
+        return []
+    val cd = base + cd_off
+    val fmt = read_u16_be(font.blob, cd) as i64
+    if fmt != 1 and fmt != 2:
+        return []
+    [cd, end, fmt]
+
+fn _af_gdef_is_mark(blob: [u8], gdef_cd: [i64], gid: i64) -> bool:
+    if gdef_cd.len() != 3:
+        return false
+    val cd = gdef_cd[0]
+    val end = gdef_cd[1]
+    val fmt = gdef_cd[2]
+    if fmt == 1:
+        if cd + 6 > end:
+            return false
+        val start = read_u16_be(blob, cd + 2) as i64
+        val cnt = read_u16_be(blob, cd + 4) as i64
+        if gid >= start and gid < start + cnt and cd + 6 + (gid - start + 1) * 2 <= end:
+            return (read_u16_be(blob, cd + 6 + (gid - start) * 2) as i64) == 3
+        return false
+    val rcnt = read_u16_be(blob, cd + 2) as i64
+    var i: i64 = 0
+    while i < rcnt and cd + 4 + (i + 1) * 6 <= end:
+        val sg = read_u16_be(blob, cd + 4 + i * 6) as i64
+        val eg = read_u16_be(blob, cd + 4 + i * 6 + 2) as i64
+        if gid >= sg and gid <= eg:
+            return (read_u16_be(blob, cd + 4 + i * 6 + 4) as i64) == 3
+        if gid < sg:
+            return false
+        i = i + 1
+    false
+
+fn _af_gsub_coverage_gids(blob: [u8], cov_off: i64, gend: i64, num_glyphs: i64) -> [i64]:
+    var out: [i64] = []
+    if cov_off <= 0 or cov_off + 4 > gend:
+        return out
+    val fmt = read_u16_be(blob, cov_off) as i64
+    if fmt == 1:
+        val cnt = read_u16_be(blob, cov_off + 2) as i64
+        var i: i64 = 0
+        while i < cnt and cov_off + 6 + i * 2 <= gend:
+            out.push(read_u16_be(blob, cov_off + 4 + i * 2) as i64)
+            i = i + 1
+    elif fmt == 2:
+        val rcnt = read_u16_be(blob, cov_off + 2) as i64
+        var i: i64 = 0
+        while i < rcnt and cov_off + 4 + (i + 1) * 6 <= gend:
+            val sg = read_u16_be(blob, cov_off + 4 + i * 6) as i64
+            var eg = read_u16_be(blob, cov_off + 4 + i * 6 + 2) as i64
+            if eg >= num_glyphs:
+                eg = num_glyphs - 1
+            var g = sg
+            while g <= eg:
+                out.push(g)
+                g = g + 1
+            i = i + 1
+    out
+
+fn _af_propagate_gsub_meta(font: OtFont, mut meta_arr: [i64], num_glyphs: i64):
+    val gsub_opt = find_table(font, 1196643650)
+    val gsub = match gsub_opt:
+        Some(t): t
+        None: return
+    if not _table_is_bounded(font, gsub, 10):
+        return
+    val blob = font.blob
+    val base = gsub.offset as i64
+    val gend = base + (gsub.length as i64)
+    val lu_rel = read_u16_be(blob, base + 8) as i64
+    if lu_rel <= 0 or base + lu_rel + 2 > gend:
+        return
+    val lu_list = base + lu_rel
+    val total_lu = read_u16_be(blob, lu_list) as i64
+    if lu_list + 2 + total_lu * 2 > gend:
+        return
+    val gdef_cd = _af_gdef_glyph_class_def(font)
+    var round_i: i64 = 0
+    while round_i < 4:
+        var changed = false
+        var li: i64 = 0
+        while li < total_lu:
+            val lu_off = lu_list + (read_u16_be(blob, lu_list + 2 + li * 2) as i64)
+            if lu_off + 6 <= gend:
+                val ltype = read_u16_be(blob, lu_off) as i64
+                val scnt = read_u16_be(blob, lu_off + 4) as i64
+                var s: i64 = 0
+                while s < scnt and lu_off + 8 + s * 2 <= gend:
+                    var st_off = lu_off + (read_u16_be(blob, lu_off + 6 + s * 2) as i64)
+                    var etype = ltype
+                    if etype == 7 and st_off + 8 <= gend:
+                        etype = read_u16_be(blob, st_off + 2) as i64
+                        st_off = st_off + (read_u32_be(blob, st_off + 4) as i64)
+                    if st_off + 6 <= gend and (etype == 1 or etype == 2 or etype == 3 or etype == 4 or etype == 8):
+                        val cov_rel = read_u16_be(blob, st_off + 2) as i64
+                        val cov_gids = _af_gsub_coverage_gids(blob, st_off + cov_rel, gend, num_glyphs)
+                        if etype == 1:
+                            val fmt = read_u16_be(blob, st_off) as i64
+                            if fmt == 1:
+                                val delta = read_i16_be(blob, st_off + 4) as i64
+                                for in_g in cov_gids:
+                                    if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
+                                        val og = (in_g + delta) & 65535
+                                        if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+                                            val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                            meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
+                                            changed = true
+                            elif fmt == 2:
+                                val gcnt = read_u16_be(blob, st_off + 4) as i64
+                                var gi: i64 = 0
+                                while gi < gcnt and gi < cov_gids.len() and st_off + 8 + gi * 2 <= gend:
+                                    val in_g = cov_gids[gi]
+                                    if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
+                                        val og = read_u16_be(blob, st_off + 6 + gi * 2) as i64
+                                        if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+                                            val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                            meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
+                                            changed = true
+                                    gi = gi + 1
+                        elif etype == 2 or etype == 3:
+                            val cnt = read_u16_be(blob, st_off + 4) as i64
+                            var k: i64 = 0
+                            while k < cnt and k < cov_gids.len() and st_off + 8 + k * 2 <= gend:
+                                val in_g = cov_gids[k]
+                                if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
+                                    val seq = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                                    if seq + 2 <= gend:
+                                        val gcnt = read_u16_be(blob, seq) as i64
+                                        var gi: i64 = 0
+                                        while gi < gcnt and seq + 4 + gi * 2 <= gend:
+                                            val og = read_u16_be(blob, seq + 2 + gi * 2) as i64
+                                            if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+                                                val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
+                                                changed = true
+                                            gi = gi + 1
+                                k = k + 1
+                        elif etype == 4:
+                            val lscnt = read_u16_be(blob, st_off + 4) as i64
+                            var k: i64 = 0
+                            while k < lscnt and k < cov_gids.len() and st_off + 8 + k * 2 <= gend:
+                                val in_g = cov_gids[k]
+                                if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
+                                    val lset = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                                    if lset + 2 <= gend:
+                                        val lcnt = read_u16_be(blob, lset) as i64
+                                        var j: i64 = 0
+                                        while j < lcnt and lset + 4 + j * 2 <= gend:
+                                            val lig = lset + (read_u16_be(blob, lset + 2 + j * 2) as i64)
+                                            if lig + 2 <= gend:
+                                                val og = read_u16_be(blob, lig) as i64
+                                                if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+                                                    val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                    meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
+                                                    changed = true
+                                            j = j + 1
+                                k = k + 1
+                        elif etype == 8:
+                            val bcnt = read_u16_be(blob, st_off + 4) as i64
+                            var pos = st_off + 6 + bcnt * 2
+                            if pos + 2 <= gend:
+                                val lcnt = read_u16_be(blob, pos) as i64
+                                pos = pos + 2 + lcnt * 2
+                                if pos + 2 <= gend:
+                                    val gcnt = read_u16_be(blob, pos) as i64
+                                    pos = pos + 2
+                                    var gi: i64 = 0
+                                    while gi < gcnt and gi < cov_gids.len() and pos + gi * 2 + 2 <= gend:
+                                        val in_g = cov_gids[gi]
+                                        if in_g >= 0 and in_g < num_glyphs and meta_arr[in_g] >= 0:
+                                            val og = read_u16_be(blob, pos + gi * 2) as i64
+                                            if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+                                                val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+                                                meta_arr[og] = ((meta_arr[in_g] >> 1) << 1) | nb
+                                                changed = true
+                                        gi = gi + 1
+                    s = s + 1
+            li = li + 1
+        if not changed:
+            break
+        round_i = round_i + 1
+
+# One lazy cmap + GSUB pass per font when glyphs are selected by glyph ID (e.g.
 # shaped runs): maps each cmap glyph to its style and non-base mark status,
-# and records the font's dominant script as fallback for GSUB ligature IDs.
+# propagates script styles across GSUB substitutions, and records the font's
+# dominant script as fallback for remaining unmapped IDs.
 fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     if fmap.scanned:
         return
@@ -1590,6 +1785,10 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     val latn_probes = [0x0041, 0x004F, 0x0065, 0x006E, 0x006F]
     for cp in latn_probes:
         codepoints.push(cp)
+    # Basic Latin letters and digits for GSUB ligature/small-cap propagation.
+    _af_append_range(codepoints, 0x0030, 0x0039)
+    _af_append_range(codepoints, 0x0041, 0x005A)
+    _af_append_range(codepoints, 0x0061, 0x007A)
     # Latin nonbase 94..879.
     var cp: i64 = 94
     while cp <= 879:
@@ -1610,8 +1809,19 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     _af_append_range(codepoints, 0x1FBD, 0x1FFE)
     # Devanagari main + nonbase ranges.
     _af_append_range(codepoints, 0x0900, 0x097F)
+    # Arabic main + presentation ranges (`AF_STYLE_NONE`, keeps GSUB shapes unwarped by Latin zones).
+    _af_append_range(codepoints, 0x0600, 0x06FF)
+    _af_append_range(codepoints, 0x0750, 0x077F)
+    _af_append_range(codepoints, 0x08A0, 0x08FF)
+    _af_append_range(codepoints, 0xFB50, 0xFDFF)
+    _af_append_range(codepoints, 0xFE70, 0xFEFF)
     var glyph_ids: [i64] = [0; codepoints.len()]
     sfnt_cmap_glyph_ids_into(font, codepoints, glyph_ids)
+    var num_glyphs: i64 = 0
+    if val Some(maxp_table) = find_table(font, 1835104368):
+        if _table_is_bounded(font, maxp_table, 6):
+            num_glyphs = read_u16_be(font.blob, maxp_table.offset as i64 + 4) as i64
+    var meta_arr: [i64] = if num_glyphs > 0 and num_glyphs <= 65536: [-1; num_glyphs] else: []
     var latn_n: i64 = 0
     var cyrl_n: i64 = 0
     var grek_n: i64 = 0
@@ -1622,15 +1832,23 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
         if gid > 0:
             val c = codepoints[i]
             val st = af_style_for_codepoint(c)
-            val prev_opt = fmap.glyph_meta.get(gid)
+            var prev: i64 = -1
+            if gid < meta_arr.len():
+                prev = meta_arr[gid]
+            else if val Some(hit) = fmap.glyph_meta.get(gid):
+                prev = hit
             var prev_st: i64 = -1
             var prev_nb: i64 = 0
-            if val Some(prev) = prev_opt:
+            if prev >= 0:
                 prev_st = prev >> 1
                 prev_nb = prev & 1
             val next_st = if st != AF_STYLE_NONE or prev_st < 0: st else: prev_st
             val next_nb = if prev_nb != 0 or af_style_is_nonbase(st, c): 1 else: 0
-            fmap.glyph_meta[gid] = (next_st << 1) | next_nb
+            val packed = (next_st << 1) | next_nb
+            if gid < meta_arr.len():
+                meta_arr[gid] = packed
+            else:
+                fmap.glyph_meta[gid] = packed
             if i < 5:
                 latn_n = latn_n + 1
             else if st == AF_STYLE_CYRL:
@@ -1640,6 +1858,9 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
             else if st == AF_STYLE_DEVA:
                 deva_n = deva_n + 1
         i = i + 1
+    if meta_arr.len() > 0:
+        _af_propagate_gsub_meta(font, meta_arr, meta_arr.len())
+        fmap.glyph_meta_arr = meta_arr
     var dom = AF_STYLE_LATN
     if latn_n == 0:
         if deva_n > 0 and deva_n >= cyrl_n and deva_n >= grek_n:
@@ -1653,6 +1874,10 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
 
 fn _af_glyph_meta(font: OtFont, fmap: _AfFontStyleMap, glyph_id: i64) -> i64:
     _af_ensure_glyph_style_map(font, fmap)
+    if glyph_id >= 0 and glyph_id < fmap.glyph_meta_arr.len():
+        val m = fmap.glyph_meta_arr[glyph_id]
+        if m >= 0:
+            return m
     if val Some(meta) = fmap.glyph_meta.get(glyph_id):
         return meta
     fmap.default_style << 1
