@@ -296,3 +296,16 @@ Open pure-Simple work carried forward:
    (`metal_readback_proof_spec` 8 macOS lane, packed-bytes probe 5) and the
    4 seed-paired half-migrations (Rust lane). Next: the ~40 smaller
    multi-decl classes, then fresh scoped inventories for the wider backlog.
+   Batch 14 (2026-12-07, #15014) took the tractable slice of those classes
+   (11 symbols: malloc/realloc/memcpy notes at 2 sites each,
+   rt_value_as_int, signed_integer_is_valid ×3, the last untagged serial
+   close/flush/set_timeout tags + 3 wraps, the io_wordfreq perf-spec
+   mmap/tcp tags + 5 wraps); `migration` 3771 -> 3760 expected; 3 stale
+   rows pruned (11226 -> 11223); perf spec 6/6 identical edited-vs-base.
+   Honest skips recorded: `rt_simple_core_transient_note` (semantics
+   unverified), `rt_array_bytes_basis_ptr` (probe-file decl), 5
+   seed-side-cm1 (Rust lane). What remains in the scoped set is now ONLY:
+   the exclusions (30 seed-std single-decl + probe + metal proof 8 +
+   basis_ptr), the Rust-lane seed-side phrases, `transient_note`
+   (needs owner semantics), and the ~15 heavily-untagged multi-decl rows
+   (4d3u/3d1u classes) for a future tag+wrap batch.
