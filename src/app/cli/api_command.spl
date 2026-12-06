@@ -1,0 +1,383 @@
+# Extreme Public API CLI Subcommands (`simple api <subcommand> ...`)
+# Subcommands:
+#   list           [--format sdn|json] <file.spl|dir>...
+#   check          [--profile <name>] [--format sdn|json] <file.spl|dir>...
+#   violations     [--format sdn|json] <file.spl|dir>...
+#   explain        [--format sdn|json] <code>
+#   migration-plan [--format sdn|json] <file.spl|dir>...
+#
+# Exit codes:
+#   0  clean / informational output / permissive warn disposition
+#   1  violations detected under check (Deny disposition) or violations command
+#   2  usage error, unknown subcommand/explain code, or missing path
+
+use std.io_runtime.{file_read, is_dir, dir_walk}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use compiler.core.parser.{parse_module_silent}
+use compiler.core.ast.{
+    module_get_decls, decl_get_tag, decl_get_name,
+    decl_get_visibility_text, decl_get_imports
+}
+use compiler.semantics.lint.semantic_api.exported_graph.{
+    SemanticApiFinding, check_semantic_api_decls,
+    semantic_api_findings_non_boundary, semantic_api_findings_boundary
+}
+use compiler.common.api_publication_decision_v1.{
+    api_publication_disposition_v1, ApiPublicationDispositionV1
+}
+
+val API_USAGE = "Usage: simple api <list|check|violations|explain|migration-plan> [--profile <name>] [--format sdn|json] <args...>"
+
+struct ApiFileFinding:
+    file_path: text
+    finding: SemanticApiFinding
+
+struct ApiPublicItem:
+    file_path: text
+    kind: text
+    name: text
+    visibility: text
+
+struct ApiCommandEval:
+    exit_code: i64
+    output: text
+
+fn _tag_fn() -> i64: 1
+fn _tag_extern_fn() -> i64: 2
+fn _tag_struct() -> i64: 3
+fn _tag_export() -> i64: 7
+fn _tag_enum() -> i64: 8
+fn _tag_type_alias() -> i64: 17
+
+fn _escape_json(s: text) -> text:
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+fn _disposition_name(d: ApiPublicationDispositionV1) -> text:
+    match d:
+        case ApiPublicationDispositionV1.Advisory: "advisory"
+        case ApiPublicationDispositionV1.Warn: "warn"
+        case ApiPublicationDispositionV1.Deny: "deny"
+
+fn _collect_spl_paths(targets: [text]) -> Result<[text], text>:
+    var out: [text] = []
+    for target in targets:
+        if is_dir(target):
+            var found: [text] = []
+            for p in dir_walk(target):
+                if p.ends_with(".spl"):
+                    found.push(p.replace("\\", "/"))
+            for p in found.sort():
+                out.push(p)
+        elif file_exists(target):
+            out.push(target.replace("\\", "/"))
+        else:
+            return Err("api: path not found: {target}")
+    Ok(out)
+
+fn _decl_kind_name(tag: i64) -> text:
+    if tag == _tag_fn(): return "fn"
+    if tag == _tag_extern_fn(): return "extern_fn"
+    if tag == _tag_struct(): return "struct"
+    if tag == _tag_enum(): return "enum"
+    if tag == _tag_type_alias(): return "type"
+    ""
+
+fn _scan_public_items(path: text) -> [ApiPublicItem]:
+    val source = file_read(path)
+    parse_module_silent(source, path)
+    val decls = module_get_decls()
+    var export_all = false
+    var exported: Dict<text, bool> = {}
+    for idx in decls:
+        if decl_get_tag(idx) == _tag_export():
+            for raw in decl_get_imports(idx):
+                val name = raw.trim()
+                if name == "*":
+                    export_all = true
+                elif name != "":
+                    exported[name] = true
+    var items: [ApiPublicItem] = []
+    for idx in decls:
+        val kind = _decl_kind_name(decl_get_tag(idx))
+        if kind == "":
+            continue
+        val name = decl_get_name(idx)
+        val vis = decl_get_visibility_text(idx).trim()
+        val is_pub = vis.starts_with("pub")
+        val is_exp = export_all or exported.has(name)
+        if is_pub or is_exp:
+            val vis_label = if vis != "": vis else: "export"
+            items.push(ApiPublicItem(
+                file_path: path,
+                kind: kind,
+                name: name,
+                visibility: vis_label
+            ))
+    items
+
+fn _scan_findings(path: text) -> [ApiFileFinding]:
+    val source = file_read(path)
+    parse_module_silent(source, path)
+    val decls = module_get_decls()
+    val raw = check_semantic_api_decls(decls)
+    var out: [ApiFileFinding] = []
+    for f in raw:
+        out.push(ApiFileFinding(file_path: path, finding: f))
+    out
+
+fn _parse_options_and_targets(args: [text]) -> Result<(text, text, [text]), text>:
+    var format = "sdn"
+    var profile = "robust"
+    var targets: [text] = []
+    var i = 1
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--format":
+            if i + 1 >= args.len():
+                return Err(API_USAGE)
+            format = args[i + 1]
+            if format != "sdn" and format != "json":
+                return Err("api: unsupported --format '{format}' (expected sdn or json)")
+            i = i + 1
+        elif arg.starts_with("--format="):
+            format = arg.replace("--format=", "")
+            if format != "sdn" and format != "json":
+                return Err("api: unsupported --format '{format}' (expected sdn or json)")
+        elif arg == "--profile":
+            if i + 1 >= args.len():
+                return Err(API_USAGE)
+            profile = args[i + 1]
+            i = i + 1
+        elif arg.starts_with("--profile="):
+            profile = arg.replace("--profile=", "")
+        else:
+            targets.push(arg)
+        i = i + 1
+    Ok((format, profile, targets))
+
+fn _run_list(format: text, paths: [text]) -> ApiCommandEval:
+    var items: [ApiPublicItem] = []
+    for p in paths:
+        for item in _scan_public_items(p):
+            items.push(item)
+    var lines: [text] = []
+    if format == "json":
+        lines.push("{{\"subcommand\":\"list\",\"file_count\":{paths.len()},\"item_count\":{items.len()},\"items\":[")
+        var idx = 0
+        while idx < items.len():
+            val it = items[idx]
+            val comma = if idx + 1 < items.len(): "," else: ""
+            lines.push("  {{\"file\":\"{_escape_json(it.file_path)}\",\"kind\":\"{_escape_json(it.kind)}\",\"name\":\"{_escape_json(it.name)}\",\"visibility\":\"{_escape_json(it.visibility)}\"}}{comma}")
+            idx = idx + 1
+        lines.push("]}}")
+    else:
+        lines.push("api_list {")
+        lines.push("  file_count {paths.len()}")
+        lines.push("  item_count {items.len()}")
+        lines.push("  items [")
+        for it in items:
+            lines.push("    { file: \"{it.file_path}\", kind: {it.kind}, name: \"{it.name}\", visibility: \"{it.visibility}\" }")
+        lines.push("  ]")
+        lines.push("}")
+    ApiCommandEval(exit_code: 0, output: lines.join("\n"))
+
+fn _run_check(format: text, profile: text, paths: [text]) -> ApiCommandEval:
+    var non_boundary: [ApiFileFinding] = []
+    var boundary: [ApiFileFinding] = []
+    for p in paths:
+        val file_findings = _scan_findings(p)
+        for ff in file_findings:
+            if ff.finding.boundary:
+                boundary.push(ff)
+            else:
+                non_boundary.push(ff)
+    val disp = api_publication_disposition_v1(profile)
+    val disp_str = _disposition_name(disp)
+    val failed = non_boundary.len() > 0 and disp_str == "deny"
+    val status = if failed: "fail" elif non_boundary.len() > 0: "warn" else: "pass"
+    val exit_code = if failed: 1 else: 0
+    var lines: [text] = []
+    if format == "json":
+        lines.push("{{\"subcommand\":\"check\",\"profile\":\"{_escape_json(profile)}\",\"disposition\":\"{disp_str}\",\"status\":\"{status}\",\"checked_files\":{paths.len()},\"violation_count\":{non_boundary.len()},\"boundary_count\":{boundary.len()},\"findings\":[")
+        var idx = 0
+        while idx < non_boundary.len():
+            val ff = non_boundary[idx]
+            val f = ff.finding
+            val comma = if idx + 1 < non_boundary.len(): "," else: ""
+            lines.push("  {{\"code\":\"{f.code}\",\"file\":\"{_escape_json(ff.file_path)}\",\"line\":{f.line},\"item\":\"{_escape_json(f.item_name)}\",\"member\":\"{_escape_json(f.member)}\",\"leaf\":\"{_escape_json(f.leaf)}\",\"type\":\"{_escape_json(f.type_text)}\"}}{comma}")
+            idx = idx + 1
+        lines.push("]}}")
+    else:
+        lines.push("api_check {")
+        lines.push("  profile \"{profile}\"")
+        lines.push("  disposition {disp_str}")
+        lines.push("  status {status}")
+        lines.push("  checked_files {paths.len()}")
+        lines.push("  violation_count {non_boundary.len()}")
+        lines.push("  boundary_count {boundary.len()}")
+        lines.push("  findings [")
+        for ff in non_boundary:
+            val f = ff.finding
+            lines.push("    { code: {f.code}, file: \"{ff.file_path}\", line: {f.line}, item: \"{f.item_name}\", member: \"{f.member}\", leaf: \"{f.leaf}\", type: \"{f.type_text}\" }")
+        lines.push("  ]")
+        lines.push("}")
+    ApiCommandEval(exit_code: exit_code, output: lines.join("\n"))
+
+fn _run_violations(format: text, paths: [text]) -> ApiCommandEval:
+    var all_findings: [ApiFileFinding] = []
+    var non_boundary_count = 0
+    for p in paths:
+        for ff in _scan_findings(p):
+            if not ff.finding.boundary:
+                non_boundary_count = non_boundary_count + 1
+            all_findings.push(ff)
+    val exit_code = if non_boundary_count > 0: 1 else: 0
+    var lines: [text] = []
+    if format == "json":
+        lines.push("{{\"subcommand\":\"violations\",\"file_count\":{paths.len()},\"total_count\":{all_findings.len()},\"non_boundary_count\":{non_boundary_count},\"violations\":[")
+        var idx = 0
+        while idx < all_findings.len():
+            val ff = all_findings[idx]
+            val f = ff.finding
+            val b = if f.boundary: "true" else: "false"
+            val comma = if idx + 1 < all_findings.len(): "," else: ""
+            lines.push("  {{\"code\":\"{f.code}\",\"file\":\"{_escape_json(ff.file_path)}\",\"line\":{f.line},\"item\":\"{_escape_json(f.item_name)}\",\"member\":\"{_escape_json(f.member)}\",\"leaf\":\"{_escape_json(f.leaf)}\",\"type\":\"{_escape_json(f.type_text)}\",\"boundary\":{b}}}{comma}")
+            idx = idx + 1
+        lines.push("]}}")
+    else:
+        lines.push("api_violations {")
+        lines.push("  file_count {paths.len()}")
+        lines.push("  total_count {all_findings.len()}")
+        lines.push("  non_boundary_count {non_boundary_count}")
+        lines.push("  violations [")
+        for ff in all_findings:
+            val f = ff.finding
+            lines.push("    { code: {f.code}, file: \"{ff.file_path}\", line: {f.line}, item: \"{f.item_name}\", member: \"{f.member}\", leaf: \"{f.leaf}\", boundary: {f.boundary}, type: \"{f.type_text}\" }")
+        lines.push("  ]")
+        lines.push("}")
+    ApiCommandEval(exit_code: exit_code, output: lines.join("\n"))
+
+fn _explain_details(code: text) -> (text, text, text)?:
+    match code:
+        case "MC-API-001":
+            Some(("Function or method public signature exposes a bare primitive leaf",
+                "Public fn/me parameter or return reaches a machine primitive through bare use, Option, Array, Tuple, Result, or type alias.",
+                "Replace with a single-field domain struct/newtype or explicit enum, or annotate an intentional boundary with @allow(primitive_api)."))
+        case "MC-API-002":
+            Some(("Exported struct/class field, enum payload, or public type alias exposes a bare primitive leaf",
+                "Effectively exported record fields, enum variant payloads, and aliases form part of the public contract checked recursively.",
+                "Make internal fields private or wrap public primitive fields in a semantic domain type."))
+        case "MC-API-003":
+            Some(("Extern FFI declaration exposes a machine primitive type",
+                "Extern/FFI functions legitimately cross ABI boundaries and are reported separately for audit under critical profiles.",
+                "Keep FFI signatures wrapped behind pure-Simple facades; document accepted FFI signatures cleanly."))
+        case "extreme_public_api":
+            Some(("Public API assurance gate over exported roots",
+                "Evaluates normalized strictness profile: moderate=advisory, strict=warn, robust/critical/verified=deny.",
+                "Run `simple api check --profile robust <paths>` and migrate reported MC-API-001/002 items before release."))
+        case _:
+            None
+
+fn _run_explain(format: text, targets: [text]) -> ApiCommandEval:
+    if targets.len() != 1:
+        return ApiCommandEval(exit_code: 2, output: "Usage: simple api explain [--format sdn|json] <MC-API-001|MC-API-002|MC-API-003|extreme_public_api>")
+    val code = targets[0]
+    val info_opt = _explain_details(code)
+    if not info_opt.?:
+        return ApiCommandEval(exit_code: 2, output: "api: unknown rule code '{code}'")
+    val info = info_opt.unwrap()
+    if format == "json":
+        val out = "{{\"subcommand\":\"explain\",\"code\":\"{_escape_json(code)}\",\"title\":\"{_escape_json(info.0)}\",\"summary\":\"{_escape_json(info.1)}\",\"remediation\":\"{_escape_json(info.2)}\"}}"
+        return ApiCommandEval(exit_code: 0, output: out)
+    val sdn = "api_explain {\n  code \"{code}\"\n  title \"{info.0}\"\n  summary \"{info.1}\"\n  remediation \"{info.2}\"\n}"
+    ApiCommandEval(exit_code: 0, output: sdn)
+
+fn _migration_suggestion(leaf: text, is_boundary: bool) -> text:
+    if is_boundary:
+        return "Keep extern FFI isolated behind a typed facade and document ABI contract"
+    if leaf == "bool":
+        return "Replace bare bool with a dedicated two-variant enum"
+    if leaf == "f32" or leaf == "f64":
+        return "Wrap floating scalar in a physical/domain unit struct"
+    if leaf == "str" or leaf == "text":
+        return "Wrap string identifier in a validated domain newtype if constrained"
+    "Wrap primitive '{leaf}' in a domain-specific struct or typed unit wrapper"
+
+fn _run_migration_plan(format: text, paths: [text]) -> ApiCommandEval:
+    var all_findings: [ApiFileFinding] = []
+    for p in paths:
+        for ff in _scan_findings(p):
+            all_findings.push(ff)
+    var lines: [text] = []
+    if format == "json":
+        lines.push("{{\"subcommand\":\"migration-plan\",\"file_count\":{paths.len()},\"step_count\":{all_findings.len()},\"steps\":[")
+        var idx = 0
+        while idx < all_findings.len():
+            val ff = all_findings[idx]
+            val f = ff.finding
+            val suggestion = _migration_suggestion(f.leaf, f.boundary)
+            val comma = if idx + 1 < all_findings.len(): "," else: ""
+            lines.push("  {{\"priority\":{idx + 1},\"code\":\"{f.code}\",\"file\":\"{_escape_json(ff.file_path)}\",\"line\":{f.line},\"item\":\"{_escape_json(f.item_name)}\",\"member\":\"{_escape_json(f.member)}\",\"leaf\":\"{_escape_json(f.leaf)}\",\"suggestion\":\"{_escape_json(suggestion)}\"}}{comma}")
+            idx = idx + 1
+        lines.push("]}}")
+    else:
+        lines.push("api_migration_plan {")
+        lines.push("  file_count {paths.len()}")
+        lines.push("  step_count {all_findings.len()}")
+        lines.push("  steps [")
+        var idx = 0
+        while idx < all_findings.len():
+            val ff = all_findings[idx]
+            val f = ff.finding
+            val suggestion = _migration_suggestion(f.leaf, f.boundary)
+            lines.push("    { priority: {idx + 1}, code: {f.code}, file: \"{ff.file_path}\", line: {f.line}, item: \"{f.item_name}\", member: \"{f.member}\", leaf: \"{f.leaf}\", suggestion: \"{suggestion}\" }")
+            idx = idx + 1
+        lines.push("  ]")
+        lines.push("}")
+    ApiCommandEval(exit_code: 0, output: lines.join("\n"))
+
+fn _evaluate(args: [text]) -> ApiCommandEval:
+    if args.len() == 0:
+        return ApiCommandEval(exit_code: 2, output: API_USAGE)
+    val sub = args[0]
+    if sub != "list" and sub != "check" and sub != "violations" and sub != "explain" and sub != "migration-plan":
+        return ApiCommandEval(exit_code: 2, output: "api: unknown subcommand '{sub}'\n{API_USAGE}")
+    val parsed = _parse_options_and_targets(args)
+    match parsed:
+        case Err(msg):
+            return ApiCommandEval(exit_code: 2, output: msg)
+        case Ok(opt):
+            val format = opt.0
+            val profile = opt.1
+            val targets = opt.2
+            if sub == "explain":
+                return _run_explain(format, targets)
+            if targets.len() == 0:
+                return ApiCommandEval(exit_code: 2, output: API_USAGE)
+            val paths_res = _collect_spl_paths(targets)
+            match paths_res:
+                case Err(msg):
+                    return ApiCommandEval(exit_code: 2, output: msg)
+                case Ok(paths):
+                    if sub == "list":
+                        return _run_list(format, paths)
+                    if sub == "check":
+                        return _run_check(format, profile, paths)
+                    if sub == "violations":
+                        return _run_violations(format, paths)
+                    return _run_migration_plan(format, paths)
+
+pub fn api_evaluate_to_text(args: [text]) -> text:
+    _evaluate(args).output
+
+# @allow(primitive_api): pure CLI evaluation helper returning POSIX exit code
+pub fn api_evaluate_exit_code(args: [text]) -> i64:
+    _evaluate(args).exit_code
+
+# @allow(primitive_api): CLI process exit code matches full_tools_dispatch_v1 contract
+pub fn run_api(args: [text]) -> i64:
+    val res = _evaluate(args)
+    print res.output
+    res.exit_code
+
+export run_api, api_evaluate_to_text, api_evaluate_exit_code

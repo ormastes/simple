@@ -1,0 +1,71 @@
+# @req REQ-EAPI-CLI-SUBCOMMANDS
+use std.spec.*
+use app.cli.api_command.{api_evaluate_to_text, api_evaluate_exit_code}
+
+val CLEAN_FIXTURE = "test/fixtures/app/cli/api_command_clean_fixture.spl"
+val DIRTY_FIXTURE = "test/fixtures/app/cli/api_command_dirty_fixture.spl"
+
+describe "CLI simple api subcommands":
+    context "list":
+        it "lists public declarations in SDN by default and JSON when requested":
+            val sdn_out = api_evaluate_to_text(["list", CLEAN_FIXTURE])
+            expect(sdn_out).to_contain("api_list {")
+            expect(sdn_out).to_contain("ItemCount")
+            expect(sdn_out).to_contain("ToggleMode")
+            expect(sdn_out).to_contain("adjust_count")
+            expect(api_evaluate_exit_code(["list", CLEAN_FIXTURE])).to_equal(0)
+
+            val json_out = api_evaluate_to_text(["list", "--format", "json", CLEAN_FIXTURE])
+            expect(json_out).to_contain("\"subcommand\":\"list\"")
+            expect(json_out).to_contain("\"adjust_count\"")
+
+    context "check":
+        it "passes cleanly on domain-typed public APIs and fails under robust on bare primitive leaks":
+            val clean_code = api_evaluate_exit_code(["check", CLEAN_FIXTURE])
+            val clean_out = api_evaluate_to_text(["check", CLEAN_FIXTURE])
+            expect(clean_code).to_equal(0)
+            expect(clean_out).to_contain("status pass")
+
+            val dirty_robust_code = api_evaluate_exit_code(["check", "--profile", "robust", DIRTY_FIXTURE])
+            val dirty_robust_out = api_evaluate_to_text(["check", "--profile", "robust", DIRTY_FIXTURE])
+            expect(dirty_robust_code).to_equal(1)
+            expect(dirty_robust_out).to_contain("status fail")
+            expect(dirty_robust_out).to_contain("MC-API-001")
+            expect(dirty_robust_out).to_contain("public_raw_score")
+
+            val dirty_mod_code = api_evaluate_exit_code(["check", "--profile", "moderate", DIRTY_FIXTURE])
+            val dirty_mod_out = api_evaluate_to_text(["check", "--profile", "moderate", DIRTY_FIXTURE])
+            expect(dirty_mod_code).to_equal(0)
+            expect(dirty_mod_out).to_contain("disposition advisory")
+
+    context "violations":
+        it "emits violations in SDN and JSON and skips non-exported private fns":
+            val out = api_evaluate_to_text(["violations", DIRTY_FIXTURE])
+            expect(out).to_contain("api_violations {")
+            expect(out).to_contain("public_raw_score")
+            expect(out.contains("helper_not_exported")).to_equal(false)
+            expect(api_evaluate_exit_code(["violations", DIRTY_FIXTURE])).to_equal(1)
+
+            val json_out = api_evaluate_to_text(["violations", "--format=json", CLEAN_FIXTURE])
+            expect(json_out).to_contain("\"non_boundary_count\":0")
+            expect(api_evaluate_exit_code(["violations", CLEAN_FIXTURE])).to_equal(0)
+
+    context "explain":
+        it "explains known rule codes and rejects unknown codes with exit 2":
+            val out = api_evaluate_to_text(["explain", "MC-API-001"])
+            expect(out).to_contain("api_explain {")
+            expect(out).to_contain("MC-API-001")
+            expect(api_evaluate_exit_code(["explain", "MC-API-001"])).to_equal(0)
+            expect(api_evaluate_exit_code(["explain", "extreme_public_api"])).to_equal(0)
+            expect(api_evaluate_exit_code(["explain", "MC-API-999"])).to_equal(2)
+
+    context "migration-plan and usage errors":
+        it "generates SDN migration steps and returns exit 2 on invalid args or missing paths":
+            val plan_out = api_evaluate_to_text(["migration-plan", DIRTY_FIXTURE])
+            expect(plan_out).to_contain("api_migration_plan {")
+            expect(plan_out).to_contain("public_raw_score")
+            expect(api_evaluate_exit_code(["migration-plan", DIRTY_FIXTURE])).to_equal(0)
+
+            expect(api_evaluate_exit_code([])).to_equal(2)
+            expect(api_evaluate_exit_code(["bogus", CLEAN_FIXTURE])).to_equal(2)
+            expect(api_evaluate_exit_code(["check", "test/fixtures/app/cli/nonexistent_file_xyz.spl"])).to_equal(2)
