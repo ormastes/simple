@@ -391,7 +391,7 @@ def chain(path, selected, payload, runtime):
     pb = product(d['self_product_path'], producer=pa['artifact_path'], source=original, runtime=runtime)
     eq(pb, 'artifact_path', selected)
     for p in (pa, pb):
-        eq(p, 'entry', 'src/app/cli/bootstrap_main.spl')
+        eq(p, 'entry', 'src/app/cli/main.spl')
         eq(p, 'source_head', sm['source_head']); eq(p, 'source_tree', sm['source_tree'])
         eq(p, 'runtime_snapshot_sha256', d['runtime_snapshot_sha256'])
         eq(p, 'c_runtime_manifest_path', d['c_runtime_manifest_path'])

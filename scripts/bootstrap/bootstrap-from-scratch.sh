@@ -3227,8 +3227,7 @@ bootstrap_stage_sanity() (
   # emitted the expected diagnostic. Temporarily disabling errexit preserves
   # the actual timeout/child status without weakening any subsequent check.
   set +e
-  unsupported=$(run_timeout 10 "${candidate}" run \
-    src/compiler/bootstrap_admission/p2_add.spl 2>&1)
+  unsupported=$(run_timeout 10 "${candidate}" bootstrap-retired-entry-probe 2>&1)
   unsupported_status=$?
   set -e
   frontend_status=0
@@ -3277,16 +3276,17 @@ bootstrap_stage_sanity() (
     frontend_status=${frontend_bootstrap_status}
   fi
   candidate_sha_after=$(bootstrap_stage3_hash_file "${candidate}") || return 1
-  # The `run` sub-check is a NEGATIVE CONTROL, not a capability probe: the
-  # Stage-2 candidate is built from src/app/cli/bootstrap_main.spl, which
-  # deliberately implements only native-build/compile/--version/--help. Asserting
-  # that `run` is rejected with rc 1 and the exact diagnostic proves the
-  # candidate reached its own argv dispatch -- i.e. it is the bootstrap entry we
-  # asked for and not some other binary. Do not "fix" it into a `run` that works.
+  # The unknown-command sub-check is a NEGATIVE CONTROL, not a capability
+  # probe: the Stage-2 candidate is built from src/app/cli/main.spl (the
+  # retired bootstrap entry's routes now live there), whose dispatch fail-closes
+  # any token that is neither a known subcommand nor an existing file with rc 2
+  # and the exact `file not found:` diagnostic. Asserting that proves the
+  # candidate reached its own argv dispatch -- i.e. it is the CLI we asked for
+  # and not some other binary. Do not "fix" it into accepting the probe token.
   unsupported_match_status=1
-  if [ "${unsupported_status}" -eq 1 ]; then
+  if [ "${unsupported_status}" -eq 2 ]; then
     case "${unsupported}" in
-      *"unknown command 'run'"*) unsupported_match_status=0 ;;
+      *"file not found: bootstrap-retired-entry-probe"*) unsupported_match_status=0 ;;
     esac
   fi
   sha_stable_status=1
@@ -5124,11 +5124,11 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   bootstrap_step_mark source-inputs-before
   bootstrap_build_host_vector_provider || exit 1
 
-  # Stage 2: the admitted parent compiles bootstrap_main.spl.
+  # Stage 2: the admitted parent compiles main.spl.
   # Stage 2 uses the configured backend; LLVM is the default and Cranelift is
   # an explicit supported alternative.
   mkdir -p "${output_dir}/stage2/${PLATFORM}"
-  echo "Stage 2: admitted parent → bootstrap_main.spl"
+  echo "Stage 2: admitted parent → main.spl"
   # Preserve the verified phase-1 (seed) compiler as an immutable lineage snapshot.
   if [ -z "${bootstrap_stage2_parent_override}" ] &&
      [ -x "${repo_root}/scripts/bootstrap/preserve-phase-binary.shs" ]; then
@@ -5304,7 +5304,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       ${stage2_timeout_args} \
       --cache-dir "${stage2_cache_absolute}" \
       $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
-      --mode "${bootstrap_mode}" --entry src/app/cli/bootstrap_main.spl \
+      --mode "${bootstrap_mode}" --entry src/app/cli/main.spl \
       --runtime-path "${stage_runtime_absolute}" \
       -o "${stage2_bin}"
   )
@@ -5443,7 +5443,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       --cache-dir "${stage3_cache_absolute}" --mode "${bootstrap_mode}" \
       $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
       --runtime-path "${stage_runtime_absolute}" \
-      --entry src/app/cli/bootstrap_main.spl -o "${stage3_bin}"
+      --entry src/app/cli/main.spl -o "${stage3_bin}"
   )
   rm -f "${stage2_bin}" "${stage3_bin}"
   bootstrap_stage3_directory_snapshot \
@@ -5582,7 +5582,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --cache-dir "${stage2_cache_absolute}" \
     $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
     --mode "${bootstrap_mode}" \
-    --entry src/app/cli/bootstrap_main.spl \
+    --entry src/app/cli/main.spl \
     --runtime-path "${stage_runtime_absolute}" \
     -o "${stage2_bin}"
   }
@@ -6506,12 +6506,12 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     "--planner-receipt=$managed_stage4_planner_receipt" "--threads=$build_threads" || exit 1
   exit 0
 
-  # Stage 3: stage2 recompiles bootstrap_main.spl (self-host verification)
+  # Stage 3: stage2 recompiles main.spl (self-host verification)
   # Note: Stage3 is optional — the stage2 binary may lack features needed for
   # pure in-process self-hosting. When Stage 3 fails, the wrapper stops before
   # Stage 4.
   mkdir -p "${output_dir}/stage3/${PLATFORM}"
-  echo "Stage 3: stage2 → bootstrap_main.spl (self-host)"
+  echo "Stage 3: stage2 → main.spl (self-host)"
   bootstrap_progress_mark stage3 "$(absolute_path "${log_dir}/stage3-native-build.log")"
   bootstrap_prepare_phase_cache "${stage3_provenance_dir}" stage3 "${stage3_provenance_cache}" "${stage2_admitted_absolute}" bootstrap-main
 
@@ -6544,7 +6544,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     fi
   fi
   # Stage 3 uses the exact SIMPLE_BOOTSTRAP_STAGE3 focused capsule. That route
-  # accepts only bootstrap_main, dynload mode, and the transcribed source roots,
+  # accepts only main.spl, dynload mode, and the transcribed source roots,
   # and calls the pure-Simple CompilerDriver directly. Any unmarked explicit
   # entry still falls through to rt_native_build and is rejected below by the
   # seed-delegation evidence gate.
@@ -6624,7 +6624,7 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     --mode "${bootstrap_mode}" \
     $([ "${NATIVE_LOW_MEMORY}" = 0 ] || printf -- --low-memory) \
     --runtime-path "${stage_runtime_absolute}" \
-    --entry src/app/cli/bootstrap_main.spl \
+    --entry src/app/cli/main.spl \
     -o "${stage3_bin}"
   stage3_status=$?
   set -e
@@ -7114,7 +7114,7 @@ fi
 # linked full CLI cannot read or compile source files itself. MCP/LSP startup
 # needs the latter, so reject such candidates before deployment.
 if ! run_timeout 60 env SIMPLE_BINARY="$(absolute_path "${full_bin}")" \
-    "${full_bin}" check src/app/cli/bootstrap_main.spl >/dev/null 2>&1; then
+    "${full_bin}" check src/app/cli/main.spl >/dev/null 2>&1; then
   echo "error: stage4 binary failed source-check smoke (MCP/LSP would not start)" >&2
   exit 1
 fi
@@ -7159,7 +7159,7 @@ if [ "${stage4_dual_mode}" -eq 1 ]; then
     exit 1
   fi
   if ! run_timeout 60 env SIMPLE_BINARY="$(absolute_path "${full_debug_bin}")" \
-      "${full_debug_bin}" check src/app/cli/bootstrap_main.spl >/dev/null 2>&1; then
+      "${full_debug_bin}" check src/app/cli/main.spl >/dev/null 2>&1; then
     echo "error: stage4 debug+xray binary failed source-check smoke" >&2
     exit 1
   fi
@@ -7811,7 +7811,7 @@ if [ "${deploy}" -eq 1 ]; then
   fi
   deploy_check_ok=0
   if run_timeout 60 env SIMPLE_BINARY="$(absolute_path "${staged_bin}")" \
-      "${staged_bin}" check src/app/cli/bootstrap_main.spl >/dev/null 2>&1; then
+      "${staged_bin}" check src/app/cli/main.spl >/dev/null 2>&1; then
     deploy_check_ok=1
   fi
   deploy_test_log="${bootstrap_deploy_tx_dir}/deploy-test.log"

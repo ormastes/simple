@@ -259,4 +259,4 @@ bootstrap_stage3_run_transcribed "$transcript" "$root" "$log" \
   ${diagnostic_env} ${compiler_ceiling_env:+"$compiler_ceiling_env"} -- "$admitted" native-build --target "$platform" \
   --backend "$backend" --runtime-bundle core-c-bootstrap --threads "$threads" \
   ${timeout_args} --cache-dir "$cache" --mode dynload --runtime-path "$runtime" \
-  -o "$candidate" "$@" src/app/cli/bootstrap_main.spl
+  -o "$candidate" "$@" src/app/cli/main.spl

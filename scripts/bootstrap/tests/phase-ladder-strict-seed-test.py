@@ -101,7 +101,7 @@ printf 'phase-ladder-1-ok\\n'
     (root / "src/compiler_rust").mkdir(parents=True)
     (root / "src/compositions/kernel_llvm_cranelift").mkdir(parents=True)
     (root / "src").joinpath("app/cli").mkdir(parents=True)
-    (root / "src/app/cli/bootstrap_main.spl").write_text("fn main(): pass\n", encoding="utf-8")
+    (root / "src/app/cli/main.spl").write_text("fn main(): pass\n", encoding="utf-8")
     (root / "in").mkdir()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=root, check=True)

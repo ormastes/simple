@@ -2,7 +2,7 @@
 //! path (`pipeline/native_project/linker.rs`).
 //!
 //! WHY THIS EXISTS. The bootstrap CLI's `native-build` links through the seed
-//! — `src/app/cli/bootstrap_main.spl:4` declares
+//! — the retired bootstrap CLI entry declared
 //! `extern fn rt_native_build(args: [text]) -> i64` — so the Simple-side
 //! linker wrapper is never entered (`SIMPLE_COMPILER_TRACE=1` emits zero
 //! `[LINKER]` lines). The seed's link step read `SIMPLE_LINKER_DEBUG` but

@@ -198,8 +198,8 @@ case "$threads" in ''|*[!0-9]*|0) resume_fail "invalid transcript thread count" 
 [ "$transcript_runtime" = "$runtime" ] || resume_fail "transcript runtime path is not canonical"
 [ "$transcript_output" = "$canonical" ] || resume_fail "transcript output path is not canonical"
 [ "$transcript_bundle" = core-c-bootstrap ] || resume_fail "runtime bundle is not canonical"
-[ "$transcript_entry" = src/app/cli/bootstrap_main.spl ] ||
-    resume_fail "entry is not bootstrap_main"
+[ "$transcript_entry" = src/app/cli/main.spl ] ||
+    resume_fail "entry is not main.spl"
 [ "$(transcript_executable "$transcript")" = "$runtime_compiler" ] ||
     resume_fail "transcript executable is not the frozen runtime compiler"
 

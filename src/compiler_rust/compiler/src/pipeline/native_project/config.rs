@@ -270,14 +270,28 @@ fn is_compiler_like_entry(path: &Path) -> bool {
 }
 
 pub(super) fn is_bootstrap_main_entry(path: &Option<PathBuf>) -> bool {
-    std::env::var("SIMPLE_BOOTSTRAP").as_deref() == Ok("1")
-        && path.as_ref().and_then(|p| p.file_name()).and_then(|name| name.to_str()) == Some("bootstrap_main.spl")
+    if std::env::var("SIMPLE_BOOTSTRAP").as_deref() != Ok("1") {
+        return false;
+    }
+    // Stage 4 builds `src/app/cli/main.spl` through `is_authorized_stage4_compiler_entry()`
+    // on the core-C + dedicated compiler backfill lane, never the Stage 2 hosted native_all lane.
+    if std::env::var("SIMPLE_BOOTSTRAP_STAGE4").as_deref() == Ok("1") {
+        return false;
+    }
+    let Some(p) = path.as_ref() else {
+        return false;
+    };
+    if p.file_name().and_then(|name| name.to_str()) == Some("bootstrap_main.spl") {
+        // Legacy spelling: pre-retirement fixtures and transcripts still name it.
+        return true;
+    }
+    p.to_string_lossy().replace('\\', "/").ends_with("src/app/cli/main.spl")
 }
 
 /// Provision the hosted `libsimple_native_all.a` authority for the bootstrap
 /// CLI entry.
 ///
-/// `src/app/cli/bootstrap_main.spl:2` declares `extern fn rt_native_build`, and
+/// The retired bootstrap CLI entry declared `extern fn rt_native_build` (the entry is now `src/app/cli/main.spl`), and
 /// the ONLY implementation of that symbol in the tree is the hosted Rust
 /// `simple-native-all` crate (`src/compiler_rust/native_all/src/lib.rs:143`).
 /// There is no C body and there cannot be one -- it IS the native-build driver.
