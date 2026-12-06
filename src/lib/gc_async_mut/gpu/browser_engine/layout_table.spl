@@ -167,6 +167,54 @@ fn simple_web_fixed_table_cell_span(
         span = column_count
     span
 
+fn simple_web_table_group_remaining_rows(
+    rows: SimpleWebTableRows, row_index: i32
+) -> i32:
+    val n = rows.rows.len().to_i32()
+    if row_index < 0 or row_index >= n:
+        return 1
+    val g = rows.groups[row_index]
+    var end = row_index + 1
+    while end < n and rows.groups[end] == g:
+        end = end + 1
+    end - row_index
+
+fn simple_web_fixed_table_cell_rowspan(
+    node: HNode, remaining_rows: i32
+) -> i32:
+    if remaining_rows < 1:
+        return 1
+    val raw = attr_value(node.attrs_raw, "rowspan").trim()
+    if raw == "":
+        return 1
+    if raw == "0":
+        return remaining_rows
+    var span = parse_int(raw)
+    if span == 0 and raw.starts_with("0"):
+        return remaining_rows
+    if span < 1:
+        span = 1
+    if span > remaining_rows:
+        span = remaining_rows
+    span
+
+fn simple_web_table_has_rowspan(
+    nodes: [HNode], child_index: HtmlChildIndex, rows: SimpleWebTableRows
+) -> bool:
+    val n = rows.rows.len().to_i32()
+    var r = 0
+    while r < n:
+        val rem = simple_web_table_group_remaining_rows(rows, r)
+        if rem > 1:
+            var cell = child_index.first_child[rows.rows[r]]
+            while cell >= 0:
+                if attr_value(nodes[cell].attrs_raw, "rowspan") != "":
+                    if simple_web_fixed_table_cell_rowspan(nodes[cell], rem) > 1:
+                        return true
+                cell = child_index.next_sibling[cell]
+        r = r + 1
+    false
+
 fn simple_web_fixed_table_row_column_count(
     nodes: [HNode], child_index: HtmlChildIndex, row: i32
 ) -> i32:
@@ -188,12 +236,44 @@ fn simple_web_fixed_table_column_count(
     rows: SimpleWebTableRows
 ) -> i32:
     var columns = 1
-    for row in rows.rows:
-        val row_columns = simple_web_fixed_table_row_column_count(
-            nodes, child_index, row
-        )
-        if row_columns > columns:
-            columns = row_columns
+    var active_rows: [i32] = []
+    val n = rows.rows.len().to_i32()
+    var r = 0
+    while r < n:
+        if r > 0 and rows.groups[r] != rows.groups[r - 1]:
+            var z = 0
+            while z < active_rows.len():
+                active_rows[z] = 0
+                z = z + 1
+        elif r > 0:
+            var d = 0
+            while d < active_rows.len():
+                if active_rows[d] > 0:
+                    active_rows[d] = active_rows[d] - 1
+                d = d + 1
+        val rem = simple_web_table_group_remaining_rows(rows, r)
+        var col = 0
+        var cell = child_index.first_child[rows.rows[r]]
+        while cell >= 0:
+            if nodes[cell].tag == "td" or nodes[cell].tag == "th":
+                while col < active_rows.len().to_i32() and active_rows[col] > 0:
+                    col = col + 1
+                val raw_cspan = parse_int(attr_value(nodes[cell].attrs_raw, "colspan"))
+                val cspan = if raw_cspan > 0: raw_cspan else: 1
+                val rspan = simple_web_fixed_table_cell_rowspan(nodes[cell], rem)
+                while active_rows.len().to_i32() < col + cspan:
+                    active_rows.push(0)
+                if rspan > 1:
+                    var k = col
+                    while k < col + cspan:
+                        if rspan > active_rows[k]:
+                            active_rows[k] = rspan
+                        k = k + 1
+                col = col + cspan
+                if col > columns:
+                    columns = col
+            cell = child_index.next_sibling[cell]
+        r = r + 1
     columns
 
 # =========================================================================
