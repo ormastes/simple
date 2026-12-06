@@ -15,8 +15,9 @@
 # 63 invocations / 55 unsanctioned, almost all historical transcripts.
 #
 # Text scan of tracked shell files for `native-build` invocations
-# whose entry is `src/app/cli/bootstrap_main.spl` (that entry IS what makes an
-# invocation a bootstrap stage). Each such invocation must carry, within its
+# whose entry is `src/app/cli/bootstrap_main.spl` or `src/app/cli/main.spl`
+# (during the bootstrap_main retirement either entry marks an invocation as a
+# bootstrap stage). Each such invocation must carry, within its
 # line continuation block, ALL of:
 #   --runtime-bundle --runtime-path --cache-dir --mode --backend --target
 #   --source src/compiler --source src/app --source src/lib
@@ -39,12 +40,23 @@
 #   a real finding. The fix is to distinguish stage2 from stage3 (manifest-
 #   driven) invocations, NOT to drop the source check; per this repo's
 #   convention the guard lands red-and-advisory rather than weakened to green.
+#   Measured 2026-12-06 on release/1.0.0 with both entries matched: FAIL —
+#   31 invocation(s) checked, 22 unsanctioned: 10 stage-3/seed-phase
+#   invocations (manifest- or env-driven source sets; the stage-2-rule
+#   mismatch above), 1 genuine bare invocation (check-memory-budget.shs),
+#   8 non-executing display/fixture strings (echo/printf dry-run lines), 1
+#   deliberate negative --mode probe, and this guard's 2 bad-by-design
+#   selftest fixtures. Comment lines are excluded from the scan; dry-run
+#   display strings stay counted on purpose (text scan, red-and-advisory).
 
 set -u
 
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
 REQUIRED_FLAGS='--runtime-bundle --runtime-path --cache-dir --mode --backend --target'
 REQUIRED_SOURCES='src/compiler src/app src/lib'
-BOOTSTRAP_ENTRY='src/app/cli/bootstrap_main.spl'
+BOOTSTRAP_ENTRY='src/app/cli/(bootstrap_main|main)\.spl'
 
 # Flatten shell line-continuations so an invocation spanning many lines becomes
 # one logical line, then emit one line per bootstrap native-build invocation.
@@ -52,13 +64,16 @@ extract_invocations() {
   # $1 = file
   awk '
     { line = $0
+      sub(/\r$/, "", line)
       sub(/^[ \t]*/, "", line)
       if (buf != "") { buf = buf " " line } else { buf = line }
       if (line ~ /\\$/) { sub(/\\$/, "", buf); next }
       print buf; buf = ""
     }
     END { if (buf != "") print buf }
-  ' "$1" | grep -- 'native-build' | grep -- "${BOOTSTRAP_ENTRY}"
+  ' "$1" | grep -- 'native-build' | grep -E -- "${BOOTSTRAP_ENTRY}" | grep -v -- '^#'
+  # Comment lines can never execute; the guard's own header quotes the
+  # 2026-08-23 line verbatim and must not count as an invocation.
 }
 
 check_invocation() {
@@ -86,27 +101,38 @@ scan_root() {
   ev_bad=0
   ev_names=''
   files=$(
-    if [ -d "${root}/.git" ] || git -C "${root}" rev-parse --git-dir >/dev/null 2>&1; then
+    # Only a tree root (dir .git or worktree .git file) uses ls-files; a bare
+    # rev-parse succeeds for any subdirectory of a repo, which would silently
+    # drop untracked fixture trees placed under the repo's build/ scratch.
+    if [ -d "${root}/.git" ] || [ -f "${root}/.git" ]; then
       git -C "${root}" ls-files 'scripts/*' 2>/dev/null
     else
       ( cd "${root}" && find scripts -type f 2>/dev/null )
     fi
   )
+  # Batched prefilter: one grep over all shell files instead of one process
+  # per file. The per-file loop forked ~3000 greps and ran for hours on
+  # slow-spawn hosts; the scratch dir did not survive that window.
   for rel in ${files}; do
     case "${rel}" in
-      *.sh|*.shs) ;;
-      *) continue ;;
+      *.sh|*.shs) printf '%s\0' "${root}/${rel}" ;;
     esac
-    f="${root}/${rel}"
+  done > "${TMPDIR_G}/shellfiles.list"
+  candidates=$(xargs -0 grep -El -- "${BOOTSTRAP_ENTRY}" < "${TMPDIR_G}/shellfiles.list" 2>/dev/null)
+  for f in ${candidates}; do
+    rel=${f#"${root}/"}
     [ -f "${f}" ] || continue
-    grep -q -- "${BOOTSTRAP_ENTRY}" "${f}" 2>/dev/null || continue
     invs=$(extract_invocations "${f}" 2>/dev/null)
     [ -n "${invs}" ] || continue
     printf '%s\n' "${invs}" | while IFS= read -r inv; do
       [ -n "${inv}" ] || continue
       printf '%s\t%s\n' "${rel}" "${inv}"
     done
-  done > "${TMPDIR_G}/invocations.txt"
+  done > "${TMPDIR_G}/invocations.txt" 2>/dev/null
+  [ -f "${TMPDIR_G}/invocations.txt" ] || {
+    echo "ERROR — nothing was checked (temp file vanished: ${TMPDIR_G}/invocations.txt)"
+    exit 2
+  }
 
   while IFS="$(printf '\t')" read -r rel inv; do
     [ -n "${inv:-}" ] || continue
@@ -214,11 +240,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-TMPDIR_G=$(mktemp -d 2>/dev/null) || {
+# Scratch lives under the scanned root's gitignored build/ when possible:
+# MSYS /tmp is the shared Windows per-user temp dir (usertemp mount) and an
+# external cleaner was observed deleting the mktemp dir mid-scan.
+SCRATCH="${ROOT}/build/check-tmp"
+mkdir -p "${SCRATCH}" 2>/dev/null || SCRATCH="${TMPDIR:-${TEMP:-/tmp}}"
+TMPDIR_G=$(mktemp -d "${SCRATCH}/sanctioned-inv.XXXXXX" 2>/dev/null) && [ -d "${TMPDIR_G}" ] || {
   echo "ERROR — nothing was checked (could not create temp dir)"
   exit 2
 }
 trap 'rm -rf "${TMPDIR_G}"' EXIT INT TERM
+# A Windows-style TMPDIR (C:\...\Temp) makes mktemp print a backslash path that
+# POSIX sh redirections cannot open; normalise it to a POSIX path via host.shs.
+TMPDIR_G=$(host_path_posix "${TMPDIR_G}" 2>/dev/null || printf '%s' "${TMPDIR_G}")
 
 selftest
 if [ "${SELFTEST_ONLY}" -eq 1 ]; then
