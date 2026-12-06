@@ -376,4 +376,11 @@ Open pure-Simple work carried forward:
    121, `nogc_async_mut/io` 62, `simple_core` 46, seed-std infra 40,
    `engine2d` 38, `app/interpreter/ffi` 17) and 1614 untouched symbols
    (tag+wrap recipe). Future lanes should run the full-tree source-only
-   inventory directly (~17 min) instead of scoped file lists.
+   inventory directly (~17 min) instead of scoped file lists. Batch 21
+   (2026-12-07, #15043) opened the beyond-scope frontier: the 16 Winsock2
+   externs in `windows_tcp_abi.spl` contract-documented from the public
+   Win32 semantics (one-file source-only inventory verified 16 ->
+   evidence_required; the file passes the single-file check outright, exit
+   0 both sides). Next frontier files by size: `process_ops` 59 (30 scalar
+   + 29 value-bridge), `rapier2d_sffi` 48, `graphics2d_sffi` 48,
+   `audio_sffi` 36, `vulkan_sffi` 34.
