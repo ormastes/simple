@@ -34,9 +34,11 @@
 
 ## Deferred (tracked)
 
-1. **Sync `file_ops` 4-symbol carve** (`file_exists/file_size/file_size_raw/file_modified_time` →
-   re-export from `file_meta`): internal callers at lines 557/584/664 need `export use` scope
-   semantics confirmed by a compile; deferred until the bootstrapped binary can check it.
+1. ~~**Sync `file_ops` 4-symbol carve**~~ **DONE** (same branch): `export use` scope semantics
+   confirmed against in-tree precedent (`sffi/system.spl` re-exports and locally calls
+   `env_vars_nilable`); the four metadata symbols now re-export from `file_meta`, internal
+   callers unchanged, unused `rt_file_exists` extern removed. Compile-level confirmation
+   rides on the bootstrapped spec run below.
 2. **Content ops transfer** (`file_read_text/write/fsync` family): pulls text sessions, external
    file, encoding — the Phase 2 file/process unit.
 3. **`file_fiber_v1.spl` remaining sync edge** (`env_get_nullable`) and the compiler cache-reader
