@@ -22,6 +22,7 @@ loop-bounds proofs.
 """
 
 use std.spec
+use std.spec.step
 use compiler.common.diagnostics.span.{Span}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_data.{MirBuilder}
@@ -268,7 +269,33 @@ fn bce_build_dense_loop(mode: text) -> MirFunction:
     b.terminate_return(Some(mir_operand_copy(sum)))
     b.end_function()
 
+fn bce_remaining_after_single_instruction(kind: MirInstKind) -> i64:
+    val block = MirBlock(id: BlockId(id: 0), label: Some("entry"),
+        instructions: [MirInst(kind: kind, span: None)], terminator: MirTerminator.Ret(None))
+    var pass_obj = create_bounds_check_elim_pass()
+    pass_obj.eliminate_in_block(block).instructions.len()
+
 describe "BoundsCheckElimination real MIR pass":
+    it "removes only a discarded two-operand intrinsic or runtime bounds check":
+        step("Use constant in-range operands so eligibility alone decides retention")
+        val ty = MirType.i64()
+        val args = [mir_operand_const_int(1), mir_operand_const_int(4)]
+        val runtime_fn = bce_rt_callee("bounds_check", [ty, ty], ty, MirCallOrigin.Runtime)
+        val discarded: LocalId? = None
+        val result = Some(LocalId(id: 0))
+        expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(discarded, "bounds_check", args))).to_equal(0)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, runtime_fn, args))).to_equal(0)
+        for origin in [MirCallOrigin.Source, MirCallOrigin.Foreign, MirCallOrigin.Unknown]:
+            val other_fn = bce_rt_callee("bounds_check", [ty, ty], ty, origin)
+            expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, other_fn, args))).to_equal(1)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(result, "bounds_check", args))).to_equal(1)
+        expect(bce_remaining_after_single_instruction(MirInstKind.Call(result, runtime_fn, args))).to_equal(1)
+        val short_args = [mir_operand_const_int(1)]
+        val extra_args = [mir_operand_const_int(1), mir_operand_const_int(4), mir_operand_const_int(9)]
+        for wrong_arity in [short_args, extra_args]:
+            expect(bce_remaining_after_single_instruction(MirInstKind.Intrinsic(discarded, "bounds_check", wrong_arity))).to_equal(1)
+            expect(bce_remaining_after_single_instruction(MirInstKind.Call(discarded, runtime_fn, wrong_arity))).to_equal(1)
+
     it "eliminates proven in-bounds check in dense [f64] while i < rt_array_len(arr) loop":
         val func = bce_build_dense_loop("safe-read")
         expect(bce_count_checks_in_func(func)).to_equal(1)
