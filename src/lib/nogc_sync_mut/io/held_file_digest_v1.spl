@@ -1,0 +1,94 @@
+"""Hash a regular file through a retained Linux descriptor and return its measured identity."""
+
+use std.common.contracts.sosix.descriptor_stat_v1.{DescriptorFileStatV1, DescriptorNodeKindV1,
+    descriptor_file_identity_valid_v1, descriptor_file_identity_equal_v1}
+use std.nogc_sync_mut.io.descriptor_stat_v1.descriptor_stat_snapshot_v1
+use std.nogc_sync_mut.io.file_ops.file_hash_sha256
+@when(os="linux"):
+use std.nogc_sync_mut.io.retained_file_abi.{openat, close, malloc, free}
+use std.nogc_sync_mut.io.volatile_ops.volatile_write_u8
+@end
+
+# reason: running_image is a boolean fact established by two matching descriptor snapshots
+# @allow(primitive_api)
+pub struct HeldFileDigestV1:
+    digest: text
+    metadata: DescriptorFileStatV1
+    running_image: bool
+
+fn held_file_stable_v1(left: DescriptorFileStatV1, right: DescriptorFileStatV1) -> bool:
+    descriptor_file_identity_equal_v1(left.identity, right.identity) and
+        left.kind == DescriptorNodeKindV1.Regular and right.kind == left.kind and
+        descriptor_file_identity_valid_v1(left.identity) and
+        left.modified_time_ns != 0u64 and left.change_time_ns != 0u64 and
+        left.modified_time_ns == right.modified_time_ns and left.change_time_ns == right.change_time_ns and
+        left.size == right.size and left.mode == right.mode and left.link_count == right.link_count
+
+@when(os="linux"):
+fn held_digest_measure_v1(fd: i32, running: i32) -> HeldFileDigestV1?:
+    val first = descriptor_stat_snapshot_v1(fd as i64)
+    if first.is_err(): return None
+    val before = first.unwrap()
+    if before.kind != DescriptorNodeKindV1.Regular: return None
+    val running_before = descriptor_stat_snapshot_v1(running as i64)
+    val same_image = running_before.is_ok() and held_file_stable_v1(before, running_before.unwrap())
+    val digest = file_hash_sha256("/proc/self/fd/{fd}")
+    if digest.is_none(): return None
+    val last = descriptor_stat_snapshot_v1(fd as i64)
+    if last.is_err() or not held_file_stable_v1(before, last.unwrap()): return None
+    val running_after = descriptor_stat_snapshot_v1(running as i64)
+    val paired = same_image and running_after.is_ok() and held_file_stable_v1(before, running_after.unwrap())
+    Some(HeldFileDigestV1(digest.unwrap(), before, paired))
+@end
+
+fn held_file_flags_v1() -> i32:
+    @when(os="linux"):
+    @when(arch="x86_64"):
+    526336 # O_CLOEXEC | O_NONBLOCK | O_RDONLY
+    @elif(arch="aarch64"):
+    526336
+    @else:
+    0
+    @end
+    @else:
+    0
+    @end
+
+# reason: predicate reports availability of platform-specific descriptor flags
+# @allow(primitive_api)
+pub fn held_file_digest_supported_v1() -> bool:
+    held_file_flags_v1() != 0
+
+@unsafe(reason: "Owns a NUL-terminated path and one close-on-exec descriptor throughout synchronous measurement", capabilities: [ffi, raw_ptr])
+fn held_file_open_v1(path: text) -> i32:
+    @when(os="linux"):
+    val flags = held_file_flags_v1()
+    if flags == 0 or path.byte_len() == 0 or path.byte_len() > 4095 or path.contains("\0"): return -1
+    val name = malloc((path.byte_len() + 1) as u64)
+    if name == 0: return -1
+    for i in 0..path.byte_len(): volatile_write_u8(name + i, path.byte_at(i) as i64)
+    volatile_write_u8(name + path.byte_len(), 0)
+    val fd = openat(-100 as i32, name, flags, 0u32)
+    free(name)
+    fd
+    @else:
+    -1
+    @end
+
+# reason: optional boolean requests comparison with the kernel running image
+# @allow(primitive_api)
+@unsafe(reason: "Owns and closes the selected and optional running-image descriptors", capabilities: [ffi, raw_ptr])
+pub fn held_file_digest_v1(path: text, compare_running_image: bool = false) -> HeldFileDigestV1?:
+    @when(os="linux"):
+    val fd = held_file_open_v1(path)
+    if fd < 0: return None
+    val running = if compare_running_image: held_file_open_v1("/proc/self/exe") else: -1
+    val measured = held_digest_measure_v1(fd, running)
+    if running >= 0:
+        val image_closed = close(running)
+    val closed = close(fd)
+    if closed != 0: return None
+    measured
+    @else:
+    None
+    @end
