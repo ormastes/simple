@@ -639,3 +639,28 @@ resize rules. Count conversion/staging and the existing SDL temporary RGBA
 buffer; dummy submission is not a real presentation milestone. Qualify the
 current compiler/runtime capsule and host adapter with actual useful-frame
 presentation, OS input, startup/deployment/memory metrics. These remain open.
+
+## Baseline-ISA diagnostic and remaining performance gate — 2026-12-06
+
+At release checkpoint `351c78f34142217db4582014918ce3b5fd50fe4b`, retain the
+existing TodoDB dependency and open/blocked status for every affected row.
+A source merge, component test or rejected bootstrap executable is not a release
+qualification. Source/evidence references below extend, not replace, prior receipts.
+
+| Existing gate | Latest bounded evidence | Still required |
+|---|---|---|
+| TODO725/739 (producer) | Exact Linux smoke 47595713519 source `3be3083f`, rejected full CLI build timeout124, MIR done0/4252. Retained diagnostic SHA `d8bb13a0b0916711971208c3cea2474bbc2984f15163f8813e3e0060b227a985`: version/help and separate object-only prime/fresh passed, unlike prior SIGILL diagnostic. #14777 adds optional rejected runtime-capsule retention. Next smoke 47627857821 exact `676eb35f` in progress at this checkpoint. | Admitted current compiler, authenticated matching capsule and compiler/lib/MCP/LSP gates; no promotion of rejected Stage2. |
+| TODO736/738 (fresh app, warm library <=500ms) | #14766 same-project prime24.968 s/fresh24.513 s; two modules rebuilt and zero reused, unchanged greeting bytes/MIR/deps/resolution/layout but configuration-only witness mismatch. Trace-only nine subterms and formatter component 47 controls passed; no cache-authority change. Earlier historical P1 fresh4.8615 s was warm runtime only. #14775/#14776 source changes landed. | Exact next-producer subterm traces and proven unchanged user-library reuse, app miss, matching runtime/toolchain, clean direct build samples vs C/Go/Rust. Neither diagnostic is a 500ms pass. |
+| TODO727/728 (minimal size/startup/RAM) | Historical Linux and Windows diagnostic minimal binaries, #14783 virtual/resident-page attribution. | Independently built current M00-M30 with exact argv/output, deployment union, direct startup, named lifecycle memory, both release profiles. |
+| TODO729/795 (A01-A16) | Scope-specific historical native matched controls and rejected baseline A14 guarded dense object evidence #14761, checked partition source/test #14787, hosted strict word access leaf #14756. | Actual current matched algorithm execution, checked bounds and runtime representation/family proof, task/kernel/steady separation, A16 real provider witness, memory and scaling. No unsafe omission of checks. |
+| TODO730/739/742/760 (JIT/interpreter/loader) | #14746 records historical Windows fallback, not executed native JIT. | Actual generated-code witness, promotion/demotion/fallback receipt, persistent process warmup, provider admission/loader correctness; current interpreter and JIT results unavailable. |
+| TODO734/737 (Tiny UI) | #14778 offscreen useful-content control, #14782 Unicode scene JSON escape, #14793 SDL canonical owner correction; see detailed UI evidence above. | Actual useful presented frame/input and resize/restore, UTF-8 semantics across engines, profile closure, named memory and first-use latency. Dummy/offscreen submission not actual presentation. |
+| TODO755-758 (compile-hot) | 51-module rejected Stage2 trace has paired MIR module timings (top `dsl_profile_catalog` 3732ms, `policy` 3592ms); workload failed one module. #14780 timing evidence, #14772 first-completion source. #14750/14755 selected-manifest ownership evidence/tamper refusal SSpec. | Source-matched admitted before/after top-ten and next-ten rankings; no per-function timing, no measured macro expansion attribution, existing size/import/macro/aspect proxies remain hypotheses. |
+
+Raw baseline probe: `C:/dev/wt-perf/baseline-stage2-object-cache-result-47595713519/`;
+formatter controls: `C:/dev/wt-perf/native-config-subterms-controls-20261206/`;
+new trace controller prepared (not executed):
+`C:/dev/wt-perf/baseline-stage2-object-cache-controller-47627857821/`;
+MIR diagnostic: `C:/dev/wt-perf/jit-route-attribution-20261206/mir-scale-47595713519/tmpfs-result/`.
+Current integrated release targets remain unqualified. Do not infer duration or
+success for next remote stages from prior component results.
