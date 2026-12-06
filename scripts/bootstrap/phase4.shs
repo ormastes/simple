@@ -44,7 +44,11 @@ Options:
   --closure-budget=<N>             Fail if measured source_closure exceeds N (default: 0)
   --with-slim-acceptance           Run check-slim-core-acceptance.shs after P4b
   --no-slim-acceptance             Skip check-slim-core-acceptance.shs after P4b
+  --slim-first                     Build core-host-slim release bootstrap first and use it for P4a/P4b
+  --no-slim-first                  Use existing producer directly (default)
   --p4-stage5-tools=all|none       Build Stage-5 essential tools during P4b (default: all)
+  --library-units                  Enable static library-unit archive/cache linking
+  --no-library-units               Use flat src -> .o per-file linking (default)
   --linker=auto|internal|external  Native linker engine (default: auto)
   --link-mode=one-binary           CLI link mode (fixed: one-binary)
   --output=<dir>                   Output / build root
@@ -89,7 +93,9 @@ esac
 
 debug_only=0
 release_only=0
-build_mode=file
+build_mode="${SIMPLE_P4_BUILD_MODE:-file}"
+library_units="${SIMPLE_P4_LIBRARY_UNITS:-0}"
+slim_first="${SIMPLE_P4_SLIM_FIRST:-0}"
 backend=llvm
 needed_backends="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
 composition="${SIMPLE_P4_COMPOSITION:-auto}"
@@ -206,12 +212,16 @@ while [ "$#" -gt 0 ]; do
       esac ;;
     --with-slim-acceptance) slim_acceptance=1 ;;
     --no-slim-acceptance) slim_acceptance=0 ;;
+    --slim-first) slim_first=1 ;;
+    --no-slim-first) slim_first=0 ;;
     --p4-stage5-tools=*)
       p4_stage5_tools=${1#*=}
       case "$p4_stage5_tools" in
         all|none) ;;
         *) arg_error "invalid --p4-stage5-tools='$p4_stage5_tools' (expected all or none)" ;;
       esac ;;
+    --library-units) library_units=1 ;;
+    --no-library-units) library_units=0 ;;
     --linker=*)
       build_linker=${1#*=}
       case "$build_linker" in
@@ -299,6 +309,12 @@ done
 case "$build_mode" in
   file) compile_mode=file ;;
   phased) compile_mode=shard ;;
+  *) arg_error "SIMPLE_P4_BUILD_MODE must be file or phased (got '$build_mode')" ;;
+esac
+case "$library_units" in
+  1|true) library_units=1 ;;
+  0|false) library_units=0 ;;
+  *) arg_error "SIMPLE_P4_LIBRARY_UNITS must be 0 or 1 (got '$library_units')" ;;
 esac
 
 . "$repo_root/scripts/check/lib/bootstrap-planner-admission-bound.shs"
@@ -546,6 +562,11 @@ build_delegate_args() {
     "--needed-backends=$resolved_needed_backends" "--backend=$backend" "--win-config=$win_config" \
     "--composition=$composition" "--closure-budget=$closure_budget" \
     "--p4-stage5-tools=$p4_stage5_tools" "--linker=$build_linker" "--non-interactive"
+  if [ "$library_units" = "1" ]; then
+    set -- "$@" --library-units
+  else
+    set -- "$@" --no-library-units
+  fi
   [ "$slim_acceptance" = "1" ] && set -- "$@" --with-slim-acceptance
   [ "$slim_acceptance" = "0" ] && set -- "$@" --no-slim-acceptance
   [ -n "$target_arg" ] && set -- "$@" "--target=$target_arg"
@@ -680,6 +701,7 @@ compute_debug_cache_key() {
     printf 'target=%s\n' "${target_arg:-$p4_target}"
     printf 'backend=%s\n' "$backend"
     printf 'build_mode=%s\n' "$build_mode"
+    printf 'library_units=%s\n' "$library_units"
     printf 'win_config=%s\n' "$win_config"
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
     printf 'composition=%s\n' "$composition"
@@ -759,10 +781,10 @@ if [ "$dry_run" -eq 1 ]; then
     printf '%s\n' "$_dr_out" >&2
     exit "$_dr_rc"
   fi
-  printf 'PHASE4_PLAN|from_p3=%s|debug_only=%s|release_only=%s|build_mode=%s|compile_mode=%s|backend=%s|link_mode=%s|needed_backends=%s|debug_cache_status=%s|debug_cache_key=%s|produce_receipt=%s|bootstrap_receipt=%s\n' \
+  printf 'PHASE4_PLAN|from_p3=%s|debug_only=%s|release_only=%s|build_mode=%s|compile_mode=%s|backend=%s|link_mode=%s|needed_backends=%s|debug_cache_status=%s|debug_cache_key=%s|produce_receipt=%s|bootstrap_receipt=%s|library_units=%s\n' \
     "$from_p3" "$debug_only" "$release_only" "$build_mode" "$compile_mode" "$backend" \
     "$link_mode" "$resolved_needed_backends" "$debug_cache_status" "$debug_cache_key" \
-    "${produce_receipt:-none}" "${bootstrap_receipt:-none}"
+    "${produce_receipt:-none}" "${bootstrap_receipt:-none}" "$library_units"
   printf '%s\n' "$_dr_out"
   print_p4_cmd() { printf 'PHASE4_CMD|%s\n' "$*"; }
   build_delegate_args "$_dr_phase" print_p4_cmd sh "$script_dir/build-phase3-phase4.shs"
@@ -880,6 +902,7 @@ write_debug_cache_stamp() {
     printf 'target=%s\n' "${target_arg:-$p4_target}"
     printf 'backend=%s\n' "$backend"
     printf 'build_mode=%s\n' "$build_mode"
+    printf 'library_units=%s\n' "$library_units"
     printf 'win_config=%s\n' "$win_config"
     printf 'needed_backends=%s\n' "$resolved_needed_backends"
     printf 'composition=%s\n' "$composition"
@@ -888,6 +911,32 @@ write_debug_cache_stamp() {
   } > "$_wdcs_tmp" || { rm -f "$_wdcs_tmp"; return 1; }
   mv -f "$_wdcs_tmp" "$p4_debug_stamp" || { rm -f "$_wdcs_tmp"; return 1; }
 }
+
+# Optional first-build slim bootstrap compiler (--slim-first): builds
+# core-host-slim release simple via src -> .o and promotes it as producer_bin.
+if [ "$slim_first" = "1" ] && [ "$debug_only" -eq 0 ] && [ "$release_only" -eq 0 ]; then
+  _slim_stage_root="$build_root/slim-bootstrap-stage"
+  _slim_bin="$_slim_stage_root/p4-from-p3b/bin/simple${p4_exe}"
+  echo "=== [P4:slim-first] Building core-host-slim bootstrap compiler -> $_slim_bin ==="
+  SIMPLE_P4B_REQUIRE_P4A_PASS=0 sh "$script_dir/build-phase3-phase4.shs" \
+    --phase=p4b "--compile-mode=$compile_mode" --p4-link-mode=one-binary \
+    --needed-backends=none "--backend=$backend" "--win-config=$win_config" \
+    --composition=core-host-slim --no-slim-acceptance --p4-stage5-tools=none \
+    "--linker=$build_linker" --no-library-units --non-interactive \
+    "--source-root=$source_root" "--build-root=$_slim_stage_root" \
+    "--runtime-path=$runtime_path" "--p3b-bin=$producer_bin" \
+    ${target_arg:+"--target=$target_arg"} ${jobs:+"--threads=$jobs"} \
+    ${mem_guard:+"--mem-guard=$mem_guard"} || exit $?
+  [ -x "$_slim_bin" ] || { echo "ERROR: [P4:slim-first] missing $_slim_bin" >&2; exit 1; }
+  "$_slim_bin" --version >/dev/null || { echo "ERROR: [P4:slim-first] --version failed on $_slim_bin" >&2; exit 1; }
+  producer_bin=$_slim_bin
+  compute_debug_cache_key || arg_error "cannot recompute phase4 debug cache key after slim-first build"
+  if [ "$from_p3" -eq 0 ] && debug_cache_is_valid; then
+    debug_cache_status='hit'
+  else
+    debug_cache_status='miss'
+  fi
+fi
 
 # Execute P4a (debug compiler + debug backend dynlibs + sanity gate + GPU dynload check)
 if [ "$release_only" -eq 0 ]; then

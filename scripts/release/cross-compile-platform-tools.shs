@@ -47,7 +47,9 @@ Options:
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
   --threads <N>              Build worker threads (default: 2)
-  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default)
+  --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default on POSIX)
+  --library-units            Enable static library-unit archive/cache linking
+  --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory (shared frontend/HIR)
   --runtime-path <dir>       Prebuilt runtime library directory passed to native-build
@@ -515,6 +517,7 @@ run_selftest() {
   _dry_lin=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin" --tools core --dry-run)
   printf '%s\n' "$_dry_lin" | grep -Fq 'FILE_WORKERS=1' || { echo "SELFTEST FAIL: expected default FILE_WORKERS=1" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'LINK_MODE=one-binary' || { echo "SELFTEST FAIL: expected default LINK_MODE=one-binary" >&2; exit 1; }
+  printf '%s\n' "$_dry_lin" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing linux LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server' || { echo "SELFTEST FAIL: missing simple_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_lsp_mcp_server' || { echo "SELFTEST FAIL: missing simple_lsp_mcp_server" >&2; exit 1; }
   printf '%s\n' "$_dry_lin" | grep -Fq 'TOOL_ARTIFACT=simple_test_runner' || { echo "SELFTEST FAIL: missing simple_test_runner" >&2; exit 1; }
@@ -529,7 +532,11 @@ run_selftest() {
     exit 1
   fi
   _dry_win=$(sh "$0" --platform windows-x86_64-msvc --compiler /bin/true --out "$_st_tmp/win" --tools mcp --dry-run)
+  printf '%s\n' "$_dry_win" | grep -Fq 'FILE_WORKERS=0' || { echo "SELFTEST FAIL: msvc must default FILE_WORKERS=0" >&2; exit 1; }
+  printf '%s\n' "$_dry_win" | grep -Fq 'LIBRARY_UNITS=0' || { echo "SELFTEST FAIL: missing msvc LIBRARY_UNITS=0 default" >&2; exit 1; }
   printf '%s\n' "$_dry_win" | grep -Fq 'TOOL_ARTIFACT=simple_mcp_server.exe' || { echo "SELFTEST FAIL: missing simple_mcp_server.exe" >&2; exit 1; }
+  _dry_lib=$(sh "$0" --platform linux-x86_64 --compiler /bin/true --out "$_st_tmp/lin-lib" --tools core --library-units --dry-run)
+  printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || { echo "SELFTEST FAIL: --library-units did not set LIBRARY_UNITS=1" >&2; exit 1; }
   _dry_mac=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/mac" --tools all --dry-run)
   printf '%s\n' "$_dry_mac" | grep -Fq 'TARGET_TRIPLE=aarch64-apple-darwin' || { echo "SELFTEST FAIL: missing darwin-arm64 triple" >&2; exit 1; }
   printf '%s\n' "$_dry_mac" | grep -Fq 'TOOL_ARTIFACT=t32_mcp' || { echo "SELFTEST FAIL: missing t32_mcp" >&2; exit 1; }
@@ -563,7 +570,8 @@ COMPOSITION="auto"
 VARIANT="release"
 LINK_MODE="${SIMPLE_TOOLS_LINK_MODE:-one-binary}"
 THREADS="2"
-FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
+FILE_WORKERS="${SIMPLE_FILE_WORKERS:-}"
+LIBRARY_UNITS="${SIMPLE_RC_LIBRARY_UNITS:-0}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
 RUNTIME_PATH=""
@@ -602,6 +610,8 @@ while [ "$#" -gt 0 ]; do
     --threads=*) THREADS=${1#*=}; shift ;;
     --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
     --file-workers=*) FILE_WORKERS=${1#*=}; shift ;;
+    --library-units) LIBRARY_UNITS="1"; shift ;;
+    --no-library-units) LIBRARY_UNITS="0"; shift ;;
     --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
@@ -664,6 +674,18 @@ case "$COMPOSITION" in
   *) echo "cross-compile-platform-tools: unsupported --composition '$COMPOSITION' (expected auto|core-host-slim|default)" >&2; exit 2 ;;
 esac
 resolve_platform "$PLATFORM" || exit $?
+if [ -z "$FILE_WORKERS" ]; then
+  if [ "$T_FAMILY" = "windows-msvc" ]; then
+    FILE_WORKERS="0"
+  else
+    FILE_WORKERS="1"
+  fi
+fi
+case "$LIBRARY_UNITS" in
+  1|true) LIBRARY_UNITS="1"; LIBRARY_UNITS_FLAG="--library-units" ;;
+  0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="--no-library-units" ;;
+  *) echo "cross-compile-platform-tools: invalid library-units '$LIBRARY_UNITS' (expected 0 or 1)" >&2; exit 2 ;;
+esac
 TOOLS_CSV=$(resolve_tools_csv "$TOOLS_SPEC")
 
 for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -678,6 +700,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "COMPOSITION=$COMPOSITION"
   echo "LINK_MODE=$LINK_MODE"
   echo "FILE_WORKERS=$FILE_WORKERS"
+  echo "LIBRARY_UNITS=$LIBRARY_UNITS"
   echo "CACHE_SCOPE=tools-$T_PLATFORM-$VARIANT"
   echo "TOOLS=$TOOLS_CSV"
   for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
@@ -767,6 +790,14 @@ run_tool_build() {
   esac
   _win_env=""
   [ "$T_FAMILY" = "windows-mingw" ] && _win_env="SIMPLE_WINDOWS_ABI=gnu"
+  _hir_sharding="${SIMPLE_HIR_SHARDING:-}"
+  if [ -z "$_hir_sharding" ]; then
+    if [ "$FILE_WORKERS" = "0" ]; then
+      _hir_sharding="1"
+    else
+      _hir_sharding="0"
+    fi
+  fi
   _rc_file="$OUT_DIR/tmp/$_tlabel.rc"
   rm -f "$_rc_file"
 
@@ -941,6 +972,9 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   fi
   _tool_mode_flags="--mode one-binary"
   case "$LINK_MODE" in
+    one-binary)
+      _tool_mode_flags="--mode one-binary $LIBRARY_UNITS_FLAG"
+      ;;
     dynlib)
       if [ "$T_FAMILY" = "windows-mingw" ] || [ "$T_FAMILY" = "windows-msvc" ]; then
         _tool_mode_flags="--mode one-binary --library-units"

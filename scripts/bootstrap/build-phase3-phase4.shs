@@ -23,7 +23,7 @@ export STAGE3_POLICY_SDN
 
 PHASE=""
 FORCE_MENU=0
-COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-shard}"
+COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-file}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
 P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
 P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
@@ -31,6 +31,7 @@ P4_COMPOSITION="${SIMPLE_P4_COMPOSITION:-auto}"
 P4_CLOSURE_BUDGET="${SIMPLE_P4_CLOSURE_BUDGET:-0}"
 P4_SLIM_ACCEPTANCE="${SIMPLE_P4_SLIM_ACCEPTANCE:-auto}"
 P4_STAGE5_TOOLS="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+P4_LIBRARY_UNITS="${SIMPLE_P4_LIBRARY_UNITS:-0}"
 BUILD_LINKER="${SIMPLE_BUILD_LINKER:-auto}"
 WIN_CONFIG="${SIMPLE_WIN_CONFIG:-mingw}"
 TARGET_ARG=""
@@ -65,8 +66,8 @@ Options:
   --menu                         Show interactive Phased Build Menu
   --phase=p3a|p3b|p3|p4a|p4b|p4|all
                                  Select phase non-interactively
-  --compile-mode=shard|file      Phase 3 compile mode (DEFAULT: shard; optional: file)
-  --p3-compile-mode=shard|file   Alias for --compile-mode
+  --compile-mode=file|shard      Phase 3 compile mode (DEFAULT: file; optional: shard)
+  --p3-compile-mode=file|shard   Alias for --compile-mode
   --link-mode=one-binary|dynlib  Phase 3 unit link mode (DEFAULT: one-binary; optional: dynlib + static primitive archive)
   --p4-link-mode=one-binary|dynload
                                  Phase 4 CLI link mode (DEFAULT: one-binary static link)
@@ -78,6 +79,8 @@ Options:
   --with-slim-acceptance         Run scripts/check/check-slim-core-acceptance.shs after P4b (auto-enabled for core-host-slim)
   --no-slim-acceptance           Skip scripts/check/check-slim-core-acceptance.shs after P4b
   --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
+  --library-units                Pass --library-units to Phase 4 native-build invocations (opt-in static archives)
+  --no-library-units             Pass --no-library-units to Phase 4 native-build invocations (DEFAULT: src -> .o)
   --linker=auto|internal|external
                                  Native linker engine for builds (DEFAULT: auto; internal exports SIMPLE_LINKER=internal)
   --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
@@ -131,6 +134,8 @@ while [ "$#" -gt 0 ]; do
     --no-slim-acceptance) P4_SLIM_ACCEPTANCE="0"; shift ;;
     --p4-stage5-tools) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; P4_STAGE5_TOOLS=$2; shift 2 ;;
     --p4-stage5-tools=*) P4_STAGE5_TOOLS=${1#*=}; shift ;;
+    --library-units) P4_LIBRARY_UNITS="1"; shift ;;
+    --no-library-units) P4_LIBRARY_UNITS="0"; shift ;;
     --linker) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BUILD_LINKER=$2; shift 2 ;;
     --linker=*) BUILD_LINKER=${1#*=}; shift ;;
     --win-config) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; WIN_CONFIG=$2; shift 2 ;;
@@ -206,8 +211,16 @@ run_selftest() {
     st_fails=$((st_fails + 1))
   }
   case "$st_dry" in
-    *"LINK_MODE=one-binary"*"P4_LINK_MODE=one-binary"*"P4_NEEDED_BACKENDS="*"P4_ORDER=p4a_then_p4b"*) ;;
-    *) echo "SELFTEST FAIL (2b): missing P3/P4 one-binary, P4_NEEDED_BACKENDS, or P4_ORDER header" >&2; st_fails=$((st_fails + 1)) ;;
+    *"COMPILE_MODE=file"*"LINK_MODE=one-binary"*"P4_LINK_MODE=one-binary"*"P4_NEEDED_BACKENDS="*"P4_LIBRARY_UNITS=0"*"P4_ORDER=p4a_then_p4b"*) ;;
+    *) echo "SELFTEST FAIL (2b): missing COMPILE_MODE=file, P3/P4 one-binary, P4_NEEDED_BACKENDS, P4_LIBRARY_UNITS=0, or P4_ORDER header" >&2; st_fails=$((st_fails + 1)) ;;
+  esac
+  st_dry_lib=$(sh "$st_shs" --dry-run --phase=all --library-units --simulate-host=linux-x86_64 2>&1) || {
+    echo "SELFTEST FAIL (2b2): --dry-run --library-units failed: $st_dry_lib" >&2
+    st_fails=$((st_fails + 1))
+  }
+  case "$st_dry_lib" in
+    *"P4_LIBRARY_UNITS=1"*) ;;
+    *) echo "SELFTEST FAIL (2b2): --library-units did not set P4_LIBRARY_UNITS=1" >&2; st_fails=$((st_fails + 1)) ;;
   esac
   if ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--mode one-binary' || \
      ! printf '%s\n' "$st_dry" | grep -F 'CMD_P3A:' | grep -Fq -- '--profile=dev --debug --no-strip --xray' || \
@@ -546,6 +559,13 @@ case "$P4_STAGE5_TOOLS" in
   all|none) ;;
   *)
     echo "ERROR: invalid --p4-stage5-tools='$P4_STAGE5_TOOLS' (expected all or none)" >&2
+    exit 2 ;;
+esac
+case "$P4_LIBRARY_UNITS" in
+  1|true) P4_LIBRARY_UNITS="1"; P4_LIBRARY_UNITS_FLAG="--library-units" ;;
+  0|false) P4_LIBRARY_UNITS="0"; P4_LIBRARY_UNITS_FLAG="--no-library-units" ;;
+  *)
+    echo "ERROR: invalid library units setting '$P4_LIBRARY_UNITS' (expected 0 or 1)" >&2
     exit 2 ;;
 esac
 case "$BUILD_LINKER" in
@@ -1016,6 +1036,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "P4_CLOSURE_BUDGET=$P4_CLOSURE_BUDGET"
   echo "P4_SLIM_ACCEPTANCE=$P4_SLIM_ACCEPTANCE"
   echo "P4_STAGE5_TOOLS=$P4_STAGE5_TOOLS"
+  echo "P4_LIBRARY_UNITS=$P4_LIBRARY_UNITS"
   echo "BUILD_LINKER=$BUILD_LINKER"
   echo "INTERNAL_LINKER_GATE=$INTERNAL_LINKER_GATE"
   echo "HOST_SPY_SUPPORTED=$HOST_SPY_SUPPORTED"
@@ -1058,7 +1079,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   dry_p4_sources=$(build_p4_sources_str)
   case "$PHASE" in
     p4a|p4|all)
-      echo "CMD_P4_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
+      echo "CMD_P4_DEBUG_XRAY: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} $dry_debug_flags $P4_LIBRARY_UNITS_FLAG --threads $THREADS --cache-dir $P4_DIR/cli-debug/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple-debug${EXE_EXT}"
       echo "CMD_P4_DEBUG_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared $dry_debug_flags --threads $THREADS --cache-dir $P4_DIR/dynlibs-debug/cache --runtime-path $RUNTIME_PATH"
       echo "CMD_P4_DEBUG_SANITY: $P4_DIR/bin/simple-debug${EXE_EXT} --version && run_stage3_hello P4a-debug"
       if [ "$SIMULATE_P4A_FAIL" -eq 1 ]; then
@@ -1073,7 +1094,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         echo "ERROR: [G-P4A-DYN-SPY-SANITY] simulated Phase 4a sanity gate failure; blocking Phase 4b" >&2
         exit 1
       fi
-      echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
+      echo "CMD_P4_RELEASE: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap $dry_p4_sources --entry-closure${dry_plugin_arg} --profile=prod --release --strip $P4_LIBRARY_UNITS_FLAG --threads $THREADS --cache-dir $P4_DIR/cli-release/cache --mode $P4_LINK_MODE --entry src/app/cli/main.spl --runtime-path $RUNTIME_PATH -o $P4_DIR/bin/simple${EXE_EXT}"
       echo "CMD_P4_RELEASE_DYNLIBS: $P3B_BIN native-build --target $STAGE3_RESOLVED_TARGET --backend $BACKEND --runtime-bundle core-c-bootstrap --source $STAGE3_POLICY_K1_ROOT --source src/compiler --source src/app --source src/lib --source src/plugins --entry-closure --emit-shared --profile=prod --release --strip --threads $THREADS --cache-dir $P4_DIR/dynlibs-release/cache --runtime-path $RUNTIME_PATH"
       if [ "$P4_SLIM_ACCEPTANCE" = "1" ]; then
         echo "CMD_P4_SLIM_ACCEPTANCE: sh $SOURCE_ROOT/scripts/check/check-slim-core-acceptance.shs --compiler $P4_DIR/bin/simple${EXE_EXT} --debug-compiler $P4_DIR/bin/simple-debug${EXE_EXT} --root $SOURCE_ROOT --results-dir $P4_DIR/slim-core-acceptance"
@@ -1577,6 +1598,7 @@ run_p4a_debug_spy() {
       set -- "$@" --xray
     fi
     set -- "$@" \
+      "$P4_LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$P4_DIR/cli-debug/cache" \
       --mode "$P4_LINK_MODE" \
@@ -1721,6 +1743,7 @@ run_p4b_release() {
     set -- "$@" \
       --timeout 14400 \
       --profile=prod --release --strip \
+      "$P4_LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$P4_DIR/cli-release/cache" \
       --mode "$P4_LINK_MODE" \
@@ -1806,6 +1829,7 @@ run_p4b_release() {
         fi
         set -- "$@" \
           --profile=prod --release --strip \
+          "$P4_LIBRARY_UNITS_FLAG" \
           --threads "$THREADS" \
           --cache-dir "$P4_DIR/tools-cache" \
           --mode one-binary \

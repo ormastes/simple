@@ -1,0 +1,238 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{
+    file_exists, file_write, dir_create_all, dir_remove_all,
+    process_run, env_get, host_os, host_arch, getpid
+}
+use std.nogc_sync_mut.io.env_ops.{env_set}
+use compiler.backend.runtime_compiler.{find_c_compiler}
+use compiler.driver.driver_build.library_unit_archive_v1.{
+    LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1,
+    library_unit_archiver_v1,
+    library_unit_archive_complete_v1,
+    library_unit_receipt_read_v1
+}
+use compiler.driver.driver_build.library_unit_link_v1.{
+    LIBRARY_UNITS_FLAG_V1,
+    LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1,
+    NO_LIBRARY_UNITS_FLAG_V1,
+    LibraryUnitModeInputsV1,
+    library_unit_select_build_mode_v1,
+    library_unit_env_bindings_for_inputs_v1
+}
+use compiler.driver.driver_build.library_unit_dynlib_v1.{
+    LibraryUnitClosureModuleRowV1,
+    LibraryUnitClosurePackageRequestV1,
+    library_unit_resolve_host_tag_v1
+}
+use compiler.driver.driver_build.library_unit_static_v1.{
+    library_unit_static_whole_archive_flags_v1,
+    library_unit_partition_and_archive_closure_v1
+}
+
+fn _compile_static_spec_c_obj(cc: text, src_path: text, obj_path: text, code: text) -> bool:
+    if not file_write(src_path, code):
+        return false
+    val (_out, _err, rc) = process_run(cc, ["-c", "-fPIC", "-O1", src_path, "-o", obj_path])
+    rc == 0 and file_exists(obj_path)
+
+describe "library_unit_link_v1 static-units mode selection":
+    it "selects StaticUnits for explicit --library-units over --mode one-binary and SIMPLE_LINKER=internal":
+        expect(LIBRARY_UNITS_STATIC_EXPLICIT_ENV_V1).to_equal("SIMPLE_LIBRARY_UNITS_STATIC_EXPLICIT")
+
+        val one_bin_explicit = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
+            args: ["--entry", "src/app/cli/main.spl", "--mode", "one-binary", LIBRARY_UNITS_FLAG_V1],
+            build_mode: "one-binary", stage3_env: "1", stage4_env: "1",
+            stage3_dynlib_env: "1", library_units_env: "1", whole_program_env: "",
+            explicit_emit_mode: "", target_or_os: "macos"))
+        expect(one_bin_explicit.to_text()).to_equal("static-units")
+
+        val one_bin_bind = library_unit_env_bindings_for_inputs_v1(LibraryUnitModeInputsV1(
+            args: ["--entry", "src/app/cli/main.spl", "--mode", "one-binary", LIBRARY_UNITS_FLAG_V1],
+            build_mode: "one-binary", stage3_env: "", stage4_env: "",
+            stage3_dynlib_env: "", library_units_env: "", whole_program_env: "",
+            explicit_emit_mode: "", target_or_os: "macos"))
+        expect(one_bin_bind.mode.to_text()).to_equal("static-units")
+        expect(one_bin_bind.library_units_env).to_equal("1")
+        expect(one_bin_bind.stage3_dynlib_env).to_equal("0")
+        expect(one_bin_bind.static_explicit_env).to_equal("1")
+
+        val internal_explicit = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
+            args: ["--entry", "src/app/cli/main.spl", LIBRARY_UNITS_FLAG_V1],
+            build_mode: "dynload", stage3_env: "1", stage4_env: "",
+            stage3_dynlib_env: "", library_units_env: "", whole_program_env: "",
+            explicit_emit_mode: "", target_or_os: "linux", linker_env: "internal"))
+        expect(internal_explicit.to_text()).to_equal("static-units")
+
+    it "honors --no-library-units override and keeps inherited --mode one-binary without --library-units on flat-objects":
+        val disabled = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
+            args: [LIBRARY_UNITS_FLAG_V1, NO_LIBRARY_UNITS_FLAG_V1],
+            build_mode: "dynload", stage3_env: "1", stage4_env: "",
+            stage3_dynlib_env: "1", library_units_env: "1", whole_program_env: "",
+            explicit_emit_mode: "", target_or_os: "macos"))
+        expect(disabled.to_text()).to_equal("flat-objects")
+
+        val inherited_s3_one_bin = library_unit_select_build_mode_v1(LibraryUnitModeInputsV1(
+            args: ["--entry", "src/app/cli/bootstrap_main.spl", "--mode", "one-binary"],
+            build_mode: "one-binary", stage3_env: "1", stage4_env: "",
+            stage3_dynlib_env: "1", library_units_env: "1", whole_program_env: "",
+            explicit_emit_mode: "", target_or_os: "macos"))
+        expect(inherited_s3_one_bin.to_text()).to_equal("flat-objects")
+
+describe "library_unit_static_whole_archive_flags_v1":
+    it "emits platform-specific whole-archive flags for Darwin, Linux ELF, and Windows MSVC":
+        val archives = ["/cache/liba.a", "/cache/libb.a"]
+        expect(library_unit_static_whole_archive_flags_v1([], "macos")).to_equal([])
+
+        val darwin_flags = library_unit_static_whole_archive_flags_v1(archives, "aarch64-apple-darwin")
+        expect(darwin_flags).to_equal(["-Wl,-force_load,/cache/liba.a", "-Wl,-force_load,/cache/libb.a"])
+
+        val linux_flags = library_unit_static_whole_archive_flags_v1(archives, "x86_64-unknown-linux-gnu")
+        expect(linux_flags).to_equal([
+            "-Wl,--whole-archive", "/cache/liba.a", "/cache/libb.a", "-Wl,--no-whole-archive"
+        ])
+
+        val msvc_flags = library_unit_static_whole_archive_flags_v1(archives, "x86_64-pc-windows-msvc")
+        expect(msvc_flags).to_equal(["/WHOLEARCHIVE:/cache/liba.a", "/WHOLEARCHIVE:/cache/libb.a"])
+
+describe "library_unit_partition_and_archive_closure_v1":
+    it "returns no-library-units error when no simple.sdn manifest exists above entry":
+        val res = library_unit_partition_and_archive_closure_v1(
+            LibraryUnitClosurePackageRequestV1(
+                repo_root: "",
+                entry_source: "/tmp/standalone_hello_no_manifest_v1.spl",
+                output_path: "/tmp/standalone_hello_no_manifest_v1",
+                cache_root: "/tmp/standalone_cache_v1",
+                producer_identity: "static-spec-prod-v1",
+                scope_key: "static-spec-scope-v1",
+                target_or_os: "",
+                rows: [
+                    LibraryUnitClosureModuleRowV1(
+                        module_name: "main",
+                        source_path: "/tmp/standalone_hello_no_manifest_v1.spl",
+                        object_path: "/tmp/main.o")
+                ]),
+            "")
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_start_with("no-library-units:")
+
+    it "builds cold archives/ifaces/receipts, reuses warm cache, and resolves internal linker objects":
+        val cc = find_c_compiler()
+        val ar_res = library_unit_archiver_v1()
+        if host_os() != "windows" and cc != "" and ar_res.is_ok():
+            val root = "build/spec_library_unit_static_v1_{getpid()}"
+            val _clean = dir_remove_all(root)
+            expect(dir_create_all("{root}/src/lib/nogc_sync_mut/http")).to_equal(true)
+            expect(dir_create_all("{root}/src/compiler/00.common")).to_equal(true)
+            expect(dir_create_all("{root}/src/compiler/80.driver")).to_equal(true)
+            expect(dir_create_all("{root}/src/app/cli")).to_equal(true)
+            expect(dir_create_all("{root}/src/compiler_rust")).to_equal(true)
+            expect(dir_create_all("{root}/objs")).to_equal(true)
+            expect(dir_create_all("{root}/dist")).to_equal(true)
+
+            expect(file_write("{root}/src/compiler_rust/simple.sdn",
+                "project:\n  name: simple-rust-runtime\n  version: 1.0.0\n  type: runtime\n  root: .\n")).to_equal(true)
+            expect(file_write("{root}/src/lib/simple.sdn",
+                "project:\n  name: simple-std\n  version: 1.0.0\n  type: library\n  root: .\n  dependencies:\n    - project: ../compiler_rust\n")).to_equal(true)
+            expect(file_write("{root}/src/compiler/00.common/simple.sdn",
+                "project:\n  name: simple-compiler-common\n  version: 1.0.0\n  type: library\n  root: .\n  dependencies:\n    - project: ../../lib\n")).to_equal(true)
+            expect(file_write("{root}/src/compiler/simple.sdn",
+                "project:\n  name: simple-compiler\n  version: 1.0.0\n  type: library\n  root: .\n  sources:\n    include: [\"**/*.spl\"]\n    exclude: [\"00.common/**\"]\n  dependencies:\n    - project: ./00.common\n    - project: ../lib\n    - project: ../compiler_rust\n")).to_equal(true)
+            expect(file_write("{root}/src/app/simple.sdn",
+                "project:\n  name: simple-app\n  version: 1.0.0\n  type: application\n  root: .\n  dependencies:\n    - project: ../compiler\n    - project: ../lib\n    - project: ../compiler_rust\n")).to_equal(true)
+
+            expect(file_write("{root}/src/lib/string_core.spl", "pub fn prim_static_val() -> i64: 10\n")).to_equal(true)
+            expect(file_write("{root}/src/lib/nogc_sync_mut/http/client.spl", "pub fn std_static_fn() -> i64: 11\n")).to_equal(true)
+            expect(file_write("{root}/src/compiler/00.common/types.spl", "pub fn common_static_fn() -> i64: 12\n")).to_equal(true)
+            expect(file_write("{root}/src/compiler/80.driver/driver.spl", "pub fn compiler_static_fn() -> i64: 22\n")).to_equal(true)
+            expect(file_write("{root}/src/app/cli/helper.spl", "pub fn app_static_fn() -> i64: 42\n")).to_equal(true)
+            expect(file_write("{root}/src/app/cli/bootstrap_main.spl", "fn main() -> i64: 0\n")).to_equal(true)
+
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/prim.c", "{root}/objs/prim.o",
+                "int prim_static_val(void) { return 10; }\n")).to_equal(true)
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/std_mod.c", "{root}/objs/std_mod.o",
+                "extern int prim_static_val(void);\nint std_static_fn(void) { return prim_static_val() + 1; }\n")).to_equal(true)
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/common_mod.c", "{root}/objs/common_mod.o",
+                "extern int std_static_fn(void);\nint common_static_fn(void) { return std_static_fn() + 1; }\n")).to_equal(true)
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/compiler_mod.c", "{root}/objs/compiler_mod.o",
+                "extern int common_static_fn(void);\nint compiler_static_fn(void) { return common_static_fn() + 10; }\n")).to_equal(true)
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/app_helper.c", "{root}/objs/app_helper.o",
+                "extern int compiler_static_fn(void);\nint app_static_fn(void) { return compiler_static_fn() + 20; }\n")).to_equal(true)
+            expect(_compile_static_spec_c_obj(cc, "{root}/objs/entry_main.c", "{root}/objs/entry_main.o",
+                "extern int app_static_fn(void);\nint main(void) { return app_static_fn() == 42 ? 0 : 1; }\n")).to_equal(true)
+
+            val host_tag = library_unit_resolve_host_tag_v1("", host_os(), host_arch())
+            val rows = [
+                LibraryUnitClosureModuleRowV1(module_name: "std.string_core", source_path: "{root}/src/lib/string_core.spl", object_path: "{root}/objs/prim.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "std.nogc_sync_mut.http.client", source_path: "{root}/src/lib/nogc_sync_mut/http/client.spl", object_path: "{root}/objs/std_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "compiler.common.types", source_path: "{root}/src/compiler/00.common/types.spl", object_path: "{root}/objs/common_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "compiler.driver.driver", source_path: "{root}/src/compiler/80.driver/driver.spl", object_path: "{root}/objs/compiler_mod.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "app.cli.helper", source_path: "{root}/src/app/cli/helper.spl", object_path: "{root}/objs/app_helper.o"),
+                LibraryUnitClosureModuleRowV1(module_name: "app.cli.bootstrap_main", source_path: "{root}/src/app/cli/bootstrap_main.spl", object_path: "{root}/objs/entry_main.o")
+            ]
+            val out_bin = "{root}/dist/static_app"
+            val pkg_req = LibraryUnitClosurePackageRequestV1(
+                repo_root: root,
+                entry_source: "{root}/src/app/cli/bootstrap_main.spl",
+                output_path: out_bin,
+                cache_root: "{root}/cache",
+                producer_identity: "static-spec-prod-v1",
+                scope_key: "static-spec-scope-v1",
+                target_or_os: "",
+                rows: rows)
+
+            val old_s3 = env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? ""
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", "")
+            val cold_res = library_unit_partition_and_archive_closure_v1(pkg_req, "")
+            val warm_res = library_unit_partition_and_archive_closure_v1(pkg_req, "")
+            val internal_res = library_unit_partition_and_archive_closure_v1(pkg_req, "internal")
+            env_set("SIMPLE_BOOTSTRAP_STAGE3", old_s3)
+
+            expect(cold_res.is_ok()).to_equal(true)
+            val cold = cold_res.unwrap()
+            expect(cold.unit_artifacts.len()).to_equal(4)
+            expect(cold.effective_link_objects.len()).to_equal(2)
+            expect(cold.effective_link_objects[0]).to_equal("{root}/objs/entry_main.o")
+            expect(cold.effective_link_objects[1]).to_contain("libsimple-primitive-{host_tag.platform}-{host_tag.cpu}.a")
+            expect(cold.extra_linker_flags.len() > 0).to_equal(true)
+            for art in cold.unit_artifacts:
+                expect(art.reused).to_equal(false)
+                expect(file_exists(art.archive_path)).to_equal(true)
+                expect(file_exists(art.iface_path)).to_equal(true)
+                expect(file_exists(art.receipt_path)).to_equal(true)
+                expect(library_unit_archive_complete_v1(art.unit_dir, art.unit).is_ok()).to_equal(true)
+                val rcpt = library_unit_receipt_read_v1(art.unit_dir)
+                expect(rcpt.is_ok()).to_equal(true)
+                expect(rcpt.unwrap().artifact_kind).to_equal(LIBRARY_UNIT_ARTIFACT_ARCHIVE_V1)
+                expect(art.object_paths.len() > 0).to_equal(true)
+                for op in art.object_paths:
+                    expect(file_exists(op)).to_equal(true)
+
+            expect(warm_res.is_ok()).to_equal(true)
+            val warm = warm_res.unwrap()
+            expect(warm.unit_artifacts.len()).to_equal(4)
+            for art in warm.unit_artifacts:
+                expect(art.reused).to_equal(true)
+
+            expect(internal_res.is_ok()).to_equal(true)
+            val internal = internal_res.unwrap()
+            expect(internal.extra_linker_flags.len()).to_equal(0)
+            expect(internal.effective_link_objects.len()).to_equal(6)
+            expect(internal.effective_link_objects[0]).to_equal("{root}/objs/entry_main.o")
+            expect(internal.effective_link_objects[5]).to_equal("{root}/objs/prim.o")
+
+            # Link and execute the external whole-archive binary to verify symbol resolution
+            var link_argv: [text] = []
+            for eo in cold.effective_link_objects:
+                link_argv.push(eo)
+            for fl in cold.extra_linker_flags:
+                link_argv.push(fl)
+            link_argv.push("-o")
+            link_argv.push(out_bin)
+            val (l_out, l_err, l_code) = process_run(cc, link_argv)
+            if l_code != 0:
+                expect("{l_err}{l_out}").to_equal("")
+            expect(l_code).to_equal(0)
+            val (_run_out, _run_err, run_code) = process_run(out_bin, [])
+            expect(run_code).to_equal(0)
+
+            val _rm = dir_remove_all(root)

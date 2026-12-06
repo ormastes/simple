@@ -19,6 +19,7 @@ output='' build_root='' source_root="$repo_root" runtime_path='' cache_dir=''
 p4_bin='' p4_debug_bin='' backend='llvm' build_mode="${SIMPLE_P7_BUILD_MODE:-file}" jobs='2' target_arg=''
 composition="${SIMPLE_P4_COMPOSITION:-auto}"
 p4_stage5_tools="${SIMPLE_P4_STAGE5_TOOLS:-all}"
+p7_library_units="${SIMPLE_P7_LIBRARY_UNITS:-0}"
 dry_run=0 path_check=0 simulate_host='' win_config=${SIMPLE_WIN_CONFIG:-mingw}
 
 while [ "$#" -gt 0 ]; do
@@ -37,6 +38,8 @@ Usage: sh scripts/bootstrap/phase7.shs [options]
   --build-mode=file|phased   Build mode (default: file; phased -> shard)
   --composition=auto|default|core-host-slim
   --p4-stage5-tools=all|none
+  --library-units          Enable static library-unit archive/cache linking
+  --no-library-units       Use flat src -> .o per-file linking (default)
   --jobs=<N>|--threads=<N>
   --target=<triple>
   --dry-run | --path-check | --simulate-host=<plat-cpu> | --msvc | --mingw
@@ -103,6 +106,8 @@ EOF
       shift ;;
     --jobs=*|--threads=*) jobs=${1#*=} ;;
     --target=*) target_arg=${1#*=} ;;
+    --library-units) p7_library_units=1 ;;
+    --no-library-units) p7_library_units=0 ;;
     --dry-run) dry_run=1 ;;
     --path-check) path_check=1 ;;
     --simulate-host=*) simulate_host=${1#*=} ;;
@@ -124,6 +129,12 @@ phase_host_resolve "$simulate_host" "$win_config"
 if [ -n "$target_arg" ]; then
   ph_target="$target_arg"
 fi
+
+case "$p7_library_units" in
+  1|true) p7_library_units=1; p7_lib_units_flag="--library-units" ;;
+  0|false) p7_library_units=0; p7_lib_units_flag="--no-library-units" ;;
+  *) arg_error "invalid library-units '$p7_library_units' (expected 0 or 1)" ;;
+esac
 
 if [ "$composition" = "auto" ]; then
   if [ -d "$source_root/src/compositions/core_host_slim" ]; then
@@ -175,13 +186,13 @@ p7_rel_bin="$p7_root/bin/simple$ph_exe"
 p7_dbg_bin="$p7_root/bin/simple-debug$ph_exe"
 
 if [ "$dry_run" -eq 1 ]; then
-  printf 'PHASE7_PLAN|target=%s|backend=%s|build_mode=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal\n' \
-    "$ph_target" "$backend" "$build_mode" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root"
-  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=prod --release --strip --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
-    "$p4_bin" "$ph_target" "$backend" "$p7_rel_bin"
+  printf 'PHASE7_PLAN|target=%s|backend=%s|build_mode=%s|composition=%s|p4_stage5_tools=%s|p4_bin=%s|p7_root=%s|linker=internal|library_units=%s\n' \
+    "$ph_target" "$backend" "$build_mode" "$composition" "$p4_stage5_tools" "$p4_bin" "$p7_root" "$p7_library_units"
+  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s %s --profile=prod --release --strip --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
+    "$p4_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_rel_bin"
   if [ -x "$p4_debug_bin" ] && { [ "$ph_plat" = "darwin" ] || [ "$ph_plat" = "linux" ]; }; then
-    printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=dev --debug --debug-info=none --no-strip --xray --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
-      "$p4_bin" "$ph_target" "$backend" "$p7_dbg_bin"
+    printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s %s --profile=dev --debug --debug-info=none --no-strip --xray --go-to-end --mode one-binary --entry src/app/cli/main.spl -o %s\n' \
+      "$p4_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_dbg_bin"
   fi
   if [ "$p4_stage5_tools" = "all" ]; then
     for tool_spec in \
@@ -191,15 +202,17 @@ if [ "$dry_run" -eq 1 ]; then
       "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl" \
       "simple_provider:src/app/provider_cli/main.spl" \
       "simple_build_progress:src/app/build_progress/main.spl" \
-      "simple_dynsmf_status:src/app/startup/dynsmf_status_main.spl"; do
+      "simple_dynsmf_status:src/app/startup/dynsmf_status_main.spl" \
+      "simple_lint:src/app/cli/lint_entry.spl" \
+      "simple_smf_run:src/app/smf_run/main.spl"; do
       t_name="${tool_spec%%:*}"
       t_entry="${tool_spec#*:}"
-      printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --profile=prod --release --strip --go-to-end --mode one-binary --entry %s -o %s/essentials/%s%s\n' \
-        "$p4_bin" "$ph_target" "$backend" "$t_entry" "$p7_root" "$t_name" "$ph_exe"
+      printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s %s --profile=prod --release --strip --go-to-end --mode one-binary --entry %s -o %s/essentials/%s%s\n' \
+        "$p4_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$t_entry" "$p7_root" "$t_name" "$ph_exe"
     done
   fi
-  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s --runtime-bundle core-c-bootstrap --profile=prod --release --strip --go-to-end --mode one-binary test/04_smoke/bootstrap_hello_world.spl -o %s\n' \
-    "$p7_rel_bin" "$ph_target" "$backend" "$p7_root/hello/hello$ph_exe"
+  printf 'PHASE7_CMD|SIMPLE_LINKER=internal %s native-build --target %s --backend %s %s --runtime-bundle core-c-bootstrap --profile=prod --release --strip --go-to-end --mode one-binary test/04_smoke/bootstrap_hello_world.spl -o %s\n' \
+    "$p7_rel_bin" "$ph_target" "$backend" "$p7_lib_units_flag" "$p7_root/hello/hello$ph_exe"
   exit 0
 fi
 
@@ -315,7 +328,7 @@ run_internal_native_build() {
       export SIMPLE_MIR_SHARD_COUNT="${SIMPLE_MIR_SHARD_COUNT:-64}"
       export SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-1}"
     fi
-    exec "$_compiler" native-build "$@"
+    exec "$_compiler" native-build "$@" "$p7_lib_units_flag"
   )
 }
 
@@ -428,7 +441,9 @@ if [ "$p4_stage5_tools" = "all" ]; then
     "simple_lsp_mcp_server:src/app/simple_lsp_mcp/main.spl" \
     "simple_provider:src/app/provider_cli/main.spl" \
     "simple_build_progress:src/app/build_progress/main.spl" \
-    "simple_dynsmf_status:src/app/startup/dynsmf_status_main.spl"; do
+    "simple_dynsmf_status:src/app/startup/dynsmf_status_main.spl" \
+    "simple_lint:src/app/cli/lint_entry.spl" \
+    "simple_smf_run:src/app/smf_run/main.spl"; do
     t_name="${tool_spec%%:*}"
     t_entry="${tool_spec#*:}"
     t_out="$p7_root/essentials/${t_name}${ph_exe}"
@@ -498,6 +513,19 @@ if [ "$p4_stage5_tools" = "all" ]; then
       simple_dynsmf_status)
         SIMPLE_LIB="$source_root/src" "$t_out" >/dev/null || {
           echo "ERROR: [P7:$t_name] smoke check failed on $t_out" >&2
+          exit 1
+        }
+        ;;
+      simple_lint)
+        "$t_out" lint --help >/dev/null || {
+          echo "ERROR: [P7:$t_name] --help smoke check failed on $t_out" >&2
+          exit 1
+        }
+        ;;
+      simple_smf_run)
+        _smf_out=$("$t_out" 2>&1 || true)
+        printf '%s\n' "$_smf_out" | grep -Fq "usage: simple_smf_run" || {
+          echo "ERROR: [P7:$t_name] usage smoke check failed on $t_out" >&2
           exit 1
         }
         ;;
