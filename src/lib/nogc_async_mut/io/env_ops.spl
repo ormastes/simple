@@ -1,9 +1,130 @@
-"""
-# No-GC Async Environment Operations
+#![allow(primitive_api)] # moved-verbatim ABI surface (i64 status codes, tuple snapshots) from the sync original; domain-type migration is out of scope for the ownership transfer
+# Environment Operations - no-GC async owner
+#
+# Moved from std.nogc_sync_mut.io.env_ops on 2026-12-06 (nogc async backend
+# migration Phase 1); bodies are identical and the sync module re-exports this
+# owner. env_get_nullable is added here (carved from std.nogc_sync_mut.io_runtime)
+# so async callers read the environment without a sync-family edge. The env ABI
+# leaf is the neutral std.sffi.system_env_core.
 
-Compatibility facade over the no-GC sync environment backend.
-"""
+use std.sffi.system_env_core.{env_vars_nilable, env_get_nilable}
+use std.io_runtime.{process_run, env_set_process, env_remove_process, env_get_opt}
+use std.io_runtime.{cwd_process}
 
-export use std.nogc_sync_mut.io.env_ops.{
-    env_get, env_set, cwd, home, env_vars, host_arch, host_os
-}
+fn _io_env_vars_raw() -> [(text, text)]?:
+    env_vars_nilable()
+
+# Nil comparisons do not narrow optional receivers. Bind the text payload
+# before invoking text methods; keep detection pure for parallel tests.
+@always_inline
+pub fn os_value_is_windows(os_value: text?) -> bool:
+    """Recognize Windows in an optional OS environment value, ignoring case.
+
+    Missing and empty values return false. This function does not read or
+    change the environment.
+    """
+    # Bug: native_helper_provider_globals_and_receivers_2026-10-05.
+    # Keep the same nil/empty behavior while publishing concrete text receivers.
+    val os_env: text = os_value ?? ""
+    val lowered: text = os_env.lower()
+    lowered.contains("windows")
+
+fn _env_is_windows_platform() -> bool:
+    os_value_is_windows(env_get_opt("OS"))
+
+# --- Shell helpers (local copies to avoid circular imports) ---
+
+fn _env_shell(command: text) -> (text, text, i64):
+    process_run("/bin/sh", ["-c", command])
+
+# reason: positional io env_ops API
+fn _env_shell_output_trimmed(command: text, default: text) -> text:
+    val (out, err, code) = _env_shell(command)
+    if code == 0:
+        out.trim()
+    else:
+        default
+
+# ============================================================================
+# Environment Functions
+# ============================================================================
+
+# `rt_env_get` yields nil for an UNSET variable. TOTAL with the documented
+# default "": this symbol is re-exported as `std.io.env_get` across a very
+# wide surface whose call sites index/concatenate the result, so it follows
+# std.io_runtime.env_get's established ""-for-unset convention rather than
+# widening. Callers that must tell unset from explicitly-empty use
+# std.io_runtime.env_get_opt, which is nil-for-unset by construction.
+pub fn env_get(key: text) -> text:
+    env_get_opt(key) ?? ""
+
+# reason: positional io env_ops API
+pub fn env_set(key: text, value: text) -> bool:
+    env_set_process(key, value)
+
+# reason: positional io env_ops API
+pub fn env_unset(key: text) -> bool:
+    env_remove_process(key)
+
+pub fn cwd() -> text:
+    cwd_process()
+
+# TOTAL with the documented default "": HOME unset is reported as empty,
+# matching std.io_runtime.env_get's documented ""-for-unset convention.
+# Callers needing to distinguish unset use std.io_runtime.env_get_opt.
+pub fn home() -> text:
+    env_get_opt("HOME") ?? ""
+
+@unsafe(reason: "environment snapshot ownership and allocation failure remain visible to the caller", capabilities: [ffi])
+pub fn env_vars() -> [(text, text)]?:
+    _io_env_vars_raw()
+
+pub fn host_arch() -> text:
+    if _env_is_windows_platform():
+        val proc_arch = env_get("PROCESSOR_ARCHITECTURE")
+        if proc_arch != "":
+            match proc_arch.lower():
+                case "amd64" | "x64": "x86_64"
+                case "x86": "i686"
+                case "arm64": "aarch64"
+                case "arm": "arm"
+                case _: "x86_64"
+        else:
+            "x86_64"
+    else:
+        val arch = _env_shell_output_trimmed("uname -m", "x86_64")
+        match arch:
+            case "x86_64" | "amd64": "x86_64"
+            case "i686" | "i386" | "i586": "i686"
+            case "aarch64" | "arm64": "aarch64"
+            case "armv7l" | "armv7" | "arm": "armv7"
+            # FreeBSD reports its riscv64 machine as plain `riscv`.
+            case "riscv64" | "riscv": "riscv64"
+            case "riscv32": "riscv32"
+            case _: arch
+
+pub fn host_is_simpleos() -> bool:
+    """True under the SimpleOS kernel. host_os() cannot report it: hosted
+    runtimes emit only windows/macos/linux/unix, so the kernel exports
+    SIMPLE_OS_KERNEL=simpleos instead (same detector as gpu ffi_dispatch)."""
+    (env_get("SIMPLE_OS_KERNEL") ?? "") == "simpleos"
+
+pub fn host_os() -> text:
+    if _env_is_windows_platform():
+        "windows"
+    else:
+        val os = _env_shell_output_trimmed("uname -s", "linux")
+        match os:
+            case "Linux": "linux"
+            case "Darwin": "macos"
+            case "FreeBSD": "freebsd"
+            case "OpenBSD": "openbsd"
+            case "NetBSD": "netbsd"
+            case _: os.lower()
+
+# Carved from std.nogc_sync_mut.io_runtime (same rt_env_get ABI leaf via the
+# neutral env_get_nilable): nil-for-unset, distinct from env_get's "" default.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in env_get_nullable", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+pub fn env_get_nullable(key: text) -> text?:
+    env_get_nilable(key)

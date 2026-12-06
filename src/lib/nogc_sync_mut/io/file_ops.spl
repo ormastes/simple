@@ -24,6 +24,11 @@ use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.sosix.secure_temp_dir.{
     sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
     sosix_secure_temp_dir_make}
+
+# Metadata primitives are owned by the no-GC async family (nogc async backend
+# migration Phase 1, 2026-12-06); bodies are identical to the removed local
+# definitions and re-exporting keeps every historical caller working.
+export use std.nogc_async_mut.io.file_meta.{file_exists, file_size, file_size_raw, file_modified_time}
 @unsafe(reason: "legacy UTF-8 replacement provider owns create mode and empty-write semantics", capabilities: [ffi])
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
 @unsafe(reason: "raw nullable mmap byte-array ABI; nil means mapping or read failure", capabilities: [ffi])
@@ -42,8 +47,6 @@ extern fn rt_munmap(addr: i64, size: i64) -> bool
 extern fn rt_madvise(addr: i64, size: i64, advice: i64) -> bool
 @unsafe(reason: "raw memory-sync ABI; address and extent must describe a live mapping", capabilities: [ffi, raw_ptr])
 extern fn rt_msync(addr: i64, size: i64) -> bool
-@unsafe(reason: "raw file-existence predicate; false conflates missing, inaccessible, and provider failure", capabilities: [ffi])
-extern fn rt_file_exists(path: text) -> bool
 @unsafe(reason: "raw no-follow regular-file predicate; false conflates path kind, access, and provider failure", capabilities: [ffi])
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
 # Byte-array sibling for binary payloads (images/archives): identical
@@ -74,11 +77,6 @@ extern fn rt_file_stat(path: text) -> i64
 # ============================================================================
 # Core File Operations
 # ============================================================================
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn file_exists(path: text) -> bool:
-    unsafe(capabilities: [ffi]):
-        rt_file_exists(host_path_native(path))
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_is_regular_no_follow", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn file_is_regular_no_follow(path: text) -> bool:
@@ -149,11 +147,6 @@ fn _read_no_follow_failure_name() -> text:
     elif code == 9: "read failed"
     elif code == 10: "content is not valid utf-8"
     else: "arm {code}"
-
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_size_raw", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-fn file_size_raw(path: text) -> i64:
-    unsafe(capabilities: [ffi]):
-        rt_file_size(host_path_native(path))
 
 # reason positional io file_ops API
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_write", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -510,17 +503,6 @@ fn file_stat(path: text) -> i64:
     unsafe(capabilities: [ffi]):
         rt_file_stat(host_path_native(path))
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_modified_time", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
-pub fn file_modified_time(path: text) -> i64:
-    # Get file modification time in seconds since epoch.
-    # A zero result fails closed: cache users must treat it as unavailable.
-    # rt_file_stat is the same measurement in one call; the handle-based
-    # rt_stat_open/mtime/free family was declared without runtime exports
-    # and cannot link (see
-    # doc/08_tracking/bug/seed_declared_return_check_rejects_cross_module_named_types_2026-09-16.md).
-    unsafe(capabilities: [ffi]):
-        rt_file_stat(host_path_native(path))
-
 fn file_remove(path: text) -> bool:
     file_delete(path)
 
@@ -552,9 +534,6 @@ pub fn file_unlock(handle: i64) -> bool:
     unsafe(capabilities: [ffi]):
         released = rt_file_unlock(handle)
     released
-
-fn file_size(path: text) -> i64:
-    file_size_raw(path)
 
 # --- Memory-Mapped File I/O (SFFI wrappers) ---
 

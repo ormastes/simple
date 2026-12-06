@@ -77,6 +77,125 @@ describe "fiber io reactor":
         fiber_io_close(fiber_io_pump(closed.reactor, pump.sched, 1000).reactor)
         file_delete(path)
 
+    it "routes two in-flight opens to their own operations":
+        # Out-of-order safety: both opens may complete in one pump batch in any
+        # order; each op id must observe its own fd and its own file's bytes.
+        val path_a = ".fiber_io_spec_a_{getpid()}.txt"
+        val path_b = ".fiber_io_spec_b_{getpid()}.txt"
+        file_write_exact(path_a, "alpha")
+        file_write_exact(path_b, "bravo!")
+        var r = fiber_io_new(16)
+        val sub_a = fiber_io_submit_open(r, path_a)
+        r = sub_a.reactor
+        val sub_b = fiber_io_submit_open(r, path_b)
+        r = sub_b.reactor
+        expect(sub_a.op != sub_b.op).to_be(true)
+        var s = fiber_sched_new([0], 1)
+        var pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        expect(fiber_io_ready(r, sub_a.op)).to_be(true)
+        expect(fiber_io_ready(r, sub_b.op)).to_be(true)
+        val fd_a = fiber_io_result(r, sub_a.op)
+        val fd_b = fiber_io_result(r, sub_b.op)
+        expect(fd_a >= 0).to_be(true)
+        expect(fd_b >= 0).to_be(true)
+        expect(fd_a != fd_b).to_be(true)
+        val read_a = fiber_io_submit_read(r, fd_a, 64, 0)
+        r = read_a.reactor
+        val read_b = fiber_io_submit_read(r, fd_b, 64, 0)
+        r = read_b.reactor
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        expect(fiber_io_data(r, read_a.op)).to_equal("alpha")
+        expect(fiber_io_data(r, read_b.op)).to_equal("bravo!")
+        val close_a = fiber_io_submit_close(r, fd_a)
+        r = close_a.reactor
+        val close_b = fiber_io_submit_close(r, fd_b)
+        r = close_b.reactor
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        pump = fiber_io_pump(r, s, 1000)
+        fiber_io_close(pump.reactor)
+        file_delete(path_a)
+        file_delete(path_b)
+
+    it "a completion recorded before the park is consumed without parking":
+        # Completion-before-park: the result is recorded with no fiber parked,
+        # so a fiber that checks fiber_io_ready before parking never sleeps
+        # through a finished operation.
+        val path = _fio_path()
+        file_write_exact(path, "early")
+        var r = fiber_io_new(16)
+        var s = fiber_sched_new([0], 100)
+        val sub = fiber_io_submit_open(r, path)
+        r = sub.reactor
+        val pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        expect(fiber_sched_parked_count(s)).to_equal(0)
+        expect(fiber_io_ready(r, sub.op)).to_be(true)
+        val fd = fiber_io_result(r, sub.op)
+        expect(fd >= 0).to_be(true)
+        r = fiber_io_forget(r, sub.op)
+        expect(fiber_io_ready(r, sub.op)).to_be(false)
+        val closed = fiber_io_submit_close(r, fd)
+        fiber_io_close(fiber_io_pump(closed.reactor, s, 1000).reactor)
+        file_delete(path)
+
+    it "admits sequential operations at queue depth one":
+        # Queue depth one with sequential admission: each operation must
+        # complete exactly once with its own result before the next is
+        # admitted, and a completion recorded before the park is still routed.
+        val path_a = ".fiber_io_spec_q1a_{getpid()}.txt"
+        val path_b = ".fiber_io_spec_q1b_{getpid()}.txt"
+        file_write_exact(path_a, "first")
+        file_write_exact(path_b, "second")
+        var r = fiber_io_new(1)
+        var s = fiber_sched_new([0], 1)
+        var sub = fiber_io_submit_open(r, path_a)
+        r = sub.reactor
+        val op_a = sub.op
+        var pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        expect(pump.completed).to_equal(1)
+        expect(fiber_io_ready(r, op_a)).to_be(true)
+        val fd_a = fiber_io_result(r, op_a)
+        expect(fd_a >= 0).to_be(true)
+        r = fiber_io_forget(r, op_a)
+        sub = fiber_io_submit_open(r, path_b)
+        r = sub.reactor
+        val op_b = sub.op
+        expect(op_b != op_a).to_be(true)
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        s = pump.sched
+        expect(fiber_io_ready(r, op_b)).to_be(true)
+        expect(fiber_io_ready(r, op_a)).to_be(false)
+        val fd_b = fiber_io_result(r, op_b)
+        expect(fd_b >= 0).to_be(true)
+        val read_b = fiber_io_submit_read(r, fd_b, 64, 0)
+        r = read_b.reactor
+        pump = fiber_io_pump(r, s, 1000)
+        r = pump.reactor
+        expect(fiber_io_data(r, read_b.op)).to_equal("second")
+        val close_a = fiber_io_submit_close(r, fd_a)
+        r = close_a.reactor
+        val close_b = fiber_io_submit_close(r, fd_b)
+        r = close_b.reactor
+        fiber_io_close(fiber_io_pump(r, s, 1000).reactor)
+        file_delete(path_a)
+        file_delete(path_b)
+
     it "reports a missing file as a negative result, not a hang":
         var r = fiber_io_new(16)
         val sub = fiber_io_submit_open(r, ".fiber_io_spec_missing_{getpid()}.none")
