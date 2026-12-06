@@ -82,3 +82,23 @@ row (the row re-runs full unit passes; see
   (ephemeral) and `/home/yoon/dev/simple-r10-boot/build/r10-out-2/` (durable).
 - Host: aarch64 Linux (GB10), 128 GB RAM, host shared with other agent
   sessions (bootstrap concurrency gate active).
+
+## Windows x86_64 corroboration (2026-12-06)
+
+Reproduced independently on Windows x86_64 during Wave 4C Phase 4b full-CLI
+build (`pinned-7e2dde642ecd`, admitted Stage 2 producer
+`aab04ba74beff82e280e93be6136301d7f1f46e6559852b60e51bee2dab750e0`, entry
+`src/app/cli/main.spl`, `core_host_slim`, 1,671 selected modules, `--jobs=2`):
+
+- Both `file-worker` units finished their first 64-module compile batches cleanly
+  (`[mir-shard] done owner=0/2@0+fork-m0 claimed=64 passed=64` at `1150.4 s`,
+  `[mir-shard] done owner=1/2@0+fork-m0 claimed=64 passed=64` at `2657.9 s`,
+  writing `121` `.o` files to `cli-release/cache`), then exited with `unit exit=-1`
+  -> `status=BLOCKED exit=1 claimed=64 sealed=0 finished=false`; replacement
+  workers `0/2@1` and `1/2@1` exited `status=CRASH exit=-1 claimed=0`, leaving
+  `1,543` modules `BLOCKED` and blocking link.
+- Measured worker peak commit on Windows was `14,823,032 kB` (14.8 GB per worker).
+- Opting out via whole-program (`SIMPLE_FILE_WORKERS=0 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`)
+  reached `batch-81` (`648/1671` modules, `700` `.o` files cached) before single-process
+  RSS reached `64,077 MiB` (`resident_kib=65610344`, `headroom_kib=2763260`) and
+  terminated with `0xC0000005` (`EXIT=139`) at `batch-82`.
