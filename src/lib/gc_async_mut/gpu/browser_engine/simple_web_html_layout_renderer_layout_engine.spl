@@ -1059,8 +1059,8 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
                 used = used + grow[k]
                 assigned = after
             k = k + 1
-        val main_frac = container_content_frac_milli(nodes, styles, st, outer_is_box)
-        if (st.row_gap_milli > 0 and items > 1) or main_frac != 0 or base_frac_sum != 0:
+        val main_frac = if st.height_px > 0: container_content_frac_milli(nodes, styles, st, outer_is_box) elif min_h > 0 and st.min_height_px > 0: authored_min_height_frac_milli(st, layout_root_font_px(nodes, styles)) else: 0
+        if (free % grow_total != 0) or (st.row_gap_milli > 0 and items > 1) or main_frac != 0 or base_frac_sum != 0:
             # Never negative: the gap fractions can exceed a sub-px free space,
             # and a negative share would put a zero-base item on the -1 sentinel.
             val free_exact = (free as i64) * 1000 + (main_frac as i64) - base_frac_sum - (st.row_gap_milli as i64) * ((items - 1) as i64)
@@ -1071,7 +1071,7 @@ fn col_flex_target_heights(nodes: [HNode], styles: [Style], child_index: HtmlChi
             k = 0
             while k < n:
                 if base[k] >= 0 and grow[k] > 0:
-                    val after_m = free_milli * (used_m + (grow[k] as i64)) / (grow_total as i64)
+                    val after_m = (free_milli * (used_m + (grow[k] as i64)) + (grow_total as i64) / 2) / (grow_total as i64)
                     exact[k] = base[k] * 1000 + base_frac[k] + (after_m - assigned_m) as i32
                     used_m = used_m + (grow[k] as i64)
                     assigned_m = after_m
@@ -5140,6 +5140,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             # integer division loses no pixel to rounding: the line's items
             # always sum to exactly the free space.
             var grow_acc_wrap = 0
+            var grow_acc_wrap_milli: i64 = 0
             var flex_child_count_wrap = 0
             var wrap_content_bottom = 0
             # Per line: its cross size once laid out (the stretched estimate or
@@ -5211,6 +5212,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         line_h_wrap = if line_index_wrap < line_count: line_heights[line_index_wrap] + align_content_line_extra else: 0
                         flex_child_count_wrap = 0
                         grow_acc_wrap = 0
+                        grow_acc_wrap_milli = 0
                         line_distribution = if line_index_wrap < line_count:
                             row_flex_distribution(
                                 if line_grow_totals[line_index_wrap] > 0: 0 else: iw - line_widths[line_index_wrap],
@@ -5247,6 +5249,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # catalog's `flex: 1 1 180px` cards were 180 px wide on a
                     # 900 px line where Chrome makes them 444 px, and the
                     # second card was displaced by the same 219 px.
+                    var wrap_grow_frac_delta = 0
+                    var wrap_grew = false
                     if (
                         cst.flex_grow > 0 and wrap_frozen[fc_wrap_i] == 0 and line_index_wrap < line_count and
                         line_grow_totals[line_index_wrap] > 0
@@ -5257,22 +5261,22 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         var free_on_line = iw - line_widths[line_index_wrap] + line_zero_excess[line_index_wrap]
                         if free_on_line < 0:
                             free_on_line = 0
-                        val grow_before = free_on_line * grow_acc_wrap / grow_total_wrap
+                        val free_wrap_milli: i64 = (free_on_line as i64) * 1000
+                        val grow_after_milli: i64 = (free_wrap_milli * ((grow_acc_wrap + cst.flex_grow) as i64) + (grow_total_wrap as i64) / 2) / (grow_total_wrap as i64)
+                        val grow_delta_milli: i64 = grow_after_milli - grow_acc_wrap_milli
                         grow_acc_wrap = grow_acc_wrap + cst.flex_grow
-                        val grow_after = free_on_line * grow_acc_wrap / grow_total_wrap
+                        grow_acc_wrap_milli = grow_after_milli
                         # A zero-basis item grows from its padding and border and
                         # is floored at its automatic minimum (its line size).
                         val grow_from_w = if flex_item_zero_basis(cst): flex_item_frame_w(cst) else: base_w_wrap
-                        val grown_w_wrap = grow_from_w + grow_after - grow_before
-                        if grown_w_wrap > base_w_wrap or not flex_item_zero_basis(cst):
+                        val exact_grown_wrap_milli: i64 = (grow_from_w as i64) * 1000 + grow_delta_milli
+                        val grown_w_wrap = (exact_grown_wrap_milli / 1000) as i32
+                        if grown_w_wrap > base_w_wrap or (grown_w_wrap == base_w_wrap and exact_grown_wrap_milli > (base_w_wrap as i64) * 1000) or not flex_item_zero_basis(cst):
                             base_w_wrap = grown_w_wrap
+                            wrap_grow_frac_delta = (exact_grown_wrap_milli - (base_w_wrap as i64) * 1000) as i32
+                            wrap_grew = true
                     if wrap_frozen[fc_wrap_i] == 2:
                         base_w_wrap = wrap_max_w[fc_wrap_i]
-                    # A grown item that also has a `width` is laid out in its
-                    # USED width; its authored width would win otherwise.
-                    var wrap_item_style = resolved_cst
-                    if flex_item_zero_basis(cst) or (cst.width_px < 0 and base_w_wrap > 0) or ((wrap_frozen[fc_wrap_i] == 2 or cst.flex_grow > 0) and base_w_wrap > 0 and cst.width_px != 0 and base_w_wrap != flex_item_definite_base_w(nodes[fc_wrap], cst, iw)):
-                        wrap_item_style = style_with_width(resolved_cst, if nodes[fc_wrap].has_widget_class or nodes[fc_wrap].has_icon_image_class or cst.border_box: base_w_wrap else: base_w_wrap - cst.pad_l - cst.pad_r - cst.border_l - cst.border_r)
                     var remaining_w = base_w_wrap
                     if remaining_w < 1:
                         remaining_w = 1
@@ -5283,7 +5287,11 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # except an exact half device px rounds DOWN for the box (measured:
                     # Chrome paints that ul's disc at 696, its text from pen 741.5).
                     var draw_x_wrap = cx_wrap
-                    val wrap_frac_delta = if nodes[fc_wrap].tag == "button" and cst.width_px == 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0:
+                    var draw_w_wrap = remaining_w
+                    var frac_snapped_wrap = false
+                    val wrap_frac_delta = if wrap_grew:
+                        wrap_grow_frac_delta
+                    elif nodes[fc_wrap].tag == "button" and cst.width_px == 0 and not cst.width_zero and cst.flex_grow <= 0 and cst.min_width_px <= 0 and cst.min_width_milli <= 0:
                         form_control_button_frac_delta_milli_px(nodes, styles, child_index, fc_wrap)
                     elif cst.width_px == 0 and not cst.width_zero and cst.flex_basis_px == 0 and cst.flex_grow == 0 and not flex_item_zero_basis(cst):
                         flex_item_text_frac_delta_milli_px(nodes, styles, child_index, fc_wrap, cst, base_w_wrap)
@@ -5291,14 +5299,33 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         0
                     box_x_snap_clear(nodes.len() as i32, fc_wrap)
                     if not row_flex_main_reversed(st) and (frac_wrap_milli != 0 or wrap_frac_delta != 0):
+                        val exact_left_wrap = cx_wrap * 1000 + frac_wrap_milli
+                        val exact_right_wrap = exact_left_wrap + remaining_w * 1000 + wrap_frac_delta
                         draw_x_wrap = cx_wrap + box_x_snap(nodes.len() as i32, fc_wrap, frac_wrap_milli)
                         val k_wrap = layout_device_scale()
-                        if k_wrap > 1 and wrap_frac_delta != 0 and nodes[fc_wrap].tag == "button":
+                        if wrap_grew and wrap_frac_delta != 0:
+                            draw_w_wrap = (exact_right_wrap + 500) / 1000 - draw_x_wrap
+                            if draw_w_wrap < 1:
+                                draw_w_wrap = 1
+                            frac_snapped_wrap = true
+                            if k_wrap > 1:
+                                box_device_extra_w_record(nodes.len() as i32, fc_wrap, box_device_top_px(exact_right_wrap * k_wrap) - box_device_top_px(exact_left_wrap * k_wrap) - k_wrap * draw_w_wrap)
+                        elif k_wrap > 1 and wrap_frac_delta != 0 and nodes[fc_wrap].tag == "button":
                             box_device_extra_w_record(nodes.len() as i32, fc_wrap, box_device_top_px((frac_wrap_milli + wrap_frac_delta) * k_wrap) - box_device_top_px(frac_wrap_milli * k_wrap))
+                    # A grown item that also has a `width` is laid out in its
+                    # USED width; its authored width would win otherwise.
+                    val wrap_layout_w = if frac_snapped_wrap: draw_w_wrap else: base_w_wrap
+                    var wrap_item_style = resolved_cst
+                    if flex_item_zero_basis(cst) or (cst.width_px < 0 and wrap_layout_w > 0) or ((wrap_frozen[fc_wrap_i] == 2 or cst.flex_grow > 0) and wrap_layout_w > 0 and cst.width_px != 0 and wrap_layout_w != flex_item_definite_base_w(nodes[fc_wrap], cst, iw)):
+                        wrap_item_style = style_with_width(resolved_cst, if nodes[fc_wrap].has_widget_class or nodes[fc_wrap].has_icon_image_class or cst.border_box: wrap_layout_w else: wrap_layout_w - cst.pad_l - cst.pad_r - cst.border_l - cst.border_r)
+                    if frac_snapped_wrap:
+                        item_frac_w_hand_over(remaining_w * 1000 + wrap_frac_delta - draw_w_wrap * 1000)
                     if not reverse_wrap:
                         g_origin_frac_milli = wrap_frac
                         box_device_top_record(nodes.len() as i32, fc_wrap, wrap_frac)
-                    val child = layout_with_style(nodes, styles, child_index, fc_wrap, draw_x_wrap, cy_wrap + resolved_cst.margin_t, remaining_w, viewport_w, viewport_h, [], [], [], [], [], [], [], wrap_item_style)
+                    val child = layout_with_style(nodes, styles, child_index, fc_wrap, draw_x_wrap, cy_wrap + resolved_cst.margin_t, if frac_snapped_wrap: draw_w_wrap else: remaining_w, viewport_w, viewport_h, [], [], [], [], [], [], [], wrap_item_style)
+                    if frac_snapped_wrap:
+                        lay_set_bw(fc_wrap, draw_w_wrap)
                     if row_flex_main_reversed(st):
                         val shifted = rtl_row_flex_item_offset(
                             child_index, fc_wrap, ix, iw,
@@ -5310,7 +5337,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         # edge, as in an unwrapped row (Chrome 159: `Forms` at
                         # 73.547 + 55.766 ends at column 129, not 130).
                         box_device_extra_w_record(nodes.len() as i32, fc_wrap, inline_button_k1_snap_px(draw_x_wrap, ((cx_wrap - draw_x_wrap) * 1000 + frac_wrap_milli) as i64, lay_bw_at(fc_wrap), wrap_frac_delta as i64))
-                    cx_wrap = cx_wrap + lay_bw_at(fc_wrap) + effective_cmr
+                    cx_wrap = cx_wrap + (if frac_snapped_wrap: remaining_w else: lay_bw_at(fc_wrap)) + effective_cmr
                     frac_wrap_milli = frac_wrap_milli + wrap_frac_delta
                     if not reverse_wrap and child.end_frac_valid and child.end_frac_milli - wrap_frac > -1000 and child.end_frac_milli - wrap_frac < 1000:
                         wrap_item_frac[fc_wrap_i] = child.end_frac_milli - wrap_frac
@@ -5611,21 +5638,25 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val main_free_space = iw - sum_explicit - gaps_total
         val shrink_deficit = if sum_explicit + gaps_total > iw: sum_explicit + gaps_total - iw else: 0
         var auto_avail = iw - sum_explicit - gaps_total
-        val exact_free_milli_all: i64 = (main_free_space as i64) * 1000 - (margin_err_total as i64) - item_err_total
+        val row_container_w_frac_milli = if st.width_px > 0 and st.width_milli > 0: st.width_milli elif box_frac_w_at(i) != BOX_FRAC_W_UNSET: box_frac_w_at(i) else: 0
+        val exact_free_milli_all: i64 = (main_free_space as i64) * 1000 + (row_container_w_frac_milli as i64) - (margin_err_total as i64) - item_err_total
         # CSS Flexbox 9.7: positive free space is shared among ALL growing
         # items in proportion to flex-grow. The part that goes to the items
         # with a definite base size is set aside here; the auto-size growing
         # items split what is left.
         var definite_grow_space = 0
         var definite_grow_space_milli: i64 = 0
-        if shrink_deficit == 0 and grow_definite_total > 0 and (main_free_space > 0 or exact_free_milli_all > 0):
-            if main_free_space > 0:
-                definite_grow_space = main_free_space * grow_definite_total / (grow_definite_total + auto_weight)
+        var auto_grow_space_milli: i64 = 0
+        if shrink_deficit == 0 and (grow_definite_total > 0 or auto_weight > 0) and (main_free_space > 0 or exact_free_milli_all > 0):
+            val total_grow_weight = grow_definite_total + auto_weight
+            if main_free_space > 0 and grow_definite_total > 0:
+                definite_grow_space = main_free_space * grow_definite_total / total_grow_weight
                 auto_avail = auto_avail - definite_grow_space
             val margin_via_grow_err = margin_has_frac and main_free_space > 0 and (main_free_space as i64) * 1000 >= (margin_err_total as i64)
-            val grow_free_milli: i64 = if margin_via_grow_err: (main_free_space as i64) * 1000 - item_err_total else: exact_free_milli_all
+            val grow_free_milli: i64 = if margin_via_grow_err: (main_free_space as i64) * 1000 + (row_container_w_frac_milli as i64) - item_err_total else: exact_free_milli_all
             if grow_free_milli > 0:
-                definite_grow_space_milli = grow_free_milli * (grow_definite_total as i64) / ((grow_definite_total + auto_weight) as i64)
+                definite_grow_space_milli = grow_free_milli * (grow_definite_total as i64) / (total_grow_weight as i64)
+                auto_grow_space_milli = grow_free_milli - definite_grow_space_milli
         if auto_avail < auto_weight:
             auto_avail = auto_weight
         val distributable_space = if (
@@ -5651,7 +5682,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         # A row-reverse row starts at the content box RIGHT edge, where the
         # padding-left fraction does not reach.
         val flex_reversed_main = row_flex_main_reversed(st)
-        var frac_adj_milli = if flex_reversed_main: 0 else: st.pad_l_milli
+        var frac_adj_milli = if flex_reversed_main: 0 else: content_edge_err_at(i, st)
         # Fractional margins (`10%`, `0.4em`): the pen starts at the container's
         # own line-start error, and whatever takes the free space gives back
         # what the whole-px margins dropped (Chrome 159): an end / center offset,
@@ -5754,6 +5785,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         var flex_child_count = 0
         var flex_weight_used = 0
         var flex_width_assigned = 0
+        var auto_assigned_milli: i64 = 0
         var grow_definite_used = 0
         var grow_definite_assigned_milli: i64 = 0
         var shrink_scaled_used = 0
@@ -5838,6 +5870,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # layout box (an input button at k > 1 already paints its device
                 # width, `inline_control_device_delta_milli`).
                 var item_carry_only_milli = 0
+                var auto_grow_weight = 0
                 if definite_grow_space_milli > 0 and cst.flex_grow > 0 and zero_fixed_w[fc_i] < 0 and (flex_item_definite_base_w(nodes[fc], cst, iw) > 0 or flex_item_zero_basis(cst)):
                     # Cumulative share rounded to the NEAREST milli-px, so item edges
                     # land where Chrome LayoutUnits put them (400 / 3: 0, 133.333, 266.667).
@@ -5915,12 +5948,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         else:
                             item_frac_delta_milli = auto_frac_delta
                     elif auto_weight > 0:
-                        val grow = 1
-                        val cumulative_target = (auto_avail * (flex_weight_used + grow) + auto_weight - 1) / auto_weight
-                        remaining_w = cumulative_target - flex_width_assigned
-                        flex_weight_used = flex_weight_used + grow
-                        grow_w_item = grow
-                        flex_width_assigned = cumulative_target
+                        auto_grow_weight = 1
                 elif cst.width_px == 0 and not cst.width_zero and cst.flex_basis_px > 0 and cst.flex_grow == 0:
                     # Sized by flex-basis alone. The measuring pass counted this
                     # item as a definite basis, so there is no auto weight for it
@@ -5930,12 +5958,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     remaining_w = cst.flex_basis_px
                 elif cst.width_px == 0 and not cst.width_zero:
                     if auto_weight > 0:
-                        val grow = if cst.flex_grow > 0: cst.flex_grow else: 1
-                        val cumulative_target = (auto_avail * (flex_weight_used + grow) + auto_weight - 1) / auto_weight
-                        remaining_w = cumulative_target - flex_width_assigned
-                        flex_weight_used = flex_weight_used + grow
-                        flex_width_assigned = cumulative_target
-                        grow_w_item = grow
+                        auto_grow_weight = if cst.flex_grow > 0: cst.flex_grow else: 1
                 elif cst.width_px < 0:
                     # The percentage resolves here, once: the item is laid out
                     # with that definite width (below), not with the sentinel,
@@ -5972,6 +5995,23 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                         val floor_intrinsic2 = intrinsic_text_width(nodes, styles, child_index, fc, [])
                         if floor_intrinsic2.width > 0 and remaining_w < floor_intrinsic2.width:
                             remaining_w = floor_intrinsic2.width
+                if auto_grow_weight > 0:
+                    if auto_grow_space_milli > 0:
+                        val auto_share_after_milli: i64 = (auto_grow_space_milli * ((flex_weight_used + auto_grow_weight) as i64) + (auto_weight as i64) / 2) / (auto_weight as i64)
+                        val exact_auto_grown_milli: i64 = auto_share_after_milli - auto_assigned_milli
+                        remaining_w = (exact_auto_grown_milli / 1000) as i32
+                        if remaining_w < 1:
+                            remaining_w = 1
+                        item_frac_delta_milli = (exact_auto_grown_milli - (remaining_w as i64) * 1000) as i32
+                        auto_assigned_milli = auto_share_after_milli
+                        grown_outer_w = remaining_w
+                        force_used_w = true
+                    else:
+                        val cumulative_target = (auto_avail * (flex_weight_used + auto_grow_weight) + auto_weight - 1) / auto_weight
+                        remaining_w = cumulative_target - flex_width_assigned
+                        flex_width_assigned = cumulative_target
+                    flex_weight_used = flex_weight_used + auto_grow_weight
+                    grow_w_item = auto_grow_weight
                 # Explicit CSS min-width floors every flex sizing branch: a
                 # min-width'd item (taskbar sections' min-width: 180px) keeps
                 # its floor and the row overflows, exactly as Chromium lays it.
@@ -6110,7 +6150,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                             draw_w = 1
                         frac_snapped = true
                         val k = layout_device_scale()
-                        if k > 1 and (plain_button_item or cst.width_px < 0 or px_exact_item or cst.flex_grow > 0 or cst.min_width_milli > 0 or (margin_frac_row and not form_control_tag(nodes[fc].tag))):
+                        if k > 1 and (plain_button_item or cst.width_px < 0 or px_exact_item or cst.flex_grow > 0 or grow_w_item > 0 or cst.min_width_milli > 0 or (margin_frac_row and not form_control_tag(nodes[fc].tag))):
                             box_device_extra_w_record(nodes.len() as i32, fc, box_device_top_px(exact_right_milli * k) - box_device_top_px(exact_left_milli * k) - k * draw_w)
                 # A form-control item pens its label / value from its exact left, as
                 # an absolute one does; a whole-px item re-records 0 (the clear above).
@@ -6151,7 +6191,8 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val item_css_outer = if resolved_cst.width_px > 0: css_outer_width(nodes[fc], resolved_cst, resolved_cst.width_px) else: 0
                 val item_frame = resolved_cst.pad_l + resolved_cst.pad_r + resolved_cst.border_l + resolved_cst.border_r
                 val item_shrunk = force_used_w and item_css_outer > draw_w and draw_w > item_frame and nodes[fc].tag != "button" and not form_control_tag(nodes[fc].tag) and not grid_item_is_replaced(nodes[fc]) and not nodes[fc].has_widget_class and not nodes[fc].has_icon_image_class
-                val item_layout_cst = if item_shrunk: style_with_width(resolved_cst, if resolved_cst.border_box: draw_w else: draw_w - item_frame) else: resolved_cst
+                val item_use_draw_w = frac_snapped and force_used_w and draw_w != remaining_w and (resolved_cst.border_box or nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or draw_w > item_frame) and nodes[fc].tag != "button" and not form_control_tag(nodes[fc].tag) and not grid_item_is_replaced(nodes[fc])
+                val item_layout_cst = if item_shrunk or item_use_draw_w: style_with_width(resolved_cst, if nodes[fc].has_widget_class or nodes[fc].has_icon_image_class or resolved_cst.border_box: draw_w else: draw_w - item_frame) else: resolved_cst
                 val child = layout_with_style(nodes, styles, child_index, fc, draw_x, child_y, draw_w, viewport_w, viewport_h, [], [], [], [], [], [], [], item_layout_cst)
                 if force_used_w:
                     lay_set_bw(fc, remaining_w)
@@ -6483,12 +6524,22 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 val col_t = if col_tm >= 0: cursor_advance_px(col_item_frac, col_tm) elif col_k < col_targets.len(): col_targets[col_k] else: -1
                 var item_cst = resolved_cst
                 var natural_first = false
+                var col_item_has_frac_h = false
                 if col_t >= 0:
+                    val col_outer_box = nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box
                     val col_frame = resolved_cst.pad_t + resolved_cst.pad_b + resolved_cst.border_t + resolved_cst.border_b
-                    var col_tc = if nodes[flex_c].has_widget_class or nodes[flex_c].has_icon_image_class or resolved_cst.border_box: col_t else: col_t - col_frame
-                    if col_tc < 1:
-                        col_tc = 1
-                    item_cst = style_with_height(resolved_cst, col_tc)
+                    val col_exact_frac = if col_tm >= 0: col_tm % 1000 else: 0
+                    val col_exact_base = if col_tm >= 0: col_tm / 1000 else: col_t
+                    val col_exact_tc = if col_outer_box: col_exact_base else: col_exact_base - col_frame
+                    if col_exact_frac > 0 and col_exact_tc >= 1 and (col_outer_box or resolved_cst.pad_t_milli + resolved_cst.pad_b_milli == 0):
+                        item_cst = style_with_height(resolved_cst, col_exact_tc)
+                        item_cst.height_frac_milli = col_exact_frac
+                        col_item_has_frac_h = true
+                    else:
+                        var col_tc = if col_outer_box: col_t else: col_t - col_frame
+                        if col_tc < 1:
+                            col_tc = 1
+                        item_cst = style_with_height(resolved_cst, col_tc)
                     val clips_or_scrolls_y = resolved_cst.overflow_hidden or resolved_cst.overflow_auto_y or resolved_cst.overflow_scroll_y
                     natural_first = resolved_cst.height_px == 0 and child_index.first_child[flex_c] >= 0 and not clips_or_scrolls_y
                 # An item that is not flexed is its flex base size high: a
@@ -6536,7 +6587,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # target; any other one (no target, or a box that could not
                 # take it) carries its own half px.
                 val col_exact_end = col_tm >= 0 and col_child_h == col_t and not resolved_cst.margin_b_auto
-                if not col_exact_end and child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and resolved_cst.height_px > 0 and not resolved_cst.margin_b_auto:
+                if not col_exact_end and child.end_frac_valid and child.end_frac_milli >= 500 and child.end_frac_milli < 1500 and (resolved_cst.height_px > 0 or col_item_has_frac_h) and not resolved_cst.margin_b_auto:
                     cy_flex = cy_flex + 1
                     col_frac = child.end_frac_milli - 1000
                 if col_exact_end:
@@ -6592,18 +6643,37 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     bottom_offset = col_justify_start_offset
                     gap_extra_rev = col_justify_gap_extra
             var cursor = y + flex_h_col - st.pad_b - st.border_b - bottom_offset
+            var cursor_frac = if st.height_px > 0 and flex_h_col == explicit_frac_h_col: cursor_advance_frac(origin_frac, col_h_frac) else: origin_frac
             var placed = 0
+            var rc_k = 0
             var rc = child_index.first_child[i]
             while rc >= 0:
                 val rst = styles[rc]
                 if not rst.position_absolute and not simple_web_style_hot_is_display_none(computed_style_hot_from(rst)):
                     if placed > 0:
                         cursor = cursor - st.row_gap_px - gap_extra_rev
-                    val new_y = cursor - rst.margin_b - lay_bh_at(rc)
+                        if st.row_gap_milli != 0:
+                            cursor = cursor - cursor_advance_px(0 - cursor_frac, st.row_gap_milli)
+                            cursor_frac = 0 - cursor_advance_frac(0 - cursor_frac, st.row_gap_milli)
+                    val rc_tm = if rc_k < col_targets_milli.len(): col_targets_milli[rc_k] else: -1
+                    var new_y = cursor - rst.margin_b - lay_bh_at(rc)
+                    if rc_tm >= 0 and not rst.margin_b_auto and not rst.margin_t_auto and lay_bh_at(rc) <= (rc_tm + 999) / 1000:
+                        val bottom_frac = cursor_frac
+                        new_y = cursor - rst.margin_b + cursor_advance_px(cursor_frac, 0 - rc_tm)
+                        val new_frac = cursor_advance_frac(cursor_frac, 0 - rc_tm)
+                        val snapped_h = (cursor - rst.margin_b) - new_y
+                        if snapped_h >= 1:
+                            lay_set_bh(rc, snapped_h)
+                        box_device_top_record(nodes.len() as i32, rc, new_frac)
+                        val rev_tk = layout_device_scale()
+                        if rev_tk > 1:
+                            box_device_extra_h_record(nodes.len() as i32, rc, box_device_top_px(bottom_frac * rev_tk) - box_device_top_px(new_frac * rev_tk))
+                        cursor_frac = new_frac
                     val flow_y = lay_by_at(rc) - (if rst.position_relative: relative_offset_y(relative_percent_inset_style(rst, iw, content_height_limit, false)) else: 0)
                     val moved = offset_layout_subtree(child_index, rc, 0, new_y - flow_y, [], [])
                     cursor = new_y - rst.margin_t
                     placed = placed + 1
+                rc_k = rc_k + 1
                 rc = child_index.next_sibling[rc]
         lay_set_bh(i, flex_h_col)
         val col_abs_moved = _adjust_positioned_container_abs_bottom_children(styles, child_index, i, st, content_height_limit, flex_h_col, [], [])
@@ -8193,10 +8263,21 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     elif cst.margin_l_auto:
                         auto_offset = free
             val child_height_px = resolve_percent_height_px(cst.height_px, content_height_limit)
-            val resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
+            val parent_h_frac = if cst.height_px < 0 and content_height_limit > 0 and st.height_px > 0 and st.height_frac_milli > 0: container_content_frac_milli(nodes, styles, st, legacy_widget_box or st.border_box) else: 0
+            var resolved_cst = if child_height_px > 0 and child_height_px != cst.height_px:
                 style_with_percent_height(pct_cst, child_height_px, content_height_limit)
             else:
                 pct_cst
+            if parent_h_frac > 0 and child_height_px > 0 and child_height_px != cst.height_px:
+                val pct_val = (0 - cst.height_px) as i64
+                val exact_pct_m = ((content_height_limit as i64) * 1000 + (parent_h_frac as i64)) * pct_val / 100
+                val exact_pct_lu = exact_pct_m * 64 / 1000
+                val whole_pct_h = (exact_pct_lu / 64) as i32
+                val rest_pct_m = (exact_pct_lu * 1000 / 64 - (whole_pct_h as i64) * 1000) as i32
+                if whole_pct_h >= 1:
+                    resolved_cst = style_with_height(pct_cst, whole_pct_h)
+                    if rest_pct_m > 0 and rest_pct_m < 1000:
+                        resolved_cst.height_frac_milli = rest_pct_m
             # A block that establishes a new formatting context may not
             # overlap a float's margin box anywhere over its HEIGHT (CSS 2.2
             # 9.5): it takes the room the floats leave over [top, top +
@@ -8258,7 +8339,7 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 # percent of the EXACT room, floored to the 1/64 px
                 # LayoutUnit (`width:50%` of 389.5 ends at 194.75, not 194).
                 var narrow_right_err = line_start_err as i32
-                if cst.width_px < 0 and cst.width_milli == -1 and cst.min_width_px <= 0 and cst.max_width_px <= 0 and not cst.border_box:
+                if cst.width_px < 0 and cst.width_milli <= 0 and cst.min_width_px <= 0 and cst.max_width_px <= 0 and not cst.border_box:
                     val pct = (0 - cst.width_px) as i64
                     val room_exact = (child_w as i64) * 1000 + (fill_right_err as i64) - (line_start_err as i64)
                     val exact_64ths = room_exact * 64 * pct / 100000
