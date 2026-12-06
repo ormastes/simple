@@ -1,0 +1,189 @@
+# @manual_section: primary
+# @req REQ-PROD-004 NFR-PROD-001
+"""
+# Cross-Engine Semantic Parity Runner & SDN Receipt
+
+**Feature ID:** #PROD-004
+**Category:** Compiler
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies the executable cross-engine language contract probe and fail-closed
+SDN parity receipt (`simple-engine-parity-receipt/1`):
+1. Runs the frozen language contract fixture
+   `test/fixtures/release_1_0/lang_contract_probe/probe.spl` under explicit
+   `interpreter` execution with fallback disabled and confirms line-by-line
+   agreement against independently authored `expected.txt` (struct value copy
+   vs. mutation, nested list/struct extraction, 24-entry dict resize/overwrite/
+   remove/reinsert order, signed integer division, empty range, non-ASCII UTF-8
+   operations, and builtin `Option` vs. user generic enum matching), emitting
+   `outcome: passed` and `fallback_disabled: true` in the SDN receipt.
+2. Runs against a mismatched expected-output fixture and verifies the runner
+   reports `outcome: diverged` with the exact `first_diff_line` in both the
+   receipt struct and formatted SDN output.
+3. Invokes the runner with a missing binary path or an unsupported engine name
+   and confirms fail-closed `outcome: blocked` receipts with `fallback_disabled: true`
+   and zero silent fallback.
+
+## Syntax
+```simple
+use app.test.language_contract_runner.{
+    ENGINE_PARITY_RECEIPT_SCHEMA_V1,
+    EngineParityReceiptV1,
+    run_language_contract_probe_v1,
+    format_engine_parity_receipt_sdn
+}
+```
+
+## Operator workflow
+```bash
+SIMPLE_LIB=src SIMPLE_BINARY=bin/local/simple bin/local/simple test test/03_system/compiler/cross_engine_parity_receipt_spec.spl
+```
+
+## Compatibility and limitations
+Spawns isolated child processes via `env` and
+`std.nogc_sync_mut.io.process_ops.process_run` with explicit
+`SIMPLE_EXECUTION_MODE` and `SIMPLE_NO_FALLBACK=1` so the parent test runner's
+environment is never mutated.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use app.io.mod.{env_get}
+use std.io_runtime.{getpid}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write, file_delete}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use app.test.language_contract_runner.{
+    ENGINE_PARITY_RECEIPT_SCHEMA_V1,
+    EngineParityReceiptV1,
+    run_language_contract_probe_v1,
+    format_engine_parity_receipt_sdn
+}
+
+val PROBE_FIXTURE_PATH: text = "test/fixtures/release_1_0/lang_contract_probe/probe.spl"
+val EXPECTED_FIXTURE_PATH: text = "test/fixtures/release_1_0/lang_contract_probe/expected.txt"
+
+fn resolve_runner_binary() -> text:
+    val configured = env_get("SIMPLE_BINARY") ?? ""
+    if configured != "" and file_exists(configured):
+        return configured
+    val bin_env = env_get("SIMPLE_BIN") ?? ""
+    if bin_env != "" and file_exists(bin_env):
+        return bin_env
+    if val Some(exe) = self_exe_path():
+        return exe
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+fn write_mismatched_expected_fixture() -> text:
+    val tmp_path = "/tmp/simple_lang_contract_mismatch_{getpid()}.txt"
+    val original = file_read(EXPECTED_FIXTURE_PATH)
+    val mutated = original.replace("extract_mut_y=40", "extract_mut_y=999")
+    file_write(tmp_path, mutated)
+    tmp_path
+
+describe "Cross-engine language contract probe and SDN parity receipt":
+    context "live interpreter execution against frozen expected fixture":
+        it "passes line-by-line parity and emits passed SDN receipt with fallback disabled":
+            step("Resolve the active Simple runner binary and execute probe.spl in explicit interpreter mode")
+            val runner_bin = resolve_runner_binary()
+            val receipt = run_language_contract_probe_v1(
+                runner_bin,
+                "interpreter",
+                PROBE_FIXTURE_PATH,
+                EXPECTED_FIXTURE_PATH
+            )
+
+            step("Verify receipt struct fields record exact 12-line match with no diff and fallback disabled")
+            expect(receipt.schema).to_equal(ENGINE_PARITY_RECEIPT_SCHEMA_V1)
+            expect(receipt.engine).to_equal("interpreter")
+            expect(receipt.fallback_disabled).to_equal(true)
+            expect(receipt.outcome).to_equal("passed")
+            expect(receipt.first_diff_line).to_equal("")
+            expect(receipt.expected_lines.len()).to_equal(12)
+            expect(receipt.actual_lines.len()).to_equal(12)
+
+            step("Format the SDN receipt and confirm schema, outcome: passed, and fallback_disabled: true")
+            val sdn = format_engine_parity_receipt_sdn(receipt)
+            expect(sdn).to_contain("schema: simple-engine-parity-receipt/1")
+            expect(sdn).to_contain("engine: interpreter")
+            expect(sdn).to_contain("fallback_disabled: true")
+            expect(sdn).to_contain("outcome: passed")
+            expect(sdn).to_contain("expected_lines_count: 12")
+            expect(sdn).to_contain("actual_lines_count: 12")
+            expect(sdn).to_contain("first_diff_line: \"\"")
+
+    context "divergence detection on mismatched expected output":
+        it "reports outcome diverged and exact first_diff_line when expected fixture disagrees":
+            step("Create a temporary expected fixture with line 4 altered to extract_mut_y=999")
+            val runner_bin = resolve_runner_binary()
+            val mismatch_path = write_mismatched_expected_fixture()
+            val receipt = run_language_contract_probe_v1(
+                runner_bin,
+                "interpreter",
+                PROBE_FIXTURE_PATH,
+                mismatch_path
+            )
+            if file_exists(mismatch_path):
+                file_delete(mismatch_path)
+
+            step("Verify receipt reports outcome diverged and identifies exact line 4 mismatch")
+            val expected_diff = "line 4: expected 'extract_mut_y=999' actual 'extract_mut_y=40'"
+            expect(receipt.outcome).to_equal("diverged")
+            expect(receipt.fallback_disabled).to_equal(true)
+            expect(receipt.first_diff_line).to_equal(expected_diff)
+
+            step("Format the SDN receipt and confirm diverged outcome and exact first_diff_line")
+            val sdn = format_engine_parity_receipt_sdn(receipt)
+            expect(sdn).to_contain("outcome: diverged")
+            expect(sdn).to_contain("fallback_disabled: true")
+            expect(sdn).to_contain(expected_diff)
+
+    context "fail-closed blocked receipts without silent fallback":
+        it "returns outcome blocked when runner binary is missing":
+            step("Invoke run_language_contract_probe_v1 with a non-existent runner binary path")
+            val missing_bin = "/tmp/nonexistent_simple_runner_binary_999999"
+            val receipt = run_language_contract_probe_v1(
+                missing_bin,
+                "interpreter",
+                PROBE_FIXTURE_PATH,
+                EXPECTED_FIXTURE_PATH
+            )
+
+            step("Verify fail-closed blocked receipt with fallback_disabled true and zero executed output")
+            expect(receipt.outcome).to_equal("blocked")
+            expect(receipt.fallback_disabled).to_equal(true)
+            expect(receipt.actual_lines.len()).to_equal(0)
+            expect(receipt.first_diff_line).to_contain("runner binary missing")
+
+            val sdn = format_engine_parity_receipt_sdn(receipt)
+            expect(sdn).to_contain("outcome: blocked")
+            expect(sdn).to_contain("fallback_disabled: true")
+
+        it "returns outcome blocked when an unsupported engine is requested":
+            step("Invoke run_language_contract_probe_v1 with unsupported engine name wasm-unsupported")
+            val runner_bin = resolve_runner_binary()
+            val receipt = run_language_contract_probe_v1(
+                runner_bin,
+                "wasm-unsupported",
+                PROBE_FIXTURE_PATH,
+                EXPECTED_FIXTURE_PATH
+            )
+
+            step("Verify fail-closed blocked receipt with no silent fallback to interpreter")
+            expect(receipt.outcome).to_equal("blocked")
+            expect(receipt.fallback_disabled).to_equal(true)
+            expect(receipt.actual_lines.len()).to_equal(0)
+            expect(receipt.first_diff_line).to_contain("unsupported engine")
+
+            val sdn = format_engine_parity_receipt_sdn(receipt)
+            expect(sdn).to_contain("outcome: blocked")
+            expect(sdn).to_contain("fallback_disabled: true")
+            expect(sdn).to_contain("engine: wasm-unsupported")
