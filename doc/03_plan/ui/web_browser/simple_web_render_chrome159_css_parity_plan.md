@@ -22,9 +22,9 @@
 | Vulkan 2D parity (NVIDIA GB10) | Byte-identical to `cpu_simd` on the 8 catalog pages (1x and 4x) and the 8 `canvas_chrome` probe pages |
 | RenderDoc verification | Verified on lavapipe |
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
-| Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 fixture scenes pass hash compare (`corpus-case02` blocked: 4 of 914 edge px over 16-channel bound) |
+| Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–5 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–7 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -50,6 +50,16 @@
 | `#14706` | Allow negative `letter-spacing` / `word-spacing` in form control measurers with non-negative intermediate clamp (`spaced_control_negative_spacing_chrome159_spec` 2/2 PASS at 1x/4x; spacing regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
 | `#14718` | Honor cell child `min-width`, `max-width`, and `box-sizing: border-box` in auto-table column sizing (`table_auto_child_min_max_width_chrome159_spec` 2/2 PASS at 1x/4x; table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
 | `#14719` | Align & graduate 3 Engine2D/Vulkan contract specs (`engine2d_readback_mirror_abi`, `vulkan_async_session_lifecycle`, `vulkan_direct_compute_ownership`; all 3 + 2 batch regressions PASS, `@tag:in-development` dropped) |
+| `#14723` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 5) |
+| `#14728` | Use `resolved_space_advance` for unspaced span interior edge spaces, fixing `table_cell_max_content_inline_chrome159_spec` `AC-9` (`12/12` PASS; 4 regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14735` | Sum multi-column auto-table widths in shrink-to-fit `position:absolute`, `float`, and `inline-block` containers (`abs_float_table_shrink_to_fit_chrome159_spec` 2/2 PASS; 6 regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14739` | Align & graduate 2 Vulkan contract specs (`vulkan_transfer_completion_ownership` 4/4, `vulkan_engine2d_readback_mode` 6/6; all 7 Vulkan contracts 23/23 PASS, `@tag:in-development` dropped) |
+| `#14748` | Fix `<select>` word-split 1px width (`select_space_word_width_chrome159_spec` 3/3 PASS) and CSS `scale` / `transform: scale()` permille precision (`css_scale_float_precision_chrome159_spec` 2/2 PASS); confirm `dir=auto` (`rtl_dir_attr_align_start_chrome159_spec` 8/8 PASS); Chrome catalog 1x/4x `worst=0.00` |
+| `#14817` | Align & graduate 4 live Vulkan/Engine2D contract specs (`vulkan_damage_transfer` 2/2, `vulkan_draw_ir_no_readback_present` 4/4, `vulkan_engine2d_swapchain_bridge` 4/4, `web_draw_ir_vulkan_damage_present` 3/3; `vulkan_engine2d_frame_batch` 3/3 PASS) and update gap reasons on 2 remaining `@tag:in-development` specs |
+| `#14818` | Snap `flex:1` / `flex-grow` fractional edges to Chrome 159 LayoutUnit grid at 1x and 4x (`flex_grow_4x_layout_unit_chrome159_spec` + 13 flex/grid regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14825` | Export `build_damage_frame_plan` in `damage_plan.spl`, implement `Engine2D.present_retained_schedule` with guard-ordered validation in `engine.spl`, and graduate `retained_frame_schedule_engine2d_consumer_contract_spec` (`3/3` PASS; 11+ Engine2D specs PASS, `@tag:in-development` dropped) |
+| `#14836` | Preserve exact whole-px columns & mixed prefix/trailing edges in `explicit_auto_table_column_offsets` and `table_column_edge_frac_milli` (`table_mixed_exact_column_edge_4x_chrome159_spec` 5/5 PASS; 5 table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
+| `#14837` | Implement full HTML `rowspan` table layout + `k > 1` fractional height carry (`layout_table.spl` + `layout_engine.spl`; `table_rowspan_height_fraction_4x_chrome159_spec` 3/3 PASS; 7 table regressions PASS; Chrome catalog 1x/4x `worst=0.00`) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -72,26 +82,22 @@
 
 </details>
 
-## Wave 6 Backlog (Next Lanes)
+## Wave 8 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
-- **Upstream Ganesh Vulkan provider (`tools/upstream-skia-ganesh-vulkan/provider.cpp`):**
-  - Currently `render()` draws only solid rects with rect clip + affine; extend for text, rounded rects, shadows, and images so `check-skia-web-reference-compare.shs` can run catalog pages against Chrome 1x/4x and rebuild qualification binary.
-  - Resolve `corpus-case02` (4 of 914 edge px over 16-channel bound: align coverage vs tolerance decision).
+- **Host SDK & `provider.cpp` Findings (verified on GB10):**
+  - Pinned Skia checkout at `/home/yoon/skia-n2/skia` compiles `tools/upstream-skia-ganesh-vulkan/provider.cpp` directly with `clang++` to exact `libsimple_upstream_skia_ganesh_vulkan.so` (`758f717f...`), `upstream_ganesh_vulkan_provider_spec.spl` is `15/15` PASS, and `check-skia-web-reference-compare.shs` passes `3/3` default scenes (`web-box`, `corpus-case01`, `corpus-case06`).
+  - `build-linux.shs` is currently blocked on `verify-skia-deps.shs` because `third_party/externals/swiftshader` and `unicodetools` were pruned for disk space, and `libskia.a` has `skia_use_fontconfig=false` / `skia_use_system_freetype2=false` (no text support). Extending `provider.cpp` for rounded rects/text/shadows/images requires restoring those external deps (or rebuilding `libskia.a` with freetype/fontconfig) and coordinating `provider.spl` + `vulkan_2d_qualification`.
+  - `corpus-case02` fails deterministically at 4 corner pixels (`(47,40)`, `(214,161)`, `(290,40)`, `(290,320)`) due to Ganesh `QuadPerEdgeAA::Tessellator` miter interpolation (`min(cov_x, cov_y)` vs exact area `cov_x * cov_y`); `worker-engine2d-corpus-case02` passes on GB10 and owner policy keeps the strict oracle.
 
-### 2. Vulkan Engine2D Contract & Performance Gaps (9 `@tag:in-development` Specs Remaining)
-- **Load/compile error before execution (1 spec):**
-  - `test/01_unit/check/retained_frame_schedule_engine2d_consumer_contract_spec.spl`: `outcome=ERROR declared>=3 executed=0` (`Engine2D.present_retained_schedule` is not yet implemented in `src/lib/gc_async_mut/gpu/engine2d/engine.spl`, and `build_damage_frame_plan` is not exported by `common.ui.render_opt.damage_plan`).
-- **Source-snippet / assertion drift specs (8 specs):**
-  - `vulkan_engine2d_readback_mode_contract_spec.spl` (2/6 PASS): shell/Rust/command-buffer string assertions + `expected 0 to equal 2`, `expected 47563 to be less than 44454` (`runtime_compute.rs` `dst_stage`, `device.rs` wait ordering, `command.rs`).
-  - `vulkan_transfer_completion_ownership_contract_spec.spl` (2/4 PASS): device/buffer/image/compute Rust code-snippet assertions.
-  - `hosted_winit_vulkan_existing_window_contract_spec.spl` (0/3), `vulkan_damage_transfer_contract_spec.spl` (0/2), `vulkan_draw_ir_no_readback_present_contract_spec.spl` (0/4), `vulkan_engine2d_swapchain_bridge_contract_spec.spl` (0/4), `vulkan_presenter_device_adoption_contract_spec.spl` (0/2, `-1 < -1`), `web_draw_ir_vulkan_damage_present_contract_spec.spl` (0/3).
+### 2. Vulkan Engine2D Contract & Feature Gaps (2 `@tag:in-development` Specs Remaining, Down from 12)
+- **`hosted_winit_vulkan_existing_window_contract_spec.spl`:** `src/lib/nogc_sync_mut/gpu/engine2d/vulkan_presenter.spl` was removed; `spl_winit/src/lib.rs` exports Xlib handles only (no `RawWindowHandle::Wayland` or `rt_winit_window_vulkan_*`); compositor/hosted_entry use `Engine2dCompositorBackend.create_vulkan_external_window_present` rather than DynLib presenter.
+- **`vulkan_presenter_device_adoption_contract_spec.spl`:** `rt_vulkan_selected_device_index` missing in `vulkan_graphics_runtime_device.rs`; `vulkan_session.spl` queries index `0` metadata instead of selected device; `engine2d_presenters` shutdown guard absent in `vulkan_graphics_runtime_core.rs`.
 
 ### 3. Web Rendering Parity Residuals
 - **Spaced runs & inline edges:**
-  - Pre-existing `table_cell_max_content_inline_chrome159_spec.spl` `AC-9` regression (`<span>ab </span>cd` wrapping to `54px` vs `30px` since `#14697`).
-  - Floats or inline-blocks of multiple spaced runs wrapping in whole-px max-content walk; spaced span on parent line wrapping early.
-- **Tables & Layout:**
-  - Full HTML `rowspan` table layout + `k > 1` fractional height carry (`layout_table.spl:327` currently notes `NOT modelled: rowspan`).
-  - Un-sized `position:absolute` container wrapping a multi-column `<table>` (`flex_item_max_content_width` currently takes widest `<td>` rather than summing row columns), plus `table_column_edge_frac_milli` right-border delta on mixed exact/non-exact columns.
-  - Remaining open CSS items: `<select>` 1px width (`76` vs `77`), flex `flex:1` grow whole-px rounding at 4x, `scale:1.5` float parsing, `dir=auto`, lone `&nbsp;` height, caret/selection fractional anchor, `af_latin` A/B perf.
+  - Floats and inline-blocks holding multiple fractional spaced runs / nested `<span>`s wrapping early (requires `box_frac_w` handover in `layout_engine.spl:6880,7692`, `float_mode != 0` in `layout_foundation.spl:1572` `flex_item_text_frac_delta_milli_px`, nested `<span>` `run_fits_exact` / `inline_box_exact_milli_with_edges` in `layout_engine.spl:7135,7358`, and `spaced_run_exact_milli` negative-space + `_lay_intrinsic_text_width_inner` exact-run alignment in `layout_text.spl`).
+- **Paint, Caret / Selection, Typography & CSS:**
+  - Caret / selection fractional anchor (`4x` Chrome 159 focused `<input>` caret at `x=95..98` vs `24*4=96`; input selection & `<textarea>` & `::selection` CSS support) — requires coordinated edits in `paint_text_control.spl`, `paint_layout.spl` (overlay vector-font gate), `core_selectors.spl` (`::` rejection), `Style` / `decl_apply.spl`, and an overlay hook in `simple_web_layout_engine2d_fast.spl`.
+  - CSS `scale` fractional `height_milli` precision (requires adding `height_milli` to `Style` in `simple_web_html_layout_renderer_style.spl` + `layout_engine.spl`).
+  - Remaining open CSS items: lone `&nbsp;` height, `af_latin` A/B perf.
