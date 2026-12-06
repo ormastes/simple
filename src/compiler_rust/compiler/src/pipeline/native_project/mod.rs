@@ -1330,7 +1330,11 @@ impl NativeProjectBuilder {
                 producer: compiler_fingerprint(),
                 opt_level: hash_one(&self.config.opt_level.as_str()),
                 entry_closure: hash_one(&self.config.entry_closure),
-                target: hash_one(&triple),
+                // Target identity includes the explicit CPU tier and feature overlay.
+                target: hash_one(&(
+                    &triple,
+                    native_cpu_policy_cache_identity(),
+                )),
                 linker_script: ls_hash,
                 layout: layout_fp,
                 instrumentation: hash_one(&(
@@ -2033,7 +2037,7 @@ pub(crate) fn object_cache_key(
     no_mangle.hash(&mut hasher);
     module_prefix.hash(&mut hasher);
     opt_level.as_str().hash(&mut hasher);
-    std::env::var("SIMPLE_NATIVE_CPU").unwrap_or_default().hash(&mut hasher);
+    native_cpu_policy_cache_identity().hash(&mut hasher);
     active_simd_tier_name().hash(&mut hasher);
     compiler_fingerprint().hash(&mut hasher);
     // Belt-and-braces with the scope DIRECTORY partition: even a cache dir
@@ -2058,6 +2062,20 @@ pub(crate) fn incremental_hardening_requested(config_flag: bool) -> bool {
 }
 
 /// Hash a single hashable value to a `u64`.
+// Cranelift overlays explicit features on the selected CPU tier. Cache keys
+// and the global target receipt both bind the exact requested policy; changing
+// or clearing a tuning override cannot reuse a differently tuned object.
+fn native_cpu_policy_cache_identity() -> u64 {
+    native_cpu_policy_cache_identity_for_inputs(
+        &std::env::var("SIMPLE_NATIVE_CPU").unwrap_or_default(),
+        &std::env::var("SIMPLE_CPU_FEATURES").unwrap_or_default(),
+    )
+}
+
+fn native_cpu_policy_cache_identity_for_inputs(cpu: &str, features: &str) -> u64 {
+    hash_one(&(cpu, features))
+}
+
 fn hash_one<T: std::hash::Hash>(value: &T) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

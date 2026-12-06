@@ -352,7 +352,13 @@ fn resolve_native_build_policy(
             .parse::<TargetCpu>()
             .map_err(|e| format!("invalid configured cpu '{}': {}", value, e))?
     } else {
-        TargetCpu::builtin_default_for_arch(target.arch)
+        TargetCpu::portable_artifact_default_for_arch(target.arch)
+    };
+
+    let cpu = if cpu == TargetCpu::Default {
+        TargetCpu::portable_artifact_default_for_arch(target.arch)
+    } else {
+        cpu
     };
 
     let backend = if let Some(value) = cli_backend {
@@ -507,16 +513,24 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct EnvVarGuard {
         key: &'static str,
         previous: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl EnvVarGuard {
         fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let previous = std::env::var(key).ok();
             std::env::set_var(key, value);
-            Self { key, previous }
+            Self {
+                key,
+                previous,
+                _lock: lock,
+            }
         }
     }
 
@@ -528,6 +542,12 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    fn isolated_home() -> (TempDir, EnvVarGuard) {
+        let user_home = tempfile::tempdir().unwrap();
+        let home = EnvVarGuard::set("HOME", user_home.path());
+        (user_home, home)
     }
 
     fn write_project_manifest(dir: &TempDir, body: &str) -> std::path::PathBuf {
@@ -669,7 +689,8 @@ backend = "llvm"
     }
 
     #[test]
-    fn test_resolve_native_build_policy_defaults_to_builtin_backend_and_x86_64_v3_for_host_x86_64() {
+    fn test_resolve_native_build_policy_defaults_to_builtin_backend_and_x86_64_v1_for_host_x86_64() {
+        let (_user_home, _home) = isolated_home();
         let project = tempfile::tempdir().unwrap();
         let src = project.path().join("main.spl");
         fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();
@@ -678,13 +699,31 @@ backend = "llvm"
 
         assert_eq!(policy.backend, default_native_codegen_backend());
         if policy.target.arch == simple_common::target::TargetArch::X86_64 {
-            assert_eq!(policy.cpu, TargetCpu::X86_64V3);
+            assert_eq!(policy.cpu, TargetCpu::X86_64V1);
+        }
+    }
+
+    #[test]
+    fn test_resolve_native_build_policy_default_and_explicit_cpu() {
+        let (_user_home, _home) = isolated_home();
+        let project = tempfile::tempdir().unwrap();
+        let src = project.path().join("main.spl");
+        fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();
+        let target = Target::new(TargetArch::X86_64, simple_common::target::TargetOS::Linux);
+        for (cpu, expected) in [
+            (TargetCpu::Default, TargetCpu::X86_64V1),
+            (TargetCpu::Native, TargetCpu::Native),
+            (TargetCpu::X86_64V4, TargetCpu::X86_64V4),
+        ] {
+            let policy = resolve_native_build_policy(&src, Some(target), Some(cpu), None).unwrap();
+            assert_eq!(policy.cpu, expected);
         }
     }
 
     #[cfg(feature = "llvm")]
     #[test]
     fn test_resolve_native_build_policy_auto_selects_llvm_for_riscv32() {
+        let (_user_home, _home) = isolated_home();
         let project = tempfile::tempdir().unwrap();
         let src = project.path().join("main.spl");
         fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();
@@ -700,6 +739,7 @@ backend = "llvm"
     #[cfg(not(feature = "llvm"))]
     #[test]
     fn test_resolve_native_build_policy_rejects_unavailable_llvm_backend() {
+        let (_user_home, _home) = isolated_home();
         let project = tempfile::tempdir().unwrap();
         let src = project.path().join("main.spl");
         fs::write(&src, "fn main() -> i32:\n    return 0\n").unwrap();

@@ -2049,9 +2049,24 @@ fn test_compiler_fingerprint_is_stable_within_process() {
 }
 
 #[test]
+fn test_native_cpu_policy_cache_identity_isolates_tuning() {
+    let baseline = native_cpu_policy_cache_identity_for_inputs("", "");
+    let explicit_default = native_cpu_policy_cache_identity_for_inputs("default", "");
+    let tuned_tier = native_cpu_policy_cache_identity_for_inputs("x86-64-v4", "");
+    let tuned_features = native_cpu_policy_cache_identity_for_inputs("", "+avx512f,+avx512vl");
+    let narrowed_features = native_cpu_policy_cache_identity_for_inputs("", "-avx512f");
+    for identity in [explicit_default, tuned_tier, tuned_features, narrowed_features] {
+        assert_ne!(baseline, identity);
+    }
+    assert_ne!(tuned_tier, tuned_features);
+    assert_ne!(tuned_features, narrowed_features);
+    assert_eq!(baseline, native_cpu_policy_cache_identity_for_inputs("", ""));
+}
+
+#[test]
 fn test_object_cache_key_includes_compiler_fingerprint() {
     // Reproduce the pre-fix key formula (content, is_entry, backend, no_mangle,
-    // module_prefix, SIMPLE_NATIVE_CPU, simd tier -- no compiler fingerprint)
+    // module_prefix, CPU tier/feature policy, simd tier -- no compiler fingerprint)
     // and confirm the real key differs because the fingerprint is folded in.
     // Without this, a seed codegen fix that doesn't touch any .spl source text
     // would silently keep reusing objects built by the old binary.
@@ -2069,9 +2084,7 @@ fn test_object_cache_key_includes_compiler_fingerprint() {
     no_mangle.hash(&mut legacy_hasher);
     module_prefix.hash(&mut legacy_hasher);
     NativeOptimizationLevel::Standard.as_str().hash(&mut legacy_hasher);
-    std::env::var("SIMPLE_NATIVE_CPU")
-        .unwrap_or_default()
-        .hash(&mut legacy_hasher);
+    native_cpu_policy_cache_identity().hash(&mut legacy_hasher);
     active_simd_tier_name().hash(&mut legacy_hasher);
     let legacy_key = legacy_hasher.finish();
 

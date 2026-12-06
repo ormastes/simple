@@ -43,7 +43,7 @@ impl Codegen {
 
     /// Create a new codegen for a specific target and optimization profile.
     pub fn for_target_with_opt_level(target: Target, opt_level: NativeOptimizationLevel) -> CodegenResult<Self> {
-        Self::for_target_with_opt_level_and_cpu(target, opt_level, TargetCpu::builtin_default_for_arch(target.arch))
+        Self::for_target_with_opt_level_and_cpu(target, opt_level, TargetCpu::portable_artifact_default_for_arch(target.arch))
     }
 
     pub fn for_target_with_opt_level_and_cpu(

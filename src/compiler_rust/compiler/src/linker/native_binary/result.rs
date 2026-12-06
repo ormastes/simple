@@ -220,6 +220,24 @@ mod tests {
     }
 
     #[test]
+    fn test_target_preserves_explicit_portable_and_wide_cpu_override() {
+        let x64 = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let arm = Target::new(TargetArch::Aarch64, TargetOS::Linux);
+        assert_eq!(NativeBinaryOptions::new().target(x64).cpu, TargetCpu::X86_64V1);
+        let portable = NativeBinaryOptions::new().target(x64).cpu(TargetCpu::Default);
+        assert_eq!(portable.cpu, TargetCpu::X86_64V1);
+        let portable_arm = portable.target(arm);
+        assert_eq!(portable_arm.cpu, TargetCpu::Default);
+        assert_eq!(portable_arm.target(x64).cpu, TargetCpu::X86_64V1);
+        let reset = NativeBinaryOptions::new().target(x64).cpu(TargetCpu::X86_64V4).cpu(TargetCpu::Default);
+        assert_eq!(reset.cpu, TargetCpu::X86_64V1);
+        for cpu in [TargetCpu::X86_64V1, TargetCpu::X86_64V4] {
+            let options = NativeBinaryOptions::new().target(x64).cpu(cpu.clone()).target(arm);
+            assert_eq!(options.cpu, cpu);
+        }
+    }
+
+    #[test]
     fn test_target_preserves_explicit_cpu_override() {
         let options = NativeBinaryOptions::new()
             .cpu(TargetCpu::Native)
@@ -277,7 +295,7 @@ mod tests {
     fn test_for_native_executable_defaults_to_available_backend_and_arch_cpu_policy() {
         let options = NativeBinaryOptions::for_native_executable();
         assert_eq!(options.backend, Some(crate::default_native_codegen_backend()));
-        assert_eq!(options.cpu, TargetCpu::host_aware_default_for(options.target));
+        assert_eq!(options.cpu, TargetCpu::portable_artifact_default_for_arch(options.target.arch));
     }
 
     #[test]

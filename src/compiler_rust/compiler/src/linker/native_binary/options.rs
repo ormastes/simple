@@ -71,6 +71,7 @@ pub struct NativeBinaryOptions {
     pub opt_level: NativeOptimizationLevel,
     pub backend: Option<NativeCodegenBackend>,
     pub cpu: TargetCpu,
+    cpu_explicit: bool,
     pub layout_optimize: bool,
     pub layout_profile: Option<PathBuf>,
     pub strip: bool,
@@ -94,7 +95,8 @@ impl Default for NativeBinaryOptions {
             target,
             opt_level: NativeOptimizationLevel::Standard,
             backend: None,
-            cpu: TargetCpu::host_aware_default_for(target),
+            cpu: TargetCpu::portable_artifact_default_for_arch(target.arch),
+            cpu_explicit: false,
             layout_optimize: false,
             layout_profile: None,
             strip: true,
@@ -520,7 +522,12 @@ impl NativeBinaryOptions {
     }
 
     pub fn cpu(mut self, cpu: TargetCpu) -> Self {
-        self.cpu = cpu;
+        self.cpu_explicit = cpu != TargetCpu::Default;
+        self.cpu = if self.cpu_explicit {
+            cpu
+        } else {
+            TargetCpu::portable_artifact_default_for_arch(self.target.arch)
+        };
         self
     }
 
@@ -538,11 +545,9 @@ impl NativeBinaryOptions {
             .into_iter()
             .filter(|path| !old_default_library_paths.contains(path))
             .collect::<Vec<_>>();
-        // "Was it the default?" must be asked about the SAME default the
-        // constructor used, or a host-widened v4 reads as a user override and
-        // survives a retarget onto an arch that cannot run it.
-        let cpu_was_builtin_default = self.cpu == TargetCpu::host_aware_default_for(old_target)
-            || self.cpu == TargetCpu::builtin_default_for_arch(old_target.arch);
+        // Explicit selection remains an override even when equal to the old default.
+        let cpu_was_builtin_default = !self.cpu_explicit
+            && self.cpu == TargetCpu::portable_artifact_default_for_arch(old_target.arch);
 
         self.target = target;
         self.libraries = Self::default_libraries_for_target(&target);
@@ -550,7 +555,7 @@ impl NativeBinaryOptions {
         self.library_paths = Self::default_library_paths_for_target(&target);
         Self::extend_unique(&mut self.library_paths, custom_library_paths);
         if cpu_was_builtin_default {
-            self.cpu = TargetCpu::host_aware_default_for(target);
+            self.cpu = TargetCpu::portable_artifact_default_for_arch(target.arch);
         }
         self
     }
