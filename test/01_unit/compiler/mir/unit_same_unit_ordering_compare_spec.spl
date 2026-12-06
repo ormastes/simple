@@ -1,8 +1,9 @@
 """
 ## Purpose and audience
 Purpose: pin that an ordering comparison between two values of the SAME
-i64-backed `unit` lowers to a comparison of the unit payload words, and that
-every other record-operand comparison keeps its fail-closed refusal.
+i64- or f64-backed `unit` lowers to a comparison of the unit payload words
+(i64) or payload floats (f64), and that every other record-operand comparison
+keeps its fail-closed refusal.
 Audience: compiler engineers maintaining MIR binary-operator lowering.
 """
 # @req REQ-SSPEC-UNIT
@@ -37,6 +38,9 @@ val USC_SRC = "pub unit Gen: i64\npub unit Other: i64\npub unit Ratio: f64\n\npu
 val USC_MIXED = "pub unit Gen: i64\npub unit Other: i64\n\npub fn mixed_lt(a: Gen, b: Other) -> bool:\n    a < b\n"
 val USC_RAW = "pub unit Gen: i64\n\npub fn raw_lt(a: Gen, n: i64) -> bool:\n    a < n\n"
 val USC_FLOAT = "pub unit Ratio: f64\n\npub fn float_lt(a: Ratio, b: Ratio) -> bool:\n    a < b\n"
+val USC_F32 = "pub unit Gain: f32\n\npub fn f32_lt(a: Gain, b: Gain) -> bool:\n    a < b\n"
+val USC_FLOAT_RAW = "pub unit Ratio: f64\n\npub fn float_raw_lt(a: Ratio, b: f64) -> bool:\n    a < b\n"
+val USC_FLOAT_MIXED = "pub unit Ratio: f64\npub unit Scale: f64\n\npub fn float_mixed_lt(a: Ratio, b: Scale) -> bool:\n    a < b\n"
 # A unit that declares its own `<`: `<` dispatches to it, `<=` has no dunder.
 val USC_USER_LT = "pub unit Gen: i64\n\nimpl Gen:\n    fn __lt__(other: Gen) -> bool:\n        false\n\npub fn user_lt(a: Gen, b: Gen) -> bool:\n    a < b\n\npub fn user_le(a: Gen, b: Gen) -> bool:\n    a <= b\n"
 val USC_STRUCT = "pub struct Plain:\n    n: i64\n\npub fn struct_lt(a: Plain, b: Plain) -> bool:\n    a < b\n"
@@ -170,8 +174,27 @@ describe "same-unit ordering comparison in MIR":
         val lowered = usc_lower(USC_RAW, "usc_raw.spl", "usc_raw")
         expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
 
-    it "still refuses an ordering on a float-backed unit":
+    it "lowers an ordering on an f64-backed unit to an f64 payload comparison":
+        # f64 arm of mir_unit_ordering_non_i64_units_2026-11-30: the payload
+        # must reach the comparison as a float (param word or f64 field
+        # load), never as an i64 bit-pattern compare or a record pointer.
         val lowered = usc_lower(USC_FLOAT, "usc_float.spl", "usc_float")
+        expect(lowered.errors).to_equal("")
+        expect(usc_ordering_ops(lowered.mir, "float_lt")).to_equal("lt;")
+        expect(usc_compare_shape(lowered.mir, "float_lt")).to_equal("param lt param")
+
+    it "still refuses an ordering on an f32-backed unit":
+        # f32 (and narrow ints) need their own width-correct load; unverified,
+        # so the fail-closed refusal stays.
+        val lowered = usc_lower(USC_F32, "usc_f32.spl", "usc_f32")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "still refuses an f64 unit ordered against a raw float":
+        val lowered = usc_lower(USC_FLOAT_RAW, "usc_float_raw.spl", "usc_float_raw")
+        expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
+
+    it "still refuses an ordering between two different f64 units":
+        val lowered = usc_lower(USC_FLOAT_MIXED, "usc_float_mixed.spl", "usc_float_mixed")
         expect(lowered.errors.contains("operator overload for struct")).to_equal(true)
 
     it "still refuses an ordering on a plain struct without __lt__":
