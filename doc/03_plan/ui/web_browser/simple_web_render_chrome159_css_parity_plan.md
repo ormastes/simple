@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–10 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–11 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -76,6 +76,12 @@
 | `#14909` | Propagate first-line `text-indent` (`text_indent_round_px` + `box_device_dx_record` sub-pixel residual + wrap budget + alignment) to atomic inlines in `layout_engine.spl` without double-indenting text runs (`negative_end_insets_chrome159_spec` 4/4 PASS at 1x/4x; Chrome catalog 1x/4x `worst=0.00`) |
 | `#14910` | Add `engine2d_simd_fill_span_u32` in `simd_native_rows.spl`/`simd_kernels.spl`, update `simd_isa_fill_const` & `simd_span_batch_execute` in `simd_isa_provider.spl`, route scratch span blend/fill in `backend_software.spl`, and graduate `backend_software_blend_span` (`4/4`) + `simd_isa_span_dispatch` (`3/3`) (`10/10` core SIMD specs PASS, 1x/4x Chrome catalog `worst=0.00`) |
 | `#14920` | Replace pixel-copy cache with `GUI_CONTENT_TARGET_PIXEL_BUDGET = 7680 * 4320` + `GuiContentPersistentTarget` LRU/resize/oversized eviction, `composition_damage_between` LOCAL replay, and `gui_content_frame_invalidate` compositor wiring (`gui_8k_cache_budget` 3/3 + `gui_persistent_target` 3/3 + 10 GUI/compositor specs PASS; **0** Engine2D/GUI/WM `@tag:in-development` contract specs remaining) |
+| `#14921` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 10) |
+| `#14927` | Promote `border_radius_antialias_spec` (`1/1` PASS; `border_radius_antialias_engine2d_spec` `3/3` PASS; 8/8 border-radius specs `20/20` PASS) |
+| `#14929` | Implement RFC 8259 `js_json_parse` / `js_json_stringify` in `js_compat.spl`, graduate `js_compat_json_spec` (`6/6` PASS), and align `js_compat_spec` (`49/49` PASS; `js_compat_number_parsing` `22/22`, `cors_safelist_and_uri_component` `24/24` PASS) |
+| `#14932` | Implement `BrowserClockSnapshot`, `update_clock_snapshot`, `new_with_strict_clock_snapshot`, `set_timeout_at`, `set_interval_at`, and `request_animation_frame_at` in `event_loop.spl`/`timer_api.spl` (`timer_api_clock_snapshot_spec` 5/5, `timer_api_spec` 14/14, `event_loop_spec` 12/12 PASS, standalone `tid=1 pending=1`) |
+| `#14933` | Audit compiler profile contract specs and document absent durable `SIMPLE_COMPILER_PHASE_PROFILE_FILE` launch/worker/driver/`log_module_surface_released` writes + `driver_source_parse_streaming.spl` split (`native_build_phase_profile_launch` + `stage4_phase2_parse_profile` retain `@tag:in-development`) |
+| `#14939` | Add GDEF `GlyphClassDef` + GSUB coverage lookup propagation (`Single`/`Multiple`/`Alternate`/`Ligature`/`Extension`/`ReverseChaining`) and Arabic/Latin cmap style ranges in `sfnt_glyf.spl`; graduate `devanagari_corpus` (`11/11`), `devanagari_glyph_hint` (`1/1`), `devanagari_mark_position` (`9/9`); improve `glyph_vertical_raster_phase` (`1/5 -> 2/5`); `15/15` SFNT specs (`64/64`) + `10/10` `devanagari_render` + 1x/4x Chrome catalog `8/8 PASS, worst=0.00` |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -98,7 +104,7 @@
 
 </details>
 
-## Wave 11 Backlog (Next Lanes)
+## Wave 12 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -106,11 +112,10 @@
   - `build-linux.shs` is currently blocked on `verify-skia-deps.shs` because `third_party/externals/swiftshader` and `unicodetools` were pruned for disk space, and `libskia.a` has `skia_use_fontconfig=false` / `skia_use_system_freetype2=false` (no text support). Extending `provider.cpp` for rounded rects/text/shadows/images requires restoring those external deps (or rebuilding `libskia.a` with freetype/fontconfig) and coordinating `provider.spl` + `vulkan_2d_qualification`.
   - `corpus-case02` fails deterministically at 4 corner pixels (`(47,40)`, `(214,161)`, `(290,40)`, `(290,320)`) due to Ganesh `QuadPerEdgeAA::Tessellator` miter interpolation (`min(cov_x, cov_y)` vs exact area `cov_x * cov_y`); `worker-engine2d-corpus-case02` passes on GB10 and owner policy keeps the strict oracle.
 
-### 2. Vulkan / Engine2D / GUI / WM Contract & Feature Gaps (**0** `@tag:in-development` Specs Remaining)
-- All 12 Vulkan Engine2D `@tag:in-development` contract specs and all 9 Engine2D / GUI / WM `@tag:in-development` contract specs under `test/01_unit/check/` have been aligned, implemented, and graduated through Waves 1–10 (`#14638`, `#14655`, `#14666`, `#14719`, `#14739`, `#14817`, `#14825`, `#14895`, `#14896`, `#14897`, `#14908`, `#14910`, `#14920`). Only 2 compiler build/parse profile contract specs remain tagged in `test/01_unit/check/`.
+### 2. Vulkan / Engine2D / GUI / WM Contract & Feature Gaps (**0** `@tag:in-development` Specs Remaining under `test/01_unit/check/`)
+- All 12 Vulkan Engine2D `@tag:in-development` contract specs and all 9 Engine2D / GUI / WM `@tag:in-development` contract specs under `test/01_unit/check/` have been aligned, implemented, and graduated through Waves 1–10.
+- Remaining compiler-profile `@tag:in-development` specs in `test/01_unit/check/`: `native_build_phase_profile_launch_contract_spec.spl` & `stage4_phase2_parse_profile_contract_spec.spl` (absent durable `SIMPLE_COMPILER_PHASE_PROFILE_FILE` writes per `#14933`).
 
-### 3. Remaining Web Rendering Parity `@tag:in-development` Specs
-- **`glyph_vertical_raster_phase_chrome159_spec.spl`:** `k=1` / `k=4` vertical raster phase for Arabic & Devanagari runs.
-- **Devanagari shaping/hinting suite (`devanagari_corpus_chrome159_spec.spl`, `devanagari_glyph_hint_chrome159_spec.spl`, `devanagari_mark_position_chrome159_spec.spl`, `devanagari_render_k4_chrome159_spec.spl`):** Devanagari script blue-zone hinting knots, GPOS mark edge tuning, empty glyph 785 fallback, and `k=4` ink bounds.
-- **`border_radius_antialias_spec.spl`:** requires `rt_engine2d_blend_const_span_pct_u32` / coordinated CPU-Metal-Vulkan shared-raster corner AA.
-- **`script/` (`js_compat_json_spec.spl`, `timer_api_clock_snapshot_spec.spl`):** JS engine compatibility/timer specs.
+### 3. Remaining Web Rendering / Text / Compositor `@tag:in-development` Specs
+- **`devanagari_render_k4_chrome159_spec.spl` (`6/10` PASS, 4 off by 1 dev row)** & **`glyph_vertical_raster_phase_chrome159_spec.spl` (`2/5` PASS, 3 FAIL):** needs `>48px` hinting/AAA path in `_selected_glyph_index_cached` (`font_renderer.spl`) + `AF_STYLE_ARAB` in `sfnt_af_latin.spl`.
+- **Browser / Compositor tagged specs outside `browser_engine/`:** `test/01_unit/browser/script/navigator_api_spec.spl`, `test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_http_transport_spec.spl`, `test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`, `test/01_unit/os/compositor/engine2d_wm_frame_executor_spec.spl`, `test/01_unit/os/compositor/vulkan_present_damage_gate_branch_coverage_spec.spl`.
