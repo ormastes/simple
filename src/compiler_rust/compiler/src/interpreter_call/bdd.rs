@@ -176,6 +176,12 @@ thread_local! {
     pub(crate) static BDD_EXPECT_FAILED: RefCell<bool> = const { RefCell::new(false) };
     // Whether we're currently inside an "it" block (expect should be silent)
     pub(crate) static BDD_INSIDE_IT: RefCell<bool> = const { RefCell::new(false) };
+    // BDD_GROUP_STACK depth at the moment the current `it` body started.
+    // Groups deeper than this were opened INSIDE the example; the legacy
+    // vendored `std.spec.dsl` clears its `current_group` per example, so a
+    // legacy-bound `context` at exactly this depth is "outside any group"
+    // and registers top-level (its `.spl` body delegates to `describe`).
+    pub(crate) static BDD_IT_GROUP_DEPTH: RefCell<Option<usize>> = const { RefCell::new(None) };
     // Whether the current "it" block called the spec library's `pending(...)`.
     // The pure-Simple runner (spec.spl `_execute_it`) reports such an example
     // as "pending" when no assertion failed; the `it` handler mirrors that
@@ -1149,8 +1155,8 @@ fn eval_ordered_cmp_on_values(
 /// `bdd_dsl_names_cover_builtin_arms` pins the two together.
 const BDD_DSL_NAMES: &[&str] = &[
     "describe", "context", "feature", "scenario", "it", "slow_it", "limited_it", "step", "planned",
-    "pending", "pending_it", "skip", "skip_it", "skip_context", "expect", "shared_examples",
-    "it_behaves_like", "include_examples", "after_all", "before_each", "after_each", "context_def",
+    "pending", "pending_it", "ignore_it", "skip", "skip_it", "skip_context", "expect", "shared_examples",
+    "it_behaves_like", "include_examples", "after_all", "before_all", "before_each", "after_each", "context_def",
     "given_lazy", "given", "let_lazy", "get_let", "has_let", "resource", "get_resource", "has_resource",
     "cleanup_resource", "cleanup_all_resources", "be_true", "be_false", "contain", "include", "eq",
     "to_equal", "to_be", "to_contain", "to_include", "be_close_to", "assert_true", "assert_false",
@@ -1173,6 +1179,82 @@ pub(crate) fn is_spec_framework_owner(owner: &str) -> bool {
     let owner = format!("/{}", owner.replace('\\', "/"));
     is_std_spec_owner(&owner)
         || (owner.contains("/lib/") && (owner.ends_with("/spec.spl") || owner.contains("/spec/")))
+}
+
+/// Whether the calling module explicitly imports `name` from the legacy
+/// vendored `std.spec.dsl` module (`src/compiler_rust/lib/std/src/spec/dsl.spl`).
+///
+/// A spec unit-testing that module binds `pending`/`ignore_it` to its `.spl`
+/// bodies, which read the module's own `current_group` variable. The builtin
+/// `describe`/`context` arms keep the group in the Rust harness instead, so
+/// the `.spl` bodies panic ("must be called within a describe or context
+/// block") inside a group the builtin created, and the pending example never
+/// reaches the registry the builtin populates (the vendored `registry.spl`
+/// delegates to it through `__bdd_register_group`). The `pending`/`ignore_it`
+/// arms below answer legacy-bound calls natively so the example lands in the
+/// same harness registry. Bug:
+/// seed spec dsl module-state split (test/01_unit/spec/dsl_spec.spl, declared
+/// 29 vs executed 14).
+fn caller_binds_legacy_vendored_dsl(name: &str) -> bool {
+    let caller = super::lexical_caller_owner();
+    crate::interpreter::owner_bindings(&caller)
+        .and_then(|bindings| bindings.get(name).map(std::borrow::Cow::into_owned))
+        .is_some_and(|(owner, _)| owner.replace('\\', "/").ends_with("/compiler_rust/lib/std/src/spec/dsl.spl"))
+}
+
+/// Mirror a lifecycle hook into the current bridged group's `hooks` field as
+/// a `Hook.<variant>(block)` value, so the vendored `std.spec.registry`
+/// accessors (`get_before_each_hooks` and siblings) see the hooks the
+/// builtin harness recorded in its Rust-side stacks. Only for calls bound to
+/// the legacy vendored `std.spec.dsl` (see `caller_binds_legacy_vendored_dsl`).
+fn mirror_hook_into_current_group(variant: &str, block: &Value) {
+    BDD_GROUP_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if let Some(Value::Object { fields, .. }) = stack.last_mut() {
+            if let Some(Value::Array(hooks)) = Arc::make_mut(fields).get_mut("hooks") {
+                Arc::make_mut(hooks).push(Value::Enum {
+                    enum_name: "Hook".to_string(),
+                    variant: variant.to_string(),
+                    payload: Some(Box::new(block.clone())),
+                });
+            }
+        }
+    });
+}
+
+/// Register a never-run example (pending/ignored) in the builtin harness's
+/// current group, mirroring what the vendored `std.spec.dsl` body would have
+/// added through `group.add_example`. Returns `None` (fall through to the
+/// historical paths) when no builtin group is open.
+fn register_legacy_dsl_example(
+    args: &[Argument],
+    mark: impl Fn(&mut HashMap<String, Value>),
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Option<Value>, CompileError> {
+    if BDD_GROUP_STACK.with(|cell| cell.borrow().is_empty()) || args.len() < 2 {
+        return Ok(None);
+    }
+    let name_str = extract_desc_str(args, "unnamed");
+    let block = eval_arg(
+        args,
+        trailing_block_index(args),
+        Value::Nil,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+    )?;
+    let mut example = create_example(name_str, block, None);
+    if let Value::Object { fields, .. } = &mut example {
+        mark(Arc::make_mut(fields));
+    }
+    add_example_to_current_group(example);
+    Ok(Some(Value::Nil))
 }
 
 pub(super) fn eval_bdd_builtin(
@@ -1237,7 +1319,26 @@ pub(super) fn eval_bdd_builtin(
             // Create ExampleGroup object
             // - `describe` and `feature` always create a top-level group (no parent)
             // - `context` and `scenario` create a child of the current group (if there is one)
-            let is_describe = name == "describe" || name == "feature";
+            // - a legacy-vendored-dsl `context` outside any group delegates to
+            //   `describe` in the `.spl` body, i.e. it registers a top-level
+            //   group; mirror that or the group never reaches the registry.
+            //   "Outside any group" is measured against the group depth at
+            //   `it` entry: the vendored `.spl` state is cleared per example,
+            //   so only groups opened INSIDE the example count.
+            let legacy_context_outside_group = name == "context"
+                && caller_binds_legacy_vendored_dsl(name)
+                && {
+                    let depth = BDD_GROUP_STACK.with(|cell| cell.borrow().len());
+                    let it_depth = BDD_INSIDE_IT
+                        .with(|cell| *cell.borrow())
+                        .then(|| BDD_IT_GROUP_DEPTH.with(|cell| *cell.borrow()))
+                        .flatten();
+                    match it_depth {
+                        Some(entry_depth) => depth <= entry_depth,
+                        None => depth == 0,
+                    }
+                };
+            let is_describe = name == "describe" || name == "feature" || legacy_context_outside_group;
             let parent = if is_describe {
                 None // describe always creates top-level group
             } else {
@@ -1399,6 +1500,8 @@ pub(super) fn eval_bdd_builtin(
             BDD_SKIP_IN_IT.with(|cell| *cell.borrow_mut() = false);
             BDD_PENDING_BLOCKED.with(|cell| *cell.borrow_mut() = false);
             BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = true);
+            let saved_it_group_depth =
+                BDD_IT_GROUP_DEPTH.with(|cell| cell.replace(Some(BDD_GROUP_STACK.with(|s| s.borrow().len()))));
 
             BDD_LAZY_VALUES.with(|cell| {
                 for (_, (_, cached)) in cell.borrow_mut().iter_mut() {
@@ -1416,6 +1519,7 @@ pub(super) fn eval_bdd_builtin(
                 let indent_str = "  ".repeat(indent);
                 println!("{}{}", indent_str, name_str);
                 BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = false);
+                BDD_IT_GROUP_DEPTH.with(|cell| *cell.borrow_mut() = saved_it_group_depth);
                 return Ok(Some(Value::Nil));
             }
 
@@ -1445,6 +1549,7 @@ pub(super) fn eval_bdd_builtin(
             // test_env is dropped here, freeing memory used by this test
 
             BDD_INSIDE_IT.with(|cell| *cell.borrow_mut() = false);
+            BDD_IT_GROUP_DEPTH.with(|cell| *cell.borrow_mut() = saved_it_group_depth);
 
             let indent = BDD_INDENT.with(|cell| *cell.borrow());
             let indent_str = "  ".repeat(indent);
@@ -1638,6 +1743,26 @@ pub(super) fn eval_bdd_builtin(
             Ok(Some(Value::Nil))
         }
         "pending" | "pending_it" => {
+            // A spec unit-testing the legacy vendored `std.spec.dsl` binds
+            // `pending "desc":` to its `.spl` body, which reads that module's
+            // `current_group` -- state the builtin `describe` arm never sets.
+            // Register the skipped example in the builtin harness directly
+            // (see `caller_binds_legacy_vendored_dsl`).
+            if caller_binds_legacy_vendored_dsl(name) {
+                if let Some(done) = register_legacy_dsl_example(
+                    args,
+                    |fields| {
+                        fields.insert("is_skipped".to_string(), Value::Bool(true));
+                    },
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok(Some(done));
+                }
+            }
             // The BDD table is consulted before regular function dispatch. Keep
             // the historical standalone marker only when no Simple definition
             // owns this name; otherwise let the Simple DSL body run and reconcile
@@ -1669,6 +1794,34 @@ pub(super) fn eval_bdd_builtin(
             record_describe_level_skip(name_str);
 
             Ok(Some(Value::Nil))
+        }
+        "ignore_it" => {
+            // Legacy vendored `std.spec.dsl` form (see `pending` above): the
+            // `.spl` body tags the example "ignored" and, unless
+            // RUN_SLOW_TESTS opts in, also skips it.
+            if caller_binds_legacy_vendored_dsl(name) {
+                if let Some(done) = register_legacy_dsl_example(
+                    args,
+                    |fields| {
+                        fields.insert(
+                            "tags".to_string(),
+                            Value::array(vec![Value::text("ignored".to_string())]),
+                        );
+                        let run_slow = std::env::var("RUN_SLOW_TESTS").unwrap_or_default();
+                        if run_slow != "1" && run_slow != "true" {
+                            fields.insert("is_skipped".to_string(), Value::Bool(true));
+                        }
+                    },
+                    env,
+                    functions,
+                    classes,
+                    enums,
+                    impl_methods,
+                )? {
+                    return Ok(Some(done));
+                }
+            }
+            Ok(None)
         }
         "skip" | "skip_it" | "skip_context" => {
             // Let the Simple spec library body run first via `begin_spec_dsl_call` /
@@ -1981,9 +2134,12 @@ pub(super) fn eval_bdd_builtin(
             BDD_AFTER_ALL.with(|cell| {
                 let mut hooks = cell.borrow_mut();
                 if let Some(current) = hooks.last_mut() {
-                    current.push(block);
+                    current.push(block.clone());
                 }
             });
+            if caller_binds_legacy_vendored_dsl(name) {
+                mirror_hook_into_current_group("AfterAll", &block);
+            }
             Ok(Some(Value::Nil))
         }
         "before_each" => {
@@ -1992,9 +2148,12 @@ pub(super) fn eval_bdd_builtin(
             BDD_BEFORE_EACH.with(|cell| {
                 let mut hooks = cell.borrow_mut();
                 if let Some(current) = hooks.last_mut() {
-                    current.push(block);
+                    current.push(block.clone());
                 }
             });
+            if caller_binds_legacy_vendored_dsl(name) {
+                mirror_hook_into_current_group("BeforeEach", &block);
+            }
             // Invalidate hook cache when new hook is added
             invalidate_hook_caches();
 
@@ -2006,12 +2165,28 @@ pub(super) fn eval_bdd_builtin(
             BDD_AFTER_EACH.with(|cell| {
                 let mut hooks = cell.borrow_mut();
                 if let Some(current) = hooks.last_mut() {
-                    current.push(block);
+                    current.push(block.clone());
                 }
             });
+            if caller_binds_legacy_vendored_dsl(name) {
+                mirror_hook_into_current_group("AfterEach", &block);
+            }
             // Invalidate hook cache when new hook is added
             invalidate_hook_caches();
 
+            Ok(Some(Value::Nil))
+        }
+        "before_all" => {
+            // Not intercepted for the modern `std.spec` family (see the
+            // `after_all` note above): only a call bound to the legacy
+            // vendored `std.spec.dsl` is answered here. Its `.spl` body
+            // would add a `Hook.BeforeAll` to the current group's `hooks`,
+            // which the Rust harness keeps, so mirror it there.
+            if !caller_binds_legacy_vendored_dsl(name) {
+                return Ok(None);
+            }
+            let block = eval_arg(args, 0, Value::Nil, env, functions, classes, enums, impl_methods)?;
+            mirror_hook_into_current_group("BeforeAll", &block);
             Ok(Some(Value::Nil))
         }
         "context_def" => {
