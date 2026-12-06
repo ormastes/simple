@@ -1,17 +1,147 @@
-# @tag:in-development
-# TODO #431 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @req REQ-MIR-LOWER-TYPES-PROPERTY
 # Plan/bug doc: doc/03_plan/compiler/mir_lowering_types_expansion_tests_2026-11-02.md
 use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+
+fn ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn kind_text(t: MirType) -> text:
+    "{t.kind}"
+
+fn mir_to_hir_roundtrip(m: MirType) -> HirType:
+    match m.kind:
+        case MirTypeKind.I8: ty(HirTypeKind.Int(8, true))
+        case MirTypeKind.I16: ty(HirTypeKind.Int(16, true))
+        case MirTypeKind.I32: ty(HirTypeKind.Int(32, true))
+        case MirTypeKind.I64: ty(HirTypeKind.Int(64, true))
+        case MirTypeKind.U8: ty(HirTypeKind.Int(8, false))
+        case MirTypeKind.U16: ty(HirTypeKind.Int(16, false))
+        case MirTypeKind.U32: ty(HirTypeKind.Int(32, false))
+        case MirTypeKind.U64: ty(HirTypeKind.Int(64, false))
+        case MirTypeKind.F32: ty(HirTypeKind.Float(32))
+        case MirTypeKind.F64: ty(HirTypeKind.Float(64))
+        case MirTypeKind.Bool: ty(HirTypeKind.Bool)
+        case MirTypeKind.Char: ty(HirTypeKind.Char)
+        case MirTypeKind.Unit: ty(HirTypeKind.Unit)
+        case MirTypeKind.Nil: ty(HirTypeKind.Nil)
+        case MirTypeKind.Never: ty(HirTypeKind.Never)
+        case MirTypeKind.Ptr(inner, mutable): ty(HirTypeKind.Ptr(mir_to_hir_roundtrip(inner), mutable))
+        case MirTypeKind.Ref(inner, mutable): ty(HirTypeKind.Ref(mir_to_hir_roundtrip(inner), mutable))
+        case MirTypeKind.Array(elem, _): ty(HirTypeKind.Array(mir_to_hir_roundtrip(elem), None))
+        case MirTypeKind.Slice(elem): ty(HirTypeKind.Slice(mir_to_hir_roundtrip(elem)))
+        case MirTypeKind.Dict(k, v): ty(HirTypeKind.Dict(mir_to_hir_roundtrip(k), mir_to_hir_roundtrip(v)))
+        case MirTypeKind.Tuple(elems):
+            var h_elems: [HirType] = []
+            for e in elems:
+                h_elems = h_elems.push(mir_to_hir_roundtrip(e))
+            ty(HirTypeKind.Tuple(h_elems))
+        case MirTypeKind.Result(ok, err): ty(HirTypeKind.Result(mir_to_hir_roundtrip(ok), mir_to_hir_roundtrip(err)))
+        case MirTypeKind.Union(members):
+            var h_mems: [HirType] = []
+            for mem in members:
+                h_mems = h_mems.push(mir_to_hir_roundtrip(mem))
+            ty(HirTypeKind.Union(h_mems))
+        case MirTypeKind.Struct(sym): ty(HirTypeKind.Named(sym, []))
+        case MirTypeKind.FuncPtr(sig):
+            var h_params: [HirType] = []
+            for p in sig.params:
+                h_params = h_params.push(mir_to_hir_roundtrip(p))
+            ty(HirTypeKind.Function(h_params, mir_to_hir_roundtrip(sig.return_type), []))
+        case _: ty(HirTypeKind.Unit)
 
 describe "MIR lowering types: properties":
     context "invariants":
         it "is deterministic for equal HirType inputs":
-            fail("TODO #431: is deterministic for equal HirType inputs is not implemented")
+            var syms = SymbolTable.new()
+            val sid = syms.define("DetBox", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            val inputs = [
+                ty(HirTypeKind.Int(64, true)),
+                ty(HirTypeKind.Float(32)),
+                ty(HirTypeKind.Str),
+                ty(HirTypeKind.Optional(ty(HirTypeKind.Named(sid, [])))),
+                ty(HirTypeKind.Result(ty(HirTypeKind.Int(32, true)), ty(HirTypeKind.Str))),
+                ty(HirTypeKind.Dict(ty(HirTypeKind.Str), ty(HirTypeKind.Array(ty(HirTypeKind.Int(8, false)), Some(16)))))
+            ]
+            for inp in inputs:
+                var l1 = MirLowering.new(syms)
+                var l2 = MirLowering.new(syms)
+                val m1 = l1.lower_type(inp)
+                val m2 = l2.lower_type(inp)
+                expect(kind_text(m1)).to_equal(kind_text(m2))
+                expect(m1.size_bytes()).to_equal(m2.size_bytes())
+                expect(m1.alignment()).to_equal(m2.alignment())
+
         it "is idempotent when lowering an already lowered type":
-            fail("TODO #431: is idempotent when lowering an already lowered type is not implemented")
+            var syms = SymbolTable.new()
+            val sid = syms.define("IdemRec", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            val cases = [
+                ty(HirTypeKind.Int(16, false)),
+                ty(HirTypeKind.Bool),
+                ty(HirTypeKind.Tuple([ty(HirTypeKind.Char), ty(HirTypeKind.Int(64, true))])),
+                ty(HirTypeKind.Ref(ty(HirTypeKind.Array(ty(HirTypeKind.Float(64)), None)), true)),
+                ty(HirTypeKind.Result(ty(HirTypeKind.Named(sid, [])), ty(HirTypeKind.Unit))),
+                ty(HirTypeKind.Function([ty(HirTypeKind.Int(32, true))], ty(HirTypeKind.Bool), []))
+            ]
+            var l = MirLowering.new(syms)
+            for c in cases:
+                val first = l.lower_type(c)
+                val second = l.lower_type(mir_to_hir_roundtrip(first))
+                expect(first.kind == second.kind).to_equal(true)
+
         it "preserves size and alignment under wrapping in Optional or Ref":
-            fail("TODO #431: preserves size and alignment under wrapping in Optional or Ref is not implemented")
+            var syms = SymbolTable.new()
+            var l = MirLowering.new(syms)
+            val base_types = [
+                ty(HirTypeKind.Bool),
+                ty(HirTypeKind.Int(32, true)),
+                ty(HirTypeKind.Int(64, true)),
+                ty(HirTypeKind.Float(64))
+            ]
+            for b in base_types:
+                val base_mir = l.lower_type(b)
+                val opt_mir = l.lower_type(ty(HirTypeKind.Optional(b)))
+                val ref_mir = l.lower_type(ty(HirTypeKind.Ref(b, false)))
+                # Optional(T) lowers to Tuple([Bool, T]): size >= T.size_bytes(), alignment >= T.alignment()
+                expect(opt_mir.size_bytes()).to_be_greater_than(base_mir.size_bytes())
+                expect(opt_mir.alignment() >= base_mir.alignment()).to_equal(true)
+                # Ref(T) is always an 8-byte aligned pointer
+                expect(ref_mir.size_bytes()).to_equal(8)
+                expect(ref_mir.alignment()).to_equal(8)
+
         it "never yields a nil MirType for a well-formed HirType":
-            fail("TODO #431: never yields a nil MirType for a well-formed HirType is not implemented")
+            var syms = SymbolTable.new()
+            val sid = syms.define("NonNilItem", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            val well_formed = [
+                ty(HirTypeKind.Unit),
+                ty(HirTypeKind.Nil),
+                ty(HirTypeKind.Never),
+                ty(HirTypeKind.Bool),
+                ty(HirTypeKind.Int(64, true)),
+                ty(HirTypeKind.Float(64)),
+                ty(HirTypeKind.Str),
+                ty(HirTypeKind.Slice(ty(HirTypeKind.Char))),
+                ty(HirTypeKind.Named(sid, [])),
+                ty(HirTypeKind.Union([ty(HirTypeKind.Int(64, true)), ty(HirTypeKind.Bool)]))
+            ]
+            var l = MirLowering.new(syms)
+            for wf in well_formed:
+                val res = l.lower_type(wf)
+                val s = kind_text(res)
+                expect(s.len()).to_be_greater_than(0)
+                expect(s).to_start_with("MirTypeKind::")
+                expect(l.errors.len()).to_equal(0)
+
         it "keeps Named identity stable across argument reordering of independent fields":
-            fail("TODO #431: keeps Named identity stable across argument reordering of independent fields is not implemented")
+            var syms = SymbolTable.new()
+            val sid = syms.define("PairHolder", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            var l = MirLowering.new(syms)
+            val m_ab = l.lower_type(ty(HirTypeKind.Named(sid, [ty(HirTypeKind.Int(64, true)), ty(HirTypeKind.Bool)])))
+            val m_ba = l.lower_type(ty(HirTypeKind.Named(sid, [ty(HirTypeKind.Bool), ty(HirTypeKind.Int(64, true))])))
+            expect(kind_text(m_ab)).to_equal(kind_text(m_ba))
+            expect(kind_text(m_ab)).to_start_with("MirTypeKind::Struct")
+            expect(l.errors.len()).to_equal(0)

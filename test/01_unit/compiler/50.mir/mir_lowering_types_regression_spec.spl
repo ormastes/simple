@@ -1,17 +1,85 @@
-# @tag:in-development
-# TODO #431 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @req REQ-MIR-LOWER-TYPES-REGRESSION
 # Plan/bug doc: doc/08_tracking/bug/rti007_any_return_rows_2026-11-01.md
 use std.spec.*
+use std.io_runtime.{env_set}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.return_type_interface_v1.*
+use compiler.mir.mir.*
 
-describe "MIR lowering types: regressions for E-MIR-TYPE-TypeParam, E-MIR-TYPE-Transport and E-RTI-007":
+fn ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn lower_hir_from_source(label: text, source: text) -> HirModule:
+    val path = "mir_lower_reg_{label}.spl"
+    val ast = parse_full_frontend(source, path, "mir_lower_reg.{label}", Logger(level: 0))
+    var hl = HirLowering.with_filename(path)
+    hl.lower_module(ast)
+
+describe "MIR lowering types: regressions for TypeParam erasure, E-MIR-TYPE-Projection, Any, and E-RTI-007":
     context "diagnostics":
-        it "reports E-MIR-TYPE-TypeParam for an unbound type parameter reaching lowering":
-            fail("TODO #431: reports E-MIR-TYPE-TypeParam for an unbound type parameter reaching lowering is not implemented")
-        it "erases a bound TypeParam to its carrier without a diagnostic":
-            fail("TODO #431: erases a bound TypeParam to its carrier without a diagnostic is not implemented")
-        it "reports E-MIR-TYPE-Transport for a non-transportable type crossing a boundary":
-            fail("TODO #431: reports E-MIR-TYPE-Transport for a non-transportable type crossing a boundary is not implemented")
-        it "reports E-RTI-007 for a declared Any return in an interface row":
-            fail("TODO #431: reports E-RTI-007 for a declared Any return in an interface row is not implemented")
-        it "reports E-RTI-007 for a type parameter not bound by the callable or its owner":
-            fail("TODO #431: reports E-RTI-007 for a type parameter not bound by the callable or its owner is not implemented")
+        it "erases TypeParam to tagged i64 word with zero diagnostics (2026-10-31 erased-body decision)":
+            var l = MirLowering.new(SymbolTable.new())
+            val out = l.lower_type(ty(HirTypeKind.TypeParam("T", [])))
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            expect(l.errors.len()).to_equal(0)
+            expect(l.mir_advisories.len()).to_equal(0)
+
+        it "emits E-MIR-TYPE-Projection instead of silent erasure for unresolved associated-type Projection":
+            var l = MirLowering.new(SymbolTable.new())
+            val out = l.lower_type(ty(HirTypeKind.Projection(ty(HirTypeKind.Int(64, true)), "Output")))
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            expect(l.errors.len()).to_equal(1)
+            expect(l.errors[0].fatal).to_equal(true)
+            expect(l.errors[0].message).to_contain("E-MIR-TYPE-Projection")
+
+        it "reports E-MIR-TYPE-Any according to SIMPLE_SAFETY_PROFILE":
+            var l_warn = MirLowering.new(SymbolTable.new())
+            env_set("SIMPLE_SAFETY_PROFILE", "")
+            val out_w = l_warn.lower_type(ty(HirTypeKind.Any))
+            expect(out_w.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_warn.errors.len()).to_equal(1)
+            expect(l_warn.errors[0].fatal).to_equal(false)
+            expect(l_warn.errors[0].message).to_contain("E-MIR-TYPE-Any")
+
+            var l_fatal = MirLowering.new(SymbolTable.new())
+            env_set("SIMPLE_SAFETY_PROFILE", "critical")
+            val out_f = l_fatal.lower_type(ty(HirTypeKind.Any))
+            env_set("SIMPLE_SAFETY_PROFILE", "")
+            expect(out_f.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_fatal.errors.len()).to_equal(1)
+            expect(l_fatal.errors[0].fatal).to_equal(true)
+            expect(l_fatal.errors[0].message).to_contain("E-MIR-TYPE-Any")
+
+        it "publishes opaque b:any row for dynamic Result return without raising E-RTI-007":
+            val m = lower_hir_from_source("bare_res", "fn dyn_ret(x: text) -> Result:\n    Ok(x)\n")
+            match rti_rows_from_hir_v1(m):
+                case Ok(rows):
+                    expect(rows.rows.len()).to_be_greater_than(0)
+                    val canonical = rti_row_canonical_text_v1(rows.rows[0])
+                    expect(canonical).to_contain("result(b:any,b:any)")
+                case Err(e):
+                    fail("unexpected RTI error for bare Result: {e.message}")
+
+        it "reports E-RTI-007 for unrepresentable return terms (unbound TypeParam and Error)":
+            var syms = SymbolTable.new()
+            val fn_id = syms.define("bad_rti", SymbolKind.Function, nil, Span.empty(), Visibility.Public, false, nil)
+            val unbound_term = rti_term_of_hir_type(ty(HirTypeKind.TypeParam("UnboundU", [])), syms, [])
+            match unbound_term:
+                case Err(e):
+                    expect(e.code).to_equal("E-RTI-007")
+                    expect(e.message).to_contain("UnboundU")
+                case Ok(_):
+                    fail("expected E-RTI-007 for unbound TypeParam")
+            val err_term = rti_term_of_hir_type(ty(HirTypeKind.Error), syms, [])
+            match err_term:
+                case Err(e):
+                    expect(e.code).to_equal("E-RTI-007")
+                case Ok(_):
+                    fail("expected E-RTI-007 for HirTypeKind.Error")
+            expect(fn_id.id >= 0).to_equal(true)

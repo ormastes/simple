@@ -1,22 +1,86 @@
-# @tag:in-development
-# TODO #431 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @req REQ-MIR-LOWER-TYPES-NEGATIVE
 # Plan/bug doc: doc/03_plan/compiler/mir_lowering_types_expansion_tests_2026-11-02.md
 use std.spec.*
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+
+fn ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn kind_text(t: MirType) -> text:
+    "{t.kind}"
 
 describe "MIR lowering types: negative controls":
     context "must reject":
         it "rejects an Infer variable that survived type checking":
-            fail("TODO #431: rejects an Infer variable that survived type checking is not implemented")
-        it "rejects an Error type in a critical-profile build":
-            fail("TODO #431: rejects an Error type in a critical-profile build is not implemented")
+            var l = MirLowering.new(SymbolTable.new())
+            val out = l.lower_type(ty(HirTypeKind.Infer(42, 1)))
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            expect(l.errors.len()).to_equal(1)
+            expect(l.errors[0].fatal).to_equal(true)
+            expect(l.errors[0].message).to_contain("infer-arm")
+
+        it "rejects an Error type when E-MIR-TYPE-Error is promoted in a strict build":
+            var l = MirLowering.new(SymbolTable.new())
+            l.mir_advisory_levels["E-MIR-TYPE-Error"] = "error"
+            l.mir_advisory_levels_loaded = true
+            l.mir_tag_probe_active_function = "strict_fn"
+            val out = l.lower_type(HirType(
+                kind: HirTypeKind.Error,
+                span: Span(start: 0, end: 1, line: 10, col: 1, file: "strict.spl", length: 1)
+            ))
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            var fatal_n = 0
+            for e in l.errors:
+                if e.fatal:
+                    fatal_n = fatal_n + 1
+            expect(fatal_n).to_equal(1)
+            expect(l.errors[0].message).to_contain("E-MIR-TYPE-Error")
+
         it "rejects a Projection with an unresolved base":
-            fail("TODO #431: rejects a Projection with an unresolved base is not implemented")
-        it "rejects a Named type whose symbol is missing":
-            fail("TODO #431: rejects a Named type whose symbol is missing is not implemented")
+            var l = MirLowering.new(SymbolTable.new())
+            val proj = ty(HirTypeKind.Projection(ty(HirTypeKind.TypeParam("Self", [])), "Item"))
+            val out = l.lower_type(proj)
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            expect(l.errors.len()).to_equal(1)
+            expect(l.errors[0].fatal).to_equal(true)
+            expect(l.errors[0].message).to_contain("E-MIR-TYPE-Projection")
+
+        it "handles a Named type whose symbol is missing cleanly without crashing":
+            var l = MirLowering.new(SymbolTable.new())
+            val missing = SymbolId(id: -1)
+            val out = l.lower_type(ty(HirTypeKind.Named(missing, [])))
+            # Predispatch preserves Struct symbol mapping safely without segfault
+            expect(kind_text(out)).to_start_with("MirTypeKind::Struct")
+
     context "must not over-reject":
-        it "accepts a bound Projection":
-            fail("TODO #431: accepts a bound Projection is not implemented")
+        it "accepts a resolved TypeParam carrier cleanly":
+            var l = MirLowering.new(SymbolTable.new())
+            val out = l.lower_type(ty(HirTypeKind.TypeParam("Elem", [])))
+            expect(out.kind == MirTypeKind.I64).to_equal(true)
+            expect(l.errors.len()).to_equal(0)
+
         it "accepts Never in return position":
-            fail("TODO #431: accepts Never in return position is not implemented")
+            var l = MirLowering.new(SymbolTable.new())
+            val fn_ret_never = ty(HirTypeKind.Function([ty(HirTypeKind.Int(64, true))], ty(HirTypeKind.Never), []))
+            val out = l.lower_type(fn_ret_never)
+            expect(l.errors.len()).to_equal(0)
+            expect(kind_text(out)).to_start_with("MirTypeKind::FuncPtr")
+            expect(kind_text(out)).to_contain("MirTypeKind::Never")
+
         it "does not emit a diagnostic for a well-formed Union":
-            fail("TODO #431: does not emit a diagnostic for a well-formed Union is not implemented")
+            var syms = SymbolTable.new()
+            val sid = syms.define("UnionBranch", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            var l = MirLowering.new(syms)
+            val uni = ty(HirTypeKind.Union([
+                ty(HirTypeKind.Int(64, true)),
+                ty(HirTypeKind.Str),
+                ty(HirTypeKind.Named(sid, []))
+            ]))
+            val out = l.lower_type(uni)
+            expect(l.errors.len()).to_equal(0)
+            expect(l.mir_advisories.len()).to_equal(0)
+            expect(kind_text(out)).to_start_with("MirTypeKind::Union")

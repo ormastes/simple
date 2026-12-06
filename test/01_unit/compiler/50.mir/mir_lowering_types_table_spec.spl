@@ -1,31 +1,264 @@
-# @tag:in-development
-# TODO #431 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @req REQ-MIR-LOWER-TYPES-TABLE
 # Plan/bug doc: doc/03_plan/compiler/mir_lowering_types_expansion_tests_2026-11-02.md
 use std.spec.*
+use std.io_runtime.{env_set}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+
+fn ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn kind_text(t: MirType) -> text:
+    "{t.kind}"
+
+fn lower_fresh(kind: HirTypeKind) -> MirType:
+    var l = MirLowering.new(SymbolTable.new())
+    l.lower_type(ty(kind))
 
 describe "MIR lowering types: table-driven per-HirTypeKind expansion":
     context "primitive kinds":
         it "lowers Int for every bit width and signedness to the expected MirType":
-            fail("TODO #431: lowers Int for every bit width and signedness to the expected MirType is not implemented")
+            expect(lower_fresh(HirTypeKind.Int(8, true)).kind == MirTypeKind.I8).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(16, true)).kind == MirTypeKind.I16).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(32, true)).kind == MirTypeKind.I32).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(64, true)).kind == MirTypeKind.I64).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(8, false)).kind == MirTypeKind.U8).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(16, false)).kind == MirTypeKind.U16).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(32, false)).kind == MirTypeKind.U32).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Int(64, false)).kind == MirTypeKind.U64).to_equal(true)
+
         it "lowers Float 32 and 64 to the expected MirType":
-            fail("TODO #431: lowers Float 32 and 64 to the expected MirType is not implemented")
+            expect(lower_fresh(HirTypeKind.Float(32)).kind == MirTypeKind.F32).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Float(64)).kind == MirTypeKind.F64).to_equal(true)
+
         it "lowers Bool, Char, Str and Unit to the expected MirType":
-            fail("TODO #431: lowers Bool, Char, Str and Unit to the expected MirType is not implemented")
+            expect(lower_fresh(HirTypeKind.Bool).kind == MirTypeKind.Bool).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Char).kind == MirTypeKind.Char).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Unit).kind == MirTypeKind.Unit).to_equal(true)
+            expect(lower_fresh(HirTypeKind.Nil).kind == MirTypeKind.Nil).to_equal(true)
+            val str_mir = lower_fresh(HirTypeKind.Str)
+            expect(kind_text(str_mir)).to_start_with("MirTypeKind::Tuple")
+            expect(kind_text(str_mir)).to_contain("MirTypeKind::Ptr")
+            expect(kind_text(str_mir)).to_contain("MirTypeKind::U8")
+            expect(kind_text(str_mir)).to_contain("MirTypeKind::U64")
+
     context "composite kinds":
         it "lowers Tuple, Array with and without size, Slice and Dict":
-            fail("TODO #431: lowers Tuple, Array with and without size, Slice and Dict is not implemented")
+            val i64_hir = ty(HirTypeKind.Int(64, true))
+            val bool_hir = ty(HirTypeKind.Bool)
+            val tup = lower_fresh(HirTypeKind.Tuple([i64_hir, bool_hir]))
+            expect(kind_text(tup)).to_start_with("MirTypeKind::Tuple")
+            expect(kind_text(tup)).to_contain("MirTypeKind::I64")
+            expect(kind_text(tup)).to_contain("MirTypeKind::Bool")
+
+            val arr_sized = lower_fresh(HirTypeKind.Array(i64_hir, Some(8)))
+            expect(kind_text(arr_sized)).to_start_with("MirTypeKind::Array")
+            expect(kind_text(arr_sized)).to_contain("8")
+
+            val arr_unsized = lower_fresh(HirTypeKind.Array(i64_hir, nil))
+            expect(kind_text(arr_unsized)).to_start_with("MirTypeKind::Array")
+            expect(kind_text(arr_unsized)).to_contain(", 0)")
+
+            val sl = lower_fresh(HirTypeKind.Slice(bool_hir))
+            expect(kind_text(sl)).to_start_with("MirTypeKind::Slice")
+            expect(kind_text(sl)).to_contain("MirTypeKind::Bool")
+
+            val dct = lower_fresh(HirTypeKind.Dict(ty(HirTypeKind.Str), i64_hir))
+            expect(kind_text(dct)).to_start_with("MirTypeKind::Dict")
+
         it "lowers Ref, Ptr, Optional and Result":
-            fail("TODO #431: lowers Ref, Ptr, Optional and Result is not implemented")
+            val i64_hir = ty(HirTypeKind.Int(64, true))
+            val bool_hir = ty(HirTypeKind.Bool)
+            val r_mut = lower_fresh(HirTypeKind.Ref(i64_hir, true))
+            expect(kind_text(r_mut)).to_start_with("MirTypeKind::Ref")
+            expect(kind_text(r_mut)).to_contain("true")
+
+            val p_imm = lower_fresh(HirTypeKind.Ptr(i64_hir, false))
+            expect(kind_text(p_imm)).to_start_with("MirTypeKind::Ptr")
+            expect(kind_text(p_imm)).to_contain("false")
+
+            val opt_mir = lower_fresh(HirTypeKind.Optional(i64_hir))
+            expect(kind_text(opt_mir)).to_start_with("MirTypeKind::Tuple")
+            expect(kind_text(opt_mir)).to_contain("MirTypeKind::Bool")
+            expect(kind_text(opt_mir)).to_contain("MirTypeKind::I64")
+
+            val res_mir = lower_fresh(HirTypeKind.Result(i64_hir, bool_hir))
+            expect(kind_text(res_mir)).to_start_with("MirTypeKind::Result")
+            expect(kind_text(res_mir)).to_contain("MirTypeKind::Bool")
+
         it "lowers Named with and without type arguments":
-            fail("TODO #431: lowers Named with and without type arguments is not implemented")
+            var syms = SymbolTable.new()
+            val plain_id = syms.define("TablePlain", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            val gen_id = syms.define("TableGeneric", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            var l = MirLowering.new(syms)
+            val m1 = l.lower_type(ty(HirTypeKind.Named(plain_id, [])))
+            val m2 = l.lower_type(ty(HirTypeKind.Named(gen_id, [ty(HirTypeKind.Int(64, true))])))
+            expect(kind_text(m1)).to_start_with("MirTypeKind::Struct")
+            expect(kind_text(m2)).to_start_with("MirTypeKind::Struct")
+            expect(l.errors.len()).to_equal(0)
+
         it "lowers Union, DynTrait, Function and Projection":
-            fail("TODO #431: lowers Union, DynTrait, Function and Projection is not implemented")
+            val i64_hir = ty(HirTypeKind.Int(64, true))
+            val bool_hir = ty(HirTypeKind.Bool)
+
+            val uni = lower_fresh(HirTypeKind.Union([i64_hir, bool_hir]))
+            expect(kind_text(uni)).to_start_with("MirTypeKind::Union")
+
+            var syms = SymbolTable.new()
+            val trait_id = syms.define("TableTrait", SymbolKind.Trait, nil, Span.empty(), Visibility.Public, false, nil)
+            var l_dyn = MirLowering.new(syms)
+            val dyn_mir = l_dyn.lower_type(ty(HirTypeKind.DynTrait(trait_id)))
+            expect(kind_text(dyn_mir)).to_start_with("MirTypeKind::Tuple")
+            expect(kind_text(dyn_mir)).to_contain("MirTypeKind::Ptr")
+            expect(l_dyn.errors.len()).to_equal(0)
+
+            val fn_mir = lower_fresh(HirTypeKind.Function([i64_hir], bool_hir, []))
+            expect(kind_text(fn_mir)).to_start_with("MirTypeKind::FuncPtr")
+
+            var l_proj = MirLowering.new(SymbolTable.new())
+            val proj_mir = l_proj.lower_type(ty(HirTypeKind.Projection(i64_hir, "Item")))
+            expect(proj_mir.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_proj.errors.len()).to_equal(1)
+            expect(l_proj.errors[0].message).to_contain("E-MIR-TYPE-Projection")
+
     context "special and ownership kinds":
         it "lowers Isolated, Unique, Shared and Weak":
-            fail("TODO #431: lowers Isolated, Unique, Shared and Weak is not implemented")
+            val i64_hir = ty(HirTypeKind.Int(64, true))
+            val iso = lower_fresh(HirTypeKind.Isolated(i64_hir))
+            expect(iso.kind == MirTypeKind.I64).to_equal(true)
+
+            val uniq = lower_fresh(HirTypeKind.Unique(i64_hir))
+            expect(kind_text(uniq)).to_start_with("MirTypeKind::Ref")
+
+            val shr = lower_fresh(HirTypeKind.Shared(i64_hir))
+            expect(kind_text(shr)).to_start_with("MirTypeKind::Ptr")
+
+            val wk = lower_fresh(HirTypeKind.Weak(i64_hir))
+            expect(wk.kind == MirTypeKind.I64).to_equal(true)
+
         it "lowers Infer, Error, Never and Any under each compile profile":
-            fail("TODO #431: lowers Infer, Error, Never and Any under each compile profile is not implemented")
+            var l_inf = MirLowering.new(SymbolTable.new())
+            val r_inf = l_inf.lower_type(ty(HirTypeKind.Infer(7, 0)))
+            expect(r_inf.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_inf.errors.len()).to_equal(1)
+            expect(l_inf.errors[0].fatal).to_equal(true)
+
+            var l_err = MirLowering.new(SymbolTable.new())
+            l_err.mir_advisory_levels_loaded = true
+            val r_err = l_err.lower_type(ty(HirTypeKind.Error))
+            expect(r_err.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_err.errors.len()).to_equal(0)
+            expect(l_err.mir_advisories.len()).to_equal(1)
+
+            val r_nev = lower_fresh(HirTypeKind.Never)
+            expect(r_nev.kind == MirTypeKind.Never).to_equal(true)
+
+            var l_perm = MirLowering.new(SymbolTable.new())
+            env_set("SIMPLE_SAFETY_PROFILE", "")
+            val r_any_perm = l_perm.lower_type(ty(HirTypeKind.Any))
+            expect(r_any_perm.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_perm.errors.len()).to_equal(1)
+            expect(l_perm.errors[0].fatal).to_equal(false)
+
+            var l_crit = MirLowering.new(SymbolTable.new())
+            env_set("SIMPLE_SAFETY_PROFILE", "critical")
+            val r_any_crit = l_crit.lower_type(ty(HirTypeKind.Any))
+            env_set("SIMPLE_SAFETY_PROFILE", "")
+            expect(r_any_crit.kind == MirTypeKind.I64).to_equal(true)
+            expect(l_crit.errors.len()).to_equal(1)
+            expect(l_crit.errors[0].fatal).to_equal(true)
+
         it "lowers Tensor and Layer":
-            fail("TODO #431: lowers Tensor and Layer is not implemented")
+            val ten = lower_fresh(HirTypeKind.Tensor(ty(HirTypeKind.Float(32)), [], nil))
+            val lay = lower_fresh(HirTypeKind.Layer([], []))
+            expect(kind_text(ten)).to_contain("Opaque")
+            expect(kind_text(ten)).to_contain("tensor")
+            expect(kind_text(lay)).to_contain("Opaque")
+            expect(kind_text(lay)).to_contain("layer")
+
         it "covers every HirTypeKind variant exactly once in the table":
-            fail("TODO #431: covers every HirTypeKind variant exactly once in the table is not implemented")
+            # All 31 HirTypeKind variants from src/compiler/20.hir/hir_types.spl
+            var syms = SymbolTable.new()
+            val struct_id = syms.define("RowCovStruct", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            val trait_id = syms.define("RowCovTrait", SymbolKind.Trait, nil, Span.empty(), Visibility.Public, false, nil)
+            val i64_h = ty(HirTypeKind.Int(64, true))
+            val bool_h = ty(HirTypeKind.Bool)
+            var kinds: [HirTypeKind] = [
+                HirTypeKind.Int(64, true),
+                HirTypeKind.Float(64),
+                HirTypeKind.Bool,
+                HirTypeKind.Char,
+                HirTypeKind.Str,
+                HirTypeKind.Unit,
+                HirTypeKind.Tuple([i64_h]),
+                HirTypeKind.Array(i64_h, Some(4)),
+                HirTypeKind.Slice(i64_h),
+                HirTypeKind.Dict(i64_h, bool_h),
+                HirTypeKind.Ref(i64_h, false),
+                HirTypeKind.Ptr(i64_h, true),
+                HirTypeKind.Optional(i64_h),
+                HirTypeKind.Result(i64_h, bool_h),
+                HirTypeKind.Named(struct_id, []),
+                HirTypeKind.TypeParam("T", []),
+                HirTypeKind.Union([i64_h, bool_h]),
+                HirTypeKind.DynTrait(trait_id),
+                HirTypeKind.Function([i64_h], bool_h, []),
+                HirTypeKind.Projection(i64_h, "Assoc"),
+                HirTypeKind.Isolated(i64_h),
+                HirTypeKind.Infer(1, 0),
+                HirTypeKind.Error,
+                HirTypeKind.Never,
+                HirTypeKind.Any,
+                HirTypeKind.Tensor(ty(HirTypeKind.Float(32)), [], nil),
+                HirTypeKind.Layer([], []),
+                HirTypeKind.Unique(i64_h),
+                HirTypeKind.Shared(i64_h),
+                HirTypeKind.Weak(i64_h),
+                HirTypeKind.Nil
+            ]
+            expect(kinds.len()).to_equal(31)
+            var tags: [text] = []
+            for k in kinds:
+                var l = MirLowering.new(syms)
+                l.mir_advisory_levels_loaded = true
+                env_set("SIMPLE_SAFETY_PROFILE", "")
+                val mir = l.lower_type(ty(k))
+                expect(kind_text(mir).len()).to_be_greater_than(0)
+                val tag = match k:
+                    case HirTypeKind.Int(_, _): "Int"
+                    case HirTypeKind.Float(_): "Float"
+                    case HirTypeKind.Bool: "Bool"
+                    case HirTypeKind.Char: "Char"
+                    case HirTypeKind.Str: "Str"
+                    case HirTypeKind.Unit: "Unit"
+                    case HirTypeKind.Tuple(_): "Tuple"
+                    case HirTypeKind.Array(_, _): "Array"
+                    case HirTypeKind.Slice(_): "Slice"
+                    case HirTypeKind.Dict(_, _): "Dict"
+                    case HirTypeKind.Ref(_, _): "Ref"
+                    case HirTypeKind.Ptr(_, _): "Ptr"
+                    case HirTypeKind.Optional(_): "Optional"
+                    case HirTypeKind.Result(_, _): "Result"
+                    case HirTypeKind.Named(_, _): "Named"
+                    case HirTypeKind.TypeParam(_, _): "TypeParam"
+                    case HirTypeKind.Union(_): "Union"
+                    case HirTypeKind.DynTrait(_): "DynTrait"
+                    case HirTypeKind.Function(_, _, _): "Function"
+                    case HirTypeKind.Projection(_, _): "Projection"
+                    case HirTypeKind.Isolated(_): "Isolated"
+                    case HirTypeKind.Infer(_, _): "Infer"
+                    case HirTypeKind.Error: "Error"
+                    case HirTypeKind.Never: "Never"
+                    case HirTypeKind.Any: "Any"
+                    case HirTypeKind.Tensor(_, _, _): "Tensor"
+                    case HirTypeKind.Layer(_, _): "Layer"
+                    case HirTypeKind.Unique(_): "Unique"
+                    case HirTypeKind.Shared(_): "Shared"
+                    case HirTypeKind.Weak(_): "Weak"
+                    case HirTypeKind.Nil: "Nil"
+                expect(tags.contains(tag)).to_equal(false)
+                tags = tags.push(tag)
+            expect(tags.len()).to_equal(31)
