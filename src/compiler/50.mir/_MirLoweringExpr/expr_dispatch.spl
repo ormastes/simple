@@ -41,7 +41,7 @@ use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_sy
 # - Method calls (instance, trait, static, free function / UFCS)
 # - Array, tuple, set, and constant expression lowering
 # - Field access
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, type_tag_name, TYPE_I64, TYPE_F64}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, type_tag_name, TYPE_I64, TYPE_F64, TYPE_I8, TYPE_U8, TYPE_I16, TYPE_U16, TYPE_I32, TYPE_U32}
 
 use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -7156,6 +7156,68 @@ impl MirLowering:
             word = b.emit_get_field(mir_operand_copy(local), 0, MirType.f32())
         self.builder = b
         word
+
+    me binary_operand_unit_identity_v1(operand: HirExpr, local: LocalId) -> [i64]:
+        """[canonical type-symbol id, underlying type tag] of the declared
+        `unit` type of a binary operand, else [-1, -1]. Resolves both facts
+        in one pass for arms that need the tag to pick a payload width."""
+        if val declared = self.receiver_declared_or_result_type(operand, local):
+            match declared.kind:
+                case HirTypeKind.Named(unit_sym, _):
+                    if not self.hir_named_is_declared_unit(unit_sym):
+                        return [-1, -1]
+                    val unit_name = self.symbols.symbol_name_scalar_raw(unit_sym.id)
+                    return [self.canonical_mir_type_symbol(unit_sym).id, custom_primitive_underlying_type_tag_by_name(unit_name)]
+                case _: ()
+        [-1, -1]
+
+    me unit_order_narrow_int_tag_v1(tag: i64) -> bool:
+        tag == TYPE_I8 or tag == TYPE_U8 or tag == TYPE_I16 or tag == TYPE_U16 or tag == TYPE_I32 or tag == TYPE_U32
+
+    me unit_order_narrow_int_mir_type_v1(tag: i64) -> MirType:
+        if tag == TYPE_I8: return MirType(kind: MirTypeKind.I8)
+        if tag == TYPE_U8: return MirType(kind: MirTypeKind.U8)
+        if tag == TYPE_I16: return MirType(kind: MirTypeKind.I16)
+        if tag == TYPE_U16: return MirType(kind: MirTypeKind.U16)
+        if tag == TYPE_I32: return MirType(kind: MirTypeKind.I32)
+        MirType(kind: MirTypeKind.U32)
+
+    me unit_order_narrow_int_payload_admissible_v1(local: LocalId, ni_type: MirType) -> bool:
+        """Narrow-int payload extraction is width- and signedness-correct
+        only for a scalar of the exact kind, a one-field record wrapper
+        behind a box pointer (narrow field-0 load), or an inline one-field
+        Struct value (field-0 extract). Any other word shape stays
+        fail-closed: a wide-word bit-cast or trunc would lose the declared
+        signedness of the payload."""
+        if self.box_runtime_value_local_is_record(local):
+            return true
+        if val t = self.local_mir_type_of(local):
+            if t.kind == ni_type.kind:
+                return true
+            match t.kind:
+                case MirTypeKind.Struct(_): return true
+                case _: return false
+        false
+
+    me unit_order_narrow_int_payload_v1(local: LocalId, ni_type: MirType) -> LocalId:
+        """Narrow-int payload of a narrow-int-backed unit operand: a scalar
+        of the exact kind is itself; a box-pointer record wrapper is a
+        POINTER, so its narrow field 0 is loaded; an inline one-field
+        Struct value yields its field 0 by extract. The compare then
+        inherits the signedness of the declared backing from the operand
+        MIR type. Callers must gate on
+        unit_order_narrow_int_payload_admissible_v1."""
+        if val t = self.local_mir_type_of(local):
+            if t.kind == ni_type.kind:
+                return local
+        var b = self.builder
+        var word = local
+        if self.box_runtime_value_local_is_record(local):
+            word = b.emit_load(mir_operand_copy(local), ni_type)
+        else:
+            word = b.emit_get_field(mir_operand_copy(local), 0, ni_type)
+        self.builder = b
+        word
     me rewrap_unit_word_like(unit_local: LocalId, word: LocalId) -> LocalId:
         """Box an i64 payload `word` in the same one-field record layout as
         the record-shaped unit `unit_local` (the inverse of unit_div_payload_word)."""
@@ -8071,6 +8133,18 @@ impl MirLowering:
                                     val unit_order_f32_local = b_unit_f32order.emit_binop(unit_order_op, mir_operand_copy(unit_left_f32), mir_operand_copy(unit_right_f32), MirType.bool())
                                     self.builder = b_unit_f32order
                                     return unit_order_f32_local
+                            val unit_order_ni_left = self.binary_operand_unit_identity_v1(left, left_local)
+                            if unit_order_ni_left[0] >= 0 and self.unit_order_narrow_int_tag_v1(unit_order_ni_left[1]):
+                                val unit_order_ni_right = self.binary_operand_unit_identity_v1(right, right_local)
+                                if unit_order_ni_right[0] == unit_order_ni_left[0] and unit_order_ni_right[1] == unit_order_ni_left[1]:
+                                    val ni_type = self.unit_order_narrow_int_mir_type_v1(unit_order_ni_left[1])
+                                    if self.unit_order_narrow_int_payload_admissible_v1(left_local, ni_type) and self.unit_order_narrow_int_payload_admissible_v1(right_local, ni_type):
+                                        val ni_left = self.unit_order_narrow_int_payload_v1(left_local, ni_type)
+                                        val ni_right = self.unit_order_narrow_int_payload_v1(right_local, ni_type)
+                                        var b_unit_niorder = self.builder
+                                        val unit_order_ni_local = b_unit_niorder.emit_binop(unit_order_op, mir_operand_copy(ni_left), mir_operand_copy(ni_right), MirType.bool())
+                                        self.builder = b_unit_niorder
+                                        return unit_order_ni_local
                     if not binop_dispatched:
                         # No matching (or an ambiguous) dunder method for
                         # this op -- the generic emit_binop below is
