@@ -5,7 +5,8 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
     HNODE_ATTR_SELECTED_BIT, HNODE_ATTR_OPEN_BIT, HNODE_ATTR_ROLE_BIT,
     HNODE_ATTR_TYPE_BIT, HNODE_ATTR_NAME_BIT, HNODE_ATTR_HREF_BIT,
     HNODE_ATTR_SRC_BIT, HNODE_ATTR_LANG_BIT, HNODE_ATTR_ARIA_BIT,
-    HNODE_ATTR_DATA_BIT, hnode_attr_bloom_bit, hnode_hot_bit_for_name
+    HNODE_ATTR_DATA_BIT, hnode_attr_bloom_bit, hnode_hot_bit_for_name,
+    decl_get, parse_color_any, find_from
 }
 use std.gc_async_mut.gpu.browser_engine.style.supports.{eval_supports_query}
 use std.gc_async_mut.gpu.browser_engine.css_nth.{css_nth_parse, css_nth_index_matches, css_nth_matches}
@@ -2414,3 +2415,257 @@ fn _selector_group_matches_node_parts_inner(nodes: [HNode], ctx: SelectorContext
     if top:
         _sel_steps = 0
     matched
+
+# reason: holds resolved ::selection CSS background and foreground overrides
+# @allow(primitive_api)
+pub struct SelectionCssStyle:
+    bg_set: bool
+    bg: u32
+    fg_set: bool
+    fg: u32
+
+# reason: parsed ::selection rule entry carrying specificity and ARGB colors
+# @allow(primitive_api)
+pub struct SelectionCssRule:
+    base_parts: [text]
+    specificity: i32
+    bg_set: bool
+    bg: u32
+    fg_set: bool
+    fg: u32
+
+var _selection_css_rules: [SelectionCssRule] = []
+
+fn _selection_pseudo_host_part(part: text) -> text:
+    val trimmed = part.trim()
+    val n = trimmed.byte_len()
+    if n < 11:
+        return ""
+    val lower = trimmed.lower()
+    if not lower.ends_with("::selection"):
+        return ""
+    val prefix = trimmed.substring(0, n - 11).trim()
+    if _has_top_level_double_colon(prefix):
+        return ""
+    if prefix == "":
+        return "*"
+    prefix
+
+# reason: selector string and HNode in, boolean match for ::selection host out
+# @allow(primitive_api)
+pub fn simple_match_selection(sel: text, nd: HNode) -> bool:
+    val host = _selection_pseudo_host_part(sel)
+    if host == "":
+        return false
+    simple_match(host, nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw)
+
+fn _selection_strip_comments(css: text) -> text:
+    if not css.contains("/*"):
+        return css
+    var out = ""
+    var pos: i64 = 0
+    val n = css.byte_len()
+    while pos < n:  # cpu-lane-loop-ok: strips CSS comments once for ::selection extraction; bound is style block length
+        val start = find_from(css, "/*", pos)
+        if start < 0:
+            out = out + css.substring(pos, n)
+            break
+        out = out + css.substring(pos, start)
+        val close = find_from(css, "*/", start + 2)
+        if close < 0:
+            break
+        pos = close + 2
+    out
+
+fn _selection_base_specificity(parts: [text]) -> i32:
+    var score = 0
+    for p in parts:  # cpu-lane-loop-ok: sums specificity over one selector group's parts
+        val comb = _comb_code_of_part(p)
+        if comb >= 0 or p == "" or p == "*":
+            continue
+        if p.contains("#"):
+            score = score + 100
+        if p.contains(".") or p.contains("[") or p.contains(":"):
+            score = score + 10
+        val base = _compound_base_tokens(p)
+        if base[0] != "":
+            score = score + 1
+    score
+
+fn _selection_parse_bg(decls: text) -> (bool, u32):
+    val bg_col = decl_get(decls, "background-color").trim()
+    if bg_col != "":
+        val c = parse_color_any(bg_col)
+        if c != 0u32 or bg_col.lower() == "transparent":
+            return (true, c)
+    val bg = decl_get(decls, "background").trim()
+    if bg != "":
+        val c = parse_color_any(bg)
+        if c != 0u32 or bg.lower() == "transparent":
+            return (true, c)
+        for tok in bg.split(" "):  # cpu-lane-loop-ok: inspects tokens of one background shorthand
+            val t = tok.trim()
+            if t != "":
+                val tc = parse_color_any(t)
+                if tc != 0u32:
+                    return (true, tc)
+    (false, 0u32)
+
+fn _selection_parse_fg(decls: text) -> (bool, u32):
+    val fg = decl_get(decls, "color").trim()
+    if fg != "":
+        val c = parse_color_any(fg)
+        if c != 0u32 or fg.lower() == "transparent":
+            return (true, c)
+    (false, 0u32)
+
+fn _selection_parse_style_block(css_raw: text):
+    val css = _selection_strip_comments(css_raw)
+    val n = css.byte_len()
+    var pos: i64 = 0
+    while pos < n:  # cpu-lane-loop-ok: scans CSS rules inside one <style> block for ::selection; bound is block length
+        val brace = find_from(css, "{", pos)
+        if brace < 0:
+            break
+        val sel_raw = css.substring(pos, brace).trim()
+        var depth = 1
+        var j = brace + 1
+        while j < n and depth > 0:  # cpu-lane-loop-ok: matches closing brace of one CSS rule block
+            val ch = css.substring(j, j + 1)
+            if ch == "{":
+                depth = depth + 1
+            elif ch == "}":
+                depth = depth - 1
+            j = j + 1
+        val body_end = if depth == 0: j - 1 else: n
+        val decls = css.substring(brace + 1, body_end)
+        pos = j
+        if sel_raw.starts_with("@"):
+            if sel_raw.lower().contains("screen") or sel_raw.lower().contains("all"):
+                _selection_parse_style_block(decls)
+            continue
+        if not sel_raw.lower().contains("::selection"):
+            continue
+        val (bg_set, bg) = _selection_parse_bg(decls)
+        val (fg_set, fg) = _selection_parse_fg(decls)
+        if not bg_set and not fg_set:
+            continue
+        for grp in split_selector_groups(sel_raw):  # cpu-lane-loop-ok: walks comma-separated selector groups of one ::selection rule
+            if not grp.lower().contains("::selection"):
+                continue
+            val parts = selector_group_parts(grp)
+            if parts.len() == 0:
+                continue
+            var right = (parts.len() as i32) - 1
+            while right >= 0 and parts[right].len() == 0:  # cpu-lane-loop-ok: skips trailing empty tokens
+                right = right - 1
+            if right < 0:
+                continue
+            val host = _selection_pseudo_host_part(parts[right])
+            if host == "":
+                continue
+            var base_parts: [text] = []
+            var pi = 0
+            while pi < right:  # cpu-lane-loop-ok: copies prefix selector parts
+                base_parts.push(parts[pi])
+                pi = pi + 1
+            base_parts.push(host)
+            _selection_css_rules.push(SelectionCssRule(
+                base_parts: base_parts,
+                specificity: _selection_base_specificity(base_parts),
+                bg_set: bg_set,
+                bg: bg,
+                fg_set: fg_set,
+                fg: fg
+            ))
+
+pub fn selection_css_rules_clear():
+    _selection_css_rules = []
+
+# reason: parses authored ::selection CSS rules from raw HTML once per render pass
+# @allow(primitive_api)
+pub fn selection_css_rules_set_from_html(html: text):
+    _selection_css_rules = []
+    if not html.contains("::selection") and not html.contains("::SELECTION"):
+        return
+    val lower = html.lower()
+    val n = html.byte_len()
+    var pos: i64 = 0
+    while pos < n:  # cpu-lane-loop-ok: scans <style>...</style> blocks in HTML; bound is document length
+        val open = find_from(lower, "<style", pos)
+        if open < 0:
+            break
+        val gt = find_from(lower, ">", open + 6)
+        if gt < 0:
+            break
+        val close = find_from(lower, "</style", gt + 1)
+        val css_end = if close < 0: n else: close
+        _selection_parse_style_block(html.substring(gt + 1, css_end))
+        if close < 0:
+            break
+        pos = close + 8
+
+fn _selection_parts_match_node(nodes: [HNode], node_idx: i32, parts: [text]) -> bool:
+    if node_idx < 0 or node_idx >= nodes.len() or parts.len() == 0:
+        return false
+    var k = (parts.len() as i32) - 1
+    var cur = node_idx
+    val nd = nodes[cur]
+    if not simple_match(parts[k], nd.tag, nd.class_attr, nd.class_words, nd.id_attr, nd.attrs_raw):
+        return false
+    k = k - 1
+    while k >= 0:  # cpu-lane-loop-ok: matches ancestor parts of one ::selection selector
+        val comb = _comb_code_of_part(parts[k])
+        if comb == 1:
+            k = k - 1
+            if k < 0:
+                return false
+            cur = nodes[cur].parent as i32
+            if cur < 0:
+                return false
+            val pnd = nodes[cur]
+            if not simple_match(parts[k], pnd.tag, pnd.class_attr, pnd.class_words, pnd.id_attr, pnd.attrs_raw):
+                return false
+            k = k - 1
+        elif comb >= 0:
+            return false
+        else:
+            var anc = nodes[cur].parent as i32
+            var found = -1
+            while anc >= 0:  # cpu-lane-loop-ok: walks ancestor chain for descendant ::selection selector
+                val and_node = nodes[anc]
+                if simple_match(parts[k], and_node.tag, and_node.class_attr, and_node.class_words, and_node.id_attr, and_node.attrs_raw):
+                    found = anc
+                    break
+                anc = nodes[anc].parent as i32
+            if found < 0:
+                return false
+            cur = found
+            k = k - 1
+    true
+
+# reason: resolves effective ::selection background/foreground colors for DOM node index i
+# @allow(primitive_api)
+pub fn selection_css_resolve_for_node(nodes: [HNode], i: i32) -> SelectionCssStyle:
+    if _selection_css_rules.len() == 0 or i < 0 or i >= nodes.len():
+        return SelectionCssStyle(bg_set: false, bg: 0u32, fg_set: false, fg: 0u32)
+    var target = i
+    if nodes[target].tag == "#text" and nodes[target].parent >= 0:
+        target = nodes[target].parent as i32
+    var best_bg_spec = -1
+    var best_fg_spec = -1
+    var bg_set = false
+    var bg = 0u32
+    var fg_set = false
+    var fg = 0u32
+    for rule in _selection_css_rules:  # cpu-lane-loop-ok: evaluates active ::selection rules for one selected node
+        if _selection_parts_match_node(nodes, target, rule.base_parts):
+            if rule.bg_set and rule.specificity >= best_bg_spec:
+                best_bg_spec = rule.specificity
+                bg_set = true
+                bg = rule.bg
+            if rule.fg_set and rule.specificity >= best_fg_spec:
+                best_fg_spec = rule.specificity
+                fg_set = true
+                fg = rule.fg
+    SelectionCssStyle(bg_set: bg_set, bg: bg, fg_set: fg_set, fg: fg)

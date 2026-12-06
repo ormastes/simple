@@ -47,6 +47,8 @@ use common.ui.draw_ir.{
 use std.gc_async_mut.gpu.browser_engine.containment.{contain_value_contains_paint}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{chrome_disc_spans, chrome_disc_spans_device}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_text_control.{InputTextScaledOverlayPlan, input_text_scaled_overlay_plan, text_control_node_with_child_value}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{selection_css_resolve_for_node}
 export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_draw_ir.{_html_draw_ir_set_pass_flags, _html_draw_ir_fixed_layer_gray_text, _html_draw_ir_component_id, _html_draw_ir_non_negative, _html_draw_ir_shadow_layer_count, _html_draw_ir_clamp_i64, _html_draw_ir_wm_fallback_color, _text_decoration_line_text, _html_draw_ir_style_props, _html_draw_ir_codepoint_advances, _html_draw_ir_resolved_text_command, _html_draw_ir_radial_geometry_prop, _html_draw_ir_gradient_layer_props, _html_draw_ir_gradient_layers_tiled, _html_draw_ir_command, _html_draw_ir_aligned_line_x, _html_draw_ir_wrap_extra_line_commands, _html_draw_ir_inline_fragment_boxes, _html_draw_ir_inline_element_box, _html_draw_ir_image_index, _html_draw_ir_fit_size, _html_draw_ir_background_edge, _html_draw_ir_background_offset, HtmlDrawIrBackgroundLayer, _html_draw_ir_two_url_background_layers, _html_draw_ir_single_url_witness, _html_draw_ir_background_layers, _html_draw_ir_background_border_overlay, _html_draw_ir_effective_border_style, _html_draw_ir_rendered_border_width, _html_draw_ir_scale_color_opacity, _html_draw_ir_styled_span_commands, _html_draw_ir_side_is_custom_style, _html_draw_ir_styled_border_commands, _html_draw_ir_select_arrow_commands, _html_draw_ir_native_frame_commands, _html_draw_ir_input_value_command, _html_draw_ir_textarea_grip_commands, _html_draw_ir_has_input_text, _html_draw_ir_input_text_command_from_plan, _html_draw_ir_overlay_rect, _html_svg_round_milli, _html_draw_ir_svg_shape_commands, _html_draw_ir_replaced_media_commands, _html_draw_ir_checkable_commands, _html_draw_ir_chrome_span_commands}
 
 fn _html_draw_ir_image_index_by_uri(
@@ -1439,6 +1441,89 @@ fn _html_draw_ir_text_clip_masks(run: DrawIrCommand, keys: [text], parent_id: te
         out.push(mask)
     out
 
+fn _html_draw_ir_body_path_key(nodes: [HNode], node_index: i32) -> text:
+    if node_index < 0 or node_index >= nodes.len():
+        return ""
+    var body = node_index
+    while body >= 0 and nodes[body].tag != "body":  # cpu-lane-loop-ok: ancestor walk from node to <body>; bound is tree depth
+        body = nodes[body].parent as i32
+    if body < 0:
+        return ""
+    if node_index == body:
+        return "path:"
+    var reversed: [i32] = []
+    var current = node_index
+    while current != body and current >= 0:  # cpu-lane-loop-ok: computes body-relative element child ordinals; bound is tree depth
+        val parent = nodes[current].parent as i32
+        if parent < 0:
+            return ""
+        var ordinal = 0
+        var c = parent + 1
+        val n = nodes.len() as i32
+        while c < n and nodes[c].parent >= parent.to_i64():  # cpu-lane-loop-ok: counts preceding sibling elements under parent
+            if nodes[c].parent == parent.to_i64() and nodes[c].tag != "#text" and not nodes[c].tag.starts_with("::"):
+                if c == current:
+                    break
+                ordinal = ordinal + 1
+            c = c + 1
+        reversed.push(ordinal)
+        current = parent
+    var path = "path:"
+    var p = (reversed.len() as i32) - 1
+    while p >= 0:  # cpu-lane-loop-ok: reverses path ordinals
+        if p < (reversed.len() as i32) - 1:
+            path = path + "/"
+        path = path + reversed[p].to_text()
+        p = p - 1
+    path
+
+fn _html_draw_ir_matches_overlay_target(
+    nodes: [HNode], target_keys: [text], i: i32, overlay: BrowserTextInputOverlay
+) -> bool:
+    if overlay.target_key == "" or i < 0 or i >= nodes.len():
+        return false
+    if i < target_keys.len() and target_keys[i] != "":
+        if target_keys[i] == overlay.target_key:
+            return true
+        if overlay.target_key.starts_with("id:"):
+            val want_id = overlay.target_key.substring(3, overlay.target_key.byte_len())
+            return want_id != "" and nodes[i].id_attr == want_id
+        return false
+    val tag = nodes[i].tag
+    if tag == "#text" or tag == "#root" or tag == "html" or tag.starts_with("::"):
+        return false
+    if overlay.target_key.starts_with("id:"):
+        val want_id = overlay.target_key.substring(3, overlay.target_key.byte_len())
+        return want_id != "" and nodes[i].id_attr == want_id
+    if overlay.target_key.starts_with("path:"):
+        return _html_draw_ir_body_path_key(nodes, i) == overlay.target_key
+    false
+
+fn _html_draw_ir_scaled_overlay_rect(
+    component_id: text, parent_id: text,
+    content_x: i32, content_y: i32,
+    rect_dev: ClipRect, color: u32, css_clip: ClipRect, k: i32
+) -> DrawIrCommand:
+    if k <= 1:
+        var cmd = _html_draw_ir_overlay_rect(component_id, rect_dev, color, css_clip)
+        cmd.parent_id = parent_id
+        return cmd
+    val dx = rect_dev.x0 - content_x * k
+    val dy = rect_dev.y0 - content_y * k
+    val dw = rect_dev.x1 - rect_dev.x0
+    val dh = rect_dev.y1 - rect_dev.y0
+    var cmd = _html_draw_ir_overlay_rect(
+        component_id,
+        ClipRect(x0: content_x, y0: content_y, x1: content_x + 1, y1: content_y + 1),
+        color,
+        css_clip
+    )
+    cmd.parent_id = parent_id
+    cmd.computed_style = [
+        draw_ir_style_prop("device-rect", "{dx},{dy},{dw},{dh}")
+    ]
+    cmd
+
 fn _html_draw_ir_emit_node_commands(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
     width: i32, height: i32, vector_fonts: bool,
@@ -1587,6 +1672,15 @@ fn _html_draw_ir_emit_node_commands(
                 commands.push(_html_draw_ir_inline_element_box(nodes, styles, boxes, i, node_command))
                 owner_nodes.push(i)
         else:
+            if overlay.target_key != "" and nodes[i].tag == "#text" and nodes[i].parent >= 0 and overlay.anchor_byte != overlay.focus_byte:
+                val text_parent = nodes[i].parent as i32
+                if text_parent < nodes.len() and nodes[text_parent].tag != "input" and nodes[text_parent].tag != "textarea" and _html_draw_ir_matches_overlay_target(nodes, target_keys, text_parent, overlay):
+                    val sel_css = selection_css_resolve_for_node(nodes, i)
+                    if sel_css.fg_set:
+                        val txt_len = nodes[i].text_data.byte_len()
+                        val full_sel = (overlay.anchor_byte <= 0 and overlay.focus_byte >= txt_len) or (overlay.focus_byte <= 0 and overlay.anchor_byte >= txt_len)
+                        if full_sel:
+                            node_command.color = sel_css.fg
             commands.push(node_command)
             owner_nodes.push(i)
         if native_frame:
@@ -1631,6 +1725,30 @@ fn _html_draw_ir_emit_node_commands(
                     underline.parent_id = parent_id
                     commands.push(underline)
                     owner_nodes.push(i)
+            if overlay.target_key != "" and overlay.caret_visible and overlay.anchor_byte == overlay.focus_byte and nodes[i].parent >= 0:
+                val ta_idx = nodes[i].parent as i32
+                if ta_idx < nodes.len() and nodes[ta_idx].tag == "textarea" and _html_draw_ir_matches_overlay_target(nodes, target_keys, ta_idx, overlay):
+                    val ta_node = text_control_node_with_child_value(nodes, ta_idx)
+                    if input_accepts_text_overlay(ta_node):
+                        val k = layout_device_scale()
+                        val ta_st = styles[ta_idx]
+                        val ta_clip = _html_draw_ir_effective_clip(nodes, styles, boxes, clip_cache, ta_idx, doc_bottom_y)
+                        val ta_extra_w = if k > 1: box_device_extra_w_at(ta_idx) else: 0
+                        val ta_extra_h = if k > 1: box_device_extra_h_at(ta_idx) else: 0
+                        val ta_plan = input_text_scaled_overlay_plan(
+                            ta_node, ta_st, boxes.bx[ta_idx], boxes.by[ta_idx], boxes.bw[ta_idx], boxes.bh[ta_idx],
+                            ta_clip, overlay, k, vector_fonts, ta_extra_w, ta_extra_h, true,
+                            text_pen_origin_at(boxes.pen_origin_milli, ta_idx) as i64
+                        )
+                        if ta_plan.caret_present:
+                            val ta_cid = _html_draw_ir_component_id(nodes[ta_idx], ta_idx)
+                            val ta_cx = boxes.bx[ta_idx] + ta_st.border_l + ta_st.pad_l
+                            val ta_cy = boxes.by[ta_idx] + ta_st.border_t + ta_st.pad_t
+                            commands.push(_html_draw_ir_scaled_overlay_rect(
+                                ta_cid + "_caret", ta_cid, ta_cx, ta_cy,
+                                ta_plan.caret_rect_dev, ta_plan.caret_color, ta_plan.css_plan.clip, k
+                            ))
+                            owner_nodes.push(ta_idx)
         if nodes[i].tag == "::marker" and styles[i].display == "marker":
             # cpu-lane-loop-ok: the commands of one ::marker node: a label, a box, or one rect per span of a 1x disc (at most side x side), none otherwise
             for list_marker_command in _html_draw_ir_list_marker_commands(
@@ -1770,12 +1888,38 @@ fn _html_draw_ir_emit_node_commands(
             ):
                 commands.push(control_command)
                 owner_nodes.push(i)
-        val overlay_target = (
-            i < target_keys.len() and
-            target_keys[i] != "" and
-            target_keys[i] == overlay.target_key and
-            input_accepts_text_overlay(nodes[i])
+        val ctrl_node = text_control_node_with_child_value(nodes, i)
+        val matched_overlay = _html_draw_ir_matches_overlay_target(nodes, target_keys, i, overlay)
+        val overlay_target = matched_overlay and input_accepts_text_overlay(ctrl_node)
+        val element_selection_target = (
+            matched_overlay and not overlay_target and
+            overlay.anchor_byte != overlay.focus_byte and
+            nodes[i].tag != "input" and nodes[i].tag != "textarea"
         )
+        if element_selection_target:
+            var child_idx = i + 1
+            val n_nodes = nodes.len() as i32
+            while child_idx < n_nodes and nodes[child_idx].parent >= i.to_i64():  # cpu-lane-loop-ok: finds first direct #text child of selected element
+                if nodes[child_idx].parent == i.to_i64() and nodes[child_idx].tag == "#text" and nodes[child_idx].text_data != "":
+                    val k = layout_device_scale()
+                    val sel_plan = input_text_scaled_overlay_plan(
+                        nodes[child_idx], styles[child_idx],
+                        boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                        node_clip, overlay, k, vector_fonts, control_extra_w, control_extra_h, true,
+                        text_pen_origin_at(boxes.pen_origin_milli, child_idx) as i64
+                    )
+                    if sel_plan.selection_present:
+                        val sel_css = selection_css_resolve_for_node(nodes, i)
+                        val sel_bg = if sel_css.bg_set: sel_css.bg else: 0xFF3367D1u32
+                        val cx = boxes.bx[i] + styles[i].border_l + styles[i].pad_l
+                        val cy = boxes.by[i] + styles[i].border_t + styles[i].pad_t
+                        commands.push(_html_draw_ir_scaled_overlay_rect(
+                            component_id + "_selection", component_id, cx, cy,
+                            sel_plan.selection_rect_dev, sel_bg, sel_plan.css_plan.clip, k
+                        ))
+                        owner_nodes.push(i)
+                    break
+                child_idx = child_idx + 1
         # The raster paints static input value text only outside widget
         # mode; a live edit overlay (Draw IR only) still paints.
         if (
@@ -1783,29 +1927,42 @@ fn _html_draw_ir_emit_node_commands(
             nodes[i], styles[i], boxes.bw[i]
             ))
         ):
-            val node_overlay = if overlay_target:
-                overlay
-            else:
-                browser_text_input_overlay_empty()
-            val plan = input_text_paint_plan_with_overlay(
+            val k = layout_device_scale()
+            val is_textarea = ctrl_node.tag == "textarea"
+            val has_ta_text_child = is_textarea and i + 1 < nodes.len() and nodes[i + 1].parent == i.to_i64() and nodes[i + 1].tag == "#text"
+            val cx = boxes.bx[i] + styles[i].border_l + styles[i].pad_l
+            val cy = boxes.by[i] + styles[i].border_t + styles[i].pad_t
+            var plan = input_text_paint_plan_with_overlay(
                 nodes[i], styles[i],
                 boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                node_clip, node_overlay
+                node_clip, browser_text_input_overlay_empty()
             )
-            if plan.selection_present:
-                var selection = _html_draw_ir_overlay_rect(
-                    component_id + "_selection",
-                    plan.selection_rect,
-                    plan.selection_color,
-                    plan.clip
+            var emit_caret = false
+            var caret_rect_dev = ClipRect(x0: 0, y0: 0, x1: 0, y1: 0)
+            var caret_color_val: u32 = 0u32
+            if overlay_target:
+                val scaled_plan = input_text_scaled_overlay_plan(
+                    ctrl_node, styles[i],
+                    boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
+                    node_clip, overlay, k, vector_fonts, control_extra_w, control_extra_h, is_textarea,
+                    text_pen_origin_at(boxes.pen_origin_milli, i) as i64
                 )
-                selection.parent_id = component_id
-                commands.push(selection)
-                owner_nodes.push(i)
-            if plan.text_value != "":
+                plan = scaled_plan.css_plan
+                if scaled_plan.selection_present:
+                    val sel_css = selection_css_resolve_for_node(nodes, i)
+                    val sel_bg = if sel_css.bg_set: sel_css.bg else: scaled_plan.selection_color
+                    commands.push(_html_draw_ir_scaled_overlay_rect(
+                        component_id + "_selection", component_id, cx, cy,
+                        scaled_plan.selection_rect_dev, sel_bg, plan.clip, k
+                    ))
+                    owner_nodes.push(i)
+                emit_caret = scaled_plan.caret_present and not has_ta_text_child
+                caret_rect_dev = scaled_plan.caret_rect_dev
+                caret_color_val = scaled_plan.caret_color
+            if not has_ta_text_child and plan.text_value != "":
                 var input_text = _html_draw_ir_input_value_command(
                     nodes, styles, boxes.bw, i, plan, boxes.bx[i], boxes.by[i], boxes.bw[i], boxes.bh[i],
-                    vector_fonts and not overlay_target
+                    vector_fonts
                 )
                 input_text.parent_id = component_id
                 # The value shares its fixed box's Chrome layer verdict.
@@ -1827,15 +1984,11 @@ fn _html_draw_ir_emit_node_commands(
                     input_text.computed_style.push(draw_ir_style_prop("pen-origin-milli", "{value_pen_origin}"))
                 commands.push(input_text)
                 owner_nodes.push(i)
-            if plan.caret_present:
-                var caret = _html_draw_ir_overlay_rect(
-                    component_id + "_caret",
-                    plan.caret_rect,
-                    plan.caret_color,
-                    plan.clip
-                )
-                caret.parent_id = component_id
-                commands.push(caret)
+            if emit_caret:
+                commands.push(_html_draw_ir_scaled_overlay_rect(
+                    component_id + "_caret", component_id, cx, cy,
+                    caret_rect_dev, caret_color_val, plan.clip, k
+                ))
                 owner_nodes.push(i)
     out_pending_context
 
