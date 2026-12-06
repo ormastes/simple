@@ -869,7 +869,7 @@ negative/out-of-range indices, invalid handles, wrong kinds and noninteger
 values. Preserve standalone lenient reads. Full application timing remains
 pending these controls.
 
-## A05 Adler32 native object-stage probe control (2026-12-07)
+## A09 Adler32 native object-stage probe control (2026-12-07)
 
 Run 47656618817 supplied diagnostic compiler
 `335c9cb830129a3139f10ae7a2dba1eb20176c5590f69e26f081c13aeca94821`
