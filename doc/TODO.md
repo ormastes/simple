@@ -1,7 +1,7 @@
 # TODO List
 
 **Generated:** 2026-12-06
-**Total:** 778 items | **Open:** 343 | **Blocked:** 283 | **Stale:** 0
+**Total:** 788 items | **Open:** 349 | **Blocked:** 294 | **Stale:** 0
 **Database:** `doc/08_tracking/todo/todo_db.sdn`
 
 ## Statistics
@@ -18,7 +18,7 @@
 | llm-caret-server | 1 | 0 | 0 | 1 | 0 | 0 |
 | llm-caret | 8 | 0 | 1 | 6 | 1 | 8 |
 | debug | 2 | 0 | 0 | 2 | 0 | 0 |
-| driver | 2 | 0 | 2 | 0 | 0 | 0 |
+| driver | 3 | 0 | 2 | 1 | 0 | 1 |
 | sspec-live-capture | 1 | 0 | 0 | 1 | 0 | 1 |
 | sspec-verification | 1 | 0 | 1 | 0 | 0 | 1 |
 | llm-caret-messaging | 1 | 0 | 1 | 0 | 0 | 1 |
@@ -30,7 +30,7 @@
 | cosmos | 1 | 1 | 0 | 0 | 0 | 0 |
 | rendering | 1 | 1 | 0 | 0 | 0 | 0 |
 | bootstrap | 22 | 0 | 13 | 8 | 1 | 13 |
-| compiler | 95 | 1 | 28 | 45 | 21 | 61 |
+| compiler | 99 | 1 | 28 | 49 | 21 | 65 |
 | ui_slim | 7 | 0 | 2 | 2 | 3 | 6 |
 | runtime | 22 | 0 | 5 | 15 | 2 | 9 |
 | compositor | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -42,8 +42,8 @@
 | type_system | 1 | 0 | 1 | 0 | 0 | 0 |
 | interp | 1 | 0 | 0 | 1 | 0 | 0 |
 | linux | 1 | 0 | 0 | 1 | 0 | 1 |
-| build | 16 | 0 | 12 | 3 | 1 | 14 |
-| container | 19 | 0 | 5 | 9 | 5 | 17 |
+| build | 17 | 0 | 12 | 4 | 1 | 15 |
+| container | 20 | 0 | 5 | 10 | 5 | 18 |
 | lint | 13 | 0 | 3 | 10 | 0 | 5 |
 | cache | 2 | 0 | 0 | 2 | 0 | 1 |
 | hal | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -52,7 +52,7 @@
 | crypto | 6 | 0 | 6 | 0 | 0 | 6 |
 | database | 1 | 0 | 1 | 0 | 0 | 1 |
 | network | 1 | 0 | 1 | 0 | 0 | 1 |
-| orchestrator | 21 | 0 | 5 | 15 | 1 | 21 |
+| orchestrator | 22 | 0 | 5 | 16 | 1 | 22 |
 | lib | 15 | 0 | 1 | 12 | 2 | 2 |
 | tools | 2 | 0 | 0 | 0 | 2 | 0 |
 | simple_wm | 1 | 0 | 0 | 1 | 0 | 0 |
@@ -76,13 +76,14 @@
 | os | 1 | 0 | 0 | 1 | 0 | 1 |
 | rdma | 1 | 0 | 0 | 1 | 0 | 0 |
 | bug_resolve | 1 | 0 | 0 | 1 | 0 | 0 |
-| sffi | 3 | 0 | 1 | 2 | 0 | 1 |
+| sffi | 3 | 0 | 1 | 2 | 0 | 2 |
 | nvfs | 2 | 0 | 0 | 2 | 0 | 0 |
 | loader | 1 | 0 | 0 | 1 | 0 | 1 |
 | resource | 1 | 0 | 0 | 1 | 0 | 1 |
 | sshd | 1 | 0 | 0 | 1 | 0 | 0 |
 | seed | 1 | 0 | 0 | 1 | 0 | 0 |
-| platform | 1 | 0 | 0 | 1 | 0 | 1 |
+| platform | 2 | 0 | 0 | 2 | 0 | 2 |
+| lsp | 1 | 0 | 0 | 1 | 0 | 1 |
 
 ### By Priority
 
@@ -90,7 +91,7 @@
 |----------|-------|------|---------|-------|
 | P0 (critical) | 3 | 3 | 1 | 0 |
 | P1 (high) | 167 | 74 | 119 | 0 |
-| P2 (medium) | 303 | 158 | 118 | 0 |
+| P2 (medium) | 313 | 164 | 129 | 0 |
 | P3 (low) | 304 | 107 | 45 | 0 |
 
 ## P0 - Critical
@@ -262,7 +263,7 @@
 - **TODO** SFFI crypto remaining: (a) native v2 ssh gcm decrypt + checked ed25519 verify need JIT/AOT and sealed-dynload ABI parity evidence on a native binary (interpreter and Rust runtime tests only so far); (b) DONE 2026-12-06 (VERIFICATION-PENDING): tls13 handshake debug probe, ssh_session_helpers dead externs and os.crypto.rsa callers moved to *_checked; remaining PSS legacy see new row; (c) add the dedicated one-decrypt-per-call SSH GCM benchmark; (d) run the three new test/01_unit|02_integration|03_system crypto specs on a deployed native binary - `doc/08_tracking/bug/sffi_ssh_aes256_gcm_decrypt_empty_failure_2026-08-27.md:1` (#sffi_ssh_aes256_gcm_decrypt_empty_failure_2026-08-27)
 - **TODO** sffi_receipt_binding_linux_e2e: run the SFFI receipt-to-handle binding specs (unit/integration/acceptance sffi_receipt_handle_binding*) and sffi_admission_spec on a Linux host with a self-hosted binary and a sealed signed test provider .so; assert E-SFFI-021 when binding is missing - `doc/08_tracking/bug/sffi_admitted_receipt_open_handle_binding_gap_2026-08-24.md:1` (#sffi_admitted_receipt_open_handle_binding_gap_2026-08-24)
 - **TODO** Windows release/1.0.0 native self-hosted P3a->P3b->P4a->P4b build, deploy to bin/release/x86_64-pc-windows-gnu/, and live post-deploy verification via test/03_system/check/windows_release_1_0_0_native_verification_acceptance_spec.spl with WINDOWS_REL_1_0_0_NATIVE_BINARY set. Prior evidence on 5f73c81b490d: Stage 1+2 admitted (stage2-sanity 5/5 PASS), P3a PASS (phase3-a/simple.exe 100,361,216 bytes, Hello PASS), P3b crashed 0xC0000005 on file 331 from pre-#14367 source-authority transient-scope UAF (fixed on release/1.0.0 via #14367/#14352/#14419), stage2-compiler-tests skipped by RSS preflight (41.4 GiB < 60.5 GiB cap, exit 125), seed baseline mcp_stdio_integration_spec 4/16 passed (exit 1). - `test/03_system/check/windows_release_1_0_0_native_verification_acceptance_spec.spl:1`
-- **TODO** Windows bootstrap pre-cargo hang: phase2.shs and bootstrap-from-scratch.sh spend hours before cargo; scripts/setup/materialize-symlinks-windows.shs forks per link (MSYS fork 2-30s on a loaded host) and gitlink init had no timeout. Partial fix on branch work/pin-archive-gitlink (f0a82a8332e, 2059bbab754, 80b63e0fbd6). Remaining: remove about 60 startup forks, batch per-link work, measure. Acceptance: materializer completes 66 links within a stated budget and gitlink init fails fast with git's own error; spec test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl (928 scenarios) needs receipts doc/10_metrics/bootstrap/windows_materialize_symlinks_receipt.txt and windows_gitlink_init_failfast_receipt.txt - `test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl:1`
+- **TODO** Windows bootstrap pre-cargo hang: phase2.shs and bootstrap-from-scratch.sh spend hours before cargo; scripts/setup/materialize-symlinks-windows.shs forks per link (MSYS fork 2-30s on a loaded host) and gitlink init had no timeout. Partial fix on branch work/pin-archive-gitlink (f0a82a8332e, 2059bbab754, 80b63e0fbd6). Remaining: remove about 60 startup forks, batch per-link work, measure. Acceptance: materializer completes 66 links within a stated budget and gitlink init fails fast with git's own error; spec test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl (928 scenarios) needs receipts doc/10_metrics/bootstrap/windows_materialize_symlinks_receipt.txt and windows_gitlink_init_failfast_receipt.txt 2026-12-06 note: startup-fork removal landed on release/1.0.0 via PR #14854 (merge cd5a51ab6e3) — bash -x startup subshell forks 47->29, visible external execs 26->21 plus ~14 hidden to_win_path execs eliminated, 2-link fixture wall 390s->184s; pin-archive selftest 11/11, materializer undo selftest PASS. Still open: 66-link budget acceptance, the two spec receipts, batch per-link work; --threads capping belongs to bootstrap-from-scratch.sh native-build steps, not the materializer (invoked serially via bootstrap-materialized-startup.shs) - `test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl:1`
 - **TODO** Real Windows P2->P3->P4 build with main.spl entry (llvm-mingw UCRT, LLVM backend): produce bin/release/<triple>/simple(.exe) plus Stage-5 tools simple_test_runner, simple_lint, simple_smf_run, simple_provider, simple_build_progress, simple_dynsmf_status; --version and hello-world run. Failed-attempt logs: C:/dev/keep/p34-logs/. Acceptance: spec test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl (929) and receipt doc/10_metrics/bootstrap/windows_p4_binary_receipt.txt - `test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl:1`
 - **TODO** Windows full test sweep rerun on the new P4 binary: zero SHARED-SCHEDULER-FAILED and OWNED-COMPLETION-MISSING cascades, every remaining failure classified (real bug, stale spec, host-blocked, seed). Prior sweep logs: C:/dev/keep/sweep-logs/. Acceptance: spec test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl (931) and receipt doc/10_metrics/bootstrap/windows_full_sweep_receipt.txt - `test/01_unit/bootstrap/todo_acceptance/windows_bootstrap_evidence_spec.spl:1`
 - **TODO** B2-02..06 Crypto native branch qualification acceptance: execute >=99% native branch qualification + binary oracle checks via test/03_system/check/crypto_native_branch_qualification_acceptance_spec.spl with SIMPLE_CRYPTO_NATIVE_COV_BINARY set - `test/03_system/check/crypto_native_branch_qualification_acceptance_spec.spl:1`
