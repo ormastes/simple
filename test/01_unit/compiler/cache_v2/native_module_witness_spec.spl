@@ -1,10 +1,14 @@
 # @req REQ-001 REQ-002 REQ-004 REQ-007
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use compiler.driver.cache.action_key.{ActionDep, ResolutionProbe}
 use compiler.driver.cache.native_module_witness.{
     NativeModuleResolutionFactV1, NativeModuleLayoutFactV1, NativeModuleConfigFactV1,
-    native_module_cache_witness_v1
+    native_module_cache_witness_v1, NativePostMirLeafBlockerV2, native_module_post_mir_leaf_config_v2,
+    native_module_post_mir_initializer_blockers_v2, native_module_post_mir_aspect_option_blockers_v2
 }
+use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerPlanV1, MirInitializerStepV1}
+use common.plugin.aspect_params.{AspectParamsV1}
+use common.plugin.iface_id.{ParamExt}
 
 fn witness_config() -> NativeModuleConfigFactV1:
     NativeModuleConfigFactV1(compiler_identity: "compiler-a",
@@ -138,3 +142,70 @@ describe "NativeModuleCacheWitnessV1":
                 options_identity: "opt=2", provider_identity: "llvm-a", emitter_scheme: "pure-simple-dotted-v1"))
         expect(missing.reason).to_equal("missing-config-fact")
         expect(first.digest() == changed.digest()).to_equal(false)
+
+
+describe "versioned final plain-leaf witness selection":
+    it "keeps an unchanged leaf distinct from old v1 and refuses each opaque emitted feature":
+        step("select semantic config only for an explicitly proved plain leaf")
+        val base = witness_config()
+        val prime = NativeModuleConfigFactV1(..base, options_identity: "environment=prime")
+        val fresh = NativeModuleConfigFactV1(..base, options_identity: "environment=fresh")
+        val semantic = "post-mir-leaf-v2|environment=same-semantic"
+        val a = native_module_post_mir_leaf_config_v2(prime, semantic, [])
+        val b = native_module_post_mir_leaf_config_v2(fresh, semantic, [])
+        val old = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], prime)
+        val first = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], a)
+        val second = native_module_cache_witness_v1("greeting", "mir-leaf", [], [], [], b)
+        expect(first.valid).to_equal(true)
+        expect(second.digest()).to_equal(first.digest())
+        expect(old.digest() == first.digest()).to_equal(false)
+        step("changed emitted MIR never matches, regardless of unchanged semantic environment")
+        val edited = native_module_cache_witness_v1("greeting", "mir-edited", [], [], [], b)
+        expect(edited.digest() == first.digest()).to_equal(false)
+        step("all unsupported authoritative emitted features retain full v1 transport config")
+        val blockers: [NativePostMirLeafBlockerV2] = [NativePostMirLeafBlockerV2.Dependency,
+            NativePostMirLeafBlockerV2.Resolution, NativePostMirLeafBlockerV2.ExternalLayout,
+            NativePostMirLeafBlockerV2.Static, NativePostMirLeafBlockerV2.Type,
+            NativePostMirLeafBlockerV2.Initializer, NativePostMirLeafBlockerV2.Attribute,
+            NativePostMirLeafBlockerV2.EnumMetadata, NativePostMirLeafBlockerV2.XRay,
+            NativePostMirLeafBlockerV2.Macro, NativePostMirLeafBlockerV2.Aspect]
+        for blocker in blockers:
+            val old_config = native_module_post_mir_leaf_config_v2(prime, semantic, [blocker])
+            val new_config = native_module_post_mir_leaf_config_v2(fresh, semantic, [blocker])
+            expect(old_config.options_identity).to_equal(prime.options_identity)
+            expect(new_config.options_identity).to_equal(fresh.options_identity)
+        expect(native_module_post_mir_leaf_config_v2(prime, "", []).options_identity).to_equal(prime.options_identity)
+        expect(native_module_post_mir_leaf_config_v2(prime, "unversioned", []).options_identity).to_equal(prime.options_identity)
+
+
+    it "requires the MIR lowering owner's explicit empty initializer evidence":
+        step("reject unavailable, wrong-owner and effectful initializer plans")
+        val absent: MirInitializerPlanV1? = None
+        val empty = MirInitializerPlanV1(module_identity: "greeting", bootstrap_module_index: 0,
+            ordered_steps: [], emitted_init_symbol: "")
+        val wrong = MirInitializerPlanV1(..empty, module_identity: "other")
+        val steps = MirInitializerPlanV1(..empty,
+            ordered_steps: [MirInitializerStepV1(symbol_id: 1, name: "init")])
+        val symbol = MirInitializerPlanV1(..empty, emitted_init_symbol: "__init_greeting")
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", absent).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(wrong)).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(steps)).len()).to_equal(1)
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(symbol)).len()).to_equal(1)
+        step("the present authoritative empty plan supplies positive plain-leaf evidence")
+        expect(native_module_post_mir_initializer_blockers_v2("greeting", Some(empty)).len()).to_equal(0)
+
+
+    it "refuses ambient AOP work even when no declared advice exists":
+        step("use the actual canonical aspect profile and alter each ambient effect")
+        val baseline = AspectParamsV1.defaults()
+        expect(native_module_post_mir_aspect_option_blockers_v2(baseline).len()).to_equal(0)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, log_calls: true)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, log_assignments: true)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, mcdc_mode: 1)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, runtime_log_level: 2)).len()).to_equal(1)
+        expect(native_module_post_mir_aspect_option_blockers_v2(
+            AspectParamsV1(..baseline, ext: [ParamExt("unknown-extension", 1, [], "unknown-schema")])).len()).to_equal(1)

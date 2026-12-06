@@ -161,6 +161,52 @@ pub fn native_post_mir_source_admission_unpack_v1(rows: [text]) -> Result<Native
     Ok(NativePostMirSourceAdmissionV1(rows[1], rows[2], generation,
         rows[4], rows[5], rows[6], count))
 
+# Additional current acquisition field projection for the post-MIR semantic
+# action. Constructed only by the authenticated preclosed source owner; neither
+# the record nor its corruption seal is an admission credential on its own.
+pub struct NativePostMirReuseAuthorityV2:
+    snapshot_root: text
+    revision: text
+    commit: text
+    tree: text
+    inventory_digest: text
+    source_inventory_digest: text
+    generation: text
+    semantic_route_digest: text
+
+pub fn native_post_mir_reuse_authority_pack_v2(proof: NativePostMirSourceAdmissionV1,
+        binding: NativeEntryClosureBindingV1) -> Result<[text], text>:
+    val digest = native_entry_closure_binding_digest_v1(binding)?
+    if digest != proof.binding_digest:
+        return Err("post-mir-v2-acquisition-binding-mismatch")
+    # Selectors, entry, compiler producer and policy are semantic constraints,
+    # not rotating request identities. Keep them in the v2 action identity.
+    var route: [text] = ["native-post-mir-semantic-route-v2", binding.entry,
+        binding.policy_digest, binding.producer_digest]
+    for root in binding.source_roots:
+        route.push(root)
+    val route_digest = _native_post_mir_source_owner_seal_v1(route)
+    var rows: [text] = ["native-post-mir-reuse-authority-v2", proof.snapshot_root,
+        binding.revision, binding.commit, binding.tree, binding.inventory_digest,
+        proof.source_inventory_digest, proof.inventory_generation.to_text(), route_digest,
+        proof.binding_digest, proof.selection_receipt_digest, proof.loaded_source_digest]
+    rows.push(_native_post_mir_source_owner_seal_v1(rows))
+    Ok(rows)
+
+pub fn native_post_mir_reuse_authority_unpack_v2(rows: [text],
+        proof: NativePostMirSourceAdmissionV1) -> Result<NativePostMirReuseAuthorityV2, text>:
+    if rows.len() != 13 or rows[0] != "native-post-mir-reuse-authority-v2" or
+            _native_post_mir_source_owner_seal_v1(rows[0:12]) != rows[12]:
+        return Err("post-mir-v2-acquisition-frame-invalid")
+    if rows[1] != proof.snapshot_root or rows[6] != proof.source_inventory_digest or
+            rows[7] != proof.inventory_generation.to_text() or rows[9] != proof.binding_digest or
+            rows[10] != proof.selection_receipt_digest or rows[11] != proof.loaded_source_digest or
+            rows[2] == "" or rows[3] == "" or rows[4] == "" or
+            not builder_digest_valid_v1(rows[5]) or not builder_digest_valid_v1(rows[8]):
+        return Err("post-mir-v2-acquisition-binding-mismatch")
+    Ok(NativePostMirReuseAuthorityV2(rows[1], rows[2], rows[3], rows[4], rows[5],
+        rows[6], rows[7], rows[8]))
+
 pub fn native_entry_closure_open_records_v1(path: text, expected_digest: text) -> Result<NativeEntryClosureSelectionV1, text>:
     if not builder_digest_valid_v1(expected_digest): return Err("entry-closure-receipt-digest-invalid")
     val opened = file_read_regular_no_follow_bounded(path, 8 * 1024 * 1024)

@@ -105,7 +105,7 @@ use compiler.driver.native_capsule_mir_identity.{compute_native_capsule_mir_iden
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.driver.driver_native_prelower_cache.{driver_native_prelower_record_v1,
     driver_native_prelower_mir_fingerprint_v1}
-use compiler.common.driver_core_modes.{driver_mir_eviction_enabled, driver_output_format_both}
+use compiler.common.driver_core_modes.{driver_mir_eviction_enabled, driver_output_format_both, driver_output_format_native}
 use compiler.driver.driver_build.smf_staged_parts_v1.{smf_effective_output_is_both_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.go_to_end_finish_v1 lives in this impl block
@@ -222,7 +222,8 @@ use compiler.driver.cache.native_module_witness_diagnostics_v1.{
     native_module_witness_mismatch_detail_v1, native_module_config_trace_v1}
 use compiler.driver.cache.native_module_witness.{
     NativeModuleConfigFactV1, NATIVE_CACHE_EMITTER_SCHEME_V1,
-    native_module_cache_witness_v1}
+    native_module_cache_witness_v1, NativePostMirLeafBlockerV2, native_module_post_mir_leaf_config_v2,
+    native_module_post_mir_initializer_blockers_v2, native_module_post_mir_aspect_option_blockers_v2}
 use compiler.driver.cache.native_module_witness_facts.{
     native_direct_dependency_facts_v1, native_resolution_facts_v1,
     native_external_layout_facts_from_mir_v1,
@@ -238,8 +239,10 @@ use compiler.driver.driver_ice_boundary.{
     ice_boundary_module_start, ice_boundary_module_done, ice_boundary_fail,
     ice_boundary_finalize}
 use std.common.crypto.sha256.{sha256_text}
-use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
-use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1}
+use compiler.driver.cache.native_build_environment_identity.{NativeBuildEnvironmentFingerprintV1, native_build_module_environment_fingerprint_v1,
+    native_build_post_mir_environment_pair_v2}
+use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1,
+    native_post_mir_reuse_authority_unpack_v2}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1,
     native_group_request_v1}
@@ -345,7 +348,8 @@ val NATIVE_MODULE_CACHE_SHADOW_MISMATCH_LIMIT: i64 = 64
 
 fn _driver_native_shadow_witness_from_mir_id_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
-    config: NativeModuleConfigFactV1, mir_identity: text
+    config: NativeModuleConfigFactV1, mir_identity: text,
+    leaf_semantic_options: text = ""
 ) -> (text, text):
     # Use facts captured before source/surface eviction. Keeping the complete
     # surface/body graph solely for cache admission defeats low-memory mode.
@@ -384,9 +388,45 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
             complete_facts.reason)
     # Keep the receiver-ABI-sensitive composite outside a cross-module method
     # call; the existing canonical free constructor receives the same facts.
+    # First v2 capability is deliberately a plain emitted leaf, not a
+    # filename or declaration-only assumption. Complete input facts must be
+    # authoritative and empty of external dependencies/resolutions/layouts.
+    # Opaque metadata, nonlocal macro/aspect work or initializer effects stay
+    # on the full v1 environment even inside the isolated v2 namespace.
+    val witness_config = if leaf_semantic_options == "":
+        config
+    else:
+        var blockers: [NativePostMirLeafBlockerV2] = []
+        if complete_facts.dependencies.len() != 0: blockers.push(NativePostMirLeafBlockerV2.Dependency)
+        if complete_facts.resolutions.len() != 0: blockers.push(NativePostMirLeafBlockerV2.Resolution)
+        if complete_facts.layouts.len() != 0: blockers.push(NativePostMirLeafBlockerV2.ExternalLayout)
+        if module.statics.len() != 0: blockers.push(NativePostMirLeafBlockerV2.Static)
+        if module.types.len() != 0: blockers.push(NativePostMirLeafBlockerV2.Type)
+        for blocker in native_module_post_mir_initializer_blockers_v2(module_name, module.initializer_plan_v1):
+            blockers.push(blocker)
+        if module.attr_sites.len() != 0: blockers.push(NativePostMirLeafBlockerV2.Attribute)
+        if module.enum_semantic_declarations.len() != 0: blockers.push(NativePostMirLeafBlockerV2.EnumMetadata)
+        if module.xray_ring_wrap: blockers.push(NativePostMirLeafBlockerV2.XRay)
+        if ctx.directory_macro_drafts_v2.len() != 0 or ctx.directory_macro_projections_v2.len() != 0:
+            blockers.push(NativePostMirLeafBlockerV2.Macro)
+        for blocker in native_module_post_mir_aspect_option_blockers_v2(ctx.options.aspect_params):
+            blockers.push(blocker)
+        var live_advice = false
+        for hir_name in ctx.hir_modules.keys():
+            if ctx.hir_modules[hir_name].aop_advices.len() != 0:
+                live_advice = true
+                break
+        if live_advice or ctx.hir_aop_advices_saved.len() != 0 or ctx.directory_aspect_drafts_v2.len() != 0 or
+                ctx.directory_aspect_semantics_v2.len() != 0 or ctx.directory_aspect_objects_v2.len() != 0:
+            blockers.push(NativePostMirLeafBlockerV2.Aspect)
+        val selected = native_module_post_mir_leaf_config_v2(config, leaf_semantic_options, blockers)
+        if selected.options_identity == leaf_semantic_options and
+                (env_get_nullable("SIMPLE_COMPILER_TRACE") ?? "") == "1":
+            print "native-post-mir-leaf-v2 eligible module={driver_native_shadow_bounded_module(module_name)}"
+        selected
     val witness = native_module_cache_witness_v1(
         complete_facts.module_id, mir_identity, complete_facts.dependencies,
-        complete_facts.resolutions, complete_facts.layouts, config)
+        complete_facts.resolutions, complete_facts.layouts, witness_config)
     if not witness.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{witness.reason}",
             witness.reason)
@@ -395,7 +435,7 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
 
 fn driver_native_shadow_witness_with_mir_identity_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
-    config: NativeModuleConfigFactV1
+    config: NativeModuleConfigFactV1, leaf_semantic_options: text = ""
 ) -> (text, text, text):
     val mir_identity = native_capsule_mir_identity_v1(module)
     if module_name == "" or mir_identity == "":
@@ -405,17 +445,17 @@ fn driver_native_shadow_witness_with_mir_identity_v1(
     # and promote only the two compact result strings.
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
-            ctx, module_name, module, config, mir_identity)
+            ctx, module_name, module, config, mir_identity, leaf_semantic_options)
         return (witness_text, reason_text, mir_identity)
     val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
-        ctx, module_name, module, config, mir_identity)
+        ctx, module_name, module, config, mir_identity, leaf_semantic_options)
     val paused = transient_scope_pause()
     val promoted = paused and transient_promote(witness_text) and transient_promote(reason_text)
     val ended = transient_scope_end()
     if paused and promoted and ended:
         return (witness_text, reason_text, mir_identity)
     val (fallback_witness, fallback_reason) = _driver_native_shadow_witness_from_mir_id_v1(
-        ctx, module_name, module, config, mir_identity)
+        ctx, module_name, module, config, mir_identity, leaf_semantic_options)
     (fallback_witness, fallback_reason, mir_identity)
 
 fn driver_native_shadow_bounded_module(module_name: text) -> text:
@@ -2131,7 +2171,12 @@ fn _native_cache_scope_retention_first_call_v1() -> bool:
 
 impl CompilerDriver:
     me compile_to_native(output: text) -> CompileResult:
-        val lease = match native_cache_lease_begin(native_cache_build_root(env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")):
+        val ordinary_cache_root = native_cache_build_root(env_get_nullable("SIMPLE_NATIVE_BUILD_CACHE_DIR") ?? "")
+        val cache_root = if (env_get_nullable("SIMPLE_NATIVE_POST_MIR_REUSE_V2") ?? "") == "1":
+            _sffi_path_join(ordinary_cache_root, "post-mir-v2")
+        else:
+            ordinary_cache_root
+        val lease = match native_cache_lease_begin(cache_root):
             case Ok(value): value
             case Err(reason): return CompileResult.CodegenError(reason)
         val result = self._compile_to_native_leased(output, lease)
@@ -2257,6 +2302,27 @@ impl CompilerDriver:
         if trace:
             print "[NATIVE] effective_backend={effective_backend}"
 
+        val post_mir_reuse_requested = (env_get_nullable("SIMPLE_NATIVE_POST_MIR_REUSE_V2") ?? "") == "1"
+        if post_mir_reuse_requested:
+            if not is_release or ctx.options.debug_info or ctx.options.xray_enabled or
+                    ctx.options.output_format != driver_output_format_native() or
+                    native_output_intent != NativeOutputIntentV1.Executable or
+                    native_target != "x86_64-unknown-linux-gnu" or effective_backend != "llvm" or
+                    backend_session.is_some() or ctx.options.backend_plugin_path != "" or
+                    no_mangle_requested or stage4_requested or ctx.options.collection_memory_budget_bytes >= 0 or
+                    native_group_request_path_v1() != "" or ctx.demand_mir_admission.is_some() or
+                    ctx.demand_dirty_modules.len() > 0 or ctx.demand_scc_publication.is_some() or
+                    ctx.runtime_std_full_inventory_selection.is_some() or
+                    not lease.cache_root.ends_with("/post-mir-v2"):
+                return CompileResult.CodegenError("post-MIR v2 requires the plain release LLVM Linux x64 executable route")
+            for key in ["SIMPLE_BOOTSTRAP", "SIMPLE_NATIVE_PRELOWER_CACHE", "SIMPLE_MIR_SHARD",
+                        "SIMPLE_HIR_SHARD", "SIMPLE_PARSE_SHARD", "SIMPLE_FILE_WORKER_UNIT",
+                        "SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ", "SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE"]:
+                if (env_get_nullable(key) ?? "") != "":
+                    return CompileResult.CodegenError("post-MIR v2 refuses prelower, bootstrap, worker or compatibility authority")
+        elif ctx.native_post_mir_reuse_authority_owner_v2.len() > 0:
+            return CompileResult.CodegenError("post-MIR v2 request changed after source admission")
+
         # Load build cache
         val cache_dir = lease.cache_root
         if not _sffi_dir_create(cache_dir, true):
@@ -2288,23 +2354,36 @@ impl CompilerDriver:
                 "typed storage registry is malformed before cache setup")
         # Retained objects are private to the actual effective environment.
         # A missing or invalid snapshot must not reuse an old environment namespace.
-        # The optional phase-1 proof is rechecked against the retained source
-        # owner vectors after lowering/eviction. It never changes the v1 cache
-        # config or admits any object. A failed explicit proof lane refuses.
-        if (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1" and
+        # The optional phase-1 proof is rechecked against retained source owner
+        # vectors after lowering/eviction. v2 additionally verifies the exact
+        # rotating acquisition fields against one live environment snapshot.
+        var post_mir_transport_environment = ""
+        var post_mir_semantic_environment = ""
+        if (post_mir_reuse_requested or (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1") and
                 ctx.native_post_mir_source_admission_owner_v1.len() == 0:
             return CompileResult.CodegenError("post-MIR source proof missing")
         if ctx.native_post_mir_source_admission_owner_v1.len() > 0:
             val unpacked = native_post_mir_source_admission_unpack_v1(
                 ctx.native_post_mir_source_admission_owner_v1)
             if unpacked.is_err(): return CompileResult.CodegenError(unpacked.unwrap_err())
+            val proof = unpacked.unwrap()
             val source_proof = native_post_mir_source_admission_validate_v1(
-                unpacked.unwrap(), ctx.source_paths_owner,
-                ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+                proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
             if source_proof.is_err():
                 return CompileResult.CodegenError(source_proof.unwrap_err())
             if trace: print "native-post-mir-source-proof-v1 owner-rows-valid"
-        val environment_identity = native_build_module_environment_fingerprint_v1()
+            if post_mir_reuse_requested:
+                val authority = native_post_mir_reuse_authority_unpack_v2(
+                    ctx.native_post_mir_reuse_authority_owner_v2, proof)
+                if authority.is_err(): return CompileResult.CodegenError(authority.unwrap_err())
+                val pair = native_build_post_mir_environment_pair_v2(authority.unwrap())
+                if pair.is_err(): return CompileResult.CodegenError(pair.unwrap_err())
+                post_mir_transport_environment = pair.unwrap().0
+                post_mir_semantic_environment = pair.unwrap().1
+        val environment_identity = if post_mir_reuse_requested:
+            NativeBuildEnvironmentFingerprintV1(true, post_mir_transport_environment, "ok")
+        else:
+            native_build_module_environment_fingerprint_v1()
         if not environment_identity.valid:
             return CompileResult.CodegenError(
                 "native cache environment identity refused: {environment_identity.reason}")
@@ -2326,6 +2405,12 @@ impl CompilerDriver:
             options_identity: "backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={environment_identity.digest}|target-policy={native_profile_identity}",
             provider_identity: provider_receipt_hash,
             emitter_scheme: NATIVE_CACHE_EMITTER_SCHEME_V1)
+        val leaf_semantic_options = if post_mir_reuse_requested:
+            "post-mir-leaf-v2|backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={post_mir_semantic_environment}|target-policy={native_profile_identity}"
+        else:
+            ""
+        if trace and post_mir_reuse_requested:
+            print "native-post-mir-leaf-v2 semantic-environment={post_mir_semantic_environment}"
         if trace:
             # Project the actual config terms once per traced native call. Do
             # not persist an authority record or add digest work to the clean path.
@@ -2341,8 +2426,8 @@ impl CompilerDriver:
         val (base_cache_scope_root, base_cache_scope_name) = driver_native_build_cache_scope(
             effective_backend, cache_dir, native_target, native_cpu,
             driver_opt_level, symbol_mode, storage_identity,
-            environment_identity.digest, native_profile_identity, provider_receipt_hash,
-            ctx.options.debug_info)
+            (if post_mir_reuse_requested: post_mir_semantic_environment else: environment_identity.digest),
+            native_profile_identity, provider_receipt_hash, ctx.options.debug_info)
         # Bounded: every compiler/option identity gets its own scope dir and
         # nothing removed old ones. Keep the current scope plus the newest,
         # SIMPLE_NATIVE_CACHE_SCOPES_KEEP (default 6: the default root is shared
@@ -2680,7 +2765,8 @@ impl CompilerDriver:
                         source_identity
                 val (expected_witness, expected_witness_reason, computed_mir_id) =
                     driver_native_shadow_witness_with_mir_identity_v1(
-                        ctx, name, ctx.mir_modules[name], module_cache_config)
+                        ctx, name, ctx.mir_modules[name], module_cache_config,
+                        if source_snapshot_matches: leaf_semantic_options else: "")
                 precomputed_shadow_witnesses[name] = expected_witness
                 precomputed_shadow_witness_reasons[name] = expected_witness_reason
                 if computed_mir_id.len() == 64 and
@@ -2803,6 +2889,8 @@ impl CompilerDriver:
                             entry_object_ready_digest = cached_object_digest
                             entry_object_ready_size = cached_object_size
                         print "[NATIVE] cache hit: {name}"
+                        if trace and post_mir_reuse_requested:
+                            print "native-post-mir-cache-hit-v2 module={driver_native_shadow_bounded_module(name)} artifact={cached_object_digest}"
                         cache_hit_count = cache_hit_count + 1
                         # A verified cache hit IS an OK outcome: the objects were
                         # confirmed present on disk just above.
