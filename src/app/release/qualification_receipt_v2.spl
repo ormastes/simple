@@ -1,0 +1,198 @@
+# Release Qualification Receipt v2 & Fail-Closed Union Promotion Gate
+#
+# Implements the `simple-qualification-receipt/2` SDN contract and union
+# promotion evaluator from Simple 1.0 production readiness (§3.1):
+#   - Separates product roles (`bootstrap_compiler`, `hosted_sdk`,
+#     `developer_tools`, `optional_product`)
+#   - Separates `producer_digest` from `compiler_under_test_digest`
+#   - Fails closed on Phase < 3, missing required targets, skipped mandatory
+#     scenarios, `executed == 0`, `outcome != "passed"`, source-commit drift,
+#     or silent backend fallback (`fallback_occurred: true`)
+
+pub val QUALIFICATION_RECEIPT_SCHEMA_V2 = "simple-qualification-receipt/2"
+
+pub struct QualificationReceiptV2:
+    schema: text
+    source_commit: text
+    product_role: text
+    producer_phase: i64
+    producer_digest: text
+    compiler_under_test_digest: text
+    artifact_digest: text
+    tools_compiler_compat: text
+    host_triple: text
+    target_triple: text
+    abi: text
+    backend: text
+    runtime_family: text
+    build_profile: text
+    scenario_manifest_digest: text
+    expected: i64
+    executed: i64
+    passed: i64
+    failed: i64
+    skipped: i64
+    outcome: text
+    fallback_occurred: bool
+    log_ref: text
+
+pub struct PromotionDecisionV2:
+    admitted: bool
+    qualified_targets: [text]
+    missing_targets: [text]
+    reasons: [text]
+
+fn _is_valid_role(role: text) -> bool:
+    role == "bootstrap_compiler" or role == "hosted_sdk" or
+        role == "developer_tools" or role == "optional_product"
+
+fn _is_valid_outcome(outcome: text) -> bool:
+    outcome == "passed" or outcome == "failed" or
+        outcome == "blocked" or outcome == "unexecuted"
+
+fn _is_valid_runtime_family(family: text) -> bool:
+    family == "common" or family == "nogc_sync_mut" or
+        family == "nogc_async_mut" or family == "gc_async_mut" or
+        family == "nogc_async_mut_noalloc"
+
+fn _sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+pub fn validate_qualification_receipt_v2(r: QualificationReceiptV2) -> Result<(), text>:
+    if r.schema != QUALIFICATION_RECEIPT_SCHEMA_V2:
+        return Err("unsupported qualification receipt schema: " + r.schema)
+    if r.source_commit.trim() == "":
+        return Err("source_commit is required")
+    if not _is_valid_role(r.product_role):
+        return Err("unsupported product_role: " + r.product_role)
+    if r.producer_phase < 3:
+        return Err("producer_phase must be >= 3 (Rust seed/P1/P2 forbidden)")
+    if r.producer_digest.trim() == "":
+        return Err("producer_digest is required")
+    if r.compiler_under_test_digest.trim() == "":
+        return Err("compiler_under_test_digest is required")
+    if r.artifact_digest.trim() == "":
+        return Err("artifact_digest is required")
+    if r.host_triple.trim() == "" or r.target_triple.trim() == "":
+        return Err("host_triple and target_triple are required")
+    if r.abi.trim() == "" or r.backend.trim() == "":
+        return Err("abi and backend are required")
+    if not _is_valid_runtime_family(r.runtime_family):
+        return Err("unsupported runtime_family: " + r.runtime_family)
+    if r.build_profile.trim() == "":
+        return Err("build_profile is required")
+    if r.scenario_manifest_digest.trim() == "":
+        return Err("scenario_manifest_digest is required")
+    if not _is_valid_outcome(r.outcome):
+        return Err("invalid outcome: " + r.outcome)
+    if r.expected < 0 or r.executed < 0 or r.passed < 0 or r.failed < 0 or r.skipped < 0:
+        return Err("scenario counts must be non-negative")
+    if r.passed + r.failed > r.executed:
+        return Err("passed + failed cannot exceed executed count")
+    if r.log_ref.trim() == "":
+        return Err("log_ref is required")
+    Ok(())
+
+pub fn format_qualification_receipt_v2_sdn(r: QualificationReceiptV2) -> text:
+    val fb = if r.fallback_occurred: "true" else: "false"
+    var lines: [text] = [
+        "# Simple 1.0 candidate qualification receipt (SDN)",
+        "receipt:",
+        "  schema: " + r.schema,
+        "  source_commit: " + _sdn_quote(r.source_commit),
+        "  product_role: " + _sdn_quote(r.product_role),
+        "  producer_phase: " + str(r.producer_phase),
+        "  producer_digest: " + _sdn_quote(r.producer_digest),
+        "  compiler_under_test_digest: " + _sdn_quote(r.compiler_under_test_digest),
+        "  artifact_digest: " + _sdn_quote(r.artifact_digest),
+        "  tools_compiler_compat: " + _sdn_quote(r.tools_compiler_compat),
+        "  host_triple: " + _sdn_quote(r.host_triple),
+        "  target_triple: " + _sdn_quote(r.target_triple),
+        "  abi: " + _sdn_quote(r.abi),
+        "  backend: " + _sdn_quote(r.backend),
+        "  runtime_family: " + _sdn_quote(r.runtime_family),
+        "  build_profile: " + _sdn_quote(r.build_profile),
+        "  scenario_manifest_digest: " + _sdn_quote(r.scenario_manifest_digest),
+        "  counts:",
+        "    expected: " + str(r.expected),
+        "    executed: " + str(r.executed),
+        "    passed: " + str(r.passed),
+        "    failed: " + str(r.failed),
+        "    skipped: " + str(r.skipped),
+        "  outcome: " + _sdn_quote(r.outcome),
+        "  fallback_occurred: " + fb,
+        "  log_ref: " + _sdn_quote(r.log_ref)
+    ]
+    lines.join("\n") + "\n"
+
+fn _contains_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+pub fn evaluate_candidate_promotion_v2(
+    expected_source_commit: text,
+    required_role: text,
+    required_targets: [text],
+    receipts: [QualificationReceiptV2]
+) -> PromotionDecisionV2:
+    var qualified: [text] = []
+    var reasons: [text] = []
+
+    if expected_source_commit.trim() == "":
+        reasons.push("expected_source_commit is empty")
+    if not _is_valid_role(required_role):
+        reasons.push("invalid required_role: " + required_role)
+    if required_targets.len() == 0:
+        reasons.push("required_targets must not be empty")
+
+    for r in receipts:
+        if r.product_role != required_role:
+            continue
+        match validate_qualification_receipt_v2(r):
+            case Err(msg):
+                reasons.push("invalid receipt for " + r.target_triple + ": " + msg)
+                continue
+            case Ok(_):
+                pass
+        if r.source_commit != expected_source_commit:
+            reasons.push("source_commit mismatch for " + r.target_triple)
+            continue
+        if r.fallback_occurred:
+            reasons.push("silent backend fallback disqualifies " + r.target_triple)
+            continue
+        if r.outcome != "passed":
+            reasons.push("non-passing outcome (" + r.outcome + ") for " + r.target_triple)
+            continue
+        if r.expected <= 0 or r.executed <= 0:
+            reasons.push("zero executed scenarios for " + r.target_triple)
+            continue
+        if r.failed > 0:
+            reasons.push("failing scenarios present for " + r.target_triple)
+            continue
+        if r.skipped > 0:
+            reasons.push("skipped mandatory scenarios disqualify " + r.target_triple)
+            continue
+        if r.executed < r.expected:
+            reasons.push("incomplete scenario execution for " + r.target_triple)
+            continue
+        if not _contains_text(qualified, r.target_triple):
+            qualified.push(r.target_triple)
+
+    var missing: [text] = []
+    for req_t in required_targets:
+        if not _contains_text(qualified, req_t):
+            missing.push(req_t)
+            reasons.push("missing qualified receipt for required target: " + req_t)
+
+    val admitted = missing.len() == 0 and reasons.len() == 0
+    PromotionDecisionV2(
+        admitted: admitted,
+        qualified_targets: qualified,
+        missing_targets: missing,
+        reasons: reasons
+    )

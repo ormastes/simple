@@ -1,0 +1,128 @@
+# @manual_section: primary
+# @req REQ-PROD-002 REQ-PROD-010 NFR-PROD-001 NFR-PROD-005
+"""
+# Release Union Promotion Gate & Offline Snapshot Failure Containment
+
+**Feature ID:** #PROD-002
+**Category:** Release Engineering & Package Operations
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_1_0_production_readiness.md
+**Plan:** doc/03_plan/release/1.0.0/simple_1_0_production_readiness_2026-12-06.md
+**Design:** doc/05_design/simple_1_0_production_readiness_design.md
+**Research:** N/A
+
+## Overview
+Verifies Gate 3 and Gate 5 release and air-gapped deployment guarantees:
+1. Multi-target SDK promotion requires matching `simple-qualification-receipt/2`
+   receipts for every required target with zero silent fallbacks, zero skipped
+   mandatory scenarios, and Phase >= 3 producer provenance.
+2. Offline registry snapshots fail closed on non-absolute paths, traversal
+   components, missing directories, or missing `snapshot.sdn`, preserving any
+   previously active generation untouched.
+
+## Syntax
+```simple
+use app.release.qualification_receipt_v2.{evaluate_candidate_promotion_v2}
+use app.pkg.registry_offline.{require_registry_snapshot_directory}
+```
+
+## Operator workflow
+```bash
+bin/simple test test/03_system/app/release/feature/release_promotion_and_offline_deploy_spec.spl
+```
+
+## Compatibility and limitations
+Exercises offline snapshot admission and promotion union evaluation directly in
+isolated temporary directories without mutating live user prefixes.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect}
+use app.release.qualification_receipt_v2.*
+use app.pkg.registry_offline.{require_registry_snapshot_directory, read_offline_registry_snapshot}
+use std.io_runtime.{file_write, file_exists, file_delete, read_file_text, getpid}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove}
+
+fn _sdk_receipt(target: text, commit: text) -> QualificationReceiptV2:
+    QualificationReceiptV2(
+        schema: QUALIFICATION_RECEIPT_SCHEMA_V2,
+        source_commit: commit,
+        product_role: "hosted_sdk",
+        producer_phase: 4,
+        producer_digest: "sha256:p3-linux-001",
+        compiler_under_test_digest: "sha256:p4-candidate-002",
+        artifact_digest: "sha256:sdk-archive-003",
+        tools_compiler_compat: "exact:sha256:p4-candidate-002",
+        host_triple: target,
+        target_triple: target,
+        abi: "gnu",
+        backend: "llvm",
+        runtime_family: "nogc_sync_mut",
+        build_profile: "release",
+        scenario_manifest_digest: "sha256:scenarios-004",
+        expected: 8,
+        executed: 8,
+        passed: 8,
+        failed: 0,
+        skipped: 0,
+        outcome: "passed",
+        fallback_occurred: false,
+        log_ref: "ci/logs/" + target + ".log"
+    )
+
+describe "Release union promotion and offline upgrade failure containment":
+    context "multi-target candidate promotion":
+        it "admits a complete multi-target SDK candidate and rejects blocked or incomplete receipts":
+            step("Evaluate complete Linux x86-64 + ARM64 receipt union")
+            val commit = "561151a99bb5"
+            val r_x64 = _sdk_receipt("x86_64-unknown-linux-gnu", commit)
+            val r_arm = _sdk_receipt("aarch64-unknown-linux-gnu", commit)
+            val pass_res = evaluate_candidate_promotion_v2(
+                commit, "hosted_sdk",
+                ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+                [r_x64, r_arm]
+            )
+            expect(pass_res.admitted).to_equal(true)
+            expect(pass_res.qualified_targets.len()).to_equal(2)
+
+            step("Reject candidate when a required target receipt is blocked (executed=0)")
+            var blocked = _sdk_receipt("aarch64-unknown-linux-gnu", commit)
+            blocked.outcome = "blocked"
+            blocked.executed = 0
+            blocked.passed = 0
+            val block_res = evaluate_candidate_promotion_v2(
+                commit, "hosted_sdk",
+                ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+                [r_x64, blocked]
+            )
+            expect(block_res.admitted).to_equal(false)
+            expect(block_res.missing_targets).to_equal(["aarch64-unknown-linux-gnu"])
+
+    context "offline frozen-lock upgrade failure containment":
+        it "rejects invalid or incomplete offline snapshots while preserving active generation A":
+            step("Create an active generation A marker and an empty invalid snapshot B directory")
+            val pid = getpid()
+            val base_dir = "/tmp/simple_offline_upgrade_probe_{pid}"
+            val gen_a_file = "{base_dir}/active_generation.sdn"
+            val snap_b_dir = "{base_dir}/snapshot_b"
+            dir_create(base_dir, true)
+            dir_create(snap_b_dir, true)
+            file_write(gen_a_file, "active_version: \"1.0.0-a\"\n")
+
+            step("Reject relative and path-traversal offline snapshot roots fail-closed")
+            expect(require_registry_snapshot_directory("relative/snapshot").is_err()).to_equal(true)
+            expect(require_registry_snapshot_directory("{base_dir}/../escape").is_err()).to_equal(true)
+
+            step("Reject incomplete snapshot B missing snapshot.sdn")
+            val verified_dir = require_registry_snapshot_directory(snap_b_dir)
+            expect(verified_dir.is_ok()).to_equal(true)
+            val missing_snap = read_offline_registry_snapshot(verified_dir.unwrap(), false)
+            expect(missing_snap.is_err()).to_equal(true)
+
+            step("Confirm active generation A remains intact and launchable")
+            expect(read_file_text(gen_a_file)).to_equal("active_version: \"1.0.0-a\"\n")
+
+            if file_exists(gen_a_file):
+                file_delete(gen_a_file)
+            dir_remove(snap_b_dir, true)
+            dir_remove(base_dir, true)
