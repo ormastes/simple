@@ -1,3 +1,4 @@
+use std.common.types.{Offset}
 # MDSOC: feature dimension
 # Pure PE/COFF little-endian in-memory reader shared by the Windows linker
 # (linker/coff/coff_object.spl) and the XRay Windows (stage 3) native map
@@ -106,9 +107,39 @@ pub struct PeSectionHeaderV1:
     relocation_count: i64
     characteristics: i64
 
+"""Read consecutive 40-byte section headers from one COFF object.
+The same eight on-disk name bytes decode identically across adjacent records.
+All numeric fields are read from the current header.
+"""
+pub class PeSectionTableReaderV1:
+    _data: [u8]
+    _next: i64
+    _first: bool
+    _previous_word: i64
+    _previous_name: text
+
+    static fn new(data: [u8], offset: Offset) -> PeSectionTableReaderV1:
+        PeSectionTableReaderV1(_data: data, _next: offset.value, _first: true,
+            _previous_word: 0, _previous_name: "")
+
+    me read_next() -> PeSectionHeaderV1:
+        val base = self._next
+        self._next = base + PE_SECTION_HEADER_BYTES_V1
+        if base < 0 or base > self._data.len() - PE_SECTION_HEADER_BYTES_V1:
+            return pe_section_header_v1(self._data, base)
+        val word = pe_u64_le_v1(self._data, base)
+        if self._first or word != self._previous_word:
+            self._previous_name = pe_fixed_name_v1(self._data, base, 8)
+            self._previous_word = word
+            self._first = false
+        _pe_section_header_with_name(self._data, base, self._previous_name)
+
 pub fn pe_section_header_v1(data: [u8], base: i64) -> PeSectionHeaderV1:
+    _pe_section_header_with_name(data, base, pe_fixed_name_v1(data, base, 8))
+
+fn _pe_section_header_with_name(data: [u8], base: i64, name: text) -> PeSectionHeaderV1:
     PeSectionHeaderV1(
-        raw_name: pe_fixed_name_v1(data, base, 8),
+        raw_name: name,
         virtual_size: pe_u32_le_v1(data, base + 8),
         virtual_address: pe_u32_le_v1(data, base + 12),
         raw_size: pe_u32_le_v1(data, base + 16),
