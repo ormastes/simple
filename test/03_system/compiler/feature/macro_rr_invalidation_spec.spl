@@ -27,7 +27,6 @@ Writes fixtures under `build/test_tmp/`. Requires the design §4.1
 # doc-path: doc/05_design/compiler/macro_rr_invalidation.md
 # doc-path: doc/03_plan/agent_tasks/macro_rr_invalidation.md
 # @manual: primary
-# @tag:in-development
 # @tag:system
 # @tag:compiler
 # @tag:cache
@@ -43,9 +42,11 @@ use std.spec.step
 
 use std.spec.*
 use std.io_runtime.{file_write, file_read, file_exists}
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_env_set, sosix_env_remove}
 use std.nogc_sync_mut.io_runtime.{dir_create_all}
 use app.io.time_ops.{time_now_unix_micros}
 use compiler.driver.cache.module_artifacts_v1.{module_artifacts_emit_v1}
+use compiler.driver.cache.tldr_layout_v1.{tldr_dir_v1}
 # The legacy V1 families are published by their real owners during a compile;
 # this system fixture does not compile, so it declares them through the same
 # owner seams the receipt spec uses (reverse_reference_projection_receipt_spec).
@@ -57,9 +58,10 @@ use compiler.driver.cache.reverse_reference_receipt.{REVERSE_REFERENCE_FAMILIES_
 use compiler.traits.trait_solver.{trait_solver_publish_trait_candidate_v1}
 use compiler.backend.linker.symbol_analysis.{symbol_analysis_publish_relocation_v1}
 use compiler.driver.cache.reverse_reference_receipt.{reverse_reference_read_current_v1}
-use compiler.driver.driver_build.incremental.{build_cache_open_with_tldr_v1,
-    build_cache_record_entry, build_cache_persist, incremental_detect_changes_at,
-    incremental_reverse_reference_fallback_reason_v1, ChangeKind, IncrChange}
+use compiler.driver.driver_build.incremental.{build_cache_open,
+    build_cache_open_with_tldr_v1, build_cache_record_entry, build_cache_persist,
+    incremental_detect_changes_at, incremental_reverse_reference_fallback_reason_v1,
+    ChangeKind, IncrChange}
 
 struct MacroRrSystemFixtureV1:
     cache_path: text
@@ -182,3 +184,62 @@ describe "macro RR invalidation through BuildCache":
         for path in fx.all:
             if path != fx.provider: expected.push(path)
         expect(paths_of_kind_v1(result.changes.changes, "dependency-changed")).to_equal(expected.sorted())
+
+    # @req REQ-MACRO-RR-001
+    it "binds tldr_root from SIMPLE_FRONTEND_CACHE_DIR and falls back to empty when unset":
+        step("Preserve prior SIMPLE_FRONTEND_CACHE_DIR and verify empty fallback when unset")
+        val saved_frontend_dir = sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")
+        expect(sosix_env_remove("SIMPLE_FRONTEND_CACHE_DIR")).to_equal(true)
+        val root = "build/test_tmp/macro_rr_env_wiring_{time_now_unix_micros()}"
+        val src = root + "/src"
+        val frontend_dir = root + "/frontend"
+        val tldr = tldr_dir_v1(frontend_dir)
+        expect(dir_create_all(src)).to_equal(true)
+        val cache_path = root + "/build_cache.sdn"
+        expect(build_cache_open(cache_path).tldr_root).to_equal("")
+
+        step("Bind SIMPLE_FRONTEND_CACHE_DIR and verify BuildCache routes macro RR through tldr_dir_v1")
+        val provider = src + "/provider.spl"
+        val nested = src + "/nested.spl"
+        val site_a = src + "/site_a.spl"
+        val site_b = src + "/site_b.spl"
+        val site_c = src + "/site_c.spl"
+        val unrelated = src + "/unrelated.spl"
+        expect(file_write(provider, provider_text_v1())).to_equal(true)
+        expect(file_write(nested, "use provider.{{twice}}\n\n" + macro_def_text_v1("quad", "twice!(x) + twice!(x)"))).to_equal(true)
+        expect(file_write(site_a, "use provider.{{twice}}\n\nfn first() -> i64:\n    twice!(1)\n")).to_equal(true)
+        expect(file_write(site_b, "use nested.{{quad}}\n\nfn second() -> i64:\n    quad!(2)\n")).to_equal(true)
+        expect(file_write(site_c, "use provider.{{other}}\n\nfn third() -> i64:\n    other!(3)\n")).to_equal(true)
+        expect(file_write(unrelated, "fn lonely() -> i64:\n    7\n")).to_equal(true)
+        val all = [provider, nested, site_a, site_b, site_c, unrelated]
+        for path in all:
+            expect(module_artifacts_emit_v1(path, tldr)).to_equal("")
+        reverse_reference_owner_end_v1()
+        expect(reverse_reference_owner_begin_v1()).to_equal(true)
+        for family in REVERSE_REFERENCE_FAMILIES_V1:
+            reverse_reference_owner_mark_known_v1(family)
+        expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_dir)).to_equal(true)
+        val cache = build_cache_open(cache_path)
+        expect(cache.tldr_root).to_equal(tldr)
+        for path in all:
+            var deps: [text] = []
+            if path == nested or path == site_a or path == site_c:
+                deps = [provider]
+            elif path == site_b:
+                deps = [nested, provider]
+            expect(build_cache_record_entry(cache, path, deps, [])).to_equal(true)
+        expect(build_cache_persist(cache)).to_equal(true)
+
+        expect(file_write(provider, provider_text_v1().replace("x + x", "x * 2"))).to_equal(true)
+        val loaded = build_cache_open(cache_path)
+        expect(loaded.tldr_root).to_equal(tldr)
+        val result = incremental_detect_changes_at(cache_path, all)
+        expect(paths_of_kind_v1(result.changes.changes, "modified")).to_equal([provider])
+        expect(paths_of_kind_v1(result.changes.changes, "dependency-changed"))
+            .to_equal([nested, site_a, site_b].sorted())
+        expect(incremental_reverse_reference_fallback_reason_v1()).to_equal("")
+
+        if val prev = saved_frontend_dir:
+            expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", prev)).to_equal(true)
+        else:
+            expect(sosix_env_remove("SIMPLE_FRONTEND_CACHE_DIR")).to_equal(true)
