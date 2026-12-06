@@ -227,7 +227,18 @@ selftest() {
     mkdir -p "$st/bin"
     printf '#!/bin/sh\nif [ "${GIT_LFS_SKIP_SMUDGE:-0}" = 1 ]; then cat; else echo "simulated missing LFS object" >&2; exit 1; fi\n' > "$st/bin/lfs-smudge"
     chmod +x "$st/bin/lfs-smudge"
-    printf '[filter "lfs"]\n\tclean = cat\n\tsmudge = %s/bin/lfs-smudge\n\trequired = true\n' "$st" > "$st/gitconfig"
+    # `smudge = sh <path>`: a bare POSIX /tmp path has no shell metacharacters,
+    # so native git.exe execs it directly and Windows cannot resolve it
+    # ("cannot spawn ... No such file or directory"); the space forces the
+    # sh -c route, where the MSYS shell resolves /tmp.
+    printf '[filter "lfs"]\n\tclean = cat\n\tsmudge = sh %s/bin/lfs-smudge\n\trequired = true\n' "$st" > "$st/gitconfig"
+    # Hermetic git config for the whole selftest: an ambient system/global
+    # git-lfs clean filter (stock Git for Windows) rewrites the fixture's
+    # pointer at `git add` time, and ambient core.symlinks/core.autocrlf pick
+    # the pin path and its bytes. The selftest tests pin_archive, not the
+    # host's git installation.
+    GIT_CONFIG_NOSYSTEM=1; GIT_CONFIG_GLOBAL="$st/gitconfig"
+    export GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
     git init -q "$st/r" && ( cd "$st/r" && git config user.email t@t && git config user.name t \
         && mkdir -p src && printf 'committed\n' > src/a.spl \
         && printf '*.png filter=lfs diff=lfs merge=lfs -text\n' > .gitattributes \
@@ -236,7 +247,7 @@ selftest() {
     src_sha=$(git -C "$st/r" rev-parse HEAD)
     expected_inventory=$(git -C "$st/r" ls-files)
     asset_pointer=$(cat "$st/r/asset.png")
-    d=$(GIT_CONFIG_GLOBAL="$st/gitconfig" pin_archive "$st/r" HEAD "$st/out" 2>/dev/null) || { echo "selftest FAIL: pin failed"; fail=1; }
+    d=$(pin_archive "$st/r" HEAD "$st/out" 2>/dev/null) || { echo "selftest FAIL: pin failed"; fail=1; }
     # Mutate the live tree AFTER pinning: torn content + new file + new commit.
     printf '<<<<<<< HEAD\n' > "$st/r/src/a.spl"; printf x > "$st/r/src/new.spl"
     ( cd "$st/r" && git add -A && git commit -qm c2 )
