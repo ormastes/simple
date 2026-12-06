@@ -248,4 +248,14 @@ Open pure-Simple work carried forward:
    usleep POSIX, exit never-returns); `migration` 3855 -> 3831 expected;
    9 stale rows pruned (11300 -> 11291). Only batch 12c (~11 misc:
    `file_bytes` 3, `asm_constraints` 3, spec/fixture/compiler singles)
-   remains of the 93-tail before batch 13.
+   remains of the 93-tail before batch 13. Batch 12c (2026-12-07, #14995)
+   cleared it (11 symbols: string-builder family, coff baseline, actor
+   try_send, io_file_write POSIX, file_bytes validate/atomic/under-root —
+   the three generic `<D>` decls and one multiline `@unsafe(` needed direct
+   edits; spec math twins); `migration` 3831 -> 3820 expected; no baseline
+   overlap. Post-batch inventory confirms the scoped set now holds exactly
+   31 single-decl contract-missing rows = the 30 seed-std + 1 probe
+   exclusions, so THE 93-TAIL IS COMPLETE. Next: batch 13 (dual-decl: 45
+   one-untagged via the batch-4 tag+wrap pattern, 21 tagged needing notes
+   on both decls), then the out-of-scope classes and fresh scoped
+   inventories for the wider backlog.
