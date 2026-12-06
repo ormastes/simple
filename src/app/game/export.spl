@@ -1,10 +1,10 @@
-# `simple game export --target desktop [--out <dir>]`
+# `simple game export --target desktop [--out <dir>] [--aot]`
 #
 # Resolves dependency closure of manifest, startup scene, entry script, and
 # referenced assets, packages only required providers, and emits export_manifest.sdn
 # with SHA-256 content hashes plus a clean-host launcher script.
 
-use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, file_hash_sha256_or_empty}
+use std.io_runtime.{file_exists, dir_exists, dir_list_or_empty, file_hash_sha256_or_empty, host_arch, host_os, process_run, cwd}
 use std.nogc_sync_mut.io.file_ops.{file_read_text, file_atomic_write, file_copy, package_chmod}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.crypto.sha256.{sha256_text}
@@ -16,6 +16,64 @@ fn _game_export_parent_dir(path: text) -> text:
     if idx <= 0:
         return ""
     path.substring(0, idx)
+
+fn _abs_runtime_path(runtime: text) -> text:
+    if runtime == "simple" or runtime.starts_with("/"):
+        return runtime
+    "{cwd()}/{runtime}"
+
+fn _host_target_triple() -> text:
+    val arch = host_arch()
+    val os = host_os()
+    if os == "linux":
+        return "{arch}-unknown-linux-gnu"
+    if os == "macos":
+        return "{arch}-apple-darwin"
+    if os == "freebsd":
+        return "{arch}-unknown-freebsd"
+    if os == "windows":
+        return "{arch}-pc-windows-msvc"
+    "{arch}-unknown-{os}"
+
+fn _find_script_upward(start_dir: text, max_steps: i64) -> text:
+    var dir = start_dir
+    var steps: i64 = 0
+    while dir != "" and steps < max_steps:
+        val cand = "{dir}/scripts/lib/simple-compiler-select.shs"
+        if file_exists(cand):
+            return cand
+        dir = _game_export_parent_dir(dir)
+        steps = steps + 1
+    ""
+
+fn _resolve_compiler_select_script(runtime: text, lib_dir: text) -> text:
+    if file_exists("scripts/lib/simple-compiler-select.shs"):
+        return "scripts/lib/simple-compiler-select.shs"
+    if lib_dir != "":
+        val from_lib = _find_script_upward(lib_dir, 4)
+        if from_lib != "":
+            return from_lib
+    val from_cwd = _find_script_upward(cwd(), 6)
+    if from_cwd != "":
+        return from_cwd
+    if runtime.contains("/"):
+        val from_rt = _find_script_upward(_game_export_parent_dir(runtime), 5)
+        if from_rt != "":
+            return from_rt
+    ""
+
+fn _select_aot_builder(runtime: text, lib_dir: text) -> text:
+    val script = _resolve_compiler_select_script(runtime, lib_dir)
+    if script == "":
+        return ""
+    val triple = _host_target_triple()
+    val (stdout, _stderr, code) = process_run("/bin/sh", [script, "--builder-target", triple])
+    if code != 0:
+        return ""
+    val builder = stdout.trim()
+    if builder == "" or not file_exists(builder):
+        return ""
+    builder
 
 fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> [text]:
     val dst = "{out_dir}/{src_rel}"
@@ -29,7 +87,7 @@ fn _copy_project_file(src_rel: text, out_dir: text, hashes: [text]) -> [text]:
     next.push("    {src_rel}, {digest}")
     next
 
-fn cmd_export(target: text, out_dir: text) -> i64:
+fn cmd_export_with_aot(target: text, out_dir: text, aot: bool) -> i64:
     if target != "desktop":
         print "error: unsupported export target '{target}' (only --target desktop is supported)"
         return 2
@@ -58,6 +116,15 @@ fn cmd_export(target: text, out_dir: text) -> i64:
         print "error: missing src/main.spl entry point (exit 2)"
         return 2
 
+    val runtime = resolve_simple_runtime()
+    val lib_dir = resolve_simple_lib(runtime)
+    var aot_builder = ""
+    if aot:
+        aot_builder = _select_aot_builder(runtime, lib_dir)
+        if aot_builder == "":
+            print "error[GAME-EXPORT-004]: no admitted self-hosted native-build compiler available on host (run bootstrap first or omit --aot for portable desktop bundle)"
+            return 2
+
     val dest = if out_dir.trim() == "": "dist/desktop" else: out_dir
     if not dir_create_all(dest):
         print "error: cannot create export directory '{dest}'"
@@ -85,8 +152,33 @@ fn cmd_export(target: text, out_dir: text) -> i64:
                 rows.push("    {src_a}, {a_digest}")
             ai = ai + 1
 
+    if aot:
+        if not dir_create_all("{dest}/bin"):
+            print "error: cannot create export bin directory '{dest}/bin'"
+            return 2
+        var native_args: [text] = ["native-build", "--source", "src"]
+        if lib_dir != "":
+            native_args.push("--source")
+            native_args.push(lib_dir)
+        native_args.push("--entry-closure")
+        native_args.push("--entry")
+        native_args.push(entry_spl)
+        native_args.push("-o")
+        native_args.push("{dest}/bin/game_app")
+        val (nb_out, nb_err, nb_rc) = process_run(aot_builder, native_args)
+        if nb_rc != 0 or not file_exists("{dest}/bin/game_app"):
+            print "error[GAME-EXPORT-004]: native-build failed (exit {nb_rc})"
+            if nb_out.trim() != "":
+                print nb_out
+            if nb_err.trim() != "":
+                print nb_err
+            return 2
+        val bin_digest = file_hash_sha256_or_empty("{dest}/bin/game_app")
+        rows.push("    bin/game_app, {bin_digest}")
+
     val renderer = if manifest.dimension == 3: "forward-renderer-3d" else: "cpu-renderer-2d"
     val scene_hash = scene_content_hash(scene)
+    val aot_flag_text = if aot: "true" else: "false"
     var manifest_lines: [text] = [
         "export:",
         "  schema_version: 1",
@@ -97,6 +189,7 @@ fn cmd_export(target: text, out_dir: text) -> i64:
         "  presentation_provider: \"windowed-desktop\"",
         "  editor_linked: false",
         "  game_net_linked: false",
+        "  aot_compiled: {aot_flag_text}",
         "  scene_content_hash: \"{scene_hash}\"",
         "  files |path, sha256|"
     ]
@@ -106,26 +199,42 @@ fn cmd_export(target: text, out_dir: text) -> i64:
         ri = ri + 1
     val _ = file_atomic_write("{dest}/export_manifest.sdn", manifest_lines.join("\n") + "\n")
 
-    val runtime = resolve_simple_runtime()
-    val lib_dir = resolve_simple_lib(runtime)
-    val lib_export = if lib_dir != "": "export SIMPLE_LIB=\"${{SIMPLE_LIB:-{lib_dir}}}\"" else: ":"
-    var launcher_lines: [text] = [
-        "#!/bin/sh",
-        "set -eu",
-        "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
-        "cd \"$SCRIPT_DIR\"",
-        lib_export,
-        "SDK_LIB=\"${{SIMPLE_LIB:-}}\"",
-        "LIB_CREATED=0",
-        "if [ -d src ] && [ ! -e src/lib ] && [ -n \"$SDK_LIB\" ] && [ -d \"$SDK_LIB\" ]; then",
-        "  ln -s \"$SDK_LIB\" src/lib && LIB_CREATED=1",
-        "fi",
-        "trap 'if [ \"$LIB_CREATED\" -eq 1 ]; then rm -f src/lib; fi' EXIT",
-        "RUNTIME=\"${{SIMPLE_BINARY:-{runtime}}}\"",
-        "exec \"$RUNTIME\" \"{entry_spl}\" \"$@\""
-    ]
+    var launcher_lines: [text] = []
+    if aot:
+        launcher_lines = [
+            "#!/bin/sh",
+            "set -eu",
+            "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
+            "cd \"$SCRIPT_DIR\"",
+            "exec \"$SCRIPT_DIR/bin/game_app\" \"$@\""
+        ]
+    else:
+        val abs_runtime = _abs_runtime_path(runtime)
+        launcher_lines = [
+            "#!/bin/sh",
+            "set -eu",
+            "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
+            "cd \"$SCRIPT_DIR\"",
+            "SDK_LIB=\"{lib_dir}\"",
+            "case \"${{SIMPLE_LIB:-}}\" in",
+            "  /*) if [ -d \"$SIMPLE_LIB\" ]; then SDK_LIB=\"$SIMPLE_LIB\"; fi ;;",
+            "esac",
+            "if [ -n \"$SDK_LIB\" ]; then",
+            "  export SIMPLE_LIB=\"$SDK_LIB\"",
+            "fi",
+            "LIB_CREATED=0",
+            "if [ -d src ] && [ ! -e src/lib ] && [ -n \"$SDK_LIB\" ] && [ -d \"$SDK_LIB\" ]; then",
+            "  ln -s \"$SDK_LIB\" src/lib && LIB_CREATED=1",
+            "fi",
+            "trap 'if [ \"$LIB_CREATED\" -eq 1 ]; then rm -f src/lib; fi' EXIT",
+            "RUNTIME=\"${{SIMPLE_BINARY:-{abs_runtime}}}\"",
+            "exec \"$RUNTIME\" \"{entry_spl}\" \"$@\""
+        ]
     val launcher_path = "{dest}/run_game.sh"
     val _ = file_atomic_write(launcher_path, launcher_lines.join("\n") + "\n")
     val _ = package_chmod(launcher_path, 493)
-    print "Exported desktop bundle to '{dest}' (provider={renderer}, scene_hash={scene_hash})."
+    print "Exported desktop bundle to '{dest}' (provider={renderer}, aot={aot_flag_text}, scene_hash={scene_hash})."
     0
+
+fn cmd_export(target: text, out_dir: text) -> i64:
+    cmd_export_with_aot(target, out_dir, false)
