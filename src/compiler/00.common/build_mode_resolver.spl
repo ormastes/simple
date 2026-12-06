@@ -652,6 +652,35 @@ pub fn resolved_native_mode_export_linker_env_v1(
             return ""
     eff
 
+# reason: CLI predicate over raw argv token list for core-c-bootstrap cranelift lane
+@allow(primitive_api)
+pub fn build_mode_bootstrap_core_c_cranelift_requested_v1(args: [text]) -> bool:
+    """Return true when argv explicitly selects --backend cranelift with --runtime-bundle core-c-bootstrap."""
+    var last_backend = ""
+    var last_bundle = ""
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--backend" and i + 1 < args.len():
+            i = i + 1
+            last_backend = args[i].trim().to_lower()
+        elif a.starts_with("--backend="):
+            last_backend = a.substring(10).trim().to_lower()
+        elif a == "--runtime-bundle" and i + 1 < args.len():
+            i = i + 1
+            last_bundle = args[i].trim()
+        elif a.starts_with("--runtime-bundle="):
+            last_bundle = a.substring(17).trim()
+        i = i + 1
+    last_backend == "cranelift" and (last_bundle == "core-c-bootstrap" or last_bundle == "core_c_bootstrap")
+
+pub fn build_mode_capability_with_bootstrap_args_v1(base_cap: BuildModeCapabilityV1, args: [text]) -> BuildModeCapabilityV1:
+    """Qualify Cranelift only when argv explicitly requests --backend cranelift with --runtime-bundle core-c-bootstrap."""
+    var out = base_cap
+    if build_mode_bootstrap_core_c_cranelift_requested_v1(args):
+        out.cranelift_qualified = "true"
+    out
+
 pub fn build_mode_default_profile_from_args_v1(args: [text], bootstrap_stage4_env: text) -> text:
     """Determine implicit default profile (dev vs prod) consistently across CLI entrypoints."""
     var i = 0
@@ -758,10 +787,12 @@ pub fn build_mode_resolve_with_cap_from_args_v1(
     val proj = build_mode_parse_sdn_profile_v1(sdn_text, prelim_preset)
     val cap = if probe_mode == "true":
         var c = BuildModeCapabilityV1.for_target(req.target_triple, host_os_name)
+        c.cranelift_qualified = base_cap.cranelift_qualified
         c.mold_available = base_cap.mold_available
         c.lld_available = base_cap.lld_available
         c.ld_available = base_cap.ld_available
         c
     else:
-        BuildModeCapabilityV1.for_target(req.target_triple, host_os_name)
+        build_mode_capability_with_bootstrap_args_v1(
+            BuildModeCapabilityV1.for_target(req.target_triple, host_os_name), args)
     build_mode_resolve_v1(req, proj, ProjectProfileOverrideV1.empty(), cap)

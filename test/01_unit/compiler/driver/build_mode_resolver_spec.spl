@@ -3,6 +3,9 @@ use compiler.common.build_mode_resolver.*
 use compiler.common.driver_compile_options.*
 use compiler.driver.project.{ProjectContext}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_strip}
+use app.cli.bootstrap_focused_native_build.{focused_native_build_error}
+use app.io._CliCompile.compile_targets.{cli_native_build_resolve_mode_v1}
+use app.io.env_ops.{env_get, env_set}
 
 fn _must_ok_mode(res: Result<ResolvedNativeBuildModeV1, text>) -> ResolvedNativeBuildModeV1:
     match res:
@@ -297,3 +300,71 @@ describe "Unified native build mode resolver":
         expect(resolved_native_mode_export_linker_env_v1(cross_lto, "x86_64-pc-windows-gnu", "linux", "x86_64")).to_equal("")
         expect(resolved_native_mode_export_linker_env_v1(cross_lto, "x86_64-unknown-linux-gnu", "linux", "x86_64")).to_equal("lld")
         expect(resolved_native_mode_export_linker_env_v1(win_rel, "", "windows", "x86_64")).to_equal("lld-link")
+
+    it "keeps ordinary --backend cranelift unqualified while admitting --runtime-bundle core-c-bootstrap":
+        val base_cap = BuildModeCapabilityV1.for_target("x86_64-unknown-linux-gnu", "linux")
+        expect(base_cap.cranelift_qualified).to_equal("false")
+
+        val ord_args = ["native-build", "--backend", "cranelift", "--entry", "app.spl", "-o", "app"]
+        val ord_cap = build_mode_capability_with_bootstrap_args_v1(base_cap, ord_args)
+        expect(ord_cap.cranelift_qualified).to_equal("false")
+        match build_mode_resolve_with_cap_from_args_v1(ord_args, "", "", "linux", ord_cap, "true", "dev", "true"):
+            case Ok(_): fail("Expected BUILD-MODE-E-CAPABILITY for ordinary --backend cranelift")
+            case Err(msg): expect(msg).to_contain("BUILD-MODE-E-CAPABILITY")
+        expect(_is_err_mode(build_mode_resolve_from_args_v1(ord_args, "", "", "linux", "dev"))).to_equal(true)
+
+        val other_bundle_args = [
+            "native-build", "--backend=cranelift", "--runtime-bundle=simple-core", "--entry", "app.spl"
+        ]
+        val other_cap = build_mode_capability_with_bootstrap_args_v1(base_cap, other_bundle_args)
+        expect(other_cap.cranelift_qualified).to_equal("false")
+        expect(_is_err_mode(build_mode_resolve_from_args_v1(other_bundle_args, "", "", "linux", "dev"))).to_equal(true)
+
+        val overridden_args = [
+            "native-build", "--backend", "cranelift", "--runtime-bundle", "core-c-bootstrap",
+            "--runtime-bundle", "simple-core", "--entry", "app.spl"
+        ]
+        expect(build_mode_bootstrap_core_c_cranelift_requested_v1(overridden_args)).to_equal(false)
+
+        val implicit_bundle_args = [
+            "native-build", "--runtime-bundle", "core-c-bootstrap", "--entry", "app.spl"
+        ]
+        expect(build_mode_bootstrap_core_c_cranelift_requested_v1(implicit_bundle_args)).to_equal(false)
+        val implicit_resolved = _must_ok_mode(build_mode_resolve_from_args_v1(
+            implicit_bundle_args, "", "", "linux", "dev"
+        ))
+        expect(implicit_resolved.backend).to_equal("llvm")
+
+        val boot_space_args = [
+            "native-build", "--backend", "cranelift", "--runtime-bundle", "core-c-bootstrap",
+            "--entry-closure", "--entry", "src/compiler/bootstrap_admission/p2_add.spl",
+            "--mode", "one-binary", "--output", "build/p2_add"
+        ]
+        val boot_space_cap = build_mode_capability_with_bootstrap_args_v1(base_cap, boot_space_args)
+        expect(boot_space_cap.cranelift_qualified).to_equal("true")
+        val boot_space_res = _must_ok_mode(build_mode_resolve_with_cap_from_args_v1(
+            boot_space_args, "", "", "linux", boot_space_cap, "true", "dev", "true"
+        ))
+        expect(boot_space_res.backend).to_equal("cranelift")
+
+        val boot_eq_args = [
+            "native-build", "--backend=cranelift", "--runtime-bundle=core-c-bootstrap",
+            "--entry", "src/compiler/bootstrap_admission/p2_add.spl"
+        ]
+        val boot_eq_res = _must_ok_mode(build_mode_resolve_from_args_v1(
+            boot_eq_args, "", "", "linux", "dev"
+        ))
+        expect(boot_eq_res.backend).to_equal("cranelift")
+
+        val prior_linker = env_get("SIMPLE_LINKER") ?? ""
+        env_set("SIMPLE_LINKER", "")
+        match cli_native_build_resolve_mode_v1(ord_args, "", "true"):
+            case Ok(_): fail("Expected cli_native_build_resolve_mode_v1 to reject ordinary --backend cranelift")
+            case Err(msg): expect(msg).to_contain("BUILD-MODE-E-CAPABILITY")
+        val cli_boot_res = _must_ok_mode(cli_native_build_resolve_mode_v1(boot_space_args, "", "true"))
+        expect(cli_boot_res.backend).to_equal("cranelift")
+        val cli_boot_eq_res = _must_ok_mode(cli_native_build_resolve_mode_v1(boot_eq_args, "", "true"))
+        expect(cli_boot_eq_res.backend).to_equal("cranelift")
+        expect(focused_native_build_error(ord_args)).to_contain("BUILD-MODE-E-CAPABILITY")
+        expect(focused_native_build_error(boot_space_args)).to_equal("")
+        env_set("SIMPLE_LINKER", prior_linker)
