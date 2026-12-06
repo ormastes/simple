@@ -12,16 +12,18 @@
 # state; it depends only on layout text metrics and the renderer-neutral
 # paint/clip primitives.
 
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, attr_value, attr_key_index, attr_present}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, attr_value, attr_key_index, attr_present, font_milli_of, spaced_extra_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{style_text_advance, style_space_advance, style_text_line_advance_width, text_line_aligned_x}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{style_text_advance, style_space_advance, style_text_line_advance_width, text_line_aligned_x, style_line_h}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{ClipRect, clip_intersect, web_glyph_scale}
 use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint, bidi_visual_text_for_style, text_has_rtl_strong}
-use std.common.encoding.utf8.{text_codepoint_len, text_is_valid_utf8, utf8_seq_len}
+use std.common.encoding.utf8.{text_codepoint_len, text_is_valid_utf8, utf8_seq_len, text_codepoints}
 use std.common.string_core.{str_repeat}
 use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay}
+use common.ui.draw_ir_device_scale.{draw_ir_font_device_size_milli}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
-use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, resolve_font_metrics_with_language_milli, browser_face_ascent_descent_milli_px, browser_normal_line_height_milli_px}
 
 fn input_uses_accent_color(nd: HNode) -> bool:
     val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
@@ -60,7 +62,11 @@ pub fn input_accepts_text_overlay(nd: HNode) -> bool:
             after_disabled == "\r" or after_disabled == "/"
         ):
             return false
-    if not text_is_valid_utf8(attr_value(nd.attrs_raw, "value")):
+    if not text_is_valid_utf8(_input_text_declared_value(nd)):
+        return false
+    if nd.tag == "textarea":
+        return true
+    if nd.tag != "input":
         return false
     val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
     input_type == "" or input_type == "text" or input_type == "search" or
@@ -123,7 +129,7 @@ pub fn input_text_glyph_advance(nd: HNode, st: Style) -> i32:
 # Arial value in a 36px content box) and clips it, it never truncates it.
 fn input_text_for_paint(nd: HNode) -> text:
     val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
-    val declared_value = attr_value(nd.attrs_raw, "value")
+    val declared_value = _input_text_declared_value(nd)
     if not text_is_valid_utf8(declared_value):
         return ""
     var value = declared_value
@@ -178,7 +184,30 @@ fn _input_text_empty_rect() -> ClipRect:
     ClipRect(x0: 0, y0: 0, x1: 0, y1: 0)
 
 fn _input_text_declared_value(nd: HNode) -> text:
-    attr_value(nd.attrs_raw, "value")
+    val v = attr_value(nd.attrs_raw, "value")
+    if v == "" and (nd.tag == "textarea" or nd.tag == "#text"):
+        return if nd.text_data != "": nd.text_data else: nd.text_trimmed
+    v
+
+# reason: resolves a textarea node's text value from its #text children when value attr is absent
+# @allow(primitive_api)
+pub fn text_control_node_with_child_value(nodes: [HNode], i: i32) -> HNode:
+    val nd = nodes[i]
+    if nd.tag != "textarea" or attr_value(nd.attrs_raw, "value") != "" or nd.text_data != "":
+        return nd
+    var collected = ""
+    var j = i + 1
+    val n = nodes.len() as i32
+    while j < n and nodes[j].parent >= i.to_i64():  # cpu-lane-loop-ok: scans direct #text children inside one textarea subtree
+        if nodes[j].parent == i.to_i64() and nodes[j].tag == "#text":
+            collected = collected + nodes[j].text_data
+        j = j + 1
+    if collected == "":
+        return nd
+    var out = nd
+    out.text_data = collected
+    out.text_trimmed = collected.trim()
+    out
 
 fn _input_text_source_boundaries(value: text) -> [i64]:
     var boundaries: [i64] = [0]
@@ -194,6 +223,17 @@ fn _input_text_source_boundaries(value: text) -> [i64]:
     boundaries
 
 pub fn input_text_visual_map(nd: HNode, st: Style) -> InputTextVisualMap:
+    val k = layout_device_scale()
+    if k > 1:
+        val scaled = input_text_scaled_visual_map(nd, st, k, true)
+        return InputTextVisualMap(
+            display_text: scaled.display_text,
+            source_boundary_bytes: scaled.source_boundary_bytes,
+            boundary_x_px: scaled.boundary_x_dev_px
+        )
+    _input_text_visual_map_1x_flat(nd, st)
+
+fn _input_text_visual_map_1x_flat(nd: HNode, st: Style) -> InputTextVisualMap:
     val source = _input_text_declared_value(nd)
     if not text_is_valid_utf8(source):
         return InputTextVisualMap(
@@ -243,6 +283,126 @@ pub fn input_text_visual_map(nd: HNode, st: Style) -> InputTextVisualMap:
         display_text: display_text,
         source_boundary_bytes: source_boundaries,
         boundary_x_px: boundary_x_px
+    )
+
+# reason: holds scaled milli-px visual map for text controls across device_scale
+# @allow(primitive_api)
+pub struct InputTextScaledVisualMap:
+    display_text: text
+    source_boundary_bytes: [i64]
+    boundary_x_dev_milli: [i64]
+    boundary_x_dev_px: [i32]
+    total_width_dev_milli: i64
+    device_scale: i32
+    use_vector: bool
+
+# reason: holds device-scale caret and selection overlay geometry and colors
+# @allow(primitive_api)
+pub struct InputTextScaledOverlayPlan:
+    css_plan: InputTextPaintPlan
+    device_scale: i32
+    use_vector: bool
+    baseline_x_dev_milli: i64
+    line_top_dev: i32
+    line_h_dev: i32
+    selection_present: bool
+    selection_rect_dev: ClipRect
+    selection_color: u32
+    caret_present: bool
+    caret_rect_dev: ClipRect
+    caret_color: u32
+
+fn _round_dev_milli(v: i64) -> i32:
+    if v >= 0:
+        return ((v + 500) / 1000) as i32
+    (0 - ((0 - v + 500) / 1000)) as i32
+
+fn _measure_prefix_dev_milli(
+    prefix: text, nd: HNode, st: Style, k: i32, use_vector: bool,
+    family: text, dev_font_milli: i32, flat_adv: i32, flat_space_adv: i32
+) -> i64:
+    if prefix == "":
+        return 0
+    if use_vector:
+        val m = resolve_font_metrics_with_language_milli(family, prefix, dev_font_milli, "")
+        if m.valid and m.width_milli > 0:
+            val spacing = spaced_extra_milli(
+                text_codepoints(prefix), st.letter_spacing_milli * k, st.word_spacing_milli * k
+            )
+            val total = (m.width_milli as i64) + spacing
+            return if total > 0: total else: 0
+    val flat_w = style_text_line_advance_width(
+        prefix, 0, prefix.byte_len(), st, flat_adv, flat_space_adv
+    )
+    (flat_w as i64) * (k as i64) * 1000
+
+# reason: builds scaled milli-px visual map for text controls at device_scale k
+# @allow(primitive_api)
+pub fn input_text_scaled_visual_map(
+    nd: HNode, st: Style, device_scale: i32, vector_fonts: bool
+) -> InputTextScaledVisualMap:
+    val k = if device_scale > 1: device_scale else: 1
+    val source = _input_text_declared_value(nd)
+    if not text_is_valid_utf8(source):
+        return InputTextScaledVisualMap(
+            display_text: "",
+            source_boundary_bytes: [],
+            boundary_x_dev_milli: [],
+            boundary_x_dev_px: [],
+            total_width_dev_milli: 0,
+            device_scale: k,
+            use_vector: false
+        )
+    val source_boundaries = _input_text_source_boundaries(source)
+    val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
+    val use_vector = vector_fonts and st.font_size > 8 and input_type != "password"
+    val transformed = if input_type == "password":
+        str_repeat(INPUT_PASSWORD_MASK_GLYPH, source_boundaries.len() - 1)
+    else:
+        apply_text_transform_for_paint(source, st.text_transform)
+    val display_text = bidi_visual_text_for_style(transformed, st.direction_rtl, st.unicode_bidi)
+    val family = if use_vector:
+        browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    else:
+        ""
+    val css_milli = font_milli_of(st.font_size, st.font_size_milli)
+    val dev_font_milli = if use_vector:
+        draw_ir_font_device_size_milli(css_milli as i64, st.font_size_nano, k) as i32
+    else:
+        0
+    val flat_adv = input_text_glyph_advance(nd, st)
+    val flat_space_adv = style_space_advance(st)
+    val total_milli = _measure_prefix_dev_milli(
+        transformed, nd, st, k, use_vector, family, dev_font_milli, flat_adv, flat_space_adv
+    )
+    val has_rtl_override = st.unicode_bidi == "bidi-override" or st.unicode_bidi == "isolate-override"
+    val mirrored = st.direction_rtl and (text_has_rtl_strong(transformed) or has_rtl_override)
+    var boundary_milli: [i64] = []
+    var boundary_px: [i32] = []
+    var boundary_index = 0
+    while boundary_index < source_boundaries.len():  # cpu-lane-loop-ok: measures each prefix of one control value; bound is codepoint count
+        val source_end = source_boundaries[boundary_index]
+        val prefix = if input_type == "password":
+            str_repeat(INPUT_PASSWORD_MASK_GLYPH, boundary_index)
+        else:
+            apply_text_transform_for_paint(
+                source.substring(0, source_end), st.text_transform
+            )
+        val prefix_milli = _measure_prefix_dev_milli(
+            prefix, nd, st, k, use_vector, family, dev_font_milli, flat_adv, flat_space_adv
+        )
+        val x_milli = if mirrored: total_milli - prefix_milli else: prefix_milli
+        boundary_milli.push(x_milli)
+        boundary_px.push(_round_dev_milli(x_milli))
+        boundary_index = boundary_index + 1
+    InputTextScaledVisualMap(
+        display_text: display_text,
+        source_boundary_bytes: source_boundaries,
+        boundary_x_dev_milli: boundary_milli,
+        boundary_x_dev_px: boundary_px,
+        total_width_dev_milli: total_milli,
+        device_scale: k,
+        use_vector: use_vector
     )
 
 fn _input_text_boundary_index(
@@ -382,9 +542,190 @@ pub fn input_text_paint_plan_with_overlay(
     nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32,
     ancestor_clip: ClipRect, overlay: BrowserTextInputOverlay
 ) -> InputTextPaintPlan:
+    val k = layout_device_scale()
+    if k > 1:
+        val scaled = input_text_scaled_overlay_plan(
+            nd, st, x, y, w, h, ancestor_clip, overlay, k, true, 0, 0, nd.tag == "textarea", 0
+        )
+        var p = scaled.css_plan
+        p.selection_present = scaled.selection_present
+        p.selection_rect = scaled.selection_rect_dev
+        p.selection_color = scaled.selection_color
+        p.caret_present = scaled.caret_present
+        p.caret_rect = scaled.caret_rect_dev
+        p.caret_color = scaled.caret_color
+        return p
+    _input_text_paint_plan_with_overlay_1x_flat(nd, st, x, y, w, h, ancestor_clip, overlay)
+
+fn _scaled_line_h_dev(st: Style, k: i32, dev_font_milli: i32) -> i32:
+    if st.line_height_px > 0:
+        return st.line_height_px * k
+    val css_milli = font_milli_of(st.font_size, st.font_size_milli)
+    if st.line_height_px <= -10000:
+        val mult100 = (0 - st.line_height_px) - 10000
+        val lh100 = css_milli * k * mult100 / 100000
+        if lh100 > 0:
+            return lh100
+    if st.line_height_px < 0:
+        val lh = css_milli * k * (0 - st.line_height_px) / 10000
+        if lh > 0:
+            return lh
+    val normal = browser_normal_line_height_milli_px(st.font_family, st.bold, st.font_style_italic, dev_font_milli)
+    if normal > 0:
+        return normal
+    style_line_h(st) * k
+
+fn _scaled_boundary_index_clamp(bytes: [i64], target_byte: i64) -> i32:
+    if bytes.len() == 0:
+        return 0
+    var i = 0
+    while i < bytes.len():  # cpu-lane-loop-ok: scans boundary array of one control value
+        if bytes[i] == target_byte:
+            return i
+        i = i + 1
+    (bytes.len() as i32) - 1
+
+# reason: computes device-scale fractional caret and selection plan for text controls and selections
+# @allow(primitive_api)
+pub fn input_text_scaled_overlay_plan(
+    nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32,
+    ancestor_clip: ClipRect, overlay: BrowserTextInputOverlay,
+    device_scale: i32, vector_fonts: bool, extra_w: i32, extra_h: i32,
+    top_aligned: bool, pen_origin_milli: i64
+) -> InputTextScaledOverlayPlan:
+    val k = if device_scale > 1: device_scale else: 1
+    val css_plan = _input_text_paint_plan_with_overlay_1x_flat(
+        nd, st, x, y, w, h, ancestor_clip, overlay
+    )
+    val scaled_map = input_text_scaled_visual_map(nd, st, k, vector_fonts)
+    if overlay.target_key == "" or scaled_map.source_boundary_bytes.len() == 0:
+        return InputTextScaledOverlayPlan(
+            css_plan: css_plan,
+            device_scale: k,
+            use_vector: scaled_map.use_vector,
+            baseline_x_dev_milli: (css_plan.baseline_x as i64) * (k as i64) * 1000,
+            line_top_dev: css_plan.baseline_y * k,
+            line_h_dev: 7 * web_glyph_scale(st.font_size) * k,
+            selection_present: false,
+            selection_rect_dev: _input_text_empty_rect(),
+            selection_color: css_plan.selection_color,
+            caret_present: false,
+            caret_rect_dev: _input_text_empty_rect(),
+            caret_color: css_plan.caret_color
+        )
+    if not scaled_map.use_vector:
+        val scale = web_glyph_scale(st.font_size)
+        val text_h = 7 * scale
+        val sel_r = ClipRect(
+            x0: css_plan.selection_rect.x0 * k, y0: css_plan.selection_rect.y0 * k,
+            x1: css_plan.selection_rect.x1 * k, y1: css_plan.selection_rect.y1 * k
+        )
+        val car_r = ClipRect(
+            x0: css_plan.caret_rect.x0 * k, y0: css_plan.caret_rect.y0 * k,
+            x1: css_plan.caret_rect.x1 * k, y1: css_plan.caret_rect.y0 * k + text_h * k
+        )
+        return InputTextScaledOverlayPlan(
+            css_plan: css_plan,
+            device_scale: k,
+            use_vector: false,
+            baseline_x_dev_milli: (css_plan.baseline_x as i64) * (k as i64) * 1000,
+            line_top_dev: css_plan.baseline_y * k,
+            line_h_dev: text_h * k,
+            selection_present: css_plan.selection_present,
+            selection_rect_dev: sel_r,
+            selection_color: css_plan.selection_color,
+            caret_present: css_plan.caret_present,
+            caret_rect_dev: car_r,
+            caret_color: css_plan.caret_color
+        )
+    val content_x = x + st.border_l + st.pad_l
+    val content_y = y + st.border_t + st.pad_t
+    val content_w = w - st.border_l - st.border_r - st.pad_l - st.pad_r
+    val content_h = h - st.border_t - st.border_b - st.pad_t - st.pad_b
+    val dev_content_x = content_x * k
+    val dev_content_y = content_y * k
+    val dev_content_w = content_w * k + (if k > 1: extra_w else: 0)
+    val dev_content_h = content_h * k + (if k > 1: extra_h else: 0)
+    val dev_content_w_milli = (dev_content_w as i64) * 1000
+    var view_index = _scaled_boundary_index_clamp(scaled_map.source_boundary_bytes, overlay.view_start_byte)
+    if overlay.view_start_byte <= 0:
+        view_index = 0
+    val focus_index = _scaled_boundary_index_clamp(scaled_map.source_boundary_bytes, overlay.focus_byte)
+    val anchor_index = _scaled_boundary_index_clamp(scaled_map.source_boundary_bytes, overlay.anchor_byte)
+    if focus_index < view_index:
+        view_index = focus_index
+    var focus_dist = scaled_map.boundary_x_dev_milli[focus_index] - scaled_map.boundary_x_dev_milli[view_index]
+    if focus_dist < 0:
+        focus_dist = 0 - focus_dist
+    while view_index < focus_index and focus_dist >= dev_content_w_milli:  # cpu-lane-loop-ok: advances scroll start in device milli-px until focus fits
+        view_index = view_index + 1
+        focus_dist = scaled_map.boundary_x_dev_milli[focus_index] - scaled_map.boundary_x_dev_milli[view_index]
+        if focus_dist < 0:
+            focus_dist = 0 - focus_dist
+    var base_x_milli: i64 = (dev_content_x as i64) * 1000 + pen_origin_milli * (k as i64)
+    if view_index > 0:
+        if st.direction_rtl:
+            base_x_milli = (dev_content_x as i64) * 1000 + dev_content_w_milli - scaled_map.boundary_x_dev_milli[view_index]
+        else:
+            base_x_milli = (dev_content_x as i64) * 1000 - scaled_map.boundary_x_dev_milli[view_index]
+    elif scaled_map.total_width_dev_milli > dev_content_w_milli:
+        if st.direction_rtl:
+            base_x_milli = (dev_content_x as i64) * 1000 + dev_content_w_milli - scaled_map.total_width_dev_milli
+    elif st.text_align == "right" or (st.direction_rtl and not st.text_align_set):
+        base_x_milli = (dev_content_x as i64) * 1000 + dev_content_w_milli - scaled_map.total_width_dev_milli
+    elif st.text_align == "center":
+        base_x_milli = (dev_content_x as i64) * 1000 + (dev_content_w_milli - scaled_map.total_width_dev_milli) / 2
+    val css_milli = font_milli_of(st.font_size, st.font_size_milli)
+    val dev_font_milli = draw_ir_font_device_size_milli(css_milli as i64, st.font_size_nano, k) as i32
+    val line_h_dev = _scaled_line_h_dev(st, k, dev_font_milli)
+    val ad_dev = browser_face_ascent_descent_milli_px(st.font_family, st.bold, st.font_style_italic, dev_font_milli)
+    val glyph_h_dev = if ad_dev.len() == 2 and ad_dev[0] + ad_dev[1] > 0: ad_dev[0] + ad_dev[1] else: line_h_dev
+    val line_top_dev = if top_aligned:
+        dev_content_y
+    else:
+        dev_content_y + (if dev_content_h > line_h_dev: (dev_content_h - line_h_dev + 1) / 2 else: 0)
+    val anchor_x_milli = base_x_milli + scaled_map.boundary_x_dev_milli[anchor_index]
+    val focus_x_milli = base_x_milli + scaled_map.boundary_x_dev_milli[focus_index]
+    val selection_present = overlay.anchor_byte != overlay.focus_byte
+    var sel_x0_dev = _round_dev_milli(anchor_x_milli)
+    var sel_x1_dev = _round_dev_milli(focus_x_milli)
+    if sel_x0_dev > sel_x1_dev:
+        val tmp = sel_x0_dev
+        sel_x0_dev = sel_x1_dev
+        sel_x1_dev = tmp
+    var caret_x0_dev = _round_dev_milli(focus_x_milli - (k as i64) * 500)
+    val min_caret_x = dev_content_x + _round_dev_milli(pen_origin_milli * (k as i64))
+    if caret_x0_dev < min_caret_x and focus_index == 0:
+        caret_x0_dev = min_caret_x
+    val caret_y0_dev = line_top_dev + (if line_h_dev > glyph_h_dev: (line_h_dev - glyph_h_dev) / 2 else: 0)
+    InputTextScaledOverlayPlan(
+        css_plan: css_plan,
+        device_scale: k,
+        use_vector: true,
+        baseline_x_dev_milli: base_x_milli,
+        line_top_dev: line_top_dev,
+        line_h_dev: line_h_dev,
+        selection_present: selection_present,
+        selection_rect_dev: ClipRect(
+            x0: sel_x0_dev, y0: line_top_dev,
+            x1: sel_x1_dev, y1: line_top_dev + line_h_dev
+        ),
+        selection_color: css_plan.selection_color,
+        caret_present: overlay.caret_visible and not selection_present,
+        caret_rect_dev: ClipRect(
+            x0: caret_x0_dev, y0: caret_y0_dev,
+            x1: caret_x0_dev + k, y1: caret_y0_dev + glyph_h_dev
+        ),
+        caret_color: css_plan.caret_color
+    )
+
+fn _input_text_paint_plan_with_overlay_1x_flat(
+    nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32,
+    ancestor_clip: ClipRect, overlay: BrowserTextInputOverlay
+) -> InputTextPaintPlan:
     if overlay.target_key == "":
         return input_text_paint_plan(nd, st, x, y, w, h, ancestor_clip)
-    val visual_map = input_text_visual_map(nd, st)
+    val visual_map = _input_text_visual_map_1x_flat(nd, st)
     if visual_map.source_boundary_bytes.len() == 0:
         # Only an invalid-UTF-8 value has no boundaries; the static plan
         # paints nothing for it.

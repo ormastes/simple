@@ -19,10 +19,14 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result_with_images,
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time,
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images,
+    simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_animations_with_images,
     simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images,
     simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images_with_element_scroll
 }
-use std.common.web.browser_renderer_protocol.{browser_text_input_overlay_empty}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_selectors.{
+    selection_css_rules_set_from_html, selection_css_rules_clear
+}
+use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay, browser_text_input_overlay_empty}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
     simple_web_layout_clear_render_degraded,
     simple_web_layout_render_budget_floor_ms,
@@ -685,19 +689,36 @@ fn _simple_web_layout_render_draw_ir_composition(
     )
     render
 
+var _active_text_input_overlay: BrowserTextInputOverlay = browser_text_input_overlay_empty()
+
+pub fn simple_web_layout_engine2d_active_overlay_set(overlay: BrowserTextInputOverlay):
+    _active_text_input_overlay = overlay
+
+pub fn simple_web_layout_engine2d_active_overlay() -> BrowserTextInputOverlay:
+    _active_text_input_overlay
+
 fn _simple_web_layout_draw_ir_once(
     html: text, width: i32, height: i32, animation_time_ms: i64,
     animation_instances: [BrowserCssAnimationInstance],
     image_resources: [SimpleOsHostGpuImageResource]
 ) -> SimpleWebLayoutDrawIrResult:
-    if animation_time_ms >= 0:
-        return simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images(
+    selection_css_rules_set_from_html(html)
+    val res = if _active_text_input_overlay.target_key != "":
+        simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_animations_with_images(
+            html, width, height, animation_time_ms, 0,
+            _active_text_input_overlay, animation_instances, image_resources
+        )
+    elif animation_time_ms >= 0:
+        simple_web_layout_render_html_draw_ir_result_at_time_with_animations_with_images(
             html, width, height, animation_time_ms, animation_instances,
             image_resources
         )
-    simple_web_layout_render_html_draw_ir_result_with_images(
-        html, width, height, image_resources
-    )
+    else:
+        simple_web_layout_render_html_draw_ir_result_with_images(
+            html, width, height, image_resources
+        )
+    selection_css_rules_clear()
+    res
 
 # One bounded retry floor for a budget-truncated cascade, matching the
 # sanctioned showcase calibration (simple_web_layout_set_render_budget_floor_ms
@@ -827,7 +848,7 @@ fn _web_document_cache_eligible(
     animation_instances: [BrowserCssAnimationInstance],
     image_resources: [SimpleOsHostGpuImageResource]
 ) -> bool:
-    animation_instances.len() == 0 and image_resources.len() == 0
+    animation_instances.len() == 0 and image_resources.len() == 0 and _active_text_input_overlay.target_key == ""
 
 fn _simple_web_layout_draw_ir_cached(
     html: text, width: i32, height: i32,
@@ -1542,10 +1563,26 @@ pub fn simple_web_layout_render_html_pixels_engine2d_at_scroll(
         return []
     if scroll_y == 0:
         return simple_web_layout_render_html_pixels_engine2d(html, width, height, backend_name)
+    selection_css_rules_set_from_html(html)
     val layout_result = simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time(
-        html, width, height, 0, scroll_y, browser_text_input_overlay_empty()
+        html, width, height, 0, scroll_y, _active_text_input_overlay
     )
+    selection_css_rules_clear()
     _simple_web_layout_execute_pixels_from_result(layout_result, width, height, backend_name)
+
+# reason: mirrors simple_web_layout_render_html_pixels_engine2d_at_device_scale with active text-input/selection overlay
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_pixels_engine2d_with_overlay_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    overlay: BrowserTextInputOverlay
+) -> [u32]:
+    val prev_overlay = _active_text_input_overlay
+    _active_text_input_overlay = overlay
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(
+        html, css_width, css_height, device_scale, backend_name
+    )
+    _active_text_input_overlay = prev_overlay
+    px
 
 # Device-pixel-ratio twin of simple_web_layout_render_html_pixels_engine2d.
 # Layout (and the document cache key) stay in CSS px; the composed Draw IR is
@@ -1876,13 +1913,15 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
         return _simple_web_layout_render_html_readback_engine2d_result_core(
             html, 0, 0, backend_name, animation_time_ms, images, false)
     layout_device_scale_set(device_scale)
+    selection_css_rules_set_from_html(html)
     val layout_result = if scroll_y != 0:
         simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images(
             html, css_width, css_height, animation_time_ms, scroll_y,
-            browser_text_input_overlay_empty(), images)
+            _active_text_input_overlay, images)
     else:
         _simple_web_layout_draw_ir_cached(
             html, css_width, css_height, animation_time_ms, [], images, true)
+    selection_css_rules_clear()
     layout_device_scale_set(1)
     val composition = if device_scale == 1:
         layout_result.composition
@@ -1892,6 +1931,21 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
         composition, layout_result.material_witness,
         css_width * device_scale, css_height * device_scale, backend_name, images)
     _readback_result_from_execution(execution)
+
+# reason: mirrors simple_web_layout_render_html_readback_engine2d_result_at_device_scale with active text-input/selection overlay
+# @allow(primitive_api)
+pub fn simple_web_layout_render_html_readback_engine2d_result_with_overlay_at_device_scale(
+    html: text, css_width: i32, css_height: i32, device_scale: i32, backend_name: text,
+    animation_time_ms: i64, scroll_y: i32, overlay: BrowserTextInputOverlay,
+    images: [SimpleOsHostGpuImageResource]
+) -> SimpleWebLayoutEngine2DReadbackResult:
+    val prev_overlay = _active_text_input_overlay
+    _active_text_input_overlay = overlay
+    val res = simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
+        html, css_width, css_height, device_scale, backend_name, animation_time_ms, scroll_y, images
+    )
+    _active_text_input_overlay = prev_overlay
+    res
 
 pub fn simple_web_layout_render_html_readback_engine2d(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
     val prior = _web_font_frame_evidence_dropped
@@ -1908,7 +1962,8 @@ pub fn engine2d_fast_metal_available() -> bool:
     val probe = Engine2D.probe_backend(1, 1, "metal")
     probe.status == BackendStatus.Initialized
 
-export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale, simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images
+export simple_web_layout_render_html_pixels_engine2d, simple_web_layout_render_html_pixels_engine2d_at_scroll, simple_web_layout_render_html_pixels_engine2d_at_device_scale, simple_web_layout_render_html_pixels_engine2d_at_device_scale_with_images, simple_web_layout_render_html_pixels_engine2d_with_overlay_at_device_scale
+export simple_web_layout_engine2d_active_overlay_set, simple_web_layout_engine2d_active_overlay
 export simple_web_layout_render_html_pixels_engine2d_with_images, simple_web_layout_render_html_pixels_engine2d_at_time, simple_web_layout_render_html_pixels_engine2d_at_time_with_images
 export simple_web_layout_render_html_pixels_engine2d_at_time_with_animations, simple_web_layout_render_html_pixels_engine2d_at_time_with_animations_with_images
 export web_draw_ir_engine_cache_reuse_count
@@ -1916,7 +1971,7 @@ export web_cuda_lane_census_line
 export simple_web_layout_render_html_readback_engine2d
 export simple_web_layout_render_html_readback_engine2d_result, simple_web_layout_render_html_readback_engine2d_result_at_time
 export simple_web_layout_render_html_readback_engine2d_result_with_images, simple_web_layout_render_html_readback_engine2d_result_at_time_with_images
-export simple_web_layout_render_html_readback_engine2d_result_at_device_scale
+export simple_web_layout_render_html_readback_engine2d_result_at_device_scale, simple_web_layout_render_html_readback_engine2d_result_with_overlay_at_device_scale
 export web_fast_device_token_binds_readback
 export simple_web_layout_render_html_engine2d_result
 export simple_web_layout_render_html_presentable_engine2d, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images, simple_web_layout_render_html_presentable_engine2d_at_time_with_animations_with_images_with_element_scroll, SimpleWebLayoutEngine2DPresentableFrame
