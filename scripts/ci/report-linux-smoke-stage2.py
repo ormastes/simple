@@ -70,15 +70,26 @@ def is_count(value):
     return re.fullmatch(r"0|[1-9][0-9]{0,8}", value) is not None
 
 
-def last_cli_progress(log):
-    # driver_log_helpers.spl flushes these records to the row's own log.
-    # Discard an incomplete first/last line and all free-form current/module text.
+def cli_log_tail(log):
+    # Only a bounded, stable regular-file observation. Size plus digest of
+    # these bytes distinguishes a changed log from a mere mtime update.
     with open_regular(log) as stream:
-        offset = max(0, os.fstat(stream.fileno()).st_size - 4 * 1024 * 1024)
+        before = os.fstat(stream.fileno())
+        offset = max(0, before.st_size - 4 * 1024 * 1024)
         stream.seek(offset)
         data = stream.read(4 * 1024 * 1024)
+        after = os.fstat(stream.fileno())
+        if ((before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or len(data) != before.st_size - offset):
+            raise ValueError("moving CLI log")
     lines = data.decode("utf-8", errors="replace").split("\n")
-    for line in reversed(lines[1 if offset else 0:-1]):
+    # Discard an incomplete first/last line and all free-form current/module text.
+    return (before.st_size, hashlib.sha256(data).hexdigest()), lines[1 if offset else 0:-1]
+
+
+def last_progress_from_lines(lines):
+    for line in reversed(lines):
         match = re.fullmatch(r"\[(mir|codegen)\] ([0-9]{1,9})/([0-9]{1,9}) rss_mib=[0-9]+ elapsed_s=[0-9]+ module=.*", line)
         if match:
             phase, done, total = match.groups()
@@ -98,6 +109,50 @@ def last_cli_progress(log):
         if all(fields[key] == "unknown" or is_count(fields[key]) for key in counts):
             return " ".join(f"{key}={fields[key]}" for key in ("phase", *counts))
     return "phase=unobserved"
+
+
+def last_cli_progress(log):
+    return last_progress_from_lines(cli_log_tail(log)[1])
+
+
+def cli_log_observation(log):
+    if not os.path.lexists(log):
+        return "missing", None
+    try:
+        return "available", cli_log_tail(log)
+    except (OSError, ValueError, RuntimeError):
+        return "unavailable", None
+
+
+def report_continuation_progress(log, before):
+    state, current = cli_log_observation(log)
+    prior_state, prior = before
+    if state != "available" or prior_state == "unavailable":
+        print(f"stage2-continuation-cli-progress log={'unavailable' if prior_state == 'unavailable' else state} phase=unobserved")
+        return
+    if prior_state == "available" and prior[0] == current[0]:
+        print("stage2-continuation-cli-progress log=unchanged phase=unobserved")
+        return
+    # run_matrix_task's canonical row redirects with >, not append: a new or
+    # changed row log is evidence of a subsequent invocation, not proof of
+    # task completion. Never reuse the previous attempt's counters when the
+    # row did not run; the final campaign summary may omit that row entirely.
+    freshness = "created" if prior_state == "missing" else "changed"
+    lines = current[1]
+    print(f"stage2-continuation-cli-progress log={freshness} {last_progress_from_lines(lines)}")
+    # Existing HIR cache aggregate; only fixed numeric keys may leave CI.
+    # Post-MIR V2 hit events are per-module; count complete records in this
+    # tail only, never imply a total hit count or an absence of earlier hits.
+    hir = "hir=unobserved"
+    pattern = r"\[hir-cache\] hits=([0-9]{1,9}) misses=([0-9]{1,9}) stores=([0-9]{1,9}) refused=([0-9]{1,9}) io_failed=([0-9]{1,9}) reason=.*"
+    for line in reversed(lines):
+        match = re.fullmatch(pattern, line)
+        if match and all(map(is_count, match.groups())):
+            hir = " ".join(f"hir_{key}={value}" for key, value in zip(("hits", "misses", "stores", "refused", "io_failed"), match.groups()))
+            break
+    hits = sum(re.fullmatch(r"native-post-mir-cache-hit-v2 module=[^\r\n]{1,512} artifact=[0-9a-f]{64}", line) is not None
+               for line in lines)
+    print(f"stage2-continuation-cli-cache {hir} post_mir_v2_hit_records_tail={hits}")
 
 
 FILE_BUDGET = 512 * 1024 * 1024
@@ -356,6 +411,8 @@ def continue_stage2(matrix, candidate_path, sha):
         raise ValueError("invalid initial summary snapshot")
     source_sha = selected(data.decode("utf-8", errors="replace").split("\n"),
                           {"target_source_snapshot_sha256"})["target_source_snapshot_sha256"]
+    cli_log = matrix / "verification/logs/compiler_cli_build.log"
+    before_log = cli_log_observation(cli_log)
     # Reserve 60s before the canonical watchdog's soft timeout and another
     # 60s for TERM/KILL reaping, all within the original 5400s wall deadline.
     remaining = int(5400 - (time.monotonic() - start))
@@ -375,6 +432,7 @@ def continue_stage2(matrix, candidate_path, sha):
                          f"--source-root={Path.cwd()}", f"--output={matrix.parents[1]}",
                          f"--platform={matrix.name}", "--backend=llvm", "--strategy=normal",
                          f"--timeout-seconds={budget}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    report_continuation_progress(cli_log, before_log)
     if rc == 0:
         values = {"schema": "bootstrap-phase-verification-v1", "phase": "stage2", "hash_policy": "canonical",
                   "expected_compiler_sha256": sha, "actual_compiler_sha256": sha,
