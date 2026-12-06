@@ -20,7 +20,7 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.{HirModule}
 use compiler.hir.hir_definitions.*
-use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_facts, HirOriginTable}
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module_with_imports, hir_origin_table_fn_returns, hir_origin_table_facts, HirOriginTable}
 use compiler.driver.sif.sif_origin.{FnOriginSummary, sif_origin_serialize, sif_origin_parse, sif_origin_status}
 use compiler.tools.lint.rules.bound_import_graph.{bound_resolve_module}
 
@@ -101,6 +101,14 @@ fn _og_walk_expr(w: _OgFnWalk, e: HirExpr):
             _og_walk_expr(w, receiver)
             for a in args:
                 _og_walk_expr(w, a.value)
+        case HirExprKind.StaticCall(_, _, args, _):
+            w.calls.push(e)
+            for a in args:
+                _og_walk_expr(w, a.value)
+        case HirExprKind.MatchCase(scrutinee, arms):
+            _og_walk_expr(w, scrutinee)
+            for arm in arms:
+                _og_walk_block(w, arm.body)
         case HirExprKind.Binary(_, l, r):
             _og_walk_expr(w, l)
             _og_walk_expr(w, r)
@@ -193,20 +201,29 @@ fn _og_tail(b: HirBlock) -> HirExpr?:
         case _:
             None
 
+fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, name: text, args: [HirCallArg], known: [FnOriginSummary]) -> text:
+    val ci = _og_find(known, name)
+    if ci < 0:
+        return ""
+    val co = known[ci].return_origin
+    if co == "extern_return":
+        return co
+    if co.starts_with("param:"):
+        val k = co.substring(6, co.byte_len()).to_int() ?? 0
+        if k < args.len():
+            return _og_origin_of_value(hir, source, table, f, w, args[k].value, known)
+    ""
+
 fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, e: HirExpr, known: [FnOriginSummary]) -> text:
     match e.kind:
+        case HirExprKind.Cast(inner, _):
+            _og_origin_of_value(hir, source, table, f, w, inner, known)
         case HirExprKind.Call(callee, args, _):
-            val ci = _og_find(known, _og_callee_name(hir, source, callee))
-            if ci < 0:
-                return ""
-            val co = known[ci].return_origin
-            if co == "extern_return":
-                return co
-            if co.starts_with("param:"):
-                val k = co.substring(6, co.byte_len()).to_int() ?? 0
-                if k < args.len():
-                    return _og_origin_of_value(hir, source, table, f, w, args[k].value, known)
-            ""
+            _og_call_origin(hir, source, table, f, w, _og_callee_name(hir, source, callee), args, known)
+        case HirExprKind.MethodCall(_, method, args, _):
+            _og_call_origin(hir, source, table, f, w, method, args, known)
+        case HirExprKind.StaticCall(_, method, args, _):
+            _og_call_origin(hir, source, table, f, w, method, args, known)
         case _:
             val sym = _og_sym(e)
             if sym < 0:
@@ -224,28 +241,41 @@ fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: H
                     return "extern_return"
             ""
 
-fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, known: [FnOriginSummary]) -> FnOriginSummary:
+fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary]) -> FnOriginSummary:
     var w = _OgFnWalk(copy_of: {}, init_of: {}, calls: [])
     _og_walk_block(w, f.body)
     var origin = ""
-    if val tail = _og_tail(f.body):
-        origin = _og_origin_of_value(hir, source, table, f, w, tail, known)
+    if not f.unsafe_caps.contains("ffi"):
+        if val hr = hir_fn_rets.get(f.name):
+            if hr == "extern_return":
+                origin = "extern_return"
+        if origin == "":
+            if val tail = _og_tail(f.body):
+                origin = _og_origin_of_value(hir, source, table, f, w, tail, known)
     var flows: [i64] = []
     var pi = 0
     while pi < f.params.len():
         var hit = false
         for call in w.calls:
+            var cname = ""
+            var cargs: [HirCallArg] = []
             match call.kind:
                 case HirExprKind.Call(callee, args, _):
-                    val ci = _og_find(known, _og_callee_name(hir, source, callee))
-                    if ci >= 0:
-                        var ai = 0
-                        while ai < args.len():
-                            if known[ci].boundary_params.contains(ai) and _og_param_index(f, _og_root_sym(w, _og_sym(args[ai].value))) == pi:
-                                hit = true
-                            ai = ai + 1
+                    cname = _og_callee_name(hir, source, callee)
+                    cargs = args
+                case HirExprKind.StaticCall(_, method, args, _):
+                    cname = method
+                    cargs = args
                 case _:
                     ()
+            if cname != "":
+                val ci = _og_find(known, cname)
+                if ci >= 0:
+                    var ai = 0
+                    while ai < cargs.len():
+                        if known[ci].boundary_params.contains(ai) and _og_param_index(f, _og_root_sym(w, _og_sym(cargs[ai].value))) == pi:
+                            hit = true
+                        ai = ai + 1
         if hit:
             flows.push(pi)
         pi = pi + 1
@@ -254,17 +284,21 @@ fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, f: HirF
 # Origin summaries of every top-level fn / extern fn in `source`, given the
 # summaries of the modules it imports. Externs are boundaries themselves.
 # Produced from HIR: the file is lowered alone, the origin side table
-# (hir_origin_table_for_module) supplies extern_return roots, and imported
-# callees resolve by name against `imported`.
+# (hir_origin_table_for_module_with_imports) supplies extern_return roots, and
+# imported callees resolve by name against `imported`.
 pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -> [FnOriginSummary]:
     var known: [FnOriginSummary] = []
+    var imported_ret: Dict<text, text> = {}
     for m in imported:
         for f in m.fns:
             known.push(f)
+            if f.return_origin != "":
+                imported_ret[f.fn_name] = f.return_origin
     val parsed = parse_full_frontend(source, "origin_summary.spl", "origin_summary", Logger(level: 0))
     var lowering = HirLowering.with_filename("origin_summary.spl")
     val hir = lowering.lower_module(parsed)
-    val table = hir_origin_table_for_module(hir)
+    val table = hir_origin_table_for_module_with_imports(hir, source, imported_ret)
+    val hir_fn_rets = hir_origin_table_fn_returns(table)
     var fns: [HirFunction] = []
     for f in hir.functions.values():
         fns.push(f)
@@ -289,7 +323,7 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             known.push(e)
             out.push(e)
         else:
-            val s = _og_summarise_fn(hir, source, table, f, known)
+            val s = _og_summarise_fn(hir, source, table, hir_fn_rets, f, known)
             known.push(s)
             out.push(s)
     out

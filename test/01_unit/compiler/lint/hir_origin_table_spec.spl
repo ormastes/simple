@@ -21,7 +21,7 @@ use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.{HirModule}
 use compiler.semantics.lint.bound_origin_facts.{bound_origin_facts, BoundOriginFact}
-use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_facts, hir_decl_expr_id, HirOriginTable, ValueSemanticOrigin, BoundaryPermit}
+use compiler.semantics.lint.hir_origin_table.{hir_origin_table_for_module, hir_origin_table_for_module_with_imports, hir_origin_table_fn_returns, hir_origin_table_facts, hir_decl_expr_id, HirOriginTable, ValueSemanticOrigin, BoundaryPermit}
 
 fn lower_src(source: text) -> HirModule:
     val parsed = parse_full_frontend(source, "origin_fixture.spl", "origin_fixture", Logger(level: 0))
@@ -237,3 +237,66 @@ describe "HIR origin table sees nested returns and casts in function summaries":
         # @req: REQ-DIAG-POLICY-001
         step("an unused extern call elsewhere in the body is not the return value")
         expect(consumer_root(NEST_PLAIN_SRC, "a")).to_equal("call")
+
+fn table_with_imports(source: text, imported: Dict<text, text>) -> HirOriginTable:
+    hir_origin_table_for_module_with_imports(lower_src(source), source, imported)
+
+fn imported_root(source: text, imported: Dict<text, text>, subject: text) -> text:
+    if val r = row_of(table_with_imports(source, imported), subject):
+        return r.root_origin
+    "missing"
+
+val XMOD_B_SRC = "use mod_a.{{c_read}}\nfn wrap_nested(n: i64) -> i64:\n    if n > 0:\n        val raw = c_read()\n        return raw as i64\n    0\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame_adapter() -> i64:\n    val raw = c_read()\n    raw as i64\n"
+val XMOD_C_SRC = "use mod_b.{{wrap_nested, tame_adapter, id_fn, pick_second}}\nextern fn local_ext() -> i64\nfn consumer() -> i64:\n    val from_wrap = wrap_nested(1)\n    val from_tame = tame_adapter()\n    val r = local_ext()\n    val via_id = id_fn(r)\n    val via_plain = id_fn(7)\n    val via_pick_hit = pick_second(7, r)\n    val via_pick_miss = pick_second(r, 7)\n    from_wrap\nfn fwd_wrap() -> i64:\n    wrap_nested(2)\nfn fwd_param() -> i64:\n    id_fn(local_ext())\nfn fwd_plain() -> i64:\n    id_fn(7)\n"
+val XMOD_QUAL_SRC = "fn qual_consumer(mod_b: Any, plain_obj: Any) -> i64:\n    val q_wrap = mod_b.wrap_nested(1)\n    val q_tame = mod_b.tame_adapter()\n    val r = mod_b.wrap_nested(1)\n    val q_id_hit = mod_b.id_fn(r)\n    val q_id_miss = mod_b.id_fn(9)\n    val q_field_hit = r.payload\n    val q_field_miss = plain_obj.payload\n    val q_static = ModB.wrap_nested(1)\n    q_wrap\n"
+
+describe "HIR origin table cross-module import summaries":
+    """Cross-module fn_ret and param:<i> propagation through imported_ret."""
+
+    it "populates fn_ret_by_name and excludes ffi adapters":
+        # @req: REQ-DIAG-POLICY-001
+        step("Build mod_b table with mod_a's extern summary")
+        val tb = table_with_imports(XMOD_B_SRC, {"c_read": "extern_return"})
+        val rets = hir_origin_table_fn_returns(tb)
+        expect(rets.get("wrap_nested") ?? "").to_equal("extern_return")
+        expect(rets.contains_key("tame_adapter")).to_equal(false)
+
+    it "propagates extern_return and stops at ffi adapter in consumer module":
+        # @req: REQ-DIAG-POLICY-001
+        step("Build mod_c table with mod_b's exported return summaries")
+        val tb = table_with_imports(XMOD_B_SRC, {"c_read": "extern_return"})
+        var imp = hir_origin_table_fn_returns(tb)
+        imp["id_fn"] = "param:0"
+        imp["pick_second"] = "param:1"
+        val tc = table_with_imports(XMOD_C_SRC, imp)
+        expect(row_of(tc, "from_wrap").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "from_tame").unwrap().root_origin).to_equal("call")
+        val rets_c = hir_origin_table_fn_returns(tc)
+        expect(rets_c.get("consumer") ?? "").to_equal("extern_return")
+        expect(rets_c.get("fwd_wrap") ?? "").to_equal("extern_return")
+
+    it "resolves cross-module param:<i> pass-through only for foreign args":
+        # @req: REQ-DIAG-POLICY-001
+        step("Call imported id_fn and pick_second with foreign and non-foreign args")
+        val imp = {"wrap_nested": "extern_return", "id_fn": "param:0", "pick_second": "param:1"}
+        val tc = table_with_imports(XMOD_C_SRC, imp)
+        expect(row_of(tc, "via_id").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "via_plain").unwrap().root_origin).to_equal("call")
+        expect(row_of(tc, "via_pick_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tc, "via_pick_miss").unwrap().root_origin).to_equal("call")
+        val rets_c = hir_origin_table_fn_returns(tc)
+        expect(rets_c.get("fwd_param") ?? "").to_equal("extern_return")
+        expect(rets_c.contains_key("fwd_plain")).to_equal(false)
+
+    it "propagates through qualified MethodCall, StaticCall, and Field on foreign values":
+        # @req: REQ-DIAG-POLICY-001
+        step("Evaluate mod_b.wrap_nested, ModB.wrap_nested, mod_b.id_fn, and foreign field access")
+        val imp = {"wrap_nested": "extern_return", "id_fn": "param:0"}
+        val tq = table_with_imports(XMOD_QUAL_SRC, imp)
+        expect(row_of(tq, "q_wrap").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_tame").unwrap().root_origin).to_equal("call")
+        expect(row_of(tq, "q_id_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_id_miss").unwrap().root_origin).to_equal("call")
+        expect(row_of(tq, "q_field_hit").unwrap().root_origin).to_equal("extern_return")
+        expect(row_of(tq, "q_field_miss").unwrap().root_origin).to_equal("expr")
+        expect(row_of(tq, "q_static").unwrap().root_origin).to_equal("extern_return")
