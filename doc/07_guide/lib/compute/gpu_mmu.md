@@ -16,7 +16,7 @@ The GPU MMU is an explicit arena/shard object VM. Keep `ObjectRef` or `EntityRef
 1. Create one descriptor per arena/shard and retain its generation-safe `ObjectRef`.
 2. Submit a `PlacementRequestArenaRef` and fixed `PlacementBudget` through `PlacementBackend.plan`.
 3. Acquire a lease only after residency; release it before eviction or relocation.
-4. Persist immutable bytes in `GpuCasStore`, bind a manifest name, then checkpoint.
+4. Persist immutable bytes in `CasStore` (`write_object_bytes` binds them to their object), then checkpoint.
 5. Treat `stale-handle`, `stale-lease`, `protected`, corruption, budget, and capability errors as terminal for that operation.
 
 ## Capability Truth

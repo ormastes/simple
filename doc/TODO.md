@@ -1,7 +1,7 @@
 # TODO List
 
 **Generated:** 2026-12-06
-**Total:** 788 items | **Open:** 349 | **Blocked:** 294 | **Stale:** 0
+**Total:** 790 items | **Open:** 351 | **Blocked:** 294 | **Stale:** 0
 **Database:** `doc/08_tracking/todo/todo_db.sdn`
 
 ## Statistics
@@ -11,9 +11,9 @@
 | Area | Count | P0 | P1 | P2 | P3 | Blocked |
 |------|-------|----|----|----|----|---------|
 | devhub | 1 | 0 | 1 | 0 | 0 | 1 |
-| test_runner | 8 | 0 | 2 | 6 | 0 | 4 |
+| test_runner | 9 | 0 | 2 | 7 | 0 | 4 |
 | general | 238 | 0 | 0 | 1 | 237 | 9 |
-| gpu | 89 | 0 | 6 | 75 | 8 | 9 |
+| gpu | 90 | 0 | 6 | 76 | 8 | 9 |
 | compiler-resolver | 5 | 0 | 5 | 0 | 0 | 1 |
 | llm-caret-server | 1 | 0 | 0 | 1 | 0 | 0 |
 | llm-caret | 8 | 0 | 1 | 6 | 1 | 8 |
@@ -91,7 +91,7 @@
 |----------|-------|------|---------|-------|
 | P0 (critical) | 3 | 3 | 1 | 0 |
 | P1 (high) | 167 | 74 | 119 | 0 |
-| P2 (medium) | 313 | 164 | 129 | 0 |
+| P2 (medium) | 315 | 166 | 129 | 0 |
 | P3 (low) | 304 | 107 | 45 | 0 |
 
 ## P0 - Critical

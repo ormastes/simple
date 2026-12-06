@@ -1,6 +1,6 @@
 # Strict braced-`use` default is blocked by unprovided imports (2026-11-27)
 
-**Status:** open (2 rows left after batch 5)
+**Status:** open (1 row left after batch 5)
 **Area:** stdlib and specs; seed loader `SIMPLE_STRICT_USE`
 
 ## Symptom
@@ -41,7 +41,6 @@ Batch 4 (work/strict-use-census-4-20261127) fixed 11 of the 18 rows plus `SYM_OS
 
 Rows left (all re-checked, symbol exists nowhere, spec is the only caller):
 ```
-1	GpuCasStore	std.nogc_async_mut.gpu.store.{...}	undefined: only CasStore exists, create/open API differs; spec stale
 1	generate_k26_soc_top_vexriscv	lib.hardware.fpga_k26.k26_soc_top.{...}	whole VexRiscv K26 top generator missing
 ```
 
@@ -54,8 +53,8 @@ For each site, import from the defining module, or add an explicit `export` when
 
 ## Batch 5 triage (2026-11-28): `DescriptorTable` and `PropertyTrees` fixed 2026-12-05
 The only importers of each missing name are specs, and each spec asserts a feature that does not exist, so neither a minimal provider nor an import removal is honest:
-- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class; the old spec's entity-handle, read_byte, metadata-size, no-pending-miss and eviction_count claims went with the class, since the fn API has no such surface (it stays unparseable for a pre-existing unterminated docstring and other stale names, e.g. `GpuCasStore`).
-- `GpuCasStore`: `gpu_mmu_store_recovery_spec` (11 uses) and `gpu_mmu_spec` target an API that differs from `CasStore`; needs the spec rewritten against `CasStore` (owner decision on the intended surface).
+- `DescriptorTable` (fixed 2026-12-05): the 3 unported claims (handle resolve, miss coalescing via duplicate planner requests, forged-handle faults) now live in `descriptor_table_spec` (11/11, strict and non-strict) against the fn API, `object_vm_descriptor_spec` is deleted, and `gpu_mmu_spec` no longer names the class; the old spec's entity-handle, read_byte, metadata-size, no-pending-miss and eviction_count claims went with the class, since the fn API has no such surface (it stays unparseable for a pre-existing unterminated docstring and other stale names).
+- `GpuCasStore` (FIXED 2026-12-06, no longer a row; owner decision: proceed with best judgment): the journaled on-disk store the specs pinned (`GpuCasStore.create/open` returning `Result`, `put_blob`/`bind`, journal + checkpoint + blob files, `gpu_cas:` error prefix) exists nowhere; the reconciled surface is the in-memory `CasStore` (`write_bytes`/`write_object_bytes`/`read_bytes`/`checkpoint(ObjectSetView)`/`cas_store_recover`), already covered by `cas_store_spec` and by the live `CasStore` scenarios in `gpu_mmu_spec`. `gpu_mmu_store_recovery_spec` is deleted with the phantom surface (same call as `object_vm_descriptor_spec`); in `gpu_mmu_spec` the three dead helpers naming `GpuCasStore`/the undefined `CasBlobId` (`setup_gpu_mmu_store_fixture`, `expect_recovery_result`, `expect_cas_blob_id`, none of them called) are removed. `gpu_mmu_spec` otherwise stays as found: unparseable for its pre-existing unterminated docstring and other stale lane names, which are not this row.
 - `NVFS_STREAM_INGEST_PROVIDER_V1` (FIXED 2026-12-06, no longer a row): `NvfsDriver.stream_ingest_{begin,append,finish,abort}_v1` delegate to the bounded DBFS ingest in `db/dbfs_driver/stream_ingest.spl`; `nvfs_streaming_ingest_adapter_spec` (13/13) and `_source_spec` (1/1) pass normally and under `SIMPLE_STRICT_USE=1` (the async `nogc_async_mut/fs_driver/nvfs_driver.spl` facade re-exports the new names). Limits found in review: hex digests must be lower case; on a 512-byte-sector device the single-sector namespace snapshot caps live entries at about 10-15, so the 64-session bound is only reachable on a hosted driver or larger sectors (todo 917: O(n^2) append rebuild; todo 918: missing materializers). Still RED, not part of this row: `nvfs_staged_tree_materializer_v1_contract_spec` (0/4, `@tag:in-development`) pins `src/os/installer/nvfs_staged_tree_materializer_v1.spl` and `dbfs_staged_tree_materializer_v1.spl`, which exist nowhere in the tree, plus `NvfsPublicationStateV1`, `stream_ingest_finish_outcome_v1` and `mkdir_publication_outcome_v1`; that is a separate retained-tree materializer feature.
 - `PropertyTrees` (FIXED 2026-12-05, no longer a row): `std.cc.entity.property_tree` now provides `ScrollNode` and `PropertyTrees`/`property_trees_new`. `PropertyTrees` holds arrays of the existing `TransformNode`, `ClipNode` and `EffectNode` (which gained `has_filter: bool = false`) plus `ScrollNode`, and reuses the `aggregator_compose` helpers. `property_tree_spec` passes 13/13 normally and 12/12 under `SIMPLE_STRICT_USE=1` via `run` (`test` itself trips on an unrelated `count_lines_containing` import). Compositor context: `doc/08_tracking/todo/cc_compositor_backend_incomplete_2026-08-09.md`. Low: `render_opt` also exports an unrelated public `PropertyTrees` class, a name collision to resolve separately.
 - `generate_k26_soc_top_vexriscv`: a whole missing feature with a single spec caller.
