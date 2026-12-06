@@ -1,0 +1,62 @@
+"""Device-backed DBFS: appending at EOF is O(chunk), not O(file).
+
+Todo 917: `_pwrite_bytes_handle_locked` rebuilt and re-committed the whole
+file for every call, so N appends wrote O(N^2) bytes.  The owner's
+`dbfs_device_data_bytes_written` counter shows the cost directly.
+"""
+
+use std.fs_driver.mem_block_device.{MemBlockDevice}
+use std.db.dbfs_driver.dbfs_driver.{DbFsDriver}
+use nogc_sync_mut.db.dbfs_driver.device_commit_owner.{dbfs_device_data_bytes_written}
+use std.fs_driver.types.{OpenFlags, Path}
+use std.spec.{describe, it, expect}
+
+fn _chunk(fill: u8, n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(fill)
+        i = i + 1
+    out
+
+fn spec():
+    describe("device-backed DBFS append", fn():
+        it("copies O(total) bytes for N appends, not O(N^2)", fn():
+            val dev = MemBlockDevice.new(4096u64, 512u32)
+            var d = DbFsDriver.open_on_device(dev, 4, 4092).unwrap()
+            val h = d.open_path(Path(raw: "/A.BIN"), OpenFlags.create_write()).unwrap()
+            val before = dbfs_device_data_bytes_written()
+            var n: i64 = 0
+            while n < 16:
+                expect(d.pwrite_bytes_handle(h, n * 64, _chunk(n as u8, 64)).unwrap()).to_equal(64)
+                n = n + 1
+            val copied = dbfs_device_data_bytes_written() - before
+            # Quadratic rebuild would write 64 * (1 + ... + 16) = 8704 bytes.
+            expect(copied).to_equal(1024)
+            val back = d.pread_bytes_handle(h, 0, 2048).unwrap()
+            expect(back.len() as i64).to_equal(1024)
+            expect(back[0]).to_equal(0u8)
+            expect(back[64]).to_equal(1u8)
+            expect(back[1023]).to_equal(15u8)
+        )
+
+        it("falls back to a full rebuild when another blob follows, keeping bytes", fn():
+            val dev = MemBlockDevice.new(4096u64, 512u32)
+            var d = DbFsDriver.open_on_device(dev, 4, 4092).unwrap()
+            val a = d.open_path(Path(raw: "/A.BIN"), OpenFlags.create_write()).unwrap()
+            val b = d.open_path(Path(raw: "/B.BIN"), OpenFlags.create_write()).unwrap()
+            d.pwrite_bytes_handle(a, 0, _chunk(1u8, 8)).unwrap()
+            d.pwrite_bytes_handle(b, 0, _chunk(2u8, 8)).unwrap()
+            d.pwrite_bytes_handle(a, 8, _chunk(3u8, 8)).unwrap()
+            val back = d.pread_bytes_handle(a, 0, 64).unwrap()
+            expect(back.len() as i64).to_equal(16)
+            expect(back[7]).to_equal(1u8)
+            expect(back[8]).to_equal(3u8)
+            expect(d.pread_bytes_handle(b, 0, 64).unwrap().len() as i64).to_equal(8)
+        )
+    )
+    return ()
+
+fn main():
+    spec()
+    return ()
