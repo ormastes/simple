@@ -299,6 +299,74 @@ fn requested_group_import_names(use_stmt: &UseStmt) -> Option<Vec<String>> {
     }
 }
 
+fn slice_contains_ident(text: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(ident) {
+        let idx = start + offset;
+        let end = idx + ident.len();
+        let before_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
+fn source_reexports_any_name(source: &str, requested_names: &[String]) -> bool {
+    if !source.contains("export") {
+        return false;
+    }
+    let mut in_braced_export_use = false;
+    for line in source.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !in_braced_export_use {
+            let Some(after_export) = trimmed.strip_prefix("export") else {
+                continue;
+            };
+            if !after_export.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let after_export = after_export.trim_start();
+            let Some(after_use) = after_export.strip_prefix("use") else {
+                continue;
+            };
+            if !after_use.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let body = after_use.trim_start();
+            if body.contains(".*")
+                || requested_names.iter().any(|name| slice_contains_ident(body, name))
+            {
+                return true;
+            }
+            if body.contains('{') && !body.contains('}') {
+                in_braced_export_use = true;
+            }
+        } else {
+            if trimmed.contains(".*")
+                || requested_names.iter().any(|name| slice_contains_ident(trimmed, name))
+            {
+                return true;
+            }
+            if trimmed.contains('}') {
+                in_braced_export_use = false;
+            }
+        }
+    }
+    false
+}
+
 /// Check if a sibling file might define any of the requested names.
 /// Returns `Some(source)` if it might (caching the read), `None` if not.
 /// When `requested_names` is empty, returns `Some(source)` for all readable files.
@@ -321,6 +389,12 @@ fn sibling_might_define_requested_names(path: &Path, requested_names: &[String])
         let enum_pat = format!("enum {}", name);
         let trait_pat = format!("trait {}", name);
         let let_pat = format!("let {}", name);
+        let val_pat = format!("val {}", name);
+        let var_pat = format!("var {}", name);
+        let const_pat = format!("const {}", name);
+        let static_pat = format!("static {}", name);
+        let type_pat = format!("type {}", name);
+        let unit_pat = format!("unit {}", name);
         source.contains(&fn_pat)
             || source.contains(&extern_pat)
             || source.contains(&class_pat)
@@ -328,7 +402,13 @@ fn sibling_might_define_requested_names(path: &Path, requested_names: &[String])
             || source.contains(&enum_pat)
             || source.contains(&trait_pat)
             || source.contains(&let_pat)
-    });
+            || source.contains(&val_pat)
+            || source.contains(&var_pat)
+            || source.contains(&const_pat)
+            || source.contains(&static_pat)
+            || source.contains(&type_pat)
+            || source.contains(&unit_pat)
+    }) || source_reexports_any_name(&source, requested_names);
 
     if matches {
         Some(source)
@@ -2518,6 +2598,58 @@ mod tests {
         };
 
         assert!(matches!(exports.get("env_get"), Some(Value::Function { .. })));
+    }
+
+    #[test]
+    fn package_bare_exports_preload_reexporting_sibling() {
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let entry = root.join("entry.spl");
+        let pkg_dir = root.join("pkg");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(&entry, "").unwrap();
+        fs::write(root.join("owner.spl"), "pub fn reexported_fn() -> i64:\n    42\n").unwrap();
+        fs::write(
+            pkg_dir.join("facade.spl"),
+            "export use owner.{\n    reexported_fn\n}\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("__init__.spl"), "export reexported_fn\n").unwrap();
+
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+        let value = load_and_merge_module(
+            &use_stmt_with_path(&["pkg"], ImportTarget::Group(vec![ImportTarget::Single("reexported_fn".to_string())])),
+            Some(&entry),
+            &mut functions,
+            &mut classes,
+            &mut enums,
+        )
+        .unwrap();
+
+        let exports = match value {
+            Value::Dict(exports) => exports,
+            other => panic!("expected module exports dict, got {:?}", other),
+        };
+        assert!(matches!(exports.get("reexported_fn"), Some(Value::Function { .. })));
+        clear_module_cache();
+    }
+
+    #[test]
+    fn source_reexports_any_name_matches_named_and_glob_and_ignores_comments() {
+        let wanted = vec!["env_get".to_string()];
+        assert!(super::source_reexports_any_name(
+            "export use std.nogc_async_mut.io.env_ops.{\n    cwd, env_get, home\n}\n",
+            &wanted
+        ));
+        assert!(super::source_reexports_any_name("export use owner.env_get\n", &wanted));
+        assert!(super::source_reexports_any_name("export use owner.*\n", &wanted));
+        assert!(!super::source_reexports_any_name(
+            "# export use owner.{env_get}\nexport use owner.{env_get_opt}\n",
+            &wanted
+        ));
     }
 
     #[test]
