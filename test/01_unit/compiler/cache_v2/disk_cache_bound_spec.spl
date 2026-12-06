@@ -140,3 +140,45 @@ describe "disk cache bounds":
         if saved_epoch != "":
             val _restored = env_set("SPL_CACHE_BUILD_EPOCH_SECS", saved_epoch)
         dir_remove_all(dir)
+
+    it "reaps orphaned .by-source index and stale lock files while keeping live source indexes":
+        val dir = bound_dir("reap_by_source_orphans")
+        val limits = bound_limits(2, 1000000, 1000000)
+        file_write(dir + "/dead1.hir", "0123456789")
+        disk_cache_source_record_v1(dir, "src-dead", "dead1.hir", limits)
+        file_write(dir + "/live1.hir", "0123456789")
+        disk_cache_source_record_v1(dir, "src-live", "live1.hir", limits)
+        expect(file_exists(dir + "/.by-source/src-dead.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        # Sweep down to 10 bytes evicts dead1.hir (same mtime, lexicographically before live1.hir)
+        expect(disk_cache_sweep_v1(dir, 10)).to_equal(1)
+        expect(file_exists(dir + "/dead1.hir")).to_equal(false)
+        expect(file_exists(dir + "/live1.hir")).to_equal(true)
+        val now_s = time_now_seconds()
+        # Fresh lock file stays protected when now == now_s, while dead .idx is reaped
+        val reaped_now = disk_cache_reap_orphans_at_v1(dir, now_s)
+        expect(reaped_now).to_equal(1)
+        expect(file_exists(dir + "/.by-source/src-dead.idx")).to_equal(false)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-dead.idx.lock")).to_equal(true)
+        # Once stale threshold elapses, orphaned .idx.lock is reaped while live tag stays intact
+        val reaped_stale = disk_cache_reap_orphans_at_v1(dir, now_s + 7200)
+        expect(reaped_stale).to_equal(1)
+        expect(file_exists(dir + "/.by-source/src-dead.idx.lock")).to_equal(false)
+        expect(file_exists(dir + "/.by-source/src-live.idx")).to_equal(true)
+        expect(file_exists(dir + "/.by-source/src-live.idx.lock")).to_equal(true)
+        dir_remove_all(dir)
+
+    it "returns exact post-sweep total from disk_cache_admit_v1 without extra walk":
+        val dir = bound_dir("admit_post_sweep_total")
+        val limits = bound_limits(4, 1000000, 30)
+        file_write(dir + "/e1.hir", "0123456789")
+        file_write(dir + "/e2.hir", "0123456789")
+        file_write(dir + "/e3.hir", "0123456789")
+        # 30 + 10 > 30 triggers sweep to cap*3/4 = 22 (evicts 1 -> 20 remaining), then admits +10 -> 30
+        val adm = disk_cache_admit_v1(dir, 10, 30, limits)
+        expect(adm.admitted).to_equal(true)
+        expect(adm.evicted).to_equal(1)
+        expect(adm.total).to_equal(30)
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(20)
+        dir_remove_all(dir)

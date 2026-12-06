@@ -226,14 +226,15 @@ impl JitInstantiator:
 
     me destroy():
         """Release JIT mappings, mapped SMFs, compiler state, and indexes."""
-        val cached_symbols = self.jit_cache.keys()
-        for symbol in cached_symbols:
-            self.drop_cached_symbol(symbol)
         self.exec_mapper.clear()
         self.smf_cache.clear()
         if self.compiler_ctx_handle != 0:
             compiler_destroy_context(self.compiler_ctx_handle)
             self.compiler_ctx_handle = 0
+        self.jit_cache = {}
+        self.jit_semantic_keys = {}
+        self.symbol_table = {}
+        self.cached_count = 0
         self.loaded_metadata = {}
         self.possible_lookup = {}
         self.possible_misses = {}
@@ -260,10 +261,37 @@ impl JitInstantiator:
     me invalidate_by_semantic_key(changed_key: text) -> [text]:
         """Drop JIT symbols compiled against a changed semantic/public-ABI key."""
         var removed: [text] = []
+        var removed_set: Dict<text, bool> = {}
         for symbol in self.jit_semantic_keys.keys():
             if text_list_contains(self.jit_semantic_keys[symbol], changed_key):
-                self.drop_cached_symbol(symbol)
                 removed = removed.push(symbol)
+                removed_set[symbol] = true
+        if removed.len() == 0:
+            return removed
+
+        # Single-pass O(N) rebuild across jit_cache/semantic_keys/symbol_table.
+        var kept_cache: Dict<text, ([u8], i64)> = {}
+        for _k in self.jit_cache.keys():
+            if removed_set.has(_k):
+                self.cached_count = self.cached_count - 1
+            else:
+                kept_cache[_k] = self.jit_cache[_k]
+        self.jit_cache = kept_cache
+
+        var kept_sem: Dict<text, [text]> = {}
+        for _k in self.jit_semantic_keys.keys():
+            if not removed_set.has(_k):
+                kept_sem[_k] = self.jit_semantic_keys[_k]
+        self.jit_semantic_keys = kept_sem
+
+        var kept_syms: Dict<text, i64> = {}
+        for _k in self.symbol_table.keys():
+            if not removed_set.has(_k):
+                kept_syms[_k] = self.symbol_table[_k]
+        self.symbol_table = kept_syms
+
+        for sym in removed:
+            _ = self.exec_mapper.unmap_symbol(sym)
         removed
 
     me drop_cached_symbol(symbol: text):

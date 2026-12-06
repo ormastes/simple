@@ -71,6 +71,42 @@ fn _dcb_cleanup_used_markers(dir: text) -> i64:
                     removed = removed + 1
     removed
 
+fn _dcb_cleanup_by_source_indexes(dir: text, live_entries: Dict<text, bool>, now_secs: i64) -> i64:
+    val by_source_dir = dir + "/.by-source"
+    if not dir_exists(by_source_dir):
+        return 0
+    var removed: i64 = 0
+    var lock_candidates: [text] = []
+    for entry in dir_list_or_empty(by_source_dir):
+        val name = _dcb_basename(entry)
+        if name == "" or name == "." or name == "..":
+            continue
+        val path = by_source_dir + "/" + name
+        if name.ends_with(".idx") and name.byte_len() > 4:
+            var any_live = false
+            if live_entries.len() > 0:
+                val content = file_read_nullable(path) ?? ""
+                if content != "":
+                    for line in content.split("\n"):
+                        val cached_name = line.trim()
+                        if cached_name != "" and live_entries.has(cached_name):
+                            any_live = true
+                            break
+            if not any_live:
+                if file_delete(path):
+                    removed = removed + 1
+        elif name.ends_with(".idx.lock") and name.byte_len() > 9:
+            lock_candidates.push(path)
+    if lock_candidates.len() > 0:
+        for lock_path in lock_candidates:
+            val idx_path = lock_path.substring(0, lock_path.byte_len() - 5)
+            if not file_exists(idx_path):
+                val lock_mtime = file_modified_time(lock_path)
+                if lock_mtime > 0 and now_secs - lock_mtime >= DISK_BOUND_STALE_TMP_AGE_SECS:
+                    if file_delete(lock_path):
+                        removed = removed + 1
+    removed
+
 fn _dcb_maybe_reap_orphan_file(dir: text, path: text, name: text, now_secs: i64) -> bool:
     if dir_exists(path):
         return false
@@ -119,6 +155,7 @@ fn disk_cache_reap_orphans_at_v1(dir: text, now_secs: i64) -> i64:
     if not dir_exists(dir):
         return 0
     var reaped: i64 = 0
+    var live_entries: Dict<text, bool> = {}
     for entry in dir_list_or_empty(dir):
         val name = _dcb_basename(entry)
         if name == "" or name == "." or name == "..":
@@ -127,14 +164,67 @@ fn disk_cache_reap_orphans_at_v1(dir: text, now_secs: i64) -> i64:
         if not _dcb_is_flat_entry_name(name):
             if _dcb_maybe_reap_orphan_file(dir, path, name, now_secs):
                 reaped = reaped + 1
-    reaped + _dcb_cleanup_used_markers(dir)
+        elif not dir_exists(path):
+            live_entries[name] = true
+    reaped + _dcb_cleanup_used_markers(dir) + _dcb_cleanup_by_source_indexes(dir, live_entries, now_secs)
 
-fn disk_cache_sweep_v1(dir: text, target_bytes: i64) -> i64:
+class _DcbSweepHeap:
+    heap: [i64]
+    keys: [i64]
+    paths: [text]
+
+    fn _precedes(a: i64, b: i64) -> bool:
+        if self.keys[a] != self.keys[b]:
+            return self.keys[a] < self.keys[b]
+        self.paths[a] < self.paths[b]
+
+    me sift_down(start: i64):
+        var idx = start
+        val n = self.heap.len()
+        while true:
+            val left = idx * 2 + 1
+            if left >= n:
+                return
+            val right = left + 1
+            var best = left
+            if right < n and self._precedes(self.heap[right], self.heap[left]):
+                best = right
+            if not self._precedes(self.heap[best], self.heap[idx]):
+                return
+            val tmp = self.heap[idx]
+            self.heap[idx] = self.heap[best]
+            self.heap[best] = tmp
+            idx = best
+
+    me build():
+        if self.heap.len() < 2:
+            return
+        var start = (self.heap.len() - 2) / 2
+        while true:
+            self.sift_down(start)
+            if start == 0:
+                return
+            start = start - 1
+
+    me pop_min() -> i64:
+        val cand = self.heap[0]
+        val last_idx = self.heap.len() - 1
+        if last_idx > 0:
+            self.heap[0] = self.heap[last_idx]
+        val _popped = self.heap.pop()
+        if self.heap.len() > 0:
+            self.sift_down(0)
+        cand
+
+fn _dcb_sweep_with_total(dir: text, target_bytes: i64) -> (i64, i64):
     if not dir_exists(dir):
-        return 0
+        return (0, 0)
     val now_secs = time_now_seconds()
     val protect_since_secs = disk_bound_build_epoch_secs()
-    var rows: [text] = []
+    var keys: [i64] = []
+    var sizes: [i64] = []
+    var paths: [text] = []
+    var heap_idx: [i64] = []
     var total: i64 = 0
     for entry in dir_list_or_empty(dir):
         val name = _dcb_basename(entry)
@@ -148,28 +238,34 @@ fn disk_cache_sweep_v1(dir: text, target_bytes: i64) -> i64:
                 val used = if file_exists(used_path): file_modified_time(used_path) else: 0
                 val written = file_modified_time(path)
                 val last = if used > written: used else: written
-                val stamp = if written <= 0: "9999999999999" else: "{last * 2 + (if used > 0: 1 else: 0)}"
+                val key: i64 = if written <= 0: 9223372036854775807 else: last * 2 + (if used > 0: 1 else: 0)
                 if protect_since_secs <= 0 or last < protect_since_secs:
-                    rows.push(_dcb_pad13(stamp) + "|{size}|" + path)
+                    heap_idx.push(keys.len())
+                    keys.push(key)
+                    sizes.push(size)
+                    paths.push(path)
                 total = total + size
         else:
             val _reaped = _dcb_maybe_reap_orphan_file(dir, path, name, now_secs)
-    val ordered = rows.sort()
+    if total <= target_bytes or paths.len() == 0:
+        return (0, total)
+    var sorter = _DcbSweepHeap(heap: heap_idx, keys: keys, paths: paths)
+    sorter.build()
     var removed = 0
-    for row in ordered:
-        if total <= target_bytes:
-            break
-        val parts = row.split("|")
-        if parts.len() < 3:
-            continue
-        val size = parts[1].to_i64() ?? 0
-        val victim = parts[2:].join("|")
+    while sorter.heap.len() > 0 and total > target_bytes:
+        val cand = sorter.pop_min()
+        val victim = paths[cand]
+        val size = sizes[cand]
         if file_delete(victim):
             disk_bound_forget(dir, victim)
             total = total - size
             removed = removed + 1
-    val _markers = _dcb_cleanup_used_markers(dir)
-    removed
+    if removed > 0:
+        val _markers = _dcb_cleanup_used_markers(dir)
+    (removed, total)
+
+fn disk_cache_sweep_v1(dir: text, target_bytes: i64) -> i64:
+    _dcb_sweep_with_total(dir, target_bytes).0
 
 # Records `entry` (a basename in dir) under source `tag` and evicts that
 # source's oldest entries beyond the per-source count/byte limits.
@@ -252,15 +348,10 @@ fn disk_cache_admit_v1(dir: text, write_bytes: i64, known_total: i64,
     var total = if known_total >= 0: known_total else: _dcb_measure_flat(dir, true)
     var evicted = 0
     if total + write_bytes > cap:
-        evicted = disk_cache_sweep_v1(dir, cap * 3 / 4)
+        val (sweep_evicted, sweep_total) = _dcb_sweep_with_total(dir, cap * 3 / 4)
+        evicted = sweep_evicted
+        total = sweep_total
     val hard = cap + cap / 20
-    if total + write_bytes > cap:
-        # Re-measure only when it can change the answer: the sweep removed
-        # something, or a running total (possibly stale: other processes share
-        # the dir) is about to refuse. A sweep that found nothing between the
-        # cap and the hard limit used to cost a second full walk per store.
-        if evicted > 0 or (known_total >= 0 and total + write_bytes > hard):
-            total = disk_cache_dir_bytes_v1(dir)
     if total + write_bytes > hard:
         if not _dcb_refusal_noted:
             _dcb_refusal_noted = true

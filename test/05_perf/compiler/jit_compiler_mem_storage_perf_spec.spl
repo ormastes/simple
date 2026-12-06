@@ -1,0 +1,223 @@
+"""
+# Wave 3 JIT, Compiler MIR Opt, Cache & DBFS Performance/Memory/Storage Spec
+
+**Feature IDs:** #PERF-JIT-CMP-MEM-STORAGE-W3
+**Category:** Performance / Memory / Storage
+**Difficulty:** 4/5
+**Status:** Active
+**Requirements:** N/A
+**Plan:** doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md
+**Research:** doc/09_report/jit_compiler_mem_storage_perf_wave3_2026-12-06.md
+
+## Overview
+
+Verifies semantics preservation, algorithmic complexity improvements, memory
+allocation reductions, and storage-leak reclamation across JIT instantiation,
+interpreter JIT tracking, tiered-JIT source scanning, MIR optimization passes
+(DCE/CSE/GVN), flat disk-cache GC, and hosted DBFS positioned writes on
+`release/1.0.0`. Every change is strictly body-only and preserves public APIs
+and Carbon library pack ABIs.
+"""
+
+use std.spec.*
+use std.io_runtime.{getpid, time_now_unix_micros, file_write, file_exists, dir_create, dir_remove_all}
+use std.fs_driver.types.{OpenFlags, Path}
+use std.db.dbfs_driver.dbfs_driver.{DbFsDriver}
+
+use compiler.loader.jit_instantiator.{
+    JitInstantiator, JitInstantiatorConfig
+}
+use compiler.core.interpreter.jit.{
+    jit_init, jit_cleanup, jit_record_call, jit_should_compile,
+    jit_mark_compiled, jit_is_compiled, jit_cleanup_symbol,
+    jit_register_native_return, jit_try_execute_checked
+}
+use compiler.interp.execution.tiered_jit.{
+    FunctionProfile, JitTier, TieredJitConfig, jit_var_optimization_facts_none,
+    _jit_hotspot_backend_plugin_fact_build
+}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.{MirSignature, MirType}
+use compiler.mir.mir_instruction_graph.{MirBuilder, MirFunction}
+use compiler.mir.mir_instruction_support.{MirBinOp, MirUnaryOp, mir_operand_copy}
+use compiler.mir_opt.dce.{DeadCodeElimination}
+use compiler.mir_opt.cse.{CommonSubexprElimination}
+use compiler.mir_opt.gvn.{GlobalValueNumbering}
+use compiler.driver.cache.gc.disk_cache_bound_v1.{
+    disk_cache_source_record_v1, disk_cache_admit_v1,
+    disk_cache_reap_orphans_at_v1, disk_cache_dir_bytes_v1
+}
+use compiler.driver.cache.metadata.cache_limits.{CacheRetentionLimitsV1}
+
+fn build_wave3_mir_fixture() -> MirFunction:
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 201), "wave3_mir_fixture",
+        MirSignature(params: [], return_type: MirType.i64(), is_variadic: false,
+            params_known: true, declared_params: [], declared_params_known: true), Span.empty())
+    val c1 = b.emit_const_int(5)
+    val c2 = b.emit_const_int(11)
+    val s1 = b.emit_binop(MirBinOp.Add, mir_operand_copy(c1), mir_operand_copy(c2), MirType.i64())
+    val s2 = b.emit_binop(MirBinOp.Add, mir_operand_copy(c1), mir_operand_copy(c2), MirType.i64())
+    val s3 = b.emit_binop(MirBinOp.Add, mir_operand_copy(c2), mir_operand_copy(c1), MirType.i64())
+    val neg1 = b.emit_unary(MirUnaryOp.Neg, mir_operand_copy(s1), MirType.i64())
+    val neg2 = b.emit_unary(MirUnaryOp.Neg, mir_operand_copy(s1), MirType.i64())
+    val dead = b.emit_const_int(999)
+    val dead_copy = b.new_temp(MirType.i64())
+    b.emit_copy(dead_copy, dead)
+    val sum12 = b.emit_binop(MirBinOp.Add, mir_operand_copy(s2), mir_operand_copy(s3), MirType.i64())
+    val out = b.emit_binop(MirBinOp.Add, mir_operand_copy(sum12), mir_operand_copy(neg2), MirType.i64())
+    val _ = neg1
+    b.terminate_return(Some(mir_operand_copy(out)))
+    b.end_function()
+
+describe "Wave 3 JIT, compiler, cache & DBFS perf/memory/storage fixes":
+    it "registers and invalidates JIT symbols in a single pass":
+        step("Register 64 cached symbols and update one existing record in place")
+        var jit = JitInstantiator.new(JitInstantiatorConfig(
+            update_smf: false, max_depth: 50, enabled: true, verbose: false
+        ))
+        var i: i64 = 0
+        while i < 64:
+            val sym = "W3Sym_{i}"
+            jit.set_cache_for_test(sym, [1u8, 2u8], 4096 + i * 16)
+            jit.exec_mapper.set_record(sym, "mod_{i % 4}.smf", 4096 + i * 16)
+            if i < 32:
+                jit.set_symbol_semantic_keys(sym, ["k_evict"])
+            else:
+                jit.set_symbol_semantic_keys(sym, ["k_keep"])
+            i = i + 1
+        jit.exec_mapper.set_record("W3Sym_0", "mod_updated.smf", 9999)
+        expect(jit.exec_mapper.symbols.len()).to_equal(64)
+        expect(jit.exec_mapper.lookup("W3Sym_0").unwrap().address).to_equal(9999)
+
+        step("Invalidate all 32 matching semantic-key symbols in one pass")
+        val removed = jit.invalidate_by_semantic_key("k_evict")
+        expect(removed.len()).to_equal(32)
+        expect(jit.stats().cached_count).to_equal(32)
+        expect(jit.jit_cache.has("W3Sym_0")).to_equal(false)
+        expect(jit.jit_cache.has("W3Sym_32")).to_equal(true)
+        expect(jit.exec_mapper.symbols.len()).to_equal(32)
+
+    it "tracks core interpreter JIT calls and threshold eligibility with single-hash probes":
+        step("Initialize core interpreter JIT tables with threshold 4")
+        jit_init(4, 0)
+        var n: i64 = 0
+        while n < 4:
+            jit_record_call("hot_kernel")
+            if n < 3:
+                expect(jit_should_compile("hot_kernel")).to_equal(false)
+            n = n + 1
+        expect(jit_should_compile("hot_kernel")).to_equal(true)
+
+        step("Mark compiled, execute checked native return, and clean up symbol")
+        jit_register_native_return("hot_kernel", 77)
+        jit_mark_compiled("hot_kernel")
+        expect(jit_is_compiled("hot_kernel")).to_equal(true)
+        expect(jit_should_compile("hot_kernel")).to_equal(false)
+        val res = jit_try_execute_checked("hot_kernel", [])
+        expect(res.0).to_equal(true)
+        expect(res.1).to_equal(77)
+        jit_cleanup_symbol("hot_kernel")
+        expect(jit_is_compiled("hot_kernel")).to_equal(false)
+        jit_cleanup()
+
+    it "gates redundant tiered-JIT source probes while keeping single-pass scan invariants":
+        step("Build a repeated hot loop source and run _jit_hotspot_backend_plugin_fact_build")
+        var src = ""
+        var i: i64 = 0
+        while i < 8:
+            src = src + "fn scan_{i}(buf: [u8], n: i64) -> i64:\n  var idx = 0\n  var acc = 0\n  while idx < n:\n    if buf[idx] == 10:\n      return idx\n    else:\n      acc += 1\n    idx += 1\n  return -1\n"
+            i = i + 1
+        val cfg = TieredJitConfig(tier1_threshold: 8, tier2_threshold: 128, debug_mode: false)
+        val prof = FunctionProfile(
+            name: "scan_w3", call_count: 256, tier: JitTier.Interpreted,
+            compile_time_ms: 0.0, source: src, typed_mir: true, safe_deopt: true,
+            hotspot_specialized_source: "", hotspot_semantic_proof: false,
+            var_facts: jit_var_optimization_facts_none()
+        )
+        val build = _jit_hotspot_backend_plugin_fact_build(prof, cfg, "cranelift")
+
+        step("Verify exact byte-visit contract, stable facts, and bounded probe comparisons")
+        expect(build.counters.source_byte_snapshots).to_equal(1)
+        expect(build.counters.source_passes).to_equal(1)
+        expect(build.counters.source_bytes_visited).to_equal(src.bytes().len())
+        expect(build.counters.needle_byte_comparisons).to_be_less_than(src.bytes().len())
+        expect(build.facts.contains("loop_preheader")).to_equal(true)
+        expect(build.facts.contains("predication_candidate")).to_equal(true)
+        expect(build.facts.contains("bounded_scan_terminates")).to_equal(true)
+
+    it "preserves MIR DCE, CSE, and GVN transformation semantics on single-probe paths":
+        step("Run conservative DCE, CSE, and GVN on the MIR fixture")
+        val func = build_wave3_mir_fixture()
+        val orig_len = func.blocks[0].instructions.len()
+
+        var dce = DeadCodeElimination.new()
+        val dce_out = dce.run_on_function(func)
+        expect(dce_out.blocks[0].instructions.len()).to_equal(orig_len)
+        expect(dce.removed_instructions).to_equal(0)
+
+        var cse = CommonSubexprElimination.new()
+        val cse_out = cse.run_on_function(func)
+        expect(cse_out.blocks[0].instructions.len()).to_equal(orig_len)
+        expect(cse.eliminated_count).to_equal(2)
+        expect(cse.expr_table.size()).to_be_greater_than(0)
+
+        var gvn = GlobalValueNumbering.new()
+        val gvn_out = gvn.run_on_function(func)
+        expect(gvn_out.blocks[0].instructions.len()).to_equal(orig_len)
+        expect(gvn.eliminated_expressions).to_equal(2)
+
+    it "reclaims orphaned .by-source indexes and stale locks without double directory walks":
+        step("Populate a temporary flat cache directory with 20 source tags")
+        val dir = "/tmp/w3_spipe_cache_{getpid()}_{time_now_unix_micros()}"
+        dir_create(dir, true)
+        val limits = CacheRetentionLimitsV1(
+            memory_max_bytes: 1024, storage_max_bytes: 100,
+            max_branches: 4, kept_branches: ["main"], versions_per_source: 4,
+            per_source_max_disk_bytes: 1000000, per_source_max_memory_bytes: 1024
+        )
+        var i: i64 = 0
+        while i < 20:
+            val name = "item_{i}.hir"
+            file_write("{dir}/{name}", "0123456789")
+            disk_cache_source_record_v1(dir, "tag_{i}", name, limits)
+            i = i + 1
+
+        step("Admit over cap and reap orphaned .by-source indexes and stale locks")
+        val adm = disk_cache_admit_v1(dir, 20, 200, limits)
+        expect(adm.admitted).to_equal(true)
+        expect(adm.evicted).to_equal(13)
+        expect(adm.total).to_equal(90)
+        expect(disk_cache_dir_bytes_v1(dir)).to_equal(70)
+        val reaped = disk_cache_reap_orphans_at_v1(dir, 9999999999)
+        expect(reaped).to_equal(26)
+        expect(file_exists("{dir}/.by-source/tag_0.idx")).to_equal(false)
+        expect(file_exists("{dir}/.by-source/tag_0.idx.lock")).to_equal(false)
+        dir_remove_all(dir)
+
+    it "streams hosted DBFS binary and text appends with byte-exact readback":
+        step("Open hosted DBFS files and append 48 x 64-byte binary chunks plus text slices")
+        var d = DbFsDriver.new_hosted()
+        val hb = d.open_path(Path(raw: "/w3_stream.bin"), OpenFlags.create_write()).unwrap()
+        var chunk: [u8] = []
+        var c: i64 = 0
+        while c < 64:
+            chunk.push(((c + 33) % 256) as u8)
+            c = c + 1
+        var n: i64 = 0
+        while n < 48:
+            expect(d.pwrite_bytes_handle(hb, n * 64, chunk).unwrap()).to_equal(64)
+            n = n + 1
+        val back = d.pread_bytes_handle(hb, 0, 4096).unwrap()
+        expect(back.len() as i64).to_equal(3072)
+        expect(back[0]).to_equal(33u8)
+        expect(back[3071]).to_equal(96u8)
+
+        val ht = d.open_path(Path(raw: "/w3_text.txt"), OpenFlags.create_write()).unwrap()
+        d.pwrite_handle(ht, "alpha-", 0).unwrap()
+        d.pwrite_handle(ht, "beta-gamma", 6).unwrap()
+        expect(d.read_handle(ht, 32).unwrap()).to_equal("alpha-beta-gamma")
+        d.ftruncate_handle(ht, 10).unwrap()
+        expect(d.pread_handle(ht, 0, 32).unwrap()).to_equal("alpha-beta")

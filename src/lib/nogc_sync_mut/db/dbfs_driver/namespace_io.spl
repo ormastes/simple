@@ -252,13 +252,10 @@ impl DbFsDriver:
                 Err(error):
                     return Err(error)
         val content = _dbfs_inodes[inode_idx].content
-        var result: text = ""
-        var i: i64 = 0
         val cap: i64 = if length < content.len(): length else: content.len()
-        while i < cap:
-            result = result + content[i:i + 1]
-            i = i + 1
-        Ok(result)
+        if cap <= 0:
+            return Ok("")
+        Ok(content[0:cap])
 
     fn _read_bytes_handle_locked(handle: FileHandle, length: i64) -> Result<[u8], FsError>:
         """Read bytes from open handle without routing binary data through text."""
@@ -465,23 +462,22 @@ impl DbFsDriver:
             Ok(bytes): bytes
             Err(error): return Err(error)
         val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
-        var new_content: text = ""
-        var i: i64 = 0
-        while i < offset:
-            if i < old_content.len():
-                new_content = new_content + old_content[i:i + 1]
-            else:
-                new_content = new_content + "\0"
-            i = i + 1
-        var j: i64 = 0
-        while j < patch.len():
-            new_content = new_content + patch[j:j + 1]
-            j = j + 1
-        var k: i64 = offset + patch.len()
-        while k < old_content.len():
-            new_content = new_content + old_content[k:k + 1]
-            k = k + 1
+        val old_len = old_content.len()
+        var prefix = ""
+        if offset <= old_len:
+            prefix = old_content[0:offset]
+        else:
+            var pad_parts: [text] = [old_content]
+            var p: i64 = old_len
+            while p < offset:
+                pad_parts.push("\0")
+                p = p + 1
+            prefix = pad_parts.join("")
+        val tail_start = offset + patch.len()
+        val suffix = if tail_start < old_len: old_content[tail_start:old_len] else: ""
+        val new_content = prefix + patch + suffix
         val new_size: i64 = if new_content.len() > old.size: new_content.len() else: old.size
+        val new_bytes = dbfs_text_to_bytes(new_content)
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
@@ -489,17 +485,18 @@ impl DbFsDriver:
             kind:     old.kind,
             name:     old.name,
             content:  new_content,
-            content_bytes: dbfs_text_to_bytes(new_content),
+            content_bytes: new_bytes,
             parent:   old.parent,
             size:     new_size,
             unlinked: old.unlinked,
         )
         _dbfs_inodes.remove(inode_idx)
         _dbfs_inodes.push(new_inode)
-        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_text_to_bytes(new_content))
-        if committed.is_err():
-            _restore_inode_locked(old)
-            return Err(committed.unwrap_err())
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
         Ok(())
 
     fn _pwrite_bytes_handle_locked(
@@ -529,6 +526,36 @@ impl DbFsDriver:
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        if self.arena_base < 0 and offset == old.size and old.content_bytes.len() as i64 == old.size:
+            # Hosted append at EOF: extend the byte array and text mirror in
+            # O(patch.len()) instead of rebuilding the entire file per write.
+            val image_size: i64 = old.size + length
+            if DBFS_HOSTED_POSITIONED_MAX_BYTES >= 0 and image_size > DBFS_HOSTED_POSITIONED_MAX_BYTES:
+                return Err(FsError.TooLarge)
+            var merged = old.content_bytes
+            var j: i64 = 0
+            while j < length:
+                merged.push(patch[j as i32])
+                j = j + 1
+            val new_text = if old.content.len() < old.size:
+                old.content
+            else:
+                old.content + dbfs_bytes_to_text(patch, length)
+            val grown = DbFsInode(
+                inst_id:  old.inst_id,
+                id:       old.id,
+                content_generation: old.content_generation + 1u64,
+                kind:     old.kind,
+                name:     old.name,
+                content:  new_text,
+                content_bytes: merged,
+                parent:   old.parent,
+                size:     image_size,
+                unlinked: old.unlinked,
+            )
+            _dbfs_inodes.remove(inode_idx)
+            _dbfs_inodes.push(grown)
+            return Ok(length)
         if self.arena_base >= 0 and offset == old.size:
             # Append at EOF: extend the tail blob in place instead of rewriting
             # the whole image.  The device owns the bytes (reads never use the
@@ -605,17 +632,18 @@ impl DbFsDriver:
             kind:     old.kind,
             name:     old.name,
             content:  dbfs_bytes_to_text(new_bytes, new_len),
-            content_bytes: dbfs_slice_bytes(new_bytes, new_len),
+            content_bytes: new_bytes,
             parent:   old.parent,
             size:     new_size,
             unlinked: old.unlinked,
         )
         _dbfs_inodes.remove(inode_idx)
         _dbfs_inodes.push(new_inode)
-        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_slice_bytes(new_bytes, new_len))
-        if committed.is_err():
-            _restore_inode_locked(old)
-            return Err(committed.unwrap_err())
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
         Ok(length)
 
     # --- close ---
@@ -737,13 +765,16 @@ impl DbFsDriver:
             Err(error): return Err(error)
         val old_content = if self.arena_base < 0: old.content else: dbfs_bytes_to_text(existing, existing.len() as i64)
         var new_content: text = ""
-        var i: i64 = 0
-        while i < new_size:
-            if i < old_content.len():
-                new_content = new_content + old_content[i:i + 1]
-            else:
-                new_content = new_content + "\0"
-            i = i + 1
+        if new_size <= old_content.len():
+            new_content = old_content[0:new_size]
+        else:
+            var pad_parts: [text] = [old_content]
+            var i: i64 = old_content.len()
+            while i < new_size:
+                pad_parts.push("\0")
+                i = i + 1
+            new_content = pad_parts.join("")
+        val new_bytes = dbfs_text_to_bytes(new_content)
         val new_inode = DbFsInode(
             inst_id:  old.inst_id,
             id:       old.id,
@@ -751,17 +782,18 @@ impl DbFsDriver:
             kind:     old.kind,
             name:     old.name,
             content:  new_content,
-            content_bytes: dbfs_text_to_bytes(new_content),
+            content_bytes: new_bytes,
             parent:   old.parent,
             size:     new_size,
             unlinked: old.unlinked,
         )
         _dbfs_inodes.remove(inode_idx)
         _dbfs_inodes.push(new_inode)
-        val committed = self._commit_inode_bytes_to_device_locked(old.id, dbfs_text_to_bytes(new_content))
-        if committed.is_err():
-            _restore_inode_locked(old)
-            return Err(committed.unwrap_err())
+        if self.arena_base >= 0:
+            val committed = self._commit_inode_bytes_to_device_locked(old.id, new_bytes)
+            if committed.is_err():
+                _restore_inode_locked(old)
+                return Err(committed.unwrap_err())
         Ok(())
 
     # --- mkdir ---
