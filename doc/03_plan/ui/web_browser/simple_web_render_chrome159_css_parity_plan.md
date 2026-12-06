@@ -24,7 +24,7 @@
 | Skia unit specs (`test/01_unit/lib/skia/*_spec.spl`) | 87/87 spec files PASS, 0 FAIL |
 | Upstream Skia Ganesh oracle (`tools/upstream-skia-ganesh-vulkan`) | 3/4 default scenes pass hash compare (`web-box`, `corpus-case01`, `corpus-case06`); `corpus-case02` pinned as Skia edge-policy FAIL on GB10 (`exact_mismatch=0`, 4 corner px over 16-channel bound from Ganesh `QuadPerEdgeAA` miter coverage) |
 
-## Landed (2026-12-06 Waves 1–12 + Recent Prerequisite PRs)
+## Landed (2026-12-06 Waves 1–13 + Recent Prerequisite PRs)
 
 | PR | Lane / Summary |
 |---|---|
@@ -89,6 +89,10 @@
 | `#14947` | Persist `SIMPLE_COMPILER_PHASE_PROFILE_FILE` durable receipts (`native-build:worker-launch`, `worker-enter`, `driver-enter`, `phase2:surface:release`) via facades across `native_build_main.spl`/`native_build_worker.spl`/`compile_targets.spl`/`driver_log_helpers.spl` and graduate both compiler-profile specs (`2/2` + `2/2` PASS; **0** `@tag:in-development` specs left anywhere in `test/01_unit/check/`) |
 | `#14950` | Implement `NavigatorGpuBridge` / `NavigatorGpuAdapter` / `navigator_gpu_*` WebGPU APIs in `navigator_api.spl` and graduate `navigator_api_spec` (`7/7` PASS; `13/13` `canvas_chrome/*` `76/76`, `27/28` `webgpu*` specs `436/436` PASS) |
 | `#14958` | Add `AF_STYLE_ARAB = 7` + `sfnt_hinted_gray_4x4_raster` (`>48px` slight-hinted grayscale in `sfnt_glyf.spl` + `font_renderer.spl`); graduate `glyph_vertical_raster_phase_chrome159_spec` (`5/5` PASS); improve `devanagari_render_k4_chrome159_spec` (`6/10 -> 8/10`); `15/15` SFNT specs (`61/61`) + `10/10` `devanagari_render` + 1x/4x Chrome catalog `8/8 PASS, worst=0.00` |
+| `#14961` | Sync Chrome 159 / 2D / Vulkan / Skia parity plan (Wave 12) |
+| `#14964` | Complete `render_scene` / `frame_checksum` / `mismatch_count` and graduate `engine2d_x86_simd_execution_spec` (`1/1` PASS; `fill_hits`/`copy_hits`/`alpha_hits > 0`, `mismatch_count == 0`; SIMD span contract specs `4/4` PASS) |
+| `#14965` | Implement & export `shared_wm_nested_content_frames` and recursive nested content-frame DrawIR projection/clipping/cycle-protection in `window_scene_draw_ir.spl`; graduate `wm_nested_content_frame_spec` (`11/11` PASS; `19/19` sibling `window_scene*`/`wm_retained_damage*` specs `114/114` PASS) |
+| `#14966` | Add `_upload_host_rect` partial host-mirror upload telemetry (`damage_upload_calls`/`rects`/`bytes`/`full_fallbacks`) in `backend_vulkan.spl` and align/graduate `vulkan_damage_present_spec` (`4/4` PASS on live Vulkan; `44/44` `backend_vulkan_drawing`, `6/6` `engine2d_vulkan_damage_scoped_mirror`, `7/7` `vulkan_clear_and_damage_readback`, 4 Vulkan contracts PASS) |
 
 <details>
 <summary>Earlier Landed Wave (2026-11-28 .. 2026-11-29): #12441 .. #12499</summary>
@@ -111,7 +115,7 @@
 
 </details>
 
-## Wave 13 Backlog (Next Lanes)
+## Wave 14 Backlog (Next Lanes)
 
 ### 1. Upstream Skia Ganesh Vulkan Oracle
 - **Host SDK & `provider.cpp` Findings (verified on GB10):**
@@ -122,7 +126,12 @@
 ### 2. All Contract Specs Under `test/01_unit/check/` (**0** `@tag:in-development` Specs Remaining)
 - All Vulkan, Engine2D, GUI, WM, and compiler-profile contract specs under `test/01_unit/check/` are aligned, implemented, and graduated.
 
-### 3. Remaining Web / UI / Compositor `@tag:in-development` Specs (Only 3 Unit Specs Remaining)
-- **`devanagari_render_k4_chrome159_spec.spl` (`8/10` PASS; `AC-3 नहीं`, `AC-6 र्कं`):** FreeType+HarfBuzz `cyrl`-before-`deva` style coverage leaves GSUB `abvs` `635` and `506+100` ligature `510` unhinted at `57.344` (`_af_propagate_gsub_meta` assigns `AF_STYLE_DEVA`).
+### 3. Remaining Web / UI / Compositor `@tag:in-development` Specs (3 Unit Specs + 1 Hardware Integration Spec)
+- **`devanagari_render_k4_chrome159_spec.spl` (`8/10` PASS; `AC-3 नहीं`, `AC-6 र्कं`):** Wave 13 Lane 4 (`NotoSansDevanagari` GSUB inspection) proved FreeType `cyrl`-first GSUB lookup coverage + AAA `sfnt_hinted_gray_4x4_raster` reaches `9/10` (fixing `AC-3` and `AC-6`), and reaching `10/10` cleanly requires passing quarter-pixel `"glyph-pen-q4"` at `device_k > 1` in `simple_web_html_layout_renderer_paint_draw_ir.spl:910` + `font_renderer.spl:4985` so `AC-5 कर्म` (`gid=80`) renders at `phase_q = 1`.
 - **`test/01_unit/lib/gc_async_mut/gpu/browser_engine/browser_http_transport_spec.spl`:** missing `std.gc_async_mut.gpu.browser_engine.net.browser_http_transport`.
 - **`test/01_unit/os/compositor/desktop_shell_jit_entry_spec.spl`:** seed JIT lowering blocker (`cap_read_pixel` untyped receiver).
+- **`test/02_integration/rendering/processing_cuda_hal_live_spec.spl`:** CUDA hardware + missing `ProcessingCudaExecutor` buffer methods (`vulkan_damage_present`, `wm_nested_content_frame`, and `engine2d_x86_simd_execution` all graduated in Wave 13).
+
+### 4. SPipe System / Acceptance Verification Sweep (Verified Wave 13 Lane 5 on `origin/release/1.0.0`)
+- **PASS (5 specs, 13/13 examples):** `gui_content_consumer_backend_spec` (`3/3`), `gui_content_retained_engine_spec` (`5/5`), `browser_webgpu_chrome_compute_evidence_spec` (`2/2`), `browser_webgpu_chrome_draw_evidence_spec` (`2/2`), `animation_revision_hot_path_spec` (`1/1`).
+- **Remaining SPipe failures (4 specs, 14/38 passed, 24 failed):** `cross_env_2d_web_gui_acceptance_spec` (`6/7`), `complete_simple_web_browser_spec` (`3/4`, `_script_js_err_msg` overload), `request_animation_frame_alignment_spec` (`1/3`, `dispatch_dom_event` + staggered callback alignment), `simple_web_browser_engine_production_hardening_spec` (`4/24`, `dispatch_dom_event`, `BrowserRendererMessage.root_command_request_id`, unimplemented evidence fixtures/binary hash).
