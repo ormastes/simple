@@ -1136,6 +1136,11 @@ impl CompilerPipeline {
             self.validate_sync_constraints(&ast_module.items)?;
         }
 
+        // Get options: the target decides the lowering ABI (todo 901).
+        let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
+        let options = filter_single_file_runtime_bundle(source_path, options);
+        let target = options.target;
+
         // Produce MIR.
         let native_project_hint = source_path.and_then(native_single_file_project_hint);
         let mut mir_module = if bootstrap_mode {
@@ -1152,16 +1157,21 @@ impl CompilerPipeline {
             let hir = lowerer
                 .lower_module(&ast_module)
                 .map_err(|e| crate::error::factory::hir_lowering_failed(&e))?;
-            crate::mir::lower_to_mir(&hir).map_err(|e| crate::error::factory::mir_lowering_failed(&e))?
+            crate::mir::MirLowerer::new()
+                .with_signed_word_lane(!target.is_baremetal() && !target.is_wasm())
+                .with_array_push_returns_header(target.array_push_returns_header())
+                .with_refined_types(&hir.refined_types)
+                .with_type_registry(&hir.types)
+                .with_trait_infos(&hir.trait_infos)
+                .lower_module(&hir)
+                .map_err(|e| crate::error::factory::mir_lowering_failed(&e))?
         } else if let Some(path) = source_path {
-            self.type_check_and_lower_with_context_and_project_hint(&ast_module, path, native_project_hint.as_deref())?
+            self.with_target_lowering_abi(target, |pipeline| {
+                pipeline.type_check_and_lower_with_context_and_project_hint(&ast_module, path, native_project_hint.as_deref())
+            })?
         } else {
-            self.type_check_and_lower(&ast_module)?
+            self.with_target_lowering_abi(target, |pipeline| pipeline.type_check_and_lower(&ast_module))?
         };
-
-        // Get options
-        let options = options.unwrap_or_else(|| NativeBinaryOptions::for_native_executable().output(output));
-        let options = filter_single_file_runtime_bundle(source_path, options);
 
         // Check for main function (not required for shared libraries)
         if !options.shared {

@@ -1620,3 +1620,43 @@ fn target_compile_lane_uses_the_targets_push_abi() {
     assert_eq!(array_frees_through_target_lane("rv_chain", fam), 0, "FAM ABI must keep the chain");
     assert_eq!(array_frees_through_target_lane("lk_single", fam), 1, "FAM ABI frees a single push");
 }
+
+/// `rt_array_free` calls in `func_name` of the MIR the native-binary entry
+/// (`compile_module_to_native_binary_with_context`, the `compile --native
+/// --target` path) lowers. The source has no `main`, so the entry stops after
+/// lowering with "requires a main function": nothing is compiled or linked.
+fn array_frees_through_native_binary_lane(func_name: &str, target: simple_common::Target) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mir_path = dir.path().join("mir.json");
+    let mut pipeline = simple_compiler::CompilerPipeline::new().expect("pipeline");
+    pipeline.set_emit_mir(Some(mir_path.clone()));
+    let module = simple_parser::Parser::new(TARGET_LANE_SOURCE).parse().expect("parse");
+    let options = simple_compiler::linker::NativeBinaryOptions::new().target(target);
+    let result = pipeline.compile_module_to_native_binary_with_context(module, &dir.path().join("out"), Some(options), None);
+    assert!(result.is_err(), "a module without main must stop before codegen");
+    let text = std::fs::read_to_string(&mir_path).expect("the lane lowered to MIR");
+    let mir: serde_json::Value = serde_json::from_str(&text).expect("MIR JSON");
+    let func = mir["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .find(|f| f["name"] == func_name)
+        .unwrap_or_else(|| panic!("{func_name} lowered"));
+    func["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .flat_map(|b| b["instructions"].as_array().expect("instructions").iter())
+        .filter(|i| i["target"].as_str().is_some_and(|t| t.contains("\"rt_array_free\"")))
+        .count()
+}
+
+#[test]
+fn native_binary_lane_uses_the_targets_push_abi() {
+    use simple_common::{Target, TargetArch, TargetOS};
+    let fam = Target::new(TargetArch::Aarch64, TargetOS::None);
+    let hosted = Target::new(TargetArch::X86_64, TargetOS::Linux);
+    assert_eq!(array_frees_through_native_binary_lane("rv_chain", hosted), 1, "hosted ABI frees the chain");
+    assert_eq!(array_frees_through_native_binary_lane("rv_chain", fam), 0, "FAM ABI must keep the chain");
+    assert_eq!(array_frees_through_native_binary_lane("lk_single", fam), 1, "FAM ABI frees a single push");
+}
