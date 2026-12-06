@@ -1,0 +1,350 @@
+# B7-03 DAE-05 Daemon Operation Retention Slice B/C pure-Simple policy contracts.
+# Owner-derived pins, response expiry tombstones, exact physical reclamation planning,
+# rollback/continuity reconciliation gating, and SDN receipt rendering.
+
+pub enum OperationLifecycleClassV3:
+    Admitted
+    Executing
+    OutcomeUnknown
+    Terminal
+
+pub enum OperationEvidenceStatusV3:
+    Complete
+    Missing
+    Contradictory
+
+pub enum OperationFlagV3:
+    Clear
+    Set
+
+pub enum OperationPinReasonV3:
+    ActiveLifecycle
+    OutcomeUnknown
+    LiveRuntime
+    CapacityCharge
+    CleanupObligation
+    RelationBinding
+    RetainedReceipt
+    UnackedPublication
+    UnresolvedRecovery
+    ConservativeEvidenceGap
+
+pub struct OperationDomainStateSnapshotV3:
+    operation_id: text
+    lifecycle: OperationLifecycleClassV3
+    evidence_status: OperationEvidenceStatusV3
+    live_runtime: OperationFlagV3
+    capacity_charge: OperationFlagV3
+    cleanup_obligation: OperationFlagV3
+    relation_binding: OperationFlagV3
+    retained_receipt: OperationFlagV3
+    unacked_publication: OperationFlagV3
+    unresolved_recovery: OperationFlagV3
+
+pub struct OperationPinSetV3:
+    operation_id: text
+    pinned: OperationFlagV3
+    reasons: [OperationPinReasonV3]
+
+pub struct OperationTombstoneV3:
+    authority_id: text
+    operation_id: text
+    envelope_digest: text
+    terminal_outcome_digest: text
+    original_event_ids: [text]
+
+pub struct TombstoneRegistryV3:
+    # @allow(primitive_api): Tombstone registry capacity bound
+    capacity: i64
+    entries: [OperationTombstoneV3]
+
+pub enum ReclamationPlatformV3:
+    Posix
+    Windows
+
+pub enum CheckpointVerifyStatusV3:
+    Verified
+    Unverified
+
+pub enum ObjectSafetyKindV3:
+    ImmutableObject
+    Symlink
+    StableLock
+    CrossDomain
+
+pub struct ImmutableObjectRefV3:
+    object_id: text
+    safety_kind: ObjectSafetyKindV3
+
+pub struct ReclamationPlanV3:
+    platform: ReclamationPlatformV3
+    reclaimable_ids: [text]
+    skipped_ids: [text]
+    limitation: text
+
+pub enum ContinuityStatusV3:
+    Verified
+    Uncertain
+    Diverged
+
+pub struct ContinuityEvidenceV3:
+    journal_continuity: ContinuityStatusV3
+    host_boot_continuity: ContinuityStatusV3
+    provider_generation_continuity: ContinuityStatusV3
+    unmatched_native_ids: [text]
+
+pub enum ReconciliationActionV3:
+    AdmitNormal
+    BlockAdmissionAndQuarantine
+
+pub struct ReconciliationVerdictV3:
+    action: ReconciliationActionV3
+    retain_capacity_charges: OperationFlagV3
+    quarantined_ids: [text]
+    reason: text
+
+fn _flag_is_set_v3(flag: OperationFlagV3) -> bool:
+    match flag:
+        case OperationFlagV3.Set: true
+        case OperationFlagV3.Clear: false
+
+fn _contains_text_v3(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn _join_csv_v3(items: [text]) -> text:
+    var out = ""
+    var first = true
+    for item in items:
+        if not first:
+            out = out + ","
+        out = out + item
+        first = false
+    out
+
+fn _sdn_escape_v3(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\t", "\\t")
+    out.replace("\r", "\\r")
+    out
+
+fn _platform_name_v3(platform: ReclamationPlatformV3) -> text:
+    match platform:
+        case ReclamationPlatformV3.Posix: "posix"
+        case ReclamationPlatformV3.Windows: "windows"
+
+fn _flag_name_v3(flag: OperationFlagV3) -> text:
+    match flag:
+        case OperationFlagV3.Clear: "clear"
+        case OperationFlagV3.Set: "set"
+
+fn _action_name_v3(action: ReconciliationActionV3) -> text:
+    match action:
+        case ReconciliationActionV3.AdmitNormal: "admit_normal"
+        case ReconciliationActionV3.BlockAdmissionAndQuarantine: "block_admission_and_quarantine"
+
+fn _is_terminal_lifecycle_v3(lifecycle: OperationLifecycleClassV3) -> bool:
+    match lifecycle:
+        case OperationLifecycleClassV3.Terminal: true
+        case OperationLifecycleClassV3.Admitted: false
+        case OperationLifecycleClassV3.Executing: false
+        case OperationLifecycleClassV3.OutcomeUnknown: false
+
+fn _is_complete_evidence_v3(status: OperationEvidenceStatusV3) -> bool:
+    match status:
+        case OperationEvidenceStatusV3.Complete: true
+        case OperationEvidenceStatusV3.Missing: false
+        case OperationEvidenceStatusV3.Contradictory: false
+
+fn _is_immutable_object_v3(kind: ObjectSafetyKindV3) -> bool:
+    match kind:
+        case ObjectSafetyKindV3.ImmutableObject: true
+        case ObjectSafetyKindV3.Symlink: false
+        case ObjectSafetyKindV3.StableLock: false
+        case ObjectSafetyKindV3.CrossDomain: false
+
+fn _continuity_issue_v3(axis: text, status: ContinuityStatusV3) -> text:
+    match status:
+        case ContinuityStatusV3.Verified: ""
+        case ContinuityStatusV3.Uncertain: "{axis}_uncertain"
+        case ContinuityStatusV3.Diverged: "{axis}_diverged"
+
+pub fn derive_operation_pins_v3(state: OperationDomainStateSnapshotV3) -> OperationPinSetV3:
+    """Derives retention pins solely from authoritative domain state."""
+    var reasons: [OperationPinReasonV3] = []
+    match state.lifecycle:
+        case OperationLifecycleClassV3.Admitted:
+            reasons.push(OperationPinReasonV3.ActiveLifecycle)
+        case OperationLifecycleClassV3.Executing:
+            reasons.push(OperationPinReasonV3.ActiveLifecycle)
+        case OperationLifecycleClassV3.OutcomeUnknown:
+            reasons.push(OperationPinReasonV3.OutcomeUnknown)
+        case OperationLifecycleClassV3.Terminal:
+            val _terminal_ok = true
+    match state.evidence_status:
+        case OperationEvidenceStatusV3.Complete:
+            val _evidence_ok = true
+        case OperationEvidenceStatusV3.Missing:
+            reasons.push(OperationPinReasonV3.ConservativeEvidenceGap)
+        case OperationEvidenceStatusV3.Contradictory:
+            reasons.push(OperationPinReasonV3.ConservativeEvidenceGap)
+    if _flag_is_set_v3(state.live_runtime):
+        reasons.push(OperationPinReasonV3.LiveRuntime)
+    if _flag_is_set_v3(state.capacity_charge):
+        reasons.push(OperationPinReasonV3.CapacityCharge)
+    if _flag_is_set_v3(state.cleanup_obligation):
+        reasons.push(OperationPinReasonV3.CleanupObligation)
+    if _flag_is_set_v3(state.relation_binding):
+        reasons.push(OperationPinReasonV3.RelationBinding)
+    if _flag_is_set_v3(state.retained_receipt):
+        reasons.push(OperationPinReasonV3.RetainedReceipt)
+    if _flag_is_set_v3(state.unacked_publication):
+        reasons.push(OperationPinReasonV3.UnackedPublication)
+    if _flag_is_set_v3(state.unresolved_recovery):
+        reasons.push(OperationPinReasonV3.UnresolvedRecovery)
+    val pinned = if reasons.len() > 0: OperationFlagV3.Set else: OperationFlagV3.Clear
+    OperationPinSetV3(operation_id: state.operation_id, pinned: pinned, reasons: reasons)
+
+pub fn evaluate_response_expiry_v3(
+        state: OperationDomainStateSnapshotV3,
+        authority_id: text,
+        envelope_digest: text,
+        outcome_digest: text,
+        event_ids: [text],
+        registry: TombstoneRegistryV3) -> Result<OperationTombstoneV3, text>:
+    """Transitions an unpinned terminal operation to a lifetime tombstone if registry capacity permits."""
+    val pin_set = derive_operation_pins_v3(state)
+    if (_flag_is_set_v3(pin_set.pinned) or
+            not _is_terminal_lifecycle_v3(state.lifecycle) or
+            not _is_complete_evidence_v3(state.evidence_status)):
+        return Err("OPERATION_PINNED")
+    if registry.capacity <= 0 or registry.entries.len() >= registry.capacity:
+        return Err("TOMBSTONE_CAPACITY_EXHAUSTED")
+    Ok(OperationTombstoneV3(
+        authority_id: authority_id,
+        operation_id: state.operation_id,
+        envelope_digest: envelope_digest,
+        terminal_outcome_digest: outcome_digest,
+        original_event_ids: event_ids
+    ))
+
+pub fn admit_against_tombstone_v3(
+        registry: TombstoneRegistryV3,
+        operation_id: text,
+        envelope_digest: text) -> Result<text, text>:
+    """Checks admission against retained lifetime tombstones."""
+    for entry in registry.entries:
+        if entry.operation_id == operation_id:
+            if entry.envelope_digest == envelope_digest:
+                return Err("OPERATION_EXPIRED")
+            return Err("OPERATION_PAYLOAD_MISMATCH")
+    Ok("ADMIT_ALLOWED")
+
+pub fn direct_commit_against_tombstone_v3(
+        registry: TombstoneRegistryV3,
+        operation_id: text) -> Result<text, text>:
+    """Blocks direct commit for operations whose lifetime has expired to a tombstone."""
+    for entry in registry.entries:
+        if entry.operation_id == operation_id:
+            return Err("OPERATION_TOMBSTONED")
+    Ok("COMMIT_ALLOWED")
+
+pub fn plan_physical_reclamation_v3(
+        platform: ReclamationPlatformV3,
+        checkpoint_status: CheckpointVerifyStatusV3,
+        reachable_ids: [text],
+        pinned_ids: [text],
+        candidates: [ImmutableObjectRefV3]) -> Result<ReclamationPlanV3, text>:
+    """Plans exact physical reclamation after checkpoint verification."""
+    match checkpoint_status:
+        case CheckpointVerifyStatusV3.Unverified:
+            return Err("CHECKPOINT_UNVERIFIED")
+        case CheckpointVerifyStatusV3.Verified:
+            val _verified = true
+    match platform:
+        case ReclamationPlatformV3.Windows:
+            var skipped_win: [text] = []
+            for candidate in candidates:
+                skipped_win.push(candidate.object_id)
+            return Ok(ReclamationPlanV3(
+                platform: ReclamationPlatformV3.Windows,
+                reclaimable_ids: [],
+                skipped_ids: skipped_win,
+                limitation: "WINDOWS_EXACT_DELETE_UNSUPPORTED"
+            ))
+        case ReclamationPlatformV3.Posix:
+            var reclaimable: [text] = []
+            var skipped_posix: [text] = []
+            for candidate in candidates:
+                val safe_immutable = _is_immutable_object_v3(candidate.safety_kind)
+                val is_reachable = _contains_text_v3(reachable_ids, candidate.object_id)
+                val is_pinned = _contains_text_v3(pinned_ids, candidate.object_id)
+                if safe_immutable and not is_reachable and not is_pinned:
+                    reclaimable.push(candidate.object_id)
+                else:
+                    skipped_posix.push(candidate.object_id)
+            return Ok(ReclamationPlanV3(
+                platform: ReclamationPlatformV3.Posix,
+                reclaimable_ids: reclaimable,
+                skipped_ids: skipped_posix,
+                limitation: ""
+            ))
+
+pub fn evaluate_continuity_reconciliation_v3(evidence: ContinuityEvidenceV3) -> ReconciliationVerdictV3:
+    """Evaluates rollback and continuity reconciliation evidence before admitting new operations."""
+    var issues: [text] = []
+    val journal_issue = _continuity_issue_v3("journal_continuity", evidence.journal_continuity)
+    if journal_issue != "":
+        issues.push(journal_issue)
+    val host_issue = _continuity_issue_v3("host_boot_continuity", evidence.host_boot_continuity)
+    if host_issue != "":
+        issues.push(host_issue)
+    val provider_issue = _continuity_issue_v3("provider_generation_continuity", evidence.provider_generation_continuity)
+    if provider_issue != "":
+        issues.push(provider_issue)
+    if evidence.unmatched_native_ids.len() > 0:
+        issues.push("unmatched_native_ids:" + _join_csv_v3(evidence.unmatched_native_ids))
+    if issues.len() == 0:
+        return ReconciliationVerdictV3(
+            action: ReconciliationActionV3.AdmitNormal,
+            retain_capacity_charges: OperationFlagV3.Clear,
+            quarantined_ids: [],
+            reason: "CONTINUITY_VERIFIED"
+        )
+    ReconciliationVerdictV3(
+        action: ReconciliationActionV3.BlockAdmissionAndQuarantine,
+        retain_capacity_charges: OperationFlagV3.Set,
+        quarantined_ids: evidence.unmatched_native_ids,
+        reason: "CONTINUITY_BLOCKED:" + _join_csv_v3(issues)
+    )
+
+pub fn reclamation_plan_to_sdn_v3(plan: ReclamationPlanV3) -> text:
+    """Serializes a ReclamationPlanV3 to deterministic SDN text."""
+    var out = "schema: simple-operation-reclamation-plan-v3\n"
+    out = out + "platform: {_platform_name_v3(plan.platform)}\n"
+    out = out + "limitation: \"{_sdn_escape_v3(plan.limitation)}\"\n"
+    out = out + "reclaimable_count: {plan.reclaimable_ids.len()}\n"
+    out = out + "skipped_count: {plan.skipped_ids.len()}\n"
+    out = out + "reclaimable_ids |object_id|\n"
+    for object_id in plan.reclaimable_ids:
+        out = out + "    \"{_sdn_escape_v3(object_id)}\"\n"
+    out = out + "skipped_ids |object_id|\n"
+    for object_id in plan.skipped_ids:
+        out = out + "    \"{_sdn_escape_v3(object_id)}\"\n"
+    out
+
+pub fn reconciliation_verdict_to_sdn_v3(verdict: ReconciliationVerdictV3) -> text:
+    """Serializes a ReconciliationVerdictV3 to deterministic SDN text."""
+    var out = "schema: simple-operation-reconciliation-verdict-v3\n"
+    out = out + "action: {_action_name_v3(verdict.action)}\n"
+    out = out + "retain_capacity_charges: {_flag_name_v3(verdict.retain_capacity_charges)}\n"
+    out = out + "reason: \"{_sdn_escape_v3(verdict.reason)}\"\n"
+    out = out + "quarantined_count: {verdict.quarantined_ids.len()}\n"
+    out = out + "quarantined_ids |native_id|\n"
+    for native_id in verdict.quarantined_ids:
+        out = out + "    \"{_sdn_escape_v3(native_id)}\"\n"
+    out
