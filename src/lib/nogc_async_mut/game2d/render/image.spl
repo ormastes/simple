@@ -1,1 +1,140 @@
-export use nogc_sync_mut.game2d.render.image.{Image, RenderError}
+# std.game2d.render.image — typed Image handle with real PNG/JPEG/WebP/PPM decode
+#
+# `Image.load(path)` reads bytes from disk, validates magic bytes, decodes pixels
+# via `std.common.image`, and registers pixel data in `pixel_store` so Canvas
+# draws and rotated transforms sample real colors.
+
+use std.common.engine.ids.{TextureId}
+use std.common.engine.rect.{Rect2}
+use std.common.engine.math2d.{Vec2}
+use std.common.image.image_decode.{decode_image_to_argb_bounded, image_signature_valid}
+use std.common.image.ppm_decode.{decode_ppm_to_argb}
+use std.nogc_async_mut.io_runtime.{file_exists, file_read_bytes}
+use std.nogc_async_mut.engine.sprite.sprite.{Sprite}
+use std.nogc_async_mut.game2d.render.pixel_store.{pixel_store_register}
+
+val MAX_IMAGE_PIXELS: i64 = 16_777_216
+
+# RenderError — game2d/render diagnostic family GAME-RENDER-NNN
+class RenderError:
+    code: text
+    msg: text
+
+    static fn null_image() -> RenderError:
+        RenderError(
+            code: "GAME-RENDER-001",
+            msg: "draw on null Image"
+        )
+
+    static fn load_failed(path: text) -> RenderError:
+        RenderError(
+            code: "GAME-RENDER-002",
+            msg: "Image::load failed to find file: {path}"
+        )
+
+    static fn corrupt_file(path: text, reason: text) -> RenderError:
+        RenderError(
+            code: "GAME-RENDER-004",
+            msg: "Image::load corrupt image '{path}': {reason}"
+        )
+
+fn _detect_image_format(path: text, bytes: [u8]) -> text:
+    if image_signature_valid("png", bytes):
+        return "png"
+    if image_signature_valid("jpeg", bytes):
+        return "jpeg"
+    if image_signature_valid("webp", bytes):
+        return "webp"
+    if bytes.len() >= 2 and bytes[0] == 80u8 and (bytes[1] == 54u8 or bytes[1] == 51u8):
+        return "ppm"
+    if path.ends_with(".png"):
+        return "png"
+    if path.ends_with(".jpg") or path.ends_with(".jpeg"):
+        return "jpeg"
+    if path.ends_with(".webp"):
+        return "webp"
+    if path.ends_with(".ppm"):
+        return "ppm"
+    ""
+
+class Image:
+    sprite: Sprite
+    width: i64
+    height: i64
+    null_flag: bool
+
+    static fn load(path: text) -> Result<Image, RenderError>:
+        if path.trim() == "" or not file_exists(path):
+            return Err(RenderError.load_failed(path))
+        val bytes = file_read_bytes(path)
+        if bytes.len() == 0:
+            return Err(RenderError.corrupt_file(path, "empty image file"))
+        val fmt = _detect_image_format(path, bytes)
+        if fmt == "":
+            return Err(RenderError.corrupt_file(path, "unrecognized image format"))
+        if fmt == "ppm":
+            match decode_ppm_to_argb(bytes):
+                case Err(reason):
+                    return Err(RenderError.corrupt_file(path, reason))
+                case Ok(ppm):
+                    val w = ppm.width as i64
+                    val h = ppm.height as i64
+                    val tid = pixel_store_register(w, h, ppm.pixels)
+                    val rect = Rect2(x: 0.0, y: 0.0, width: w * 1.0, height: h * 1.0)
+                    return Ok(Image(sprite: Sprite.create(tid, rect), width: w, height: h, null_flag: false))
+        match decode_image_to_argb_bounded(fmt, bytes, MAX_IMAGE_PIXELS):
+            case Err(reason):
+                Err(RenderError.corrupt_file(path, reason))
+            case Ok(decoded):
+                val w = decoded.width as i64
+                val h = decoded.height as i64
+                val tid = pixel_store_register(w, h, decoded.pixels)
+                val rect = Rect2(x: 0.0, y: 0.0, width: w * 1.0, height: h * 1.0)
+                Ok(Image(sprite: Sprite.create(tid, rect), width: w, height: h, null_flag: false))
+
+    static fn new(path: text) -> Result<Image, RenderError>:
+        if path.len() == 0:
+            return Err(RenderError.load_failed(path))
+        if file_exists(path):
+            return Image.load(path)
+        val tex = TextureId.invalid()
+        val rect = Rect2(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+        val sprite = Sprite.create(tex, rect)
+        Ok(Image(
+            sprite: sprite,
+            width: 0,
+            height: 0,
+            null_flag: false
+        ))
+
+    static fn null() -> Image:
+        val tex = TextureId.invalid()
+        val rect = Rect2(x: 0.0, y: 0.0, width: 0.0, height: 0.0)
+        val sprite = Sprite.create(tex, rect)
+        Image(
+            sprite: sprite,
+            width: 0,
+            height: 0,
+            null_flag: true
+        )
+
+    static fn from_sprite(sprite: Sprite, w: i64, h: i64) -> Image:
+        Image(
+            sprite: sprite,
+            width: w,
+            height: h,
+            null_flag: false
+        )
+
+    fn is_null() -> bool:
+        self.null_flag
+
+    fn dst_rect(pos: Vec2) -> Rect2:
+        Rect2(
+            x: pos.x,
+            y: pos.y,
+            width: self.width * 1.0,
+            height: self.height * 1.0
+        )
+
+export MAX_IMAGE_PIXELS, RenderError, Image

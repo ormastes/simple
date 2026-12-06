@@ -69,11 +69,12 @@ Before implementation lanes start, `GAME-W0` freezes the public contract surface
 
 ## 4. SSPEC Acceptance Suite & Manual Mapping
 
-All 10 acceptance suites from the proposal map to executable specs under `test/03_system/app/game/feature/` and generated/manual documentation under `doc/06_spec/03_system/app/game/feature/` (Markdown + evidence only):
+All 12 acceptance suites from the proposal + starter qualification map to executable specs under `test/03_system/app/game/feature/` and generated/manual documentation under `doc/06_spec/03_system/app/game/feature/` (Markdown + evidence only):
 
 | Proposal Acceptance Spec | Executable SSpec (`test/03_system/app/game/feature/`) | Generated Manual (`doc/06_spec/03_system/app/game/feature/`) | Owning Lane |
 |---|---|---|---|
 | Installed project CLI | `installed_cli_spec.spl` | `installed_cli_spec.md` | `GAME-L0` |
+| Starter qualification & AOT gate | `starter_qualification_spec.spl` | `starter_qualification_spec.md` | `GAME-L0/L5` |
 | Asset and canvas | `asset_canvas_spec.spl` | `asset_canvas_spec.md` | `GAME-L1` |
 | Input across devices | `input_devices_spec.spl` | `input_devices_spec.md` | `GAME-L1` |
 | Prefab validity and lifetime | `prefab_lifetime_spec.spl` | `prefab_lifetime_spec.md` | `GAME-L2` |
@@ -89,6 +90,7 @@ All 10 acceptance suites from the proposal map to executable specs under `test/0
 
 ## 5. Landed Wave Receipt (`2026-12-06`)
 
-- **Status:** Waves 1–4 implemented, reviewed, and merged onto `release/1.0.0` (`#14824` `7ac4f9bf3eb`, `#14849` `113c977d49b`, `#14853` `345cb540f26`, `#14856` `f270662705c`, `#14860` `4aa567f71a8`).
+- **Status:** Waves 1–5 + Carbon `nogc_async_mut` cutover and starter qualification implemented, reviewed, and merged onto `release/1.0.0` (`#14824` `7ac4f9bf3eb`, `#14849` `113c977d49b`, `#14853` `345cb540f26`, `#14856` `f270662705c`, `#14860` `4aa567f71a8`, `#14861` `8655130838b`, `#14903` `212d4368ffd`, plus the Carbon cutover PR).
+- **Carbon Cutover:** Non-GC `game2d`, `game_net`, `engine`, and `game3d` modules now live canonically under `src/lib/nogc_async_mut/` with explicit compatibility facades in `src/lib/nogc_sync_mut/`, and `config/build/carbon_lib_packs.sdn` bumps `simple_nogc_sync_mut` (`1.4.0, 1.4`, depending on `simple_nogc_async_mut`) and `simple_nogc_async_mut` (`1.3.0, 1.3`) with `0` `higher_layer_runtime_family` warnings across `game2d`/`game3d`/`engine`/`game_net`.
 - **Interface note:** `Handle<T>` in `src/lib/common/game/ids.spl` was disambiguated to `GameHandle<T>` to avoid colliding with `std.common.types.Handle` in the interpreter global class table.
-- **Verification mode note:** Interpreter runs used the diagnostic Rust seed (`bin/local/simple --mode=interpreter`, `SIMPLE_LIB=src/lib`). All 11 `spipe-docgen` manuals generated with `0` stubs and `0` `sspec-maintain` blockers.
+- **Verification mode note:** Interpreter runs used the diagnostic Rust seed (`bin/local/simple --mode=interpreter`, `SIMPLE_LIB=src/lib`). All 12 `spipe-docgen` manuals generated with `0` stubs and `0` `sspec-maintain` blockers; native `--aot` export fails closed (`GAME-EXPORT-004`) until a self-hosted stage2/stage3 builder passes `scripts/lib/simple-compiler-select.shs`.
