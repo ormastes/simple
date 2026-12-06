@@ -174,4 +174,13 @@ Open pure-Simple work carried forward:
    in the scoped candidate set (`sffi_vulkan` 96, `simd` 47, `simple_glfw`
    37, `cuda/sffi` 33, `rocm_sffi` 16, `metal_lane_session` 13, `ffi_rocm`
    8) for future note-only batches; 30 more are in seed-std files (Rust
-   lane).
+   lane). Batches 6–7 (2026-12-07, #14941, #14948) continued the note-only
+   pattern: 33 `cuda/sffi.spl` externs (`migration` 4124 -> 4089 expected;
+   no baseline rows for that file) and 47 `simd.spl` externs (`migration`
+   4089 -> 4042 expected; 47 stale rows pruned, 11429 -> 11382) — contracts
+   verified per family against the Rust twins before writing (cuda negative
+   -means-failed convention; simd total-vector / ISA-probe / tier-0-8
+   families). Remaining note-only clusters in the scoped set: `sffi_vulkan`
+   96 (mixed shapes — the bool family is uniform, the i64 handle/status
+   ones need per-symbol semantics), `simple_glfw` 37, `rocm_sffi` 16,
+   `metal_lane_session` 13, `ffi_rocm` 8.
