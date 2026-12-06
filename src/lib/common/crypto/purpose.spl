@@ -12,12 +12,16 @@
 #   into authenticated associated data.
 
 use std.common.hash.xxh3.{xxh3_128_hex}
+use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.blake3.{blake3_hash, blake3_hex}
 use std.common.crypto.sha512.{sha512_bytes}
 use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
 use std.common.crypto.constant_time.{black_box, constant_time_compare}
 use std.common.crypto.ed25519.{pure_ed25519_verify}
 use std.common.crypto.aes_gcm.{aes256_gcm_encrypt, aes256_gcm_decrypt, AesGcmResult}
+use std.common.crypto.argon2.{argon2id_bytes}
+use std.common.crypto.hkdf.{hkdf_sha512}
+use os.crypto.ml_dsa.{ml_dsa_verify_external_65, ml_dsa_verify_external_87}
 
 # ============================================================================
 # Helpers
@@ -63,6 +67,45 @@ fn _push_lp_bytes(dst: [u8], payload: [u8]) -> [u8]:
 
 fn _push_lp_text(dst: [u8], value: text) -> [u8]:
     _push_lp_bytes(dst, crypto_text_to_bytes(value))
+
+fn _purpose_u8_to_octet_list(data: [u8]) -> list:
+    var out = []
+    var i: u64 = 0
+    while i < data.len():
+        out.push(data[i].to_i64() & 0xFF)
+        i = i + 1
+    out
+
+fn _purpose_parse_kv_uint(s: text, prefix: text) -> i64:
+    if not s.starts_with(prefix):
+        return -1
+    val start = prefix.byte_len()
+    val n = s.byte_len()
+    if n <= start or (n - start) > 18:
+        return -1
+    var acc: i64 = 0
+    var i = start
+    while i < n:
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+fn _purpose_decode_hex_u8(s: text) -> [u8]:
+    val n = s.byte_len()
+    if n == 0 or (n % 2) != 0:
+        return []
+    val raw = hex_to_bytes(s)
+    if raw.len() * 2 != n:
+        return []
+    var out: [u8] = []
+    var i = 0
+    while i < raw.len():
+        out.push((raw[i] & 0xFF).to_u8())
+        i = i + 1
+    out
 
 # ============================================================================
 # 1. Local lookup fingerprint (non-cryptographic)
@@ -161,35 +204,28 @@ pub fn release_manifest_canonical_bytes(m: ReleaseManifestV1) -> [u8]:
     out = _push_lp_text(out, m.key_id)
     out
 
-pub fn verify_release_manifest_ed25519(
-    trusted_pk: [u8],
+fn _validate_release_manifest_common(
     expected_key_id: text,
     min_rollback_epoch: i64,
     manifest: ReleaseManifestV1,
-    signature: [u8],
+    expected_sig_algo: text,
     image_bytes: [u8]
-) -> VerifyReleaseResult:
+) -> text:
     if manifest.schema_version != 1:
-        return VerifyReleaseResult.Err(reason: "unsupported manifest schema_version")
+        return "unsupported manifest schema_version"
     if expected_key_id == "" or manifest.key_id != expected_key_id:
-        return VerifyReleaseResult.Err(reason: "untrusted or mismatched key_id")
+        return "untrusted or mismatched key_id"
     if manifest.rollback_epoch < min_rollback_epoch:
-        return VerifyReleaseResult.Err(reason: "rollback_epoch below minimum trusted floor")
+        return "rollback_epoch below minimum trusted floor"
     if manifest.digest_algo != "sha512":
-        return VerifyReleaseResult.Err(reason: "release verification requires sha512 digest_algo")
-    if manifest.sig_algo != "ed25519":
-        return VerifyReleaseResult.Err(reason: "sig_algo mismatch for ed25519 verifier")
-    if trusted_pk.len() != 32:
-        return VerifyReleaseResult.Err(reason: "trusted_pk must be 32 bytes")
-    if signature.len() != 64:
-        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+        return "release verification requires sha512 digest_algo"
+    if manifest.sig_algo != expected_sig_algo:
+        return "sig_algo mismatch for " + expected_sig_algo + " verifier"
     if manifest.byte_length < 0 or (image_bytes.len() as i64) != manifest.byte_length:
-        return VerifyReleaseResult.Err(reason: "image byte_length mismatch")
+        return "image byte_length mismatch"
+    ""
 
-    val canonical = release_manifest_canonical_bytes(manifest)
-    if not pure_ed25519_verify(trusted_pk, canonical, signature):
-        return VerifyReleaseResult.Err(reason: "manifest signature verification failed")
-
+fn _verify_release_manifest_digest_and_ok(manifest: ReleaseManifestV1, image_bytes: [u8]) -> VerifyReleaseResult:
     val actual = release_digest_sha512(image_bytes)
     if not constant_time_compare(manifest.digest_hex, actual.hex):
         return VerifyReleaseResult.Err(reason: "image sha512 digest mismatch")
@@ -204,6 +240,120 @@ pub fn verify_release_manifest_ed25519(
             sig_algo: manifest.sig_algo
         )
     )
+
+pub fn verify_release_manifest_ed25519(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_common(expected_key_id, min_rollback_epoch, manifest, "ed25519", image_bytes)
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if trusted_pk.len() != 32:
+        return VerifyReleaseResult.Err(reason: "trusted_pk must be 32 bytes")
+    if signature.len() != 64:
+        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+
+    val canonical = release_manifest_canonical_bytes(manifest)
+    if not pure_ed25519_verify(trusted_pk, canonical, signature):
+        return VerifyReleaseResult.Err(reason: "manifest signature verification failed")
+
+    _verify_release_manifest_digest_and_ok(manifest, image_bytes)
+
+fn _verify_release_manifest_ml_dsa(
+    algo: text,
+    expected_pk_len: i64,
+    expected_sig_len: i64,
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_common(expected_key_id, min_rollback_epoch, manifest, algo, image_bytes)
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if (trusted_pk.len() as i64) != expected_pk_len:
+        return VerifyReleaseResult.Err(reason: "trusted_pk length mismatch for " + algo)
+    if (signature.len() as i64) != expected_sig_len:
+        return VerifyReleaseResult.Err(reason: "signature length mismatch for " + algo)
+
+    val canonical = _purpose_u8_to_octet_list(release_manifest_canonical_bytes(manifest))
+    val ctx = _purpose_u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val pk_list = _purpose_u8_to_octet_list(trusted_pk)
+    val sig_list = _purpose_u8_to_octet_list(signature)
+
+    val sig_ok = if algo == "ml-dsa-87":
+        ml_dsa_verify_external_87(pk_list, canonical, ctx, sig_list)
+    else:
+        ml_dsa_verify_external_65(pk_list, canonical, ctx, sig_list)
+
+    if not sig_ok:
+        return VerifyReleaseResult.Err(reason: algo + " manifest signature verification failed")
+
+    _verify_release_manifest_digest_and_ok(manifest, image_bytes)
+
+pub fn verify_release_manifest_ml_dsa_87(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    _verify_release_manifest_ml_dsa("ml-dsa-87", 2592, 4627, trusted_pk, expected_key_id, min_rollback_epoch, manifest, signature, image_bytes)
+
+pub fn verify_release_manifest_ml_dsa_65(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    _verify_release_manifest_ml_dsa("ml-dsa-65", 1952, 3309, trusted_pk, expected_key_id, min_rollback_epoch, manifest, signature, image_bytes)
+
+pub fn verify_release_manifest_dual_ed25519_mldsa87(
+    ed_pk: [u8],
+    mldsa_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    ed_sig: [u8],
+    mldsa_sig: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_common(expected_key_id, min_rollback_epoch, manifest, "ed25519+ml-dsa-87", image_bytes)
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if ed_pk.len() != 32:
+        return VerifyReleaseResult.Err(reason: "ed25519 trusted_pk must be 32 bytes")
+    if ed_sig.len() != 64:
+        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+    if mldsa_pk.len() != 2592:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 trusted_pk must be 2592 bytes")
+    if mldsa_sig.len() != 4627:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 signature must be 4627 bytes")
+
+    val canonical = release_manifest_canonical_bytes(manifest)
+    if not pure_ed25519_verify(ed_pk, canonical, ed_sig):
+        return VerifyReleaseResult.Err(reason: "ed25519 manifest signature verification failed")
+
+    val ctx = _purpose_u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val mldsa_ok = ml_dsa_verify_external_87(
+        _purpose_u8_to_octet_list(mldsa_pk),
+        _purpose_u8_to_octet_list(canonical),
+        ctx,
+        _purpose_u8_to_octet_list(mldsa_sig)
+    )
+    if not mldsa_ok:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 manifest signature verification failed")
+
+    _verify_release_manifest_digest_and_ok(manifest, image_bytes)
 
 # ============================================================================
 # 4. Owned-Nonce AES-256-GCM Sealing Context
@@ -408,6 +558,133 @@ pub fn password_needs_rehash(
         return true
     false
 
+pub enum PasswordHashResult:
+    Ok(encoded: text)
+    Err(reason: text)
+
+pub enum PasswordVerifyResult:
+    Matched(needs_rehash: bool)
+    Rejected(reason: text)
+
+pub fn password_hash_argon2id(
+    policy: PasswordPolicyV1,
+    password: [u8],
+    salt: [u8]
+) -> PasswordHashResult:
+    if policy.version != 19:
+        return PasswordHashResult.Err(reason: "unsupported argon2id version")
+    if policy.lanes < 1 or policy.time_cost < 1 or policy.salt_bytes < 8 or policy.tag_bytes < 4:
+        return PasswordHashResult.Err(reason: "invalid password policy minimum bounds")
+    val check = password_policy_validate(
+        policy,
+        policy.memory_kib,
+        policy.time_cost,
+        policy.lanes,
+        salt.len() as i64,
+        policy.tag_bytes
+    )
+    match check:
+        case PasswordPolicyCheckResult.Ok:
+            pass_do_nothing
+        case PasswordPolicyCheckResult.Err(msg):
+            return PasswordHashResult.Err(reason: msg)
+
+    val tag = argon2id_bytes(
+        password,
+        salt,
+        policy.time_cost,
+        policy.memory_kib,
+        policy.lanes,
+        policy.tag_bytes
+    )
+    if (tag.len() as i64) != policy.tag_bytes:
+        return PasswordHashResult.Err(reason: "argon2id key derivation failed")
+
+    val encoded = "$argon2id$v=19$m=" + policy.memory_kib.to_text() + ",t=" + policy.time_cost.to_text() + ",p=" + policy.lanes.to_text() + "$" + bytes_to_hex(salt) + "$" + bytes_to_hex(tag)
+    PasswordHashResult.Ok(encoded: encoded)
+
+pub fn password_verify_argon2id(
+    policy: PasswordPolicyV1,
+    stored_record: text,
+    password: [u8]
+) -> PasswordVerifyResult:
+    val parts = stored_record.split("$")
+    if parts.len() != 6:
+        return PasswordVerifyResult.Rejected(reason: "malformed argon2id record")
+    if parts[0] != "" or parts[1] != "argon2id":
+        return PasswordVerifyResult.Rejected(reason: "unsupported password hash algorithm")
+    val version = _purpose_parse_kv_uint(parts[2], "v=")
+    if version != 19:
+        return PasswordVerifyResult.Rejected(reason: "unsupported argon2id version")
+
+    val param_parts = parts[3].split(",")
+    if param_parts.len() != 3:
+        return PasswordVerifyResult.Rejected(reason: "malformed argon2id parameters")
+    val m_cost = _purpose_parse_kv_uint(param_parts[0], "m=")
+    val t_cost = _purpose_parse_kv_uint(param_parts[1], "t=")
+    val lanes = _purpose_parse_kv_uint(param_parts[2], "p=")
+
+    if policy.max_lanes < 1 or policy.max_time_cost < 1 or policy.max_memory_kib < 8:
+        return PasswordVerifyResult.Rejected(reason: "invalid password policy upper bounds")
+    if lanes < 1 or lanes > policy.max_lanes:
+        return PasswordVerifyResult.Rejected(reason: "argon2id lanes outside policy bounds")
+    if t_cost < 1 or t_cost > policy.max_time_cost:
+        return PasswordVerifyResult.Rejected(reason: "argon2id time_cost outside policy bounds")
+    if m_cost < 8 * lanes or m_cost > policy.max_memory_kib:
+        return PasswordVerifyResult.Rejected(reason: "argon2id memory_kib outside policy bounds")
+
+    val salt = _purpose_decode_hex_u8(parts[4])
+    if (salt.len() as i64) < 8:
+        return PasswordVerifyResult.Rejected(reason: "invalid or undersized argon2id salt")
+    val expected_tag = _purpose_decode_hex_u8(parts[5])
+    if (expected_tag.len() as i64) < 4 or (expected_tag.len() as i64) > 1024:
+        return PasswordVerifyResult.Rejected(reason: "invalid argon2id tag length")
+
+    val actual_tag = argon2id_bytes(password, salt, t_cost, m_cost, lanes, expected_tag.len() as i64)
+    if actual_tag.len() != expected_tag.len():
+        return PasswordVerifyResult.Rejected(reason: "argon2id verification failed")
+    if not _ct_bytes_equal(actual_tag, expected_tag):
+        return PasswordVerifyResult.Rejected(reason: "password verification failed")
+
+    val rehash = password_needs_rehash(policy, version, m_cost, t_cost, lanes) or ((salt.len() as i64) < policy.salt_bytes) or ((expected_tag.len() as i64) < policy.tag_bytes)
+    PasswordVerifyResult.Matched(needs_rehash: rehash)
+
+# ============================================================================
+# 5b. Domain-Separated HKDF-SHA-512 Session Key Derivation
+# ============================================================================
+
+pub enum DeriveKeyResult:
+    Ok(key: [u8])
+    Err(reason: text)
+
+pub fn derive_session_key_sha512(
+    salt: [u8],
+    shared_secret: [u8],
+    protocol_version: text,
+    role: text,
+    context: [u8],
+    out_len: i64
+) -> DeriveKeyResult:
+    if shared_secret.len() == 0:
+        return DeriveKeyResult.Err(reason: "shared_secret must not be empty")
+    if protocol_version == "":
+        return DeriveKeyResult.Err(reason: "protocol_version must not be empty")
+    if role == "":
+        return DeriveKeyResult.Err(reason: "role must not be empty")
+    if out_len < 16 or out_len > 255 * 64:
+        return DeriveKeyResult.Err(reason: "out_len outside allowed HKDF-SHA-512 range [16, 16320]")
+
+    var info: [u8] = []
+    info = _push_lp_text(info, "simple-kdf-v1")
+    info = _push_lp_text(info, protocol_version)
+    info = _push_lp_text(info, role)
+    info = _push_lp_bytes(info, context)
+
+    val derived = hkdf_sha512(salt, shared_secret, info, out_len)
+    if (derived.len() as i64) != out_len:
+        return DeriveKeyResult.Err(reason: "hkdf_sha512 produced unexpected output length")
+    DeriveKeyResult.Ok(key: derived)
+
 # ============================================================================
 # 6. Canonical Decision Table Selector
 # ============================================================================
@@ -463,9 +740,14 @@ pub fn resolve_purpose_algorithm(purpose: text, profile: CryptoPolicyProfile) ->
 export LocalFingerprint128, ContentIdentity256, ReleaseDigest512
 export ReleaseManifestV1, VerifiedRelease, VerifyReleaseResult
 export NonceCounterSealer, SealedRecordV1, SealResult, OpenRecordResult
-export PasswordPolicyV1, PasswordPolicyCheckResult, CryptoPolicyProfile
+export PasswordPolicyV1, PasswordPolicyCheckResult, PasswordHashResult, PasswordVerifyResult
+export DeriveKeyResult, CryptoPolicyProfile
 export lookup_fingerprint, content_identity_blake3, content_identity_verify
-export release_digest_sha512, release_manifest_canonical_bytes, verify_release_manifest_ed25519
+export release_digest_sha512, release_manifest_canonical_bytes
+export verify_release_manifest_ed25519, verify_release_manifest_ml_dsa_87
+export verify_release_manifest_ml_dsa_65, verify_release_manifest_dual_ed25519_mldsa87
 export sealer_new, sealer_seal, sealer_open
 export password_policy_default_v1, password_policy_validate, password_needs_rehash
+export password_hash_argon2id, password_verify_argon2id
+export derive_session_key_sha512
 export resolve_purpose_algorithm
