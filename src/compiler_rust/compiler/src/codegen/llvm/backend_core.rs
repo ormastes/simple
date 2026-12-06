@@ -332,7 +332,7 @@ impl LlvmBackend {
 
     /// Create a new LLVM backend for the given target and optimization profile.
     pub fn new_with_opt_level(target: Target, opt_level: NativeOptimizationLevel) -> Result<Self, CompileError> {
-        Self::new_with_opt_level_and_cpu(target, opt_level, TargetCpu::builtin_default_for_arch(target.arch))
+        Self::new_with_opt_level_and_cpu(target, opt_level, TargetCpu::portable_artifact_default_for_arch(target.arch))
     }
 
     pub fn new_with_opt_level_and_cpu(

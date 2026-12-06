@@ -235,13 +235,37 @@ fn has_explicit_main(items: &[Node]) -> bool {
 }
 
 fn native_build_cpu_for_target(target: simple_common::target::Target) -> TargetCpu {
-    match std::env::var("SIMPLE_NATIVE_CPU") {
-        Ok(raw) if !raw.trim().is_empty() => raw
-            .parse::<TargetCpu>()
-            .unwrap_or_else(|_| TargetCpu::host_aware_default_for(target)),
-        // Host-aware: the builtin default is v3 (AVX2), which capped LLVM's
-        // vectorizers at 256 bits for every natively built binary.
-        _ => TargetCpu::host_aware_default_for(target),
+    let preference = std::env::var("SIMPLE_NATIVE_CPU").ok();
+    native_build_cpu_from_preference(target, preference.as_deref())
+}
+
+fn native_build_cpu_from_preference(target: simple_common::target::Target, preference: Option<&str>) -> TargetCpu {
+    match preference {
+        Some(raw) if !raw.trim().is_empty() => match raw.parse::<TargetCpu>() {
+            Ok(TargetCpu::Default) | Err(_) => TargetCpu::portable_artifact_default_for_arch(target.arch),
+            Ok(cpu) => cpu,
+        },
+        _ => TargetCpu::portable_artifact_default_for_arch(target.arch),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_project_cpu_defaults_to_portable_and_preserves_explicit_tuning() {
+    use simple_common::target::{Target, TargetArch, TargetOS};
+    let x64 = Target::new(TargetArch::X86_64, TargetOS::Linux);
+    let arm = Target::new(TargetArch::Aarch64, TargetOS::Linux);
+    for preference in [None, Some(""), Some("default")] {
+        assert_eq!(native_build_cpu_from_preference(x64, preference), TargetCpu::X86_64V1);
+        assert_eq!(native_build_cpu_from_preference(arm, preference), TargetCpu::Default);
+    }
+    for (preference, expected) in [
+        ("native", TargetCpu::Native),
+        ("x86-64-v1", TargetCpu::X86_64V1),
+        ("x86-64-v3", TargetCpu::X86_64V3),
+        ("x86-64-v4", TargetCpu::X86_64V4),
+    ] {
+        assert_eq!(native_build_cpu_from_preference(x64, Some(preference)), expected);
     }
 }
 

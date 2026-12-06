@@ -1508,7 +1508,7 @@ impl Default for BackendSettings {
             opt_level: "speed",
             is_pic: false,
             target: Target::host(),
-            cpu: TargetCpu::builtin_default_for_arch(Target::host().arch),
+            cpu: TargetCpu::portable_artifact_default_for_arch(Target::host().arch),
             cpu_features: CpuFeatureConfig::default(),
             verifier: true,
         }
@@ -1523,7 +1523,7 @@ impl BackendSettings {
             // Enable PIC for compatibility with PIE executables and shared libraries
             is_pic: true,
             target: Target::host(),
-            cpu: TargetCpu::builtin_default_for_arch(Target::host().arch),
+            cpu: TargetCpu::portable_artifact_default_for_arch(Target::host().arch),
             cpu_features: CpuFeatureConfig::from_env(),
             verifier: true,
         }
@@ -1537,7 +1537,7 @@ impl BackendSettings {
             // Disable PIC for baremetal/freestanding targets — no GOT, no dynamic linker.
             is_pic: !target.is_baremetal() && !is_windows_arm64(target),
             target,
-            cpu: TargetCpu::builtin_default_for_arch(target.arch),
+            cpu: TargetCpu::portable_artifact_default_for_arch(target.arch),
             cpu_features: CpuFeatureConfig::from_env(),
             verifier: true,
         }
