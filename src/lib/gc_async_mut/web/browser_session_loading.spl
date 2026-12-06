@@ -12,7 +12,8 @@
 use std.common.js.types.pair.{Pair}
 use lib.js.types.js_types.{JsValue}
 use std.common.encoding.external_text.{bytes_to_text_checked}
-use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserLoadState, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_BLOCKED, BROWSER_IMAGE_LIMIT, BROWSER_IMAGE_FAILED, BrowserPendingModuleEval, BrowserScriptBlock, BrowserHistoryEntry, BrowserResponse, BrowserWasmModuleRecord, BrowserHstsPolicy, BrowserHstsSnapshot, BrowserHstsSnapshotEntry, browser_header_media_type, browser_header_is_javascript, browser_header_has_nosniff, browser_history_push_bounded}
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserLoadState, BrowserRuntimeState, BrowserImageSource, BROWSER_IMAGE_ADMITTED, BROWSER_IMAGE_BLOCKED, BROWSER_IMAGE_LIMIT, BROWSER_IMAGE_FAILED, BrowserPendingModuleEval, BrowserScriptBlock, BrowserHistoryEntry, BrowserResponse, BrowserWasmModuleRecord, BrowserHstsPolicy, BrowserHstsSnapshot, BrowserHstsSnapshotEntry, browser_header_media_type, browser_header_is_javascript, browser_header_has_nosniff, browser_history_push_bounded}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
 use std.gc_async_mut.web.browser_session_limits.{BROWSER_MAX_IMAGE_RESOURCES, BROWSER_MAX_IMAGE_PIXELS}
 use std.gc_async_mut.web.browser_session_storage.{pair_value, upsert_pair}
 use std.gc_async_mut.web.browser_session_url.{
@@ -331,7 +332,27 @@ impl BrowserSession:
         if self.current_title == value:
             return
         self.current_title = value
+        if val Some(state) = self.runtime_state:
+            var runtime = state.runtime
+            runtime.set_host_property(
+                state.document_id, "title", JsValue.String(v: value)
+            )
+            var interpreter = runtime.interpreter
+            interpreter.host_document_title_value = JsValue.String(v: value)
+            runtime.interpreter = interpreter
+            state.runtime = runtime
+            self.runtime_state = Some(state)
         self._advance_ui_access_revision()
+
+    me _publish_same_document_simple_script_dom(
+        next_dom: BeDomNode, next_runtime_state: BrowserRuntimeState?
+    ) -> Result<bool, text>:
+        self.simple_script_executor.begin_same_document_dom_update()
+        val published = self.publish_dom_snapshot(
+            next_dom, true, next_runtime_state
+        )
+        self.simple_script_executor.end_same_document_dom_update()
+        published
 
     me _set_simple_script_body_text(value: text):
         val html = escape_html_text(value)
@@ -347,8 +368,8 @@ impl BrowserSession:
             runtime.interpreter = interpreter
             state.runtime = runtime
             next_runtime_state = Some(state)
-        val published = self.publish_dom_snapshot(
-            next_dom, true, next_runtime_state
+        val published = self._publish_same_document_simple_script_dom(
+            next_dom, next_runtime_state
         )
         if published.is_ok():
             self.current_body_html = html
@@ -373,8 +394,8 @@ impl BrowserSession:
             runtime.interpreter = interpreter
             state.runtime = runtime
             next_runtime_state = Some(state)
-        val published = self.publish_dom_snapshot(
-            next_dom, true, next_runtime_state
+        val published = self._publish_same_document_simple_script_dom(
+            next_dom, next_runtime_state
         )
         if published.is_ok():
             self.current_body_html = value

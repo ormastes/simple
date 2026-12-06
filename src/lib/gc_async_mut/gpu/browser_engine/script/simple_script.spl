@@ -53,6 +53,7 @@ pub class SimpleScriptExecutor:
     _callback_ids: [i64]
     _callback_sources: [text]
     _callback_count: i64
+    _preserve_on_next_install: bool
     fetch_dispatch: FetchDispatch?
     _runner: ScriptRunner
     dom_vm: SimpleScriptDomVm
@@ -70,22 +71,34 @@ pub class SimpleScriptExecutor:
             _callback_ids: [],
             _callback_sources: [],
             _callback_count: 0,
+            _preserve_on_next_install: false,
             fetch_dispatch: None,
             _runner: ScriptRunner.new(),
             dom_vm: vm
         )
+
+    me begin_same_document_dom_update():
+        """Preserve active callbacks, timers, and console across one same-document DOM snapshot."""
+        self._preserve_on_next_install = true
+
+    me end_same_document_dom_update():
+        """Clear any unconsumed same-document preservation guard."""
+        self._preserve_on_next_install = false
 
     me install_document_state(
         dom_root: BeDomNode, index: DomIdentityIndex,
         generation: DomDocumentGeneration
     ) -> bool:
         """Install one BrowserSession-committed DOM/index/script state."""
+        val preserve_same_doc = self._preserve_on_next_install
+        self._preserve_on_next_install = false
         if index.generation.value != generation.value:
             return false
         var replaces_document = true
         if val Some(current) = self._dom_generation:
             replaces_document = current.value != generation.value
-        if replaces_document:
+        val reset_document_state = replaces_document and not preserve_same_doc
+        if reset_document_state:
             self._event_loop = ScriptEventLoop.new()
             self._console_buf.clear()
             self._callback_ids = []
@@ -100,7 +113,7 @@ pub class SimpleScriptExecutor:
         # event turns that publish no change skip the tree walk and cache reset.
         if replaces_document:
             var vm = self.dom_vm
-            vm.install_document(dom_root, replaces_document)
+            vm.install_document(dom_root, reset_document_state)
             self.dom_vm = vm
         # Assign on a local before storing back: chained field assignment
         # (self._runner.x = ...) fails under the interpreter with
