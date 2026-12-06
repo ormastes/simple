@@ -1,0 +1,466 @@
+# QualificationReceiptV2 SDN Parser, 5-Triple Matrix Gate & Support Matrix Renderer
+#
+# Companion I/O & projection layer for `app.release.qualification_receipt_v2`:
+#   - Fail-closed SDN parser (`parse_qualification_receipt_v2_sdn`) matching the
+#     exact canonical format emitted by `format_qualification_receipt_v2_sdn`
+#   - 5-triple CI-stable `hosted_sdk` union promotion evaluator
+#     (`evaluate_five_triple_sdk_matrix_v2`)
+#   - Release support matrix Markdown renderer (`render_release_support_matrix_md`)
+
+use app.release.qualification_receipt_v2.{
+    QUALIFICATION_RECEIPT_SCHEMA_V2,
+    QualificationReceiptV2,
+    PromotionDecisionV2,
+    validate_qualification_receipt_v2,
+    evaluate_candidate_promotion_v2
+}
+
+pub val FIVE_TRIPLE_SDK_TARGETS_V2: [text] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc"
+]
+
+fn _contains_text(items: [text], target: text) -> bool:
+    for item in items:
+        if item == target:
+            return true
+    false
+
+fn _strip_cr(line: text) -> text:
+    if line.ends_with("\r"):
+        return line[0:line.len() - 1]
+    line
+
+fn _leading_spaces(line: text) -> Result<i64, text>:
+    var i = 0
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if ch == " ":
+            i = i + 1
+        elif ch == "\t":
+            return Err("tabs are not allowed in qualification receipt SDN indentation")
+        else:
+            return Ok(i)
+    Ok(line.len())
+
+fn _parse_sdn_string(field: text, raw: text, allow_bare: bool) -> Result<text, text>:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Err("missing string value for " + field)
+    if trimmed.starts_with("\""):
+        if trimmed.len() < 2:
+            return Err("unterminated quoted string for " + field)
+        var out = ""
+        var i = 1
+        val n = trimmed.len()
+        var closed = false
+        while i < n:
+            val ch = trimmed[i:i + 1]
+            if ch == "\\":
+                if i + 1 >= n:
+                    return Err("unterminated escape sequence for " + field)
+                val esc = trimmed[i + 1:i + 2]
+                if esc == "\"":
+                    out = out + "\""
+                elif esc == "\\":
+                    out = out + "\\"
+                elif esc == "n":
+                    out = out + "\n"
+                elif esc == "t":
+                    out = out + "\t"
+                elif esc == "r":
+                    out = out + "\r"
+                else:
+                    return Err("unsupported escape sequence for " + field + ": \\" + esc)
+                i = i + 2
+            elif ch == "\"":
+                if i != n - 1:
+                    return Err("unexpected trailing characters after closing quote for " + field)
+                closed = true
+                i = n
+            else:
+                out = out + ch
+                i = i + 1
+        if not closed:
+            return Err("unterminated quoted string for " + field)
+        return Ok(out)
+    if not allow_bare:
+        return Err("expected quoted string for " + field + ": " + trimmed)
+    if trimmed.contains("\"") or trimmed.contains("\\"):
+        return Err("malformed bare string for " + field + ": " + trimmed)
+    Ok(trimmed)
+
+fn _parse_sdn_i64(field: text, raw: text) -> Result<i64, text>:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return Err("missing integer value for " + field)
+    var neg = false
+    var start = 0
+    if trimmed.starts_with("-"):
+        neg = true
+        start = 1
+    if start >= trimmed.len():
+        return Err("invalid integer for " + field + ": " + trimmed)
+    if trimmed.len() - start > 18:
+        return Err("integer out of range for " + field + ": " + trimmed)
+    var acc: i64 = 0
+    var i = start
+    while i < trimmed.len():
+        val code = trimmed.char_code_at(i)
+        if code < 48 or code > 57:
+            return Err("invalid integer for " + field + ": " + trimmed)
+        acc = acc * 10 + (code - 48)
+        i = i + 1
+    if neg:
+        return Ok(-acc)
+    Ok(acc)
+
+fn _parse_sdn_bool(field: text, raw: text) -> Result<bool, text>:
+    val trimmed = raw.trim()
+    if trimmed == "true":
+        return Ok(true)
+    if trimmed == "false":
+        return Ok(false)
+    Err("invalid boolean for " + field + ": " + trimmed)
+
+pub fn parse_qualification_receipt_v2_sdn(content: text) -> Result<QualificationReceiptV2, text>:
+    if content.trim() == "":
+        return Err("qualification receipt SDN is empty")
+
+    var seen_receipt = false
+    var in_receipt = false
+    var receipt_indent: i64 = -1
+    var seen_counts = false
+    var in_counts = false
+    var counts_indent: i64 = -1
+    var seen_keys: [text] = []
+
+    var schema = ""
+    var source_commit = ""
+    var product_role = ""
+    var producer_phase: i64 = 0
+    var producer_digest = ""
+    var compiler_under_test_digest = ""
+    var artifact_digest = ""
+    var tools_compiler_compat = ""
+    var host_triple = ""
+    var target_triple = ""
+    var abi = ""
+    var backend = ""
+    var runtime_family = ""
+    var build_profile = ""
+    var scenario_manifest_digest = ""
+    var expected: i64 = 0
+    var executed: i64 = 0
+    var passed: i64 = 0
+    var failed: i64 = 0
+    var skipped: i64 = 0
+    var outcome = ""
+    var fallback_occurred = false
+    var log_ref = ""
+
+    for raw_line in content.split("\n"):
+        val line = _strip_cr(raw_line)
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        val indent = _leading_spaces(line)?
+
+        if indent == 0:
+            if trimmed == "receipt:":
+                if seen_receipt:
+                    return Err("duplicate receipt section")
+                seen_receipt = true
+                in_receipt = true
+                in_counts = false
+                continue
+            return Err("unexpected top-level entry in qualification receipt SDN: " + trimmed)
+
+        if not in_receipt:
+            return Err("indented line before receipt section: " + trimmed)
+
+        if receipt_indent < 0:
+            receipt_indent = indent
+
+        if in_counts:
+            if indent <= receipt_indent:
+                in_counts = false
+            else:
+                if counts_indent < 0:
+                    counts_indent = indent
+                if indent != counts_indent:
+                    return Err("inconsistent indentation inside counts section: " + trimmed)
+
+        if not in_counts:
+            if indent != receipt_indent:
+                return Err("inconsistent indentation inside receipt section: " + trimmed)
+
+        val colon_idx = trimmed.index_of(":")
+        if colon_idx <= 0:
+            return Err("malformed SDN field (missing ':'): " + trimmed)
+        val key = trimmed[0:colon_idx].trim()
+        val val_raw = trimmed[colon_idx + 1:].trim()
+
+        if not in_counts:
+            if key == "counts":
+                if val_raw != "":
+                    return Err("counts section must not have inline value")
+                if seen_counts:
+                    return Err("duplicate counts section")
+                seen_counts = true
+                in_counts = true
+                counts_indent = -1
+                continue
+
+            val scoped = "receipt." + key
+            if _contains_text(seen_keys, scoped):
+                return Err("duplicate field in receipt: " + key)
+            seen_keys.push(scoped)
+
+            if key == "schema":
+                schema = _parse_sdn_string(key, val_raw, true)?
+            elif key == "source_commit":
+                source_commit = _parse_sdn_string(key, val_raw, false)?
+            elif key == "product_role":
+                product_role = _parse_sdn_string(key, val_raw, false)?
+            elif key == "producer_phase":
+                producer_phase = _parse_sdn_i64(key, val_raw)?
+            elif key == "producer_digest":
+                producer_digest = _parse_sdn_string(key, val_raw, false)?
+            elif key == "compiler_under_test_digest":
+                compiler_under_test_digest = _parse_sdn_string(key, val_raw, false)?
+            elif key == "artifact_digest":
+                artifact_digest = _parse_sdn_string(key, val_raw, false)?
+            elif key == "tools_compiler_compat":
+                tools_compiler_compat = _parse_sdn_string(key, val_raw, false)?
+            elif key == "host_triple":
+                host_triple = _parse_sdn_string(key, val_raw, false)?
+            elif key == "target_triple":
+                target_triple = _parse_sdn_string(key, val_raw, false)?
+            elif key == "abi":
+                abi = _parse_sdn_string(key, val_raw, false)?
+            elif key == "backend":
+                backend = _parse_sdn_string(key, val_raw, false)?
+            elif key == "runtime_family":
+                runtime_family = _parse_sdn_string(key, val_raw, false)?
+            elif key == "build_profile":
+                build_profile = _parse_sdn_string(key, val_raw, false)?
+            elif key == "scenario_manifest_digest":
+                scenario_manifest_digest = _parse_sdn_string(key, val_raw, false)?
+            elif key == "outcome":
+                outcome = _parse_sdn_string(key, val_raw, false)?
+            elif key == "fallback_occurred":
+                fallback_occurred = _parse_sdn_bool(key, val_raw)?
+            elif key == "log_ref":
+                log_ref = _parse_sdn_string(key, val_raw, false)?
+            else:
+                return Err("unknown field in receipt: " + key)
+        else:
+            val scoped = "counts." + key
+            if _contains_text(seen_keys, scoped):
+                return Err("duplicate field in counts: " + key)
+            seen_keys.push(scoped)
+
+            if key == "expected":
+                expected = _parse_sdn_i64(key, val_raw)?
+            elif key == "executed":
+                executed = _parse_sdn_i64(key, val_raw)?
+            elif key == "passed":
+                passed = _parse_sdn_i64(key, val_raw)?
+            elif key == "failed":
+                failed = _parse_sdn_i64(key, val_raw)?
+            elif key == "skipped":
+                skipped = _parse_sdn_i64(key, val_raw)?
+            else:
+                return Err("unknown field in counts: " + key)
+
+    if not seen_receipt:
+        return Err("missing receipt section")
+    if not seen_counts:
+        return Err("missing counts section")
+
+    val required_keys: [text] = [
+        "receipt.schema",
+        "receipt.source_commit",
+        "receipt.product_role",
+        "receipt.producer_phase",
+        "receipt.producer_digest",
+        "receipt.compiler_under_test_digest",
+        "receipt.artifact_digest",
+        "receipt.tools_compiler_compat",
+        "receipt.host_triple",
+        "receipt.target_triple",
+        "receipt.abi",
+        "receipt.backend",
+        "receipt.runtime_family",
+        "receipt.build_profile",
+        "receipt.scenario_manifest_digest",
+        "counts.expected",
+        "counts.executed",
+        "counts.passed",
+        "counts.failed",
+        "counts.skipped",
+        "receipt.outcome",
+        "receipt.fallback_occurred",
+        "receipt.log_ref"
+    ]
+    for req in required_keys:
+        if not _contains_text(seen_keys, req):
+            return Err("missing required field: " + req)
+
+    val receipt = QualificationReceiptV2(
+        schema: schema,
+        source_commit: source_commit,
+        product_role: product_role,
+        producer_phase: producer_phase,
+        producer_digest: producer_digest,
+        compiler_under_test_digest: compiler_under_test_digest,
+        artifact_digest: artifact_digest,
+        tools_compiler_compat: tools_compiler_compat,
+        host_triple: host_triple,
+        target_triple: target_triple,
+        abi: abi,
+        backend: backend,
+        runtime_family: runtime_family,
+        build_profile: build_profile,
+        scenario_manifest_digest: scenario_manifest_digest,
+        expected: expected,
+        executed: executed,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        outcome: outcome,
+        fallback_occurred: fallback_occurred,
+        log_ref: log_ref
+    )
+    validate_qualification_receipt_v2(receipt)?
+    Ok(receipt)
+
+pub fn evaluate_five_triple_sdk_matrix_v2(
+    expected_source_commit: text,
+    receipts: [QualificationReceiptV2]
+) -> PromotionDecisionV2:
+    evaluate_candidate_promotion_v2(
+        expected_source_commit,
+        "hosted_sdk",
+        FIVE_TRIPLE_SDK_TARGETS_V2,
+        receipts
+    )
+
+fn _is_receipt_qualified(
+    expected_source_commit: text,
+    required_role: text,
+    r: QualificationReceiptV2
+) -> bool:
+    if expected_source_commit.trim() == "":
+        return false
+    if r.product_role != required_role:
+        return false
+    match validate_qualification_receipt_v2(r):
+        case Err(_): return false
+        case Ok(_): pass
+    if r.source_commit != expected_source_commit:
+        return false
+    if r.fallback_occurred:
+        return false
+    if r.outcome != "passed":
+        return false
+    if r.expected <= 0 or r.executed <= 0:
+        return false
+    if r.failed > 0 or r.skipped > 0:
+        return false
+    if r.executed < r.expected:
+        return false
+    true
+
+fn _select_target_receipt(
+    expected_source_commit: text,
+    required_role: text,
+    target: text,
+    receipts: [QualificationReceiptV2]
+) -> QualificationReceiptV2?:
+    var fallback_match: QualificationReceiptV2? = None
+    for r in receipts:
+        if r.product_role == required_role and r.target_triple == target:
+            if _is_receipt_qualified(expected_source_commit, required_role, r):
+                return Some(r)
+            if fallback_match == None:
+                fallback_match = Some(r)
+    fallback_match
+
+fn _md_cell(value: text) -> text:
+    var out = value.replace("\r", " ")
+    out = out.replace("\n", " ")
+    out = out.replace("|", "\\|")
+    out
+
+fn _md_code_cell(value: text) -> text:
+    val clean = _md_cell(value)
+    if clean == "" or clean == "-":
+        return "-"
+    "`" + clean + "`"
+
+pub fn render_release_support_matrix_md(
+    expected_source_commit: text,
+    required_role: text,
+    required_targets: [text],
+    receipts: [QualificationReceiptV2],
+    decision: PromotionDecisionV2
+) -> text:
+    val verdict = if decision.admitted: "ADMITTED" else: "BLOCKED"
+    var rows: [text] = []
+    var qualified_count: i64 = 0
+
+    for target in required_targets:
+        val matched = _select_target_receipt(expected_source_commit, required_role, target, receipts)
+        match matched:
+            case Some(r):
+                val is_qual = _contains_text(decision.qualified_targets, target) and
+                    _is_receipt_qualified(expected_source_commit, required_role, r)
+                var status = "BLOCKED"
+                if is_qual:
+                    status = "QUALIFIED"
+                    qualified_count = qualified_count + 1
+                elif r.outcome == "failed" or r.failed > 0:
+                    status = "FAILED"
+                val counts_cell = str(r.passed) + "/" + str(r.executed) + "/" + str(r.expected)
+                val row = "| " + _md_code_cell(target) +
+                    " | " + _md_code_cell(r.product_role) +
+                    " | " + _md_code_cell(r.backend) +
+                    " | " + _md_code_cell(r.runtime_family) +
+                    " | " + _md_code_cell(r.producer_digest) +
+                    " | " + _md_code_cell(r.compiler_under_test_digest) +
+                    " | " + counts_cell +
+                    " | " + status + " |"
+                rows.push(row)
+            case None:
+                val row = "| " + _md_code_cell(target) +
+                    " | " + _md_code_cell(required_role) +
+                    " | - | - | - | - | - | MISSING |"
+                rows.push(row)
+
+    var lines: [text] = [
+        "# Release Support Matrix",
+        "",
+        "- **Source Commit:** " + _md_code_cell(expected_source_commit),
+        "- **Product Role:** " + _md_code_cell(required_role),
+        "- **Promotion Verdict:** `" + verdict + "`",
+        "- **Qualified Targets:** " + str(qualified_count) + "/" + str(required_targets.len()),
+        "",
+        "| Target | Product Role | Backend | Runtime Family | Producer Digest | SUT Digest | Counts (passed/executed/expected) | Status |",
+        "|---|---|---|---|---|---|---|---|"
+    ]
+    for row in rows:
+        lines.push(row)
+
+    if decision.reasons.len() > 0:
+        lines.push("")
+        lines.push("## Blocking Reasons")
+        lines.push("")
+        for reason in decision.reasons:
+            lines.push("- " + _md_cell(reason))
+
+    lines.join("\n") + "\n"
