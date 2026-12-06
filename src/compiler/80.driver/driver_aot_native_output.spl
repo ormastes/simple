@@ -239,6 +239,7 @@ use compiler.driver.driver_ice_boundary.{
     ice_boundary_finalize}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_build_environment_identity.{native_build_module_environment_fingerprint_v1}
+use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1,
     native_group_request_v1}
@@ -2287,6 +2288,22 @@ impl CompilerDriver:
                 "typed storage registry is malformed before cache setup")
         # Retained objects are private to the actual effective environment.
         # A missing or invalid snapshot must not reuse an old environment namespace.
+        # The optional phase-1 proof is rechecked against the retained source
+        # owner vectors after lowering/eviction. It never changes the v1 cache
+        # config or admits any object. A failed explicit proof lane refuses.
+        if (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1" and
+                ctx.native_post_mir_source_admission_owner_v1.len() == 0:
+            return CompileResult.CodegenError("post-MIR source proof missing")
+        if ctx.native_post_mir_source_admission_owner_v1.len() > 0:
+            val unpacked = native_post_mir_source_admission_unpack_v1(
+                ctx.native_post_mir_source_admission_owner_v1)
+            if unpacked.is_err(): return CompileResult.CodegenError(unpacked.unwrap_err())
+            val source_proof = native_post_mir_source_admission_validate_v1(
+                unpacked.unwrap(), ctx.source_paths_owner,
+                ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+            if source_proof.is_err():
+                return CompileResult.CodegenError(source_proof.unwrap_err())
+            if trace: print "native-post-mir-source-proof-v1 owner-rows-valid"
         val environment_identity = native_build_module_environment_fingerprint_v1()
         if not environment_identity.valid:
             return CompileResult.CodegenError(

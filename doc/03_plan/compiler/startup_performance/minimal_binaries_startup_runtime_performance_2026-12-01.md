@@ -2181,6 +2181,127 @@ cache manifest/metadata copies. No repeated same-source build is needed for
 these observations. The 500 ms goal remains unqualified; safe reuse requires
 actual current complete action/output proof, not a relabeled rejected candidate.
 
+#### 19.4.3 Matching rejected capsule and exact configuration-subterm diagnosis (2026-12-06)
+
+Linux smoke `47627857821`, source `676eb35feeaf2c7c35576942681accd2d67ea7b5`,
+retained rejected Stage 2 candidate SHA-256
+`ef38c16477aaa12d54fcde760335fa43f397b8c1b30602e6fb5e4a5b696874cd`.
+The full CLI task timed out (124); this is diagnostic only. Its matched runtime
+receipt has capsule identity
+`8c2e5fbc8e2934b67184d91c0d8390f3101b9dd9af6a1dda240259de4ef03e14`,
+source snapshot, seed, run and attempt all equal to the candidate receipt.
+Candidate version/help and the same independently hashed prime/fresh object-only
+fixture both exited zero. Traced direct controller durations were 9.7052302 s
+and 8.6022752 s, not clean build qualification. Both independently emitted
+1,784-byte relocatable ELF outputs; no runtime link was attempted in this lane.
+The unchanged greeting object had identical SHA in the same cache scope
+`s5a6c798f955f94b05bc12399b84672ce`, but both modules rebuilt (0 reused).
+The fresh receipt still says `greeting reason=witness-mismatch detail=configuration`.
+
+The newly shipped trace emitted exactly one canonical nine-field record in each
+process. The **only changed subterms were environment and its composite
+options**; compiler, target, provider, emitter, codegen, storage and profile
+were identical. The actual environment digests were
+`7150400e4f424d8934221c1f1aa0d4b324caf25716ced1f1f49f1e248ee1d1f6` →
+`a0e1642f7cb03b4f6377caa66bea1c549be02633d306d0dd8b808f6c0262cc0a`.
+This excludes storage as the observed changed subterm on this route. The
+retained snapshot paths changed from revision `e56f1b6959e0f754a83137ee8404ac1d48ebbc334796447fb1d35fe5c071854a`
+to `e7158276f5656c45a5add728290a92cc3d3f84a09b096a30da9b68519679bfb6`;
+source-inventory CURRENT bytes also have distinct retained digests.
+The existing `native_build_warm_receipt.spl` acquisition owner writes the validated
+snapshot root, revision, tree and inventory fields into the environment; all four
+remain in `native_build_environment_identity.spl`'s module allowlist. This supplies
+source-level contributing terms, not a reconstruction of the entire private
+process environment. No per-field actual snapshot capture was retained; do not
+claim these are the only changed environment keys or drop them from existing keys.
+
+The normal executable diagnostic with the verified standalone `core-c-bootstrap`
+archive pair (`libsimple_compiler_backfill.a`, `libsimple_native_all.a`) also
+attempted an actual prime build. The child returned 1 after 11.0140264 s,
+not a timeout; it emitted both module objects and entered LLVM linking but
+`compile_runtime_objects` required `src/runtime/runtime.c` despite the explicit
+archive directory. Thus no native executable, fresh-app link time or output
+exists for this archive-only route. The hosted Rust rlib is a retained leaf,
+not a replacement for the canonical pair or synthesized managed admission.
+
+A separate materially changed executable control used the exact supplemental
+C runtime source archive at the same source commit (canonical `git archive`
+SHA-256 `c3d71682224dab931502639cf5c974fb879299c752cc53099602765aa952d480`)
+and the same verified retained archive pair. It performed the same-project
+prime/edit sequence with a private generated C runtime cache, Linux-local PATH,
+and traced direct build. Both native ELF artifacts were 57,048 bytes and the
+complete output oracles (`prime\noriginal\n`, `fresh\noriginal\n`) passed.
+Prime was 59.807821306 s including runtime construction; fresh was 6.047106883 s.
+The fresh log explicitly says `warm cache hit (53 entries)`; all 55 observed
+C cache records (objects and metadata) retained identical size, SHA, inode and
+mtime. Both retained archives were opened during each build; archive opens do
+not prove their members entered the final executable (the separate M20 final
+link capture shows generated C inputs instead). The Simple user module cache
+still rebuilt both modules, zero reused; this is a warm **generated runtime**
+result, not a warm user-library or <=500 ms pass. Keep archive-only refusal
+and this C-source supplement distinct.
+
+Serialized references explicitly linked prebuilt unchanged libraries and
+executed the same output oracles. C (`cc -O2`) prime 122.871484 ms / fresh
+124.782183 ms; Rust (`rustc -C opt-level=2`, `rlib`) prime 172.910477 ms /
+fresh 123.135784 ms. Go was unavailable on the Linux-local PATH and checked
+installation paths; the earlier historical Go result is a different row.
+These are individual direct controller observations, not a sample-qualified
+comparison; Simple's diagnostic tracing and unmatched user-module reuse
+preclude a clean product speed ratio.
+
+**Authority separation acceptance.** The existing environment projection is also
+used by the prelower cache. The post-MIR witness producer validates current
+source identity against disk, emitted MIR, direct dependency/resolution/layout
+facts, compiler/target/provider/emitter/options, and the current capsule and
+artifact hash. Its config also feeds phase2 compatibility import, unit-producer
+receipts and staged/grouped publication. A future opt-in, versioned release/no-debug
+post-MIR semantic witness must not alter those acquisition/transport identities
+or v1/prelower admission. Require a canonical authenticated current snapshot
+owner bound to every source/fact and evidence that no emission dependency is
+omitted (including source locations, macro/aspect output, ABI, initializer and
+layout). Reconstruct the current complete semantic capsule before reuse; reject
+incomplete proof, old-frame rows, changed dependencies/semantic environment or
+artifact mismatch. Keep debug/nonqualified modes on the exact existing key. The
+new SSpec guard in `cache_identity_unrelated_env_invariance_spec.spl` asserts
+independently changed acquisition fields invalidate both existing v1 identities.
+The proof-only implementation retains the authenticated preclosed request's
+selection receipt digest, source inventory digest/generation, binding digest,
+snapshot root, and exact ordered loaded source owner digest/count in
+`CompileContext` only under `SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF=1`. The existing
+selection wire owner checks canonical receipt bytes; the phase-1 caller
+compares complete loaded path/content/size membership and rejects duplicate or
+foreign rows before retaining an independent compact scalar-text vector with a corruption seal
+(the typed proof record remains local, and the seal grants no authority). Final native
+output rechecks the same owner vectors after lowering/eviction before any
+future semantic action could become eligible. No v1 key, cache admission or
+object reuse is changed; invalid explicit proof mode refuses, default remains
+unchanged. The receipt IO SSpec exercises actual publication/open and changed
+receipt/source/size/outside/duplicate/reordered owner rejection. Activation of
+a separate v2 final witness and integrated SSpec execution remain pending.
+
+The exact extracted receipt/proof helper component passed 18 native controls
+with the rejected `ef38c164` producer, actual selected SHA-256 library sources
+and 53 verified generated C runtime objects retained by the M20 diagnostic.
+Independent receipt wire SHA-256 was
+`27300e88da928d1253ce44ab0cb09145f72b98dc456fc0d375ccc7cc7f40d8d9`;
+build/link/run each exited zero. This checks Unicode physical-root handling,
+changed/foreign/duplicate/reordered rows, forged receipt and damaged owner
+frame without claiming integrated cross-phase CompileContext transfer. The
+first attempt failed before assertions due to a controller-only function
+extraction bug; one corrected exact dependency extraction passed. Evidence:
+`C:/dev/wt-perf/post-mir-source-proof-controls-20261206-r2/`.
+
+Raw object/trace evidence:
+`C:/dev/wt-perf/baseline-stage2-object-cache-result-47627857821/`.
+Matching archives/receipts:
+`C:/dev/wt-perf/remaining-host-bootstrap-20261202/remote-47627857821/`.
+Archive-only executable refusal:
+`C:/dev/wt-perf/baseline-stage2-runtime-build-result-47627857821/`.
+Exact supplemental source and serialized reference results:
+`C:/dev/wt-perf/baseline-stage2-runtime-source-result-47627857821/`,
+`C:/dev/wt-perf/baseline-stage2-reference-build-result-47627857821/`.
+
 ### 19.5 Recorded portable native build reference (2026-12-05)
 
 Historical Linux x86-64 WSL reference only, separate from the current

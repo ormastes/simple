@@ -39,3 +39,67 @@ describe "immutable entry closure receipt IO":
         expect(native_entry_closure_open_records_v1(path, published.unwrap()).is_err()).to_equal(true)
         expect(file_delete(path)).to_equal(true)
         expect(native_entry_closure_open_records_v1(path, published.unwrap()).is_err()).to_equal(true)
+
+
+    it "carries only loaded rows agreeing with the authenticated selection receipt":
+        step("publish and open a two-source selection using the existing receipt owner")
+        val root = secure_temp_dir(get_temp_dir(), "post-mir-source-owner-").unwrap()
+        val path = root + "/selection.v1"
+        val binding = NativeEntryClosureBindingV1("revision", "commit", "tree",
+            sha256_text("inventory"), "src/main.spl", ["src"],
+            sha256_text("policy"), sha256_text("producer"))
+        val binding_digest = native_entry_closure_binding_digest_v1(binding).unwrap()
+        val selected = NativeEntryClosureSelectionV1(binding_digest,
+            ["src/main.spl", "src/helper.spl"], [sha256_text("main"), sha256_text("helper")], [4, 6])
+        val receipt = native_entry_closure_publish_records_v1(path, selected).unwrap()
+        val opened = native_entry_closure_open_records_v1(path, receipt).unwrap()
+        expect(native_entry_closure_validate_selection_v1(binding, opened,
+            selected.identities, selected.digests, selected.byte_counts).is_ok()).to_equal(true)
+        val inventory_digest = sha256_text("admitted-inventory")
+        val paths = [root + "/src/main.spl", root + "/src/helper.spl"]
+        step("retain the compact proof and recheck the current source-owner rows")
+        val admitted = native_post_mir_source_admission_from_loaded_v1(root, inventory_digest, 1,
+            opened, receipt, paths, selected.digests, selected.byte_counts)
+        expect(admitted.is_ok()).to_equal(true)
+        val proof = admitted.unwrap()
+        expect(proof.source_count).to_equal(2)
+        expect(proof.selection_receipt_digest).to_equal(receipt)
+        expect(proof.binding_digest).to_equal(binding_digest)
+        expect(proof.loaded_source_digest).to_equal(receipt)
+        val packed = native_post_mir_source_admission_pack_v1(proof)
+        val unpacked = native_post_mir_source_admission_unpack_v1(packed)
+        expect(unpacked.is_ok()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(unpacked.unwrap(), paths,
+            selected.digests, selected.byte_counts).is_ok()).to_equal(true)
+        var damaged = packed
+        damaged[3] = "2"
+        expect(native_post_mir_source_admission_unpack_v1(damaged).is_err()).to_equal(true)
+        expect(proof.source_inventory_digest).to_equal(inventory_digest)
+        val unicode_root = root + "/한글"
+        val unicode_paths = [unicode_root + "/src/main.spl", unicode_root + "/src/helper.spl"]
+        val unicode_admitted = native_post_mir_source_admission_from_loaded_v1(
+            unicode_root, inventory_digest, 1, opened, receipt,
+            unicode_paths, selected.digests, selected.byte_counts)
+        expect(unicode_admitted.is_ok()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(unicode_admitted.unwrap(),
+            unicode_paths, selected.digests, selected.byte_counts).is_ok()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof, paths,
+            selected.digests, selected.byte_counts).is_ok()).to_equal(true)
+        step("refuse forged receipt, changed source bytes, outside and duplicate paths")
+        expect(native_post_mir_source_admission_from_loaded_v1(root, inventory_digest, 1,
+            opened, sha256_text("different receipt"), paths, selected.digests, selected.byte_counts).is_err()).to_equal(true)
+        val forged = NativeEntryClosureSelectionV1(binding_digest, selected.identities,
+            [sha256_text("changed"), selected.digests[1]], selected.byte_counts)
+        expect(native_post_mir_source_admission_from_loaded_v1(root, inventory_digest, 1,
+            forged, receipt, paths, forged.digests, selected.byte_counts).is_err()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof, paths,
+            forged.digests, selected.byte_counts).is_err()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof, paths,
+            selected.digests, [4, 7]).is_err()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof,
+            [paths[0], root + "-other/src/helper.spl"], selected.digests, selected.byte_counts).is_err()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof,
+            [paths[0], paths[0]], selected.digests, selected.byte_counts).is_err()).to_equal(true)
+        expect(native_post_mir_source_admission_validate_v1(proof,
+            [paths[1], paths[0]], [selected.digests[1], selected.digests[0]], [6, 4]).is_err()).to_equal(true)
+        expect(file_delete(path)).to_equal(true)

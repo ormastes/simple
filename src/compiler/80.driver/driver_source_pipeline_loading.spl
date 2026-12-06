@@ -22,6 +22,7 @@ use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1,
     driver_admitted_epoch_error_v1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_types.{CompileContext}
+use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_from_loaded_v1, native_post_mir_source_admission_pack_v1}
 use compiler.driver.cache.native_source_interface_index.{
     native_source_interface_index_from_sources_with_digests_v1}
 use compiler.common.driver_core_types.{SourceFile, source_file_authored_path}
@@ -299,6 +300,8 @@ impl CompilerDriver:
         true
 
     me load_sources_impl(preclosed: NativeEntryClosureRequestV1? = None) -> (CompileContext, bool):
+        self.ctx.native_post_mir_source_admission_owner_v1 = []
+        val post_mir_source_proof_requested = (sosix_env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1"
         driver_entry_sync_resolver_cwd_v1()
         # A previous compile's checked producer never authorizes a new lineage.
         self.ctx.config["aop_snapshot_producer_v2"] = ""
@@ -333,6 +336,9 @@ impl CompilerDriver:
             val handoff = native_entry_closure_handoff_take_prepared_v1()
             handoff_list = handoff.requests
             prepared_inputs = handoff.inputs
+        if post_mir_source_proof_requested and handoff_list.len() != 1:
+            self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
+            return (self.ctx, false)
         val admitted_task = driver_admitted_epoch_task_active_v1()
         if handoff_list.len() > 0 and driver_admitted_epoch_active_v1():
             self.ctx.add_error("preclosed parse selection cannot compose with admitted source epoch")
@@ -1657,6 +1663,29 @@ impl CompilerDriver:
             if published_closure_mode != "1":
                 self.ctx.add_error("preclosed source parser mode readback failed: {preclosed_snapshot_root}")
                 return (self.ctx, false)
+
+        # Explicit proof-only lane. No synthesis from ambient SCV strings: only
+        # the actual successfully authenticated preclosed selection can install
+        # a compact current-source proof, and only after source owner capture.
+        if post_mir_source_proof_requested and self.ctx.error_count_value == 0:
+            if admitted_preclosed.is_none() or handoff_list.len() != 1:
+                self.ctx.add_error("post-MIR source proof requires authenticated preclosed request")
+                return (self.ctx, false)
+            val request = handoff_list[0]
+            val checked = native_post_mir_source_admission_from_loaded_v1(
+                preclosed_snapshot_root, request.source_digest, request.generation,
+                admitted_preclosed.unwrap(), request.receipt_digest,
+                owned_paths, owned_identities, owned_byte_lengths)
+            if checked.is_err():
+                self.ctx.add_error(checked.unwrap_err())
+                return (self.ctx, false)
+            val proof = checked.unwrap()
+            # The compact scalar handoff has independent text storage, as do
+            # source path/identity vectors. The typed record stays local.
+            var owner_rows: [text] = []
+            for row in native_post_mir_source_admission_pack_v1(proof):
+                owner_rows.push(driver_source_owner_text_copy(row))
+            self.ctx.native_post_mir_source_admission_owner_v1 = owner_rows
 
         # Keep the scalar error verdict in this aggregate's owning frame.  The
         # self-hosted Stage2 ABI cannot safely pass the freshly copied

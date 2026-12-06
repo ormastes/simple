@@ -22,8 +22,8 @@ pub struct NativeEntryClosureSelectionV1:
     digests: [text]
     byte_counts: [i64]
 
-pub fn native_entry_closure_publish_records_v1(path: text, selection: NativeEntryClosureSelectionV1) -> Result<text, text>:
-    if path == "" or not builder_digest_valid_v1(selection.binding_digest) or
+fn _native_entry_closure_selection_wire_v1(selection: NativeEntryClosureSelectionV1) -> Result<text, text>:
+    if not builder_digest_valid_v1(selection.binding_digest) or
             selection.identities.len() < 1 or selection.identities.len() > 20000 or
             selection.identities.len() != selection.digests.len() or
             selection.identities.len() != selection.byte_counts.len():
@@ -40,8 +40,126 @@ pub fn native_entry_closure_publish_records_v1(path: text, selection: NativeEntr
         row = row + 1
     val wire = parts.join("")
     if wire.len() > 8 * 1024 * 1024: return Err("entry-closure-publication-too-large")
+    Ok(wire)
+
+pub fn native_entry_closure_publish_records_v1(path: text, selection: NativeEntryClosureSelectionV1) -> Result<text, text>:
+    if path == "": return Err("entry-closure-publication-invalid")
+    val wire = _native_entry_closure_selection_wire_v1(selection)?
     if not file_create_exclusive(path, wire): return Err("entry-closure-publication-conflict")
     Ok(sha256_text(wire))
+
+# Compact owner-carried proof of the *current* admitted source selection. This
+# does not admit a snapshot or object; only phase 1 after canonical preclosed
+# request admission may install it in CompileContext. No v1 key is changed.
+# reason: internal phase-owner wire carries the existing admitted i64 inventory generation and bounded row count unchanged.
+@allow(primitive_api)
+pub struct NativePostMirSourceAdmissionV1:
+    snapshot_root: text
+    source_inventory_digest: text
+    inventory_generation: i64
+    binding_digest: text
+    selection_receipt_digest: text
+    loaded_source_digest: text
+    source_count: i64
+
+fn _native_post_mir_loaded_selection_v1(root: text, binding_digest: text,
+        paths: [text], digests: [text], byte_counts: [i64]) -> Result<NativeEntryClosureSelectionV1, text>:
+    if root == "" or root.ends_with("/") or paths.len() < 1 or paths.len() > 20000 or
+            paths.len() != digests.len() or paths.len() != byte_counts.len():
+        return Err("post-mir-source-owner-shape")
+    val prefix = root + "/"
+    var identities: [text] = []
+    var seen: {text: bool} = {}
+    var row = 0
+    while row < paths.len():
+        if not paths[row].starts_with(prefix): return Err("post-mir-source-outside-snapshot")
+        val identity = paths[row].substring(prefix.byte_len())
+        if seen.contains_key(identity): return Err("post-mir-source-ambiguous")
+        seen[identity] = true
+        identities.push(identity)
+        row = row + 1
+    Ok(NativeEntryClosureSelectionV1(binding_digest, identities, digests, byte_counts))
+
+# The caller must already have authenticated the request and opened its selected
+# rows. The exact receipt digest binds order, identities, content and sizes;
+# fabricated/mutated rows or aliases are not eligible for this narrow proof.
+# reason: the canonical preclosed request supplies its checked i64 generation; this owner adapter does not invent a second epoch type.
+@allow(primitive_api)
+pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
+        source_inventory_digest: text, inventory_generation: i64,
+        selection: NativeEntryClosureSelectionV1, selection_receipt_digest: text,
+        paths: [text], digests: [text], byte_counts: [i64]) -> Result<NativePostMirSourceAdmissionV1, text>:
+    if not builder_digest_valid_v1(source_inventory_digest) or inventory_generation <= 0 or
+            not builder_digest_valid_v1(selection_receipt_digest):
+        return Err("post-mir-source-acquisition-invalid")
+    val wire = _native_entry_closure_selection_wire_v1(selection)?
+    if sha256_text(wire) != selection_receipt_digest:
+        return Err("post-mir-source-selection-receipt-mismatch")
+    val loaded = _native_post_mir_loaded_selection_v1(root, selection.binding_digest,
+        paths, digests, byte_counts)?
+    # Verify membership independent of phase-1 traversal order, then seal the
+    # *actual* ordered owner rows for the later phase boundary. An alias or
+    # repeated selection is not a proof of an exactly selected source set.
+    if loaded.identities.len() != selection.identities.len():
+        return Err("post-mir-source-owner-selection-mismatch")
+    var selected_rows: {text: text} = {}
+    for row in 0..selection.identities.len():
+        val identity = selection.identities[row]
+        if selected_rows.contains_key(identity): return Err("post-mir-source-ambiguous")
+        selected_rows[identity] = selection.digests[row] + "|" + selection.byte_counts[row].to_text()
+    for row in 0..loaded.identities.len():
+        val identity = loaded.identities[row]
+        if not selected_rows.contains_key(identity) or
+                selected_rows[identity] != loaded.digests[row] + "|" + loaded.byte_counts[row].to_text():
+            return Err("post-mir-source-owner-selection-mismatch")
+    val loaded_wire = _native_entry_closure_selection_wire_v1(loaded)?
+    Ok(NativePostMirSourceAdmissionV1(root, source_inventory_digest,
+        inventory_generation, selection.binding_digest, selection_receipt_digest,
+        sha256_text(loaded_wire), paths.len()))
+
+pub fn native_post_mir_source_admission_validate_v1(proof: NativePostMirSourceAdmissionV1,
+        paths: [text], digests: [text], byte_counts: [i64]) -> Result<(), text>:
+    if not builder_digest_valid_v1(proof.source_inventory_digest) or proof.inventory_generation <= 0 or
+            not builder_digest_valid_v1(proof.selection_receipt_digest) or
+            not builder_digest_valid_v1(proof.loaded_source_digest) or paths.len() != proof.source_count:
+        return Err("post-mir-source-acquisition-invalid")
+    val loaded = _native_post_mir_loaded_selection_v1(proof.snapshot_root, proof.binding_digest,
+        paths, digests, byte_counts)?
+    val wire = _native_entry_closure_selection_wire_v1(loaded)?
+    if sha256_text(wire) != proof.loaded_source_digest:
+        return Err("post-mir-source-owner-selection-mismatch")
+    Ok(())
+
+# The phase boundary carries scalar text rows, matching the established source
+# owner arrays. Avoid an Option<record> handle crossing the Stage2 ABI boundary.
+# The seal detects accidental owner-field corruption; it is not admission.
+fn _native_post_mir_source_owner_seal_v1(rows: [text]) -> text:
+    var parts: [text] = []
+    for row in rows:
+        parts.push(row.byte_len().to_text() + ":" + row)
+    sha256_text(parts.join(""))
+
+pub fn native_post_mir_source_admission_pack_v1(proof: NativePostMirSourceAdmissionV1) -> [text]:
+    var rows: [text] = ["native-post-mir-source-admission-v1", proof.snapshot_root,
+        proof.source_inventory_digest, proof.inventory_generation.to_text(),
+        proof.binding_digest, proof.selection_receipt_digest,
+        proof.loaded_source_digest, proof.source_count.to_text()]
+    rows.push(_native_post_mir_source_owner_seal_v1(rows))
+    rows
+
+pub fn native_post_mir_source_admission_unpack_v1(rows: [text]) -> Result<NativePostMirSourceAdmissionV1, text>:
+    if rows.len() != 9 or rows[0] != "native-post-mir-source-admission-v1":
+        return Err("post-mir-source-owner-frame-invalid")
+    val fields = rows[0:8]
+    if _native_post_mir_source_owner_seal_v1(fields) != rows[8]:
+        return Err("post-mir-source-owner-frame-invalid")
+    val generation = rows[3].to_i64() ?? -1
+    val count = rows[7].to_i64() ?? -1
+    if generation <= 0 or count < 1 or count > 20000 or
+            generation.to_text() != rows[3] or count.to_text() != rows[7]:
+        return Err("post-mir-source-owner-frame-invalid")
+    Ok(NativePostMirSourceAdmissionV1(rows[1], rows[2], generation,
+        rows[4], rows[5], rows[6], count))
 
 pub fn native_entry_closure_open_records_v1(path: text, expected_digest: text) -> Result<NativeEntryClosureSelectionV1, text>:
     if not builder_digest_valid_v1(expected_digest): return Err("entry-closure-receipt-digest-invalid")
