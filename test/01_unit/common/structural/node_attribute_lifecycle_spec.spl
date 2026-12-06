@@ -1,0 +1,252 @@
+# @cover src/compiler/00.common/data/node_lifecycle_contracts.spl 85%
+# @cover src/compiler/00.common/data/async_init_registry_v1.spl 85%
+# @cover src/compiler/00.common/data/stable_attr_store_v2.spl 80%
+# @req REQ-003 REQ-004 REQ-015
+"""
+## Purpose and audience
+Unit specification for node attribute lifecycle contracts: `NotInit<T>` /
+`NotInitNodeV1<T>` and `node_construction_*_v1` whole-node initialization and
+finalization transitions, frozen/immutable view rules (`PhaseCellTableV1`,
+`SnapshotLeaseV2`, non-writable `DataPropertyContractV2`), stale-handle and
+monotonic generation refusal (`NodeRegionTableV1`, `StableAttrI64StoreV2`), and
+async-init failure/retry/replacement sequences (NA-ASY-05..08).
+Category: Structural Contracts / Node Attribute Lifecycle.
+## Operator workflow
+SIMPLE_LIB=src bin/simple test test/01_unit/common/structural/node_attribute_lifecycle_spec.spl --mode=interpreter
+## Compatibility and limitations
+Pure-Simple state-machine and store contract verification via the interpreter lane.
+## Verification guidance and troubleshooting
+A failure in NotInit transitions indicates missing, repeated, or un-discarded
+fields escaped. A failure in frozen views or handle checks indicates stale or
+mutated aliases leaked past generation or incarnation fences.
+"""
+# Lifecycle: doc/01_research/local/node_attributes.md ;
+# doc/03_plan/sys_test/node_attributes.md ;
+# doc/04_architecture/compiler/node_attributes.md ;
+# doc/05_design/compiler/node_attributes_master_arch_design_plan_2026-11-29.md
+# @manual_section: node-attribute-lifecycle-unit
+
+use std.spec.*
+use compiler.common.data.attribute_schema_v1.{AttrPlacementV1}
+use compiler.common.data.data_schema_contracts.{
+    DataAttrDeclV1, DataSchemaSurfaceV1, DataDeclOriginV1, DataRequirednessV1,
+    data_attr_decl_v1, data_type_ref_v1, data_decl_provenance_v1, data_schema_authority_v1
+}
+use compiler.common.data.data_schema_contracts_v2.{
+    DataPropertyContractV2, DataPropertyKindV2, DataVisibilityV2
+}
+use compiler.common.data.data_schema_property_resolver_v1.{data_property_contract_error_v2}
+use compiler.common.data.data_schema_resolver.{data_schema_resolve_v1}
+use compiler.common.data.node_lifecycle_contracts.*
+use compiler.common.data.async_init_registry_v1.*
+use compiler.common.data.stable_attr_store_v2.{
+    HandleAccessErrorV2, handle_access_error_token_v2,
+    stable_attr_i64_store_with_owner_v2
+}
+
+struct LifecycleNodePayload:
+    op: i64
+    label: text
+
+fn lifecycle_schema() -> DataSchemaSurfaceV1:
+    val prov = data_decl_provenance_v1(DataDeclOriginV1.Spl, "ast.spl", 1, "compiler.ast")
+    val decls = [
+        data_attr_decl_v1("compiler.ast", "BinaryNode", "left",
+            data_type_ref_v1("compiler.ExprId", []), DataRequirednessV1.Required, "", prov),
+        data_attr_decl_v1("compiler.ast", "BinaryNode", "op",
+            data_type_ref_v1("i64", []), DataRequirednessV1.Defaulted, "default_plus", prov)
+    ]
+    data_schema_resolve_v1(data_schema_authority_v1("compiler.ast", ["compiler.ast"]), decls, []).unwrap()
+
+describe "NotInit<T> and whole-node construction transitions":
+    it "tracks field initialization bitmask, rejects partial finish or duplicate init, and finalizes Ready":
+        # @req REQ-003
+        step("Begin NotInit<T> construction with required and optional fields")
+        var builder: NotInit<LifecycleNodePayload> = NotInitNodeV1.begin("BinaryNode", ["op", "label", "note"], ["op", "label"])
+        expect(builder.is_finished()).to_equal(false)
+        expect(builder.is_discarded()).to_equal(false)
+        expect(builder.missing_fields()).to_equal(["op", "label"])
+        expect(builder.check_scope_exit().is_err()).to_equal(true)
+
+        expect(builder.set_field_value("op", "42").unwrap()).to_equal(true)
+        expect(builder.bitmask()).to_equal(1)
+        expect(builder.set_field_value("op", "99").is_err()).to_equal(true)
+
+        val partial = builder.try_finish(LifecycleNodePayload(op: 42, label: ""))
+        expect(partial.is_err()).to_equal(true)
+        expect(partial.unwrap_err()).to_equal(["label"])
+        expect(builder.is_finished()).to_equal(false)
+
+        expect(builder.set_field_value("label", "add").unwrap()).to_equal(true)
+        val built = builder.try_finish(LifecycleNodePayload(op: 42, label: "add")).unwrap()
+        expect(built.op).to_equal(42)
+        expect(built.label).to_equal("add")
+        expect(builder.is_finished()).to_equal(true)
+        expect(builder.check_scope_exit().unwrap()).to_equal(true)
+        expect(builder.discard().is_err()).to_equal(true)
+
+    it "supports discard exactly once and enforces declared defaults as explicit initializers":
+        # @req REQ-003
+        step("Discard an unfinished NotInit<T> once and verify post-discard operations fail")
+        var discarded_builder: NotInit<LifecycleNodePayload> = NotInitNodeV1.begin("BinaryNode", ["op", "label"], ["op", "label"])
+        expect(discarded_builder.discard().unwrap()).to_equal(true)
+        expect(discarded_builder.is_discarded()).to_equal(true)
+        expect(discarded_builder.check_scope_exit().unwrap()).to_equal(true)
+        expect(discarded_builder.discard().is_err()).to_equal(true)
+        expect(discarded_builder.set_field_value("op", "1").is_err()).to_equal(true)
+        expect(discarded_builder.try_finish(LifecycleNodePayload(op: 1, label: "x")).is_err()).to_equal(true)
+
+        step("Verify node_construction_try_finish_v1 refuses unexecuted defaults and accepts complete commits")
+        val schema = lifecycle_schema()
+        val begun = node_construction_begin_v1(schema, "BinaryNode")
+        expect(begun.ok).to_equal(true)
+        val step1 = node_construction_record_initialized_v1(schema, begun.facts, 1)
+        expect(step1.ok).to_equal(true)
+        val missing_default = node_construction_try_finish_v1(schema, step1.facts)
+        expect(missing_default.ok).to_equal(false)
+        expect(missing_default.reason).to_contain("op")
+        val step2 = node_construction_record_initialized_v1(schema, step1.facts, 2)
+        val ready = node_construction_try_finish_v1(schema, step2.facts)
+        expect(ready.ok).to_equal(true)
+        expect(node_construction_state_code_v1(ready.facts.state)).to_equal(1)
+
+describe "Immutable and frozen view rules":
+    it "freezes phase-cell publications, preserves waiter order, and rejects cycles":
+        # @req REQ-003 REQ-004
+        step("Register a waiter on a pending cell, publish once, and verify second publish fails")
+        var table = phase_cell_table_new_v1()
+        table = phase_cell_declare_v1(table, "hir", "mod_a").unwrap()
+        table = phase_cell_declare_v1(table, "hir", "mod_b").unwrap()
+        val waiting = phase_cell_await_v1(table, "mir:mod_a", "hir:mod_b").unwrap()
+        table = waiting.0
+        expect(phase_await_outcome_code_v1(waiting.1)).to_equal(1)
+
+        val published = phase_cell_publish_v1(table, "hir:mod_b", "digest:b_v1").unwrap()
+        table = published.0
+        expect(published.1).to_equal(["mir:mod_a"])
+        expect(phase_cell_publish_v1(table, "hir:mod_b", "digest:b_v2").is_err()).to_equal(true)
+        expect(phase_cell_fail_v1(table, "hir:mod_b", "late error").is_err()).to_equal(true)
+
+        val late_read = phase_cell_await_v1(table, "mir:mod_c", "hir:mod_b").unwrap()
+        expect(phase_await_outcome_code_v1(late_read.1)).to_equal(2)
+        expect(phase_await_value_v1(late_read.1)).to_equal("digest:b_v1")
+
+        step("Verify await cycle between two pending cells is diagnosed before registration")
+        var cyc_tbl = phase_cell_table_new_v1()
+        cyc_tbl = phase_cell_declare_v1(cyc_tbl, "hir", "x").unwrap()
+        cyc_tbl = phase_cell_declare_v1(cyc_tbl, "hir", "y").unwrap()
+        cyc_tbl = phase_cell_await_v1(cyc_tbl, "hir:x", "hir:y").unwrap().0
+        val cyc = phase_cell_await_v1(cyc_tbl, "hir:y", "hir:x")
+        expect(cyc.is_err()).to_equal(true)
+        expect(cyc.unwrap_err()).to_start_with("await cycle")
+
+    it "isolates RevisionImmutable snapshot leases from later live writes and rejects non-writable mutators":
+        # @req REQ-004 REQ-015
+        step("Pin a snapshot lease on epoch 1, migrate and mutate live store, then read frozen epoch 1")
+        var store = stable_attr_i64_store_with_owner_v2("weight", 11, AttrPlacementV1.ArrayPointer, 10)
+        val handle = store.set(5, 100).unwrap()
+        val lease = store.acquire_snapshot_lease()
+        val migrated = store.switch_backing_v2(AttrPlacementV1.HashPointer, false, false, false).unwrap()
+        expect(migrated.new_epoch).to_equal(2)
+
+        expect(store.set_handle(handle, 250).unwrap()).to_equal(true)
+        expect(store.get_handle(handle).unwrap()).to_equal(250)
+        expect(store.read_snapshot_v2(lease, 5).unwrap()).to_equal(100)
+
+        expect(store.release_snapshot_lease(lease.lease_id)).to_equal(true)
+        match store.read_snapshot_v2(lease, 5):
+            case Ok(_): fail("expired snapshot lease unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("snapshot_expired")
+
+        step("Verify non-writable property contracts reject setters and write effects")
+        val readonly_with_setter = DataPropertyContractV2(
+            kind: DataPropertyKindV2.Stored,
+            visibility: DataVisibilityV2.Public,
+            visibility_owner: "",
+            writable: false,
+            mutation_owner: "",
+            getter: "",
+            setter: "illegal_write",
+            forward_attr: "",
+            phase: "core",
+            read_effects: [],
+            write_effects: [],
+            dependencies: []
+        )
+        expect(data_property_contract_error_v2(readonly_with_setter, DataRequirednessV1.Required, "").len() > 0).to_equal(true)
+
+describe "Stale-handle, generation exhaustion, and async-init refusal":
+    it "rejects wrong-owner, retired-node, retired-region, reset, and generation-exhausted handles":
+        # @req REQ-004
+        step("Validate NodeRegionTableV1 monotonic handle retirement across node and region")
+        var table_a = NodeRegionTableV1.create(1)
+        var table_b = NodeRegionTableV1.create(2)
+        val reg = table_a.alloc_region()
+        val h1 = table_a.alloc_node(reg, 501).unwrap()
+        val h2 = table_a.alloc_node(reg, 502).unwrap()
+        expect(table_a.validate_handle(h1).unwrap()).to_equal(h1.node_id)
+        expect(table_b.validate_handle(h1).is_err()).to_equal(true)
+
+        expect(table_a.retire_node(h1).unwrap()).to_equal(true)
+        expect(table_a.validate_handle(h1).is_err()).to_equal(true)
+        expect(table_a.retire_region(reg).unwrap()).to_equal(true)
+        expect(table_a.validate_handle(h2).is_err()).to_equal(true)
+
+        step("Verify StableAttrI64StoreV2 distinguishes wrong_owner, retired_owner, stale, and generation_exhausted")
+        var s1 = stable_attr_i64_store_with_owner_v2("tag", 71, AttrPlacementV1.ArrayPointer, 2)
+        var s2 = stable_attr_i64_store_with_owner_v2("tag", 72, AttrPlacementV1.ArrayPointer, 2)
+        val a1 = s1.set(0, 10).unwrap()
+        val _b1 = s2.set(0, 20).unwrap()
+
+        match s2.get_handle(a1):
+            case Ok(_): fail("wrong owner handle unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("wrong_owner")
+
+        expect(s1.retire(0).unwrap()).to_equal(true)
+        match s1.get_handle(a1):
+            case Ok(_): fail("stale handle unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("stale")
+
+        val a2 = s1.set(1, 20).unwrap()
+        expect(a2.slot_index).to_equal(0)
+        expect(a2.slot_generation).to_equal(2)
+        expect(s1.retire(1).unwrap()).to_equal(true)
+        expect(s1.is_slot_permanently_retired(0)).to_equal(true)
+        match s1.get_handle(a2):
+            case Ok(_): fail("generation-exhausted handle unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("generation_exhausted")
+
+        val live_before_reset = s1.set(2, 30).unwrap()
+        s1.reset()
+        match s1.get_handle(live_before_reset):
+            case Ok(_): fail("reset incarnation handle unexpectedly succeeded")
+            case Err(err): expect(handle_access_error_token_v2(err)).to_equal("retired_owner")
+
+    it "propagates failed async attempts to attached readers and accepts owner-authorized replacement (NA-ASY-05..08)":
+        # @req REQ-003 REQ-004
+        step("Claim async attribute on node 1, attach reader, fail attempt, then retire and publish replacement")
+        var owner = NodeRegionTableV1.create(1)
+        val reg = owner.alloc_region()
+        val n1 = owner.alloc_node(reg, 900).unwrap()
+        val reg0 = async_init_registry_new_v1(4)
+        expect(async_init_slot_count_v1(reg0)).to_equal(0)
+
+        val claim1 = async_init_claim_v1(reg0, owner, n1, "inferred_type", "TypeId", "TypeId", 1).unwrap()
+        val waited = async_init_await_owned_field_v1(claim1.0, owner, n1, "inferred_type", "reader:first").unwrap()
+        expect(phase_await_outcome_code_v1(waited.1)).to_equal(1)
+
+        val failed = async_init_fail_claimed_v1(waited.0, owner, claim1.1, "E_INFERENCE_FAILED").unwrap()
+        expect(failed.1).to_equal(["reader:first"])
+        val first_reader_seen = async_init_await_owned_field_v1(failed.0, owner, n1, "inferred_type", "reader:first").unwrap()
+        expect(phase_await_outcome_code_v1(first_reader_seen.1)).to_equal(3)
+        expect(phase_await_value_v1(first_reader_seen.1)).to_equal("E_INFERENCE_FAILED")
+
+        val retired = async_init_retire_node_v1(first_reader_seen.0, owner, n1).unwrap()
+        owner = retired.owner
+        val n2 = owner.alloc_node(reg, 900).unwrap()
+        val claim2 = async_init_claim_v1(retired.registry, owner, n2, "inferred_type", "TypeId", "TypeId", 2).unwrap()
+        val settled = async_init_publish_claimed_v1(claim2.0, owner, claim2.1, "type:i64").unwrap()
+        val fresh_reader = async_init_await_owned_field_v1(settled.0, owner, n2, "inferred_type", "reader:fresh").unwrap()
+        expect(phase_await_outcome_code_v1(fresh_reader.1)).to_equal(2)
+        expect(phase_await_value_v1(fresh_reader.1)).to_equal("type:i64")
+        expect(async_init_await_owned_field_v1(settled.0, owner, n1, "inferred_type", "reader:stale").unwrap_err()).to_start_with("E_ASYNC_INIT_STALE")
