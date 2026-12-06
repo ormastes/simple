@@ -33,13 +33,59 @@ impl<'a> MirLowerer<'a> {
             body_type: body.ty,
             defer_depth,
         });
+        let lambda_depth = self.lambda_frames.len();
+        if params.iter().any(|(_, ty)| *ty != TypeId::ANY) {
+            let body_stmts = [crate::hir::HirStmt::Expr(body.clone())];
+            let plain_frame = !super::returned_struct_free::has_defer(&body_stmts)
+                && !super::returned_struct_free::has_transient_scope_control(&body_stmts);
+            let empty_exempt = super::array_move::EscapeExempt::default();
+            let empty_exprs = std::collections::HashSet::new();
+            for (&param_local, (_, param_ty)) in param_local_indices.iter().zip(params.iter()) {
+                if *param_ty == TypeId::ANY || self.struct_param_is_read_only_leaf(&body_stmts, param_local) {
+                    continue;
+                }
+                if let Some((incoming, copy)) = self.copy_param_if_value_type(param_local, *param_ty)? {
+                    let can_free_on_exit = self.struct_releases
+                        && plain_frame
+                        && !super::array_move::local_escapes_except(&body_stmts, param_local, &empty_exempt);
+                    if can_free_on_exit {
+                        let inner = if super::returned_struct_free::mentions_scalar_except(
+                            &body_stmts,
+                            param_local,
+                            &empty_exprs,
+                        ) {
+                            self.entry_copy_deep_value_fields(*param_ty)
+                        } else {
+                            Vec::new()
+                        };
+                        self.lambda_param_copy_frees.push((
+                            lambda_depth,
+                            super::lowering_core::ParamCopyFree {
+                                param: param_local,
+                                incoming,
+                                copy,
+                                ty: *param_ty,
+                                inner,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         let body_reg = self
             .lower_expr(body)
             .and_then(|reg| self.emit_deferred_blocks_from(defer_depth, None).map(|()| reg));
+        let exit_free_res = if body_reg.is_ok() {
+            self.emit_lambda_param_copy_frees(lambda_depth)
+        } else {
+            Ok(())
+        };
+        self.lambda_param_copy_frees.retain(|(d, _)| *d < lambda_depth);
         self.lambda_frames.pop();
         self.state.try_defer_stack_mut()?.truncate(defer_depth);
         self.lambda_param_types.truncate(outer_lambda_params);
         let body_reg = body_reg?;
+        exit_free_res?;
 
         // HIR drops a lambda's locals (its params and any `val` in a block
         // body) once the body is lowered, so their indices can lie past the

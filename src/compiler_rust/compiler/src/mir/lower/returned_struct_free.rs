@@ -1230,7 +1230,7 @@ fn collect_returns(stmts: &[HirStmt], out: &mut Vec<usize>) {
     });
 }
 
-fn has_defer(stmts: &[HirStmt]) -> bool {
+pub(super) fn has_defer(stmts: &[HirStmt]) -> bool {
     let mut found = false;
     visit_lists(stmts, &mut |list| {
         found |= list.iter().any(|s| matches!(s, HirStmt::Defer { .. }));
@@ -2164,7 +2164,7 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
 
 /// [`mentions_are_scalar_field_reads`] with the expressions in `exempt`
 /// (the result leaves handing the block out) not counted as mentions.
-fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
+pub(super) fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
     fn primitive(ty: TypeId) -> bool {
         matches!(
             ty,

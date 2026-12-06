@@ -1476,3 +1476,37 @@ fn ufcs_free_function_return_type_matches_interpreter() {
         assert_success_parity(name, program, expected);
     }
 }
+
+/// Value-type `struct` parameters passed to lambdas preserve by-value semantics
+/// on both interpreter and strict Cranelift JIT: scalar/nested-struct field
+/// mutations stay local to the lambda, shared collection fields (`[i64]`) remain
+/// visible to the caller, while `class` parameters retain reference semantics
+/// (todo 900).
+#[test]
+fn lambda_value_struct_param_byval_matches_interpreter() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "lambda_byval_mutates_struct_direct_and_indirect.spl",
+            "struct Memo:\n    v: i64\n\nfn apply(f: fn(Memo) -> i64, m: Memo) -> i64:\n    f(m)\n\nfn main():\n    var m = Memo(v: 3)\n    val f = \\x:\n        x.v = 9\n        x.v\n    val a = f(m)\n    val g: fn(Memo) -> i64 = \\x:\n        x.v = 11\n        x.v\n    val b = apply(g, m)\n    val c = apply(\\x:\n        x.v = 13\n        x.v\n    , m)\n    print \"a={a} b={b} c={c} m={m.v}\"\n",
+            "a=9 b=11 c=13 m=3\n",
+        ),
+        (
+            "lambda_byval_shared_collection_and_obj_field.spl",
+            "struct Memo:\n    v: i64\n    items: [i64]\n\nclass Holder:\n    m: Memo\n\nfn main():\n    var m = Memo(v: 3, items: [1, 2])\n    val f = \\x:\n        x.v = 9\n        x.items.push(4)\n        x.v\n    val a = f(m)\n    var h = Holder(m: Memo(v: 5, items: [10]))\n    val g: fn(Memo) -> i64 = \\x:\n        x.v = 99\n        x.items.push(20)\n        x.v\n    val b = g(h.m)\n    print \"a={a} m={m.v}:{m.items.len()} b={b} h={h.m.v}:{h.m.items.len()}\"\n",
+            "a=9 m=3:3 b=99 h=5:2\n",
+        ),
+        (
+            "lambda_class_param_retains_reference_semantics.spl",
+            "class Box:\n    v: i64\n\nfn main():\n    var b = Box(v: 3)\n    val f: fn(Box) -> i64 = \\x:\n        x.v = 9\n        x.v\n    val r = f(b)\n    print \"r={r} b={b.v}\"\n",
+            "r=9 b=9\n",
+        ),
+        (
+            "lambda_typed_readonly_and_identity.spl",
+            "struct Memo:\n    v: i64\n\nfn main():\n    var m = Memo(v: 4)\n    val ro: fn(Memo) -> i64 = \\x: x.v + 1\n    val id: fn(Memo) -> Memo = \\x: x\n    val r = ro(m)\n    var c = id(m)\n    c.v = 8\n    print \"r={r} c={c.v} m={m.v}\"\n",
+            "r=5 c=8 m=4\n",
+        ),
+    ];
+    for (name, program, expected) in cases {
+        assert_success_parity(name, program, expected);
+    }
+}

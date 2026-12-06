@@ -817,7 +817,16 @@ impl Lowerer {
         capture_all: bool,
         ctx: &mut FunctionContext,
     ) -> LowerResult<HirExpr> {
-        self.lower_lambda_with_param_types(params, body, capture_all, ctx, &[])
+        let inferred_param_types: Vec<TypeId> = self
+            .expected_target_type
+            .and_then(|ty| match self.module.types.get(ty) {
+                Some(crate::hir::HirType::Function { params: fn_params, .. }) if fn_params.len() == params.len() => {
+                    Some(fn_params.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.lower_lambda_with_param_types(params, body, capture_all, ctx, &inferred_param_types)
     }
 
     /// Unannotated callback parameters receive the collection element types.
@@ -895,9 +904,15 @@ impl Lowerer {
         // Lower the lambda body with access to parameters. Typed params carry
         // their unit identity into the body (SPL-UNIT-002); untyped ones
         // shadow any outer local of the same name.
+        let lambda_body_expected = self.expected_target_type.and_then(|ty| match self.module.types.get(ty) {
+            Some(crate::hir::HirType::Function { ret, .. }) if *ret != TypeId::ANY && *ret != TypeId::VOID => Some(*ret),
+            _ => None,
+        });
+        let prev_expected = std::mem::replace(&mut self.expected_target_type, lambda_body_expected);
         let unit_scope = self.enter_lambda_unit_scope(params, ctx);
         let body_result = self.lower_expr(body, ctx);
         Self::leave_lambda_unit_scope(unit_scope, ctx);
+        self.expected_target_type = prev_expected;
         let body_hir = Box::new(body_result?);
         let body_ty = body_hir.ty;
 

@@ -3521,6 +3521,7 @@ impl<'a> MirLowerer<'a> {
         // return value is computed), after the defers that may read them.
         self.emit_text_loop_char_drops(0)?;
         self.emit_for_snapshot_releases(0)?;
+        self.emit_lambda_param_copy_frees(self.lambda_frames.len())?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.terminator = Terminator::Return(ret_reg);
