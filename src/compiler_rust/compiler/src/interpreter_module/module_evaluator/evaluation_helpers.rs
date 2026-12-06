@@ -81,13 +81,24 @@ fn imported_binding(source_owner: &Arc<str>, source_name: &str) -> (Arc<str>, St
         .unwrap_or_else(|| (Arc::clone(source_owner), source_name.to_owned()))
 }
 
+/// The binding-table key of the module whose `use` statement is being
+/// processed. An entry script evaluated without flattening has no module
+/// path; its root imports record under the same `<entry>` owner the
+/// flattened lane's markers and root function declarations use, so
+/// `import_bound_candidate`'s `<entry>` fallback finds them. Recording
+/// nothing (the old behavior) left entry-level selective imports to the
+/// first-registered tie-break, which is registration-order dependent.
+fn importing_owner(module_path: Option<&Path>) -> Option<Arc<str>> {
+    Some(module_owner(module_path).unwrap_or_else(|| Arc::from("<entry>")))
+}
+
 fn record_import_binding(
     module_path: Option<&Path>,
     local_name: &str,
     source_owner: Option<&Arc<str>>,
     source_name: &str,
 ) {
-    let (Some(importer), Some(source_owner)) = (module_owner(module_path), source_owner) else {
+    let (Some(importer), Some(source_owner)) = (importing_owner(module_path), source_owner) else {
         return;
     };
     let binding = imported_binding(source_owner, source_name);
@@ -124,7 +135,7 @@ fn record_reexport_binding(
 /// `names` as `record_import_binding(module_path, key, source_owner, key)`
 /// would, by one reference instead of one entry per key.
 fn record_import_layer(module_path: Option<&Path>, source_owner: Option<&Arc<str>>, names: &Arc<ModuleTable>) {
-    let (Some(importer), Some(source_owner)) = (module_owner(module_path), source_owner) else {
+    let (Some(importer), Some(source_owner)) = (importing_owner(module_path), source_owner) else {
         return;
     };
     crate::interpreter::record_owner_binding_layer(importer, Arc::clone(source_owner), Arc::clone(names));
@@ -963,25 +974,46 @@ fn process_use_stmt(
                         });
                     }
                 });
-                // The export table, the env and the binding table take the
-                // imported table BY REFERENCE (one layer, not one entry per
-                // export): copying it made each of them as wide as the
-                // module's transitive import closure. Same visible result --
+                // The export table and the env take the imported table BY
+                // REFERENCE (one layer, not one entry per export): copying it
+                // made each of them as wide as the module's transitive import
+                // closure. Same visible result --
                 // see `ExportTable::push_layer` / `CowEnv::push_import_layer`.
                 // doc/08_tracking/bug/interpreter_use_unpack_reexports_transitive_closure_2026-10-20.md
                 exports.push_layer(Arc::clone(&view.table));
-                record_import_layer(module_path, source_owner.as_ref(), &view.table);
                 env.push_import_layer(view.clone());
-                if let ImportTarget::Group(items) = &use_stmt.target {
-                    for item in items {
-                        if let ImportTarget::Aliased { name, alias } = item {
-                            if let Some(export_value) = view.get(name) {
-                                record_import_binding(module_path, alias, source_owner.as_ref(), name);
-                                env.insert(alias.clone(), export_value.clone());
-                                exports.insert(alias.clone(), export_value.clone());
+                // The BINDING table is different: a whole-surface layer there
+                // participates in overload/import-bound call resolution, so a
+                // selective import must not push one. A later selective
+                // import's layer used to evict the explicit forward bindings
+                // an earlier import recorded and rebind those names through
+                // its own (transitive) surface -- e.g. `use identity.{entity_ref}`
+                // followed by `use semantic.{ExecutionMode}` rebound
+                // `entity_ref` to a same-named function of a module the
+                // importer never named, in statement order. Only a glob
+                // import binds a whole surface; a group import binds exactly
+                // its named items, matching the flatten lane's import-binding
+                // markers. Bug:
+                // seed_overload_owner_flattened_param_order_dependent_rejection_2026-12-06.
+                match &use_stmt.target {
+                    ImportTarget::Glob => {
+                        record_import_layer(module_path, source_owner.as_ref(), &view.table);
+                    }
+                    ImportTarget::Group(items) => {
+                        for item in items {
+                            let (local_name, source_name) = match item {
+                                ImportTarget::Single(name) => (name, name),
+                                ImportTarget::Aliased { name, alias } => (alias, name),
+                                _ => continue,
+                            };
+                            if let Some(export_value) = view.get(source_name) {
+                                record_import_binding(module_path, local_name, source_owner.as_ref(), source_name);
+                                env.insert(local_name.clone(), export_value.clone());
+                                exports.insert(local_name.clone(), export_value.clone());
                             }
                         }
                     }
+                    ImportTarget::Single(_) | ImportTarget::Aliased { .. } => {}
                 }
             }
             // For glob imports, don't overwrite the unpacked exports with the module dict

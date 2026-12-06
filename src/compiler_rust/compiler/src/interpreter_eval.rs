@@ -1838,6 +1838,15 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                         let binds = match imported {
                                             Value::EnumType { .. } => true,
                                             Value::Constructor { .. } => crate::interpreter::enum_name_declared(source_name),
+                                            // A named free-function import binds for
+                                            // import-bound call resolution, exactly like
+                                            // the flattened lane's import-binding
+                                            // markers: without it an entry-level
+                                            // selective import fell to the
+                                            // first-registered tie-break, which is
+                                            // registration-order dependent. Bug:
+                                            // seed_overload_owner_flattened_param_order_dependent_rejection_2026-12-06.
+                                            Value::Function { .. } => true,
                                             _ => false,
                                         };
                                         if let (Some(owner), true) = (&source_owner, binds) {
