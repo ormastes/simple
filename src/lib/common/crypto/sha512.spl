@@ -505,11 +505,11 @@ fn _sha512_digest_words(data: [u8], h_len: i64) -> [i64]:
     st
 
 # SHA-512 of a byte list. Returns 64-byte list.
-fn sha512_bytes(data: [u8]) -> [u8]:
+pub fn sha512_bytes(data: [u8]) -> [u8]:
     sha512_family_words_to_bytes(_sha512_digest_words(data, 64), 8)
 
 # SHA-512/256 of a byte list. Returns first 32 bytes of SHA-512 with distinct IV.
-fn sha512_256_bytes(data: [u8]) -> [u8]:
+pub fn sha512_256_bytes(data: [u8]) -> [u8]:
     sha512_family_words_to_bytes(_sha512_digest_words(data, 32), 4)
 
 # SHA-512 of text input. Returns 128-char lowercase hex string.
@@ -563,3 +563,76 @@ fn sha512_msg_schedule_1(w: i64) -> i64:
 # Message schedule sigma_1 — used by MIR optimizer.
 fn sha512_msg_schedule_2(w: i64) -> i64:
     _rotr64(w, 19) ^ _rotr64(w, 61) ^ _lshr64(w, 6)
+
+# ============================================================================
+# Incremental SHA-512 Streaming Hasher
+# ============================================================================
+
+pub struct Sha512Hasher:
+    state: [i64]
+    block: [u8]
+    block_len: i64
+    prefix_len: i64
+
+    me reset():
+        self.state = sha512_family_iv(64)
+        var i = 0
+        while i < 128:
+            self.block[i] = 0u8
+            i = i + 1
+        self.block_len = 0
+        self.prefix_len = 0
+
+    me update(data: [u8]):
+        val n = data.len() as i64
+        if n <= 0:
+            return
+        var st: [i64] = []
+        var si = 0
+        while si < 8:
+            st.push(self.state[si])
+            si = si + 1
+        val w = sha512_family_block()
+        var i = 0
+        if self.block_len > 0:
+            while i < n and self.block_len < 128:
+                self.block[self.block_len] = data[i]
+                self.block_len = self.block_len + 1
+                i = i + 1
+            if self.block_len == 128:
+                _sha512_load_block(w, self.block, 0)
+                sha512_family_compress(st, w)
+                self.block_len = 0
+                self.prefix_len = self.prefix_len + 128
+        while i + 128 <= n:
+            _sha512_load_block(w, data, i)
+            sha512_family_compress(st, w)
+            self.prefix_len = self.prefix_len + 128
+            i = i + 128
+        while i < n:
+            self.block[self.block_len] = data[i]
+            self.block_len = self.block_len + 1
+            i = i + 1
+        self.state = st
+
+    fn finalize() -> [u8]:
+        var st: [i64] = []
+        var si = 0
+        while si < 8:
+            st.push(self.state[si])
+            si = si + 1
+        var tail: [u8] = []
+        var ti = 0
+        while ti < self.block_len:
+            tail.push(self.block[ti])
+            ti = ti + 1
+        sha512_family_absorb(st, tail, self.prefix_len, sha512_family_block())
+        sha512_family_words_to_bytes(st, 8)
+
+pub fn sha512_hasher_new() -> Sha512Hasher:
+    Sha512Hasher(
+        state: sha512_family_iv(64),
+        block: [0u8; 128],
+        block_len: 0,
+        prefix_len: 0
+    )

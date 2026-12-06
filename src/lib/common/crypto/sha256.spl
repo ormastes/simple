@@ -864,7 +864,155 @@ fn sha256_bytes_scalar(data: [u8]) -> [u8]:
         wi = wi + 1
     result
 
+# Compress one 64-byte block from `block[block_offset..block_offset+64]` into
+# an 8-word SHA-256 state and return the updated 8-word state.
+fn _sha256_compress_block(state: [i64], block: [u8], block_offset: i64, k: [i64]) -> [i64]:
+    val mask32 = 4294967295  # 0xFFFFFFFF
+    var w: [i64] = [0; 64]
+    var wi = 0
+    while wi < 16:
+        val base = block_offset + wi * 4
+        w[wi] = (
+            ((block[base    ] as i64) << 24) |
+            ((block[base + 1] as i64) << 16) |
+            ((block[base + 2] as i64) <<  8) |
+             (block[base + 3] as i64)
+        ) & mask32
+        wi = wi + 1
+    while wi < 64:
+        val w15 = w[wi - 15]
+        val w2  = w[wi - 2]
+        val s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & mask32
+        val s1 = (rotr32(w2, 17) ^ rotr32(w2,  19) ^ (w2  >> 10)) & mask32
+        w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+        wi = wi + 1
+
+    var a = state[0]
+    var b = state[1]
+    var c = state[2]
+    var d = state[3]
+    var e = state[4]
+    var f = state[5]
+    var g = state[6]
+    var hh = state[7]
+    var ri = 0
+    while ri < 64:
+        val big_s1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & mask32
+        val ch     = ((e & f) ^ ((e ^ mask32) & g)) & mask32
+        val temp1  = (hh + big_s1 + ch + k[ri] + w[ri]) & mask32
+        val big_s0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & mask32
+        val maj    = ((a & b) ^ (a & c) ^ (b & c)) & mask32
+        val temp2  = (big_s0 + maj) & mask32
+        hh = g
+        g  = f
+        f  = e
+        e  = (d + temp1) & mask32
+        d  = c
+        c  = b
+        b  = a
+        a  = (temp1 + temp2) & mask32
+        ri = ri + 1
+    [
+        (state[0] + a) & mask32,
+        (state[1] + b) & mask32,
+        (state[2] + c) & mask32,
+        (state[3] + d) & mask32,
+        (state[4] + e) & mask32,
+        (state[5] + f) & mask32,
+        (state[6] + g) & mask32,
+        (state[7] + hh) & mask32
+    ]
+
+# Incremental SHA-256 streaming hasher (value-struct with `me update` and
+# non-destructive `fn finalize() -> [u8]`).
+pub struct Sha256Hasher:
+    state: [i64]
+    block: [u8]
+    block_len: i64
+    total_bytes: i64
+    k: [i64]
+
+    me reset():
+        self.state = [
+            1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924,  528734635, 1541459225
+        ]
+        var i = 0
+        while i < 64:
+            self.block[i] = 0u8
+            i = i + 1
+        self.block_len = 0
+        self.total_bytes = 0
+
+    me update(data: [u8]):
+        val n = data.len() as i64
+        var i = 0
+        if self.block_len > 0:
+            while i < n and self.block_len < 64:
+                self.block[self.block_len] = data[i]
+                self.block_len = self.block_len + 1
+                i = i + 1
+            if self.block_len == 64:
+                self.state = _sha256_compress_block(self.state, self.block, 0, self.k)
+                self.block_len = 0
+        while i + 64 <= n:
+            self.state = _sha256_compress_block(self.state, data, i, self.k)
+            i = i + 64
+        while i < n:
+            self.block[self.block_len] = data[i]
+            self.block_len = self.block_len + 1
+            i = i + 1
+        self.total_bytes = self.total_bytes + n
+
+    fn finalize() -> [u8]:
+        val tail_blocks = if self.block_len < 56: 1 else: 2
+        val tail_len = tail_blocks * 64
+        var tail: [u8] = [0u8; 128]
+        var ti = 0
+        while ti < self.block_len:
+            tail[ti] = self.block[ti]
+            ti = ti + 1
+        tail[self.block_len] = 128u8
+        val bit_len = self.total_bytes * 8
+        tail[tail_len - 8] = ((bit_len >> 56) & 255).to_u8()
+        tail[tail_len - 7] = ((bit_len >> 48) & 255).to_u8()
+        tail[tail_len - 6] = ((bit_len >> 40) & 255).to_u8()
+        tail[tail_len - 5] = ((bit_len >> 32) & 255).to_u8()
+        tail[tail_len - 4] = ((bit_len >> 24) & 255).to_u8()
+        tail[tail_len - 3] = ((bit_len >> 16) & 255).to_u8()
+        tail[tail_len - 2] = ((bit_len >>  8) & 255).to_u8()
+        tail[tail_len - 1] = ( bit_len        & 255).to_u8()
+
+        var st = _sha256_compress_block(self.state, tail, 0, self.k)
+        if tail_blocks == 2:
+            st = _sha256_compress_block(st, tail, 64, self.k)
+
+        var result: [u8] = [0u8; 32]
+        var wi = 0
+        while wi < 8:
+            val w: i64 = st[wi]
+            result[wi * 4]     = ((w >> 24) & 255).to_u8()
+            result[wi * 4 + 1] = ((w >> 16) & 255).to_u8()
+            result[wi * 4 + 2] = ((w >>  8) & 255).to_u8()
+            result[wi * 4 + 3] = ( w        & 255).to_u8()
+            wi = wi + 1
+        result
+
+pub fn sha256_hasher_new() -> Sha256Hasher:
+    Sha256Hasher(
+        state: [
+            1779033703, 3144134277, 1013904242, 2773480762,
+            1359893119, 2600822924,  528734635, 1541459225
+        ],
+        block: [0u8; 64],
+        block_len: 0,
+        total_bytes: 0,
+        k: _sha256_k()
+    )
+
+export sha256_bytes, sha256_text
 export sha256_u8_hex, sha256_u8_fast_hex, sha256_u8_native_hex_or_empty, sha256_text_native_or_empty
 export sha256_u8_hex_zeroizing
 export sha256_runtime_fallback_used
 export Sha256StreamV1, sha256_stream_v1_new
+export Sha256Hasher, sha256_hasher_new
