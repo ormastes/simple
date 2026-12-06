@@ -198,6 +198,22 @@ fn licm_count_binop_in_block(block: MirBlock, expected: MirBinOp) -> i64:
             case _: pass_do_nothing
     count
 
+fn licm_count_test_literal(block: MirBlock, expected: text) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Const(_, MirConstValue.Str(value), _):
+                if value == expected:
+                    count = count + 1
+            case MirInstKind.Cast(_, operand, _):
+                match operand.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(value), _):
+                        if value == expected:
+                            count = count + 1
+                    case _: pass_do_nothing
+            case _: pass_do_nothing
+    count
+
 fn licm_build_dense_f64_loop(mode: text) -> MirFunction:
     val i64_ty = MirType.i64()
     val f64_ty = MirType(kind: MirTypeKind.F64)
@@ -230,6 +246,10 @@ fn licm_build_dense_f64_loop(mode: text) -> MirFunction:
     b.terminate_goto(header)
 
     b.switch_to_block(header)
+    if mode == "boxed-text-header":
+        val text_ty = MirType(kind: MirTypeKind.Opaque("str"))
+        val inline_text = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("header"), text_ty))
+        b.emit_cast(inline_text, i64_ty)
     val len_origin = if mode == "foreign-len": MirCallOrigin.Foreign else: MirCallOrigin.Runtime
     val len_fn = licm_rt_callee("rt_array_len", [arr_ty], i64_ty, len_origin)
     var n = LocalId(id: -1)
@@ -242,6 +262,15 @@ fn licm_build_dense_f64_loop(mode: text) -> MirFunction:
     b.terminate_if(mir_operand_copy(cond), body, exit)
 
     b.switch_to_block(body)
+    if mode == "boxed-text-body":
+        val text_ty = MirType(kind: MirTypeKind.Opaque("str"))
+        val dest = b.new_temp(text_ty)
+        b.emit_const(dest, MirConstValue.Str("record"), text_ty)
+        val inline_text = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("field"), text_ty))
+        b.emit_cast(inline_text, i64_ty)
+        val raw_ty = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val raw_dest = b.new_temp(raw_ty)
+        b.emit_const(raw_dest, MirConstValue.Str("raw"), raw_ty)
     # Invariant data-pointer load & invariant row*cols stride inside body
     val data_fn = licm_rt_callee("rt_f64_array_data", [arr_ty], i64_ty, MirCallOrigin.Runtime)
     val data_ptr = b.emit_call_value(data_fn, [mir_operand_copy(arr)], i64_ty)
@@ -322,6 +351,23 @@ describe "LoopInvariantMotion real MIR pass":
         val optimized = licm.optimize_function(func)
         expect(licm_count_binop_in_block(optimized.blocks[0], MirBinOp.Div)).to_equal(0)
         expect(licm_count_binop_in_block(optimized.blocks[2], MirBinOp.Div)).to_equal(1)
+
+    it "preserves the evaluation point of boxed text instructions and inline operands on zero-trip paths":
+        val func = licm_build_dense_f64_loop("boxed-text-body")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        for value in ["record", "field"]:
+            expect(licm_count_test_literal(optimized.blocks[0], value)).to_equal(0)
+            expect(licm_count_test_literal(optimized.blocks[2], value)).to_equal(1)
+
+        expect(licm_count_test_literal(optimized.blocks[0], "raw")).to_equal(1)
+
+    it "keeps an unvalidated header query after an earlier boxed operand":
+        val func = licm_build_dense_f64_loop("boxed-text-header")
+        var licm = LoopInvariantMotion.new()
+        val optimized = licm.optimize_function(func)
+        expect(licm_count_calls_in_block(optimized.blocks[0], "rt_array_len")).to_equal(0)
+        expect(licm_count_calls_in_block(optimized.blocks[1], "rt_array_len")).to_equal(1)
 
     it "refuses to hoist multi-def destination (preserves zero-trip prior value)":
         val func = licm_build_dense_f64_loop("multi-def-dest")
