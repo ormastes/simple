@@ -1,0 +1,529 @@
+# Video Codec Shared Kernels & Reorder Queue — Pure Simple
+#
+# Implements Sections 2.4, 4.2, and VID-002:
+# - `sad_block`: Sum of Absolute Differences over arbitrary w x h block
+# - `satd_4x4`: Exact 2D 4x4 Walsh-Hadamard Transform Sum of Absolute Transformed Differences
+# - `MotionVector` + `motion_search_diamond`: bounded hierarchical diamond motion search
+# - `dct_4x4_int` & `idct_4x4_int`: exact orthogonal H.264/AV1-style 4x4 integer butterfly
+# - `interpolate_halfpel`: clamped-border 6-tap Wiener subpel interpolation
+# - `deblock_edge_vertical`: edge-aware vertical block-boundary deblocking filter
+# - `FrameReorderSlot` & `FrameReorderQueue` (`VID-002`): PTS/DTS reordering with
+#   ResourceBudget bounds, dropped-frame accounting, and clean stream cancellation
+
+use std.common.media.core.{ResourceBudget, CodecError}
+
+fn _abs_i64(v: i64) -> i64:
+    if v < 0: -v else: v
+
+fn _clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: return lo
+    if v > hi: return hi
+    v
+
+fn _round_div_i64(num: i64, den: i64) -> i64:
+    val half = den / 2
+    if num >= 0: (num + half) / den else: -((-num + half) / den)
+
+# ============================================================================
+# Distortion Metrics: SAD & 4x4 Hadamard SATD
+# ============================================================================
+
+pub fn sad_block(
+    a: [u8],
+    a_stride: i64,
+    b: [u8],
+    b_stride: i64,
+    w: i64,
+    h: i64
+) -> i64:
+    """Compute Sum of Absolute Differences over a w x h block."""
+    if w <= 0 or h <= 0 or a_stride < w or b_stride < w:
+        return 0
+    var sum: i64 = 0
+    var y: i64 = 0
+    while y < h:
+        val a_row = y * a_stride
+        val b_row = y * b_stride
+        var x: i64 = 0
+        while x < w:
+            val diff = (a[a_row + x] as i64) - (b[b_row + x] as i64)
+            sum = sum + _abs_i64(diff)
+            x = x + 1
+        y = y + 1
+    sum
+
+pub fn satd_4x4(a: [u8], a_stride: i64, b: [u8], b_stride: i64) -> i64:
+    """Compute 4x4 Walsh-Hadamard SATD: (sum(|H * (A - B) * H^T|) + 1) / 2."""
+    var d: [i64] = [0; 16]
+    var r: i64 = 0
+    while r < 4:
+        var c: i64 = 0
+        while c < 4:
+            d[r * 4 + c] = (a[r * a_stride + c] as i64) - (b[r * b_stride + c] as i64)
+            c = c + 1
+        r = r + 1
+
+    # Horizontal 1D 4-point Hadamard butterfly on each row
+    var htmp: [i64] = [0; 16]
+    r = 0
+    while r < 4:
+        val off = r * 4
+        val s0 = d[off] + d[off + 1]
+        val s1 = d[off] - d[off + 1]
+        val s2 = d[off + 2] + d[off + 3]
+        val s3 = d[off + 2] - d[off + 3]
+        htmp[off] = s0 + s2
+        htmp[off + 1] = s1 + s3
+        htmp[off + 2] = s0 - s2
+        htmp[off + 3] = s1 - s3
+        r = r + 1
+
+    # Vertical 1D 4-point Hadamard butterfly on each column + abs sum
+    var abs_sum: i64 = 0
+    var c: i64 = 0
+    while c < 4:
+        val x0 = htmp[c]
+        val x1 = htmp[4 + c]
+        val x2 = htmp[8 + c]
+        val x3 = htmp[12 + c]
+        val s0 = x0 + x1
+        val s1 = x0 - x1
+        val s2 = x2 + x3
+        val s3 = x2 - x3
+        abs_sum = abs_sum + _abs_i64(s0 + s2)
+        abs_sum = abs_sum + _abs_i64(s1 + s3)
+        abs_sum = abs_sum + _abs_i64(s0 - s2)
+        abs_sum = abs_sum + _abs_i64(s1 - s3)
+        c = c + 1
+
+    (abs_sum + 1) / 2
+
+# ============================================================================
+# Bounded Hierarchical Diamond Motion Search
+# ============================================================================
+
+pub struct MotionVector:
+    dx: i64
+    dy: i64
+    cost: i64
+
+fn _sad_at_offset(
+    cur_plane: [u8],
+    cur_stride: i64,
+    blk_x: i64,
+    blk_y: i64,
+    ref_plane: [u8],
+    ref_stride: i64,
+    rx: i64,
+    ry: i64,
+    blk_w: i64,
+    blk_h: i64
+) -> i64:
+    var sum: i64 = 0
+    var y: i64 = 0
+    while y < blk_h:
+        val crow = (blk_y + y) * cur_stride + blk_x
+        val rrow = (ry + y) * ref_stride + rx
+        var x: i64 = 0
+        while x < blk_w:
+            val diff = (cur_plane[crow + x] as i64) - (ref_plane[rrow + x] as i64)
+            sum = sum + _abs_i64(diff)
+            x = x + 1
+        y = y + 1
+    sum
+
+pub fn motion_search_diamond(
+    cur_plane: [u8],
+    cur_stride: i64,
+    ref_plane: [u8],
+    ref_width: i64,
+    ref_height: i64,
+    ref_stride: i64,
+    blk_x: i64,
+    blk_y: i64,
+    blk_w: i64,
+    blk_h: i64,
+    search_range: i64
+) -> MotionVector:
+    """Bounded hierarchical diamond motion search returning best (dx, dy, SAD cost)."""
+    val max_rx = ref_width - blk_w
+    val max_ry = ref_height - blk_h
+    if blk_w <= 0 or blk_h <= 0 or max_rx < 0 or max_ry < 0:
+        return MotionVector(dx: 0, dy: 0, cost: 0)
+
+    val rng = if search_range < 0: 0 else: search_range
+    val init_rx = _clamp_i64(blk_x, 0, max_rx)
+    val init_ry = _clamp_i64(blk_y, 0, max_ry)
+    var best_dx = init_rx - blk_x
+    var best_dy = init_ry - blk_y
+    var best_cost = _sad_at_offset(
+        cur_plane, cur_stride, blk_x, blk_y,
+        ref_plane, ref_stride, init_rx, init_ry, blk_w, blk_h
+    )
+    if rng == 0 or best_cost == 0:
+        return MotionVector(dx: best_dx, dy: best_dy, cost: best_cost)
+
+    # Phase 1: Coarse multi-scale diamond seed scan (stride >= 2) to escape local minima
+    val coarse_step = if rng <= 8: 2 else: if rng <= 16: 4 else: rng / 4
+    var cy = -rng
+    while cy <= rng:
+        var cx = -rng
+        while cx <= rng:
+            val rx = blk_x + cx
+            val ry = blk_y + cy
+            if rx >= 0 and ry >= 0 and rx <= max_rx and ry <= max_ry:
+                val cost = _sad_at_offset(
+                    cur_plane, cur_stride, blk_x, blk_y,
+                    ref_plane, ref_stride, rx, ry, blk_w, blk_h
+                )
+                if cost < best_cost:
+                    best_cost = cost
+                    best_dx = cx
+                    best_dy = cy
+            cx = cx + coarse_step
+        cy = cy + coarse_step
+    if best_cost == 0:
+        return MotionVector(dx: best_dx, dy: best_dy, cost: 0)
+
+    # Phase 2: Iterative Large Diamond Search Pattern (LDSP)
+    val ldsp_x: [i64] = [0, 0, -2, 2, -1, 1, -1, 1]
+    val ldsp_y: [i64] = [-2, 2, 0, 0, -1, -1, 1, 1]
+    val max_iters = rng * 2 + 4
+    var iter: i64 = 0
+    while iter < max_iters and best_cost > 0:
+        var improved = false
+        val base_dx = best_dx
+        val base_dy = best_dy
+        var k: i64 = 0
+        while k < 8:
+            val cand_dx = base_dx + ldsp_x[k]
+            val cand_dy = base_dy + ldsp_y[k]
+            val rx = blk_x + cand_dx
+            val ry = blk_y + cand_dy
+            if _abs_i64(cand_dx) <= rng and _abs_i64(cand_dy) <= rng and rx >= 0 and ry >= 0 and rx <= max_rx and ry <= max_ry:
+                val cost = _sad_at_offset(
+                    cur_plane, cur_stride, blk_x, blk_y,
+                    ref_plane, ref_stride, rx, ry, blk_w, blk_h
+                )
+                if cost < best_cost:
+                    best_cost = cost
+                    best_dx = cand_dx
+                    best_dy = cand_dy
+                    improved = true
+            k = k + 1
+        if not improved:
+            break
+        iter = iter + 1
+
+    # Phase 3: Small Diamond Search Pattern (SDSP) refinement
+    val sdsp_x: [i64] = [0, 0, -1, 1]
+    val sdsp_y: [i64] = [-1, 1, 0, 0]
+    iter = 0
+    while iter < max_iters and best_cost > 0:
+        var improved = false
+        val base_dx = best_dx
+        val base_dy = best_dy
+        var k: i64 = 0
+        while k < 4:
+            val cand_dx = base_dx + sdsp_x[k]
+            val cand_dy = base_dy + sdsp_y[k]
+            val rx = blk_x + cand_dx
+            val ry = blk_y + cand_dy
+            if _abs_i64(cand_dx) <= rng and _abs_i64(cand_dy) <= rng and rx >= 0 and ry >= 0 and rx <= max_rx and ry <= max_ry:
+                val cost = _sad_at_offset(
+                    cur_plane, cur_stride, blk_x, blk_y,
+                    ref_plane, ref_stride, rx, ry, blk_w, blk_h
+                )
+                if cost < best_cost:
+                    best_cost = cost
+                    best_dx = cand_dx
+                    best_dy = cand_dy
+                    improved = true
+            k = k + 1
+        if not improved:
+            break
+        iter = iter + 1
+
+    MotionVector(dx: best_dx, dy: best_dy, cost: best_cost)
+
+# ============================================================================
+# 4x4 Integer Butterfly DCT & Exact Inverse IDCT (H.264 / AV1 Style)
+# ============================================================================
+
+pub fn dct_4x4_int(block: [i64]) -> [i64]:
+    """Forward 2D 4x4 integer butterfly transform Y = Cf * X * Cf^T."""
+    if block.len() < 16:
+        return [0; 16]
+
+    # Horizontal 1D Cf on rows
+    var tmp: [i64] = [0; 16]
+    var r: i64 = 0
+    while r < 4:
+        val o = r * 4
+        val s0 = block[o] + block[o + 3]
+        val s1 = block[o + 1] + block[o + 2]
+        val d0 = block[o] - block[o + 3]
+        val d1 = block[o + 1] - block[o + 2]
+        tmp[o] = s0 + s1
+        tmp[o + 1] = 2 * d0 + d1
+        tmp[o + 2] = s0 - s1
+        tmp[o + 3] = d0 - 2 * d1
+        r = r + 1
+
+    # Vertical 1D Cf on columns
+    var out: [i64] = [0; 16]
+    var c: i64 = 0
+    while c < 4:
+        val x0 = tmp[c]
+        val x1 = tmp[4 + c]
+        val x2 = tmp[8 + c]
+        val x3 = tmp[12 + c]
+        val s0 = x0 + x3
+        val s1 = x1 + x2
+        val d0 = x0 - x3
+        val d1 = x1 - x2
+        out[c] = s0 + s1
+        out[4 + c] = 2 * d0 + d1
+        out[8 + c] = s0 - s1
+        out[12 + c] = d0 - 2 * d1
+        c = c + 1
+
+    out
+
+pub fn idct_4x4_int(coeffs: [i64]) -> [i64]:
+    """Inverse 2D 4x4 integer butterfly transform X = round(Cf^T * (S * Y * S) * Cf / 1600)."""
+    if coeffs.len() < 16:
+        return [0; 16]
+
+    val scale: [i64] = [10, 4, 10, 4]
+    var z: [i64] = [0; 16]
+    var r: i64 = 0
+    while r < 4:
+        var c: i64 = 0
+        while c < 4:
+            z[r * 4 + c] = coeffs[r * 4 + c] * scale[r] * scale[c]
+            c = c + 1
+        r = r + 1
+
+    # Vertical 1D Cf^T on columns
+    var tmp: [i64] = [0; 16]
+    var c: i64 = 0
+    while c < 4:
+        val z0 = z[c]
+        val z1 = z[4 + c]
+        val z2 = z[8 + c]
+        val z3 = z[12 + c]
+        val e0 = z0 + z2
+        val e1 = z0 - z2
+        val o0 = 2 * z1 + z3
+        val o1 = z1 - 2 * z3
+        tmp[c] = e0 + o0
+        tmp[4 + c] = e1 + o1
+        tmp[8 + c] = e1 - o1
+        tmp[12 + c] = e0 - o0
+        c = c + 1
+
+    # Horizontal 1D Cf^T on rows + exact normalization / 1600
+    var out: [i64] = [0; 16]
+    r = 0
+    while r < 4:
+        val o = r * 4
+        val z0 = tmp[o]
+        val z1 = tmp[o + 1]
+        val z2 = tmp[o + 2]
+        val z3 = tmp[o + 3]
+        val e0 = z0 + z2
+        val e1 = z0 - z2
+        val o0 = 2 * z1 + z3
+        val o1 = z1 - 2 * z3
+        out[o] = _round_div_i64(e0 + o0, 1600)
+        out[o + 1] = _round_div_i64(e1 + o1, 1600)
+        out[o + 2] = _round_div_i64(e1 - o1, 1600)
+        out[o + 3] = _round_div_i64(e0 - o0, 1600)
+        r = r + 1
+
+    out
+
+# ============================================================================
+# Subpel 6-Tap Wiener Interpolation & Vertical Edge Deblocking
+# ============================================================================
+
+fn _sample_clamped(plane: [u8], width: i64, height: i64, stride: i64, px: i64, py: i64) -> i64:
+    val cx = _clamp_i64(px, 0, width - 1)
+    val cy = _clamp_i64(py, 0, height - 1)
+    plane[cy * stride + cx] as i64
+
+fn _horiz_6tap_raw(plane: [u8], width: i64, height: i64, stride: i64, x: i64, y: i64) -> i64:
+    val s0 = _sample_clamped(plane, width, height, stride, x - 2, y)
+    val s1 = _sample_clamped(plane, width, height, stride, x - 1, y)
+    val s2 = _sample_clamped(plane, width, height, stride, x, y)
+    val s3 = _sample_clamped(plane, width, height, stride, x + 1, y)
+    val s4 = _sample_clamped(plane, width, height, stride, x + 2, y)
+    val s5 = _sample_clamped(plane, width, height, stride, x + 3, y)
+    s0 - 5 * s1 + 20 * s2 + 20 * s3 - 5 * s4 + s5
+
+pub fn interpolate_halfpel(
+    plane: [u8],
+    width: i64,
+    height: i64,
+    stride: i64,
+    x: i64,
+    y: i64,
+    half_x: bool,
+    half_y: bool
+) -> u8:
+    """Clamped-border 6-tap Wiener half-pel interpolation [1, -5, 20, 20, -5, 1] / 32."""
+    if width <= 0 or height <= 0 or plane.len() == 0:
+        return 0u8
+    if not half_x and not half_y:
+        return _sample_clamped(plane, width, height, stride, x, y) as u8
+    if half_x and not half_y:
+        val raw = _horiz_6tap_raw(plane, width, height, stride, x, y)
+        return _clamp_i64((raw + 16) >> 5, 0, 255) as u8
+    if not half_x and half_y:
+        val s0 = _sample_clamped(plane, width, height, stride, x, y - 2)
+        val s1 = _sample_clamped(plane, width, height, stride, x, y - 1)
+        val s2 = _sample_clamped(plane, width, height, stride, x, y)
+        val s3 = _sample_clamped(plane, width, height, stride, x, y + 1)
+        val s4 = _sample_clamped(plane, width, height, stride, x, y + 2)
+        val s5 = _sample_clamped(plane, width, height, stride, x, y + 3)
+        val raw = s0 - 5 * s1 + 20 * s2 + 20 * s3 - 5 * s4 + s5
+        return _clamp_i64((raw + 16) >> 5, 0, 255) as u8
+
+    # Separable 2D (half_x and half_y)
+    val h0 = _horiz_6tap_raw(plane, width, height, stride, x, y - 2)
+    val h1 = _horiz_6tap_raw(plane, width, height, stride, x, y - 1)
+    val h2 = _horiz_6tap_raw(plane, width, height, stride, x, y)
+    val h3 = _horiz_6tap_raw(plane, width, height, stride, x, y + 1)
+    val h4 = _horiz_6tap_raw(plane, width, height, stride, x, y + 2)
+    val h5 = _horiz_6tap_raw(plane, width, height, stride, x, y + 3)
+    val raw2d = h0 - 5 * h1 + 20 * h2 + 20 * h3 - 5 * h4 + h5
+    _clamp_i64((raw2d + 512) >> 10, 0, 255) as u8
+
+pub fn deblock_edge_vertical(
+    plane: [u8],
+    stride: i64,
+    x: i64,
+    y: i64,
+    len: i64,
+    threshold: i64
+) -> [u8]:
+    """Edge-aware loop deblocking filter across vertical boundary between x-1 and x."""
+    var out = plane
+    if x < 2 or x + 1 >= stride or len <= 0 or threshold <= 0:
+        return out
+    val beta = if threshold / 2 > 0: threshold / 2 else: 1
+    val tc = if threshold / 2 > 0: threshold / 2 else: 1
+
+    var i: i64 = 0
+    while i < len:
+        val row = (y + i) * stride
+        if row >= 0 and row + x + 1 < out.len():
+            val p1 = out[row + x - 2] as i64
+            val p0 = out[row + x - 1] as i64
+            val q0 = out[row + x] as i64
+            val q1 = out[row + x + 1] as i64
+            val cond = _abs_i64(p0 - q0) < threshold and
+                _abs_i64(p1 - p0) < beta and
+                _abs_i64(q1 - q0) < beta
+            if cond:
+                val raw_delta = (4 * (q0 - p0) + (p1 - q1) + 4) >> 3
+                val delta = _clamp_i64(raw_delta, -tc, tc)
+                out[row + x - 1] = _clamp_i64(p0 + delta, 0, 255) as u8
+                out[row + x] = _clamp_i64(q0 - delta, 0, 255) as u8
+        i = i + 1
+
+    out
+
+# ============================================================================
+# Frame Reorder Queue (VID-002: PTS/DTS Order, Budget Bounds & Cancellation)
+# ============================================================================
+
+pub struct FrameReorderSlot:
+    pts: i64
+    dts: i64
+    is_keyframe: bool
+    payload: [u8]
+
+pub class FrameReorderQueue:
+    slots: [FrameReorderSlot]
+    max_frames: i64
+    max_bytes: i64
+    buffered_bytes: i64
+    dropped_frames: i64
+    canceled: bool
+    last_emitted_pts: i64
+    has_emitted: bool
+
+impl FrameReorderQueue:
+    pub static fn new(budget: ResourceBudget) -> FrameReorderQueue:
+        val mf = if budget.max_frames > 0: budget.max_frames else: 1
+        val mb = if budget.max_output_bytes > 0: budget.max_output_bytes else: 1
+        FrameReorderQueue(
+            slots: [],
+            max_frames: mf,
+            max_bytes: mb,
+            buffered_bytes: 0,
+            dropped_frames: 0,
+            canceled: false,
+            last_emitted_pts: 0,
+            has_emitted: false
+        )
+
+    pub fn len() -> i64:
+        self.slots.len()
+
+    pub fn dropped_count() -> i64:
+        self.dropped_frames
+
+    pub fn is_canceled() -> bool:
+        self.canceled
+
+    pub me push_frame(slot: FrameReorderSlot) -> Result<bool, CodecError>:
+        if self.canceled:
+            return Err(CodecError.Canceled("video reorder queue canceled"))
+        val psize = slot.payload.len()
+        if self.slots.len() >= self.max_frames or self.buffered_bytes + psize > self.max_bytes:
+            self.dropped_frames = self.dropped_frames + 1
+            return Err(CodecError.ResourceLimitExceeded("reorder queue full; frame dropped"))
+
+        # Insert maintaining ascending PTS (tie-break by ascending DTS)
+        var next_slots: [FrameReorderSlot] = []
+        var inserted = false
+        var i: i64 = 0
+        while i < self.slots.len():
+            val cur = self.slots[i]
+            val before = slot.pts < cur.pts or (slot.pts == cur.pts and slot.dts < cur.dts)
+            if not inserted and before:
+                next_slots.push(slot)
+                inserted = true
+            next_slots.push(cur)
+            i = i + 1
+        if not inserted:
+            next_slots.push(slot)
+
+        self.slots = next_slots
+        self.buffered_bytes = self.buffered_bytes + psize
+        Ok(true)
+
+    pub me pop_ready() -> Result<Option<FrameReorderSlot>, CodecError>:
+        if self.canceled:
+            return Err(CodecError.Canceled("video reorder queue canceled"))
+        if self.slots.len() == 0:
+            return Ok(None)
+        val front = self.slots[0]
+        var rest: [FrameReorderSlot] = []
+        var i: i64 = 1
+        while i < self.slots.len():
+            rest.push(self.slots[i])
+            i = i + 1
+        self.slots = rest
+        self.buffered_bytes = self.buffered_bytes - front.payload.len()
+        self.last_emitted_pts = front.pts
+        self.has_emitted = true
+        Ok(Some(front))
+
+    pub me cancel_stream():
+        self.canceled = true
+        self.slots = []
+        self.buffered_bytes = 0

@@ -6,11 +6,18 @@
 #   channel assignment (independent, left-side, right-side, mid-side),
 #   sample size (16-bit and 24-bit), UTF-8 frame number, exact CRC-8 (poly 0x07)
 # - Subframes: CONSTANT, VERBATIM, FIXED (orders 0..4), LPC (orders 1..32)
-# - Residual coding: Rice (4-bit) & Rice2 (5-bit) partitions with unary quotient,
-#   binary remainder, zigzag signed mapping, and escape partitions
+# - Residual coding: Rice (4-bit) & Rice2 (5-bit) partitions
 # - Frame footer: byte-aligned exact CRC-16 (poly 0x8005)
-#
-# Bit-exact across 16-bit and 24-bit mono, stereo, and multichannel streams.
+
+export use std.common.audio.flac_bits.{flac_crc8, flac_crc16, flac_compute_lpc_coeffs}
+use std.common.audio.flac_bits.{
+    FlacBitWriter, FlacBitReader,
+    flac_encode_utf8_num, flac_read_utf8_num,
+    flac_fixed_predict, flac_is_constant_channel, flac_choose_best_fixed_order,
+    flac_choose_best_rice_k,
+    flac_write_residuals, flac_decode_residuals,
+    flac_decode_block_size_code, flac_decode_sample_rate_code
+}
 
 pub struct FlacAudio:
     samples: [i32]          # interleaved signed integer PCM samples
@@ -19,356 +26,93 @@ pub struct FlacAudio:
     bits_per_sample: i64
 
 # ============================================================================
-# Normative CRC-8 (poly 0x07) & CRC-16 (poly 0x8005)
+# Subframe Encoders (CONSTANT, VERBATIM, FIXED, LPC)
 # ============================================================================
 
-pub fn flac_crc8(data: [u8], start: i64, end_excl: i64) -> u8:
-    """RFC 9639 §9.1.8: CRC-8 polynomial x^8 + x^2 + x^1 + 1 (0x07)."""
-    var crc: i64 = 0
-    var i = start
-    while i < end_excl:
-        crc = crc ^ (data[i] as i64)
-        var b: i64 = 0
-        while b < 8:
-            if (crc & 0x80) != 0:
-                crc = ((crc << 1) ^ 0x07) & 0xFF
-            else:
-                crc = (crc << 1) & 0xFF
-            b = b + 1
-        i = i + 1
-    crc as u8
-
-pub fn flac_crc16(data: [u8], start: i64, end_excl: i64) -> u16:
-    """RFC 9639 §9.3: CRC-16 polynomial x^16 + x^15 + x^2 + 1 (0x8005)."""
-    var crc: i64 = 0
-    var i = start
-    while i < end_excl:
-        crc = crc ^ ((data[i] as i64) << 8)
-        var b: i64 = 0
-        while b < 8:
-            if (crc & 0x8000) != 0:
-                crc = ((crc << 1) ^ 0x8005) & 0xFFFF
-            else:
-                crc = (crc << 1) & 0xFFFF
-            b = b + 1
-        i = i + 1
-    crc as u16
-
-# ============================================================================
-# MSB-First Bit Writer / Reader (dedicated for FLAC streams)
-# ============================================================================
-
-class _FlacBitWriter:
-    buf: [u8]
-    acc: i64
-    nbits: i64
-
-impl _FlacBitWriter:
-    static fn new() -> _FlacBitWriter:
-        _FlacBitWriter(buf: [], acc: 0, nbits: 0)
-
-    me write_bits(value: i64, count: i64):
-        var i = count - 1
-        while i >= 0:
-            val bit = (value >> i) & 1
-            self.acc = (self.acc << 1) | bit
-            self.nbits = self.nbits + 1
-            if self.nbits == 8:
-                self.buf.push((self.acc & 0xFF) as u8)
-                self.acc = 0
-                self.nbits = 0
-            i = i - 1
-
-    me write_signed(value: i64, count: i64):
-        val mask = (1 << count) - 1
-        self.write_bits(value & mask, count)
-
-    me write_unary(zeros: i64):
-        var z: i64 = 0
-        while z < zeros:
-            self.write_bits(0, 1)
-            z = z + 1
-        self.write_bits(1, 1)
-
-    me align_zero():
-        if self.nbits > 0:
-            val pad = 8 - self.nbits
-            self.write_bits(0, pad)
-
-    me write_bytes(bytes: [u8]):
-        self.align_zero()
-        var i: i64 = 0
-        while i < bytes.len():
-            self.buf.push(bytes[i])
-            i = i + 1
-
-class _FlacBitReader:
-    data: [u8]
-    byte_pos: i64
-    bit_pos: i64     # 0..7 within current byte (0 = MSB)
-
-impl _FlacBitReader:
-    static fn new(data: [u8], start_byte: i64) -> _FlacBitReader:
-        _FlacBitReader(data: data, byte_pos: start_byte, bit_pos: 0)
-
-    fn remaining_bits() -> i64:
-        val rem_bytes = self.data.len() - self.byte_pos
-        if rem_bytes <= 0:
-            return 0
-        rem_bytes * 8 - self.bit_pos
-
-    me read_bits(count: i64) -> Result<i64, text>:
-        if count == 0:
-            return Ok(0)
-        if count < 0 or count > 56 or self.remaining_bits() < count:
-            return Err("flac: unexpected EOF reading {count} bits")
-        var out: i64 = 0
-        var i: i64 = 0
-        while i < count:
-            val b = self.data[self.byte_pos] as i64
-            val bit = (b >> (7 - self.bit_pos)) & 1
-            out = (out << 1) | bit
-            self.bit_pos = self.bit_pos + 1
-            if self.bit_pos == 8:
-                self.bit_pos = 0
-                self.byte_pos = self.byte_pos + 1
-            i = i + 1
-        Ok(out)
-
-    me read_signed(count: i64) -> Result<i64, text>:
-        val u_r = self.read_bits(count)
-        if val Err(e) = u_r:
-            return Err(e)
-        var v = u_r.unwrap()
-        val sign_bit = 1 << (count - 1)
-        if (v & sign_bit) != 0:
-            v = v - (1 << count)
-        Ok(v)
-
-    me read_unary() -> Result<i64, text>:
-        var count: i64 = 0
-        while true:
-            if self.remaining_bits() <= 0:
-                return Err("flac: unexpected EOF in unary code")
-            val b = self.data[self.byte_pos] as i64
-            val bit = (b >> (7 - self.bit_pos)) & 1
-            self.bit_pos = self.bit_pos + 1
-            if self.bit_pos == 8:
-                self.bit_pos = 0
-                self.byte_pos = self.byte_pos + 1
-            if bit == 1:
-                return Ok(count)
-            count = count + 1
-            if count > 1048576:
-                return Err("flac: runaway unary code")
-        Ok(0)
-
-    me align_byte():
-        if self.bit_pos > 0:
-            self.bit_pos = 0
-            self.byte_pos = self.byte_pos + 1
-
-# ============================================================================
-# Zigzag & UTF-8 Coded Numbers
-# ============================================================================
-
-fn _zigzag_encode(v: i64) -> i64:
-    if v >= 0: v << 1 else: ((-v) << 1) - 1
-
-fn _zigzag_decode(u: i64) -> i64:
-    if (u & 1) == 0: u >> 1 else: -((u >> 1) + 1)
-
-fn _encode_utf8_num(v: i64) -> [u8]:
-    if v < 0x80:
-        return [v as u8]
-    if v < 0x800:
-        return [(0xC0 | (v >> 6)) as u8, (0x80 | (v & 0x3F)) as u8]
-    if v < 0x10000:
-        return [
-            (0xE0 | (v >> 12)) as u8,
-            (0x80 | ((v >> 6) & 0x3F)) as u8,
-            (0x80 | (v & 0x3F)) as u8
-        ]
-    [
-        (0xF0 | (v >> 18)) as u8,
-        (0x80 | ((v >> 12) & 0x3F)) as u8,
-        (0x80 | ((v >> 6) & 0x3F)) as u8,
-        (0x80 | (v & 0x3F)) as u8
-    ]
-
-fn _read_utf8_num(reader: _FlacBitReader) -> Result<i64, text>:
-    val b0_r = reader.read_bits(8)
-    if val Err(e) = b0_r:
-        return Err(e)
-    val b0 = b0_r.unwrap()
-    if (b0 & 0x80) == 0:
-        return Ok(b0)
-    var extra: i64 = 0
-    var value: i64 = 0
-    if (b0 & 0xE0) == 0xC0:
-        extra = 1
-        value = b0 & 0x1F
-    elif (b0 & 0xF0) == 0xE0:
-        extra = 2
-        value = b0 & 0x0F
-    elif (b0 & 0xF8) == 0xF0:
-        extra = 3
-        value = b0 & 0x07
-    elif (b0 & 0xFC) == 0xF8:
-        extra = 4
-        value = b0 & 0x03
-    elif (b0 & 0xFE) == 0xFC:
-        extra = 5
-        value = b0 & 0x01
-    else:
-        return Err("flac: invalid UTF-8 frame number lead byte")
-    var i: i64 = 0
-    while i < extra:
-        val bx_r = reader.read_bits(8)
-        if val Err(e) = bx_r:
-            return Err(e)
-        val bx = bx_r.unwrap()
-        if (bx & 0xC0) != 0x80:
-            return Err("flac: invalid UTF-8 continuation byte")
-        value = (value << 6) | (bx & 0x3F)
-        i = i + 1
-    Ok(value)
-
-# ============================================================================
-# Fixed Predictors (RFC 9639 §9.2.5)
-# ============================================================================
-
-fn _fixed_predict(samples: [i64], idx: i64, order: i64) -> i64:
-    if order == 0:
-        return 0
-    if order == 1:
-        return samples[idx - 1]
-    if order == 2:
-        return 2 * samples[idx - 1] - samples[idx - 2]
-    if order == 3:
-        return 3 * samples[idx - 1] - 3 * samples[idx - 2] + samples[idx - 3]
-    # order == 4
-    4 * samples[idx - 1] - 6 * samples[idx - 2] + 4 * samples[idx - 3] - samples[idx - 4]
-
-fn _choose_best_fixed_order(ch_samples: [i64]) -> (i64, [i64]):
+fn _encode_subframe(bw: FlacBitWriter, ch_samples: [i64], bps: i64):
     val n = ch_samples.len()
-    val max_order = if n < 4: n else: 4
-    var best_order: i64 = 0
-    var best_sum: i64 = -1
-    var best_res: [i64] = []
-
-    var order: i64 = 0
-    while order <= max_order:
-        var res: [i64] = []
-        var abs_sum: i64 = 0
-        var i = order
-        while i < n:
-            val pred = _fixed_predict(ch_samples, i, order)
-            val r = ch_samples[i] - pred
-            res.push(r)
-            abs_sum = abs_sum + (if r < 0: -r else: r)
-            i = i + 1
-        if best_sum < 0 or abs_sum < best_sum:
-            best_sum = abs_sum
-            best_order = order
-            best_res = res
-        order = order + 1
-    (best_order, best_res)
-
-fn _estimate_rice_bits(residuals: [i64], k: i64) -> i64:
-    var total: i64 = 0
-    var i: i64 = 0
-    while i < residuals.len():
-        val u = _zigzag_encode(residuals[i])
-        val q = u >> k
-        total = total + q + 1 + k
-        i = i + 1
-    total
-
-fn _is_constant_channel(ch_samples: [i64]) -> bool:
-    if ch_samples.len() == 0:
-        return true
-    val first = ch_samples[0]
-    var i: i64 = 1
-    while i < ch_samples.len():
-        if ch_samples[i] != first:
-            return false
-        i = i + 1
-    true
-
-fn _encode_subframe(bw: _FlacBitWriter, ch_samples: [i64], bps: i64):
-    val n = ch_samples.len()
-    # Constant subframe check
-    if _is_constant_channel(ch_samples):
-        bw.write_bits(0, 1)       # zero padding bit
+    if flac_is_constant_channel(ch_samples):
+        bw.write_bits(0, 1)
         bw.write_bits(0, 6)       # type 000000 = CONSTANT
-        bw.write_bits(0, 1)       # no wasted bits
+        bw.write_bits(0, 1)
         bw.write_signed(ch_samples[0], bps)
         return
 
-    val (order, residuals) = _choose_best_fixed_order(ch_samples)
-
-    # Pick optimal Rice2 parameter k in [0..24]
-    var best_k: i64 = 0
-    var best_rice_bits: i64 = _estimate_rice_bits(residuals, 0)
-    var k: i64 = 1
-    while k <= 24:
-        val bits = _estimate_rice_bits(residuals, k)
-        if bits < best_rice_bits:
-            best_rice_bits = bits
-            best_k = k
-        k = k + 1
-
+    val (order, residuals) = flac_choose_best_fixed_order(ch_samples)
+    val (best_k, best_rice_bits) = flac_choose_best_rice_k(residuals)
     val fixed_total_bits = order * bps + 2 + 4 + 5 + best_rice_bits
     val verbatim_bits = n * bps
 
     if verbatim_bits <= fixed_total_bits or best_rice_bits > 4 * verbatim_bits:
-        bw.write_bits(0, 1)       # zero pad
+        bw.write_bits(0, 1)
         bw.write_bits(1, 6)       # type 000001 = VERBATIM
-        bw.write_bits(0, 1)       # no wasted bits
+        bw.write_bits(0, 1)
         var i: i64 = 0
         while i < n:
             bw.write_signed(ch_samples[i], bps)
             i = i + 1
         return
 
-    # Emit FIXED subframe (type = 8 + order)
+    # FIXED subframe (type = 8 + order)
     bw.write_bits(0, 1)
     bw.write_bits(8 + order, 6)
-    bw.write_bits(0, 1)           # no wasted bits
-    # Warm-up samples
+    bw.write_bits(0, 1)
     var w: i64 = 0
     while w < order:
         bw.write_signed(ch_samples[w], bps)
         w = w + 1
-    # Residual coding: method 1 (Rice2, 5-bit param) when best_k >= 15 else method 0 (Rice, 4-bit)
-    val use_rice2 = best_k >= 15
-    if use_rice2:
-        bw.write_bits(1, 2)       # RICE2
-        bw.write_bits(0, 4)       # partition order 0 (1 partition)
-        bw.write_bits(best_k, 5)
-    else:
-        bw.write_bits(0, 2)       # RICE
-        bw.write_bits(0, 4)       # partition order 0
-        bw.write_bits(best_k, 4)
+    flac_write_residuals(bw, residuals, best_k)
 
-    val rem_mask = (1 << best_k) - 1
-    var r: i64 = 0
-    while r < residuals.len():
-        val u = _zigzag_encode(residuals[r])
-        val q = u >> best_k
-        val rem = u & rem_mask
-        bw.write_unary(q)
-        if best_k > 0:
-            bw.write_bits(rem, best_k)
-        r = r + 1
+fn _encode_subframe_lpc(bw: FlacBitWriter, ch_samples: [i64], bps: i64, req_order: i64):
+    val n = ch_samples.len()
+    if n <= 1:
+        _encode_subframe(bw, ch_samples, bps)
+        return
+    val order = if req_order >= n: n - 1 else: req_order
+    val prec: i64 = 12
+    val (coeffs, shift) = flac_compute_lpc_coeffs(ch_samples, order, prec)
+
+    var residuals: [i64] = []
+    var i = order
+    while i < n:
+        var acc: i64 = 0
+        var j: i64 = 0
+        while j < order:
+            acc = acc + coeffs[j] * ch_samples[i - 1 - j]
+            j = j + 1
+        val pred = acc >> shift
+        residuals.push(ch_samples[i] - pred)
+        i = i + 1
+
+    val (best_k, _best_bits) = flac_choose_best_rice_k(residuals)
+
+    # Emit genuine RFC 9639 LPC subframe (type = 31 + order, in 32..63)
+    bw.write_bits(0, 1)           # zero pad
+    bw.write_bits(31 + order, 6)  # LPC order 1..32
+    bw.write_bits(0, 1)           # no wasted bits
+    var w: i64 = 0
+    while w < order:
+        bw.write_signed(ch_samples[w], bps)
+        w = w + 1
+    bw.write_bits(prec - 1, 4)
+    bw.write_signed(shift, 5)
+    var c: i64 = 0
+    while c < order:
+        bw.write_signed(coeffs[c], prec)
+        c = c + 1
+    flac_write_residuals(bw, residuals, best_k)
 
 # ============================================================================
-# Public Encoder (RFC 9639)
+# Public Encoders (RFC 9639)
 # ============================================================================
 
-pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sample: i64) -> Result<[u8], text>:
-    """Encode interleaved signed 16-bit or 24-bit PCM samples into an RFC 9639 FLAC stream."""
+fn _encode_flac_impl(
+    samples: [i32],
+    sample_rate: i64,
+    channels: i64,
+    bits_per_sample: i64,
+    lpc_order: i64
+) -> Result<[u8], text>:
     if channels <= 0 or channels > 8:
         return Err("flac: channels must be 1..8, got {channels}")
     if sample_rate <= 0 or sample_rate > 655350:
@@ -381,32 +125,28 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
     val total_frames = samples.len() / channels
     val block_size: i64 = 1024
     val min_bs = if total_frames == 0: 16 else: if total_frames < block_size: total_frames else: block_size
-    val max_bs = if total_frames == 0: 16 else: if total_frames < block_size: total_frames else: block_size
+    val max_bs = min_bs
 
-    val bw = _FlacBitWriter.new()
-    # Stream marker: "fLaC"
-    bw.write_bytes([102u8, 76u8, 97u8, 67u8])
+    val bw = FlacBitWriter.new()
+    bw.write_bytes([102u8, 76u8, 97u8, 67u8])   # "fLaC"
 
     # METADATA_BLOCK_HEADER: is_last=1, type=0 (STREAMINFO), length=34
     bw.write_bits(1, 1)
     bw.write_bits(0, 7)
     bw.write_bits(34, 24)
-    # STREAMINFO (34 bytes = 272 bits)
     bw.write_bits(min_bs, 16)
     bw.write_bits(max_bs, 16)
-    bw.write_bits(0, 24)               # min frame size unknown
-    bw.write_bits(0, 24)               # max frame size unknown
+    bw.write_bits(0, 24)
+    bw.write_bits(0, 24)
     bw.write_bits(sample_rate, 20)
     bw.write_bits(channels - 1, 3)
     bw.write_bits(bits_per_sample - 1, 5)
     bw.write_bits(total_frames, 36)
-    # 16-byte MD5 signature (0 = unset per RFC 9639 §8.2)
     var m: i64 = 0
     while m < 16:
         bw.write_bits(0, 8)
         m = m + 1
 
-    # Encode audio frames
     var frame_idx: i64 = 0
     var pos_frame: i64 = 0
     while pos_frame < total_frames:
@@ -414,19 +154,13 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
         val cur_bs = if rem < block_size: rem else: block_size
         val frame_start = bw.buf.len()
 
-        # Frame header
-        bw.write_bits(0x3FFE, 14)      # sync code
-        bw.write_bits(0, 1)            # reserved
-        bw.write_bits(0, 1)            # fixed-blocksize stream
-
-        # Block size code: 7 = read 16-bit (bs - 1) from header tail
+        bw.write_bits(0x3FFE, 14)
+        bw.write_bits(0, 1)
+        bw.write_bits(0, 1)
         val bs_code = if cur_bs == 1024: 10 else: 7
         bw.write_bits(bs_code, 4)
-
-        # Sample rate code: 0 = get from STREAMINFO
         bw.write_bits(0, 4)
 
-        # Channel assignment (use mid-side = 10 for stereo when advantageous, else independent)
         var use_mid_side = false
         var ch_bufs: [[i64]] = []
         var c: i64 = 0
@@ -442,7 +176,6 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
         var ch_assign = channels - 1
         var enc_bufs = ch_bufs
         if channels == 2:
-            # Compare sum of absolute values of side vs right channel
             var abs_r: i64 = 0
             var abs_s: i64 = 0
             var i: i64 = 0
@@ -455,7 +188,7 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
                 i = i + 1
             if abs_s < abs_r:
                 use_mid_side = true
-                ch_assign = 10  # mid-side stereo
+                ch_assign = 10
                 var mid_b: [i64] = [0; cur_bs]
                 var side_b: [i64] = [0; cur_bs]
                 i = 0
@@ -463,38 +196,35 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
                     val lv = ch_bufs[0][i]
                     val rv = ch_bufs[1][i]
                     side_b[i] = lv - rv
-                    # Arithmetic floor division by 2: (lv + rv) >> 1
                     val sum = lv + rv
                     mid_b[i] = if sum >= 0: sum / 2 else: -((-sum + 1) / 2)
                     i = i + 1
                 enc_bufs = [mid_b, side_b]
 
         bw.write_bits(ch_assign, 4)
-        # Sample size code: 4 = 16-bit, 6 = 24-bit
         val ss_code = if bits_per_sample == 16: 4 else: 6
         bw.write_bits(ss_code, 3)
-        bw.write_bits(0, 1)            # reserved
+        bw.write_bits(0, 1)
 
-        # UTF-8 frame number
-        bw.write_bytes(_encode_utf8_num(frame_idx))
+        bw.write_bytes(flac_encode_utf8_num(frame_idx))
         if bs_code == 7:
             bw.write_bits(cur_bs - 1, 16)
 
-        # Header CRC-8
         val header_end = bw.buf.len()
         val crc8 = flac_crc8(bw.buf, frame_start, header_end)
         bw.write_bits(crc8 as i64, 8)
 
-        # Subframes
         c = 0
         while c < channels:
             var sub_bps = bits_per_sample
             if use_mid_side and c == 1:
-                sub_bps = bits_per_sample + 1  # side channel needs +1 bit
-            _encode_subframe(bw, enc_bufs[c], sub_bps)
+                sub_bps = bits_per_sample + 1
+            if lpc_order > 0:
+                _encode_subframe_lpc(bw, enc_bufs[c], sub_bps, lpc_order)
+            else:
+                _encode_subframe(bw, enc_bufs[c], sub_bps)
             c = c + 1
 
-        # Zero-pad to byte boundary & append CRC-16 footer
         bw.align_zero()
         val footer_crc = flac_crc16(bw.buf, frame_start, bw.buf.len())
         bw.write_bits(footer_crc as i64, 16)
@@ -504,92 +234,40 @@ pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sam
 
     Ok(bw.buf)
 
+pub fn encode_flac(samples: [i32], sample_rate: i64, channels: i64, bits_per_sample: i64) -> Result<[u8], text>:
+    """Encode interleaved signed 16-bit or 24-bit PCM samples into an RFC 9639 FLAC stream."""
+    _encode_flac_impl(samples, sample_rate, channels, bits_per_sample, 0)
+
+pub fn encode_flac_with_lpc(
+    samples: [i32],
+    sample_rate: i64,
+    channels: i64,
+    bits_per_sample: i64,
+    lpc_order: i64
+) -> Result<[u8], text>:
+    """Encode PCM samples into an RFC 9639 FLAC stream using genuine LPC subframes (order 1..32)."""
+    if lpc_order < 1 or lpc_order > 32:
+        return Err("flac: lpc_order must be 1..32, got {lpc_order}")
+    _encode_flac_impl(samples, sample_rate, channels, bits_per_sample, lpc_order)
+
 # ============================================================================
-# Subframe & Frame Decoder (RFC 9639)
+# Subframe & Stream Decoder (RFC 9639)
 # ============================================================================
 
-fn _decode_residuals(
-    br: _FlacBitReader,
-    block_size: i64,
-    pred_order: i64
-) -> Result<[i64], text>:
-    val method_r = br.read_bits(2)
-    if val Err(e) = method_r:
-        return Err(e)
-    val method = method_r.unwrap()
-    if method != 0 and method != 1:
-        return Err("flac: reserved residual coding method {method}")
-    val param_bits = if method == 0: 4 else: 5
-    val escape_val = if method == 0: 15 else: 31
-
-    val porder_r = br.read_bits(4)
-    if val Err(e) = porder_r:
-        return Err(e)
-    val porder = porder_r.unwrap()
-    val num_parts = 1 << porder
-    if block_size % num_parts != 0:
-        return Err("flac: block_size {block_size} not divisible by {num_parts} partitions")
-    val part_base = block_size / num_parts
-    if part_base < pred_order:
-        return Err("flac: partition size {part_base} < predictor order {pred_order}")
-
-    var residuals: [i64] = []
-    var p: i64 = 0
-    while p < num_parts:
-        val count = if p == 0: part_base - pred_order else: part_base
-        val k_r = br.read_bits(param_bits)
-        if val Err(e) = k_r:
-            return Err(e)
-        val k = k_r.unwrap()
-        if k == escape_val:
-            val raw_bits_r = br.read_bits(5)
-            if val Err(e) = raw_bits_r:
-                return Err(e)
-            val raw_bits = raw_bits_r.unwrap()
-            var i: i64 = 0
-            while i < count:
-                if raw_bits == 0:
-                    residuals.push(0)
-                else:
-                    val rv_r = br.read_signed(raw_bits)
-                    if val Err(e) = rv_r:
-                        return Err(e)
-                    residuals.push(rv_r.unwrap())
-                i = i + 1
-        else:
-            var i: i64 = 0
-            while i < count:
-                val q_r = br.read_unary()
-                if val Err(e) = q_r:
-                    return Err(e)
-                val rem_r = br.read_bits(k)
-                if val Err(e) = rem_r:
-                    return Err(e)
-                val u = (q_r.unwrap() << k) | rem_r.unwrap()
-                residuals.push(_zigzag_decode(u))
-                i = i + 1
-        p = p + 1
-
-    Ok(residuals)
-
-fn _decode_subframe(br: _FlacBitReader, block_size: i64, bps: i64) -> Result<[i64], text>:
+fn _decode_subframe(br: FlacBitReader, block_size: i64, bps: i64) -> Result<[i64], text>:
     val pad_r = br.read_bits(1)
-    if val Err(e) = pad_r:
-        return Err(e)
+    if val Err(e) = pad_r: return Err(e)
     if pad_r.unwrap() != 0:
         return Err("flac: subframe zero-pad bit non-zero")
     val stype_r = br.read_bits(6)
-    if val Err(e) = stype_r:
-        return Err(e)
+    if val Err(e) = stype_r: return Err(e)
     val stype = stype_r.unwrap()
     val wasted_flag_r = br.read_bits(1)
-    if val Err(e) = wasted_flag_r:
-        return Err(e)
+    if val Err(e) = wasted_flag_r: return Err(e)
     var wasted_bits: i64 = 0
     if wasted_flag_r.unwrap() == 1:
         val wb_r = br.read_unary()
-        if val Err(e) = wb_r:
-            return Err(e)
+        if val Err(e) = wb_r: return Err(e)
         wasted_bits = wb_r.unwrap() + 1
 
     val eff_bps = bps - wasted_bits
@@ -598,65 +276,54 @@ fn _decode_subframe(br: _FlacBitReader, block_size: i64, bps: i64) -> Result<[i6
 
     var samples: [i64] = [0; block_size]
     if stype == 0:
-        # CONSTANT
         val cv_r = br.read_signed(eff_bps)
-        if val Err(e) = cv_r:
-            return Err(e)
+        if val Err(e) = cv_r: return Err(e)
         val cv = cv_r.unwrap()
         var i: i64 = 0
         while i < block_size:
             samples[i] = cv
             i = i + 1
     elif stype == 1:
-        # VERBATIM
         var i: i64 = 0
         while i < block_size:
             val sv_r = br.read_signed(eff_bps)
-            if val Err(e) = sv_r:
-                return Err(e)
+            if val Err(e) = sv_r: return Err(e)
             samples[i] = sv_r.unwrap()
             i = i + 1
     elif stype >= 8 and stype <= 12:
-        # FIXED predictor order 0..4
         val order = stype - 8
         if order > block_size:
             return Err("flac: fixed predictor order {order} > block_size {block_size}")
         var w: i64 = 0
         while w < order:
             val wv_r = br.read_signed(eff_bps)
-            if val Err(e) = wv_r:
-                return Err(e)
+            if val Err(e) = wv_r: return Err(e)
             samples[w] = wv_r.unwrap()
             w = w + 1
-        val res_r = _decode_residuals(br, block_size, order)
-        if val Err(e) = res_r:
-            return Err(e)
+        val res_r = flac_decode_residuals(br, block_size, order)
+        if val Err(e) = res_r: return Err(e)
         val res = res_r.unwrap()
         var i = order
         while i < block_size:
-            samples[i] = _fixed_predict(samples, i, order) + res[i - order]
+            samples[i] = flac_fixed_predict(samples, i, order) + res[i - order]
             i = i + 1
     elif stype >= 32 and stype <= 63:
-        # LPC predictor order 1..32
         val order = stype - 31
         if order > block_size:
             return Err("flac: LPC order {order} > block_size {block_size}")
         var w: i64 = 0
         while w < order:
             val wv_r = br.read_signed(eff_bps)
-            if val Err(e) = wv_r:
-                return Err(e)
+            if val Err(e) = wv_r: return Err(e)
             samples[w] = wv_r.unwrap()
             w = w + 1
         val prec_r = br.read_bits(4)
-        if val Err(e) = prec_r:
-            return Err(e)
+        if val Err(e) = prec_r: return Err(e)
         val prec = prec_r.unwrap() + 1
         if prec == 16:
             return Err("flac: invalid LPC coefficient precision 15")
         val shift_r = br.read_signed(5)
-        if val Err(e) = shift_r:
-            return Err(e)
+        if val Err(e) = shift_r: return Err(e)
         val lpc_shift = shift_r.unwrap()
         if lpc_shift < 0:
             return Err("flac: negative LPC shift {lpc_shift}")
@@ -664,13 +331,11 @@ fn _decode_subframe(br: _FlacBitReader, block_size: i64, bps: i64) -> Result<[i6
         var c: i64 = 0
         while c < order:
             val cf_r = br.read_signed(prec)
-            if val Err(e) = cf_r:
-                return Err(e)
+            if val Err(e) = cf_r: return Err(e)
             coeffs[c] = cf_r.unwrap()
             c = c + 1
-        val res_r = _decode_residuals(br, block_size, order)
-        if val Err(e) = res_r:
-            return Err(e)
+        val res_r = flac_decode_residuals(br, block_size, order)
+        if val Err(e) = res_r: return Err(e)
         val res = res_r.unwrap()
         var i = order
         while i < block_size:
@@ -693,47 +358,6 @@ fn _decode_subframe(br: _FlacBitReader, block_size: i64, bps: i64) -> Result<[i6
 
     Ok(samples)
 
-fn _decode_block_size_code(code: i64, br: _FlacBitReader) -> Result<i64, text>:
-    if code == 1: return Ok(192)
-    if code >= 2 and code <= 5: return Ok(576 << (code - 2))
-    if code >= 8 and code <= 15: return Ok(256 << (code - 8))
-    if code == 6:
-        val v_r = br.read_bits(8)
-        if val Err(e) = v_r: return Err(e)
-        return Ok(v_r.unwrap() + 1)
-    if code == 7:
-        val v_r = br.read_bits(16)
-        if val Err(e) = v_r: return Err(e)
-        return Ok(v_r.unwrap() + 1)
-    Err("flac: reserved block size code {code}")
-
-fn _decode_sample_rate_code(code: i64, stream_sr: i64, br: _FlacBitReader) -> Result<i64, text>:
-    if code == 0: return Ok(stream_sr)
-    if code == 1: return Ok(88200)
-    if code == 2: return Ok(176400)
-    if code == 3: return Ok(192000)
-    if code == 4: return Ok(8000)
-    if code == 5: return Ok(16000)
-    if code == 6: return Ok(22050)
-    if code == 7: return Ok(24000)
-    if code == 8: return Ok(32000)
-    if code == 9: return Ok(44100)
-    if code == 10: return Ok(48000)
-    if code == 11: return Ok(96000)
-    if code == 12:
-        val v_r = br.read_bits(8)
-        if val Err(e) = v_r: return Err(e)
-        return Ok(v_r.unwrap() * 1000)
-    if code == 13:
-        val v_r = br.read_bits(16)
-        if val Err(e) = v_r: return Err(e)
-        return Ok(v_r.unwrap())
-    if code == 14:
-        val v_r = br.read_bits(16)
-        if val Err(e) = v_r: return Err(e)
-        return Ok(v_r.unwrap() * 10)
-    Err("flac: invalid sample rate code 15")
-
 pub fn flac_signature_valid(bytes: [u8]) -> bool:
     bytes.len() >= 42 and
         bytes[0] == 102u8 and bytes[1] == 76u8 and
@@ -744,7 +368,7 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
     if not flac_signature_valid(data):
         return Err("flac: missing fLaC marker or truncated STREAMINFO")
 
-    val br = _FlacBitReader.new(data, 4)
+    val br = FlacBitReader.new(data, 4)
     var stream_sr: i64 = 0
     var stream_ch: i64 = 0
     var stream_bps: i64 = 0
@@ -784,7 +408,6 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
             val declared_total = total_r.unwrap()
             if declared_total > 0 and declared_total * stream_ch > max_samples:
                 return Err("flac: declared sample count exceeds budget {max_samples}")
-            # Skip 16-byte MD5
             br.byte_pos = br.byte_pos + 16
             streaminfo_seen = true
         else:
@@ -816,15 +439,14 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
         if res0_r.unwrap() != 0 or res1_r.unwrap() != 0:
             return Err("flac: non-zero reserved frame header bit")
 
-        val _frame_num = _read_utf8_num(br)
-        if val Err(e) = _frame_num:
-            return Err(e)
+        val _frame_num = flac_read_utf8_num(br)
+        if val Err(e) = _frame_num: return Err(e)
 
-        val bs_r = _decode_block_size_code(bs_code_r.unwrap(), br)
+        val bs_r = flac_decode_block_size_code(bs_code_r.unwrap(), br)
         if val Err(e) = bs_r: return Err(e)
         val bs = bs_r.unwrap()
 
-        val _sr = _decode_sample_rate_code(sr_code_r.unwrap(), stream_sr, br)
+        val _sr = flac_decode_sample_rate_code(sr_code_r.unwrap(), stream_sr, br)
         if val Err(e) = _sr: return Err(e)
 
         val header_end = br.byte_pos
@@ -864,7 +486,6 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
             subframes.push(sf_r.unwrap())
             c = c + 1
 
-        # Verify byte-aligned CRC-16 footer
         br.align_byte()
         val body_end = br.byte_pos
         val expected_crc16 = flac_crc16(data, frame_start, body_end)
@@ -873,21 +494,17 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
         if (got_crc16_r.unwrap() as u16) != expected_crc16:
             return Err("flac: frame footer CRC-16 mismatch")
 
-        # Undo stereo channel decorrelation (RFC 9639 §4.2)
         if ch_code == 8:
-            # left-side: right = left - side
             var i: i64 = 0
             while i < bs:
                 subframes[1][i] = subframes[0][i] - subframes[1][i]
                 i = i + 1
         elif ch_code == 9:
-            # right-side: left = side + right
             var i: i64 = 0
             while i < bs:
                 subframes[0][i] = subframes[0][i] + subframes[1][i]
                 i = i + 1
         elif ch_code == 10:
-            # mid-side: mid = (mid << 1) | (side & 1); left = (mid + side) >> 1; right = (mid - side) >> 1
             var i: i64 = 0
             while i < bs:
                 val side = subframes[1][i]
@@ -896,7 +513,6 @@ pub fn decode_flac_bounded(data: [u8], max_samples: i64) -> Result<FlacAudio, te
                 subframes[1][i] = (mid2 - side) >> 1
                 i = i + 1
 
-        # Interleave into output buffer
         var i: i64 = 0
         while i < bs:
             c = 0
