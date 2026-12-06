@@ -1,0 +1,94 @@
+# Purpose and audience: unit evidence for ROB-OPT-003 (locals, non-public returns, nested expression types), explicit accessors, and enum payloads.
+# @req REQ-SSPEC-COMPILER
+# bug: doc/08_tracking/bug/robust_option_public_surface_walker_missing_2026-11-12.md
+"""
+# `robust_option_surface` ROB-OPT-003 locals, non-public returns, nested expressions, accessors, and enum payloads
+
+Covers the remaining ROB-OPT residue from todo 909:
+- ROB-OPT-003 on typed local `val`/`var` declarations (and module-level `val`/`var`)
+- ROB-OPT-003 on non-public function/method/nested-fn return types
+- ROB-OPT-003 on nested expression types (`fn(...)` type/lambda, `Ident<...>` generics, `as Type` casts)
+- ROB-OPT-002 / ROB-OPT-001 on explicit `get_*`/`is_*`/`set_*` accessor methods on public owners
+- ROB-OPT-002 on public enum variant payloads (tuple and named fields, single and multi-line)
+- Adverse negative cases: expression `?`/`?.`/`.?`/`??`, comparisons `<`/`>`, named call args, private types, externs, lookalikes.
+"""
+
+# @tag: unit, compiler, lint, robust
+
+use std.spec.*
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, StaticLintLevel, run_static_lint_rule_table}
+use compiler.tools.lint.rules.robust_option_surface_rule.{robust_option_surface_lint_rule}
+
+fn findings(src: text) -> [StaticLintFinding]:
+    val run = run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit("src/lib/example.spl", src), [robust_option_surface_lint_rule()])
+    run.findings
+
+fn codes(src: text) -> [text]:
+    [f.code for f in findings(src)]
+
+describe "ROB-OPT-003 locals":
+    it "flags typed val and var locals reaching Option<T>, T?, or an alias":
+        val src = "type MaybeId = Option<i64>\nfn work():\n    val a: Option<text> = None\n    var b: i64? = None\n    var c: [MaybeId]\n    val d: {text: User?} = {}\n"
+        val found = findings(src)
+        expect([f.code for f in found]).to_equal(["ROB-OPT-003", "ROB-OPT-003", "ROB-OPT-003", "ROB-OPT-003"])
+        expect([f.line_num for f in found]).to_equal([3, 4, 5, 6])
+        expect(found[0].message.contains("`a`")).to_equal(true)
+
+    it "flags typed locals inside a multi-line function and nested blocks":
+        val src = "pub fn run(\n    flag: bool\n) -> i64:\n    if flag:\n        val inner: i64? = None\n    0\n"
+        val found = findings(src)
+        expect([f.code for f in found]).to_equal(["ROB-OPT-003"])
+        expect(found[0].line_num).to_equal(5)
+
+describe "ROB-OPT-003 non-public returns":
+    it "flags private top-level functions, private methods, methods on private types, and nested functions":
+        expect(codes("fn find() -> Option<User>:\n    None\n")).to_equal(["ROB-OPT-003"])
+        expect(codes("class Hidden:\n    pub fn f() -> A?:\n        None\n")).to_equal(["ROB-OPT-003"])
+        expect(codes("pub class Shown:\n    fn helper() -> Option<A>:\n        None\n")).to_equal(["ROB-OPT-003"])
+        expect(codes("fn outer():\n    fn inner() -> i64?:\n        None\n    pass\n")).to_equal(["ROB-OPT-003"])
+
+    it "still keeps private function parameters and extern returns quiet":
+        expect(codes("fn helper(x: Option<A>):\n    pass\n")).to_equal([])
+        expect(codes("pub extern fn rt_peek(p: i64?) -> i64?\n")).to_equal([])
+
+describe "ROB-OPT-003 nested expression types":
+    it "flags inline fn(...) type expressions and typed lambdas in bodies":
+        expect(codes("fn work():\n    Foo(cb: fn(Option<A>) -> B)\n")).to_equal(["ROB-OPT-003"])
+        expect(codes("fn work():\n    val f = fn(x: A?) -> B?: x\n")).to_equal(["ROB-OPT-003", "ROB-OPT-003"])
+
+    it "flags generic type arguments and as-casts in expressions":
+        expect(codes("fn work(raw: Any):\n    val xs = List<Option<A>>()\n    val a = raw as User?\n    val b = raw as [Option<Item>]\n")).to_equal(["ROB-OPT-003", "ROB-OPT-003", "ROB-OPT-003"])
+
+    it "does not double-report a typed local whose annotation is a fn type":
+        expect(codes("fn work(f: Any):\n    val cb: fn(Option<A>) -> B = f\n")).to_equal(["ROB-OPT-003"])
+
+describe "explicit accessor methods":
+    it "flags public and forwarded getter accessors with ROB-OPT-002 and setter accessors with ROB-OPT-001":
+        val src = "pub class Session:\n    pub fn get_peer(self) -> Option<Peer>:\n        None\n    fn is_ready(self) -> bool?:\n        None\n    me set_peer(self, peer: Option<Peer>):\n        pass\n"
+        val found = findings(src)
+        expect([f.code for f in found]).to_equal(["ROB-OPT-002", "ROB-OPT-002", "ROB-OPT-001"])
+        expect(found[0].message.contains("accessor")).to_equal(true)
+        expect(found[1].message.contains("accessor")).to_equal(true)
+
+    it "treats parameterized get_* lookups as ordinary returns (ROB-OPT-003) and keeps private owners out of ROB-OPT-001/002":
+        expect(codes("pub class Store:\n    pub fn get_item(self, idx: i64) -> Option<Item>:\n        None\n")).to_equal(["ROB-OPT-003"])
+        expect(codes("class Hidden:\n    me set_peer(self, peer: Option<Peer>):\n        pass\n    fn get_peer(self) -> Option<Peer>:\n        None\n")).to_equal(["ROB-OPT-003"])
+
+describe "enum payloads":
+    it "flags tuple and named payloads on public or exported enums with ROB-OPT-002":
+        val src = "pub enum ConnState:\n    Disconnected\n    Pending(Option<RequestId>)\n    Connected(socket: Option<Socket>, err: Error?)\n"
+        val found = findings(src)
+        expect([f.code for f in found]).to_equal(["ROB-OPT-002", "ROB-OPT-002", "ROB-OPT-002"])
+        expect([f.line_num for f in found]).to_equal([3, 4, 4])
+
+    it "supports multi-line enum payloads and aliases, and ignores private enums and unit variants":
+        val multi = "type MaybeSock = Socket?\npub enum E:\n    Option\n    Multi(\n        s: MaybeSock,\n        n: i64\n    )\n"
+        expect(codes(multi)).to_equal(["ROB-OPT-002"])
+        expect(codes("enum Hidden:\n    Some(Option<A>)\n")).to_equal([])
+
+describe "adverse expression and syntax cases (no false positives)":
+    it "ignores try ?, null-coalescing ??, optional chaining ?., existence .?, comparisons, named args, and use-as":
+        val clean = "use std.text as TextMod\nfn clean(opt: Any, a: i64, b: i64, c: i64, d: i64) -> i64:\n    val x = helper()?\n    val y = opt ?? 0\n    val z = opt?.name\n    if opt.? and a < b and c > d:\n        Foo(timeout: 5, label: \"Option<A>?\")\n    val n = x as OptionSet\n    0\n"
+        expect(codes(clean)).to_equal([])
+        for f in findings("fn f() -> i64?:\n    val x: Option<i64> = None\n    None\n"):
+            expect(f.level == StaticLintLevel.Warn).to_equal(true)

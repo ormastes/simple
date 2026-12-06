@@ -1,0 +1,69 @@
+# @cover src/compiler/90.tools/lint/rules/robust_option_surface_rule.spl 80%
+"""
+## Purpose and audience
+Verifies end-to-end `robust_option_surface` diagnostics for ROB-OPT-003 (typed locals,
+non-public returns, and nested expression types), explicit `get_*`/`is_*`/`set_*`
+accessor methods, and public enum variant payloads, for compiler maintainers and
+Simple developers enabling the Robust lint profile.
+Feature IDs: #909. Category: Compiler.
+## Operator workflow
+bin/simple test test/03_system/compiler/robust_option_surface_acceptance_spec.spl
+## Compatibility and limitations
+Operates purely on the static lint rule surface; `extern fn` declarations, private
+field/parameter declarations, and expression `?` operators (`foo()?`, `??`, `?.`, `.?`)
+are excluded without type-checker state.
+## Verification guidance and troubleshooting
+A RED in these scenarios means the lint rule either missed a raw optional construct
+or produced a false positive on non-optional expression syntax.
+"""
+# Lifecycle: doc/05_design/language/robust_types/robust_types_layer_contracts_2026-11-12.md
+# @manual_section: primary
+
+use std.spec.*
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, StaticLintLevel, static_lint_rule_table, run_static_lint_rule_table}
+
+fn run_robust_option_lint(source: text) -> [StaticLintFinding]:
+    var rules = []
+    for r in static_lint_rule_table():
+        if r.id() == "robust_option_surface":
+            rules.push(r)
+    val result = run_static_lint_rule_table(LintParamsV1.defaults(), LintUnit("src/lib/sample_module.spl", source), rules)
+    result.findings
+
+fn lint_codes_for(source: text) -> [text]:
+    [f.code for f in run_robust_option_lint(source)]
+
+describe "ROB-OPT-003 locals, non-public returns, and nested expressions":
+    it "reports ROB-OPT-003 for typed locals, non-public returns, and nested expression types":
+        # @req REQ-SSPEC-COMPILER
+        step("Prepare a module with a non-public optional return, a typed optional local, and a nested callback/cast type")
+        val src = "fn lookup(raw: Any) -> Option<text>:\n    val cached: text? = None\n    val f = fn(x: Option<i64>) -> i64: 0\n    val cast_val = raw as [Option<text>]\n    cached\n"
+        step("Run the registered robust_option_surface lint rule")
+        val found = run_robust_option_lint(src)
+        # @capture(exec): emitted ROB-OPT-003 finding codes and severities
+        step("Verify four ROB-OPT-003 warning findings are emitted")
+        expect([f.code for f in found]).to_equal(["ROB-OPT-003", "ROB-OPT-003", "ROB-OPT-003", "ROB-OPT-003"])
+        for f in found:
+            expect(f.level == StaticLintLevel.Warn).to_equal(true)
+
+describe "Explicit accessor methods and public enum payloads":
+    it "flags explicit getter/setter accessors and public enum payloads":
+        # @req REQ-SSPEC-COMPILER
+        step("Prepare a public class with get_*/is_*/set_* accessors and a public enum with optional payloads")
+        val src = "pub class Handle:\n    pub fn get_token(self) -> Option<Token>:\n        None\n    fn is_valid(self) -> bool?:\n        None\n    me set_token(self, tok: Option<Token>):\n        pass\npub enum Event:\n    Ready(Token)\n    Failed(err: Error?)\n"
+        step("Run the registered robust_option_surface lint rule")
+        val found = run_robust_option_lint(src)
+        # @capture(exec): ROB-OPT-002 accessor/payload and ROB-OPT-001 setter findings
+        step("Verify getter/enum payloads emit ROB-OPT-002 and setter emits ROB-OPT-001")
+        expect([f.code for f in found]).to_equal(["ROB-OPT-002", "ROB-OPT-002", "ROB-OPT-001", "ROB-OPT-002"])
+
+describe "Adverse expression syntax rejection":
+    it "rejects no clean code using try-?, null-coalescing, optional chaining, comparisons, or externs":
+        # @req REQ-SSPEC-COMPILER
+        step("Prepare clean code with expression ? operators, comparisons, named arguments, and extern boundary")
+        val clean_src = "use std.text as TextAlias\npub extern fn rt_poll(p: i64?) -> i64?\nfn process(opt: Any, a: i64, b: i64, c: i64, d: i64) -> i64:\n    val v = fetch()?\n    val w = opt ?? 0\n    val q = opt?.value\n    if opt.? and a < b and c > d:\n        Config(retries: 3, note: \"Option<A>?\")\n    0\n"
+        step("Run the registered robust_option_surface lint rule")
+        val codes = lint_codes_for(clean_src)
+        # @capture(exec): empty finding list on clean expression syntax
+        step("Verify zero ROB-OPT findings are emitted")
+        expect(codes.len()).to_equal(0) # oracle: zero findings expected for clean adverse fixture
