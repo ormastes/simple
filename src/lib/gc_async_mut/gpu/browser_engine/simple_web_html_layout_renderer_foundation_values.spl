@@ -1175,27 +1175,29 @@ fn parse_individual_translate_y_milli(raw: text, box_h: i32) -> i64:
     val v = parse_signed_nth_length_milli(t, 1, box_h)
     if v == TRANSLATE_NONE_MILLI: 0 else: v
 
-fn _parse_single_scale_pct(tok: text) -> i32:
+fn _parse_single_scale_permille(tok: text) -> i32:
     val t = tok.trim().lower()
     if t.len() == 0 or t == "none":
-        return 100
-    var milli: i64 = 0
+        return 1000
+    var micro: i64 = 0
     var place: i64 = 0
     var has_digits = false
     var has_pct = false
     var i = 0
+    if t.char_at(0) == "+":
+        i = 1
     while i < t.len():
         val ch = t.char_at(i)
         if dec_val(ch) < 10:
             has_digits = true
             val d = dec_val(ch).to_i64()
             if place == 0:
-                milli = milli * 10 + d * 1000
+                micro = micro * 10 + d * 1000000
             elif place > 1:
                 place = place / 10
-                milli = milli + d * place
+                micro = micro + d * place
         elif ch == "." and place == 0:
-            place = 1000
+            place = 1000000
         elif ch == "%":
             has_pct = true
             break
@@ -1203,11 +1205,14 @@ fn _parse_single_scale_pct(tok: text) -> i32:
             break
         i = i + 1
     if not has_digits:
-        return 100
-    val pct = if has_pct: (milli + 500) / 1000 else: (milli + 5) / 10
-    if pct <= 0:
-        return 100
-    pct as i32
+        return 1000
+    val permille = if has_pct: (micro + 50000) / 100000 else: (micro + 500) / 1000
+    if permille <= 0:
+        return 1000
+    permille as i32
+
+fn _parse_single_scale_pct(tok: text) -> i32:
+    (_parse_single_scale_permille(tok) + 5) / 10
 
 fn _split_scale_tokens(raw: text) -> [text]:
     val t = raw.trim().lower()
@@ -1229,15 +1234,19 @@ fn _split_scale_tokens(raw: text) -> [text]:
         tokens.push(t.substring(start, n))
     tokens
 
-fn parse_scale_axes_pct(raw: text) -> [i32]:
+fn parse_scale_axes_permille(raw: text) -> [i32]:
     val tokens = _split_scale_tokens(raw)
     if tokens.len() == 0 or tokens[0] == "none":
-        return [100, 100]
-    val sx = _parse_single_scale_pct(tokens[0])
+        return [1000, 1000]
+    val sx = _parse_single_scale_permille(tokens[0])
     if tokens.len() == 1:
         return [sx, sx]
-    val sy = _parse_single_scale_pct(tokens[1])
+    val sy = _parse_single_scale_permille(tokens[1])
     [sx, sy]
+
+fn parse_scale_axes_pct(raw: text) -> [i32]:
+    val p = parse_scale_axes_permille(raw)
+    [(p[0] + 5) / 10, (p[1] + 5) / 10]
 
 fn parse_scale_pct(raw: text) -> i32:
     parse_scale_axes_pct(raw)[0]
@@ -1248,12 +1257,12 @@ fn _scale_fn_boundary_ok(t: text, pos: i32) -> bool:
     val prev = t.substring(pos - 1, pos)
     prev == " " or prev == "\t" or prev == "\n" or prev == "\r" or prev == ")" or prev == "," or prev == ";"
 
-fn parse_transform_scale_axes_pct(raw: text) -> [i32]:
+fn parse_transform_scale_axes_permille(raw: text) -> [i32]:
     val t = raw.trim().lower()
     if t.len() == 0 or t == "none":
-        return [100, 100]
-    var sx: i64 = 100
-    var sy: i64 = 100
+        return [1000, 1000]
+    var sx: i64 = 1000
+    var sy: i64 = 1000
     var pos = 0
     while pos < t.byte_len():
         val rem = t.substring(pos, t.byte_len())
@@ -1263,9 +1272,9 @@ fn parse_transform_scale_axes_pct(raw: text) -> [i32]:
                 var ve = find_from(t, ")", vs)
                 if ve < 0:
                     ve = t.byte_len()
-                val axes = parse_scale_axes_pct(t.substring(vs, ve))
-                sx = (sx * axes[0].to_i64() + 50) / 100
-                sy = (sy * axes[1].to_i64() + 50) / 100
+                val axes = parse_scale_axes_permille(t.substring(vs, ve))
+                sx = (sx * axes[0].to_i64() + 500) / 1000
+                sy = (sy * axes[1].to_i64() + 500) / 1000
                 pos = ve + 1
                 continue
             if rem.starts_with("scalex("):
@@ -1273,8 +1282,8 @@ fn parse_transform_scale_axes_pct(raw: text) -> [i32]:
                 var ve = find_from(t, ")", vs)
                 if ve < 0:
                     ve = t.byte_len()
-                val fx = _parse_single_scale_pct(t.substring(vs, ve))
-                sx = (sx * fx.to_i64() + 50) / 100
+                val fx = _parse_single_scale_permille(t.substring(vs, ve))
+                sx = (sx * fx.to_i64() + 500) / 1000
                 pos = ve + 1
                 continue
             if rem.starts_with("scaley("):
@@ -1282,12 +1291,16 @@ fn parse_transform_scale_axes_pct(raw: text) -> [i32]:
                 var ve = find_from(t, ")", vs)
                 if ve < 0:
                     ve = t.byte_len()
-                val fy = _parse_single_scale_pct(t.substring(vs, ve))
-                sy = (sy * fy.to_i64() + 50) / 100
+                val fy = _parse_single_scale_permille(t.substring(vs, ve))
+                sy = (sy * fy.to_i64() + 500) / 1000
                 pos = ve + 1
                 continue
         pos = pos + 1
     [sx as i32, sy as i32]
+
+fn parse_transform_scale_axes_pct(raw: text) -> [i32]:
+    val p = parse_transform_scale_axes_permille(raw)
+    [(p[0] + 5) / 10, (p[1] + 5) / 10]
 
 fn parse_transform_scale_pct(raw: text) -> i32:
     parse_transform_scale_axes_pct(raw)[0]

@@ -1333,7 +1333,72 @@ fn _control_label_spacing_milli(st: Style, label: text) -> i64:
         return 0
     spaced_extra_milli(text_codepoints(label), st.letter_spacing_milli, st.word_spacing_milli)
 
-fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -> i32:
+fn _select_label_words_width_scaled(family: text, label: text, scaled_px: i32) -> i64:
+    """Measure a multi-word `<option>` label space-separated (`CachingWordShaper`
+    style: words shaped individually, unkerned space advance between them)."""
+    val sp = resolve_font_metrics_with_language(family, " ", scaled_px, "")
+    if not sp.valid or sp.width <= 0:
+        return -1
+    val parts = label.split(" ")
+    var total: i64 = 0
+    var i = 0
+    while i < parts.len():
+        if i > 0:
+            total = total + (sp.width as i64)
+        if parts[i].len() > 0:
+            val m = resolve_font_metrics_with_language(family, parts[i], scaled_px, "")
+            if not m.valid or m.width <= 0:
+                return -1
+            total = total + (m.width as i64)
+        i = i + 1
+    total
+
+fn _select_label_words_width_milli(family: text, label: text, font_milli: i32) -> i64:
+    """Device-scale / milli-px twin of `_select_label_words_width_scaled`."""
+    val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, "")
+    if not sp.valid or sp.width_milli <= 0:
+        return -1
+    val parts = label.split(" ")
+    var total: i64 = 0
+    var i = 0
+    while i < parts.len():
+        if i > 0:
+            total = total + sp.width_milli
+        if parts[i].len() > 0:
+            val m = resolve_font_metrics_with_language_milli(family, parts[i], font_milli, "")
+            if not m.valid or m.width_milli <= 0:
+                return -1
+            total = total + m.width_milli
+        i = i + 1
+    total
+
+fn _select_label_width_px(st: Style, label: text) -> i32:
+    """Whole-px ceiled width of one `<select>` option text run at 1x."""
+    if label.len() == 0 or not label.contains(" ") or st.resolved_font_identity == "" or st.resolved_font_width <= 0:
+        return form_control_label_width_px(st, label)
+    var num = st.font_size
+    var den = 1
+    if st.font_size == FORM_CONTROL_UA_FONT_TRUNCATED_PX:
+        num = FORM_CONTROL_UA_FONT_NUM
+        den = FORM_CONTROL_UA_FONT_DEN
+    var over = FORM_CONTROL_MEASURE_OVERSAMPLE
+    if num * over > FORM_CONTROL_MEASURE_MAX_PX:
+        over = FORM_CONTROL_MEASURE_MAX_PX / num
+    if over < 1:
+        return form_control_label_width_px(st, label)
+    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val total_w = _select_label_words_width_scaled(family, label, num * over)
+    if total_w < 0:
+        return form_control_label_width_px(st, label)
+    val scale = den * over
+    val spacing = _control_label_spacing_milli(st, label)
+    if spacing == 0:
+        return ((total_w + (scale as i64) - 1) / (scale as i64)) as i32
+    val den_milli = (scale as i64) * 1000
+    val spaced = (total_w * 1000 + spacing * (scale as i64) + den_milli - 1) / den_milli
+    if spaced > 0: spaced as i32 else: 0
+
+fn _measure_control_label_width_milli(st: Style, label: text, fallback_px: i32, split_words: bool) -> i32:
     var num = st.font_size
     var den = 1
     if st.font_size == FORM_CONTROL_UA_FONT_TRUNCATED_PX:
@@ -1347,9 +1412,16 @@ fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -
     # The spacing is k x the CSS spacing in device px, inside that sum.
     val k = g_layout_device_scale
     if k > 1 and (num as i64) * (k as i64) <= (FORM_CONTROL_MEASURE_MAX_PX as i64) * (den as i64):
-        val device = resolve_font_metrics_with_language_milli(family, label, num * 1000 * k / den, "")
-        if device.valid and device.width_milli > 0:
-            val raw_dev = device.width_milli + spacing * (k as i64)
+        val dev_font_milli = num * 1000 * k / den
+        var dev_w_milli: i64 = -1
+        if split_words:
+            dev_w_milli = _select_label_words_width_milli(family, label, dev_font_milli)
+        if dev_w_milli < 0:
+            val device = resolve_font_metrics_with_language_milli(family, label, dev_font_milli, "")
+            if device.valid and device.width_milli > 0:
+                dev_w_milli = device.width_milli
+        if dev_w_milli > 0:
+            val raw_dev = dev_w_milli + spacing * (k as i64)
             val clamped_dev = if raw_dev > 0: raw_dev else: 0
             val device64 = (clamped_dev * 64 + 999) / 1000
             return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
@@ -1358,22 +1430,35 @@ fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -
         over = FORM_CONTROL_MEASURE_MAX_PX / num
     if over < 1:
         over = 1
-    val metrics = resolve_font_metrics_with_language(family, label, num * over, "")
-    if not metrics.valid or metrics.width <= 0:
-        return fallback_px * 1000
     val scale = den * over
-    # A capped oversample (a huge font, or a big font at k > 1) rounds the run
-    # to 1/over px, so it takes the run's exact width instead, as a LayoutUnit
-    # of a device px: Chrome 159 `font-size:200px` `Go` is 266.797 CSS px at
-    # k = 1 and k = 4 (1067.19 device px), where the whole 400 px run gave 267.
-    if over < FORM_CONTROL_MILLI_OVERSAMPLE and metrics.width_milli > 0:
-        val raw_dev_m = (metrics.width_milli * (k as i64) / (scale as i64)) + spacing * (k as i64)
-        val clamped_dev_m = if raw_dev_m > 0: raw_dev_m else: 0
-        val device64 = (clamped_dev_m * 64 + 999) / 1000
-        return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
-    val raw64_num = (metrics.width as i64) * 64000 + spacing * 64 * (scale as i64)
+    var scaled_w: i64 = -1
+    if split_words:
+        scaled_w = _select_label_words_width_scaled(family, label, num * over)
+    if scaled_w < 0:
+        val metrics = resolve_font_metrics_with_language(family, label, num * over, "")
+        if not metrics.valid or metrics.width <= 0:
+            return fallback_px * 1000
+        scaled_w = metrics.width as i64
+        if over < FORM_CONTROL_MILLI_OVERSAMPLE and metrics.width_milli > 0:
+            val raw_dev_m = (metrics.width_milli * (k as i64) / (scale as i64)) + spacing * (k as i64)
+            val clamped_dev_m = if raw_dev_m > 0: raw_dev_m else: 0
+            val device64 = (clamped_dev_m * 64 + 999) / 1000
+            return ((device64 * 1000 + (32 * k) as i64) / ((64 * k) as i64)) as i32
+    val raw64_num = scaled_w * 64000 + spacing * 64 * (scale as i64)
     val w64 = if raw64_num > 0: raw64_num / ((scale as i64) * 1000) else: 0
     (w64 * 1000 / 64) as i32
+
+fn _measure_button_label_width_milli(st: Style, label: text, fallback_px: i32) -> i32:
+    _measure_control_label_width_milli(st, label, fallback_px, false)
+
+fn _select_label_width_milli_px(st: Style, label: text) -> i32:
+    if label.len() == 0:
+        return 0
+    if not label.contains(" "):
+        return form_control_label_width_milli_px(st, label)
+    if st.resolved_font_identity == "" or st.resolved_font_width <= 0:
+        return form_control_label_width_px(st, label) * 1000
+    _measure_control_label_width_milli(st, label, st.resolved_font_width, true)
 
 fn form_control_label_width_milli_px(st: Style, label: text) -> i32:
     """Width of one control label in milli-px (1/1000 px), NOT rounded up:
@@ -1407,7 +1492,12 @@ fn form_control_widest_option_label_px(nodes: [HNode], styles: [Style], child_in
             if nested > widest:
                 widest = nested
         elif nodes[c].tag == "option":
-            val label_w = form_control_text_children_label_px(nodes, styles, child_index, c)
+            var label_w = 0
+            var t = child_index.first_child[c]
+            while t >= 0:  # cpu-lane-loop-ok: one pass over one option's direct children; bound is that child list
+                if nodes[t].tag == "#text":
+                    label_w = label_w + _select_label_width_px(styles[t], nodes[t].text_trimmed)
+                t = child_index.next_sibling[t]
             if label_w > widest:
                 widest = label_w
         c = child_index.next_sibling[c]
@@ -3231,7 +3321,7 @@ fn _form_control_widest_option_label_milli(nodes: [HNode], styles: [Style], chil
             var t = child_index.first_child[c]
             while t >= 0:  # cpu-lane-loop-ok: one pass over one option's direct children; bound is that child list
                 if nodes[t].tag == "#text":
-                    label_w = label_w + form_control_label_width_milli_px(styles[t], nodes[t].text_trimmed)
+                    label_w = label_w + _select_label_width_milli_px(styles[t], nodes[t].text_trimmed)
                 t = child_index.next_sibling[t]
         if label_w > widest:
             widest = label_w
