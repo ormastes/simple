@@ -34,3 +34,5 @@ Source `676eb35feeaf2c7c35576942681accd2d67ea7b5`, rejected Stage2 SHA-256 `ef38
 The leaf build took 16.287 s and peaked at 206,828 KiB sampled across its process tree. The default build took 9.489 s and peaked at 110,100 KiB. The build limits were 180 seconds and 4 GiB per build. Compiler product admission and Windows startup remain outside this observation.
 
 Raw launch, separate lifecycle and output-observer samples appear in the adjacent TSV files. The artifact list includes launch arguments, expected stdout and per-file residency. Native clock probe SHA-256 `d45529890d9297471c120a4bdfba4813ae8b55367962a1df04a27eec6549e778`. The source-pinned repository milestone and RSS collector SHA-256 is `efe4512a26600cefa51a1dc88e1bcf1a08ab60702560bd7d31e7702b9c0910cf`.
+
+The checked-output component isolates the code retained for byte conversion and records the failed-write control. [Checked Hello retention](checked-output/README.md)
