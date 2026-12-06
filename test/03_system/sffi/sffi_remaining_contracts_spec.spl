@@ -1,0 +1,75 @@
+# @manual_section: primary
+# research: doc/01_research/local/sffi_v2_hardening.md ; plan: doc/03_plan/compiler/sffi/sffi_v2_hardening_plan_2026-08-21.md ; architecture: doc/04_architecture/platform/sffi_v2_hardening.md ; design: doc/05_design/platform/sffi_v2_hardening.md
+"""
+## Purpose and audience
+Acceptance specification for REQ-SFFI-AUDIT-001 and REQ-SFFI-AUDIT-002:
+aligning remaining divergent SFFI extern contracts (`rt_serial_open`,
+`rt_http_request`, `rt_cuda_event_create`, `rt_cuda_stream_create`, and
+`rt_ptr_write_i32`) across `src/lib/**`, `src/app/**`, and `src/os/**`.
+Audience: runtime, stdlib, GPU, and compositor maintainers.
+## Operator workflow
+bin/simple test test/03_system/sffi/sffi_remaining_contracts_spec.spl
+## Compatibility and limitations
+Runs on all host targets via the runtime interpreter and source-contract checks;
+CUDA hardware is optional (unsupported hosts report unavailable cleanly).
+## Verification guidance and troubleshooting
+A RED failure names the facade or runtime wrapper whose extern declaration or
+live boundary call diverged from the canonical C/Rust runtime ABI.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use app.io.serial_ffi.{serial_open}
+use std.nogc_sync_mut.sffi.net.{http_request}
+
+fn _read_src(path: text) -> text:
+    read_file_text(path) ?? ""
+
+fn _has_exact_decl(path: text, decl: text) -> bool:
+    val src = _read_src(path)
+    for line in src.split("\n"):
+        if line.split("  #")[0].trim() == decl:
+            return true
+    false
+
+describe "Remaining SFFI contract unification":
+    it "aligns rt_serial_open and rt_http_request declarations and live failure paths":
+        # @req REQ-SFFI-AUDIT-001
+        step("Read app and lib serial facades for rt_serial_open")
+        val serial_canon = "extern fn rt_serial_open(device: text, baud: i64) -> i64"
+        expect(_has_exact_decl("src/app/io/serial_ffi.spl", serial_canon)).to_equal(true)
+        expect(_has_exact_decl("src/lib/nogc_sync_mut/io/serial_sffi.spl", serial_canon)).to_equal(true)
+        step("Read sffi.net and llm_caret.server for rt_http_request")
+        val http_canon = "extern fn rt_http_request(method: text, url: text, headers: [text], body: text) -> (i64, text, text)"
+        expect(_has_exact_decl("src/lib/nogc_sync_mut/sffi/net.spl", http_canon)).to_equal(true)
+        expect(_has_exact_decl("src/app/llm_caret/server.spl", http_canon)).to_equal(true)
+        step("Exercise the adverse invalid-device and invalid-scheme paths")
+        # @capture(exec): adverse status outcomes from serial_open and http_request
+        val port = serial_open("/dev/nonexistent-sffi-audit-fixture", 115200)
+        val (status, _body, err) = http_request("GET", "unsupported-scheme://invalid", ["X-Audit: sffi"], "")
+        expect(port.is_valid).to_equal(false)
+        expect(status).to_equal(-1)  # oracle: C/Rust runtime HTTP transport failure status sentinel
+        expect(err != "").to_equal(true)
+
+    it "aligns CUDA flags and pixel_content_store i32 write contracts and rejects legacy forms":
+        # @req REQ-SFFI-AUDIT-002
+        step("Read CUDA event/stream and compositor pixel store declarations")
+        val ev_ok = _has_exact_decl("src/lib/gc_async_mut/gpu_lane/cuda_native_profile.spl", "extern fn rt_cuda_event_create(flags: i64) -> i64")
+        val st_ok = _has_exact_decl("src/lib/nogc_async_mut/engine/physics/backend_gpu/gpu_solver.spl", "extern fn rt_cuda_stream_create(flags: i64) -> i64")
+        val px_ok = _has_exact_decl("src/os/compositor/pixel_content_store.spl", "extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)")
+        expect(ev_ok).to_equal(true)
+        expect(st_ok).to_equal(true)
+        expect(px_ok).to_equal(true)
+        step("Verify legacy divergent forms are rejected across all audited modules")
+        # @capture(exec): absence of legacy mismatched extern signatures
+        val bad_serial = _has_exact_decl("src/app/io/serial_ffi.spl", "extern fn rt_serial_open(path: text, baud: i32) -> i64")
+        val bad_http = _has_exact_decl("src/lib/nogc_sync_mut/sffi/net.spl", "extern fn rt_http_request(method: text, url: text, headers: text, body: text) -> (i64, text, text)")
+        val bad_ev = _has_exact_decl("src/lib/gc_async_mut/gpu_lane/cuda_native_profile.spl", "extern fn rt_cuda_event_create() -> i64")
+        val bad_st = _has_exact_decl("src/lib/nogc_async_mut/engine/physics/backend_gpu/gpu_solver.spl", "extern fn rt_cuda_stream_create() -> i64")
+        val bad_px = _has_exact_decl("src/os/compositor/pixel_content_store.spl", "extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i64)")
+        expect(bad_serial).to_equal(false)
+        expect(bad_http).to_equal(false)
+        expect(bad_ev).to_equal(false)
+        expect(bad_st).to_equal(false)
+        expect(bad_px).to_equal(false)

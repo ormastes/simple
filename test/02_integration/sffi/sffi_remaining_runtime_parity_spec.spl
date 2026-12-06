@@ -1,0 +1,81 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-INTEGRATION
+"""
+# Remaining SFFI runtime parity
+
+Verifies both C and Rust runtimes match the canonical Simple contracts for
+`rt_serial_open`, `rt_http_request`, `rt_cuda_event_create`, `rt_cuda_stream_create`,
+and `rt_ptr_write_i32`, and exercises live calls through the aligned wrappers.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.io_runtime.{read_file_text}
+use app.io.serial_ffi.{serial_open}
+use std.nogc_sync_mut.sffi.net.{http_request}
+use std.gc_async_mut.gpu_lane.cuda_native_profile.{cuda_native_events_available}
+use os.compositor.pixel_content_store.{
+    pixel_content_store_create,
+    pixel_content_store_add,
+    pixel_content_store_set,
+    pixel_content_store_blit_argb32,
+    pixel_content_store_destroy
+}
+
+extern fn rt_alloc(size: i64) -> i64
+extern fn rt_free(ptr: i64)
+extern fn rt_ptr_read_i32(addr: i64, offset: i64) -> i32
+
+fn _has(path: text, needle: text) -> bool:
+    if val src = read_file_text(path):
+        return src.contains(needle)
+    false
+
+describe "remaining SFFI runtime parity":
+    it "C and Rust runtimes match canonical signatures":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Check C and Rust runtime definitions for rt_serial_open, rt_http_request, CUDA, and rt_ptr_write_i32")
+        expect(_has("src/runtime/runtime_core_io_exports.c", "int64_t rt_serial_open(int64_t device_value, int64_t baud)")).to_equal(true)
+        expect(_has("src/compiler_rust/runtime/src/value/serial.rs", "pub extern \"C\" fn rt_serial_open(device: RuntimeValue, baud: i64) -> i64")).to_equal(true)
+        expect(_has("src/runtime/runtime_native.c", "rt_core_as_array(headers_value)")).to_equal(true)
+        expect(_has("src/compiler_rust/compiler/src/interpreter_extern/network/mod.rs", "headers: [text]")).to_equal(true)
+        expect(_has("src/compiler_rust/runtime/src/cuda_runtime.rs", "pub extern \"C\" fn rt_cuda_event_create(flags: i64) -> i64")).to_equal(true)
+        expect(_has("src/compiler_rust/runtime/src/cuda_runtime.rs", "pub extern \"C\" fn rt_cuda_stream_create(flags: i64) -> i64")).to_equal(true)
+        expect(_has("src/runtime/runtime_memory.c", "void rt_ptr_write_i32(int64_t addr, int64_t offset, int32_t value)")).to_equal(true)
+
+    it "app serial_open wrapper passes i64 baud cleanly on absent device":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Call serial_open on an absent device path")
+        val port = serial_open("/dev/nonexistent-sffi-audit-fixture", 115200)
+        expect(port.is_valid).to_equal(false)
+
+    it "sffi.net http_request wrapper accepts [text] headers and fails closed on invalid scheme":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Call http_request with an unsupported URL scheme and [text] headers")
+        val (status, _body, err) = http_request("GET", "unsupported-scheme://invalid", ["Accept: text/plain"], "")
+        expect(status).to_equal(-1)
+        expect(err != "").to_equal(true)
+
+    it "cuda_native_events_available probes rt_cuda_event_create(0) without arity error":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Invoke cuda_native_events_available")
+        val available = cuda_native_events_available()
+        expect(available == true or available == false).to_equal(true)
+
+    it "pixel_content_store_blit_argb32 writes 32-bit pixels via rt_ptr_write_i32(..., i32)":
+        # @req REQ-SSPEC-INTEGRATION
+        step("Create pixel store, blit a pixel into native memory, and read it back")
+        val reg = pixel_content_store_create()
+        expect(reg != 0).to_equal(true)
+        val added = pixel_content_store_add(reg, 1, 1, 1, 0x11223344)
+        expect(added).to_equal(true)
+        val set_ok = pixel_content_store_set(reg, 1, 0, 0x11223344)
+        expect(set_ok).to_equal(true)
+        val dst = rt_alloc(16)
+        expect(dst != 0).to_equal(true)
+        val blitted = pixel_content_store_blit_argb32(reg, 1, dst, 1, 1, 4, 0, 0)
+        expect(blitted).to_equal(true)
+        val pixel = rt_ptr_read_i32(dst, 0)
+        rt_free(dst)
+        pixel_content_store_destroy(reg)
+        expect(pixel.to_i64()).to_equal(0x11223344)
