@@ -119,9 +119,19 @@ flattening (`evaluate_module` on the raw AST) has no module path, so its
 root `use` statements recorded no bindings at all and fell to the
 first-registered tie-break — the layers had been masking that. Entry-level
 imports now record under the `<entry>` owner, the same key the flattened
-lane's markers and `import_bound_candidate`'s fallback use, making the
-selective-import binding statement-order independent in both lanes
-(pinned by `group_import_binding_is_statement_order_independent`).
+lane's markers and `import_bound_candidate`'s fallback use (both in
+`process_use_stmt` and the `interpreter_eval` entry use-arm, function
+values included), making the selective-import binding statement-order
+independent in both lanes (pinned by
+`group_import_binding_is_statement_order_independent`).
+
+One subtlety the nearest-test sweep caught: the group-item loop must NOT
+add explicit env/export entries for UNALIASED items — an explicit env entry
+snapshots the value, so `use m.{g}` of a mutable module GLOBAL would freeze
+the importer's view (`lambda_sees_global_written_after_capture` went
+10 vs 12). Only the binding record is new for unaliased items; env/export
+entries stay alias-only (the historical behavior), with live resolution
+through the env layer.
 
 Diagnostics added while pinning this down (all behind existing debug flags):
 `[type-match]` now prints the value's aggregate class identity
