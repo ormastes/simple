@@ -505,6 +505,10 @@ class VulkanBackend:
     present_readback_rect_count: i64
     present_full_readback_count: i64
     present_noop_count: i64
+    damage_upload_calls: i64 = 0
+    damage_upload_rects: i64 = 0
+    damage_upload_bytes: i64 = 0
+    damage_upload_full_fallbacks: i64 = 0
     device_finalize_no_readback_count: i64
     presentation_swapchain: i64
     presentation_mode: text
@@ -732,6 +736,10 @@ class VulkanBackend:
             present_readback_rect_count: 0,
             present_full_readback_count: 0,
             present_noop_count: 0,
+            damage_upload_calls: 0,
+            damage_upload_rects: 0,
+            damage_upload_bytes: 0,
+            damage_upload_full_fallbacks: 0,
             device_finalize_no_readback_count: 0,
             presentation_swapchain: 0,
             presentation_mode: "none",
@@ -1164,6 +1172,10 @@ impl RenderBackend for VulkanBackend:
         self.present_readback_rect_count = 0
         self.present_full_readback_count = 0
         self.present_noop_count = 0
+        self.damage_upload_calls = 0
+        self.damage_upload_rects = 0
+        self.damage_upload_bytes = 0
+        self.damage_upload_full_fallbacks = 0
         self.device_finalize_no_readback_count = 0
         self.device_content_revision = 0
         self.frame_index = 0
@@ -1244,6 +1256,10 @@ impl RenderBackend for VulkanBackend:
         self.host_mirror_valid = true
         self.host_mirror_frame_fresh = true
         self._clear_frame_damage()
+        self.damage_upload_calls = 0
+        self.damage_upload_rects = 0
+        self.damage_upload_bytes = 0
+        self.damage_upload_full_fallbacks = 0
         self.cpu_fallback_used = false
         self.cpu_fallback_reason = ""
         self.cpu_fallback_host_surface = true
@@ -2483,16 +2499,85 @@ impl RenderBackend for VulkanBackend:
                 px = px + 1
             py = py + 1
         if not self.cpu_fallback_host_surface:
-            val upload_bytes = _pixels_to_bytes(self.host_buf, _i64(self.w) * _i64(self.h))
-            val uploaded = if self.d_framebuffer > 0 and not self.completion_unknown:
-                vulkan_sffi_copy_to_buffer(self.d_framebuffer, upload_bytes, 0)
-            else:
-                false
+            val uploaded = self._upload_host_rect(x, y, w, h)
             if not uploaded and self.initialized and self.d_framebuffer > 0:
                 self.cpu_fallback_host_surface = true
         self.host_mirror_valid = true
         self.host_mirror_frame_fresh = true
         self.dirty = false
+
+    me _upload_host_rect(bx: i32, by: i32, bw: i32, bh: i32) -> bool:
+        """Upload only the clipped host-fallback rectangle to the device buffer."""
+        if self.w <= 0 or self.h <= 0:
+            return false
+        var rx0 = _i64(bx)
+        var ry0 = _i64(by)
+        var rx1 = rx0 + _i64(bw)
+        var ry1 = ry0 + _i64(bh)
+        val fb_w = _i64(self.w)
+        val fb_h = _i64(self.h)
+        if rx0 < 0: rx0 = 0
+        if ry0 < 0: ry0 = 0
+        if rx1 > fb_w: rx1 = fb_w
+        if ry1 > fb_h: ry1 = fb_h
+        if self.clip_enabled:
+            val cx0 = _i64(self.clip_x)
+            val cy0 = _i64(self.clip_y)
+            val cx1 = cx0 + _i64(self.clip_w)
+            val cy1 = cy0 + _i64(self.clip_h)
+            if cx0 > rx0: rx0 = cx0
+            if cy0 > ry0: ry0 = cy0
+            if cx1 < rx1: rx1 = cx1
+            if cy1 < ry1: ry1 = cy1
+        val cw = rx1 - rx0
+        val ch = ry1 - ry0
+        if cw <= 0 or ch <= 0:
+            return true
+        if self.d_framebuffer <= 0 or self.completion_unknown:
+            return false
+        val total_pixels = fb_w * fb_h
+        if self.host_buf.len().to_i64() != total_pixels:
+            return false
+        val rect_pixels = cw * ch
+        val rect_bytes = rect_pixels * 4
+        var is_full_fallback = false
+        if rx0 == 0 and ry0 == 0 and cw == fb_w and ch == fb_h:
+            val upload_bytes = _pixels_to_bytes(self.host_buf, total_pixels)
+            if (upload_bytes.len().to_i64() != rect_bytes or
+                    not vulkan_sffi_copy_to_buffer(self.d_framebuffer, upload_bytes, 0)):
+                return false
+            is_full_fallback = true
+        elif rx0 == 0 and cw == fb_w:
+            var band_pixels: [u32] = [0u32; rect_pixels]
+            val start_px = ry0 * fb_w
+            var idx: i64 = 0
+            while idx < rect_pixels:
+                band_pixels[idx] = self.host_buf[start_px + idx]
+                idx += 1
+            val band_bytes = _pixels_to_bytes(band_pixels, rect_pixels)
+            if (band_bytes.len().to_i64() != rect_bytes or
+                    not vulkan_sffi_copy_to_buffer(self.d_framebuffer, band_bytes, start_px * 4)):
+                return false
+        else:
+            var row_pixels: [u32] = [0u32; cw]
+            var row: i64 = 0
+            while row < ch:
+                val src_start = (ry0 + row) * fb_w + rx0
+                var col: i64 = 0
+                while col < cw:
+                    row_pixels[col] = self.host_buf[src_start + col]
+                    col += 1
+                val row_bytes = _pixels_to_bytes(row_pixels, cw)
+                if (row_bytes.len().to_i64() != cw * 4 or
+                        not vulkan_sffi_copy_to_buffer(self.d_framebuffer, row_bytes, src_start * 4)):
+                    return false
+                row += 1
+        self.damage_upload_calls += 1
+        self.damage_upload_rects += 1
+        self.damage_upload_bytes += rect_bytes
+        if is_full_fallback:
+            self.damage_upload_full_fallbacks += 1
+        true
 
     me set_clip(x: i32, y: i32, w: i32, h: i32):
         self.clip_x = x
