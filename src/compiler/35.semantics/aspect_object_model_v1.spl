@@ -1,0 +1,134 @@
+# REQ-DTA-E1: OOP Aspect, Pointcut, Advice, and Placement object model.
+# Lowers predicate-object pointcuts to the existing PointcutSelectorV1 node
+# array (aspect_match_shard_v1) and maps closed Placement variants to the
+# existing inject_* weaver primitives without changing compiler grammar.
+
+use compiler.common.cache_contract.aspect_match_shard_v1.{PointcutSelectorV1,
+    pointcut_selector_parse_v1}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{Pointcut}
+
+# Closed placement enum mapped 1:1 to existing inject_* weaving primitives.
+pub enum Placement:
+    Before
+    AfterSuccess
+    AfterError
+    Around
+    AtInstruction
+
+pub fn placement_inject_kind_v1(placement: Placement) -> text:
+    match placement:
+        case Placement.Before: "inject_before"
+        case Placement.AfterSuccess: "inject_after_success"
+        case Placement.AfterError: "inject_after_error"
+        case Placement.Around: "inject_around"
+        case Placement.AtInstruction: "inject_at_instruction"
+
+pub fn placement_parse_v1(raw: text) -> Result<Placement, text>:
+    val norm = raw.trim().lower()
+    if norm == "before": return Ok(Placement.Before)
+    if norm == "after_success": return Ok(Placement.AfterSuccess)
+    if norm == "after_error": return Ok(Placement.AfterError)
+    if norm == "around": return Ok(Placement.Around)
+    if norm == "at_instruction": return Ok(Placement.AtInstruction)
+    Err("placement-unknown: " + raw)
+
+pub struct AdviceSpecV1:
+    advice_name: text
+    placement: Placement
+    target_fn: text
+    activation: text
+    priority: AspectPriorityV1
+
+# Semantic priority wrapper (exempt single-field numeric newtype).
+pub struct AspectPriorityV1:
+    rank: i64
+
+# Semantic log-verbosity wrapper (exempt single-field numeric newtype).
+pub struct LogVerbosityV1:
+    level: i64
+
+pub trait Advice:
+    fn spec() -> AdviceSpecV1
+
+pub class AdviceV1:
+    advice_name: text
+    placement: Placement
+    target_fn: text
+    activation: text
+    priority: AspectPriorityV1
+
+impl Advice for AdviceV1:
+    fn spec() -> AdviceSpecV1:
+        AdviceSpecV1(advice_name: self.advice_name, placement: self.placement,
+            target_fn: self.target_fn, activation: self.activation, priority: self.priority)
+
+# Compositional predicate object that compiles to PointcutSelectorV1.
+pub class PointcutPred:
+    expression: text
+
+    static fn execution(pattern: text) -> PointcutPred:
+        PointcutPred(expression: "execution(" + pattern.trim() + ")")
+
+    static fn attr(name: text) -> PointcutPred:
+        PointcutPred(expression: "attr(" + name.trim() + ")")
+
+    static fn within(scope_path: text) -> PointcutPred:
+        PointcutPred(expression: "within(" + scope_path.trim() + ")")
+
+    fn and_also(other: PointcutPred) -> PointcutPred:
+        PointcutPred(expression: "(" + self.expression + ") & (" + other.expression + ")")
+
+    fn or_else(other: PointcutPred) -> PointcutPred:
+        PointcutPred(expression: "(" + self.expression + ") | (" + other.expression + ")")
+
+    fn negate() -> PointcutPred:
+        PointcutPred(expression: "!(" + self.expression + ")")
+
+impl Pointcut for PointcutPred:
+    fn compile() -> PointcutSelectorV1:
+        pointcut_selector_parse_v1(self.expression)
+
+pub trait Aspect:
+    fn aspect_name() -> text
+    fn pointcut() -> PointcutSelectorV1
+    fn advice() -> AdviceSpecV1
+
+# Port of LogAspect (src/plugins/aspects_builtin/log_aspect.spl) onto the
+# OOP Aspect/Pointcut/Advice/Placement trait model with unchanged priority (100)
+# and message formatting (`[AOP] >> <name>` / `[AOP] << <name>`).
+pub class LogAspectV1:
+    verbosity: LogVerbosityV1
+    selector_source: text
+    target_placement: Placement
+    target_fn: text
+
+    static fn create(verbosity: LogVerbosityV1, selector_source: text,
+            target_placement: Placement, target_fn: text) -> LogAspectV1:
+        LogAspectV1(verbosity: verbosity, selector_source: selector_source,
+            target_placement: target_placement, target_fn: target_fn)
+
+    fn format_entry(name: text) -> text:
+        if self.verbosity.level <= 0:
+            return ""
+        "[AOP] >> " + name
+
+    fn format_exit(name: text) -> text:
+        if self.verbosity.level <= 0:
+            return ""
+        "[AOP] << " + name
+
+impl Aspect for LogAspectV1:
+    fn aspect_name() -> text:
+        "LogAspect"
+
+    fn pointcut() -> PointcutSelectorV1:
+        PointcutPred(expression: self.selector_source).compile()
+
+    fn advice() -> AdviceSpecV1:
+        AdviceSpecV1(advice_name: "log_aop", placement: self.target_placement,
+            target_fn: self.target_fn, activation: "static",
+            priority: AspectPriorityV1(rank: 100))
+
+export Placement, placement_inject_kind_v1, placement_parse_v1
+export AspectPriorityV1, LogVerbosityV1, AdviceSpecV1, Advice, AdviceV1
+export PointcutPred, Aspect, LogAspectV1

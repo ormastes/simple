@@ -1,19 +1,87 @@
-# @tag:in-development
 # @req REQ-DTA-G1
-# TODO #424 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{PluginFieldRoleV1,
+    PluginConfigFieldV1, PluginConfigValueV1, PluginDefinitionV1, PluginInstancePoolV1,
+    plugin_instance_descriptor_v1}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1, pointcut_selector_parse_v1, pointcut_match_key_v1,
+    pointcut_match_shard_compute_v1}
+
+fn _plugin_def() -> PluginDefinitionV1:
+    PluginDefinitionV1(
+        code_digest: "sha256:" + sha256_text("traversal-plugin-code-v1"),
+        fields: [
+            PluginConfigFieldV1(name: "dir_path", role: PluginFieldRoleV1.Scope),
+            PluginConfigFieldV1(name: "matcher", role: PluginFieldRoleV1.Scope),
+            PluginConfigFieldV1(name: "verbosity", role: PluginFieldRoleV1.Instance)
+        ])
 
 describe "dir_tldr_aspect G1 plugin instance key and reuse":
     context "instance key":
         it "derives the key from plugin code digest and normalised config without dir path and matcher":
-            fail("TODO #424: derives the key from plugin code digest and normalised config without dir path and matcher is not implemented")
+            val d = _plugin_def()
+            val c1 = [
+                PluginConfigValueV1(name: "dir_path", value: "src/dir_a"),
+                PluginConfigValueV1(name: "matcher", value: "execution(a_*)"),
+                PluginConfigValueV1(name: "verbosity", value: "2")
+            ]
+            val c2 = [
+                PluginConfigValueV1(name: "verbosity", value: "2"),
+                PluginConfigValueV1(name: "dir_path", value: "src/dir_b"),
+                PluginConfigValueV1(name: "matcher", value: "execution(b_*)")
+            ]
+            val desc1 = plugin_instance_descriptor_v1(d, c1).unwrap()
+            val desc2 = plugin_instance_descriptor_v1(d, c2).unwrap()
+            expect(desc1.key).to_equal(desc2.key)
+
         it "requires a plugin to declare which config fields are scope fields":
-            fail("TODO #424: requires a plugin to declare which config fields are scope fields is not implemented")
+            val d = _plugin_def()
+            val undeclared = [
+                PluginConfigValueV1(name: "dir_path", value: "src/a"),
+                PluginConfigValueV1(name: "matcher", value: "x"),
+                PluginConfigValueV1(name: "undeclared_scope", value: "y")
+            ]
+            expect(plugin_instance_descriptor_v1(d, undeclared).is_err()).to_equal(true)
+
     context "reuse":
         it "shares one instance across dirs with an identical normalised config":
-            fail("TODO #424: shares one instance across dirs with an identical normalised config is not implemented")
+            val pool = PluginInstancePoolV1.create(16).unwrap()
+            val d = _plugin_def()
+            val a1 = pool.acquire(d, [
+                PluginConfigValueV1(name: "dir_path", value: "src/d1"),
+                PluginConfigValueV1(name: "matcher", value: "execution(*)"),
+                PluginConfigValueV1(name: "verbosity", value: "1")
+            ]).unwrap()
+            val a2 = pool.acquire(d, [
+                PluginConfigValueV1(name: "dir_path", value: "src/d2"),
+                PluginConfigValueV1(name: "matcher", value: "attr(traced)"),
+                PluginConfigValueV1(name: "verbosity", value: "1")
+            ]).unwrap()
+            expect(a1.hit).to_equal(false)
+            expect(a2.hit).to_equal(true)
+            expect(a1.instance.key).to_equal(a2.instance.key)
+
         it "keeps per-dir results keyed by pointcut_match_key_v1":
-            fail("TODO #424: keeps per-dir results keyed by pointcut_match_key_v1 is not implemented")
+            val sel = pointcut_selector_parse_v1("attr(logged)")
+            val f1 = directory_join_point_facts_v1("dir1", ["dir1/a.spl"],
+                [JoinPointFactV1(id: "jp1", kind: "forward", symbol: "fn1", attrs: ["logged"],
+                    owner_file: "dir1/a.spl", base_body_digest: "")], [], true)
+            val f2 = directory_join_point_facts_v1("dir2", ["dir2/b.spl"],
+                [JoinPointFactV1(id: "jp2", kind: "forward", symbol: "fn2", attrs: [],
+                    owner_file: "dir2/b.spl", base_body_digest: "")], [], true)
+            expect(pointcut_match_key_v1(sel, f1) == pointcut_match_key_v1(sel, f2)).to_equal(false)
+            expect(pointcut_match_shard_compute_v1(sel, f1).sorted_matching_ids).to_equal(["jp1"])
+            expect(pointcut_match_shard_compute_v1(sel, f2).sorted_matching_ids).to_equal([])
+
         it "reports an instance counter of 1 for N dirs with the same plugin":
-            fail("TODO #424: reports an instance counter of 1 for N dirs with the same plugin is not implemented")
+            val pool = PluginInstancePoolV1.create(32).unwrap()
+            val d = _plugin_def()
+            for idx in 0..5:
+                val _ = pool.acquire(d, [
+                    PluginConfigValueV1(name: "dir_path", value: "src/d_{idx}"),
+                    PluginConfigValueV1(name: "matcher", value: "execution(m_{idx})"),
+                    PluginConfigValueV1(name: "verbosity", value: "1")
+                ]).unwrap()
+            expect(pool.created_count).to_equal(1)
+            expect(pool.hits).to_equal(4)

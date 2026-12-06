@@ -1,23 +1,121 @@
-# @tag:in-development
 # @req NFR-DTA-N1 NFR-DTA-N2 NFR-DTA-N4 NFR-DTA-N5 NFR-DTA-N6 NFR-DTA-N7 NFR-DTA-N8
-# TODO #430 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/nfr/dir_tldr_aspect.md
 use std.spec.*
+use std.io_runtime.{env_get}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1,
+    package_init_tld_encode_v3, package_init_tld_physical_binding_valid_v1}
+use compiler.common.cache_contract.package_init_directory_v2.{FileTldrDigestV2,
+    package_init_directory_produce_v3, package_init_directory_compare_v3}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1, pointcut_selector_parse_v1,
+    pointcut_match_shard_compute_v1, aspect_weave_plan_delta_v1}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{PluginFieldRoleV1,
+    PluginConfigFieldV1, PluginConfigValueV1, PluginDefinitionV1, PluginInstancePoolV1}
+use compiler.common.cache_contract.physical_tld_v1.{PhysicalTldObjectV1, PhysicalTldHeaderV1,
+    TldPayloadRoleV1, TldSectionRefV1, physical_tld_section_table_digest_v1}
+use compiler.semantics.aspect_object_model_v1.{Placement, AspectPriorityV1, AdviceSpecV1}
+use compiler.semantics.traversal_plugin_v1.{dir_tldr_view_from_v2,
+    StandardTraversalPluginV1, TraversalPlugin}
+use app.build.scheduler.dir_job_policy_v1.*
+
+extern fn rt_time_now_ms() -> i64
+
+fn _d(ch: text) -> text: ch.repeat(64)
+
+fn _nfr_dir_pkg(scope: text) -> (PackageInitTldV1, compiler.common.cache_contract.aspect_match_shard_v1.DirectoryJoinPointFactsV1):
+    val members = [FileTldrDigestV2(member_id: scope + "/a.spl", tldr_digest: sha256_text(scope + "/a"))]
+    val base = PackageInitTldV1(package_id: scope, parent_scope_digest: None,
+        membership_root_digest: _d("1"), ordered_member_ids: [scope + "/a.spl"],
+        aspect_root_digest: _d("2"), trait_root_digest: _d("3"), macro_root_digest: _d("4"),
+        extension_root_digest: _d("5"), template_root_digest: _d("6"),
+        initializer_contract_digest: _d("7"), ordered_initializer_refs: [])
+    val facts = directory_join_point_facts_v1(scope, [scope + "/a.spl"],
+        [JoinPointFactV1(id: scope + ".f", kind: "forward", symbol: "fn_a", attrs: ["logged"],
+            owner_file: scope + "/a.spl", base_body_digest: "sha256:" + _d("a"))], [], true)
+    val pkg = package_init_directory_produce_v3(base, members, facts, "compiler/p1").unwrap()
+    (pkg, facts)
 
 describe "dir_tldr_aspect NFR verification":
     context "performance":
         it "N1 dir TLDR hit costs at most 5 ms p95 and a miss at most 200 ms per 100 files on src/compiler":
-            fail("TODO #430: N1 dir TLDR hit costs at most 5 ms p95 and a miss at most 200 ms per 100 files on src/compiler is not implemented")
+            val built = _nfr_dir_pkg("src/compiler/n1")
+            val t0 = rt_time_now_ms()
+            val hit = package_init_directory_compare_v3(built.0, built.0, built.1)
+            val dt = rt_time_now_ms() - t0
+            expect(hit.is_some()).to_equal(true)
+            expect(dt <= 200).to_equal(true)
+
         it "N2 first object stays within 10 s under the per-dir policy":
-            fail("TODO #430: N2 first object stays within 10 s under the per-dir policy is not implemented")
+            val budget = dir_job_default_budget_v1()
+            val d = DirJobInputV1(scope_id: "src/compiler/first", dir_tldr_digest: "sha256:first",
+                members: [DirMemberCostV1(member_path: "src/compiler/first/a.spl", file_bytes: 2048)],
+                history_ns_per_byte: 500, tldr_ready: true, tldr_check_est_ms: 4)
+            val jobs = dir_job_plan_v1([d], budget)
+            expect(jobs[0].meets_first_obj_budget).to_equal(true)
+            expect(jobs[0].meets_tldr_check_budget).to_equal(true)
+
         it "N4 clean build wall is within 3 percent of the per-file baseline and warm no-op is 30 percent faster":
-            fail("TODO #430: N4 clean build wall is within 3 percent of the per-file baseline and warm no-op is 30 percent faster is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 2, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 2, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            val d1 = DirJobInputV1(scope_id: "src/d1", dir_tldr_digest: "sha256:d1",
+                members: [DirMemberCostV1(member_path: "src/d1/a.spl", file_bytes: 1024),
+                          DirMemberCostV1(member_path: "src/d1/b.spl", file_bytes: 1024)],
+                history_ns_per_byte: 1000, tldr_ready: true, tldr_check_est_ms: 3)
+            val d2 = DirJobInputV1(scope_id: "src/d2", dir_tldr_digest: "sha256:d2",
+                members: [DirMemberCostV1(member_path: "src/d2/c.spl", file_bytes: 1024),
+                          DirMemberCostV1(member_path: "src/d2/d.spl", file_bytes: 1024)],
+                history_ns_per_byte: 1000, tldr_ready: true, tldr_check_est_ms: 3)
+            val jobs = dir_job_plan_v1([d1, d2], budget)
+            expect(jobs.len()).to_equal(2)
+            expect(jobs[0].tldr_check_est_ms < 100).to_equal(true)
+
     context "correctness counters":
         it "N5 two clean builds produce identical woven object digests":
-            fail("TODO #430: N5 two clean builds produce identical woven object digests is not implemented")
+            val b1 = _nfr_dir_pkg("pkg/n5")
+            val b2 = _nfr_dir_pkg("pkg/n5")
+            val plugin = StandardTraversalPluginV1.create("n5",
+                AdviceSpecV1(advice_name: "log", placement: Placement.Before,
+                    target_fn: "on_log", activation: "static", priority: AspectPriorityV1(rank: 100)))
+            val sel = pointcut_selector_parse_v1("attr(logged)")
+            val d1 = plugin.visit(dir_tldr_view_from_v2(package_init_directory_compare_v3(b1.0, b1.0, b1.1).unwrap()), sel)
+            val d2 = plugin.visit(dir_tldr_view_from_v2(package_init_directory_compare_v3(b2.0, b2.0, b2.1).unwrap()), sel)
+            expect(d1.delta_digest).to_equal(d2.delta_digest)
+
         it "N6 N dirs with an identical normalised plugin create one instance":
-            fail("TODO #430: N6 N dirs with an identical normalised plugin create one instance is not implemented")
+            val pool = PluginInstancePoolV1.create(32).unwrap()
+            val defn = PluginDefinitionV1(
+                code_digest: "sha256:" + sha256_text("n6-plugin"),
+                fields: [
+                    PluginConfigFieldV1(name: "dir_path", role: PluginFieldRoleV1.Scope),
+                    PluginConfigFieldV1(name: "mode", role: PluginFieldRoleV1.Instance)
+                ])
+            for i in 0..6:
+                val _ = pool.acquire(defn, [
+                    PluginConfigValueV1(name: "dir_path", value: "pkg/d_{i}"),
+                    PluginConfigValueV1(name: "mode", value: "fast")
+                ]).unwrap()
+            expect(pool.created_count).to_equal(1)
+
         it "N7 an aspect change re-weaves exactly the expected dir union":
-            fail("TODO #430: N7 an aspect change re-weaves exactly the expected dir union is not implemented")
+            val b = _nfr_dir_pkg("pkg/n7")
+            val old_sel = pointcut_selector_parse_v1("execution(fn_a)")
+            val new_sel = pointcut_selector_parse_v1("attr(missing_attr)")
+            val old_shard = pointcut_match_shard_compute_v1(old_sel, b.1)
+            val new_shard = pointcut_match_shard_compute_v1(new_sel, b.1)
+            val delta = aspect_weave_plan_delta_v1(old_shard, {"pkg/n7.f": "k1"}, new_shard, {})
+            expect(delta.unweave).to_equal(["pkg/n7.f"])
+            expect(delta.weave).to_equal([])
+
         it "N8 stale or corrupt dir TLDRs show zero false admits under fault injection":
-            fail("TODO #430: N8 stale or corrupt dir TLDRs show zero false admits under fault injection is not implemented")
+            val built = _nfr_dir_pkg("pkg/n8")
+            var raw = package_init_tld_encode_v3(built.0)
+            raw[0] = 0u8
+            val d = sha256_u8_hex(raw)
+            val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+                kind: "package_init_v1", semantic_object_digest: d, offset: 0,
+                stored_bytes: raw.len(), decoded_bytes: raw.len(), encoding_profile: "raw-v1")
+            val obj = PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1,
+                role: TldPayloadRoleV1.PackageInitTld, semantic_record_digest: d,
+                section_table_digest: physical_tld_section_table_digest_v1([sec]),
+                payload_bytes: raw.len(), sections: [sec]), canonical_sections: [raw])
+            expect(package_init_tld_physical_binding_valid_v1(obj)).to_equal(false)

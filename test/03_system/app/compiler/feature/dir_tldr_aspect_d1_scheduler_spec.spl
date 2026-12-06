@@ -1,26 +1,104 @@
-# @tag:in-development
 # @req REQ-DTA-D1 REQ-DTA-D-T3
-# TODO #421 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use app.build.scheduler.dir_job_policy_v1.*
+
+fn _members(dir_name: text, count: i64, bytes_each: i64) -> [DirMemberCostV1]:
+    var out: [DirMemberCostV1] = []
+    var i = 0
+    while i < count:
+        out.push(DirMemberCostV1(member_path: "{dir_name}/f_{i}.spl", file_bytes: bytes_each))
+        i = i + 1
+    out
 
 describe "dir_tldr_aspect D1 per-dir job scheduler with D-T3 cost threshold":
     context "one job per dir":
         it "schedules one job per dir with the dir TLDR resident":
-            fail("TODO #421: schedules one job per dir with the dir TLDR resident is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 4, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 4, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            var dirs: [DirJobInputV1] = []
+            for d in ["src/d1", "src/d2", "src/d3", "src/d4"]:
+                dirs.push(DirJobInputV1(scope_id: d, dir_tldr_digest: "sha256:" + d,
+                    members: _members(d, 5, 1024), history_ns_per_byte: 500,
+                    tldr_ready: true, tldr_check_est_ms: 4))
+            val plan = dir_job_plan_v1(dirs, budget)
+            expect(plan.len()).to_equal(4)
+            for job in plan:
+                expect(job.chunk_count).to_equal(1)
+
         it "loads the dir TLDR once per job":
-            fail("TODO #421: loads the dir TLDR once per job is not implemented")
+            val budget = dir_job_default_budget_v1()
+            val d1 = DirJobInputV1(scope_id: "src/a", dir_tldr_digest: "sha256:aaa",
+                members: _members("src/a", 6, 2048), history_ns_per_byte: 200,
+                tldr_ready: true, tldr_check_est_ms: 3)
+            val plan = dir_job_plan_v1([d1], budget)
+            expect(plan.len()).to_equal(1)
+            expect(plan[0].shared_dir_tldr_digest).to_equal("sha256:aaa")
+
     context "splitting":
         it "splits large dirs into chunks of at least K files when dir count is below the threshold":
-            fail("TODO #421: splits large dirs into chunks of at least K files when dir count is below the threshold is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 8, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 4, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            val big = DirJobInputV1(scope_id: "src/big", dir_tldr_digest: "sha256:big",
+                members: _members("src/big", 20, 4096), history_ns_per_byte: 100,
+                tldr_ready: true, tldr_check_est_ms: 5)
+            val plan = dir_job_plan_v1([big], budget)
+            expect(plan.len() > 1).to_equal(true)
+            var total_files = 0
+            for job in plan:
+                expect(job.member_paths.len() >= 4).to_equal(true)
+                total_files = total_files + job.member_paths.len()
+            expect(total_files).to_equal(20)
+
         it "shares a read-only dir TLDR snapshot across chunks":
-            fail("TODO #421: shares a read-only dir TLDR snapshot across chunks is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 4, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 4, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            val big = DirJobInputV1(scope_id: "src/shared", dir_tldr_digest: "sha256:shared-snap",
+                members: _members("src/shared", 16, 1024), history_ns_per_byte: 100,
+                tldr_ready: true, tldr_check_est_ms: 4)
+            val plan = dir_job_plan_v1([big], budget)
+            expect(plan.len()).to_equal(4)
+            for job in plan:
+                expect(job.shared_dir_tldr_digest).to_equal("sha256:shared-snap")
+
         it "computes the threshold as min of jobs and memory budget over per-job RSS estimate":
-            fail("TODO #421: computes the threshold as min of jobs and memory budget over per-job RSS estimate is not implemented")
+            val b1 = DirJobBudgetV1(max_jobs: 80, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 8, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            expect(dir_job_split_threshold_v1(b1).threshold).to_equal(16)
+            val b2 = DirJobBudgetV1(max_jobs: 8, mem_budget_mb: 16384, per_job_rss_est_mb: 256,
+                min_chunk_files: 8, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            expect(dir_job_split_threshold_v1(b2).threshold).to_equal(8)
+
         it "estimates cost from file bytes times history with a 10 s first-object target":
-            fail("TODO #421: estimates cost from file bytes times history with a 10 s first-object target is not implemented")
+            val budget = dir_job_default_budget_v1()
+            val d = DirJobInputV1(scope_id: "src/fast", dir_tldr_digest: "sha256:fast",
+                members: _members("src/fast", 4, 10000), history_ns_per_byte: 1000,
+                tldr_ready: true, tldr_check_est_ms: 2)
+            val plan = dir_job_plan_v1([d], budget)
+            expect(plan[0].est_wall_ms).to_equal(40)
+            expect(plan[0].meets_first_obj_budget).to_equal(true)
+
     context "first object rule":
         it "finishes the first job dir TLDR check within the 2 s budget":
-            fail("TODO #421: finishes the first job dir TLDR check within the 2 s budget is not implemented")
+            val budget = dir_job_default_budget_v1()
+            val d = DirJobInputV1(scope_id: "src/ready", dir_tldr_digest: "sha256:ready",
+                members: _members("src/ready", 2, 1024), history_ns_per_byte: 500,
+                tldr_ready: true, tldr_check_est_ms: 5)
+            val plan = dir_job_plan_v1([d], budget)
+            expect(plan[0].meets_tldr_check_budget).to_equal(true)
+
         it "orders the smallest ready dir first":
-            fail("TODO #421: orders the smallest ready dir first is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 2, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 4, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            val unready = DirJobInputV1(scope_id: "src/unready", dir_tldr_digest: "sha256:u",
+                members: _members("src/unready", 1, 100), history_ns_per_byte: 100,
+                tldr_ready: false, tldr_check_est_ms: 100)
+            val large_ready = DirJobInputV1(scope_id: "src/large", dir_tldr_digest: "sha256:l",
+                members: _members("src/large", 10, 4096), history_ns_per_byte: 100,
+                tldr_ready: true, tldr_check_est_ms: 5)
+            val small_ready = DirJobInputV1(scope_id: "src/small", dir_tldr_digest: "sha256:s",
+                members: _members("src/small", 2, 256), history_ns_per_byte: 100,
+                tldr_ready: true, tldr_check_est_ms: 2)
+            val plan = dir_job_plan_v1([unready, large_ready, small_ready], budget)
+            expect(plan[0].scope_id).to_equal("src/small")
+            expect(plan[1].scope_id).to_equal("src/large")
+            expect(plan[2].scope_id).to_equal("src/unready")

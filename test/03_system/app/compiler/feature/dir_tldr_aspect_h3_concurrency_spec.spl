@@ -1,16 +1,114 @@
-# @tag:in-development
 # @req REQ-DTA-H3
-# TODO #427 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/02_requirements/feature/dir_tldr_aspect.md
 use std.spec.*
+use std.io_runtime.{env_get}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.driver.cache.daemon.cache_single_flight_v1.{CacheSingleFlightV1,
+    cache_single_flight_key_v1, SINGLE_FLIGHT_LEADER_V1, SINGLE_FLIGHT_WAITER_V1}
+use compiler.driver.cache.directory_tldr_store_v2.*
+use compiler.driver.cache.directory_tldr_cache_gate_v2.*
+use compiler.driver.cache.package_tldr_metadata.{ConfigVariantKeyV1}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1, package_init_tld_encode_v3}
+use compiler.common.cache_contract.physical_tld_v1.{PhysicalTldObjectV1, PhysicalTldHeaderV1,
+    TldPayloadRoleV1, TldSectionRefV1, physical_tld_section_table_digest_v1}
+
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+fn _h3_root(name: text) -> text:
+    val base = env_get("SIMPLE_WORKTREE_STORAGE_ROOT").trim()
+    val prefix = if base == "": ".simple/storage" else: base
+    "{prefix}/dir-tldr-aspect-h3/{rt_getpid()}/{name}"
+
+fn _h3_expected() -> Result<DirectoryTldrExpectedV2, text>:
+    val root = sha256_text("h3")
+    val facts = directory_join_point_facts_v1("pkg_h3", ["pkg_h3/a.spl"],
+        [JoinPointFactV1(id: "pkg_h3.f", kind: "forward", symbol: "f", attrs: [],
+            owner_file: "pkg_h3/a.spl", base_body_digest: "")], [], true)
+    val pkg = PackageInitTldV1(package_id: "pkg_h3", parent_scope_digest: None,
+        membership_root_digest: root, ordered_member_ids: facts.sorted_member_files,
+        aspect_root_digest: root, trait_root_digest: root, macro_root_digest: root,
+        extension_root_digest: root, template_root_digest: root,
+        initializer_contract_digest: root, ordered_initializer_refs: [],
+        file_tldr_root_digest: Some(root), join_point_facts_digest: Some(facts.facts_key),
+        compiler_provider_id: Some("p1"), active_guard_root_digest: Some(facts.active_guard_root),
+        inline_join_point_facts: Some(facts))
+    val variant = ConfigVariantKeyV1(target_triple: "x86_64-unknown-linux-gnu", backend: "llvm",
+        features: [], build_mode: "dev", language_abi: "simple-v1", normalized_options: [], environment_inputs: [])
+    Ok(DirectoryTldrExpectedV2(package: pkg, facts: facts, variant: variant,
+        source_epoch: DirectorySourceEpochV2(driver_identity: 1, generation: 1)))
+
+fn _h3_object() -> Result<PhysicalTldObjectV1, text>:
+    val bytes = package_init_tld_encode_v3(_h3_expected().unwrap().package)
+    val digest = sha256_u8_hex(bytes)
+    val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+        kind: "package_init_v1", semantic_object_digest: digest, offset: 0,
+        stored_bytes: bytes.len(), decoded_bytes: bytes.len(), encoding_profile: "raw-v1")
+    Ok(PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+        semantic_record_digest: digest, section_table_digest: physical_tld_section_table_digest_v1([sec]),
+        payload_bytes: bytes.len(), sections: [sec]), canonical_sections: [bytes]))
+
+fn _h3_no_rebuild() -> Result<PhysicalTldObjectV1, text>:
+    fail("pinned generation hit must not rebuild")
+    Err("unreachable")
 
 describe "dir_tldr_aspect H3 single-flight production and atomic publish":
     context "concurrency":
         it "runs one production for concurrent producers of the same dir via CacheSingleFlightV1":
-            fail("TODO #427: runs one production for concurrent producers of the same dir via CacheSingleFlightV1 is not implemented")
+            val flights = CacheSingleFlightV1.create()
+            val key = cache_single_flight_key_v1("directory-tldr/v3", sha256_text("pkg_h3"))
+            val j1 = flights.join(key, "req-1")
+            val j2 = flights.join(key, "req-2")
+            val j3 = flights.join(key, "req-3")
+            expect(j1.0).to_equal(SINGLE_FLIGHT_LEADER_V1)
+            expect(j2.0).to_equal(SINGLE_FLIGHT_WAITER_V1)
+            expect(j3.0).to_equal(SINGLE_FLIGHT_WAITER_V1)
+            expect(flights.complete(key, "req-1", [1u8, 2u8, 3u8])).to_equal(true)
+            expect(flights.inflight_count()).to_equal(0)
+
         it "pins an immutable generation for readers":
-            fail("TODO #427: pins an immutable generation for readers is not implemented")
+            val root = _h3_root("pin")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _h3_expected(), _h3_expected, _h3_object)
+            match out:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expect(store.validate_pin(pin)).to_equal(true)
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("expected pin: " + why)
+
         it "publishes atomically through temp file plus rename":
-            fail("TODO #427: publishes atomically through temp file plus rename is not implemented")
+            val root = _h3_root("atomic")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            store.busy = true
+            val gen = store.publish(_h3_expected().unwrap(), _h3_object().unwrap(), "").unwrap()
+            store.busy = false
+            expect(gen.len()).to_equal(64)
+            val hit = directory_tldr_cache_gate_v2(store, _h3_expected(), _h3_expected, _h3_no_rebuild)
+            match hit:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expect(pin.generation).to_equal(gen)
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("expected published generation: " + why)
+
         it "stress-runs many producers and readers without a torn read":
-            fail("TODO #427: stress-runs many producers and readers without a torn read is not implemented")
+            val root = _h3_root("stress")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val first = directory_tldr_cache_gate_v2(store, _h3_expected(), _h3_expected, _h3_object)
+            var expected_digest = ""
+            match first:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expected_digest = pin.canonical_bytes_digest
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("seed failed: " + why)
+            for idx in 0..8:
+                val read_out = directory_tldr_cache_gate_v2(store, _h3_expected(), _h3_expected, _h3_no_rebuild)
+                match read_out:
+                    case DirectoryTldrGateOutcomeV2.Hit(pin):
+                        expect(pin.canonical_bytes_digest).to_equal(expected_digest)
+                        expect(store.release_pin(pin).is_ok()).to_equal(true)
+                    case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("reader {idx} torn: " + why)

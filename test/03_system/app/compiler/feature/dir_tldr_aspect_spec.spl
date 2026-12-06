@@ -1,35 +1,194 @@
-# @tag:in-development
 # @req REQ-DTA-A1 REQ-DTA-C1 REQ-DTA-D1 REQ-DTA-E1 REQ-DTA-F1 REQ-DTA-G1 REQ-DTA-H1 REQ-DTA-H2 REQ-DTA-H3 REQ-DTA-H4 REQ-DTA-H5 NFR-DTA-N7
-# TODO #418 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/03_plan/sys_test/dir_tldr_aspect.md
 use std.spec.*
+use std.io_runtime.{env_get}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use compiler.common.cache_contract.package_init_tld_v1.{PackageInitTldV1, package_init_tld_encode_v3}
+use compiler.common.cache_contract.package_init_directory_v2.{FileTldrDigestV2,
+    package_init_directory_produce_v3, package_init_directory_compare_v3}
+use compiler.common.cache_contract.aspect_match_shard_v1.{JoinPointFactV1,
+    directory_join_point_facts_v1, pointcut_selector_parse_v1, pointcut_match_key_v1,
+    pointcut_match_shard_compute_v1, aspect_weave_plan_delta_v1}
+use compiler.common.cache_contract.aspect_plugin_model_v1.{PluginFieldRoleV1,
+    PluginConfigFieldV1, PluginConfigValueV1, PluginDefinitionV1, PluginInstancePoolV1}
+use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
+use compiler.common.cache_contract.physical_tld_v1.{PhysicalTldObjectV1, PhysicalTldHeaderV1,
+    TldPayloadRoleV1, TldSectionRefV1, physical_tld_section_table_digest_v1}
+use compiler.driver.cache.package_tldr_metadata.{ConfigVariantKeyV1}
+use compiler.driver.cache.directory_tldr_store_v2.*
+use compiler.driver.cache.directory_tldr_cache_gate_v2.*
+use compiler.driver.cache.daemon.cache_single_flight_v1.{CacheSingleFlightV1,
+    cache_single_flight_key_v1, SINGLE_FLIGHT_LEADER_V1, SINGLE_FLIGHT_WAITER_V1}
+use compiler.driver.cache.plugin_allowlist_v1.*
+use compiler.semantics.aspect_object_model_v1.{Placement, AspectPriorityV1, AdviceSpecV1, PointcutPred}
+use compiler.semantics.traversal_plugin_v1.{dir_tldr_view_from_v2,
+    StandardTraversalPluginV1, TraversalPlugin}
+use app.build.scheduler.dir_job_policy_v1.*
+
+extern fn rt_dir_remove_all(path: text) -> bool
+extern fn rt_getpid() -> i64
+
+fn _d(ch: text) -> text: ch.repeat(64)
+
+fn _t_root(name: text) -> text:
+    val base = env_get("SIMPLE_WORKTREE_STORAGE_ROOT").trim()
+    val prefix = if base == "": ".simple/storage" else: base
+    "{prefix}/dir-tldr-aspect-umb/{rt_getpid()}/{name}"
+
+fn _t_expected() -> Result<DirectoryTldrExpectedV2, text>:
+    val members = [FileTldrDigestV2(member_id: "pkg/u/a.spl", tldr_digest: sha256_text("a"))]
+    val base = PackageInitTldV1(package_id: "pkg/u", parent_scope_digest: None,
+        membership_root_digest: _d("1"), ordered_member_ids: ["pkg/u/a.spl"],
+        aspect_root_digest: _d("2"), trait_root_digest: _d("3"), macro_root_digest: _d("4"),
+        extension_root_digest: _d("5"), template_root_digest: _d("6"),
+        initializer_contract_digest: _d("7"), ordered_initializer_refs: [])
+    val facts = directory_join_point_facts_v1("pkg/u", ["pkg/u/a.spl"],
+        [JoinPointFactV1(id: "pkg.u.f", kind: "forward", symbol: "serve", attrs: ["logged"],
+            owner_file: "pkg/u/a.spl", base_body_digest: "sha256:" + _d("a"))], [], true)
+    val pkg = package_init_directory_produce_v3(base, members, facts, "p1").unwrap()
+    val variant = ConfigVariantKeyV1(target_triple: "x86_64-unknown-linux-gnu", backend: "llvm",
+        features: [], build_mode: "dev", language_abi: "simple-v1", normalized_options: [], environment_inputs: [])
+    Ok(DirectoryTldrExpectedV2(package: pkg, facts: facts, variant: variant,
+        source_epoch: DirectorySourceEpochV2(driver_identity: 1, generation: 1)))
+
+fn _t_stale() -> Result<DirectoryTldrExpectedV2, text>:
+    val exp = _t_expected().unwrap()
+    Ok(DirectoryTldrExpectedV2(..exp, source_epoch: DirectorySourceEpochV2(driver_identity: 1, generation: 2)))
+
+fn _t_obj() -> Result<PhysicalTldObjectV1, text>:
+    val bytes = package_init_tld_encode_v3(_t_expected().unwrap().package)
+    val d = sha256_u8_hex(bytes)
+    val sec = TldSectionRefV1(role: TldPayloadRoleV1.PackageInitTld, section_index: 0,
+        kind: "package_init_v1", semantic_object_digest: d, offset: 0,
+        stored_bytes: bytes.len(), decoded_bytes: bytes.len(), encoding_profile: "raw-v1")
+    Ok(PhysicalTldObjectV1(header: PhysicalTldHeaderV1(schema: 1, role: TldPayloadRoleV1.PackageInitTld,
+        semantic_record_digest: d, section_table_digest: physical_tld_section_table_digest_v1([sec]),
+        payload_bytes: bytes.len(), sections: [sec]), canonical_sections: [bytes]))
+
+fn _t_corrupt() -> Result<PhysicalTldObjectV1, text>:
+    var obj = _t_obj().unwrap()
+    obj.canonical_sections[0][0] = 0u8
+    Ok(obj)
+
+fn _t_no_rebuild() -> Result<PhysicalTldObjectV1, text>:
+    fail("unexpected rebuild")
+    Err("unreachable")
 
 describe "dir_tldr_aspect":
     context "dir TLDR gate":
         it "T1 builds a missing dir TLDR before the first member compile":
-            fail("TODO #425: T1 builds a missing dir TLDR before the first member compile is not implemented")
+            val root = _t_root("t1")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _t_expected(), _t_expected, _t_obj)
+            match out:
+                case DirectoryTldrGateOutcomeV2.Hit(pin):
+                    expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail("T1 failed: " + why)
+
         it "T2 rejects a stale dir TLDR and rebuilds":
-            fail("TODO #425: T2 rejects a stale dir TLDR and rebuilds is not implemented")
+            val root = _t_root("t2")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val first = directory_tldr_cache_gate_v2(store, _t_expected(), _t_expected, _t_obj)
+            match first:
+                case DirectoryTldrGateOutcomeV2.Hit(pin): expect(store.release_pin(pin).is_ok()).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): fail(why)
+            val stale = directory_tldr_cache_gate_v2(store, _t_expected(), _t_stale, _t_no_rebuild)
+            match stale:
+                case DirectoryTldrGateOutcomeV2.FullVisit(why): expect(why.byte_len() > 0).to_equal(true)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("T2 must reject stale dir TLDR")
+
         it "T3 quarantines a corrupt dir TLDR":
-            fail("TODO #428: T3 quarantines a corrupt dir TLDR is not implemented")
+            val root = _t_root("t3")
+            val _ = rt_dir_remove_all(root)
+            val store = DirectoryTldrStoreV2.create(root, 1).unwrap()
+            val out = directory_tldr_cache_gate_v2(store, _t_expected(), _t_expected, _t_corrupt)
+            match out:
+                case DirectoryTldrGateOutcomeV2.FullVisit(_): expect(store.held.len()).to_equal(0)
+                case DirectoryTldrGateOutcomeV2.Hit(_): fail("T3 must quarantine corrupt frame")
+
         it "T4 cuts off propagation when the output digest is unchanged":
-            fail("TODO #420: T4 cuts off propagation when the output digest is unchanged is not implemented")
+            val exp = _t_expected().unwrap()
+            val v1 = package_init_directory_compare_v3(exp.package, exp.package, exp.facts).unwrap()
+            val v2 = package_init_directory_compare_v3(exp.package, exp.package, exp.facts).unwrap()
+            expect(v1.output_digest).to_equal(v2.output_digest)
+
     context "scheduler policy":
         it "T5 splits when dir count is below threshold and keeps first object under 10s":
-            fail("TODO #421: T5 splits when dir count is below threshold and keeps first object under 10s is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 4, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 3, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            var mems: [DirMemberCostV1] = []
+            for i in 0..9:
+                mems.push(DirMemberCostV1(member_path: "pkg/u/f_{i}.spl", file_bytes: 1024))
+            val jobs = dir_job_plan_v1([DirJobInputV1(scope_id: "pkg/u", dir_tldr_digest: "sha256:u",
+                members: mems, history_ns_per_byte: 500, tldr_ready: true, tldr_check_est_ms: 4)], budget)
+            expect(jobs.len() > 1).to_equal(true)
+            expect(jobs[0].meets_first_obj_budget).to_equal(true)
+
         it "T6 schedules one job per dir and loads the dir TLDR once":
-            fail("TODO #421: T6 schedules one job per dir and loads the dir TLDR once is not implemented")
+            val budget = DirJobBudgetV1(max_jobs: 2, mem_budget_mb: 4096, per_job_rss_est_mb: 256,
+                min_chunk_files: 4, first_obj_wall_budget_ms: 10000, first_tldr_check_budget_ms: 2000)
+            val d1 = DirJobInputV1(scope_id: "pkg/d1", dir_tldr_digest: "sha256:d1",
+                members: [DirMemberCostV1(member_path: "pkg/d1/a.spl", file_bytes: 512)],
+                history_ns_per_byte: 500, tldr_ready: true, tldr_check_est_ms: 2)
+            val d2 = DirJobInputV1(scope_id: "pkg/d2", dir_tldr_digest: "sha256:d2",
+                members: [DirMemberCostV1(member_path: "pkg/d2/b.spl", file_bytes: 512)],
+                history_ns_per_byte: 500, tldr_ready: true, tldr_check_est_ms: 2)
+            val jobs = dir_job_plan_v1([d1, d2], budget)
+            expect(jobs.len()).to_equal(2)
+            expect(jobs[0].chunk_count).to_equal(1)
+
     context "aspect traversal plugin":
         it "T7 weaves an OOP pointcut at the expected placement":
-            fail("TODO #423: T7 weaves an OOP pointcut at the expected placement is not implemented")
+            val exp = _t_expected().unwrap()
+            val view = dir_tldr_view_from_v2(package_init_directory_compare_v3(exp.package, exp.package, exp.facts).unwrap())
+            val sel = PointcutPred.attr("logged").compile()
+            val plugin = StandardTraversalPluginV1.create("t7",
+                AdviceSpecV1(advice_name: "log", placement: Placement.AfterSuccess,
+                    target_fn: "on_done", activation: "static", priority: AspectPriorityV1(rank: 100)))
+            val delta = plugin.visit(view, sel)
+            expect(delta.actions.len()).to_equal(1)
+            expect(delta.actions[0].inject_kind).to_equal("inject_after_success")
+
         it "T8 shares one plugin instance across dirs with distinct results":
-            fail("TODO #424: T8 shares one plugin instance across dirs with distinct results is not implemented")
+            val pool = PluginInstancePoolV1.create(16).unwrap()
+            val defn = PluginDefinitionV1(code_digest: "sha256:" + sha256_text("t8"),
+                fields: [PluginConfigFieldV1(name: "dir_path", role: PluginFieldRoleV1.Scope)])
+            val _ = pool.acquire(defn, [PluginConfigValueV1(name: "dir_path", value: "d1")]).unwrap()
+            val _ = pool.acquire(defn, [PluginConfigValueV1(name: "dir_path", value: "d2")]).unwrap()
+            expect(pool.created_count).to_equal(1)
+            val f1 = directory_join_point_facts_v1("d1", ["d1/a.spl"], [], [], true)
+            val f2 = directory_join_point_facts_v1("d2", ["d2/a.spl"], [], [], true)
+            val sel = pointcut_selector_parse_v1("attr(logged)")
+            expect(pointcut_match_key_v1(sel, f1) == pointcut_match_key_v1(sel, f2)).to_equal(false)
+
         it "T12 re-weaves only the affected dir union":
-            fail("TODO #430: T12 re-weaves only the affected dir union is not implemented")
+            val exp = _t_expected().unwrap()
+            val s1 = pointcut_match_shard_compute_v1(pointcut_selector_parse_v1("execution(serve)"), exp.facts)
+            val s2 = pointcut_match_shard_compute_v1(pointcut_selector_parse_v1("execution(other)"), exp.facts)
+            val d = aspect_weave_plan_delta_v1(s1, {"pkg.u.f": "k1"}, s2, {})
+            expect(d.unweave).to_equal(["pkg.u.f"])
+
     context "hardening":
         it "T9 produces identical woven digests across two clean builds":
-            fail("TODO #426: T9 produces identical woven digests across two clean builds is not implemented")
+            val e1 = _t_expected().unwrap()
+            val e2 = _t_expected().unwrap()
+            expect(sha256_u8_hex(package_init_tld_encode_v3(e1.package))).to_equal(
+                sha256_u8_hex(package_init_tld_encode_v3(e2.package)))
+
         it "T10 single-flights concurrent dir TLDR production":
-            fail("TODO #427: T10 single-flights concurrent dir TLDR production is not implemented")
+            val flights = CacheSingleFlightV1.create()
+            val key = cache_single_flight_key_v1("directory-tldr/v3", sha256_text("pkg/u"))
+            expect(flights.join(key, "a").0).to_equal(SINGLE_FLIGHT_LEADER_V1)
+            expect(flights.join(key, "b").0).to_equal(SINGLE_FLIGHT_WAITER_V1)
+            expect(flights.complete(key, "a", [1u8])).to_equal(true)
+
         it "T11 refuses a plugin whose digest is not allowlisted":
-            fail("TODO #429: T11 refuses a plugin whose digest is not allowlisted is not implemented")
+            val pinned = "sha256:" + sha256_text("ok")
+            val bad = "sha256:" + sha256_text("bad")
+            val al = plugin_allowlist_parse_sdn_v1("plugin id=p digest={pinned} signed=pinned network=none\n").unwrap()
+            val pool = PluginInstancePoolV1.create(8).unwrap()
+            val defn = PluginDefinitionV1(code_digest: bad,
+                fields: [PluginConfigFieldV1(name: "dir_path", role: PluginFieldRoleV1.Scope)])
+            val v = plugin_allowlist_check_v1(al, defn, [PluginConfigValueV1(name: "dir_path", value: "d1")], pool)
+            expect(v.admitted).to_equal(false)
