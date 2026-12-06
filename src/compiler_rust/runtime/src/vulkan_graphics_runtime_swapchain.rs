@@ -212,8 +212,21 @@ pub extern "C" fn rt_vulkan_init_external_window_present(
     h: i64,
     vsync: i64,
 ) -> i64 {
-    if kind != 1 || display == 0 || window <= 0 || w <= 0 || h <= 0 || w > u32::MAX as i64 || h > u32::MAX as i64 {
+    if w <= 0 || h <= 0 || w > u32::MAX as i64 || h > u32::MAX as i64 {
         return 0;
+    }
+    match kind {
+        1 => {
+            if display == 0 || window <= 0 {
+                return 0;
+            }
+        }
+        2 => {
+            if display == 0 || window == 0 {
+                return 0;
+            }
+        }
+        _ => return 0,
     }
     let mut state = STATE.lock();
     if state.device.is_some() || state.has_device_resources() {
@@ -227,7 +240,12 @@ pub extern "C" fn rt_vulkan_init_external_window_present(
             return 0;
         }
     };
-    let surface = match Surface::new_xlib(instance.clone(), display, window) {
+    let surface_result = match kind {
+        1 => Surface::new_xlib(instance.clone(), display, window),
+        2 => Surface::new_wayland(instance.clone(), display, window),
+        _ => return 0,
+    };
+    let surface = match surface_result {
         Ok(v) => v,
         Err(e) => {
             state.set_error(format!("external window surface: {e}"));
@@ -1200,5 +1218,19 @@ mod tests {
         assert_eq!(rt_vulkan_free_buffer(buffer), 1);
         assert_eq!(rt_vulkan_destroy_swapchain(swapchain), 1);
         assert_eq!(rt_vulkan_shutdown(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rt_vulkan_init_external_window_present_rejects_invalid_kind_and_null_handles() {
+        assert_eq!(rt_vulkan_init_external_window_present(0, 1, 1, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(3, 1, 1, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(1, 0, 1, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(1, 1, 0, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(1, 1, -1, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(2, 0, 1, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(2, 1, 0, 64, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(2, 1, 1, 0, 64, 1), 0);
+        assert_eq!(rt_vulkan_init_external_window_present(2, 1, 1, 64, 0, 1), 0);
     }
 }
