@@ -27,6 +27,7 @@ use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
     engine2d_draw_ir_adv_batch_owner_with_images,
     engine2d_draw_ir_command_samples_parent,
     engine2d_draw_ir_render_composition_damaged,
+    engine2d_draw_ir_render_composition_damaged_with_images,
     engine2d_draw_ir_adv_composition_owner_with_images,
     engine2d_draw_ir_adv_composition_owner_device_resident_with_images,
     engine2d_draw_ir_retained_idle,
@@ -41,11 +42,10 @@ use std.gc_async_mut.gpu.engine2d.auto_lane.{
     engine2d_gui_window_auto_lane
 }
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name}
+use common.ui.render_opt.composition_damage.{composition_damage_between}
 use common.ui.render_opt.damage_plan.{
-    DamagePlan, DamagePlanPolicy, build_damage_plan,
-    DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
+    DamagePlan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
 }
-use common.ui.render_opt.damage_tiles.{DirtyTilePyramid}
 
 fn _gui_rect_overlaps_bounds(
     rx: i64, ry: i64, rw: i64, rh: i64,
@@ -1326,71 +1326,112 @@ pub fn gui_content_device_frame_receipt(window_id: i64, selected_backend: text,
         fallback_reason: frame.decline_reason,
         gpu_fallback_reason: "")
 
-var _gui_frame_cache_window_ids: [text] = []
-var _gui_frame_cache_parent_ids: [text] = []
-var _gui_frame_cache_offset_xs: [i32] = []
-var _gui_frame_cache_offset_ys: [i32] = []
-var _gui_frame_cache_widths: [i32] = []
-var _gui_frame_cache_heights: [i32] = []
-var _gui_frame_cache_content_revs: [i64] = []
-var _gui_frame_cache_comp_sigs: [text] = []
-var _gui_frame_cache_comps: [DrawIrComposition] = []
-var _gui_frame_cache_retained: [GuiRetainedRenderSession] = []
-var _gui_frame_cache_frames: [WmContentFrame] = []
-var _gui_frame_cache_render_count: i64 = 0
-var _gui_frame_cache_hit_count: i64 = 0
-var _gui_frame_cache_damage_mode: i64 = DAMAGE_PLAN_NONE
-var _gui_frame_cache_damage_rects: [i64] = []
-var _gui_frame_cache_local_replay_count: i64 = 0
+val GUI_CONTENT_TARGET_PIXEL_BUDGET: i64 = 7680 * 4320
 
-pub fn gui_content_frame_cache_clear():
-    var i: i64 = 0
-    while i < _gui_frame_cache_retained.len():
-        var r = _gui_frame_cache_retained[i]
-        r.shutdown()
-        i = i + 1
-    _gui_frame_cache_window_ids = []
-    _gui_frame_cache_parent_ids = []
-    _gui_frame_cache_offset_xs = []
-    _gui_frame_cache_offset_ys = []
-    _gui_frame_cache_widths = []
-    _gui_frame_cache_heights = []
-    _gui_frame_cache_content_revs = []
-    _gui_frame_cache_comp_sigs = []
-    _gui_frame_cache_comps = []
-    _gui_frame_cache_retained = []
-    _gui_frame_cache_frames = []
-    _gui_frame_cache_render_count = 0
-    _gui_frame_cache_hit_count = 0
-    _gui_frame_cache_damage_mode = DAMAGE_PLAN_NONE
-    _gui_frame_cache_damage_rects = []
-    _gui_frame_cache_local_replay_count = 0
+class GuiContentPersistentTarget:
+    window_id: text
+    width: i32
+    height: i32
+    backend: text
+    content_revision: i64
+    comp_signature: text
+    last_composition: DrawIrComposition
+    last_used_seq: i64
+    engine: Engine2D
 
-pub fn gui_content_frame_cache_hit_count() -> i64:
-    _gui_frame_cache_hit_count
+struct _GuiRetainedCompositionRender:
+    retained_engine: Engine2D?
+    result: Engine2dDrawIrAdvResult
 
-pub fn gui_content_frame_render_count() -> i64:
-    _gui_frame_cache_render_count
+struct _GuiDamageReplayOutcome:
+    engine: Engine2D
+    accepted: bool
+    readback: Engine2DReadback
 
-pub fn gui_content_frame_cache_pixels() -> i64:
+# No cached pixel arrays are retained; each window owns at most one
+# persistent Engine2D surface inside the 8K total pixel budget.
+var _gui_content_targets: [GuiContentPersistentTarget] = []
+var _gui_content_target_seq: i64 = 0
+var _gui_content_render_count: i64 = 0
+var _gui_content_hit_count: i64 = 0
+var _gui_content_damage_mode: i64 = DAMAGE_PLAN_NONE
+var _gui_content_damage_rects: [i64] = []
+var _gui_content_local_replay_count: i64 = 0
+
+fn _gui_content_target_live_pixels() -> i64:
     var total: i64 = 0
-    for f in _gui_frame_cache_frames:
-        total = total + f.pixels.len()
+    for target in _gui_content_targets:
+        if target.width > 0 and target.height > 0:
+            total = total + target.width.to_i64() * target.height.to_i64()
     total
 
+fn _gui_content_target_oldest_valid() -> i64:
+    if _gui_content_targets.len() == 0:
+        return -1
+    var oldest: i64 = 0
+    var i: i64 = 1
+    while i < _gui_content_targets.len():
+        if _gui_content_targets[i].last_used_seq < _gui_content_targets[oldest].last_used_seq:
+            oldest = i
+        i = i + 1
+    oldest
+
+fn _gui_content_target_evict(index: i64):
+    if index < 0 or index >= _gui_content_targets.len():
+        return
+    var retired = _gui_content_targets[index]
+    _gui_content_targets.remove(index)
+    retired.engine.shutdown()
+
+fn _gui_content_target_evict_other_sizes(window_id: text, width: i32, height: i32, backend: text):
+    var i: i64 = _gui_content_targets.len() - 1
+    while i >= 0:
+        val target = _gui_content_targets[i]
+        if target.window_id == window_id and (target.width != width or target.height != height or target.backend != backend):
+            _gui_content_target_evict(i)
+        i = i - 1
+
+pub fn gui_content_frame_invalidate(window_id: text):
+    var i: i64 = _gui_content_targets.len() - 1
+    while i >= 0:
+        if _gui_content_targets[i].window_id == window_id:
+            _gui_content_target_evict(i)
+        i = i - 1
+
+pub fn gui_content_frame_cache_clear():
+    while _gui_content_targets.len() > 0:
+        _gui_content_target_evict(_gui_content_targets.len() - 1)
+    _gui_content_target_seq = 0
+    _gui_content_render_count = 0
+    _gui_content_hit_count = 0
+    _gui_content_damage_mode = DAMAGE_PLAN_NONE
+    _gui_content_damage_rects = []
+    _gui_content_local_replay_count = 0
+
+pub fn gui_content_frame_cache_hit_count() -> i64:
+    _gui_content_hit_count
+
+pub fn gui_content_frame_render_count() -> i64:
+    _gui_content_render_count
+
+pub fn gui_content_frame_cache_pixels() -> i64:
+    _gui_content_target_live_pixels()
+
 pub fn gui_content_frame_damage_mode() -> i64:
-    _gui_frame_cache_damage_mode
+    _gui_content_damage_mode
 
 pub fn gui_content_frame_damage_rects() -> [i64]:
-    _gui_frame_cache_damage_rects
+    _gui_content_damage_rects
 
 pub fn gui_content_frame_local_replay_count() -> i64:
-    _gui_frame_cache_local_replay_count
+    _gui_content_local_replay_count
 
-fn _gui_frame_cache_index(window_id: text) -> i64:
+fn _gui_content_target_index(window_id: text, width: i32, height: i32, backend: text) -> i64:
     var i: i64 = 0
-    while i < _gui_frame_cache_window_ids.len():
-        if _gui_frame_cache_window_ids[i] == window_id:
+    while i < _gui_content_targets.len():
+        val target = _gui_content_targets[i]
+        if (target.window_id == window_id and target.width == width and
+            target.height == height and target.backend == backend):
             return i
         i = i + 1
     -1
@@ -1411,80 +1452,267 @@ fn _gui_composition_signature(comp: DrawIrComposition) -> text:
             sig = sig + _gui_cmd_signature(emb.x, emb.y, emb.width, emb.height, cmd) + "\n"
     sig
 
-fn _gui_mark_cmd_damage(pyramid: DirtyTilePyramid, emb_x: i32, emb_y: i32, cmd: DrawIrCommand, surface_w: i32, surface_h: i32):
-    var x0 = (emb_x + cmd.x).to_i64()
-    var y0 = (emb_y + cmd.y).to_i64()
-    var w = cmd.width.to_i64()
-    var h = cmd.height.to_i64()
-    if cmd.kind == "text":
-        if w <= 0:
-            w = cmd.text_value.len().to_i64() * 8 + 8
-        if h <= 0:
-            h = 16
-        x0 = x0 - 2
-        y0 = y0 - 4
-        w = w + 4
-        h = h + 8
-    elif w <= 0 or h <= 0:
-        w = surface_w.to_i64()
-        h = surface_h.to_i64()
-        x0 = 0
-        y0 = 0
-    if w > 0 and h > 0:
-        pyramid.mark_rect(x0, y0, w, h)
+fn _gui_content_damage_rects_are_local(rects: [i64], width: i32, height: i32) -> bool:
+    if width <= 0 or height <= 0:
+        return false
+    if rects.len() == 0 or rects.len() % 4 != 0:
+        return false
+    val w64 = width.to_i64()
+    val h64 = height.to_i64()
+    val surface: i64 = w64 * h64
+    var planned: i64 = 0
+    var i: i64 = 0
+    while i < rects.len():
+        val x = rects[i]
+        val y = rects[i + 1]
+        val rect_w = rects[i + 2]
+        val rect_h = rects[i + 3]
+        if x < 0 or y < 0 or rect_w <= 0 or rect_h <= 0:
+            return false
+        if x + rect_w > w64 or y + rect_h > h64:
+            return false
+        var j: i64 = 0
+        while j < i:
+            val prior_x = rects[j]
+            val prior_y = rects[j + 1]
+            val prior_w = rects[j + 2]
+            val prior_h = rects[j + 3]
+            if not (x + rect_w <= prior_x or prior_x + prior_w <= x or y + rect_h <= prior_y or prior_y + prior_h <= y):
+                return false
+            j = j + 4
+        planned = planned + rect_w * rect_h
+        i = i + 4
+    planned < surface
 
-fn _gui_build_composition_damage_plan(prev: DrawIrComposition, curr: DrawIrComposition, width: i32, height: i32) -> DamagePlan:
-    var prev_sigs: [text] = []
-    var prev_ex: [i32] = []
-    var prev_ey: [i32] = []
-    var prev_cmds: [DrawIrCommand] = []
-    for batch in prev.batches:
-        val emb = batch.embedding
-        for cmd in batch.commands:
-            prev_sigs.push(_gui_cmd_signature(emb.x, emb.y, emb.width, emb.height, cmd))
-            prev_ex.push(emb.x)
-            prev_ey.push(emb.y)
-            prev_cmds.push(cmd)
+fn _gui_render_full_composition_to_target(
+    engine: Engine2D,
+    composition: DrawIrComposition,
+    use_gpu: bool,
+    images: [Engine2dResolvedDrawIrImage]
+) -> _GuiRetainedCompositionRender:
+    var target = engine
+    target.set_vulkan_font_frame_evidence(false)
+    val owned = engine2d_draw_ir_adv_composition_owner_with_images(
+        target, composition, use_gpu, images)
+    val rendered = owned.result
+    val ok = not rendered.fallback_required and rendered.skipped_command_count == rendered.occluded_command_count
+    _GuiRetainedCompositionRender(
+        retained_engine: if ok: Some(owned.engine) else: None,
+        result: rendered)
 
-    var curr_sigs: [text] = []
-    var curr_ex: [i32] = []
-    var curr_ey: [i32] = []
-    var curr_cmds: [DrawIrCommand] = []
-    for batch in curr.batches:
-        val emb = batch.embedding
-        for cmd in batch.commands:
-            curr_sigs.push(_gui_cmd_signature(emb.x, emb.y, emb.width, emb.height, cmd))
-            curr_ex.push(emb.x)
-            curr_ey.push(emb.y)
-            curr_cmds.push(cmd)
-
-    var curr_matched: [bool] = [false; curr_sigs.len().to_i32()]
-    val tile_w: i64 = if width >= 8: 8 else: (if width > 0: width.to_i64() else: 1)
-    val tile_h: i64 = if height >= 8: 8 else: (if height > 0: height.to_i64() else: 1)
-    var pyramid = DirtyTilePyramid.create(width.to_i64(), height.to_i64(), [tile_w], [tile_h])
-
-    var pi: i64 = 0
-    while pi < prev_sigs.len():
-        val psig = prev_sigs[pi]
-        var found = false
-        var ci: i64 = 0
-        while ci < curr_sigs.len():
-            if not curr_matched[ci.to_i32()] and curr_sigs[ci] == psig:
-                curr_matched[ci.to_i32()] = true
-                found = true
-                break
-            ci = ci + 1
-        if not found:
-            _gui_mark_cmd_damage(pyramid, prev_ex[pi], prev_ey[pi], prev_cmds[pi], width, height)
-        pi = pi + 1
-
+fn _gui_expand_parent_sampling_batches(composition: DrawIrComposition) -> [DrawIrBatch]:
+    if composition.batches.len() == 0:
+        return []
+    val b0 = composition.batches[0]
+    var first_cmd_idx: i64 = -1
     var ci: i64 = 0
-    while ci < curr_sigs.len():
-        if not curr_matched[ci.to_i32()]:
-            _gui_mark_cmd_damage(pyramid, curr_ex[ci], curr_ey[ci], curr_cmds[ci], width, height)
+    while ci < b0.commands.len():
+        if engine2d_draw_ir_command_samples_parent(b0.commands[ci]):
+            first_cmd_idx = ci
+            break
         ci = ci + 1
+    if first_cmd_idx <= 0:
+        return composition.batches
+    var pre_cmds: [DrawIrCommand] = []
+    var rest_cmds: [DrawIrCommand] = []
+    ci = 0
+    while ci < b0.commands.len():
+        if ci < first_cmd_idx:
+            pre_cmds.push(b0.commands[ci])
+        elif ci > first_cmd_idx:
+            rest_cmds.push(b0.commands[ci])
+        ci = ci + 1
+    var out: [DrawIrBatch] = [
+        draw_ir_batch_with_source(
+            b0.batch_id + "-pre", b0.backend_target, b0.embedding, pre_cmds, b0.source),
+        draw_ir_batch_with_source(
+            b0.batch_id + "-glass", b0.backend_target, b0.embedding, [b0.commands[first_cmd_idx]], b0.source),
+    ]
+    if rest_cmds.len() > 0:
+        out.push(draw_ir_batch_with_source(
+            b0.batch_id + "-post", b0.backend_target, b0.embedding, rest_cmds, b0.source))
+    var bi: i64 = 1
+    while bi < composition.batches.len():
+        out.push(composition.batches[bi])
+        bi = bi + 1
+    out
 
-    build_damage_plan(pyramid, 0, DamagePlanPolicy.create(32, 60))
+fn _gui_replay_parent_sampling_composition_damage(
+    engine: Engine2D,
+    composition: DrawIrComposition,
+    damage_rects: [i64],
+    images: [Engine2dResolvedDrawIrImage],
+    readback_frame: bool
+) -> _GuiDamageReplayOutcome:
+    val w = engine.width()
+    val h = engine.height()
+    val w64 = w.to_i64()
+    val h64 = h.to_i64()
+    if images.len() > 0 or not _gui_damage_rects_in_bounds(damage_rects, w64, h64):
+        return _GuiDamageReplayOutcome(
+            engine: engine, accepted: false,
+            readback: engine2d_readback([], "preflight_rejected"))
+    val batches = _gui_expand_parent_sampling_batches(composition)
+    var causal_pad: i64 = 0
+    for batch in batches:
+        if _gui_batch_samples_parent(batch):
+            val emb = batch.embedding
+            if _gui_rects_overlap_bounds(damage_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
+                causal_pad = causal_pad + _gui_batch_glass_padding(batch)
+    if causal_pad < 12:
+        causal_pad = 12
+    elif causal_pad > 32:
+        causal_pad = 32
+    val padded_rects = _gui_expand_and_coalesce_rects(damage_rects, causal_pad, w64, h64)
+    var first_parent_idx: i64 = -1
+    var bi: i64 = 0
+    while bi < batches.len():
+        val b = batches[bi]
+        if _gui_batch_samples_parent(b):
+            val emb = b.embedding
+            if _gui_rects_overlap_bounds(padded_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
+                first_parent_idx = bi
+                break
+        bi = bi + 1
+    var pre_batches: [DrawIrBatch] = []
+    bi = 0
+    while bi < first_parent_idx:
+        val b = batches[bi]
+        if not _gui_batch_samples_parent(b):
+            pre_batches.push(b)
+        bi = bi + 1
+    if first_parent_idx < 0 or pre_batches.len() == 0:
+        return _GuiDamageReplayOutcome(
+            engine: engine, accepted: false,
+            readback: engine2d_readback([], "preflight_rejected"))
+    var scratch = engine
+    if _gui_is_cpu_lane(engine.backend_name()):
+        scratch = Engine2D.create_with_backend(w, h, engine.backend_name())
+        scratch.clear(gui_content_frame_clear_color())
+    else:
+        match engine.draw_ir_create_offscreen_engine(w, h):
+            Err(_):
+                return _GuiDamageReplayOutcome(
+                    engine: engine, accepted: false,
+                    readback: engine2d_readback([], "preflight_rejected"))
+            Ok(created):
+                scratch = created
+    val active_font = engine.selected_font_identity()
+    if active_font != "":
+        val _font_ok = scratch.select_font_identity(active_font)
+    val pre_comp = draw_ir_composition(
+        composition.composition_id,
+        composition.scene_key,
+        composition.backend_target,
+        pre_batches)
+    val pre_out = engine2d_draw_ir_render_composition_damaged(
+        scratch, pre_comp, padded_rects, false)
+    scratch = pre_out.engine
+    if pre_out.unsupported_kinds != "none" or pre_out.ops_rendered <= 0:
+        scratch.shutdown()
+        return _GuiDamageReplayOutcome(
+            engine: engine, accepted: false,
+            readback: engine2d_readback([], "preflight_rejected"))
+    bi = first_parent_idx
+    while bi < batches.len():
+        val b = batches[bi]
+        val emb = b.embedding
+        if _gui_batch_samples_parent(b):
+            if _gui_rects_overlap_bounds(padded_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
+                val b_res = engine2d_draw_ir_adv_batch_owner_with_images(scratch, b, false, images)
+                scratch = b_res.engine
+                if b_res.result.fallback_required or b_res.result.skipped_command_count != 0 or b_res.result.rendered_command_count <= 0:
+                    scratch.shutdown()
+                    return _GuiDamageReplayOutcome(
+                        engine: engine, accepted: false,
+                        readback: engine2d_readback([], "preflight_rejected"))
+        else:
+            if _gui_rects_overlap_bounds(damage_rects, emb.x.to_i64(), emb.y.to_i64(), emb.width.to_i64(), emb.height.to_i64()):
+                val sub_comp = draw_ir_composition(
+                    composition.composition_id,
+                    composition.scene_key,
+                    composition.backend_target,
+                    [b])
+                val sub_out = engine2d_draw_ir_render_composition_damaged(
+                    scratch, sub_comp, damage_rects, false)
+                scratch = sub_out.engine
+                if sub_out.unsupported_kinds != "none":
+                    scratch.shutdown()
+                    return _GuiDamageReplayOutcome(
+                        engine: engine, accepted: false,
+                        readback: engine2d_readback([], "preflight_rejected"))
+        bi = bi + 1
+    var patches_x: [i32] = []
+    var patches_y: [i32] = []
+    var patches_w: [i32] = []
+    var patches_h: [i32] = []
+    var patches_pixels: [[u32]] = []
+    var ri: i64 = 0
+    while ri + 3 < damage_rects.len():
+        val rx = damage_rects[ri].to_i32()
+        val ry = damage_rects[ri + 1].to_i32()
+        val rw = damage_rects[ri + 2].to_i32()
+        val rh = damage_rects[ri + 3].to_i32()
+        val patch_rb = scratch.read_pixels_region(rx, ry, rw, rh)
+        if patch_rb.pixels.len() != rw.to_i64() * rh.to_i64():
+            scratch.shutdown()
+            return _GuiDamageReplayOutcome(
+                engine: engine, accepted: false,
+                readback: engine2d_readback([], "preflight_rejected"))
+        patches_x.push(rx)
+        patches_y.push(ry)
+        patches_w.push(rw)
+        patches_h.push(rh)
+        patches_pixels.push(patch_rb.pixels)
+        ri = ri + 4
+    scratch.shutdown()
+    var eng = engine
+    if eng.backend_name() == "vulkan" and not eng.stage_present_damage(damage_rects):
+        return _GuiDamageReplayOutcome(
+            engine: eng, accepted: false,
+            readback: engine2d_readback([], "preflight_rejected"))
+    var pi: i64 = 0
+    while pi < patches_x.len():
+        eng.draw_image(patches_x[pi], patches_y[pi], patches_w[pi], patches_h[pi], patches_pixels[pi])
+        pi = pi + 1
+    eng.submit_batch()
+    var readback = engine2d_readback([], "not_requested")
+    if readback_frame:
+        readback = eng.read_pixels_with_source()
+        eng.present()
+    else:
+        if not eng.finalize_compute_frame_no_readback():
+            eng.present()
+    _GuiDamageReplayOutcome(
+        engine: eng,
+        accepted: true,
+        readback: readback)
+
+fn engine2d_draw_ir_render_composition_damage_with_images(
+    engine: Engine2D,
+    composition: DrawIrComposition,
+    damage_rects: [i64],
+    images: [Engine2dResolvedDrawIrImage],
+    readback_frame: bool
+) -> _GuiDamageReplayOutcome:
+    if _gui_composition_samples_parent(composition):
+        return _gui_replay_parent_sampling_composition_damage(
+            engine, composition, damage_rects, images, readback_frame)
+    if images.len() == 0:
+        val outcome = engine2d_draw_ir_render_composition_damaged(
+            engine, composition, damage_rects, readback_frame)
+        val ok = outcome.unsupported_kinds == "none"
+        return _GuiDamageReplayOutcome(
+            engine: outcome.engine,
+            accepted: ok,
+            readback: outcome.readback)
+    val outcome = engine2d_draw_ir_render_composition_damaged_with_images(
+        engine, composition, images, damage_rects, readback_frame)
+    val ok = outcome.unsupported_kinds == "none" and outcome.readback.source != "preflight_rejected"
+    _GuiDamageReplayOutcome(
+        engine: outcome.engine,
+        accepted: ok,
+        readback: outcome.readback)
 
 fn gui_session_content_frame(
     session: UISession,
@@ -1498,98 +1726,136 @@ fn gui_session_content_frame(
     content_revision: i64,
     images: [Engine2dResolvedDrawIrImage],
 ) -> WmContentFrame:
-    if width <= 0 or height <= 0 or images.len() > 0:
+    val required_pixels: i64 = if width > 0 and height > 0: width.to_i64() * height.to_i64() else: 0
+    # Oversized/non-cacheable content has no persistent owner.
+    if width <= 0 or height <= 0 or images.len() > 0 or required_pixels > GUI_CONTENT_TARGET_PIXEL_BUDGET:
+        gui_content_frame_invalidate(window_id)
+        _gui_content_damage_mode = DAMAGE_PLAN_FULL
+        _gui_content_damage_rects = if width > 0 and height > 0: [0, 0, width.to_i64(), height.to_i64()] else: []
+        if width > 0 and height > 0:
+            _gui_content_render_count = _gui_content_render_count + 1
         return gui_session_content_frame_on_backend(
             session, window_id, parent_window_id, offset_x, offset_y,
             width, height, scene_revision, content_revision, images, "cpu").frame
 
-    val comp = session.submit_widget_draw_ir(width, height, "cpu")
-    val comp_sig = _gui_composition_signature(comp)
-    val idx = _gui_frame_cache_index(window_id)
+    val backend = "cpu"
+    _gui_content_target_evict_other_sizes(window_id, width, height, backend)
+    val composition = session.submit_widget_draw_ir(width, height, backend)
+    val comp_sig = _gui_composition_signature(composition)
+    val idx = _gui_content_target_index(window_id, width, height, backend)
     if idx >= 0:
-        val same_geom = (_gui_frame_cache_parent_ids[idx] == parent_window_id and
-            _gui_frame_cache_offset_xs[idx] == offset_x and
-            _gui_frame_cache_offset_ys[idx] == offset_y and
-            _gui_frame_cache_widths[idx] == width and
-            _gui_frame_cache_heights[idx] == height)
-        if same_geom and _gui_frame_cache_content_revs[idx] == content_revision and _gui_frame_cache_comp_sigs[idx] == comp_sig:
-            _gui_frame_cache_hit_count = _gui_frame_cache_hit_count + 1
-            _gui_frame_cache_damage_mode = DAMAGE_PLAN_NONE
-            _gui_frame_cache_damage_rects = []
-            val cached = _gui_frame_cache_frames[idx]
+        var target = _gui_content_targets[idx]
+        if target.content_revision == content_revision and target.comp_signature == comp_sig:
+            _gui_content_hit_count = _gui_content_hit_count + 1
+            _gui_content_damage_mode = DAMAGE_PLAN_NONE
+            _gui_content_damage_rects = []
+            _gui_content_target_seq = _gui_content_target_seq + 1
+            target.last_used_seq = _gui_content_target_seq
+            _gui_content_targets[idx] = target
             return wm_gui_content_frame_from_pixels(
                 window_id, parent_window_id, offset_x, offset_y,
-                width, height, cached.pixels, scene_revision, content_revision, cached.theme_id)
-        if same_geom:
-            val plan = _gui_build_composition_damage_plan(_gui_frame_cache_comps[idx], comp, width, height)
-            var retained = _gui_frame_cache_retained[idx]
-            val outcome = retained.render_composition_damage(comp, plan, true)
-            _gui_frame_cache_retained[idx] = retained
-            if outcome.unsupported_kinds == "none" and outcome.readback.pixels.len() == width.to_i64() * height.to_i64():
-                _gui_frame_cache_render_count = _gui_frame_cache_render_count + 1
-                _gui_frame_cache_damage_mode = plan.mode
-                _gui_frame_cache_damage_rects = plan.rects
-                if plan.mode == DAMAGE_PLAN_LOCAL:
-                    _gui_frame_cache_local_replay_count = _gui_frame_cache_local_replay_count + 1
-                val frame = wm_gui_content_frame_from_pixels(
-                    window_id, parent_window_id, offset_x, offset_y,
-                    width, height, outcome.readback.pixels, scene_revision, content_revision, _gui_renderer_theme())
-                _gui_frame_cache_content_revs[idx] = content_revision
-                _gui_frame_cache_comp_sigs[idx] = comp_sig
-                _gui_frame_cache_comps[idx] = comp
-                _gui_frame_cache_frames[idx] = frame
-                return frame
-        var old_ret = _gui_frame_cache_retained[idx]
-        old_ret.shutdown()
-        var seeded_ret = GuiRetainedRenderSession.create(width, height, "cpu")
-        val _s_ok = seeded_ret.seed(session)
-        val full_plan = DamagePlan(
-            rects: [0, 0, width.to_i64(), height.to_i64()], mode: DAMAGE_PLAN_FULL,
-            source_tile_count: 1, output_rect_count: 1, merged_tile_count: 0,
-            dirty_pixels: width.to_i64() * height.to_i64(),
-            planned_pixels: width.to_i64() * height.to_i64(),
-            full_fallback_count: 1, fallback_reason: 1, tiles_examined: 1)
-        val rendered = gui_session_content_frame_on_backend(
-            session, window_id, parent_window_id, offset_x, offset_y,
-            width, height, scene_revision, content_revision, images, "cpu").frame
-        _gui_frame_cache_render_count = _gui_frame_cache_render_count + 1
-        _gui_frame_cache_damage_mode = full_plan.mode
-        _gui_frame_cache_damage_rects = full_plan.rects
-        _gui_frame_cache_parent_ids[idx] = parent_window_id
-        _gui_frame_cache_offset_xs[idx] = offset_x
-        _gui_frame_cache_offset_ys[idx] = offset_y
-        _gui_frame_cache_widths[idx] = width
-        _gui_frame_cache_heights[idx] = height
-        _gui_frame_cache_content_revs[idx] = content_revision
-        _gui_frame_cache_comp_sigs[idx] = comp_sig
-        _gui_frame_cache_comps[idx] = comp
-        _gui_frame_cache_retained[idx] = seeded_ret
-        _gui_frame_cache_frames[idx] = rendered
-        return rendered
+                width, height, target.engine.read_pixels(), scene_revision,
+                content_revision, _gui_renderer_theme())
 
-    var new_ret = GuiRetainedRenderSession.create(width, height, "cpu")
-    val _seeded = new_ret.seed(session)
-    val rendered = gui_session_content_frame_on_backend(
-        session, window_id, parent_window_id, offset_x, offset_y,
-        width, height, scene_revision, content_revision, images, "cpu").frame
-    _gui_frame_cache_render_count = _gui_frame_cache_render_count + 1
-    _gui_frame_cache_damage_mode = DAMAGE_PLAN_FULL
-    _gui_frame_cache_damage_rects = [0, 0, width.to_i64(), height.to_i64()]
-    _gui_frame_cache_window_ids.push(window_id)
-    _gui_frame_cache_parent_ids.push(parent_window_id)
-    _gui_frame_cache_offset_xs.push(offset_x)
-    _gui_frame_cache_offset_ys.push(offset_y)
-    _gui_frame_cache_widths.push(width)
-    _gui_frame_cache_heights.push(height)
-    _gui_frame_cache_content_revs.push(content_revision)
-    _gui_frame_cache_comp_sigs.push(comp_sig)
-    _gui_frame_cache_comps.push(comp)
-    _gui_frame_cache_retained.push(new_ret)
-    _gui_frame_cache_frames.push(rendered)
-    rendered
+        val damage = composition_damage_between(
+            target.last_composition, composition, width, height, true, images.len() == 0)
+        if damage.mode == DAMAGE_PLAN_NONE:
+            _gui_content_hit_count = _gui_content_hit_count + 1
+            _gui_content_damage_mode = DAMAGE_PLAN_NONE
+            _gui_content_damage_rects = []
+            _gui_content_target_seq = _gui_content_target_seq + 1
+            target.content_revision = content_revision
+            target.comp_signature = comp_sig
+            target.last_composition = composition
+            target.last_used_seq = _gui_content_target_seq
+            _gui_content_targets[idx] = target
+            return wm_gui_content_frame_from_pixels(
+                window_id, parent_window_id, offset_x, offset_y,
+                width, height, target.engine.read_pixels(), scene_revision,
+                content_revision, _gui_renderer_theme())
+        if damage.mode == DAMAGE_PLAN_LOCAL and _gui_content_damage_rects_are_local(damage.rects, width, height):
+            val replay_rects = _gui_expand_and_coalesce_rects(damage.rects, 4, width.to_i64(), height.to_i64())
+            if _gui_content_damage_rects_are_local(replay_rects, width, height):
+                val replay = engine2d_draw_ir_render_composition_damage_with_images(
+                    target.engine, composition, replay_rects, images, true)
+                target.engine = replay.engine
+                if replay.accepted and replay.readback.pixels.len() == required_pixels:
+                    _gui_content_render_count = _gui_content_render_count + 1
+                    _gui_content_damage_mode = DAMAGE_PLAN_LOCAL
+                    _gui_content_damage_rects = replay_rects
+                    _gui_content_local_replay_count = _gui_content_local_replay_count + 1
+                    _gui_content_target_seq = _gui_content_target_seq + 1
+                    target.content_revision = content_revision
+                    target.comp_signature = comp_sig
+                    target.last_composition = composition
+                    target.last_used_seq = _gui_content_target_seq
+                    _gui_content_targets[idx] = target
+                    return wm_gui_content_frame_from_pixels(
+                        window_id, parent_window_id, offset_x, offset_y,
+                        width, height, replay.readback.pixels, scene_revision,
+                        content_revision, _gui_renderer_theme())
+
+        target.engine.clear(gui_content_frame_clear_color())
+        val rendered = _gui_render_full_composition_to_target(
+            target.engine, composition, false, images)
+        if rendered.retained_engine.is_some():
+            target.engine = rendered.retained_engine.unwrap()
+            _gui_content_render_count = _gui_content_render_count + 1
+            _gui_content_damage_mode = DAMAGE_PLAN_FULL
+            _gui_content_damage_rects = [0, 0, width.to_i64(), height.to_i64()]
+            _gui_content_target_seq = _gui_content_target_seq + 1
+            target.content_revision = content_revision
+            target.comp_signature = comp_sig
+            target.last_composition = composition
+            target.last_used_seq = _gui_content_target_seq
+            _gui_content_targets[idx] = target
+            return wm_gui_content_frame_from_pixels(
+                window_id, parent_window_id, offset_x, offset_y,
+                width, height, target.engine.read_pixels(), scene_revision,
+                content_revision, _gui_renderer_theme())
+        _gui_content_target_evict(idx)
+        return _gui_empty_backend_frame(
+            window_id, parent_window_id, offset_x, offset_y, width, height,
+            scene_revision, content_revision, backend, backend, "retained-target-render-failed").frame
+
+    while _gui_content_target_live_pixels() + required_pixels > GUI_CONTENT_TARGET_PIXEL_BUDGET:
+        val oldest = _gui_content_target_oldest_valid()
+        if oldest < 0:
+            break
+        _gui_content_target_evict(oldest)
+
+    var engine = Engine2D.create_with_backend(width, height, backend)
+    engine.clear(gui_content_frame_clear_color())
+    val rendered = _gui_render_full_composition_to_target(
+        engine, composition, false, images)
+    if rendered.retained_engine.is_some():
+        _gui_content_target_seq = _gui_content_target_seq + 1
+        var target = GuiContentPersistentTarget(
+            window_id: window_id,
+            width: width,
+            height: height,
+            backend: backend,
+            content_revision: content_revision,
+            comp_signature: comp_sig,
+            last_composition: composition,
+            last_used_seq: _gui_content_target_seq,
+            engine: engine)
+        target.engine = rendered.retained_engine.unwrap()
+        _gui_content_targets.push(target)
+        _gui_content_render_count = _gui_content_render_count + 1
+        _gui_content_damage_mode = DAMAGE_PLAN_FULL
+        _gui_content_damage_rects = [0, 0, width.to_i64(), height.to_i64()]
+        return wm_gui_content_frame_from_pixels(
+            window_id, parent_window_id, offset_x, offset_y,
+            width, height, target.engine.read_pixels(), scene_revision,
+            content_revision, _gui_renderer_theme())
+    engine.shutdown()
+    _gui_empty_backend_frame(
+        window_id, parent_window_id, offset_x, offset_y, width, height,
+        scene_revision, content_revision, backend, backend, "retained-target-render-failed").frame
 
 export gui_content_frame_clear_color
-export gui_content_frame_cache_clear, gui_content_frame_cache_hit_count
+export gui_content_frame_cache_clear, gui_content_frame_invalidate, gui_content_frame_cache_hit_count
 export gui_content_frame_render_count, gui_content_frame_cache_pixels
 export gui_content_frame_damage_mode, gui_content_frame_damage_rects
 export gui_content_frame_local_replay_count
