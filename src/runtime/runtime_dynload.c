@@ -2580,6 +2580,17 @@ GPU_CALL0(int64_t, rt_vulkan_device_count, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan
 GPU_CALL0(int32_t, rt_vk_available, SIMPLE_GPU_BACKEND_VULKAN, "rt_vk_provider_available", 0)
 GPU_CALL0(int64_t, rt_vulkan_init, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init", 0)
 
+int64_t rt_vulkan_selected_device_index(void) {
+    typedef int64_t (*Fn)(void);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN,
+            "rt_vulkan_selected_device_index", &pin)) return -1;
+    result = ((Fn)pin.symbol)();
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
 int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token) {
     typedef int64_t (*Fn)(int64_t);
     SimpleGpuCallPinV1 pin;

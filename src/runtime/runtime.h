@@ -97,6 +97,7 @@ bool rt_is_jit_runtime(void);
 /* Optional selected physical device controls v1. Bit 0 is FP32 RTE.
  * Bit 1 is FP32 signed-zero, infinity and NaN preservation.
  * Zero denotes unavailable or no reported capability. */
+int64_t rt_vulkan_selected_device_index(void);
 int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token);
 int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expected_token);
 int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector);
