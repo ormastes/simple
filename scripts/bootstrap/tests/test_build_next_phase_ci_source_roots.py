@@ -64,7 +64,7 @@ class NextPhaseSourceRoots(unittest.TestCase):
                 self.assertNotIn("src", roots)
                 self.assertNotIn("src/os/smf", roots)
                 self.assertEqual(args[0], "native-build")
-                for flag, expected in (("--entry", "src/app/cli/bootstrap_main.spl"),
+                for flag, expected in (("--entry", "src/app/cli/main.spl"),
                                        ("--mode", "dynload"), ("--threads", "3"),
                                        ("--output", "build/bootstrap/stage" + str(next_phase) + "/simple" + suffix)):
                     self.assertEqual(args[args.index(flag) + 1], expected)

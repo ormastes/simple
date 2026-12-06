@@ -18,7 +18,7 @@ cd src/compiler_rust && cargo build --profile bootstrap -p simple-driver
 
 # Stage 2: Compile Simple compiler with Rust seed
 src/compiler_rust/target/bootstrap/simple native-build \
-  --entry src/app/cli/bootstrap_main.spl -o build/bootstrap/simple_stage2
+  --entry src/app/cli/main.spl -o build/bootstrap/simple_stage2
 
 # Stage 3: Self-host recompile (verification)
 build/bootstrap/simple_stage2 native-build \

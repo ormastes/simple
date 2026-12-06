@@ -1164,7 +1164,7 @@ stage3_args=$(bootstrap_stage3_args_sha256 \
   --runtime-bundle core-c-bootstrap --threads "$stage3_threads" \
   ${stage3_timeout_args} --cache-dir "$stage3_cache" \
   --mode dynload --runtime-path "$runtime" -o "$candidate" \
-  "$@" src/app/cli/bootstrap_main.spl)
+  "$@" src/app/cli/main.spl)
 
 bootstrap_planner_v2_verify_parent_compiler_binding \
   "$planner_admission" "$stage2" "$admitted" || exit 64

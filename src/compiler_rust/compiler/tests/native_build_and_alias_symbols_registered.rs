@@ -36,7 +36,7 @@ fn registered() -> std::sync::Arc<dyn RuntimeSymbolProvider> {
 fn rt_native_build_is_resolvable_by_the_jit() {
     assert!(
         simple_compiler::codegen::jit::compiler_owned_symbol_resolves("rt_native_build"),
-        "`rt_native_build` is declared `extern` by src/app/cli/bootstrap_main.spl:2 but is \
+        "`rt_native_build` was declared `extern` by the retired bootstrap CLI entry but is \
          not resolvable in the seed image; the JIT will report it as an `unresolved external \
          symbol` and de-JIT the whole stage1 module"
     );

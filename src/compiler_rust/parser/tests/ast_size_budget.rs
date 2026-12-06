@@ -3,7 +3,7 @@
 //! `Node` and `Expr` are stored BY VALUE in `Vec<Node>` / `Vec<Expr>`, so every
 //! element of every block pays `size_of` of the LARGEST variant, whatever it
 //! actually is. Measured 2026-08-23 on the seed: compiling the 807-module
-//! `src/app/cli/bootstrap_main.spl` closure (14 MB of source) climbs to
+//! the retired bootstrap CLI entry's closure (14 MB of source) climbs to
 //! 1567 MB RSS in the first ~3.5 s of module load + parse and then sits
 //! perfectly FLAT for the remaining ~18 s of the semantic phase — the whole
 //! closure's AST is retained live for the entire compile

@@ -1,7 +1,7 @@
 # TODO List
 
 **Generated:** 2026-12-06
-**Total:** 790 items | **Open:** 351 | **Blocked:** 294 | **Stale:** 0
+**Total:** 790 items | **Open:** 348 | **Blocked:** 296 | **Stale:** 0
 **Database:** `doc/08_tracking/todo/todo_db.sdn`
 
 ## Statistics
@@ -34,7 +34,7 @@
 | ui_slim | 7 | 0 | 2 | 2 | 3 | 6 |
 | runtime | 22 | 0 | 5 | 15 | 2 | 9 |
 | compositor | 1 | 0 | 0 | 1 | 0 | 0 |
-| interpreter | 8 | 0 | 3 | 5 | 0 | 0 |
+| interpreter | 8 | 0 | 3 | 5 | 0 | 2 |
 | freebsd | 4 | 0 | 3 | 1 | 0 | 4 |
 | other-platform | 3 | 0 | 0 | 1 | 2 | 2 |
 | simpleos | 7 | 0 | 2 | 2 | 3 | 6 |
@@ -90,8 +90,8 @@
 | Priority | Count | Open | Blocked | Stale |
 |----------|-------|------|---------|-------|
 | P0 (critical) | 3 | 3 | 1 | 0 |
-| P1 (high) | 167 | 74 | 119 | 0 |
-| P2 (medium) | 315 | 166 | 129 | 0 |
+| P1 (high) | 167 | 72 | 121 | 0 |
+| P2 (medium) | 315 | 165 | 129 | 0 |
 | P3 (low) | 304 | 107 | 45 | 0 |
 
 ## P0 - Critical

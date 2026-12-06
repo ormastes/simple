@@ -181,7 +181,7 @@ def verify_self(result_path, selected, root, original_runtime, selected_gates):
     rss(r['rss_receipt_path'], 10)
     args, settings = transcript(r['transcript_path'], r['producer_path'], root, ['native-build'])
     need(not any(v.split('=', 1)[0] in ('SIMPLE_NATIVE_BUILD_RUST', 'SIMPLE_BOOTSTRAP', 'SIMPLE_BOOTSTRAP_STAGE3', 'SIMPLE_BOOTSTRAP_STAGE4') for v in settings), 'self build selector')
-    for flag, expected in (('--mode', 'dynload'), ('--entry', 'src/app/cli/bootstrap_main.spl'), ('-o', selected), ('--runtime-path', original_runtime)):
+    for flag, expected in (('--mode', 'dynload'), ('--entry', 'src/app/cli/main.spl'), ('-o', selected), ('--runtime-path', original_runtime)):
         need(args.count(flag) == 1 and args[args.index(flag) + 1] == expected, 'self build ' + flag)
     sources = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == '--source']
     need(sources == ['src/compositions/kernel_llvm_cranelift', 'src/compositions/cuda_static', 'src/compiler', 'src/app', 'src/lib', 'src/plugins'], 'self build source roots')

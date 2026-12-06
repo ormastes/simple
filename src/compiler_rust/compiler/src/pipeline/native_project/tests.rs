@@ -2714,7 +2714,7 @@ fn test_bootstrap_entry_closure_avoids_driver_package_hub() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let entry = repo_root.join("src/app/cli/bootstrap_main.spl");
+    let entry = repo_root.join("src/app/cli/main.spl");
     let builder = NativeProjectBuilder::new(repo_root.clone(), repo_root.join("bin/bootstrap-test"))
         .config(NativeBuildConfig {
             entry_closure: true,
@@ -4607,11 +4607,11 @@ fn test_stage4_compiler_entry_authorization_requires_both_envs_and_exact_entry()
 
     let no_entry = NativeProjectBuilder::new(temp.path().to_path_buf(), temp.path().join("no-entry-out"));
     assert!(!no_entry.is_authorized_stage4_compiler_entry());
-    let bootstrap_entry = temp.path().join("src/app/cli/bootstrap_main.spl");
-    std::fs::write(&bootstrap_entry, "fn main() -> i64: 0\n").unwrap();
-    let bootstrap = NativeProjectBuilder::new(temp.path().to_path_buf(), temp.path().join("bootstrap-out"))
-        .entry_file(bootstrap_entry);
-    assert!(!bootstrap.is_authorized_stage4_compiler_entry());
+    let other_entry = temp.path().join("src/app/cli/check_entry.spl");
+    std::fs::write(&other_entry, "fn main() -> i64: 0\n").unwrap();
+    let other = NativeProjectBuilder::new(temp.path().to_path_buf(), temp.path().join("other-out"))
+        .entry_file(other_entry);
+    assert!(!other.is_authorized_stage4_compiler_entry());
 
     unsafe { std::env::set_var("SIMPLE_BOOTSTRAP_STAGE4", "true") };
     assert!(!builder.is_authorized_stage4_compiler_entry());
@@ -5215,7 +5215,7 @@ fn test_runtime_bundle_hosted_is_allowed_for_bootstrap_entry_only() {
     };
     config.runtime_bundle = "rust-hosted".to_string();
     let mut builder = NativeProjectBuilder::new(PathBuf::from("/project"), temp.path().join("simple")).config(config);
-    builder.entry_file = Some(PathBuf::from("/project/src/app/cli/bootstrap_main.spl"));
+    builder.entry_file = Some(PathBuf::from("/project/src/app/cli/main.spl"));
 
     let selected = builder.selected_runtime_library(temp.path()).unwrap().unwrap();
     assert_eq!(selected, (native_all, true));

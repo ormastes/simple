@@ -5,12 +5,12 @@ native build or admitted compiler.
 
 Run `test/01_unit/app/compiler_entrypoint/source_authority_spec.spl` with a
 refreshed self-hosted test runner. Both integration cases create the same
-single-file Hello source under `src/app/cli/bootstrap_main.spl`, initialize and
+single-file Hello source under `src/app/cli/main.spl`, initialize and
 commit a real Git fixture through SOSIX, and call the shared acquisition and
 publication helper. The source content prints `phase2-hello-ok`.
 
 The positional case selects `src/app`, `src/lib`, `src/compiler`, and the entry.
-The named case selects `./src/app` and `./src/app/cli/bootstrap_main.spl`.
+The named case selects `./src/app` and `./src/app/cli/main.spl`.
 Both must freeze exactly one identical source file. Event refresh receives
 supported src/test families; snapshot selection keeps the original selectors.
 

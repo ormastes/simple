@@ -7,7 +7,7 @@
 //! particular the seed binary (`--bin simple`) cannot. The consequence was
 //! that `rt_native_build` was absent from the seed's own image
 //! (`nm | grep -c rt_native_build` == 0), so when the seed JIT-compiled
-//! `src/app/cli/bootstrap_main.spl` — which declares
+//! the retired bootstrap CLI entry — which declared
 //! `extern fn rt_native_build` on line 2 — cranelift declared a
 //! `Linkage::Import` that neither the static runtime-symbol registry nor
 //! `dlsym(RTLD_DEFAULT)` could resolve. `first_unresolved_import` then dropped

@@ -1467,7 +1467,7 @@ my @compiler_argv = (
     '--backend', 'cranelift', '--runtime-bundle', 'core-c-bootstrap',
     '--threads', '1', '--cache-dir', $ENV{SIMPLE_NATIVE_BUILD_CACHE_DIR},
     '--mode', 'dynload', '--runtime-path', $ENV{SIMPLE_RUNTIME_PATH},
-    '-o', $o{candidate_output}, 'src/app/cli/bootstrap_main.spl',
+    '-o', $o{candidate_output}, 'src/app/cli/main.spl',
 );
 
 my $identity_text = "schema=simple-stage3-transitive-identity-manifest-v1 " .

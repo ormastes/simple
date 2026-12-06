@@ -42,7 +42,7 @@ class ReceiptContract(unittest.TestCase):
             immutable_inputs_manifest=self.inputs, immutable_inputs_manifest_sha256=e.sha(self.inputs))
         self.pg = self.gates('producer/gates', self.a, self.p)
         log = self.put('self/build.log', b'completed')
-        tr = self.tr('self/build.transcript', self.a, ['native-build', '--mode', 'dynload', '--entry', 'src/app/cli/bootstrap_main.spl', '-o', self.b, '--runtime-path', self.original] + [a for source in ['src/compositions/kernel_llvm_cranelift', 'src/compositions/cuda_static', 'src/compiler', 'src/app', 'src/lib', 'src/plugins'] for a in ['--source', source]])
+        tr = self.tr('self/build.transcript', self.a, ['native-build', '--mode', 'dynload', '--entry', 'src/app/cli/main.spl', '-o', self.b, '--runtime-path', self.original] + [a for source in ['src/compositions/kernel_llvm_cranelift', 'src/compositions/cuda_static', 'src/compiler', 'src/app', 'src/lib', 'src/plugins'] for a in ['--source', source]])
         rss = self.rss('self/build.rss', 10)
         br = self.receipt('self/build.env', raw_status=0, p3b_output=self.b, p3b_log=log, p3b_transcript=tr, p3b_rss_receipt=rss)
         self.r = self.receipt('self/result.env', schema='aliasfix-p3-self-rebuild-v1', diagnostic_only=1,

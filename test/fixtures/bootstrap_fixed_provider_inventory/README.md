@@ -2,7 +2,7 @@
 
 These three source templates preserve the exact Task145 cold diagnostic bytes.
 The provider goes at `src/compiler/probe_owner.spl`. Copy exactly one entry
-template to `src/app/cli/bootstrap_main.spl` in a new isolated mini root:
+template to `src/app/cli/main.spl` in a new isolated mini root:
 
 - `positive_bootstrap_main.spl` expects output `145`, exit code `0`, and no MIR
   warnings for `BootstrapMethodProbe` or `read_sentinel`.
@@ -18,8 +18,8 @@ are `src/compositions/kernel_llvm_cranelift`, `src/compositions/cuda_static`,
 
 Use the self-hosted bootstrap producer selected by the Stage 3 owner; this
 fixture does not authorize Rust fallback. The required selector is the exact
-logical entry `src/app/cli/bootstrap_main.spl`, module
-`app.cli.bootstrap_main`, `--entry-closure --mode dynload`, with
+logical entry `src/app/cli/main.spl`, module
+`app.cli.main`, `--entry-closure --mode dynload`, with
 `SIMPLE_BOOTSTRAP=1` and `SIMPLE_BOOTSTRAP_STAGE3=1`. Require logs to prove
 `bootstrap_fixed` was selected and that the compiler read the fixture copy at
 the exact entry path. Retain the existing transcribed runner, helper hashes,
@@ -30,8 +30,8 @@ The source-byte provenance is:
 | Template | Cold diagnostic source | SHA-256 |
 | --- | --- | --- |
 | `probe_owner.spl` | Task145 `typed_local/src/compiler/probe_owner.spl` | `ec649975dd336869f9cb6df67314c46c8186951988cf714a3d295b6a83c1b739` |
-| `positive_bootstrap_main.spl` | Task145 `typed_local/src/app/cli/bootstrap_main.spl` | `c3fcde337aa220210e0249223c7ba5845fd96dfa36447cace07dba3d214358d1` |
-| `negative_bootstrap_main.spl` | Task145 `reachable_missing_method/src/app/cli/bootstrap_main.spl` | `1577caccff496a2c13bb4aba1efb5067a053f42922c721fa8660dcb1177e2aec` |
+| `positive_bootstrap_main.spl` | Task145 `typed_local` mini-root entry (the retired bootstrap entry) | `c3fcde337aa220210e0249223c7ba5845fd96dfa36447cace07dba3d214358d1` |
+| `negative_bootstrap_main.spl` | Task145 `reachable_missing_method` mini-root entry (the retired bootstrap entry) | `1577caccff496a2c13bb4aba1efb5067a053f42922c721fa8660dcb1177e2aec` |
 
 The cold positive baseline failed before producing an artifact with missing
 class-provider metadata for `compiler.probe_owner.BootstrapMethodProbe`

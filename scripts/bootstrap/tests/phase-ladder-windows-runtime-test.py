@@ -57,7 +57,7 @@ chmod +x "$output"
         assert sources == expected_sources, (platform, abi, sources)
         assert 'src' not in sources and 'src/os' not in sources
         assert '--entry-closure' in argv
-        assert argv[argv.index('--entry')+1] == 'src/app/cli/bootstrap_main.spl'
+        assert argv[argv.index('--entry')+1] == 'src/app/cli/main.spl'
         assert ('--runtime-bundle' in argv) == expected, (platform, abi, argv)
         if expected:
             assert argv[argv.index('--runtime-bundle')+1] == 'core-c-bootstrap'

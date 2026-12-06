@@ -903,7 +903,7 @@ fn compile_stage(compiler: &str, output: &str, backend: &str, workdir: &Path) ->
             .arg("--source")
             .arg("src/app")
             .arg("--entry")
-            .arg("src/app/cli/bootstrap_main.spl")
+            .arg("src/app/cli/main.spl")
             .arg("--entry-closure")
             .arg("--strip")
             .arg("--threads")
@@ -918,7 +918,7 @@ fn compile_stage(compiler: &str, output: &str, backend: &str, workdir: &Path) ->
             cmd.env("SIMPLE_RUNTIME_PATH", rtp);
         }
         println!(
-            "  Running: {} native-build --source src/app --entry-closure --strip --threads {} --timeout {} --entry src/app/cli/bootstrap_main.spl -o {}",
+            "  Running: {} native-build --source src/app --entry-closure --strip --threads {} --timeout {} --entry src/app/cli/main.spl -o {}",
             compiler, bootstrap_threads(), bootstrap_timeout_secs(), output
         );
     } else {
@@ -926,7 +926,7 @@ fn compile_stage(compiler: &str, output: &str, backend: &str, workdir: &Path) ->
             .arg("--source")
             .arg("src/app")
             .arg("--entry")
-            .arg("src/app/cli/bootstrap_main.spl")
+            .arg("src/app/cli/main.spl")
             .arg("--entry-closure")
             .arg("--strip")
             .arg("--threads")
@@ -959,7 +959,7 @@ fn compile_stage(compiler: &str, output: &str, backend: &str, workdir: &Path) ->
         };
         cmd.arg(format!("--backend={}", sh_backend));
         println!(
-            "  Running: {} native-build --source src/app --entry-closure --strip --threads {} --timeout {} --entry src/app/cli/bootstrap_main.spl -o {} --backend={}",
+            "  Running: {} native-build --source src/app --entry-closure --strip --threads {} --timeout {} --entry src/app/cli/main.spl -o {} --backend={}",
             compiler, bootstrap_threads(), bootstrap_timeout_secs(), output, sh_backend
         );
     }
