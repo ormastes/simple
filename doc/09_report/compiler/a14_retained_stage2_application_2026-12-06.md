@@ -140,3 +140,124 @@ records the failed manual link. `normal-application/` contains
 `application-calls.ndjson`. The controller sources are `normal.py` and
 `normal-resume.py`. Full current release admission, cross-target and
 isolated kernel qualification remain open.
+
+## Dynamic guarded-path attribution (separate diagnostic)
+
+The captured 56 actual private objects and mold arguments were replayed
+without a new Simple build. The replay produced the **byte-identical**
+75,944-byte original ELF SHA-256
+`f56a15bae76ebe3fc133796cc8e8f96dd63385c1ffd6247ba1cd4c3ea8a002a2`.
+A separate diagnostic link added a forwarding C wrapper object and
+mold `--wrap` for eight existing runtime functions. It retained the same
+captured canonical runtime objects; it did not replace the runtime or
+instrument the clean application result. The distinct diagnostic ELF
+SHA-256 is
+`af1d040583474f891b7cab4e71bf7fdd08a7ff1775be9329adae4cb1096021cd`.
+
+Each wrapper forwards its exact actual ABI arguments and return value to
+the real linked function. The return PC is attributed to the existing
+1667-byte multiply function or 211-byte digest function. All linked wrapper
+call instruction return offsets matched the original object relocation offsets
+(+4 from the relocation field start); every counted multiply/digest call
+was attributed to one of those actual sites. Two external generic get
+calls per invocation were excluded from those columns. Three packed
+allocation calls and the expected
+three typed pushes per input cell were positive controls. All five
+instrumented outputs matched the independent complete CLI digest oracle
+and exit 0. Diagnostic stderr is counters, not the original stderr contract.
+No diagnostic timing is claimed.
+
+| n | Multiply packed allocations | Multiply typed pushes | Multiply length/get/set/bounds fallback calls | Digest length fallback | Digest generic get + float decode (each) |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 3 | 0 | 0 | 0 | 0 |
+| 1 | 3 | 3 | 0 | 0 | 1 |
+| 16 | 3 | 768 | 0 | 0 | 256 |
+| 32 | 3 | 3072 | 0 | 0 | 1024 |
+| 128 | 3 | 49152 | 0 | 0 | 16384 |
+
+The initial n=0 controller incorrectly expected a dynamic digest length
+helper call, but its emitted guarded length fast path bypasses the call.
+The revised controller reused the same already-linked diagnostic ELF,
+retained the n=0 observation, verified every actual linked wrapper callsite,
+and completed the remaining four controls. No relink or n=0 repeated
+observation was required.
+
+For this actual packed-array workload, the multiply executes the guarded
+direct path throughout: absent fallback calls are not merely inferred from
+a packed allocation name. However, the repeated inline kind/tag/flag,
+length/index and data-pointer checks remain in the O(n³) loop. The digest's
+generic boxed-value path adds n² `rt_array_get` and
+`rt_value_as_float` calls despite a static [f64] input. This identifies two
+different optimization opportunities, not two separately measured costs.
+
+Evidence: `wrapper-diagnostic/{wrap.c,replay.py,resume.py,execution/}`
+under the root above. `replay-identity.json`, `link-authority.json`,
+`static-return-pcs.json`, `linked-wrapper-pcs.json`,
+`resume-controls.json`, `counts.tsv`, `summary.json` and linked
+disassembly preserve exact artifact/callsite evidence and raw counts.
+
+## Existing optimizer ownership and current evidence limit
+
+Inspected the emitted producer source and unchanged owner paths. The
+existing LLVM dense helpers in
+`src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl`
+retain a checked slow path for nonmatching runtime representation or
+invalid index. Removing guards solely from static [f64] is not safe.
+
+The existing `src/compiler/60.mir_opt/mir_opt/loop_licm.spl` structure-
+mutation classifier does not list the actual `rt_typed_f64_at`,
+`rt_typed_f64_set` or `__simple_intrinsic_bounds_check` symbols. That is
+a concrete source-level gate to investigate, not evidence that changing
+the list alone will activate or correctly transform the measured loop.
+In particular, the Rust provider's generic setter fallback can unpack
+foreign values, changing backing/representation. Blanket whitelisting
+setters cannot justify hoisting data pointers or representation checks.
+The existing fresh byte-array proof is a narrower read-only U8 proof, not
+a mutable multi-array F64 proof.
+
+The safe direction is an existing-optimizer, dominance/alias/effect-scoped
+proof for fresh local packed F64 arrays, frozen length/backing after
+construction, no escape/unknown calls or shape-changing stores, checked
+index arithmetic and zero-trip behavior. The original guarded path must
+remain for unproven types, layouts, aliases, mutation or range. Preserve
+strict FP accumulation order and fallback error semantics. Do not infer
+no alias from static F64 type, or bypass bounds merely to match C.
+
+Separately, in `src/compiler/50.mir/mir_lowering_stmts.spl`
+`lower_for_array_indexed` currently selects checked typed getters for
+U8/U32/U64 but not F64. The measured digest uses generic get and float
+decode accordingly. A narrow candidate should select the **existing**
+checked `rt_typed_f64_at` only for proven exact F64 element MIR type,
+excluding erased/generic and real struct-name overrides; use its actual
+double return type and preserve packed/boxed fallback semantics. Reuse
+the existing typed access owner, not a new unchecked indexing ABI.
+Acceptance must exercise actual emitted MIR and native packed/boxed data,
+generic/record and unsigned paths, empty/zero-trip and mutation/size
+behavior; no new compiler option may bypass its environment/cache
+identity or become active without verification.
+
+One exact diagnostic object build requested
+`SIMPLE_KEEP_LLVM_IR`, `SIMPLE_LLVM_KEEP_STAGE` and `SIMPLE_KEEP_MIR`.
+It emitted the identical prior aggregate object SHA-256
+`a16c02feaa99f065eb1ac11636b1b74dc8b89b7a6cb22a8d001029c115625423`
+but retained zero .ll/.bc/.mir files; no actual MIR/LLVM dump is claimed.
+See `ir-capture/execution/`.
+
+The bounded actual frontend→HIR→MIR owner component probe against the
+same retained compiler/runtime attempted the existing lowering API and
+serialized MIR, without changing producer source. First, exact selected
+Git source roots lacked four tracked external example alias targets;
+SCV rejected `src/app/cmm_lsp` before compilation (child 1,
+18.896 seconds). One material recovery included all four exact Git
+target trees and preserved their tracked aliases; SCV admitted 17,490
+entries and selected a 640-file component closure. The 4 GiB address-space
+/120-second native-build cap then expired (child -15, no artifact);
+last logged parse progress was 50/640. The HIR worker profile additionally
+refused an unsupported `SIMPLE_WORKTREE_STORAGE_ROOT` environment key
+and fell back to in-process serial lowering. This bounded attempt did not
+reach an executable lowerer test; it does not establish a MIR semantic
+failure. No stubs, fake optimizer output or full compiler build followed.
+Evidence: `C:/dev/wt-perf/f64-for-in-current-component-20261206/`
+(`baseline/`, `baseline-alias-recovery/`, exact source authority and
+terminal logs). Production lowering and loop proof remain pending actual
+producer/component verification.
