@@ -278,4 +278,12 @@ Open pure-Simple work carried forward:
    `migration` 3799 -> 3795 expected. Remaining in the 45-class:
    `concurrent_wrappers_spec` 16 (spec-internal wraps),
    `cuda_native_profile` 8 (batch-4 pattern), `metal_readback_proof_spec`
-   8 (macOS-verify lane), packed-bytes probe 5 (excluded).
+   8 (macOS-verify lane), packed-bytes probe 5 (excluded). Batch 13b-ii
+   (2026-12-07, #15008) cleared `cuda_native_profile` (8 symbols, 12 wraps;
+   usage/twin-verified contracts — note `rt_cuda_init` is 0-SUCCESS here,
+   unlike the glfw 1-success init; `ctx_set_current`/`event_destroy`
+   negative-failure per twins); `migration` 3795 -> 3787 expected; the 8
+   newly-stale rows pruned (11266 -> 11258); spec witness 8/14
+   SPEC_FAILURES_IDENTICAL vs base. Remaining in the 45-class:
+   `concurrent_wrappers_spec` 16 (spec-internal wraps) and the two
+   exclusions above; then the ~40 smaller multi-decl classes.
