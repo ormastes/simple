@@ -1,0 +1,104 @@
+# Target Admitted-Backend Selection Policy v1 (SDN-first)
+#
+# Resolves default compiler backends strictly from each target triple's
+# admitted capability list (never defaulting Windows MSVC to Cranelift) and
+# rejects explicit requests for un-admitted backends without silent fallback.
+
+pub val TARGET_BACKEND_POLICY_SCHEMA_V1 = "simple-target-backend-policy/1"
+
+pub struct TargetBackendDecisionV1:
+    admitted: bool
+    target_triple: text
+    requested_backend: text
+    selected_backend: text
+    admitted_backends: [text]
+    reason: text
+
+pub fn admitted_backends_for_target_v1(target_triple: text) -> [text]:
+    val norm = target_triple.trim()
+    if norm == "x86_64-pc-windows-msvc":
+        return ["llvm"]
+    if norm == "x86_64-pc-windows-gnu":
+        return ["llvm", "cranelift"]
+    if norm == "x86_64-unknown-linux-gnu":
+        return ["llvm", "cranelift"]
+    if norm == "aarch64-unknown-linux-gnu":
+        return ["llvm", "cranelift"]
+    if norm == "aarch64-apple-darwin":
+        return ["llvm", "cranelift"]
+    []
+
+pub fn resolve_target_backend_v1(
+    target_triple: text,
+    explicit_backend: text
+) -> TargetBackendDecisionV1:
+    val admitted = admitted_backends_for_target_v1(target_triple)
+    val req = explicit_backend.trim()
+    if admitted.len() == 0:
+        return TargetBackendDecisionV1(
+            admitted: false,
+            target_triple: target_triple,
+            requested_backend: req,
+            selected_backend: "",
+            admitted_backends: [],
+            reason: "unsupported target triple: " + target_triple
+        )
+    if req == "" or req == "auto":
+        return TargetBackendDecisionV1(
+            admitted: true,
+            target_triple: target_triple,
+            requested_backend: req,
+            selected_backend: admitted[0],
+            admitted_backends: admitted,
+            reason: "default_from_admitted_capabilities"
+        )
+    if admitted.contains(req):
+        return TargetBackendDecisionV1(
+            admitted: true,
+            target_triple: target_triple,
+            requested_backend: req,
+            selected_backend: req,
+            admitted_backends: admitted,
+            reason: "explicit_admitted"
+        )
+    TargetBackendDecisionV1(
+        admitted: false,
+        target_triple: target_triple,
+        requested_backend: req,
+        selected_backend: "",
+        admitted_backends: admitted,
+        reason: "requested backend '" + req + "' is not admitted for target '" + target_triple + "' (no silent fallback)"
+    )
+
+fn _backend_sdn_quote(value: text) -> text:
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\r", " ")
+    out = out.replace("\n", " ")
+    "\"" + out + "\""
+
+pub fn format_target_backend_decision_sdn_v1(d: TargetBackendDecisionV1) -> text:
+    val admitted_str = if d.admitted: "true" else: "false"
+    var lines: [text] = [
+        "# Target admitted-backend selection decision (SDN)",
+        "target_backend_decision:",
+        "  schema: " + _backend_sdn_quote(TARGET_BACKEND_POLICY_SCHEMA_V1),
+        "  admitted: " + admitted_str,
+        "  target_triple: " + _backend_sdn_quote(d.target_triple),
+        "  requested_backend: " + _backend_sdn_quote(d.requested_backend),
+        "  selected_backend: " + _backend_sdn_quote(d.selected_backend)
+    ]
+    if d.admitted_backends.len() == 0:
+        lines.push("  admitted_backends: []")
+    else:
+        lines.push("  admitted_backends:")
+        for b in d.admitted_backends:
+            lines.push("    - " + _backend_sdn_quote(b))
+    lines.push("  reason: " + _backend_sdn_quote(d.reason))
+    lines.join("\n") + "\n"
+
+export TARGET_BACKEND_POLICY_SCHEMA_V1
+export TargetBackendDecisionV1
+export admitted_backends_for_target_v1
+export resolve_target_backend_v1
+export format_target_backend_decision_sdn_v1

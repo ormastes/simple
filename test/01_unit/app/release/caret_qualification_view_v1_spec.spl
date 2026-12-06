@@ -1,0 +1,108 @@
+# Unit tests for Caret qualification view projection and SDN/Markdown formatting.
+
+use std.spec.{describe, context, it, expect}
+use app.release.qualification_receipt_v2.{
+    QUALIFICATION_RECEIPT_SCHEMA_V2,
+    QualificationReceiptV2
+}
+use app.release.caret_qualification_view_v1.{
+    CARET_QUALIFICATION_VIEW_SCHEMA_V1,
+    project_receipt_to_caret_row_v1,
+    format_caret_qualification_view_sdn_v1,
+    format_caret_qualification_summary_md_v1
+}
+
+fn _base_receipt(
+    target: text,
+    producer_phase: i64,
+    executed: i64,
+    passed: i64,
+    failed: i64,
+    skipped: i64,
+    outcome: text,
+    fallback_occurred: bool
+) -> QualificationReceiptV2:
+    QualificationReceiptV2(
+        schema: QUALIFICATION_RECEIPT_SCHEMA_V2,
+        source_commit: "c3b4c62ded5",
+        product_role: "hosted_sdk",
+        producer_phase: producer_phase,
+        producer_digest: "sha256:prod-001",
+        compiler_under_test_digest: "sha256:sut-001",
+        artifact_digest: "sha256:art-001",
+        tools_compiler_compat: "exact:sha256:sut-001",
+        host_triple: target,
+        target_triple: target,
+        abi: "gnu",
+        backend: "llvm",
+        runtime_family: "nogc_sync_mut",
+        build_profile: "release",
+        scenario_manifest_digest: "sha256:manifest-001",
+        expected: 10,
+        executed: executed,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        outcome: outcome,
+        fallback_occurred: fallback_occurred,
+        log_ref: "https://ci.example/runs/100/" + target + ".log"
+    )
+
+describe "caret_qualification_view_v1":
+    context "receipt projection rules":
+        it "projects passing receipts with failing_phase none and nonzero suites_executed":
+            val r = _base_receipt("x86_64-unknown-linux-gnu", 4, 10, 10, 0, 0, "passed", false)
+            val row = project_receipt_to_caret_row_v1(r, "whole_test_sspec", "bin/simple test --system", "")
+            expect(row.outcome).to_equal("passed")
+            expect(row.failing_phase).to_equal("none")
+            expect(row.suites_executed).to_equal(10)
+            expect(row.command).to_equal("bin/simple test --system")
+
+        it "projects runner-resolution failures with suites_executed 0 and failing_phase runner_resolution":
+            val blocked = _base_receipt("x86_64-unknown-linux-gnu", 4, 0, 0, 0, 0, "blocked", false)
+            val row_blocked = project_receipt_to_caret_row_v1(blocked, "whole_test_unit", "sh scripts/check/run-whole-test-lanes.shs", "")
+            expect(row_blocked.outcome).to_equal("blocked")
+            expect(row_blocked.suites_executed).to_equal(0)
+            expect(row_blocked.failing_phase).to_equal("runner_resolution")
+
+            val low_phase = _base_receipt("x86_64-unknown-linux-gnu", 2, 5, 5, 0, 0, "passed", false)
+            val row_low_phase = project_receipt_to_caret_row_v1(low_phase, "whole_test_unit", "bin/simple test", "")
+            expect(row_low_phase.outcome).to_equal("blocked")
+            expect(row_low_phase.suites_executed).to_equal(0)
+            expect(row_low_phase.failing_phase).to_equal("runner_resolution")
+
+        it "projects silent fallback, test failure, and mandatory skip fail-closed":
+            val fb = _base_receipt("x86_64-pc-windows-msvc", 4, 10, 10, 0, 0, "passed", true)
+            val row_fb = project_receipt_to_caret_row_v1(fb, "windows_msvc_smoke", "bootstrap-windows.sh --msvc", "")
+            expect(row_fb.outcome).to_equal("blocked")
+            expect(row_fb.failing_phase).to_equal("backend_admission")
+
+            val failed = _base_receipt("aarch64-apple-darwin", 4, 10, 8, 2, 0, "failed", false)
+            val row_failed = project_receipt_to_caret_row_v1(failed, "macos_serial", "bin/simple test serial", "")
+            expect(row_failed.outcome).to_equal("failed")
+            expect(row_failed.failing_phase).to_equal("execution")
+
+            val skipped = _base_receipt("aarch64-unknown-linux-gnu", 4, 10, 9, 0, 1, "passed", false)
+            val row_skipped = project_receipt_to_caret_row_v1(skipped, "arm64_native", "bin/simple test arm64", "")
+            expect(row_skipped.outcome).to_equal("blocked")
+            expect(row_skipped.failing_phase).to_equal("mandatory_skip")
+
+    context "SDN and Markdown rendering":
+        it "renders canonical SDN and Markdown table with command and log_ref":
+            val r_ok = _base_receipt("x86_64-unknown-linux-gnu", 4, 10, 10, 0, 0, "passed", false)
+            val r_blk = _base_receipt("x86_64-pc-windows-msvc", 4, 0, 0, 0, 0, "blocked", false)
+            val rows = [
+                project_receipt_to_caret_row_v1(r_ok, "whole_test_sspec", "bin/simple test --system", ""),
+                project_receipt_to_caret_row_v1(r_blk, "windows_strict_bootstrap", "bootstrap-windows.sh --msvc", "")
+            ]
+            val sdn = format_caret_qualification_view_sdn_v1("c3b4c62ded5", rows)
+            expect(sdn).to_contain(CARET_QUALIFICATION_VIEW_SCHEMA_V1)
+            expect(sdn).to_contain("row_count: 2")
+            expect(sdn).to_contain("failing_phase: \"runner_resolution\"")
+            expect(sdn).to_contain("suites_executed: 0")
+            expect(sdn).to_contain("command: \"bin/simple test --system\"")
+            expect(sdn).to_contain("log_ref: \"https://ci.example/runs/100/x86_64-pc-windows-msvc.log\"")
+
+            val md = format_caret_qualification_summary_md_v1("c3b4c62ded5", rows)
+            expect(md).to_contain("| Product | Target | Scenario | Outcome | Failing Phase | Executed | Command | Log |")
+            expect(md).to_contain("| hosted_sdk | x86_64-pc-windows-msvc | windows_strict_bootstrap | blocked | runner_resolution | 0/10 |")
