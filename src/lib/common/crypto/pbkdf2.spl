@@ -36,6 +36,8 @@
 #   draft-josefsson-pbkdf2-test-vectors-00 — reference test vectors
 
 use std.common.crypto.hmac.{hmac_sha1_bytes, hmac_sha256_bytes}
+use std.common.crypto.sha256.{sha256_bytes}
+use std.crypto.sha1.{sha1_bytes}
 use std.common.crypto.sha512.{sha384_bytes, sha512_bytes, sha512_family_block, sha512_family_iv, sha512_family_compress, sha512_family_absorb, sha512_family_words_to_bytes}
 use std.sffi.sha2.{sha384_digest, sha512_digest, pbkdf2_hmac_sha512_digest}
 
@@ -91,19 +93,332 @@ fn _pbkdf2_slice(src: [u8], start: i64, end_excl: i64) -> [u8]:
 #   h_variant = 512 → HMAC-SHA-512 (hLen = 64)
 # ============================================================================
 
+fn _pbkdf2_s256_k() -> [i64]:
+    [
+        1116352408, 1899447441, 3049323471, 3921009573,
+         961987163, 1508970993, 2453635748, 2870763221,
+        3624381080,  310598401,  607225278, 1426881987,
+        1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774,  264347078,  604807628,
+         770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671,
+        3336571891, 3584528711,  113926993,  338241895,
+         666307205,  773529912, 1294757372, 1396182291,
+        1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771,
+        3516065817, 3600352804, 4094571909,  275423344,
+         430227734,  506948616,  659060556,  883997877,
+         958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424,
+        2428436474, 2756734187, 3204031479, 3329325298
+    ]
+
+fn _pbkdf2_s256_compress_ret(st: [i64], block: [i64], k: [i64]) -> [i64]:
+    """Compress one 16-word SHA-256 block from state st; returns new 8-word state."""
+    val mask32: i64 = 4294967295
+    var w: [i64] = [0; 64]
+    var wi: i64 = 0
+    while wi < 16:
+        w[wi] = block[wi]
+        wi = wi + 1
+    while wi < 64:
+        val w15 = w[wi - 15]
+        val w2 = w[wi - 2]
+        val s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & mask32
+        val s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & mask32
+        w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+        wi = wi + 1
+    var a = st[0]
+    var b = st[1]
+    var c = st[2]
+    var d = st[3]
+    var e = st[4]
+    var f = st[5]
+    var g = st[6]
+    var h = st[7]
+    var r: i64 = 0
+    while r < 64:
+        val s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & mask32
+        val ch = g ^ (e & (f ^ g))
+        val temp1 = (h + s1 + ch + k[r] + w[r]) & mask32
+        val s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & mask32
+        val maj = (a & b) ^ (c & (a ^ b))
+        val temp2 = (s0 + maj) & mask32
+        h = g
+        g = f
+        f = e
+        e = (d + temp1) & mask32
+        d = c
+        c = b
+        b = a
+        a = (temp1 + temp2) & mask32
+        r = r + 1
+    [
+        (st[0] + a) & mask32,
+        (st[1] + b) & mask32,
+        (st[2] + c) & mask32,
+        (st[3] + d) & mask32,
+        (st[4] + e) & mask32,
+        (st[5] + f) & mask32,
+        (st[6] + g) & mask32,
+        (st[7] + h) & mask32
+    ]
+
+fn _pbkdf2_s256_pad_state(key: [u8], pad: i64, k: [i64]) -> [i64]:
+    val iv: [i64] = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924,  528734635, 1541459225
+    ]
+    var block: [i64] = [0; 16]
+    val kl = key.len() as i64
+    var j: i64 = 0
+    while j < 16:
+        val base = j * 4
+        val b0: i64 = (if base < kl: key[base] as i64 else: 0) ^ pad
+        val b1: i64 = (if base + 1 < kl: key[base + 1] as i64 else: 0) ^ pad
+        val b2: i64 = (if base + 2 < kl: key[base + 2] as i64 else: 0) ^ pad
+        val b3: i64 = (if base + 3 < kl: key[base + 3] as i64 else: 0) ^ pad
+        block[j] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        j = j + 1
+    _pbkdf2_s256_compress_ret(iv, block, k)
+
+fn _pbkdf2_u8_pad_buf(key: [u8], block_len: i64, pad: i64, total_len: i64) -> [u8]:
+    """Allocate a total_len-byte buffer with K' ^ pad prefilled in [0..block_len]."""
+    var out: [u8] = [0u8; total_len]
+    val kl = key.len() as i64
+    var i: i64 = 0
+    while i < block_len:
+        val kb: i64 = if i < kl: key[i] as i64 else: 0
+        out[i] = (kb ^ pad).to_u8()
+        i = i + 1
+    out
+
+fn _pbkdf2_s256_block_pure(ist: [i64], ost: [i64], u1_in: [u8], out_buf: [u8],
+                           salt_len: i64, iterations: i64, block_i: i64,
+                           k: [i64]) -> [u8]:
+    """Compute one 32-byte block T_i = U_1 ^ ... ^ U_c using SHA-256 midstates."""
+    var u1_local = u1_in
+    val off = 64 + salt_len
+    u1_local[off] = ((block_i >> 24) & 255).to_u8()
+    u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
+    u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
+    u1_local[off + 3] = (block_i & 255).to_u8()
+    val inner1 = sha256_bytes(u1_local)
+    var out_local = out_buf
+    var x: i64 = 0
+    while x < 32:
+        out_local[64 + x] = inner1[x]
+        x = x + 1
+    val u1 = sha256_bytes(out_local)
+    if iterations <= 1:
+        return u1
+    var u0: i64 = ((u1[0] as i64) << 24) | ((u1[1] as i64) << 16) | ((u1[2] as i64) << 8) | (u1[3] as i64)
+    var u1w: i64 = ((u1[4] as i64) << 24) | ((u1[5] as i64) << 16) | ((u1[6] as i64) << 8) | (u1[7] as i64)
+    var u2: i64 = ((u1[8] as i64) << 24) | ((u1[9] as i64) << 16) | ((u1[10] as i64) << 8) | (u1[11] as i64)
+    var u3: i64 = ((u1[12] as i64) << 24) | ((u1[13] as i64) << 16) | ((u1[14] as i64) << 8) | (u1[15] as i64)
+    var u4: i64 = ((u1[16] as i64) << 24) | ((u1[17] as i64) << 16) | ((u1[18] as i64) << 8) | (u1[19] as i64)
+    var u5: i64 = ((u1[20] as i64) << 24) | ((u1[21] as i64) << 16) | ((u1[22] as i64) << 8) | (u1[23] as i64)
+    var u6: i64 = ((u1[24] as i64) << 24) | ((u1[25] as i64) << 16) | ((u1[26] as i64) << 8) | (u1[27] as i64)
+    var u7: i64 = ((u1[28] as i64) << 24) | ((u1[29] as i64) << 16) | ((u1[30] as i64) << 8) | (u1[31] as i64)
+    var t0 = u0
+    var t1 = u1w
+    var t2 = u2
+    var t3 = u3
+    var t4 = u4
+    var t5 = u5
+    var t6 = u6
+    var t7 = u7
+    val mask32: i64 = 4294967295
+    val marker: i64 = 2147483648  # 0x80000000
+    val bits: i64 = 768           # (64 + 32) * 8
+    val ist0 = ist[0]
+    val ist1 = ist[1]
+    val ist2 = ist[2]
+    val ist3 = ist[3]
+    val ist4 = ist[4]
+    val ist5 = ist[5]
+    val ist6 = ist[6]
+    val ist7 = ist[7]
+    val ost0 = ost[0]
+    val ost1 = ost[1]
+    val ost2 = ost[2]
+    val ost3 = ost[3]
+    val ost4 = ost[4]
+    val ost5 = ost[5]
+    val ost6 = ost[6]
+    val ost7 = ost[7]
+    var w: [i64] = [0; 64]
+    var j: i64 = 2
+    while j <= iterations:
+        # Inner compression from ipad midstate
+        w[0] = u0
+        w[1] = u1w
+        w[2] = u2
+        w[3] = u3
+        w[4] = u4
+        w[5] = u5
+        w[6] = u6
+        w[7] = u7
+        w[8] = marker
+        w[9] = 0
+        w[10] = 0
+        w[11] = 0
+        w[12] = 0
+        w[13] = 0
+        w[14] = 0
+        w[15] = bits
+        var wi: i64 = 16
+        while wi < 64:
+            val w15 = w[wi - 15]
+            val w2 = w[wi - 2]
+            val s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & mask32
+            val s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & mask32
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+            wi = wi + 1
+        var a = ist0
+        var b = ist1
+        var c = ist2
+        var d = ist3
+        var e = ist4
+        var f = ist5
+        var g = ist6
+        var h = ist7
+        var r: i64 = 0
+        while r < 64:
+            val s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & mask32
+            val ch = g ^ (e & (f ^ g))
+            val temp1 = (h + s1 + ch + k[r] + w[r]) & mask32
+            val s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & mask32
+            val maj = (a & b) ^ (c & (a ^ b))
+            val temp2 = (s0 + maj) & mask32
+            h = g
+            g = f
+            f = e
+            e = (d + temp1) & mask32
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & mask32
+            r = r + 1
+        # Outer compression from opad midstate
+        w[0] = (ist0 + a) & mask32
+        w[1] = (ist1 + b) & mask32
+        w[2] = (ist2 + c) & mask32
+        w[3] = (ist3 + d) & mask32
+        w[4] = (ist4 + e) & mask32
+        w[5] = (ist5 + f) & mask32
+        w[6] = (ist6 + g) & mask32
+        w[7] = (ist7 + h) & mask32
+        w[8] = marker
+        w[9] = 0
+        w[10] = 0
+        w[11] = 0
+        w[12] = 0
+        w[13] = 0
+        w[14] = 0
+        w[15] = bits
+        wi = 16
+        while wi < 64:
+            val w15 = w[wi - 15]
+            val w2 = w[wi - 2]
+            val s0 = (((w15 >> 7) | (w15 << 25)) ^ ((w15 >> 18) | (w15 << 14)) ^ (w15 >> 3)) & mask32
+            val s1 = (((w2 >> 17) | (w2 << 15)) ^ ((w2 >> 19) | (w2 << 13)) ^ (w2 >> 10)) & mask32
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & mask32
+            wi = wi + 1
+        a = ost0
+        b = ost1
+        c = ost2
+        d = ost3
+        e = ost4
+        f = ost5
+        g = ost6
+        h = ost7
+        r = 0
+        while r < 64:
+            val s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & mask32
+            val ch = g ^ (e & (f ^ g))
+            val temp1 = (h + s1 + ch + k[r] + w[r]) & mask32
+            val s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & mask32
+            val maj = (a & b) ^ (c & (a ^ b))
+            val temp2 = (s0 + maj) & mask32
+            h = g
+            g = f
+            f = e
+            e = (d + temp1) & mask32
+            d = c
+            c = b
+            b = a
+            a = (temp1 + temp2) & mask32
+            r = r + 1
+        u0 = (ost0 + a) & mask32
+        u1w = (ost1 + b) & mask32
+        u2 = (ost2 + c) & mask32
+        u3 = (ost3 + d) & mask32
+        u4 = (ost4 + e) & mask32
+        u5 = (ost5 + f) & mask32
+        u6 = (ost6 + g) & mask32
+        u7 = (ost7 + h) & mask32
+        t0 = t0 ^ u0
+        t1 = t1 ^ u1w
+        t2 = t2 ^ u2
+        t3 = t3 ^ u3
+        t4 = t4 ^ u4
+        t5 = t5 ^ u5
+        t6 = t6 ^ u6
+        t7 = t7 ^ u7
+        j = j + 1
+    var out_t: [u8] = [0u8; 32]
+    out_t[0] = ((t0 >> 24) & 255).to_u8()
+    out_t[1] = ((t0 >> 16) & 255).to_u8()
+    out_t[2] = ((t0 >> 8) & 255).to_u8()
+    out_t[3] = (t0 & 255).to_u8()
+    out_t[4] = ((t1 >> 24) & 255).to_u8()
+    out_t[5] = ((t1 >> 16) & 255).to_u8()
+    out_t[6] = ((t1 >> 8) & 255).to_u8()
+    out_t[7] = (t1 & 255).to_u8()
+    out_t[8] = ((t2 >> 24) & 255).to_u8()
+    out_t[9] = ((t2 >> 16) & 255).to_u8()
+    out_t[10] = ((t2 >> 8) & 255).to_u8()
+    out_t[11] = (t2 & 255).to_u8()
+    out_t[12] = ((t3 >> 24) & 255).to_u8()
+    out_t[13] = ((t3 >> 16) & 255).to_u8()
+    out_t[14] = ((t3 >> 8) & 255).to_u8()
+    out_t[15] = (t3 & 255).to_u8()
+    out_t[16] = ((t4 >> 24) & 255).to_u8()
+    out_t[17] = ((t4 >> 16) & 255).to_u8()
+    out_t[18] = ((t4 >> 8) & 255).to_u8()
+    out_t[19] = (t4 & 255).to_u8()
+    out_t[20] = ((t5 >> 24) & 255).to_u8()
+    out_t[21] = ((t5 >> 16) & 255).to_u8()
+    out_t[22] = ((t5 >> 8) & 255).to_u8()
+    out_t[23] = (t5 & 255).to_u8()
+    out_t[24] = ((t6 >> 24) & 255).to_u8()
+    out_t[25] = ((t6 >> 16) & 255).to_u8()
+    out_t[26] = ((t6 >> 8) & 255).to_u8()
+    out_t[27] = (t6 & 255).to_u8()
+    out_t[28] = ((t7 >> 24) & 255).to_u8()
+    out_t[29] = ((t7 >> 16) & 255).to_u8()
+    out_t[30] = ((t7 >> 8) & 255).to_u8()
+    out_t[31] = (t7 & 255).to_u8()
+    out_t
+
 fn _pbkdf2_block_sha256(password: [u8], salt: [u8], iterations: i64,
                         block_i: i64) -> [u8]:
     """Compute T_i = U_1 XOR ... XOR U_c for one block using HMAC-SHA-256."""
-    # U_1 = HMAC(password, salt || INT(i))
-    val u1_input = _pbkdf2_append(salt, _pbkdf2_int4(block_i))
-    var u = hmac_sha256_bytes(password, u1_input)
-    var t = u
-    var j: i64 = 2
-    while j <= iterations:
-        u = hmac_sha256_bytes(password, u)
-        t = _pbkdf2_xor_bytes(t, u)
-        j = j + 1
-    t
+    var key = password
+    if key.len() > 64:
+        key = sha256_bytes(key)
+    val k = _pbkdf2_s256_k()
+    val ist = _pbkdf2_s256_pad_state(key, 0x36, k)
+    val ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
+    val salt_len = salt.len() as i64
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, block_i, k)
 
 # ============================================================================
 # Runtime SHA-256 fast path (PBKDF2-HMAC-SHA-256)
@@ -112,7 +427,8 @@ fn _pbkdf2_block_sha256(password: [u8], salt: [u8], iterations: i64,
 # rt_sha384_digest / rt_sha512_digest, see the next section). HMAC is built on
 # it per RFC 2104: HMAC(K, m) = H((K' ^ opad) || H((K' ^ ipad) || m)), where
 # K' is K zero-padded to the 64-byte block (K is hashed first if longer).
-# ipad/opad are computed once per block, not once per iteration.
+# Fixed-size in_buf (ipad || u) and out_buf (opad || inner) are allocated once
+# and mutated in place so iterations perform zero pad/concat allocations.
 # Any digest that is not exactly 32 bytes (baremetal stub, JIT empty-result
 # bug) makes the fast path return [] and the caller uses the pure path.
 # ============================================================================
@@ -135,10 +451,6 @@ fn _pbkdf2_cat_u8(a: [u8], b: [u8]) -> [u8]:
     r
 
 # HMAC ipad/opad blocks (K' ^ 0x36, K' ^ 0x5c) over a block_len-byte block.
-# Push-built, not [0u8; n] plus index stores: _pbkdf2_cat_u8 copies and pushes
-# onto this pad, and the pre-fix seed JIT leaks more per call for repeat-literals
-# (172 vs 137 MB at 20k iterations).
-# @workaround bug=jit_u8_repeat_literal_copy_push_leak_2026-11-27 reason=ROOT-FIXED+SEED-GATED: Rust seed MIR u8 repeat lowering fixed (2026-11-27); keep push-built _pbkdf2_u8_pad until Rust seed binary is rebuilt
 fn _pbkdf2_u8_pad(key: [u8], block_len: i64, pad: i64) -> [u8]:
     var out: [u8] = []
     val kl = key.len() as i64
@@ -149,6 +461,55 @@ fn _pbkdf2_u8_pad(key: [u8], block_len: i64, pad: i64) -> [u8]:
         i = i + 1
     out
 
+fn _pbkdf2_block_sha256_fast_bufs(in_buf: [u8], out_buf: [u8], u1_in: [u8],
+                                  salt_len: i64, iterations: i64, block_i: i64) -> [u8]:
+    """Compute one 32-byte PBKDF2-HMAC-SHA-256 block using hoisted pad buffers; [] if unavailable."""
+    var in_local = in_buf
+    var out_local = out_buf
+    var u1_local = u1_in
+    val off = 64 + salt_len
+    u1_local[off] = ((block_i >> 24) & 255).to_u8()
+    u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
+    u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
+    u1_local[off + 3] = (block_i & 255).to_u8()
+    val inner1 = _pbkdf2_rt_sha256(u1_local)
+    if inner1.len() != 32:
+        return []
+    var x: i64 = 0
+    while x < 32:
+        out_local[64 + x] = inner1[x]
+        x = x + 1
+    var u = _pbkdf2_rt_sha256(out_local)
+    if u.len() != 32:
+        return []
+    var t: [u8] = [0u8; 32]
+    x = 0
+    while x < 32:
+        t[x] = u[x]
+        x = x + 1
+    var j: i64 = 2
+    while j <= iterations:
+        x = 0
+        while x < 32:
+            in_local[64 + x] = u[x]
+            x = x + 1
+        val inner = _pbkdf2_rt_sha256(in_local)
+        if inner.len() != 32:
+            return []
+        x = 0
+        while x < 32:
+            out_local[64 + x] = inner[x]
+            x = x + 1
+        u = _pbkdf2_rt_sha256(out_local)
+        if u.len() != 32:
+            return []
+        x = 0
+        while x < 32:
+            t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
+            x = x + 1
+        j = j + 1
+    t
+
 fn _pbkdf2_block_sha256_fast(password: [u8], salt: [u8], iterations: i64,
                              block_i: i64) -> [u8]:
     """Same result as _pbkdf2_block_sha256 via runtime SHA-256; [] if unavailable."""
@@ -157,24 +518,15 @@ fn _pbkdf2_block_sha256_fast(password: [u8], salt: [u8], iterations: i64,
         key = _pbkdf2_rt_sha256(key)
         if key.len() != 32:
             return []
-    val ipad = _pbkdf2_u8_pad(key, 64, 0x36)
-    val opad = _pbkdf2_u8_pad(key, 64, 0x5c)
-    val msg = _pbkdf2_append(salt, _pbkdf2_int4(block_i))
-    var u = _pbkdf2_rt_sha256(_pbkdf2_cat_u8(opad, _pbkdf2_rt_sha256(_pbkdf2_cat_u8(ipad, msg))))
-    if u.len() != 32:
-        return []
-    var t: [u8] = u
-    var j: i64 = 2
-    while j <= iterations:
-        u = _pbkdf2_rt_sha256(_pbkdf2_cat_u8(opad, _pbkdf2_rt_sha256(_pbkdf2_cat_u8(ipad, u))))
-        if u.len() != 32:
-            return []
-        var x: i64 = 0
-        while x < 32:
-            t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
-            x = x + 1
-        j = j + 1
-    t
+    val salt_len = salt.len() as i64
+    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    _pbkdf2_block_sha256_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, block_i)
 
 # ============================================================================
 # Runtime SHA-384/512 fast path (PBKDF2-HMAC-SHA-384/512)
@@ -192,6 +544,55 @@ fn _pbkdf2_rt_sha2_512_family(data: [u8], h_len: i64) -> [u8]:
         return sha384_digest(data)
     sha512_digest(data)
 
+fn _pbkdf2_block_sha2_512_family_fast_bufs(in_buf: [u8], out_buf: [u8], u1_in: [u8],
+                                           salt_len: i64, iterations: i64, block_i: i64,
+                                           h_len: i64) -> [u8]:
+    var in_local = in_buf
+    var out_local = out_buf
+    var u1_local = u1_in
+    val off = 128 + salt_len
+    u1_local[off] = ((block_i >> 24) & 255).to_u8()
+    u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
+    u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
+    u1_local[off + 3] = (block_i & 255).to_u8()
+    val inner1 = _pbkdf2_rt_sha2_512_family(u1_local, h_len)
+    if (inner1.len() as i64) != h_len:
+        return []
+    var x: i64 = 0
+    while x < h_len:
+        out_local[128 + x] = inner1[x]
+        x = x + 1
+    var u = _pbkdf2_rt_sha2_512_family(out_local, h_len)
+    if (u.len() as i64) != h_len:
+        return []
+    var t: [u8] = [0u8; h_len]
+    x = 0
+    while x < h_len:
+        t[x] = u[x]
+        x = x + 1
+    var j: i64 = 2
+    while j <= iterations:
+        x = 0
+        while x < h_len:
+            in_local[128 + x] = u[x]
+            x = x + 1
+        val inner = _pbkdf2_rt_sha2_512_family(in_local, h_len)
+        if (inner.len() as i64) != h_len:
+            return []
+        x = 0
+        while x < h_len:
+            out_local[128 + x] = inner[x]
+            x = x + 1
+        u = _pbkdf2_rt_sha2_512_family(out_local, h_len)
+        if (u.len() as i64) != h_len:
+            return []
+        x = 0
+        while x < h_len:
+            t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
+            x = x + 1
+        j = j + 1
+    t
+
 fn _pbkdf2_block_sha2_512_family_fast(password: [u8], salt: [u8], iterations: i64,
                                       block_i: i64, h_len: i64) -> [u8]:
     """Same result as _pbkdf2_block_sha384/512 via the runtime hash; [] if unavailable."""
@@ -200,55 +601,110 @@ fn _pbkdf2_block_sha2_512_family_fast(password: [u8], salt: [u8], iterations: i6
         key = _pbkdf2_rt_sha2_512_family(key, h_len)
         if (key.len() as i64) != h_len:
             return []
-    val ipad = _pbkdf2_u8_pad(key, 128, 0x36)
-    val opad = _pbkdf2_u8_pad(key, 128, 0x5c)
-    val msg = _pbkdf2_append(salt, _pbkdf2_int4(block_i))
-    var u = _pbkdf2_rt_sha2_512_family(_pbkdf2_cat_u8(opad, _pbkdf2_rt_sha2_512_family(_pbkdf2_cat_u8(ipad, msg), h_len)), h_len)
-    if (u.len() as i64) != h_len:
-        return []
-    var t: [u8] = u
-    var j: i64 = 2
-    while j <= iterations:
-        u = _pbkdf2_rt_sha2_512_family(_pbkdf2_cat_u8(opad, _pbkdf2_rt_sha2_512_family(_pbkdf2_cat_u8(ipad, u), h_len)), h_len)
-        if (u.len() as i64) != h_len:
-            return []
-        var x: i64 = 0
-        while x < h_len:
-            t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
-            x = x + 1
-        j = j + 1
-    t
+    val salt_len = salt.len() as i64
+    val in_buf = _pbkdf2_u8_pad_buf(key, 128, 0x36, 128 + h_len)
+    val out_buf = _pbkdf2_u8_pad_buf(key, 128, 0x5c, 128 + h_len)
+    var u1_in = _pbkdf2_u8_pad_buf(key, 128, 0x36, 128 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[128 + si] = salt[si]
+        si = si + 1
+    _pbkdf2_block_sha2_512_family_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, block_i, h_len)
 
 fn _pbkdf2_sha2_512_family_bytes(password: [u8], salt: [u8], iterations: i64,
                                  dk_len: i64, h_len: i64) -> [u8]:
     """PBKDF2 over the runtime SHA-384/512 fast path, per block falling back to
     the pure-Simple block when the runtime digest is unavailable."""
+    if dk_len <= 0:
+        return []
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
-    var dk: [u8] = []
+    var key = password
+    var fast_ready = true
+    if key.len() > 128:
+        key = _pbkdf2_rt_sha2_512_family(key, h_len)
+        if (key.len() as i64) != h_len:
+            fast_ready = false
+    val salt_len = salt.len() as i64
+    val in_buf: [u8] = if fast_ready: _pbkdf2_u8_pad_buf(key, 128, 0x36, 128 + h_len) else: []
+    val out_buf: [u8] = if fast_ready: _pbkdf2_u8_pad_buf(key, 128, 0x5c, 128 + h_len) else: []
+    var u1_in: [u8] = if fast_ready: _pbkdf2_u8_pad_buf(key, 128, 0x36, 128 + salt_len + 4) else: []
+    if fast_ready:
+        var si: i64 = 0
+        while si < salt_len:
+            u1_in[128 + si] = salt[si]
+            si = si + 1
+    var dk: [u8] = [0u8; dk_len]
+    var out_pos: i64 = 0
     var bi: i64 = 1
     while bi <= num_blocks:
-        var t = _pbkdf2_block_sha2_512_family_fast(password, salt, iterations, bi, h_len)
-        if (t.len() as i64) != h_len:
-            if h_len == 48:
-                t = _pbkdf2_block_sha384(password, salt, iterations, bi)
-            else:
-                t = _pbkdf2_block_sha512(password, salt, iterations, bi)
-        dk = _pbkdf2_append(dk, t)
+        var blk: [u8] = []
+        if fast_ready:
+            blk = _pbkdf2_block_sha2_512_family_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, bi, h_len)
+        if (blk.len() as i64) != h_len:
+            blk = if h_len == 48: _pbkdf2_block_sha384(password, salt, iterations, bi) else: _pbkdf2_block_sha512(password, salt, iterations, bi)
+        var ki: i64 = 0
+        while ki < h_len and out_pos < dk_len:
+            dk[out_pos] = blk[ki]
+            out_pos = out_pos + 1
+            ki = ki + 1
         bi = bi + 1
-    _pbkdf2_slice(dk, 0, dk_len)
+    dk
+
+fn _pbkdf2_block_sha1_bufs(in_buf: [u8], out_buf: [u8], u1_in: [u8],
+                           salt_len: i64, iterations: i64, block_i: i64) -> [u8]:
+    var in_local = in_buf
+    var out_local = out_buf
+    var u1_local = u1_in
+    val off = 64 + salt_len
+    u1_local[off] = ((block_i >> 24) & 255).to_u8()
+    u1_local[off + 1] = ((block_i >> 16) & 255).to_u8()
+    u1_local[off + 2] = ((block_i >> 8) & 255).to_u8()
+    u1_local[off + 3] = (block_i & 255).to_u8()
+    val inner1 = sha1_bytes(u1_local)
+    var x: i64 = 0
+    while x < 20:
+        out_local[64 + x] = inner1[x]
+        x = x + 1
+    var u = sha1_bytes(out_local)
+    var t: [u8] = [0u8; 20]
+    x = 0
+    while x < 20:
+        t[x] = u[x]
+        x = x + 1
+    var j: i64 = 2
+    while j <= iterations:
+        x = 0
+        while x < 20:
+            in_local[64 + x] = u[x]
+            x = x + 1
+        val inner = sha1_bytes(in_local)
+        x = 0
+        while x < 20:
+            out_local[64 + x] = inner[x]
+            x = x + 1
+        u = sha1_bytes(out_local)
+        x = 0
+        while x < 20:
+            t[x] = ((t[x] as i64) ^ (u[x] as i64)).to_u8()
+            x = x + 1
+        j = j + 1
+    t
 
 fn _pbkdf2_block_sha1(password: [u8], salt: [u8], iterations: i64,
                       block_i: i64) -> [u8]:
     """Compute T_i = U_1 XOR ... XOR U_c for one block using HMAC-SHA-1."""
-    val u1_input = _pbkdf2_append(salt, _pbkdf2_int4(block_i))
-    var u = hmac_sha1_bytes(password, u1_input)
-    var t = u
-    var j: i64 = 2
-    while j <= iterations:
-        u = hmac_sha1_bytes(password, u)
-        t = _pbkdf2_xor_bytes(t, u)
-        j = j + 1
-    t
+    var key = password
+    if key.len() > 64:
+        key = sha1_bytes(key)
+    val salt_len = salt.len() as i64
+    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 84)
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 84)
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    _pbkdf2_block_sha1_bufs(in_buf, out_buf, u1_in, salt_len, iterations, block_i)
 
 # ============================================================================
 # Pure-Simple PBKDF2-HMAC-SHA-384/512 over the word-level SHA-512-family core
@@ -1123,18 +1579,33 @@ fn pbkdf2_sha1_bytes(password: [u8], salt: [u8], iterations: i64,
 
     Returns: dk_len-byte derived key as [u8].
     """
+    if dk_len <= 0:
+        return []
     val h_len: i64 = 20   # HMAC-SHA-1 output bytes
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
-    var dk: [u8] = []
+    var key = password
+    if key.len() > 64:
+        key = sha1_bytes(key)
+    val salt_len = salt.len() as i64
+    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 84)
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 84)
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    var dk: [u8] = [0u8; dk_len]
+    var out_pos: i64 = 0
     var bi: i64 = 1
     while bi <= num_blocks:
-        val t = _pbkdf2_block_sha1(password, salt, iterations, bi)
+        val t = _pbkdf2_block_sha1_bufs(in_buf, out_buf, u1_in, salt_len, iterations, bi)
         var ki: i64 = 0
-        while ki < t.len():
-            dk.push(t[ki])
+        while ki < 20 and out_pos < dk_len:
+            dk[out_pos] = t[ki]
+            out_pos = out_pos + 1
             ki = ki + 1
         bi = bi + 1
-    _pbkdf2_slice(dk, 0, dk_len)
+    dk
 
 fn pbkdf2_sha256_bytes_pure(password: [u8], salt: [u8], iterations: i64,
                        dk_len: i64) -> [u8]:
@@ -1148,38 +1619,75 @@ fn pbkdf2_sha256_bytes_pure(password: [u8], salt: [u8], iterations: i64,
 
     Returns: dk_len-byte derived key as [u8].
     """
+    if dk_len <= 0:
+        return []
     val h_len: i64 = 32   # HMAC-SHA-256 output bytes
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
-    var dk: [u8] = []
+    var key = password
+    if key.len() > 64:
+        key = sha256_bytes(key)
+    val k = _pbkdf2_s256_k()
+    val ist = _pbkdf2_s256_pad_state(key, 0x36, k)
+    val ost = _pbkdf2_s256_pad_state(key, 0x5c, k)
+    val salt_len = salt.len() as i64
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var dk: [u8] = [0u8; dk_len]
+    var out_pos: i64 = 0
     var bi: i64 = 1
     while bi <= num_blocks:
-        val t = _pbkdf2_block_sha256(password, salt, iterations, bi)
+        val t = _pbkdf2_s256_block_pure(ist, ost, u1_in, out_buf, salt_len, iterations, bi, k)
         var ki: i64 = 0
-        while ki < t.len():
-            dk.push(t[ki])
+        while ki < 32 and out_pos < dk_len:
+            dk[out_pos] = t[ki]
+            out_pos = out_pos + 1
             ki = ki + 1
         bi = bi + 1
-    _pbkdf2_slice(dk, 0, dk_len)
+    dk
 
 fn pbkdf2_sha256_bytes(password: [u8], salt: [u8], iterations: i64,
                        dk_len: i64) -> [u8]:
     """PBKDF2-HMAC-SHA-256 (RFC 2898 §5.2 / RFC 8018) using the runtime SHA-256
     when it returns full 32-byte digests, else the pure-Simple path.
     Output is byte-identical either way for byte-valued (0-255) inputs."""
+    if dk_len <= 0:
+        return []
     val h_len: i64 = 32
     val num_blocks: i64 = (dk_len + h_len - 1) / h_len
-    var dk: [u8] = []
+    var key = password
+    var fast_ready = true
+    if key.len() > 64:
+        key = _pbkdf2_rt_sha256(key)
+        if key.len() != 32:
+            fast_ready = false
+    if not fast_ready:
+        return pbkdf2_sha256_bytes_pure(password, salt, iterations, dk_len)
+    val salt_len = salt.len() as i64
+    val in_buf = _pbkdf2_u8_pad_buf(key, 64, 0x36, 96)
+    val out_buf = _pbkdf2_u8_pad_buf(key, 64, 0x5c, 96)
+    var u1_in = _pbkdf2_u8_pad_buf(key, 64, 0x36, 64 + salt_len + 4)
+    var si: i64 = 0
+    while si < salt_len:
+        u1_in[64 + si] = salt[si]
+        si = si + 1
+    var dk: [u8] = [0u8; dk_len]
+    var out_pos: i64 = 0
     var bi: i64 = 1
     while bi <= num_blocks:
-        var t = _pbkdf2_block_sha256_fast(password, salt, iterations, bi)
-        if t.len() != 32:
-            t = _pbkdf2_block_sha256(password, salt, iterations, bi)
+        var blk = _pbkdf2_block_sha256_fast_bufs(in_buf, out_buf, u1_in, salt_len, iterations, bi)
+        if blk.len() != 32:
+            blk = _pbkdf2_block_sha256(password, salt, iterations, bi)
         var ki: i64 = 0
-        while ki < t.len():
-            dk.push(t[ki])
+        while ki < 32 and out_pos < dk_len:
+            dk[out_pos] = blk[ki]
+            out_pos = out_pos + 1
             ki = ki + 1
         bi = bi + 1
-    _pbkdf2_slice(dk, 0, dk_len)
+    dk
 
 fn pbkdf2_sha384_bytes(password: [u8], salt: [u8], iterations: i64,
                        dk_len: i64) -> [u8]:

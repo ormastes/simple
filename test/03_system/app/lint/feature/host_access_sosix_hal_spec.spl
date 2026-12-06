@@ -17,6 +17,7 @@ vertical slice.
 # @req: REQ-HOST-ACCESS-008
 
 use std.spec.*
+use std.io_runtime.{file_read}
 use compiler.common.host_access.policy.{
     HostAccessRequest, HostAccessPolicy,
     classify_native_origin, parse_host_access_policy_sdn,
@@ -174,3 +175,55 @@ host_access_grants |id, owner, role, binding, execution_domain, target, phase, o
             expect(sdn_report).to_contain("policy_compliance")
             expect(sdn_report).to_contain("inventory_coverage")
             expect(sdn_report).to_contain("formal_status")
+
+    context "Reviewed SoSIX and HAL owner grants in config/policy/host_access_policy.sdn":
+        it "approves each registered SoSIX/HAL owner and rejects neighboring non-provider paths":
+            # @req REQ-HOST-ACCESS-001
+            # @req REQ-HOST-ACCESS-002
+            # @req REQ-HOST-ACCESS-004
+            step("Load reviewed root policy from config/policy/host_access_policy.sdn")
+            val policy_sdn = file_read("config/policy/host_access_policy.sdn")
+            expect(policy_sdn).to_contain("sosix.io.process_ops")
+            expect(policy_sdn).to_contain("hal.x86.port_io")
+            val policy = parse_host_access_policy_sdn(policy_sdn)
+            expect(policy.grants.len()).to_be_greater_than(11)
+
+            step("Check sosix.io.process_ops positive owner and negative neighbor")
+            val proc_src = "extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)\npub fn process_run(cmd: text, args: [text]) -> (text, text, i64):\n    rt_process_run(cmd, args)\n"
+            val proc_ok = check_host_access(proc_src, "src/lib/nogc_sync_mut/io/process_ops.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "process_run", "2026-12-02")
+            expect(proc_ok.len()).to_equal(0)
+            val proc_bad = check_host_access(proc_src, "src/lib/nogc_sync_mut/io/process_other.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "process_run", "2026-12-02")
+            expect(proc_bad.len()).to_be_greater_than(0)
+            expect(proc_bad[0].code).to_equal("HOST-ACCESS-001")
+
+            step("Check sosix.io.env_ops positive owner and negative neighbor")
+            val env_src = "extern fn rt_env_get(key: text) -> text?\npub fn env_get(key: text) -> text:\n    rt_env_get(key) ?? \"\"\n"
+            val env_ok = check_host_access(env_src, "src/lib/nogc_sync_mut/io/env_ops.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "env_get", "2026-12-02")
+            expect(env_ok.len()).to_equal(0)
+            val env_bad = check_host_access(env_src, "src/os/compositor/backend_factory.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "env_get", "2026-12-02")
+            expect(env_bad.len()).to_be_greater_than(0)
+            expect(env_bad[0].code).to_equal("HOST-ACCESS-001")
+
+            step("Check sosix.io_runtime positive owner and negative neighbor")
+            val ior_src = "extern fn rt_file_read_text(path: text) -> text?\npub fn file_read(path: text) -> text:\n    rt_file_read_text(path) ?? \"\"\n"
+            val ior_ok = check_host_access(ior_src, "src/lib/nogc_sync_mut/io_runtime.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "file_read", "2026-12-02")
+            expect(ior_ok.len()).to_equal(0)
+            val ior_bad = check_host_access(ior_src, "src/lib/nogc_sync_mut/io_other.spl", policy, "target_runtime", "x86_64-linux-gnu", "runtime", "file_read", "2026-12-02")
+            expect(ior_bad.len()).to_be_greater_than(0)
+            expect(ior_bad[0].code).to_equal("HOST-ACCESS-001")
+
+            step("Check hal.os.mmio_hardware positive owner and negative neighbor")
+            val mmio_src = "extern fn rt_volatile_read_u64(addr: u64) -> u64\npub fn hardware_mmio_read64(addr: u64) -> u64:\n    rt_volatile_read_u64(addr)\n"
+            val mmio_ok = check_host_access(mmio_src, "src/os/kernel/boot/mmio_hardware.spl", policy, "target_runtime", "x86_64-unknown-none", "runtime", "hardware_mmio_read64", "2026-12-02")
+            expect(mmio_ok.len()).to_equal(0)
+            val mmio_bad = check_host_access(mmio_src, "src/os/kernel/boot/other.spl", policy, "target_runtime", "x86_64-unknown-none", "runtime", "hardware_mmio_read64", "2026-12-02")
+            expect(mmio_bad.len()).to_be_greater_than(0)
+            expect(mmio_bad[0].code).to_equal("HOST-ACCESS-002")
+
+            step("Check hal.x86.port_io positive owner and negative neighbor")
+            val port_src = "extern fn rt_port_inb(port: u16) -> u8\npub fn x86_port_inb(port: u16) -> u8:\n    rt_port_inb(port)\n"
+            val port_ok = check_host_access(port_src, "src/os/kernel/arch/x86/port_io_owner.spl", policy, "target_runtime", "x86_64-unknown-none", "runtime", "x86_port_inb", "2026-12-02")
+            expect(port_ok.len()).to_equal(0)
+            val port_bad = check_host_access(port_src, "src/os/kernel/arch/x86/port_io_other.spl", policy, "target_runtime", "x86_64-unknown-none", "runtime", "x86_port_inb", "2026-12-02")
+            expect(port_bad.len()).to_be_greater_than(0)
+            expect(port_bad[0].code).to_equal("HOST-ACCESS-002")

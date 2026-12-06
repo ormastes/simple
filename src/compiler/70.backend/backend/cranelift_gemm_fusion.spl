@@ -10,6 +10,14 @@ use compiler.mir.mir_types.{LocalId}
 
 extern fn rt_enum_discriminant<T>(value: T) -> i64
 
+var _gemm_binop_disc_cached: i64 = -1
+
+fn gemm_ensure_discriminants():
+    if _gemm_binop_disc_cached < 0:
+        val dummy_local = LocalId(id: 0)
+        val dummy_operand = MirOperand(kind: MirOperandKind.Copy(dummy_local))
+        _gemm_binop_disc_cached = rt_enum_discriminant(MirInstKind.BinOp(dummy_local, MirBinOp.MatMul, dummy_operand, dummy_operand))
+
 struct GemmAddFusion:
     dest: LocalId
     matmul_left: MirOperand
@@ -30,6 +38,12 @@ fn operand_uses_local(operand: MirOperand, local_id: i64) -> bool:
         case None: false
 
 fn local_is_temp(func: MirFunction, local_id: i64) -> bool:
+    if local_id >= 0 and local_id < func.locals.len():
+        val direct = func.locals[local_id]
+        if direct.id.id == local_id:
+            match direct.kind:
+                case Temp: return true
+                case _: return false
     for local in func.locals:
         if local.id.id == local_id:
             match local.kind:
@@ -107,14 +121,16 @@ fn local_use_count_in_function(func: MirFunction, local_id: i64) -> i64:
     for block in func.blocks:
         for inst in block.instructions:
             count = count + instruction_operand_use_count(inst, local_id)
+            if count > 1:
+                return count
         count = count + terminator_operand_use_count(block.terminator, local_id)
+        if count > 1:
+            return count
     count
 
 pub fn detect_gemm_add_pair(func: MirFunction, matmul_inst: MirInst, add_inst: MirInst) -> GemmAddFusion?:
-    val dummy_local = LocalId(id: 0)
-    val dummy_operand = MirOperand(kind: MirOperandKind.Copy(dummy_local))
-    val binop_disc = rt_enum_discriminant(MirInstKind.BinOp(dummy_local, MirBinOp.MatMul, dummy_operand, dummy_operand))
-    if rt_enum_discriminant(matmul_inst.kind) != binop_disc or rt_enum_discriminant(add_inst.kind) != binop_disc:
+    gemm_ensure_discriminants()
+    if rt_enum_discriminant(matmul_inst.kind) != _gemm_binop_disc_cached or rt_enum_discriminant(add_inst.kind) != _gemm_binop_disc_cached:
         return None
     match matmul_inst.kind:
         case BinOp(matmul_dest, matmul_op, matmul_left, matmul_right):

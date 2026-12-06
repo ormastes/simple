@@ -365,3 +365,67 @@ fn run_spipe_property_gate_v1(
 export StateProjectionDescriptorV1, SourceBindingEvidenceV1
 export PropertyBindingDiagnosticV1, PropertyBindingEvaluationV1, SpipePropertyReportV1
 export evaluate_property_binding_v1, run_spipe_property_gate_v1
+
+enum PropertyClassV2:
+    Precondition
+    StateInvariant
+    TransitionRule
+    Postcondition
+    Temporal
+
+struct VhdlAssertionBindingV1:
+    clock_edge: text
+    reset_polarity: text
+    sampling_phase: text
+    profile: text
+    atomic_multi_write_preserved: bool
+
+struct FormalFourWayStatusV1:
+    model_checked: text
+    theorem_proved: text
+    assertion_emitted: text
+    assertion_exercised: text
+
+struct PropertyBindingResultV2:
+    eval_v1: PropertyBindingEvaluationV1
+    prop_class: PropertyClassV2
+    four_way: FormalFourWayStatusV1
+    trace_formal_code: text
+
+fn evaluate_property_binding_v2(
+    spec: ScenarioPropertySpecV1,
+    ev: SourceBindingEvidenceV1,
+    prop_class: PropertyClassV2,
+    vhdl_opt: VhdlAssertionBindingV1?,
+    tlc_checked: bool,
+    assertion_exercised: bool
+) -> PropertyBindingResultV2:
+    val base = evaluate_property_binding_v1(spec, ev)
+    val tlc_s = if tlc_checked: "passed" else: "not_run"
+    val thm_s = if ev.theorem_present and ev.actual_proposition_hash == ev.expected_proposition_hash and base.formal_outcome.permits_claim(): "proved" else: "failed"
+    var emit_s = if base.uncovered_writers.len() == 0 and base.formal_outcome.permits_claim(): "emitted" else: "uncovered"
+    var exec_s = if assertion_exercised: "exercised" else: "not_collected"
+    var code = ""
+    if prop_class == PropertyClassV2.Temporal and not tlc_checked and not ev.monitor_receipt_active:
+        emit_s = "unsupported_temporal_collapse"
+        code = "TRACE-FORMAL"
+    elif base.uncovered_writers.len() > 0 or not base.formal_outcome.permits_claim():
+        code = "TRACE-FORMAL"
+    elif val vb = vhdl_opt:
+        if vb.clock_edge == "" or vb.reset_polarity == "" or not vb.atomic_multi_write_preserved:
+            emit_s = "invalid_vhdl_binding"
+            code = "TRACE-FORMAL"
+    PropertyBindingResultV2(
+        eval_v1: base,
+        prop_class: prop_class,
+        four_way: FormalFourWayStatusV1(
+            model_checked: tlc_s,
+            theorem_proved: thm_s,
+            assertion_emitted: emit_s,
+            assertion_exercised: exec_s
+        ),
+        trace_formal_code: code
+    )
+
+export PropertyClassV2, VhdlAssertionBindingV1, FormalFourWayStatusV1
+export PropertyBindingResultV2, evaluate_property_binding_v2

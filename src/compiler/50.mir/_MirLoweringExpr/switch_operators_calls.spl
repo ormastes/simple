@@ -58,7 +58,7 @@ use compiler.blocks.value.BlockValue
 use compiler.mir.mir_instructions.{MirPlace}
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirAdaptedFileWriteBytesExternReceiptV1, mir_error_is_fatal, MirMutRefArgWriteback}
 use compiler.backend.gpu_intrinsics.{is_gpu_intrinsic}
-use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, file_write_bytes_array_alias_target}
+use compiler.mir.text_extern_abi.{text_arg_indices, text_extern_semantic_arity, boxed_text_arg_indices, boxed_text_copy_freed_after_call, tagged_text_value_arg_indices, tagged_text_value_arg_is_identity, file_write_bytes_array_alias_target}
 use compiler.semantics.match_exhaustiveness.{build_match_coverage, match_coverage_profile_is_critical, match_coverage_critical_missing_ids, match_coverage_requires_hard_error}
 use compiler.mir._MirLowering.bootstrap_globals.{bootstrap_mir_logical_module_name}
 use compiler.mir._MirLowering.module_lowering.{mir_layout_canonical_module_name}
@@ -1727,12 +1727,17 @@ impl MirLowering:
             i = i + 1
         result
 
-    me box_text_abi_args(func: MirOperand, args: [MirOperand]) -> [MirOperand]:
+    me box_text_abi_args(func: MirOperand, args: [MirOperand]) -> ([MirOperand], [LocalId]):
+        """Box the text args of a boxed-text extern into fresh `rt_string_new`
+        copies. Also returns the copies the caller frees after the call
+        (`boxed_text_copy_freed_after_call`, todo 878)."""
         val callee_name = self.direct_call_extern_name(func)
         val maybe_indices = boxed_text_arg_indices(callee_name)
+        var freed: [LocalId] = []
         if not maybe_indices.?:
-            return args
+            return (args, freed)
         val indices = maybe_indices ?? []
+        val free_after = boxed_text_copy_freed_after_call(callee_name)
         var result: [MirOperand] = []
         var i = 0
         while i < args.len():
@@ -1748,6 +1753,8 @@ impl MirLowering:
                     self.builder = b
                     if val boxed_local = boxed:
                         result = result.push(mir_operand_copy(boxed_local))
+                        if free_after:
+                            freed = freed.push(boxed_local)
                     else:
                         result = result.push(args[i])
                 else:
@@ -1755,7 +1762,7 @@ impl MirLowering:
             else:
                 result = result.push(args[i])
             i = i + 1
-        result
+        (result, freed)
 
     me direct_call_struct_return_shape(func: MirOperand) -> text:
         val call_name = self.direct_call_extern_name(func)
@@ -2035,7 +2042,7 @@ impl MirLowering:
         else:
             self.pad_trailing_default_args(func, args_in_raw)
         val abi_func = self.direct_file_write_bytes_array_alias(func, args_in.len(), adapted_file_write_receipt)
-        val boxed_args = self.box_text_abi_args(abi_func, args_in)
+        val (boxed_args, freed_text_copies) = self.box_text_abi_args(abi_func, args_in)
         val args = self.expand_text_abi_args(abi_func, boxed_args)
         val effective_return_type = self.repair_direct_struct_return_type(func, return_type)
         val legacy_func = self.direct_call_operand_with_return_type(abi_func, effective_return_type)
@@ -2055,6 +2062,7 @@ impl MirLowering:
             b.emit(MirInst(kind: MirInstKind.Call(optional_dest, effective_func, args),
                 span: if self.verification_capture_enabled: b.current_span else: None))
             self.builder = b
+            self.emit_boxed_text_copy_frees(freed_text_copies)
             self.remember_optional_record_owner(dest, self.direct_call_extern_name(func))
             match effective_return_type.kind:
                 case MirTypeKind.Array(_, _) | MirTypeKind.Slice(_):
@@ -2096,7 +2104,24 @@ impl MirLowering:
             span: if self.verification_capture_enabled: b.current_span else: None))
         val temp = b.new_temp(MirType.unit())
         self.builder = b
+        self.emit_boxed_text_copy_frees(freed_text_copies)
         temp
+
+    me emit_boxed_text_copy_frees(copies: [LocalId]):
+        """`rt_string_free` each boxed text copy right after the call that
+        read it. `rt_string_builder_push` copies the bytes into its own
+        buffer, so the copy has no other holder (seed #14486, todo 878);
+        `rt_string_free` leaves shared cache strings alone."""
+        if copies.len() == 0:
+            return
+        val free_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_free"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        for copy in copies:
+            b.emit_call(free_fn, [mir_operand_copy(copy)], MirType.i64())
+        self.builder = b
 
     me direct_file_write_bytes_array_alias(func: MirOperand, argument_count: i64,
             receipt: MirAdaptedFileWriteBytesExternReceiptV1?) -> MirOperand:
@@ -5459,25 +5484,55 @@ impl MirLowering:
                 if looked_up_none >= 0: none_disc_v = looked_up_none
             var b_norm = self.builder
             val norm_disc = b_norm.new_temp(MirType.i64())
-            # Boxed means the canonical Option box (enum id 1), NOT "any enum"
-            # (disc != -1): the flat form of an `Evt?` IS a user enum, so a bare
-            # `Evt.Key` (disc 1) read as Option.None. Same rule as
-            # classify_option_word and the runtime's rt_unwrap_or_self.
-            val norm_enum_id_fn = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("rt_enum_id"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
-            ), call_origin: MirCallOrigin.Runtime)
-            val norm_id_res = b_norm.emit_call(norm_enum_id_fn, [mir_operand_copy(scrut_local)], MirType.i64())
-            val norm_id_local = norm_id_res ?? LocalId(id: 0)
-            val option_box_id = b_norm.emit_const_int(1)
-            val is_boxed2 = b_norm.emit_binop(MirBinOp.Eq, mir_operand_copy(norm_id_local), mir_operand_copy(option_box_id), MirType.bool())
+            # Fast-path non-enum words using the discriminant already fetched
+            # by `rt_enum_discriminant(scrut_local)` above: `disc_local < 0`
+            # iff `rt_core_as_enum(scrut_local) == NULL`. For any non-enum word
+            # (raw nil sentinel 3, flat class/struct pointer, string, array,
+            # scalar), `rt_enum_id` would return -1 (!= 1) and
+            # `rt_is_none_variant` reduces identically to `scrut_local == 3`.
+            # Guarding `rt_enum_id` behind `disc_local >= 0` skips two runtime
+            # registry lookups on every flat non-enum Option match while
+            # keeping the exact `rt_enum_id == 1` + `rt_is_none_variant` checks
+            # for all registered enums (canonical Option boxes and user enums
+            # like `Evt.Key` / stamped `Q.None`).
+            val zero_disc = b_norm.emit_const_int(0)
+            val is_enum_word = b_norm.emit_binop(MirBinOp.Ge, mir_operand_copy(disc_local), mir_operand_copy(zero_disc), MirType.bool())
+            val opt_enum_blk = b_norm.new_block(Some("ematch_opt_enum"))
+            val opt_non_enum_blk = b_norm.new_block(Some("ematch_opt_non_enum"))
             val opt_boxed_blk = b_norm.new_block(Some("ematch_opt_boxed"))
             val opt_flat_blk = b_norm.new_block(Some("ematch_opt_flat"))
             val opt_flat_some_blk = b_norm.new_block(Some("ematch_opt_flat_some"))
             val opt_flat_none_blk = b_norm.new_block(Some("ematch_opt_flat_none"))
             val opt_norm_merge = b_norm.new_block(Some("ematch_opt_merge"))
-            b_norm.terminate_if(mir_operand_copy(is_boxed2), opt_boxed_blk, opt_flat_blk)
+            b_norm.terminate_if(mir_operand_copy(is_enum_word), opt_enum_blk, opt_non_enum_blk)
             self.builder = b_norm
+
+            # Non-enum flat lane: inline nil-sentinel niche test (`word == 3`),
+            # avoiding both `rt_enum_id` and `rt_is_none_variant` calls.
+            var b_one = self.builder
+            b_one.switch_to_block(opt_non_enum_blk)
+            val opt_nil_sentinel = b_one.emit_const_int(3)
+            val is_flat_nil = b_one.emit_binop(MirBinOp.Eq, mir_operand_copy(scrut_local), mir_operand_copy(opt_nil_sentinel), MirType.bool())
+            b_one.terminate_if(mir_operand_copy(is_flat_nil), opt_flat_none_blk, opt_flat_some_blk)
+            self.builder = b_one
+
+            # Registered-enum lane: boxed means the canonical Option box
+            # (enum id 1), NOT "any enum" (disc != -1): the flat form of an
+            # `Evt?` IS a user enum, so a bare `Evt.Key` (disc 1) must not be
+            # read as Option.None. Same rule as classify_option_word and
+            # rt_unwrap_or_self.
+            var b_oe = self.builder
+            b_oe.switch_to_block(opt_enum_blk)
+            val norm_enum_id_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_enum_id"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+            ), call_origin: MirCallOrigin.Runtime)
+            val norm_id_res = b_oe.emit_call(norm_enum_id_fn, [mir_operand_copy(scrut_local)], MirType.i64())
+            val norm_id_local = norm_id_res ?? LocalId(id: 0)
+            val option_box_id = b_oe.emit_const_int(1)
+            val is_boxed2 = b_oe.emit_binop(MirBinOp.Eq, mir_operand_copy(norm_id_local), mir_operand_copy(option_box_id), MirType.bool())
+            b_oe.terminate_if(mir_operand_copy(is_boxed2), opt_boxed_blk, opt_flat_blk)
+            self.builder = b_oe
 
             # Boxed lane: the discriminant is already exact.
             var b_obx = self.builder

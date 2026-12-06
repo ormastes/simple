@@ -16,69 +16,112 @@ use compiler.backend.interpreter.{
     interp_enum_discriminant_raw
 }
 
+var _interp_str_seg_last_key: text = ""
+var _interp_str_seg_last_val: [text] = []
+var _interp_str_seg_has_last: i64 = 0
+var _interp_str_seg_cache: Dict<text, [text]> = {}
+var _interp_str_seg_cache_len: i64 = 0
+
 fn interp_string_segments(value: text) -> [text]:
     """Literal text around the top-level `{...}` regions of an interpolated
     string, N+1 segments for N regions. Mirrors MIR's
     split_interpolation_segments (including `{{`/`}}` escapes) so the
     segments line up positionally with the interpolation list."""
+    if _interp_str_seg_has_last != 0 and value == _interp_str_seg_last_key:
+        return _interp_str_seg_last_val
+    val cached_opt: [text]? = _interp_str_seg_cache.get(value)
+    if cached_opt.is_some():
+        val cached = cached_opt.unwrap()
+        _interp_str_seg_last_key = value
+        _interp_str_seg_last_val = cached
+        _interp_str_seg_has_last = 1
+        return cached
     var segments: [text] = []
     var cur_parts: [text] = []
     var cur_start: i64 = 0
     var depth = 0
-    var i = 0
-    val n = value.len()
+    var i: i64 = 0
+    val n = value.byte_len()
     while i < n:
-        val ch = value[i:i + 1]
-        val ch_next = if i + 1 < n: value[i + 1:i + 2] else: ""
-        if depth == 0 and ch == "{" and ch_next == "{":
-            if i > cur_start:
-                cur_parts.push(value[cur_start:i])
-            cur_parts.push("{")
-            i = i + 2
-            cur_start = i
-            continue
-        elif depth == 0 and ch == "}" and ch_next == "}":
-            if i > cur_start:
-                cur_parts.push(value[cur_start:i])
-            cur_parts.push("}")
-            i = i + 2
-            cur_start = i
-            continue
-        elif depth == 0 and ch == "{":
-            if i > cur_start:
-                cur_parts.push(value[cur_start:i])
-            val seg = if cur_parts.len() == 0: "" elif cur_parts.len() == 1: cur_parts[0] else: cur_parts.join("")
-            segments.push(seg)
-            cur_parts = []
-            depth = 1
-            i = i + 1
-            cur_start = i
-            continue
-        elif depth > 0 and ch == "{":
-            depth = depth + 1
-        elif depth > 0 and ch == "}":
-            depth = depth - 1
-            if depth == 0:
-                cur_start = i + 1
+        val b = (value.byte_at(i) as i64) & 0xFF
+        if b == 123:  # '{'
+            if depth == 0 and i + 1 < n and ((value.byte_at(i + 1) as i64) & 0xFF) == 123:
+                if i > cur_start:
+                    cur_parts.push(value.substring(cur_start, i))
+                cur_parts.push("{")
+                i = i + 2
+                cur_start = i
+                continue
+            elif depth == 0:
+                if i > cur_start:
+                    cur_parts.push(value.substring(cur_start, i))
+                val seg = if cur_parts.len() == 0: "" elif cur_parts.len() == 1: cur_parts[0] else: cur_parts.join("")
+                segments.push(seg)
+                cur_parts = []
+                depth = 1
+                i = i + 1
+                cur_start = i
+                continue
+            else:
+                depth = depth + 1
+        elif b == 125:  # '}'
+            if depth == 0 and i + 1 < n and ((value.byte_at(i + 1) as i64) & 0xFF) == 125:
+                if i > cur_start:
+                    cur_parts.push(value.substring(cur_start, i))
+                cur_parts.push("}")
+                i = i + 2
+                cur_start = i
+                continue
+            elif depth > 0:
+                depth = depth - 1
+                if depth == 0:
+                    cur_start = i + 1
         i = i + 1
     if depth == 0 and n > cur_start:
-        cur_parts.push(value[cur_start:n])
+        cur_parts.push(value.substring(cur_start, n))
     val tail = if cur_parts.len() == 0: "" elif cur_parts.len() == 1: cur_parts[0] else: cur_parts.join("")
     segments.push(tail)
+    _interp_str_seg_last_key = value
+    _interp_str_seg_last_val = segments
+    _interp_str_seg_has_last = 1
+    if _interp_str_seg_cache_len < 256:
+        _interp_str_seg_cache[value] = segments
+        _interp_str_seg_cache_len = _interp_str_seg_cache_len + 1
     segments
 
 impl InterpreterBackendImpl:
     fn eval_interpolated_string(value: text, interps: [HirInterpolation], ctx: EvalContext) -> Result<Value, BackendError>:
         val segments = interp_string_segments(value)
-        var parts: [text] = [segments[0]]
+        val n_interps = interps.len()
+        val n_segs = segments.len()
+        if n_interps == 1 and n_segs >= 2:
+            val item0: HirInterpolation = interps[0]
+            val part0 = self.eval_expr(item0.expr, ctx)?
+            val mid = self.interp_value_to_string(part0, item0.has_format and item0.format == "?")
+            val s0 = segments[0]
+            val s1 = segments[1]
+            val out1 = if s0 == "":
+                if s1 == "": mid else: mid + s1
+            elif s1 == "":
+                s0 + mid
+            else:
+                s0 + mid + s1
+            val string_value1: Value = Value.String(out1)
+            return Ok(string_value1)
+        var parts: [text] = []
+        if n_segs > 0 and segments[0] != "":
+            parts.push(segments[0])
         var k = 0
-        while k < interps.len() and k + 1 < segments.len():
+        val limit = n_segs - 1
+        while k < n_interps and k < limit:
             val item: HirInterpolation = interps[k]
             val part = self.eval_expr(item.expr, ctx)?
             parts.push(self.interp_value_to_string(part, item.has_format and item.format == "?"))
-            parts.push(segments[k + 1])
+            val seg_next = segments[k + 1]
+            if seg_next != "":
+                parts.push(seg_next)
             k = k + 1
-        val out = if parts.len() == 1: parts[0] else: parts.join("")
+        val out = if parts.len() == 0: "" elif parts.len() == 1: parts[0] else: parts.join("")
         val string_value: Value = Value.String(out)
         Ok(string_value)
 
@@ -104,15 +147,22 @@ impl InterpreterBackendImpl:
         # Typed rebinds: `base`/`index` erase to ANY on stage4.
         val idx_base_e: HirExpr = base
         val idx_key_e: HirExpr = index
-        val idx_base_v = self.deref_value(self.eval_expr(idx_base_e, ctx)?, ctx)
-        val idx_key_v = self.deref_value(self.eval_expr(idx_key_e, ctx)?, ctx)
+        val raw_base_v = self.eval_expr(idx_base_e, ctx)?
+        val idx_base_v = match raw_base_v:
+            case Value.Ref(_, _): self.deref_value(raw_base_v, ctx)
+            case _: raw_base_v
+        val raw_key_v = self.eval_expr(idx_key_e, ctx)?
+        val idx_key_v = match raw_key_v:
+            case Value.Ref(_, _): self.deref_value(raw_key_v, ctx)
+            case _: raw_key_v
         match idx_base_v:
             case Value.Array(arr_elems):
                 val ae: [Value] = arr_elems
                 match idx_key_v:
                     case Value.Int(iv):
-                        val idx = if iv < 0: ae.len() + iv else: iv
-                        if idx < 0 or idx >= ae.len():
+                        val n = ae.len()
+                        val idx = if iv < 0: n + iv else: iv
+                        if idx < 0 or idx >= n:
                             Err(BackendError.runtime_error("array index out of bounds", Some(span)))
                         else:
                             Ok(ae[idx])
@@ -122,8 +172,9 @@ impl InterpreterBackendImpl:
                 val de: Dict<text, Value> = dict_entries
                 match idx_key_v:
                     case Value.String(dk):
-                        if de.has(dk):
-                            val dv: Value = de[dk]
+                        val dv_opt: Value? = de.get(dk)
+                        if dv_opt.is_some():
+                            val dv: Value = dv_opt.unwrap()
                             Ok(dv)
                         else:
                             Err(BackendError.runtime_error("dict key not found: {dk}", Some(span)))
@@ -133,8 +184,9 @@ impl InterpreterBackendImpl:
                 val te: [Value] = tup_elems
                 match idx_key_v:
                     case Value.Int(ti):
-                        val idx = if ti < 0: te.len() + ti else: ti
-                        if idx < 0 or idx >= te.len():
+                        val n = te.len()
+                        val idx = if ti < 0: n + ti else: ti
+                        if idx < 0 or idx >= n:
                             Err(BackendError.runtime_error("tuple index out of bounds", Some(span)))
                         else:
                             Ok(te[idx])
@@ -143,8 +195,9 @@ impl InterpreterBackendImpl:
             case Value.String(str_val):
                 match idx_key_v:
                     case Value.Int(si):
-                        val idx = if si < 0: str_val.len() + si else: si
-                        if idx < 0 or idx >= str_val.len():
+                        val n = str_val.len()
+                        val idx = if si < 0: n + si else: si
+                        if idx < 0 or idx >= n:
                             Err(BackendError.runtime_error("string index out of bounds", Some(span)))
                         else:
                             Ok(backend_value_string_v1(str_val[idx:idx + 1]))
@@ -164,26 +217,32 @@ impl InterpreterBackendImpl:
         # keep VALUE semantics (inline Value.Struct). Track which we matched.
         var is_class = false
         if ctx.has_struct_index:
-            if ctx.struct_by_name.has(type_name):
-                val s: HirStruct = ctx.struct_by_name[type_name]
+            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
                 found_type = true
-            elif ctx.class_by_name.has(type_name):
-                val c: HirClass = ctx.class_by_name[type_name]
-                decl_fields = c.fields
-                found_type = true
-                is_class = true
+            else:
+                val c_opt: HirClass? = ctx.class_by_name.get(type_name)
+                if c_opt.is_some():
+                    val c: HirClass = c_opt.unwrap()
+                    decl_fields = c.fields
+                    found_type = true
+                    is_class = true
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
-            if idx.struct_by_name.has(type_name):
-                val s: HirStruct = idx.struct_by_name[type_name]
+            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
                 found_type = true
-            elif idx.class_by_name.has(type_name):
-                val c: HirClass = idx.class_by_name[type_name]
-                decl_fields = c.fields
-                found_type = true
-                is_class = true
+            else:
+                val c_opt: HirClass? = idx.class_by_name.get(type_name)
+                if c_opt.is_some():
+                    val c: HirClass = c_opt.unwrap()
+                    decl_fields = c.fields
+                    found_type = true
+                    is_class = true
         if not found_type:
             # Imported struct/class: its declaration lives in the provider
             # module. The calling module's scope binding decides which one,
@@ -199,26 +258,35 @@ impl InterpreterBackendImpl:
             if val scoped = self.scoped_type_owner_module(type_name, ctx):
                 return self.try_construct_struct(type_name, args, arg_values, self.module_context(scoped, ctx))
             if ctx.has_type_owner:
-                val owner: HirModule = ctx.type_owner[type_name]
-                if owner.name != ctx.module.name:
-                    return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
-            elif ctx.fn_owner.has(type_name):
-                val owner: HirModule = ctx.fn_owner[type_name]
-                if owner.name != ctx.module.name:
-                    return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+                val owner_opt: HirModule? = ctx.type_owner.get(type_name)
+                if owner_opt.is_some():
+                    val owner: HirModule = owner_opt.unwrap()
+                    if owner.name != ctx.module.name:
+                        return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
+            else:
+                val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
+                if owner_opt.is_some():
+                    val owner: HirModule = owner_opt.unwrap()
+                    if owner.name != ctx.module.name:
+                        return self.try_construct_struct(type_name, args, arg_values, self.module_context(owner, ctx))
             return None
         var fields: Dict<text, Value> = {}
-        for i in 0..args.len():
+        val n_args = args.len()
+        val n_vals = arg_values.len()
+        val n_decl = decl_fields.len()
+        var i = 0
+        while i < n_args:
             val arg_t: HirCallArg = args[i]
             val fname = if arg_t.has_name and arg_t.name != "":
                 arg_t.name
-            elif i < decl_fields.len():
+            elif i < n_decl:
                 val df: HirField = decl_fields[i]
                 df.name
             else:
                 ""
-            if fname != "" and i < arg_values.len():
+            if fname != "" and i < n_vals:
                 fields[fname] = arg_values[i]
+            i = i + 1
         # A field the call omits takes its declared default, evaluated in the
         # declaring module (ctx is already that module's for an imported type).
         # Without this, `LinuxOciRequestV1(...)` without `mounts:` built a value
@@ -256,6 +324,9 @@ impl InterpreterBackendImpl:
             case _: -1
 
     fn deref_value(value: Value, ctx: EvalContext) -> Value:
+        match value:
+            case Value.Ref(_, _): ()
+            case _: return value
         var cur = value
         var hops: i64 = 0
         while hops < 8:
@@ -372,31 +443,42 @@ impl InterpreterBackendImpl:
                                 Ok(())
                             case Value.Struct(stype, sfields):
                                 val sf: Dict<text, Value> = sfields
-                                if not sf.has(fname):
+                                val cur_f: Value? = sf.get(fname)
+                                if cur_f.is_none():
                                     return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                                val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[fname], value, span)? else: value
+                                val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span)? else: value
                                 self.write_ref_value(owner, self.struct_with_field(stype, sf, fname, fval), ctx, span)
                             case _:
                                 Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
                     case Value.Struct(stype, sfields):
                         val sf: Dict<text, Value> = sfields
-                        if not sf.has(fname):
+                        val cur_f: Value? = sf.get(fname)
+                        if cur_f.is_none():
                             return Err(BackendError.runtime_error("no such field: {fname}", Some(span)))
-                        val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[fname], value, span)? else: value
+                        val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), value, span)? else: value
                         self.store_place(fb, self.struct_with_field(stype, sf, fname, fval), ctx, span)
                     case _:
                         Err(BackendError.not_implemented("field assignment target must be a class instance or struct"))
             case HirExprKind.Index(ibase, iexpr):
                 val ib: HirExpr = ibase
                 val raw_container = self.eval_expr(ib, ctx)?
-                val container = self.deref_value(raw_container, ctx)
-                val key = self.deref_value(self.eval_expr(iexpr, ctx)?, ctx)
+                var container_is_ref = false
+                val container = match raw_container:
+                    case Value.Ref(_, _):
+                        container_is_ref = true
+                        self.deref_value(raw_container, ctx)
+                    case _: raw_container
+                val raw_key = self.eval_expr(iexpr, ctx)?
+                val key = match raw_key:
+                    case Value.Ref(_, _): self.deref_value(raw_key, ctx)
+                    case _: raw_key
                 match container:
                     case Value.Array(elements):
                         match key:
                             case Value.Int(i):
-                                val idx = if i < 0: elements.len() + i else: i
-                                if idx < 0 or idx >= elements.len():
+                                val n = elements.len()
+                                val idx = if i < 0: n + i else: i
+                                if idx < 0 or idx >= n:
                                     return Err(BackendError.runtime_error("index out of bounds: {i}", Some(span)))
                                 var assigned: Value = value
                                 if op.?:
@@ -404,7 +486,7 @@ impl InterpreterBackendImpl:
                                 var updated: [Value] = elements
                                 updated[idx] = assigned
                                 val new_arr = backend_value_array_v1(updated)
-                                if self.resolve_ref_id(raw_container) >= 0:
+                                if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
                                     self.write_ref_value(raw_container, new_arr, ctx, span)
                                 else:
                                     self.store_place(ib, new_arr, ctx, span)
@@ -416,13 +498,14 @@ impl InterpreterBackendImpl:
                                 val de: Dict<text, Value> = entries
                                 var dval = value
                                 if op.?:
-                                    if not de.has(k):
+                                    val cur_d: Value? = de.get(k)
+                                    if cur_d.is_none():
                                         return Err(BackendError.runtime_error("no such key: {k}", Some(span)))
-                                    dval = self.apply_assign_op(op.unwrap(), de[k], value, span)?
+                                    dval = self.apply_assign_op(op.unwrap(), cur_d.unwrap(), value, span)?
                                 var out: Dict<text, Value> = de
                                 out[k] = dval
                                 val new_dict = Value.Dict(out)
-                                if self.resolve_ref_id(raw_container) >= 0:
+                                if container_is_ref and self.resolve_ref_id(raw_container) >= 0:
                                     self.write_ref_value(raw_container, new_dict, ctx, span)
                                 else:
                                     self.store_place(ib, new_dict, ctx, span)
@@ -495,13 +578,13 @@ impl InterpreterBackendImpl:
         # a write through `self` would be silently lost: refuse it instead.
         if name == "self":
             return Err(BackendError.not_implemented("struct field assignment through self is not written back to the caller"))
-        if val cur_v = ctx.env.lookup(name):
+        val binding: ResolvedBinding = ctx.env.resolve_binding(name)
+        if val cur_v = binding.value:
             match cur_v:
                 case Value.Ref(_, _):
                     return self.write_ref_value(cur_v, value, ctx, span)
                 case _:
-                    ()
-        ctx.env.assign(name, value)
+                    ctx.env.store_binding(binding.scope_index, name, value)
         if ctx.strict_mem:
             ctx.env.clear_uninit(name)
         Ok(())
@@ -549,9 +632,10 @@ impl InterpreterBackendImpl:
                                     return Ok(())
                                 case Value.Struct(stype, sfields):
                                     val sf: Dict<text, Value> = sfields
-                                    if not sf.has(afld):
+                                    val cur_f: Value? = sf.get(afld)
+                                    if cur_f.is_none():
                                         return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[afld], new_value, span)? else: new_value
+                                    val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span)? else: new_value
                                     return self.write_ref_value(base_v, self.struct_with_field(stype, sf, afld, fval), ctx, span)
                                 case _:
                                     return Err(BackendError.not_implemented("field assignment target must be a class instance"))
@@ -560,9 +644,10 @@ impl InterpreterBackendImpl:
                             # field replaced and store it back into
                             # the place it was read from.
                             val sf: Dict<text, Value> = sfields
-                            if not sf.has(afld):
+                            val cur_f: Value? = sf.get(afld)
+                            if cur_f.is_none():
                                 return Err(BackendError.runtime_error("no such field: {afld}", Some(span)))
-                            val fval = if op.?: self.apply_assign_op(op.unwrap(), sf[afld], new_value, span)? else: new_value
+                            val fval = if op.?: self.apply_assign_op(op.unwrap(), cur_f.unwrap(), new_value, span)? else: new_value
                             return self.store_place(ab, self.struct_with_field(stype, sf, afld, fval), ctx, span)
                         case _:
                             return Err(BackendError.not_implemented("field assignment target must be a class instance"))

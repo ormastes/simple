@@ -1,0 +1,127 @@
+# Companion arena/index/pool variant of binary_trees (Carbon DOD SoA layout).
+#
+# Keeps `bench.spl` (class TreeNode + Option<TreeNode> children) intact as the
+# original boxed-node fixture. This companion replaces per-node heap allocations
+# and `Option<TreeNode>` enum boxes (`rt_enum_new`) with flat pre-sized `[i64]`
+# child-index arrays using `-1` (`NO_CHILD`) as the index niche, plus O(1)
+# bump-cursor reclamation (`reset()`) between temporary trees.
+#
+# Produces the exact same checksum (`binary_trees=674478`) as `bench.spl`,
+# `bench.c`, and `bench.rs`.
+
+val NO_CHILD: i64 = -1
+
+fn pow2(e: i64) -> i64:
+    var r = 1
+    var i = 0
+    while i < e:
+        r = r * 2
+        i = i + 1
+    r
+
+fn tree_node_count(depth: i64) -> i64:
+    pow2(depth + 1) - 1
+
+class TreeArena:
+    left: [i64]
+    right: [i64]
+    len: i64
+    cap: i64
+    peak_live: i64
+    total_allocated: i64
+
+    static fn with_capacity(cap: i64) -> TreeArena:
+        var left: [i64] = []
+        var right: [i64] = []
+        var i = 0
+        while i < cap:
+            left.push(NO_CHILD)
+            right.push(NO_CHILD)
+            i = i + 1
+        TreeArena(
+            left: left,
+            right: right,
+            len: 0,
+            cap: cap,
+            peak_live: 0,
+            total_allocated: 0
+        )
+
+    me reset():
+        if self.len > self.peak_live:
+            self.peak_live = self.len
+        self.total_allocated = self.total_allocated + self.len
+        self.len = 0
+
+    me reset_to(mark: i64):
+        if mark >= 0 and mark <= self.len:
+            if self.len > self.peak_live:
+                self.peak_live = self.len
+            self.total_allocated = self.total_allocated + (self.len - mark)
+            self.len = mark
+
+    me ensure_capacity(needed: i64):
+        while self.cap < needed:
+            self.left.push(NO_CHILD)
+            self.right.push(NO_CHILD)
+            self.cap = self.cap + 1
+
+    me make_tree(depth: i64) -> i64:
+        val root = self.len
+        val needed = root + tree_node_count(depth)
+        if needed > self.cap:
+            self.ensure_capacity(needed)
+        self.len = make_tree_soa(self.left, self.right, root, depth)
+        root
+
+    fn item_check(idx: i64) -> i64:
+        item_check_soa(self.left, self.right, idx)
+
+fn make_tree_soa(left: [i64], right: [i64], idx: i64, depth: i64) -> i64:
+    if depth <= 0:
+        left[idx] = NO_CHILD
+        right[idx] = NO_CHILD
+        return idx + 1
+    val l_idx = idx + 1
+    val r_idx = make_tree_soa(left, right, l_idx, depth - 1)
+    val end_idx = make_tree_soa(left, right, r_idx, depth - 1)
+    left[idx] = l_idx
+    right[idx] = r_idx
+    end_idx
+
+fn item_check_soa(left: [i64], right: [i64], idx: i64) -> i64:
+    val l = left[idx]
+    if l < 0:
+        return 1
+    1 + item_check_soa(left, right, l) + item_check_soa(left, right, right[idx])
+
+fn run_binary_trees_arena(min_depth: i64, max_depth: i64) -> i64:
+    val stretch_depth = max_depth + 1
+    var scratch = TreeArena.with_capacity(tree_node_count(stretch_depth))
+    val stretch_root = scratch.make_tree(stretch_depth)
+    val stretch_chk = scratch.item_check(stretch_root)
+    scratch.reset()
+
+    var long_lived_arena = TreeArena.with_capacity(tree_node_count(max_depth))
+    val long_lived_root = long_lived_arena.make_tree(max_depth)
+
+    var total_chk = stretch_chk
+    var depth = min_depth
+    while depth <= max_depth:
+        val iters = pow2(max_depth - depth + min_depth)
+        var check = 0
+        var i = 0
+        while i < iters:
+            scratch.reset()
+            val root = scratch.make_tree(depth)
+            check = check + scratch.item_check(root)
+            i = i + 1
+        total_chk = total_chk + check
+        depth = depth + 2
+    scratch.reset()
+    total_chk = total_chk + long_lived_arena.item_check(long_lived_root)
+    total_chk
+
+fn main():
+    val total_chk = run_binary_trees_arena(4, 12)
+    print "binary_trees={total_chk}"

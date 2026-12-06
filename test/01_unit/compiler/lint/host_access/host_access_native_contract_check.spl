@@ -20,7 +20,8 @@ use compiler.tools.verify.host_access.analytic.{
     analyze_host_access_graph, verify_startup_transitions,
     normalize_native_import_symbol, inspect_native_imports,
     compute_analytic_cache_key, compare_host_access_fingerprints,
-    format_analytic_report_sdn
+    format_analytic_report_sdn, parse_native_symbol_dump,
+    compute_site_fingerprints_for_source
 }
 use std.nogc_sync_mut.sffi.cli_args.{cli_read_file, cli_exit}
 
@@ -242,6 +243,16 @@ fn main() -> i64:
     passed = passed + require_true(raw_rt_provider_allowlist_allows("/repo/src/app/provider/x.spl", allowlist), "raw_rt_allowlist_prefix")
     passed = passed + require_true(not raw_rt_provider_allowlist_allows("/repo/src/app/providerish/x.spl", allowlist), "raw_rt_allowlist_rejects_sibling")
     passed = passed + require_eq_i64(check_raw_rt_access_with_allowlist("fn f(): r" + "t_raw()\n", "src/app/provider/x.spl", allowlist).len(), 0, "raw_rt_allowlist_pass")
+
+    # 11. Native symbol dump parser and source fingerprint helper
+    # (HIR-level host_access checks are covered in host_access_hir_and_ratchet_spec.spl)
+    val dump_recs = parse_native_symbol_dump("elf", "x86_64-linux-gnu", "src/app/native.spl", "                 U open\n0000000000000000 U mmap@GLIBC_2.2.5\n")
+    passed = passed + require_eq_i64(dump_recs.len(), 2, "parse_native_symbol_dump_elf_count")
+    val dump_inspected = inspect_native_imports(dump_recs, parsed_policy, "x86_64-linux-gnu", "runtime", "2026-12-02")
+    passed = passed + require_eq_text(dump_inspected.policy_compliance, "NonCompliant", "parse_native_symbol_dump_noncompliant")
+
+    val src_fps = compute_site_fingerprints_for_source("extern fn rt_file_open(p: text, m: i32) -> i32\nfn f():\n    rt_file_open(\"x\", 0)\n", "src/app/fp_test.spl", parsed_policy)
+    passed = passed + require_true(src_fps.len() >= 1, "compute_site_fingerprints_nonempty")
 
     print "PASS: host_access_native_contract_check ({passed} assertions passed)"
     0

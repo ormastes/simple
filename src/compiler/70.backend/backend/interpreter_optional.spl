@@ -41,13 +41,18 @@ impl InterpreterBackendImpl:
         """Some/Ok/Err called as functions."""
         if args.len() != 1:
             return None
-        val v: Value = args[0]
-        val some_v: Value? = Some(v)
-        val none_v: Value? = None
         match name:
-            case "Some": Some(backend_value_option_v1(some_v))
-            case "Ok": Some(backend_value_result_v1(some_v, none_v))
-            case "Err": Some(backend_value_result_v1(none_v, some_v))
+            case "Some":
+                val some_v: Value? = Some(args[0])
+                Some(backend_value_option_v1(some_v))
+            case "Ok":
+                val some_v: Value? = Some(args[0])
+                val none_v: Value? = None
+                Some(backend_value_result_v1(some_v, none_v))
+            case "Err":
+                val none_v: Value? = None
+                val some_v: Value? = Some(args[0])
+                Some(backend_value_result_v1(none_v, some_v))
             case _: None
 
     fn eval_null_coalesce(left: HirExpr, right: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
@@ -124,8 +129,9 @@ impl InterpreterBackendImpl:
                 return Err(BackendError.runtime_error("no such field: {field}", Some(span)))
             case Value.Struct(_stype, sfields):
                 val sf: Dict<text, Value> = sfields
-                if sf.has(field):
-                    return Ok(sf[field])
+                val fv_opt: Value? = sf.get(field)
+                if fv_opt.is_some():
+                    return Ok(fv_opt.unwrap())
                 return Err(BackendError.runtime_error("no such field: {field}", Some(span)))
             case _:
                 Err(BackendError.runtime_error("field access on non-struct value", Some(span)))
@@ -146,24 +152,30 @@ impl InterpreterBackendImpl:
         var decl_fields: [HirField] = []
         var found_type = false
         if ctx.has_struct_index:
-            if ctx.struct_by_name.has(type_name):
-                val s: HirStruct = ctx.struct_by_name[type_name]
+            val s_opt: HirStruct? = ctx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
                 found_type = true
-            elif ctx.class_by_name.has(type_name):
-                val c: HirClass = ctx.class_by_name[type_name]
-                decl_fields = c.fields
-                found_type = true
+            else:
+                val c_opt: HirClass? = ctx.class_by_name.get(type_name)
+                if c_opt.is_some():
+                    val c: HirClass = c_opt.unwrap()
+                    decl_fields = c.fields
+                    found_type = true
         else:
             val idx = self.ensure_module_index(ctx.module, ctx)
-            if idx.struct_by_name.has(type_name):
-                val s: HirStruct = idx.struct_by_name[type_name]
+            val s_opt: HirStruct? = idx.struct_by_name.get(type_name)
+            if s_opt.is_some():
+                val s: HirStruct = s_opt.unwrap()
                 decl_fields = s.fields
                 found_type = true
-            elif idx.class_by_name.has(type_name):
-                val c: HirClass = idx.class_by_name[type_name]
-                decl_fields = c.fields
-                found_type = true
+            else:
+                val c_opt: HirClass? = idx.class_by_name.get(type_name)
+                if c_opt.is_some():
+                    val c: HirClass = c_opt.unwrap()
+                    decl_fields = c.fields
+                    found_type = true
         if not found_type:
             if not ctx.has_type_owner and not ctx.has_fn_owner:
                 return Ok(out)
@@ -175,13 +187,26 @@ impl InterpreterBackendImpl:
                     if scoped_ctx.module.name != ctx.module.name:
                         return self.fill_struct_lit_defaults(type_name, out, scoped_ctx)
             if ctx.has_type_owner:
-                val owner: HirModule = ctx.type_owner[type_name]
-                if owner.name != ctx.module.name:
-                    return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
-            elif ctx.fn_owner.has(type_name):
-                val owner: HirModule = ctx.fn_owner[type_name]
-                if owner.name != ctx.module.name:
-                    return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
+                val owner_opt: HirModule? = ctx.type_owner.get(type_name)
+                if owner_opt.is_some():
+                    val owner: HirModule = owner_opt.unwrap()
+                    if owner.name != ctx.module.name:
+                        return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
+            else:
+                val owner_opt: HirModule? = ctx.fn_owner.get(type_name)
+                if owner_opt.is_some():
+                    val owner: HirModule = owner_opt.unwrap()
+                    if owner.name != ctx.module.name:
+                        return self.fill_struct_lit_defaults(type_name, out, self.module_context(owner, ctx))
+            return Ok(out)
+        # Fast path: skip cloning `out` when no declared field requires a default.
+        var needs_default = false
+        for df in decl_fields:
+            val dfield: HirField = df
+            if dfield.has_default and not out.has(dfield.name):
+                needs_default = true
+                break
+        if not needs_default:
             return Ok(out)
         var res: Dict<text, Value> = {}
         for k in out.keys():
@@ -204,34 +229,43 @@ impl InterpreterBackendImpl:
         Ok(backend_value_struct_v1(type_name, filled))
 
     fn eval_enum_lit(type_: HirType, variant: text, payload: HirEnumPayload?, ctx: EvalContext) -> Result<Value, BackendError>:
-        var values: [Value] = []
-        var named: Dict<text, Value> = {}
-        var is_struct = false
         if val p = payload:
             match p:
                 case HirEnumPayload.Tuple(exprs):
+                    var values: [Value] = []
                     val payload_exprs: [HirExpr] = exprs
                     for e in payload_exprs:
                         val e_t: HirExpr = e
-                        values = values.push(self.eval_expr(e_t, ctx)?)
+                        values.push(self.eval_expr(e_t, ctx)?)
+                    if values.len() == 1:
+                        val wrapped = self.construct_wrapper(variant, values)
+                        if wrapped.?:
+                            return Ok(wrapped.unwrap())
+                    if variant == "None" and values.len() == 0:
+                        val none_v: Value? = None
+                        return Ok(backend_value_option_v1(none_v))
+                    val type_name = interp_hir_type_name(type_, ctx)
+                    val ep: EnumPayloadValue = EnumPayloadValue.Tuple(values)
+                    val ep_opt: EnumPayloadValue? = Some(ep)
+                    return Ok(Value.Enum(type_name, variant, ep_opt))
                 case HirEnumPayload.Struct(fields):
-                    is_struct = true
+                    var named: Dict<text, Value> = {}
                     val struct_fields: [(text, HirExpr)] = fields
                     for f in struct_fields:
                         val fname: text = f[0]
                         val fexpr: HirExpr = f[1]
                         named[fname] = self.eval_expr(fexpr, ctx)?
-        val wrapped = self.construct_wrapper(variant, values)
-        if wrapped.?:
-            return Ok(wrapped.unwrap())
-        if variant == "None" and values.len() == 0:
+                    if variant == "None":
+                        val none_v: Value? = None
+                        return Ok(backend_value_option_v1(none_v))
+                    val type_name = interp_hir_type_name(type_, ctx)
+                    val ep: EnumPayloadValue = EnumPayloadValue.Struct(named)
+                    val ep_opt: EnumPayloadValue? = Some(ep)
+                    return Ok(Value.Enum(type_name, variant, ep_opt))
+        if variant == "None":
             val none_v: Value? = None
             return Ok(backend_value_option_v1(none_v))
         val type_name = interp_hir_type_name(type_, ctx)
-        if payload.?:
-            val ep: EnumPayloadValue = if is_struct: EnumPayloadValue.Struct(named) else: EnumPayloadValue.Tuple(values)
-            val ep_opt: EnumPayloadValue? = Some(ep)
-            return Ok(Value.Enum(type_name, variant, ep_opt))
         val no_payload: EnumPayloadValue? = None
         Ok(Value.Enum(type_name, variant, no_payload))
 
@@ -252,10 +286,11 @@ impl InterpreterBackendImpl:
             case _: Ok(v)
 
     fn payload_binds(patterns: [HirPattern], values: [Value], ctx: EvalContext, span: Span) -> Result<bool, BackendError>:
-        if patterns.len() != values.len():
+        val n = patterns.len()
+        if n != values.len():
             return Ok(false)
         var i = 0
-        while i < patterns.len():
+        while i < n:
             val p: HirPattern = patterns[i]
             if not self.pattern_binds(p, values[i], ctx, span)?:
                 return Ok(false)
@@ -273,7 +308,7 @@ impl InterpreterBackendImpl:
                     val struct_fields: [(text, HirPattern)] = fields
                     for f in struct_fields:
                         val fp: HirPattern = f[1]
-                        sub = sub.push(fp)
+                        sub.push(fp)
         match value:
             case Value.Option(inner):
                 if variant == "None":
@@ -308,12 +343,14 @@ impl InterpreterBackendImpl:
                                     val struct_fields: [(text, HirPattern)] = fields
                                     for f in struct_fields:
                                         val fname: text = f[0]
-                                        if not named_fields.has(fname):
+                                        val nf_opt: Value? = named_fields.get(fname)
+                                        if nf_opt.is_none():
                                             return Ok(false)
-                                        vals = vals.push(named_fields[fname])
+                                        vals.push(nf_opt.unwrap())
                                 case _:
-                                    for k in named_fields.keys():
-                                        vals = vals.push(named_fields[k])
+                                    for v_ in named_fields.values():
+                                        val nv: Value = v_
+                                        vals.push(nv)
                 if sub.len() == 0:
                     return Ok(true)
                 self.payload_binds(sub, vals, ctx, span)
@@ -346,9 +383,11 @@ impl InterpreterBackendImpl:
         var arg_values: [Value] = [recv]
         for arg in args:
             val arg_t: HirCallArg = arg
-            arg_values = arg_values.push(self.eval_expr(arg_t.value, ctx)?)
+            arg_values.push(self.eval_expr(arg_t.value, ctx)?)
         for impl_ in ctx.module.impls:
             val im: HirImpl = impl_
-            if interp_hir_type_name(im.type_, ctx) == type_name and im.methods.has(method_name):
-                return self.call_function_by_id(im.methods[method_name], arg_values, ctx, span)
+            if interp_hir_type_name(im.type_, ctx) == type_name:
+                val mid_opt = im.methods.get(method_name)
+                if mid_opt.is_some():
+                    return self.call_function_by_id(mid_opt.unwrap(), arg_values, ctx, span)
         Err(BackendError.runtime_error("no impl of {method_name} for {type_name}", Some(span)))

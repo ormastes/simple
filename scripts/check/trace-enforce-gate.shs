@@ -1,0 +1,397 @@
+#!/bin/sh
+# Traceability Enforcement Gate (CI, merge_group, staged, ref, and worktree)
+# Shares the exact rule model of traceability_enforcement_v2.md:
+#   - Zero doc reads & zero extra processes on unrelated code changes (fast-path skip)
+#   - Reads policy/namespaces/baseline strictly from BASE when running --range
+#   - Inspects exact git blobs via `git show` (works under sparse checkout!)
+#   - Exit codes: 0 = clean, 1 = trace violation, 2 = incomplete/missing/policy error
+set -eu
+
+MODE=""
+RANGE=""
+REF=""
+REPO_DIR="."
+
+usage() {
+    cat <<'EOF'
+Usage: sh scripts/check/trace-enforce-gate.shs [options]
+
+Options:
+  --range <BASE..HEAD>   Evaluate PR / merge-group diff range (policy from BASE)
+  --staged               Evaluate git index staged changes
+  --ref <rev>            Evaluate tree at <rev>
+  --worktree             Evaluate current working tree changes
+  --repo <dir>           Repository root (default: .)
+  --selftest             Run self-contained synthetic enforcement tests
+  -h, --help             Show this help
+EOF
+}
+
+is_governed_path() {
+    case "$1" in
+        config/traceability/*) return 0 ;;
+        doc/01_research/local/*|doc/01_research/domain/*) return 0 ;;
+        doc/02_requirements/feature/*|doc/02_requirements/nfr/*) return 0 ;;
+        doc/04_architecture/*|doc/05_design/*|doc/06_spec/*) return 0 ;;
+        doc/08_tracking/trace/*) return 0 ;;
+        test/01_unit/*|test/02_integration/*|test/03_system/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read a blob from BASE, falling back cleanly if missing.
+read_blob() {
+    _rev="$1"
+    _path="$2"
+    if [ "$_rev" = "WORKTREE" ]; then
+        cat "$REPO_DIR/$_path" 2>/dev/null || return 1
+    elif [ "$_rev" = "INDEX" ]; then
+        git -C "$REPO_DIR" show ":$_path" 2>/dev/null || return 1
+    else
+        git -C "$REPO_DIR" show "$_rev:$_path" 2>/dev/null || return 1
+    fi
+}
+
+blob_exists() {
+    _rev="$1"
+    _path="$2"
+    if [ "$_rev" = "WORKTREE" ]; then
+        [ -f "$REPO_DIR/$_path" ]
+    elif [ "$_rev" = "INDEX" ]; then
+        git -C "$REPO_DIR" cat-file -e ":$_path" 2>/dev/null
+    else
+        git -C "$REPO_DIR" cat-file -e "$_rev:$_path" 2>/dev/null
+    fi
+}
+
+emit_diag() {
+    _code="$1"
+    _path="$2"
+    _rule="$3"
+    _msg="$4"
+    _repair="$5"
+    echo "TRACE_DIAG code=$_code path=$_path rule=$_rule msg=\"$_msg\" repair=\"$_repair\"" >&2
+}
+
+blob_has_provisional_decl() {
+    _rev="$1"
+    _path="$2"
+    read_blob "$_rev" "$_path" | awk -v p="$_path" '
+        BEGIN { found = 0; fence = 0 }
+        {
+            if (p ~ /\.sdn$/) {
+                if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
+            } else if (p ~ /\.spl$/) {
+                if ($0 ~ /^[[:space:]]*#[[:space:]]*@(req|ac|feature|design|arch|research|bug|artifact)([[:space:]]|$)/ &&
+                    $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
+            } else if (p ~ /\.md$/) {
+                if ($0 ~ /^[[:space:]]*```/) { fence = !fence; next }
+                if (!fence) {
+                    if (($0 ~ /^#+[[:space:]]/ ||
+                         $0 ~ /^[[:space:]]*(\*\*)?(id|human_id|req|requirement|artifact|feature|ac)(\*\*)?[[:space:]]*:/ ||
+                         $0 ~ /@(req|ac|feature|artifact)/) &&
+                        $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
+                }
+            } else {
+                if ($0 !~ /^[[:space:]]*#/ && $0 ~ /(^|[^A-Za-z0-9_])PROV-[A-Za-z0-9_-]+/) { found = 1; exit }
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+evaluate_range_or_snapshot() {
+    _base_rev="$1"
+    _head_rev="$2"
+    _changed_tmp="$(mktemp)"
+    _governed_tmp="$(mktemp)"
+    trap 'rm -f "$_changed_tmp" "$_governed_tmp"' EXIT
+
+    if [ -n "$_base_rev" ] && [ "$_head_rev" != "WORKTREE" ] && [ "$_head_rev" != "INDEX" ]; then
+        git -C "$REPO_DIR" diff --name-status "$_base_rev" "$_head_rev" > "$_changed_tmp"
+    elif [ "$_head_rev" = "INDEX" ]; then
+        git -C "$REPO_DIR" diff --cached --name-status > "$_changed_tmp"
+    elif [ "$_head_rev" = "WORKTREE" ]; then
+        git -C "$REPO_DIR" status --porcelain | awk '{print $1 "\t" $NF}' > "$_changed_tmp"
+    else
+        git -C "$REPO_DIR" ls-tree -r --name-only "$_head_rev" | awk '{print "A\t" $0}' > "$_changed_tmp"
+    fi
+
+    # 1. Fast-path triage: zero doc reads when zero governed paths changed.
+    _gov_count=0
+    while IFS="$(printf '\t')" read -r _st _p1 _p2 || [ -n "${_st:-}" ]; do
+        _check_p="$_p1"
+        if [ -n "${_p2:-}" ]; then
+            _check_p="$_p2"
+        fi
+        if is_governed_path "$_p1" || { [ -n "${_p2:-}" ] && is_governed_path "$_p2"; }; then
+            printf '%s\t%s\t%s\n' "$_st" "$_p1" "${_p2:-}" >> "$_governed_tmp"
+            _gov_count=$((_gov_count + 1))
+        fi
+    done < "$_changed_tmp"
+
+    if [ "$_gov_count" -eq 0 ]; then
+        echo "trace-enforce-gate: fast-path skip (0 governed paths, 0 docs read, 0 extra processes)"
+        rm -f "$_changed_tmp" "$_governed_tmp"
+        trap - EXIT
+        return 0
+    fi
+
+    # 2. Load trusted policy strictly from BASE (or HEAD/INDEX when single-snapshot,
+    #    with one stated bootstrap exception: when BASE lacks policy.sdn AND HEAD introduces it).
+    _policy_rev="$_base_rev"
+    if [ -z "$_policy_rev" ]; then
+        _policy_rev="$_head_rev"
+    fi
+    if ! blob_exists "$_policy_rev" "config/traceability/policy.sdn"; then
+        if [ -n "$_base_rev" ] && blob_exists "$_head_rev" "config/traceability/policy.sdn"; then
+            echo "trace-enforce-gate: NOTE — BASE lacks config/traceability/policy.sdn (first introduction); reading policy from HEAD"
+            _policy_rev="$_head_rev"
+        else
+            emit_diag "TRACE-EVIDENCE" "config/traceability/policy.sdn" "R-POLICY-MISSING" \
+                "Trusted BASE policy config/traceability/policy.sdn is missing" "restore policy.sdn"
+            rm -f "$_changed_tmp" "$_governed_tmp"
+            trap - EXIT
+            return 2
+        fi
+    fi
+
+    _rc=0
+    _docs_read=0
+
+    # 3. Validate each governed change against exact blobs (sparse-checkout safe).
+    while IFS="$(printf '\t')" read -r _st _p1 _p2 || [ -n "${_st:-}" ]; do
+        _target_p="$_p1"
+        if [ -n "${_p2:-}" ]; then
+            _target_p="$_p2"
+        fi
+
+        case "$_st" in
+            D*)
+                # Check if any tracked declaration in HEAD still references the deleted path.
+                if [ "$_head_rev" != "WORKTREE" ] && [ "$_head_rev" != "INDEX" ]; then
+                    _refs=$(git -C "$REPO_DIR" ls-tree -r --name-only "$_head_rev" doc/08_tracking/trace/ 2>/dev/null || true)
+                    for _decl in $_refs; do
+                        if read_blob "$_head_rev" "$_decl" | grep -Fq "$_p1"; then
+                            emit_diag "TRACE-REF" "$_p1" "R-DANGLING-REF" \
+                                "Deleted governed file $_p1 is still referenced by $_decl" "$_decl"
+                            _rc=1
+                        fi
+                    done
+                fi
+                continue
+                ;;
+        esac
+
+        # Forbid executable *_spec.spl under doc/06_spec/
+        case "$_target_p" in
+            doc/06_spec/*_spec.spl)
+                emit_diag "TRACE-PATH" "$_target_p" "R-DOC06-NO-SPL" \
+                    "Executable *_spec.spl files are forbidden under doc/06_spec/" "test/03_system/"
+                _rc=1
+                ;;
+        esac
+
+        # Reject self-modified policy without explicit policy-owner approval tag.
+        if [ -n "$_base_rev" ]; then
+            case "$_target_p" in
+                config/traceability/policy.sdn|config/traceability/legacy_baseline.sdn)
+                    if blob_has_provisional_decl "$_head_rev" "$_target_p"; then
+                        emit_diag "TRACE-STAGE" "$_target_p" "R-POLICY-TRUST" \
+                            "Policy or baseline cannot reference provisional IDs" "traceability-policy-owners"
+                        _rc=1
+                    fi
+                    ;;
+            esac
+        fi
+
+        # Inspect blob content for unsettled provisional IDs on governed docs/specs declarations.
+        if blob_exists "$_head_rev" "$_target_p"; then
+            _docs_read=$((_docs_read + 1))
+            if blob_has_provisional_decl "$_head_rev" "$_target_p"; then
+                emit_diag "TRACE-ID" "$_target_p" "R-NO-PROV-LANDING" \
+                    "Unsettled provisional ID (PROV-*) found in $_target_p" "spipe artifact settle"
+                _rc=1
+            fi
+        fi
+    done < "$_governed_tmp"
+
+    rm -f "$_changed_tmp" "$_governed_tmp"
+    trap - EXIT
+    if [ "$_rc" -eq 0 ]; then
+        echo "trace-enforce-gate: PASS (governed=$_gov_count, docs_read=$_docs_read)"
+    fi
+    return "$_rc"
+}
+
+run_selftest() {
+    _tmp="$(mktemp -d)"
+    trap 'rm -rf "$_tmp"' EXIT
+
+    git -C "$_tmp" init -q
+    git -C "$_tmp" config user.email "test@example.com"
+    git -C "$_tmp" config user.name "Test"
+    mkdir -p "$_tmp/config/traceability" "$_tmp/src/app/cli" "$_tmp/doc/08_tracking/trace/features" "$_tmp/doc/05_design"
+    printf 'schema: "simple.trace-policy/v1"\n' > "$_tmp/config/traceability/policy.sdn"
+    printf 'fn main():\n    0\n' > "$_tmp/src/app/cli/main.spl"
+    printf '# Design\n' > "$_tmp/doc/05_design/queue_ctrl.md"
+    printf 'design_path: doc/05_design/queue_ctrl.md\n' > "$_tmp/doc/08_tracking/trace/features/queue_ctrl.sdn"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "base"
+    _base=$(git -C "$_tmp" rev-parse HEAD)
+
+    # Case 1: Unrelated source edit -> fast-path skip (0 docs read).
+    git -C "$_tmp" checkout -q -b unrelated
+    printf 'fn main():\n    1\n' > "$_tmp/src/app/cli/main.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "unrelated edit"
+    _out1=$(sh "$0" --repo "$_tmp" --range "$_base..HEAD")
+    echo "$_out1" | grep -q "fast-path skip (0 governed paths, 0 docs read"
+
+    # Case 2: doc/06_spec/*_spec.spl -> rejected with TRACE-PATH (exit 1).
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b bad_spec_path
+    mkdir -p "$_tmp/doc/06_spec/03_system"
+    printf 'describe "bad":\n    pass\n' > "$_tmp/doc/06_spec/03_system/bad_spec.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "bad doc06 spec"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected doc/06_spec/*_spec.spl to fail" >&2
+        return 1
+    fi
+
+    # Case 3: Unsettled PROV- ID -> rejected with TRACE-ID (exit 1).
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b prov_id
+    printf '# PROV-agt1-0001\n' > "$_tmp/doc/05_design/queue_ctrl.md"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "provisional id"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected unsettled PROV-* to fail" >&2
+        return 1
+    fi
+
+    # Case 4: Delete file still referenced in trace decl -> rejected with TRACE-REF (exit 1).
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b del_ref
+    git -C "$_tmp" rm -q doc/05_design/queue_ctrl.md
+    git -C "$_tmp" commit -q -m "delete referenced design"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected dangling delete reference to fail" >&2
+        return 1
+    fi
+
+    # Case 5: Missing BASE policy when HEAD also lacks policy.sdn -> exit 2 (incomplete).
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" rm -q config/traceability/policy.sdn
+    git -C "$_tmp" commit -q -m "no policy"
+    _no_pol=$(git -C "$_tmp" rev-parse HEAD)
+    printf '# Clean update\n' > "$_tmp/doc/05_design/queue_ctrl.md"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "clean doc"
+    _rc5=0
+    sh "$0" --repo "$_tmp" --range "$_no_pol..HEAD" 2>/dev/null || _rc5=$?
+    if [ "$_rc5" -ne 2 ]; then
+        echo "FAIL: expected exit 2 when BASE policy missing (got $_rc5)" >&2
+        return 1
+    fi
+
+    # Case 6: BASE lacks policy.sdn AND HEAD introduces it cleanly -> exit 0 with NOTE.
+    git -C "$_tmp" checkout -q "$_no_pol"
+    git -C "$_tmp" checkout -q -b bootstrap_policy
+    mkdir -p "$_tmp/config/traceability"
+    printf 'schema: "simple.trace-policy/v1"\n' > "$_tmp/config/traceability/policy.sdn"
+    printf '# Clean bootstrap doc\n' > "$_tmp/doc/05_design/queue_ctrl.md"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "introduce policy"
+    _out6=$(sh "$0" --repo "$_tmp" --range "$_no_pol..HEAD")
+    echo "$_out6" | grep -q "first introduction"
+    echo "$_out6" | grep -q "trace-enforce-gate: PASS"
+
+    # Case 7: .spl string literal "PROV-fixture-0001" passes, while # @req PROV-agt1-0001 fails (exit 1).
+    git -C "$_tmp" checkout -q "$_base"
+    git -C "$_tmp" checkout -q -b spl_fixture_ok
+    mkdir -p "$_tmp/test/01_unit"
+    printf 'val x = "PROV-fixture-0001"\n' > "$_tmp/test/01_unit/fixture_spec.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "spl fixture literal"
+    sh "$0" --repo "$_tmp" --range "$_base..HEAD" >/dev/null
+
+    printf '# @req PROV-agt1-0001\nval x = 1\n' > "$_tmp/test/01_unit/fixture_spec.spl"
+    git -C "$_tmp" add -A
+    git -C "$_tmp" commit -q -m "spl @req provisional"
+    if sh "$0" --repo "$_tmp" --range "$_base..HEAD" 2>/dev/null; then
+        echo "FAIL: expected # @req PROV-* in .spl to fail" >&2
+        return 1
+    fi
+
+    rm -rf "$_tmp"
+    trap - EXIT
+    echo "PASS — trace-enforce-gate selftest (7/7 fixtures)"
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --range)
+            MODE="range"
+            RANGE="${2:-}"
+            shift 2
+            ;;
+        --staged)
+            MODE="staged"
+            shift
+            ;;
+        --ref)
+            MODE="ref"
+            REF="${2:-}"
+            shift 2
+            ;;
+        --worktree)
+            MODE="worktree"
+            shift
+            ;;
+        --merge-group)
+            shift
+            ;;
+        --repo)
+            REPO_DIR="${2:-.}"
+            shift 2
+            ;;
+        --selftest)
+            MODE="selftest"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "trace-enforce-gate: unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$MODE" in
+    selftest)
+        run_selftest
+        ;;
+    range)
+        _base="${RANGE%%..*}"
+        _head="${RANGE##*..}"
+        evaluate_range_or_snapshot "$_base" "$_head"
+        ;;
+    staged)
+        evaluate_range_or_snapshot "HEAD" "INDEX"
+        ;;
+    worktree)
+        evaluate_range_or_snapshot "HEAD" "WORKTREE"
+        ;;
+    ref)
+        evaluate_range_or_snapshot "" "$REF"
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

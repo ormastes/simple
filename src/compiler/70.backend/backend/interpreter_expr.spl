@@ -65,8 +65,9 @@ impl InterpreterBackendImpl:
         Err(BackendError.runtime_error("undefined variable", Some(span)))
 
     fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
+        val tracing = interp_trace_enabled()
         val ee_disc: i64 = interp_enum_discriminant_raw(expr.kind)
-        if interp_trace_enabled():
+        if tracing:
             itrace("[EE] eval_expr entry disc={ee_disc}")
         # DISC PRE-DISPATCH for struct-shadowed variant `Field` (bug doc
         # iteration 21, target (c)). `struct Field` (parser_types.spl:232) exists,
@@ -80,7 +81,10 @@ impl InterpreterBackendImpl:
                 case HirExprKind.Field(base, field, _):
                     val fld_base_t: HirExpr = base
                     val fld_name_t: text = field
-                    val base_val = self.deref_value(self.eval_expr(fld_base_t, ctx)?, ctx)
+                    val raw_base_val = self.eval_expr(fld_base_t, ctx)?
+                    val base_val = match raw_base_val:
+                        case Value.Ref(_, _): self.deref_value(raw_base_val, ctx)
+                        case _: raw_base_val
                     # Task #112: a CLASS instance is a `Value.Object(handle)`.
                     # Its arm MUST precede the `Value.Struct` arm: `Value.Struct`
                     # is struct-shadowed (`struct Struct`) so its TEST compiles
@@ -101,8 +105,9 @@ impl InterpreterBackendImpl:
                         # (correct). For `p.x`, base_val is genuinely a Struct.
                         case Value.Struct(_stype, sfields):
                             val sf: Dict<text, Value> = sfields
-                            if sf.has(fld_name_t):
-                                return Ok(sf[fld_name_t])
+                            val fv_opt: Value? = sf.get(fld_name_t)
+                            if fv_opt.is_some():
+                                return Ok(fv_opt.unwrap())
                             return Err(BackendError.runtime_error("no such field: {fld_name_t}", Some(expr.span)))
                         case _:
                             # `use m.Enum` (no braces) leaves `Enum.Unit` as a
@@ -127,22 +132,22 @@ impl InterpreterBackendImpl:
                     pass
         match expr.kind:
             case HirExprKind.IntLit(value, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] IntLit arm")
                 Ok(Value.Int(value))
 
             case HirExprKind.FloatLit(value, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] FloatLit arm")
                 Ok(Value.Float(value))
 
             case HirExprKind.FloatLexeme(value, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] FloatLexeme arm")
                 Ok(Value.Float(value.to_float()))
 
             case HirExprKind.StringLit(value, interps_opt):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] StringLit arm")
                 val interpolations: [HirInterpolation]? = interps_opt
                 if val present = interpolations:
@@ -155,7 +160,7 @@ impl InterpreterBackendImpl:
                 Ok(string_value)
 
             case HirExprKind.BoolLit(value):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] BoolLit arm")
                 Ok(Value.Bool(value))
 
@@ -163,14 +168,14 @@ impl InterpreterBackendImpl:
                 # Env is name-keyed (iteration 21, target (a)); resolve the
                 # SymbolId to its name via ctx.names.
                 val var_name = resolve_sym_name(symbol, ctx)
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Var arm name={var_name}")
                 self.interp_lookup_checked(var_name, symbol, false, ctx, expr.span)
 
             case HirExprKind.NamedVar(symbol, name):
                 # Typed rebinds (stage4 extracted-payload hazard, iteration 18).
                 val nv_name_t: text = name
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] NamedVar arm name={nv_name_t}")
                 # `None` is the empty Option. Test it before the lookup: the
                 # env was seen answering it with a Function value.
@@ -182,7 +187,7 @@ impl InterpreterBackendImpl:
                 self.interp_lookup_checked(nv_name_t, symbol, true, ctx, expr.span)
 
             case HirExprKind.ArrayLit(elements, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] ArrayLit arm")
                 var values: [Value] = []
                 for elem in elements:
@@ -191,7 +196,7 @@ impl InterpreterBackendImpl:
                 Ok(Value.Array(values))
 
             case HirExprKind.ArrayRepeat(value, count, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] ArrayRepeat arm")
                 val repeat_val = self.eval_expr(value, ctx)?
                 val count_val = self.eval_expr(count, ctx)?
@@ -206,7 +211,7 @@ impl InterpreterBackendImpl:
                 Ok(Value.Array(repeated))
 
             case HirExprKind.TupleLit(elements):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] TupleLit arm")
                 var values: [Value] = []
                 for elem in elements:
@@ -215,19 +220,21 @@ impl InterpreterBackendImpl:
                 Ok(Value.Tuple(values))
 
             case HirExprKind.Index(base, index):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Index arm")
                 self.eval_index_expr(base, index, expr.span, ctx)
 
             case HirExprKind.DictLit(entries, _, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] DictLit arm")
                 # Typed rebind: extracted ANY-ish payload array misreads on stage4
                 # when indexed directly (see Call/TupleIndex arms below).
                 val entries_t: [(HirExpr, HirExpr)] = entries
                 var dict: Dict<text, Value> = {}
-                for i in 0..entries_t.len():
-                    val entry = entries_t[i]
+                val n_entries = entries_t.len()
+                var di = 0
+                while di < n_entries:
+                    val entry = entries_t[di]
                     val key_expr: HirExpr = entry[0]
                     val value_expr: HirExpr = entry[1]
                     val key = self.eval_expr(key_expr, ctx)?
@@ -237,39 +244,52 @@ impl InterpreterBackendImpl:
                             dict[k] = value
                         case _:
                             return Err(BackendError.type_error("dict key must be string", Some(expr.span)))
+                    di = di + 1
                 Ok(Value.Dict(dict))
 
             case HirExprKind.Binary(op, left, right):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Binary arm")
                 # Typed rebinds (stage4 extracted-payload hazard, iteration 18).
                 val bin_op_t: HirBinOp = op
                 val bin_left_t: HirExpr = left
                 val bin_right_t: HirExpr = right
-                val lv = self.deref_value(self.eval_expr(bin_left_t, ctx)?, ctx)
+                val raw_lv = self.eval_expr(bin_left_t, ctx)?
+                val lv = match raw_lv:
+                    case Value.Ref(_, _): self.deref_value(raw_lv, ctx)
+                    case _: raw_lv
                 match bin_op_t:
                     case HirBinOp.And:
                         if not lv.is_truthy():
                             return Ok(Value.Bool(false))
-                        val rv_and = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
+                        val raw_rv_and = self.eval_expr(bin_right_t, ctx)?
+                        val rv_and = match raw_rv_and:
+                            case Value.Ref(_, _): self.deref_value(raw_rv_and, ctx)
+                            case _: raw_rv_and
                         return Ok(Value.Bool(rv_and.is_truthy()))
                     case HirBinOp.Or:
                         if lv.is_truthy():
                             return Ok(Value.Bool(true))
-                        val rv_or = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
+                        val raw_rv_or = self.eval_expr(bin_right_t, ctx)?
+                        val rv_or = match raw_rv_or:
+                            case Value.Ref(_, _): self.deref_value(raw_rv_or, ctx)
+                            case _: raw_rv_or
                         return Ok(Value.Bool(rv_or.is_truthy()))
                     case _:
                         pass
-                val rv = self.deref_value(self.eval_expr(bin_right_t, ctx)?, ctx)
-                if interp_trace_enabled():
+                val raw_rv = self.eval_expr(bin_right_t, ctx)?
+                val rv = match raw_rv:
+                    case Value.Ref(_, _): self.deref_value(raw_rv, ctx)
+                    case _: raw_rv
+                if tracing:
                     itrace("[EE] Binary lv_nil={lv == nil} rv_nil={rv == nil}")
                 val bo_res = self.eval_binop_expr(bin_op_t, lv, rv, bin_left_t, bin_right_t, expr.span)
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Binary eval_binop returned nil={bo_res == nil}")
                 bo_res
 
             case HirExprKind.Unary(op, operand):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Unary arm")
                 val op_t: HirUnaryOp = op
                 match op_t:
@@ -285,11 +305,14 @@ impl InterpreterBackendImpl:
                             case _:
                                 return Err(BackendError.type_error("cannot dereference non-reference value", Some(expr.span)))
                     case _:
-                        val v = self.deref_value(self.eval_expr(operand, ctx)?, ctx)
+                        val raw_u = self.eval_expr(operand, ctx)?
+                        val v = match raw_u:
+                            case Value.Ref(_, _): self.deref_value(raw_u, ctx)
+                            case _: raw_u
                         return self.eval_unaryop(op_t, v, expr.span)
 
             case HirExprKind.If(cond, then_, else_):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] If arm")
                 val cv = self.eval_expr(cond, ctx)?
                 if cv.is_truthy():
@@ -300,7 +323,7 @@ impl InterpreterBackendImpl:
                     Ok(Value.Nil)
 
             case HirExprKind.IfChain(arms, else_):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] IfChain arm")
                 for arm in arms:
                     val cv = self.eval_expr(arm.cond, ctx)?
@@ -312,7 +335,7 @@ impl InterpreterBackendImpl:
                     Ok(Value.Nil)
 
             case HirExprKind.Call(callee, args, _):
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] Call arm")
                 # Typed rebinds: extracted ANY-ish payloads misread on stage4
                 # when consumed directly — `arg.value` on the untyped list
@@ -340,16 +363,20 @@ impl InterpreterBackendImpl:
                 match callee_kind_v:
                     case HirExprKind.NamedVar(cs_sym, cname):
                         val cname_t: text = cname
-                        if interp_trace_enabled():
+                        if tracing:
                             itrace("[EE] Call builtin fast-path name={cname_t}")
-                        if cname_t == "spec_catch_panic":
-                            return self.call_spec_catch_panic(arg_values, ctx, expr.span)
-                        val builtin_result = self.try_call_builtin(cname_t, arg_values)
-                        if builtin_result.?:
-                            return builtin_result.unwrap()
-                        val wrapper_result = self.construct_wrapper(cname_t, arg_values)
-                        if wrapper_result.?:
-                            return Ok(wrapper_result.unwrap())
+                        val special_code = lookup_builtin_or_special_code(cname_t)
+                        if special_code != 0:
+                            if special_code == 17:
+                                return self.call_spec_catch_panic(arg_values, ctx, expr.span)
+                            elif special_code <= 16:
+                                val builtin_result = self.try_call_builtin(cname_t, arg_values)
+                                if builtin_result.?:
+                                    return builtin_result.unwrap()
+                            else:
+                                val wrapper_result = self.construct_wrapper(cname_t, arg_values)
+                                if wrapper_result.?:
+                                    return Ok(wrapper_result.unwrap())
                         # User-defined function fast-path keyed on the callee NAME.
                         # The `Value.Function` payload channel loses its
                         # FunctionValue on stage4 (env-hit yields f_nil=true, so
@@ -364,7 +391,7 @@ impl InterpreterBackendImpl:
                         # matches the old no-break loop.
                         val cf_named_hit = self.resolve_function_by_name(cname_t, ctx)
                         if cf_named_hit.?:
-                            if interp_trace_enabled():
+                            if tracing:
                                 itrace("[EE] Call user-fn fast-path name={cname_t}")
                             val named_fn: HirFunction = cf_named_hit.unwrap()
                             # One int compare on the hot path: a call site whose
@@ -382,7 +409,7 @@ impl InterpreterBackendImpl:
                         # build a Value.Struct from the args.
                         val struct_result = self.try_construct_struct(cname_t, call_args_t, arg_values, ctx)
                         if struct_result.?:
-                            if interp_trace_enabled():
+                            if tracing:
                                 itrace("[EE] Call struct-construct name={cname_t}")
                             return struct_result.unwrap()
                     case _:
@@ -587,6 +614,6 @@ impl InterpreterBackendImpl:
                 Ok(Value.Nil)
 
             case _:
-                if interp_trace_enabled():
+                if tracing:
                     itrace("[EE] catch-all arm")
                 Err(BackendError.not_implemented("expression kind not implemented (disc {ee_disc}) at {expr.span.file}:{expr.span.line}:{expr.span.col}"))

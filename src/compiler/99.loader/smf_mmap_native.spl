@@ -185,6 +185,8 @@ fn native_munlock(address: i64, size: i64) -> bool:
 # this sibling module, so leak evidence must observe the same allocation owner
 # rather than the historical nested compatibility implementation.
 var EXEC_MEMORY_ALLOCS: Dict<i64, i64> = {}
+var _EXEC_MEMORY_LIVE_COUNT: i64 = 0
+var _EXEC_MEMORY_LIVE_TOTAL: i64 = 0
 
 # rt_mmap_raw forwards `flags` to the host mmap unchanged, so the anonymous
 # bit must be the host's own value. Linux (and the Windows adapter) use 0x20;
@@ -213,7 +215,16 @@ fn native_alloc_exec_memory(size: i64) -> i64:
     val addr = _sffi_mmap_raw(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | native_map_anonymous_flag(), -1, 0)
     if addr == MAP_FAILED:
         return 0
+    if EXEC_MEMORY_ALLOCS.has(addr):
+        val prev = EXEC_MEMORY_ALLOCS[addr]
+        if prev > 0:
+            _EXEC_MEMORY_LIVE_TOTAL = _EXEC_MEMORY_LIVE_TOTAL - prev
+        else:
+            _EXEC_MEMORY_LIVE_COUNT = _EXEC_MEMORY_LIVE_COUNT + 1
+    else:
+        _EXEC_MEMORY_LIVE_COUNT = _EXEC_MEMORY_LIVE_COUNT + 1
     EXEC_MEMORY_ALLOCS[addr] = size
+    _EXEC_MEMORY_LIVE_TOTAL = _EXEC_MEMORY_LIVE_TOTAL + size
     addr
 
 fn native_alloc_rw_memory(size: i64) -> i64:
@@ -226,22 +237,30 @@ fn native_free_exec_memory(address: i64, size: i64) -> bool:
     val released = _sffi_munmap_raw(address, size) == 0
     if released:
         # Dict.remove has different native/interpreter return semantics.
-        # Rebuild the accounting map so rollback cannot corrupt it.
-        var kept: Dict<i64, i64> = {}
-        for mapped_address in EXEC_MEMORY_ALLOCS.keys():
-            if mapped_address != address:
-                kept[mapped_address] = EXEC_MEMORY_ALLOCS[mapped_address]
-        EXEC_MEMORY_ALLOCS = kept
+        # Mark released slots with a 0-size tombstone in O(1) and compact only
+        # when empty or tombstones outnumber live entries 4:1 (O(M) total).
+        if EXEC_MEMORY_ALLOCS.has(address):
+            val prev = EXEC_MEMORY_ALLOCS[address]
+            if prev > 0:
+                EXEC_MEMORY_ALLOCS[address] = 0
+                _EXEC_MEMORY_LIVE_COUNT = _EXEC_MEMORY_LIVE_COUNT - 1
+                _EXEC_MEMORY_LIVE_TOTAL = _EXEC_MEMORY_LIVE_TOTAL - prev
+        if _EXEC_MEMORY_LIVE_COUNT == 0:
+            EXEC_MEMORY_ALLOCS = {}
+        elif EXEC_MEMORY_ALLOCS.len() > 256 and EXEC_MEMORY_ALLOCS.len() > _EXEC_MEMORY_LIVE_COUNT * 4:
+            var kept: Dict<i64, i64> = {}
+            for mapped_address in EXEC_MEMORY_ALLOCS.keys():
+                val mapped_size = EXEC_MEMORY_ALLOCS[mapped_address]
+                if mapped_size > 0:
+                    kept[mapped_address] = mapped_size
+            EXEC_MEMORY_ALLOCS = kept
     released
 
 fn native_exec_memory_count() -> i64:
-    EXEC_MEMORY_ALLOCS.len() as i64
+    _EXEC_MEMORY_LIVE_COUNT
 
 fn native_exec_memory_total() -> i64:
-    var total = 0i64
-    for address in EXEC_MEMORY_ALLOCS.keys():
-        total = total + EXEC_MEMORY_ALLOCS[address]
-    total
+    _EXEC_MEMORY_LIVE_TOTAL
 
 @unsafe(reason: "caller owns executable mapping and write extent", capabilities: [raw_ptr])
 fn native_write_exec_memory(address: i64, code: [u8], offset: i64) -> i64:

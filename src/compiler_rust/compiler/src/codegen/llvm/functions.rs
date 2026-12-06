@@ -3729,6 +3729,7 @@ impl LlvmBackend {
                     let text_indices = crate::codegen::instr::calls::process_c_runtime_arg_indices(runtime_name)
                         .map(|(indices, _)| indices)
                         .or_else(|| crate::codegen::instr::calls::text_arg_indices(runtime_name));
+                    let mut freed_text_copies: Vec<inkwell::values::BasicValueEnum<'static>> = Vec::new();
                     if let Some(boxed_indices) = boxed_indices {
                         let rt_string_data = self.declare_rt_string_data(module);
                         let rt_string_len = module.get_function("rt_string_len").unwrap_or_else(|| {
@@ -3755,6 +3756,9 @@ impl LlvmBackend {
                                     .try_as_basic_value()
                                     .basic()
                                     .unwrap();
+                                if crate::codegen::instr::calls::boxed_text_copy_freed_after_call(runtime_name) {
+                                    freed_text_copies.push(boxed);
+                                }
                                 arg_vals.push(boxed.into());
                             } else {
                                 arg_vals.push((*val).into());
@@ -3809,6 +3813,7 @@ impl LlvmBackend {
                             .build_call(func, &arg_vals, "mcall")
                             .map_err(|e| crate::error::factory::llvm_build_failed("method call", &e))?
                     };
+                    self.free_boxed_text_copies(module, builder, &freed_text_copies)?;
                     if let Some(d) = dest {
                         if let Some(ret_val) = call_site.try_as_basic_value().basic() {
                             let ret_val = self.widen_system_abi_return(&func, ret_val, builder)?;

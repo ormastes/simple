@@ -1,14 +1,30 @@
 extern fn rt_env_get(key: text) -> text?
-extern fn rt_file_mmap_read_text(path: text) -> text?
-extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_mmap_read_bytes(path: text) -> [u8]?
+extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_file_write_text_at(path: text, offset: i64, data: text) -> i64
+extern fn rt_bytes_u8_at(arr: [u8], idx: i64) -> i64
+extern fn rt_bytes_u64_le_at(arr: [u8], idx: i64) -> i64
 
-fn sum_text_bytes(s: text) -> i64:
-    val n = s.byte_len()
+fn sum_bytes(buf: [u8]) -> i64:
+    val n = buf.len()
     var sum: i64 = 0
-    var i = 0
+    var i: i64 = 0
+    val limit8 = n - 7
+    # 0x00FF00FF00FF00FF: 4 parallel 16-bit lanes; 127 * (255 + 255) = 64770 <= 65535.
+    val mask_even: i64 = 71777214294589695
+    while i < limit8:
+        var end = i + 1016
+        if end > limit8:
+            end = limit8
+        var acc: i64 = 0
+        while i < end:
+            val w = rt_bytes_u64_le_at(buf, i)
+            acc = acc + (w & mask_even) + ((w >> 8) & mask_even)
+            i = i + 8
+        val folded = (acc & 65535) + ((acc >> 16) & 65535) + ((acc >> 32) & 65535) + ((acc >> 48) & 65535)
+        sum = (sum + folded) % 2147483647
     while i < n:
-        sum = (sum + s.byte_at(i)) % 2147483647
+        sum = (sum + rt_bytes_u8_at(buf, i)) % 2147483647
         i = i + 1
     sum
 
@@ -28,9 +44,9 @@ fn main():
     var read_chk: i64 = 0
     var r = 0
     while r < 5:
-        val mtxt = rt_file_mmap_read_text(path) ?? ""
-        mmap_chk = (mmap_chk + sum_text_bytes(mtxt)) % 2147483647
-        val rtxt = rt_file_read_text(path) ?? ""
-        read_chk = (read_chk + sum_text_bytes(rtxt)) % 2147483647
+        val mbuf = rt_file_mmap_read_bytes(path) ?? []
+        mmap_chk = (mmap_chk + sum_bytes(mbuf)) % 2147483647
+        val rbuf = rt_file_read_bytes(path) ?? []
+        read_chk = (read_chk + sum_bytes(rbuf)) % 2147483647
         r = r + 1
     print "file_io={mmap_chk},{read_chk}"

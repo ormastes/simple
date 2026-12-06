@@ -1,0 +1,1654 @@
+#!/bin/sh
+set -eu
+
+# Carbon 96-Item Cross-Domain Benchmark Matrix Harness
+#
+# Tracks all 4 domains of the 96-item matrix (24 items/axis in
+# doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md §15):
+#   - interp   (CMP-INT-01..24): Interpreter & ExecIR comparisons
+#   - compiler (CMP-CMP-01..24): Compiler, Native & C Runtime comparisons
+#   - loader   (CMP-LDR-01..24): Loader, SMF & Startup comparisons
+#   - libs     (CMP-LIB-01..24): Stdlib / Libs & Carbon DOD comparisons
+#
+# Outputs SDN by default; JSON only when `--format json` is explicitly passed.
+# Distinguishes every producer honestly and marks missing toolchains as
+# `unavailable` (never fabricating numbers or conflating producer identities).
+#
+# Usage:
+#   sh scripts/perf/run-carbon-96-matrix.shs [options]
+#
+# Options:
+#   --axis all|interp|compiler|loader|libs   Benchmark axis to run (default: all)
+#   --smoke                                  Fast (<30s) representative subset
+#   --format sdn|json                        Output format (default: sdn)
+#   --out PATH                               Output receipt path
+#   --runs N                                 Measured rounds (default: 3 smoke / 5 full)
+#   --warmups N                              Warmup rounds (default: 1)
+#   --simple-selfhost PATH                   Override pure-Simple self-hosted binary
+#   --simple-seed PATH                       Override Rust-seed Simple binary
+#   -h, --help                               Show this help
+#
+# Producers tracked:
+#   simple-c-rt, simple-selfhost-native, simple-seed-interp,
+#   c-gcc-o3, rust-o, go, java21-cold, java21-warm, python3, bun
+
+usage() {
+    sed -n '16,33p' "$0"
+}
+
+AXIS="all"
+SMOKE=0
+FORMAT="sdn"
+OUT_PATH=""
+RUNS=""
+WARMUPS=1
+SIMPLE_SELFHOST_BIN="${SIMPLE_SELFHOST_BIN:-}"
+SIMPLE_SEED_BIN="${SIMPLE_SEED_BIN:-}"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --axis)
+            [ "$#" -ge 2 ] || { echo "error=missing_axis" >&2; exit 2; }
+            AXIS=$2
+            shift 2
+            ;;
+        --smoke)
+            SMOKE=1
+            shift
+            ;;
+        --format)
+            [ "$#" -ge 2 ] || { echo "error=missing_format" >&2; exit 2; }
+            FORMAT=$2
+            shift 2
+            ;;
+        --out)
+            [ "$#" -ge 2 ] || { echo "error=missing_out" >&2; exit 2; }
+            OUT_PATH=$2
+            shift 2
+            ;;
+        --runs)
+            [ "$#" -ge 2 ] || { echo "error=missing_runs" >&2; exit 2; }
+            RUNS=$2
+            shift 2
+            ;;
+        --warmups)
+            [ "$#" -ge 2 ] || { echo "error=missing_warmups" >&2; exit 2; }
+            WARMUPS=$2
+            shift 2
+            ;;
+        --simple-selfhost)
+            [ "$#" -ge 2 ] || { echo "error=missing_simple_selfhost" >&2; exit 2; }
+            SIMPLE_SELFHOST_BIN=$2
+            shift 2
+            ;;
+        --simple-seed)
+            [ "$#" -ge 2 ] || { echo "error=missing_simple_seed" >&2; exit 2; }
+            SIMPLE_SEED_BIN=$2
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error=unknown_argument value=$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$AXIS" in
+    all|interp|compiler|loader|libs) ;;
+    *) echo "error=invalid_axis value=$AXIS expected=all|interp|compiler|loader|libs" >&2; exit 2 ;;
+esac
+
+case "$FORMAT" in
+    sdn|json) ;;
+    *) echo "error=invalid_format value=$FORMAT expected=sdn|json" >&2; exit 2 ;;
+esac
+
+if [ -z "$RUNS" ]; then
+    if [ "$SMOKE" -eq 1 ]; then
+        RUNS=3
+    else
+        RUNS=5
+    fi
+fi
+
+case "$RUNS:$WARMUPS" in
+    *[!0-9:]*|:*|*:) echo "error=invalid_count runs=$RUNS warmups=$WARMUPS" >&2; exit 2 ;;
+esac
+[ "$RUNS" -ge 1 ] || { echo "error=runs_must_be_positive" >&2; exit 2; }
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+cd "$ROOT"
+. "$ROOT/scripts/lib/host.shs"
+
+MODE_LABEL="full"
+[ "$SMOKE" -eq 1 ] && MODE_LABEL="smoke"
+
+ARTIFACT_DIR="${CARBON_96_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/carbon_96_matrix}"
+CACHE_DIR="$ARTIFACT_DIR/cache"
+SCRATCH="$ARTIFACT_DIR/scratch_$$"
+if [ -z "$OUT_PATH" ]; then
+    OUT_PATH="$ARTIFACT_DIR/receipt.$FORMAT"
+fi
+
+rm -rf "$SCRATCH"
+mkdir -p "$ARTIFACT_DIR" "$CACHE_DIR" "$SCRATCH/src" "$SCRATCH/work" "$SCRATCH/tmp"
+mkdir -p "$(dirname -- "$OUT_PATH")"
+
+cleanup() {
+    rm -rf "$SCRATCH" >/dev/null 2>&1 || :
+}
+trap cleanup EXIT HUP INT TERM
+
+# Include standard user toolchain locations without overriding explicit PATH
+for _extra_dir in "$HOME/.cargo/bin" "$HOME/.bun/bin" "/usr/local/go/bin"; do
+    if [ -d "$_extra_dir" ]; then
+        case ":$PATH:" in
+            *":$_extra_dir:"*) ;;
+            *) PATH="$PATH:$_extra_dir" ;;
+        esac
+    fi
+done
+export PATH
+
+HOST_OS=$(host_os 2>/dev/null) || HOST_OS=unknown
+HOST_ARCH=$(host_arch 2>/dev/null) || HOST_ARCH=unknown
+
+now_us() {
+    _ns=$(date +%s%N 2>/dev/null) || _ns=""
+    case "$_ns" in
+        ''|*[!0-9]*) echo $(( $(date +%s) * 1000000 )) ;;
+        *) echo $(( _ns / 1000 )) ;;
+    esac
+}
+
+HARNESS_T0_US=$(now_us)
+
+tool_path() {
+    command -v "$1" 2>/dev/null || :
+}
+
+sha256_of() {
+    if [ -f "$1" ]; then
+        host_sha256_file "$1" 2>/dev/null || echo "unavailable"
+    else
+        echo "unavailable"
+    fi
+}
+
+sha256_str() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256sum | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+    else
+        printf '%s' "$1" | cksum | awk '{print $1}'
+    fi
+}
+
+clean_line() {
+    "$@" 2>&1 | grep -vE '^WARNING: this Rust-built Simple|^Build and use the pure-Simple' | sed -n '1p' | tr '\t\r\n"' '    ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+realpath_of() {
+    _rp_d=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd -P)
+    printf '%s/%s\n' "$_rp_d" "$(basename -- "$1")"
+}
+
+# Locate parent repo root when running inside a git worktree (read-only lookup for built binaries)
+COMMON_REPO_ROOT=""
+if command -v git >/dev/null 2>&1; then
+    _git_common=$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || :)
+    if [ -n "$_git_common" ]; then
+        case "$_git_common" in
+            /*) _gc_abs="$_git_common" ;;
+            *) _gc_abs="$ROOT/$_git_common" ;;
+        esac
+        if [ -d "$_gc_abs" ]; then
+            COMMON_REPO_ROOT=$(CDPATH= cd -- "$_gc_abs/.." && pwd -P)
+        fi
+    fi
+fi
+
+# Resolve arch triple for pure-Simple release binaries
+case "$HOST_OS:$HOST_ARCH" in
+    linux:aarch64|linux:arm64) HOST_TRIPLE="aarch64-unknown-linux-gnu" ;;
+    linux:x86_64|linux:amd64)  HOST_TRIPLE="x86_64-unknown-linux-gnu" ;;
+    macos:arm64|macos:aarch64) HOST_TRIPLE="aarch64-apple-darwin" ;;
+    macos:x86_64)              HOST_TRIPLE="x86_64-apple-darwin" ;;
+    *)                         HOST_TRIPLE="${HOST_ARCH}-unknown-${HOST_OS}" ;;
+esac
+
+is_rust_seed_binary() {
+    "$1" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'
+}
+
+# Resolve pure-Simple self-hosted binary (NEVER accept a Rust seed here)
+if [ -z "$SIMPLE_SELFHOST_BIN" ]; then
+    for _cand in \
+        "$ROOT/bin/release/$HOST_TRIPLE/simple" \
+        "$ROOT/bin/simple" \
+        "${COMMON_REPO_ROOT:+$COMMON_REPO_ROOT/bin/release/$HOST_TRIPLE/simple}" \
+        "${COMMON_REPO_ROOT:+$COMMON_REPO_ROOT/bin/simple}"; do
+        [ -n "$_cand" ] || continue
+        if [ -x "$_cand" ] && "$_cand" --version >/dev/null 2>&1; then
+            if ! is_rust_seed_binary "$_cand"; then
+                SIMPLE_SELFHOST_BIN=$(realpath_of "$_cand")
+                break
+            fi
+        fi
+    done
+elif [ -x "$SIMPLE_SELFHOST_BIN" ]; then
+    SIMPLE_SELFHOST_BIN=$(realpath_of "$SIMPLE_SELFHOST_BIN")
+fi
+
+# Resolve Rust-seed interpreter binary (explicitly tagged as diagnostic seed)
+if [ -z "$SIMPLE_SEED_BIN" ]; then
+    for _cand in \
+        "$ROOT/bin/local/simple" \
+        "$ROOT/src/compiler_rust/target/bootstrap/simple" \
+        "${COMMON_REPO_ROOT:+$COMMON_REPO_ROOT/bin/local/simple}" \
+        "${COMMON_REPO_ROOT:+$COMMON_REPO_ROOT/src/compiler_rust/target/bootstrap/simple}"; do
+        [ -n "$_cand" ] || continue
+        if [ -x "$_cand" ] && "$_cand" --version >/dev/null 2>&1; then
+            SIMPLE_SEED_BIN=$(realpath_of "$_cand")
+            break
+        fi
+    done
+elif [ -x "$SIMPLE_SEED_BIN" ]; then
+    SIMPLE_SEED_BIN=$(realpath_of "$SIMPLE_SEED_BIN")
+fi
+
+GCC_BIN=$(tool_path gcc)
+RUSTC_BIN=$(tool_path rustc)
+GO_BIN=$(tool_path go)
+JAVA_BIN=$(tool_path java)
+JAVAC_BIN=$(tool_path javac)
+PYTHON_BIN=$(tool_path python3)
+BUN_BIN=$(tool_path bun)
+
+PRODUCERS_TSV="$SCRATCH/producers.tsv"
+METRICS_TSV="$SCRATCH/metrics.tsv"
+: >"$PRODUCERS_TSV"
+: >"$METRICS_TSV"
+
+# Track producer availability in flat POSIX variables (producer slug -> env-safe key)
+# Keys: simple_c_rt, simple_selfhost_native, simple_seed_interp, c_gcc_o3,
+#       rust_o, go, java21_cold, java21_warm, python3, bun
+slug_to_key() {
+    printf '%s' "$1" | tr '-' '_'
+}
+
+register_producer() {
+    _rp_slug=$1
+    _rp_status=$2
+    _rp_adm=$3
+    _rp_path=$4
+    _rp_sha=$5
+    _rp_ver=$6
+    _rp_reason=$7
+    _rp_key=$(slug_to_key "$_rp_slug")
+    if [ "$_rp_status" = "available" ]; then
+        eval "AVAIL_${_rp_key}=1"
+    else
+        eval "AVAIL_${_rp_key}=0"
+    fi
+    eval "REASON_${_rp_key}=\"\$_rp_reason\""
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$_rp_slug" "$_rp_status" "$_rp_adm" "$_rp_path" "$_rp_sha" "$_rp_ver" "$_rp_reason" >>"$PRODUCERS_TSV"
+}
+
+# 1. simple-c-rt (src/runtime/runtime_native.c + gcc -O3)
+RT_NATIVE_C="$ROOT/src/runtime/runtime_native.c"
+if [ -n "$GCC_BIN" ] && [ -x "$GCC_BIN" ] && [ -f "$RT_NATIVE_C" ]; then
+    _gcc_real=$(realpath_of "$GCC_BIN")
+    _gcc_ver=$(clean_line "$_gcc_real" --version)
+    _rt_sha=$(sha256_of "$RT_NATIVE_C")
+    register_producer "simple-c-rt" "available" "c-runtime-o3-native" "$RT_NATIVE_C" "$_rt_sha" "$_gcc_ver" "detected"
+else
+    register_producer "simple-c-rt" "unavailable" "c-runtime-o3-native" "unavailable" "unavailable" "unavailable" "gcc-or-runtime-native-missing"
+fi
+
+# 2. simple-selfhost-native
+if [ -n "$SIMPLE_SELFHOST_BIN" ] && [ -x "$SIMPLE_SELFHOST_BIN" ]; then
+    if is_rust_seed_binary "$SIMPLE_SELFHOST_BIN"; then
+        register_producer "simple-selfhost-native" "unavailable" "pure-simple-selfhost" "$SIMPLE_SELFHOST_BIN" "$(sha256_of "$SIMPLE_SELFHOST_BIN")" "$(clean_line "$SIMPLE_SELFHOST_BIN" --version)" "candidate-is-rust-seed"
+    else
+        register_producer "simple-selfhost-native" "available" "pure-simple-selfhost" "$SIMPLE_SELFHOST_BIN" "$(sha256_of "$SIMPLE_SELFHOST_BIN")" "$(clean_line "$SIMPLE_SELFHOST_BIN" --version)" "detected"
+    fi
+else
+    register_producer "simple-selfhost-native" "unavailable" "pure-simple-selfhost" "unavailable" "unavailable" "unavailable" "selfhost-binary-not-found"
+fi
+
+# 3. simple-seed-interp
+if [ -n "$SIMPLE_SEED_BIN" ] && [ -x "$SIMPLE_SEED_BIN" ]; then
+    register_producer "simple-seed-interp" "available" "diagnostic-seed-interp" "$SIMPLE_SEED_BIN" "$(sha256_of "$SIMPLE_SEED_BIN")" "$(clean_line "$SIMPLE_SEED_BIN" --version)" "detected"
+else
+    register_producer "simple-seed-interp" "unavailable" "diagnostic-seed-interp" "unavailable" "unavailable" "unavailable" "seed-binary-not-found"
+fi
+
+# 4. c-gcc-o3
+if [ -n "$GCC_BIN" ] && [ -x "$GCC_BIN" ]; then
+    _gcc_real=$(realpath_of "$GCC_BIN")
+    register_producer "c-gcc-o3" "available" "peer-native" "$_gcc_real" "$(sha256_of "$_gcc_real")" "$(clean_line "$_gcc_real" --version)" "detected"
+else
+    register_producer "c-gcc-o3" "unavailable" "peer-native" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# 5. rust-o
+if [ -n "$RUSTC_BIN" ] && [ -x "$RUSTC_BIN" ]; then
+    _rustc_real=$(realpath_of "$RUSTC_BIN")
+    register_producer "rust-o" "available" "peer-native" "$_rustc_real" "$(sha256_of "$_rustc_real")" "$(clean_line "$_rustc_real" --version)" "detected"
+else
+    register_producer "rust-o" "unavailable" "peer-native" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# 6. go
+if [ -n "$GO_BIN" ] && [ -x "$GO_BIN" ]; then
+    _go_real=$(realpath_of "$GO_BIN")
+    register_producer "go" "available" "peer-native" "$_go_real" "$(sha256_of "$_go_real")" "$(clean_line "$_go_real" version)" "detected"
+else
+    register_producer "go" "unavailable" "peer-native" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# 7 & 8. java21-cold & java21-warm
+if [ -n "$JAVA_BIN" ] && [ -x "$JAVA_BIN" ] && [ -n "$JAVAC_BIN" ] && [ -x "$JAVAC_BIN" ]; then
+    _java_real=$(realpath_of "$JAVA_BIN")
+    _java_ver=$(clean_line "$_java_real" -version)
+    _java_sha=$(sha256_of "$_java_real")
+    register_producer "java21-cold" "available" "peer-jvm-cold" "$_java_real" "$_java_sha" "$_java_ver" "detected"
+    register_producer "java21-warm" "available" "peer-jvm-warm" "$_java_real" "$_java_sha" "$_java_ver" "detected"
+else
+    register_producer "java21-cold" "unavailable" "peer-jvm-cold" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+    register_producer "java21-warm" "unavailable" "peer-jvm-warm" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# 9. python3
+if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
+    _py_real=$(realpath_of "$PYTHON_BIN")
+    register_producer "python3" "available" "peer-script" "$_py_real" "$(sha256_of "$_py_real")" "$(clean_line "$_py_real" --version)" "detected"
+else
+    register_producer "python3" "unavailable" "peer-script" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# 10. bun
+if [ -n "$BUN_BIN" ] && [ -x "$BUN_BIN" ]; then
+    _bun_real=$(realpath_of "$BUN_BIN")
+    register_producer "bun" "available" "peer-script" "$_bun_real" "$(sha256_of "$_bun_real")" "$(clean_line "$_bun_real" --version)" "detected"
+else
+    register_producer "bun" "unavailable" "peer-script" "unavailable" "unavailable" "unavailable" "toolchain-not-found"
+fi
+
+# ── Timing & Peak RSS Meter Setup ─────────────────────────────────────────────
+# Prefer exact wait4(RUSAGE) + CLOCK_MONOTONIC micro-helper when gcc is present
+# (zero sampling gap even on 1ms native binaries); fall back to /usr/bin/time -v
+# or /proc/<pid>/status VmHWM, or honest `unavailable`.
+RSS_METHOD="unavailable"
+METER_BIN=""
+
+if [ -n "$GCC_BIN" ] && [ -x "$GCC_BIN" ]; then
+    METER_SRC="$SCRATCH/src/c96_meter.c"
+    cat >"$METER_SRC" <<'CEOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: c96_meter <meta_file> <cmd> [args...]\n");
+        return 2;
+    }
+    const char *meta_path = argv[1];
+    uint64_t t0 = mono_ns();
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 126;
+    }
+    if (pid == 0) {
+        execvp(argv[2], &argv[2]);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    int status = 0;
+    struct rusage ru;
+    while (wait4(pid, &status, 0, &ru) < 0) {
+        if (errno != EINTR) {
+            perror("wait4");
+            return 126;
+        }
+    }
+    uint64_t t1 = mono_ns();
+    uint64_t wall_us = (t1 >= t0) ? ((t1 - t0) / 1000ULL) : 0ULL;
+    long rss_kib = ru.ru_maxrss;
+#ifdef __APPLE__
+    rss_kib = rss_kib / 1024L;
+#endif
+    int rc = 1;
+    if (WIFEXITED(status)) {
+        rc = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        rc = 128 + WTERMSIG(status);
+    }
+    FILE *f = fopen(meta_path, "w");
+    if (f) {
+        fprintf(f, "%d %llu %ld\n", rc, (unsigned long long)wall_us, rss_kib);
+        fclose(f);
+    }
+    return rc;
+}
+CEOF
+    _meter_hash=$(sha256_of "$METER_SRC")
+    METER_BIN="$CACHE_DIR/c96_meter_${_meter_hash}"
+    if [ ! -x "$METER_BIN" ]; then
+        if "$GCC_BIN" -O2 -std=gnu11 "$METER_SRC" -o "$METER_BIN.tmp.$$" >/dev/null 2>&1; then
+            mv -f "$METER_BIN.tmp.$$" "$METER_BIN"
+        else
+            rm -f "$METER_BIN.tmp.$$"
+            METER_BIN=""
+        fi
+    fi
+    [ -x "$METER_BIN" ] && RSS_METHOD="wait4-rusage"
+fi
+
+if [ "$RSS_METHOD" = "unavailable" ]; then
+    if [ -x /usr/bin/time ] && /usr/bin/time -v true >/dev/null 2>&1; then
+        RSS_METHOD="gnu-time"
+    elif [ -d /proc/self ]; then
+        RSS_METHOD="proc-vmhwm"
+    fi
+fi
+
+# Format microseconds as milliseconds with 3 decimals
+us_to_ms() {
+    awk -v us="$1" 'BEGIN { printf "%.3f", us / 1000.0 }'
+}
+
+# Run one measured process invocation.
+# Sets global: LAST_RC, LAST_WALL_US, LAST_RSS_KIB, LAST_STDOUT
+run_once_measured() {
+    _ro_out="$SCRATCH/tmp/run.out"
+    _ro_err="$SCRATCH/tmp/run.err"
+    _ro_meta="$SCRATCH/tmp/run.meta"
+    : >"$_ro_out"
+    : >"$_ro_err"
+    : >"$_ro_meta"
+    LAST_RC=0
+    LAST_WALL_US=0
+    LAST_RSS_KIB="unavailable"
+
+    case "$RSS_METHOD" in
+        wait4-rusage)
+            "$METER_BIN" "$_ro_meta" "$@" >"$_ro_out" 2>"$_ro_err" || LAST_RC=$?
+            if [ -s "$_ro_meta" ]; then
+                read -r _m_rc _m_us _m_kib <"$_ro_meta" || :
+                [ -n "${_m_us:-}" ] && LAST_WALL_US=$_m_us
+                if [ -n "${_m_kib:-}" ] && [ "$_m_kib" -gt 0 ] 2>/dev/null; then
+                    LAST_RSS_KIB=$_m_kib
+                fi
+            fi
+            ;;
+        gnu-time)
+            _t0=$(now_us)
+            /usr/bin/time -v -o "$_ro_meta" "$@" >"$_ro_out" 2>"$_ro_err" || LAST_RC=$?
+            _t1=$(now_us)
+            LAST_WALL_US=$((_t1 - _t0))
+            _kib=$(sed -n 's/.*Maximum resident set size (kbytes): *\([0-9][0-9]*\).*/\1/p' "$_ro_meta" | tail -n 1)
+            if [ -n "$_kib" ] && [ "$_kib" -gt 0 ] 2>/dev/null; then
+                LAST_RSS_KIB=$_kib
+            fi
+            ;;
+        proc-vmhwm)
+            _t0=$(now_us)
+            "$@" >"$_ro_out" 2>"$_ro_err" &
+            _pid=$!
+            _max_kib=0
+            while kill -0 "$_pid" 2>/dev/null; do
+                _v=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$_pid/status" 2>/dev/null || :)
+                if [ -n "$_v" ] && [ "$_v" -gt "$_max_kib" ] 2>/dev/null; then
+                    _max_kib=$_v
+                fi
+                sleep 0.01 2>/dev/null || :
+            done
+            wait "$_pid" || LAST_RC=$?
+            _t1=$(now_us)
+            LAST_WALL_US=$((_t1 - _t0))
+            [ "$_max_kib" -gt 0 ] && LAST_RSS_KIB=$_max_kib
+            ;;
+        *)
+            _t0=$(now_us)
+            "$@" >"$_ro_out" 2>"$_ro_err" || LAST_RC=$?
+            _t1=$(now_us)
+            LAST_WALL_US=$((_t1 - _t0))
+            ;;
+    esac
+    # Strip trailing CR/LF and filter seed banner lines if present on stdout
+    LAST_STDOUT=$(grep -vE '^WARNING: this Rust-built Simple|^Build and use the pure-Simple' "$_ro_out" | tr -d '\r' | awk 'NR==1 { s=$0 } NR>1 { s=s " " $0 } END { printf "%s", s }')
+}
+
+record_metric() {
+    # item_id workload axis producer boundary status samples p50_ms p95_ms peak_rss_kib chk_exp chk_act chk_ok reason
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}" "${12}" "${13}" "${14}" >>"$METRICS_TSV"
+}
+
+record_unavailable() {
+    # item_id workload axis producer boundary chk_exp reason
+    record_metric "$1" "$2" "$3" "$4" "$5" "unavailable" "0" "unavailable" "unavailable" "unavailable" "$6" "unavailable" "false" "$7"
+}
+
+# Measure a fresh-process command across WARMUPS + RUNS rounds and verify checksum.
+# Usage: measure_fresh item_id workload axis producer expected_chk chk_label -- cmd [args...]
+measure_fresh() {
+    _mf_id=$1; _mf_wk=$2; _mf_ax=$3; _mf_pr=$4; _mf_exp=$5; _mf_lbl=$6
+    shift 6
+    [ "${1:-}" = "--" ] && shift
+
+    _mf_key=$(slug_to_key "$_mf_pr")
+    eval "_mf_avail=\$AVAIL_${_mf_key}; _mf_rsn=\$REASON_${_mf_key}"
+    if [ "$_mf_avail" != "1" ]; then
+        record_unavailable "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "$_mf_lbl" "$_mf_rsn"
+        return 0
+    fi
+
+    _samples="$SCRATCH/tmp/samples_${_mf_id}_${_mf_key}.txt"
+    : >"$_samples"
+    _max_kib=0
+    _have_kib=0
+    _total=$((WARMUPS + RUNS))
+    _i=0
+    _actual=""
+
+    while [ "$_i" -lt "$_total" ]; do
+        run_once_measured "$@"
+        if [ "$LAST_RC" -ne 0 ]; then
+            record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "exit_$LAST_RC" "false" "exit_$LAST_RC"
+            return 0
+        fi
+        _actual=$LAST_STDOUT
+        case "$_mf_exp" in
+            __EMPTY__)
+                if [ -n "$_actual" ]; then
+                    record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "$_actual" "false" "expected_empty"
+                    return 0
+                fi
+                _actual="empty"
+                ;;
+            __NONEMPTY__)
+                if [ -z "$_actual" ]; then
+                    record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "empty" "false" "expected_nonempty"
+                    return 0
+                fi
+                _actual="nonempty-version"
+                ;;
+            *)
+                if [ "$_actual" != "$_mf_exp" ]; then
+                    record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "$_actual" "false" "checksum_mismatch"
+                    return 0
+                fi
+                ;;
+        esac
+        if [ "$LAST_RSS_KIB" != "unavailable" ]; then
+            _have_kib=1
+            [ "$LAST_RSS_KIB" -gt "$_max_kib" ] && _max_kib=$LAST_RSS_KIB
+        fi
+        if [ "$_i" -ge "$WARMUPS" ]; then
+            printf '%s\n' "$LAST_WALL_US" >>"$_samples"
+        fi
+        _i=$((_i + 1))
+    done
+
+    _p50_us=$(sort -n "$_samples" | sed -n "$(((RUNS + 1) / 2))p")
+    _p95_us=$(sort -n "$_samples" | sed -n "$(((RUNS * 95 + 99) / 100))p")
+    _p50_ms=$(us_to_ms "$_p50_us")
+    _p95_ms=$(us_to_ms "$_p95_us")
+    _rss_val="unavailable"
+    [ "$_have_kib" -eq 1 ] && _rss_val=$_max_kib
+
+    record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "complete" "$RUNS" "$_p50_ms" "$_p95_ms" "$_rss_val" "$_mf_lbl" "$_actual" "true" "measured"
+}
+
+# Measure an in-process warmed Java command that emits:
+#   CHK=<actual>
+#   WARM_US=<u1> <u2> ...
+measure_java_warm() {
+    _jw_id=$1; _jw_wk=$2; _jw_ax=$3; _jw_exp=$4; _jw_lbl=$5
+    shift 5
+    [ "${1:-}" = "--" ] && shift
+
+    if [ "$AVAIL_java21_warm" != "1" ]; then
+        record_unavailable "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "$_jw_lbl" "$REASON_java21_warm"
+        return 0
+    fi
+
+    run_once_measured "$@"
+    if [ "$LAST_RC" -ne 0 ]; then
+        record_metric "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "failed" "0" "unavailable" "unavailable" "unavailable" "$_jw_lbl" "exit_$LAST_RC" "false" "exit_$LAST_RC"
+        return 0
+    fi
+
+    _jw_chk=$(printf '%s\n' "$LAST_STDOUT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^CHK=/) {sub(/^CHK=/,"",$i); print $i; exit}}')
+    _jw_us_list=$(printf '%s\n' "$LAST_STDOUT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^WARM_US=/) {sub(/^WARM_US=/,"",$i); print $i}}')
+
+    if [ "$_jw_chk" != "$_jw_exp" ]; then
+        record_metric "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "failed" "0" "unavailable" "unavailable" "unavailable" "$_jw_lbl" "${_jw_chk:-empty}" "false" "checksum_mismatch"
+        return 0
+    fi
+    if [ -z "$_jw_us_list" ]; then
+        record_metric "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "failed" "0" "unavailable" "unavailable" "unavailable" "$_jw_lbl" "$_jw_chk" "false" "missing_warm_samples"
+        return 0
+    fi
+
+    _samples="$SCRATCH/tmp/samples_${_jw_id}_jwarm.txt"
+    printf '%s\n' "$_jw_us_list" | tr ',' '\n' | grep -E '^[0-9]+$' >"$_samples"
+    _n=$(wc -l <"$_samples" | tr -d ' ')
+    if [ "$_n" -lt 1 ]; then
+        record_metric "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "failed" "0" "unavailable" "unavailable" "unavailable" "$_jw_lbl" "$_jw_chk" "false" "empty_warm_samples"
+        return 0
+    fi
+    _p50_us=$(sort -n "$_samples" | sed -n "$(((_n + 1) / 2))p")
+    _p95_us=$(sort -n "$_samples" | sed -n "$(((_n * 95 + 99) / 100))p")
+    _p50_ms=$(us_to_ms "$_p50_us")
+    _p95_ms=$(us_to_ms "$_p95_us")
+    record_metric "$_jw_id" "$_jw_wk" "$_jw_ax" "java21-warm" "in-process-warm" "complete" "$_n" "$_p50_ms" "$_p95_ms" "$LAST_RSS_KIB" "$_jw_lbl" "$_jw_chk" "true" "measured"
+}
+
+# ── Cached Compilation Helpers ────────────────────────────────────────────────
+RT_NATIVE_OBJ=""
+ensure_rt_native_obj() {
+    [ -n "$RT_NATIVE_OBJ" ] && [ -f "$RT_NATIVE_OBJ" ] && return 0
+    [ "$AVAIL_simple_c_rt" = "1" ] || return 1
+    _rt_key=$(sha256_str "$(sha256_of "$RT_NATIVE_C")|$(clean_line "$GCC_BIN" --version)")
+    RT_NATIVE_OBJ="$CACHE_DIR/runtime_native_${_rt_key}.o"
+    if [ ! -f "$RT_NATIVE_OBJ" ]; then
+        if "$GCC_BIN" -O3 -std=gnu11 -ffunction-sections -fdata-sections \
+            -I"$ROOT/src/runtime" -I"$ROOT/src/runtime/platform" \
+            -c "$RT_NATIVE_C" -o "$RT_NATIVE_OBJ.tmp.$$" >/dev/null 2>&1; then
+            mv -f "$RT_NATIVE_OBJ.tmp.$$" "$RT_NATIVE_OBJ"
+        else
+            rm -f "$RT_NATIVE_OBJ.tmp.$$"
+            RT_NATIVE_OBJ=""
+            return 1
+        fi
+    fi
+    return 0
+}
+
+compile_c_cached() {
+    # compile_c_cached <name> <src_file> <link_rt:0|1> -> prints bin path
+    _cc_name=$1; _cc_src=$2; _cc_rt=$3
+    _cc_extra=""
+    if [ "$_cc_rt" = "1" ]; then
+        ensure_rt_native_obj || return 1
+        _cc_extra="$RT_NATIVE_OBJ"
+    fi
+    _cc_key=$(sha256_str "$(sha256_of "$_cc_src")|$_cc_extra|$(clean_line "$GCC_BIN" --version)")
+    _cc_bin="$CACHE_DIR/${_cc_name}_${_cc_key}.bin"
+    if [ ! -x "$_cc_bin" ]; then
+        if [ "$_cc_rt" = "1" ]; then
+            "$GCC_BIN" -O3 -std=gnu11 -ffunction-sections -fdata-sections \
+                "$_cc_src" "$RT_NATIVE_OBJ" -Wl,--gc-sections -lm -pthread -ldl \
+                -o "$_cc_bin.tmp.$$" >/dev/null 2>&1 || { rm -f "$_cc_bin.tmp.$$"; return 1; }
+        else
+            "$GCC_BIN" -O3 -std=gnu11 "$_cc_src" -lm -o "$_cc_bin.tmp.$$" >/dev/null 2>&1 || { rm -f "$_cc_bin.tmp.$$"; return 1; }
+        fi
+        mv -f "$_cc_bin.tmp.$$" "$_cc_bin"
+    fi
+    printf '%s\n' "$_cc_bin"
+}
+
+compile_rust_cached() {
+    _rc_name=$1; _rc_src=$2
+    _rc_key=$(sha256_str "$(sha256_of "$_rc_src")|$(clean_line "$RUSTC_BIN" --version)")
+    _rc_bin="$CACHE_DIR/${_rc_name}_${_rc_key}.bin"
+    if [ ! -x "$_rc_bin" ]; then
+        "$RUSTC_BIN" -O "$_rc_src" -o "$_rc_bin.tmp.$$" >/dev/null 2>&1 || { rm -f "$_rc_bin.tmp.$$"; return 1; }
+        mv -f "$_rc_bin.tmp.$$" "$_rc_bin"
+    fi
+    printf '%s\n' "$_rc_bin"
+}
+
+compile_go_cached() {
+    _gc_name=$1; _gc_src=$2
+    _gc_key=$(sha256_str "$(sha256_of "$_gc_src")|$(clean_line "$GO_BIN" version)")
+    _gc_bin="$CACHE_DIR/${_gc_name}_${_gc_key}.bin"
+    if [ ! -x "$_gc_bin" ]; then
+        GOCACHE="$CACHE_DIR/go-build-cache" "$GO_BIN" build -o "$_gc_bin.tmp.$$" "$_gc_src" >/dev/null 2>&1 || { rm -f "$_gc_bin.tmp.$$"; return 1; }
+        mv -f "$_gc_bin.tmp.$$" "$_gc_bin"
+    fi
+    printf '%s\n' "$_gc_bin"
+}
+
+compile_java_cached() {
+    _jc_cls=$1; _jc_src=$2
+    _jc_key=$(sha256_str "$(sha256_of "$_jc_src")|$(clean_line "$JAVAC_BIN" -version)")
+    _jc_dir="$CACHE_DIR/java_${_jc_cls}_${_jc_key}"
+    if [ ! -f "$_jc_dir/${_jc_cls}.class" ]; then
+        mkdir -p "$_jc_dir.tmp.$$"
+        cp "$_jc_src" "$_jc_dir.tmp.$$/${_jc_cls}.java"
+        if "$JAVAC_BIN" -d "$_jc_dir.tmp.$$" "$_jc_dir.tmp.$$/${_jc_cls}.java" >/dev/null 2>&1; then
+            rm -rf "$_jc_dir"
+            mv "$_jc_dir.tmp.$$" "$_jc_dir"
+        else
+            rm -rf "$_jc_dir.tmp.$$"
+            return 1
+        fi
+    fi
+    printf '%s\n' "$_jc_dir"
+}
+
+# ── Axis 1: Interpreter & ExecIR (CMP-INT-01..24) ─────────────────────────────
+run_axis_interp() {
+    # CMP-INT-01: Empty script startup (noop)
+    _noop_spl="$SCRATCH/src/noop.spl"
+    _noop_py="$SCRATCH/src/noop.py"
+    _noop_js="$SCRATCH/src/noop.js"
+    printf 'fn main():\n    pass\n' >"$_noop_spl"
+    printf 'pass\n' >"$_noop_py"
+    printf 'export {};\n' >"$_noop_js"
+
+    measure_fresh "CMP-INT-01" "interp_noop" "interp" "simple-seed-interp" "__EMPTY__" "empty" -- \
+        env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_noop_spl"
+    measure_fresh "CMP-INT-01" "interp_noop" "interp" "python3" "__EMPTY__" "empty" -- \
+        "$PYTHON_BIN" "$_noop_py"
+    measure_fresh "CMP-INT-01" "interp_noop" "interp" "bun" "__EMPTY__" "empty" -- \
+        "$BUN_BIN" run "$_noop_js"
+
+    # CMP-INT-03: Integer loop (Park-Miller LCG)
+    if [ "$SMOKE" -eq 1 ]; then
+        _lcg_n=100000
+        _lcg_chk="lcg=1140844615"
+    else
+        _lcg_n=1000000
+        _lcg_chk="lcg=2043884049"
+    fi
+
+    _lcg_spl="$SCRATCH/src/int_loop.spl"
+    _lcg_py="$SCRATCH/src/int_loop.py"
+    _lcg_js="$SCRATCH/src/int_loop.js"
+    _lcg_java="$SCRATCH/src/IntLoopBench.java"
+
+    cat >"$_lcg_spl" <<EOF
+fn main():
+    var s: i64 = 1234567
+    var i: i64 = 0
+    while i < $_lcg_n:
+        s = (s * 48271) % 2147483647
+        i = i + 1
+    print "lcg={s}"
+EOF
+    cat >"$_lcg_py" <<EOF
+s = 1234567
+for _ in range($_lcg_n):
+    s = (s * 48271) % 2147483647
+print(f"lcg={s}")
+EOF
+    cat >"$_lcg_js" <<EOF
+let s = 1234567;
+for (let i = 0; i < $_lcg_n; i++) s = (s * 48271) % 2147483647;
+console.log(\`lcg=\${s}\`);
+EOF
+    cat >"$_lcg_java" <<EOF
+public class IntLoopBench {
+    static long runKernel() {
+        long s = 1234567L;
+        for (int i = 0; i < $_lcg_n; i++) {
+            s = (s * 48271L) % 2147483647L;
+        }
+        return s;
+    }
+    public static void main(String[] args) {
+        if (args.length > 0 && args[0].equals("warm")) {
+            long chk = 0;
+            for (int w = 0; w < 12; w++) chk = runKernel();
+            StringBuilder sb = new StringBuilder();
+            for (int r = 0; r < $RUNS; r++) {
+                long t0 = System.nanoTime();
+                chk = runKernel();
+                long us = (System.nanoTime() - t0) / 1000L;
+                if (r > 0) sb.append(',');
+                sb.append(us);
+            }
+            System.out.println("CHK=lcg=" + chk + " WARM_US=" + sb.toString());
+        } else {
+            System.out.println("lcg=" + runKernel());
+        }
+    }
+}
+EOF
+    # Derive exact oracle from python3 if available, otherwise use pinned value
+    if [ "$AVAIL_python3" = "1" ]; then
+        _lcg_chk=$("$PYTHON_BIN" "$_lcg_py" | tr -d '\r\n')
+    fi
+
+    measure_fresh "CMP-INT-03" "interp_int_loop" "interp" "simple-seed-interp" "$_lcg_chk" "$_lcg_chk" -- \
+        env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_lcg_spl"
+    measure_fresh "CMP-INT-03" "interp_int_loop" "interp" "python3" "$_lcg_chk" "$_lcg_chk" -- \
+        "$PYTHON_BIN" "$_lcg_py"
+    measure_fresh "CMP-INT-03" "interp_int_loop" "interp" "bun" "$_lcg_chk" "$_lcg_chk" -- \
+        "$BUN_BIN" run "$_lcg_js"
+    if [ "$AVAIL_java21_cold" = "1" ]; then
+        _jdir=$(compile_java_cached "IntLoopBench" "$_lcg_java")
+        measure_fresh "CMP-INT-03" "interp_int_loop" "interp" "java21-cold" "$_lcg_chk" "$_lcg_chk" -- \
+            "$JAVA_BIN" -cp "$_jdir" IntLoopBench
+        measure_java_warm "CMP-INT-03" "interp_int_loop" "interp" "$_lcg_chk" "$_lcg_chk" -- \
+            "$JAVA_BIN" -cp "$_jdir" IntLoopBench warm
+    else
+        record_unavailable "CMP-INT-03" "interp_int_loop" "interp" "java21-cold" "fresh-process" "$_lcg_chk" "$REASON_java21_cold"
+        record_unavailable "CMP-INT-03" "interp_int_loop" "interp" "java21-warm" "in-process-warm" "$_lcg_chk" "$REASON_java21_warm"
+    fi
+
+    # Full-mode extra: CMP-INT-04 recursive fib(24)
+    if [ "$SMOKE" -eq 0 ]; then
+        _fib_spl="$SCRATCH/src/fib24.spl"
+        _fib_py="$SCRATCH/src/fib24.py"
+        _fib_js="$SCRATCH/src/fib24.js"
+        cat >"$_fib_spl" <<'EOF'
+fn fib(n: i64) -> i64:
+    if n <= 1:
+        return n
+    fib(n - 1) + fib(n - 2)
+fn main():
+    print "fib24={fib(24)}"
+EOF
+        cat >"$_fib_py" <<'EOF'
+def fib(n):
+    return n if n <= 1 else fib(n - 1) + fib(n - 2)
+print(f"fib24={fib(24)}")
+EOF
+        cat >"$_fib_js" <<'EOF'
+function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+console.log(`fib24=${fib(24)}`);
+EOF
+        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "simple-seed-interp" "fib24=46368" "fib24=46368" -- \
+            env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_fib_spl"
+        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "python3" "fib24=46368" "fib24=46368" -- \
+            "$PYTHON_BIN" "$_fib_py"
+        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "bun" "fib24=46368" "fib24=46368" -- \
+            "$BUN_BIN" run "$_fib_js"
+    fi
+}
+
+# ── Axis 2: Compiler, Native & C Runtime (CMP-CMP-01..24) ─────────────────────
+run_axis_compiler() {
+    if [ "$SMOKE" -eq 1 ]; then
+        _sort_n=20000
+        _push_n=100000
+    else
+        _sort_n=100000
+        _push_n=1000000
+    fi
+
+    # CMP-CMP-05: Native reversed i64 sort (common checksum: a[0] + a[N/2]*3 + a[N-1]*7)
+    _sort_mid=$((_sort_n / 2))
+    _sort_last=$((_sort_n - 1))
+    _sort_chk_num=$((0 + _sort_mid * 3 + _sort_last * 7))
+    _sort_chk="sort_i64=${_sort_chk_num}"
+
+    _sort_rt_c="$SCRATCH/src/sort_rt.c"
+    _sort_c="$SCRATCH/src/sort_c.c"
+    _sort_rs="$SCRATCH/src/sort_rs.rs"
+    _sort_go="$SCRATCH/src/sort_go.go"
+    _sort_java="$SCRATCH/src/SortI64Bench.java"
+    _sort_py="$SCRATCH/src/sort_py.py"
+    _sort_js="$SCRATCH/src/sort_js.js"
+
+    cat >"$_sort_rt_c" <<EOF
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef struct SplArray SplArray;
+extern SplArray* rt_array_new(int64_t cap);
+extern int8_t rt_array_push(SplArray* a, int64_t val);
+extern int64_t rt_array_get(SplArray* a, int64_t idx);
+extern void rt_array_free(SplArray* a);
+extern bool rt_array_sort(int64_t receiver);
+int main(void) {
+    const int64_t N = $_sort_n;
+    SplArray* a = rt_array_new(N);
+    for (int64_t i = 0; i < N; i++) {
+        rt_array_push(a, (N - 1 - i) << 3);
+    }
+    rt_array_sort((int64_t)(uintptr_t)a);
+    int64_t chk = (rt_array_get(a, 0) >> 3)
+        + (rt_array_get(a, N / 2) >> 3) * 3
+        + (rt_array_get(a, N - 1) >> 3) * 7;
+    printf("sort_i64=%lld\n", (long long)chk);
+    rt_array_free(a);
+    return 0;
+}
+EOF
+    cat >"$_sort_c" <<EOF
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+int main(void) {
+    const int64_t N = $_sort_n;
+    int64_t *a = (int64_t *)malloc((size_t)N * sizeof(int64_t));
+    for (int64_t i = 0; i < N; i++) a[i] = N - 1 - i;
+    qsort(a, (size_t)N, sizeof(int64_t), cmp_i64);
+    int64_t chk = a[0] + a[N / 2] * 3 + a[N - 1] * 7;
+    printf("sort_i64=%lld\n", (long long)chk);
+    free(a);
+    return 0;
+}
+EOF
+    cat >"$_sort_rs" <<EOF
+fn main() {
+    let n: i64 = $_sort_n;
+    let mut a: Vec<i64> = Vec::with_capacity(n as usize);
+    for i in 0..n { a.push(n - 1 - i); }
+    a.sort();
+    let chk = a[0] + a[(n / 2) as usize] * 3 + a[(n - 1) as usize] * 7;
+    println!("sort_i64={}", chk);
+}
+EOF
+    cat >"$_sort_go" <<EOF
+package main
+import (
+    "fmt"
+    "sort"
+)
+func main() {
+    const n = $_sort_n
+    a := make([]int64, n)
+    for i := 0; i < n; i++ { a[i] = int64(n - 1 - i) }
+    sort.Slice(a, func(i, j int) bool { return a[i] < a[j] })
+    chk := a[0] + a[n/2]*3 + a[n-1]*7
+    fmt.Printf("sort_i64=%d\n", chk)
+}
+EOF
+    cat >"$_sort_java" <<EOF
+import java.util.Arrays;
+public class SortI64Bench {
+    static long runKernel() {
+        final int n = $_sort_n;
+        long[] a = new long[n];
+        for (int i = 0; i < n; i++) a[i] = n - 1 - i;
+        Arrays.sort(a);
+        return a[0] + a[n / 2] * 3L + a[n - 1] * 7L;
+    }
+    public static void main(String[] args) {
+        if (args.length > 0 && args[0].equals("warm")) {
+            long chk = 0;
+            for (int w = 0; w < 10; w++) chk = runKernel();
+            StringBuilder sb = new StringBuilder();
+            for (int r = 0; r < $RUNS; r++) {
+                long t0 = System.nanoTime();
+                chk = runKernel();
+                long us = (System.nanoTime() - t0) / 1000L;
+                if (r > 0) sb.append(',');
+                sb.append(us);
+            }
+            System.out.println("CHK=sort_i64=" + chk + " WARM_US=" + sb.toString());
+        } else {
+            System.out.println("sort_i64=" + runKernel());
+        }
+    }
+}
+EOF
+    cat >"$_sort_py" <<EOF
+n = $_sort_n
+a = [n - 1 - i for i in range(n)]
+a.sort()
+print(f"sort_i64={a[0] + a[n // 2] * 3 + a[n - 1] * 7}")
+EOF
+    cat >"$_sort_js" <<EOF
+const n = $_sort_n;
+const a = new Array(n);
+for (let i = 0; i < n; i++) a[i] = n - 1 - i;
+a.sort((x, y) => x - y);
+console.log(\`sort_i64=\${a[0] + a[Math.floor(n / 2)] * 3 + a[n - 1] * 7}\`);
+EOF
+
+    if [ "$AVAIL_simple_c_rt" = "1" ]; then
+        _bin=$(compile_c_cached "sort_rt" "$_sort_rt_c" 1)
+        measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "simple-c-rt" "$_sort_chk" "$_sort_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "simple-c-rt" "fresh-process" "$_sort_chk" "$REASON_simple_c_rt"
+    fi
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        _bin=$(compile_c_cached "sort_c" "$_sort_c" 0)
+        measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "c-gcc-o3" "$_sort_chk" "$_sort_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "c-gcc-o3" "fresh-process" "$_sort_chk" "$REASON_c_gcc_o3"
+    fi
+    if [ "$AVAIL_rust_o" = "1" ]; then
+        _bin=$(compile_rust_cached "sort_rs" "$_sort_rs")
+        measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "rust-o" "$_sort_chk" "$_sort_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "rust-o" "fresh-process" "$_sort_chk" "$REASON_rust_o"
+    fi
+    if [ "$AVAIL_go" = "1" ]; then
+        _bin=$(compile_go_cached "sort_go" "$_sort_go")
+        measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "go" "$_sort_chk" "$_sort_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "go" "fresh-process" "$_sort_chk" "$REASON_go"
+    fi
+    if [ "$AVAIL_java21_cold" = "1" ]; then
+        _jdir=$(compile_java_cached "SortI64Bench" "$_sort_java")
+        measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "java21-cold" "$_sort_chk" "$_sort_chk" -- "$JAVA_BIN" -cp "$_jdir" SortI64Bench
+        measure_java_warm "CMP-CMP-05" "native_sort_i64_rev" "compiler" "$_sort_chk" "$_sort_chk" -- "$JAVA_BIN" -cp "$_jdir" SortI64Bench warm
+    else
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "java21-cold" "fresh-process" "$_sort_chk" "$REASON_java21_cold"
+        record_unavailable "CMP-CMP-05" "native_sort_i64_rev" "compiler" "java21-warm" "in-process-warm" "$_sort_chk" "$REASON_java21_warm"
+    fi
+    measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "python3" "$_sort_chk" "$_sort_chk" -- "$PYTHON_BIN" "$_sort_py"
+    measure_fresh "CMP-CMP-05" "native_sort_i64_rev" "compiler" "bun" "$_sort_chk" "$_sort_chk" -- "$BUN_BIN" run "$_sort_js"
+
+    # CMP-CMP-07: Native array push + reduction (common LCG checksum)
+    _push_rt_c="$SCRATCH/src/push_rt.c"
+    _push_c="$SCRATCH/src/push_c.c"
+    _push_rs="$SCRATCH/src/push_rs.rs"
+    _push_go="$SCRATCH/src/push_go.go"
+    _push_java="$SCRATCH/src/PushSumBench.java"
+    _push_py="$SCRATCH/src/push_py.py"
+    _push_js="$SCRATCH/src/push_js.js"
+
+    cat >"$_push_rt_c" <<EOF
+#include <stdint.h>
+#include <stdio.h>
+typedef struct SplArray SplArray;
+extern SplArray* rt_array_new(int64_t cap);
+extern int8_t rt_array_push(SplArray* a, int64_t val);
+extern int64_t rt_array_get(SplArray* a, int64_t idx);
+extern int64_t rt_array_len(SplArray* a);
+extern void rt_array_free(SplArray* a);
+int main(void) {
+    const int64_t N = $_push_n;
+    SplArray* a = rt_array_new(0);
+    int64_t s = 1234567;
+    for (int64_t i = 0; i < N; i++) {
+        s = (s * 48271) % 2147483647;
+        rt_array_push(a, (s % 997) << 3);
+    }
+    int64_t sum = 0;
+    int64_t len = rt_array_len(a);
+    for (int64_t i = 0; i < len; i++) {
+        sum += (rt_array_get(a, i) >> 3);
+    }
+    printf("push_sum=%lld\n", (long long)sum);
+    rt_array_free(a);
+    return 0;
+}
+EOF
+    cat >"$_push_c" <<EOF
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    const int64_t N = $_push_n;
+    int64_t cap = 16, len = 0;
+    int64_t *a = (int64_t *)malloc((size_t)cap * sizeof(int64_t));
+    int64_t s = 1234567;
+    for (int64_t i = 0; i < N; i++) {
+        s = (s * 48271) % 2147483647;
+        if (len >= cap) {
+            cap *= 2;
+            a = (int64_t *)realloc(a, (size_t)cap * sizeof(int64_t));
+        }
+        a[len++] = s % 997;
+    }
+    int64_t sum = 0;
+    for (int64_t i = 0; i < len; i++) sum += a[i];
+    printf("push_sum=%lld\n", (long long)sum);
+    free(a);
+    return 0;
+}
+EOF
+    cat >"$_push_rs" <<EOF
+fn main() {
+    let n: i64 = $_push_n;
+    let mut a: Vec<i64> = Vec::new();
+    let mut s: i64 = 1234567;
+    for _ in 0..n {
+        s = (s * 48271) % 2147483647;
+        a.push(s % 997);
+    }
+    let mut sum: i64 = 0;
+    for v in &a { sum += *v; }
+    println!("push_sum={}", sum);
+}
+EOF
+    cat >"$_push_go" <<EOF
+package main
+import "fmt"
+func main() {
+    const n = $_push_n
+    var a []int64
+    var s int64 = 1234567
+    for i := 0; i < n; i++ {
+        s = (s * 48271) % 2147483647
+        a = append(a, s%997)
+    }
+    var sum int64 = 0
+    for _, v := range a { sum += v }
+    fmt.Printf("push_sum=%d\n", sum)
+}
+EOF
+    cat >"$_push_java" <<EOF
+import java.util.Arrays;
+public class PushSumBench {
+    static long runKernel() {
+        final int n = $_push_n;
+        long[] a = new long[16];
+        int len = 0;
+        long s = 1234567L;
+        for (int i = 0; i < n; i++) {
+            s = (s * 48271L) % 2147483647L;
+            if (len >= a.length) a = Arrays.copyOf(a, a.length * 2);
+            a[len++] = s % 997L;
+        }
+        long sum = 0;
+        for (int i = 0; i < len; i++) sum += a[i];
+        return sum;
+    }
+    public static void main(String[] args) {
+        if (args.length > 0 && args[0].equals("warm")) {
+            long chk = 0;
+            for (int w = 0; w < 10; w++) chk = runKernel();
+            StringBuilder sb = new StringBuilder();
+            for (int r = 0; r < $RUNS; r++) {
+                long t0 = System.nanoTime();
+                chk = runKernel();
+                long us = (System.nanoTime() - t0) / 1000L;
+                if (r > 0) sb.append(',');
+                sb.append(us);
+            }
+            System.out.println("CHK=push_sum=" + chk + " WARM_US=" + sb.toString());
+        } else {
+            System.out.println("push_sum=" + runKernel());
+        }
+    }
+}
+EOF
+    cat >"$_push_py" <<EOF
+s = 1234567
+a = []
+for _ in range($_push_n):
+    s = (s * 48271) % 2147483647
+    a.append(s % 997)
+print(f"push_sum={sum(a)}")
+EOF
+    cat >"$_push_js" <<EOF
+let s = 1234567;
+const a = [];
+for (let i = 0; i < $_push_n; i++) {
+  s = (s * 48271) % 2147483647;
+  a.push(s % 997);
+}
+let sum = 0;
+for (let i = 0; i < a.length; i++) sum += a[i];
+console.log(\`push_sum=\${sum}\`);
+EOF
+
+    _push_chk=""
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        _push_c_bin=$(compile_c_cached "push_c" "$_push_c" 0)
+        _push_chk=$("$_push_c_bin" | tr -d '\r\n')
+    elif [ "$AVAIL_python3" = "1" ]; then
+        _push_chk=$("$PYTHON_BIN" "$_push_py" | tr -d '\r\n')
+    else
+        _push_chk="push_sum=49925739"
+    fi
+
+    if [ "$AVAIL_simple_c_rt" = "1" ]; then
+        _bin=$(compile_c_cached "push_rt" "$_push_rt_c" 1)
+        measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "simple-c-rt" "$_push_chk" "$_push_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "simple-c-rt" "fresh-process" "$_push_chk" "$REASON_simple_c_rt"
+    fi
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "c-gcc-o3" "$_push_chk" "$_push_chk" -- "$_push_c_bin"
+    else
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "c-gcc-o3" "fresh-process" "$_push_chk" "$REASON_c_gcc_o3"
+    fi
+    if [ "$AVAIL_rust_o" = "1" ]; then
+        _bin=$(compile_rust_cached "push_rs" "$_push_rs")
+        measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "rust-o" "$_push_chk" "$_push_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "rust-o" "fresh-process" "$_push_chk" "$REASON_rust_o"
+    fi
+    if [ "$AVAIL_go" = "1" ]; then
+        _bin=$(compile_go_cached "push_go" "$_push_go")
+        measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "go" "$_push_chk" "$_push_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "go" "fresh-process" "$_push_chk" "$REASON_go"
+    fi
+    if [ "$AVAIL_java21_cold" = "1" ]; then
+        _jdir=$(compile_java_cached "PushSumBench" "$_push_java")
+        measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "java21-cold" "$_push_chk" "$_push_chk" -- "$JAVA_BIN" -cp "$_jdir" PushSumBench
+        measure_java_warm "CMP-CMP-07" "native_array_push_sum" "compiler" "$_push_chk" "$_push_chk" -- "$JAVA_BIN" -cp "$_jdir" PushSumBench warm
+    else
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "java21-cold" "fresh-process" "$_push_chk" "$REASON_java21_cold"
+        record_unavailable "CMP-CMP-07" "native_array_push_sum" "compiler" "java21-warm" "in-process-warm" "$_push_chk" "$REASON_java21_warm"
+    fi
+    measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "python3" "$_push_chk" "$_push_chk" -- "$PYTHON_BIN" "$_push_py"
+    measure_fresh "CMP-CMP-07" "native_array_push_sum" "compiler" "bun" "$_push_chk" "$_push_chk" -- "$BUN_BIN" run "$_push_js"
+}
+
+# ── Axis 3: Loader, SMF & Startup (CMP-LDR-01..24) ────────────────────────────
+run_axis_loader() {
+    # CMP-LDR-19: CLI --version startup latency & peak RSS across producers
+    _ver_c="$SCRATCH/src/ver_c.c"
+    printf '#include <stdio.h>\nint main(void){puts("c-peer 1.0");return 0;}\n' >"$_ver_c"
+
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-selfhost-native" "__NONEMPTY__" "nonempty-version" -- \
+        "$SIMPLE_SELFHOST_BIN" --version
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-seed-interp" "__NONEMPTY__" "nonempty-version" -- \
+        "$SIMPLE_SEED_BIN" --version
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        _vbin=$(compile_c_cached "ver_c" "$_ver_c" 0)
+        measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "c-gcc-o3" "__NONEMPTY__" "nonempty-version" -- "$_vbin"
+    else
+        record_unavailable "CMP-LDR-19" "loader_cli_version" "loader" "c-gcc-o3" "fresh-process" "nonempty-version" "$REASON_c_gcc_o3"
+    fi
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "rust-o" "__NONEMPTY__" "nonempty-version" -- "$RUSTC_BIN" --version
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "go" "__NONEMPTY__" "nonempty-version" -- "$GO_BIN" version
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "java21-cold" "__NONEMPTY__" "nonempty-version" -- "$JAVA_BIN" --version
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "python3" "__NONEMPTY__" "nonempty-version" -- "$PYTHON_BIN" --version
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "bun" "__NONEMPTY__" "nonempty-version" -- "$BUN_BIN" --version
+
+    # CMP-LDR-02: SMF semantic text hash (LDR-01 O(N) byte_at hash from smf_cache.spl, matched across peers)
+    if [ "$SMOKE" -eq 1 ]; then
+        _smf_rep=256
+    else
+        _smf_rep=1024
+    fi
+    _smf_spl="$SCRATCH/src/smf_hash.spl"
+    _smf_c="$SCRATCH/src/smf_hash.c"
+    _smf_py="$SCRATCH/src/smf_hash.py"
+    _smf_js="$SCRATCH/src/smf_hash.js"
+    cat >"$_smf_spl" <<EOF
+fn smf_semantic_text_hash(input: text) -> text:
+    var h1: i64 = 5381
+    var h2: i64 = 52711
+    val n = input.byte_len()
+    var len = 0
+    while len < n:
+        val code = input.byte_at(len)
+        h1 = ((h1 * 33) + code) % 2147483647
+        h2 = ((h2 * 131) + code + len) % 2147483629
+        len = len + 1
+    "{len}:{h1}:{h2}"
+
+fn main():
+    val payload = "module::symbol::v1|".repeat($_smf_rep)
+    val h = smf_semantic_text_hash(payload)
+    print "smf_hash={h}"
+EOF
+    cat >"$_smf_c" <<EOF
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+    const char *unit = "module::symbol::v1|";
+    const size_t ulen = strlen(unit);
+    const size_t total = ulen * $_smf_rep;
+    int64_t h1 = 5381;
+    int64_t h2 = 52711;
+    for (size_t i = 0; i < total; i++) {
+        int64_t code = (unsigned char)unit[i % ulen];
+        h1 = ((h1 * 33) + code) % 2147483647;
+        h2 = ((h2 * 131) + code + (int64_t)i) % 2147483629;
+    }
+    printf("smf_hash=%zu:%lld:%lld\n", total, (long long)h1, (long long)h2);
+    return 0;
+}
+EOF
+    cat >"$_smf_py" <<EOF
+payload = ("module::symbol::v1|" * $_smf_rep).encode("utf-8")
+h1 = 5381
+h2 = 52711
+for idx, code in enumerate(payload):
+    h1 = ((h1 * 33) + code) % 2147483647
+    h2 = ((h2 * 131) + code + idx) % 2147483629
+print(f"smf_hash={len(payload)}:{h1}:{h2}")
+EOF
+    cat >"$_smf_js" <<EOF
+const payload = "module::symbol::v1|".repeat($_smf_rep);
+let h1 = 5381;
+let h2 = 52711;
+for (let idx = 0; idx < payload.length; idx++) {
+  const code = payload.charCodeAt(idx);
+  h1 = ((h1 * 33) + code) % 2147483647;
+  h2 = ((h2 * 131) + code + idx) % 2147483629;
+}
+console.log(\`smf_hash=\${payload.length}:\${h1}:\${h2}\`);
+EOF
+    _smf_chk=""
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        _smf_c_bin=$(compile_c_cached "smf_hash_c" "$_smf_c" 0)
+        _smf_chk=$("$_smf_c_bin" | tr -d '\r\n')
+    elif [ "$AVAIL_python3" = "1" ]; then
+        _smf_chk=$("$PYTHON_BIN" "$_smf_py" | tr -d '\r\n')
+    else
+        _smf_chk="smf_hash=unknown"
+    fi
+
+    measure_fresh "CMP-LDR-02" "loader_smf_semantic_hash" "loader" "simple-seed-interp" "$_smf_chk" "$_smf_chk" -- \
+        env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_smf_spl"
+    if [ "$AVAIL_c_gcc_o3" = "1" ]; then
+        measure_fresh "CMP-LDR-02" "loader_smf_semantic_hash" "loader" "c-gcc-o3" "$_smf_chk" "$_smf_chk" -- "$_smf_c_bin"
+    else
+        record_unavailable "CMP-LDR-02" "loader_smf_semantic_hash" "loader" "c-gcc-o3" "fresh-process" "$_smf_chk" "$REASON_c_gcc_o3"
+    fi
+    measure_fresh "CMP-LDR-02" "loader_smf_semantic_hash" "loader" "python3" "$_smf_chk" "$_smf_chk" -- \
+        "$PYTHON_BIN" "$_smf_py"
+    measure_fresh "CMP-LDR-02" "loader_smf_semantic_hash" "loader" "bun" "$_smf_chk" "$_smf_chk" -- \
+        "$BUN_BIN" run "$_smf_js"
+}
+
+# ── Axis 4: Stdlib / Libs & Carbon DOD (CMP-LIB-01..24) ───────────────────────
+run_axis_libs() {
+    if [ "$SMOKE" -eq 1 ]; then
+        _dedup_n=400
+        _sha_n=2048
+    else
+        _dedup_n=2000
+        _sha_n=16384
+    fi
+
+    # CMP-LIB-11: algorithm_utils.remove_duplicates + sorted (LIB-05)
+    _dedup_spl="$SCRATCH/src/dedup_sort.spl"
+    _dedup_py="$SCRATCH/src/dedup_sort.py"
+    _dedup_go="$SCRATCH/src/dedup_sort.go"
+    _dedup_js="$SCRATCH/src/dedup_sort.js"
+
+    cat >"$_dedup_spl" <<EOF
+use std.common.algorithm_utils.{remove_duplicates, sorted}
+
+fn main():
+    var xs: [i64] = []
+    var i: i64 = 0
+    while i < $_dedup_n:
+        xs.push(($_dedup_n - i) % 137)
+        i = i + 1
+    val u = remove_duplicates(xs)
+    val s = sorted(u)
+    val chk = s.len() * 100000 + s[0] * 100 + s[s.len() - 1]
+    print "dedup_sort={chk}"
+EOF
+    cat >"$_dedup_py" <<EOF
+n = $_dedup_n
+xs = [(n - i) % 137 for i in range(n)]
+u = list(dict.fromkeys(xs))
+s = sorted(u)
+print(f"dedup_sort={len(s) * 100000 + s[0] * 100 + s[-1]}")
+EOF
+    cat >"$_dedup_go" <<EOF
+package main
+import (
+    "fmt"
+    "sort"
+)
+func main() {
+    const n = $_dedup_n
+    seen := make(map[int]bool, 137)
+    u := make([]int, 0, 137)
+    for i := 0; i < n; i++ {
+        v := (n - i) % 137
+        if !seen[v] {
+            seen[v] = true
+            u = append(u, v)
+        }
+    }
+    sort.Ints(u)
+    fmt.Printf("dedup_sort=%d\n", len(u)*100000+u[0]*100+u[len(u)-1])
+}
+EOF
+    cat >"$_dedup_js" <<EOF
+const n = $_dedup_n;
+const seen = new Set();
+const u = [];
+for (let i = 0; i < n; i++) {
+  const v = (n - i) % 137;
+  if (!seen.has(v)) { seen.add(v); u.push(v); }
+}
+u.sort((a, b) => a - b);
+console.log(\`dedup_sort=\${u.length * 100000 + u[0] * 100 + u[u.length - 1]}\`);
+EOF
+
+    _dedup_chk="dedup_sort=13700136"
+    if [ "$AVAIL_python3" = "1" ]; then
+        _dedup_chk=$("$PYTHON_BIN" "$_dedup_py" | tr -d '\r\n')
+    fi
+
+    measure_fresh "CMP-LIB-11" "libs_algo_dedup_sort" "libs" "simple-seed-interp" "$_dedup_chk" "$_dedup_chk" -- \
+        env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_dedup_spl"
+    measure_fresh "CMP-LIB-11" "libs_algo_dedup_sort" "libs" "python3" "$_dedup_chk" "$_dedup_chk" -- \
+        "$PYTHON_BIN" "$_dedup_py"
+    if [ "$AVAIL_go" = "1" ]; then
+        _bin=$(compile_go_cached "dedup_go" "$_dedup_go")
+        measure_fresh "CMP-LIB-11" "libs_algo_dedup_sort" "libs" "go" "$_dedup_chk" "$_dedup_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-LIB-11" "libs_algo_dedup_sort" "libs" "go" "fresh-process" "$_dedup_chk" "$REASON_go"
+    fi
+    measure_fresh "CMP-LIB-11" "libs_algo_dedup_sort" "libs" "bun" "$_dedup_chk" "$_dedup_chk" -- \
+        "$BUN_BIN" run "$_dedup_js"
+
+    # CMP-LIB-14: Streaming sha256_bytes (LIB-06) with exact NIST SHA-256 hex prefix across all peers
+    _sha_spl="$SCRATCH/src/sha256_bench.spl"
+    _sha_py="$SCRATCH/src/sha256_bench.py"
+    _sha_go="$SCRATCH/src/sha256_bench.go"
+    _sha_js="$SCRATCH/src/sha256_bench.js"
+
+    cat >"$_sha_spl" <<EOF
+use std.common.crypto.sha256.{sha256_bytes}
+
+fn hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    digits.slice(n, n + 1)
+
+fn main():
+    var data: [u8] = [0u8; $_sha_n]
+    var i: i64 = 0
+    while i < $_sha_n:
+        data[i] = ((i * 31 + 7) % 251) as u8
+        i = i + 1
+    val d = sha256_bytes(data)
+    var out = ""
+    var j: i64 = 0
+    while j < 8:
+        val b = d[j] as i64
+        out = out + hex_nibble(b / 16) + hex_nibble(b % 16)
+        j = j + 1
+    print "sha256={out}"
+EOF
+    cat >"$_sha_py" <<EOF
+import hashlib
+data = bytes(((i * 31 + 7) % 251) for i in range($_sha_n))
+print("sha256=" + hashlib.sha256(data).hexdigest()[:16])
+EOF
+    cat >"$_sha_go" <<EOF
+package main
+import (
+    "crypto/sha256"
+    "encoding/hex"
+    "fmt"
+)
+func main() {
+    data := make([]byte, $_sha_n)
+    for i := 0; i < $_sha_n; i++ {
+        data[i] = byte((i*31 + 7) % 251)
+    }
+    sum := sha256.Sum256(data)
+    fmt.Printf("sha256=%s\n", hex.EncodeToString(sum[:8]))
+}
+EOF
+    cat >"$_sha_js" <<EOF
+import { createHash } from "crypto";
+const data = new Uint8Array($_sha_n);
+for (let i = 0; i < $_sha_n; i++) data[i] = (i * 31 + 7) % 251;
+console.log("sha256=" + createHash("sha256").update(data).digest("hex").slice(0, 16));
+EOF
+
+    _sha_chk=""
+    if [ "$AVAIL_python3" = "1" ]; then
+        _sha_chk=$("$PYTHON_BIN" "$_sha_py" | tr -d '\r\n')
+    elif [ "$AVAIL_go" = "1" ]; then
+        _sha_go_bin=$(compile_go_cached "sha_go" "$_sha_go")
+        _sha_chk=$("$_sha_go_bin" | tr -d '\r\n')
+    else
+        _sha_chk="sha256=unknown"
+    fi
+
+    measure_fresh "CMP-LIB-14" "libs_sha256_bytes" "libs" "simple-seed-interp" "$_sha_chk" "$_sha_chk" -- \
+        env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_sha_spl"
+    measure_fresh "CMP-LIB-14" "libs_sha256_bytes" "libs" "python3" "$_sha_chk" "$_sha_chk" -- \
+        "$PYTHON_BIN" "$_sha_py"
+    if [ "$AVAIL_go" = "1" ]; then
+        _bin=$(compile_go_cached "sha_go" "$_sha_go")
+        measure_fresh "CMP-LIB-14" "libs_sha256_bytes" "libs" "go" "$_sha_chk" "$_sha_chk" -- "$_bin"
+    else
+        record_unavailable "CMP-LIB-14" "libs_sha256_bytes" "libs" "go" "fresh-process" "$_sha_chk" "$REASON_go"
+    fi
+    measure_fresh "CMP-LIB-14" "libs_sha256_bytes" "libs" "bun" "$_sha_chk" "$_sha_chk" -- \
+        "$BUN_BIN" run "$_sha_js"
+}
+
+case "$AXIS" in
+    all)
+        run_axis_interp
+        run_axis_compiler
+        run_axis_loader
+        run_axis_libs
+        ;;
+    interp)   run_axis_interp ;;
+    compiler) run_axis_compiler ;;
+    loader)   run_axis_loader ;;
+    libs)     run_axis_libs ;;
+esac
+
+HARNESS_T1_US=$(now_us)
+ELAPSED_MS=$(( (HARNESS_T1_US - HARNESS_T0_US) / 1000 ))
+
+PRODUCERS_COUNT=$(wc -l <"$PRODUCERS_TSV" | tr -d ' ')
+MEASURED_COUNT=$(awk -F '\t' '$6=="complete"{n++} END{printf "%d", n+0}' "$METRICS_TSV")
+UNAVAIL_COUNT=$(awk -F '\t' '$6=="unavailable"{n++} END{printf "%d", n+0}' "$METRICS_TSV")
+FAILED_COUNT=$(awk -F '\t' '$6=="failed"{n++} END{printf "%d", n+0}' "$METRICS_TSV")
+
+# ── Emit Receipt (SDN default, JSON on explicit --format json) ────────────────
+if [ "$FORMAT" = "sdn" ]; then
+    {
+        echo "# Carbon 96-Item Cross-Domain Benchmark Matrix Receipt (SDN)"
+        echo "schema: \"carbon-96-matrix-v1\""
+        echo "format: \"sdn\""
+        echo "catalog_items: 96"
+        echo "axis: \"$AXIS\""
+        echo "mode: \"$MODE_LABEL\""
+        echo "runs: $RUNS"
+        echo "warmups: $WARMUPS"
+        echo "host_os: \"$HOST_OS\""
+        echo "host_arch: \"$HOST_ARCH\""
+        echo "rss_method: \"$RSS_METHOD\""
+        echo "elapsed_ms: $ELAPSED_MS"
+        echo ""
+        echo "producers |producer, status, admission, binary_path, sha256, version, reason|"
+        _tab=$(printf '\t')
+        while IFS="$_tab" read -r _p _st _adm _bp _sha _ver _rsn; do
+            echo "    $_p, $_st, \"$_adm\", \"$_bp\", \"$_sha\", \"$_ver\", \"$_rsn\""
+        done <"$PRODUCERS_TSV"
+        echo ""
+        echo "metrics |item_id, workload, axis, producer, boundary, status, samples, p50_ms, p95_ms, peak_rss_kib, checksum_expected, checksum_actual, checksum_ok, reason|"
+        while IFS="$_tab" read -r _id _wk _ax _pr _bd _st _n _p50 _p95 _rss _ce _ca _ok _rsn; do
+            echo "    $_id, $_wk, $_ax, $_pr, $_bd, $_st, $_n, $_p50, $_p95, $_rss, \"$_ce\", \"$_ca\", $_ok, \"$_rsn\""
+        done <"$METRICS_TSV"
+    } >"$OUT_PATH"
+else
+    awk -F '\t' \
+        -v axis="$AXIS" \
+        -v mode="$MODE_LABEL" \
+        -v runs="$RUNS" \
+        -v warmups="$WARMUPS" \
+        -v host_os="$HOST_OS" \
+        -v host_arch="$HOST_ARCH" \
+        -v rss_method="$RSS_METHOD" \
+        -v elapsed_ms="$ELAPSED_MS" \
+        -v pfile="$PRODUCERS_TSV" \
+        -v mfile="$METRICS_TSV" '
+    function jesc(s) {
+        gsub(/\\/, "\\\\", s)
+        gsub(/"/, "\\\"", s)
+        gsub(/\t/, "\\t", s)
+        gsub(/\r/, "\\r", s)
+        gsub(/\n/, "\\n", s)
+        return "\"" s "\""
+    }
+    function jnum_or_null(v) {
+        if (v ~ /^-?[0-9]+(\.[0-9]+)?$/) return v
+        return "null"
+    }
+    function jbool(v) {
+        return (v == "true") ? "true" : "false"
+    }
+    BEGIN {
+        printf "{\n"
+        printf "  \"schema\": \"carbon-96-matrix-v1\",\n"
+        printf "  \"format\": \"json\",\n"
+        printf "  \"catalog_items\": 96,\n"
+        printf "  \"axis\": %s,\n", jesc(axis)
+        printf "  \"mode\": %s,\n", jesc(mode)
+        printf "  \"runs\": %d,\n", runs + 0
+        printf "  \"warmups\": %d,\n", warmups + 0
+        printf "  \"host_os\": %s,\n", jesc(host_os)
+        printf "  \"host_arch\": %s,\n", jesc(host_arch)
+        printf "  \"rss_method\": %s,\n", jesc(rss_method)
+        printf "  \"elapsed_ms\": %d,\n", elapsed_ms + 0
+        printf "  \"producers\": [\n"
+        p_idx = 0
+        while ((getline line < pfile) > 0) {
+            split(line, f, "\t")
+            if (p_idx > 0) printf ",\n"
+            printf "    {\"producer\": %s, \"status\": %s, \"admission\": %s, \"binary_path\": %s, \"sha256\": %s, \"version\": %s, \"reason\": %s}", \
+                jesc(f[1]), jesc(f[2]), jesc(f[3]), jesc(f[4]), jesc(f[5]), jesc(f[6]), jesc(f[7])
+            p_idx++
+        }
+        close(pfile)
+        printf "\n  ],\n"
+        printf "  \"metrics\": [\n"
+        m_idx = 0
+        while ((getline line < mfile) > 0) {
+            split(line, f, "\t")
+            if (m_idx > 0) printf ",\n"
+            printf "    {\"item_id\": %s, \"workload\": %s, \"axis\": %s, \"producer\": %s, \"boundary\": %s, \"status\": %s, \"samples\": %d, \"p50_ms\": %s, \"p95_ms\": %s, \"peak_rss_kib\": %s, \"checksum_expected\": %s, \"checksum_actual\": %s, \"checksum_ok\": %s, \"reason\": %s}", \
+                jesc(f[1]), jesc(f[2]), jesc(f[3]), jesc(f[4]), jesc(f[5]), jesc(f[6]), f[7] + 0, \
+                jnum_or_null(f[8]), jnum_or_null(f[9]), jnum_or_null(f[10]), \
+                jesc(f[11]), jesc(f[12]), jbool(f[13]), jesc(f[14])
+            m_idx++
+        }
+        close(mfile)
+        printf "\n  ]\n"
+        printf "}\n"
+    }
+    ' >"$OUT_PATH"
+fi
+
+STATUS_STR="ok"
+[ "$FAILED_COUNT" -gt 0 ] && STATUS_STR="failed"
+
+echo "carbon-96-matrix: status=$STATUS_STR format=$FORMAT axis=$AXIS mode=$MODE_LABEL out=$OUT_PATH producers=$PRODUCERS_COUNT measured=$MEASURED_COUNT unavailable=$UNAVAIL_COUNT failed=$FAILED_COUNT elapsed_ms=$ELAPSED_MS"
+
+[ "$FAILED_COUNT" -eq 0 ]

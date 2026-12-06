@@ -43,13 +43,15 @@ fn llvm_configured_external_link_objects() -> Result<[text], text>:
         return Ok([])
     val separator = if host_os() == "windows": ";" else: ":"
     var providers: [text] = []
+    var seen_providers: {text: bool} = {}
     for raw_path in raw.split(separator):
         val provider = raw_path.trim()
         if provider == "":
             continue
         if not file_exists(provider) or file_size_raw(provider) <= 0:
             return Err("SIMPLE_LINK_OBJECTS provider is missing or empty: " + provider)
-        if not providers.contains(provider):
+        if not seen_providers.has(provider):
+            seen_providers[provider] = true
             providers = providers.push(provider)
     Ok(providers)
 
@@ -65,14 +67,14 @@ fn llvm_external_provider_rpath_flags(providers: [text]) -> [text]:
         flags = flags.push("@loader_path")
     else:
         flags = flags.push("$ORIGIN")
-    var directories: [text] = []
+    var seen_directories: {text: bool} = {}
     for provider in providers:
         val slash = provider.rfind("/")
         if slash <= 0:
             continue
         val directory = provider.substring(0, slash)
-        if directory != "" and not directories.contains(directory):
-            directories = directories.push(directory)
+        if directory != "" and not seen_directories.has(directory):
+            seen_directories[directory] = true
             # `link_native_unix` invokes ld/lld directly, where -rpath and its
             # value are separate arguments. Its C fallback translates this
             # pair to the compiler-driver spelling.
@@ -139,7 +141,7 @@ fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
     # (MAX_ARG_STRLEN); ~1000 object paths exceed it. Exec argv directly and
     # batch so each nm output stays under the 64 MiB capture cap.
     val batch_size = 256
-    var nm_out = ""
+    var nm_chunks: [text] = []
     var start = 0
     while start < objects.len():
         var args: [text] = ["-g"]
@@ -150,8 +152,9 @@ fn llvm_stage4_final_requested_symbols(objects: [text]) -> Result<[text], text>:
         val (batch_out, nm_err, nm_code) = process_run_bounded(nm, args, 0, 67108864)
         if nm_code != 0:
             return Err("Stage4 final object symbol scan failed: {nm_err}")
-        nm_out = nm_out + batch_out + "\n"
+        nm_chunks = nm_chunks.push(batch_out)
         start = index
+    val nm_out = nm_chunks.join("\n") + "\n"
     val requested = stage4_requested_from_nm_output(nm_out, (host_os() == "macos"))
     if requested.len() == 0:
         return Err("Stage4 final runtime symbol request closure is empty")

@@ -185,19 +185,22 @@ fn lifecycle_unload_module(self: ResourceLifecycleManager, exec_mapper: SharedEx
 
     # 1. Free JIT symbols triggered by this module.
     #    These may have owner_id "__jit__" so unmap_owner(module_path) misses them.
+    #    Batch jit_origin removal into one O(J + G) pass instead of O(J * G).
+    var dead_jit: Dict<text, bool> = {}
     for jit_sym in owned.jit_symbols:
         _ = exec_mapper.unmap_symbol(jit_sym)
-        if self.registry.jit_origin.has(jit_sym):
-            # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
-            # natively (rt_dict_remove); assigning it back destroys the map on the
-            # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
-            # dict_remove_return_value_differs_native_vs_interpreter_2026-09-13.md
+        if self.registry.jit_origin.has(jit_sym) and not dead_jit.has(jit_sym):
+            dead_jit[jit_sym] = true
+            self.registry.jit_count = self.registry.jit_count - 1
+    if dead_jit.len() > 0:
+        if self.registry.jit_count <= 0:
+            self.registry.jit_origin = {}
+        else:
             var _kept_self_registry_jit_origin: Dict<text, text> = {}
             for _k in self.registry.jit_origin.keys():
-                if _k != jit_sym:
+                if not dead_jit.has(_k):
                     _kept_self_registry_jit_origin[_k] = self.registry.jit_origin[_k]
             self.registry.jit_origin = _kept_self_registry_jit_origin
-            self.registry.jit_count = self.registry.jit_count - 1
 
     # 2. Free loader-mapped exec pages for this module.
     _ = exec_mapper.unmap_owner(module_path)

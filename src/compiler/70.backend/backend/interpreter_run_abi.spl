@@ -147,15 +147,17 @@ fn interpreter_math_abi(name: text, args: [Value]) -> Result<Value, BackendError
 # into this table; the twin resolves it back to the text and opens it through
 # the compiled io_file_open, whose own pointer ABI is real.
 var interp_text_handles: [text] = []
+var _interp_text_handle_map: Dict<text, i64> = {}
 val INTERP_TEXT_HANDLE_BASE: i64 = 1048576
 
 fn interp_text_handle(s: text) -> i64:
-    var i = 0
-    while i < interp_text_handles.len():
-        if interp_text_handles[i] == s: return INTERP_TEXT_HANDLE_BASE + i
-        i = i + 1
+    val hit = _interp_text_handle_map.get(s)
+    if hit.is_some():
+        return hit.unwrap()
+    val handle = INTERP_TEXT_HANDLE_BASE + interp_text_handles.len()
     interp_text_handles.push(s)
-    INTERP_TEXT_HANDLE_BASE + interp_text_handles.len() - 1
+    _interp_text_handle_map[s] = handle
+    handle
 
 fn interpreter_io_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     if name == "rt_string_data":
@@ -566,6 +568,8 @@ extern fn rt_env_set(name: text, value: text) -> bool
 
 fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
     """Bind direct `extern fn rt_file_*` / `rt_env_get` declarations for the HIR interpreter."""
+    if not name.starts_with("rt_file_") and not name.starts_with("rt_env_"):
+        return None
     if name == "rt_file_exists":
         if args.len() != 1:
             return Some(Err(BackendError.runtime_error("rt_file_exists takes one argument", None)))
@@ -592,7 +596,7 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
                     return Some(Ok(backend_value_option_v1(None)))
                 var out: [Value] = []
                 for b in read_opt.unwrap():
-                    out = out.push(Value.Int(b as i64))
+                    out.push(Value.Int(b as i64))
                 return Some(Ok(backend_value_option_v1(Some(backend_value_array_v1(out)))))
             case _: return Some(Err(BackendError.type_error("rt_file_read_bytes requires string path", None)))
     if name == "rt_file_write_text":
@@ -633,15 +637,45 @@ fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendErr
 # (would end the interpreter host); rt_file_is_char_device, rt_process_run and
 # rt_process_spawn_async_value (no public raw facade: the public wrappers
 # re-resolve the tool and rewrite the path, so they are not a pass-through).
+var _io_rt_arity_map: Dict<text, i64> = {}
+var _io_rt_arity_ready: i64 = 0
+
 fn _io_rt_arity(name: text) -> i64:
-    if name == "rt_time_now_monotonic_ms" or name == "rt_env_cwd": return 0
-    if name == "rt_file_size" or name == "rt_file_delete" or name == "rt_file_hash_sha256" or name == "rt_file_unlock": return 1
-    if name == "rt_dir_exists" or name == "rt_dir_list" or name == "rt_dir_create_all" or name == "rt_dir_remove_all": return 1
-    if name == "rt_thread_sleep" or name == "rt_hash_text" or name == "rt_shell_exec": return 1
-    if name == "rt_process_is_running" or name == "rt_process_kill": return 1
-    if name == "rt_path_absolute" or name == "rt_path_basename" or name == "rt_path_parent" or name == "rt_path_filename" or name == "rt_path_extension" or name == "rt_path_normalize": return 1
-    if name == "rt_file_copy" or name == "rt_file_move" or name == "rt_file_rename" or name == "rt_file_lock" or name == "rt_file_write_bytes" or name == "rt_path_join": return 2
-    if name == "rt_dir_create" or name == "rt_dir_remove" or name == "rt_env_get_i64": return 2
+    if _io_rt_arity_ready == 0:
+        _io_rt_arity_map["rt_time_now_monotonic_ms"] = 0
+        _io_rt_arity_map["rt_env_cwd"] = 0
+        _io_rt_arity_map["rt_file_size"] = 1
+        _io_rt_arity_map["rt_file_delete"] = 1
+        _io_rt_arity_map["rt_file_hash_sha256"] = 1
+        _io_rt_arity_map["rt_file_unlock"] = 1
+        _io_rt_arity_map["rt_dir_exists"] = 1
+        _io_rt_arity_map["rt_dir_list"] = 1
+        _io_rt_arity_map["rt_dir_create_all"] = 1
+        _io_rt_arity_map["rt_dir_remove_all"] = 1
+        _io_rt_arity_map["rt_thread_sleep"] = 1
+        _io_rt_arity_map["rt_hash_text"] = 1
+        _io_rt_arity_map["rt_shell_exec"] = 1
+        _io_rt_arity_map["rt_process_is_running"] = 1
+        _io_rt_arity_map["rt_process_kill"] = 1
+        _io_rt_arity_map["rt_path_absolute"] = 1
+        _io_rt_arity_map["rt_path_basename"] = 1
+        _io_rt_arity_map["rt_path_parent"] = 1
+        _io_rt_arity_map["rt_path_filename"] = 1
+        _io_rt_arity_map["rt_path_extension"] = 1
+        _io_rt_arity_map["rt_path_normalize"] = 1
+        _io_rt_arity_map["rt_file_copy"] = 2
+        _io_rt_arity_map["rt_file_move"] = 2
+        _io_rt_arity_map["rt_file_rename"] = 2
+        _io_rt_arity_map["rt_file_lock"] = 2
+        _io_rt_arity_map["rt_file_write_bytes"] = 2
+        _io_rt_arity_map["rt_path_join"] = 2
+        _io_rt_arity_map["rt_dir_create"] = 2
+        _io_rt_arity_map["rt_dir_remove"] = 2
+        _io_rt_arity_map["rt_env_get_i64"] = 2
+        _io_rt_arity_ready = 1
+    val hit = _io_rt_arity_map.get(name)
+    if hit.is_some():
+        return hit.unwrap()
     # A bare trailing `-1` here folds into the line above
     # (parser_bare_trailing_neg_literal_folds_prev_line_2026-07-27).
     return -1
@@ -748,9 +782,10 @@ fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError
     Some(Ok(Value.Int(-3)))
 
 fn _simd_float_field(fields: Dict<text, Value>, key: text) -> f64?:
-    if not fields.has(key):
+    val fv_opt: Value? = fields.get(key)
+    if fv_opt.is_none():
         return None
-    match fields[key]:
+    match fv_opt.unwrap():
         case Value.Float(v): Some(v)
         case Value.Int(v): Some(v as f64)
         case _: None

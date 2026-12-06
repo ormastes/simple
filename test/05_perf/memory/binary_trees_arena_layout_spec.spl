@@ -1,0 +1,280 @@
+"""SPipe regression spec for binary_trees heap layout, Option niche, and SoA arena pool.
+
+Verifies:
+  1. Companion SoA arena/index/pool layout (`bench_arena.spl`) matches the
+     exact mathematical node counts and the original class+Option fixture
+     (`bench.spl`) checksum while preserving `bench.spl` intact.
+  2. O(1) bump-cursor reclamation (`reset` and scoped `reset_to`) keeps peak
+     live nodes and array capacity strictly bounded across repeated iterations
+     while preserving pinned long-lived subtrees.
+  3. MIR lowering of `Option` `match` (`lower_enum_match_flat`) guards
+     `rt_enum_id` and `rt_is_none_variant` behind `disc_local >= 0`, taking the
+     inline non-enum nil-sentinel fast-path (`ematch_opt_non_enum`) while
+     preserving the exact registered-enum boxed/user-enum check (`rt_enum_id`).
+"""
+
+use std.spec
+use std.spec.step
+use std.fs.{read_file}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val NO_CHILD: i64 = -1
+
+fn pow2_spec(e: i64) -> i64:
+    var r = 1
+    var i = 0
+    while i < e:
+        r = r * 2
+        i = i + 1
+    r
+
+fn expected_nodes(depth: i64) -> i64:
+    pow2_spec(depth + 1) - 1
+
+# Reference class + Option<TreeNode> model (mirrors bench.spl without `nil`).
+class RefTreeNode:
+    left: RefTreeNode?
+    right: RefTreeNode?
+
+fn ref_make_tree(depth: i64) -> RefTreeNode:
+    if depth <= 0:
+        return RefTreeNode(left: None, right: None)
+    RefTreeNode(left: Some(ref_make_tree(depth - 1)), right: Some(ref_make_tree(depth - 1)))
+
+fn ref_item_check(node: RefTreeNode) -> i64:
+    match node.left:
+        case Some(l):
+            match node.right:
+                case Some(r): 1 + ref_item_check(l) + ref_item_check(r)
+                case None: 1
+        case None:
+            1
+
+fn ref_run_binary_trees(min_depth: i64, max_depth: i64) -> i64:
+    val stretch_chk = ref_item_check(ref_make_tree(max_depth + 1))
+    val long_lived = ref_make_tree(max_depth)
+    var total_chk = stretch_chk
+    var depth = min_depth
+    while depth <= max_depth:
+        val iters = pow2_spec(max_depth - depth + min_depth)
+        var check = 0
+        var i = 0
+        while i < iters:
+            check = check + ref_item_check(ref_make_tree(depth))
+            i = i + 1
+        total_chk = total_chk + check
+        depth = depth + 2
+    total_chk + ref_item_check(long_lived)
+
+# Companion SoA arena/index/pool model (mirrors bench_arena.spl).
+class SpecTreeArena:
+    left: [i64]
+    right: [i64]
+    len: i64
+    cap: i64
+    peak_live: i64
+    total_allocated: i64
+
+    static fn with_capacity(cap: i64) -> SpecTreeArena:
+        var left: [i64] = []
+        var right: [i64] = []
+        var i = 0
+        while i < cap:
+            left.push(NO_CHILD)
+            right.push(NO_CHILD)
+            i = i + 1
+        SpecTreeArena(
+            left: left,
+            right: right,
+            len: 0,
+            cap: cap,
+            peak_live: 0,
+            total_allocated: 0
+        )
+
+    me ensure_capacity(needed: i64):
+        while self.cap < needed:
+            self.left.push(NO_CHILD)
+            self.right.push(NO_CHILD)
+            self.cap = self.cap + 1
+
+    me reset():
+        if self.len > self.peak_live:
+            self.peak_live = self.len
+        self.total_allocated = self.total_allocated + self.len
+        self.len = 0
+
+    me reset_to(mark: i64):
+        if mark >= 0 and mark <= self.len:
+            if self.len > self.peak_live:
+                self.peak_live = self.len
+            self.total_allocated = self.total_allocated + (self.len - mark)
+            self.len = mark
+
+    me make_tree(depth: i64) -> i64:
+        val root = self.len
+        val needed = root + expected_nodes(depth)
+        if needed > self.cap:
+            self.ensure_capacity(needed)
+        self.len = spec_make_tree_soa(self.left, self.right, root, depth)
+        root
+
+    fn item_check(idx: i64) -> i64:
+        spec_item_check_soa(self.left, self.right, idx)
+
+fn spec_make_tree_soa(left: [i64], right: [i64], idx: i64, depth: i64) -> i64:
+    if depth <= 0:
+        left[idx] = NO_CHILD
+        right[idx] = NO_CHILD
+        return idx + 1
+    val l_idx = idx + 1
+    val r_idx = spec_make_tree_soa(left, right, l_idx, depth - 1)
+    val end_idx = spec_make_tree_soa(left, right, r_idx, depth - 1)
+    left[idx] = l_idx
+    right[idx] = r_idx
+    end_idx
+
+fn spec_item_check_soa(left: [i64], right: [i64], idx: i64) -> i64:
+    val l = left[idx]
+    if l < 0:
+        return 1
+    1 + spec_item_check_soa(left, right, l) + spec_item_check_soa(left, right, right[idx])
+
+fn arena_run_binary_trees(min_depth: i64, max_depth: i64) -> i64:
+    val stretch_depth = max_depth + 1
+    var scratch = SpecTreeArena.with_capacity(expected_nodes(stretch_depth))
+    val stretch_root = scratch.make_tree(stretch_depth)
+    val stretch_chk = scratch.item_check(stretch_root)
+    scratch.reset()
+
+    var long_lived_arena = SpecTreeArena.with_capacity(expected_nodes(max_depth))
+    val long_lived_root = long_lived_arena.make_tree(max_depth)
+
+    var total_chk = stretch_chk
+    var depth = min_depth
+    while depth <= max_depth:
+        val iters = pow2_spec(max_depth - depth + min_depth)
+        var check = 0
+        var i = 0
+        while i < iters:
+            scratch.reset()
+            val root = scratch.make_tree(depth)
+            check = check + scratch.item_check(root)
+            i = i + 1
+        total_chk = total_chk + check
+        depth = depth + 2
+    scratch.reset()
+    total_chk + long_lived_arena.item_check(long_lived_root)
+
+fn lower_mir_function_json(source: text, name: text) -> text:
+    val filename = "binary_trees_option_match.spl"
+    val parsed = parse_full_frontend(source, filename, filename, Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors = errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors = errors.push("MIR: " + error.message)
+    if errors.len() > 0:
+        return "ERRORS: " + errors.join("\n")
+    for func in mir.functions.values():
+        if func.name == name or func.name.ends_with("." + name):
+            return serialize_mir_function(func)
+    "MISSING FUNCTION " + name
+
+val TREE_MATCH_SOURCE: text = "class Node:\n    left: Node?\n    right: Node?\nfn check_left(n: Node) -> i64:\n    match n.left:\n        case Some(_): 1\n        case None: 0\n"
+
+describe "binary_trees arena layout and Option niche MIR fast-path":
+    it "keeps original bench.spl intact alongside the companion bench_arena.spl":
+        step("Inspect both workload fixtures in workloads/binary_trees")
+        val orig = read_file("test/05_perf/cross_language_suite/workloads/binary_trees/bench.spl")
+        val arena = read_file("test/05_perf/cross_language_suite/workloads/binary_trees/bench_arena.spl")
+        expect(orig).to_contain("class TreeNode:")
+        expect(orig).to_contain("left: TreeNode?")
+        expect(arena).to_contain("class TreeArena:")
+        expect(arena).to_contain("val NO_CHILD: i64 = -1")
+        expect(arena).to_contain("me reset():")
+
+    it "matches exact node counts and class+Option checksums across depths":
+        step("Compare single-tree node counts at depths 0, 4, and 6")
+        var arena = SpecTreeArena.with_capacity(expected_nodes(6))
+        val d0 = arena.make_tree(0)
+        expect(arena.item_check(d0)).to_equal(1)
+        expect(ref_item_check(ref_make_tree(0))).to_equal(1)
+        arena.reset()
+
+        val d4 = arena.make_tree(4)
+        expect(arena.item_check(d4)).to_equal(31)
+        expect(ref_item_check(ref_make_tree(4))).to_equal(31)
+        arena.reset()
+
+        val d6 = arena.make_tree(6)
+        expect(arena.item_check(d6)).to_equal(127)
+        expect(ref_item_check(ref_make_tree(6))).to_equal(127)
+        arena.reset()
+
+        step("Verify full binary_trees recurrence parity for min_depth=2, max_depth=6")
+        val ref_chk = ref_run_binary_trees(2, 6)
+        val arena_chk = arena_run_binary_trees(2, 6)
+        expect(arena_chk).to_equal(ref_chk)
+        expect(arena_chk).to_equal(1834)
+
+    it "bounds peak live nodes and capacity across repeated arena resets":
+        step("Run 64 allocate-check-reset cycles at depth 6 inside one pre-sized arena")
+        val tree_nodes = expected_nodes(6)
+        var arena = SpecTreeArena.with_capacity(tree_nodes)
+        var sum = 0
+        var i = 0
+        while i < 64:
+            arena.reset()
+            val root = arena.make_tree(6)
+            sum = sum + arena.item_check(root)
+            i = i + 1
+        arena.reset()
+        expect(sum).to_equal(64 * tree_nodes)
+        expect(arena.len).to_equal(0)
+        expect(arena.peak_live).to_equal(tree_nodes)
+        expect(arena.cap).to_equal(tree_nodes)
+        expect(arena.total_allocated).to_equal(64 * tree_nodes)
+        expect(arena.total_allocated).to_be_greater_than(arena.peak_live)
+
+    it "preserves pinned long-lived subtrees across scoped reset_to calls":
+        step("Pin a depth-5 long-lived tree and reuse the tail for 16 scratch trees")
+        val subtree_nodes = expected_nodes(5)
+        var arena = SpecTreeArena.with_capacity(subtree_nodes * 2)
+        val pinned_root = arena.make_tree(5)
+        val pinned_before = arena.item_check(pinned_root)
+        val mark = arena.len
+        var scratch_sum = 0
+        var i = 0
+        while i < 16:
+            val scratch_root = arena.make_tree(5)
+            scratch_sum = scratch_sum + arena.item_check(scratch_root)
+            arena.reset_to(mark)
+            i = i + 1
+        val pinned_after = arena.item_check(pinned_root)
+        expect(pinned_before).to_equal(subtree_nodes)
+        expect(pinned_after).to_equal(pinned_before)
+        expect(scratch_sum).to_equal(16 * subtree_nodes)
+        expect(arena.len).to_equal(subtree_nodes)
+        expect(arena.peak_live).to_equal(subtree_nodes * 2)
+        expect(arena.cap).to_equal(subtree_nodes * 2)
+        expect(arena.total_allocated).to_equal(16 * subtree_nodes)
+
+    it "lowers Option match with non-enum inline nil fast-path while keeping rt_enum_id for enums":
+        step("Lower match on Node.left: Node? through pure-Simple MIR lowering")
+        val json = lower_mir_function_json(TREE_MATCH_SOURCE, "check_left")
+        expect(json).to_start_with("{")
+        expect(json).to_contain("ematch_opt_enum")
+        expect(json).to_contain("ematch_opt_non_enum")
+        expect(json).to_contain("rt_enum_id")
+        expect(json).to_contain("rt_is_none_variant")

@@ -439,34 +439,86 @@ fn elf_arm_exidx_layout(inputs: ElfStaticInputs) -> ElfArmExidx:
     val ek = elf_find_out(inputs.outs, ".ARM.exidx")
     if ek < 0:
         return ElfArmExidx(inputs: inputs, synth: [], end_oi: -1, end_si: -1)
-    # executable input sections, sorted by (output rank, offset)
+    # Precompute output section ranks once and index placed .ARM.exidx inputs
+    # by (oi, linked text_si) so lookup is O(1) instead of scanning obj.sections.
+    var out_ranks: [i64] = []
+    var rk: i64 = 0
+    while rk < inputs.outs.len():
+        out_ranks.push(elf_out_rank(inputs.outs[rk]))
+        rk = rk + 1
+    var exidx_by_text: {i64: i64} = {}
     var keys: [i64] = []
     var xo: [i64] = []
     var xs: [i64] = []
     var oi: i64 = 0
     while oi < inputs.objects.len():
+        val obj = inputs.objects[oi]
         var si: i64 = 1
-        while si < inputs.objects[oi].sections.len():
+        while si < obj.sections.len():
             val k = inputs.sec_out[oi][si]
-            if k >= 0 and inputs.outs[k].sh_flags & SHF_EXECINSTR != 0 and
-                    inputs.objects[oi].sections[si].sh_size > 0:
-                keys.push(elf_out_rank(inputs.outs[k]) * 0x100000000 + inputs.sec_off[oi][si])
-                xo.push(oi)
-                xs.push(si)
-                var pos = keys.len() - 1
-                while pos > 0 and keys[pos - 1] > keys[pos]:
-                    val tk = keys[pos]
-                    keys[pos] = keys[pos - 1]
-                    keys[pos - 1] = tk
-                    val to = xo[pos]
-                    xo[pos] = xo[pos - 1]
-                    xo[pos - 1] = to
-                    val ts = xs[pos]
-                    xs[pos] = xs[pos - 1]
-                    xs[pos - 1] = ts
-                    pos = pos - 1
+            if k >= 0:
+                if obj.sections[si].sh_type == SHT_ARM_EXIDX:
+                    val link_si = elf_section_link(obj, si)
+                    val ex_key = oi * 0x100000000 + link_si
+                    if not exidx_by_text.has(ex_key):
+                        exidx_by_text[ex_key] = si
+                if inputs.outs[k].sh_flags & SHF_EXECINSTR != 0 and
+                        obj.sections[si].sh_size > 0:
+                    keys.push(out_ranks[k] * 0x100000000 + inputs.sec_off[oi][si])
+                    xo.push(oi)
+                    xs.push(si)
             si = si + 1
         oi = oi + 1
+    # Stable O(S log S) bottom-up merge sort by (output rank, offset).
+    val xn = keys.len()
+    if xn > 1:
+        var cur_k = keys
+        var cur_o = xo
+        var cur_s = xs
+        var width: i64 = 1
+        while width < xn:
+            var next_k: [i64] = []
+            var next_o: [i64] = []
+            var next_s: [i64] = []
+            var lo: i64 = 0
+            while lo < xn:
+                var mid = lo + width
+                if mid > xn:
+                    mid = xn
+                var hi = lo + width + width
+                if hi > xn:
+                    hi = xn
+                var mi = lo
+                var mj = mid
+                while mi < mid and mj < hi:
+                    if cur_k[mj] < cur_k[mi]:
+                        next_k.push(cur_k[mj])
+                        next_o.push(cur_o[mj])
+                        next_s.push(cur_s[mj])
+                        mj = mj + 1
+                    else:
+                        next_k.push(cur_k[mi])
+                        next_o.push(cur_o[mi])
+                        next_s.push(cur_s[mi])
+                        mi = mi + 1
+                while mi < mid:
+                    next_k.push(cur_k[mi])
+                    next_o.push(cur_o[mi])
+                    next_s.push(cur_s[mi])
+                    mi = mi + 1
+                while mj < hi:
+                    next_k.push(cur_k[mj])
+                    next_o.push(cur_o[mj])
+                    next_s.push(cur_s[mj])
+                    mj = mj + 1
+                lo = hi
+            cur_k = next_k
+            cur_o = next_o
+            cur_s = next_s
+            width = width + width
+        keys = cur_k
+        xo = cur_o
+        xs = cur_s
     var sec_out = inputs.sec_out
     var sec_off = inputs.sec_off
     var synth: [i64] = []
@@ -475,7 +527,8 @@ fn elf_arm_exidx_layout(inputs: ElfStaticInputs) -> ElfArmExidx:
     var prev_ex: i64 = -1
     var i: i64 = 0
     while i < xo.len():
-        val ex = elf_arm_exidx_find(inputs, xo[i], xs[i])
+        val ex_key = xo[i] * 0x100000000 + xs[i]
+        val ex = if exidx_by_text.has(ex_key): exidx_by_text[ex_key] else: -1
         if i > 0 and elf_arm_exidx_dup(inputs, prev_oi, prev_ex, xo[i], ex):
             if ex >= 0:
                 var row = sec_out[xo[i]]
@@ -841,21 +894,24 @@ fn elf_build_lib_export_owner(libs: [ElfSharedLib]) -> {text: i64}:
         li = li + 1
     owner
 
-fn elf_needed_libs(libs: [ElfSharedLib], imports: [text], weak: [bool],
-        retained: [text]) -> [ElfSharedLib]:
+fn _elf_needed_libs_with_owner(libs: [ElfSharedLib], export_owner: {text: i64},
+        imports: [text], weak: [bool], retained: [text]) -> [ElfSharedLib]:
     """Preserve command order while retaining each actually selected provider once."""
     var names_set: {text: bool} = {}
     var i: i64 = 0
     while i < imports.len():
         if not weak[i]:
-            val soname = elf_lib_export_soname(libs, imports[i])
-            if soname != "":
-                names_set[soname] = true
+            val sym = imports[i]
+            if export_owner.has(sym):
+                val soname = libs[export_owner[sym]].soname
+                if soname != "":
+                    names_set[soname] = true
         i = i + 1
     for symbol in retained:
-        val soname = elf_lib_export_soname(libs, symbol)
-        if soname != "":
-            names_set[soname] = true
+        if export_owner.has(symbol):
+            val soname = libs[export_owner[symbol]].soname
+            if soname != "":
+                names_set[soname] = true
     var out: [ElfSharedLib] = []
     var emitted: {text: bool} = {}
     for lib in libs:
@@ -863,6 +919,11 @@ fn elf_needed_libs(libs: [ElfSharedLib], imports: [text], weak: [bool],
             out.push(lib)
             emitted[lib.soname] = true
     out
+
+fn elf_needed_libs(libs: [ElfSharedLib], imports: [text], weak: [bool],
+        retained: [text]) -> [ElfSharedLib]:
+    """Preserve command order while retaining each actually selected provider once."""
+    _elf_needed_libs_with_owner(libs, elf_build_lib_export_owner(libs), imports, weak, retained)
 
 fn elf_lib_export_version(libs: [ElfSharedLib], name: text) -> text:
     for l in libs:
@@ -928,7 +989,7 @@ fn elf_symref(ctx: ElfLinkCtx, oi: i64, sym_idx: i64) -> ElfScanRef:
                 while al < 16 and al * 2 <= sz and v % (al * 2) == 0:
                     al = al * 2
             return elf_ref(oi, sym_idx, SYMREF_IMPORT, sym.name, "global:" + sym.name, t, sz, al, weak)
-        val t = elf_lib_export(ctx.libs, sym.name)
+        val t = if ctx.lib_export_owner.len() > 0: -1 else: elf_lib_export(ctx.libs, sym.name)
         if t >= 0:
             return elf_ref(oi, sym_idx, SYMREF_IMPORT, sym.name, "global:" + sym.name, t,
                 elf_lib_export_size(ctx.libs, sym.name), elf_lib_export_align(ctx.libs, sym.name), weak)
@@ -1647,8 +1708,12 @@ fn elf_build_symtab(ctx: ElfLinkCtx, lay: ElfLayout, w32: bool, ifunc_at: {text:
         if ctx.copy_offsets.has(n):
             val sh = lay.in_to_plan[ctx.copy_out] + 1
             val v = lay.plan.vaddrs[lay.in_to_plan[ctx.copy_out]] + ctx.copy_offsets[n]
-            rows.add(n, (STB_GLOBAL << 4) | ref_type[n], 0, sh, v,
-                elf_lib_export_size(ctx.libs, n))
+            val copy_sz = if ctx.lib_export_owner.has(n):
+                val owner_lib = ctx.libs[ctx.lib_export_owner[n]]
+                if owner_lib.export_sizes.has(n): owner_lib.export_sizes[n] else: elf_lib_export_size(ctx.libs, n)
+            else:
+                elf_lib_export_size(ctx.libs, n)
+            rows.add(n, (STB_GLOBAL << 4) | ref_type[n], 0, sh, v, copy_sz)
         else if ctx.res.defined.has(n):
             val e = ctx.res.defined[n]
             var def_sym = objs[e.obj_idx].symbols[0]
@@ -1676,6 +1741,8 @@ fn elf_build_symtab(ctx: ElfLinkCtx, lay: ElfLayout, w32: bool, ifunc_at: {text:
                 sym_bind = STB_WEAK
             var typ = if ctx.lib_export_owner.has(n):
                 ctx.libs[ctx.lib_export_owner[n]].exports[n]
+            else if ctx.lib_export_owner.len() > 0:
+                -1
             else:
                 elf_lib_export(ctx.libs, n)
             if typ == 10:
@@ -2462,7 +2529,7 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
                     if not elf_is_synth(name) and not export_owner.has(name):
                         undef.push(name)
     for name in retained_symbols:
-        if name != "" and not res.defined.has(name) and elf_lib_export(libs, name) < 0:
+        if name != "" and not res.defined.has(name) and not export_owner.has(name):
             return Err("retained symbol not found: {name}")
     if undef.len() > 0:
         return Err("undefined symbol: " + elf_static_join(undef))
@@ -2492,7 +2559,7 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
     val sc = elf_scan_add_exports(sc0, dso_exports, dso_weak, dso_type)
     elf_link_trace("reloc scan")
     val dynamic_libs = if req.as_needed:
-        elf_needed_libs(libs, sc0.imports, sc0.import_weak, retained_symbols)  # exports are not imports
+        _elf_needed_libs_with_owner(libs, export_owner, sc0.imports, sc0.import_weak, retained_symbols)  # exports are not imports
     else:
         libs
     var need_got_base = false
@@ -2581,6 +2648,10 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
     var dso_export_set: {text: bool} = {}
     for n in sc.exports:
         dso_export_set[n] = true
+    var dynamic_sonames: {text: bool} = {}
+    if req.as_needed:
+        for dlib in dynamic_libs:
+            dynamic_sonames[dlib.soname] = true
     for name in sc.imports:
         if dso_export_set.has(name):
             import_versions.push(1)   # VER_NDX_GLOBAL definition
@@ -2592,7 +2663,7 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
             provider = owner_lib.soname
             if version == "" and owner_lib.export_versions.has(name):
                 version = owner_lib.export_versions[name]
-        if req.as_needed and not elf_libs_have_soname(dynamic_libs, provider):
+        if req.as_needed and not dynamic_sonames.has(provider):
             version = ""
         if version == "":
             import_versions.push(1)

@@ -17,7 +17,7 @@ use compiler.backend.linker.smf_enums.{Platform, Arch, CompressionType}
 # - Reads template bytes directly from mapped memory
 
 use compiler.backend.linker.smf_reader (SmfReaderImpl, SmfReaderHeader, SmfFlags)
-use compiler.backend.linker.smf_header (SMF_HEADER_SIZE, SMF_PACKED_HEADER_SIZE, smf_header_from_bytes, smf_header_trailer_offset, smf_header_size_at)
+use compiler.backend.linker.smf_header (SmfHeader, SMF_HEADER_SIZE, SMF_PACKED_HEADER_SIZE, smf_header_from_bytes, smf_header_trailer_offset, smf_header_size_at)
 use compiler.backend.linker.smf_meta.{smf_meta_find, SMF_META_SECTION_NAME, SMF_META_KIND_COMPILE_OPTIONS_V1, SMF_META_COMPILE_OPTIONS_V1_SIZE}
 use .smf_mmap_native.{native_mmap_file, native_munmap, native_mmap_read_bytes, native_mmap_read_string, native_madvise}
 use std.sdn.parser (parse)
@@ -83,8 +83,9 @@ impl MappedSmf:
         if file_size < SMF_HEADER_SIZE:
             return Err("File too small to be valid SMF: {path}")
 
-        # Map entire file with read-only access
-        val (address, mapped_size) = mmap_file(path, PROT_READ, MAP_PRIVATE, 0, 0)
+        # Map entire file with read-only access (pass known file_size to avoid a
+        # duplicate stat syscall inside native_mmap_file).
+        val (address, mapped_size) = mmap_file(path, PROT_READ, MAP_PRIVATE, 0, file_size)
         if address == 0:
             return Err("Failed to mmap file: {path}")
 
@@ -97,35 +98,46 @@ impl MappedSmf:
         val window = mmap_read_bytes(address, mapped_size - window_len, window_len)
         val header_start = smf_header_trailer_offset(window)
         val header_bytes = if header_start > 0: window[header_start..window.len()] else: window
-        val header: SmfReaderHeader = parse_header_minimal(header_bytes)
+        # Parse SMF header once and derive both SmfReaderHeader and section_table_offset.
         val parsed = smf_header_from_bytes(header_bytes)
-        val full_section_table_offset = if parsed.is_ok(): parsed.unwrap().section_table_offset as i64 else: 0
+        val header: SmfReaderHeader = if parsed.is_ok():
+            _reader_header_from_smf_header(parsed.unwrap())
+        else:
+            _reader_header_default()
+        var full_section_table_offset = 0i64
+        if parsed.is_ok():
+            val h_full: SmfHeader = parsed.unwrap()
+            full_section_table_offset = h_full.section_table_offset as i64
         val num_sections = header.section_count
 
         # Walk the section table (canonical 64-byte entries: type u8 @0,
-        # flags u32 @4, offset u64 @8, size u64 @16, name[16] @40).
+        # flags u32 @4, offset u64 @8, size u64 @16, name[16] @40) in one
+        # bounded FFI read with zero per-field slice allocations.
         var template_offset = 0i64
         var meta_offset = 0i64
         var meta_size = 0i64
-        val meta_name = SMF_META_SECTION_NAME.bytes()
 
-        if full_section_table_offset > 0 and full_section_table_offset < mapped_size:
-            var si = 0
-            while si < num_sections:
-                val entry_offset = full_section_table_offset + (si as i64 * 64)
-                if entry_offset + 64 > mapped_size:
-                    break
-                val entry_bytes = mmap_read_bytes(address, entry_offset, 64)
-                val sec_type = entry_bytes[0] as i64
-                val full_sec_offset = (bytes_to_u32(entry_bytes[8..12]) as i64) | ((bytes_to_u32(entry_bytes[12..16]) as i64) << 32)
-                val full_sec_size = (bytes_to_u32(entry_bytes[16..20]) as i64) | ((bytes_to_u32(entry_bytes[20..24]) as i64) << 32)
-                # Type 12 = TemplateCode (legacy; no writer emits it)
-                if sec_type == 12:
-                    template_offset = full_sec_offset
-                if mapped_section_named(entry_bytes, meta_name):
-                    meta_offset = full_sec_offset
-                    meta_size = full_sec_size
-                si = si + 1
+        if full_section_table_offset > 0 and full_section_table_offset < mapped_size and num_sections > 0:
+            val avail_sections = (mapped_size - full_section_table_offset) / 64
+            val scan_sections = if (num_sections as i64) < avail_sections: num_sections as i64 else: avail_sections
+            if scan_sections > 0:
+                val meta_name = SMF_META_SECTION_NAME.bytes()
+                val table_bytes = mmap_read_bytes(address, full_section_table_offset, scan_sections * 64)
+                var si = 0i64
+                while si < scan_sections:
+                    val base = si * 64
+                    val sec_type = table_bytes[base] as i64
+                    val is_template = sec_type == 12
+                    val is_meta = mapped_section_named_at(table_bytes, base, meta_name)
+                    if is_template or is_meta:
+                        val full_sec_offset = (_bytes_to_u32_at(table_bytes, base + 8) as i64) | ((_bytes_to_u32_at(table_bytes, base + 12) as i64) << 32)
+                        if is_template:
+                            template_offset = full_sec_offset
+                        if is_meta:
+                            val full_sec_size = (_bytes_to_u32_at(table_bytes, base + 16) as i64) | ((_bytes_to_u32_at(table_bytes, base + 20) as i64) << 32)
+                            meta_offset = full_sec_offset
+                            meta_size = full_sec_size
+                    si = si + 1
 
         Ok(MappedSmf(
             path: path,
@@ -194,13 +206,13 @@ impl MappedSmf:
         val entry_bytes = mmap_read_bytes(self.address, entry_offset, 64)
 
         # Section data offset at entry offset 8 (8 bytes)
-        val data_offset_lo = bytes_to_u32(entry_bytes[8..12]) as i64
-        val data_offset_hi = bytes_to_u32(entry_bytes[12..16]) as i64
+        val data_offset_lo = _bytes_to_u32_at(entry_bytes, 8) as i64
+        val data_offset_hi = _bytes_to_u32_at(entry_bytes, 12) as i64
         val data_offset = data_offset_lo | (data_offset_hi << 32)
 
         # Section data size at entry offset 16 (8 bytes)
-        val data_size_lo = bytes_to_u32(entry_bytes[16..20]) as i64
-        val data_size_hi = bytes_to_u32(entry_bytes[20..24]) as i64
+        val data_size_lo = _bytes_to_u32_at(entry_bytes, 16) as i64
+        val data_size_hi = _bytes_to_u32_at(entry_bytes, 20) as i64
         val data_size = data_size_lo | (data_size_hi << 32)
 
         if data_offset < 0 or data_size < 0 or data_offset > self.size - data_size:
@@ -337,39 +349,28 @@ impl SmfCache:
 # Helper Functions
 # ============================================================================
 
-fn parse_header_minimal(bytes: [u8]) -> SmfReaderHeader:
-    """Decode the SMF header in `bytes` (a whole image, or the header itself)
-    through the canonical decoder (compiler.backend.linker.smf_header), which
-    accepts the v1.3 96-byte layout, the Rust seed's 1.1 stamp of it, and the
-    legacy packed 128-byte layout.
+fn _reader_header_default() -> SmfReaderHeader:
+    SmfReaderHeader(
+        version: (1, 1),
+        platform: Platform.Linux,
+        arch: Arch.X86_64,
+        flags: SmfFlags(
+            executable: false,
+            reloadable: false,
+            debug_info: false,
+            pic: false,
+            has_stub: false,
+            aspect_pack: false
+        ),
+        section_count: 0,
+        symbol_count: 0,
+        entry_point: 0,
+        has_templates: false,
+        has_note_sdn: false,
+        compression: CompressionType.None_
+    )
 
-    ROBUSTNESS: Falls back to safe defaults when no header is present.
-    """
-
-    val parsed = smf_header_from_bytes(bytes)
-    if parsed.is_err():
-        # Insufficient data - return minimal defaults
-        return SmfReaderHeader(
-            version: (1, 1),
-            platform: Platform.Linux,
-            arch: Arch.X86_64,
-            flags: SmfFlags(
-                executable: false,
-                reloadable: false,
-                debug_info: false,
-                pic: false,
-                has_stub: false,
-                aspect_pack: false
-            ),
-            section_count: 0,
-            symbol_count: 0,
-            entry_point: 0,
-            has_templates: false,
-            has_note_sdn: false,
-            compression: CompressionType.None_
-        )
-
-    val h = parsed.unwrap()
+fn _reader_header_from_smf_header(h: SmfHeader) -> SmfReaderHeader:
     val flags = SmfFlags(
         executable: h.is_executable(),
         reloadable: h.is_reloadable(),
@@ -401,17 +402,36 @@ fn parse_header_minimal(bytes: [u8]) -> SmfReaderHeader:
         compression: compression
     )
 
-fn mapped_section_named(entry_bytes: [u8], want: [u8]) -> bool:
-    """True when a 64-byte section entry's NUL-padded name[16] equals `want`."""
-    if entry_bytes.len() < 56:
+fn parse_header_minimal(bytes: [u8]) -> SmfReaderHeader:
+    """Decode the SMF header in `bytes` (a whole image, or the header itself)
+    through the canonical decoder (compiler.backend.linker.smf_header), which
+    accepts the v1.3 96-byte layout, the Rust seed's 1.1 stamp of it, and the
+    legacy packed 128-byte layout.
+
+    ROBUSTNESS: Falls back to safe defaults when no header is present.
+    """
+
+    val parsed = smf_header_from_bytes(bytes)
+    if parsed.is_err():
+        return _reader_header_default()
+    _reader_header_from_smf_header(parsed.unwrap())
+
+fn mapped_section_named_at(table_bytes: [u8], base: i64, want: [u8]) -> bool:
+    """True when the 64-byte section entry at `base` has NUL-padded name[16] == `want`."""
+    if base < 0 or base + 56 > table_bytes.len():
         return false
+    val want_len = want.len()
     var i = 0
     while i < 16:
-        val b = if i < want.len(): want[i] else: 0
-        if entry_bytes[40 + i] != b:
+        val b = if i < want_len: want[i] else: 0
+        if table_bytes[base + 40 + i] != b:
             return false
         i = i + 1
     true
+
+fn mapped_section_named(entry_bytes: [u8], want: [u8]) -> bool:
+    """True when a 64-byte section entry's NUL-padded name[16] equals `want`."""
+    mapped_section_named_at(entry_bytes, 0, want)
 
 fn mapped_smf_compile_options_bytes(mapped: MappedSmf) -> [u8]:
     """16-byte compile-options hash of a mapped SMF, or [] when absent.
@@ -439,17 +459,18 @@ fn mapped_smf_compile_options_bytes(mapped: MappedSmf) -> [u8]:
         i = i + 1
     if nonzero: legacy else: []
 
+fn _bytes_to_u32_at(bytes: [u8], offset: i64) -> u32:
+    if offset < 0 or offset + 4 > bytes.len():
+        return 0
+    val b0 = bytes[offset] as u32
+    val b1 = bytes[offset + 1] as u32
+    val b2 = bytes[offset + 2] as u32
+    val b3 = bytes[offset + 3] as u32
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
 fn bytes_to_u32(bytes: [u8]) -> u32:
     """Convert 4 bytes (little-endian) to u32."""
-    if bytes.len() < 4:
-        return 0
-
-    val b0 = bytes[0] as u32
-    val b1 = bytes[1] as u32
-    val b2 = bytes[2] as u32
-    val b3 = bytes[3] as u32
-
-    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    _bytes_to_u32_at(bytes, 0)
 
 fn get_string_from_value(value: SdnValue) -> Result<text, text>:
     """Extract string from SdnValue."""
@@ -520,19 +541,18 @@ fn smf_semantic_text_hash(input: text) -> text:
 # Validated SMF Loading
 # ============================================================================
 
-use compiler.driver.cache.compile_options_hash.{
-    CompileOptionsHash,
-    compile_options_hash_from_bytes, compile_options_hash_validate
-}
-use compiler.driver.cache.cache_types.{CacheCheckResult, CACHE_FRESH}
-use compiler.driver.driver_api_compile_single.{smf_expected_compile_options_hash}
-
 fn validated_smf_load(smf_path: text, source_path: text, backend: text, opt_level: i64, release: bool, debug_info: bool, gc_off: bool, profile: text, allowed_families: [text], native_target: text = "") -> Result<MappedSmf, text>:
     """Load an SMF file with backend/options validation.
 
     Checks that the cached SMF was compiled with matching options.
     On mismatch, prints a WARNING and returns Err so caller can recompile.
     """
+    use compiler.driver.cache.compile_options_hash.{
+        CompileOptionsHash,
+        compile_options_hash_from_bytes, compile_options_hash_validate
+    }
+    use compiler.driver.cache.cache_types.{CacheCheckResult, CACHE_FRESH}
+    use compiler.driver.driver_api_compile_single.{smf_expected_compile_options_hash}
     # Compute current options hash
     val current_hash = smf_expected_compile_options_hash(backend, opt_level, release, debug_info, gc_off, profile, allowed_families, native_target)?
 

@@ -1414,6 +1414,33 @@ impl LlvmBackend {
         })
     }
 
+    /// Free the boxed text copies made for a call whose callee keeps no
+    /// reference to them (`boxed_text_copy_freed_after_call`). Mirrors the
+    /// cranelift lane (`instr/calls.rs`): `rt_string_builder_push` copies the
+    /// bytes, so each copy has no other holder (todo 878). `rt_string_free`
+    /// leaves shared strings (the len <= 1 cache) alone.
+    #[cfg(feature = "llvm")]
+    pub(in crate::codegen::llvm) fn free_boxed_text_copies(
+        &self,
+        module: &inkwell::module::Module<'static>,
+        builder: &inkwell::builder::Builder<'static>,
+        copies: &[inkwell::values::BasicValueEnum<'static>],
+    ) -> Result<(), crate::error::CompileError> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let word = self.runtime_int_type();
+        let free_fn = module
+            .get_function("rt_string_free")
+            .unwrap_or_else(|| module.add_function("rt_string_free", word.fn_type(&[word.into()], false), None));
+        for copy in copies {
+            builder
+                .build_call(free_fn, &[(*copy).into()], "boxed_text_free")
+                .map_err(|e| crate::error::factory::llvm_build_failed("rt_string_free", &e))?;
+        }
+        Ok(())
+    }
+
     /// Function type for calling a runtime symbol with exactly `args`: return
     /// type from `ret_from`, params from the args' own types. Used when a text
     /// argument expanded to a real `ptr` but the symbol was declared from the

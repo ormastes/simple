@@ -96,13 +96,13 @@ fn llvm_float_lexeme_constant(value: text, llvm_type: text) -> text:
     if llvm_type == "float":
         bits = math_f32_widen_bits(math_f64_round_to_f32_bits(scalar))
     val digits: [text] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
-    var literal = "0x"
+    var parts: [text] = ["0x"]
     var shift = 60
     while shift >= 0:
         val nibble = (bits >> shift) & 15
-        literal = literal + digits[nibble]
+        parts.push(digits[nibble])
         shift = shift - 4
-    literal
+    parts.join("")
 
 # Non-public statics are `hidden`, not `internal`: a top-level `val`/`var`
 # without `pub` is still importable (`use m.{NAME}`), and LLVM importers
@@ -314,8 +314,13 @@ pub fn llvm_first_duplicate_ssa_def(ir: text) -> text:
     val lines = ir.split("\n")
     var li = 0
     while li < lines.len():
-        val trimmed = lines[li].trim()
+        val raw_line = lines[li]
         li = li + 1
+        # Fast-skip lines that cannot be a `define ` header or `%name = ...` SSA
+        # definition before allocating trimmed/split strings.
+        if raw_line == "" or raw_line.starts_with(";") or raw_line.starts_with("@") or raw_line.starts_with("declare ") or raw_line.starts_with("}") or raw_line.starts_with("  br ") or raw_line.starts_with("  store ") or raw_line.starts_with("  ret ") or raw_line.starts_with("  call "):
+            continue
+        val trimmed = raw_line.trim()
         if trimmed.starts_with("define "):
             seen = {}
             # Same reason as the value-name extraction below: take the `@name(`
@@ -1158,10 +1163,16 @@ impl MirTextCodegen for MirToLlvm:
                 inst_count = inst_count + 1
                 match inst.kind:
                     case Store(_, _): has_store = true
+                    case StoreGlobal(_, _): has_store = true
                     case SetField(_, _, _): has_store = true
                     case Call(_, _, _): has_call = true
                     case CallIndirect(_, _, _, _): has_call = true
-                    case Intrinsic(_, _, _): has_call = true
+                    case Intrinsic(_, intr_name, _):
+                        # SSA phis and pure portable bitmanip intrinsics do not
+                        # touch memory; keep other intrinsics conservative.
+                        if not (intr_name == "__simple_ssa_phi" or intr_name == "bit_rotate_left" or intr_name == "bit_rotate_right" or intr_name == "bit_bswap" or intr_name == "bit_popcount" or intr_name == "bit_clz" or intr_name == "bit_ctz" or intr_name == "bit_bitreverse" or intr_name == "bit_parity"):
+                            has_call = true
+                    case InlineAsm(_, _, _, _, _, _, _): has_store = true
                     case Send(_, _, _): has_store = true
                     # Aggregate lowers to rt_alloc/rt_array_new plus word
                     # stores (llvm_emit_aggregate_impl). Without this a
@@ -2218,24 +2229,32 @@ impl MirTextCodegen for MirToLlvm:
         # only on external reference so direct calls and function pointers
         # share the same ABI. Byte offsets have no alignment guarantee.
         if name == "spl_load_i64" or name == "spl_load_u8" or name == "spl_store_i64" or name == "spl_store_u8":
-            val address_ir = " alwaysinline {\n  %ptr = inttoptr i64 %base to ptr\n  %address = getelementptr i8, ptr %ptr, i64 %offset\n"
+            val load_attrs = " alwaysinline nounwind willreturn readonly {\n  %ptr = inttoptr i64 %base to ptr\n  %address = getelementptr i8, ptr %ptr, i64 %offset\n"
+            val store_attrs = " alwaysinline nounwind willreturn {\n  %ptr = inttoptr i64 %base to ptr\n  %address = getelementptr i8, ptr %ptr, i64 %offset\n"
             if name == "spl_load_i64" or name == "spl_load_u8":
                 val read_ir = if name == "spl_load_i64": "  %value = load i64, ptr %address, align 1" else: "  %byte = load i8, ptr %address, align 1\n  %value = zext i8 %byte to i64"
-                return "define internal i64 @" + name + "(i64 %base, i64 %offset)" + address_ir + read_ir + "\n  ret i64 %value\n}"
+                return "define internal i64 @" + name + "(i64 %base, i64 %offset)" + load_attrs + read_ir + "\n  ret i64 %value\n}"
             val write_ir = if name == "spl_store_i64": "  store i64 %value, ptr %address, align 1" else: "  %byte = trunc i64 %value to i8\n  store i8 %byte, ptr %address, align 1"
-            return "define internal void @" + name + "(i64 %base, i64 %offset, i64 %value)" + address_ir + write_ir + "\n  ret void\n}"
+            return "define internal void @" + name + "(i64 %base, i64 %offset, i64 %value)" + store_attrs + write_ir + "\n  ret void\n}"
         var ret_ty = self.lookup_function_return_type(name)
         if ret_ty == "" or ret_ty == "nil":
             ret_ty = "i64"
         if ret_ty != "void":
             ret_ty = self.valid_llvm_type(ret_ty)
+        val pure_llvm_intr = (
+            name.starts_with("llvm.fshl.") or name.starts_with("llvm.fshr.") or
+            name.starts_with("llvm.bswap.") or name.starts_with("llvm.ctpop.") or
+            name.starts_with("llvm.ctlz.") or name.starts_with("llvm.cttz.") or
+            name.starts_with("llvm.bitreverse.") or name.starts_with("llvm.pow.")
+        )
+        val decl_attrs = if pure_llvm_intr: " nounwind memory(none) willreturn" else: ""
         if self.function_param_types.has(name):
             # Keep the element type at the flat-Option boundary. The bootstrap
             # compiler otherwise erases this local's array receiver and can
             # resolve `join` to the unrelated ThreadHandle.join method.
             val param_tys: [text] = self.function_param_types[name]
-            return "declare {ret_ty} @{name}({param_tys.join(\", \")})"
-        "declare {ret_ty} @{name}(...)"
+            return "declare {ret_ty} @{name}({param_tys.join(\", \")}){decl_attrs}"
+        "declare {ret_ty} @{name}(...){decl_attrs}"
 
     me remember_external_call_signature(name: text, sig: MirSignature):
         """Record a CALL site's view of a callee this module does not define, so
@@ -2963,7 +2982,11 @@ impl MirTextCodegen for MirToLlvm:
                 val right_val = self.value_as_type_signed(right_raw, self.get_operand_type(right), ty, bin_unsigned)
                 if is_float_type(ty):
                     val fsuffix = if ty == "double": "f64" else: "f32"
-                    self.builder.emit("  {dest_name} = call {ty} @llvm.pow.{fsuffix}({ty} {left_val}, {ty} {right_val})")
+                    val pow_name = "llvm.pow.{fsuffix}"
+                    self.remember_function_return_type(pow_name, ty)
+                    self.remember_function_param_types(pow_name, [ty, ty])
+                    self.unknown_func_decls[pow_name] = true
+                    self.builder.emit("  {dest_name} = call {ty} @{pow_name}({ty} {left_val}, {ty} {right_val})")
                 else:
                     val nit = self.native_int()
                     self.builder.emit("  {dest_name} = call {nit} @__simple_pow({nit} {left_val}, {nit} {right_val})")
@@ -3180,6 +3203,25 @@ impl MirTextCodegen for MirToLlvm:
         if tuple_facade != "":
             call_func_name = "@" + tuple_facade
         call_func_name = self.normalize_call_callee(call_func_name)
+        # Route hot packed-array runtime calls to private alwaysinline fast-path
+        # helpers on hosted 64-bit targets (when debug info and XRay are off).
+        # Any non-packed, OOB, or invalid handle falls back to the exact runtime
+        # symbol inside the helper.
+        val dense_os_ok = self.target_os == "linux" or self.target_os == "windows" or self.target_os == "macos" or self.target_os == "freebsd"
+        val dense_arch_ok = self.target_arch == "x86_64" or self.target_arch == "aarch64"
+        if not self.debug_info and not self.xray_module_on and func.call_origin == MirCallOrigin.Runtime and dense_os_ok and dense_arch_ok:
+            if call_func_name == "@rt_typed_f64_at" and args.len() == 2:
+                call_func_name = "@simple.dense.f64_at"
+            elif call_func_name == "@rt_typed_f64_set" and args.len() == 3:
+                call_func_name = "@simple.dense.f64_set"
+            elif call_func_name == "@rt_bytes_u8_at" and args.len() == 2:
+                call_func_name = "@simple.dense.u8_at"
+            elif call_func_name == "@rt_typed_words_u64_at" and args.len() == 2:
+                call_func_name = "@simple.dense.u64_at"
+            elif call_func_name == "@rt_typed_words_u32_at" and args.len() == 2:
+                call_func_name = "@simple.dense.u32_at"
+            elif call_func_name == "@rt_array_len" and args.len() == 1:
+                call_func_name = "@simple.dense.array_len"
         # Inline typed-bytes LE loads (no per-call registry lock). Only when
         # the destination is a plain i64; anything else keeps the runtime call.
         val inline_tb_width = self.inline_typed_bytes_le_supported(call_func_name, args.len())

@@ -1,0 +1,711 @@
+#!/bin/sh
+# measure-smaps-private-rss.shs — Linux /proc/<pid>/smaps_rollup, /proc/<pid>/smaps,
+# and /proc/<pid>/status private-RSS attribution tool (POSIX /bin/sh).
+#
+# Usage:
+#   sh scripts/perf/measure-smaps-private-rss.shs [options] -- <cmd...>
+#   sh scripts/perf/measure-smaps-private-rss.shs [options] --pid <pid>
+#   sh scripts/perf/measure-smaps-private-rss.shs [options] --matrix
+#   sh scripts/perf/measure-smaps-private-rss.shs [options] --peers simple,local_simple,python3,go,java,c
+#   sh scripts/perf/measure-smaps-private-rss.shs --selftest
+#
+# Options:
+#   --label <name>         Label for the single command or PID measurement (default: cmd)
+#   --format <sdn|json>    Output format: sdn (default) or json (explicit interop export)
+#   --out <path>           Write output to file instead of stdout
+#   --pid <pid>            Sample an already-running Linux PID
+#   --matrix               Run the default peer matrix (simple,local_simple,python3,go,java,c)
+#   --peers <csv>          Comma-separated peer subset from: simple,local_simple,python3,go,java,c
+#   --retries <n>          Retries when an ultra-fast command exits before a sample (default: 3)
+#   --no-smaps-detail      Skip per-VMA /proc/<pid>/smaps category breakdown
+#   --passthrough-stderr   Forward child stderr instead of redirecting to /dev/null
+#   --selftest             Verify SDN and JSON output modes on live Linux /proc
+#   -h, --help             Show this help message
+#
+# Output:
+#   SDN by default (smaps_private_rss_receipt + smaps_mapping_attribution tables).
+#   JSON when --format json is explicitly requested.
+#
+# Reference:
+#   doc/03_plan/compiler/perf/native_interp_jit_loader_performance_optimization_2026-12-05.md §§1, 6, 13
+
+set -u
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+SCHEMA="smaps_private_rss_v1"
+
+usage() {
+    sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    printf 'measure-smaps-private-rss: ERROR: %s\n' "$1" >&2
+    exit 2
+}
+
+now_ms() {
+    _nm=$(date +%s%N 2>/dev/null)
+    case "$_nm" in
+        *N|'') printf '%s\n' $(( $(date +%s) * 1000 )) ;;
+        *) printf '%s\n' $(( _nm / 1000000 )) ;;
+    esac
+}
+
+sdn_quote() {
+    _sq=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf '"%s"' "$_sq"
+}
+
+json_quote() {
+    _jq=$(printf '%s' "$1" | awk '
+        BEGIN { ORS = "" }
+        {
+            if (NR > 1) printf "\\n"
+            s = $0
+            gsub(/\\/, "\\\\", s)
+            gsub(/"/, "\\\"", s)
+            gsub(/\t/, "\\t", s)
+            gsub(/\r/, "\\r", s)
+            printf "%s", s
+        }
+    ')
+    printf '"%s"' "$_jq"
+}
+
+is_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/smaps-private-rss.XXXXXX") || die "mktemp -d failed"
+trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+
+ENTRIES_TSV="$WORK_DIR/entries.tsv"
+MAPPINGS_TSV="$WORK_DIR/mappings.tsv"
+: > "$ENTRIES_TSV"
+: > "$MAPPINGS_TSV"
+
+HOST_ARCH=$(uname -m 2>/dev/null || echo unknown)
+HOST_KERNEL=$(uname -sr 2>/dev/null || echo unknown)
+MEASURED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)
+TAB=$(printf '\t')
+
+# Parse a captured /proc/<pid>/smaps file into per-category KiB totals.
+# Emits tab-separated lines:
+#   label, category, vma_count, rss, pss, priv_clean, priv_dirty, priv_total, shared_clean, shared_dirty, anon
+aggregate_smaps_file() {
+    _asf_label=$1
+    _asf_file=$2
+    _asf_exe=$3
+    [ -s "$_asf_file" ] || return 0
+    awk -v lbl="$_asf_label" -v exe="$_asf_exe" '
+        function classify(path) {
+            if (path == "") return "anon"
+            if (path == "[heap]") return "heap"
+            if (path == "[stack]" || index(path, "[stack:") == 1) return "stack"
+            if (path == "[vdso]" || path == "[vvar]" || path == "[vsyscall]" || path == "[vvar_vclock]") return "vdso_vvar"
+            if (exe != "" && path == exe) return "exe"
+            if (index(path, ".so") > 0 || index(path, "/lib/") > 0 || index(path, "/lib64/") > 0 || index(path, "/usr/lib/") > 0) return "shared_lib"
+            if (substr(path, 1, 1) == "/") return "file_other"
+            return "anon"
+        }
+        /^[0-9a-fA-F]+-[0-9a-fA-F]+ / {
+            path = ""
+            if (NF >= 6) {
+                path = $6
+                for (i = 7; i <= NF; i++) path = path " " $i
+            }
+            cat = classify(path)
+            vma[cat]++
+            seen[cat] = 1
+            next
+        }
+        /^Rss:/           { rss[cat] += $2; next }
+        /^Pss:/           { pss[cat] += $2; next }
+        /^Private_Clean:/ { pc[cat]  += $2; next }
+        /^Private_Dirty:/ { pd[cat]  += $2; next }
+        /^Shared_Clean:/  { sc[cat]  += $2; next }
+        /^Shared_Dirty:/  { sd[cat]  += $2; next }
+        /^Anonymous:/     { an[cat]  += $2; next }
+        END {
+            order[1] = "exe"
+            order[2] = "shared_lib"
+            order[3] = "heap"
+            order[4] = "stack"
+            order[5] = "anon"
+            order[6] = "file_other"
+            order[7] = "vdso_vvar"
+            for (k = 1; k <= 7; k++) {
+                c = order[k]
+                if (seen[c]) {
+                    r = rss[c] + 0
+                    p = pss[c] + 0
+                    p_c = pc[c] + 0
+                    p_d = pd[c] + 0
+                    p_t = p_c + p_d
+                    s_c = sc[c] + 0
+                    s_d = sd[c] + 0
+                    a = an[c] + 0
+                    printf "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", lbl, c, vma[c]+0, r, p, p_c, p_d, p_t, s_c, s_d, a
+                }
+            }
+        }
+    ' "$_asf_file" >> "$MAPPINGS_TSV"
+}
+
+record_entry() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
+        "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "${17}" "${18}" "${19}" "${20}" "${21}" \
+        >> "$ENTRIES_TSV"
+}
+
+# Read /proc/<pid>/smaps_rollup + /proc/<pid>/status + /proc/<pid>/smaps once.
+sample_existing_pid() {
+    _sep_pid=$1
+    _sep_label=$2
+    [ -r "/proc/$_sep_pid/smaps_rollup" ] || die "cannot read /proc/$_sep_pid/smaps_rollup (missing PID or permissions)"
+    _sep_cmd=""
+    if [ -r "/proc/$_sep_pid/cmdline" ]; then
+        _sep_cmd=$(tr '\0' ' ' < "/proc/$_sep_pid/cmdline" 2>/dev/null | sed 's/ *$//')
+    fi
+    [ -n "$_sep_cmd" ] || _sep_cmd="pid:$_sep_pid"
+    _sep_exe=$(readlink "/proc/$_sep_pid/exe" 2>/dev/null || echo "")
+
+    _rss=0; _pss=0; _sc=0; _sd=0; _pc=0; _pd=0; _anon=0; _swap=0
+    {
+        while IFS=": 	" read -r _k _v _rest; do
+            case "$_k" in
+                Rss) _rss=$_v ;;
+                Pss) _pss=$_v ;;
+                Shared_Clean) _sc=$_v ;;
+                Shared_Dirty) _sd=$_v ;;
+                Private_Clean) _pc=$_v ;;
+                Private_Dirty) _pd=$_v ;;
+                Anonymous) _anon=$_v ;;
+                Swap) _swap=$_v ;;
+            esac
+        done < "/proc/$_sep_pid/smaps_rollup"
+    } 2>/dev/null
+
+    _hwm=0; _vmrss=0; _ra=0; _rf=0; _rs=0
+    {
+        while IFS=": 	" read -r _k _v _rest; do
+            case "$_k" in
+                VmHWM) _hwm=$_v ;;
+                VmRSS) _vmrss=$_v ;;
+                RssAnon) _ra=$_v ;;
+                RssFile) _rf=$_v ;;
+                RssShmem) _rs=$_v ;;
+            esac
+        done < "/proc/$_sep_pid/status"
+    } 2>/dev/null
+
+    _priv_tot=$(( _pc + _pd ))
+    _file_backed=$(( _rss - _anon ))
+    [ "$_file_backed" -lt 0 ] && _file_backed=0
+
+    record_entry "$_sep_label" "proc_pid_snapshot" "0" "0" "1" \
+        "$_hwm" "$_vmrss" "$_rss" "$_pss" "$_pc" "$_pd" "$_priv_tot" \
+        "$_sc" "$_sd" "$_anon" "$_file_backed" "$_ra" "$_rf" "$_rs" "$_swap" "$_sep_cmd"
+
+    if [ "$SMAPS_DETAIL" = "1" ] && [ -r "/proc/$_sep_pid/smaps" ]; then
+        _smap_f="$WORK_DIR/smaps_pid_${_sep_pid}.txt"
+        cat "/proc/$_sep_pid/smaps" > "$_smap_f" 2>/dev/null || true
+        aggregate_smaps_file "$_sep_label" "$_smap_f" "$_sep_exe"
+    fi
+}
+
+# Launch a command and sample /proc/<pid>/smaps_rollup + /proc/<pid>/status + /proc/<pid>/smaps.
+measure_command() {
+    _mc_label=$1
+    shift
+    [ "$#" -gt 0 ] || die "no command given for label $_mc_label"
+
+    _mc_cmd_str=""
+    for _arg in "$@"; do
+        if [ -z "$_mc_cmd_str" ]; then
+            _mc_cmd_str="$_arg"
+        else
+            _mc_cmd_str="$_mc_cmd_str $_arg"
+        fi
+    done
+
+    _parent_comm=""
+    if [ -r "/proc/$$/comm" ]; then
+        IFS= read -r _parent_comm < "/proc/$$/comm" 2>/dev/null || _parent_comm=""
+    fi
+    _target_base=$(basename -- "$1" 2>/dev/null || echo "$1")
+
+    _attempt=0
+    _done_measured=0
+    _best_rc=0
+    _best_wall=0
+    _best_samples=0
+    _best_hwm=0
+    _best_vmrss=0
+    _best_rss=0
+    _best_pss=0
+    _best_pc=0
+    _best_pd=0
+    _best_sc=0
+    _best_sd=0
+    _best_anon=0
+    _best_ra=0
+    _best_rf=0
+    _best_rs=0
+    _best_swap=0
+    _best_exe=""
+    _smaps_best="$WORK_DIR/smaps_best_${_mc_label}.txt"
+    _smaps_tmp="$WORK_DIR/smaps_tmp_${_mc_label}.txt"
+
+    while [ "$_attempt" -lt "$RETRIES" ]; do
+        _attempt=$(( _attempt + 1 ))
+        rm -f "$_smaps_best" "$_smaps_tmp"
+
+        _t0=$(now_ms)
+        if [ "$PASSTHROUGH_STDERR" = "1" ]; then
+            "$@" >/dev/null &
+        else
+            "$@" >/dev/null 2>&1 &
+        fi
+        _pid=$!
+
+        _samples=0
+        _post_exec_seen=0
+        _max_rss=0
+        _max_hwm=0
+        _last_smaps_rss=-1
+        _b_vmrss=0
+        _b_pss=0
+        _b_pc=0
+        _b_pd=0
+        _b_sc=0
+        _b_sd=0
+        _b_anon=0
+        _b_ra=0
+        _b_rf=0
+        _b_rs=0
+        _b_swap=0
+        _b_exe=""
+
+        while [ -r "/proc/$_pid/smaps_rollup" ]; do
+            _cur_comm=""
+            { IFS= read -r _cur_comm < "/proc/$_pid/comm"; } 2>/dev/null || _cur_comm=""
+            _is_post=0
+            if [ -n "$_cur_comm" ]; then
+                if [ "$_cur_comm" != "$_parent_comm" ] || [ "$_target_base" = "$_parent_comm" ]; then
+                    _is_post=1
+                fi
+            fi
+
+            _r_rss=""; _r_pss=0; _r_sc=0; _r_sd=0; _r_pc=0; _r_pd=0; _r_anon=0; _r_swap=0
+            {
+                while IFS=": 	" read -r _k _v _rest; do
+                    case "$_k" in
+                        Rss) _r_rss=$_v ;;
+                        Pss) _r_pss=$_v ;;
+                        Shared_Clean) _r_sc=$_v ;;
+                        Shared_Dirty) _r_sd=$_v ;;
+                        Private_Clean) _r_pc=$_v ;;
+                        Private_Dirty) _r_pd=$_v ;;
+                        Anonymous) _r_anon=$_v ;;
+                        Swap) _r_swap=$_v ;;
+                    esac
+                done < "/proc/$_pid/smaps_rollup"
+            } 2>/dev/null || break
+
+            is_uint "$_r_rss" || break
+            _samples=$(( _samples + 1 ))
+
+            _s_ok=0; _s_hwm=0; _s_vmrss=0; _s_ra=0; _s_rf=0; _s_rs=0
+            {
+                while IFS=": 	" read -r _k _v _rest; do
+                    case "$_k" in
+                        VmHWM) _s_hwm=$_v; _s_ok=1 ;;
+                        VmRSS) _s_vmrss=$_v ;;
+                        RssAnon) _s_ra=$_v ;;
+                        RssFile) _s_rf=$_v ;;
+                        RssShmem) _s_rs=$_v ;;
+                    esac
+                done < "/proc/$_pid/status"
+            } 2>/dev/null || true
+
+            _take=0
+            if [ "$_is_post" = "1" ] && [ "$_post_exec_seen" = "0" ]; then
+                # First post-exec sample replaces any pre-exec shell sample.
+                _post_exec_seen=1
+                _max_rss=0
+                _max_hwm=0
+                _last_smaps_rss=-1
+                _take=1
+            elif [ "$_is_post" = "1" ] || [ "$_post_exec_seen" = "0" ]; then
+                if [ "$_s_ok" = "1" ] && is_uint "$_s_hwm" && [ "$_s_hwm" -gt "$_max_hwm" ]; then
+                    _max_hwm=$_s_hwm
+                fi
+                if [ "$_r_rss" -ge "$_max_rss" ]; then
+                    _take=1
+                fi
+            fi
+
+            if [ "$_take" = "1" ]; then
+                _max_rss=$_r_rss
+                _b_pss=$_r_pss
+                _b_pc=$_r_pc
+                _b_pd=$_r_pd
+                _b_sc=$_r_sc
+                _b_sd=$_r_sd
+                _b_anon=$_r_anon
+                _b_swap=$_r_swap
+                if [ "$_s_ok" = "1" ]; then
+                    is_uint "$_s_hwm" && [ "$_s_hwm" -gt "$_max_hwm" ] && _max_hwm=$_s_hwm
+                    is_uint "$_s_vmrss" && [ "$_s_vmrss" -gt 0 ] && _b_vmrss=$_s_vmrss
+                    is_uint "$_s_ra" && _b_ra=$_s_ra
+                    is_uint "$_s_rf" && _b_rf=$_s_rf
+                    is_uint "$_s_rs" && _b_rs=$_s_rs
+                fi
+
+                if [ "$SMAPS_DETAIL" = "1" ] && [ "$_is_post" = "1" ]; then
+                    # Throttle smaps snapshots so fast processes still yield many rollup samples.
+                    if [ "$_last_smaps_rss" -lt 0 ] || [ "$_r_rss" -ge $(( _last_smaps_rss + 1024 )) ]; then
+                        if [ -z "$_b_exe" ]; then
+                            _cur_exe=$(readlink "/proc/$_pid/exe" 2>/dev/null || echo "")
+                            [ -n "$_cur_exe" ] && _b_exe="$_cur_exe"
+                        fi
+                        if cat "/proc/$_pid/smaps" > "$_smaps_tmp" 2>/dev/null && [ -s "$_smaps_tmp" ]; then
+                            mv -f "$_smaps_tmp" "$_smaps_best"
+                            _last_smaps_rss=$_r_rss
+                        fi
+                    fi
+                fi
+            fi
+        done
+
+        wait "$_pid"
+        _rc=$?
+        _t1=$(now_ms)
+        _wall=$(( _t1 - _t0 ))
+        [ "$_wall" -lt 0 ] && _wall=0
+
+        _best_rc=$_rc
+        _best_wall=$_wall
+        _best_samples=$_samples
+        _best_hwm=$_max_hwm
+        _best_vmrss=$_b_vmrss
+        _best_rss=$_max_rss
+        _best_pss=$_b_pss
+        _best_pc=$_b_pc
+        _best_pd=$_b_pd
+        _best_sc=$_b_sc
+        _best_sd=$_b_sd
+        _best_anon=$_b_anon
+        _best_ra=$_b_ra
+        _best_rf=$_b_rf
+        _best_rs=$_b_rs
+        _best_swap=$_b_swap
+        _best_exe=$_b_exe
+
+        if [ "$_samples" -gt 0 ] && [ "$_max_rss" -gt 0 ]; then
+            if [ "$_post_exec_seen" = "1" ] || [ "$_attempt" -ge "$RETRIES" ]; then
+                _done_measured=1
+                break
+            fi
+        fi
+    done
+
+    if [ "$_done_measured" = "1" ] && [ "$_best_rss" -gt 0 ]; then
+        [ "$_best_hwm" -lt "$_best_rss" ] && _best_hwm=$_best_rss
+        [ "$_best_vmrss" -eq 0 ] && _best_vmrss=$_best_rss
+        _priv_tot=$(( _best_pc + _best_pd ))
+        _file_backed=$(( _best_rss - _best_anon ))
+        [ "$_file_backed" -lt 0 ] && _file_backed=0
+
+        record_entry "$_mc_label" "proc_smaps_rollup" "$_best_rc" "$_best_wall" "$_best_samples" \
+            "$_best_hwm" "$_best_vmrss" "$_best_rss" "$_best_pss" "$_best_pc" "$_best_pd" "$_priv_tot" \
+            "$_best_sc" "$_best_sd" "$_best_anon" "$_file_backed" "$_best_ra" "$_best_rf" "$_best_rs" "$_best_swap" "$_mc_cmd_str"
+
+        if [ "$SMAPS_DETAIL" = "1" ] && [ -s "$_smaps_best" ]; then
+            aggregate_smaps_file "$_mc_label" "$_smaps_best" "$_best_exe"
+        fi
+    else
+        # Fail closed honestly without fabricating zero counters as measured.
+        record_entry "$_mc_label" "unmeasured" "$_best_rc" "$_best_wall" "0" \
+            "-1" "-1" "-1" "-1" "-1" "-1" "-1" \
+            "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "$_mc_cmd_str"
+    fi
+}
+
+resolve_simple_bin() {
+    _rsb_rel=$1
+    if [ -x "$REPO_ROOT/$_rsb_rel" ]; then
+        printf '%s\n' "$REPO_ROOT/$_rsb_rel"
+    elif [ -x "/home/yoon/dev/simple/$_rsb_rel" ]; then
+        printf '%s\n' "/home/yoon/dev/simple/$_rsb_rel"
+    else
+        printf '\n'
+    fi
+}
+
+run_peer_matrix() {
+    _rpm_csv=$1
+    _old_ifs=$IFS
+    IFS=,
+    set -- $_rpm_csv
+    IFS=$_old_ifs
+
+    for _peer in "$@"; do
+        case "$_peer" in
+            simple)
+                _bin=$(resolve_simple_bin "bin/simple")
+                if [ -n "$_bin" ]; then
+                    measure_command "simple" "$_bin" --version
+                else
+                    record_entry "simple" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "bin/simple --version"
+                fi
+                ;;
+            local_simple)
+                _bin=$(resolve_simple_bin "bin/local/simple")
+                if [ -n "$_bin" ]; then
+                    measure_command "local_simple" "$_bin" --version
+                else
+                    record_entry "local_simple" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "bin/local/simple --version"
+                fi
+                ;;
+            python3)
+                if command -v python3 >/dev/null 2>&1; then
+                    measure_command "python3" python3 -c pass
+                else
+                    record_entry "python3" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "python3 -c pass"
+                fi
+                ;;
+            go)
+                if command -v go >/dev/null 2>&1; then
+                    measure_command "go" go version
+                else
+                    record_entry "go" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "go version"
+                fi
+                ;;
+            java)
+                if command -v java >/dev/null 2>&1; then
+                    measure_command "java" java -version
+                else
+                    record_entry "java" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "java -version"
+                fi
+                ;;
+            c)
+                _cc=""
+                if command -v gcc >/dev/null 2>&1; then
+                    _cc=gcc
+                elif command -v cc >/dev/null 2>&1; then
+                    _cc=cc
+                fi
+                if [ -n "$_cc" ]; then
+                    _c_src="$WORK_DIR/c_noop.c"
+                    _c_bin="$WORK_DIR/c_noop"
+                    cat > "$_c_src" <<'EOF'
+#include <time.h>
+int main(void) {
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 5000000L;
+    nanosleep(&ts, 0);
+    return 0;
+}
+EOF
+                    if "$_cc" -O2 "$_c_src" -o "$_c_bin" 2>/dev/null; then
+                        measure_command "c" "$_c_bin"
+                    else
+                        record_entry "c" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "c_noop"
+                    fi
+                else
+                    record_entry "c" "unavailable" "-1" "0" "0" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "-1" "c_noop"
+                fi
+                ;;
+            *)
+                die "unknown peer '$_peer' (expected simple,local_simple,python3,go,java,c)"
+                ;;
+        esac
+    done
+}
+
+emit_sdn() {
+    printf 'smaps_private_rss_receipt |schema, label, method, host_arch, host_kernel, measured_at_utc, exit_code, wall_ms, proc_samples, vm_hwm_kib, vm_rss_kib, rss_kib, pss_kib, private_clean_kib, private_dirty_kib, private_total_kib, shared_clean_kib, shared_dirty_kib, anonymous_kib, file_backed_kib, rss_anon_kib, rss_file_kib, rss_shmem_kib, swap_kib, command|\n'
+    while IFS="$TAB" read -r _lbl _meth _rc _wall _smp _hwm _vmrss _rss _pss _pc _pd _pt _sc _sd _an _fb _ra _rf _rs _sw _cmd; do
+        [ -n "$_lbl" ] || continue
+        printf '    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n' \
+            "$(sdn_quote "$SCHEMA")" \
+            "$(sdn_quote "$_lbl")" \
+            "$(sdn_quote "$_meth")" \
+            "$(sdn_quote "$HOST_ARCH")" \
+            "$(sdn_quote "$HOST_KERNEL")" \
+            "$(sdn_quote "$MEASURED_AT")" \
+            "$_rc" "$_wall" "$_smp" \
+            "$_hwm" "$_vmrss" "$_rss" "$_pss" "$_pc" "$_pd" "$_pt" \
+            "$_sc" "$_sd" "$_an" "$_fb" "$_ra" "$_rf" "$_rs" "$_sw" \
+            "$(sdn_quote "$_cmd")"
+    done < "$ENTRIES_TSV"
+
+    printf 'smaps_mapping_attribution |label, category, vma_count, rss_kib, pss_kib, private_clean_kib, private_dirty_kib, private_total_kib, shared_clean_kib, shared_dirty_kib, anonymous_kib|\n'
+    while IFS="$TAB" read -r _mlbl _mcat _mvma _mrss _mpss _mpc _mpd _mpt _msc _msd _man; do
+        [ -n "$_mlbl" ] || continue
+        printf '    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s\n' \
+            "$(sdn_quote "$_mlbl")" \
+            "$(sdn_quote "$_mcat")" \
+            "$_mvma" "$_mrss" "$_mpss" "$_mpc" "$_mpd" "$_mpt" "$_msc" "$_msd" "$_man"
+    done < "$MAPPINGS_TSV"
+}
+
+emit_json() {
+    printf '{\n'
+    printf '  "schema": %s,\n' "$(json_quote "$SCHEMA")"
+    printf '  "host_arch": %s,\n' "$(json_quote "$HOST_ARCH")"
+    printf '  "host_kernel": %s,\n' "$(json_quote "$HOST_KERNEL")"
+    printf '  "measured_at_utc": %s,\n' "$(json_quote "$MEASURED_AT")"
+    printf '  "entries": [\n'
+    _first_entry=1
+    while IFS="$TAB" read -r _lbl _meth _rc _wall _smp _hwm _vmrss _rss _pss _pc _pd _pt _sc _sd _an _fb _ra _rf _rs _sw _cmd; do
+        [ -n "$_lbl" ] || continue
+        if [ "$_first_entry" = "0" ]; then
+            printf ',\n'
+        fi
+        _first_entry=0
+        printf '    {\n'
+        printf '      "label": %s,\n' "$(json_quote "$_lbl")"
+        printf '      "method": %s,\n' "$(json_quote "$_meth")"
+        printf '      "command": %s,\n' "$(json_quote "$_cmd")"
+        printf '      "exit_code": %s,\n' "$_rc"
+        printf '      "wall_ms": %s,\n' "$_wall"
+        printf '      "proc_samples": %s,\n' "$_smp"
+        printf '      "vm_hwm_kib": %s,\n' "$_hwm"
+        printf '      "vm_rss_kib": %s,\n' "$_vmrss"
+        printf '      "rss_kib": %s,\n' "$_rss"
+        printf '      "pss_kib": %s,\n' "$_pss"
+        printf '      "private_clean_kib": %s,\n' "$_pc"
+        printf '      "private_dirty_kib": %s,\n' "$_pd"
+        printf '      "private_total_kib": %s,\n' "$_pt"
+        printf '      "shared_clean_kib": %s,\n' "$_sc"
+        printf '      "shared_dirty_kib": %s,\n' "$_sd"
+        printf '      "anonymous_kib": %s,\n' "$_an"
+        printf '      "file_backed_kib": %s,\n' "$_fb"
+        printf '      "rss_anon_kib": %s,\n' "$_ra"
+        printf '      "rss_file_kib": %s,\n' "$_rf"
+        printf '      "rss_shmem_kib": %s,\n' "$_rs"
+        printf '      "swap_kib": %s,\n' "$_sw"
+        printf '      "mappings": [\n'
+        _first_map=1
+        while IFS="$TAB" read -r _mlbl _mcat _mvma _mrss _mpss _mpc _mpd _mpt _msc _msd _man; do
+            [ "$_mlbl" = "$_lbl" ] || continue
+            if [ "$_first_map" = "0" ]; then
+                printf ',\n'
+            fi
+            _first_map=0
+            printf '        {"category": %s, "vma_count": %s, "rss_kib": %s, "pss_kib": %s, "private_clean_kib": %s, "private_dirty_kib": %s, "private_total_kib": %s, "shared_clean_kib": %s, "shared_dirty_kib": %s, "anonymous_kib": %s}' \
+                "$(json_quote "$_mcat")" "$_mvma" "$_mrss" "$_mpss" "$_mpc" "$_mpd" "$_mpt" "$_msc" "$_msd" "$_man"
+        done < "$MAPPINGS_TSV"
+        if [ "$_first_map" = "0" ]; then
+            printf '\n'
+        fi
+        printf '      ]\n'
+        printf '    }'
+    done < "$ENTRIES_TSV"
+    if [ "$_first_entry" = "0" ]; then
+        printf '\n'
+    fi
+    printf '  ]\n'
+    printf '}\n'
+}
+
+selftest() {
+    [ -r /proc/self/smaps_rollup ] || die "selftest requires Linux /proc/self/smaps_rollup"
+    _st_sdn="$WORK_DIR/selftest.sdn"
+    _st_json="$WORK_DIR/selftest.json"
+
+    sh "$0" --label selftest_pid --pid "$$" > "$_st_sdn" || die "selftest PID SDN failed"
+    grep -q '^smaps_private_rss_receipt |schema,' "$_st_sdn" || die "selftest SDN missing receipt table"
+    grep -q '"smaps_private_rss_v1", "selftest_pid", "proc_pid_snapshot"' "$_st_sdn" || die "selftest SDN missing row"
+    grep -q '^smaps_mapping_attribution |label,' "$_st_sdn" || die "selftest SDN missing mapping table"
+
+    sh "$0" --label selftest_cmd --format json -- sh -c 'i=0; while [ $i -lt 500 ]; do i=$((i+1)); done' > "$_st_json" || die "selftest CMD JSON failed"
+    grep -q '"schema": "smaps_private_rss_v1"' "$_st_json" || die "selftest JSON missing schema"
+    grep -q '"label": "selftest_cmd"' "$_st_json" || die "selftest JSON missing label"
+    grep -q '"private_dirty_kib": [1-9]' "$_st_json" || die "selftest JSON missing positive private_dirty_kib"
+    grep -q '"rss_kib": [1-9]' "$_st_json" || die "selftest JSON missing positive rss_kib"
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -m json.tool "$_st_json" >/dev/null || die "selftest JSON failed python3 -m json.tool validation"
+    fi
+
+    printf 'selftest: PASS — verified SDN default and JSON explicit export via /proc/<pid>/smaps_rollup\n'
+}
+
+# Parse CLI flags
+FORMAT="sdn"
+LABEL="cmd"
+OUT_PATH=""
+TARGET_PID=""
+MATRIX_PEERS=""
+RETRIES=3
+SMAPS_DETAIL=1
+PASSTHROUGH_STDERR=0
+DO_SELFTEST=0
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --selftest) DO_SELFTEST=1; shift ;;
+        --label) [ "$#" -ge 2 ] || die "--label requires a value"; LABEL=$2; shift 2 ;;
+        --format) [ "$#" -ge 2 ] || die "--format requires a value"; FORMAT=$2; shift 2 ;;
+        --out) [ "$#" -ge 2 ] || die "--out requires a value"; OUT_PATH=$2; shift 2 ;;
+        --pid) [ "$#" -ge 2 ] || die "--pid requires a value"; TARGET_PID=$2; shift 2 ;;
+        --matrix) MATRIX_PEERS="simple,local_simple,python3,go,java,c"; shift ;;
+        --peers) [ "$#" -ge 2 ] || die "--peers requires a CSV value"; MATRIX_PEERS=$2; shift 2 ;;
+        --retries) [ "$#" -ge 2 ] || die "--retries requires a number"; RETRIES=$2; shift 2 ;;
+        --smaps-detail) SMAPS_DETAIL=1; shift ;;
+        --no-smaps-detail) SMAPS_DETAIL=0; shift ;;
+        --passthrough-stderr) PASSTHROUGH_STDERR=1; shift ;;
+        --) shift; break ;;
+        -*) die "unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+
+case "$FORMAT" in
+    sdn|json) ;;
+    *) die "invalid --format '$FORMAT' (expected sdn or json)" ;;
+esac
+
+is_uint "$RETRIES" && [ "$RETRIES" -ge 1 ] || die "--retries must be a positive integer"
+
+if [ "$DO_SELFTEST" = "1" ]; then
+    selftest
+    exit $?
+fi
+
+[ -d /proc/self ] || die "Linux /proc filesystem is required"
+
+if [ -n "$TARGET_PID" ]; then
+    is_uint "$TARGET_PID" || die "--pid must be numeric"
+    sample_existing_pid "$TARGET_PID" "$LABEL"
+elif [ -n "$MATRIX_PEERS" ]; then
+    run_peer_matrix "$MATRIX_PEERS"
+else
+    [ "$#" -gt 0 ] || die "provide -- <cmd...>, --pid <pid>, --matrix, or --selftest"
+    measure_command "$LABEL" "$@"
+fi
+
+if [ -n "$OUT_PATH" ]; then
+    if [ "$FORMAT" = "json" ]; then
+        emit_json > "$OUT_PATH" || die "cannot write $OUT_PATH"
+    else
+        emit_sdn > "$OUT_PATH" || die "cannot write $OUT_PATH"
+    fi
+else
+    if [ "$FORMAT" = "json" ]; then
+        emit_json
+    else
+        emit_sdn
+    fi
+fi

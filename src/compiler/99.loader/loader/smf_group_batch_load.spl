@@ -176,6 +176,11 @@ fn native_group_batch_preflight(path: text,
     val relocs = reader.sffi.mem.read_relocations()?
     var code_relocs: [SmfRelocEntry] = []
     var data_relocs: Dict<i64, [SmfRelocEntry]> = {}
+    # Flat SoA per-section chains avoid O(R^2) Dict<i64, [SmfRelocEntry]> copy-on-push.
+    var dr_head: [i64] = []
+    var dr_tail: [i64] = []
+    var dr_entries: [SmfRelocEntry] = []
+    var dr_next: [i64] = []
     for reloc in relocs:
         if reloc.symbol_index < 0 or reloc.symbol_index >= symbols.len():
             return Err("native group SMF relocation symbol index is invalid")
@@ -191,9 +196,22 @@ fn native_group_batch_preflight(path: text,
                     reloc.offset > sections[source].data.len() or
                     width > sections[source].data.len() - reloc.offset:
                 return Err("native group data relocation patch is invalid")
-            var bucket = data_relocs[source] ?? []
-            bucket = bucket.push(reloc)
-            data_relocs[source] = bucket
+            if dr_head.len() == 0:
+                var si: i64 = 0
+                while si < sections.len():
+                    dr_head.push(-1)
+                    dr_tail.push(-1)
+                    si = si + 1
+            val slot = dr_entries.len()
+            dr_entries.push(reloc)
+            dr_next.push(-1)
+            if dr_head[source] < 0:
+                dr_head[source] = slot
+                dr_tail[source] = slot
+            else:
+                val prev_tail = dr_tail[source]
+                dr_next[prev_tail] = slot
+                dr_tail[source] = slot
         else:
             return Err("native group relocation source section is unsupported")
         val target = symbols[reloc.symbol_index]
@@ -208,6 +226,17 @@ fn native_group_batch_preflight(path: text,
                      (target.ty == SymbolType.Data or
                       target.ty == SymbolType.Type)):
             return Err("native group SMF relocation target is unsupported")
+    if dr_entries.len() > 0:
+        var sec_i: i64 = 1
+        while sec_i < dr_head.len():
+            var cur = dr_head[sec_i]
+            if cur >= 0:
+                var bucket: [SmfRelocEntry] = []
+                while cur >= 0:
+                    bucket.push(dr_entries[cur])
+                    cur = dr_next[cur]
+                data_relocs[sec_i] = bucket
+            sec_i = sec_i + 1
     # Keep the admitted ownership plan; mapping does not change symbol offsets.
     val code_partition = smf_partition_code_relocations_v1(code_relocs, code)?
     Ok(NativeGroupBatchImageV1(path, reader, bytes, symbols,
@@ -338,21 +367,20 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
     # unique public function in this fully preflighted batch.
     for image in images:
         for symbol in image.symbols:
-            if symbol.section_index == -1 and
-                    not public_names.has(symbol.name) and
-                    not loader.global_symbol_addresses.has(symbol.name):
-                return Err("native group batch has unresolved import {symbol.name}")
-            if symbol.section_index == -1 and
-                    loader.global_symbol_addresses.has(symbol.name) and
-                    loader.global_symbol_addresses[symbol.name] == 0:
-                return Err("native group batch import has no address {symbol.name}")
-            if symbol.section_index == -1 and not public_names.has(symbol.name):
-                if not loader.global_symbols.has(symbol.name):
-                    return Err("native group batch import lifetime owner is unavailable: {symbol.name}")
-                val dependency = loader.global_symbols[symbol.name]
-                if dependency[0] == "" or not loader.modules.has(dependency[0]) or
-                        dependency[1].address != loader.global_symbol_addresses[symbol.name]:
-                    return Err("native group batch import lifetime owner is inconsistent: {symbol.name}")
+            if symbol.section_index == -1:
+                val in_batch = public_names.has(symbol.name)
+                val has_global_addr = loader.global_symbol_addresses.has(symbol.name)
+                if not in_batch and not has_global_addr:
+                    return Err("native group batch has unresolved import {symbol.name}")
+                if has_global_addr and loader.global_symbol_addresses[symbol.name] == 0:
+                    return Err("native group batch import has no address {symbol.name}")
+                if not in_batch:
+                    if not loader.global_symbols.has(symbol.name):
+                        return Err("native group batch import lifetime owner is unavailable: {symbol.name}")
+                    val dependency = loader.global_symbols[symbol.name]
+                    if dependency[0] == "" or not loader.modules.has(dependency[0]) or
+                            dependency[1].address != loader.global_symbol_addresses[symbol.name]:
+                        return Err("native group batch import lifetime owner is inconsistent: {symbol.name}")
 
     var staged: [text] = []
     # Relocation needs the complete SCC address closure, but public lookup must
@@ -366,13 +394,16 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
     val jit = moduleloader_ensure_jit(loader)
     for image in images:
         val path = image.path
+        val load_ts = current_time()
         lifecycle_on_module_load(lifecycle, path,
-            jit.exec_mapper.generation, current_time())
+            jit.exec_mapper.generation, load_ts)
         var mapped: Dict<text, LoadedSymbol> = {}
         loader.modules[path] = LoadedModule(path: path,
             reader: image.reader, symbols: mapped,
-            load_time: current_time(), version: 1)
+            load_time: load_ts, version: 1)
         staged.push(path)
+        var owned: [LoadedDataSection] = []
+        var data_section_addrs: Dict<i64, i64> = {}
         var section_index = 1
         while section_index < image.sections.len():
             val section = image.sections[section_index]
@@ -383,11 +414,11 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                 if address == 0:
                     native_group_batch_rollback(loader, staged)
                     return Err("native group data mapping failed: {path}:{section_index}")
-                var owned = loader.native_group_data_sections[path] ?? []
                 owned.push(LoadedDataSection(
                     section_index: section_index, address: address,
                     size: size, readonly: section.kind == 3,
                     got_address: 0, got_size: 0))
+                data_section_addrs[section_index] = address
                 loader.native_group_data_sections[path] = owned
                 if section.data.len() > 0:
                     val written = unsafe(capabilities: [raw_ptr]):
@@ -417,9 +448,8 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                     return Err("native group mapping failed: {path}:{symbol.name}")
                 lifecycle_on_symbol_mapped(lifecycle, path, key)
             else:
-                for section in loader.native_group_data_sections[path]:
-                    if section.section_index == sym_section:
-                        address = section.address + symbol.offset
+                if data_section_addrs.has(sym_section):
+                    address = data_section_addrs[sym_section] + symbol.offset
                 if address == 0:
                     native_group_batch_rollback(loader, staged)
                     return Err("native group data symbol has no mapped section")
@@ -427,12 +457,12 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                 size: symbol.size, ty: symbol.ty, is_jit: false,
                 file_offset: symbol.offset)
             mapped[symbol.name] = loaded
-            loader.modules[path] = LoadedModule(path: path,
-                reader: image.reader, symbols: mapped,
-                load_time: current_time(), version: 1)
             if not local:
                 exports[symbol.name] = (path, loaded)
                 addresses[symbol.name] = address
+        loader.modules[path] = LoadedModule(path: path,
+            reader: image.reader, symbols: mapped,
+            load_time: load_ts, version: 1)
 
     for image in images:
         val result = native_group_batch_apply_relocations(loader, image, addresses)

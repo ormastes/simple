@@ -66,19 +66,21 @@ fn pcc_key_new(unit_id: text, form_hash: text, dep_iface_fold: text) -> PccKey:
 # cannot change the digest.
 fn pcc_key_digest(key: PccKey) -> text:
     var feats: [text] = []
-    for f in action_key_sort_texts(key.cpu_features):
-        feats.push(canon_str(f))
-    var items: [text] = []
-    items.push(canon_field("unitId", canon_str(key.unit_id)))
-    items.push(canon_field("formHash", canon_str(key.form_hash)))
-    items.push(canon_field("depIfaceFold", canon_str(key.dep_iface_fold)))
-    items.push(canon_field("targetTriple", canon_str(key.target_triple)))
-    items.push(canon_field("cpuFeatures", canon_seq(feats)))
-    items.push(canon_field("runtimeAbi", canon_str(key.runtime_abi)))
-    items.push(canon_field("backendVersion", canon_str(key.backend_version)))
-    items.push(canon_field("optProfile", canon_str(key.opt_profile)))
-    items.push(canon_field("aspectIdentity", canon_str(key.aspect_identity)))
-    items.push(canon_field("securityPolicy", canon_str(key.security_policy)))
+    if key.cpu_features.len() > 0:
+        for f in action_key_sort_texts(key.cpu_features):
+            feats.push(canon_str(f))
+    val items: [text] = [
+        canon_field("unitId", canon_str(key.unit_id)),
+        canon_field("formHash", canon_str(key.form_hash)),
+        canon_field("depIfaceFold", canon_str(key.dep_iface_fold)),
+        canon_field("targetTriple", canon_str(key.target_triple)),
+        canon_field("cpuFeatures", canon_seq(feats)),
+        canon_field("runtimeAbi", canon_str(key.runtime_abi)),
+        canon_field("backendVersion", canon_str(key.backend_version)),
+        canon_field("optProfile", canon_str(key.opt_profile)),
+        canon_field("aspectIdentity", canon_str(key.aspect_identity)),
+        canon_field("securityPolicy", canon_str(key.security_policy))
+    ]
     sha256_text(canon_field(pcc_format_version(), canon_seq(items)))
 
 # Entry path: two-level fanout on the digest, so no key can name an entry
@@ -91,38 +93,46 @@ fn pcc_entry_path(root: text, digest: text) -> text:
 # ============================================================================
 
 fn pcc_words_encode(words: [i64]) -> text:
+    if words.len() == 0:
+        return ""
     var parts: [text] = []
     for w in words:
         parts.push("{w}")
     parts.join(",")
 
-# Returns nil when ANY token is not a well-formed integer — a corrupt body is
+# Returns None when ANY token is not a well-formed integer — a corrupt body is
 # never partially decoded.
 fn pcc_words_decode(body: text, expected_len: i64) -> [i64]?:
-    var out: [i64] = []
     val n = body.byte_len()
-    if n > 0:
-        for tok in body.split(","):
+    if n == 0:
+        if expected_len != 0:
+            return None
+        return []
+    val tokens = body.split(",")
+    if tokens.len() != expected_len:
+        return None
+    var out: [i64] = []
+    for tok in tokens:
+        val tn = tok.byte_len()
+        if tn == 0:
+            return None
+        val b0 = tok.byte_at(0)
+        if b0 == 43:
+            return None
+        if (b0 >= 48 and b0 <= 57) or b0 == 45:
+            val v = tok.parse_i64()
+            if v.is_none():
+                return None
+            out.push(v!)
+        else:
             val t = tok.trim()
-            val tn = t.byte_len()
-            if tn == 0:
+            val tlen = t.byte_len()
+            if tlen == 0 or t.byte_at(0) == 43:
                 return None
-            var i = 0
-            if t.byte_at(0) == 45:
-                i = 1
-            if i >= tn:
-                return None
-            while i < tn:
-                val b = t.byte_at(i)
-                if b < 48 or b > 57:
-                    return None
-                i = i + 1
             val v = t.parse_i64()
             if v.is_none():
                 return None
             out.push(v!)
-    if out.len() != expected_len:
-        return None
     out
 
 # ============================================================================
@@ -141,28 +151,38 @@ fn pcc_miss(reason: text) -> PccLoad:
 # either the old entry or the complete new one, never a torn one.
 fn pcc_store(root: text, key: PccKey, words: [i64]) -> bool:
     val digest = pcc_key_digest(key)
-    val path = pcc_entry_path(root, digest)
-    val dir = root + "/entries/" + digest.substring(0, 2)
+    val shard = digest.substring(0, 2)
+    val dir = root + "/entries/" + shard
+    val path = dir + "/" + digest.substring(2, digest.byte_len())
     if not dir_create_all(dir):
         return false
     val body = pcc_words_encode(words)
-    var content = pcc_magic() + "\n"
-    content = content + "key=" + digest + "\n"
-    content = content + "words=" + "{words.len()}" + "\n"
-    content = content + "checksum=" + sha256_text(body) + "\n"
-    content = content + "body=" + body + "\n"
-    file_atomic_write(path, content)
+    val parts: [text] = [
+        pcc_magic(),
+        "\nkey=",
+        digest,
+        "\nwords=",
+        "{words.len()}",
+        "\nchecksum=",
+        sha256_text(body),
+        "\nbody=",
+        body,
+        "\n"
+    ]
+    file_atomic_write(path, parts.join(""))
 
 fn pcc_field(lines: [text], idx: i64, name: text) -> text?:
     if idx >= lines.len():
         return None
     val pfx = name + "="
     val l = lines[idx]
-    if l.len() < pfx.len():
+    val pfx_len = pfx.byte_len()
+    val l_len = l.byte_len()
+    if l_len < pfx_len:
         return None
-    if l.substring(0, pfx.len()) != pfx:
+    if not l.starts_with(pfx):
         return None
-    l.substring(pfx.len(), l.byte_len())
+    l.substring(pfx_len, l_len)
 
 # Load and FULLY validate. Every failure path returns a miss with a reason;
 # none of them returns partial words.
@@ -205,22 +225,38 @@ fn pcc_load(root: text, key: PccKey) -> PccLoad:
         return pcc_miss("bad-body-field")
     if sha256_text(got_body!) != got_sum!:
         return pcc_miss("checksum-mismatch")
-    var encoded_count: i64 = 0
     val body_text = got_body!
     val body_len = body_text.byte_len()
-    if body_len > 0:
-        encoded_count = 1
-        var ci = 0
-        while ci < body_len:
-            if body_text.byte_at(ci) == 44:
-                encoded_count = encoded_count + 1
-            ci = ci + 1
-    if encoded_count != declared:
+    if body_len == 0:
+        if declared != 0:
+            return pcc_miss("length-mismatch")
+        return PccLoad(true, [], "")
+    val tokens = body_text.split(",")
+    if tokens.len() != declared:
         return pcc_miss("length-mismatch")
-    val decoded = pcc_words_decode(got_body!, declared)
-    if decoded.is_none():
-        return pcc_miss("decode-failed")
-    PccLoad(true, decoded!, "")
+    var out: [i64] = []
+    for tok in tokens:
+        val tn = tok.byte_len()
+        if tn == 0:
+            return pcc_miss("decode-failed")
+        val b0 = tok.byte_at(0)
+        if b0 == 43:
+            return pcc_miss("decode-failed")
+        if (b0 >= 48 and b0 <= 57) or b0 == 45:
+            val v = tok.parse_i64()
+            if v.is_none():
+                return pcc_miss("decode-failed")
+            out.push(v!)
+        else:
+            val t = tok.trim()
+            val tlen = t.byte_len()
+            if tlen == 0 or t.byte_at(0) == 43:
+                return pcc_miss("decode-failed")
+            val v = t.parse_i64()
+            if v.is_none():
+                return pcc_miss("decode-failed")
+            out.push(v!)
+    PccLoad(true, out, "")
 
 # Explicit eviction (over-invalidation is always safe).
 fn pcc_evict(root: text, key: PccKey) -> bool:

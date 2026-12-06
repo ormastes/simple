@@ -15,10 +15,9 @@ use std.scv.compile_source_inventory_core.{
     compile_source_inventory_path_valid_v1
 }
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
-use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 
-extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_rename(from_path: text, to_path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
@@ -481,9 +480,9 @@ fn package_module_index_validate_v1(generation: PackageModuleIndexGenerationV1) 
             return "scope-unreachable-entry"
     "ok"
 
-fn package_module_index_encode_v1(generation: PackageModuleIndexGenerationV1) -> text:
-    if package_module_index_validate_v1(generation) != "ok":
-        return ""
+fn _package_module_index_encode_validated_v1(
+    generation: PackageModuleIndexGenerationV1
+) -> text:
     val graph = generation.schema_version >= PACKAGE_MODULE_INDEX_SCHEMA_V2
     val v4 = generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V4
     val scoped = generation.schema_version == PACKAGE_MODULE_INDEX_SCHEMA_V3 or
@@ -514,7 +513,14 @@ fn package_module_index_encode_v1(generation: PackageModuleIndexGenerationV1) ->
         lines = lines.push(encoded)
     lines.join("\n")
 
-fn package_module_index_decode_v1(content: text) -> PackageModuleIndexReadV1:
+fn package_module_index_encode_v1(generation: PackageModuleIndexGenerationV1) -> text:
+    if package_module_index_validate_v1(generation) != "ok":
+        return ""
+    _package_module_index_encode_validated_v1(generation)
+
+fn _package_module_index_decode_with_digest_v1(
+    content: text, known_digest: text
+) -> PackageModuleIndexReadV1:
     val lines = content.split("\n")
     if lines.len() < 9 or (lines[0] != "simple-package-module-index-v1" and
             lines[0] != "simple-package-module-index-v2" and
@@ -580,9 +586,13 @@ fn package_module_index_decode_v1(content: text) -> PackageModuleIndexReadV1:
     val validation = package_module_index_validate_v1(generation)
     if validation != "ok":
         return PackageModuleIndexReadV1(false, validation, "", None)
-    if package_module_index_encode_v1(generation) != content:
+    if _package_module_index_encode_validated_v1(generation) != content:
         return PackageModuleIndexReadV1(false, "noncanonical-index", "", None)
-    PackageModuleIndexReadV1(true, "ok", sha256_text(content), Some(generation))
+    val digest = if known_digest != "": known_digest else: sha256_text(content)
+    PackageModuleIndexReadV1(true, "ok", digest, Some(generation))
+
+fn package_module_index_decode_v1(content: text) -> PackageModuleIndexReadV1:
+    _package_module_index_decode_with_digest_v1(content, "")
 
 fn package_module_index_digest_v1(generation: PackageModuleIndexGenerationV1) -> text:
     val encoded = package_module_index_encode_v1(generation)
@@ -600,14 +610,14 @@ fn _package_module_index_publish_locked_v1(
         val current = package_module_index_read_file_v1(pointer, 64)
         if current.is_none():
             # Missing is different from an unreadable or malformed pointer.
-            if expected_current_digest != "" or rt_file_exists(pointer):
+            if expected_current_digest != "" or file_exists(pointer):
                 return false
         else:
             val current_digest = current ?? ""
             if current_digest != expected_current_digest:
                 return false
     val immutable_path = "{dir}/{digest}.index"
-    if rt_file_exists(immutable_path):
+    if file_exists(immutable_path):
         val existing = package_module_index_read_file_v1(
             immutable_path, PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
         if existing != content:
@@ -619,7 +629,10 @@ fn _package_module_index_publish_locked_v1(
             if raced_text != content:
                 return false
     val pointer_tmp = "{pointer}.tmp.{digest}"
-    val previous_digest = package_module_index_read_file_v1(pointer, 64) ?? ""
+    val previous_digest = if compare_current:
+        expected_current_digest
+    else:
+        package_module_index_read_file_v1(pointer, 64) ?? ""
     var previous_encoded = ""
     if package_module_index_digest_valid_v1(previous_digest) and previous_digest != digest:
         previous_encoded = package_module_index_read_file_v1(
@@ -645,9 +658,9 @@ fn _package_module_index_publish_v1(
             not package_module_index_digest_valid_v1(expected_current_digest):
         return false
     val content = package_module_index_encode_v1(generation)
-    val digest = package_module_index_digest_v1(generation)
-    if content == "" or digest == "":
+    if content == "":
         return false
+    val digest = sha256_text(content)
     val dir = package_module_index_storage_dir_v1(cache_root)
     if not rt_dir_create_all(dir):
         return false
@@ -691,7 +704,7 @@ fn package_module_index_read_current_v1(cache_root: text) -> PackageModuleIndexR
     val dir = package_module_index_storage_dir_v1(cache_root)
     # Do not create storage merely to read an absent generation. A publisher
     # racing this preflight may legitimately linearize after the missing read.
-    if not rt_file_exists("{dir}/CURRENT"):
+    if not file_exists("{dir}/CURRENT"):
         return PackageModuleIndexReadV1(false, "missing-or-invalid-generation", "", None)
     val lock = file_lock("{dir}/CURRENT.lock", 1)
     if lock < 0:
@@ -705,9 +718,10 @@ fn package_module_index_read_current_v1(cache_root: text) -> PackageModuleIndexR
         return PackageModuleIndexReadV1(false, captured.2, "", None)
     val pointer = captured.0
     val content = captured.1
-    if sha256_text(content) != pointer:
+    val content_digest = sha256_text(content)
+    if content_digest != pointer:
         return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
-    val decoded = package_module_index_decode_v1(content)
+    val decoded = _package_module_index_decode_with_digest_v1(content, content_digest)
     if not decoded.valid or decoded.generation.is_none():
         return PackageModuleIndexReadV1(false, decoded.reason, "", None)
     decoded
@@ -723,10 +737,11 @@ pub fn package_module_index_read_current_lockless_v1(
     retries and never contend on `CURRENT.lock`.
     """
     val dir = package_module_index_storage_dir_v1(cache_root)
-    if not rt_file_exists("{dir}/CURRENT"):
+    if not file_exists("{dir}/CURRENT"):
         return PackageModuleIndexReadV1(false, "missing-or-invalid-generation", "", None)
     var pointer = ""
     var content = ""
+    var verified_digest = ""
     var capture_err = ""
     var attempt = 0
     while attempt < 4:
@@ -735,15 +750,17 @@ pub fn package_module_index_read_current_lockless_v1(
         if capture_err == "":
             pointer = captured.0
             content = captured.1
-            if sha256_text(content) == pointer:
+            val content_digest = sha256_text(content)
+            if content_digest == pointer:
+                verified_digest = content_digest
                 break
             capture_err = "generation-digest-mismatch"
         attempt = attempt + 1
     if capture_err != "":
         return PackageModuleIndexReadV1(false, capture_err, "", None)
-    if sha256_text(content) != pointer:
+    if verified_digest != pointer:
         return PackageModuleIndexReadV1(false, "generation-digest-mismatch", "", None)
-    val decoded = package_module_index_decode_v1(content)
+    val decoded = _package_module_index_decode_with_digest_v1(content, verified_digest)
     if not decoded.valid:
         return decoded
     if decoded.digest != pointer:
@@ -773,10 +790,13 @@ fn _package_module_index_gc_locked_v1(
         val path = "{dir}/{name}"
         val content_text = package_module_index_read_file_v1(
             path, PACKAGE_MODULE_INDEX_MAX_BYTES_V1) ?? ""
-        if (content_text != "" and sha256_text(content_text) == digest and
-                package_module_index_decode_v1(content_text).valid and
-                rt_file_delete(path)):
-            removed = removed + 1
+        if content_text != "":
+            val content_digest = sha256_text(content_text)
+            if (content_digest == digest and
+                    _package_module_index_decode_with_digest_v1(
+                        content_text, content_digest).valid and
+                    rt_file_delete(path)):
+                removed = removed + 1
     removed
 
 fn package_module_index_gc_v1(
@@ -888,14 +908,11 @@ fn package_module_index_schedule_packages_v1(
         step = step + 1
     (true, "ok", committed)
 
-fn package_module_index_invalidate_v1(
+fn _package_module_index_invalidate_validated_v1(
     generation: PackageModuleIndexGenerationV1,
     changed_modules: [text],
     public_interface_changed: bool
 ) -> PackageModuleInvalidationV1:
-    val validation = package_module_index_validate_v1(generation)
-    if validation != "ok":
-        return PackageModuleInvalidationV1(false, validation, [], [], [])
     val roots = package_module_index_sorted_unique_v1(changed_modules)
     if changed_modules.len() > 0 and roots.len() == 0:
         return PackageModuleInvalidationV1(false, "changed-module-invalid", [], [], [])
@@ -926,6 +943,17 @@ fn package_module_index_invalidate_v1(
         return PackageModuleInvalidationV1(false, schedule.1, dirty, packages, [])
     PackageModuleInvalidationV1(true, "ok", dirty, packages, schedule.2)
 
+fn package_module_index_invalidate_v1(
+    generation: PackageModuleIndexGenerationV1,
+    changed_modules: [text],
+    public_interface_changed: bool
+) -> PackageModuleInvalidationV1:
+    val validation = package_module_index_validate_v1(generation)
+    if validation != "ok":
+        return PackageModuleInvalidationV1(false, validation, [], [], [])
+    _package_module_index_invalidate_validated_v1(
+        generation, changed_modules, public_interface_changed)
+
 fn package_module_index_invalidate_changes_v1(
     generation: PackageModuleIndexGenerationV1,
     changes: [PackageModuleChangeV1]
@@ -950,7 +978,7 @@ fn package_module_index_invalidate_changes_v1(
         generation, package_module_index_sorted_unique_v1(roots), false)
     if not local.valid or semantic_roots.len() == 0:
         return local
-    val propagated = package_module_index_invalidate_v1(
+    val propagated = _package_module_index_invalidate_validated_v1(
         generation, package_module_index_sorted_unique_v1(semantic_roots), true)
     if not propagated.valid:
         return propagated

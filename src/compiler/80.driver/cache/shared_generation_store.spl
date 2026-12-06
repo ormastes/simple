@@ -1,10 +1,9 @@
 use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, dir_list_optional}
-use std.nogc_sync_mut.sffi.fs.{file_create_excl}
+use std.nogc_sync_mut.sffi.fs.{file_create_excl, file_read_text_at_checked}
 
-extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
 extern fn rt_file_rename(from_path: text, to_path: text) -> bool
@@ -99,6 +98,42 @@ fn shared_generation_decode_v1(content: text, expected: text) -> (i64, text)? :
             payload_bytes! != payload.len():
         return None
     Some((ordinal!, payload))
+
+fn _shared_generation_decode_header_v1(
+    header_prefix: text, file_size: i64
+) -> i64?:
+    if file_size <= 0 or file_size > SHARED_GENERATION_MAX_BYTES_V1:
+        return None
+    var header_end = 0
+    var separators = 0
+    val prefix_len = header_prefix.byte_len()
+    while header_end < prefix_len and header_end < 256 and separators < 4:
+        val b = header_prefix.byte_at(header_end)
+        if b >= 128:
+            return None
+        if b == 10:
+            separators = separators + 1
+        header_end = header_end + 1
+    if separators != 4:
+        return None
+    val lines = header_prefix.substring(0, header_end).split("\n")
+    if lines.len() != 5 or lines[0] != SHARED_GENERATION_SCHEMA_V1 or
+            not lines[1].starts_with("parent=") or
+            not lines[2].starts_with("ordinal=") or
+            not lines[3].starts_with("payload-bytes="):
+        return None
+    val parent = lines[1].substring(7)
+    if parent != "" and not sha256_lower_hex_valid(parent):
+        return None
+    val ordinal_text = lines[2].substring(8)
+    val payload_bytes_text = lines[3].substring(14)
+    val ordinal = ordinal_text.to_i64() ?? -1
+    val payload_bytes = payload_bytes_text.to_i64() ?? -1
+    if ordinal < 0 or "{ordinal}" != ordinal_text or payload_bytes < 0 or
+            "{payload_bytes}" != payload_bytes_text or
+            payload_bytes != file_size - header_end:
+        return None
+    Some(ordinal)
 
 fn shared_generation_read_name_v1(root: text) -> text:
     val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 128)
@@ -212,12 +247,12 @@ fn shared_generation_publish_fault_v1(
         val _ = file_unlock(lock)
         return "store-accounting-failed"
     val generation_path = "{root}/generations/{generation}.generation"
-    val generation_growth = if rt_file_exists(generation_path): 0 else: encoded.len()
+    val generation_growth = if file_exists(generation_path): 0 else: encoded.len()
     if resident_bytes > max_bytes or generation_growth > max_bytes - resident_bytes or
             generation.len() > max_bytes - resident_bytes - generation_growth:
         val _ = file_unlock(lock)
         return "publication-exceeds-bound"
-    if rt_file_exists(generation_path):
+    if file_exists(generation_path):
         val existing = rt_file_read_regular_no_follow_bounded(
             generation_path, SHARED_GENERATION_MAX_BYTES_V1)
         if existing == nil or existing! != encoded:
@@ -451,13 +486,18 @@ fn shared_generation_gc_v1(
         if not shared_generation_name_valid_v1(generation):
             continue
         val path = "{root}/generations/{name}"
-        val content = rt_file_read_regular_no_follow_bounded(
-            path, SHARED_GENERATION_MAX_BYTES_V1)
-        if content == nil:
+        if not rt_file_is_regular_no_follow(path):
             continue
-        val decoded = shared_generation_decode_v1(content!, generation)
-        if decoded.is_some():
-            rows.push((decoded!.0, generation, rt_file_size(path)))
+        val file_size = rt_file_size(path)
+        if file_size <= 0 or file_size > SHARED_GENERATION_MAX_BYTES_V1:
+            continue
+        val header_cap = if file_size < 256: file_size else: 256
+        val header_prefix = file_read_text_at_checked(path, 0, header_cap)
+        if header_prefix.is_none():
+            continue
+        val ordinal = _shared_generation_decode_header_v1(header_prefix!, file_size)
+        if ordinal.is_some():
+            rows.push((ordinal!, generation, file_size))
     rows = rows.sorted()
     var protected_bytes: i64 = 0
     var protected_newest: i64 = 0
@@ -579,7 +619,7 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
     if not rt_dir_create_all("{root}/quarantine"): return Err("quarantine-directory-unavailable")
     val evidence = "{root}/quarantine/{generation}.generation"
     val resident = shared_generation_store_bytes_v1(root)
-    val growth = if rt_file_exists(evidence): 0 else: bytes!.len()
+    val growth = if file_exists(evidence): 0 else: bytes!.len()
     if resident < 0 or growth > SHARED_GENERATION_MAX_BYTES_V1 - resident:
         return Err("quarantine-exceeds-store-bound")
     if not file_create_excl(evidence, bytes!):
