@@ -457,3 +457,23 @@ capsule/cache identity, or infer a warm full-entry speed result from these failu
 
 TODO725 remains open. Current full self-hosted compiler, Stage3 handoff, compiler/library/MCP/LSP
 smoke, fresh-app 500ms and matched algorithm/JIT/loader qualification are still unverified.
+
+
+**Subsequent source correction, not rebuilt admission:** [PR #14642](https://github.com/ormastes/simple/pull/14642)
+merged at release commit `e966121bff606e56acaa829e1f92bdd76af8d438`. The seed owner identified
+the default artifact target policy choosing host-aware x86-64 v4 (or built-in v3) even for
+transferable native objects. The fix sets portable artifact defaults to x86-64-v1 (other
+architectures retain Default), preserves explicit Native/tier/retarget intent and leaves
+JIT settings unchanged. Native CLI, SMF and LLVM/Cranelift object paths bind this policy,
+and native object keys/global target fingerprint and producer identity invalidate prior
+artifacts. The source change provides the correction to the observed baseline failure
+mechanism; it has not yet produced a rebuilt seed or a new Stage2 compiler.
+
+Exact target policy native Rust components passed 26 controls; cache identity/hash
+component passed one control covering explicit V4/features/reset isolation. Independent
+Clang same-mask kernel disassembly contrasted baseline SSE2 `pand xmm` with v4 EVEX
+`vpbroadcastq ymm`; it is not disassembly of a rebuilt seed. Full seed build, integrated
+Rust tests, source-aligned Stage2/Stage3 admission, actual baseline host native-build
+execution and normal object/cache/ABI qualification remain required. Preserve explicit
+higher ISA opt-in and unqualified rejected candidate identity; no current compiler or
+performance pass claim follows from source merge or these component controls.
