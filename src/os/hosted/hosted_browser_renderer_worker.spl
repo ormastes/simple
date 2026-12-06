@@ -179,6 +179,36 @@ fn _worker_diagnostics(session: BrowserSession) -> text:
         used = used + warning.len()
     diagnostics.build()
 
+fn _worker_clip_damage_rects(
+    raw_rects: [i64], width: i32, height: i32
+) -> [i64]:
+    """Clip raw render patch bounds to the viewport for bounded DrawIR damage receipts."""
+    if width <= 0 or height <= 0:
+        return []
+    val max_x = width.to_i64()
+    val max_y = height.to_i64()
+    var clipped: [i64] = []
+    var i = 0
+    while i + 3 < raw_rects.len():
+        val rx = raw_rects[i]
+        val ry = raw_rects[i + 1]
+        val rw = raw_rects[i + 2]
+        val rh = raw_rects[i + 3]
+        if rw > 0 and rh > 0:
+            val x0 = if rx > 0: rx else: 0
+            val y0 = if ry > 0: ry else: 0
+            val rx1 = rx + rw
+            val ry1 = ry + rh
+            val x1 = if rx1 < max_x: rx1 else: max_x
+            val y1 = if ry1 < max_y: ry1 else: max_y
+            if x1 > x0 and y1 > y0:
+                clipped.push(x0)
+                clipped.push(y0)
+                clipped.push(x1 - x0)
+                clipped.push(y1 - y0)
+        i = i + 4
+    clipped
+
 fn _worker_frame(
     session: BrowserSession,
     render_session: SimpleWebRenderSession,
@@ -275,13 +305,22 @@ fn _worker_frame(
             prior_image_resource_revisions
         )
     else:
+        val clipped_damage_rects = if (
+            (render_session.last_damage_stage == "paint" or
+                render_session.last_damage_stage == "animation-paint") and
+            render_session.last_damage_rects.len() > 0
+        ):
+            _worker_clip_damage_rects(
+                render_session.last_damage_rects, width, height
+            )
+        else:
+            []
         val damage_receipt = if render_session.last_damage_stage == "none":
             browser_renderer_damage_receipt(DAMAGE_PLAN_NONE, [])
-        elif ((render_session.last_damage_stage == "paint" or
-            render_session.last_damage_stage == "animation-paint") and
-            render_session.last_damage_rects.len() > 0):
+        elif (clipped_damage_rects.len() > 0 and
+            clipped_damage_rects.len() <= 1024):
             browser_renderer_damage_receipt(
-                DAMAGE_PLAN_LOCAL, render_session.last_damage_rects
+                DAMAGE_PLAN_LOCAL, clipped_damage_rects
             )
         else:
             browser_renderer_damage_receipt(

@@ -21,11 +21,17 @@ use std.io_runtime.{file_hash_sha256_or_shell}
 use app.io.mod.{thread_sleep_ms}
 use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
 use os.hosted.hosted_browser_renderer_process.{
+    HOSTED_BROWSER_SITE_SWAP_REQUIRED,
     HostedBrowserRendererProcess, HostedBrowserRendererResult
 }
 use os.hosted.hosted_browser_renderer_registry.{
-    HostedBrowserRendererRegistry
+    HostedBrowserRendererEntry, HostedBrowserRendererRegistry
 }
+use os.hosted.browser_profile_store.{
+    BrowserBookmarkStore, BrowserProfileStore,
+    hosted_browser_parent_toggle_bookmark
+}
+use os.hosted.hosted_web_content_session.{HostedWebContentRegistry}
 use os.hosted.hosted_browser_renderer_worker.{
     HostedBrowserRendererWorkerSession
 }
@@ -41,8 +47,14 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir_result_with_overlay_at_scroll_time_with_images
 }
 use std.common.web.browser_renderer_protocol.{
-    BrowserRendererMessage, BrowserRendererNetworkDecodeResult,
+    BrowserRendererCapabilityMessage, BrowserRendererEncodeResult,
+    BrowserRendererFrameDecodeResult, BrowserRendererMessage,
+    BrowserRendererNetworkDecodeResult,
     browser_renderer_bookmark_snapshot_decode,
+    browser_renderer_capability_bind_encoded,
+    browser_renderer_capability_decoder_feed,
+    browser_renderer_capability_decoder_new,
+    browser_renderer_capability_payload_message,
     browser_renderer_decoder_feed,
     browser_renderer_decoder_new,
     browser_renderer_frame_decode,
@@ -57,15 +69,28 @@ use std.common.gpu.simpleos_host_gpu_draw_ir.{
     simpleos_host_gpu_image_resource
 }
 use std.common.image.png_encode.{encode_argb_to_png}
-use common.ui.draw_ir.{DrawIrCommand}
+use common.ui.draw_ir.{DrawIrCommand, DrawIrComposition}
 use std.gc_async_mut.web.browser_session.{
     BrowserBookmarkSnapshot, BrowserSession,
     browser_bookmark_title_or_url
 }
+use std.gc_async_mut.web.browser_session_loading.*
 use std.gc_async_mut.web.browser_session_runtime.*
-use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_tag}
+use std.gc_async_mut.web.browser_session_ui_access.*
+use std.gc_async_mut.gpu.browser_engine.net.h1_client.{
+    MockResponseRegistry, set_mock_registry
+}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    BE_DOM_HTML_SERIALIZE_MAX_OUTPUT_LENGTH,
+    BeDomRouteEventDispatch,
+    be_dom_find_by_tag, be_dom_serialize_html
+}
 use std.js.types.js_types.{JsValue}
 use std.js.types.pair.{Pair}
+use common.ui.window_scene.{WmContentFrame}
+use os.hosted.hosted_browser_renderer_policy.{
+    HostedBrowserNavigationPermit
+}
 
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -156,6 +181,102 @@ fn _expect_retained_stage_counts(
     expect(counters.layout_count).to_equal(layout_count)
     expect(counters.paint_count).to_equal(paint_count)
     expect(counters.composition_revision).to_equal(composition_revision)
+
+fn _hardening_capability(request_id: i64) -> text:
+    var cap = str(request_id)
+    while cap.len() < 32:
+        cap = "0" + cap
+    cap
+
+fn _hardening_worker_msg(
+    kind: text, generation: i64, request_id: i64, payload: text
+) -> BrowserRendererCapabilityMessage:
+    val normalized_payload = if (
+        kind == "advance" and not payload.starts_with("A1\t")
+    ):
+        "A1\t{payload}"
+    else:
+        payload
+    BrowserRendererCapabilityMessage(
+        kind: kind,
+        generation: generation,
+        request_id: request_id,
+        root_command_request_id: request_id,
+        command_capability: _hardening_capability(request_id),
+        payload: normalized_payload
+    )
+
+fn _hardening_worker_bind(
+    encoded: BrowserRendererEncodeResult,
+    generation: i64,
+    request_id: i64
+) -> BrowserRendererCapabilityMessage:
+    val bound = browser_renderer_capability_bind_encoded(
+        encoded,
+        generation,
+        request_id,
+        request_id,
+        _hardening_capability(request_id)
+    )
+    browser_renderer_capability_decoder_feed(
+        browser_renderer_capability_decoder_new(generation),
+        bound.wire
+    ).message
+
+fn _hardening_decode_worker_frame(
+    wire: text, generation: i64, width: i32, height: i32
+) -> BrowserRendererFrameDecodeResult:
+    val decoded = browser_renderer_capability_decoder_feed(
+        browser_renderer_capability_decoder_new(generation), wire
+    )
+    browser_renderer_frame_decode(
+        browser_renderer_capability_payload_message(decoded.message),
+        width,
+        height
+    )
+
+fn _hardening_dispatch_dom_event(
+    session: BrowserSession,
+    target_id: text,
+    event_type: text,
+    bubbles: bool,
+    cancelable: bool
+) -> BeDomRouteEventDispatch:
+    val generation = session.document_generation()
+    val route = match session.route_for_layout_target_key(
+        "id:{target_id}", generation
+    ):
+        Ok(value): value
+        Err(reason):
+            fail("route lookup failed for id:{target_id}: {reason}")
+    match session.dispatch_dom_event_route(
+        route, event_type, bubbles, cancelable
+    ):
+        Ok(value): value
+        Err(reason):
+            fail("route event dispatch failed for id:{target_id}: {reason}")
+
+fn _bounded_serialization_fixture(siblings: i32) -> text:
+    var parts: [text] = [
+        "<main id='bounded' style='width:16px;height:16px;" +
+        "background-color:#123456'>"
+    ]
+    var i = 0
+    while i < siblings:
+        parts.push("<span class='item'>x</span>")
+        i = i + 1
+    parts.push("</main>")
+    parts.join("")
+
+fn _bounded_serialization_output_length(siblings: i32) -> i64:
+    val prefix = (
+        "<html><head></head><body><main id=\"bounded\" " +
+        "style=\"width:16px;height:16px;background-color:#123456\">"
+    )
+    val item = "<span class=\"item\">x</span>"
+    val suffix = "</main></body></html>"
+    prefix.len().to_i64() + item.len().to_i64() * siblings.to_i64() +
+        suffix.len().to_i64()
 
 val SUBPROCESS_ANIMATION_HTML = (
     "<style>@keyframes Pulse\{from\{background-color:#ef4444\}" +
@@ -296,6 +417,124 @@ fn _browser_draw_ir_style_value(
             return property.value
     ""
 
+fn _expect_bounded_serialization_draw_ir(
+    composition: DrawIrComposition
+):
+    expect(composition.batches.len()).to_be_greater_than(0)
+    expect(composition.batches[0].source.source_kind).to_equal("html_ast")
+    val commands = composition.batches[0].commands
+    val bounded_index = _browser_draw_ir_command_index(commands, "bounded")
+    expect(bounded_index).to_be_greater_than(-1)
+    expect(commands[bounded_index].kind).to_equal("rect")
+    expect(commands[bounded_index].x).to_equal(0)
+    expect(commands[bounded_index].y).to_equal(0)
+    expect(commands[bounded_index].width).to_equal(16)
+    expect(commands[bounded_index].height).to_equal(16)
+    expect(commands[bounded_index].color).to_equal(0xFF123456u32)
+
+fn _animation_hot_path_fixture(properties: i32) -> text:
+    if properties != 16 and properties != 32:
+        fail("animation hot-path fixture requires 16 or 32 properties")
+    val names = [
+        "width", "height", "min-width", "max-width",
+        "min-height", "max-height", "top", "right",
+        "bottom", "left", "margin-top", "margin-right",
+        "margin-bottom", "margin-left", "padding-top", "padding-right",
+        "padding-bottom", "padding-left", "border-top-width",
+        "border-right-width", "border-bottom-width", "border-left-width",
+        "border-top-left-radius", "border-top-right-radius",
+        "border-bottom-right-radius", "border-bottom-left-radius", "color",
+        "background-color", "border-top-color", "border-right-color",
+        "border-bottom-color", "border-left-color"
+    ]
+    val from_values = [
+        "16px", "16px", "0px", "64px", "0px", "64px", "0px", "0px",
+        "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+        "0px", "0px", "0px", "0px", "0px", "0px", "0px", "0px",
+        "0px", "0px", "#111111", "#222222", "#333333", "#444444",
+        "#555555", "#666666"
+    ]
+    val to_values = [
+        "17px", "17px", "1px", "63px", "1px", "63px", "1px", "1px",
+        "1px", "1px", "1px", "1px", "1px", "1px", "1px", "1px",
+        "1px", "1px", "1px", "1px", "1px", "1px", "1px", "1px",
+        "1px", "1px", "#777777", "#888888", "#999999", "#aaaaaa",
+        "#bbbbbb", "#cccccc"
+    ]
+    var from_fragments: [text] = []
+    var to_fragments: [text] = []
+    var property_index = 0
+    while property_index < properties:
+        from_fragments.push(
+            names[property_index] + ":" + from_values[property_index]
+        )
+        to_fragments.push(
+            names[property_index] + ":" + to_values[property_index]
+        )
+        property_index = property_index + 1
+    (
+        "<html style='margin:0'><head><style>html,body\{margin:0\}" +
+        "#bounded\{width:16px;height:16px;background-color:#123456\}" +
+        "#hot,#event\{display:none\}#hot\{animation:HotPath 100ms linear " +
+        "infinite\}@keyframes HotPath\{from\{" + from_fragments.join(";") +
+        "\}to\{" + to_fragments.join(";") + "\}\}</style></head>" +
+        "<body style='margin:0'><main id='bounded'></main>" +
+        "<div id='hot'></div><button id='event' onclick=\"document.title=" +
+        "'event-" + properties.to_text() + "'\">event</button></body></html>"
+    )
+
+fn _animation_hot_path_old_comparisons(properties: i32) -> i64:
+    val count = properties.to_i64()
+    count * (count - 1) / 2 + count * count
+
+fn _expect_animation_hot_path_frame(
+    worker: HostedBrowserRendererWorkerSession
+) -> i64:
+    val result = worker.render_session.current_result.unwrap()
+    _expect_bounded_serialization_draw_ir(result.composition)
+    val raster = Engine2dCompositorBackend.create_named(64, 48, "software")
+    val rendered = raster.render_draw_ir_composition(result.composition, [])
+    raster.shutdown()
+    expect(rendered.rendered_command_count).to_be_greater_than(0)
+    expect(rendered.skipped_command_count).to_equal(0)
+    expect(rendered.pixels.len()).to_equal(64 * 48)
+    var checksum: i64 = 0
+    var bounded_pixels = 0
+    var white_pixels = 0
+    var mismatched_pixels = 0
+    var y = 0
+    while y < 48:
+        var x = 0
+        while x < 64:
+            val expected = if x < 16 and y < 16:
+                0xFF123456u32
+            else:
+                0xFFFFFFFFu32
+            val pixel = rendered.pixels[y * 64 + x]
+            checksum = checksum + pixel.to_i64()
+            if pixel == 0xFF123456u32:
+                bounded_pixels = bounded_pixels + 1
+            if pixel == 0xFFFFFFFFu32:
+                white_pixels = white_pixels + 1
+            if pixel != expected:
+                mismatched_pixels = mismatched_pixels + 1
+            x = x + 1
+        y = y + 1
+    expect(bounded_pixels).to_equal(16 * 16)
+    expect(white_pixels).to_equal((64 * 48) - (16 * 16))
+    expect(mismatched_pixels).to_equal(0)
+    expect(checksum).to_equal(
+        (0xFF123456u32).to_i64() * (16 * 16) +
+        (0xFFFFFFFFu32).to_i64() * ((64 * 48) - (16 * 16))
+    )
+    checksum
+
+fn _current_animation_property_work(
+    worker: HostedBrowserRendererWorkerSession
+) -> i64:
+    val result = worker.render_session.current_result.unwrap()
+    result.animation_property_work_count
+
 fn _await_browser_animation(
     renderer: HostedBrowserRendererProcess
 ) -> HostedBrowserRendererResult?:
@@ -327,6 +566,29 @@ fn _await_browser_registry_ready(
         thread_sleep_ms(1)
         attempts = attempts + 1
     false
+
+fn _open_hosted_bookmark_document(
+    registry: HostedBrowserRendererRegistry,
+    window_id: i64,
+    url: text,
+    event_id: i64,
+    body_html: text
+):
+    expect(registry.dispatch_chrome_pointer(
+        event_id, window_id, "address", true
+    ).reason).to_equal("chrome-pressed")
+    expect(registry.dispatch_chrome_pointer(
+        event_id + 1, window_id, "address", false
+    ).reason).to_equal("address-focused")
+    expect(registry.dispatch_text(
+        event_id + 2, window_id, url
+    ).callback_count).to_equal(1)
+    expect(registry.dispatch_key_with_shift(
+        event_id + 3, window_id, 13, true, false
+    ).callback_count).to_equal(1)
+    expect(_await_browser_registry_ready(
+        registry, window_id, body_html
+    )).to_be(true)
 
 fn _close_browser_animation_evidence(
     renderer: HostedBrowserRendererProcess,
@@ -722,8 +984,8 @@ describe "Production Simple browser user flow":
         expect(session.current_title).to_equal("simple,")
 
         step("Dispatch capture target and bubble listeners through window and document")
-        val ordered = session.dispatch_dom_event(
-            "run", "click", true, true
+        val ordered = _hardening_dispatch_dom_event(
+            session, "run", "click", true, true
         )
         expect(ordered.actions.len()).to_equal(9)
         expect(session.current_title).to_equal(
@@ -734,8 +996,8 @@ describe "Production Simple browser user flow":
         )
 
         step("Cancel defaults and compact removed listeners")
-        val canceled = session.dispatch_dom_event(
-            "blocked", "click", true, true
+        val canceled = _hardening_dispatch_dom_event(
+            session, "blocked", "click", true, true
         )
         expect(canceled.default_action).to_equal("navigate:/escaped")
         expect(canceled.event.default_prevented).to_equal(true)
@@ -745,8 +1007,8 @@ describe "Production Simple browser user flow":
             "window-capture,document-capture,cancel,after-cancel," +
             "document-bubble,window-bubble,"
         )
-        val halted = session.dispatch_dom_event(
-            "halt", "click", true, true
+        val halted = _hardening_dispatch_dom_event(
+            session, "halt", "click", true, true
         )
         expect(halted.actions.len()).to_equal(3)
         expect(halted.event.immediate_propagation_stopped).to_equal(true)
@@ -754,8 +1016,8 @@ describe "Production Simple browser user flow":
             "window-capture,document-capture,halt-first,"
         )
         step("Expose modern Event receiver phase and mutation semantics")
-        val semantic = session.dispatch_dom_event(
-            "probe", "probe", false, false
+        val semantic = _hardening_dispatch_dom_event(
+            session, "probe", "probe", false, false
         )
         expect(semantic.event.default_prevented).to_equal(false)
         match session.eval_script("semantic"):
@@ -774,13 +1036,13 @@ describe "Production Simple browser user flow":
                 fail("event reset probe returned a non-boolean")
             Err(reason):
                 fail("event reset probe failed: {reason}")
-        val mutation_first = session.dispatch_dom_event(
-            "mutate", "mutate", false, true
+        val mutation_first = _hardening_dispatch_dom_event(
+            session, "mutate", "mutate", false, true
         )
         expect(mutation_first.actions.len()).to_equal(2)
         expect(session.current_title).to_end_with("mutate,")
-        val mutation_second = session.dispatch_dom_event(
-            "mutate", "mutate", false, true
+        val mutation_second = _hardening_dispatch_dom_event(
+            session, "mutate", "mutate", false, true
         )
         expect(mutation_second.actions.len()).to_equal(2)
         expect(session.current_title).to_end_with("mutate,mutate,added,")
@@ -932,9 +1194,13 @@ describe "Production Simple browser user flow":
             "https://example.test/simple-callbacks"
         )
 
-        step("Reuse one retained callback identity for rAF and timeout")
-        expect(session.advance_time(5)).to_equal(1)
-        expect(session.current_title).to_equal("frame")
+        step("Keep rAF pending before the document refresh boundary")
+        expect(session.advance_time(5)).to_equal(0)
+        expect(session.current_title).to_equal(
+            "https://example.test/simple-callbacks"
+        )
+
+        step("Reuse one retained callback identity for timeout")
         expect(session.advance_time(10)).to_equal(2)
         expect(session.current_title).to_equal("frame")
         expect(session.current_body_html).to_contain("timeout")
@@ -947,7 +1213,7 @@ describe "Production Simple browser user flow":
             styled.pixels, 0xFF2563EBu32
         )).to_be_greater_than(0)
         val applied_style_revision = session.style_revision
-        expect(session.advance_time(30)).to_equal(1)
+        expect(session.advance_time(30)).to_equal(2)
         expect(session.current_title).to_equal("frame")
         expect(session.style_revision).to_equal(applied_style_revision)
         expect(session.simple_script_callback_count()).to_equal(5)
@@ -979,8 +1245,8 @@ describe "Production Simple browser user flow":
         expect(
             session.simple_script_executor._callback_sources
         ).to_contain("title \"frame\"")
-        expect(session.advance_time(5)).to_equal(1)
-        expect(session.simple_script_callback_count()).to_equal(1)
+        expect(session.advance_time(5)).to_equal(0)
+        expect(session.simple_script_callback_count()).to_equal(0)
         session.simple_script_executor.log("log", "document-owned", 0)
         expect(
             session.simple_script_executor.console_buffer().entries().len()
@@ -1026,14 +1292,16 @@ describe "Production Simple browser user flow":
             session.simple_script_executor.schedule_timeout(91, 0, 1000)
         ).to_equal(1)
         expect(
-            session.simple_script_executor.schedule_animation_frame(91)
+            session.simple_script_executor.schedule_animation_frame(91, 0, 0)
         ).to_equal(true)
-        val fresh_callbacks = session.simple_script_executor.tick(0)
+        val fresh_callbacks = session.simple_script_executor.tick(16000)
         expect(fresh_callbacks.len()).to_equal(1)
         expect(fresh_callbacks[0]).to_equal("title \"fresh\"")
         expect(session.simple_script_callback_count()).to_equal(1)
         expect(
-            session.simple_script_executor.schedule_animation_frame(91)
+            session.simple_script_executor.schedule_animation_frame(
+                91, 16000, 0
+            )
         ).to_equal(true)
         session.simple_script_executor.log("log", "fresh-document-owned", 0)
         expect(session.simple_script_executor.has_callback(91)).to_equal(true)
@@ -1114,9 +1382,8 @@ describe "Production Simple browser user flow":
         step("should reuse parsed layout work across unchanged animation frames")
         step("Reuse parsed layout work across unchanged animation frames")
         var worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        val initial = worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<main id='stable'>unchanged</main>"
+        val initial = worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<main id='stable'>unchanged</main>"
         ))
         expect(initial.ok).to_be(true)
         val counters = worker.render_session.counters
@@ -1137,8 +1404,8 @@ describe "Production Simple browser user flow":
         expect(before_reuse).to_equal(0)
         expect(before_composition_revision).to_equal(1)
 
-        val unchanged = worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "16"
+        val unchanged = worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "16"
         ))
         expect(unchanged.ok).to_be(true)
         val after = worker.render_session.counters
@@ -1175,15 +1442,11 @@ describe "Production Simple browser user flow":
         step("should retire cached frame resources before a site replacement is ready")
         step("Render one retained browser frame through the shared compositor")
         var worker = HostedBrowserRendererWorkerSession.create(16, 16)
-        val initial = worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 81, request_id: 2,
-            payload: "<main>lifecycle</main>"
+        val initial = worker.handle(_hardening_worker_msg(
+            "init", 81, 2, "<main>lifecycle</main>"
         ))
-        val frame = browser_renderer_frame_decode(
-            browser_renderer_decoder_feed(
-                browser_renderer_decoder_new(81), initial.wire
-            ).message,
-            16, 16
+        val frame = _hardening_decode_worker_frame(
+            initial.wire, 81, 16, 16
         )
         expect(frame.ok).to_be(true)
         var raster = Engine2dCompositorBackend.create_named(
@@ -1273,9 +1536,8 @@ describe "Production Simple browser user flow":
         step("should invalidate only dirty retained browser render stages")
         step("Invalidate document and title changes conservatively")
         var document_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(document_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<title>before</title><main>first</main>"
+        expect(document_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<title>before</title><main>first</main>"
         )).ok).to_be(true)
         val initial_checksum = (
             document_worker.render_session.composition_checksum()
@@ -1283,8 +1545,8 @@ describe "Production Simple browser user flow":
         expect(document_worker.browser.eval_script(
             "document.title = 'after'"
         ).is_ok()).to_be(true)
-        expect(document_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "16"
+        expect(document_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "16"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             document_worker.render_session.counters, 2, 2, 2, 2, 2, 2, 2
@@ -1295,8 +1557,8 @@ describe "Production Simple browser user flow":
         expect(document_worker.browser.eval_script(
             "document.body.innerHTML = '<main>second</main>'"
         ).is_ok()).to_be(true)
-        expect(document_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 4, payload: "32"
+        expect(document_worker.handle(_hardening_worker_msg(
+            "advance", 7, 4, "32"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             document_worker.render_session.counters, 3, 3, 3, 3, 3, 3, 3
@@ -1308,24 +1570,23 @@ describe "Production Simple browser user flow":
 
         step("Invalidate stylesheet and viewport stages")
         var style_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(style_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<main style='width:32px;height:8px'>style</main>"
+        expect(style_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<main style='width:32px;height:8px'>style</main>"
         )).ok).to_be(true)
         style_worker.browser.current_style_html = (
             "<style>main\{color:#2563eb\}</style>"
         )
         style_worker.browser._advance_style_revision()
-        expect(style_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "16"
+        expect(style_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "16"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             style_worker.render_session.counters, 2, 2, 2, 2, 2, 2, 2
         )
         val resize = browser_renderer_resize_encode(7, 4, 96, 48)
-        expect(style_worker.handle(browser_renderer_decoder_feed(
-            browser_renderer_decoder_new(7), resize.wire
-        ).message).ok).to_be(true)
+        expect(style_worker.handle(_hardening_worker_bind(
+            resize, 7, 4
+        )).ok).to_be(true)
         _expect_retained_stage_counts(
             style_worker.render_session.counters, 2, 2, 3, 3, 3, 3, 3
         )
@@ -1336,9 +1597,8 @@ describe "Production Simple browser user flow":
             "https://assets.test/pixel.png",
             _retained_png_hex(0xFF123456u32)
         )
-        expect(image_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<img src='https://assets.test/pixel.png'>"
+        expect(image_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<img src='https://assets.test/pixel.png'>"
         )).ok).to_be(true)
         val image_uri = image_worker.browser.image_resources[0].image_uri
         val image_checksum = (
@@ -1350,8 +1610,8 @@ describe "Production Simple browser user flow":
             )
         ]
         image_worker.browser._advance_resource_revision()
-        expect(image_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "16"
+        expect(image_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "16"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             image_worker.render_session.counters, 1, 1, 1, 1, 1, 2, 2
@@ -1363,15 +1623,15 @@ describe "Production Simple browser user flow":
         step("Reuse parsed layout work across unchanged animation frames")
         step("Render HTML and CSS through canonical Draw IR")
         var animation_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(animation_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<style>@keyframes pulse\{from\{background-color:#ef4444\}to\{background-color:#2563eb\}\}#stage\{width:32px;height:24px;background-color:#ef4444;animation:pulse 1000ms linear forwards\}</style><div id='stage'></div>"
+        expect(animation_worker.handle(_hardening_worker_msg(
+            "init", 7, 2,
+            "<style>@keyframes pulse\{from\{background-color:#ef4444\}to\{background-color:#2563eb\}\}#stage\{width:32px;height:24px;background-color:#ef4444;animation:pulse 1000ms linear forwards\}</style><div id='stage'></div>"
         )).ok).to_be(true)
         val animation_checksum = (
             animation_worker.render_session.composition_checksum()
         )
-        expect(animation_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "500"
+        expect(animation_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "500"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             animation_worker.render_session.counters, 1, 1, 1, 2, 1, 2, 2
@@ -1382,9 +1642,9 @@ describe "Production Simple browser user flow":
         ).to_be(false)
 
         var width_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(width_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<style>@keyframes grow\{from\{width:8px\}to\{width:32px\}\}#stage\{width:8px;height:24px;background-color:#2563eb;animation:grow 1000ms linear forwards\}</style><div id='stage'></div>"
+        expect(width_worker.handle(_hardening_worker_msg(
+            "init", 7, 2,
+            "<style>@keyframes grow\{from\{width:8px\}to\{width:32px\}\}#stage\{width:8px;height:24px;background-color:#2563eb;animation:grow 1000ms linear forwards\}</style><div id='stage'></div>"
         )).ok).to_be(true)
         val width_raster = Engine2dCompositorBackend.create_named(
             64, 48, "software"
@@ -1400,16 +1660,25 @@ describe "Production Simple browser user flow":
             width_worker.render_session.current_result.unwrap().hit_index,
             20, 4
         )).to_equal("path:")
-        expect(width_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "500"
+        expect(width_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "500"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             width_worker.render_session.counters, 1, 1, 1, 2, 2, 2, 2
         )
+        val width_stage_index = (
+            width_worker.browser.current_dom_identity_index().unwrap()
+        )
+        val width_stage_route = width_stage_index.route_for_author_id(
+            "stage"
+        ).unwrap()
         expect(simple_web_layout_hit_test_index(
             width_worker.render_session.current_result.unwrap().hit_index,
             20, 4
-        )).to_equal("id:stage")
+        )).to_equal(width_worker.browser.layout_target_key_for_route(
+            width_stage_route,
+            width_worker.browser.document_generation()
+        ).unwrap())
         val width_after_pixels = width_raster.render_draw_ir_composition(
             width_worker.render_session.current_result.unwrap().composition,
             []
@@ -1425,17 +1694,16 @@ describe "Production Simple browser user flow":
 
         step("Repaint scroll and caret overlays from retained raw layout")
         var scroll_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(scroll_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<main style='height:160px'>scroll</main>"
+        expect(scroll_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<main style='height:160px'>scroll</main>"
         )).ok).to_be(true)
         val scroll_checksum = (
             scroll_worker.render_session.composition_checksum()
         )
         val scroll = browser_renderer_scroll_encode(7, 3, 1, 16000)
-        expect(scroll_worker.handle(browser_renderer_decoder_feed(
-            browser_renderer_decoder_new(7), scroll.wire
-        ).message).ok).to_be(true)
+        expect(scroll_worker.handle(_hardening_worker_bind(
+            scroll, 7, 3
+        )).ok).to_be(true)
         _expect_retained_stage_counts(
             scroll_worker.render_session.counters, 1, 1, 1, 1, 1, 2, 2
         )
@@ -1444,15 +1712,14 @@ describe "Production Simple browser user flow":
             scroll_checksum
         ).to_be(false)
         var caret_worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(caret_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<input id='field' data-focused value='caret'>"
+        expect(caret_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<input id='field' data-focused value='caret'>"
         )).ok).to_be(true)
         val caret_checksum = (
             caret_worker.render_session.composition_checksum()
         )
-        expect(caret_worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 7, request_id: 3, payload: "600"
+        expect(caret_worker.handle(_hardening_worker_msg(
+            "advance", 7, 3, "600"
         )).ok).to_be(true)
         _expect_retained_stage_counts(
             caret_worker.render_session.counters, 1, 1, 1, 1, 1, 2, 2
@@ -1466,9 +1733,8 @@ describe "Production Simple browser user flow":
         var navigation_worker = (
             HostedBrowserRendererWorkerSession.create(64, 48)
         )
-        expect(navigation_worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 7, request_id: 2,
-            payload: "<main id='page'>page-0</main>"
+        expect(navigation_worker.handle(_hardening_worker_msg(
+            "init", 7, 2, "<main id='page'>page-0</main>"
         )).ok).to_be(true)
         val retained_nodes = (
             navigation_worker.render_session.counters.retained_node_count
@@ -1488,10 +1754,8 @@ describe "Production Simple browser user flow":
                 "simple-renderer://replacement-{replacement}",
                 "<main id='page'>page-{replacement}</main>"
             ).is_ok()).to_be(true)
-            expect(navigation_worker.handle(BrowserRendererMessage(
-                kind: "advance", generation: 7,
-                request_id: replacement + 2,
-                payload: (replacement * 16).to_text()
+            expect(navigation_worker.handle(_hardening_worker_msg(
+                "advance", 7, replacement + 2, (replacement * 16).to_text()
             )).ok).to_be(true)
             expect(
                 navigation_worker.render_session.counters.retained_node_count
@@ -1533,9 +1797,8 @@ describe "Production Simple browser user flow":
         step("should bound per-frame CSS animation property work")
         step("Load the bounded browser fixture")
         var worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 92, request_id: 2,
-            payload: _animation_hot_path_fixture(16)
+        expect(worker.handle(_hardening_worker_msg(
+            "init", 92, 2, _animation_hot_path_fixture(16)
         )).ok).to_be(true)
         val retained_nodes = (
             worker.render_session.counters.retained_node_count
@@ -1573,17 +1836,15 @@ describe "Production Simple browser user flow":
                 Err(reason): fail(
                     "animation hot-path replacement failed: {reason}"
                 )
-            val dispatch = worker.browser.dispatch_dom_event(
-                "event", "click", true, true
+            val dispatch = _hardening_dispatch_dom_event(
+                worker.browser, "event", "click", true, true
             )
             expect(dispatch.event.default_prevented).to_be(false)
             expect(worker.browser.current_title).to_equal(
                 "event-{property_count}"
             )
-            expect(worker.handle(BrowserRendererMessage(
-                kind: "advance", generation: 92,
-                request_id: animation_request_id,
-                payload: frame_time_ms.to_text()
+            expect(worker.handle(_hardening_worker_msg(
+                "advance", 92, animation_request_id, frame_time_ms.to_text()
             )).ok).to_be(true)
             val current_result = worker.render_session.current_result.unwrap()
             val property_work = current_result.animation_property_work_count
@@ -1617,10 +1878,9 @@ describe "Production Simple browser user flow":
             # retained paint-only frame at the same animation clock. It must
             # preserve output/owners while reporting no animation apply work.
             worker.browser._advance_resource_revision()
-            expect(worker.handle(BrowserRendererMessage(
-                kind: "advance", generation: 92,
-                request_id: animation_request_id + 1,
-                payload: frame_time_ms.to_text()
+            expect(worker.handle(_hardening_worker_msg(
+                "advance", 92, animation_request_id + 1,
+                frame_time_ms.to_text()
             )).ok).to_be(true)
             val paint_result = worker.render_session.current_result.unwrap()
             expect(paint_result.animation_property_work_count).to_equal(0)
@@ -1702,8 +1962,8 @@ describe "Production Simple browser user flow":
         val smaller = _bounded_serialization_fixture(2048)
         val larger = _bounded_serialization_fixture(4096)
         var worker = HostedBrowserRendererWorkerSession.create(64, 48)
-        expect(worker.handle(BrowserRendererMessage(
-            kind: "init", generation: 91, request_id: 2, payload: smaller
+        expect(worker.handle(_hardening_worker_msg(
+            "init", 91, 2, smaller
         )).ok).to_be(true)
         val smaller_nodes = (
             worker.render_session.counters.retained_node_count
@@ -1715,8 +1975,8 @@ describe "Production Simple browser user flow":
         ):
             Ok(_): ()
             Err(reason): fail("larger bounded fixture failed: {reason}")
-        expect(worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 91, request_id: 3, payload: "16"
+        expect(worker.handle(_hardening_worker_msg(
+            "advance", 91, 3, "16"
         )).ok).to_be(true)
         val retained_nodes = worker.render_session.counters.retained_node_count
         val retained_styles = (
@@ -1743,8 +2003,8 @@ describe "Production Simple browser user flow":
         ):
             Ok(_): ()
             Err(reason): fail("repeated bounded fixture failed: {reason}")
-        expect(worker.handle(BrowserRendererMessage(
-            kind: "advance", generation: 91, request_id: 4, payload: "32"
+        expect(worker.handle(_hardening_worker_msg(
+            "advance", 91, 4, "32"
         )).ok).to_be(true)
 
         step("Measure retained state and work growth")
