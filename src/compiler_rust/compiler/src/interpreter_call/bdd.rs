@@ -1159,10 +1159,12 @@ const BDD_DSL_NAMES: &[&str] = &[
     "it_behaves_like", "include_examples", "after_all", "before_all", "before_each", "after_each", "context_def",
     "given_lazy", "given", "let_lazy", "get_let", "has_let", "resource", "get_resource", "has_resource",
     "cleanup_resource", "cleanup_all_resources", "be_true", "be_false", "contain", "include", "eq",
-    "to_equal", "to_be", "to_contain", "to_include", "be_close_to", "assert_true", "assert_false",
-    "assert_nil", "assert_not_nil", "assert_equal", "assert_eq", "assert_not_equal", "assert_ne",
-    "assert_contains", "fail", "fail_assertion", "fail_test", "__bdd_register_group",
-    "__bdd_get_all_groups", "spec_catch_panic",
+    "GreaterThan", "to_be_greater_than", "LessThan", "to_be_less_than", "to_equal", "to_be", "to_contain",
+    "to_include", "be_close_to", "assert_true", "assert_false", "assert_nil", "assert_not_nil", "assert_equal",
+    "assert_eq", "assert_not_equal", "assert_ne", "assert_contains", "fail", "fail_assertion", "fail_test",
+    "__bdd_register_group", "__bdd_get_all_groups", "__bdd_clear_groups", "__bdd_register_context",
+    "__bdd_get_context", "__bdd_clear_contexts", "__bdd_register_shared_examples",
+    "__bdd_get_shared_examples", "__bdd_clear_shared_examples", "__bdd_reset_registry", "spec_catch_panic",
 ];
 
 pub(crate) fn is_bdd_dsl_name(name: &str) -> bool {
