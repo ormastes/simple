@@ -2,6 +2,8 @@
 
 import hashlib
 import importlib.util
+import io
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import shutil
@@ -180,9 +182,13 @@ terminal_failures=3
                 '"$BOOTSTRAP_VERIFY_BUILD_THREADS" "$BOOTSTRAP_VERIFY_TEST_WORKERS" '
                 '"$BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT" "$BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS" '
                 '>>"$CONTINUATION_PROBE"\n'
-                '[ "${CONTINUATION_TEST_RESULT:-1}" = 0 ] || exit 1\n'
                 'for a in "$@"; do case "$a" in --output=*) out=${a#*=};; esac; done\n'
                 'plat=x86_64-unknown-linux-gnu\nmatrix="$out/stage2-compiler-tests/$plat"\n'
+                'if [ "${CONTINUATION_TEST_LOG:-0}" = 1 ]; then\n'
+                '  printf "[mir] 7/20 rss_mib=2 elapsed_s=1 module=private-new\\n" >"$matrix/verification/logs/compiler_cli_build.log"\n'
+                '  printf "[hir-cache] hits=5 misses=3 stores=2 refused=1 io_failed=0 reason=private dir=/private\\n" >>"$matrix/verification/logs/compiler_cli_build.log"\n'
+                'fi\n'
+                '[ "${CONTINUATION_TEST_RESULT:-1}" = 0 ] || exit 1\n'
                 'candidate="$out/stage3/$plat/stage2-admitted/simple"\n'
                 'sha=$(sha256sum "$candidate" | cut -d " " -f1)\n'
                 'source_sha=$(sed -n "s/^source_snapshot_sha256=//p" "$(dirname "$candidate")/admission.env")\n'
@@ -451,8 +457,11 @@ sanity_evidence_sha256={digest(sanity)}
         self.step(**dict(env, GITHUB_EVENT_NAME="push"))
         self.assertFalse(probe.exists())
         shutil.rmtree(self.matrix)
-        self.step(**env)
+        text = self.step(**dict(env, CONTINUATION_TEST_LOG="1"))
         self.assertTrue(probe.exists())
+        self.assertIn("stage2-continuation-cli-progress log=changed phase=mir done=7 total=20", text)
+        self.assertIn("stage2-continuation-cli-cache hir_hits=5 hir_misses=3 hir_stores=2 hir_refused=1 hir_io_failed=0", text)
+        self.assertNotIn("private-new", text)
         invocation = probe.read_text()
         self.assertIn(f"--source-root={self.root}\n", invocation)
         self.assertIn(f"--output={self.matrix.parents[1]}\n", invocation)
@@ -520,6 +529,38 @@ sanity_evidence_sha256={digest(sanity)}
         self.assertIn("stage2-continuation result=PASS status=0 stage2_gate_only=true", text)
         self.assertEqual(list(temp.iterdir()), [])
         self.assertEqual(output.read_text(), "")
+
+    def test_continuation_log_observation_never_reuses_old_or_indirect_progress(self):
+        spec = importlib.util.spec_from_file_location("reporter", REPO / REPORT)
+        reporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reporter)
+        log = self.root / "cli.log"
+        log.write_text("[mir] 1/9 rss_mib=2 elapsed_s=1 module=private-old\n")
+        before = reporter.cli_log_observation(log)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            os.utime(log, None)
+            reporter.report_continuation_progress(log, before)
+        self.assertEqual(output.getvalue(), "stage2-continuation-cli-progress log=unchanged phase=unobserved\n")
+        log.write_text("[mir] 2/9 rss_mib=2 elapsed_s=1 module=private\n"
+                       "[hir-cache] hits=4 misses=2 stores=1 refused=0 io_failed=0 reason=private dir=/private\n"
+                       "native-post-mir-cache-hit-v2 module=private artifact=" + "a" * 64 + "\n"
+                       "native-post-mir-cache-hit-v2 module=private artifact=invalid\n"
+                       "[mir] 8/9 rss_mib=2 elapsed_s=1 module=incomplete")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            reporter.report_continuation_progress(log, before)
+        self.assertIn("log=changed phase=mir done=2 total=9", output.getvalue())
+        self.assertIn("post_mir_v2_hit_records_tail=1", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+        self.assertNotIn("done=8", output.getvalue())
+        log.unlink()
+        log.symlink_to(self.root / "outside")
+        (self.root / "outside").write_text("[mir] 6/9 rss_mib=2 elapsed_s=1 module=outside\n")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            reporter.report_continuation_progress(log, before)
+        self.assertEqual(output.getvalue(), "stage2-continuation-cli-progress log=unavailable phase=unobserved\n")
 
 
 if __name__ == "__main__":
