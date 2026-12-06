@@ -36,9 +36,9 @@ fn _incremental_shadow_finish_v1():
 use std.nogc_sync_mut.io_runtime.{cwd, dir_create_all, dir_list_optional}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
-    transient_scope_end, transient_promote}
+    transient_scope_end, transient_promote, transient_session_heap_live_v1}
 use std.nogc_sync_mut.io.process_ops.{eprint, process_runtime_is_aot_native_v1}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded,
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256, file_read_regular_no_follow_bounded,
     file_is_regular_no_follow, file_atomic_write, file_lock, file_unlock}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
@@ -854,6 +854,21 @@ pub fn native_build_select_running_image_path_v1(proc_self_exists: bool,
     if proc_self_exists:
         return "/proc/self/exe"
     ""
+
+# Closure admission always measures the kernel-selected executable afresh.
+# Its verified result can serve the later process-local running-image query.
+pub fn native_build_fresh_closure_image_digest_v1(kernel_path: text) -> text?:
+    @when(os="linux"):
+    if process_runtime_is_aot_native_v1() and held_file_digest_supported_v1() and rt_file_exists("/proc/self/exe"):
+        val measurement = held_file_digest_v1(kernel_path, true)
+        if measurement.is_none(): return None
+        val measured = measurement.unwrap()
+        if not measured.running_image or not native_build_canonical_sha256_v1(measured.digest): return None
+        if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+            _running_image_hash_memo = measured.digest
+        return Some(measured.digest)
+    @end
+    file_hash_sha256(kernel_path)
 
 fn native_build_running_image_hash() -> text:
     if _running_image_hash_memo == "@@unset@@":
