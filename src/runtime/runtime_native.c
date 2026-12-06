@@ -6519,6 +6519,59 @@ int64_t rt_raw_f64_to_string(double v) {
     return rt_string_new((const uint8_t*)buf, (uint64_t)len);
 }
 
+/* rt_raw_f32_to_string — TODO 889: the f32 twin of rt_raw_f64_to_string.
+ * Same raw-operand contract and the same `double` ABI slot (MIR widens an F32
+ * local with emit_cast, and an `f32?` handle stores f64 bits), but the value is
+ * narrowed back to `float` and rendered with the SHORTEST digit string that
+ * round-trips through strtof -- so 0.1f32 prints "0.1", not the widened
+ * double's "0.10000000149011612". Layout follows the f64 convention: fixed
+ * point, never scientific, ".0" forced on an integral value (3.4028235e38 ->
+ * "340282350000000000000000000000000000000.0", 1e-45 ->
+ * "0.000000000000000000000000000000000000000000001", -0.0 -> "-0.0").
+ * NaN/inf are delegated to rt_raw_f64_to_string so their spelling stays one
+ * rule. Algorithm: fewest significant digits p in 1..9 (9 always suffices for
+ * binary32) whose "%.{p-1}e" rendering strtof's back to the same float; then
+ * the digits are laid out in fixed point by hand. */
+int64_t rt_raw_f32_to_string(double v) {
+    float f = (float)v;
+    char sci[32];
+    char buf[96];
+    char digits[16];
+    int p, ok = 0, ndig = 0, len = 0, exp10, pos, i;
+    const char* s;
+    if (isnan(f) || isinf(f)) return rt_raw_f64_to_string((double)f);
+    for (p = 1; p <= 9; p++) {
+        snprintf(sci, sizeof(sci), "%.*e", p - 1, (double)f);
+        if (strtof(sci, NULL) == f) { ok = 1; break; }
+    }
+    if (!ok) return rt_raw_f64_to_string((double)f);
+    s = sci;
+    if (*s == '-') { buf[len++] = '-'; s++; }
+    while (*s && *s != 'e') {
+        if (*s >= '0' && *s <= '9' && ndig < (int)sizeof(digits)) digits[ndig++] = *s;
+        s++;
+    }
+    exp10 = (*s == 'e') ? atoi(s + 1) : 0;
+    while (ndig > 1 && digits[ndig - 1] == '0') ndig--;
+    pos = exp10 + 1; /* digits before the decimal point */
+    if (pos <= 0) {
+        buf[len++] = '0';
+        buf[len++] = '.';
+        for (i = 0; i < -pos; i++) buf[len++] = '0';
+        for (i = 0; i < ndig; i++) buf[len++] = digits[i];
+    } else if (pos >= ndig) {
+        for (i = 0; i < ndig; i++) buf[len++] = digits[i];
+        for (i = ndig; i < pos; i++) buf[len++] = '0';
+        buf[len++] = '.';
+        buf[len++] = '0';
+    } else {
+        for (i = 0; i < pos; i++) buf[len++] = digits[i];
+        buf[len++] = '.';
+        for (i = pos; i < ndig; i++) buf[len++] = digits[i];
+    }
+    return rt_string_new((const uint8_t*)buf, (uint64_t)len);
+}
+
 int64_t rt_value_to_string(int64_t value) {
     return rt_to_string(value);
 }

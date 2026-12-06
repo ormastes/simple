@@ -176,6 +176,9 @@ static SIMPLE_KEEP_RT_PATH_PROBE: extern "C" fn(u64, u32) = value::rt_path_probe
 static SIMPLE_KEEP_RT_RAW_U64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = value::rt_raw_u64_to_string;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
+static SIMPLE_KEEP_RT_RAW_F32_TO_STRING: extern "C" fn(f64) -> RuntimeValue = value::rt_raw_f32_to_string;
+#[cfg(feature = "runtime-symbol-table")]
+#[used]
 static SIMPLE_KEEP_RT_RAW_I64_TO_STRING: extern "C" fn(i64) -> RuntimeValue = value::rt_raw_i64_to_string;
 #[cfg(feature = "runtime-symbol-table")]
 #[used]
@@ -1192,6 +1195,7 @@ pub use value::{
 pub use value::RuntimeDict;
 pub use value::sffi::rt_provider_query_v1_call;
 pub use value::rt_raw_u64_to_string;
+pub use value::rt_raw_f32_to_string;
 pub use value::rt_raw_i64_to_string;
 pub use value::rt_opt_i64_to_string;
 pub use value::rt_i64_to_hex;

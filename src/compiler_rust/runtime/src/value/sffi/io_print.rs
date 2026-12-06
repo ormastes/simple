@@ -584,6 +584,24 @@ pub extern "C" fn rt_raw_i64_to_string(raw: i64) -> RuntimeValue {
     format_i64_to_runtime_string(raw)
 }
 
+/// Render an `f32` scalar (passed widened in a `double` slot) as its SHORTEST
+/// round-trip `f32` text: `0.1f32` -> `"0.1"`, not the widened double's
+/// `"0.10000000149011612"` (TODO 889). Twin of the C runtime's
+/// `rt_raw_f32_to_string` (`src/runtime/runtime_native.c`): Rust's `{}` for
+/// `f32` is shortest-round-trip and never scientific, and the `.0` rule is the
+/// same one `format_float_display` applies to `f64`.
+#[no_mangle]
+pub extern "C" fn rt_raw_f32_to_string(v: f64) -> RuntimeValue {
+    let s = (v as f32).to_string();
+    let s = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        s + ".0"
+    } else {
+        s
+    };
+    let bytes = s.as_bytes();
+    unsafe { crate::value::collections::rt_string_new(bytes.as_ptr(), bytes.len() as u64) }
+}
+
 /// Convert a flat (non-boxed) `i64?`/`u64?` optional payload to a string
 /// RuntimeValue for print/println/etc.
 ///
