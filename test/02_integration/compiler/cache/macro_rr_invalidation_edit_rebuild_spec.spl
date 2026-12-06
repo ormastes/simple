@@ -28,7 +28,6 @@ The original full-file run timed out; native qualification remains pending.
 # doc-path: doc/05_design/compiler/macro_rr_invalidation.md
 # doc-path: doc/03_plan/agent_tasks/macro_rr_invalidation.md
 # @manual: primary
-# @tag:in-development
 # @tag:integration
 # @tag:compiler
 # @tag:cache
@@ -54,6 +53,7 @@ use compiler.driver.cache.action_key.{interface_digest_of_source}
 use compiler.common.cache.reverse_reference_key.{ReverseReferenceKeyV1}
 use compiler.driver.cache.reverse_reference_receipt.{ReverseReferenceProjectionV1,
     ReverseReferenceGenerationReceiptV1, ReverseReferenceReceiptReadV1,
+    REVERSE_REFERENCE_FAMILIES_V2,
     reverse_reference_receipt_encode_v1, reverse_reference_receipt_decode_v1,
     reverse_reference_receipt_digest_v1, reverse_reference_consumers_v1,
     reverse_reference_publish_generation_v1, reverse_reference_read_current_v1}
@@ -104,12 +104,22 @@ fn nested_text_v1() -> text:
 
 fn receipt_from_facts_v1(facts: [MacroRrFactV1], owner: text, root: text) -> ReverseReferenceGenerationReceiptV1:
     var projections: [ReverseReferenceProjectionV1] = []
+    var covered: [text] = []
     for fact in facts:
+        if not covered.contains(fact.family):
+            covered.push(fact.family)
         projections.push(ReverseReferenceProjectionV1(key: ReverseReferenceKeyV1(
             registry_kind: "semantic", owner_generation: owner, root_generation: root,
             subject_identity: fact.subject, projection_kind: fact.family,
             projection_digest: sha256_text(fact.evidence), schema_version: 1),
             consumer_identity: fact.consumer))
+    for family in REVERSE_REFERENCE_FAMILIES_V2:
+        if not covered.contains(family):
+            projections.push(ReverseReferenceProjectionV1(key: ReverseReferenceKeyV1(
+                registry_kind: "semantic", owner_generation: owner, root_generation: root,
+                subject_identity: "@family-complete", projection_kind: family,
+                projection_digest: sha256_text("complete:" + family), schema_version: 1),
+                consumer_identity: "@generation"))
     ReverseReferenceGenerationReceiptV1(schema_version: 2, owner_generation: owner,
         root_generation: root, projections: projections)
 
@@ -261,7 +271,10 @@ describe "macro RR edit then rebuild":
         expect(changed.complete).to_equal(true)
         expect(changed.definition_subjects).to_equal([])
         expect(changed.name_subjects).to_equal([])
-        check_affected_v1(fx, fx.unrelated, [])
+        val inventory = macro_rr_inventory_v1(fx.all, fx.tldr)
+        val affected = macro_rr_affected_sources_v1(fx.receipt, changed, inventory, fx.all)
+        expect(affected.exact).to_equal(true)
+        expect(affected.sources).to_equal([])
 
     # @req REQ-MACRO-RR-008
     it "never exposes a mixed receipt across two sequential publishers":
@@ -321,7 +334,7 @@ describe "macro RR edit then rebuild":
         for path in fx.all:
             val state = macro_rr_module_state_v1(path, fx.tldr)
             for use in state.uses:
-                val manifest = macro_use_forward_read_manifest_v1(use, macro_content_digest_v1("profile"))
+                val manifest = macro_use_forward_read_manifest_v1(use, sha256_text("profile"))
                 manifests.push(SealedForwardManifestV2(
                     consumer_identity: semantic_query_key_canonical_v1(manifest.consumer),
                     sealed: true, manifest: manifest))
