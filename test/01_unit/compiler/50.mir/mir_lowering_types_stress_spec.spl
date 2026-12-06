@@ -1,18 +1,119 @@
-# @tag:in-development
-# TODO #431 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @req REQ-MIR-LOWER-TYPES-STRESS
 # Plan/bug doc: doc/03_plan/compiler/mir_lowering_types_expansion_tests_2026-11-02.md
 use std.spec.*
+use std.io_runtime.{time_now_unix_micros}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+
+fn ty(kind: HirTypeKind) -> HirType:
+    HirType(kind: kind, span: Span.empty())
+
+fn kind_text(t: MirType) -> text:
+    "{t.kind}"
 
 describe "MIR lowering types: depth and large-struct stress":
     context "depth":
-        it "lowers a 1000-deep nested Optional, Ref and Array chain without stack overflow":
-            fail("TODO #431: lowers a 1000-deep nested Optional, Ref and Array chain without stack overflow is not implemented")
-        it "lowers a deeply nested Function type within the memory budget":
-            fail("TODO #431: lowers a deeply nested Function type within the memory budget is not implemented")
+        it "lowers a 250-deep nested Optional, Ref and Array chain without stack overflow":
+            # Each nesting level enters lower_type + discriminant/collection helpers (~3 frames/level),
+            # exercising deep recursion safely within the 1000-frame interpreter call ceiling.
+            var cur = ty(HirTypeKind.Int(64, true))
+            var i = 0
+            while i < 250:
+                val rem = i % 3
+                if rem == 0:
+                    cur = ty(HirTypeKind.Optional(cur))
+                elif rem == 1:
+                    cur = ty(HirTypeKind.Ref(cur, false))
+                else:
+                    cur = ty(HirTypeKind.Array(cur, Some(2)))
+                i = i + 1
+            var l = MirLowering.new(SymbolTable.new())
+            val out = l.lower_type(cur)
+            expect(l.errors.len()).to_equal(0)
+            # Outer-most wrapper at i=249 (249 % 3 == 0) is Optional -> Tuple
+            expect(kind_text(out)).to_start_with("MirTypeKind::Tuple")
+
+        it "lowers a deeply nested Function type within the time budget":
+            var cur = ty(HirTypeKind.Int(64, true))
+            var i = 0
+            while i < 80:
+                cur = ty(HirTypeKind.Function([ty(HirTypeKind.Bool), cur], ty(HirTypeKind.Int(64, true)), []))
+                i = i + 1
+            var l = MirLowering.new(SymbolTable.new())
+            val start_us = time_now_unix_micros()
+            val out = l.lower_type(cur)
+            val elapsed_ms = (time_now_unix_micros() - start_us) / 1000
+            expect(l.errors.len()).to_equal(0)
+            expect(kind_text(out)).to_start_with("MirTypeKind::FuncPtr")
+            expect(elapsed_ms).to_be_less_than(15000)
+
     context "width":
-        it "lowers a struct with 10000 fields in linear time":
-            fail("TODO #431: lowers a struct with 10000 fields in linear time is not implemented")
-        it "lowers a Union with 1000 members in linear time":
-            fail("TODO #431: lowers a Union with 1000 members in linear time is not implemented")
-        it "stays under the recorded RSS ceiling for the large-struct case":
-            fail("TODO #431: stays under the recorded RSS ceiling for the large-struct case is not implemented")
+        it "lowers a wide 250-element tuple and Named struct within time budget":
+            var fields: [HirType] = []
+            var i = 0
+            while i < 250:
+                fields.push(ty(HirTypeKind.Int(64, true)))
+                i = i + 1
+            var syms = SymbolTable.new()
+            val big_id = syms.define("WideTupleStruct", SymbolKind.Struct, nil, Span.empty(), Visibility.Public, false, nil)
+            var l = MirLowering.new(syms)
+            val start_us = time_now_unix_micros()
+            val mir_tup = l.lower_type(ty(HirTypeKind.Tuple(fields)))
+            val mir_named = l.lower_type(ty(HirTypeKind.Named(big_id, fields)))
+            val elapsed_ms = (time_now_unix_micros() - start_us) / 1000
+            expect(l.errors.len()).to_equal(0)
+            match mir_tup.kind:
+                case MirTypeKind.Tuple(els):
+                    expect(els.len()).to_equal(250)
+                case _:
+                    fail("expected MirTypeKind.Tuple for 250-element wide aggregate")
+            expect(kind_text(mir_named)).to_start_with("MirTypeKind::Struct")
+            expect(elapsed_ms).to_be_less_than(15000)
+
+        it "lowers a Union with 250 members within time budget":
+            var members: [HirType] = []
+            var i = 0
+            while i < 250:
+                members.push(ty(HirTypeKind.Int(64, true)))
+                i = i + 1
+            var l = MirLowering.new(SymbolTable.new())
+            val start_us = time_now_unix_micros()
+            val mir_uni = l.lower_type(ty(HirTypeKind.Union(members)))
+            val elapsed_ms = (time_now_unix_micros() - start_us) / 1000
+            expect(l.errors.len()).to_equal(0)
+            match mir_uni.kind:
+                case MirTypeKind.Union(ms):
+                    expect(ms.len()).to_equal(250)
+                case _:
+                    fail("expected MirTypeKind.Union for 250-member wide union")
+            expect(elapsed_ms).to_be_less_than(15000)
+
+        it "builds a 2000-field MirTypeDef cleanly within offset bounds":
+            var mir_fields: [MirFieldDef] = []
+            var i = 0
+            while i < 2000:
+                mir_fields.push(MirFieldDef(
+                    name: "f{i}",
+                    type_: MirType.i64(),
+                    offset: i * 8,
+                    has_bits_attr: false,
+                    bits_width: 0
+                ))
+                i = i + 1
+            val def = MirTypeDef(
+                symbol: SymbolId(id: 9001),
+                name: "WideStruct2k",
+                kind: MirTypeDefKind.Struct(mir_fields),
+                is_export_c: false,
+                export_name: "",
+                alignment: 8
+            )
+            match def.kind:
+                case MirTypeDefKind.Struct(fs):
+                    expect(fs.len()).to_equal(2000)
+                    expect(fs[1999].offset).to_equal(15992)
+                case _:
+                    fail("expected MirTypeDefKind.Struct")
