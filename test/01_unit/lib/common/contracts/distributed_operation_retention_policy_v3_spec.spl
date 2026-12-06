@@ -1,0 +1,305 @@
+# B7-03 DAE-05: Daemon Operation Retention Slice B/C pure-Simple policy contracts.
+use std.spec.{describe, it, expect}
+use std.common.contracts.distributed_operation_retention_policy_v3.*
+
+fn clean_terminal_snapshot(op_id: text) -> OperationDomainStateSnapshotV3:
+    OperationDomainStateSnapshotV3(
+        operation_id: op_id,
+        lifecycle: OperationLifecycleClassV3.Terminal,
+        evidence_status: OperationEvidenceStatusV3.Complete,
+        live_runtime: OperationFlagV3.Clear,
+        capacity_charge: OperationFlagV3.Clear,
+        cleanup_obligation: OperationFlagV3.Clear,
+        relation_binding: OperationFlagV3.Clear,
+        retained_receipt: OperationFlagV3.Clear,
+        unacked_publication: OperationFlagV3.Clear,
+        unresolved_recovery: OperationFlagV3.Clear
+    )
+
+fn pin_flag_text(flag: OperationFlagV3) -> text:
+    match flag:
+        case OperationFlagV3.Clear: "clear"
+        case OperationFlagV3.Set: "set"
+
+fn pin_reason_text(reason: OperationPinReasonV3) -> text:
+    match reason:
+        case OperationPinReasonV3.ActiveLifecycle: "ActiveLifecycle"
+        case OperationPinReasonV3.OutcomeUnknown: "OutcomeUnknown"
+        case OperationPinReasonV3.LiveRuntime: "LiveRuntime"
+        case OperationPinReasonV3.CapacityCharge: "CapacityCharge"
+        case OperationPinReasonV3.CleanupObligation: "CleanupObligation"
+        case OperationPinReasonV3.RelationBinding: "RelationBinding"
+        case OperationPinReasonV3.RetainedReceipt: "RetainedReceipt"
+        case OperationPinReasonV3.UnackedPublication: "UnackedPublication"
+        case OperationPinReasonV3.UnresolvedRecovery: "UnresolvedRecovery"
+        case OperationPinReasonV3.ConservativeEvidenceGap: "ConservativeEvidenceGap"
+
+fn pin_reason_names(reasons: [OperationPinReasonV3]) -> [text]:
+    var out: [text] = []
+    for r in reasons:
+        out.push(pin_reason_text(r))
+    out
+
+fn action_text(action: ReconciliationActionV3) -> text:
+    match action:
+        case ReconciliationActionV3.AdmitNormal: "AdmitNormal"
+        case ReconciliationActionV3.BlockAdmissionAndQuarantine: "BlockAdmissionAndQuarantine"
+
+fn platform_text(platform: ReclamationPlatformV3) -> text:
+    match platform:
+        case ReclamationPlatformV3.Posix: "Posix"
+        case ReclamationPlatformV3.Windows: "Windows"
+
+describe "daemon operation retention policy v3":
+    it "clears pins only when terminal, complete, and all domain flags are clear":
+        val pin_set = derive_operation_pins_v3(clean_terminal_snapshot("op-clean-1"))
+        expect(pin_set.operation_id).to_equal("op-clean-1")
+        expect(pin_flag_text(pin_set.pinned)).to_equal("clear")
+        expect(pin_set.reasons.len()).to_equal(0)
+
+    it "pins active lifecycle and unknown outcome snapshots":
+        var admitted = clean_terminal_snapshot("op-admitted")
+        admitted.lifecycle = OperationLifecycleClassV3.Admitted
+        val admitted_pins = derive_operation_pins_v3(admitted)
+        expect(pin_flag_text(admitted_pins.pinned)).to_equal("set")
+        expect(pin_reason_names(admitted_pins.reasons)).to_equal(["ActiveLifecycle"])
+
+        var executing = clean_terminal_snapshot("op-exec")
+        executing.lifecycle = OperationLifecycleClassV3.Executing
+        val executing_pins = derive_operation_pins_v3(executing)
+        expect(pin_flag_text(executing_pins.pinned)).to_equal("set")
+        expect(pin_reason_names(executing_pins.reasons)).to_equal(["ActiveLifecycle"])
+
+        var unknown = clean_terminal_snapshot("op-unknown")
+        unknown.lifecycle = OperationLifecycleClassV3.OutcomeUnknown
+        val unknown_pins = derive_operation_pins_v3(unknown)
+        expect(pin_flag_text(unknown_pins.pinned)).to_equal("set")
+        expect(pin_reason_names(unknown_pins.reasons)).to_equal(["OutcomeUnknown"])
+
+    it "pins conservatively on missing or contradictory evidence even when terminal":
+        var missing = clean_terminal_snapshot("op-missing")
+        missing.evidence_status = OperationEvidenceStatusV3.Missing
+        val missing_pins = derive_operation_pins_v3(missing)
+        expect(pin_flag_text(missing_pins.pinned)).to_equal("set")
+        expect(pin_reason_names(missing_pins.reasons)).to_equal(["ConservativeEvidenceGap"])
+
+        var contradictory = clean_terminal_snapshot("op-contra")
+        contradictory.evidence_status = OperationEvidenceStatusV3.Contradictory
+        val contra_pins = derive_operation_pins_v3(contradictory)
+        expect(pin_flag_text(contra_pins.pinned)).to_equal("set")
+        expect(pin_reason_names(contra_pins.reasons)).to_equal(["ConservativeEvidenceGap"])
+
+    it "derives distinct pin reasons for every authoritative domain flag":
+        var snap = clean_terminal_snapshot("op-flags")
+        snap.live_runtime = OperationFlagV3.Set
+        snap.capacity_charge = OperationFlagV3.Set
+        snap.cleanup_obligation = OperationFlagV3.Set
+        snap.relation_binding = OperationFlagV3.Set
+        snap.retained_receipt = OperationFlagV3.Set
+        snap.unacked_publication = OperationFlagV3.Set
+        snap.unresolved_recovery = OperationFlagV3.Set
+        val pin_set = derive_operation_pins_v3(snap)
+        expect(pin_flag_text(pin_set.pinned)).to_equal("set")
+        expect(pin_reason_names(pin_set.reasons)).to_equal([
+            "LiveRuntime",
+            "CapacityCharge",
+            "CleanupObligation",
+            "RelationBinding",
+            "RetainedReceipt",
+            "UnackedPublication",
+            "UnresolvedRecovery"
+        ])
+
+    it "expires an unpinned terminal operation into a lifetime tombstone":
+        val registry = TombstoneRegistryV3(capacity: 2, entries: [])
+        val result = evaluate_response_expiry_v3(
+            clean_terminal_snapshot("op-expire-1"),
+            "auth-main",
+            "env-digest-1",
+            "out-digest-1",
+            ["evt-1", "evt-2"],
+            registry
+        )
+        expect(result.is_ok()).to_equal(true)
+        val tomb = result.unwrap()
+        expect(tomb.authority_id).to_equal("auth-main")
+        expect(tomb.operation_id).to_equal("op-expire-1")
+        expect(tomb.envelope_digest).to_equal("env-digest-1")
+        expect(tomb.terminal_outcome_digest).to_equal("out-digest-1")
+        expect(tomb.original_event_ids).to_equal(["evt-1", "evt-2"])
+
+    it "rejects response expiry when any pin or evidence gap exists":
+        val registry = TombstoneRegistryV3(capacity: 4, entries: [])
+        var pinned_snap = clean_terminal_snapshot("op-pinned")
+        pinned_snap.retained_receipt = OperationFlagV3.Set
+        val res_flag = evaluate_response_expiry_v3(
+            pinned_snap, "auth-1", "env-1", "out-1", ["evt-1"], registry)
+        expect(res_flag.unwrap_err()).to_equal("OPERATION_PINNED")
+
+        var missing_snap = clean_terminal_snapshot("op-gap")
+        missing_snap.evidence_status = OperationEvidenceStatusV3.Missing
+        val res_gap = evaluate_response_expiry_v3(
+            missing_snap, "auth-1", "env-1", "out-1", ["evt-1"], registry)
+        expect(res_gap.unwrap_err()).to_equal("OPERATION_PINNED")
+
+    it "rejects response expiry when tombstone registry is at capacity without evicting":
+        val existing = OperationTombstoneV3(
+            authority_id: "auth-1",
+            operation_id: "op-existing",
+            envelope_digest: "env-existing",
+            terminal_outcome_digest: "out-existing",
+            original_event_ids: ["evt-0"]
+        )
+        val full_registry = TombstoneRegistryV3(capacity: 1, entries: [existing])
+        val res = evaluate_response_expiry_v3(
+            clean_terminal_snapshot("op-new"),
+            "auth-1",
+            "env-new",
+            "out-new",
+            ["evt-9"],
+            full_registry
+        )
+        expect(res.unwrap_err()).to_equal("TOMBSTONE_CAPACITY_EXHAUSTED")
+        expect(full_registry.entries.len()).to_equal(1)
+        expect(full_registry.entries[0].operation_id).to_equal("op-existing")
+
+    it "enforces tombstone admission rules for expired, mismatched, and absent operations":
+        val tomb = OperationTombstoneV3(
+            authority_id: "auth-1",
+            operation_id: "op-tomb-1",
+            envelope_digest: "digest-expected",
+            terminal_outcome_digest: "out-1",
+            original_event_ids: ["evt-1"]
+        )
+        val registry = TombstoneRegistryV3(capacity: 4, entries: [tomb])
+        val expired = admit_against_tombstone_v3(registry, "op-tomb-1", "digest-expected")
+        expect(expired.unwrap_err()).to_equal("OPERATION_EXPIRED")
+
+        val mismatch = admit_against_tombstone_v3(registry, "op-tomb-1", "digest-changed")
+        expect(mismatch.unwrap_err()).to_equal("OPERATION_PAYLOAD_MISMATCH")
+
+        val allowed = admit_against_tombstone_v3(registry, "op-fresh", "digest-fresh")
+        expect(allowed.unwrap()).to_equal("ADMIT_ALLOWED")
+
+    it "blocks direct commit against tombstoned operations and allows absent ones":
+        val tomb = OperationTombstoneV3(
+            authority_id: "auth-1",
+            operation_id: "op-dead",
+            envelope_digest: "digest-dead",
+            terminal_outcome_digest: "out-dead",
+            original_event_ids: ["evt-dead"]
+        )
+        val registry = TombstoneRegistryV3(capacity: 2, entries: [tomb])
+        expect(direct_commit_against_tombstone_v3(registry, "op-dead").unwrap_err()).to_equal("OPERATION_TOMBSTONED")
+        expect(direct_commit_against_tombstone_v3(registry, "op-live").unwrap()).to_equal("COMMIT_ALLOWED")
+
+    it "rejects physical reclamation when checkpoint verification is unverified":
+        val candidates = [
+            ImmutableObjectRefV3(object_id: "obj-1", safety_kind: ObjectSafetyKindV3.ImmutableObject)
+        ]
+        val res = plan_physical_reclamation_v3(
+            ReclamationPlatformV3.Posix,
+            CheckpointVerifyStatusV3.Unverified,
+            [],
+            [],
+            candidates
+        )
+        expect(res.unwrap_err()).to_equal("CHECKPOINT_UNVERIFIED")
+
+    it "skips all candidates on Windows with explicit exact-delete limitation":
+        val candidates = [
+            ImmutableObjectRefV3(object_id: "obj-a", safety_kind: ObjectSafetyKindV3.ImmutableObject),
+            ImmutableObjectRefV3(object_id: "obj-b", safety_kind: ObjectSafetyKindV3.StableLock)
+        ]
+        val plan = plan_physical_reclamation_v3(
+            ReclamationPlatformV3.Windows,
+            CheckpointVerifyStatusV3.Verified,
+            [],
+            [],
+            candidates
+        ).unwrap()
+        expect(platform_text(plan.platform)).to_equal("Windows")
+        expect(plan.reclaimable_ids.len()).to_equal(0)
+        expect(plan.skipped_ids).to_equal(["obj-a", "obj-b"])
+        expect(plan.limitation).to_equal("WINDOWS_EXACT_DELETE_UNSUPPORTED")
+
+    it "reclaims only unpinned unreachable immutable objects on Posix":
+        val candidates = [
+            ImmutableObjectRefV3(object_id: "obj-reclaim-1", safety_kind: ObjectSafetyKindV3.ImmutableObject),
+            ImmutableObjectRefV3(object_id: "obj-reachable", safety_kind: ObjectSafetyKindV3.ImmutableObject),
+            ImmutableObjectRefV3(object_id: "obj-pinned", safety_kind: ObjectSafetyKindV3.ImmutableObject),
+            ImmutableObjectRefV3(object_id: "obj-symlink", safety_kind: ObjectSafetyKindV3.Symlink),
+            ImmutableObjectRefV3(object_id: "obj-lock", safety_kind: ObjectSafetyKindV3.StableLock),
+            ImmutableObjectRefV3(object_id: "obj-cross", safety_kind: ObjectSafetyKindV3.CrossDomain),
+            ImmutableObjectRefV3(object_id: "obj-reclaim-2", safety_kind: ObjectSafetyKindV3.ImmutableObject)
+        ]
+        val plan = plan_physical_reclamation_v3(
+            ReclamationPlatformV3.Posix,
+            CheckpointVerifyStatusV3.Verified,
+            ["obj-reachable"],
+            ["obj-pinned"],
+            candidates
+        ).unwrap()
+        expect(platform_text(plan.platform)).to_equal("Posix")
+        expect(plan.limitation).to_equal("")
+        expect(plan.reclaimable_ids).to_equal(["obj-reclaim-1", "obj-reclaim-2"])
+        expect(plan.skipped_ids).to_equal(["obj-reachable", "obj-pinned", "obj-symlink", "obj-lock", "obj-cross"])
+
+    it "admits normally when all three continuity axes are verified and no unmatched native IDs exist":
+        val evidence = ContinuityEvidenceV3(
+            journal_continuity: ContinuityStatusV3.Verified,
+            host_boot_continuity: ContinuityStatusV3.Verified,
+            provider_generation_continuity: ContinuityStatusV3.Verified,
+            unmatched_native_ids: []
+        )
+        val verdict = evaluate_continuity_reconciliation_v3(evidence)
+        expect(action_text(verdict.action)).to_equal("AdmitNormal")
+        expect(pin_flag_text(verdict.retain_capacity_charges)).to_equal("clear")
+        expect(verdict.quarantined_ids.len()).to_equal(0)
+        expect(verdict.reason).to_equal("CONTINUITY_VERIFIED")
+
+    it "blocks admission, retains capacity charges, and quarantines unmatched native IDs on continuity gaps":
+        val evidence = ContinuityEvidenceV3(
+            journal_continuity: ContinuityStatusV3.Diverged,
+            host_boot_continuity: ContinuityStatusV3.Uncertain,
+            provider_generation_continuity: ContinuityStatusV3.Verified,
+            unmatched_native_ids: ["proc-99", "ctr-42"]
+        )
+        val verdict = evaluate_continuity_reconciliation_v3(evidence)
+        expect(action_text(verdict.action)).to_equal("BlockAdmissionAndQuarantine")
+        expect(pin_flag_text(verdict.retain_capacity_charges)).to_equal("set")
+        expect(verdict.quarantined_ids).to_equal(["proc-99", "ctr-42"])
+        expect(verdict.reason).to_contain("journal_continuity_diverged")
+        expect(verdict.reason).to_contain("host_boot_continuity_uncertain")
+        expect(verdict.reason).to_contain("proc-99")
+        expect(verdict.reason).to_contain("ctr-42")
+
+    it "serializes reclamation plans and reconciliation verdicts to deterministic SDN":
+        val win_plan = plan_physical_reclamation_v3(
+            ReclamationPlatformV3.Windows,
+            CheckpointVerifyStatusV3.Verified,
+            [],
+            [],
+            [ImmutableObjectRefV3(object_id: "obj-win-1", safety_kind: ObjectSafetyKindV3.ImmutableObject)]
+        ).unwrap()
+        val plan_sdn = reclamation_plan_to_sdn_v3(win_plan)
+        expect(plan_sdn).to_contain("schema: simple-operation-reclamation-plan-v3")
+        expect(plan_sdn).to_contain("platform: windows")
+        expect(plan_sdn).to_contain("limitation: \"WINDOWS_EXACT_DELETE_UNSUPPORTED\"")
+        expect(plan_sdn).to_contain("reclaimable_count: 0")
+        expect(plan_sdn).to_contain("skipped_count: 1")
+        expect(plan_sdn).to_contain("\"obj-win-1\"")
+
+        val blocked = evaluate_continuity_reconciliation_v3(ContinuityEvidenceV3(
+            journal_continuity: ContinuityStatusV3.Verified,
+            host_boot_continuity: ContinuityStatusV3.Verified,
+            provider_generation_continuity: ContinuityStatusV3.Uncertain,
+            unmatched_native_ids: ["orphan-7"]
+        ))
+        val verdict_sdn = reconciliation_verdict_to_sdn_v3(blocked)
+        expect(verdict_sdn).to_contain("schema: simple-operation-reconciliation-verdict-v3")
+        expect(verdict_sdn).to_contain("action: block_admission_and_quarantine")
+        expect(verdict_sdn).to_contain("retain_capacity_charges: set")
+        expect(verdict_sdn).to_contain("provider_generation_continuity_uncertain")
+        expect(verdict_sdn).to_contain("quarantined_count: 1")
+        expect(verdict_sdn).to_contain("\"orphan-7\"")
