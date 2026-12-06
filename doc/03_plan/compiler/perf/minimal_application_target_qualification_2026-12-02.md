@@ -104,3 +104,36 @@ The core-C print and println string entry points return void. The lower-level rt
 The [direct terminal-mode fixture](../../../../test/05_perf/fixtures/tui_startup/direct_ansi_entry.spl) introduced in [PR #14584](https://github.com/ormastes/simple/pull/14584) imported the four ANSI producers from their canonical owner. The historical P1 processed two source files and produced a 66,320-byte ELF. The executable exited 0 with empty stderr. Its six newline-terminated stdout records contained alternate-screen entry, cursor hide, Simple TUI, cursor show, alternate-screen exit and UI closed. The four controls had hex bytes 1b5b3f3130343968, 1b5b3f32356c, 1b5b3f323568 and 1b5b3f313034396c, respectively.
 
 The existing screen-facade fixture selected a 126-file source surface. Its emitted application object matched the direct fixture's application object byte for byte (SHA-256 a8fe76d9fbe03f9d13e49c14879d6d2b62f0b2115120f68aad22937a82950c02). The full facade build reached its 300-second limit. Across 20 direct companion launches, completion median/p95 were 1.831/1.914 ms. The controller observed the complete stdout sequence at 1.842/1.924 ms median/p95. Observation could occur after exit. Actual terminal presentation and current product qualification remain unmeasured.
+
+
+## Six minimal application variations on Linux and Windows
+
+This replay used the retained Linux x86-64 P1 and Windows x86-64 RC71 executables described above. Every cell gives executable bytes / median milliseconds / p95 milliseconds. The controller rotated executable order, captured stdout and stderr, and checked exact output and exit status on every launch. Each available executable had two warmups and twenty timed launches on a shared host. Timing covers direct process launch through exit. M20 and M30 received `World`.
+
+| Simple fixture | Linux x86-64 | Windows x86-64 |
+|---|---:|---:|
+| M00 empty main | 23,080 / 1.351 / 1.407 | 488,960 / 68.876 / 1585.101 |
+| M10 checked greeting | 84,032 / 1.539 / 1.737 | Unavailable |
+| M20 owning argument, silent success | 90,016 / 1.449 / 1.820 | Unavailable |
+| M30 owning argument, checked greeting | 90,888 / 1.477 / 1.606 | Unavailable |
+| M10 checked leaf output | 83,192 / 1.534 / 1.676 | Unavailable |
+| M30 borrowed argument, checked greeting | Unavailable | Unavailable |
+| Additional default print, unchecked | 23,488 / 1.284 / 1.475 | Unavailable |
+
+M10 leaf preserves the failed-write contract. Default print returns success on `/dev/full`. Windows M10, M20 and M30 build failures are recorded above. The public argument API returns owned text, so the borrowed M30 row still requires a lifetime-aware API on both targets.
+
+| Reference executables | M00 | M10 | M20 | M30 |
+|---|---:|---:|---:|---:|
+| Linux C | 14,360 / 1.239 / 1.391 | 14,520 / 1.252 / 1.574 | 14,528 / 1.251 / 1.465 | 14,528 / 1.273 / 1.559 |
+| Linux Rust | 332,432 / 1.572 / 1.797 | 336,352 / 1.629 / 1.790 | 336,384 / 1.534 / 1.733 | 338,728 / 1.562 / 1.792 |
+| Windows C | 10,752 / 65.532 / 1514.444 | 10,752 / 65.927 / 1581.968 | 10,752 / 66.230 / 115.088 | 11,264 / 66.422 / 1762.808 |
+| Windows Rust | 122,880 / 67.833 / 1402.504 | 126,464 / 74.000 / 1644.738 | 132,096 / 69.006 / 1469.060 | 135,680 / 68.130 / 85.888 |
+| Windows Go | 1,227,264 / 77.646 / 1625.758 | 1,496,064 / 78.989 / 135.760 | 1,497,088 / 80.402 / 1569.046 | 1,497,088 / 81.425 / 1561.487 |
+
+### Argv publication and checked output
+
+Linux M00 (`eca460a8`) contains a three-byte application main. Its hosted entry also calls renderer preinitialization, `spl_init_args`, the startup-extension hook, runtime initialization and shutdown. With no application arguments, the runtime publishes argv[0] in inline storage and installs the crash handler. M00 exited 125 for an absent declared extension and exited 0 when the same token followed `--`. The tested Windows x64 strict Hello binaries both occupied 13,824 bytes with and without argv publication. An initializer lost its arguments in the omission control. A compile-time omission decision requires coverage of the application, initializers and selected runtime. [Windows component controls](windows_strict_hosted_startup.md)
+
+The retained Linux P1 also built the checked M10 from source dependencies at `561151a9` using the core-C runtime from `0420ce10`. Ordinary `.bytes()` creates tagged integer slots. The descriptor writer packs and validates them before writing. Replacing the fixture's extraction with `boxed_text_bytes_checked` preserved successful and failed writes but increased ELF size from 83,552 to 84,752 bytes. Both ELFs retained the generic write fallback, guard slots and enum table, with 533,505 bytes of virtual `.bss`.
+
+A separate native workload wrote the same payload to a descriptor in both modes. After two warmups, fifteen alternating launches of ten 2,048-byte writes had median/p95 times of 2.188/2.462 ms for `.bytes()` and 1.530/1.747 ms for packed extraction. Both registered 41 heap objects across those writes. An experimental writer that bypassed its buffer-selection helper for packed data increased ordinary M10 to 85,000 bytes and failed its first packed 12-byte write. The existing writer passed that control.
