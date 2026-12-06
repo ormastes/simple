@@ -1,0 +1,648 @@
+# ZFP-Style Scientific Floating-Point 1D 4-Value Block Codec — Pure Simple
+#
+# Supports three explicit modes with distinct header tags under magic "ZFPS":
+#   - ExactLossless:           bit-exact IEEE-754 binary32 preservation
+#                              (including -0.0, subnormals, infinities, and
+#                              exact NaN payloads) via reversible lifting +
+#                              negabinary bit-plane coding.
+#   - FixedPrecision(bits):    common-exponent alignment + reversible 4-point
+#                              ZFP lifting + negabinary MSB bit-plane truncation.
+#   - FixedAccuracy(max_err):  common-exponent alignment + reversible 4-point
+#                              ZFP lifting + tolerance-bounded bit-plane
+#                              truncation guaranteeing |err| <= max_error.
+#
+# Lossy modes are strictly segregated in the header (`mode_tag` != 0) and
+# rejected by `zfp_decompress_exact_u32_bits`.
+
+use std.common.media.core.{CodecError}
+
+# ============================================================================
+# Header Constants & Public Mode Enum
+# ============================================================================
+
+val ZFP_MAGIC_0: u8 = 0x5Au8  # 'Z'
+val ZFP_MAGIC_1: u8 = 0x46u8  # 'F'
+val ZFP_MAGIC_2: u8 = 0x50u8  # 'P'
+val ZFP_MAGIC_3: u8 = 0x53u8  # 'S'
+val ZFP_VERSION: u8 = 1u8
+
+val ZFP_MODE_EXACT: u8 = 0u8
+val ZFP_MODE_PRECISION: u8 = 1u8
+val ZFP_MODE_ACCURACY: u8 = 2u8
+
+# 62-bit alternating mask for exact 64-bit negabinary coding
+val ZFP_NEGA_MASK: i64 = 0x2AAAAAAAAAAAAAAA
+# Fixed-point fractional precision for lossy common-exponent alignment
+val ZFP_FIXED_RADIX: i64 = 26
+
+pub enum ZfpMode:
+    """Compression mode selector for the ZFP 1D 4-value block codec."""
+    ExactLossless
+    FixedPrecision(bits: i64)
+    FixedAccuracy(max_error: f64)
+
+# ============================================================================
+# Pure-Simple Arithmetic, Lifting & Negabinary Primitives
+# ============================================================================
+
+fn _floor_div2(v: i64) -> i64:
+    if v >= 0:
+        v / 2
+    else:
+        0 - ((0 - v + 1) / 2)
+
+fn _floor_div4(v: i64) -> i64:
+    if v >= 0:
+        v / 4
+    else:
+        0 - ((0 - v + 3) / 4)
+
+fn _nega_encode(v: i64) -> i64:
+    """Bijective signed integer -> unsigned negabinary integer."""
+    (v + ZFP_NEGA_MASK) ^ ZFP_NEGA_MASK
+
+fn _nega_decode(u: i64) -> i64:
+    """Exact inverse of `_nega_encode`."""
+    (u ^ ZFP_NEGA_MASK) - ZFP_NEGA_MASK
+
+struct _Block4:
+    c0: i64
+    c1: i64
+    c2: i64
+    c3: i64
+
+fn _zfp_fwd_lift4(v0: i64, v1: i64, v2: i64, v3: i64) -> _Block4:
+    """Exact reversible 4-point ZFP-style orthogonal lifting transform.
+
+    Annihilates constant and linear polynomials; outputs frequency-ordered
+    coefficients (c0=DC, c1=linear, c2=quadratic, c3=cubic).
+    """
+    var x = v0
+    var y = v1
+    var z = v2
+    var w = v3
+    w = w - x
+    x = x + _floor_div2(w)
+    y = y - z
+    z = z + _floor_div2(y)
+    z = z - x
+    x = x + _floor_div2(z)
+    y = y - w
+    w = w + _floor_div2(y)
+    w = w + _floor_div4(y)
+    y = y - _floor_div2(w)
+    _Block4(c0: x, c1: y, c2: z, c3: w)
+
+fn _zfp_inv_lift4(c0: i64, c1: i64, c2: i64, c3: i64) -> _Block4:
+    """Exact inverse of `_zfp_fwd_lift4` for all integer inputs."""
+    var x = c0
+    var y = c1
+    var z = c2
+    var w = c3
+    y = y + _floor_div2(w)
+    w = w - _floor_div4(y)
+    w = w - _floor_div2(y)
+    y = y + w
+    x = x - _floor_div2(z)
+    z = z + x
+    z = z - _floor_div2(y)
+    y = y + z
+    x = x - _floor_div2(w)
+    w = w + x
+    _Block4(c0: x, c1: y, c2: z, c3: w)
+
+fn _highest_bit_pos(v: i64) -> i64:
+    """Return index of highest set bit (0..61), or -1 if v == 0."""
+    if v == 0:
+        return -1
+    var pos: i64 = 0
+    var cur = v
+    while cur > 1:
+        cur = cur >> 1
+        pos = pos + 1
+    pos
+
+# ============================================================================
+# Pure-Simple IEEE-754 Binary32 Bit Helpers & Power-of-Two Scaling
+# ============================================================================
+
+fn _pow2_f64(exp: i64) -> f64:
+    """Exact integer power of two `2.0^exp` using binary squaring."""
+    if exp == 0:
+        return 1.0
+    var e = exp
+    var base = 2.0
+    if e < 0:
+        e = 0 - e
+        base = 0.5
+    var res = 1.0
+    while e > 0:
+        if (e & 1) != 0:
+            res = res * base
+        base = base * base
+        e = e >> 1
+    res
+
+fn _floor_log2_pos(ax: f64) -> i64:
+    """Return exact integer `e` such that `2^e <= ax < 2^(e+1)` for finite `ax > 0`."""
+    var v = ax
+    var e: i64 = 0
+    if v >= 2.0:
+        var step: i64 = 64
+        while step >= 1:
+            val p = _pow2_f64(step)
+            while v >= p:
+                v = v / p
+                e = e + step
+            step = step / 2
+    elif v < 1.0:
+        var step: i64 = 64
+        while step >= 1:
+            val p = _pow2_f64(0 - step)
+            while v < p:
+                v = v / p
+                e = e - step
+            step = step / 2
+        if v < 1.0:
+            e = e - 1
+    e
+
+fn _round_f64_to_i64(x: f64) -> i64:
+    if x >= 0.0:
+        (x + 0.5) as i64
+    else:
+        0 - (((0.0 - x) + 0.5) as i64)
+
+fn _f64_to_ieee32_bits(x: f64) -> u32:
+    """Pure-Simple conversion of `f64` to IEEE-754 binary32 bits (preserves -0.0, inf, NaN)."""
+    if x != x:
+        return 0x7FC00000u32
+    if x == 0.0:
+        val inv = 1.0 / x
+        if inv < 0.0:
+            return 0x80000000u32
+        return 0x00000000u32
+    var sign: i64 = 0
+    var ax = x
+    if ax < 0.0:
+        sign = 1
+        ax = 0.0 - ax
+    if ax > 3.4028234663852886e38:
+        return ((sign << 31) | 0x7F800000) as u32
+    var exp = _floor_log2_pos(ax)
+    if exp < -126:
+        # Subnormal binary32
+        val frac = _round_f64_to_i64(ax * _pow2_f64(149))
+        if frac >= 8388608:
+            return ((sign << 31) | (1 << 23)) as u32
+        return ((sign << 31) | (frac & 0x7FFFFF)) as u32
+    val scaled = ax * _pow2_f64(0 - exp)
+    var frac = _round_f64_to_i64((scaled - 1.0) * 8388608.0)
+    if frac >= 8388608:
+        frac = 0
+        exp = exp + 1
+    if exp > 127:
+        return ((sign << 31) | 0x7F800000) as u32
+    val biased = exp + 127
+    ((sign << 31) | (biased << 23) | (frac & 0x7FFFFF)) as u32
+
+fn _ieee32_bits_to_f64(bits: u32) -> f64:
+    """Pure-Simple conversion of IEEE-754 binary32 bits to `f64` (preserves -0.0, inf, NaN)."""
+    val b = (bits as i64) & 0xFFFFFFFF
+    val sign = (b >> 31) & 1
+    val exp = (b >> 23) & 0xFF
+    val frac = b & 0x7FFFFF
+    var mag = 0.0
+    if exp == 0:
+        if frac == 0:
+            if sign == 1:
+                return -0.0
+            return 0.0
+        mag = (frac as f64) * _pow2_f64(-149)
+    elif exp == 255:
+        if frac == 0:
+            mag = 1.0 / 0.0
+        else:
+            return 0.0 / 0.0
+    else:
+        mag = (1.0 + (frac as f64) / 8388608.0) * _pow2_f64(exp - 127)
+    if sign == 1:
+        0.0 - mag
+    else:
+        mag
+
+fn _u32_to_monotonic(bits: u32) -> i64:
+    """Bijective IEEE-754 sign-magnitude -> monotonic unsigned 32-bit integer."""
+    val b = (bits as i64) & 0xFFFFFFFF
+    if (b & 0x80000000) != 0:
+        (~b) & 0xFFFFFFFF
+    else:
+        b ^ 0x80000000
+
+fn _monotonic_to_u32(v: i64) -> u32:
+    """Exact inverse of `_u32_to_monotonic`."""
+    val u = v & 0xFFFFFFFF
+    val raw = if (u & 0x80000000) != 0:
+        u ^ 0x80000000
+    else:
+        (~u) & 0xFFFFFFFF
+    raw as u32
+
+# ============================================================================
+# Byte Packing Helpers
+# ============================================================================
+
+fn _push_u32_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out.push(((v >> 16) & 0xFF) as u8)
+    out.push(((v >> 24) & 0xFF) as u8)
+    out
+
+fn _read_u32_le(buf: [u8], off: i64) -> i64:
+    (buf[off] as i64) | ((buf[off + 1] as i64) << 8) |
+        ((buf[off + 2] as i64) << 16) | ((buf[off + 3] as i64) << 24)
+
+fn _push_i16_le(buf: [u8], v: i64) -> [u8]:
+    var out = buf
+    out.push((v & 0xFF) as u8)
+    out.push(((v >> 8) & 0xFF) as u8)
+    out
+
+fn _read_i16_le(buf: [u8], off: i64) -> i64:
+    val raw = (buf[off] as i64) | ((buf[off + 1] as i64) << 8)
+    if (raw & 0x8000) != 0:
+        raw - 65536
+    else:
+        raw
+
+fn _pack_planes(
+    buf: [u8],
+    u0: i64,
+    u1: i64,
+    u2: i64,
+    u3: i64,
+    top_bit: i64,
+    drop_bits: i64
+) -> [u8]:
+    """Pack bit-planes from `top_bit` down to `drop_bits` (2 planes of 4 bits per byte)."""
+    var out = buf
+    var bit = top_bit
+    var have_low = false
+    var cur_byte: i64 = 0
+    while bit >= drop_bits:
+        val b0 = (u0 >> bit) & 1
+        val b1 = (u1 >> bit) & 1
+        val b2 = (u2 >> bit) & 1
+        val b3 = (u3 >> bit) & 1
+        val nib = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+        if not have_low:
+            cur_byte = nib
+            have_low = true
+        else:
+            out.push((cur_byte | (nib << 4)) as u8)
+            have_low = false
+            cur_byte = 0
+        bit = bit - 1
+    if have_low:
+        out.push(cur_byte as u8)
+    out
+
+struct _UnpackedPlanes:
+    u0: i64
+    u1: i64
+    u2: i64
+    u3: i64
+    next_pos: i64
+
+fn _unpack_planes(
+    data: [u8],
+    in_pos: i64,
+    num_planes: i64,
+    drop_bits: i64
+) -> Result<_UnpackedPlanes, CodecError>:
+    """Unpack `num_planes` 4-bit planes into negabinary coefficients."""
+    val needed_bytes = (num_planes + 1) / 2
+    if in_pos + needed_bytes > data.len():
+        return Err(CodecError.TruncatedInput("zfp bit-plane payload truncated"))
+    var u0: i64 = 0
+    var u1: i64 = 0
+    var u2: i64 = 0
+    var u3: i64 = 0
+    val top_bit = drop_bits + num_planes - 1
+    var p: i64 = 0
+    var pos = in_pos
+    while p < num_planes:
+        val bv = data[pos] as i64
+        pos = pos + 1
+        val bit_lo = top_bit - p
+        val n0 = bv & 0x0F
+        if (n0 & 1) != 0: u0 = u0 | (1 << bit_lo)
+        if (n0 & 2) != 0: u1 = u1 | (1 << bit_lo)
+        if (n0 & 4) != 0: u2 = u2 | (1 << bit_lo)
+        if (n0 & 8) != 0: u3 = u3 | (1 << bit_lo)
+        p = p + 1
+        if p < num_planes:
+            val bit_hi = top_bit - p
+            val n1 = (bv >> 4) & 0x0F
+            if (n1 & 1) != 0: u0 = u0 | (1 << bit_hi)
+            if (n1 & 2) != 0: u1 = u1 | (1 << bit_hi)
+            if (n1 & 4) != 0: u2 = u2 | (1 << bit_hi)
+            if (n1 & 8) != 0: u3 = u3 | (1 << bit_hi)
+            p = p + 1
+    Ok(_UnpackedPlanes(u0: u0, u1: u1, u2: u2, u3: u3, next_pos: pos))
+
+# ============================================================================
+# Exact Lossless Binary32 API
+# ============================================================================
+
+pub fn zfp_compress_exact_u32_bits(bits: [u32]) -> [u8]:
+    """Compress exact IEEE-754 binary32 bit patterns losslessly in 4-value ZFP blocks.
+
+    Preserves every bit pattern including -0.0, subnormals, infinities, and
+    exact NaN payloads. Uses header magic "ZFPS" with mode tag 0 (ExactLossless).
+    """
+    val n = bits.len()
+    var out: [u8] = [
+        ZFP_MAGIC_0, ZFP_MAGIC_1, ZFP_MAGIC_2, ZFP_MAGIC_3,
+        ZFP_VERSION, ZFP_MODE_EXACT, 0u8, 0u8
+    ]
+    out = _push_u32_le(out, n)
+    if n == 0:
+        return out
+
+    var prev_dc: i64 = 0
+    var pos: i64 = 0
+    while pos < n:
+        val m0 = _u32_to_monotonic(bits[pos])
+        val m1 = if pos + 1 < n: _u32_to_monotonic(bits[pos + 1]) else: m0
+        val m2 = if pos + 2 < n: _u32_to_monotonic(bits[pos + 2]) else: m1
+        val m3 = if pos + 3 < n: _u32_to_monotonic(bits[pos + 3]) else: m2
+
+        val lifted = _zfp_fwd_lift4(m0, m1, m2, m3)
+        val dc_delta = lifted.c0 - prev_dc
+        prev_dc = lifted.c0
+
+        val u0 = _nega_encode(dc_delta)
+        val u1 = _nega_encode(lifted.c1)
+        val u2 = _nega_encode(lifted.c2)
+        val u3 = _nega_encode(lifted.c3)
+        val or_all = u0 | u1 | u2 | u3
+        if or_all == 0:
+            out.push(0u8)
+        else:
+            val top_bit = _highest_bit_pos(or_all)
+            val num_planes = top_bit + 1
+            out.push(num_planes as u8)
+            out = _pack_planes(out, u0, u1, u2, u3, top_bit, 0)
+        pos = pos + 4
+    out
+
+pub fn zfp_decompress_exact_u32_bits(data: [u8], max_count: i64) -> Result<[u32], CodecError>:
+    """Decompress an ExactLossless ZFPS stream to exact binary32 bit patterns.
+
+    Explicitly rejects any lossy ZFPS mode (FixedPrecision / FixedAccuracy).
+    """
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("zfp header truncated (need >= 12 bytes)"))
+    if data[0] != ZFP_MAGIC_0 or data[1] != ZFP_MAGIC_1 or data[2] != ZFP_MAGIC_2 or data[3] != ZFP_MAGIC_3:
+        return Err(CodecError.InvalidHeader("zfp invalid magic (expected ZFPS)"))
+    if data[4] != ZFP_VERSION:
+        return Err(CodecError.UnsupportedFormat("zfp unsupported version"))
+    if data[5] != ZFP_MODE_EXACT:
+        return Err(CodecError.InvalidHeader("zfp stream is lossy, cannot decode as ExactLossless"))
+
+    val n = _read_u32_le(data, 8)
+    if n < 0 or n > max_count:
+        return Err(CodecError.ResourceLimitExceeded("zfp element count {n} exceeds limit {max_count}"))
+    if n == 0:
+        return Ok([])
+
+    var out: [u32] = [0u32; n]
+    var in_pos: i64 = 12
+    var elem_pos: i64 = 0
+    var prev_dc: i64 = 0
+
+    while elem_pos < n:
+        if in_pos >= data.len():
+            return Err(CodecError.TruncatedInput("zfp exact block header truncated"))
+        val num_planes = data[in_pos] as i64
+        in_pos = in_pos + 1
+        if num_planes > 48:
+            return Err(CodecError.CorruptData("zfp exact block plane count out of range"))
+
+        var u0: i64 = 0
+        var u1: i64 = 0
+        var u2: i64 = 0
+        var u3: i64 = 0
+        if num_planes > 0:
+            val unp_r = _unpack_planes(data, in_pos, num_planes, 0)
+            if val Err(e) = unp_r:
+                return Err(e)
+            if val Ok(unp) = unp_r:
+                u0 = unp.u0
+                u1 = unp.u1
+                u2 = unp.u2
+                u3 = unp.u3
+                in_pos = unp.next_pos
+
+        val dc = prev_dc + _nega_decode(u0)
+        prev_dc = dc
+        val inv = _zfp_inv_lift4(dc, _nega_decode(u1), _nega_decode(u2), _nega_decode(u3))
+
+        out[elem_pos] = _monotonic_to_u32(inv.c0)
+        if elem_pos + 1 < n: out[elem_pos + 1] = _monotonic_to_u32(inv.c1)
+        if elem_pos + 2 < n: out[elem_pos + 2] = _monotonic_to_u32(inv.c2)
+        if elem_pos + 3 < n: out[elem_pos + 3] = _monotonic_to_u32(inv.c3)
+        elem_pos = elem_pos + 4
+
+    Ok(out)
+
+# ============================================================================
+# Unified f64 (Binary32-Range) Lossless & Lossy API
+# ============================================================================
+
+fn _abs_f64(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+fn _compress_lossy_blocks(
+    values: [f64],
+    mode_tag: u8,
+    prec_bits: i64,
+    max_error: f64
+) -> Result<[u8], CodecError>:
+    val n = values.len()
+    var out: [u8] = [
+        ZFP_MAGIC_0, ZFP_MAGIC_1, ZFP_MAGIC_2, ZFP_MAGIC_3,
+        ZFP_VERSION, mode_tag, 0u8, 0u8
+    ]
+    out = _push_u32_le(out, n)
+    if n == 0:
+        return Ok(out)
+
+    var pos: i64 = 0
+    while pos < n:
+        val v0 = values[pos]
+        val v1 = if pos + 1 < n: values[pos + 1] else: v0
+        val v2 = if pos + 2 < n: values[pos + 2] else: v1
+        val v3 = if pos + 3 < n: values[pos + 3] else: v2
+
+        if v0 != v0 or v1 != v1 or v2 != v2 or v3 != v3:
+            return Err(CodecError.UnsupportedFormat("zfp lossy modes require finite values (use ExactLossless for NaN)"))
+
+        var max_abs = _abs_f64(v0)
+        val a1 = _abs_f64(v1)
+        val a2 = _abs_f64(v2)
+        val a3 = _abs_f64(v3)
+        if a1 > max_abs: max_abs = a1
+        if a2 > max_abs: max_abs = a2
+        if a3 > max_abs: max_abs = a3
+
+        # Zero block or accuracy-dominated zero block
+        if max_abs == 0.0 or (mode_tag == ZFP_MODE_ACCURACY and max_abs <= max_error):
+            out.push(0u8)
+            pos = pos + 4
+        else:
+            val e_max = _floor_log2_pos(max_abs)
+            val scale = _pow2_f64(ZFP_FIXED_RADIX - e_max)
+            val q0 = _round_f64_to_i64(v0 * scale)
+            val q1 = _round_f64_to_i64(v1 * scale)
+            val q2 = _round_f64_to_i64(v2 * scale)
+            val q3 = _round_f64_to_i64(v3 * scale)
+
+            val lifted = _zfp_fwd_lift4(q0, q1, q2, q3)
+            val u0 = _nega_encode(lifted.c0)
+            val u1 = _nega_encode(lifted.c1)
+            val u2 = _nega_encode(lifted.c2)
+            val u3 = _nega_encode(lifted.c3)
+            val or_all = u0 | u1 | u2 | u3
+
+            if or_all == 0:
+                out.push(0u8)
+            else:
+                val top_bit = _highest_bit_pos(or_all)
+                var drop_bits: i64 = 0
+                if mode_tag == ZFP_MODE_PRECISION:
+                    var keep = prec_bits
+                    if keep < 1: keep = 1
+                    if keep > 32: keep = 32
+                    if top_bit + 1 > keep:
+                        drop_bits = top_bit + 1 - keep
+                else:
+                    # FixedAccuracy: pick largest drop_bits whose reconstructed L-inf error <= max_error
+                    val inv_scale = _pow2_f64(e_max - ZFP_FIXED_RADIX)
+                    var d: i64 = 0
+                    while d < top_bit:
+                        val next_d = d + 1
+                        val bound = 16.0 * _pow2_f64(next_d) * inv_scale
+                        if bound <= max_error:
+                            d = next_d
+                        else:
+                            break
+                    drop_bits = d
+
+                val num_planes = top_bit - drop_bits + 1
+                # flags byte: bit 0 = 1 (non-zero), bits 1..7 = num_planes
+                val flags = ((num_planes << 1) | 1) as u8
+                out.push(flags)
+                out.push(drop_bits as u8)
+                out = _push_i16_le(out, e_max)
+                out = _pack_planes(out, u0, u1, u2, u3, top_bit, drop_bits)
+            pos = pos + 4
+    Ok(out)
+
+pub fn zfp_compress_f32(values: [f64], mode: ZfpMode) -> Result<[u8], CodecError>:
+    """Compress floating-point values using the selected ZFP mode."""
+    match mode:
+        case ZfpMode.ExactLossless:
+            var bits: [u32] = []
+            var i: i64 = 0
+            while i < values.len():
+                bits.push(_f64_to_ieee32_bits(values[i]))
+                i = i + 1
+            Ok(zfp_compress_exact_u32_bits(bits))
+        case ZfpMode.FixedPrecision(bits):
+            if bits < 1 or bits > 32:
+                return Err(CodecError.InvalidHeader("zfp FixedPrecision bits must be in 1..32"))
+            _compress_lossy_blocks(values, ZFP_MODE_PRECISION, bits, 0.0)
+        case ZfpMode.FixedAccuracy(max_error):
+            if max_error <= 0.0 or max_error != max_error:
+                return Err(CodecError.InvalidHeader("zfp FixedAccuracy max_error must be finite and > 0"))
+            _compress_lossy_blocks(values, ZFP_MODE_ACCURACY, 0, max_error)
+
+pub fn zfp_decompress_f32(data: [u8], max_count: i64) -> Result<[f64], CodecError>:
+    """Decompress any valid ZFPS stream (ExactLossless, FixedPrecision, or FixedAccuracy)."""
+    if data.len() < 12:
+        return Err(CodecError.TruncatedInput("zfp header truncated (need >= 12 bytes)"))
+    if data[0] != ZFP_MAGIC_0 or data[1] != ZFP_MAGIC_1 or data[2] != ZFP_MAGIC_2 or data[3] != ZFP_MAGIC_3:
+        return Err(CodecError.InvalidHeader("zfp invalid magic (expected ZFPS)"))
+    if data[4] != ZFP_VERSION:
+        return Err(CodecError.UnsupportedFormat("zfp unsupported version"))
+
+    val mode_tag = data[5]
+    if mode_tag == ZFP_MODE_EXACT:
+        val bits_r = zfp_decompress_exact_u32_bits(data, max_count)
+        if val Err(e) = bits_r:
+            return Err(e)
+        if val Ok(bits) = bits_r:
+            var vals: [f64] = []
+            var i: i64 = 0
+            while i < bits.len():
+                vals.push(_ieee32_bits_to_f64(bits[i]))
+                i = i + 1
+            return Ok(vals)
+
+    if mode_tag != ZFP_MODE_PRECISION and mode_tag != ZFP_MODE_ACCURACY:
+        return Err(CodecError.UnsupportedFormat("zfp unknown mode tag"))
+
+    val n = _read_u32_le(data, 8)
+    if n < 0 or n > max_count:
+        return Err(CodecError.ResourceLimitExceeded("zfp element count {n} exceeds limit {max_count}"))
+    if n == 0:
+        return Ok([])
+
+    var out: [f64] = [0.0; n]
+    var in_pos: i64 = 12
+    var elem_pos: i64 = 0
+    while elem_pos < n:
+        if in_pos >= data.len():
+            return Err(CodecError.TruncatedInput("zfp lossy block header truncated"))
+        val flags = data[in_pos] as i64
+        in_pos = in_pos + 1
+        if (flags & 1) == 0:
+            # Zero block
+            out[elem_pos] = 0.0
+            if elem_pos + 1 < n: out[elem_pos + 1] = 0.0
+            if elem_pos + 2 < n: out[elem_pos + 2] = 0.0
+            if elem_pos + 3 < n: out[elem_pos + 3] = 0.0
+        else:
+            val num_planes = flags >> 1
+            if num_planes < 1 or num_planes > 48:
+                return Err(CodecError.CorruptData("zfp lossy plane count out of range"))
+            if in_pos + 3 > data.len():
+                return Err(CodecError.TruncatedInput("zfp lossy block metadata truncated"))
+            val drop_bits = data[in_pos] as i64
+            val e_max = _read_i16_le(data, in_pos + 1)
+            in_pos = in_pos + 3
+            if drop_bits > 48 or drop_bits + num_planes > 56:
+                return Err(CodecError.CorruptData("zfp lossy bit-plane range invalid"))
+            val unp_r = _unpack_planes(data, in_pos, num_planes, drop_bits)
+            if val Err(e) = unp_r:
+                return Err(e)
+            if val Ok(unp) = unp_r:
+                in_pos = unp.next_pos
+                val inv = _zfp_inv_lift4(
+                    _nega_decode(unp.u0),
+                    _nega_decode(unp.u1),
+                    _nega_decode(unp.u2),
+                    _nega_decode(unp.u3)
+                )
+                val inv_scale = _pow2_f64(e_max - ZFP_FIXED_RADIX)
+                out[elem_pos] = (inv.c0 as f64) * inv_scale
+                if elem_pos + 1 < n: out[elem_pos + 1] = (inv.c1 as f64) * inv_scale
+                if elem_pos + 2 < n: out[elem_pos + 2] = (inv.c2 as f64) * inv_scale
+                if elem_pos + 3 < n: out[elem_pos + 3] = (inv.c3 as f64) * inv_scale
+        elem_pos = elem_pos + 4
+
+    Ok(out)

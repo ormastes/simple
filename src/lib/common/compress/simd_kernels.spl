@@ -1,0 +1,465 @@
+# Profile-Dispatched Pure-Simple SIMD Compression Kernels
+#
+# Provides scalar, SSE2, AVX2, and NEON dispatched kernel variants for:
+#   - `match_length_dispatch`       (8-byte/16-byte lane compare, zero OOB overread)
+#   - `overlap_copy_dispatch`       (dist=1/2/4/8 fast paths + general overlap copy)
+#   - `crc32_ieee_dispatch`         (IEEE 802.3 poly 0xEDB88320, slice-by-4)
+#   - `crc32c_castagnoli_dispatch`  (Castagnoli poly 0x82F63B78, slice-by-4)
+#   - `adler32_dispatch`            (RFC 1950 Adler-32, NMAX=5552 deferred modulo)
+#   - `verify_simd_differential`    (SIMD-001 bit-exact differential checker)
+#
+# 100% pure Simple: zero `extern fn rt_*`, zero C/FFI.
+
+use std.common.compress.types.{CompressionSimdTier}
+use std.common.media.core.{CodecError}
+
+# ============================================================================
+# Constants
+# ============================================================================
+
+val CRC32_IEEE_POLY: i64 = 0xEDB88320
+val CRC32C_CASTAGNOLI_POLY: i64 = 0x82F63B78
+val ADLER32_MOD: i64 = 65521
+val ADLER32_NMAX: i64 = 5552
+
+# ============================================================================
+# Match-Length Kernels (Zero Out-of-Bounds Overread)
+# ============================================================================
+
+fn _match_len_scalar(buf: [u8], p1: i64, p2: i64, eff_limit: i64) -> i64:
+    var m: i64 = 0
+    while m < eff_limit and buf[p1 + m] == buf[p2 + m]:
+        m = m + 1
+    m
+
+fn _match_len_lane8(buf: [u8], p1: i64, p2: i64, eff_limit: i64) -> i64:
+    var m: i64 = 0
+    while m + 8 <= eff_limit:
+        val a0 = buf[p1 + m] == buf[p2 + m]
+        val a1 = buf[p1 + m + 1] == buf[p2 + m + 1]
+        val a2 = buf[p1 + m + 2] == buf[p2 + m + 2]
+        val a3 = buf[p1 + m + 3] == buf[p2 + m + 3]
+        val a4 = buf[p1 + m + 4] == buf[p2 + m + 4]
+        val a5 = buf[p1 + m + 5] == buf[p2 + m + 5]
+        val a6 = buf[p1 + m + 6] == buf[p2 + m + 6]
+        val a7 = buf[p1 + m + 7] == buf[p2 + m + 7]
+        if a0 and a1 and a2 and a3 and a4 and a5 and a6 and a7:
+            m = m + 8
+        else:
+            break
+    while m < eff_limit and buf[p1 + m] == buf[p2 + m]:
+        m = m + 1
+    m
+
+fn _match_len_lane16(buf: [u8], p1: i64, p2: i64, eff_limit: i64) -> i64:
+    var m: i64 = 0
+    while m + 16 <= eff_limit:
+        val lo = (
+            buf[p1 + m] == buf[p2 + m] and
+            buf[p1 + m + 1] == buf[p2 + m + 1] and
+            buf[p1 + m + 2] == buf[p2 + m + 2] and
+            buf[p1 + m + 3] == buf[p2 + m + 3] and
+            buf[p1 + m + 4] == buf[p2 + m + 4] and
+            buf[p1 + m + 5] == buf[p2 + m + 5] and
+            buf[p1 + m + 6] == buf[p2 + m + 6] and
+            buf[p1 + m + 7] == buf[p2 + m + 7]
+        )
+        if not lo:
+            break
+        val hi = (
+            buf[p1 + m + 8] == buf[p2 + m + 8] and
+            buf[p1 + m + 9] == buf[p2 + m + 9] and
+            buf[p1 + m + 10] == buf[p2 + m + 10] and
+            buf[p1 + m + 11] == buf[p2 + m + 11] and
+            buf[p1 + m + 12] == buf[p2 + m + 12] and
+            buf[p1 + m + 13] == buf[p2 + m + 13] and
+            buf[p1 + m + 14] == buf[p2 + m + 14] and
+            buf[p1 + m + 15] == buf[p2 + m + 15]
+        )
+        if hi:
+            m = m + 16
+        else:
+            m = m + 8
+            break
+    while m < eff_limit and buf[p1 + m] == buf[p2 + m]:
+        m = m + 1
+    m
+
+pub fn match_length_dispatch(buf: [u8], p1: i64, p2: i64, limit: i64, tier: CompressionSimdTier) -> i64:
+    """Compare `buf[p1..]` and `buf[p2..]` up to `limit` bytes without OOB overread."""
+    val n = buf.len()
+    if p1 < 0 or p2 < 0 or limit <= 0 or p1 >= n or p2 >= n:
+        return 0
+    var eff = limit
+    if p1 + eff > n:
+        eff = n - p1
+    if p2 + eff > n:
+        eff = n - p2
+    match tier:
+        case CompressionSimdTier.scalar: _match_len_scalar(buf, p1, p2, eff)
+        case CompressionSimdTier.sse2: _match_len_lane8(buf, p1, p2, eff)
+        case CompressionSimdTier.neon: _match_len_lane8(buf, p1, p2, eff)
+        case CompressionSimdTier.avx2: _match_len_lane16(buf, p1, p2, eff)
+
+# ============================================================================
+# Overlap-Aware Match Copy Kernels
+# ============================================================================
+
+fn _clone_bytes(buf: [u8]) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < buf.len():
+        out.push(buf[i])
+        i = i + 1
+    out
+
+fn _overlap_copy_scalar(buf: [u8], dist: i64, length: i64) -> [u8]:
+    var out = _clone_bytes(buf)
+    var i: i64 = 0
+    while i < length:
+        out.push(out[out.len() - dist])
+        i = i + 1
+    out
+
+fn _overlap_copy_fast(buf: [u8], dist: i64, length: i64, wide16: bool) -> [u8]:
+    var out = _clone_bytes(buf)
+    val start_len = out.len()
+    var rem = length
+
+    if dist == 1:
+        val b0 = out[start_len - 1]
+        if wide16:
+            while rem >= 16:
+                out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+                out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+                out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+                out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+                rem = rem - 16
+        while rem >= 8:
+            out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+            out.push(b0); out.push(b0); out.push(b0); out.push(b0)
+            rem = rem - 8
+        while rem > 0:
+            out.push(b0)
+            rem = rem - 1
+        return out
+
+    if dist == 2:
+        val b0 = out[start_len - 2]
+        val b1 = out[start_len - 1]
+        while rem >= 8:
+            out.push(b0); out.push(b1); out.push(b0); out.push(b1)
+            out.push(b0); out.push(b1); out.push(b0); out.push(b1)
+            rem = rem - 8
+        var k: i64 = 0
+        while k < rem:
+            out.push(if (k & 1) == 0: b0 else: b1)
+            k = k + 1
+        return out
+
+    if dist == 4:
+        val b0 = out[start_len - 4]
+        val b1 = out[start_len - 3]
+        val b2 = out[start_len - 2]
+        val b3 = out[start_len - 1]
+        while rem >= 8:
+            out.push(b0); out.push(b1); out.push(b2); out.push(b3)
+            out.push(b0); out.push(b1); out.push(b2); out.push(b3)
+            rem = rem - 8
+        var k: i64 = 0
+        while k < rem:
+            val slot = k & 3
+            if slot == 0: out.push(b0)
+            elif slot == 1: out.push(b1)
+            elif slot == 2: out.push(b2)
+            else: out.push(b3)
+            k = k + 1
+        return out
+
+    if dist == 8:
+        val b0 = out[start_len - 8]
+        val b1 = out[start_len - 7]
+        val b2 = out[start_len - 6]
+        val b3 = out[start_len - 5]
+        val b4 = out[start_len - 4]
+        val b5 = out[start_len - 3]
+        val b6 = out[start_len - 2]
+        val b7 = out[start_len - 1]
+        while rem >= 8:
+            out.push(b0); out.push(b1); out.push(b2); out.push(b3)
+            out.push(b4); out.push(b5); out.push(b6); out.push(b7)
+            rem = rem - 8
+        var k: i64 = 0
+        while k < rem:
+            out.push(out[out.len() - 8])
+            k = k + 1
+        return out
+
+    # General overlap-aware copy: unrolled 8-byte chunks whenever dist >= 8
+    if dist >= 8:
+        while rem >= 8:
+            val src = out.len() - dist
+            val c0 = out[src]
+            val c1 = out[src + 1]
+            val c2 = out[src + 2]
+            val c3 = out[src + 3]
+            val c4 = out[src + 4]
+            val c5 = out[src + 5]
+            val c6 = out[src + 6]
+            val c7 = out[src + 7]
+            out.push(c0); out.push(c1); out.push(c2); out.push(c3)
+            out.push(c4); out.push(c5); out.push(c6); out.push(c7)
+            rem = rem - 8
+    while rem > 0:
+        out.push(out[out.len() - dist])
+        rem = rem - 1
+    out
+
+pub fn overlap_copy_dispatch(
+    buf: [u8],
+    dist: i64,
+    length: i64,
+    tier: CompressionSimdTier
+) -> Result<[u8], CodecError>:
+    """Append `length` bytes copied from `buf.len() - dist`, handling overlap safely."""
+    if length < 0:
+        return Err(CodecError.CorruptData("overlap_copy negative length"))
+    if length == 0:
+        return Ok(_clone_bytes(buf))
+    if dist <= 0 or dist > buf.len():
+        return Err(CodecError.CorruptData("overlap_copy distance {dist} out of bounds for len {buf.len()}"))
+    match tier:
+        case CompressionSimdTier.scalar: Ok(_overlap_copy_scalar(buf, dist, length))
+        case CompressionSimdTier.sse2: Ok(_overlap_copy_fast(buf, dist, length, false))
+        case CompressionSimdTier.neon: Ok(_overlap_copy_fast(buf, dist, length, false))
+        case CompressionSimdTier.avx2: Ok(_overlap_copy_fast(buf, dist, length, true))
+
+# ============================================================================
+# Pure-Simple CRC-32 (IEEE 802.3) & CRC-32C (Castagnoli) Kernels
+# ============================================================================
+
+fn _build_crc_t0(poly: i64) -> [i64]:
+    var t0: [i64] = [0; 256]
+    var i: i64 = 0
+    while i < 256:
+        var c = i
+        var bit: i64 = 0
+        while bit < 8:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ poly
+            else:
+                c = c >> 1
+            bit = bit + 1
+        t0[i] = c & 0xFFFFFFFF
+        i = i + 1
+    t0
+
+fn _build_crc_next_slice(prev_t: [i64], t0: [i64]) -> [i64]:
+    var next_t: [i64] = [0; 256]
+    var i: i64 = 0
+    while i < 256:
+        val v = prev_t[i]
+        next_t[i] = ((v >> 8) ^ t0[v & 0xFF]) & 0xFFFFFFFF
+        i = i + 1
+    next_t
+
+fn _crc32_poly_scalar(data: [u8], poly: i64) -> u32:
+    val t0 = _build_crc_t0(poly)
+    var crc: i64 = 0xFFFFFFFF
+    val n = data.len()
+    var i: i64 = 0
+    while i < n:
+        val idx = (crc ^ (data[i] as i64)) & 0xFF
+        crc = ((crc >> 8) ^ t0[idx]) & 0xFFFFFFFF
+        i = i + 1
+    ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) as u32
+
+fn _crc32_poly_slice4(data: [u8], poly: i64, unroll8: bool) -> u32:
+    val t0 = _build_crc_t0(poly)
+    val t1 = _build_crc_next_slice(t0, t0)
+    val t2 = _build_crc_next_slice(t1, t0)
+    val t3 = _build_crc_next_slice(t2, t0)
+    var crc: i64 = 0xFFFFFFFF
+    val n = data.len()
+    var i: i64 = 0
+    if unroll8:
+        while i + 8 <= n:
+            val w0 = (data[i] as i64) | ((data[i + 1] as i64) << 8) |
+                ((data[i + 2] as i64) << 16) | ((data[i + 3] as i64) << 24)
+            crc = crc ^ w0
+            crc = (t3[crc & 0xFF] ^ t2[(crc >> 8) & 0xFF] ^
+                t1[(crc >> 16) & 0xFF] ^ t0[(crc >> 24) & 0xFF]) & 0xFFFFFFFF
+            val w1 = (data[i + 4] as i64) | ((data[i + 5] as i64) << 8) |
+                ((data[i + 6] as i64) << 16) | ((data[i + 7] as i64) << 24)
+            crc = crc ^ w1
+            crc = (t3[crc & 0xFF] ^ t2[(crc >> 8) & 0xFF] ^
+                t1[(crc >> 16) & 0xFF] ^ t0[(crc >> 24) & 0xFF]) & 0xFFFFFFFF
+            i = i + 8
+    while i + 4 <= n:
+        val w = (data[i] as i64) | ((data[i + 1] as i64) << 8) |
+            ((data[i + 2] as i64) << 16) | ((data[i + 3] as i64) << 24)
+        crc = crc ^ w
+        crc = (t3[crc & 0xFF] ^ t2[(crc >> 8) & 0xFF] ^
+            t1[(crc >> 16) & 0xFF] ^ t0[(crc >> 24) & 0xFF]) & 0xFFFFFFFF
+        i = i + 4
+    while i < n:
+        val idx = (crc ^ (data[i] as i64)) & 0xFF
+        crc = ((crc >> 8) ^ t0[idx]) & 0xFFFFFFFF
+        i = i + 1
+    ((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF) as u32
+
+pub fn crc32_ieee_dispatch(data: [u8], tier: CompressionSimdTier) -> u32:
+    """Compute IEEE 802.3 CRC-32 (poly 0xEDB88320) via profile-dispatched kernel."""
+    match tier:
+        case CompressionSimdTier.scalar: _crc32_poly_scalar(data, CRC32_IEEE_POLY)
+        case CompressionSimdTier.sse2: _crc32_poly_slice4(data, CRC32_IEEE_POLY, false)
+        case CompressionSimdTier.neon: _crc32_poly_slice4(data, CRC32_IEEE_POLY, false)
+        case CompressionSimdTier.avx2: _crc32_poly_slice4(data, CRC32_IEEE_POLY, true)
+
+pub fn crc32c_castagnoli_dispatch(data: [u8], tier: CompressionSimdTier) -> u32:
+    """Compute Castagnoli CRC-32C (poly 0x82F63B78) via profile-dispatched kernel."""
+    match tier:
+        case CompressionSimdTier.scalar: _crc32_poly_scalar(data, CRC32C_CASTAGNOLI_POLY)
+        case CompressionSimdTier.sse2: _crc32_poly_slice4(data, CRC32C_CASTAGNOLI_POLY, false)
+        case CompressionSimdTier.neon: _crc32_poly_slice4(data, CRC32C_CASTAGNOLI_POLY, false)
+        case CompressionSimdTier.avx2: _crc32_poly_slice4(data, CRC32C_CASTAGNOLI_POLY, true)
+
+# ============================================================================
+# RFC 1950 Adler-32 Kernel (NMAX = 5552 Deferred Modulo)
+# ============================================================================
+
+fn _adler32_scalar(data: [u8]) -> u32:
+    var s1: i64 = 1
+    var s2: i64 = 0
+    val n = data.len()
+    var pos: i64 = 0
+    while pos < n:
+        var chunk_end = pos + ADLER32_NMAX
+        if chunk_end > n:
+            chunk_end = n
+        while pos < chunk_end:
+            s1 = s1 + (data[pos] as i64)
+            s2 = s2 + s1
+            pos = pos + 1
+        s1 = s1 % ADLER32_MOD
+        s2 = s2 % ADLER32_MOD
+    (((s2 & 0xFFFF) << 16) | (s1 & 0xFFFF)) as u32
+
+fn _adler32_lane(data: [u8], wide16: bool) -> u32:
+    var s1: i64 = 1
+    var s2: i64 = 0
+    val n = data.len()
+    var pos: i64 = 0
+    while pos < n:
+        var chunk_end = pos + ADLER32_NMAX
+        if chunk_end > n:
+            chunk_end = n
+        if wide16:
+            while pos + 16 <= chunk_end:
+                val b0 = data[pos] as i64
+                val b1 = data[pos + 1] as i64
+                val b2 = data[pos + 2] as i64
+                val b3 = data[pos + 3] as i64
+                val b4 = data[pos + 4] as i64
+                val b5 = data[pos + 5] as i64
+                val b6 = data[pos + 6] as i64
+                val b7 = data[pos + 7] as i64
+                s2 = s2 + 8 * s1 + 8 * b0 + 7 * b1 + 6 * b2 + 5 * b3 + 4 * b4 + 3 * b5 + 2 * b6 + b7
+                s1 = s1 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+                val c0 = data[pos + 8] as i64
+                val c1 = data[pos + 9] as i64
+                val c2 = data[pos + 10] as i64
+                val c3 = data[pos + 11] as i64
+                val c4 = data[pos + 12] as i64
+                val c5 = data[pos + 13] as i64
+                val c6 = data[pos + 14] as i64
+                val c7 = data[pos + 15] as i64
+                s2 = s2 + 8 * s1 + 8 * c0 + 7 * c1 + 6 * c2 + 5 * c3 + 4 * c4 + 3 * c5 + 2 * c6 + c7
+                s1 = s1 + c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+                pos = pos + 16
+        while pos + 8 <= chunk_end:
+            val b0 = data[pos] as i64
+            val b1 = data[pos + 1] as i64
+            val b2 = data[pos + 2] as i64
+            val b3 = data[pos + 3] as i64
+            val b4 = data[pos + 4] as i64
+            val b5 = data[pos + 5] as i64
+            val b6 = data[pos + 6] as i64
+            val b7 = data[pos + 7] as i64
+            s2 = s2 + 8 * s1 + 8 * b0 + 7 * b1 + 6 * b2 + 5 * b3 + 4 * b4 + 3 * b5 + 2 * b6 + b7
+            s1 = s1 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+            pos = pos + 8
+        while pos < chunk_end:
+            s1 = s1 + (data[pos] as i64)
+            s2 = s2 + s1
+            pos = pos + 1
+        s1 = s1 % ADLER32_MOD
+        s2 = s2 % ADLER32_MOD
+    (((s2 & 0xFFFF) << 16) | (s1 & 0xFFFF)) as u32
+
+pub fn adler32_dispatch(data: [u8], tier: CompressionSimdTier) -> u32:
+    """Compute RFC 1950 Adler-32 checksum via profile-dispatched kernel."""
+    match tier:
+        case CompressionSimdTier.scalar: _adler32_scalar(data)
+        case CompressionSimdTier.sse2: _adler32_lane(data, false)
+        case CompressionSimdTier.neon: _adler32_lane(data, false)
+        case CompressionSimdTier.avx2: _adler32_lane(data, true)
+
+# ============================================================================
+# SIMD-001 Differential Verification Harness
+# ============================================================================
+
+pub fn verify_simd_differential(data: [u8]) -> bool:
+    """Verify bit-exact identity across scalar, sse2, avx2, and neon tiers."""
+    val tiers: [CompressionSimdTier] = [
+        CompressionSimdTier.sse2,
+        CompressionSimdTier.avx2,
+        CompressionSimdTier.neon
+    ]
+    val ref_ieee = crc32_ieee_dispatch(data, CompressionSimdTier.scalar)
+    val ref_c32c = crc32c_castagnoli_dispatch(data, CompressionSimdTier.scalar)
+    val ref_adlr = adler32_dispatch(data, CompressionSimdTier.scalar)
+
+    # Build a doubled buffer for match_length differential tests
+    var doubled: [u8] = _clone_bytes(data)
+    var i: i64 = 0
+    while i < data.len():
+        doubled.push(data[i])
+        i = i + 1
+    val n = data.len()
+    val ref_ml = match_length_dispatch(doubled, 0, n, n + 7, CompressionSimdTier.scalar)
+
+    # Build a non-empty seed buffer for overlap_copy differential tests
+    var seed: [u8] = _clone_bytes(data)
+    if seed.len() < 17:
+        var pad: i64 = seed.len()
+        while pad < 17:
+            seed.push(((pad * 17 + 3) & 0xFF) as u8)
+            pad = pad + 1
+    val dists: [i64] = [1, 2, 3, 4, 8, 17]
+
+    var t_idx: i64 = 0
+    while t_idx < tiers.len():
+        val tier = tiers[t_idx]
+        if crc32_ieee_dispatch(data, tier) != ref_ieee:
+            return false
+        if crc32c_castagnoli_dispatch(data, tier) != ref_c32c:
+            return false
+        if adler32_dispatch(data, tier) != ref_adlr:
+            return false
+        if match_length_dispatch(doubled, 0, n, n + 7, tier) != ref_ml:
+            return false
+        var d_idx: i64 = 0
+        while d_idx < dists.len():
+            val dist = dists[d_idx]
+            val r_ref = overlap_copy_dispatch(seed, dist, 37, CompressionSimdTier.scalar)
+            val r_got = overlap_copy_dispatch(seed, dist, 37, tier)
+            var matched = false
+            if val Ok(a) = r_ref:
+                if val Ok(b) = r_got:
+                    matched = a == b
+            if not matched:
+                return false
+            d_idx = d_idx + 1
+        t_idx = t_idx + 1
+    true

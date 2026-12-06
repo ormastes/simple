@@ -1,0 +1,130 @@
+# @cover src/lib/common/media/bench.spl 90%
+# @tag: media, bench, pareto, perf-001
+#
+# Unit Specification for Pure-Simple Media Benchmark & Pareto Evaluation (PERF-001)
+
+use std.spec.{describe, context, it, expect}
+use std.common.media.core.{ExecutionProfile}
+use std.common.media.bench.{
+    BenchSample, ParityVerdict,
+    PARITY_THRESHOLD, TARGET_THRESHOLD, STRETCH_THRESHOLD,
+    parity_verdict_label, execution_profile_label,
+    compute_compression_ratio, compute_encode_mbps, compute_decode_mbps,
+    evaluate_parity, compute_pareto_frontier, format_bench_report_sdn
+}
+
+fn _make_sample(
+    codec_id: text,
+    dataset_id: text,
+    profile: ExecutionProfile,
+    input_bytes: i64,
+    compressed_bytes: i64,
+    encode_us: f64,
+    decode_us: f64,
+    psnr_db: f64,
+    exact: bool
+) -> BenchSample:
+    BenchSample(
+        codec_id: codec_id,
+        dataset_id: dataset_id,
+        profile: profile,
+        input_bytes: input_bytes,
+        compressed_bytes: compressed_bytes,
+        encode_us: encode_us,
+        decode_us: decode_us,
+        peak_rss_bytes: 2097152,
+        quality_psnr_db: psnr_db,
+        exact_match: exact
+    )
+
+describe "Pure-Simple media benchmark & Pareto evaluation (PERF-001)":
+    context "compression ratio and throughput math":
+        it "computes compression ratio, encode MB/s, and decode MB/s accurately":
+            val s = _make_sample("lz4", "silesia_dickens", ExecutionProfile.Simd, 1000000, 250000, 1000.0, 400.0, 0.0, true)
+            val ratio = compute_compression_ratio(s)
+            val enc = compute_encode_mbps(s)
+            val dec = compute_decode_mbps(s)
+            expect(ratio == 4.0 and enc == 1000.0 and dec == 2500.0).to_equal(true)
+
+        it "returns 0.0 safely for non-positive sizes or timings":
+            val bad_size = _make_sample("lz4", "empty", ExecutionProfile.Scalar, 0, 0, 10.0, 10.0, 0.0, true)
+            val bad_time = _make_sample("lz4", "zero_t", ExecutionProfile.Scalar, 1000, 500, 0.0, -5.0, 0.0, true)
+            val ok = compute_compression_ratio(bad_size) == 0.0 and
+                compute_encode_mbps(bad_time) == 0.0 and
+                compute_decode_mbps(bad_time) == 0.0
+            expect(ok).to_equal(true)
+
+    context "apples-to-apples parity evaluation":
+        it "classifies >= 0.95x and < 1.10x as ParityMet":
+            val base = _make_sample("lz4_c", "silesia", ExecutionProfile.NativeProvider, 1000000, 500000, 1000.0, 500.0, 0.0, true)
+            # Simple: 0.96x speed on encode (1040 us -> 961.5 MB/s), 1.0x on decode
+            val simple = _make_sample("lz4", "silesia", ExecutionProfile.Simd, 1000000, 500000, 1040.0, 500.0, 0.0, true)
+            expect(evaluate_parity(simple, base, true) == ParityVerdict.ParityMet).to_equal(true)
+
+        it "classifies >= 1.10x and < 1.20x as Pass (target met)":
+            val base = _make_sample("lz4_c", "silesia", ExecutionProfile.NativeProvider, 1000000, 500000, 1150.0, 575.0, 0.0, true)
+            val simple = _make_sample("lz4", "silesia", ExecutionProfile.Simd, 1000000, 500000, 1000.0, 500.0, 0.0, true)
+            expect(evaluate_parity(simple, base, true) == ParityVerdict.Pass).to_equal(true)
+
+        it "classifies >= 1.20x on both encode and decode as StretchMet":
+            val base = _make_sample("lz4_c", "silesia", ExecutionProfile.NativeProvider, 1000000, 500000, 1250.0, 625.0, 0.0, true)
+            val simple = _make_sample("lz4", "silesia", ExecutionProfile.Simd, 1000000, 500000, 1000.0, 500.0, 0.0, true)
+            expect(evaluate_parity(simple, base, true) == ParityVerdict.StretchMet).to_equal(true)
+
+        it "classifies < 0.95x on either encode or decode as Regression":
+            val base = _make_sample("lz4_c", "silesia", ExecutionProfile.NativeProvider, 1000000, 500000, 1000.0, 500.0, 0.0, true)
+            # Encode fast (1.25x), decode regressed (0.80x)
+            val simple = _make_sample("lz4", "silesia", ExecutionProfile.Simd, 1000000, 500000, 800.0, 625.0, 0.0, true)
+            expect(evaluate_parity(simple, base, true) == ParityVerdict.Regression).to_equal(true)
+
+        it "returns InvalidComparison on mismatched dataset or input_bytes":
+            val base = _make_sample("zstd_c", "silesia_a", ExecutionProfile.NativeProvider, 1000000, 400000, 2000.0, 800.0, 0.0, true)
+            val diff_ds = _make_sample("zstd", "silesia_b", ExecutionProfile.Simd, 1000000, 400000, 1000.0, 400.0, 0.0, true)
+            val diff_sz = _make_sample("zstd", "silesia_a", ExecutionProfile.Simd, 999999, 400000, 1000.0, 400.0, 0.0, true)
+            val ok = evaluate_parity(diff_ds, base, true) == ParityVerdict.InvalidComparison and
+                evaluate_parity(diff_sz, base, true) == ParityVerdict.InvalidComparison
+            expect(ok).to_equal(true)
+
+        it "returns InvalidComparison when lossless exact_match fails":
+            val base = _make_sample("flac_c", "audio_48k", ExecutionProfile.NativeProvider, 1000000, 600000, 2000.0, 1000.0, 0.0, true)
+            val bad_simple = _make_sample("flac", "audio_48k", ExecutionProfile.Simd, 1000000, 600000, 1000.0, 500.0, 0.0, false)
+            expect(evaluate_parity(bad_simple, base, true) == ParityVerdict.InvalidComparison).to_equal(true)
+
+        it "returns InvalidComparison when lossy quality PSNR drops or ratio degrades":
+            val base = _make_sample("jpeg_c", "kodak_01", ExecutionProfile.NativeProvider, 1000000, 200000, 2000.0, 1000.0, 38.5, false)
+            val lower_psnr = _make_sample("jpeg", "kodak_01", ExecutionProfile.Simd, 1000000, 200000, 1000.0, 500.0, 37.0, false)
+            val lower_ratio = _make_sample("jpeg", "kodak_01", ExecutionProfile.Simd, 1000000, 250000, 1000.0, 500.0, 38.5, false)
+            val valid_lossy = _make_sample("jpeg", "kodak_01", ExecutionProfile.Simd, 1000000, 200000, 1600.0, 800.0, 38.4, false)
+            val ok = evaluate_parity(lower_psnr, base, false) == ParityVerdict.InvalidComparison and
+                evaluate_parity(lower_ratio, base, false) == ParityVerdict.InvalidComparison and
+                evaluate_parity(valid_lossy, base, false) == ParityVerdict.StretchMet
+            expect(ok).to_equal(true)
+
+    context "Pareto frontier pruning on (ratio, encode_mbps)":
+        it "prunes dominated points and orders non-dominated frontier by ascending ratio":
+            val fast_low = _make_sample("lz4", "corpus", ExecutionProfile.Simd, 1000000, 500000, 500.0, 250.0, 0.0, true)
+            val mid_best = _make_sample("zstd_3", "corpus", ExecutionProfile.Simd, 1000000, 333333, 2000.0, 800.0, 0.0, true)
+            val dominated = _make_sample("deflate_1", "corpus", ExecutionProfile.Scalar, 1000000, 400000, 4000.0, 1000.0, 0.0, true)
+            val dense_slow = _make_sample("lzma2", "corpus", ExecutionProfile.Scalar, 1000000, 200000, 10000.0, 2500.0, 0.0, true)
+            val frontier = compute_pareto_frontier([dense_slow, dominated, fast_low, mid_best])
+            val ok = frontier.len() == 3 and
+                frontier[0].codec_id == "lz4" and
+                frontier[1].codec_id == "zstd_3" and
+                frontier[2].codec_id == "lzma2"
+            expect(ok).to_equal(true)
+
+    context "canonical SDN report formatting":
+        it "emits SDN schema, benchmarks table, and pareto_frontier table":
+            val s1 = _make_sample("lz4", "silesia", ExecutionProfile.Simd, 1000000, 500000, 1000.0, 400.0, 0.0, true)
+            val s2 = _make_sample("zstd", "silesia", ExecutionProfile.Scalar, 1000000, 250000, 5000.0, 1000.0, 0.0, true)
+            val sdn = format_bench_report_sdn([s1, s2])
+            val ok = sdn.contains("schema: \"simple.media-bench-report/v1\"") and
+                sdn.contains("sample_count: 2") and
+                sdn.contains("pareto_count: 2") and
+                sdn.contains("benchmarks |codec_id, dataset_id, profile") and
+                sdn.contains("lz4, silesia, simd, 1000000, 500000, 2.00, 1000.00, 400.00, 1000.00, 2500.00, 2097152, 0.00, true") and
+                sdn.contains("pareto_frontier |codec_id, dataset_id, profile, ratio, encode_mbps|") and
+                parity_verdict_label(ParityVerdict.StretchMet) == "stretch_met" and
+                execution_profile_label(ExecutionProfile.GpuCompute) == "gpu_compute" and
+                PARITY_THRESHOLD == 0.95 and TARGET_THRESHOLD == 1.10 and STRETCH_THRESHOLD == 1.20
+            expect(ok).to_equal(true)

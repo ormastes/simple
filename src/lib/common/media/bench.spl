@@ -1,0 +1,275 @@
+# Media & Compression Benchmark and Pareto Evaluation Library — Pure Simple
+#
+# Test/benchmark closure only (Section 7 PERF-001).
+# Pure Simple, zero GC, zero externs/FFI, zero platform dependencies.
+# Emits canonical SDN reports by default.
+
+use std.common.media.core.{ExecutionProfile}
+
+# ============================================================================
+# Performance Parity Thresholds (Section 7 PERF-001)
+# ============================================================================
+
+pub val PARITY_THRESHOLD: f64 = 0.95
+pub val TARGET_THRESHOLD: f64 = 1.10
+pub val STRETCH_THRESHOLD: f64 = 1.20
+pub val MAX_LOSSY_PSNR_DROP_DB: f64 = 0.25
+pub val MIN_RATIO_PARITY: f64 = 0.95
+
+# ============================================================================
+# Core Benchmark Types
+# ============================================================================
+
+pub struct BenchSample:
+    """Single codec benchmark observation on a fixed corpus item and profile."""
+    codec_id: text
+    dataset_id: text
+    profile: ExecutionProfile
+    input_bytes: i64
+    compressed_bytes: i64
+    encode_us: f64
+    decode_us: f64
+    peak_rss_bytes: i64
+    quality_psnr_db: f64
+    exact_match: bool
+
+pub enum ParityVerdict:
+    """Classification of a Simple codec sample against a reference baseline."""
+    Pass
+    ParityMet
+    StretchMet
+    Regression
+    InvalidComparison
+
+pub fn parity_verdict_label(verdict: ParityVerdict) -> text:
+    match verdict:
+        case ParityVerdict.Pass: "pass"
+        case ParityVerdict.ParityMet: "parity_met"
+        case ParityVerdict.StretchMet: "stretch_met"
+        case ParityVerdict.Regression: "regression"
+        case ParityVerdict.InvalidComparison: "invalid_comparison"
+
+pub fn execution_profile_label(profile: ExecutionProfile) -> text:
+    match profile:
+        case ExecutionProfile.Scalar: "scalar"
+        case ExecutionProfile.Simd: "simd"
+        case ExecutionProfile.ParallelCpu: "parallel_cpu"
+        case ExecutionProfile.GpuCompute: "gpu_compute"
+        case ExecutionProfile.NativeProvider: "native_provider"
+        case ExecutionProfile.Auto: "auto"
+
+# ============================================================================
+# Ratio & Throughput Calculations
+# ============================================================================
+
+pub fn compute_compression_ratio(sample: BenchSample) -> f64:
+    """Return uncompressed / compressed size ratio; 0.0 on non-positive sizes."""
+    if sample.input_bytes <= 0 or sample.compressed_bytes <= 0:
+        return 0.0
+    (sample.input_bytes as f64) / (sample.compressed_bytes as f64)
+
+pub fn compute_encode_mbps(sample: BenchSample) -> f64:
+    """Return encode throughput in SI MB/s (1e6 bytes/s); 0.0 on invalid timing."""
+    if sample.input_bytes <= 0 or sample.encode_us <= 0.0:
+        return 0.0
+    (sample.input_bytes as f64) / sample.encode_us
+
+pub fn compute_decode_mbps(sample: BenchSample) -> f64:
+    """Return decode throughput in SI MB/s (uncompressed bytes / us); 0.0 on invalid timing."""
+    if sample.input_bytes <= 0 or sample.decode_us <= 0.0:
+        return 0.0
+    (sample.input_bytes as f64) / sample.decode_us
+
+# ============================================================================
+# Apples-to-Apples Parity Evaluation (PERF-001)
+# ============================================================================
+
+pub fn evaluate_parity(
+    simple_sample: BenchSample,
+    baseline_sample: BenchSample,
+    require_exact: bool
+) -> ParityVerdict:
+    """Evaluate Simple codec performance against a baseline under Section 7 rules.
+
+    Rejects invalid comparisons (`InvalidComparison`) whenever:
+    - `dataset_id` or `input_bytes` differ or are non-positive
+    - `compressed_bytes`, `encode_us`, or `decode_us` are non-positive
+    - `require_exact` is true and either sample failed bit-exact verification
+    - `require_exact` is false (lossy) and PSNR is missing or dropped > 0.25 dB
+    - compression ratio regressed below 0.95x of baseline (prevents speed claims
+      obtained by silently lowering compression effort/quality)
+
+    When valid, classifies `min(encode_speedup, decode_speedup)`:
+    - >= 1.20x -> `StretchMet`
+    - >= 1.10x -> `Pass` (target met)
+    - >= 0.95x -> `ParityMet`
+    - <  0.95x -> `Regression`
+    """
+    if simple_sample.dataset_id != baseline_sample.dataset_id:
+        return ParityVerdict.InvalidComparison
+    if simple_sample.input_bytes != baseline_sample.input_bytes:
+        return ParityVerdict.InvalidComparison
+    if simple_sample.input_bytes <= 0:
+        return ParityVerdict.InvalidComparison
+    if simple_sample.compressed_bytes <= 0 or baseline_sample.compressed_bytes <= 0:
+        return ParityVerdict.InvalidComparison
+    if simple_sample.encode_us <= 0.0 or baseline_sample.encode_us <= 0.0:
+        return ParityVerdict.InvalidComparison
+    if simple_sample.decode_us <= 0.0 or baseline_sample.decode_us <= 0.0:
+        return ParityVerdict.InvalidComparison
+
+    if require_exact:
+        if not simple_sample.exact_match or not baseline_sample.exact_match:
+            return ParityVerdict.InvalidComparison
+    else:
+        if simple_sample.quality_psnr_db <= 0.0 or baseline_sample.quality_psnr_db <= 0.0:
+            return ParityVerdict.InvalidComparison
+        if simple_sample.quality_psnr_db + MAX_LOSSY_PSNR_DROP_DB < baseline_sample.quality_psnr_db:
+            return ParityVerdict.InvalidComparison
+
+    val simple_ratio = compute_compression_ratio(simple_sample)
+    val base_ratio = compute_compression_ratio(baseline_sample)
+    if base_ratio <= 0.0 or simple_ratio < base_ratio * MIN_RATIO_PARITY:
+        return ParityVerdict.InvalidComparison
+
+    val simple_enc = compute_encode_mbps(simple_sample)
+    val base_enc = compute_encode_mbps(baseline_sample)
+    val simple_dec = compute_decode_mbps(simple_sample)
+    val base_dec = compute_decode_mbps(baseline_sample)
+    if base_enc <= 0.0 or base_dec <= 0.0:
+        return ParityVerdict.InvalidComparison
+
+    val enc_speedup = simple_enc / base_enc
+    val dec_speedup = simple_dec / base_dec
+    val min_speedup = if enc_speedup < dec_speedup: enc_speedup else: dec_speedup
+
+    if min_speedup >= STRETCH_THRESHOLD:
+        return ParityVerdict.StretchMet
+    if min_speedup >= TARGET_THRESHOLD:
+        return ParityVerdict.Pass
+    if min_speedup >= PARITY_THRESHOLD:
+        return ParityVerdict.ParityMet
+    ParityVerdict.Regression
+
+# ============================================================================
+# Pareto Frontier Computation on (ratio, encode_mbps)
+# ============================================================================
+
+fn _dominates(challenger: BenchSample, candidate: BenchSample) -> bool:
+    """Return true iff challenger strictly dominates candidate on (ratio, encode_mbps)."""
+    val c_ratio = compute_compression_ratio(challenger)
+    val c_mbps = compute_encode_mbps(challenger)
+    val t_ratio = compute_compression_ratio(candidate)
+    val t_mbps = compute_encode_mbps(candidate)
+    if c_ratio >= t_ratio and c_mbps >= t_mbps:
+        return c_ratio > t_ratio or c_mbps > t_mbps
+    false
+
+pub fn compute_pareto_frontier(samples: [BenchSample]) -> [BenchSample]:
+    """Return non-dominated samples on (compression_ratio, encode_mbps), sorted by ratio."""
+    var valid: [BenchSample] = []
+    var i: i64 = 0
+    while i < samples.len():
+        val s = samples[i]
+        if compute_compression_ratio(s) > 0.0 and compute_encode_mbps(s) > 0.0:
+            valid.push(s)
+        i = i + 1
+
+    var frontier: [BenchSample] = []
+    var a: i64 = 0
+    while a < valid.len():
+        val cand = valid[a]
+        var dominated = false
+        var b: i64 = 0
+        while b < valid.len():
+            if a != b and _dominates(valid[b], cand):
+                dominated = true
+                break
+            b = b + 1
+        if not dominated:
+            frontier.push(cand)
+        a = a + 1
+
+    # Stable insertion sort by ascending compression_ratio, tie-break descending encode_mbps
+    var k: i64 = 1
+    while k < frontier.len():
+        val key = frontier[k]
+        val key_ratio = compute_compression_ratio(key)
+        val key_mbps = compute_encode_mbps(key)
+        var j: i64 = k - 1
+        while j >= 0:
+            val cur = frontier[j]
+            val cur_ratio = compute_compression_ratio(cur)
+            val cur_mbps = compute_encode_mbps(cur)
+            val should_shift = cur_ratio > key_ratio or (cur_ratio == key_ratio and cur_mbps < key_mbps)
+            if not should_shift:
+                break
+            frontier[j + 1] = cur
+            j = j - 1
+        frontier[j + 1] = key
+        k = k + 1
+
+    frontier
+
+# ============================================================================
+# Canonical SDN Benchmark Report Formatting
+# ============================================================================
+
+fn _format_f64_2dp(value: f64) -> text:
+    """Format finite f64 deterministically to 2 decimal places without FFI."""
+    var neg = false
+    var v = value
+    if v < 0.0:
+        neg = true
+        v = -v
+    val prefix = if neg: "-" else: ""
+    if v > 9000000000000000.0:
+        return "{prefix}{v as i64}.00"
+    val scaled = (v * 100.0 + 0.5) as i64
+    val whole = scaled / 100
+    val frac = scaled % 100
+    if frac < 10:
+        return "{prefix}{whole}.0{frac}"
+    "{prefix}{whole}.{frac}"
+
+fn _format_bool(flag: bool) -> text:
+    if flag: "true" else: "false"
+
+pub fn format_bench_report_sdn(samples: [BenchSample]) -> text:
+    """Emit canonical SDN benchmark report with sample and Pareto frontier tables."""
+    val frontier = compute_pareto_frontier(samples)
+    var lines: [text] = [
+        "# Pure-Simple Media & Compression Benchmark Report (SDN)",
+        "schema: \"simple.media-bench-report/v1\"",
+        "sample_count: {samples.len()}",
+        "pareto_count: {frontier.len()}",
+        "",
+        "benchmarks |codec_id, dataset_id, profile, input_bytes, compressed_bytes, ratio, encode_us, decode_us, encode_mbps, decode_mbps, peak_rss_bytes, quality_psnr_db, exact_match|"
+    ]
+
+    var i: i64 = 0
+    while i < samples.len():
+        val s = samples[i]
+        val ratio_s = _format_f64_2dp(compute_compression_ratio(s))
+        val enc_us_s = _format_f64_2dp(s.encode_us)
+        val dec_us_s = _format_f64_2dp(s.decode_us)
+        val enc_mbps_s = _format_f64_2dp(compute_encode_mbps(s))
+        val dec_mbps_s = _format_f64_2dp(compute_decode_mbps(s))
+        val psnr_s = _format_f64_2dp(s.quality_psnr_db)
+        val prof_s = execution_profile_label(s.profile)
+        val exact_s = _format_bool(s.exact_match)
+        lines.push("    {s.codec_id}, {s.dataset_id}, {prof_s}, {s.input_bytes}, {s.compressed_bytes}, {ratio_s}, {enc_us_s}, {dec_us_s}, {enc_mbps_s}, {dec_mbps_s}, {s.peak_rss_bytes}, {psnr_s}, {exact_s}")
+        i = i + 1
+
+    lines.push("")
+    lines.push("pareto_frontier |codec_id, dataset_id, profile, ratio, encode_mbps|")
+    var p: i64 = 0
+    while p < frontier.len():
+        val f = frontier[p]
+        val ratio_s = _format_f64_2dp(compute_compression_ratio(f))
+        val enc_mbps_s = _format_f64_2dp(compute_encode_mbps(f))
+        val prof_s = execution_profile_label(f.profile)
+        lines.push("    {f.codec_id}, {f.dataset_id}, {prof_s}, {ratio_s}, {enc_mbps_s}")
+        p = p + 1
+
+    lines.join("\n")

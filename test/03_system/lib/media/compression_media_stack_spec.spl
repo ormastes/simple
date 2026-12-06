@@ -1,15 +1,26 @@
-# @req REQ-MEDIA-STACK-1.0
-# @tag: system, media, compression, gpu-dispatch, license-policy
+# Purpose and audience: executable SPipe system acceptance specification for the pure-Simple compression and multimedia stack.
+# @req REQ-MEDIA-001, REQ-MEDIA-002, REQ-MEDIA-003, REQ-MEDIA-004, REQ-MEDIA-005, REQ-MEDIA-006, REQ-MEDIA-007, REQ-MEDIA-008, REQ-MEDIA-009, REQ-MEDIA-010, REQ-MEDIA-011, REQ-MEDIA-012, REQ-MEDIA-013, REQ-MEDIA-014
+# research: doc/01_research/local/media_compression_stack.md ; plan: doc/03_plan/sys_test/media_compression_stack.md ; architecture: doc/04_architecture/media_compression_stack.md ; design: doc/05_design/media_compression_stack.md
+# @tag: system, media, compression, image, audio, video, gpu-dispatch, simd, license-policy, perf
 #
 # System Acceptance Spec for Pure-Simple Compression & Media Stack
-# Covers COMP-001/003, GPU-001, LIC-001, and canonical nogc_async_mut facade + adapter parity.
+# Covers COMP-001/003, IMG-001/002, SND-001, VID-002, GPU-001, SIMD-001, LIC-001, PERF-001,
+# and canonical nogc_async_mut facade + thin nogc_sync_mut / gc_sync_mut / gc_async_mut adapters.
 
+use std.spec.step
 use std.spec.{describe, context, it, expect}
 use std.nogc_async_mut.media.mod.{
     ExecutionProfile, Residency, ReleaseChannel,
     ResourceBudget, BackendCapabilities, DispatchCostParams,
     MediaContext, select_execution_profile, check_release_policy,
-    media_compress, media_decompress
+    media_compress, media_decompress,
+    encode_jpeg_from_argb, encode_jpegls_from_argb, decode_image_to_argb_bounded,
+    png_choose_best_filter, png_unfilter_scanline,
+    encode_flac_with_lpc, decode_flac_bounded,
+    encode_rf64_pcm, decode_rf64_pcm_bounded,
+    verify_simd_differential,
+    OggPage, ogg_encode_page, remux_ogg_to_bmff_mdat, bmff_walk_boxes_bounded,
+    FrameReorderQueue, FrameReorderSlot
 }
 use std.nogc_sync_mut.media.mod.{
     media_compress as sync_media_compress,
@@ -23,11 +34,19 @@ use std.gc_async_mut.media.mod.{
     encode_flac as gc_async_encode_flac,
     decode_flac_bounded as gc_async_decode_flac
 }
+use std.common.media.bench.{
+    BenchSample, ParityVerdict, evaluate_parity,
+    compute_pareto_frontier, format_bench_report_sdn
+}
 
 describe "Pure-Simple Compression & Media Stack System Acceptance":
+    # @manual scenario evidence
+
     context "LIC-001 release licensing gate":
         it "allows approved pure-Simple stable formats in ReleaseChannel.Stable":
-            val stable_ids = ["lz4", "deflate", "gzip", "zstd", "fastlanes", "bitshuffle", "rans_interleaved", "qoi", "bmp", "pnm", "png", "pcm_wav", "aiff", "flac", "y4m"]
+            # @req REQ-MEDIA-013
+            step("Verify all approved pure-Simple stable codecs pass ReleaseChannel.Stable")
+            val stable_ids = ["lz4", "lz4_hc", "deflate", "gzip", "zstd", "fastlanes", "bitshuffle", "rans_interleaved", "qoi", "bmp", "pnm", "png", "apng", "jpeg", "jpegls", "pcm_wav", "rf64", "aiff", "flac", "y4m"]
             var all_ok = true
             var i: i64 = 0
             while i < stable_ids.len():
@@ -37,7 +56,9 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
             expect(all_ok).to_equal(true)
 
         it "blocks provider-only and experimental formats from ReleaseChannel.Stable":
-            val blocked_ids = ["h264", "hevc", "vvc", "heic", "aac_lc", "eac3", "ac4", "gdeflate", "ndzip", "av1", "av2", "vp9", "jxl", "avif", "opus", "iamf"]
+            # @req REQ-MEDIA-013
+            step("Verify restricted provider-only and experimental codecs are blocked in ReleaseChannel.Stable")
+            val blocked_ids = ["h264", "hevc", "vvc", "heic", "aac_lc", "eac3", "ac4", "gdeflate", "ndzip", "zfp", "av1", "av2", "vp9", "jxl", "avif", "opus", "iamf"]
             var all_blocked = true
             var i: i64 = 0
             while i < blocked_ids.len():
@@ -48,6 +69,8 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
 
     context "GPU-001 cost-model dispatch and safe fallback":
         it "selects CPU for small host buffers and real-time audio even when GPU is present":
+            # @req REQ-MEDIA-011
+            step("Evaluate dispatch for small host payload, real-time audio, and large device-resident payload")
             val gpu_caps = BackendCapabilities(
                 simd_available: true,
                 simd_profile_name: "neon",
@@ -68,6 +91,8 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
             expect(ok).to_equal(true)
 
         it "falls back safely when GPU is reset before commit, and refuses fallback after commit":
+            # @req REQ-MEDIA-011
+            step("Verify uncommitted GPU reset falls back to CPU while committed stream errors cleanly")
             val reset_caps = BackendCapabilities(
                 simd_available: true,
                 simd_profile_name: "neon",
@@ -85,15 +110,17 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
                 ok = fb.fallback_from_gpu and fb.profile == ExecutionProfile.Simd and committed.is_err()
             expect(ok).to_equal(true)
 
-    context "COMP-001/003 unified facade and adapter round-trips":
-        it "round-trips lz4, deflate, gzip, rans_interleaved, and bitshuffle through canonical and sync facades":
+    context "COMP-001/003 and SIMD-001 unified compression facade":
+        it "round-trips lz4, lz4_hc, deflate, gzip, rans_interleaved, and bitshuffle through canonical and sync facades":
+            # @req REQ-MEDIA-001, REQ-MEDIA-002, REQ-MEDIA-003, REQ-MEDIA-004
+            step("Round-trip approved compression codecs through canonical nogc_async_mut and sync adapter facades")
             var data: [u8] = []
             var i: i64 = 0
             while i < 128:
                 data.push(((i % 8) + 65) as u8)
                 i = i + 1
             val ctx = MediaContext.default_context()
-            val codecs = ["lz4", "deflate", "gzip", "rans_interleaved", "bitshuffle"]
+            val codecs = ["lz4", "lz4_hc", "deflate", "gzip", "rans_interleaved", "bitshuffle"]
             var all_ok = true
             var c: i64 = 0
             while c < codecs.len():
@@ -107,7 +134,6 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
                 else:
                     all_ok = false
                 c = c + 1
-            # Experimental gdeflate blocked on Stable, allowed on Experimental
             val blocked_stable = media_compress("gdeflate", data, ctx).is_err()
             val exp_ctx = MediaContext.experimental_context()
             var exp_ok = false
@@ -116,7 +142,92 @@ describe "Pure-Simple Compression & Media Stack System Acceptance":
                     exp_ok = gdec.bytes == data
             expect(all_ok and blocked_stable and exp_ok).to_equal(true)
 
+        it "verifies SIMD-001 differential bit-exactness across scalar, sse2, avx2, and neon tiers":
+            # @req REQ-MEDIA-012
+            step("Run SIMD-001 differential bit-exact verification across all compression kernel tiers")
+            val sample = "Pure-Simple SIMD differential verification payload 0123456789 ABCDEF!".bytes()
+            expect(verify_simd_differential(sample)).to_equal(true)
+
+    context "IMG-001/002, SND-001, VID-002, and PERF-001 end-to-end media pipelines":
+        it "round-trips baseline JPEG, lossless JPEG-LS, and adaptive PNG scanline filtering through unified image APIs":
+            # @req REQ-MEDIA-005, REQ-MEDIA-006
+            step("Encode and decode baseline JPEG, lossless JPEG-LS, and adaptive PNG scanline filters")
+            var img: [u32] = []
+            var y: i64 = 0
+            while y < 8:
+                var x: i64 = 0
+                while x < 8:
+                    val r = (x * 32) & 0xFF
+                    val g = (y * 32) & 0xFF
+                    val b = ((x + y) * 16) & 0xFF
+                    img.push((0xFF000000 | (r << 16) | (g << 8) | b) as u32)
+                    x = x + 1
+                y = y + 1
+            var jpeg_ok = false
+            if val Ok(jb) = encode_jpeg_from_argb(img, 8i32, 8i32, 90):
+                if val Ok(jd) = decode_image_to_argb_bounded("jpeg", jb, 256):
+                    jpeg_ok = jd.width == 8i32 and jd.height == 8i32 and jd.pixels.len() == 64
+            var jls_ok = false
+            if val Ok(lb) = encode_jpegls_from_argb(img, 8i32, 8i32, false):
+                if val Ok(ld) = decode_image_to_argb_bounded("jpegls", lb, 256):
+                    jls_ok = ld.pixels == img
+            val row: [u8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8]
+            val prev: [u8] = [5u8, 15u8, 25u8, 35u8, 45u8, 55u8, 65u8, 75u8, 85u8]
+            val (ft, flt) = png_choose_best_filter(row, prev, 3)
+            var png_ok = false
+            if val Ok(unflt) = png_unfilter_scanline(ft, flt, prev, 3):
+                png_ok = unflt == row
+            expect(jpeg_ok and jls_ok and png_ok).to_equal(true)
+
+        it "round-trips FLAC LPC, RF64, packet-preserving Ogg->BMFF remux, and VID-002 PTS frame reorder":
+            # @req REQ-MEDIA-007, REQ-MEDIA-008, REQ-MEDIA-009, REQ-MEDIA-010
+            step("Verify FLAC LPC lossless audio, RF64 PCM, Ogg->BMFF remux, and VID-002 reorder queue")
+            var pcm: [i32] = []
+            var i: i64 = 0
+            while i < 64:
+                val v = ((i * 211) % 3000) - 1500
+                pcm.push(v as i32)
+                pcm.push((v - 17) as i32)
+                i = i + 1
+            var flac_lpc_ok = false
+            if val Ok(fb) = encode_flac_with_lpc(pcm, 48000, 2, 16, 4):
+                if val Ok(fa) = decode_flac_bounded(fb, 1024):
+                    flac_lpc_ok = fa.samples == pcm
+            var rf64_ok = false
+            if val Ok(rb) = encode_rf64_pcm(pcm, 48000, 2, 16):
+                if val Ok(ra) = decode_rf64_pcm_bounded(rb, 1024):
+                    rf64_ok = ra.samples == pcm
+            val pkt: [u8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x42u8]
+            val page = OggPage(header_type: 6u8, granule_pos: 1024, serial_number: 1u32, page_sequence: 0u32, packets: [pkt])
+            var remux_ok = false
+            if val Ok(ogg_bytes) = ogg_encode_page(page):
+                if val Ok(rmx) = remux_ogg_to_bmff_mdat(ogg_bytes, "isom", 16, 4096):
+                    if val Ok(boxes) = bmff_walk_boxes_bounded(rmx.bmff_bytes, 16, 4096):
+                        remux_ok = boxes.len() == 3 and boxes[2].box_type == "mdat" and boxes[2].payload == pkt and rmx.packet_count == 1
+            val q = FrameReorderQueue.new(ResourceBudget.default_budget())
+            val _p2 = q.push_frame(FrameReorderSlot(pts: 20, dts: 1, is_keyframe: false, payload: [1u8, 2u8]))
+            val _p0 = q.push_frame(FrameReorderSlot(pts: 10, dts: 2, is_keyframe: true, payload: [3u8, 4u8]))
+            var reorder_ok = false
+            if val Ok(opt0) = q.pop_ready():
+                if val Some(f0) = opt0:
+                    if val Ok(opt1) = q.pop_ready():
+                        if val Some(f1) = opt1:
+                            reorder_ok = f0.pts == 10 and f1.pts == 20
+            expect(flac_lpc_ok and rf64_ok and remux_ok and reorder_ok).to_equal(true)
+
+        it "evaluates PERF-001 parity verdicts, Pareto frontier, and SDN report formatting":
+            # @req REQ-MEDIA-014
+            step("Verify PERF-001 parity gate, Pareto frontier selection, and SDN report output")
+            val base = BenchSample(codec_id: "liblz4", dataset_id: "silesia", profile: ExecutionProfile.Simd, input_bytes: 1000000, compressed_bytes: 476000, encode_us: 1500, decode_us: 300, peak_rss_bytes: 4194304, quality_psnr_db: 0.0, exact_match: true)
+            val ours = BenchSample(codec_id: "simple_lz4", dataset_id: "silesia", profile: ExecutionProfile.Simd, input_bytes: 1000000, compressed_bytes: 475000, encode_us: 1200, decode_us: 240, peak_rss_bytes: 3145728, quality_psnr_db: 0.0, exact_match: true)
+            val verdict = evaluate_parity(ours, base, true)
+            val frontier = compute_pareto_frontier([base, ours])
+            val sdn = format_bench_report_sdn([base, ours])
+            expect(verdict == ParityVerdict.StretchMet and frontier.len() == 1 and sdn.contains("simple.media-bench-report/v1")).to_equal(true)
+
         it "exposes thin gc_sync_mut and gc_async_mut adapters over pure-Simple codecs":
+            # @req REQ-MEDIA-001
+            step("Verify thin gc_sync_mut and gc_async_mut family adapters round-trip QOI and FLAC")
             val px: [u32] = [0xFFFF0000u32, 0xFF00FF00u32]
             var qoi_ok = false
             if val Ok(qb) = gc_sync_encode_qoi(px, 2i32, 1i32, 4u8, 0u8):

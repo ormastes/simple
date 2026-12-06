@@ -19,6 +19,7 @@ use std.common.media.core.{
 use std.common.compress.types.{CompressionCodec}
 use std.common.compress.utilities.{default_compression_options}
 use std.common.compress.lz4.{lz4_compress_frame, lz4_decompress_frame}
+use std.common.compress.lz4_hc.{lz4_hc_compress_frame}
 use std.common.compress.deflate.{deflate_compress_sync_flush, deflate_decompress_eof}
 use std.common.compress.gzip.{gzip_compress, gzip_decompress}
 use std.common.compress.zstd.{zstd_compress_frame, zstd_decompress_frame}
@@ -52,9 +53,18 @@ export use std.common.image.image_decode.{
 export use std.common.image.qoi.{QoiImage, encode_qoi_from_argb, decode_qoi_to_argb_bounded}
 export use std.common.image.bmp.{BmpImage, encode_bmp_24, encode_bmp_32, decode_bmp_to_argb_bounded}
 export use std.common.image.pnm.{PnmImage, encode_ppm_p6, encode_pgm_p5, decode_pnm_to_argb_bounded}
+export use std.common.image.jpeg_encode.{encode_jpeg_from_argb}
+export use std.common.image.jpegls.{JpegLsImage, jpegls_signature_valid, encode_jpegls_from_argb, decode_jpegls_to_argb_bounded}
+export use std.common.image.png_filters.{ApngControl, ApngFrameControl, png_paeth_predictor, png_filter_scanline, png_unfilter_scanline, png_choose_best_filter, apng_encode_actl, apng_decode_actl, apng_encode_fctl, apng_decode_fctl}
 export use std.common.audio.aiff.{AiffAudio, encode_aiff_pcm, decode_aiff_pcm_bounded}
-export use std.common.audio.flac.{FlacAudio, flac_crc8, flac_crc16, encode_flac, decode_flac_bounded}
+export use std.common.audio.rf64.{Rf64Audio, rf64_signature_valid, encode_rf64_pcm, decode_rf64_pcm_bounded}
+export use std.common.audio.flac.{FlacAudio, flac_crc8, flac_crc16, flac_compute_lpc_coeffs, encode_flac, encode_flac_with_lpc, decode_flac_bounded}
+export use std.common.compress.lz4_hc.{lz4_hc_search_depth, lz4_hc_compress_block, lz4_hc_compress_frame}
+export use std.common.compress.zfp.{ZfpMode, zfp_compress_f32, zfp_decompress_f32, zfp_compress_exact_u32_bits, zfp_decompress_exact_u32_bits}
+export use std.common.compress.simd_kernels.{match_length_dispatch, overlap_copy_dispatch, crc32_ieee_dispatch, crc32c_castagnoli_dispatch, adler32_dispatch, verify_simd_differential}
+export use std.common.media.container.{OggPage, EbmlElement, EbmlSimpleBlock, BmffBox, RemuxResult, ogg_crc32, ogg_encode_page, ogg_decode_pages_bounded, ebml_encode_vint, ebml_decode_vint, ebml_encode_element, ebml_parse_elements_bounded, bmff_encode_box, bmff_walk_boxes_bounded, remux_ogg_to_bmff_mdat}
 export use std.common.video.y4m.{Y4mStream, y4m_signature_valid, encode_y4m, decode_y4m_bounded}
+export use std.common.video.kernels.{MotionVector, FrameReorderSlot, FrameReorderQueue, sad_block, satd_4x4, motion_search_diamond, dct_4x4_int, idct_4x4_int, interpolate_halfpel, deblock_edge_vertical}
 
 pub struct MediaContext:
     budget: ResourceBudget
@@ -119,6 +129,8 @@ pub fn media_compress(format_id: text, input: [u8], ctx: MediaContext) -> Result
     var out: [u8] = []
     if format_id == "lz4":
         out = lz4_compress_frame(input, default_compression_options(CompressionCodec.lz4))
+    elif format_id == "lz4_hc":
+        out = lz4_hc_compress_frame(input, 9)
     elif format_id == "deflate":
         val r = deflate_compress_sync_flush(input)
         if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
@@ -183,7 +195,7 @@ pub fn media_decompress(format_id: text, data: [u8], ctx: MediaContext) -> Resul
     val decision = decision_r.unwrap()
 
     var out: [u8] = []
-    if format_id == "lz4":
+    if format_id == "lz4" or format_id == "lz4_hc":
         val r = lz4_decompress_frame(data)
         if val Err(e) = r: return Err(CodecError.CorruptData(e.message()))
         out = r.unwrap()

@@ -1,0 +1,527 @@
+# JPEG Encode — Pure-Simple Baseline Sequential DCT Encoder (ITU-T T.81 / JFIF)
+#
+# Encodes row-major ARGB [u32] (`0xAARRGGBB`) into standard JFIF 1.01 baseline
+# sequential DCT (SOF0, 8-bit precision, 4:4:4 YCbCr) JPEG bytes.
+#
+# Zero C/FFI externs: uses pure-Simple `dsp_cos` / `dsp_sqrt` from
+# `std.common.media.dsp` to construct the exact 8x8 orthonormal DCT-II matrix.
+# Supports arbitrary positive dimensions (edge-pixel replication padding to 8x8
+# MCUs), IJG quality scaling (1..100) over ITU-T T.81 Annex K quantization
+# tables, canonical Annex K DC/AC Huffman tables, and 0xFF00 byte stuffing.
+
+use std.common.media.dsp.{DSP_PI, dsp_cos, dsp_sqrt}
+
+val JPEG_ENC_MAX_DIMENSION: i64 = 65535
+
+# ============================================================================
+# Public API
+# ============================================================================
+
+pub fn encode_jpeg_from_argb(
+    pixels: [u32],
+    width: i32,
+    height: i32,
+    quality: i64
+) -> Result<[u8], text>:
+    """Encode ARGB [u32] pixels into a baseline sequential JFIF JPEG stream."""
+    val w = width as i64
+    val h = height as i64
+    if w <= 0 or h <= 0 or w > JPEG_ENC_MAX_DIMENSION or h > JPEG_ENC_MAX_DIMENSION:
+        return Err("jpeg_encode: invalid dimensions {w}x{h}")
+    if quality < 1 or quality > 100:
+        return Err("jpeg_encode: quality must be 1..100, got {quality}")
+    val pixel_count = w * h
+    if pixels.len() != pixel_count:
+        return Err("jpeg_encode: pixel buffer length {pixels.len()} != {pixel_count}")
+
+    val zz = _jpeg_zigzag_table()
+    val qt_y = _jpeg_scale_qt(_jpeg_base_luma_qt(), quality)
+    val qt_c = _jpeg_scale_qt(_jpeg_base_chroma_qt(), quality)
+
+    val dc_lum_bits = _huff_dc_lum_bits()
+    val dc_lum_vals = _huff_dc_lum_vals()
+    val dc_chr_bits = _huff_dc_chr_bits()
+    val dc_chr_vals = _huff_dc_chr_vals()
+    val ac_lum_bits = _huff_ac_lum_bits()
+    val ac_lum_vals = _huff_ac_lum_vals()
+    val ac_chr_bits = _huff_ac_chr_bits()
+    val ac_chr_vals = _huff_ac_chr_vals()
+
+    val dc_lum_tbl = _jenc_build_huff_enc(dc_lum_bits, dc_lum_vals)
+    val dc_chr_tbl = _jenc_build_huff_enc(dc_chr_bits, dc_chr_vals)
+    val ac_lum_tbl = _jenc_build_huff_enc(ac_lum_bits, ac_lum_vals)
+    val ac_chr_tbl = _jenc_build_huff_enc(ac_chr_bits, ac_chr_vals)
+
+    val basis = _jenc_dct_basis_matrix()
+
+    var bw = _JpegBitWriter(out: [], bitbuf: 0, bitcnt: 0)
+
+    # SOI
+    bw.write_marker(0xD8)
+    # APP0 (JFIF 1.01)
+    bw.write_app0_jfif()
+    # DQT (0 = luminance, 1 = chrominance, in zigzag order)
+    bw.write_dqt(0, qt_y, zz)
+    bw.write_dqt(1, qt_c, zz)
+    # SOF0 (8-bit, 3 components, 4:4:4 sampling H=1 V=1)
+    bw.write_sof0(w, h)
+    # DHT (DC0, AC0, DC1, AC1)
+    bw.write_dht(0x00, dc_lum_bits, dc_lum_vals)
+    bw.write_dht(0x10, ac_lum_bits, ac_lum_vals)
+    bw.write_dht(0x01, dc_chr_bits, dc_chr_vals)
+    bw.write_dht(0x11, ac_chr_bits, ac_chr_vals)
+    # SOS (3 interleaved components, Ss=0, Se=63, Ah=0, Al=0)
+    bw.write_sos()
+
+    val mcux = (w + 7) / 8
+    val mcuy = (h + 7) / 8
+    var prev_dc_y: i64 = 0
+    var prev_dc_cb: i64 = 0
+    var prev_dc_cr: i64 = 0
+
+    var y_blk: [f64] = [0.0; 64]
+    var cb_blk: [f64] = [0.0; 64]
+    var cr_blk: [f64] = [0.0; 64]
+
+    var my: i64 = 0
+    while my < mcuy:
+        var mx: i64 = 0
+        while mx < mcux:
+            # Extract 8x8 MCU with edge-pixel replication padding
+            var by: i64 = 0
+            while by < 8:
+                val py_raw = my * 8 + by
+                val py = if py_raw < h: py_raw else: h - 1
+                val row_off = py * w
+                var bx: i64 = 0
+                while bx < 8:
+                    val px_raw = mx * 8 + bx
+                    val px = if px_raw < w: px_raw else: w - 1
+                    val argb = (pixels[row_off + px] as i64) & 0xFFFFFFFF
+                    val rf = ((argb >> 16) & 0xFF) as f64
+                    val gf = ((argb >> 8) & 0xFF) as f64
+                    val bf = (argb & 0xFF) as f64
+
+                    # JFIF BT.601 RGB -> level-shifted YCbCr in [-128.0, 127.0]
+                    val yv = 0.299 * rf + 0.587 * gf + 0.114 * bf - 128.0
+                    val cbv = -0.168736 * rf - 0.331264 * gf + 0.5 * bf
+                    val crv = 0.5 * rf - 0.418688 * gf - 0.081312 * bf
+
+                    val idx = by * 8 + bx
+                    y_blk[idx] = _jenc_clamp_f64(yv, -128.0, 127.0)
+                    cb_blk[idx] = _jenc_clamp_f64(cbv, -128.0, 127.0)
+                    cr_blk[idx] = _jenc_clamp_f64(crv, -128.0, 127.0)
+                    bx = bx + 1
+                by = by + 1
+
+            # Encode Y block
+            val y_zz = _jenc_fdct_quantize_zigzag(y_blk, basis, qt_y, zz)
+            prev_dc_y = bw.encode_block(y_zz, prev_dc_y, dc_lum_tbl, ac_lum_tbl)
+
+            # Encode Cb block
+            val cb_zz = _jenc_fdct_quantize_zigzag(cb_blk, basis, qt_c, zz)
+            prev_dc_cb = bw.encode_block(cb_zz, prev_dc_cb, dc_chr_tbl, ac_chr_tbl)
+
+            # Encode Cr block
+            val cr_zz = _jenc_fdct_quantize_zigzag(cr_blk, basis, qt_c, zz)
+            prev_dc_cr = bw.encode_block(cr_zz, prev_dc_cr, dc_chr_tbl, ac_chr_tbl)
+
+            mx = mx + 1
+        my = my + 1
+
+    # Flush final partial byte (1-bit padded) + EOI marker
+    bw.flush_bits()
+    bw.write_marker(0xD9)
+    Ok(bw.out)
+
+# ============================================================================
+# DCT & Quantization
+# ============================================================================
+
+fn _jenc_clamp_f64(v: f64, lo: f64, hi: f64) -> f64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _jenc_round_i64(v: f64) -> i64:
+    if v >= 0.0: (v + 0.5) as i64 else: -((-v + 0.5) as i64)
+
+fn _jenc_clamp_i64(v: i64, lo: i64, hi: i64) -> i64:
+    if v < lo: lo elif v > hi: hi else: v
+
+fn _jenc_dct_basis_matrix() -> [f64]:
+    """8x8 orthonormal 1D DCT-II matrix: T[u*8 + x] = alpha(u) * cos((2x+1)*u*pi/16)."""
+    var t: [f64] = [0.0; 64]
+    val inv_sqrt8 = 1.0 / (2.0 * dsp_sqrt(2.0))
+    var u: i64 = 0
+    while u < 8:
+        val alpha = if u == 0: inv_sqrt8 else: 0.5
+        var x: i64 = 0
+        while x < 8:
+            val ang = ((2 * x + 1) * u) as f64 * DSP_PI / 16.0
+            t[u * 8 + x] = alpha * dsp_cos(ang)
+            x = x + 1
+        u = u + 1
+    t
+
+fn _jenc_fdct_quantize_zigzag(
+    block: [f64],
+    basis: [f64],
+    qt: [i64],
+    zz: [i64]
+) -> [i64]:
+    """Separable 2D forward DCT (T * block * T^T), quantization, and zigzag order."""
+    var tmp: [f64] = [0.0; 64]
+    var q_nat: [i64] = [0; 64]
+    var out_zz: [i64] = [0; 64]
+    # Pass 1: row transform tmp[y][v] = sum_x block[y][x] * basis[v][x]
+    var y: i64 = 0
+    while y < 8:
+        val row_off = y * 8
+        var v: i64 = 0
+        while v < 8:
+            val b_off = v * 8
+            var sum = 0.0
+            var x: i64 = 0
+            while x < 8:
+                sum = sum + block[row_off + x] * basis[b_off + x]
+                x = x + 1
+            tmp[row_off + v] = sum
+            v = v + 1
+        y = y + 1
+
+    # Pass 2: column transform F[u][v] = sum_y basis[u][y] * tmp[y][v] + quantize
+    var u: i64 = 0
+    while u < 8:
+        val u_off = u * 8
+        var v: i64 = 0
+        while v < 8:
+            var sum = 0.0
+            var r: i64 = 0
+            while r < 8:
+                sum = sum + basis[u_off + r] * tmp[r * 8 + v]
+                r = r + 1
+            val idx = u_off + v
+            val qv = _jenc_round_i64(sum / (qt[idx] as f64))
+            q_nat[idx] = _jenc_clamp_i64(qv, -1023, 1023)
+            v = v + 1
+        u = u + 1
+
+    # Zigzag reorder
+    var k: i64 = 0
+    while k < 64:
+        out_zz[k] = q_nat[zz[k]]
+        k = k + 1
+    out_zz
+
+# ============================================================================
+# Huffman Encoding & Bitstream Writer
+# ============================================================================
+
+struct _HuffEncTable:
+    codes: [i64]
+    lens: [i64]
+
+fn _jenc_build_huff_enc(bits: [i64], vals: [i64]) -> _HuffEncTable:
+    """Canonical JPEG Annex C Huffman code generator."""
+    var codes: [i64] = [0; 256]
+    var lens: [i64] = [0; 256]
+    var code: i64 = 0
+    var k: i64 = 0
+    var l: i64 = 1
+    while l <= 16:
+        val count = bits[l - 1]
+        var n: i64 = 0
+        while n < count:
+            val sym = vals[k]
+            codes[sym] = code
+            lens[sym] = l
+            code = code + 1
+            k = k + 1
+            n = n + 1
+        code = code << 1
+        l = l + 1
+    _HuffEncTable(codes: codes, lens: lens)
+
+fn _jenc_bit_category(v: i64) -> i64:
+    val av = if v < 0: -v else: v
+    var cat: i64 = 0
+    var m = av
+    while m > 0:
+        cat = cat + 1
+        m = m >> 1
+    cat
+
+fn _jenc_magnitude_bits(v: i64, cat: i64) -> i64:
+    if v >= 0: v else: v + (1 << cat) - 1
+
+class _JpegBitWriter:
+    out: [u8]
+    bitbuf: i64
+    bitcnt: i64
+
+    me write_byte(b: i64):
+        self.out.push((b & 0xFF) as u8)
+
+    me write_u16_be(v: i64):
+        self.out.push(((v >> 8) & 0xFF) as u8)
+        self.out.push((v & 0xFF) as u8)
+
+    me write_marker(code: i64):
+        self.out.push(0xFFu8)
+        self.out.push((code & 0xFF) as u8)
+
+    me write_bits(bits: i64, n: i64):
+        if n <= 0:
+            return
+        val mask = (1 << n) - 1
+        self.bitbuf = (self.bitbuf << n) | (bits & mask)
+        self.bitcnt = self.bitcnt + n
+        while self.bitcnt >= 8:
+            self.bitcnt = self.bitcnt - 8
+            val b = (self.bitbuf >> self.bitcnt) & 0xFF
+            self.out.push(b as u8)
+            if b == 0xFF:
+                self.out.push(0x00u8)
+
+    me flush_bits():
+        if self.bitcnt > 0:
+            val pad = 8 - self.bitcnt
+            self.write_bits((1 << pad) - 1, pad)
+        self.bitbuf = 0
+        self.bitcnt = 0
+
+    me write_app0_jfif():
+        self.write_marker(0xE0)
+        self.write_u16_be(16)
+        self.write_byte(74)   # 'J'
+        self.write_byte(70)   # 'F'
+        self.write_byte(73)   # 'I'
+        self.write_byte(70)   # 'F'
+        self.write_byte(0)
+        self.write_byte(1)    # major version 1
+        self.write_byte(1)    # minor version 1
+        self.write_byte(0)    # aspect ratio units
+        self.write_u16_be(1)  # Xdensity
+        self.write_u16_be(1)  # Ydensity
+        self.write_byte(0)    # Xthumbnail
+        self.write_byte(0)    # Ythumbnail
+
+    me write_dqt(table_id: i64, qt_nat: [i64], zz: [i64]):
+        self.write_marker(0xDB)
+        self.write_u16_be(67)
+        self.write_byte(table_id & 0x0F)
+        var k: i64 = 0
+        while k < 64:
+            self.write_byte(qt_nat[zz[k]])
+            k = k + 1
+
+    me write_sof0(w: i64, h: i64):
+        self.write_marker(0xC0)
+        self.write_u16_be(17)
+        self.write_byte(8)     # 8-bit sample precision
+        self.write_u16_be(h)
+        self.write_u16_be(w)
+        self.write_byte(3)     # 3 components (Y, Cb, Cr)
+        # Component 1 (Y): 1x1 sampling, QT 0
+        self.write_byte(1)
+        self.write_byte(0x11)
+        self.write_byte(0)
+        # Component 2 (Cb): 1x1 sampling, QT 1
+        self.write_byte(2)
+        self.write_byte(0x11)
+        self.write_byte(1)
+        # Component 3 (Cr): 1x1 sampling, QT 1
+        self.write_byte(3)
+        self.write_byte(0x11)
+        self.write_byte(1)
+
+    me write_dht(tc_th: i64, bits: [i64], vals: [i64]):
+        self.write_marker(0xC4)
+        self.write_u16_be(2 + 1 + 16 + vals.len())
+        self.write_byte(tc_th)
+        var i: i64 = 0
+        while i < 16:
+            self.write_byte(bits[i])
+            i = i + 1
+        i = 0
+        while i < vals.len():
+            self.write_byte(vals[i])
+            i = i + 1
+
+    me write_sos():
+        self.write_marker(0xDA)
+        self.write_u16_be(12)
+        self.write_byte(3)     # Ns = 3
+        self.write_byte(1)     # Y: Td=0, Ta=0
+        self.write_byte(0x00)
+        self.write_byte(2)     # Cb: Td=1, Ta=1
+        self.write_byte(0x11)
+        self.write_byte(3)     # Cr: Td=1, Ta=1
+        self.write_byte(0x11)
+        self.write_byte(0)     # Ss = 0
+        self.write_byte(63)    # Se = 63
+        self.write_byte(0)     # Ah=0, Al=0
+
+    me encode_block(
+        zz_blk: [i64],
+        prev_dc: i64,
+        dc_tbl: _HuffEncTable,
+        ac_tbl: _HuffEncTable
+    ) -> i64:
+        # DC differential coding
+        val dc = zz_blk[0]
+        val diff = dc - prev_dc
+        val dcat = _jenc_bit_category(diff)
+        self.write_bits(dc_tbl.codes[dcat], dc_tbl.lens[dcat])
+        if dcat > 0:
+            self.write_bits(_jenc_magnitude_bits(diff, dcat), dcat)
+
+        # Find last non-zero AC coefficient
+        var last_nz: i64 = 63
+        while last_nz > 0 and zz_blk[last_nz] == 0:
+            last_nz = last_nz - 1
+
+        # AC run-length Huffman coding
+        var run: i64 = 0
+        var k: i64 = 1
+        while k <= last_nz:
+            val ac = zz_blk[k]
+            if ac == 0:
+                run = run + 1
+            else:
+                while run >= 16:
+                    self.write_bits(ac_tbl.codes[0xF0], ac_tbl.lens[0xF0])
+                    run = run - 16
+                val acat = _jenc_bit_category(ac)
+                val sym = (run << 4) | acat
+                self.write_bits(ac_tbl.codes[sym], ac_tbl.lens[sym])
+                self.write_bits(_jenc_magnitude_bits(ac, acat), acat)
+                run = 0
+            k = k + 1
+
+        if last_nz < 63:
+            self.write_bits(ac_tbl.codes[0x00], ac_tbl.lens[0x00])
+
+        dc
+
+# ============================================================================
+# ITU-T T.81 Standard Tables (Annex K + Zigzag)
+# ============================================================================
+
+fn _jpeg_zigzag_table() -> [i64]:
+    [
+        0,  1,  8, 16,  9,  2,  3, 10,
+        17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34,
+        27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36,
+        29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46,
+        53, 60, 61, 54, 47, 55, 62, 63
+    ]
+
+fn _jpeg_base_luma_qt() -> [i64]:
+    """Annex K Table K.1 luminance quantization table (natural order)."""
+    [
+        16, 11, 10, 16,  24,  40,  51,  61,
+        12, 12, 14, 19,  26,  58,  60,  55,
+        14, 13, 16, 24,  40,  57,  69,  56,
+        14, 17, 22, 29,  51,  87,  80,  62,
+        18, 22, 37, 56,  68, 109, 103,  77,
+        24, 35, 55, 64,  81, 104, 113,  92,
+        49, 64, 78, 87, 103, 121, 120, 101,
+        72, 92, 95, 98, 112, 100, 103,  99
+    ]
+
+fn _jpeg_base_chroma_qt() -> [i64]:
+    """Annex K Table K.2 chrominance quantization table (natural order)."""
+    [
+        17, 18, 24, 47, 99, 99, 99, 99,
+        18, 21, 26, 66, 99, 99, 99, 99,
+        24, 26, 56, 99, 99, 99, 99, 99,
+        47, 66, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99,
+        99, 99, 99, 99, 99, 99, 99, 99
+    ]
+
+fn _jpeg_scale_qt(base: [i64], quality: i64) -> [i64]:
+    """Standard IJG quality scaling for 8-bit baseline quantization tables."""
+    val scale = if quality < 50: 5000 / quality else: 200 - quality * 2
+    var qt: [i64] = [1; 64]
+    var i: i64 = 0
+    while i < 64:
+        var v = (base[i] * scale + 50) / 100
+        if v < 1: v = 1
+        if v > 255: v = 255
+        qt[i] = v
+        i = i + 1
+    qt
+
+fn _huff_dc_lum_bits() -> [i64]:
+    [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+
+fn _huff_dc_lum_vals() -> [i64]:
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+fn _huff_dc_chr_bits() -> [i64]:
+    [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+
+fn _huff_dc_chr_vals() -> [i64]:
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+fn _huff_ac_lum_bits() -> [i64]:
+    [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125]
+
+fn _huff_ac_lum_vals() -> [i64]:
+    [
+        0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+        0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+        0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08,
+        0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0,
+        0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16,
+        0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28,
+        0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+        0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+        0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+        0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+        0x7A, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+        0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+        0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+        0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6,
+        0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5,
+        0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4,
+        0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2,
+        0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA,
+        0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0xF9, 0xFA
+    ]
+
+fn _huff_ac_chr_bits() -> [i64]:
+    [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]
+
+fn _huff_ac_chr_vals() -> [i64]:
+    [
+        0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+        0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+        0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+        0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0,
+        0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34,
+        0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26,
+        0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38,
+        0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+        0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+        0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+        0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+        0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96,
+        0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5,
+        0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4,
+        0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3,
+        0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2,
+        0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA,
+        0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9,
+        0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0xF9, 0xFA
+    ]
