@@ -525,12 +525,30 @@ validate_target_path() {
     case "$1" in
         [A-Za-z]:\\*|\\\\*) return 1 ;;
     esac
-    command -v realpath >/dev/null 2>&1 || return 1
-    target_abs=$(realpath -ms -- "$link_dir/$1") || return 1
+    # realpath -ms equivalent: lexical normalisation, no symlink expansion.
+    vtp_in=$link_dir/$1; vtp_stack=(); vtp_old=$IFS; IFS=/; set -f
+    for vtp_part in $vtp_in; do
+        case "$vtp_part" in
+            ''|.) ;;
+            ..) [ "${#vtp_stack[@]}" -gt 0 ] && unset 'vtp_stack[${#vtp_stack[@]}-1]' ;;
+            *) vtp_stack+=("$vtp_part") ;;
+        esac
+    done
+    IFS=/; target_abs="/${vtp_stack[*]}"; IFS=$vtp_old; set +f
     repo_path "$target_abs" >/dev/null || return 1
     [ "$target_abs" != "$abs_link" ] || return 1
     if [ -e "$target_abs" ]; then
-        target_real=$(realpath -- "$target_abs") || return 1
+        if [ -L "$target_abs" ]; then
+            command -v realpath >/dev/null 2>&1 || return 1
+            target_real=$(realpath -- "$target_abs") || return 1
+        else
+            # Physical parent via cd -P (builtin); the leaf itself is not a symlink.
+            vtp_dir=${target_abs%/*}; vtp_leaf=${target_abs##*/}; vtp_prev=$PWD
+            if [ -d "$target_abs" ]; then vtp_dir=$target_abs; vtp_leaf=; fi
+            builtin cd -P -- "$vtp_dir" 2>/dev/null || return 1
+            target_real=$PWD; [ -z "$vtp_leaf" ] || target_real=${target_real%/}/$vtp_leaf
+            builtin cd -- "$vtp_prev" 2>/dev/null || return 1
+        fi
         case "$target_real" in "$repo_root"/*) ;; *) return 1 ;; esac
     fi
     return 0
@@ -538,6 +556,28 @@ validate_target_path() {
 
 byte_length() {
     LC_ALL=C printf '%s' "$1" | wc -c | tr -d ' '
+}
+# Fork-free variants (bash builtins only): MSYS fork costs minutes on a loaded host.
+byte_length_v() {
+    bl_lc=${LC_ALL-}; LC_ALL=C; printf -v "$1" '%s' "${#2}"
+    if [ -n "$bl_lc" ]; then LC_ALL=$bl_lc; else unset LC_ALL; fi
+}
+hex_encode_v() {
+    hx_lc=${LC_ALL-}; LC_ALL=C; hx_out=; hx_i=0; hx_s=$2
+    while [ "$hx_i" -lt "${#hx_s}" ]; do
+        printf -v hx_b '%02x' "'${hx_s:hx_i:1}"; hx_out=$hx_out$hx_b; hx_i=$((hx_i + 1))
+    done
+    if [ -n "$hx_lc" ]; then LC_ALL=$hx_lc; else unset LC_ALL; fi
+    printf -v "$1" '%s' "$hx_out"
+}
+# file_equals_blob FILE: byte-exact compare with the blob already read into
+# $target_rel (no NUL, no control bytes, no trailing newline) without cmp.
+# `read -d ''` succeeds only when a NUL terminated the read; the blob never
+# contains one, so any NUL -- a trailing one included -- is a mismatch.
+file_equals_blob() {
+    feb_a=
+    { IFS= read -r -d '' feb_a && return 1; } 2>/dev/null <"$1"
+    [ "$feb_a" = "$target_rel" ]
 }
 
 record_link() {
@@ -547,14 +587,16 @@ record_link() {
         record_kind=$3
         capture_target_metadata || return 1
     else
-        native_action pending "$(receipt_to_win_path "$abs_link")" "$(receipt_to_win_path "$target_abs")" || return 1
+        receipt_to_win_path "$abs_link" >/dev/null || return 1; rec_a=$receipt_native
+        receipt_to_win_path "$target_abs" >/dev/null || return 1; rec_b=$receipt_native
+        native_action pending "$rec_a" "$rec_b" || return 1
         record_target_resolved_len=0 record_target_resolved_hex=-
         record_target_volume=- record_target_file_id=- record_target_size=- record_target_sha256=-
     fi
-    record_link_hex=$(hex_encode "$1") || return 1
-    record_target_hex=$(hex_encode "$2") || return 1
-    record_link_len=$(byte_length "$1") || return 1
-    record_target_len=$(byte_length "$2") || return 1
+    hex_encode_v record_link_hex "$1"
+    hex_encode_v record_target_hex "$2"
+    byte_length_v record_link_len "$1"
+    byte_length_v record_target_len "$2"
     printf 'path_len=%s|path_hex=%s|target_len=%s|target_hex=%s|target_resolved_len=%s|target_resolved_hex=%s|target_volume=%s|target_file_id=%s|target_size=%s|target_sha256=%s|kind=%s|state=%s\n' \
         "$record_link_len" "$record_link_hex" "$record_target_len" "$record_target_hex" \
         "${record_target_resolved_len:-0}" "${record_target_resolved_hex:--}" \
@@ -565,9 +607,12 @@ record_link() {
 
 capture_target_metadata() {
     # v2 metadata is emitted together by the native held-handle operation.
-    native_action metadata "$(receipt_to_win_path "$abs_link")" "$(receipt_to_win_path "$target_abs")" >"$work_dir/metadata" || return 1
-    native_action parse "$(to_win_path "$work_dir/metadata")" "$record_kind" || return 1
-    record_metadata=$(cat "$work_dir/metadata") || return 1
+    receipt_to_win_path "$abs_link" >/dev/null || return 1; rec_a=$receipt_native
+    receipt_to_win_path "$target_abs" >/dev/null || return 1; rec_b=$receipt_native
+    native_action metadata "$rec_a" "$rec_b" >"$work_dir/metadata" || return 1
+    twp_v twp_a "$work_dir/metadata"
+    native_action parse "$twp_a" "$record_kind" || return 1
+    IFS= read -r record_metadata <"$work_dir/metadata" || [ -n "$record_metadata" ] || return 1
     IFS='|' read -r record_target_resolved_len record_target_resolved_hex record_target_volume record_target_file_id record_target_size record_target_sha256 <<EOF
 $record_metadata
 EOF
@@ -1455,18 +1500,36 @@ native_action() {
     response=${response%$'\r'}
     case "$response" in
         OK) return 0 ;;
-        OK'|'*) printf '%s\n' "${response#OK|}"; return 0 ;;
+        OK'|'*) NA_OUT=${response#OK|}; printf '%s\n' "$NA_OUT"; return 0 ;;
         *) echo "$response" >&2; return 1 ;;
     esac
 }
 
 validate_materialized_file() {
-    native_action file "$(to_win_path "$abs_link")" "$(to_win_path "$target_abs")"
+    twp_v twp_a "$abs_link"; twp_v twp_b "$target_abs"
+    native_action file "$twp_a" "$twp_b"
 }
 validate_materialized_directory() {
-    [ "$(native_action directory-status "$(to_win_path "$abs_link")" "$(to_win_path "$target_abs")")" = junction ]
+    twp_v twp_a "$abs_link"; twp_v twp_b "$target_abs"
+    NA_OUT=
+    native_action directory-status "$twp_a" "$twp_b" >/dev/null && [ "$NA_OUT" = junction ]
 }
 
+# twp_v VAR POSIX_PATH: fork-free conversion for /<drive>/... paths. MSYS fork
+# is the bottleneck on a loaded Windows host (child_copy Win32 error 299 /
+# multi-minute cygpath spawns); falls back to to_win_path for anything else.
+twp_v() {
+    case "$2" in
+        /[A-Za-z]/*)
+            case "$2" in
+                *//*|*/./*|*/../*|*/.|*/..) ;;
+                *)
+                    twp_rest=${2#/?}; twp_drive=${2:1:1}; twp_rest=${twp_rest//\//\\}
+                    printf -v "$1" '%s' "${twp_drive^^}:${twp_rest}"; return 0 ;;
+            esac ;;
+    esac
+    printf -v "$1" '%s' "$(to_win_path "$2")"
+}
 to_win_path() {
     # POSIX path -> native Windows path, for PowerShell
     if command -v host_path_native >/dev/null 2>&1; then
@@ -1540,8 +1603,10 @@ make_hardlink() { native_action hardlink "$1" "$2"; }
 placeholder_looks_like_target() {
     # Only a size guard; cmp below proves exact equality to the HEAD blob.
     [ -f "$1" ] || return 1
-    size=$(wc -c < "$1" 2>/dev/null) || return 1
-    [ "$size" -gt 0 ] && [ "$size" -lt 4096 ]
+    # Fork-free: a placeholder is non-empty and under 4096 bytes.
+    [ -s "$1" ] || return 1
+    plt_buf=; { LC_ALL=C IFS= read -r -d '' -N 4096 plt_buf; } <"$1" 2>/dev/null
+    [ "${#plt_buf}" -lt 4096 ]
 }
 
 target_is_tracked() {
@@ -1559,8 +1624,9 @@ target_is_tracked() {
         "$repo_root"/*) _tit_rel=${1#"$repo_root"/} ;;
         *) return 1 ;;
     esac
-    classification=$(native_action tracked "$_tit_rel" "") || materializer_fail "cannot classify bound HEAD"
-    [ "$classification" = tracked ]
+    NA_OUT=
+    native_action tracked "$_tit_rel" "" >/dev/null || materializer_fail "cannot classify bound HEAD"
+    [ "$NA_OUT" = tracked ]
 }
 pending_policy_allows() {
     grep -Fqx "$1	$2" "$work_dir/policy"
@@ -1597,16 +1663,16 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
     fi
     last_path="$path"
     abs_link="$repo_root/$path"
-    link_dir=$(dirname "$abs_link")
+    link_dir=${abs_link%/*}
     native_action gitblob "$oid" "" || materializer_fail "cannot read tracked target: $path"
-    # Inspect bytes BEFORE shell substitution: NUL and newlines must not be
-    # discarded by the shell. Reject control bytes and Windows-invalid syntax.
-    LC_ALL=C od -An -v -tu1 "$blob_file" | awk '
-        { for (i=1; i<=NF; i++) if ($i < 32 || $i == 127) bad=1 }
-        END { exit bad ? 1 : 0 }' || materializer_fail "blob.control-byte: $path"
-    native_action blob "$(to_win_path "$blob_file")" "" || materializer_fail "blob.invalid-encoding-or-path: $path"
-    target_rel=$(cat "$blob_file" && printf '.') || materializer_fail "blob.read: $path"
-    target_rel=${target_rel%.}
+    # Fork-free byte inspection: `read -d ''` stops at a NUL, so a second read
+    # that still finds bytes proves a NUL; newlines/control bytes fail the case.
+    target_rel=; twp_more=
+    { IFS= read -r -d '' target_rel; IFS= read -r -N 1 twp_more && twp_more=1; } <"$blob_file"
+    [ -z "$twp_more" ] || materializer_fail "blob.control-byte: $path"
+    case "$target_rel" in *[[:cntrl:]]*) materializer_fail "blob.control-byte: $path" ;; esac
+    twp_v twp_a "$blob_file"
+    native_action blob "$twp_a" "" || materializer_fail "blob.invalid-encoding-or-path: $path"
     case "$target_rel" in
         ""|*[\\\":\<\>\|\?\*]*|/*) materializer_fail "blob.invalid-path: $path" ;;
     esac
@@ -1621,7 +1687,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
         fi
         continue
     }
-    native_action target "$(to_win_path "$target_abs")" "" || materializer_fail "target path predicate: $path"
+    twp_v twp_a "$target_abs"
+    native_action target "$twp_a" "" || materializer_fail "target path predicate: $path"
 
     # MSYS reports NTFS junctions as -L too. Accept an already-materialized
     # junction through the existing native receipt validator before treating
@@ -1652,14 +1719,15 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
             materializer_fail "index symlink differs from HEAD: $path"
         git -C "$repo_root" diff --cached --quiet "$head_sha" -- "$path" ||
             materializer_fail "index symlink changed before normalization: $path"
-        native_action normalize-symlink "$(to_win_path "$abs_link")" "" ||
+        twp_v twp_a "$abs_link"
+        native_action normalize-symlink "$twp_a" "" ||
             materializer_fail "cannot restore verified symlink placeholder: $path"
-        [ ! -L "$abs_link" ] && cmp -s -- "$abs_link" "$blob_file" ||
+        [ ! -L "$abs_link" ] && file_equals_blob "$abs_link" ||
             materializer_fail "verified symlink placeholder restore mismatch: $path"
     fi
 
     if [ ! -e "$target_abs" ]; then
-        cmp -s -- "$abs_link" "$blob_file" || materializer_fail "pending placeholder bytes: $path"
+        file_equals_blob "$abs_link" || materializer_fail "pending placeholder bytes: $path"
         if target_is_tracked "$target_abs"; then
             echo "$SELF: DANGLING symlink (tracked target missing): $path -> $target_rel" >&2
             [ -n "$receipt_path" ] && materializer_fail "tracked target missing: $path -> $target_rel"
@@ -1698,8 +1766,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
         # placeholder, which caused a false "still pending" reclassification
         # on re-run (observed 2026-08-08: skipped_pending went 9 -> 33 on an
         # idempotent second pass with zero repo changes in between).
-        nlink=$(stat -c %h "$abs_link" 2>/dev/null) || nlink=1
-        if [ "${nlink:-1}" -gt 1 ] && validate_materialized_file; then
+        # -ef: same device+inode as the target means a hardlink (builtin, no stat fork).
+        if [ "$abs_link" -ef "$target_abs" ] && validate_materialized_file; then
             already_ok=$((already_ok + 1))
             printf 'file\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
             record_link "$path" "$target_rel" file already ||
@@ -1715,12 +1783,12 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
         [ -f "$abs_link" ] && already_ok=$((already_ok + 1))
         continue
     }
-    cmp -s -- "$abs_link" "$blob_file" ||
+    file_equals_blob "$abs_link" ||
         materializer_fail "ordinary or tampered placeholder bytes: $path"
 
     if [ -d "$target_abs" ]; then
-        win_link=$(to_win_path "$abs_link")
-        win_target=$(to_win_path "$target_abs")
+        twp_v win_link "$abs_link"
+        twp_v win_target "$target_abs"
         if make_junction "$win_link" "$win_target"; then
             created=$((created + 1))
             printf 'directory\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
@@ -1729,8 +1797,8 @@ while IFS= read -r -d '' path && IFS= read -r -d '' oid; do
             failed=$((failed + 1))
         fi
     elif [ -f "$target_abs" ]; then
-        win_link=$(to_win_path "$abs_link")
-        win_target=$(to_win_path "$target_abs")
+        twp_v win_link "$abs_link"
+        twp_v win_target "$target_abs"
         if make_hardlink "$win_link" "$win_target"; then
             created=$((created + 1))
             printf 'file\t%s\n' "$path" >>"$manifest_tmp" || materializer_fail "cannot record undo manifest entry: $path"
