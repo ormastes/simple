@@ -16,7 +16,7 @@ unrelated sibling features are out of scope.
 # doc-path: doc/04_architecture/test/test_runner_daemon_resource_governor.md
 # doc-path: doc/05_design/lib/test_runner/fork_mode_is_not_fresh_process_per_unit.md
 use std.spec
-use std.nogc_sync_mut.test_runner.{TestExecutionMode, TestFileResult, execution_mode_from_string, parse_mode_str, file_mode_matches}
+use std.nogc_sync_mut.test_runner.{TestExecutionMode, TestFileResult, TestRunResult, execution_mode_from_string, execution_mode_to_string, execution_mode_is_composite, parse_mode_str, parse_test_args, file_mode_matches, classify_test_run_result, test_run_outcome_name, shutdown_format_summary}
 
 # @parent test/03_system/infrastructure/multi_mode_test_runner_spec.spl
 # @req REQ-multi_mode_test_runner
@@ -54,6 +54,22 @@ fn make_failing_run_result() -> TestRunResult:
     TestRunResult(
         files: [], total_passed: 3, total_failed: 2, total_skipped: 0,
         total_pending: 0, total_timed_out: 0, total_duration_ms: 200, total_setup_ms: 20
+    )
+
+# A run whose totals are backed by real per-file results, so aggregate
+# verdicts can be observed delegating to the inner file results.
+fn make_file_backed_passing_run_result() -> TestRunResult:
+    TestRunResult(
+        files: [make_passing_result("passing_spec.spl")], total_passed: 3,
+        total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0,
+        total_duration_ms: 100, total_setup_ms: 10
+    )
+
+fn make_file_backed_failing_run_result() -> TestRunResult:
+    TestRunResult(
+        files: [make_failing_result("failing_spec.spl")], total_passed: 1,
+        total_failed: 2, total_skipped: 0, total_pending: 0, total_timed_out: 0,
+        total_duration_ms: 200, total_setup_ms: 20
     )
 
 # =========================================================================
@@ -202,32 +218,41 @@ describe "Multi-Mode Test Runner Unit Tests":
             val mode = parse_mode_str("unknown")
             expect(execution_mode_to_string(mode)).to_equal("interpreter")
 
-    describe "TestInitConfig":
-        it "default has nil init_fn":
+    describe "TestOptions":
+        it "default has no explicit compiler":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: default has nil init_fn")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val config = test_init_config_default()
-            expect(config.init_fn.?).to_equal(false)
+            step("Verify: default has no explicit compiler")
+            # Replaces the abandoned AllModes-era init-config pin (that API
+            # only ever existed on an unmerged side line): the shipped run
+            # configuration is TestOptions, whose optional selectors default
+            # to unset ("" means no explicit compiler).
+            val opts = parse_test_args(["test/"])
+            expect(opts.compiler).to_equal("")
 
-        it "default has nil init_module":
-            val config = test_init_config_default()
-            expect(config.init_module.?).to_equal(false)
-
-        it "default timeout is 30000":
+        it "default has no explicit native backend":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: default timeout is 30000")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val config = test_init_config_default()
-            expect(config.timeout_ms).to_equal(30000)  # oracle: pinned constant asserted by this scenario
+            step("Verify: default has no explicit native backend")
+            # Same default-unset sentinel as above: "" preserves the legacy
+            # SMF execution contract.
+            val opts = parse_test_args(["test/"])
+            expect(opts.native_backend).to_equal("")
 
-        it "with_module sets module path":
+        it "default timeout is 900 seconds":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: with_module sets module path")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val config = test_init_config_with_module("test/init.spl")
-            expect(config.init_module.?).to_equal(true)
-            expect(config.init_module.unwrap()).to_equal("test/init.spl")
+            step("Verify: default timeout is 900 seconds")
+            # Current-API analog of the old default-timeout pin: the shipped
+            # per-file default is 900s (raised from 120s on 2026-11-05; see
+            # parse_test_args).
+            val opts = parse_test_args(["test/"])
+            expect(opts.timeout).to_equal(900)  # oracle: pinned constant asserted by this scenario
+
+        it "--compiler records the explicit selector":
+            # @req: REQ-multi_mode_test_runner
+            step("Verify: --compiler records the explicit selector")
+            # Current-API analog of the old init-config with-module builder:
+            # an explicit CLI selector is recorded verbatim on the options.
+            val opts = parse_test_args(["--compiler=seed", "test/"])
+            expect(opts.compiler).to_equal("seed")
 
     describe "TestFileResult":
         it "is_ok when no failures":
@@ -259,56 +284,44 @@ describe "Multi-Mode Test Runner Unit Tests":
             val r = make_failing_run_result()
             expect(r.is_ok()).to_equal(false)
 
-    describe "TestModeResult":
-        it "is_ok delegates to inner result":
+    describe "classify_test_run_result":
+        it "run verdict delegates to inner file results":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: is_ok delegates to inner result")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val mr = TestModeResult(
-                mode: TestExecutionMode.Interpreter,
-                result: make_passing_run_result(),
-                duration_ms: 100
-            )
-            expect(mr.is_ok()).to_equal(true)
+            step("Verify: run verdict delegates to inner file results")
+            # The per-mode result wrapper only ever existed on the unmerged
+            # AllModes line; the shipped per-run verdict is
+            # classify_test_run_result over the run's file results.
+            val r = make_file_backed_passing_run_result()
+            expect(r.is_ok()).to_equal(true)
+            expect(test_run_outcome_name(classify_test_run_result(r, false))).to_equal("pass")
 
-        it "is not ok when inner result has failures":
+        it "run verdict is failure when an inner file fails":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: is not ok when inner result has failures")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val mr = TestModeResult(
-                mode: TestExecutionMode.Native,
-                result: make_failing_run_result(),
-                duration_ms: 200
-            )
-            expect(mr.is_ok()).to_equal(false)
+            step("Verify: run verdict is failure when an inner file fails")
+            # Delegation pin: one failing file result flips the aggregate
+            # verdict even though the run-level counters alone would already
+            # show it; an unrecognised error class is a real failure.
+            val r = make_file_backed_failing_run_result()
+            expect(r.is_ok()).to_equal(false)
+            expect(test_run_outcome_name(classify_test_run_result(r, false))).to_equal("assertion_or_child_failure")
 
-    describe "TestAllModesResult":
-        it "summary contains mode names":
+    describe "shutdown_format_summary":
+        it "summary names the run context":
             # @req: REQ-multi_mode_test_runner
-            step("Verify: summary contains mode names")
-            # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val mr1 = TestModeResult(
-                mode: TestExecutionMode.Interpreter,
-                result: make_passing_run_result(),
-                duration_ms: 100
-            )
-            val all = TestAllModesResult(mode_results: [mr1], all_passed: true)
-            val s = all.summary()
-            expect(s).to_contain("interpreter")
+            step("Verify: summary names the run context")
+            # The per-mode aggregate summary went away with the AllModes
+            # lane; the shipped text summary builder embeds the run's
+            # context string the way the old summary embedded mode names.
+            val s = shutdown_format_summary("resource limit", ["test/a_spec.spl"], 5, 0, 0)
+            expect(s).to_contain("resource limit")
 
         it "summary contains pass/fail counts":
             # @req: REQ-multi_mode_test_runner
             step("Verify: summary contains pass/fail counts")
             # evidence(expect(...) oracle verified): pinned constants below are authoritative values asserted by this scenario
-            val mr1 = TestModeResult(
-                mode: TestExecutionMode.Interpreter,
-                result: make_passing_run_result(),
-                duration_ms: 100
-            )
-            val all = TestAllModesResult(mode_results: [mr1], all_passed: true)
-            val s = all.summary()
-            expect(s).to_contain("5 passed")
-            expect(s).to_contain("0 failed")
+            val s = shutdown_format_summary("resource limit", ["test/a_spec.spl"], 5, 0, 0)
+            expect(s).to_contain("Passed:  5")
+            expect(s).to_contain("Failed:  0")
 
     describe "parse_test_args":
         it "parses --mode=native":
