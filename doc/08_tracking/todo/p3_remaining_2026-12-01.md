@@ -258,4 +258,11 @@ Open pure-Simple work carried forward:
    exclusions, so THE 93-TAIL IS COMPLETE. Next: batch 13 (dual-decl: 45
    one-untagged via the batch-4 tag+wrap pattern, 21 tagged needing notes
    on both decls), then the out-of-scope classes and fresh scoped
-   inventories for the wider backlog.
+   inventories for the wider backlog. Batch 13a (2026-12-07, #15000)
+   cleared the tagged dual-decl class: 21 symbols, BOTH declaration sites
+   annotated (42 sites, 14 files; core array/value helpers, cuda status,
+   rocm family with device_count's honest 0-when-none, dl family, raw/
+   trampoline siblings); `migration` 3820 -> 3799 expected; 22 stale rows
+   pruned (11291 -> 11269). Batch 13b remains: the 45 one-untagged dual
+   symbols (batch-4 tag + unsafe-wrap + notes on both) — the last
+   scoped-set class with a proven recipe.
