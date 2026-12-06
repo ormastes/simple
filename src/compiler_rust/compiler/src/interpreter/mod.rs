@@ -115,7 +115,7 @@ pub(crate) mod place;
 mod node_exec;
 pub(crate) use node_exec::{
     coerce_to_declared_field_of, coerce_to_declared_type, coerce_let_value, coerce_to_declared_unsigned, exec_assignment, lazy_assign_target,
-    bind_block_enum_statics, block_enum_frame, block_enum_visible, is_enum_static, BLOCK_ENUMS, block_enum_static, block_enum_static_named, exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
+    bind_block_enum_statics, block_enum_frame, block_enum_visible, is_enum_static, BLOCK_ENUMS, block_enum_static, block_enum_static_named, block_enum_masked_named, exec_augmented_assignment, exec_node, fixed_array_zero_element, record_let_declared_width,
     noinit_named_type_default_decl as node_exec_noinit_named_type_default_decl,
 };
 
