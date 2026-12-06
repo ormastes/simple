@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 TASKS = set("""
@@ -187,7 +188,7 @@ def retain_runtime(capsule, fields, candidate_sha, source_sha, seed_sha, run, at
         raise
 
 
-def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
+def validate_candidate(matrix, candidate_path, sha):
     bootstrap = matrix.parents[1]
     provenance = bootstrap / "stage3" / matrix.name
     candidate = provenance / "stage2-admitted/simple"
@@ -244,6 +245,12 @@ def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
     capsule_sha = capsule_fields["capsule_identity_sha256"]
     if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in (source_sha, capsule_sha)):
         raise ValueError("invalid lineage")
+    return candidate, capsule, capsule_fields, source_sha, seed_sha, temp
+
+
+def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
+    candidate, capsule, capsule_fields, source_sha, seed_sha, temp = validate_candidate(matrix, candidate_path, sha)
+    capsule_sha = capsule_fields["capsule_identity_sha256"]
     receipt = ('schema: "linux-smoke-stage2-diagnostic-v1"\nstatus: "REJECTED"\ndiagnostic_only: true\n'
                'task: "compiler_cli_build"\ntask_status: 124\n'
                f'run: "{run}"\nattempt: "{attempt}"\nsource_commit: "{commit}"\n'
@@ -273,7 +280,128 @@ def retain_candidate(matrix, candidate_path, sha, run, attempt, commit):
             print("stage2-runtime retention=unavailable")
 
 
-def report(matrix):
+def retained_cli_cache(matrix, sha, tool_identity):
+    # Only this exact compiler snapshot and original tool-input identity,
+    # in the original matrix.
+    # The canonical verifier will recompute tool/runtime identity and validate
+    # payloads; this is solely a fail-closed prerequisite that real prior
+    # work exists, not a cache-hit or admission assertion.
+    if file_digest(matrix / "verification/compiler.snapshot") != sha:
+        raise ValueError("compiler snapshot changed")
+    if not re.fullmatch(r"[0-9a-f]{64}", tool_identity):
+        raise ValueError("invalid original tool identity")
+    cli = matrix / "cache/compiler-tools/stage2" / sha / tool_identity / "full-cli"
+    if cli.resolve(strict=True) != cli or not cli.is_dir():
+        raise ValueError("indirect CLI cache")
+    pending = [cli]
+    examined = 0
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                examined += 1
+                if examined > 100_000 or entry.is_symlink():
+                    raise ValueError("unbounded or indirect cache")
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                elif (entry.is_file(follow_symlinks=False) and Path(entry.name).suffix in {".hir", ".spab", ".o", ".seal"}
+                      and entry.stat(follow_symlinks=False).st_size > 0):
+                    return
+    raise ValueError("no retained CLI cache payload")
+
+
+def prepare_stage2_continuation(matrix, candidate_path, sha):
+    if matrix.resolve(strict=True) != matrix or matrix != Path.cwd() / ".simple/storage/build/bootstrap/stage2-compiler-tests/x86_64-unknown-linux-gnu":
+        raise ValueError("unexpected continuation root")
+    candidate, _, _, source_sha, _, _ = validate_candidate(matrix, candidate_path, sha)
+    receipt = matrix / "stage2-compiler-tests.env"
+    if os.path.lexists(receipt):
+        raise ValueError("already published gate receipt")
+    summary = matrix / "verification/summary.env"
+    initial = matrix / "continuation-initial-summary.env"
+    # Exclusive creation also prevents a repeated continuation. The original
+    # verifier archives rejection/log; preserve its initial summary locally
+    # before the canonical gate overwrites it. No raw evidence is uploaded.
+    with open_regular(summary) as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if not data or len(data) > 1024 * 1024:
+        raise ValueError("invalid initial summary")
+    identity = selected(data.decode("utf-8", errors="replace").split("\n"),
+                        {"target_source_snapshot_sha256", "tool_input_identity_sha256"})
+    if identity["target_source_snapshot_sha256"] != source_sha:
+        raise ValueError("original matrix source differs")
+    retained_cli_cache(matrix, sha, identity["tool_input_identity_sha256"])
+    with initial.open("xb") as output:
+        output.write(data)
+    initial.chmod(0o400)
+    return True
+
+
+def continue_stage2(matrix, candidate_path, sha):
+    start = time.monotonic()
+    print("stage2-continuation starting extra_budget_seconds=5400", flush=True)
+    # The preflight has no compiler work. Bound it as part of the same wall
+    # budget; its subprocesses (git, resolver) share the timeout process group.
+    rc = subprocess.run(["timeout", "--signal=TERM", "--kill-after=10s", "590s", sys.executable,
+                         str(Path(__file__).resolve()), str(matrix), "--prepare-continuation"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if rc != 0:
+        raise ValueError("continuation preflight refused")
+    candidate = Path(candidate_path)
+    summary = matrix / "verification/summary.env"
+    receipt = matrix / "stage2-compiler-tests.env"
+    initial = matrix / "continuation-initial-summary.env"
+    with open_regular(initial) as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if not data or len(data) > 1024 * 1024:
+        raise ValueError("invalid initial summary snapshot")
+    source_sha = selected(data.decode("utf-8", errors="replace").split("\n"),
+                          {"target_source_snapshot_sha256"})["target_source_snapshot_sha256"]
+    # Reserve 60s before the canonical watchdog's soft timeout and another
+    # 60s for TERM/KILL reaping, all within the original 5400s wall deadline.
+    remaining = int(5400 - (time.monotonic() - start))
+    if remaining <= 120:
+        raise ValueError("continuation budget exhausted in preflight")
+    budget = str(min(5280, remaining - 120))
+    soft = str(remaining - 60) + "s"
+    env = dict(os.environ, BOOTSTRAP_VERIFY_BUILD_THREADS="2", BOOTSTRAP_VERIFY_TEST_WORKERS="1",
+               BOOTSTRAP_VERIFY_TOOL_BUILD_CONCURRENCY="1", BOOTSTRAP_STAGE2_TEST_DELEGATE="0",
+               BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=budget, BOOTSTRAP_VERIFY_CAMPAIGN_TIMEOUT_SECONDS=budget,
+               SIMPLE_NO_STUB_FALLBACK="1", SIMPLE_BOOTSTRAP_SCHEDULER_CPU_SLOTS="2")
+    # The canonical script owns memory admission, cache identity, subprocess
+    # reaping, and publication. TERM is delivered before the hard bound so its
+    # own signal trap can reap the verifier's separate process group.
+    rc = subprocess.run(["timeout", "--signal=TERM", "--kill-after=60s", soft, "sh",
+                         "scripts/bootstrap/admit-built-stage2-compiler-tests.shs",
+                         f"--source-root={Path.cwd()}", f"--output={matrix.parents[1]}",
+                         f"--platform={matrix.name}", "--backend=llvm", "--strategy=normal",
+                         f"--timeout-seconds={budget}"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if rc == 0:
+        values = {"schema": "bootstrap-phase-verification-v1", "phase": "stage2", "hash_policy": "canonical",
+                  "expected_compiler_sha256": sha, "actual_compiler_sha256": sha,
+                  "overall": "PASS", "terminal_failures": "0"}
+        if selected(read_records(summary, 1024 * 1024), values) != values:
+            raise ValueError("continuation summary not PASS")
+        fields = selected(read_records(receipt, 32768), {"schema", "status", "candidate", "candidate_sha256",
+                                                          "source_snapshot_sha256", "verification_summary_sha256"})
+        if fields != {"schema": "simple-bootstrap-stage2-compiler-tests-v1", "status": "pass",
+                      "candidate": str(candidate), "candidate_sha256": sha, "source_snapshot_sha256": source_sha,
+                      "verification_summary_sha256": file_digest(summary, limit=1024 * 1024)}:
+            raise ValueError("continuation receipt not bound")
+        print("stage2-continuation result=PASS status=0 stage2_gate_only=true")
+        return True
+    print(f"stage2-continuation result=FAIL status={rc if 0 < rc <= 255 else 'unknown'}")
+    # Report genuinely new matrix evidence without recursively continuing or
+    # retaining twice. The initial exact rejected candidate remains diagnostic.
+    if os.path.lexists(matrix / "rejection.env"):
+        try:
+            if file_digest(summary, limit=1024 * 1024) != hashlib.sha256(data).hexdigest():
+                report(matrix, allow_continue=False, allow_retain=False)
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            print("stage2-continuation matrix=unavailable")
+    return False
+
+
+def report(matrix, allow_continue=True, allow_retain=True, prepare_only=False):
     summary = matrix / "verification/summary.env"
     rejection = selected(read_records(matrix / "rejection.env", 8192), {
         "schema", "status", "reason", "strategy", "verification_summary",
@@ -333,21 +461,39 @@ def report(matrix):
         rows.append((result == "PASS", row))
     # Failure rows take precedence over successful module-inventory rows.
     rows.sort(key=lambda entry: entry[0])
-    print(f"{header} omitted_rows={omitted + max(0, len(rows) - 20)}")
-    for _, row in rows[:20]:
-        print(row)
+    if not prepare_only:
+        print(f"{header} omitted_rows={omitted + max(0, len(rows) - 20)}")
+        for _, row in rows[:20]:
+            print(row)
     log = summary.parent / "logs/compiler_cli_build.log"
     if cli_rows != [("TIMEOUT", "124", str(log))]:
         return
     entry = selected(records, {"compiler_cli_entry"}).get("compiler_cli_entry")
     kind = {"src/app/cli/_CliMain/main_and_help.spl": "full",
             "src/app/cli/bootstrap_verify_main.spl": "bootstrap-verify"}.get(entry, "unknown")
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    eligible = (manual and os.environ.get("CONTINUE_REJECTED_STAGE2_TESTS") == "1"
+                and kind == "full" and overall == "FAIL" and status == "1")
+    if prepare_only:
+        if eligible:
+            return prepare_stage2_continuation(matrix, rejection.get("candidate"), sha)
+        return False
     try:
         progress = last_cli_progress(log)
     except (OSError, ValueError, RuntimeError):
         progress = "phase=unobserved"
     print(f"stage2-cli-progress entry={kind} {progress}")
-    if os.environ.get("RETAIN_REJECTED_STAGE2") == "1" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if allow_continue and eligible:
+        try:
+            if continue_stage2(matrix, rejection.get("candidate"), sha):
+                return
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            print("stage2-continuation result=unavailable")
+        if os.path.lexists(matrix / "stage2-compiler-tests.env"):
+            # Never publish a rejected artifact when a contradictory gate
+            # receipt is present, even if its reported status was unavailable.
+            return
+    if allow_retain and manual and os.environ.get("RETAIN_REJECTED_STAGE2") == "1":
         try:
             retain_candidate(matrix, rejection.get("candidate"), sha, run, attempt, commit)
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
@@ -356,6 +502,11 @@ def report(matrix):
 
 if __name__ == "__main__":
     evidence = Path(sys.argv[1])
+    if sys.argv[2:] == ["--prepare-continuation"]:
+        try:
+            sys.exit(0 if report(evidence, prepare_only=True) else 1)
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+            sys.exit(1)
     if os.path.lexists(evidence / "rejection.env"):
         try:
             report(evidence)
