@@ -1,7 +1,7 @@
 # Unit, primitive-API and scheduled-diagnostics requirements
 
 Status: **OPEN.** Baseline: `origin/release/1.0.0` on 2026-11-12.
-Authority: [input plan](../../03_plan/release/1.0.0/inputs_2026-11-12/unified_unit_primitive_api_scheduled_diagnostics_plan_2026-11-12.md); lanes: [lane plan](../../03_plan/release/1.0.0/unit_primitive_api_lane_plan_2026-11-12.md).
+Authority: [input plan](../../03_plan/release/1.0.0/inputs_2026-11-12/unified_unit_primitive_api_scheduled_diagnostics_plan_2026-11-12.md); superseded lane plan replaced by [revised unified plan](../../03_plan/release/1.0.0/unit_semantic_text_bool_public_api_plan_2026-11-16.md).
 This register adds stable ids for tracing; it does not narrow the plan. Every row starts OPEN and moves only with current code plus route-specific spec evidence.
 
 ## Diagnostic policy (REQ-DPOL)

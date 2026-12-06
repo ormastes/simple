@@ -186,8 +186,7 @@ aspect claims and basic lineage validation. Unsupported observation yields no
 snapshot and full traversal. The builtin plugin code key uses the executing-image
 digest plus its stable entry/schema; configured producer roles are not assumed
 equal to the running worker. Missing executing-image transport is rejected.
-These are process-local inputs, not serialized admission tokens. The owner has a separate admitted-P2-built Linux/AArch64 native probe recorded in
-`doc/01_research/local/kernel_image_digest_v1_native_probe_2026-11-14.md`. The new
+These are process-local inputs, not serialized admission tokens. The owner's Nov 2026 Linux/AArch64 native probe log is archived (`src/lib/nogc_sync_mut/io/kernel_image_digest_v1.spl` and `test/01_unit/compiler/driver/kernel_image_digest_v1_spec.spl` hold the integrated implementation and unit spec). The new
 capture fallback spec and whole directory route remain unrun.
 
 

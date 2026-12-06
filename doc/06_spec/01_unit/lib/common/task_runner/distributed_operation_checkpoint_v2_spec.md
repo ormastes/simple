@@ -21,5 +21,5 @@ The codec fixture is plain data, never a fabricated journal or native owner.
 Expected golden bytes use explicit spelling and the existing envelope format,
 not the checkpoint encoder as their oracle. The unit cases do not qualify
 publication, concurrent writers, power-loss durability, Windows native exports,
-large-page performance or physical reclamation. The full owner feature has an
-[owner-health implementation awaiting independent review and execution](../../../../../03_plan/agent_tasks/daemon_operation_retention_owner_health_v2.md).
+large-page performance or physical reclamation. The full owner feature's
+owner-health design is in [daemon_operation_retention_v2.md](../../../../../05_design/daemon_operation_retention_v2.md) (the Nov 2026 R4 source handoff is archived after landing).

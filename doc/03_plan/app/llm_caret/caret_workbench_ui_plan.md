@@ -8,7 +8,6 @@ Related docs:
 - Research: [caret_workbench_ui_research_2026-11-14.md](../../../01_research/app/llm_caret/caret_workbench_ui_research_2026-11-14.md)
 - Design: [caret_workbench_ui.md](../../../05_design/app/llm_caret/caret_workbench_ui.md)
 - Requirements: [caret_workbench_ui.md](../../../02_requirements/app/llm_caret/caret_workbench_ui.md)
-- TLDR: [caret_workbench_ui_plan_tldr.md](caret_workbench_ui_plan_tldr.md)
 
 ## Lane status 2026-11-14
 

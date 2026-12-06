@@ -46,7 +46,7 @@ The previous source lacked shared quarantine. The current source uses one
 process-lifetime mutex, bounded native-generation registrations and operation
 tickets. The sticky regression exercises the actual journal and production
 health helpers; none of these assertions has been executed or marked passing.
-See the [source handoff and ownership contract](../../../../03_plan/agent_tasks/daemon_operation_retention_owner_health_v2.md).
+See the [retention design](../../../../05_design/daemon_operation_retention_v2.md) (the Nov 2026 R4 source handoff is archived after landing).
 
 Publication prefixes model reachable store states, not actual process-kill,
 disk-full, crash-recovery, multi-process locking or power-loss tests. Fixture
