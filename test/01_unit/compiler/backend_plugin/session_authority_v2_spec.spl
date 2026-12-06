@@ -12,7 +12,7 @@ use compiler.backend.backend_plugin.registry.{
 }
 use compiler.backend.backend_plugin.session_authority_v2.{
     BackendSessionAuthorityV2, BackendSessionAuthorityErrorV2,
-    BackendSessionAuthorityStateV2, BackendSessionOwnedLeaseV2,
+    BackendSessionAuthorityStateV2, BackendSessionOwnedLeaseV2, BackendSessionAuthorityTokenV2,
     backend_session_authority_open_v2,
     backend_session_authority_open_with_descriptor_v2,
     backend_session_authority_project_v2,
@@ -107,6 +107,42 @@ fn authority_probe_module() -> MirModule:
         functions: functions, statics: {}, constants: {}, types: {})
 
 describe "backend session generation and compile-use authority V2":
+    it "authorizes only a live canonical built-in LLVM cache receipt":
+        expect(install_authority_k1_table()).to_equal(true)
+        val request = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "llvm", "x86_64", "generic", [],
+            "o2", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit], "", false)
+
+        step("The real canonical loader opens the admitted built-in provider")
+        var lease = BackendSessionOwnedLeaseV2.open(request).ok().unwrap()
+        expect(lease.builtin_llvm_cache_receipt_v2("x86_64").ok().unwrap()).to_equal(lease.receipt_hash)
+        expect(lease.builtin_llvm_cache_receipt_v2("aarch64").is_err()).to_equal(true)
+
+        step("Injected descriptors cannot impersonate canonical loader authority")
+        var injected = BackendSessionOwnedLeaseV2.open_with_descriptor(request, llvm_builtin_descriptor()).ok().unwrap()
+        expect(injected.builtin_llvm_cache_receipt_v2("x86_64").is_err()).to_equal(true)
+        expect(injected.close()).to_equal(true)
+
+        step("An explicit dynamic request cannot substitute the canonical loader")
+        val dynamic_request = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "llvm", "x86_64", "generic", [],
+            "o2", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.ObjectEmit], "", true)
+        expect(BackendSessionOwnedLeaseV2.open(dynamic_request).is_err()).to_equal(true)
+
+        step("A substituted generation is refused without retiring the original")
+        val original = lease.token
+        lease.token = BackendSessionAuthorityTokenV2(
+            original.owner_identity, original.generation + 1u64, original.receipt_hash)
+        expect(lease.builtin_llvm_cache_receipt_v2("x86_64").is_err()).to_equal(true)
+        lease.token = original
+        expect(lease.builtin_llvm_cache_receipt_v2("x86_64").ok().unwrap()).to_equal(lease.receipt_hash)
+
+        step("A different provider and a closed lease cannot supply cache authority")
+        var other = BackendSessionOwnedLeaseV2.open(authority_request("cranelift")).ok().unwrap()
+        expect(other.builtin_llvm_cache_receipt_v2("x86_64").is_err()).to_equal(true)
+        expect(other.close()).to_equal(true)
+        expect(lease.close()).to_equal(true)
+        expect(lease.builtin_llvm_cache_receipt_v2("x86_64").is_err()).to_equal(true)
     it "retains exact object bytes with explicit unknown feature acceptance":
         # @req REQ-010
         expect(install_authority_k1_table()).to_equal(true)
