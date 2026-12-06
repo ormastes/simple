@@ -749,14 +749,15 @@ pub class HostedBrowserRendererProcess:
     me authorize_renderer_navigation(
         request: BrowserRendererNetworkDecodeResult
     ) -> bool:
+        val csp_policy = self._active_document_csp_policy()
+        val csp_ready = self._active_document_csp_ready()
         if (self.navigation_permit.active or request.kind != "document" or
             request.credentials != "include" or
             self._requester_origin() == "" or
-            not self._active_document_csp_valid()):
+            (csp_ready and not browser_csp_policy_valid(csp_policy)) or
+            (not csp_ready and csp_policy != "")):
             return false
-        val sandbox = browser_csp_header_sandbox(
-            self._active_document_csp_policy()
-        )
+        val sandbox = browser_csp_header_sandbox(csp_policy)
         if (sandbox.active and
             (not sandbox.allow_forms or
                 not sandbox.allow_top_navigation)):
@@ -786,7 +787,7 @@ pub class HostedBrowserRendererProcess:
                 value
         if actual_headers != expected_headers:
             return false
-        val form_action_policy = self._active_document_csp_policy()
+        val form_action_policy = csp_policy
         val form_action_document_url = self._active_renderer_document_url()
         if not browser_csp_form_action_allows(
             form_action_policy, form_action_document_url, request.url
@@ -1411,14 +1412,27 @@ pub class HostedBrowserRendererProcess:
         val capability = match browser_renderer_command_capability_new():
             Err(reason): return Err(reason)
             Ok(value): value
-        val history_snapshot = match self._history_snapshot_for_command(
-            capability
-        ):
-            Err(reason):
-                return Err(reason)
-            Ok(value):
-                value
-        val command = browser_renderer_navigation_encode_with_history(
+        val command = if (self.history_urls.len() == 0 and
+            self.history_index == -1):
+            browser_renderer_navigation_encode(
+                self.generation,
+                self.next_request_id,
+                "open",
+                self.navigation_permit.url,
+                self.navigation_permit.method,
+                self.navigation_permit.headers,
+                self.navigation_permit.body,
+                self.navigation_permit.content_type
+            )
+        else:
+            val history_snapshot = match self._history_snapshot_for_command(
+                capability
+            ):
+                Err(reason):
+                    return Err(reason)
+                Ok(value):
+                    value
+            browser_renderer_navigation_encode_with_history(
                 self.generation,
                 self.next_request_id,
                 "open",
@@ -2573,6 +2587,23 @@ pub class HostedBrowserRendererProcess:
         self.state = "await-init"
         _renderer_result(true, "theme-ready", _empty_composition())
 
+    fn _initial_bootstrap_frame_history_valid(
+        frame: BrowserRendererFrameDecodeResult
+    ) -> bool:
+        val initial_empty_document = (
+            self.document_url == "" and
+            self.history_urls.len() == 0 and
+            self.history_index == -1
+        )
+        val site_swap_bootstrap_init = (
+            self.site_swap_pending and
+            self.pending_operation == "init"
+        )
+        ((initial_empty_document or site_swap_bootstrap_init) and
+            frame.history_current_url == "simple-renderer://document" and
+            frame.history_back_url == "" and
+            frame.history_forward_url == "")
+
     me _accept_decoded_frame(
         frame: BrowserRendererFrameDecodeResult,
         producer_generation: i64
@@ -2605,7 +2636,8 @@ pub class HostedBrowserRendererProcess:
                 return self.fail("invalid-frame-history")
             self._commit_history_candidate(candidate)
         elif (frame.history_state_present and
-            frame.history_current_url != self.document_url):
+            frame.history_current_url != self.document_url and
+            not self._initial_bootstrap_frame_history_valid(frame)):
             return self.fail("invalid-frame-history")
         val committed_title_url = self.document_url
         self._clear_document_title()
