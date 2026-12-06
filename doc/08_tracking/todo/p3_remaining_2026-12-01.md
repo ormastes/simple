@@ -232,4 +232,13 @@ Open pure-Simple work carried forward:
    = Rust lane); 45 dual-decl with one untagged (batch-4 tag+wrap+notes
    pattern); 21 dual-decl tagged (notes on both); ~40 in smaller multi-decl
    classes. Batch 12 = the 93-symbol tail; batch 13 = the 45+21 dual-decl
-   classes.
+   classes. Batch 12a (2026-12-07, #14979) cleared the GPU cluster of the
+   tail (27 symbols: the 10 vulkan leftovers batch 11's target derivation
+   dropped via a `grep -v -f` substring collision — no wrong edits — plus
+   gpu_solver 6, backend_dispatch 6, metal_sffi 5); `migration` 3882 ->
+   3855 expected; 8 stale rows pruned. Batch 12b = the core/runtime cluster
+   (~24: `core_array_ops`/`core_array`/`core_string`/`core_thread` —
+   in-file owner verification — `time_utils`, `thread_local`); batch 12c =
+   the misc cluster (~11: `file_bytes`, `asm_constraints`, spec/fixture/
+   compiler singles); batch 13 = the dual-decl classes (45 one-untagged +
+   21 tagged).
