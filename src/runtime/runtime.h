@@ -749,6 +749,15 @@ int64_t  rt_sha384_digest(int64_t data);
 int64_t  rt_array_len(SplArray* array);
 int64_t  rt_array_len_safe(int64_t value);
 int64_t  rt_array_get(SplArray* array, int64_t idx);
+/* Native-owner synchronous checked i64 array borrow. The context/read pair
+ * belongs to the owner; callers must keep the array live and unmodified for
+ * the entire call, never retain the context, and honor read failure. */
+typedef struct SplI64ArrayView {
+    const void* context;
+    int64_t count;
+    bool (*read)(const void* context, int64_t index, int64_t* out);
+} SplI64ArrayView;
+bool spl_array_i64_view_checked(int64_t value, SplI64ArrayView* out);
 /* Hosted twins of the arm64 freestanding byte helpers (byte_utils.spl):
  * unsigned index, out-of-bounds answers 0. Both return i64 per codegen's
  * RuntimeFuncSpec, never a bare u32 (upper x0 bits would be unspecified). */

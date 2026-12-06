@@ -581,3 +581,61 @@ Retained source/control/build/receipt/artifact:
 Modern SSpec covers the corresponding component scenario but awaits execution on
 the integrated admitted runner. U03 real input, automatic widget drawing,
 presentation, lifecycle startup, deployment and memory measurements remain open.
+
+### Hosted SDL array owner blocker and correction (2026-12-06)
+
+The U03 selected Tiny memory-present component passes, but the canonical hosted
+`window_sffi.window_present_rgba` bridge prerequisite had a real descriptor
+mismatch. Historical P1 source component `a7ab41bb6d9fd09070e73d2df49e46c55b682d05`
+built three source-closure files; SDL dummy init/create/destroy/quit succeeded
+while a valid 2 x 2 Simple integer-array submission returned false (exit 3).
+Actual disassembly shows `rt_array_new` allocating a native core array and
+passing that same value through the window wrapper to a legacy `SplArray`
+reader. The independent C raw view on the same original runtime_sdl2 object
+succeeded. Retained historical evidence:
+`C:/dev/wt-perf/tiny-gui-hosted-seam-20261206/` (receipt, build, control, ELFs,
+raw-control.c, raw-result.txt). This isolates descriptor ownership, not an SDL
+driver shortage.
+
+Exact-source C red/green against base `503015bb15ae9e7c1c47b6f151bd8499b003a3a0`:
+the existing native producer array layout is registered/tagged, even though the
+legacy SDL C view expects items/len/cap. The corrected provider uses an owner-
+validated, synchronous i64 read view, selected explicitly for the SDL object
+when its runtime composition contains runtime_native (GNU and MSVC). Its
+registered array owner handles tagged generic and packed integer slots, refuses
+invalid types/descriptors, bounds checks reads, and never treats the array as a
+legacy C struct. The existing legacy C and Rust raw view paths stay separate.
+A read failure aborts before the window surface update. No new renderer,
+global registry or public Simple primitive is introduced.
+
+Actual C red exit 1 (positive tagged-array submission); final green exit 0
+with exact pixel parity for generic/packed, rejected malformed shape,
+null/noninteger/nonarray, overflow, unregistered freed array and stale window.
+Existing legacy/raw C check also passed. New canonical fixture runner
+`--sdl-core` executes both live checks and returned exit 0. Exact artifact
+SHA-256 red `9d17d9805734eaec5dca55e1331d9ac327586dcbafcb3eb70ba722cb862592c3`,
+final green `5dd336b56bad9994a2a020200b94e476810149b2ab20beb49e89d629408d1879`.
+
+A separate retained Linux P1 diagnostic applies the same anchored source
+changes to historical runtime 0420ce10 and explicitly sets the owner define
+only for the SDL C translation unit (private compiler wrapper, not current
+compiler admission). Native result exit 0, empty stderr:
+`submission=true,bad_shape=false,destroy=true,stale=false,quit=true`.
+ELF SHA-256 `31c41c2b56ed6e2f5e6c5c114a8382ef61c25cc418951670a3b070e66f0285c2`;
+original red `2964438a4d5f9014a5d8d2f2fea7d624ef31b2cfc1d197f25c8f35e4548342bd`.
+Actual owner symbol is present in the corrected ELF. Native diagnostic
+compile 73.527 s, sampled compiler-group RSS 530476 KiB; not runtime memory.
+Retained exact C source/control and runner receipts plus historical native
+controller and artifacts: `C:/dev/wt-perf/sdl-native-array-owner-evidence-20261206/`.
+The initial historical replay unchanged ELF was a controller patch-path error,
+not a negative test of this corrected source.
+
+Next U03 hosted bridge uses existing `TinyPresentPortV1` and the checked
+canonical no-GC window SFFI owner, explicitly opt-in, not a second GUI stack.
+Validate TinyRenderedSurfaceV1 and capability bits, enforce dimensions and
+bounded reusable RGBA staging, map ARGB and RGB565 with exact pixel oracles,
+propagate backend refusal and preserve owner-thread generation/lifetime and
+resize rules. Count conversion/staging and the existing SDL temporary RGBA
+buffer; dummy submission is not a real presentation milestone. Qualify the
+current compiler/runtime capsule and host adapter with actual useful-frame
+presentation, OS input, startup/deployment/memory metrics. These remain open.
