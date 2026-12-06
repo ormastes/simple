@@ -1,6 +1,6 @@
 # Rust `rt_interp_cstr` returns unterminated bytes for built strings
 
-**Status:** OPEN (latent). **Found:** 2026-11-26 (review of
+**Status:** CLOSED (bug_db shard `closed`, see triage 2026-12-06). **Found:** 2026-11-26 (review of
 work/bug-cuda-module-get-function-abi-20261126). **Severity:** P3.
 **Component:** `src/compiler_rust/runtime/src/value/collections.rs` (`rt_interp_cstr`).
 
@@ -28,3 +28,12 @@ passes the tagged value word for unlisted text args (`codegen/instr/calls.rs`,
 
 Fix options: terminate `RuntimeString` storage (one extra byte in
 `rt_string_new`), or have the Rust `rt_interp_cstr` return a terminated copy.
+
+## Triage 2026-12-06 (lane p3d) — header synced with bug_db shard
+
+The Rust `rt_interp_cstr` (`collections.rs:5126-5140` at `fe9d5e01b9c`) now
+copies the bytes into `INTERP_CSTR_BUFFER` and pushes a `0`, with the
+regression test `interp_cstr_tests::returns_nul_terminated_copy_for_runtime_string`
+(landed in `19775db7666`, P3 sweep wave 8). The shard
+`db/rt_interp_cstr_built_name_unterminated_runtime_path_2026-11-26.sdn` is
+already `closed`; only this header was stale.

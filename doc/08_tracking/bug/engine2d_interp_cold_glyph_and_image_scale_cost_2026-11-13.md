@@ -1,7 +1,7 @@
 # Interpreted Engine2D: cold glyph, image-scale and blend costs left after the full-res render fix
 
 - **ID:** engine2d_interp_cold_glyph_and_image_scale_cost_2026-11-13
-- **Status:** open
+- **Status:** closed (bug_db shard `closed`, see triage 2026-12-06)
 - **Severity:** P3 (interpreter-lane throughput; pixels are correct)
 - **Found by:** follow-up profiling for
   `interpreted_engine2d_full_res_render_slow_2026-07-02`
@@ -92,3 +92,14 @@ tree as committed has measured 609-619 ms in every run since (six runs). So
 the slow state was tied to that worktree state rather than to the source text.
 Cause not found; recorded because it is a 50 % swing in the metric this bench
 reports, and because a single post-merge run would have read as a regression.
+
+## Triage 2026-12-06 (lane p3d) — header synced with bug_db shard
+
+Shard `db/engine2d_interp_cold_glyph_and_image_scale_cost_2026-11-13.sdn` is
+`closed` (p3sweep2-20261127: image-scale column map + same-source-row copy,
+glyph/cmap/blend items verified at that tip; budget spec 3/3 PASS). Source
+check at `fe9d5e01b9c`: `sfnt_cmap_glyph_id` itself still parses the cmap per
+call, but `font_renderer.spl:88-100` now warms glyph ids per face from one
+parse (`sfnt_blob_glyph_ids_into`), which is where the doc's cost was paid. The
+JIT-lane hazard is gone too: `backend_vulkan.spl:34` imports `env_get`. Not
+re-measured on this Windows host.

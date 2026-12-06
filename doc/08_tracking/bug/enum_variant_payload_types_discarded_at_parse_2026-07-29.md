@@ -3,7 +3,7 @@
 - **Filed:** 2026-07-29 (lane A4E `semantic-enum-payloads`)
 - **Severity:** P3 — no runtime-correctness impact; the remaining issue is semantic API lint coverage.
 - **Component:** compiler frontend payload capture and `semantic_api` lint integration.
-- **Status:** OPEN (re-verified 2026-11-11, lane ne8). The parser/decl/bridge payload-loss condition described in the original report is no longer present in the current release source. This record remains open because the MC-API enum-payload lint is still not connected to the captured types. Keep it open until that remaining acceptance scope has an owner and verification.
+- **Status:** CLOSED 2026-11-29 (see "Update 2026-11-29" below; shard `closed`). Historical: OPEN (re-verified 2026-11-11, lane ne8). The parser/decl/bridge payload-loss condition described in the original report is no longer present in the current release source. This record remains open because the MC-API enum-payload lint is still not connected to the captured types. Keep it open until that remaining acceptance scope has an owner and verification.
 
 ## Original finding (historical)
 

@@ -1,7 +1,7 @@
 # JIT segfault: block-scoped `use` of two lazily loaded same-named classes
 ## Registered 2026-11-27 by p3sweep4 lane (residual of interpreter_lazy_same_name_class_entry_ambiguous_type_2026_11_27)
 
-**Status:** OPEN
+**Status:** CLOSED (bug_db shard `closed`, see triage 2026-12-06)
 **Severity:** P3
 **Lane observed:** Windows x86_64, tree-built seed
 
@@ -41,3 +41,11 @@ The block-use shape compiles and runs on the JIT lane (matching the
 interpreter lane's owner-aware resolution), pinned by a regression spec;
 the interpreter lane's `same_name_class_block_scoped_import_spec.spl` covers
 the interpreter half today.
+
+## Triage 2026-12-06 (lane p3d) — header synced with bug_db shard
+
+Shard `db/jit_block_use_same_name_class_segv_2026-11-27.sdn` is `closed`
+(p3sweep6-20261128): `codegen/jit.rs` `unresolved_imports_called`
+(defined at line 668, called at 330 on `fe9d5e01b9c`) now catches block-used
+class constructors and demotes fail-closed instead of the NULL-jump SEGV.
+Only this header was stale.
