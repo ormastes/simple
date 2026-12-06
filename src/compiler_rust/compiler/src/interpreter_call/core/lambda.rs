@@ -1,6 +1,7 @@
 // Lambda execution support
 
 use std::sync::Arc;
+use super::function_exec::{is_value_type_struct, merge_shared_collection_fields};
 use crate::error::{codes, CompileError, ErrorContext};
 use crate::interpreter::{await_value, evaluate_expr};
 use crate::value::*;
@@ -165,7 +166,17 @@ fn exec_lambda_impl(
             match &arg.value {
                 Expr::Identifier(caller_name) => {
                     if let Some(callee_val) = local_env.get(&param_name) {
-                        if matches!(
+                        if is_value_type_struct(callee_val, classes) {
+                            let taken = call_env.take_frame_owned(caller_name);
+                            let took = taken.is_some();
+                            if let Some(mut caller_val) = taken.or_else(|| call_env.get(caller_name).cloned()) {
+                                if merge_shared_collection_fields(&mut caller_val, callee_val) {
+                                    call_env.insert(caller_name.clone(), caller_val);
+                                } else if took {
+                                    call_env.restore_frame_owned(caller_name.clone(), caller_val);
+                                }
+                            }
+                        } else if matches!(
                             callee_val,
                             Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
                         ) && call_env.contains_key(caller_name)
@@ -178,7 +189,40 @@ fn exec_lambda_impl(
                 Expr::FieldAccess { receiver, field } => {
                     if let Expr::Identifier(obj_name) = receiver.as_ref() {
                         if let Some(callee_val) = local_env.get(&param_name).cloned() {
-                            if matches!(
+                            if is_value_type_struct(&callee_val, classes) {
+                                let taken = call_env.take_frame_owned(obj_name);
+                                let took = taken.is_some();
+                                match taken.or_else(|| call_env.get(obj_name).cloned()) {
+                                    Some(Value::ClassInstance(instance)) => {
+                                        instance.field_mut(field, |fval| {
+                                            merge_shared_collection_fields(fval, &callee_val);
+                                        });
+                                        if took {
+                                            call_env.restore_frame_owned(
+                                                obj_name.clone(),
+                                                Value::ClassInstance(instance),
+                                            );
+                                        }
+                                    }
+                                    Some(mut obj_val) => {
+                                        let merged = match &mut obj_val {
+                                            Value::Object { fields, .. } if fields.contains_key(field) => {
+                                                let fval = Arc::make_mut(fields)
+                                                    .get_mut(field)
+                                                    .expect("field presence checked");
+                                                merge_shared_collection_fields(fval, &callee_val)
+                                            }
+                                            _ => false,
+                                        };
+                                        if merged {
+                                            call_env.insert(obj_name.clone(), obj_val);
+                                        } else if took {
+                                            call_env.restore_frame_owned(obj_name.clone(), obj_val);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            } else if matches!(
                                 callee_val,
                                 Value::Array(_) | Value::Dict(_) | Value::Object { .. } | Value::Tuple(_)
                             ) {

@@ -4938,3 +4938,121 @@ impl MirLowering:
         val plain_method_ok = self.last_plain_method_factory_local == result_local.id and self.last_plain_method_factory_name == link
         if plain_fn_ok or plain_method_ok:
             self.consume_temp_object_release_v1(result_local.id)
+
+fn rsf_expr_to_block_v1(expr: HirExpr) -> HirBlock:
+    """View a lambda body expression as a HirBlock for escape / leaf scans."""
+    match expr.kind:
+        case HirExprKind.Block(inner):
+            inner
+        case _:
+            HirBlock(stmts: [], has: true, value: expr, span: expr.span)
+
+impl MirLowering:
+    me rsf_inline_lambda_operand_ok_v1(expr: HirExpr, sid: i64, root_layout: text, lets: Dict<i64, HirStmt>) -> bool:
+        if struct_param_builtin_operand_v1(expr, lets, self.symbols, 0):
+            return true
+        if root_layout != "":
+            match expr.kind:
+                case HirExprKind.Field(base, _, _):
+                    if rsf_field_chain_root_v1(base) == sid:
+                        return self.rsf_field_chain_ends_scalar_v1(expr, root_layout)
+                case _: ()
+        false
+
+    me rsf_inline_lambda_param_is_readonly_v1(body: HirExpr, sid: i64, root_layout: text) -> bool:
+        """True when an inline lambda only reads scalar/builtin fields from `sid`,
+        using `root_layout` for unannotated inline lambda parameters whose `Field`
+        nodes carry no HIR type."""
+        val body_blk = rsf_expr_to_block_v1(body)
+        if struct_param_read_only_leaf_v1(body_blk, sid, self.symbols):
+            return true
+        if root_layout == "":
+            return false
+        val lets = struct_param_let_inits_v1(body_blk)
+        var work: [HirNode] = hir_children_of_block(body_blk)
+        var index = 0
+        while index < work.len():
+            val node: HirNode = work[index]
+            index = index + 1
+            var descend = true
+            match node:
+                case HirNode.Expr(expr):
+                    match expr.kind:
+                        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit:
+                            ()
+                        case HirExprKind.StringLit(_, interpolations):
+                            if val parts = interpolations:
+                                if parts.len() > 0:
+                                    return false
+                        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                            if symbol.id == sid:
+                                return false
+                        case HirExprKind.Field(base, _, _):
+                            if rsf_field_chain_root_v1(base) == sid:
+                                if not struct_param_scalar_field_v1(expr) and not self.rsf_field_chain_ends_scalar_v1(expr, root_layout):
+                                    return false
+                                descend = false
+                        case HirExprKind.Binary(_, left, right):
+                            if not self.rsf_inline_lambda_operand_ok_v1(left, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(right, sid, root_layout, lets):
+                                return false
+                        case HirExprKind.Unary(_, operand):
+                            if not self.rsf_inline_lambda_operand_ok_v1(operand, sid, root_layout, lets):
+                                return false
+                        case HirExprKind.Index(index_base, index_value):
+                            if not self.rsf_inline_lambda_operand_ok_v1(index_base, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(index_value, sid, root_layout, lets):
+                                return false
+                        case HirExprKind.Cast(cast_value, _):
+                            if not self.rsf_inline_lambda_operand_ok_v1(cast_value, sid, root_layout, lets):
+                                return false
+                        case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Block(_):
+                            ()
+                        case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_):
+                            ()
+                        case HirExprKind.MethodCall(receiver, method, _, _):
+                            if not struct_param_pure_read_method_v1(receiver, method):
+                                return false
+                        case _:
+                            return false
+                case HirNode.Stmt(stmt):
+                    match stmt.kind:
+                        case HirStmtKind.Expr(_) | HirStmtKind.Let(_, _, _) | HirStmtKind.Block(_):
+                            ()
+                        case HirStmtKind.Assign(target, _, value):
+                            match target.kind:
+                                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                                    if symbol.id == sid:
+                                        return false
+                                case HirExprKind.Index(base, index_expr):
+                                    if rsf_field_chain_root_v1(base) == sid:
+                                        return false
+                                    if not self.rsf_inline_lambda_operand_ok_v1(base, sid, root_layout, lets) or not self.rsf_inline_lambda_operand_ok_v1(index_expr, sid, root_layout, lets):
+                                        return false
+                                    match base.kind:
+                                        case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                                            work = work.push(HirNode.Expr(index_expr))
+                                        case _:
+                                            return false
+                                case _:
+                                    return false
+                            descend = false
+                            work = work.push(HirNode.Expr(value))
+                        case _:
+                            return false
+                case _:
+                    ()
+            if descend:
+                for child in hir_children_of(node):
+                    work = work.push(child)
+        true
+
+    me rsf_inline_lambda_param_can_free_v1(body: HirExpr, sid: i64, layout: text) -> (bool, [i64]):
+        """Check if a by-value inline lambda param snapshot may be freed on exit (and its inner fields)."""
+        val body_blk = rsf_expr_to_block_v1(body)
+        if rsf_escape_scan_v1(body_blk, sid, -1) != 0:
+            return (false, [])
+        if self.rsf_has_transient_scope_control_v1(body_blk):
+            return (false, [])
+        var inner: [i64] = []
+        if layout != "" and self.rsf_field_chains_all_scalar_v1(body_blk, sid, layout):
+            inner = self.rsf_entry_copy_inner_tree_v1(layout)
+        (true, inner)

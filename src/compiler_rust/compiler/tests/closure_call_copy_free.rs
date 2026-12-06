@@ -33,6 +33,9 @@ var STASH: [Memo] = []
 fn take(g: any) -> i64:
     0
 
+fn helper(n: i64) -> i64:
+    n + 1
+
 fn mk(n: i64) -> Memo:
     Memo(content: "m", length: n, inner: Inner(v: n))
 
@@ -185,6 +188,16 @@ fn neg_inner_handed_out() -> i64:
     val f = \x: x.inner
     val i = f(b)
     i.v
+
+fn pos_typed_param_user_call() -> i64:
+    var b = mk(3)
+    val f: fn(Memo) -> i64 = \x: helper(x.length)
+    f(b) + b.length
+
+fn pos_typed_param_readonly() -> i64:
+    var b = mk(3)
+    val f: fn(Memo) -> i64 = \x: x.length
+    f(b)
 "#;
 
 fn frees_in(func_name: &str) -> usize {
@@ -198,6 +211,28 @@ fn frees_in(func_name: &str) -> usize {
         .flat_map(|b| b.instructions.iter())
         .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_free"))
         .count()
+}
+
+fn outlined_lambda_counts(parent_prefix: &str) -> (usize, usize) {
+    let hir = parse_and_lower(SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let expanded = simple_compiler::codegen::shared::expand_with_outlined(&mir);
+    let prefix = format!("{parent_prefix}_outlined_");
+    let outlined: Vec<_> = expanded.iter().filter(|f| f.name.starts_with(&prefix)).collect();
+    assert_eq!(outlined.len(), 1, "expected 1 outlined lambda for {parent_prefix}");
+    let copies = outlined[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::AggregateCopy { .. }))
+        .count();
+    let frees = outlined[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target.name() == "rt_free"))
+        .count();
+    (copies, frees)
 }
 
 // Each positive case counts the call-site snapshot (outer block + deep inner)
@@ -269,4 +304,15 @@ fn param_entry_copy_passed_to_an_owned_closure_call_is_freed_at_exit() {
     // free through this frame's registers inside the outlined lambda).
     assert_eq!(frees_in("pos_param_read_only"), 4);
     assert_eq!(frees_in("pos_param_returns_param"), 4);
+}
+
+#[test]
+fn typed_lambda_copies_and_frees_mutated_param_but_skips_readonly() {
+    // pos_typed_param_user_call: outlined lambda copies `Memo` at entry and
+    // frees outer + deep inner block on exit (2).
+    let (copies_mut, frees_mut) = outlined_lambda_counts("pos_typed_param_user_call");
+    assert!(copies_mut >= 1, "expected AggregateCopy in non-leaf typed lambda");
+    assert_eq!(frees_mut, 2);
+    // pos_typed_param_readonly: read-only leaf skips entry copy and exit free (0, 0).
+    assert_eq!(outlined_lambda_counts("pos_typed_param_readonly"), (0, 0));
 }

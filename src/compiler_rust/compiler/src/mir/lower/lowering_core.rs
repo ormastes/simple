@@ -575,6 +575,9 @@ pub struct MirLowerer<'a> {
     /// function, and runs none of the enclosing function's contracts, defers
     /// or drops.
     pub(super) lambda_frames: Vec<LambdaFrame>,
+    /// Site-J value-struct parameter entry copies for active lambdas being
+    /// lowered (`(lambda_depth, copy)`), freed on exit when non-escaping.
+    pub(super) lambda_param_copy_frees: Vec<(usize, ParamCopyFree)>,
     /// Entry snapshots of the `for` loops being lowered, innermost last: the
     /// private `rt_array_copy` a loop walks when its body may change the array
     /// it iterates, with `lambda_frames.len()` at the loop. A `return` in the
@@ -612,15 +615,15 @@ pub struct MirLowerer<'a> {
 
 /// One site-J entry copy released on function exit (`emit_param_copy_frees`).
 #[derive(Debug, Clone)]
-struct ParamCopyFree {
+pub(super) struct ParamCopyFree {
     /// Parameter local index.
-    param: usize,
+    pub(super) param: usize,
     /// The incoming handle and the entry copy made from it.
-    incoming: VReg,
-    copy: VReg,
-    ty: TypeId,
+    pub(super) incoming: VReg,
+    pub(super) copy: VReg,
+    pub(super) ty: TypeId,
     /// Deep-copied inner value-struct fields freed with the outer block.
-    inner: Vec<super::returned_struct_free::InnerFree>,
+    pub(super) inner: Vec<super::returned_struct_free::InnerFree>,
 }
 
 impl<'a> MirLowerer<'a> {
@@ -706,6 +709,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            lambda_param_copy_frees: Vec::new(),
             for_entry_snapshots: Vec::new(),
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
@@ -796,6 +800,7 @@ impl<'a> MirLowerer<'a> {
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
             lambda_frames: Vec::new(),
+            lambda_param_copy_frees: Vec::new(),
             for_entry_snapshots: Vec::new(),
             text_loop_char_drops: Vec::new(),
             example_scopes: Vec::new(),
@@ -1722,6 +1727,80 @@ impl<'a> MirLowerer<'a> {
     /// Guarded at runtime: `AggregateCopy` returns its source unchanged for a
     /// non-heap handle, and then `copy == incoming` and nothing is freed. The
     /// pointer is untagged (`& !7`) because the struct ABI tags bit 0.
+    fn emit_param_copy_free_branch(&mut self, tail: BlockId, c: &ParamCopyFree, move_ret: bool) -> MirLowerResult<BlockId> {
+        let (incoming, copy) = (c.incoming, c.copy);
+        let (free_block, next) = self.with_func(|func, _| {
+            let ret = if move_ret {
+                Some(func.block_mut(tail).unwrap().terminator.clone())
+            } else {
+                None
+            };
+            let distinct = func.new_vreg();
+            let free_block = func.new_block();
+            let next = func.new_block();
+            let block = func.block_mut(tail).unwrap();
+            block.instructions.push(MirInst::BinOp {
+                dest: distinct,
+                op: BinOp::NotEq,
+                left: copy,
+                right: incoming,
+            });
+            block.terminator = Terminator::Branch {
+                cond: distinct,
+                then_block: free_block,
+                else_block: next,
+            };
+            if let Some(ret) = ret {
+                func.block_mut(next).unwrap().terminator = ret;
+            }
+            (free_block, next)
+        })?;
+        if c.inner.is_empty() {
+            self.with_func(|func, _| {
+                let mask = func.new_vreg();
+                let untagged = func.new_vreg();
+                let fb = func.block_mut(free_block).unwrap();
+                fb.instructions.push(MirInst::ConstInt { dest: mask, value: !7i64 });
+                fb.instructions.push(MirInst::BinOp {
+                    dest: untagged,
+                    op: BinOp::BitAnd,
+                    left: copy,
+                    right: mask,
+                });
+                fb.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_free"),
+                    args: vec![untagged],
+                });
+                fb.terminator = Terminator::Jump(next);
+            })?;
+        } else {
+            // Inner blocks first, each behind its own heap-tag check,
+            // then the outer block; lowering ends in a join block.
+            self.set_current_block(free_block)?;
+            self.emit_guarded_struct_free_with_inner(copy, c.ty, &c.inner)?;
+            self.with_func(|func, current_block| {
+                func.block_mut(current_block).unwrap().terminator = Terminator::Jump(next);
+            })?;
+        }
+        Ok(next)
+    }
+
+    pub(super) fn emit_lambda_param_copy_frees(&mut self, lambda_depth: usize) -> MirLowerResult<()> {
+        let copies: Vec<ParamCopyFree> = self
+            .lambda_param_copy_frees
+            .iter()
+            .filter(|(d, _)| *d == lambda_depth)
+            .map(|(_, c)| c.clone())
+            .collect();
+        for c in &copies {
+            let tail = self.with_func(|_, current_block| current_block)?;
+            let next = self.emit_param_copy_free_branch(tail, c, false)?;
+            self.set_current_block(next)?;
+        }
+        Ok(())
+    }
+
     fn emit_param_copy_frees(&mut self, copies: &[ParamCopyFree]) -> MirLowerResult<()> {
         if copies.is_empty() {
             return Ok(());
@@ -1746,56 +1825,7 @@ impl<'a> MirLowerer<'a> {
         for block_id in returning {
             let mut tail = block_id;
             for c in copies {
-                let (incoming, copy) = (c.incoming, c.copy);
-                let (free_block, next) = self.with_func(|func, _| {
-                    let ret = func.block_mut(tail).unwrap().terminator.clone();
-                    let distinct = func.new_vreg();
-                    let free_block = func.new_block();
-                    let next = func.new_block();
-                    let block = func.block_mut(tail).unwrap();
-                    block.instructions.push(MirInst::BinOp {
-                        dest: distinct,
-                        op: BinOp::NotEq,
-                        left: copy,
-                        right: incoming,
-                    });
-                    block.terminator = Terminator::Branch {
-                        cond: distinct,
-                        then_block: free_block,
-                        else_block: next,
-                    };
-                    func.block_mut(next).unwrap().terminator = ret;
-                    (free_block, next)
-                })?;
-                if c.inner.is_empty() {
-                    self.with_func(|func, _| {
-                        let mask = func.new_vreg();
-                        let untagged = func.new_vreg();
-                        let fb = func.block_mut(free_block).unwrap();
-                        fb.instructions.push(MirInst::ConstInt { dest: mask, value: !7i64 });
-                        fb.instructions.push(MirInst::BinOp {
-                            dest: untagged,
-                            op: BinOp::BitAnd,
-                            left: copy,
-                            right: mask,
-                        });
-                        fb.instructions.push(MirInst::Call {
-                            dest: None,
-                            target: CallTarget::from_name("rt_free"),
-                            args: vec![untagged],
-                        });
-                        fb.terminator = Terminator::Jump(next);
-                    })?;
-                } else {
-                    // Inner blocks first, each behind its own heap-tag check,
-                    // then the outer block; lowering ends in a join block.
-                    self.set_current_block(free_block)?;
-                    self.emit_guarded_struct_free_with_inner(copy, c.ty, &c.inner)?;
-                    self.with_func(|func, current_block| {
-                        func.block_mut(current_block).unwrap().terminator = Terminator::Jump(next);
-                    })?;
-                }
-                tail = next;
+                tail = self.emit_param_copy_free_branch(tail, c, true)?;
             }
         }
         Ok(())

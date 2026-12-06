@@ -8411,57 +8411,83 @@ impl MirLowering:
                 # The binding store is the parallel-array pair behind
                 # bind_local/find_local; save a value copy, overlay the
                 # frozen snapshot and the params, lower, and restore.
-                val saved_ids = self.local_symbol_ids
-                val saved_values = self.local_symbol_values
-                val saved_index_slots = self.local_symbol_index_slots
-                if self.lambda_capture_snapshot.has(sid):
-                    # Re-derive the free-variable list instead of iterating
-                    # `snap.keys()`: under the seed interpreter dict keys come
-                    # back as strings, and bind_local compares ids as i64.
-                    val snap: Dict<i64, LocalId> = self.lambda_capture_snapshot[sid]
-                    var snap_param_syms: [i64] = []
-                    var spi = 0
-                    while spi < params.len():
-                        snap_param_syms = snap_param_syms.push(mir_expr_symbol_id_value(params[spi].symbol))
-                        spi = spi + 1
-                    val snap_free = self.collect_free_var_syms(body, snap_param_syms, [])
-                    var sfi = 0
-                    while sfi < snap_free.len():
-                        val snap_sid = snap_free[sfi]
-                        if snap.has(snap_sid):
-                            self.bind_local(snap_sid, snap[snap_sid])
-                        sfi = sfi + 1
-                var pi = 0
-                while pi < params.len():
-                    if pi < arg_locals.len():
-                        val pid = mir_expr_symbol_id_value(params[pi].symbol)
-                        if pid >= 0:
-                            self.bind_local(pid, arg_locals[pi])
-                    pi = pi + 1
-                val result = self.lower_expr(body)
-                self.local_symbol_ids = saved_ids
-                self.local_symbol_values = saved_values
-                self.local_symbol_index_slots = saved_index_slots
-                Some(result)
+                val snap_opt = if self.lambda_capture_snapshot.has(sid): Some(self.lambda_capture_snapshot[sid]) else: None
+                Some(self.lower_inline_lambda_body_with_locals(params, body, arg_locals, args, snap_opt))
             case _:
                 None
 
     me lower_inline_lambda_with_locals(params: [HirParam], body: HirExpr, arg_locals: [LocalId]) -> LocalId:
         """Lower a lambda body at its call site with already-lowered args."""
+        self.lower_inline_lambda_body_with_locals(params, body, arg_locals, [], None)
+
+    me lower_inline_lambda_body_with_locals(
+        params: [HirParam],
+        body: HirExpr,
+        arg_locals: [LocalId],
+        arg_exprs: [HirCallArg],
+        snap_opt: Dict<i64, LocalId>?
+    ) -> LocalId:
+        """Bind capture snapshot (if any) and parameters, snapshotting mutable/escaping
+        value-struct parameters so caller storage keeps value semantics (todo 900),
+        lower the body, restore local bindings, and free non-escaping param snapshots."""
         val saved_ids = self.local_symbol_ids
         val saved_values = self.local_symbol_values
         val saved_index_slots = self.local_symbol_index_slots
+        if val snap = snap_opt:
+            # Re-derive the free-variable list instead of iterating
+            # `snap.keys()`: under the seed interpreter dict keys come
+            # back as strings, and bind_local compares ids as i64.
+            var snap_param_syms: [i64] = []
+            var spi = 0
+            while spi < params.len():
+                snap_param_syms = snap_param_syms.push(mir_expr_symbol_id_value(params[spi].symbol))
+                spi = spi + 1
+            val snap_free = self.collect_free_var_syms(body, snap_param_syms, [])
+            var sfi = 0
+            while sfi < snap_free.len():
+                val snap_sid = snap_free[sfi]
+                if snap.has(snap_sid):
+                    self.bind_local(snap_sid, snap[snap_sid])
+                sfi = sfi + 1
+        var copy_pids: [i64] = []
+        var copy_locals: [LocalId] = []
+        var copy_layouts: [text] = []
         var pi = 0
         while pi < params.len():
             if pi < arg_locals.len():
                 val pid = mir_expr_symbol_id_value(params[pi].symbol)
+                var bound_local = arg_locals[pi]
                 if pid >= 0:
-                    self.bind_local(pid, arg_locals[pi])
+                    var layout_key = ""
+                    if self.struct_value_syms.contains(bound_local.id):
+                        layout_key = self.struct_value_syms[bound_local.id]
+                    if layout_key == "":
+                        layout_key = self.rsf_value_struct_layout_key_v1(params[pi].type_)
+                    if layout_key == "" and pi < arg_exprs.len() and arg_exprs[pi].value.has_type_:
+                        layout_key = self.rsf_value_struct_layout_key_v1(arg_exprs[pi].value.type_)
+                    if layout_key != "" and not self.class_type_names.has(layout_key):
+                        if not self.rsf_inline_lambda_param_is_readonly_v1(body, pid, layout_key):
+                            if val copied = self.maybe_copy_struct_value(bound_local, Some(layout_key), true):
+                                if copied.id != bound_local.id:
+                                    bound_local = copied
+                                    copy_pids.push(pid)
+                                    copy_locals.push(copied)
+                                    copy_layouts.push(layout_key)
+                    self.bind_local(pid, bound_local)
             pi = pi + 1
         val result = self.lower_expr(body)
         self.local_symbol_ids = saved_ids
         self.local_symbol_values = saved_values
         self.local_symbol_index_slots = saved_index_slots
+        if self.free_param_struct_copies and copy_locals.len() > 0:
+            var ci = 0
+            while ci < copy_locals.len():
+                val clocal = copy_locals[ci]
+                if clocal.id != result.id:
+                    val free_plan = self.rsf_inline_lambda_param_can_free_v1(body, copy_pids[ci], copy_layouts[ci])
+                    if free_plan.0:
+                        self.emit_guarded_struct_free_with_inner_v1(clocal, free_plan.1)
+                ci = ci + 1
         result
 
     me lower_iife_call(params: [HirParam], body: HirExpr, args: [HirCallArg]) -> LocalId:

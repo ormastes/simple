@@ -1379,7 +1379,7 @@ pub(crate) fn return_type_unwraps_option_some(t: &Type) -> bool {
 /// so such values are excluded from the Bug #19 mutable-param write-back. Real
 /// `class` values (is_value_type == false) keep REFERENCE semantics and ARE
 /// written back. Task #91.
-fn is_value_type_struct(v: &Value, classes: &HashMap<String, Arc<ClassDef>>) -> bool {
+pub(super) fn is_value_type_struct(v: &Value, classes: &HashMap<String, Arc<ClassDef>>) -> bool {
     matches!(v, Value::Object { class, .. } if classes.get(class).is_some_and(|cd| cd.is_value_type))
 }
 
