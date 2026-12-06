@@ -69,6 +69,7 @@ use std.common.gpu.simpleos_host_gpu_draw_ir.{
     simpleos_host_gpu_image_resource
 }
 use std.common.image.png_encode.{encode_argb_to_png}
+use common.ui.access.{UiAccessNode}
 use common.ui.draw_ir.{DrawIrCommand, DrawIrComposition}
 use std.gc_async_mut.web.browser_session.{
     BrowserBookmarkSnapshot, BrowserSession,
@@ -127,6 +128,12 @@ fn check_bookmark_title_witness_admission(
         expected_title
     )
 
+fn _hardening_ui_node_prop(node: UiAccessNode, key: text) -> text:
+    for prop in node.props:
+        if prop.key == key:
+            return prop.value
+    ""
+
 fn check_restarted_bookmark_listing(
     snapshot: BrowserBookmarkSnapshot
 ):
@@ -136,14 +143,19 @@ fn check_restarted_bookmark_listing(
     var browser = BrowserSession.new_without_runtime()
     expect(browser.load_bookmark_snapshot(snapshot)).to_equal(2)
     val ui = browser.ui_access_snapshot()
-    expect(ui.nodes[8].text_value).to_equal(BOOKMARK_TITLE_512)
-    expect(ui.nodes[8].props[2].value).to_equal(
+    var bookmark_nodes: [UiAccessNode] = []
+    for node in ui.nodes:
+        if _hardening_ui_node_prop(node, "control") == "bookmark":
+            bookmark_nodes.push(node)
+    expect(bookmark_nodes.len()).to_equal(2)
+    expect(bookmark_nodes[0].text_value).to_equal(BOOKMARK_TITLE_512)
+    expect(_hardening_ui_node_prop(bookmark_nodes[0], "href")).to_equal(
         "https://accepted-title.test/"
     )
-    expect(ui.nodes[9].text_value).to_equal(
+    expect(bookmark_nodes[1].text_value).to_equal(
         "https://fallback-title.test/"
     )
-    expect(ui.nodes[9].props[2].value).to_equal(
+    expect(_hardening_ui_node_prop(bookmark_nodes[1], "href")).to_equal(
         "https://fallback-title.test/"
     )
 
@@ -258,19 +270,19 @@ fn _hardening_dispatch_dom_event(
 
 fn _bounded_serialization_fixture(siblings: i32) -> text:
     var parts: [text] = [
-        "<main id='bounded' style='width:16px;height:16px;" +
+        "<body style='margin:0'><main id='bounded' style='width:16px;height:16px;" +
         "background-color:#123456'>"
     ]
     var i = 0
     while i < siblings:
         parts.push("<span class='item'>x</span>")
         i = i + 1
-    parts.push("</main>")
+    parts.push("</main></body>")
     parts.join("")
 
 fn _bounded_serialization_output_length(siblings: i32) -> i64:
     val prefix = (
-        "<html><head></head><body><main id=\"bounded\" " +
+        "<html><head></head><body style=\"margin:0\"><main id=\"bounded\" " +
         "style=\"width:16px;height:16px;background-color:#123456\">"
     )
     val item = "<span class=\"item\">x</span>"
@@ -760,7 +772,7 @@ describe "Production Simple browser user flow":
         )
         match session.open_html(
             "https://example.test/layers",
-            "<style>#layers\{width:4px;height:2px;background-color:#00ff00;" +
+            "<style>body\{margin:0\}#layers\{width:4px;height:2px;background-color:#00ff00;" +
             "background-image:url(https://assets.test/front.png),url(https://assets.test/back.png);" +
             "background-repeat:no-repeat}</style><div id='layers'></div>"
         ):
@@ -795,7 +807,7 @@ describe "Production Simple browser user flow":
         match denied.open_html(
             "https://example.test/layers-denied",
             "<meta http-equiv='Content-Security-Policy' content=\"img-src 'none'\">" +
-            "<style>#layers\{width:4px;height:2px;background-color:#00ff00;" +
+            "<style>body\{margin:0\}#layers\{width:4px;height:2px;background-color:#00ff00;" +
             "background-image:url(https://assets.test/front.png),url(https://assets.test/back.png)}</style>" +
             "<div id='layers'></div>"
         ):
@@ -1210,7 +1222,7 @@ describe "Production Simple browser user flow":
         expect(session.current_style_html).to_contain("#2563eb")
         val styled = session.render_to_pixels(16, 16)
         expect(_count_color(
-            styled.pixels, 0xFF2563EBu32
+            styled.pixel_data, 0xFF2563EBu32
         )).to_be_greater_than(0)
         val applied_style_revision = session.style_revision
         expect(session.advance_time(30)).to_equal(2)
@@ -1367,10 +1379,10 @@ describe "Production Simple browser user flow":
         ).len()).to_equal(2)
         val styled = session.render_to_pixels(16, 16)
         expect(_count_color(
-            styled.pixels, 0xFF2563EBu32
+            styled.pixel_data, 0xFF2563EBu32
         )).to_be_greater_than(0)
         expect(_count_color(
-            styled.pixels, 0xFFEF4444u32
+            styled.pixel_data, 0xFFEF4444u32
         )).to_equal(0)
 
     # @manual: show
@@ -1644,7 +1656,7 @@ describe "Production Simple browser user flow":
         var width_worker = HostedBrowserRendererWorkerSession.create(64, 48)
         expect(width_worker.handle(_hardening_worker_msg(
             "init", 7, 2,
-            "<style>@keyframes grow\{from\{width:8px\}to\{width:32px\}\}#stage\{width:8px;height:24px;background-color:#2563eb;animation:grow 1000ms linear forwards\}</style><div id='stage'></div>"
+            "<style>body\{margin:0\}@keyframes grow\{from\{width:8px\}to\{width:32px\}\}#stage\{width:8px;height:24px;background-color:#2563eb;animation:grow 1000ms linear forwards\}</style><div id='stage'></div>"
         )).ok).to_be(true)
         val width_raster = Engine2dCompositorBackend.create_named(
             64, 48, "software"
@@ -1658,7 +1670,7 @@ describe "Production Simple browser user flow":
         )
         expect(simple_web_layout_hit_test_index(
             width_worker.render_session.current_result.unwrap().hit_index,
-            20, 4
+            16, 4
         )).to_equal("path:")
         expect(width_worker.handle(_hardening_worker_msg(
             "advance", 7, 3, "500"
@@ -1674,7 +1686,7 @@ describe "Production Simple browser user flow":
         ).unwrap()
         expect(simple_web_layout_hit_test_index(
             width_worker.render_session.current_result.unwrap().hit_index,
-            20, 4
+            16, 4
         )).to_equal(width_worker.browser.layout_target_key_for_route(
             width_stage_route,
             width_worker.browser.document_generation()
