@@ -1,0 +1,443 @@
+# MDSOC: feature dimension
+# D18 memory aspect + D6 boundary redaction contract (OBS plan).
+#
+# Provides:
+# - Per-allocator monotonic-sequence accounting:
+#   (allocator_id, sequence, alloc_bytes, free_bytes, live_bytes, live_count, peak_bytes)
+# - Snapshot checkpoint leak-delta tracking across checkpoints or live state
+# - D6 boundary redaction policy filtering sensitive keys (token, secret,
+#   password, key) before emission
+# - Deterministic sorted SDN snapshot and leak-delta export
+
+use std.common.trace.observer_contract_v1.{TraceFailureV1}
+
+pub const MEMORY_ASPECT_SCHEMA_V1: i64 = 1
+pub const MEMORY_ASPECT_MAX_ALLOCATORS_V1: i64 = 1024
+pub const D6_REDACTED_MARKER_V1: text = "[REDACTED]"
+const MEMORY_COUNTER_MAX_V1: u64 = 18446744073709551615u64
+const MEMORY_I64_MAX_U64_V1: u64 = 9223372036854775807u64
+
+# @allow(primitive_api): D18 allocator counters expose u64 byte/count metrics aligned with TraceProfileV1
+pub struct MemoryAllocatorStatsV1:
+    allocator_id: u64
+    sequence: u64
+    alloc_bytes: u64
+    free_bytes: u64
+    live_bytes: u64
+    live_count: u64
+    peak_bytes: u64
+
+# @allow(primitive_api): D18 snapshot checkpoint exposes u64 checkpoint_id and aggregate byte/count totals
+pub struct MemoryCheckpointV1:
+    checkpoint_id: u64
+    label: text
+    allocators: [MemoryAllocatorStatsV1]
+    total_live_bytes: u64
+    total_live_count: u64
+    total_peak_bytes: u64
+
+# @allow(primitive_api): D18 per-allocator leak delta exposes u64 baseline/current totals, signed i64 deltas, and bool flag
+pub struct MemoryAllocatorLeakDeltaV1:
+    allocator_id: u64
+    baseline_live_bytes: u64
+    current_live_bytes: u64
+    leaked_bytes: i64
+    baseline_live_count: u64
+    current_live_count: u64
+    leaked_count: i64
+    alloc_bytes_delta: u64
+    free_bytes_delta: u64
+    peak_bytes: u64
+    has_leak: bool
+
+# @allow(primitive_api): D18 checkpoint leak-delta report exposes u64 checkpoint IDs, signed i64 aggregate deltas, and bool leak_detected
+pub struct MemoryLeakDeltaV1:
+    baseline_checkpoint_id: u64
+    current_checkpoint_id: u64
+    baseline_label: text
+    current_label: text
+    entries: [MemoryAllocatorLeakDeltaV1]
+    total_leaked_bytes: i64
+    total_leaked_count: i64
+    leak_detected: bool
+
+pub struct MemoryAttributeV1:
+    attr_key: text
+    attr_value: text
+
+# @allow(primitive_api): D6 redaction policy configures case_insensitive matching alongside sensitive_fragments and replacement text
+pub struct RedactionPolicyV1:
+    sensitive_fragments: [text]
+    replacement: text
+    case_insensitive: bool
+
+pub struct RedactedMemoryEmissionV1:
+    checkpoint: MemoryCheckpointV1
+    attributes: [MemoryAttributeV1]
+
+# @allow(primitive_api): D18 bounded memory tracker manages i64 max_allocators and u64 monotonic checkpoint/peak state
+pub struct MemoryAspectTrackerV1:
+    max_allocators: i64
+    next_checkpoint_id: u64
+    allocators: [MemoryAllocatorStatsV1]
+    aggregate_live_bytes: u64
+    aggregate_live_count: u64
+    aggregate_peak_bytes: u64
+
+fn _can_add_u64_v1(left: u64, right: u64) -> bool:
+    left <= MEMORY_COUNTER_MAX_V1 - right
+
+fn _sat_sub_u64_v1(left: u64, right: u64) -> u64:
+    if left >= right: left - right else: 0u64
+
+fn _signed_delta_u64_v1(current_val: u64, baseline_val: u64) -> i64:
+    if current_val >= baseline_val:
+        val diff = current_val - baseline_val
+        if diff > MEMORY_I64_MAX_U64_V1:
+            return 9223372036854775807
+        return diff as i64
+    val diff = baseline_val - current_val
+    if diff > MEMORY_I64_MAX_U64_V1:
+        return -9223372036854775807
+    0 - (diff as i64)
+
+fn _find_allocator_index_v1(allocators: [MemoryAllocatorStatsV1], allocator_id: u64) -> i64:
+    for index in 0..allocators.len():
+        if allocators[index].allocator_id == allocator_id:
+            return index
+    -1
+
+fn _sort_allocators_v1(allocators: [MemoryAllocatorStatsV1]) -> [MemoryAllocatorStatsV1]:
+    var sorted: [MemoryAllocatorStatsV1] = []
+    for item in allocators:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and sorted[j].allocator_id > current.allocator_id:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+fn _sort_leak_deltas_v1(entries: [MemoryAllocatorLeakDeltaV1]) -> [MemoryAllocatorLeakDeltaV1]:
+    var sorted: [MemoryAllocatorLeakDeltaV1] = []
+    for item in entries:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and sorted[j].allocator_id > current.allocator_id:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+fn _ascii_lower_byte_v1(b: i64) -> i64:
+    if b >= 65 and b <= 90:
+        return b + 32
+    b
+
+fn _text_contains_ascii_v1(haystack: text, needle: text, case_insensitive: bool) -> bool:
+    val h_len = haystack.byte_len()
+    val n_len = needle.byte_len()
+    if n_len == 0:
+        return true
+    if n_len > h_len:
+        return false
+    var i = 0
+    while i <= h_len - n_len:
+        var matched = true
+        var j = 0
+        while j < n_len:
+            val hb = haystack.byte_at(i + j) as i64
+            val nb = needle.byte_at(j) as i64
+            val left = if case_insensitive: _ascii_lower_byte_v1(hb) else: hb
+            val right = if case_insensitive: _ascii_lower_byte_v1(nb) else: nb
+            if left != right:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return true
+        i = i + 1
+    false
+
+fn _text_cmp_bytes_v1(left: text, right: text) -> i64:
+    val l_len = left.byte_len()
+    val r_len = right.byte_len()
+    val min_len = if l_len < r_len: l_len else: r_len
+    var i = 0
+    while i < min_len:
+        val lb = left.byte_at(i) as i64
+        val rb = right.byte_at(i) as i64
+        if lb < rb: return -1
+        if lb > rb: return 1
+        i = i + 1
+    if l_len < r_len: return -1
+    if l_len > r_len: return 1
+    0
+
+fn _sort_attributes_v1(attrs: [MemoryAttributeV1]) -> [MemoryAttributeV1]:
+    var sorted: [MemoryAttributeV1] = []
+    for item in attrs:
+        sorted.push(item)
+    var i = 1
+    while i < sorted.len():
+        val current = sorted[i]
+        var j = i - 1
+        while j >= 0 and _text_cmp_bytes_v1(sorted[j].attr_key, current.attr_key) > 0:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = current
+        i = i + 1
+    sorted
+
+# @allow(primitive_api): MemoryAspectTrackerV1 exposes u64 allocator/byte/sequence/checkpoint primitives consistent with D18
+impl MemoryAspectTrackerV1:
+    static fn create(max_allocators: i64) -> Result<MemoryAspectTrackerV1, TraceFailureV1>:
+        if max_allocators <= 0 or max_allocators > MEMORY_ASPECT_MAX_ALLOCATORS_V1:
+            return Err(TraceFailureV1.InvalidArgument)
+        Ok(MemoryAspectTrackerV1(max_allocators: max_allocators, next_checkpoint_id: 1u64,
+            allocators: [], aggregate_live_bytes: 0u64, aggregate_live_count: 0u64,
+            aggregate_peak_bytes: 0u64))
+
+    me record_alloc(allocator_id: u64, sequence: u64, bytes: u64) -> Result<MemoryAllocatorStatsV1, TraceFailureV1>:
+        if allocator_id == 0u64 or sequence == 0u64:
+            return Err(TraceFailureV1.InvalidArgument)
+        if not _can_add_u64_v1(self.aggregate_live_bytes, bytes) or not _can_add_u64_v1(self.aggregate_live_count, 1u64):
+            return Err(TraceFailureV1.ResourceExhausted)
+        val index = _find_allocator_index_v1(self.allocators, allocator_id)
+        if index < 0:
+            if self.allocators.len() >= self.max_allocators:
+                return Err(TraceFailureV1.ResourceExhausted)
+            val created = MemoryAllocatorStatsV1(allocator_id: allocator_id, sequence: sequence,
+                alloc_bytes: bytes, free_bytes: 0u64, live_bytes: bytes,
+                live_count: 1u64, peak_bytes: bytes)
+            var next_allocators = self.allocators
+            next_allocators.push(created)
+            self.allocators = _sort_allocators_v1(next_allocators)
+            self.aggregate_live_bytes = self.aggregate_live_bytes + bytes
+            self.aggregate_live_count = self.aggregate_live_count + 1u64
+            if self.aggregate_live_bytes > self.aggregate_peak_bytes:
+                self.aggregate_peak_bytes = self.aggregate_live_bytes
+            return Ok(created)
+        val existing = self.allocators[index]
+        if sequence <= existing.sequence:
+            return Err(TraceFailureV1.InvalidArgument)
+        if (not _can_add_u64_v1(existing.alloc_bytes, bytes) or
+                not _can_add_u64_v1(existing.live_bytes, bytes) or
+                not _can_add_u64_v1(existing.live_count, 1u64)):
+            return Err(TraceFailureV1.ResourceExhausted)
+        val next_live_bytes = existing.live_bytes + bytes
+        val next_peak_bytes = if next_live_bytes > existing.peak_bytes: next_live_bytes else: existing.peak_bytes
+        val updated = MemoryAllocatorStatsV1(allocator_id: allocator_id, sequence: sequence,
+            alloc_bytes: existing.alloc_bytes + bytes, free_bytes: existing.free_bytes,
+            live_bytes: next_live_bytes, live_count: existing.live_count + 1u64,
+            peak_bytes: next_peak_bytes)
+        self.allocators[index] = updated
+        self.aggregate_live_bytes = self.aggregate_live_bytes + bytes
+        self.aggregate_live_count = self.aggregate_live_count + 1u64
+        if self.aggregate_live_bytes > self.aggregate_peak_bytes:
+            self.aggregate_peak_bytes = self.aggregate_live_bytes
+        Ok(updated)
+
+    me record_free(allocator_id: u64, sequence: u64, bytes: u64) -> Result<MemoryAllocatorStatsV1, TraceFailureV1>:
+        if allocator_id == 0u64 or sequence == 0u64:
+            return Err(TraceFailureV1.InvalidArgument)
+        val index = _find_allocator_index_v1(self.allocators, allocator_id)
+        if index < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        val existing = self.allocators[index]
+        if sequence <= existing.sequence:
+            return Err(TraceFailureV1.InvalidArgument)
+        if existing.live_count == 0u64 or bytes > existing.live_bytes:
+            return Err(TraceFailureV1.InvalidArgument)
+        if not _can_add_u64_v1(existing.free_bytes, bytes):
+            return Err(TraceFailureV1.ResourceExhausted)
+        val updated = MemoryAllocatorStatsV1(allocator_id: allocator_id, sequence: sequence,
+            alloc_bytes: existing.alloc_bytes, free_bytes: existing.free_bytes + bytes,
+            live_bytes: existing.live_bytes - bytes, live_count: existing.live_count - 1u64,
+            peak_bytes: existing.peak_bytes)
+        self.allocators[index] = updated
+        self.aggregate_live_bytes = self.aggregate_live_bytes - bytes
+        self.aggregate_live_count = self.aggregate_live_count - 1u64
+        Ok(updated)
+
+    fn stats_for(allocator_id: u64) -> Result<MemoryAllocatorStatsV1, TraceFailureV1>:
+        if allocator_id == 0u64:
+            return Err(TraceFailureV1.InvalidArgument)
+        val index = _find_allocator_index_v1(self.allocators, allocator_id)
+        if index < 0:
+            return Err(TraceFailureV1.InvalidMap)
+        Ok(self.allocators[index])
+
+    fn snapshot_view(checkpoint_id: u64, label: text) -> MemoryCheckpointV1:
+        MemoryCheckpointV1(checkpoint_id: checkpoint_id, label: label,
+            allocators: _sort_allocators_v1(self.allocators),
+            total_live_bytes: self.aggregate_live_bytes,
+            total_live_count: self.aggregate_live_count,
+            total_peak_bytes: self.aggregate_peak_bytes)
+
+    me take_checkpoint(label: text) -> MemoryCheckpointV1:
+        val cp_id = self.next_checkpoint_id
+        if self.next_checkpoint_id < MEMORY_COUNTER_MAX_V1:
+            self.next_checkpoint_id = self.next_checkpoint_id + 1u64
+        self.snapshot_view(cp_id, label)
+
+    me leak_delta_since(baseline: MemoryCheckpointV1, current_label: text) -> MemoryLeakDeltaV1:
+        val current = self.take_checkpoint(current_label)
+        memory_leak_delta_v1(baseline, current)
+
+    fn to_sdn(label: text) -> text:
+        memory_checkpoint_to_sdn(self.snapshot_view(self.next_checkpoint_id, label))
+
+pub fn memory_leak_delta_v1(baseline: MemoryCheckpointV1, current: MemoryCheckpointV1) -> MemoryLeakDeltaV1:
+    var ids: [u64] = []
+    for entry in baseline.allocators:
+        ids.push(entry.allocator_id)
+    for entry in current.allocators:
+        var seen = false
+        for existing_id in ids:
+            if existing_id == entry.allocator_id:
+                seen = true
+                break
+        if not seen:
+            ids.push(entry.allocator_id)
+
+    var deltas: [MemoryAllocatorLeakDeltaV1] = []
+    var any_leak = false
+    for alloc_id in ids:
+        val b_idx = _find_allocator_index_v1(baseline.allocators, alloc_id)
+        val c_idx = _find_allocator_index_v1(current.allocators, alloc_id)
+        val b_live_bytes = if b_idx >= 0: baseline.allocators[b_idx].live_bytes else: 0u64
+        val c_live_bytes = if c_idx >= 0: current.allocators[c_idx].live_bytes else: 0u64
+        val b_live_count = if b_idx >= 0: baseline.allocators[b_idx].live_count else: 0u64
+        val c_live_count = if c_idx >= 0: current.allocators[c_idx].live_count else: 0u64
+        val b_alloc_bytes = if b_idx >= 0: baseline.allocators[b_idx].alloc_bytes else: 0u64
+        val c_alloc_bytes = if c_idx >= 0: current.allocators[c_idx].alloc_bytes else: 0u64
+        val b_free_bytes = if b_idx >= 0: baseline.allocators[b_idx].free_bytes else: 0u64
+        val c_free_bytes = if c_idx >= 0: current.allocators[c_idx].free_bytes else: 0u64
+        val c_peak_bytes = if c_idx >= 0: current.allocators[c_idx].peak_bytes else: baseline.allocators[b_idx].peak_bytes
+        val leaked_bytes = _signed_delta_u64_v1(c_live_bytes, b_live_bytes)
+        val leaked_count = _signed_delta_u64_v1(c_live_count, b_live_count)
+        val has_leak = c_live_bytes > b_live_bytes or c_live_count > b_live_count
+        if has_leak:
+            any_leak = true
+        deltas.push(MemoryAllocatorLeakDeltaV1(allocator_id: alloc_id,
+            baseline_live_bytes: b_live_bytes, current_live_bytes: c_live_bytes,
+            leaked_bytes: leaked_bytes, baseline_live_count: b_live_count,
+            current_live_count: c_live_count, leaked_count: leaked_count,
+            alloc_bytes_delta: _sat_sub_u64_v1(c_alloc_bytes, b_alloc_bytes),
+            free_bytes_delta: _sat_sub_u64_v1(c_free_bytes, b_free_bytes),
+            peak_bytes: c_peak_bytes, has_leak: has_leak))
+
+    val total_leaked_bytes = _signed_delta_u64_v1(current.total_live_bytes, baseline.total_live_bytes)
+    val total_leaked_count = _signed_delta_u64_v1(current.total_live_count, baseline.total_live_count)
+    val leak_detected = any_leak or total_leaked_bytes > 0 or total_leaked_count > 0
+    MemoryLeakDeltaV1(baseline_checkpoint_id: baseline.checkpoint_id,
+        current_checkpoint_id: current.checkpoint_id,
+        baseline_label: baseline.label, current_label: current.label,
+        entries: _sort_leak_deltas_v1(deltas),
+        total_leaked_bytes: total_leaked_bytes,
+        total_leaked_count: total_leaked_count,
+        leak_detected: leak_detected)
+
+pub fn default_d6_redaction_policy_v1() -> RedactionPolicyV1:
+    RedactionPolicyV1(sensitive_fragments: ["token", "secret", "password", "key"],
+        replacement: D6_REDACTED_MARKER_V1, case_insensitive: true)
+
+# @allow(primitive_api): pure D6 sensitivity predicate returning bool
+pub fn is_sensitive_key_v1(policy: RedactionPolicyV1, key_name: text) -> bool:
+    for fragment in policy.sensitive_fragments:
+        if fragment != "" and _text_contains_ascii_v1(key_name, fragment, policy.case_insensitive):
+            return true
+    false
+
+pub fn redact_attribute_v1(policy: RedactionPolicyV1, attr: MemoryAttributeV1) -> MemoryAttributeV1:
+    if is_sensitive_key_v1(policy, attr.attr_key):
+        return MemoryAttributeV1(attr_key: attr.attr_key, attr_value: policy.replacement)
+    attr
+
+pub fn redact_attributes_v1(policy: RedactionPolicyV1, attrs: [MemoryAttributeV1]) -> [MemoryAttributeV1]:
+    var out: [MemoryAttributeV1] = []
+    for attr in attrs:
+        out.push(redact_attribute_v1(policy, attr))
+    out
+
+pub fn emit_redacted_memory_snapshot_v1(checkpoint: MemoryCheckpointV1,
+        attrs: [MemoryAttributeV1], policy: RedactionPolicyV1) -> RedactedMemoryEmissionV1:
+    val redacted = redact_attributes_v1(policy, attrs)
+    RedactedMemoryEmissionV1(checkpoint: checkpoint, attributes: _sort_attributes_v1(redacted))
+
+fn _render_checkpoint_allocators_sdn_v1(allocators: [MemoryAllocatorStatsV1]) -> text:
+    val sorted = _sort_allocators_v1(allocators)
+    var out = ""
+    for item in sorted:
+        out = out +
+            "    - allocator_id: " + item.allocator_id.to_string() + "\n" +
+            "      sequence: " + item.sequence.to_string() + "\n" +
+            "      alloc_bytes: " + item.alloc_bytes.to_string() + "\n" +
+            "      free_bytes: " + item.free_bytes.to_string() + "\n" +
+            "      live_bytes: " + item.live_bytes.to_string() + "\n" +
+            "      live_count: " + item.live_count.to_string() + "\n" +
+            "      peak_bytes: " + item.peak_bytes.to_string() + "\n"
+    out
+
+pub fn memory_checkpoint_to_sdn(checkpoint: MemoryCheckpointV1) -> text:
+    val sorted = _sort_allocators_v1(checkpoint.allocators)
+    var out = "memory_checkpoint:\n" +
+        "  schema: " + MEMORY_ASPECT_SCHEMA_V1.to_string() + "\n" +
+        "  checkpoint_id: " + checkpoint.checkpoint_id.to_string() + "\n" +
+        "  label: " + checkpoint.label + "\n" +
+        "  allocator_count: " + sorted.len().to_string() + "\n" +
+        "  total_live_bytes: " + checkpoint.total_live_bytes.to_string() + "\n" +
+        "  total_live_count: " + checkpoint.total_live_count.to_string() + "\n" +
+        "  total_peak_bytes: " + checkpoint.total_peak_bytes.to_string() + "\n" +
+        "  allocators:\n"
+    out + _render_checkpoint_allocators_sdn_v1(sorted)
+
+pub fn memory_leak_delta_to_sdn(delta: MemoryLeakDeltaV1) -> text:
+    val sorted = _sort_leak_deltas_v1(delta.entries)
+    val detected = if delta.leak_detected: "true" else: "false"
+    var out = "memory_leak_delta:\n" +
+        "  schema: " + MEMORY_ASPECT_SCHEMA_V1.to_string() + "\n" +
+        "  baseline_checkpoint_id: " + delta.baseline_checkpoint_id.to_string() + "\n" +
+        "  current_checkpoint_id: " + delta.current_checkpoint_id.to_string() + "\n" +
+        "  baseline_label: " + delta.baseline_label + "\n" +
+        "  current_label: " + delta.current_label + "\n" +
+        "  leak_detected: " + detected + "\n" +
+        "  total_leaked_bytes: " + delta.total_leaked_bytes.to_string() + "\n" +
+        "  total_leaked_count: " + delta.total_leaked_count.to_string() + "\n" +
+        "  allocators:\n"
+    for item in sorted:
+        val item_leak = if item.has_leak: "true" else: "false"
+        out = out +
+            "    - allocator_id: " + item.allocator_id.to_string() + "\n" +
+            "      baseline_live_bytes: " + item.baseline_live_bytes.to_string() + "\n" +
+            "      current_live_bytes: " + item.current_live_bytes.to_string() + "\n" +
+            "      leaked_bytes: " + item.leaked_bytes.to_string() + "\n" +
+            "      baseline_live_count: " + item.baseline_live_count.to_string() + "\n" +
+            "      current_live_count: " + item.current_live_count.to_string() + "\n" +
+            "      leaked_count: " + item.leaked_count.to_string() + "\n" +
+            "      alloc_bytes_delta: " + item.alloc_bytes_delta.to_string() + "\n" +
+            "      free_bytes_delta: " + item.free_bytes_delta.to_string() + "\n" +
+            "      peak_bytes: " + item.peak_bytes.to_string() + "\n" +
+            "      has_leak: " + item_leak + "\n"
+    out
+
+pub fn memory_emission_to_sdn(emission: RedactedMemoryEmissionV1) -> text:
+    # Defense in depth: re-apply default D6 policy before boundary serialization.
+    val safe_attrs = _sort_attributes_v1(redact_attributes_v1(default_d6_redaction_policy_v1(), emission.attributes))
+    var out = memory_checkpoint_to_sdn(emission.checkpoint) +
+        "  attribute_count: " + safe_attrs.len().to_string() + "\n" +
+        "  attributes:\n"
+    for attr in safe_attrs:
+        out = out +
+            "    - key: " + attr.attr_key + "\n" +
+            "      value: " + attr.attr_value + "\n"
+    out
