@@ -1329,7 +1329,8 @@ pub struct CowEnv {
     /// binding in the frame (an inline ahash `FrameMap` is 64 bytes, measured
     /// +1.5 MB max RSS across the retained captured envs of a stdlib-loading
     /// run), so a frame with neither pays one pointer; a frame that declares
-    /// one pays that one `Box`. Keys are interned (`&'static str`) and a
+    /// one pays that one `Box` (~130 bytes, also cloned into a closure env
+    /// captured from such a frame) plus one owned key per name it marks. A
     /// cleared entry stays as an [`UNMARKED`] slot, so re-binding a name (a
     /// loop body's `val x: i64?` every iteration) allocates nothing (todo
     /// 896). i64 is never recorded. A `T?` /
@@ -1371,62 +1372,81 @@ pub const DECLARED_OPTIONAL: u8 = 0;
 const UNMARKED: u8 = u8::MAX;
 
 /// Payload of [`CowEnv::declared_int_widths`]: the live `name -> width`
-/// entries plus the LIFO of per-block markers (`name`, width the enclosing
+/// marks plus the LIFO of per-block markers (`name`, width the enclosing
 /// scope had) pushed by `shadow_declared_int_width` on block entry and popped
-/// by the matching `unshadow_declared_int_width` on block exit. A frame
-/// declares a handful of narrow / optional names, so a linear scan over an
-/// inline vector beats hashing; keys are interned so neither list allocates
-/// a `String` per binding.
+/// by the matching `unshadow_declared_int_width` on block exit.
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredWidths {
-    entries: smallvec::SmallVec<[(&'static str, u8); 4]>,
-    shadows: Vec<(&'static str, Option<u8>)>,
+    marks: DeclaredMarks,
+    shadows: Vec<(Box<str>, Option<u8>)>,
+}
+
+/// Up to this many marks a frame scans an inline vector; past it the marks
+/// move to a hash map so a frame with hundreds of typed names keeps O(1)
+/// lookups.
+const SMALL_MARKS_MAX: usize = 16;
+
+/// A frame's marks. Keys are owned by the frame (no process- or thread-wide
+/// interning, so nothing outlives the frame). An entry is never removed, only
+/// set [`UNMARKED`], so the next binding of the same name refreshes it in
+/// place without allocating. A full small form gives a NEW name an
+/// [`UNMARKED`] slot before switching to the map, so the scan never exceeds
+/// [`SMALL_MARKS_MAX`] entries.
+#[derive(Clone, Debug)]
+enum DeclaredMarks {
+    Small(smallvec::SmallVec<[(Box<str>, u8); 4]>),
+    Large(FrameMap<Box<str>, u8>),
+}
+
+impl Default for DeclaredMarks {
+    fn default() -> Self {
+        DeclaredMarks::Small(smallvec::SmallVec::new())
+    }
 }
 
 impl DeclaredWidths {
     fn slot(&mut self, name: &str) -> Option<&mut u8> {
-        self.entries.iter_mut().find(|(n, _)| *n == name).map(|(_, w)| w)
+        match &mut self.marks {
+            DeclaredMarks::Small(entries) => entries.iter_mut().find(|(n, _)| &**n == name).map(|(_, w)| w),
+            DeclaredMarks::Large(map) => map.get_mut(name),
+        }
     }
 
     /// The live mark of `name` (`None` when absent or [`UNMARKED`]).
     fn live(&self, name: &str) -> Option<u8> {
-        self.entries
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, w)| *w)
-            .filter(|w| *w != UNMARKED)
+        let w = match &self.marks {
+            DeclaredMarks::Small(entries) => entries.iter().find(|(n, _)| &**n == name).map(|(_, w)| *w),
+            DeclaredMarks::Large(map) => map.get(name).copied(),
+        };
+        w.filter(|w| *w != UNMARKED)
     }
 
     fn set_live(&mut self, name: &str, w: u8) {
-        match self.slot(name) {
-            Some(slot) => *slot = w,
-            None => {
-                crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_KEY_INSERTS, 1);
-                self.entries.push((intern_binding_name(name), w));
+        if let Some(slot) = self.slot(name) {
+            *slot = w;
+            return;
+        }
+        crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_KEY_INSERTS, 1);
+        match &mut self.marks {
+            DeclaredMarks::Small(entries) => {
+                // Grow first (so up to SMALL_MARKS_MAX names alternating
+                // in one loop body each keep their own slot), then reuse a
+                // dead slot, and only then move to the hash form.
+                if entries.len() < SMALL_MARKS_MAX {
+                    entries.push((name.into(), w));
+                } else if let Some(free) = entries.iter_mut().find(|(_, mark)| *mark == UNMARKED) {
+                    *free = (name.into(), w);
+                } else {
+                    let mut map: FrameMap<Box<str>, u8> = entries.drain(..).collect();
+                    map.insert(name.into(), w);
+                    self.marks = DeclaredMarks::Large(map);
+                }
+            }
+            DeclaredMarks::Large(map) => {
+                map.insert(name.into(), w);
             }
         }
     }
-}
-
-thread_local! {
-    static BINDING_NAMES: std::cell::RefCell<std::collections::HashSet<&'static str, ahash::RandomState>> =
-        std::cell::RefCell::new(std::collections::HashSet::default());
-}
-
-/// The interned copy of a declared binding name. Each distinct name is leaked
-/// once per thread: the set is bounded by the narrow-int / `T?` binding names
-/// in the loaded source, and in exchange a frame's first binding of a name
-/// costs a lookup instead of a `String` allocation and free.
-fn intern_binding_name(name: &str) -> &'static str {
-    BINDING_NAMES.with(|names| {
-        let mut names = names.borrow_mut();
-        if let Some(interned) = names.get(name) {
-            return *interned;
-        }
-        let interned: &'static str = Box::leak(name.to_owned().into_boxed_str());
-        names.insert(interned);
-        interned
-    })
 }
 
 impl CowEnv {
@@ -1709,7 +1729,7 @@ impl CowEnv {
         // already the right restore, so the common narrow-free block pays no
         // allocation.
         if prior.is_some() || !dw.shadows.is_empty() {
-            dw.shadows.push((intern_binding_name(name), prior));
+            dw.shadows.push((name.into(), prior));
         }
     }
 
@@ -1722,10 +1742,10 @@ impl CowEnv {
         if let Some(slot) = dw.slot(name) {
             *slot = UNMARKED;
         }
-        if let Some(pos) = dw.shadows.iter().rposition(|(n, _)| *n == name) {
+        if let Some(pos) = dw.shadows.iter().rposition(|(n, _)| &**n == name) {
             let (n, prior) = dw.shadows.remove(pos);
             if let Some(w) = prior {
-                dw.set_live(n, w);
+                dw.set_live(&n, w);
             }
         }
     }
