@@ -113,6 +113,7 @@ typedef SSIZE_T ssize_t;
 #endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <sys/clonefile.h>
 #endif
 #if defined(_WIN32)
 #include <direct.h>
@@ -214,6 +215,7 @@ static int rt_msvc_clock_gettime(int clock_id, struct timespec* ts) {
 #if defined(__linux__)
 #include <sys/random.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
 #include <linux/memfd.h>
 #include <linux/fs.h>
 #include <linux/openat2.h>
@@ -22481,6 +22483,76 @@ int rt_file_link_create_excl_no_follow(
     }
     close(input);
     return ok;
+#endif
+}
+
+/* Block-clone (copy-on-write) share of one regular file under a new name:
+ * FSCTL_DUPLICATE_EXTENTS_TO_FILE on Windows (ReFS / Dev Drive), FICLONE on
+ * Linux (btrfs / XFS reflink), clonefile(2) on macOS (APFS). The source must
+ * be a regular file, never followed; the destination must not exist and is
+ * never overwritten. 1 only when every source byte is cloned; any refusal
+ * (unsupported volume, cross-volume pair, special source) answers 0 with no
+ * destination left behind, so callers fall back to a byte copy. */
+int rt_file_clone_extents(
+        const char* source, int64_t source_len,
+        const char* destination, int64_t destination_len) {
+    if (!source || !destination || source_len <= 0 || destination_len <= 0 ||
+            memchr(source, 0, (size_t)source_len) != NULL ||
+            memchr(destination, 0, (size_t)destination_len) != NULL) return 0;
+#if defined(_WIN32)
+    char src[RT_TEXT_PATH_MAX];
+    char dst[RT_TEXT_PATH_MAX];
+    if (!rt_text_arg_to_path((const uint8_t*)source, (uint64_t)source_len,
+            src, sizeof(src)) ||
+        !rt_text_arg_to_path((const uint8_t*)destination,
+            (uint64_t)destination_len, dst, sizeof(dst))) return 0;
+    return rt_win_file_clone_extents(src, dst);
+#elif defined(__linux__) && defined(FICLONE) && defined(O_NOFOLLOW)
+    char src[RT_TEXT_PATH_MAX];
+    char dst[RT_TEXT_PATH_MAX];
+    if (!rt_text_arg_to_path((const uint8_t*)source, (uint64_t)source_len,
+            src, sizeof(src)) ||
+        !rt_text_arg_to_path((const uint8_t*)destination,
+            (uint64_t)destination_len, dst, sizeof(dst))) return 0;
+    int input = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat source_stat;
+    if (input < 0 || fstat(input, &source_stat) != 0 ||
+            !S_ISREG(source_stat.st_mode)) {
+        if (input >= 0) close(input);
+        return 0;
+    }
+    int output = open(dst,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (output < 0) {
+        close(input);
+        return 0;
+    }
+    int ok = ioctl(output, FICLONE, input) == 0;
+    if (close(output) != 0) ok = 0;
+    if (!ok) unlink(dst);
+    close(input);
+    return ok;
+#elif defined(__APPLE__) && defined(O_NOFOLLOW)
+    char src[RT_TEXT_PATH_MAX];
+    char dst[RT_TEXT_PATH_MAX];
+    if (!rt_text_arg_to_path((const uint8_t*)source, (uint64_t)source_len,
+            src, sizeof(src)) ||
+        !rt_text_arg_to_path((const uint8_t*)destination,
+            (uint64_t)destination_len, dst, sizeof(dst))) return 0;
+    int input = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat source_stat;
+    if (input < 0 || fstat(input, &source_stat) != 0 ||
+            !S_ISREG(source_stat.st_mode)) {
+        if (input >= 0) close(input);
+        return 0;
+    }
+    close(input);
+    /* CLONE_NOFOLLOW: a source swapped to a link after the check fails
+     * instead of cloning the link target. */
+    return clonefile(src, dst, CLONE_NOFOLLOW) == 0;
+#else
+    (void)source; (void)source_len; (void)destination; (void)destination_len;
+    return 0;
 #endif
 }
 

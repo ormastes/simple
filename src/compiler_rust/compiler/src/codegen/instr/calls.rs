@@ -4064,7 +4064,8 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         // and the pure-Simple twin table text_extern_abi.spl.
         | "rt_file_copy_create_excl_no_follow"
         | "rt_file_read_under_root_bytes"
-        | "rt_file_link_create_excl_no_follow" => Some(&[0, 1]),
+        | "rt_file_link_create_excl_no_follow"
+        | "rt_file_clone_extents" => Some(&[0, 1]),
         // Stage-3 memory-evidence sink (runtime.c rt_mem_snapshot_*): the C
         // ABI is (path_ptr, path_len) / (fd, seq, event_ptr, event_len,
         // phase_ptr, phase_len, source_index, path_ptr, path_len, ...).

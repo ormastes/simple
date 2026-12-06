@@ -940,6 +940,78 @@ mod win_excl {
         }
         ok
     }
+
+    // FSCTL_DUPLICATE_EXTENTS_TO_FILE and the DUPE_EXTENTS_DATA layout are
+    // ABI-fixed by winioctl.h; the Win32_System_Ioctl feature is not enabled
+    // on this crate's windows-sys, so they are defined locally. C twin:
+    // RT_WIN_DUPE_EXTENTS_DATA in src/runtime/platform/runtime_win_excl_file.h.
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+
+    #[repr(C)]
+    struct DupeExtentsData {
+        source_file_handle: windows_sys::Win32::Foundation::HANDLE,
+        source_start_offset: i64,
+        target_start_offset: i64,
+        byte_count: i64,
+    }
+
+    /// Block-clone `src` into the not-yet-existing `dst` (ReFS / Dev Drive
+    /// copy-on-write). True only when every source byte is cloned; a volume
+    /// without block-clone support, a cross-volume pair, or a special source
+    /// answers false with no destination left behind, so callers fall back to
+    /// a byte copy. An empty source clones to the empty destination without
+    /// the ioctl; the whole file [0, size) is cloned, the cluster-alignment
+    /// exemption case.
+    pub fn clone_extents(src: &Path, dst: &Path) -> bool {
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        let input = match open_regular_no_follow(src) {
+            Some(f) => f,
+            None => return false,
+        };
+        let output = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dst)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let len = match input.metadata() {
+            Ok(m) => m.len(),
+            Err(_) => u64::MAX,
+        };
+        let mut ok = len != u64::MAX;
+        if ok && len > 0 {
+            let dup = DupeExtentsData {
+                source_file_handle: input.as_raw_handle() as _,
+                source_start_offset: 0,
+                target_start_offset: 0,
+                byte_count: len as i64,
+            };
+            let mut returned: u32 = 0;
+            ok = unsafe {
+                DeviceIoControl(
+                    output.as_raw_handle() as _,
+                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    &dup as *const DupeExtentsData as *const core::ffi::c_void,
+                    std::mem::size_of::<DupeExtentsData>() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                ) != 0
+            };
+        }
+        ok = ok && output.sync_all().is_ok();
+        drop(output);
+        drop(input);
+        if !ok {
+            let _ = std::fs::remove_file(dst);
+        }
+        ok
+    }
 }
 
 
@@ -1109,6 +1181,132 @@ pub unsafe extern "C" fn rt_file_link_create_excl_no_follow(
         }
         drop(input);
         ok
+    }
+}
+
+/// Block-clone (copy-on-write) share of one regular file under a new name:
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` on Windows (ReFS / Dev Drive), `FICLONE`
+/// on Linux (btrfs / XFS reflink), `clonefile(2)` on macOS (APFS).
+///
+/// Rust twin of `rt_file_clone_extents` in `src/runtime/runtime_native.c`
+/// (weak twin in `src/runtime/runtime.c`) — same "not compiled into this
+/// crate" gap as `rt_file_link_create_excl_no_follow` above.
+///
+/// Mirrors the C contract exactly: the source must be a regular file, never
+/// followed; the destination must not exist and is never overwritten; true
+/// only when every source byte is cloned; any refusal (unsupported volume,
+/// cross-volume pair, special source) answers false with no destination left
+/// behind, so callers fall back to a byte copy.
+#[no_mangle]
+pub unsafe extern "C" fn rt_file_clone_extents(
+    source_ptr: *const u8,
+    source_len: u64,
+    destination_ptr: *const u8,
+    destination_len: u64,
+) -> bool {
+    #[cfg(windows)]
+    {
+        match win_excl::paths(source_ptr, source_len, destination_ptr, destination_len) {
+            Some((s, d)) => win_excl::clone_extents(&s, &d),
+            None => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (source_ptr, source_len, destination_ptr, destination_len);
+        false
+    }
+    #[cfg(all(unix, target_os = "linux"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        if source_ptr.is_null() || destination_ptr.is_null() || source_len == 0 || destination_len == 0 {
+            return false;
+        }
+        let source_bytes = std::slice::from_raw_parts(source_ptr, source_len as usize);
+        let destination_bytes = std::slice::from_raw_parts(destination_ptr, destination_len as usize);
+        if source_bytes.contains(&0) || destination_bytes.contains(&0) {
+            return false;
+        }
+        let source_path = Path::new(std::ffi::OsStr::from_bytes(source_bytes));
+        let destination_path = Path::new(std::ffi::OsStr::from_bytes(destination_bytes));
+
+        let input = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source_path)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        match input.metadata() {
+            Ok(m) if m.is_file() => {}
+            _ => return false,
+        }
+        let output = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .mode(0o600)
+            .open(destination_path)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let ok = libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) == 0;
+        drop(output);
+        drop(input);
+        if !ok {
+            let _ = std::fs::remove_file(destination_path);
+        }
+        ok
+    }
+    #[cfg(all(unix, target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+        }
+        const CLONE_NOFOLLOW: u32 = 0x1;
+
+        if source_ptr.is_null() || destination_ptr.is_null() || source_len == 0 || destination_len == 0 {
+            return false;
+        }
+        let source_bytes = std::slice::from_raw_parts(source_ptr, source_len as usize);
+        let destination_bytes = std::slice::from_raw_parts(destination_ptr, destination_len as usize);
+        if source_bytes.contains(&0) || destination_bytes.contains(&0) {
+            return false;
+        }
+        let source_path = Path::new(std::ffi::OsStr::from_bytes(source_bytes));
+
+        let input = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(source_path)
+        {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        match input.metadata() {
+            Ok(m) if m.is_file() => {}
+            _ => return false,
+        }
+        drop(input);
+        let (Ok(source_c), Ok(destination_c)) = (
+            std::ffi::CString::new(source_bytes),
+            std::ffi::CString::new(destination_bytes),
+        ) else {
+            return false;
+        };
+        // CLONE_NOFOLLOW: a source swapped to a link after the check fails
+        // instead of cloning the link target.
+        clonefile(source_c.as_ptr(), destination_c.as_ptr(), CLONE_NOFOLLOW) == 0
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let _ = (source_ptr, source_len, destination_ptr, destination_len);
+        false
     }
 }
 
@@ -3122,6 +3320,44 @@ mod tests {
         let (fdp, fdl) = str_to_ptr(fresh_dest.to_str().unwrap());
         assert!(!unsafe { rt_file_link_create_excl_no_follow(ssp, ssl, fdp, fdl) });
         assert!(!fresh_dest.exists());
+    }
+
+    /// Runnable proof for `rt_file_clone_extents`'s exclusive-create and
+    /// no-follow guarantees on every host: a fresh destination either gains a
+    /// byte-identical block clone (ReFS / Dev Drive / btrfs / XFS / APFS) or
+    /// is refused with no residue (NTFS and other clone-less volumes); an
+    /// existing destination is never overwritten; a missing source and empty
+    /// paths are refused.
+    #[test]
+    fn file_clone_extents_matches_the_share_contract() {
+        let temp_dir = TempDir::new().unwrap();
+        let source_path = temp_dir.path().join("source.bin");
+        fs::write(&source_path, b"clone me").unwrap();
+        let (sp, sl) = str_to_ptr(source_path.to_str().unwrap());
+
+        // Fresh destination: clone succeeds with identical bytes on a
+        // clone-capable volume, or is refused leaving nothing behind.
+        let dest_path = temp_dir.path().join("dest.bin");
+        let (dp, dl) = str_to_ptr(dest_path.to_str().unwrap());
+        if unsafe { rt_file_clone_extents(sp, sl, dp, dl) } {
+            assert_eq!(fs::read(&dest_path).unwrap(), b"clone me");
+        } else {
+            assert!(!dest_path.exists());
+        }
+
+        // Refuses and never overwrites an existing destination.
+        let keep_path = temp_dir.path().join("keep.bin");
+        fs::write(&keep_path, b"old").unwrap();
+        let (kp, kl) = str_to_ptr(keep_path.to_str().unwrap());
+        assert!(!unsafe { rt_file_clone_extents(sp, sl, kp, kl) });
+        assert_eq!(fs::read(&keep_path).unwrap(), b"old");
+
+        // Refuses a missing source and null/empty paths, touching nothing.
+        let missing = temp_dir.path().join("missing.bin");
+        let (mp, ml) = str_to_ptr(missing.to_str().unwrap());
+        assert!(!unsafe { rt_file_clone_extents(mp, ml, dp, dl) });
+        assert!(!unsafe { rt_file_clone_extents(std::ptr::null(), 0, dp, dl) });
+        assert!(!dest_path.exists() || fs::read(&dest_path).unwrap() == b"clone me");
     }
 
     #[cfg(unix)]

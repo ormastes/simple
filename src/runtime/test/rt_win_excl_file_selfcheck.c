@@ -25,6 +25,21 @@ static long size_of(const char* p) {
     fclose(f);
     return n;
 }
+static int same_bytes(const char* a, const char* b) {
+    FILE* fa = fopen(a, "rb");
+    FILE* fb = fopen(b, "rb");
+    int same = 1;
+    if (!fa || !fb) { if (fa) fclose(fa); if (fb) fclose(fb); return 0; }
+    for (;;) {
+        int ca = fgetc(fa);
+        int cb = fgetc(fb);
+        if (ca != cb) { same = 0; break; }
+        if (ca == EOF) break;
+    }
+    fclose(fa);
+    fclose(fb);
+    return same;
+}
 
 int main(void) {
     const char* d = "rt_win_excl_probe";
@@ -46,6 +61,33 @@ int main(void) {
     CHECK(rt_win_file_copy_create_excl_no_follow("rt_win_excl_probe/missing", c2) == 0);
     CHECK(rt_win_file_copy_create_excl_no_follow(d, c2) == 0);
     CHECK(GetFileAttributesA(c2) == INVALID_FILE_ATTRIBUTES);
+    /* Block clone: on ReFS / Dev Drive this succeeds and the bytes match; on
+     * NTFS it is refused and must leave no destination behind. Either way an
+     * existing destination is never overwritten, and a missing source or a
+     * directory source is refused. */
+    {
+        char cl[260];
+        int cloned;
+        snprintf(cl, sizeof cl, "%s/cl.o", d);
+        DeleteFileA(cl);
+        cloned = rt_win_file_clone_extents(s, cl);
+        if (cloned == 1) {
+            CHECK(size_of(cl) == 21);
+            CHECK(same_bytes(s, cl) == 1);
+        } else {
+            printf("note: block clone unsupported on this volume (fallback expected)\n");
+            CHECK(GetFileAttributesA(cl) == INVALID_FILE_ATTRIBUTES);
+        }
+        DeleteFileA(cl);
+        put(c2, "keep-me");
+        CHECK(rt_win_file_clone_extents(s, c2) == 0);
+        CHECK(size_of(c2) == 7);
+        DeleteFileA(c2);
+        CHECK(rt_win_file_clone_extents("rt_win_excl_probe/missing", cl) == 0);
+        CHECK(GetFileAttributesA(cl) == INVALID_FILE_ATTRIBUTES);
+        CHECK(rt_win_file_clone_extents(d, cl) == 0);
+        CHECK(GetFileAttributesA(cl) == INVALID_FILE_ATTRIBUTES);
+    }
     /* A directory junction is a reparse point: never a source, never a
      * destination (no privilege needed, unlike file symlinks). */
     {
@@ -55,7 +97,9 @@ int main(void) {
         if (system(cmd) == 0) {
             CHECK(rt_win_file_copy_create_excl_no_follow(jn, c2) == 0);
             CHECK(rt_win_file_link_create_excl_no_follow(jn, c2) == 0);
+            CHECK(rt_win_file_clone_extents(jn, c2) == 0);
             CHECK(rt_win_file_copy_create_excl_no_follow(s, jn) == 0);
+            CHECK(rt_win_file_clone_extents(s, jn) == 0);
             RemoveDirectoryA(jn);
         } else {
             printf("SKIP: junction creation unavailable\n");

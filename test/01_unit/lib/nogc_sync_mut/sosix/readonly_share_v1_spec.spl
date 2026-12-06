@@ -1,8 +1,8 @@
-# sosix_fs_link_readonly_v1: hard link first, copy only when allowed. Real temp dirs.
+# sosix_fs_link_readonly_v1: hard link first, then block clone, then byte copy when allowed. Real temp dirs.
 use std.spec.{describe, it, expect, only_on_windows}
 use std.common.contracts.sosix.containment_v1.{SosixContainFlagV1}
 use std.nogc_sync_mut.sosix.readonly_share_v1.{sosix_fs_link_readonly_v1, sosix_fs_copy_readonly_v1}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_write_bytes, secure_temp_dir_raw,
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write_bytes, file_clone_extents, secure_temp_dir_raw,
     file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, dir_list}
 use std.nogc_sync_mut.io.process_ops.{process_run}
@@ -103,4 +103,41 @@ describe "sosix_fs_link_readonly_v1":
         expect(sosix_fs_copy_readonly_v1(base + "/src.bin", base + "/dst.bin").reason).to_equal("share-destination-exists")
         expect(_text(base + "/dst.bin")).to_equal("old")
         expect(dir_list(base).len()).to_equal(2)
+        _cleanup(base)
+
+    it "block clone either shares extents with identical bytes or refuses leaving no destination":
+        val base = _temp("clone")
+        expect(file_write_bytes(base + "/src.bin", "clone me".bytes())).to_equal(true)
+        val cloned = file_clone_extents(base + "/src.bin", base + "/dst.bin")
+        if cloned:
+            # ReFS / Dev Drive / btrfs / XFS / APFS: a private copy-on-write copy.
+            expect(_text(base + "/dst.bin")).to_equal("clone me")
+        else:
+            # NTFS and other volumes without block clone: refused, no residue.
+            expect(file_exists(base + "/dst.bin")).to_equal(false)
+        _cleanup(base)
+
+    it "block clone refuses an existing destination without changing it":
+        val base = _temp("cloneexcl")
+        expect(file_write_bytes(base + "/src.bin", "new".bytes())).to_equal(true)
+        expect(file_write_bytes(base + "/dst.bin", "old".bytes())).to_equal(true)
+        expect(file_clone_extents(base + "/src.bin", base + "/dst.bin")).to_equal(false)
+        expect(_text(base + "/dst.bin")).to_equal("old")
+        _cleanup(base)
+
+    it "block clone refuses a missing source, empty paths and the same path":
+        val base = _temp("clonebad")
+        expect(file_write_bytes(base + "/src.bin", "x".bytes())).to_equal(true)
+        expect(file_clone_extents(base + "/nope", base + "/d.bin")).to_equal(false)
+        expect(file_clone_extents("", base + "/d.bin")).to_equal(false)
+        expect(file_clone_extents(base + "/src.bin", base + "/src.bin")).to_equal(false)
+        expect(file_exists(base + "/d.bin")).to_equal(false)
+        _cleanup(base)
+
+    it "allow_copy with an uncreatable destination still rejects after the clone attempt":
+        val base = _temp("clonefb")
+        expect(file_write_bytes(base + "/src.bin", "x".bytes())).to_equal(true)
+        val r = sosix_fs_link_readonly_v1(base + "/src.bin", base + "/missing_dir/dst.bin", SosixContainFlagV1(true))
+        expect(r.status).to_equal("rejected")
+        expect(r.reason).to_equal("share-copy-stage-failed")
         _cleanup(base)

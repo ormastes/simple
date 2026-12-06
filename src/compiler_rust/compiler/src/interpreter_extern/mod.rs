@@ -1631,6 +1631,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_file_copy", file_io::rt_file_copy);
     insert_simple!("rt_file_copy_create_excl_no_follow", bootstrap_runtime::rt_file_copy_create_excl_no_follow);
     insert_simple!("rt_file_link_create_excl_no_follow", bootstrap_runtime::rt_file_link_create_excl_no_follow);
+    insert_simple!("rt_file_clone_extents", bootstrap_runtime::rt_file_clone_extents);
     insert_simple!("rt_pinned_archive_open_beneath_v1", bootstrap_runtime::rt_pinned_archive_open_beneath_v1);
     insert_simple!("rt_pinned_archive_device_v1", bootstrap_runtime::rt_pinned_archive_device_v1);
     insert_simple!("rt_pinned_archive_inode_v1", bootstrap_runtime::rt_pinned_archive_inode_v1);
