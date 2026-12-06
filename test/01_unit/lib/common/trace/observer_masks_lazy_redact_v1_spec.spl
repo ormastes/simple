@@ -1,0 +1,283 @@
+# Purpose and audience: executable specification of D12/D13 Cranelift &
+# interpreter per-code-object event masks, D9 lazy log purity validation,
+# and D14 4-layer redaction pipeline.
+# @cover src/lib/common/trace/observer_event_masks_v1.spl
+# @cover src/lib/common/trace/observer_lazy_log_redact_v1.spl
+
+use std.spec.*
+use std.common.trace.observer_contract_v1.{TraceFailureV1}
+use std.common.trace.observer_event_masks_v1.*
+use std.common.trace.observer_lazy_log_redact_v1.*
+
+fn make_code_obj(backend: MaskBackendKindV1, module_instance: u64, object_id: u64) -> CodeObjectIdV1:
+    CodeObjectIdV1(backend: backend, module_instance: module_instance, object_id: object_id)
+
+describe "D12/D13 per-code-object event masks (observer_event_masks_v1)":
+    it "supports Cranelift and Interpreter backend kinds and 5-domain bitmask sets":
+        expect(mask_backend_kind_name_v1(MaskBackendKindV1.Cranelift)).to_equal("cranelift")
+        expect(mask_backend_kind_name_v1(MaskBackendKindV1.Interpreter)).to_equal("interpreter")
+        expect(mask_backend_kind_code_v1(MaskBackendKindV1.Cranelift)).to_equal(1u32)
+        expect(mask_backend_kind_code_v1(MaskBackendKindV1.Interpreter)).to_equal(2u32)
+
+        expect(event_domain_name_v1(ObserverEventDomainV1.Log)).to_equal("log")
+        expect(event_domain_name_v1(ObserverEventDomainV1.Perf)).to_equal("perf")
+        expect(event_domain_name_v1(ObserverEventDomainV1.Memory)).to_equal("memory")
+        expect(event_domain_name_v1(ObserverEventDomainV1.Data)).to_equal("data")
+        expect(event_domain_name_v1(ObserverEventDomainV1.Call)).to_equal("call")
+
+        val base = CodeObjectEventMaskSetV1.empty()
+        expect(base.has_any_enabled()).to_equal(false)
+
+        val updated = base
+            .with_domain(ObserverEventDomainV1.Log, 1u64)
+            .with_domain(ObserverEventDomainV1.Perf, 2u64)
+            .with_domain(ObserverEventDomainV1.Memory, 4u64)
+            .with_domain(ObserverEventDomainV1.Data, 8u64)
+            .with_domain(ObserverEventDomainV1.Call, 16u64)
+
+        expect(updated.has_any_enabled()).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Log, 0u32)).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Log, 1u32)).to_equal(false)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Perf, 1u32)).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Memory, 2u32)).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Data, 3u32)).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Call, 4u32)).to_equal(true)
+        expect(fast_mask_bit_enabled_v1(updated, ObserverEventDomainV1.Call, 64u32)).to_equal(false)
+
+    it "enforces atomic epoch mask swap, stale-epoch guard, and fast predicates":
+        var table = ObserverEventMaskTableV1.create(4).unwrap()
+        val epoch1 = table.current_epoch()
+        expect(epoch1).to_equal(1u64)
+
+        val cranelift_fn = make_code_obj(MaskBackendKindV1.Cranelift, 10u64, 200u64)
+        val interp_fn = make_code_obj(MaskBackendKindV1.Interpreter, 10u64, 200u64)
+        val init_masks = CodeObjectEventMaskSetV1(
+            log_mask: 3u64,
+            perf_mask: 4u64,
+            memory_mask: 0u64,
+            data_mask: 8u64,
+            call_mask: 1u64
+        )
+
+        val epoch2 = table.register_object(cranelift_fn, init_masks, epoch1).unwrap()
+        expect(epoch2).to_equal(2u64)
+
+        # Stale epoch 1 and zero epoch must fail closed
+        expect(table.lookup_masks(cranelift_fn, epoch1).unwrap_err()).to_equal(TraceFailureV1.InvalidHandle)
+        expect(table.is_event_enabled(cranelift_fn, ObserverEventDomainV1.Log, 0u32, epoch1).unwrap_err()).to_equal(TraceFailureV1.InvalidHandle)
+        expect(table.is_event_enabled_fast(cranelift_fn, ObserverEventDomainV1.Log, 0u32, epoch1)).to_equal(false)
+        expect(table.is_event_enabled_fast(cranelift_fn, ObserverEventDomainV1.Log, 0u32, 0u64)).to_equal(false)
+
+        # Current epoch predicates succeed
+        expect(table.is_event_enabled(cranelift_fn, ObserverEventDomainV1.Log, 0u32, epoch2).unwrap()).to_equal(true)
+        expect(table.is_event_enabled(cranelift_fn, ObserverEventDomainV1.Memory, 0u32, epoch2).unwrap()).to_equal(false)
+        expect(table.is_mask_enabled(cranelift_fn, ObserverEventDomainV1.Data, 8u64, epoch2).unwrap()).to_equal(true)
+        expect(table.is_event_enabled_fast(cranelift_fn, ObserverEventDomainV1.Call, 0u32, epoch2)).to_equal(true)
+        expect(table.is_event_enabled(cranelift_fn, ObserverEventDomainV1.Call, 64u32, epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(table.is_event_enabled(interp_fn, ObserverEventDomainV1.Log, 0u32, epoch2).unwrap_err()).to_equal(TraceFailureV1.InvalidMap)
+
+        # Atomic single-object domain swap advances epoch and invalidates epoch2
+        val receipt = table.swap_domain_mask(cranelift_fn, ObserverEventDomainV1.Memory, 16u64, epoch2).unwrap()
+        expect(receipt.previous_epoch).to_equal(epoch2)
+        expect(receipt.new_epoch).to_equal(3u64)
+        expect(receipt.previous_masks.memory_mask).to_equal(0u64)
+        expect(receipt.new_masks.memory_mask).to_equal(16u64)
+        expect(table.is_event_enabled_fast(cranelift_fn, ObserverEventDomainV1.Memory, 4u32, epoch2)).to_equal(false)
+        expect(table.is_event_enabled_fast(cranelift_fn, ObserverEventDomainV1.Memory, 4u32, 3u64)).to_equal(true)
+
+        # Atomic table swap validates all entries before replacing state
+        val bad_entries = [
+            CodeObjectMaskEntryV1(code_object: cranelift_fn, masks: init_masks, bound_epoch: 1u64),
+            CodeObjectMaskEntryV1(code_object: make_code_obj(MaskBackendKindV1.Interpreter, 0u64, 1u64), masks: init_masks, bound_epoch: 1u64)
+        ]
+        expect(table.swap_table(bad_entries, 3u64).unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+        expect(table.current_epoch()).to_equal(3u64)
+
+        val good_entries = [
+            CodeObjectMaskEntryV1(code_object: interp_fn, masks: CodeObjectEventMaskSetV1.uniform(1u64), bound_epoch: 1u64),
+            CodeObjectMaskEntryV1(code_object: cranelift_fn, masks: init_masks, bound_epoch: 1u64)
+        ]
+        val epoch4 = table.swap_table(good_entries, 3u64).unwrap()
+        expect(epoch4).to_equal(4u64)
+        expect(table.object_count()).to_equal(2)
+        expect(table.is_event_enabled_fast(interp_fn, ObserverEventDomainV1.Perf, 0u32, epoch4)).to_equal(true)
+
+    it "produces deterministic sorted SDN snapshots regardless of registration order":
+        val obj_a = make_code_obj(MaskBackendKindV1.Cranelift, 1u64, 5u64)
+        val obj_b = make_code_obj(MaskBackendKindV1.Interpreter, 1u64, 2u64)
+        val m1 = CodeObjectEventMaskSetV1(log_mask: 1u64, perf_mask: 2u64, memory_mask: 3u64, data_mask: 4u64, call_mask: 5u64)
+        val m2 = CodeObjectEventMaskSetV1(log_mask: 9u64, perf_mask: 0u64, memory_mask: 1u64, data_mask: 0u64, call_mask: 2u64)
+
+        var t1 = ObserverEventMaskTableV1.create(4).unwrap()
+        var e1 = t1.current_epoch()
+        e1 = t1.register_object(obj_b, m2, e1).unwrap()
+        e1 = t1.register_object(obj_a, m1, e1).unwrap()
+
+        var t2 = ObserverEventMaskTableV1.create(4).unwrap()
+        var e2 = t2.current_epoch()
+        e2 = t2.register_object(obj_a, m1, e2).unwrap()
+        e2 = t2.register_object(obj_b, m2, e2).unwrap()
+
+        # Both tables have identical sorted object order, with Cranelift before Interpreter
+        val sdn1 = t1.to_sdn()
+        val sdn2 = t2.to_sdn()
+        expect(sdn1).to_contain("backend: cranelift")
+        expect(sdn1).to_contain("backend: interpreter")
+        expect(sdn1).to_contain("object_count: 2")
+        expect(sdn2).to_contain("object_count: 2")
+
+        # swap_table normalizes bound_epoch across both regardless of input order
+        val epoch_a = t1.swap_table([
+            CodeObjectMaskEntryV1(code_object: obj_b, masks: m2, bound_epoch: 1u64),
+            CodeObjectMaskEntryV1(code_object: obj_a, masks: m1, bound_epoch: 1u64)
+        ], e1).unwrap()
+        val epoch_b = t2.swap_table([
+            CodeObjectMaskEntryV1(code_object: obj_a, masks: m1, bound_epoch: 1u64),
+            CodeObjectMaskEntryV1(code_object: obj_b, masks: m2, bound_epoch: 1u64)
+        ], e2).unwrap()
+        expect(epoch_a).to_equal(epoch_b)
+        expect(t1.to_sdn()).to_equal(t2.to_sdn())
+
+describe "D9 lazy log purity and D14 4-layer redaction (observer_lazy_log_redact_v1)":
+    it "rejects impure io, mut, and ffi descriptors fail-closed":
+        val io_desc = create_lazy_log_descriptor_v1(
+            1u64, "net", LazyLogLevelV1.Info, "pure_fmt(x)", ["pure"], [LogEffectKindV1.Io], []
+        )
+        expect(io_desc.unwrap_err()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val mut_marker = create_lazy_log_descriptor_v1(
+            2u64, "vfs", LazyLogLevelV1.Debug, "pure_fmt(x)", ["mut"], [LogEffectKindV1.Pure], []
+        )
+        expect(mut_marker.unwrap_err()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val ffi_expr = create_lazy_log_descriptor_v1(
+            3u64, "drv", LazyLogLevelV1.Warn, "call rt_env_get(\"KEY\")", ["pure"], [LogEffectKindV1.Pure], []
+        )
+        expect(ffi_expr.unwrap_err()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val mut_expr = create_lazy_log_descriptor_v1(
+            4u64, "mem", LazyLogLevelV1.Error, "format(@mut counter)", [], [], []
+        )
+        expect(mut_expr.unwrap_err()).to_equal(TraceFailureV1.UnsupportedProfile)
+
+        val bad_id = create_lazy_log_descriptor_v1(
+            0u64, "mem", LazyLogLevelV1.Info, "ok", ["pure"], [], []
+        )
+        expect(bad_id.unwrap_err()).to_equal(TraceFailureV1.InvalidArgument)
+
+    it "defers pure payload evaluation when log mask is disabled and materializes when enabled":
+        val desc = create_lazy_log_descriptor_v1(
+            42u64,
+            "auth",
+            LazyLogLevelV1.Info,
+            "login status=ok token=supersecret123",
+            ["pure"],
+            [LogEffectKindV1.Pure],
+            [LogFieldV1(field_name: "subsystem", field_value: "auth")]
+        ).unwrap()
+        expect(desc.state).to_equal(LogPayloadStateV1.Deferred)
+
+        val policy = default_d14_redaction_policy_v1()
+        val skipped = evaluate_lazy_log_v1(desc, false, policy, RedactionBoundaryTierV1.InternalTrace).unwrap()
+        expect(skipped.state).to_equal(LogPayloadStateV1.Skipped)
+        expect(skipped.payload).to_equal("")
+        expect(skipped.fields.len()).to_equal(0)
+
+        val materialized = evaluate_lazy_log_v1(desc, true, policy, RedactionBoundaryTierV1.InternalTrace).unwrap()
+        expect(materialized.state).to_equal(LogPayloadStateV1.Materialized)
+        expect(materialized.payload).to_contain("status=ok")
+        expect(materialized.payload).to_contain(D14_REDACTED_MARKER_V1)
+        expect(materialized.payload.contains("supersecret123")).to_equal(false)
+
+    it "applies all 4 D14 redaction layers (FieldName, SecretTokenPattern, BoundaryTier, EmergencyFallback)":
+        val policy = default_d14_redaction_policy_v1()
+        val fields = [
+            LogFieldV1(field_name: "api_key", field_value: "raw-key-99"),
+            LogFieldV1(field_name: "note", field_value: "auth Bearer tok_abc123 and ghp_xyz987"),
+            LogFieldV1(field_name: "email", field_value: "alice@example.com"),
+            LogFieldV1(field_name: "subsystem", field_value: "gateway"),
+            LogFieldV1(field_name: "extra_debug", field_value: "internal-state")
+        ]
+
+        # InternalTrace triggers FieldName + SecretTokenPattern, keeps allowlisted + non-PII fields
+        val internal_res = apply_four_layer_redaction_v1(
+            "session=sess123 path=/home/alice/key.pem AKIAIOSFODNN7EXAMPLE",
+            fields,
+            policy,
+            RedactionBoundaryTierV1.InternalTrace
+        )
+        expect(internal_res.triggered_layers.contains(RedactionLayerV1.FieldName)).to_equal(true)
+        expect(internal_res.triggered_layers.contains(RedactionLayerV1.SecretTokenPattern)).to_equal(true)
+        expect(internal_res.redacted_text.contains("AKIAIOSFODNN7EXAMPLE")).to_equal(false)
+
+        # ProcessBoundary triggers BoundaryTier for PII fields (email) and @ emails
+        val proc_res = apply_four_layer_redaction_v1(
+            "contact alice@example.com",
+            fields,
+            policy,
+            RedactionBoundaryTierV1.ProcessBoundary
+        )
+        expect(proc_res.triggered_layers.contains(RedactionLayerV1.BoundaryTier)).to_equal(true)
+        expect(proc_res.redacted_text.contains("alice@example.com")).to_equal(false)
+
+        # ExternalExport strips non-allowlisted fields and user home paths
+        val ext_res = apply_four_layer_redaction_v1(
+            "dump /home/alice/config.sdn",
+            fields,
+            policy,
+            RedactionBoundaryTierV1.ExternalExport
+        )
+        expect(ext_res.triggered_layers.contains(RedactionLayerV1.BoundaryTier)).to_equal(true)
+        expect(ext_res.redacted_text.contains("/home/alice")).to_equal(false)
+        for f in ext_res.redacted_fields:
+            if f.field_name == "subsystem":
+                expect(f.field_value).to_equal("gateway")
+            if f.field_name == "extra_debug":
+                expect(f.field_value).to_equal(D14_REDACTED_MARKER_V1)
+
+        # EmergencyFallback triggers when residual marker or oversized payload breaches safety invariant
+        var strict_policy = default_d14_redaction_policy_v1()
+        strict_policy.max_safe_payload_bytes = 12
+        val emerg_res = apply_four_layer_redaction_v1(
+            "oversized clean diagnostic text",
+            [LogFieldV1(field_name: "subsystem", field_value: "ok")],
+            strict_policy,
+            RedactionBoundaryTierV1.InternalTrace
+        )
+        expect(emerg_res.triggered_layers.contains(RedactionLayerV1.EmergencyFallback)).to_equal(true)
+        expect(emerg_res.redacted_text).to_equal(D14_EMERGENCY_MARKER_V1)
+
+    it "exports deterministic sorted SDN records with defense-in-depth redaction":
+        val policy = default_d14_redaction_policy_v1()
+        val rec_b = RedactedLogRecordV1(
+            log_id: 20u64,
+            subsystem: "vfs",
+            level: LazyLogLevelV1.Warn,
+            state: LogPayloadStateV1.Materialized,
+            boundary_tier: RedactionBoundaryTierV1.ExternalExport,
+            payload: "Bearer secret_leak_val",
+            fields: [
+                LogFieldV1(field_name: "z_secret", field_value: "leak"),
+                LogFieldV1(field_name: "subsystem", field_value: "vfs")
+            ],
+            triggered_layers: [RedactionLayerV1.SecretTokenPattern],
+            redaction_count: 1u64
+        )
+        val rec_a = RedactedLogRecordV1(
+            log_id: 10u64,
+            subsystem: "net",
+            level: LazyLogLevelV1.Info,
+            state: LogPayloadStateV1.Materialized,
+            boundary_tier: RedactionBoundaryTierV1.InternalTrace,
+            payload: "rx ok",
+            fields: [LogFieldV1(field_name: "subsystem", field_value: "net")],
+            triggered_layers: [],
+            redaction_count: 0u64
+        )
+
+        val sdn_one = redacted_log_records_to_sdn([rec_b, rec_a])
+        val sdn_two = redacted_log_records_to_sdn([rec_a, rec_b])
+        expect(sdn_one).to_equal(sdn_two)
+        expect(sdn_one).to_contain("record_count: 2")
+        expect(sdn_one.contains("secret_leak_val")).to_equal(false)
+        expect(sdn_one).to_contain(D14_REDACTED_MARKER_V1)
