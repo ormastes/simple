@@ -1,10 +1,10 @@
 # `SIMPLE_EXTREME_PUBLIC_API` Flip Readiness & AC-8 API Surface Baseline Audit
 
 **Date:** 2026-12-06  
-**Branch / Base Commit:** `release/1.0.0` (`1ea823e4349`)  
+**Branch / Base Commit:** `release/1.0.0` (Wave 1 baseline `1ea823e4349`; Wave 2 Lane C remediation on `c6c5d45db59`)  
 **Requirements:** `REQ-PROD-007` (`doc/02_requirements/feature/simple_1_0_production_readiness.md`), `REQ-EAPI-001`–`REQ-EAPI-009` (`doc/02_requirements/feature/extreme_typing_traceability.md`), AC-8 (`doc/08_tracking/api_surface/README.md`)  
-**Executable System Spec:** `test/03_system/compiler/robustness_cached_admission_parity_spec.spl`  
-**Verdict:** **HOLD (Not Ready to Flip Default to `deny` at `robust`)** — Opt-in enforcement (`SIMPLE_EXTREME_PUBLIC_API=1` + `SIMPLE_SAFETY_PROFILE=robust`) and fresh-vs-cached admission refusal parity are active and verified, but flipping the unset default from `warn_only` to `deny` remains blocked on E3 stdlib migration (13,785 bare-builtin `pub fn`s across `src/lib/`), AC-8 snapshot-guard repair, and E4 multi-engine cache-identity parity.
+**Executable System Specs:** `test/03_system/compiler/robustness_cached_admission_parity_spec.spl`, `test/03_system/compiler/extreme_public_api_e3_progress_spec.spl`  
+**Verdict:** **HOLD (Not Ready to Flip Default to `deny` at `robust`)** — Opt-in enforcement (`SIMPLE_EXTREME_PUBLIC_API=1` + `SIMPLE_SAFETY_PROFILE=robust`) and fresh-vs-cached admission refusal parity are active and verified. Wave 2 Lane C closed **G2** (disposition summary exhaustiveness at `moderate` -> `"advisory"`) and **G4** (AC-8 guard parser repair, baseline/arch-hash reconciliation, and quarantine clearance) and completed **G1 Batch 1** (privatizing all 4 non-workaround file-internal `_`-prefixed `pub fn` helpers in `src/lib/`). Flipping the unset default from `warn_only` to `deny` remains blocked on full **G1** E3 stdlib migration (13,764 remaining bare-builtin `pub fn`s across `src/lib/`) and **G3** E4 multi-engine cache-identity parity.
 
 ---
 
@@ -21,8 +21,8 @@ The named rule `extreme_public_api` is activated through `src/compiler/00.common
 
 Separately, `src/compiler/80.driver/driver_pipeline_passes.spl:22-28` preserves mandatory ownership/borrow enforcement for admitted strict no-GC modules: when `self.ctx.options.no_borrow_check` is set alongside `self.ctx.nogc_ownership_required`, `borrow_check()` records `NOGC-POLICY-002: --no-borrow-check cannot disable mandatory ownership checking for admitted strict no-GC modules` and returns `false`.
 
-### Minor Code-Inspection Finding in `api_publication_activation_v1.spl`
-In `src/compiler/00.common/api_publication_activation_v1.spl:51-54`, `extreme_public_api_effective_profile_summary_v1()` matches `api_publication_disposition_v1(profile_name)` against `ApiPublicationDispositionV1.Deny`, `ApiPublicationDispositionV1.Warn`, and `ApiPublicationDispositionV1.Off`. However, `ApiPublicationDispositionV1` (`src/compiler/00.common/api_publication_decision_v1.spl:14-17`) defines `Advisory`, `Warn`, and `Deny` (not `Off`). At `robust` and `strict` this arm is unreachable, so current `robust`/`strict` summaries are unaffected, but `moderate` + `SIMPLE_EXTREME_PUBLIC_API=1` should map `ApiPublicationDispositionV1.Advisory` to `"advisory"` before flipping the default.
+### Code-Inspection Finding in `api_publication_activation_v1.spl` — CLOSED (Wave 2 Lane C)
+Wave 1 identified that `src/compiler/00.common/api_publication_activation_v1.spl:51-54` matched `api_publication_disposition_v1(profile_name)` against `ApiPublicationDispositionV1.Off` instead of `ApiPublicationDispositionV1.Advisory`. Wave 2 Lane C updated the arm to `case ApiPublicationDispositionV1.Advisory: "advisory"` and added unit (`test/01_unit/compiler/driver/api_publication_guard_v1_spec.spl`) and subprocess-isolated system (`test/03_system/compiler/extreme_public_api_e3_progress_spec.spl`) coverage verifying `moderate` + `SIMPLE_EXTREME_PUBLIC_API=1` produces `profile=moderate flag=1 disposition=advisory denies_cached_admission=false`.
 
 ---
 
@@ -94,12 +94,51 @@ Flipping `SIMPLE_EXTREME_PUBLIC_API` unset default to `deny` at `robust` today w
 
 ---
 
-## 4. Required Exit Gates Before Flipping `SIMPLE_EXTREME_PUBLIC_API` Default to `deny` at `robust`
+## 4. Wave 2 Lane C Remediation Progress (Before / After Metrics)
 
-| Gate | Blocker | Concrete Exit Criterion |
-|---|---|---|
-| **G1 · E3 Stdlib Migration** | 13,785 bare-builtin `pub fn`s across `src/lib/` (84.3%) and 2,253 legacy `@allow(primitive_api)` markers that do not waive `extreme_public_api` | Migrate exported hosted-SDK stdlib entrypoints (or isolate raw FFI/primitive helpers behind private modules + typed `newunit`/domain facades per `REQ-EAPI-007`) and verify a representative hosted app + self-hosted check compiles cleanly with `SIMPLE_EXTREME_PUBLIC_API=1 SIMPLE_SAFETY_PROFILE=robust`. |
-| **G2 · Disposition Summary Exhaustiveness** | `api_publication_activation_v1.spl:54` matches `ApiPublicationDispositionV1.Off` instead of `ApiPublicationDispositionV1.Advisory` | Update the summary formatter to match `ApiPublicationDispositionV1.Advisory -> "advisory"` and cover `moderate` + `SIMPLE_EXTREME_PUBLIC_API=1` in unit/system tests. |
-| **G3 · E4 Multi-Engine & Policy-Bound Cache Parity** | Cached SMF (`driver_api_interpret.spl`) and native no-op (`driver_orchestration.spl`) currently refuse all cached hits when `denies_cached_admission_v1()` is `true`; REPL/JIT/dynload parity needs unified admission (`REQ-EAPI-005`/`006`) | Bind assurance policy + `extreme_public_api` disposition + semantic-surface digests into SMF and native no-op cache keys (retaining fail-closed refusal whenever digests are absent or weaker) and verify REPL last-valid-state preservation on denial. |
-| **G4 · AC-8 Guard Repair & Baseline Reconciliation** | `check-api-arch-guard.shs` aborts with exit 1 on trailing-comma exports; `baseline.sdn` has 17 malformed entries, 6 docstring false positives, 6 zero-coverage roots, 32 uncaptured files, and stale `00_compiler_architecture.md` hash | Fix multi-line `export` / docstring handling (or supersede grep extraction with compiler-owned `PublicSurfaceGraph` from `src/compiler/35.semantics/lint/semantic_api/exported_graph.spl`), resolve the 3 quarantined `std.http_server.*` E0410 specs, and refresh `baseline.sdn` + `arch_doc_hashes.txt` in a dedicated reviewed PR. |
-| **G5 · Gate 2 Parity Regression Protection** | Fresh vs. cached enforcement parity and strict no-GC borrow protection must never regress | Keep `test/03_system/compiler/robustness_cached_admission_parity_spec.spl` and `test/01_unit/compiler/driver/api_publication_guard_v1_spec.spl` green on both interpreter and self-hosted native runners, including `NOGC-POLICY-002` in `driver_pipeline_passes.spl`. |
+| Metric / Blocker | Wave 1 Baseline (`1ea823e4349`) | Pre-Batch Head (`c6c5d45db59`) | After Wave 2 Lane C | Delta (Batch) | Status |
+|---|---:|---:|---:|---:|---|
+| `api_publication_activation_v1.spl` `Advisory` arm | broken (`Off`) | broken (`Off`) | `Advisory -> "advisory"` | fixed | **CLOSED (G2)** |
+| `check-api-arch-guard.shs` live execution | FAIL (exit 1, ~106s) | FAIL (exit 1, ~106s) | **PASS (exit 0, ~0.46s)** | GREEN (~220x faster) | **CLOSED (G4)** |
+| `baseline.sdn` module blocks | 10 (drifted, 32 missing) | 10 (drifted) | **41** (reconciled) | +31 reconciled | **CLOSED (G4)** |
+| `baseline.sdn` symbol entries (unique per module) | 300 (298 unique) | 300 (298 unique) | **639 (639 unique)** | +341 unique | **CLOSED (G4)** |
+| `baseline.sdn` malformed / glob entries | 17 | 17 | **0** | -17 | **CLOSED (G4)** |
+| `baseline.sdn` docstring false positives | 6 | 6 | **0** | -6 | **CLOSED (G4)** |
+| `baseline.sdn` duplicate per-module entries | 2 | 2 | **0** | -2 | **CLOSED (G4)** |
+| `http/limits.spl` + `path_security.spl` symbols captured | 0 live (16 dropped) | 0 live (16 dropped) | **16** (9 + 7 recovered) | +16 | **CLOSED (G4)** |
+| `arch_doc_hashes.txt` mismatches | 1 (`00_compiler_architecture.md`) | 1 | **0** | -1 | **CLOSED (G4)** |
+| `quarantine.md` active quarantined specs | 3 (`std.http_server.*`) | 3 | **0** (all 3 pass check & 26/26 test) | -3 | **CLOSED (G4)** |
+| `src/lib/` total `pub fn` declarations | 16,350 | 16,240 | **16,236** | -4 (-114 vs W1) | **IN PROGRESS (G1)** |
+| `src/lib/` bare-builtin `pub fn` declarations | 13,785 (84.3%) | 13,767 (84.8%) | **13,764 (84.8%)** | -3 (-21 vs W1) | **IN PROGRESS (G1)** |
+| `src/lib/` underscore-prefixed `pub fn _*` | — | 98 (4 non-workaround file-only) | **94 (0 non-workaround file-only)** | -4 | **Batch 1 DONE (G1)** |
+
+### Post-Batch `src/lib/` Bare-Builtin Inventory (2026-12-06)
+
+| `src/lib/` Tree | `.spl` Files | Files with `export` | `export` Lines | `pub fn` Count | `pub fn` with Bare Builtins | Bare-Builtin Share |
+|---|---:|---:|---:|---:|---:|---:|
+| `src/lib/nogc_sync_mut` | 2,879 | 823 | 6,262 | 6,057 | 5,188 | 85.7% |
+| `src/lib/common` | 1,688 | 565 | 2,897 | 5,322 | 4,561 | 85.7% |
+| `src/lib/gc_async_mut` | 1,664 | 1,045 | 2,983 | 2,249 | 1,976 | 87.9% |
+| `src/lib/nogc_async_mut` | 2,037 | 1,051 | 3,883 | 1,634 | 1,211 | 74.1% |
+| `src/lib/nogc_async_mut_noalloc` | 188 | 54 | 399 | 77 | 71 | 92.2% |
+| Other `src/lib/*` packages | 1,790 | 1,288 | 2,814 | 897 | 757 | 84.4% |
+| **Total `src/lib/`** | **10,246** | **4,826** | **19,238** | **16,236** | **13,764** | **84.8%** |
+
+**G1 Batch 1 Privatized File-Internal Helpers (100% backward-compatible, 0 external callers):**
+- `src/lib/common/compress/utilities.spl`: `pub fn _validate_options` -> `fn _validate_options` (removed bare `u8` exposure)
+- `src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core_selectors.spl`: `pub fn _has_top_level_double_colon` -> `fn _has_top_level_double_colon` (removed bare `text`/`bool` exposure and obsolete `# @allow(primitive_api)` comment)
+- `src/lib/gc_async_mut/gpu/browser_engine/script/event_api.spl`: `pub fn _event_with_page_payload` -> `fn _event_with_page_payload` and `pub fn _event_execute_page_action` -> `fn _event_execute_page_action` (removed bare `text` exposure)
+
+*(Remaining 3 file-only `pub fn _*` in `src/lib/` — `platform/host_io.spl:_host_occupancy_worker` and `async_host/runtime.spl:_host_run_publish`/`_host_run_result_publish` — are explicitly documented cross-module thread/lambda-visibility callbacks and preserved intact.)*
+
+---
+
+## 5. Required Exit Gates Before Flipping `SIMPLE_EXTREME_PUBLIC_API` Default to `deny` at `robust`
+
+| Gate | Status | Blocker / Remaining Work | Concrete Exit Criterion |
+|---|---|---|---|
+| **G1 · E3 Stdlib Migration** | **IN PROGRESS (Batch 1 done)** | 13,764 bare-builtin `pub fn`s remain across `src/lib/` (84.8%) plus legacy `@allow(primitive_api)` markers that do not waive `extreme_public_api` | Migrate exported hosted-SDK stdlib entrypoints (or isolate raw FFI/primitive helpers behind private modules + typed `newunit`/domain facades per `REQ-EAPI-007`) and verify a representative hosted app + self-hosted check compiles cleanly with `SIMPLE_EXTREME_PUBLIC_API=1 SIMPLE_SAFETY_PROFILE=robust`. |
+| **G2 · Disposition Summary Exhaustiveness** | **CLOSED (2026-12-06)** | Fixed in `src/compiler/00.common/api_publication_activation_v1.spl` (`ApiPublicationDispositionV1.Advisory -> "advisory"`); covered by unit and SPipe tests | Keep `api_publication_guard_v1_spec.spl` and `extreme_public_api_e3_progress_spec.spl` green. |
+| **G3 · E4 Multi-Engine & Policy-Bound Cache Parity** | **OPEN** | Cached SMF (`driver_api_interpret.spl`) and native no-op (`driver_orchestration.spl`) currently refuse all cached hits when `denies_cached_admission_v1()` is `true`; REPL/JIT/dynload parity needs unified admission (`REQ-EAPI-005`/`006`) | Bind assurance policy + `extreme_public_api` disposition + semantic-surface digests into SMF and native no-op cache keys (retaining fail-closed refusal whenever digests are absent or weaker) and verify REPL last-valid-state preservation on denial. |
+| **G4 · AC-8 Guard Repair & Baseline Reconciliation** | **CLOSED (2026-12-06)** | Repaired `check-api-arch-guard.shs` (single-pass POSIX `awk`, ~0.46s) and `api_surface_snapshot.spl`; refreshed `baseline.sdn` (41 modules, 639 unique symbols, 0 malformed, 0 docstring false positives, 0 duplicates) + `arch_doc_hashes.txt`; cleared all 3 `quarantine.md` `std.http_server.*` specs. *(Note: the 6 `SNAPSHOT_ROOTS` without `export` statements remain tracked for compiler-owned `PublicSurfaceGraph` expansion.)* | Keep `sh scripts/check/check-api-arch-guard.shs` GREEN (`api_arch_guard_ok=true`) and `api_surface_snapshot_spec.spl` green. |
+| **G5 · Gate 2 Parity Regression Protection** | **PASS (Ongoing)** | Fresh vs. cached enforcement parity and strict no-GC borrow protection must never regress | Keep `test/03_system/compiler/robustness_cached_admission_parity_spec.spl`, `test/03_system/compiler/extreme_public_api_e3_progress_spec.spl`, and `test/01_unit/compiler/driver/api_publication_guard_v1_spec.spl` green on both interpreter and self-hosted native runners, including `NOGC-POLICY-002` in `driver_pipeline_passes.spl`. |
