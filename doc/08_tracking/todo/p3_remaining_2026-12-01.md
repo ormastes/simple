@@ -265,4 +265,17 @@ Open pure-Simple work carried forward:
    trampoline siblings); `migration` 3820 -> 3799 expected; 22 stale rows
    pruned (11291 -> 11269). Batch 13b remains: the 45 one-untagged dual
    symbols (batch-4 tag + unsafe-wrap + notes on both) — the last
-   scoped-set class with a proven recipe.
+   scoped-set class with a proven recipe. Batch 13b-i (2026-12-07, #15004)
+   took the small-file cluster (8 symbols): 4 with editable partners
+   reached evidence_required (`rt_array_data_ptr`, `rt_serial_write` —
+   neutral short-or-negative phrase covering the two files' conflicting
+   0/-1 docs — `rt_cuda_module_get_function`,
+   `rt_vulkan_compile_spirv_array`); 4 seed-std-paired
+   (`rt_string_len`/ends_with/starts_with, `rt_thread_local_free`) got the
+   editable side tagged+wrapped+noted (unsafe_missing 1 -> 0; state stays
+   migration_required until a Rust lane notes the seed partner — a new
+   recorded Rust-lane item). 3 stale rows pruned (11269 -> 11266);
+   `migration` 3799 -> 3795 expected. Remaining in the 45-class:
+   `concurrent_wrappers_spec` 16 (spec-internal wraps),
+   `cuda_native_profile` 8 (batch-4 pattern), `metal_readback_proof_spec`
+   8 (macOS-verify lane), packed-bytes probe 5 (excluded).
