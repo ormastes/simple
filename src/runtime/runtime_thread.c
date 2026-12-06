@@ -1203,6 +1203,7 @@ typedef struct RtPoolTask {
     int64_t scalar_input;
     int64_t (*boxed_entry)(int64_t, int64_t);
     int64_t boxed_closure;
+    int zero_arg_returns_native_i64;
     int64_t result;
     int done;
     int joined;
@@ -1257,6 +1258,7 @@ extern int64_t rt_closure_retain(int64_t closure_value);
 extern int64_t rt_closure_release(int64_t closure_value);
 extern int64_t rt_value_int(int64_t value);
 extern int64_t rt_value_unbox_int(int64_t value);
+#include "rt_pool_closure_result_abi_v1.h"
 
 static int64_t spl_pool_v1_boxed_task_dispatch(int64_t raw_task) {
     RtPoolTask* task = (RtPoolTask*)(intptr_t)raw_task;
@@ -1277,7 +1279,9 @@ static int64_t spl_pool_boxed0_task_dispatch(int64_t raw_task) {
     if (!task || !task->boxed_entry) return 0;
     int64_t closure = task->boxed_closure;
     int64_t (*entry0)(int64_t) = (int64_t (*)(int64_t))(intptr_t)task->boxed_entry;
-    int64_t result = rt_value_unbox_int(entry0(closure));
+    /* The original registered closure stays pinned through the call and decode. */
+    int64_t result = entry0(closure);
+    if (!task->zero_arg_returns_native_i64) result = rt_value_unbox_int(result);
     task->boxed_closure = 0;
     rt_closure_release(closure);
     return result;
@@ -1938,6 +1942,7 @@ int64_t rt_pool_submit(int64_t arg0, int64_t arg1) {
     if (boxed) {
         task->boxed_entry = (int64_t (*)(int64_t, int64_t))(intptr_t)boxed;
         task->boxed_closure = closure_ptr;
+        task->zero_arg_returns_native_i64 = spl_pool_closure_returns_native_i64(closure_ptr);
         task->entry = spl_pool_boxed0_task_dispatch;
         task->closure_ptr = (int64_t)(intptr_t)task;
     } else {

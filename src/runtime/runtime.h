@@ -998,6 +998,9 @@ int8_t   rt_heap_ref_registered_c(int64_t value);
 int8_t   rt_heap_ref_registered(int64_t value);
 #endif
 int64_t  rt_closure_new(int64_t func_ptr, int64_t capture_count);
+int64_t  rt_core_closure_new_native_i64_0_v1(int64_t func_ptr, int64_t capture_count, int64_t pool_abi);
+int64_t  rt_pool_native_i64_0_abi_v1(void);
+int64_t  rt_closure_returns_native_i64_0_v1(int64_t closure);
 int64_t  rt_closure_set_capture(int64_t closure, int64_t index, int64_t value);
 int64_t  rt_closure_get_capture(int64_t closure, int64_t index);
 int64_t  rt_closure_func_ptr(int64_t closure);

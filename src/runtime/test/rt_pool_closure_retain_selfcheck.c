@@ -79,6 +79,17 @@ static void pin_stats(int64_t* retains, int64_t* releases, int64_t* live) {
     if (spl_closure_pin_stats) spl_closure_pin_stats(retains, releases, live);
 }
 
+extern int64_t rt_pool_submit(int64_t function, int64_t environment);
+extern int64_t rt_pool_join(int64_t handle);
+
+static int64_t capture_raw(int64_t closure) {
+    return rt_closure_get_capture(closure, 0);
+}
+
+static int64_t capture_boxed(int64_t closure) {
+    return rt_value_int_wide(rt_closure_get_capture(closure, 0));
+}
+
 int main(void) {
     static int64_t blocker[2];
     blocker[0] = (int64_t)(uintptr_t)blocker_entry;
@@ -134,6 +145,34 @@ int main(void) {
     CHECK(rt_pool_state_close_v1(state) == 1);
     CHECK(rt_pool_state_destroy_v1(state) == 1);
     CHECK(atomic_load_explicit(&user_thread_notifications, memory_order_relaxed) > 0);
+    const int64_t inputs[] = {0, 8, 16, 11, 19, -16, INT64_MAX, INT64_MIN};
+    CHECK(rt_closure_returns_native_i64_0_v1(0) == 0);
+    CHECK(rt_core_closure_new_native_i64_0_v1((int64_t)(uintptr_t)capture_raw, 1, 0) == 3);
+    int native_supported = 0;
+#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+    native_supported = rt_pool_native_i64_0_abi_v1();
+    CHECK(native_supported == 1);
+#endif
+    for (int workers = 1; workers <= 4; workers *= 2) {
+        CHECK(rt_pool_set_parallelism(workers) >= 0);
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+            for (int raw = 0; raw <= native_supported; ++raw) {
+                CHECK(rt_transient_array_scope_begin() == 1);
+                int64_t callback = raw
+                    ? rt_core_closure_new_native_i64_0_v1((int64_t)(uintptr_t)capture_raw, 1, native_supported)
+                    : rt_closure_new((int64_t)(uintptr_t)capture_boxed, 1);
+                CHECK(rt_closure_returns_native_i64_0_v1(callback) == raw);
+                CHECK(rt_closure_set_capture(callback, 0, inputs[i]) == 1);
+                int64_t handle = rt_pool_submit(callback, 0);
+                CHECK(handle > 0);
+                rt_transient_array_scope_end();
+                CHECK(rt_pool_join(handle) == inputs[i]);
+                CHECK(rt_closure_func_ptr(callback) == 0);
+            }
+        }
+    }
+    pin_stats(&retains, &releases, &live);
+    CHECK(retains == 2 + 24 * (1 + native_supported) && releases == retains && live == 0);
     printf("SELFCHECK PASSED (0 failures)\n");
     return 0;
 }
