@@ -1,0 +1,258 @@
+use std.spec.*
+use app.cli.optional_tool_dispatch_v1.{
+    optional_tool_managed_dir_v1,
+    optional_tool_refusal_message_v1
+}
+use app.pkg.tools_gh.{
+    GithubToolsReleaseEntry,
+    TOOLS_INSTALL_RECEIPT_FILE,
+    TOOLS_INSTALL_RECEIPT_SCHEMA,
+    ToolsInstallRequest,
+    compare_tools_tags,
+    compute_file_sha256,
+    download_and_install_github_tools,
+    is_tools_release_tag,
+    list_github_tools_releases,
+    parse_sha256_sidecar,
+    platform_from_host_triple,
+    read_tools_install_receipt_text,
+    select_tools_release_from_entries,
+    tools_archive_name,
+    tools_github_download_url,
+    tools_version_from_tag,
+    validate_gh_repo,
+    validate_gh_tools_tag,
+    validate_tar_listing,
+    validate_tool_binary_name,
+    validate_tools_bundle,
+    validate_tools_platform,
+    validate_tools_variant
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+
+fn _make_test_archive(root: text, ver: text, platform: text, bundle: text) -> (text, text, text):
+    val prefix = if bundle == "mcp": "simple-mcp" else: "simple-tools"
+    val folder_name = "{prefix}-{ver}-{platform}"
+    val src_dir = root + "/src/" + folder_name
+    dir_create_all(src_dir + "/bin")
+    file_write(src_dir + "/LICENSE", "MIT\n")
+    file_write(src_dir + "/bin/simple_test_runner", "#!/bin/sh\necho runner-ok\n")
+    file_write(src_dir + "/bin/simple_mcp_server", "#!/bin/sh\necho mcp-ok\n")
+    val runner_sha = compute_file_sha256(src_dir + "/bin/simple_test_runner").unwrap()
+    file_write(src_dir + "/bin/simple_test_runner.sha256", "{runner_sha}  simple_test_runner\n")
+    val archive_name = "{folder_name}.tar.gz"
+    val archive_path = root + "/" + archive_name
+    val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", root + "/src", folder_name])
+    expect(rc).to_equal(0)
+    val archive_sha = compute_file_sha256(archive_path).unwrap()
+    val sha_path = archive_path + ".sha256"
+    file_write(sha_path, "{archive_sha}  {archive_name}\n")
+    (archive_path, sha_path, archive_sha)
+
+describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
+    it "validates GitHub repos, release tags, platforms, bundles, variants, and tool names":
+        expect(validate_gh_repo("ormastes/simple").is_ok()).to_equal(true)
+        expect(validate_gh_repo("bad").is_err()).to_equal(true)
+        expect(validate_gh_repo("../evil/repo").is_err()).to_equal(true)
+        expect(validate_gh_repo("owner/repo/extra").is_err()).to_equal(true)
+
+        expect(validate_gh_tools_tag("tools-1.0.0-rc.77").is_ok()).to_equal(true)
+        expect(validate_gh_tools_tag("tools-v1.0.0-rc.1").is_ok()).to_equal(true)
+        expect(validate_gh_tools_tag("tools-v1.0.0").is_ok()).to_equal(true)
+        expect(validate_gh_tools_tag("../bad").is_err()).to_equal(true)
+        expect(validate_gh_tools_tag("-leading").is_err()).to_equal(true)
+
+        expect(is_tools_release_tag("tools-1.0.0-rc.77")).to_equal(true)
+        expect(is_tools_release_tag("tools-v1.0.0")).to_equal(true)
+        expect(is_tools_release_tag("rc-1.0.0-rc.76")).to_equal(false)
+
+        expect(validate_tools_platform("linux-aarch64").is_ok()).to_equal(true)
+        expect(validate_tools_platform("windows-x86_64-msvc").is_ok()).to_equal(true)
+        expect(validate_tools_platform("darwin-arm64").is_ok()).to_equal(true)
+        expect(validate_tools_platform("plan9-mips").is_err()).to_equal(true)
+
+        expect(validate_tools_bundle("tools").is_ok()).to_equal(true)
+        expect(validate_tools_bundle("mcp").is_ok()).to_equal(true)
+        expect(validate_tools_bundle("other").is_err()).to_equal(true)
+
+        expect(validate_tools_variant("release").is_ok()).to_equal(true)
+        expect(validate_tools_variant("debug").is_ok()).to_equal(true)
+        expect(validate_tools_variant("nightly").is_err()).to_equal(true)
+
+        expect(validate_tool_binary_name("simple_test_runner").is_ok()).to_equal(true)
+        expect(validate_tool_binary_name("../evil").is_err()).to_equal(true)
+        expect(validate_tool_binary_name("dir/bin").is_err()).to_equal(true)
+
+    it "extracts versions, builds asset names/URLs, maps host triples, and orders tags newest-first":
+        expect(tools_version_from_tag("tools-1.0.0-rc.77")).to_equal("1.0.0-rc.77")
+        expect(tools_version_from_tag("tools-v1.0.0-rc.2")).to_equal("1.0.0-rc.2")
+        expect(tools_version_from_tag("tools-v1.0.0")).to_equal("1.0.0")
+
+        expect(tools_archive_name("tools", "1.0.0-rc.77", "linux-aarch64", "release"))
+            .to_equal("simple-tools-1.0.0-rc.77-linux-aarch64.tar.gz")
+        expect(tools_archive_name("mcp", "1.0.0-rc.77", "darwin-arm64", "debug"))
+            .to_equal("simple-mcp-1.0.0-rc.77-darwin-arm64-debug.tar.gz")
+
+        val url = tools_github_download_url("ormastes/simple", "tools-1.0.0-rc.77", "simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
+        expect(url.unwrap()).to_equal("https://github.com/ormastes/simple/releases/download/tools-1.0.0-rc.77/simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
+
+        expect(platform_from_host_triple("aarch64-unknown-linux-gnu")).to_equal("linux-aarch64")
+        expect(platform_from_host_triple("x86_64-pc-windows-msvc")).to_equal("windows-x86_64-msvc")
+        expect(platform_from_host_triple("aarch64-apple-darwin")).to_equal("darwin-arm64")
+
+        expect(compare_tools_tags("tools-v1.0.0", "tools-v1.0.0-rc.99")).to_be_greater_than(0)
+        expect(compare_tools_tags("tools-1.0.0-rc.77", "tools-1.0.0-rc.9")).to_be_greater_than(0)
+        expect(compare_tools_tags("tools-1.0.0-rc.77.2", "tools-1.0.0-rc.77")).to_be_greater_than(0)
+
+    it "selects newest matching release entry that carries the requested platform archive":
+        val entries = [
+            GithubToolsReleaseEntry(tag: "tools-1.0.0-rc.76", name: "rc76", prerelease: true,
+                published_at: "2026-12-06T00:00:00Z",
+                assets: ["simple-tools-1.0.0-rc.76-linux-aarch64.tar.gz"]),
+            GithubToolsReleaseEntry(tag: "tools-1.0.0-rc.77", name: "rc77", prerelease: true,
+                published_at: "2026-12-07T00:00:00Z",
+                assets: ["simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz"])
+        ]
+        val picked_arm = select_tools_release_from_entries(entries, "", "", "tools", "linux-aarch64", "release").unwrap()
+        expect(picked_arm.0).to_equal("tools-1.0.0-rc.76")
+        expect(picked_arm.2).to_equal("simple-tools-1.0.0-rc.76-linux-aarch64.tar.gz")
+
+        val picked_x64 = select_tools_release_from_entries(entries, "", "", "tools", "linux-x86_64", "release").unwrap()
+        expect(picked_x64.0).to_equal("tools-1.0.0-rc.77")
+
+    it "parses sha256 sidecars strictly and rejects path traversal in tar listings":
+        val digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        expect(parse_sha256_sidecar("{digest}  simple-tools.tar.gz\n", "simple-tools.tar.gz").unwrap()).to_equal(digest)
+        expect(parse_sha256_sidecar("{digest} *simple-tools.tar.gz\n", "simple-tools.tar.gz").unwrap()).to_equal(digest)
+        expect(parse_sha256_sidecar("{digest}  wrong.tar.gz\n", "simple-tools.tar.gz").is_err()).to_equal(true)
+        expect(parse_sha256_sidecar("not-a-hash  simple-tools.tar.gz\n", "simple-tools.tar.gz").is_err()).to_equal(true)
+
+        expect(validate_tar_listing("simple-tools-1.0/bin/sj\nsimple-tools-1.0/LICENSE\n").is_ok()).to_equal(true)
+        expect(validate_tar_listing("/etc/passwd\n").is_err()).to_equal(true)
+        expect(validate_tar_listing("simple-tools/../../evil\n").is_err()).to_equal(true)
+        expect(validate_tar_listing("").is_err()).to_equal(true)
+
+    it "installs verified tools from archive, writes SDN receipt, filters tool selection, and fails closed on bad SHA-256":
+        dir_create_all("build/test-tmp")
+        val tmp = secure_temp_dir("build/test-tmp", "tools-gh-spec-").unwrap()
+        val (archive_path, sha_path, archive_sha) = _make_test_archive(tmp, "1.0.0-rc.77", "linux-aarch64", "tools")
+
+        # 1. Tampered SHA-256 must fail closed
+        val bad_sha_path = tmp + "/bad.sha256"
+        file_write(bad_sha_path, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-tools-1.0.0-rc.77-linux-aarch64.tar.gz\n")
+        val bad_dir = tmp + "/install-bad"
+        val bad_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: [],
+            install_dir: bad_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: bad_sha_path,
+            dry_run: false, force: false
+        ))
+        expect(bad_res.is_err()).to_equal(true)
+        expect(file_exists(bad_dir + "/simple_test_runner")).to_equal(false)
+
+        # 2. Full install verifies SHA-256, extracts bin/, writes receipt
+        val install_dir = tmp + "/install-full"
+        val ok_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: [],
+            install_dir: install_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false
+        )).unwrap()
+        expect(ok_res.status).to_equal("installed")
+        expect(ok_res.archive_sha256).to_equal(archive_sha)
+        expect(ok_res.installed.len()).to_equal(2)
+        expect(file_exists(install_dir + "/simple_test_runner")).to_equal(true)
+        expect(file_exists(install_dir + "/simple_mcp_server")).to_equal(true)
+        expect(file_exists(install_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        val receipt = read_tools_install_receipt_text(install_dir).unwrap()
+        expect(receipt).to_contain(TOOLS_INSTALL_RECEIPT_SCHEMA)
+        expect(receipt).to_contain("tools-1.0.0-rc.77")
+        expect(receipt).to_contain(archive_sha)
+
+        # 3. Single-tool filter installs only the requested binary
+        val single_dir = tmp + "/install-single"
+        val single_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: ["simple_test_runner"],
+            install_dir: single_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false
+        )).unwrap()
+        expect(single_res.installed.len()).to_equal(1)
+        expect(file_exists(single_dir + "/simple_test_runner")).to_equal(true)
+        expect(file_exists(single_dir + "/simple_mcp_server")).to_equal(false)
+
+        # 4. Dry-run with explicit tag makes zero disk changes
+        val dry_dir = tmp + "/install-dry"
+        val dry_res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "tools-1.0.0-rc.77", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: [],
+            install_dir: dry_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: "", local_sha256_file: "",
+            dry_run: true, force: false
+        )).unwrap()
+        expect(dry_res.status).to_equal("dry_run")
+        expect(dry_res.dry_run).to_equal(true)
+        expect(file_exists(dry_dir)).to_equal(false)
+
+        dir_remove_all(tmp)
+
+    it "queries and downloads tools end-to-end via an explicit GitHub CLI mock":
+        dir_create_all("build/test-tmp")
+        val tmp = secure_temp_dir("build/test-tmp", "tools-gh-mock-").unwrap()
+        val (archive_path, sha_path, archive_sha) = _make_test_archive(tmp, "1.0.0-rc.77", "linux-aarch64", "tools")
+        val mock_gh = tmp + "/mock-gh.sh"
+        val script = "#!/bin/sh\n" +
+            "if [ \"$1\" = \"api\" ]; then\n" +
+            "  printf '[{\"tag_name\":\"tools-1.0.0-rc.77\",\"name\":\"tools-1.0.0-rc.77\",\"draft\":false,\"prerelease\":true,\"published_at\":\"2026-12-07T00:00:00Z\",\"assets\":[{\"name\":\"simple-tools-1.0.0-rc.77-linux-aarch64.tar.gz\"},{\"name\":\"simple-tools-1.0.0-rc.77-linux-aarch64.tar.gz.sha256\"}]}]\\n'\n" +
+            "  exit 0\n" +
+            "fi\n" +
+            "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"download\" ]; then\n" +
+            "  pat=\"\"; outdir=\"\"\n" +
+            "  shift 3\n" +
+            "  while [ \"$#\" -gt 0 ]; do\n" +
+            "    case \"$1\" in\n" +
+            "      --pattern) pat=\"$2\"; shift 2 ;;\n" +
+            "      --dir) outdir=\"$2\"; shift 2 ;;\n" +
+            "      --repo) shift 2 ;;\n" +
+            "      *) shift ;;\n" +
+            "    esac\n" +
+            "  done\n" +
+            "  cp \"" + tmp + "/$pat\" \"$outdir/$pat\"\n" +
+            "  exit 0\n" +
+            "fi\n" +
+            "exit 1\n"
+        file_write(mock_gh, script)
+        val (_, _, chmod_rc) = process_run("chmod", ["+x", mock_gh])
+        expect(chmod_rc).to_equal(0)
+
+        val listed = list_github_tools_releases("ormastes/simple", 10, mock_gh).unwrap()
+        expect(listed.len()).to_equal(1)
+        expect(listed[0].tag).to_equal("tools-1.0.0-rc.77")
+
+        val install_dir = tmp + "/gh-installed"
+        val res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "", version: "", bundle: "tools",
+            platform: "linux-aarch64", variant: "release", tool_names: [],
+            install_dir: install_dir, cache_dir: tmp + "/gh-cache", github_cli: mock_gh,
+            local_archive: "", local_sha256_file: "",
+            dry_run: false, force: false
+        )).unwrap()
+        expect(res.status).to_equal("installed")
+        expect(res.tag).to_equal("tools-1.0.0-rc.77")
+        expect(res.archive_sha256).to_equal(archive_sha)
+        expect(file_exists(install_dir + "/simple_test_runner")).to_equal(true)
+        expect(file_exists(install_dir + "/simple_mcp_server")).to_equal(true)
+
+        dir_remove_all(tmp)
+
+    it "exposes managed tools bin dir and pkg tools install hint in optional_tool_dispatch_v1":
+        val managed = optional_tool_managed_dir_v1()
+        expect(managed).to_end_with("simple/tools/bin")
+        val msg = optional_tool_refusal_message_v1("test")
+        expect(msg).to_contain("simple pkg tools install")
