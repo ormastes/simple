@@ -10,7 +10,7 @@
 # typed lifecycle, and container_backend_candidates_macos_v1 selection.
 
 use std.spec.*
-use std.platform.{is_macos, get_temp_dir, host_arch}
+use std.platform.{is_macos, get_temp_dir}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.contracts.container.capability_report_v1.{
     ContainerCapabilityFlagV1, ContainerCapabilityRequirementV1,
@@ -68,20 +68,20 @@ describe "macOS Seatbelt live container runtime":
             root_view_kind: PURE_CONTAINER_ROOT_VIEW_SPLIT_V1,
             roots_digest: sha256_text("sys-live"),
             wall: SosixContainMillisV1(30000)))
-        expect(qres.evidence_revision.starts_with("pure:")).to_equal(true)
+        expect(qres.evidence_revision.starts_with("macos-seatbelt:")).to_equal(true)
         expect(qres.write_confinement_observed.value).to_equal(true)
-        expect(qres.network_isolation_observed.value).to_equal(true)
         expect(qres.launch_observed.value).to_equal(true)
         expect(qres.cleanup_observed.value).to_equal(true)
         expect(qres.read_confinement_observed.value).to_equal(false)
 
         val sup = pure_macos_seatbelt_support_v1()
         expect(sup.mechanism).to_equal(PURE_MACOS_SEATBELT_MECHANISM_V1)
+        expect(sup.network_isolation.value).to_equal(true)
         val sh_digest = darwin_seatbelt_file_digest_v1("/bin/sh")
         var req = container_capability_requirement_v1_empty()
         req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
-        req.network_isolation = ContainerCapabilityFlagV1(true)
-        req.ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+        req.required_launch_qualified = ContainerCapabilityFlagV1(true)
+        req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
 
         val script = "cat \"$SIMPLE_CONTAINER_LOWER/inside.txt\" > \"$SIMPLE_CONTAINER_UPPER/copied.txt\" && " +
             "(printf tamper > \"$SIMPLE_CONTAINER_LOWER/inside.txt\" 2>/dev/null && echo LOWER_FAIL || echo LOWER_IMMUTABLE) && " +
@@ -119,7 +119,7 @@ describe "macOS Seatbelt live container runtime":
 
         # Fail-closed when requirement asks for unprovided memory hard limit
         var mem_req = req
-        mem_req.memory_hard_limit = ContainerCapabilityFlagV1(true)
+        mem_req.required_memory_hard_limit = ContainerCapabilityFlagV1(true)
         var strict_spec = run_spec
         strict_spec.container_id = "live-sb-2"
         strict_spec.requirement = mem_req
@@ -202,17 +202,15 @@ describe "macOS Seatbelt live container runtime":
         if not is_macos(): return
         val base = get_temp_dir() + "/sb_sel_live_" + LIVE_TAG
         val _mk = dir_create_all(base)
+        val obs = simple_container_observe_macos_seatbelt_v2("policy").unwrap()
         val manifest = seatbelt_qualify_host_live_v1(base, "").unwrap()
-        val helper_digest = darwin_seatbelt_file_digest_v1("/usr/bin/sandbox-exec")
-        val raw_arch = host_arch()
-        val arch = if raw_arch == "aarch64" or raw_arch == "arm64": "arm64" else: raw_arch
-        val sb_report = seatbelt_capability_report_v1(manifest, manifest.os_build, arch, helper_digest)
+        val sb_report = seatbelt_capability_report_v1(manifest, manifest.os_build, obs.architecture, obs.provider_identity_digest)
         expect(sb_report.launch_qualified.value).to_equal(true)
         val pure_ev = pure_macos_seatbelt_qualify_v1(PureMacOsSeatbeltQualifyRequestV1(work_dir: base))
         val pure_report = pure_container_capability_report_v1(pure_macos_seatbelt_support_v1(), pure_ev)
         var req = container_capability_requirement_v1_empty()
         req.required_isolation_kind = CONTAINER_ISOLATION_KIND_NATIVE_SANDBOX_V1
-        req.ephemeral_cleanup = ContainerCapabilityFlagV1(true)
+        req.required_ephemeral_cleanup = ContainerCapabilityFlagV1(true)
         val mac_cands = container_backend_candidates_macos_v1("macos", pure_report, "prefer-seatbelt", sb_report, "")
         val sel = container_backend_select_v1(mac_cands, req)
         expect(sel.admitted.value).to_equal(true)

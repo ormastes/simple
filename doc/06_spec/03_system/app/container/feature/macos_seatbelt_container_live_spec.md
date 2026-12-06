@@ -22,9 +22,9 @@
 #### qualifies live macOS Seatbelt host and enforces view confinement with zero residue
 
 - Qualify the running macOS host with `pure_macos_seatbelt_qualify_v1`
-  - Expected: `qres.evidence_revision` starts with `"pure:"`
+  - Expected: `qres.evidence_revision` starts with `"macos-seatbelt:"`
   - Expected: `qres.write_confinement_observed.value` equals `true`
-  - Expected: `qres.network_isolation_observed.value` equals `true`
+  - Expected: `sup.network_isolation.value` equals `true`
   - Expected: `qres.launch_observed.value` equals `true`
   - Expected: `qres.cleanup_observed.value` equals `true`
   - Expected: `qres.read_confinement_observed.value` equals `false`
@@ -34,7 +34,7 @@
   - Expected: `res.stdout` contains `"LOWER_IMMUTABLE"`, `"OUTSIDE_DENIED"`, and `"NET_DENIED"`
   - Expected: `file_read(base_dir + "/inside.txt")` equals `"IMMUTABLE_CONTENT"` and outside escape file does not exist
   - Expected: view directory and attempt directory are removed on teardown
-- Verify fail-closed rejection when caller requires unprovided `memory_hard_limit`
+- Verify fail-closed rejection when caller requires unprovided `required_memory_hard_limit`
   - Expected: `refused.status` equals `"rejected"` with non-empty `refused.reason`
 
 #### executes typed api_v2 macOS Seatbelt lifecycle and keeps generic open_v2 fail-closed
