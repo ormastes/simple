@@ -2061,6 +2061,20 @@ pub(crate) fn evaluate_identifier_user_call(
         return Ok(result);
     }
 
+    // A class renamed to its owner-exact symbol (same-named classes of several
+    // flattened modules) is constructed as the executing module sees it: its
+    // own declaration, or the one its import binds. The flat env/`classes`
+    // slot for the bare name holds whichever owner registered last, so module
+    // b's own `W(..)` built module a's W when b only imported `a.{Maybe2}`
+    // (todo 899). Same rule as an identifier read (`owner_qualified_class_symbol`
+    // in interpreter/expr/literals.rs).
+    if crate::interpreter::owner_qualified_classes_enabled() && !env.is_local(name) {
+        if let Some(class_name) = crate::interpreter::owner_qualified_class_symbol(name) {
+            refuse_reevaluation(name, "class constructor", &pre_evaluated)?;
+            return core::instantiate_class(&class_name, args, env, functions, classes, enums, impl_methods);
+        }
+    }
+
     // Priority 6: Check env for decorated functions and closures (decorators store
     // the decorated version in env while the original remains in functions)
     if let Some(val) = env.get(name).cloned() {

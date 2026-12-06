@@ -1329,8 +1329,11 @@ pub struct CowEnv {
     /// binding in the frame (an inline ahash `FrameMap` is 64 bytes, measured
     /// +1.5 MB max RSS across the retained captured envs of a stdlib-loading
     /// run), so a frame with neither pays one pointer; a frame that declares
-    /// any `T?` binding allocates the table and pays a `String` key
-    /// insert/remove per such binding. i64 is never recorded. A `T?` /
+    /// one pays that one `Box` (~130 bytes, also cloned into a closure env
+    /// captured from such a frame) plus one owned key per name it marks. A
+    /// cleared entry stays as an [`UNMARKED`] slot, so re-binding a name (a
+    /// loop body's `val x: i64?` every iteration) allocates nothing (todo
+    /// 896). i64 is never recorded. A `T?` /
     /// `Option<T>` binding records [`DECLARED_OPTIONAL`] here instead of a
     /// width.
     ///
@@ -1363,14 +1366,87 @@ pub struct CowEnv {
 /// clear/shadow/restore discipline; [`CowEnv::declared_int_width`] hides it.
 pub const DECLARED_OPTIONAL: u8 = 0;
 
-/// Payload of [`CowEnv::declared_int_widths`]: the live `name -> width` map
-/// plus the LIFO of per-block markers (`name`, width the enclosing scope had)
-/// pushed by `shadow_declared_int_width` on block entry and popped by the
-/// matching `unshadow_declared_int_width` on block exit.
+/// Entry of [`DeclaredWidths::entries`] for a name that currently has no
+/// declared mark. Clearing keeps the slot (and its interned key) instead of
+/// removing it, so the next binding of the name refreshes it in place.
+const UNMARKED: u8 = u8::MAX;
+
+/// Payload of [`CowEnv::declared_int_widths`]: the live `name -> width`
+/// marks plus the LIFO of per-block markers (`name`, width the enclosing
+/// scope had) pushed by `shadow_declared_int_width` on block entry and popped
+/// by the matching `unshadow_declared_int_width` on block exit.
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredWidths {
-    map: FrameMap<String, u8>,
-    shadows: Vec<(String, Option<u8>)>,
+    marks: DeclaredMarks,
+    shadows: Vec<(Box<str>, Option<u8>)>,
+}
+
+/// Up to this many marks a frame scans an inline vector; past it the marks
+/// move to a hash map so a frame with hundreds of typed names keeps O(1)
+/// lookups.
+const SMALL_MARKS_MAX: usize = 16;
+
+/// A frame's marks. Keys are owned by the frame (no process- or thread-wide
+/// interning, so nothing outlives the frame). An entry is never removed, only
+/// set [`UNMARKED`], so the next binding of the same name refreshes it in
+/// place without allocating. A full small form gives a NEW name an
+/// [`UNMARKED`] slot before switching to the map, so the scan never exceeds
+/// [`SMALL_MARKS_MAX`] entries.
+#[derive(Clone, Debug)]
+enum DeclaredMarks {
+    Small(smallvec::SmallVec<[(Box<str>, u8); 4]>),
+    Large(FrameMap<Box<str>, u8>),
+}
+
+impl Default for DeclaredMarks {
+    fn default() -> Self {
+        DeclaredMarks::Small(smallvec::SmallVec::new())
+    }
+}
+
+impl DeclaredWidths {
+    fn slot(&mut self, name: &str) -> Option<&mut u8> {
+        match &mut self.marks {
+            DeclaredMarks::Small(entries) => entries.iter_mut().find(|(n, _)| &**n == name).map(|(_, w)| w),
+            DeclaredMarks::Large(map) => map.get_mut(name),
+        }
+    }
+
+    /// The live mark of `name` (`None` when absent or [`UNMARKED`]).
+    fn live(&self, name: &str) -> Option<u8> {
+        let w = match &self.marks {
+            DeclaredMarks::Small(entries) => entries.iter().find(|(n, _)| &**n == name).map(|(_, w)| *w),
+            DeclaredMarks::Large(map) => map.get(name).copied(),
+        };
+        w.filter(|w| *w != UNMARKED)
+    }
+
+    fn set_live(&mut self, name: &str, w: u8) {
+        if let Some(slot) = self.slot(name) {
+            *slot = w;
+            return;
+        }
+        crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_KEY_INSERTS, 1);
+        match &mut self.marks {
+            DeclaredMarks::Small(entries) => {
+                // Grow first (so up to SMALL_MARKS_MAX names alternating
+                // in one loop body each keep their own slot), then reuse a
+                // dead slot, and only then move to the hash form.
+                if entries.len() < SMALL_MARKS_MAX {
+                    entries.push((name.into(), w));
+                } else if let Some(free) = entries.iter_mut().find(|(_, mark)| *mark == UNMARKED) {
+                    *free = (name.into(), w);
+                } else {
+                    let mut map: FrameMap<Box<str>, u8> = entries.drain(..).collect();
+                    map.insert(name.into(), w);
+                    self.marks = DeclaredMarks::Large(map);
+                }
+            }
+            DeclaredMarks::Large(map) => {
+                map.insert(name.into(), w);
+            }
+        }
+    }
 }
 
 impl CowEnv {
@@ -1596,7 +1672,7 @@ impl CowEnv {
     pub fn is_declared_optional(&self, name: &str) -> bool {
         self.declared_int_widths
             .as_ref()
-            .is_some_and(|dw| dw.map.get(name) == Some(&DECLARED_OPTIONAL))
+            .is_some_and(|dw| dw.live(name) == Some(DECLARED_OPTIONAL))
     }
 
     /// Record (or, with `None`, forget) the declared narrow signed width of
@@ -1606,15 +1682,13 @@ impl CowEnv {
     pub fn set_declared_int_width(&mut self, name: &str, width: Option<u8>) {
         match width {
             Some(w) => {
-                let dw = self.declared_int_widths.get_or_insert_with(Default::default);
+                let dw = self.declared_int_widths.get_or_insert_with(|| {
+                    crate::perf_counters::bump(&crate::perf_counters::DECLARED_WIDTH_TABLE_ALLOCS, 1);
+                    Default::default()
+                });
                 // A loop body re-executes its `val y: i32 = ...` every
-                // iteration: refresh in place rather than allocating a key.
-                match dw.map.get_mut(name) {
-                    Some(slot) => *slot = w,
-                    None => {
-                        dw.map.insert(name.to_string(), w);
-                    }
-                }
+                // iteration: the cleared slot is refreshed in place.
+                dw.set_live(name, w);
             }
             None => self.clear_declared_int_width(name),
         }
@@ -1622,12 +1696,10 @@ impl CowEnv {
 
     /// Forget `name`'s declared width: every binder that introduces `name`
     /// calls this (see the field's INVARIANT) before a narrow Let/param may
-    /// record a new one.
+    /// record a new one. The slot stays, [`UNMARKED`].
     fn clear_declared_int_width(&mut self, name: &str) {
-        if let Some(dw) = self.declared_int_widths.as_mut() {
-            if !dw.map.is_empty() {
-                dw.map.remove(name);
-            }
+        if let Some(slot) = self.declared_int_widths.as_mut().and_then(|dw| dw.slot(name)) {
+            *slot = UNMARKED;
         }
     }
 
@@ -1635,9 +1707,7 @@ impl CowEnv {
     pub fn declared_int_width(&self, name: &str) -> Option<u8> {
         self.declared_int_widths
             .as_ref()?
-            .map
-            .get(name)
-            .copied()
+            .live(name)
             .filter(|w| *w != DECLARED_OPTIONAL)
     }
 
@@ -1647,7 +1717,7 @@ impl CowEnv {
         let Some(dw) = self.declared_int_widths.as_mut() else {
             return;
         };
-        let prior = dw.map.remove(name);
+        let prior = dw.slot(name).map(|slot| std::mem::replace(slot, UNMARKED)).filter(|w| *w != UNMARKED);
         // One marker per enter, popped by the matching exit, so a nested
         // block never pops an OUTER block's stash (block depth for a name is
         // a single counter: the function body is depth 1, an `if` inside it
@@ -1655,11 +1725,11 @@ impl CowEnv {
         // wait for depth 0). A marker is needed only while there is
         // something to protect: a live width, or any stash at all (a `None`
         // marker then keeps a deeper exit from popping a shallower entry).
-        // With nothing stashed and no width, exit's unconditional remove is
+        // With nothing stashed and no width, exit's unconditional clear is
         // already the right restore, so the common narrow-free block pays no
         // allocation.
         if prior.is_some() || !dw.shadows.is_empty() {
-            dw.shadows.push((name.to_string(), prior));
+            dw.shadows.push((name.into(), prior));
         }
     }
 
@@ -1669,11 +1739,13 @@ impl CowEnv {
         let Some(dw) = self.declared_int_widths.as_mut() else {
             return;
         };
-        dw.map.remove(name);
-        if let Some(pos) = dw.shadows.iter().rposition(|(n, _)| n == name) {
+        if let Some(slot) = dw.slot(name) {
+            *slot = UNMARKED;
+        }
+        if let Some(pos) = dw.shadows.iter().rposition(|(n, _)| &**n == name) {
             let (n, prior) = dw.shadows.remove(pos);
             if let Some(w) = prior {
-                dw.map.insert(n, w);
+                dw.set_live(&n, w);
             }
         }
     }
