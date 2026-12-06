@@ -78,15 +78,28 @@ impl ValueNumberTable:
 
     fn get_local_vn(local_id: i64) -> i64:
         """Get value number for a local, or return -1 if not numbered."""
-        if self.local_to_vn.has(local_id):
-            return self.local_to_vn[local_id]
-        -1
+        self.local_to_vn[local_id] ?? -1
 
     fn get_leader(vn: i64) -> i64:
         """Get leader local ID for a value number, or -1."""
-        if self.vn_to_leader.has(vn):
-            return self.vn_to_leader[vn]
-        -1
+        self.vn_to_leader[vn] ?? -1
+
+    me lookup_or_assign_leader(signature: text, local_id: i64) -> i64:
+        """Assign VN for signature and return leader LocalId.id when redundant, else -1."""
+        if self.sig_to_vn.has(signature):
+            val vn = self.sig_to_vn[signature]
+            self.local_to_vn[local_id] = vn
+            val leader = self.vn_to_leader[vn] ?? -1
+            if leader != local_id:
+                return leader
+            return -1
+        else:
+            val vn = self.next_vn
+            self.next_vn = self.next_vn + 1
+            self.sig_to_vn[signature] = vn
+            self.local_to_vn[local_id] = vn
+            self.vn_to_leader[vn] = local_id
+            return -1
 
     fn is_redundant(signature: text, local_id: i64) -> bool:
         """Check if this expression already has a leader (i.e., is redundant)."""
@@ -177,60 +190,52 @@ impl GlobalValueNumbering:
                     return identity_inst
 
                 val sig = self.binop_signature(op, left, right, vn_table)
-                if vn_table.is_redundant(sig, dest.id):
+                val leader_id = vn_table.lookup_or_assign_leader(sig, dest.id)
+                if leader_id >= 0:
                     # Replace with copy from leader
-                    val vn = vn_table.get_or_assign_vn(sig, dest.id)
-                    val leader_id = vn_table.get_leader(vn)
                     self.eliminated_expressions = self.eliminated_expressions + 1
                     MirInst(
                         kind: MirInstKind.Copy(dest, LocalId(id: leader_id)),
                         span: inst.span
                     )
                 else:
-                    vn_table.get_or_assign_vn(sig, dest.id)
                     self.record_dest_width(dest, op, left, right, vn_table)
                     inst
 
             case UnaryOp(dest, op, operand):
                 val sig = self.unaryop_signature(op, operand, vn_table)
-                if vn_table.is_redundant(sig, dest.id):
-                    val vn = vn_table.get_or_assign_vn(sig, dest.id)
-                    val leader_id = vn_table.get_leader(vn)
+                val leader_id = vn_table.lookup_or_assign_leader(sig, dest.id)
+                if leader_id >= 0:
                     self.eliminated_expressions = self.eliminated_expressions + 1
                     MirInst(
                         kind: MirInstKind.Copy(dest, LocalId(id: leader_id)),
                         span: inst.span
                     )
                 else:
-                    vn_table.get_or_assign_vn(sig, dest.id)
                     inst
 
             case GetField(dest, base, field):
                 val sig = self.field_signature(base, field, vn_table)
-                if vn_table.is_redundant(sig, dest.id):
-                    val vn = vn_table.get_or_assign_vn(sig, dest.id)
-                    val leader_id = vn_table.get_leader(vn)
+                val leader_id = vn_table.lookup_or_assign_leader(sig, dest.id)
+                if leader_id >= 0:
                     self.eliminated_expressions = self.eliminated_expressions + 1
                     MirInst(
                         kind: MirInstKind.Copy(dest, LocalId(id: leader_id)),
                         span: inst.span
                     )
                 else:
-                    vn_table.get_or_assign_vn(sig, dest.id)
                     inst
 
             case Cast(dest, value, type_):
                 val sig = self.cast_signature(value, type_, vn_table)
-                if vn_table.is_redundant(sig, dest.id):
-                    val vn = vn_table.get_or_assign_vn(sig, dest.id)
-                    val leader_id = vn_table.get_leader(vn)
+                val leader_id = vn_table.lookup_or_assign_leader(sig, dest.id)
+                if leader_id >= 0:
                     self.eliminated_expressions = self.eliminated_expressions + 1
                     MirInst(
                         kind: MirInstKind.Copy(dest, LocalId(id: leader_id)),
                         span: inst.span
                     )
                 else:
-                    vn_table.get_or_assign_vn(sig, dest.id)
                     inst
 
             case Const(dest, value, type_):
@@ -247,16 +252,18 @@ impl GlobalValueNumbering:
                 val src_vn = vn_table.get_local_vn(src.id)
                 if src_vn >= 0:
                     vn_table.set_local_to_vn(dest.id, src_vn)
-                if vn_table.local_bit_width.has(src.id):
-                    vn_table.set_local_bit_width(dest.id, vn_table.local_bit_width[src.id])
+                val src_w = vn_table.local_bit_width[src.id] ?? 0
+                if src_w > 0:
+                    vn_table.set_local_bit_width(dest.id, src_w)
                 inst
 
             case Move(dest, src):
                 val src_vn = vn_table.get_local_vn(src.id)
                 if src_vn >= 0:
                     vn_table.set_local_to_vn(dest.id, src_vn)
-                if vn_table.local_bit_width.has(src.id):
-                    vn_table.set_local_bit_width(dest.id, vn_table.local_bit_width[src.id])
+                val src_w = vn_table.local_bit_width[src.id] ?? 0
+                if src_w > 0:
+                    vn_table.set_local_bit_width(dest.id, src_w)
                 inst
 
             case _:

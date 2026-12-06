@@ -108,11 +108,18 @@ class JitExecMapper:
     addresses: [i64]
 
     me set_record(symbol: text, owner_id: text, address: i64):
+        val fast_append = not self.records.has(symbol) and self.records.len() == self.symbols.len()
         self.records[symbol] = MappedRecord(owner_id: owner_id, address: address)
+        if fast_append:
+            self.symbols.push(symbol)
+            self.owners.push(owner_id)
+            self.addresses.push(address)
+            return
         var found = -1
         for i in 0..self.symbols.len():
             if self.symbols[i] == symbol:
                 found = i
+                break
         if found >= 0:
             self.owners[found] = owner_id
             self.addresses[found] = address
@@ -237,11 +244,56 @@ class JitInstantiator:
 
     me invalidate_by_semantic_key(changed_key: text) -> [text]:
         var removed: [text] = []
+        var removed_set: Dict<text, bool> = {}
         for symbol in self.jit_semantic_keys.keys():
             val keys = self.jit_semantic_keys[symbol]
             if _jit_key_list_contains(keys, changed_key):
-                self.drop_cached_symbol(symbol)
                 removed.push(symbol)
+                removed_set[symbol] = true
+        if removed.len() == 0:
+            return removed
+
+        # Single-pass O(N) rebuild across all maps/arrays instead of O(K*N) per-symbol drops.
+        var kept_cache: Dict<text, JitCacheRecord> = {}
+        for _k in self.jit_cache.keys():
+            if removed_set.has(_k):
+                self.cached_count = self.cached_count - 1
+            else:
+                kept_cache[_k] = self.jit_cache[_k]
+        self.jit_cache = kept_cache
+
+        var kept_sem: Dict<text, [text]> = {}
+        for _k in self.jit_semantic_keys.keys():
+            if not removed_set.has(_k):
+                kept_sem[_k] = self.jit_semantic_keys[_k]
+        self.jit_semantic_keys = kept_sem
+
+        if _g_records.len() > 0:
+            var kept_g: Dict<text, MappedRecord> = {}
+            for _k in _g_records.keys():
+                if not removed_set.has(_k):
+                    kept_g[_k] = _g_records[_k]
+            _g_records = kept_g
+
+        if self.exec_mapper.records.len() > 0:
+            var kept_rec: Dict<text, MappedRecord> = {}
+            for _k in self.exec_mapper.records.keys():
+                if not removed_set.has(_k):
+                    kept_rec[_k] = self.exec_mapper.records[_k]
+            self.exec_mapper.records = kept_rec
+
+        var kept_syms: [text] = []
+        var kept_owners: [text] = []
+        var kept_addrs: [i64] = []
+        for i in 0..self.exec_mapper.symbols.len():
+            val sym = self.exec_mapper.symbols[i]
+            if not removed_set.has(sym):
+                kept_syms.push(sym)
+                kept_owners.push(self.exec_mapper.owners[i])
+                kept_addrs.push(self.exec_mapper.addresses[i])
+        self.exec_mapper.symbols = kept_syms
+        self.exec_mapper.owners = kept_owners
+        self.exec_mapper.addresses = kept_addrs
         removed
 
     me drop_cached_symbol(name: text):

@@ -55,6 +55,45 @@ fn spec():
             expect(d.pread_bytes_handle(b, 0, 64).unwrap().len() as i64).to_equal(8)
         )
     )
+
+    describe("hosted DBFS append and text slice", fn():
+        it("appends multi-chunk binary bytes byte-exactly without O(N^2) rebuild", fn():
+            var d = DbFsDriver.new_hosted()
+            val h = d.open_path(Path(raw: "/HOSTED_APPEND.BIN"), OpenFlags.create_write()).unwrap()
+            var n: i64 = 0
+            while n < 32:
+                expect(d.pwrite_bytes_handle(h, n * 64, _chunk(((n + 65) % 256) as u8, 64)).unwrap()).to_equal(64)
+                n = n + 1
+            val back = d.pread_bytes_handle(h, 0, 4096).unwrap()
+            expect(back.len() as i64).to_equal(2048)
+            expect(back[0]).to_equal(65u8)
+            expect(back[64]).to_equal(66u8)
+            expect(back[2047]).to_equal(96u8)
+            # Non-append overwrite + sparse hole + NUL termination check
+            expect(d.pwrite_bytes_handle(h, 2060, [1u8, 2u8, 3u8]).unwrap()).to_equal(3)
+            val sparse = d.pread_bytes_handle(h, 2048, 32).unwrap()
+            expect(sparse.len() as i64).to_equal(15)
+            expect(sparse[0]).to_equal(0u8)
+            expect(sparse[12]).to_equal(1u8)
+            expect(sparse[14]).to_equal(3u8)
+            # Appending after a 0u8 preserves NUL-terminated text view
+            expect(d.pwrite_bytes_handle(h, 2063, _chunk(88u8, 4)).unwrap()).to_equal(4)
+            val txt = d.pread_handle(h, 0, 4096).unwrap()
+            expect(txt.len()).to_equal(2048)
+        )
+
+        it("preserves exact semantics for hosted text pwrite, read, and ftruncate", fn():
+            var d = DbFsDriver.new_hosted()
+            val h = d.open_path(Path(raw: "/HOSTED_TEXT.TXT"), OpenFlags.create_write()).unwrap()
+            d.pwrite_handle(h, "hello", 0).unwrap()
+            d.pwrite_handle(h, " world", 5).unwrap()
+            expect(d.read_handle(h, 64).unwrap()).to_equal("hello world")
+            d.pwrite_handle(h, "SIMPLE", 6).unwrap()
+            expect(d.pread_handle(h, 0, 64).unwrap()).to_equal("hello SIMPLE")
+            d.ftruncate_handle(h, 5).unwrap()
+            expect(d.read_handle(h, 64).unwrap()).to_equal("hello")
+        )
+    )
     return ()
 
 fn main():

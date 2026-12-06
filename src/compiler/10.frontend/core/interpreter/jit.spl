@@ -145,10 +145,9 @@ fn _jit_set_call_count(fn_name: text, count: i64):
     _jit_call_nexts.push(_jit_call_buckets[bucket])
     _jit_call_buckets[bucket] = new_idx
 
-fn _jit_set_used_epoch(fn_name: text, epoch: i64):
+fn _jit_set_used_epoch_bucket(fn_name: text, epoch: i64, bucket: i64):
     if _jit_used_buckets.len() == 0:
         _jit_used_buckets = hm_make_global_buckets()
-    val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_used_buckets[bucket]
     while idx != -1:
         if _jit_used_keys[idx] == fn_name:
@@ -160,6 +159,10 @@ fn _jit_set_used_epoch(fn_name: text, epoch: i64):
     _jit_used_vals.push(epoch)
     _jit_used_nexts.push(_jit_used_buckets[bucket])
     _jit_used_buckets[bucket] = new_idx
+
+fn _jit_set_used_epoch(fn_name: text, epoch: i64):
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
+    _jit_set_used_epoch_bucket(fn_name, epoch, bucket)
 
 fn _jit_used_lookup_idx(fn_name: text) -> i64:
     if _jit_used_buckets.len() == 0:
@@ -191,10 +194,9 @@ fn _jit_mark_compile_failed(fn_name: text):
     _jit_failed_buckets[bucket] = new_idx
     _jit_failed_live_count = _jit_failed_live_count + 1
 
-fn _jit_clear_compile_failed(fn_name: text):
+fn _jit_clear_compile_failed_bucket(fn_name: text, bucket: i64):
     if _jit_failed_live_count == 0 or _jit_failed_buckets.len() == 0:
         return
-    val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_failed_buckets[bucket]
     while idx != -1:
         if _jit_failed_keys[idx] == fn_name:
@@ -203,6 +205,12 @@ fn _jit_clear_compile_failed(fn_name: text):
                 _jit_failed_live_count = _jit_failed_live_count - 1
             return
         idx = _jit_failed_nexts[idx]
+
+fn _jit_clear_compile_failed(fn_name: text):
+    if _jit_failed_live_count == 0 or _jit_failed_buckets.len() == 0:
+        return
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
+    _jit_clear_compile_failed_bucket(fn_name, bucket)
 
 fn jit_init(threshold: i64, verbose: i64):
     var enabled: i64 = 0
@@ -232,10 +240,10 @@ fn jit_cleanup():
 pub fn jit_record_call(fn_name: text):
     if _jit_enabled == 0:
         return
-    jit_mark_symbol_used(fn_name)
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
+    _jit_set_used_epoch_bucket(fn_name, _jit_epoch, bucket)
     if _jit_call_buckets.len() == 0:
         _jit_call_buckets = hm_make_global_buckets()
-    val bucket = hm_hash_text(fn_name) % HM_SIZE
     var idx = _jit_call_buckets[bucket]
     while idx != -1:
         if _jit_call_keys[idx] == fn_name:
@@ -446,12 +454,31 @@ pub fn jit_has_native_callable(fn_name: text) -> bool:
 fn jit_should_compile(fn_name: text) -> bool:
     if _jit_enabled == 0:
         return false
-    if jit_is_compiled(fn_name):
+    if _jit_call_buckets.len() == 0:
         return false
-    if jit_is_compile_failed(fn_name):
-        return false
-    val s = JitThresholdView(threshold: _jit_threshold)
-    jit_get_call_count(fn_name) >= s.threshold
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
+    if _jit_compiled_live_count > 0 and _jit_compiled_buckets.len() > 0:
+        var cidx = _jit_compiled_buckets[bucket]
+        while cidx != -1:
+            if _jit_compiled_keys[cidx] == fn_name:
+                if _jit_compiled_live[cidx] == 1:
+                    return false
+                break
+            cidx = _jit_compiled_nexts[cidx]
+    if _jit_failed_live_count > 0 and _jit_failed_buckets.len() > 0:
+        var fidx = _jit_failed_buckets[bucket]
+        while fidx != -1:
+            if _jit_failed_keys[fidx] == fn_name:
+                if _jit_failed_live[fidx] == 1:
+                    return false
+                break
+            fidx = _jit_failed_nexts[fidx]
+    var idx = _jit_call_buckets[bucket]
+    while idx != -1:
+        if _jit_call_keys[idx] == fn_name:
+            return _jit_call_vals[idx] >= _jit_threshold
+        idx = _jit_call_nexts[idx]
+    0 >= _jit_threshold
 
 # reason: core-interpreter JIT compilation query returns raw bool status
 @allow(primitive_api) # reason: core-interpreter JIT compilation query returns raw bool status
@@ -562,8 +589,8 @@ fn jit_sweep_stale(max_age: i64) -> i64:
     removed
 
 fn jit_cleanup_symbol(fn_name: text):
+    val bucket = hm_hash_text(fn_name) % HM_SIZE
     if _jit_compiled_live_count > 0 and _jit_compiled_buckets.len() > 0:
-        val bucket = hm_hash_text(fn_name) % HM_SIZE
         var idx = _jit_compiled_buckets[bucket]
         while idx != -1:
             if _jit_compiled_keys[idx] == fn_name:
@@ -572,10 +599,9 @@ fn jit_cleanup_symbol(fn_name: text):
                     _jit_compiled_live_count = _jit_compiled_live_count - 1
                 break
             idx = _jit_compiled_nexts[idx]
-    _jit_clear_compile_failed(fn_name)
+    _jit_clear_compile_failed_bucket(fn_name, bucket)
     if _jit_native_buckets.len() > 0:
-        val nbucket = hm_hash_text(fn_name) % HM_SIZE
-        var nidx = _jit_native_buckets[nbucket]
+        var nidx = _jit_native_buckets[bucket]
         while nidx != -1:
             if _jit_native_keys[nidx] == fn_name:
                 if _jit_native_live[nidx] == 1:
