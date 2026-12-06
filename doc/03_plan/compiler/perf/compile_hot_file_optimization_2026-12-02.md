@@ -384,3 +384,25 @@ current measured phase/counter receipts. Repeat under a genuine selected worker
 and compare direct compile time and memory before/after. Do not claim the 500 ms
 fresh-app/warm-library goal from this isolated component; no production API or
 cache authority was changed here.
+
+
+## Measured MIR work in the 51-module Linux diagnostic
+
+The rejected Stage 2 compiler from run 47595713519 (SHA-256 d8bb13a0b0916711971208c3cea2474bbc2984f15163f8813e3e0060b227a985) processed an entry importing 50 source leaves from 3be3083f5bd92d7294f273566c670a18811637d5. This single-worker object-only run used LLVM, the production profile, standard optimization, Linux tmpfs and a Linux-only PATH under WSL. Each duration pairs one module's MIR start and completion and excludes inter-module gaps.
+
+| Module | MIR ms | Functions reported | Source |
+|---|---:|---:|---|
+| dsl_profile_catalog | 3732 | 29 | src/compiler/00.common/extension_sdk/dsl_profile_catalog.spl |
+| policy | 3592 | 26 | src/compiler/00.common/host_access/policy.spl |
+| value | 2752 | 91 | src/compiler/10.frontend/core/interpreter/value.spl |
+| flight_rules | 2684 | 20 | src/compiler/00.common/assurance/flight_rules.spl |
+| generic_subst_model | 2459 | 55 | src/compiler/30.types/generic_subst/generic_subst_model.spl |
+| bootstrap_focused_native_build_args | 1222 | 26 | src/app/cli/bootstrap_focused_native_build_args.spl |
+| module_path_naming | 1179 | 18 | src/compiler/00.common/module_path_naming.spl |
+| data_semantic_type_identity_v1 | 893 | 13 | src/compiler/00.common/data/data_semantic_type_identity_v1.spl |
+| const_ref_default | 890 | 11 | src/compiler/35.semantics/lint/const_ref_default.spl |
+| custom_primitive_info | 639 | 24 | src/compiler/30.types/custom_primitive_info.spl |
+
+Across the selected modules the 51 paired intervals totaled 25.817 s for 521 functions. The largest inter-module gap lasted 24.599 s before custom_primitive_info and ended with staged native code generation releasing eight modules. The first module began lowering at 19.380 s. Structured MIR progress remained at zero until 79.893 s. A separate liveness line appeared at 50/51. The worker claimed all 51 modules. One module failed MIR lowering at data_semantic_type_identity_v1.spl line 121 while resolving text.from_bytes. Its eight-module batch aborted. The process exited 1 and emitted no object.
+
+The function trace records names without per-function timestamps. Before changing dsl_profile_catalog, measure individual function boundaries with a module-filtered trace to distinguish provider setup from lowering its 29 functions. The measured times establish neither a redundant import nor a semantics-preserving source reduction.
