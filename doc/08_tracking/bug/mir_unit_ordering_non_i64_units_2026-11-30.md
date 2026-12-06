@@ -67,3 +67,20 @@ float-`<` backend shape every program already exercises.
 Remaining for full closure: f32 + narrow-int payload loads with
 width/signedness handling, and the `<=`/`>=` derivation from a user `__lt__`
 noted above.
+
+Update 2026-12-06 (lane p3-k1): f32 and narrow-int arms LANDED — the
+"Remaining for full closure" line above is resolved except the `<=`/`>=`
+derivation. f32 (#14884): f32 has no primitive type tag (parses to
+TYPE_NAMED_BASE + id), so the arm matches the unit's resolved underlying
+NAME; f32 unit params arrive as inline one-field Struct values (the flat
+scalar system has no f32 word), so the payload is an f32 field-0 extract.
+Narrow ints (#14891): the fixed-width primitive tags (TYPE_I8..TYPE_U32)
+map to the exact MirType, so the emitted compare inherits the declared
+signedness (u8 unsigned, i32 signed); same three-shape width-correct
+payload (exact-kind scalar passthrough / box-pointer record narrow load /
+inline Struct field-0 extract), every other word shape fail-closed.
+Spec now 12/12 with u8 + i32 positive pins (shape `field0 lt field0`);
+witnesses unit_comparison_plain_bool 7/7, unit_div_remainder_native 8/8,
+unit_range_cast_native 14/14. Still open: the `<=`/`>=` derivation from a
+user `__lt__` (design question — the total-order assumption needs owner
+input).
