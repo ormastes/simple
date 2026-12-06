@@ -17,7 +17,49 @@
 #   sh scripts/release/platform-wide-rc-manifest.shs \
 #     <rc-tag> <source-revision> <selected-platforms|all|stable> \
 #     <inputs-dir> <packages-dir> <manifest.sdn> [variants-csv]
+#   sh scripts/release/platform-wide-rc-manifest.shs --selftest
 set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pwrc-manifest-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  _sha="0123456789abcdef0123456789abcdef01234567"
+  mkdir -p "$_st_tmp/in/platform-rc-linux-x86_64-release" "$_st_tmp/pkg"
+  cat > "$_st_tmp/in/platform-rc-linux-x86_64-release/receipt.sdn" <<EOF
+schema: simple-cross-platform-rc-receipt-v1
+source_revision: $_sha
+platform: linux-x86_64
+overall_status: ok
+bin_status: ok
+bin_sha256: $_sha
+dynlib_ok_count: 0
+dynlib_total_count: 0
+EOF
+  for _t in "rc-1.0.0-rc.80" "compiler-v1.0.0-rc.1"; do
+    _v=$(printf '%s\n' "$_t" | sed -E 's/^(rc-|compiler-v)//')
+    _spk="simple-bootstrap-${_v}-linux-x86_64.spk"
+    printf 'spk-%s\n' "$_t" > "$_st_tmp/pkg/$_spk"
+    printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_spk")" "$_spk" > "$_st_tmp/pkg/${_spk}.sha256"
+    _out="$_st_tmp/manifest-${_t}.sdn"
+    sh "$0" "$_t" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_out" release >/dev/null
+    grep -Fq "version: $_v" "$_out" || { echo "SELFTEST FAIL: missing version $_v for $_t" >&2; exit 1; }
+    grep -Fq 'release_status: ready' "$_out" || { echo "SELFTEST FAIL: expected release_status: ready for $_t" >&2; exit 1; }
+  done
+  if sh "$0" "bad-tag" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad.sdn" release >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: invalid tag bad-tag was accepted" >&2
+    exit 1
+  fi
+  echo "PASS — platform-wide-rc-manifest selftest (rc-* + compiler-v* tags accepted, invalid tag rejected)"
+  exit 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+fi
 
 if [ "$#" -lt 6 ] || [ "$#" -gt 7 ]; then
   echo "usage: $0 <rc-tag> <source-revision> <selected-platforms|all|stable> <inputs-dir> <packages-dir> <manifest.sdn> [variants-csv]" >&2
@@ -31,10 +73,6 @@ inputs_dir=$4
 packages_dir=$5
 manifest=$6
 variants_csv=${7:-release}
-
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-# shellcheck source=../lib/host.shs
-. "$SCRIPT_DIR/../lib/host.shs"
 
 verify_sha256_file() {
   _vs_file=$1
@@ -63,11 +101,11 @@ platform_tier() {
 
 all_platforms="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64 simpleos-x86_64"
 
-printf '%s\n' "$tag" | grep -Eq '^rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$' || {
-  echo "platform-wide-rc-manifest: tag must be a lowercase numbered RC: $tag" >&2
+printf '%s\n' "$tag" | grep -Eq '^(rc-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*|compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?)$' || {
+  echo "platform-wide-rc-manifest: tag must be a lowercase numbered rc-* or compiler-v* tag: $tag" >&2
   exit 2
 }
-version=$(printf '%s\n' "$tag" | sed 's/^rc-//')
+version=$(printf '%s\n' "$tag" | sed -E 's/^(rc-|compiler-v)//')
 printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
   echo "platform-wide-rc-manifest: source revision must be a full 40-hex commit SHA: $source_revision" >&2
   exit 2

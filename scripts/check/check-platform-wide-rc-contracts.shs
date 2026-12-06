@@ -1,0 +1,163 @@
+#!/bin/sh
+# check-platform-wide-rc-contracts.shs — verify platform-wide RC workflows & scripts
+#
+# Checks:
+#   1. Neither platform-wide-rc.yml nor platform-wide-tools-rc.yml hardcodes `--file-workers 0`
+#   2. Both workflows expose `file_workers` (default `auto`) and `library_units` (default `0`)
+#   3. platform-wide-rc.yml forwards `build_threads`, `file_workers`, `library_units` to tools workflow
+#   4. Runs `--selftest` on release/manifest scripts when `--root` is the repo
+#   5. Validates YAML syntax of both workflow files when PyYAML is available
+#
+# Usage:
+#   sh scripts/check/check-platform-wide-rc-contracts.shs [--root <dir>]
+#   sh scripts/check/check-platform-wide-rc-contracts.shs --selftest
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+DEFAULT_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
+ROOT="$DEFAULT_ROOT"
+RUN_SELFTESTS=1
+
+check_repo_contracts() {
+  _cr_root=$1
+  _rc_yml="$_cr_root/.github/workflows/platform-wide-rc.yml"
+  _tools_yml="$_cr_root/.github/workflows/platform-wide-tools-rc.yml"
+
+  [ -f "$_rc_yml" ] || { echo "FAIL — missing $_rc_yml" >&2; return 1; }
+  [ -f "$_tools_yml" ] || { echo "FAIL — missing $_tools_yml" >&2; return 1; }
+
+  for _wf in "$_rc_yml" "$_tools_yml"; do
+    if grep -Eq -- '--file-workers[= ]+0([[:space:]]|\\|$)' "$_wf"; then
+      echo "FAIL — $_wf hardcodes --file-workers 0" >&2
+      return 1
+    fi
+    grep -Fq 'file_workers:' "$_wf" || { echo "FAIL — $_wf missing file_workers input" >&2; return 1; }
+    grep -Fq 'library_units:' "$_wf" || { echo "FAIL — $_wf missing library_units input" >&2; return 1; }
+    grep -Fq "default: 'auto'" "$_wf" || { echo "FAIL — $_wf missing default: 'auto'" >&2; return 1; }
+    grep -Fq 'if [ "$FILE_WORKERS" != "auto" ]; then' "$_wf" || {
+      echo "FAIL — $_wf missing conditional FILE_WORKERS != auto guard" >&2
+      return 1
+    }
+    grep -Fq 'if [ "$LIBRARY_UNITS" = "1" ]; then' "$_wf" || {
+      echo "FAIL — $_wf missing conditional LIBRARY_UNITS = 1 guard" >&2
+      return 1
+    }
+  done
+
+  grep -Fq -- '-f "build_threads=' "$_rc_yml" || {
+    echo "FAIL — $_rc_yml does not forward build_threads to platform-wide-tools-rc.yml" >&2
+    return 1
+  }
+  grep -Fq -- '-f "file_workers=' "$_rc_yml" || {
+    echo "FAIL — $_rc_yml does not forward file_workers to platform-wide-tools-rc.yml" >&2
+    return 1
+  }
+  grep -Fq -- '-f "library_units=' "$_rc_yml" || {
+    echo "FAIL — $_rc_yml does not forward library_units to platform-wide-tools-rc.yml" >&2
+    return 1
+  }
+
+  if [ "$RUN_SELFTESTS" -eq 1 ]; then
+    sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
+    sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
+    sh "$_cr_root/scripts/release/cross-compile-platform-tools.shs" --selftest
+    sh "$_cr_root/scripts/release/platform-wide-rc-manifest.shs" --selftest
+    sh "$_cr_root/scripts/release/platform-wide-tools-manifest.shs" --selftest
+  fi
+
+  _py=""
+  if command -v python3 >/dev/null 2>&1; then
+    _py="python3"
+  elif command -v python >/dev/null 2>&1; then
+    _py="python"
+  fi
+  if [ -n "$_py" ]; then
+    "$_py" - "$_rc_yml" "$_tools_yml" <<'PYEOF'
+import sys
+try:
+    import yaml
+except ImportError:
+    print("YAML syntax check skipped (PyYAML not installed)")
+    sys.exit(0)
+for path in sys.argv[1:]:
+    with open(path, encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    assert isinstance(data, dict) and "jobs" in data, f"invalid workflow YAML: {path}"
+print("PASS — YAML parse verified for 2 RC workflow(s)")
+PYEOF
+  fi
+
+  echo "PASS — platform-wide RC contracts verified"
+}
+
+run_self_tests() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pwrc-contract-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  mkdir -p "$_st_tmp/good/.github/workflows" "$_st_tmp/bad/.github/workflows"
+
+  cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
+on:
+  workflow_dispatch:
+    inputs:
+      file_workers:
+        default: 'auto'
+      library_units:
+        default: '0'
+jobs:
+  build:
+    steps:
+      - run: |
+          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
+          gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
+EOF
+  cat > "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" <<'EOF'
+on:
+  workflow_dispatch:
+    inputs:
+      file_workers:
+        default: 'auto'
+      library_units:
+        default: '0'
+jobs:
+  build:
+    steps:
+      - run: |
+          if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
+EOF
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
+  sed 's/library_units:/library_units:\n          --file-workers 0/' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/bad/.github/workflows/platform-wide-rc.yml"
+
+  RUN_SELFTESTS=0
+  check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
+  if check_repo_contracts "$_st_tmp/bad" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: bad fixture with hardcoded --file-workers 0 passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (2 fixtures)"
+}
+
+case "${1:-}" in
+  --selftest)
+    run_self_tests
+    exit 0
+    ;;
+  --root)
+    ROOT=${2:?}
+    shift 2
+    ;;
+  --root=*)
+    ROOT=${1#*=}
+    shift
+    ;;
+  "")
+    ;;
+  *)
+    echo "usage: $0 [--root <dir>] [--selftest]" >&2
+    exit 2
+    ;;
+esac
+
+check_repo_contracts "$ROOT"
