@@ -208,12 +208,14 @@ pub fn lower_to_mir_full_with_file(
     coverage_enabled: bool,
     file: Option<String>,
 ) -> MirLowerResult<MirModule> {
-    lower_to_mir_full_with_file_and_word_lane(hir, contract_mode, di_config, coverage_enabled, file, true)
+    lower_to_mir_full_with_file_and_word_lane(hir, contract_mode, di_config, coverage_enabled, file, true, false)
 }
 
 /// [`lower_to_mir_full_with_file`] with an explicit `[i64]` word-lane switch:
 /// pass `false` for targets whose runtime does not define `rt_typed_words_i64_*`
-/// (freestanding, WASM).
+/// (freestanding, WASM). `array_push_returns_header` is the target's push-return
+/// ABI (`Target::array_push_returns_header`, see
+/// [`lower_to_mir_with_global_trait_impls`]).
 pub fn lower_to_mir_full_with_file_and_word_lane(
     hir: &HirModule,
     contract_mode: ContractMode,
@@ -221,9 +223,11 @@ pub fn lower_to_mir_full_with_file_and_word_lane(
     coverage_enabled: bool,
     file: Option<String>,
     signed_word_lane: bool,
+    array_push_returns_header: bool,
 ) -> MirLowerResult<MirModule> {
     let mut lowerer = MirLowerer::with_contract_mode(contract_mode)
         .with_signed_word_lane(signed_word_lane)
+        .with_array_push_returns_header(array_push_returns_header)
         .with_di_config(di_config)
         .with_coverage(coverage_enabled)
         .with_refined_types(&hir.refined_types)

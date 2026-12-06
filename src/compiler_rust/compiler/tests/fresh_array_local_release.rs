@@ -1561,3 +1561,102 @@ fn push_chain_is_kept_under_fam_push_abi() {
     assert_eq!(array_frees_with_push_abi("rv_chain", true), 0, "FAM ABI must keep the chain");
     assert_eq!(array_frees_with_push_abi("lk_tail_match", true), 1, "FAM ABI frees a single push");
 }
+
+// ---- the push-return ABI on the target-compile lanes (todo 901) ----------------------
+//
+// `CompilerPipeline::compile_*_for_target` and `linker::compile_to_native_binary`
+// lower for an explicit target. A baremetal aarch64 / arm / x86-32 target uses
+// the FAM push ABI (`Target::array_push_returns_header`): codegen declares
+// `rt_array_push` returning the possibly realloc-moved header
+// (`runtime_sffi::runtime_funcs_for_target`). Lowered without the flag, a
+// discarded chain `r.push(a).push(b)` was freed through `r`, the header the
+// outer push's realloc freed.
+
+const TARGET_LANE_SOURCE: &str = r#"
+fn rv_chain(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n).push(n + 1)
+    r.len()
+
+fn lk_single(n: i64) -> i64:
+    var r: [i64] = []
+    r.push(n)
+    r.len()
+"#;
+
+/// `rt_array_free` calls in `func_name` of the MIR the pipeline's
+/// target-compile lane lowers (read back through `--emit-mir`; the lane's own
+/// codegen result is irrelevant here).
+fn array_frees_through_target_lane(func_name: &str, target: simple_common::Target) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mir_path = dir.path().join("mir.json");
+    let mut pipeline = simple_compiler::CompilerPipeline::new().expect("pipeline");
+    pipeline.set_emit_mir(Some(mir_path.clone()));
+    let _ = pipeline.compile_source_to_memory_for_target(TARGET_LANE_SOURCE, target);
+    let text = std::fs::read_to_string(&mir_path).expect("the lane lowered to MIR");
+    let mir: serde_json::Value = serde_json::from_str(&text).expect("MIR JSON");
+    let func = mir["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .find(|f| f["name"] == func_name)
+        .unwrap_or_else(|| panic!("{func_name} lowered"));
+    func["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .flat_map(|b| b["instructions"].as_array().expect("instructions").iter())
+        .filter(|i| i["target"].as_str().is_some_and(|t| t.contains("\"rt_array_free\"")))
+        .count()
+}
+
+#[test]
+fn target_compile_lane_uses_the_targets_push_abi() {
+    use simple_common::{Target, TargetArch, TargetOS};
+    let fam = Target::new(TargetArch::Aarch64, TargetOS::None);
+    let hosted = Target::new(TargetArch::X86_64, TargetOS::Linux);
+    assert!(fam.array_push_returns_header() && !hosted.array_push_returns_header());
+    assert_eq!(array_frees_through_target_lane("rv_chain", hosted), 1, "hosted ABI frees the chain");
+    assert_eq!(array_frees_through_target_lane("rv_chain", fam), 0, "FAM ABI must keep the chain");
+    assert_eq!(array_frees_through_target_lane("lk_single", fam), 1, "FAM ABI frees a single push");
+}
+
+/// `rt_array_free` calls in `func_name` of the MIR the native-binary entry
+/// (`compile_module_to_native_binary_with_context`, the `compile --native
+/// --target` path) lowers. The source has no `main`, so the entry stops after
+/// lowering with "requires a main function": nothing is compiled or linked.
+fn array_frees_through_native_binary_lane(func_name: &str, target: simple_common::Target) -> usize {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mir_path = dir.path().join("mir.json");
+    let mut pipeline = simple_compiler::CompilerPipeline::new().expect("pipeline");
+    pipeline.set_emit_mir(Some(mir_path.clone()));
+    let module = simple_parser::Parser::new(TARGET_LANE_SOURCE).parse().expect("parse");
+    let options = simple_compiler::linker::NativeBinaryOptions::new().target(target);
+    let result = pipeline.compile_module_to_native_binary_with_context(module, &dir.path().join("out"), Some(options), None);
+    assert!(result.is_err(), "a module without main must stop before codegen");
+    let text = std::fs::read_to_string(&mir_path).expect("the lane lowered to MIR");
+    let mir: serde_json::Value = serde_json::from_str(&text).expect("MIR JSON");
+    let func = mir["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .find(|f| f["name"] == func_name)
+        .unwrap_or_else(|| panic!("{func_name} lowered"));
+    func["blocks"]
+        .as_array()
+        .expect("blocks")
+        .iter()
+        .flat_map(|b| b["instructions"].as_array().expect("instructions").iter())
+        .filter(|i| i["target"].as_str().is_some_and(|t| t.contains("\"rt_array_free\"")))
+        .count()
+}
+
+#[test]
+fn native_binary_lane_uses_the_targets_push_abi() {
+    use simple_common::{Target, TargetArch, TargetOS};
+    let fam = Target::new(TargetArch::Aarch64, TargetOS::None);
+    let hosted = Target::new(TargetArch::X86_64, TargetOS::Linux);
+    assert_eq!(array_frees_through_native_binary_lane("rv_chain", hosted), 1, "hosted ABI frees the chain");
+    assert_eq!(array_frees_through_native_binary_lane("rv_chain", fam), 0, "FAM ABI must keep the chain");
+    assert_eq!(array_frees_through_native_binary_lane("lk_single", fam), 1, "FAM ABI frees a single push");
+}

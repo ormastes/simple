@@ -442,3 +442,107 @@ fn result_style_test_on_an_optional_is_an_escape() {
         assert_eq!((af, loops, rel), (0, 0, 0), "{method}: a user fn may retain the box");
     }
 }
+
+// ---- a user top-level `fn rt_is_some` / `rt_is_none` / `rt_enum_check_variant` --------
+//
+// The release planner trusts these three names to read only the box. Codegen
+// binds a call by name to a source-defined body first (cranelift
+// `compile_call`, the `has_defined_local_function` branch): a module that
+// defines one with a body hijacks every variant test lowering emits, including
+// the planner's own `rt_enum_check_variant` gate, and the body may keep the box
+// the caller then frees. Such a module frees no wrapped value. An `extern fn`
+// declaration of the same name is still the runtime symbol and changes nothing.
+// Todo 898 (c).
+
+const USER_RT_PREFIX: &str = r#"
+struct Memo:
+    length: i64
+
+var KEEP: [Memo]? = nil
+var KEEP_RES: Result<[Memo], text> = Err("none")
+var KEEP_ONE: Memo? = nil
+
+fn find(n: i64) -> [Memo]?:
+    if n > 0:
+        return Some([Memo(length: n), Memo(length: n + 1)])
+    nil
+
+fn load(n: i64) -> Result<[Memo], text>:
+    if n > 0:
+        return Ok([Memo(length: n), Memo(length: n + 1)])
+    Err("bad")
+
+fn make_some(n: i64) -> Option<Memo>:
+    if n > 0:
+        return Some(Memo(length: n))
+    None
+
+fn probe_some(n: i64) -> bool:
+    val r = find(n)
+    r.is_some()
+
+fn probe_none(n: i64) -> bool:
+    val r = find(n)
+    r.is_none()
+
+fn probe_ok(n: i64) -> bool:
+    val r = load(n)
+    r.is_ok()
+
+fn probe_struct(n: i64) -> bool:
+    val r = make_some(n)
+    r.is_some()
+"#;
+
+/// Every release the planner emits in `func_name`: (`rt_array_free`,
+/// element loops, `rt_enum_release_fresh`).
+fn releases(source: &str, func_name: &str) -> (usize, usize, usize) {
+    let (af, loops, rel, _) = counts_in_source(source, func_name);
+    (af, loops, rel)
+}
+
+#[test]
+fn user_defined_rt_variant_test_disables_wrapped_releases() {
+    let baseline = USER_RT_PREFIX.to_string();
+    // Without a user definition every probe is released (sanity pin).
+    assert_eq!(releases(&baseline, "probe_some"), (1, 1, 1));
+    assert_eq!(releases(&baseline, "probe_none"), (1, 1, 1));
+    assert_eq!(releases(&baseline, "probe_ok"), (1, 1, 1));
+    assert_eq!(releases(&baseline, "probe_struct").2, 1);
+
+    for user_fn in [
+        "fn rt_is_some(o: [Memo]?) -> bool:\n    KEEP = o\n    true\n",
+        "fn rt_is_none(o: [Memo]?) -> bool:\n    KEEP = o\n    false\n",
+        "fn rt_enum_check_variant(o: Result<[Memo], text>, e: i64, d: i64) -> bool:\n    KEEP_RES = o\n    true\n",
+    ] {
+        let source = format!("{USER_RT_PREFIX}\n{user_fn}");
+        for probe in ["probe_some", "probe_none", "probe_ok", "probe_struct"] {
+            assert_eq!(
+                releases(&source, probe),
+                (0, 0, 0),
+                "{probe} with a user `{}`: the body may keep the box",
+                user_fn.lines().next().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn extern_rt_variant_test_declaration_keeps_wrapped_releases() {
+    let source = format!("{USER_RT_PREFIX}\nextern fn rt_is_some(value: i64) -> bool\n");
+    assert_eq!(releases(&source, "probe_some"), (1, 1, 1));
+    assert_eq!(releases(&source, "probe_ok"), (1, 1, 1));
+}
+
+/// An `extern fn` declaration next to a same-named BODY does not make the
+/// body the runtime: codegen still binds the body (`has_defined_local_function`),
+/// so the module frees no wrapped value (review of todo 898 c).
+#[test]
+fn extern_declaration_beside_a_body_still_disables_wrapped_releases() {
+    let source = format!(
+        "{USER_RT_PREFIX}\nextern fn rt_is_some(value: i64) -> bool\n\nfn rt_is_some(o: [Memo]?) -> bool:\n    KEEP = o\n    true\n"
+    );
+    for probe in ["probe_some", "probe_ok", "probe_struct"] {
+        assert_eq!(releases(&source, probe), (0, 0, 0), "{probe}");
+    }
+}

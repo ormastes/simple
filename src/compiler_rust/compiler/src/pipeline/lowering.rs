@@ -1749,6 +1749,7 @@ impl CompilerPipeline {
             coverage_enabled,
             file_for_coverage,
             self.signed_word_lane,
+            self.array_push_returns_header,
         )
         .map_err(|e| crate::error::factory::mir_lowering_failed(&e))?;
 
