@@ -14,7 +14,47 @@
 #   sh scripts/release/platform-wide-tools-manifest.shs \
 #     <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all|stable> \
 #     <inputs-dir> <packages-dir> <manifest.sdn> [variant]
+#   sh scripts/release/platform-wide-tools-manifest.shs --selftest
 set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# shellcheck source=../lib/host.shs
+. "$SCRIPT_DIR/../lib/host.shs"
+
+run_selftest() {
+  _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pwtm-st.XXXXXX")
+  trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
+  _sha="0123456789abcdef0123456789abcdef01234567"
+  mkdir -p "$_st_tmp/in/platform-tools-linux-x86_64" "$_st_tmp/pkg"
+  cat > "$_st_tmp/in/platform-tools-linux-x86_64/receipt.sdn" <<EOF
+schema: simple-platform-tools-rc-receipt-v1
+source_revision: $_sha
+platform: linux-x86_64
+overall_status: ok
+tool_ok_count: 1
+tool_total_count: 1
+EOF
+  for _t in "tools-1.0.0-rc.80" "tools-v1.0.0-rc.1" "tools-v1.0.0"; do
+    _v=$(printf '%s\n' "$_t" | sed -E 's/^(tools-v|tools-|rc-)//')
+    _tgz="simple-tools-${_v}-linux-x86_64.tar.gz"
+    printf 'tgz-%s\n' "$_t" > "$_st_tmp/pkg/$_tgz"
+    printf '%s  %s\n' "$(host_sha256_file "$_st_tmp/pkg/$_tgz")" "$_tgz" > "$_st_tmp/pkg/${_tgz}.sha256"
+    _out="$_st_tmp/tools-manifest-${_t}.sdn"
+    sh "$0" "$_t" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_out" release >/dev/null
+    grep -Fq "version: $_v" "$_out" || { echo "SELFTEST FAIL: missing version $_v for $_t" >&2; exit 1; }
+    grep -Fq 'release_status: ready' "$_out" || { echo "SELFTEST FAIL: expected release_status: ready for $_t" >&2; exit 1; }
+  done
+  if sh "$0" "bad-tag" "rc-1.0.0-rc.80" "$_sha" "linux-x86_64" "$_st_tmp/in" "$_st_tmp/pkg" "$_st_tmp/bad.sdn" release >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: invalid tag bad-tag was accepted" >&2
+    exit 1
+  fi
+  echo "PASS — platform-wide-tools-manifest selftest (tools-* + tools-v* tags accepted, invalid tag rejected)"
+  exit 0
+}
+
+if [ "${1:-}" = "--selftest" ]; then
+  run_selftest
+fi
 
 if [ "$#" -lt 7 ] || [ "$#" -gt 8 ]; then
   echo "usage: $0 <tools-rc-tag> <simple-rc-tag> <source-revision> <selected-platforms|all|stable> <inputs-dir> <packages-dir> <manifest.sdn> [variant]" >&2
@@ -29,10 +69,6 @@ inputs_dir=$5
 packages_dir=$6
 manifest=$7
 variant=${8:-release}
-
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-# shellcheck source=../lib/host.shs
-. "$SCRIPT_DIR/../lib/host.shs"
 
 verify_sha256_file() {
   _vs_file=$1
@@ -61,11 +97,11 @@ platform_tier() {
 
 all_platforms="linux-x86_64 linux-aarch64 darwin-arm64 windows-x86_64 windows-x86_64-msvc darwin-x86_64 windows-aarch64 linux-riscv64 freebsd-x86_64 freebsd-aarch64 freebsd-riscv64"
 
-printf '%s\n' "$tag" | grep -Eq '^(tools|rc)-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[1-9][0-9]*)?$' || {
+printf '%s\n' "$tag" | grep -Eq '^((tools|rc)-[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*(\.[1-9][0-9]*)?|tools-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?(\.[1-9][0-9]*)?)$' || {
   echo "platform-wide-tools-manifest: invalid tools RC tag: $tag" >&2
   exit 2
 }
-version=$(printf '%s\n' "$tag" | sed -E 's/^(tools|rc)-//')
+version=$(printf '%s\n' "$tag" | sed -E 's/^(tools-v|tools-|rc-)//')
 printf '%s\n' "$source_revision" | grep -Eq '^[0-9a-f]{40}$' || {
   echo "platform-wide-tools-manifest: source revision must be a full 40-hex commit SHA: $source_revision" >&2
   exit 2

@@ -62,6 +62,16 @@ on:
         type: choice
         options: ['1', '2', '4']
         default: '2'
+      file_workers:
+        description: "Per-file workers: auto (1 on POSIX/cross, 0 on Windows MSVC), 1 (per-file), or 0 (phased fallback)"
+        type: choice
+        options: ['auto', '1', '0']
+        default: 'auto'
+      library_units:
+        description: "Enable static library-unit archive/cache linking (--library-units)"
+        type: choice
+        options: ['0', '1']
+        default: '0'
       publish:
         description: "Publish qualified platform release+debug SPKs and backend dynlibs as the next numbered RC"
         type: boolean
@@ -125,6 +135,9 @@ jobs:
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-rc.shs --selftest
           sh scripts/release/native-platform-rc.shs --selftest
+          sh scripts/release/platform-wide-rc-manifest.shs --selftest
+          sh scripts/check/check-platform-wide-rc-contracts.shs --selftest
+          sh scripts/check/check-platform-wide-rc-contracts.shs
 
           STABLE_DEFAULT="linux-x86_64,linux-aarch64,darwin-arm64,windows-x86_64,windows-x86_64-msvc"
           CROSS_DEFAULT="linux-x86_64,linux-aarch64,linux-riscv64,windows-x86_64,windows-aarch64,freebsd-x86_64,freebsd-aarch64,freebsd-riscv64"
@@ -294,9 +307,11 @@ jobs:
           # io-write (~0.3%); disable HIR sharding only for bootstrapping the fresh
           # host compiler (all downstream cross-compile jobs run the fixed host binary).
           SIMPLE_HIR_SHARDING: "0"
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
-          sh scripts/release/cross-compile-platform-rc.shs \
+          set -- \
             --platform linux-aarch64 \
             --compiler "${{ steps.producer.outputs.rc_bin }}" \
             --out build/platform-rc/host-out \
@@ -304,9 +319,17 @@ jobs:
             --variant release \
             --skip-dynlibs \
             --threads "${{ inputs.build_threads || '2' }}" \
-            --file-workers 0 \
             --stream-log \
             --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
+          sh scripts/release/cross-compile-platform-rc.shs "$@"
           cp build/platform-rc/host-out/bin/simple build/platform-rc/host-compiler
           chmod +x build/platform-rc/host-compiler
       - name: Use downloaded RC directly when build_host_from_commit=false
@@ -489,6 +512,8 @@ jobs:
           BUILD_HOST_FROM_COMMIT: ${{ inputs.build_host_from_commit }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
           chmod +x build/platform-rc/host/host-compiler
@@ -499,9 +524,16 @@ jobs:
             --cache-dir "build/platform-rc/cache-$PLATFORM-$VARIANT" \
             --variant "$VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
             if [ "$PLATFORM" = "linux-aarch64" ] && [ "$BUILD_HOST_FROM_COMMIT" = "true" ]; then
@@ -632,6 +664,8 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: 1
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
         run: |
           set -euo pipefail
@@ -642,9 +676,16 @@ jobs:
             --cache-dir "build/platform-rc/cache-$PLATFORM-$VARIANT" \
             --variant "$VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
           else
@@ -806,6 +847,8 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
           set -- \
@@ -815,9 +858,16 @@ jobs:
             --cache-dir "build/platform-rc/cache-windows-x86_64-msvc-$VARIANT" \
             --variant "$VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
           if [ "$VARIANT" = "release" ]; then
             set -- "$@" --backends "$INPUT_BACKENDS"
           else
@@ -963,10 +1013,18 @@ jobs:
           LAST=$(gh release list --limit 100 --json tagName --jq '.[].tagName' \
             | sed -n "s/^rc-$BASE_DOTS-rc\\.\\([0-9][0-9]*\\)$/\\1/p" | sort -n | tail -1)
           if [ -z "$LAST" ]; then LAST=0; fi
-          TAG="rc-$BASE-rc.$((LAST + 1))"
-          if [ -n "$REQUESTED_TAG" ] && [ "$REQUESTED_TAG" != "$TAG" ]; then
-            echo "requested RC tag must be the next available immutable tag: $TAG" >&2
-            exit 1
+          NEXT_TAG="rc-$BASE-rc.$((LAST + 1))"
+          if [ -n "$REQUESTED_TAG" ]; then
+            if printf '%s\n' "$REQUESTED_TAG" | grep -Eq '^compiler-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$'; then
+              TAG="$REQUESTED_TAG"
+            elif [ "$REQUESTED_TAG" = "$NEXT_TAG" ]; then
+              TAG="$REQUESTED_TAG"
+            else
+              echo "requested RC tag must be $NEXT_TAG or compiler-vX.Y.Z(-rc.N): $REQUESTED_TAG" >&2
+              exit 1
+            fi
+          else
+            TAG="$NEXT_TAG"
           fi
           mkdir -p build/platform-rc
           set +e
@@ -981,7 +1039,7 @@ jobs:
             cat build/platform-rc/tag-ref.stderr >&2
             exit 1
           fi
-          VERSION=$(printf '%s\n' "$TAG" | sed 's/^rc-//')
+          VERSION=$(printf '%s\n' "$TAG" | sed -E 's/^(rc-|compiler-v)//')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Package platform release+debug SPKs, backend archives, and experimental SimpleOS image
@@ -1163,4 +1221,7 @@ jobs:
             -f "platforms=$TOOLS_PLATFORMS_CSV" \
             -f "tools=all" \
             -f "variant=release" \
+            -f "build_threads=${{ inputs.build_threads || '2' }}" \
+            -f "file_workers=${{ inputs.file_workers || 'auto' }}" \
+            -f "library_units=${{ inputs.library_units || '0' }}" \
             -f "publish=true"

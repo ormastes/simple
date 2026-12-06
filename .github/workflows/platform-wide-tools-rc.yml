@@ -44,6 +44,16 @@ on:
         type: choice
         options: ['1', '2', '4']
         default: '2'
+      file_workers:
+        description: "Per-file workers: auto (1 on POSIX/cross, 0 on Windows MSVC), 1 (per-file), or 0 (phased fallback)"
+        type: choice
+        options: ['auto', '1', '0']
+        default: 'auto'
+      library_units:
+        description: "Enable static library-unit archive/cache linking (--library-units)"
+        type: choice
+        options: ['0', '1']
+        default: '0'
       publish:
         description: "Publish qualified per-platform tool & MCP archives as an immutable GitHub prerelease"
         type: boolean
@@ -96,14 +106,14 @@ jobs:
         run: |
           set -euo pipefail
           tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
-            --jq '[.[].tagName | select(test("^rc-1\\.0\\.0-rc\\.[0-9]+$"))]' \
-            | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); xs.sort(key=lambda t: int(re.search(r"(\d+)$", t).group(1)), reverse=True); print("\n".join(xs))')
+            --jq '[.[].tagName | select(test("^(rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[0-9]+|compiler-v[0-9]+\\.[0-9]+\\.[0-9]+(-rc\\.[0-9]+)?)$"))]' \
+            | python3 -c 'import json, re, sys; xs=json.load(sys.stdin); key=lambda t: (lambda m: (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1, int(m.group(4) or 0)))(re.search(r"(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$", t)); xs.sort(key=key, reverse=True); print("\n".join(xs))')
 
           SIMPLE_RC_TAG="$INPUT_SIMPLE_RC_TAG"
           if [ -z "$SIMPLE_RC_TAG" ]; then
             SIMPLE_RC_TAG=$(printf '%s\n' "$tags" | head -n 1)
           fi
-          [ -n "$SIMPLE_RC_TAG" ] || { echo "no published rc-1.0.0-rc.* release found on GitHub" >&2; exit 1; }
+          [ -n "$SIMPLE_RC_TAG" ] || { echo "no published rc-* or compiler-v* release found on GitHub" >&2; exit 1; }
 
           if [ -n "$INPUT_COMMIT" ]; then
             TARGET_COMMIT=$(git rev-parse --verify "${INPUT_COMMIT}^{commit}")
@@ -118,6 +128,7 @@ jobs:
           printf '%s\n' "$TARGET_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           git checkout --detach "$TARGET_COMMIT"
           sh scripts/release/cross-compile-platform-tools.shs --selftest
+          sh scripts/release/platform-wide-tools-manifest.shs --selftest
 
           find_producer_tag() {
             _pat=$1
@@ -318,6 +329,8 @@ jobs:
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
           set -- \
@@ -329,10 +342,17 @@ jobs:
             --tools "$INPUT_TOOLS" \
             --variant "$INPUT_VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify \
             --smoke-host
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
           case "$PLATFORM" in
             windows-*) set -- "$@" --llvm-mingw /tmp/toolchains/llvm-mingw ;;
             freebsd-*) set -- "$@" --freebsd-sysroot "/tmp/toolchains/freebsd-$PLATFORM" ;;
@@ -429,10 +449,12 @@ jobs:
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: 1
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
         run: |
           set -euo pipefail
-          sh scripts/release/cross-compile-platform-tools.shs \
+          set -- \
             --platform "$PLATFORM" \
             --compiler "${{ steps.producer.outputs.bin }}" \
             --simple-rc-tag "$SIMPLE_RC_TAG" \
@@ -441,10 +463,18 @@ jobs:
             --tools "$INPUT_TOOLS" \
             --variant "$INPUT_VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify \
             --smoke-host
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
+          sh scripts/release/cross-compile-platform-tools.shs "$@"
       - name: Save tools incremental cache
         if: always() && hashFiles(format('build/platform-tools/cache-{0}/**', matrix.platform)) != ''
         continue-on-error: true
@@ -569,9 +599,11 @@ jobs:
           INPUT_TOOLS: ${{ inputs.tools || 'all' }}
           INPUT_VARIANT: ${{ inputs.variant || 'release' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
+          FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
+          LIBRARY_UNITS: ${{ inputs.library_units || '0' }}
         run: |
           set -euo pipefail
-          sh scripts/release/cross-compile-platform-tools.shs \
+          set -- \
             --platform windows-x86_64-msvc \
             --compiler "${{ steps.producer.outputs.bin }}" \
             --simple-rc-tag "$SIMPLE_RC_TAG" \
@@ -580,10 +612,18 @@ jobs:
             --tools "$INPUT_TOOLS" \
             --variant "$INPUT_VARIANT" \
             --threads "$BUILD_THREADS" \
-            --file-workers 0 \
             --stream-log \
             --verify \
             --smoke-host
+          if [ "$FILE_WORKERS" != "auto" ]; then
+            set -- "$@" --file-workers "$FILE_WORKERS"
+          fi
+          if [ "$LIBRARY_UNITS" = "1" ]; then
+            set -- "$@" --library-units
+          else
+            set -- "$@" --no-library-units
+          fi
+          sh scripts/release/cross-compile-platform-tools.shs "$@"
       - name: Save tools incremental cache
         if: always() && hashFiles('build/platform-tools/cache-windows-x86_64-msvc/**') != ''
         continue-on-error: true
@@ -633,7 +673,7 @@ jobs:
           REQUESTED_TAG: ${{ inputs.tools_rc_tag }}
         run: |
           set -euo pipefail
-          base_ver=$(printf '%s\n' "$SIMPLE_RC_TAG" | sed 's/^rc-//')
+          base_ver=$(printf '%s\n' "$SIMPLE_RC_TAG" | sed -E 's/^(rc-|compiler-v)//')
           mkdir -p build/platform-tools
           if [ -n "$REQUESTED_TAG" ]; then
             TAG="$REQUESTED_TAG"
@@ -642,14 +682,18 @@ jobs:
               exit 1
             fi
           else
-            TAG="tools-$base_ver"
+            case "$SIMPLE_RC_TAG" in
+              compiler-v*) tag_prefix="tools-v" ;;
+              *) tag_prefix="tools-" ;;
+            esac
+            TAG="${tag_prefix}${base_ver}"
             suffix=1
             while gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; do
               suffix=$((suffix + 1))
-              TAG="tools-${base_ver}.${suffix}"
+              TAG="${tag_prefix}${base_ver}.${suffix}"
             done
           fi
-          VERSION=$(printf '%s\n' "$TAG" | sed 's/^tools-//')
+          VERSION=$(printf '%s\n' "$TAG" | sed -E 's/^(tools-v|tools-)//')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Package per-platform tools & MCP archives

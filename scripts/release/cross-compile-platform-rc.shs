@@ -49,6 +49,8 @@ Options:
   --skip-dynlibs             Do not build backend dynlibs (binary only)
   --threads <N>              Build worker threads (default: 2)
   --file-workers <0|1>       Per-file workers: 0 (phased) | 1 (per-file, default)
+  --library-units            Enable static library-unit archive/cache linking
+  --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory
   --llvm-bin <dir>           Directory containing clang, ld.lld, llvm-nm, llvm-readobj
@@ -449,6 +451,15 @@ run_selftest() {
     echo "SELFTEST FAIL: dry-run expected FILE_WORKERS=0 with --file-workers=0" >&2
     exit 1
   }
+  printf '%s\n' "$_dry_rv" | grep -Fq 'LIBRARY_UNITS=0' || {
+    echo "SELFTEST FAIL: dry-run expected default LIBRARY_UNITS=0" >&2
+    exit 1
+  }
+  _dry_lib=$(sh "$0" --platform linux-riscv64 --compiler /bin/true --out "$_st_tmp/lib" --backends none --library-units --dry-run)
+  printf '%s\n' "$_dry_lib" | grep -Fq 'LIBRARY_UNITS=1' || {
+    echo "SELFTEST FAIL: dry-run expected LIBRARY_UNITS=1 with --library-units" >&2
+    exit 1
+  }
   printf '%s\n' "$_dry_rv" | grep -Fq 'DYNLIB_ARTIFACT=libbackend_c-riscv64gc-unknown-linux-gnu-v1.so' || {
     echo "SELFTEST FAIL: dry-run missing riscv64 backend_c dynlib" >&2
     exit 1
@@ -505,6 +516,7 @@ REUSE_DEBUG_BIN=""
 BUILD_DYNLIBS=1
 THREADS=$(host_ncpu 2>/dev/null || echo 4)
 FILE_WORKERS="${SIMPLE_FILE_WORKERS:-1}"
+LIBRARY_UNITS="${SIMPLE_RC_LIBRARY_UNITS:-0}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
 LLVM_BIN=""
@@ -548,6 +560,8 @@ while [ "$#" -gt 0 ]; do
     --threads=*) THREADS=${1#*=}; shift ;;
     --file-workers) FILE_WORKERS=${2:?}; shift 2 ;;
     --file-workers=*) FILE_WORKERS=${1#*=}; shift ;;
+    --library-units) LIBRARY_UNITS="1"; shift ;;
+    --no-library-units) LIBRARY_UNITS="0"; shift ;;
     --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
@@ -609,6 +623,11 @@ fi
 case "$CLOSURE_BUDGET" in
   ""|*[!0-9]*) echo "cross-compile-platform-rc: invalid --closure-budget '$CLOSURE_BUDGET'" >&2; exit 2 ;;
 esac
+case "$LIBRARY_UNITS" in
+  1|true) LIBRARY_UNITS="1"; LIBRARY_UNITS_FLAG="--library-units" ;;
+  0|false) LIBRARY_UNITS="0"; LIBRARY_UNITS_FLAG="--no-library-units" ;;
+  *) echo "cross-compile-platform-rc: invalid library-units '$LIBRARY_UNITS' (expected 0 or 1)" >&2; exit 2 ;;
+esac
 rc_one_binary_sources() {
   _obs="--source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled"
   if [ "$COMPOSITION" = "core-host-slim" ] && [ -d "$SOURCE_ROOT/src/compositions/core_host_slim" ]; then
@@ -653,6 +672,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "VARIANT=$VARIANT"
   echo "COMPOSITION=$COMPOSITION"
   echo "FILE_WORKERS=$FILE_WORKERS"
+  echo "LIBRARY_UNITS=$LIBRARY_UNITS"
   echo "CLOSURE_BUDGET=$CLOSURE_BUDGET"
   echo "ONE_BINARY_SOURCES=$ONE_BINARY_SOURCES"
   if [ "$BUILD_BIN" -eq 1 ] && [ "$WANT_RELEASE" -eq 1 ]; then
@@ -855,6 +875,7 @@ if [ "$WANT_RELEASE" -eq 1 ]; then
       --entry-closure \
       --mode one-binary \
       --profile=prod --release --strip \
+      "$LIBRARY_UNITS_FLAG" \
       --threads "$THREADS" \
       --cache-dir "$CACHE_DIR/bin" \
       --entry "$ENTRY" \
@@ -919,6 +940,7 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         --entry-closure \
         --mode dynload \
         --profile=dev \
+        "$LIBRARY_UNITS_FLAG" \
         --threads "$THREADS" \
         --cache-dir "$CACHE_DIR/bin-debug" \
         --entry "$ENTRY" \
@@ -933,6 +955,7 @@ if [ "$WANT_DEBUG" -eq 1 ]; then
         --entry-closure \
         --mode one-binary \
         --profile=dev \
+        "$LIBRARY_UNITS_FLAG" \
         --threads "$THREADS" \
         --cache-dir "$CACHE_DIR/bin-debug" \
         --entry "$ENTRY" \
