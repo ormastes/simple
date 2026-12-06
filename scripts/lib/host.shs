@@ -148,15 +148,23 @@ _host_get_os() {
         ;;
     esac
   fi
+  if [ "${SIMPLE_HOST_FIXTURE:-0}" != 1 ] && [ -n "${_host_cached_live_os:-}" ]; then
+    _host_v_os=${_host_cached_live_os}
+    return 0
+  fi
   _host_get_uname_s || _host_v_uname_s=""
   case "${_host_v_uname_s}" in
-    MSYS*|MINGW*|CYGWIN*|Windows_NT*) _host_v_os=windows; return 0 ;;
-    Linux*) _host_v_os=linux; return 0 ;;
-    Darwin*) _host_v_os=macos; return 0 ;;
-    FreeBSD*) _host_v_os=freebsd; return 0 ;;
-    SimpleOS*|simpleos*) _host_v_os=simpleos; return 0 ;;
+    MSYS*|MINGW*|CYGWIN*|Windows_NT*) _host_v_os=windows ;;
+    Linux*) _host_v_os=linux ;;
+    Darwin*) _host_v_os=macos ;;
+    FreeBSD*) _host_v_os=freebsd ;;
+    SimpleOS*|simpleos*) _host_v_os=simpleos ;;
     *) host_unsupported host_os; return $? ;;
   esac
+  if [ "${SIMPLE_HOST_FIXTURE:-0}" != 1 ]; then
+    _host_cached_live_os=${_host_v_os}
+  fi
+  return 0
 }
 
 host_os() {
@@ -211,6 +219,23 @@ host_arch() {
   [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_arch' >&2; return 2; }
   _host_get_arch || return $?
   printf '%s\n' "${_host_v_arch}"
+  return 0
+}
+
+host_kernel() {
+  [ "$#" -eq 0 ] || { printf '%s\n' 'host.shs: usage: host_kernel' >&2; return 2; }
+  _host_fixture_validate || return $?
+  if [ "${SIMPLE_HOST_FIXTURE:-0}" = 1 ]; then
+    _host_get_uname_s || { host_unsupported host_kernel; return $?; }
+    printf '%s 6.0\n' "${_host_v_uname_s}"
+    return 0
+  fi
+  _host_kr_val=$(uname -sr 2>/dev/null || :)
+  if [ -z "${_host_kr_val}" ]; then
+    host_unsupported host_kernel
+    return $?
+  fi
+  printf '%s\n' "${_host_kr_val}"
   return 0
 }
 
@@ -732,6 +757,159 @@ host_proc_tree_mem() {
   return 0
 }
 
+_host_proc_linux_gate() {
+  _host_get_os || return $?
+  if [ "${_host_v_os}" != linux ]; then
+    host_unsupported "$1"
+    return $?
+  fi
+  return 0
+}
+
+_host_proc_valid_pid() {
+  case "$1" in
+    self) return 0 ;;
+    ''|*[!0-9]*|0) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+_host_proc_valid_entry() {
+  case "$1" in
+    ''|*/*|.|..|*..*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+host_proc_readable() {
+  if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf '%s\n' 'host.shs: usage: host_proc_readable PID [ENTRY]' >&2
+    return 2
+  fi
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_readable: invalid PID '$1'" >&2; return 2; }
+  if [ "$#" -eq 2 ]; then
+    _host_proc_valid_entry "$2" || { printf '%s\n' "host.shs: host_proc_readable: invalid entry '$2'" >&2; return 2; }
+  fi
+  _host_proc_linux_gate host_proc_readable || return $?
+  [ "${_host_dry:-0}" = 1 ] && return 0
+  if [ "$#" -eq 1 ]; then
+    [ -d "/proc/$1" ]
+  else
+    [ -r "/proc/$1/$2" ]
+  fi
+}
+
+host_proc_comm() {
+  [ "$#" -eq 1 ] || { printf '%s\n' 'host.shs: usage: host_proc_comm PID' >&2; return 2; }
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_comm: invalid PID '$1'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_comm || return $?
+  [ "${_host_dry:-0}" = 1 ] && { printf '%s\n' 'dry_comm'; return 0; }
+  [ -r "/proc/$1/comm" ] || return 1
+  IFS= read -r _host_pc_val < "/proc/$1/comm" 2>/dev/null || return 1
+  [ -n "${_host_pc_val}" ] || return 1
+  printf '%s\n' "${_host_pc_val}"
+  return 0
+}
+
+host_proc_cmdline() {
+  [ "$#" -eq 1 ] || { printf '%s\n' 'host.shs: usage: host_proc_cmdline PID' >&2; return 2; }
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_cmdline: invalid PID '$1'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_cmdline || return $?
+  [ "${_host_dry:-0}" = 1 ] && { printf '%s\n' 'dry_cmdline'; return 0; }
+  [ -r "/proc/$1/cmdline" ] || return 1
+  _host_pcl_val=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | sed 's/ *$//')
+  [ -n "${_host_pcl_val}" ] || return 1
+  printf '%s\n' "${_host_pcl_val}"
+  return 0
+}
+
+host_proc_exe() {
+  [ "$#" -eq 1 ] || { printf '%s\n' 'host.shs: usage: host_proc_exe PID' >&2; return 2; }
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_exe: invalid PID '$1'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_exe || return $?
+  [ "${_host_dry:-0}" = 1 ] && { printf '%s\n' '/dry/exe'; return 0; }
+  _host_pe_val=$(readlink "/proc/$1/exe" 2>/dev/null || :)
+  [ -n "${_host_pe_val}" ] || return 1
+  printf '%s\n' "${_host_pe_val}"
+  return 0
+}
+
+host_proc_copy() {
+  if [ "$#" -ne 3 ] || [ -z "$3" ]; then
+    printf '%s\n' 'host.shs: usage: host_proc_copy PID ENTRY DEST' >&2
+    return 2
+  fi
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_copy: invalid PID '$1'" >&2; return 2; }
+  _host_proc_valid_entry "$2" || { printf '%s\n' "host.shs: host_proc_copy: invalid entry '$2'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_copy || return $?
+  [ "${_host_dry:-0}" = 1 ] && return 0
+  [ -r "/proc/$1/$2" ] || return 1
+  cat "/proc/$1/$2" > "$3" 2>/dev/null || return 1
+  return 0
+}
+
+host_proc_vmhwm() {
+  [ "$#" -eq 1 ] || { printf '%s\n' 'host.shs: usage: host_proc_vmhwm PID' >&2; return 2; }
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_vmhwm: invalid PID '$1'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_vmhwm || return $?
+  [ "${_host_dry:-0}" = 1 ] && { printf '%s\n' 1024; return 0; }
+  [ -r "/proc/$1/status" ] || return 1
+  _host_pv_val=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$1/status" 2>/dev/null || :)
+  case "${_host_pv_val}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "${_host_pv_val}"
+  return 0
+}
+
+host_proc_smaps_sample() {
+  [ "$#" -eq 1 ] || { printf '%s\n' 'host.shs: usage: host_proc_smaps_sample PID' >&2; return 2; }
+  _host_proc_valid_pid "$1" || { printf '%s\n' "host.shs: host_proc_smaps_sample: invalid PID '$1'" >&2; return 2; }
+  _host_proc_linux_gate host_proc_smaps_sample || return $?
+  [ "${_host_dry:-0}" = 1 ] && { printf '0\t0\t0\t0\t0\t0\t0\t0\t1\t0\t0\t0\t0\t0\tdry\n'; return 0; }
+  [ -r "/proc/$1/smaps_rollup" ] || return 1
+  _host_ps_comm=""
+  { IFS= read -r _host_ps_comm < "/proc/$1/comm"; } 2>/dev/null || _host_ps_comm=""
+  _host_ps_rss=""; _host_ps_pss=0; _host_ps_sc=0; _host_ps_sd=0
+  _host_ps_pc=0; _host_ps_pd=0; _host_ps_anon=0; _host_ps_swap=0
+  {
+    while IFS=": 	" read -r _host_ps_k _host_ps_v _host_ps_rest; do
+      case "${_host_ps_k}" in
+        Rss) _host_ps_rss=${_host_ps_v} ;;
+        Pss) _host_ps_pss=${_host_ps_v} ;;
+        Shared_Clean) _host_ps_sc=${_host_ps_v} ;;
+        Shared_Dirty) _host_ps_sd=${_host_ps_v} ;;
+        Private_Clean) _host_ps_pc=${_host_ps_v} ;;
+        Private_Dirty) _host_ps_pd=${_host_ps_v} ;;
+        Anonymous) _host_ps_anon=${_host_ps_v} ;;
+        Swap) _host_ps_swap=${_host_ps_v} ;;
+      esac
+    done < "/proc/$1/smaps_rollup"
+  } 2>/dev/null || return 1
+  case "${_host_ps_rss}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  _host_ps_sok=0; _host_ps_hwm=0; _host_ps_vmrss=0
+  _host_ps_ra=0; _host_ps_rf=0; _host_ps_rs=0
+  {
+    while IFS=": 	" read -r _host_ps_k _host_ps_v _host_ps_rest; do
+      case "${_host_ps_k}" in
+        VmHWM) _host_ps_hwm=${_host_ps_v}; _host_ps_sok=1 ;;
+        VmRSS) _host_ps_vmrss=${_host_ps_v} ;;
+        RssAnon) _host_ps_ra=${_host_ps_v} ;;
+        RssFile) _host_ps_rf=${_host_ps_v} ;;
+        RssShmem) _host_ps_rs=${_host_ps_v} ;;
+      esac
+    done < "/proc/$1/status"
+  } 2>/dev/null || true
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${_host_ps_rss}" "${_host_ps_pss}" "${_host_ps_sc}" "${_host_ps_sd}" \
+    "${_host_ps_pc}" "${_host_ps_pd}" "${_host_ps_anon}" "${_host_ps_swap}" \
+    "${_host_ps_sok}" "${_host_ps_hwm}" "${_host_ps_vmrss}" \
+    "${_host_ps_ra}" "${_host_ps_rf}" "${_host_ps_rs}" "${_host_ps_comm}"
+  return 0
+}
+
 host_kill_pid() {
   if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
     printf '%s\n' 'host.shs: usage: host_kill_pid PID [SIGNAL]' >&2
@@ -1025,7 +1203,10 @@ _host_st_run_fixtures() {
   SIMPLE_HOST_FIXTURE_HAVE="sysctl,stat,shasum,gtimeout"
   _host_st_expect_eq "darwin_arm64_os" 0 "macos" host_os
   _host_st_expect_eq "darwin_arm64_arch" 0 "aarch64" host_arch
+  _host_st_expect_eq "darwin_arm64_kernel" 0 "Darwin 6.0" host_kernel
   _host_st_expect_eq "darwin_arm64_exe" 0 "" host_exe_suffix
+  _host_st_expect_eq "darwin_proc_vmhwm_unsup" 3 "" host_proc_vmhwm 1
+  _host_st_expect_eq "darwin_proc_smaps_unsup" 3 "" host_proc_smaps_sample 1
   host_ncpu >/dev/null 2>&1
   [ "${_host_last_provider}" = "sysctl" ] && _host_st_ok || _host_st_bad "darwin_ncpu(${_host_last_provider})"
   host_stat_mtime "f" >/dev/null 2>&1
@@ -1213,6 +1394,20 @@ _host_st_run_live() {
     _host_st_bad "live_kill_pid_zero_accepted"
   else
     [ "$?" -eq 2 ] && _host_st_ok || _host_st_bad "live_kill_pid_zero_rc"
+  fi
+
+  if [ "${_hl_os}" = linux ]; then
+    _hl_kr=$(host_kernel) && [ -n "${_hl_kr}" ] && _host_st_ok || _host_st_bad "live_host_kernel"
+    host_proc_readable self status && _host_st_ok || _host_st_bad "live_proc_readable"
+    _hl_pc=$(host_proc_comm "$$") && [ -n "${_hl_pc}" ] && _host_st_ok || _host_st_bad "live_proc_comm"
+    _hl_pcl=$(host_proc_cmdline "$$") && [ -n "${_hl_pcl}" ] && _host_st_ok || _host_st_bad "live_proc_cmdline"
+    _hl_pe=$(host_proc_exe "$$") && [ -n "${_hl_pe}" ] && _host_st_ok || _host_st_bad "live_proc_exe"
+    host_proc_copy "$$" comm "${_hl_tmp}/proc_comm.txt" && [ -s "${_hl_tmp}/proc_comm.txt" ] && _host_st_ok || _host_st_bad "live_proc_copy"
+    _hl_hwm=$(host_proc_vmhwm "$$")
+    case "${_hl_hwm}" in ''|*[!0-9]*|0) _host_st_bad "live_proc_vmhwm(${_hl_hwm})" ;; *) _host_st_ok ;; esac
+    if host_proc_readable self smaps_rollup; then
+      _hl_ss=$(host_proc_smaps_sample "$$") && [ -n "${_hl_ss}" ] && _host_st_ok || _host_st_bad "live_proc_smaps_sample"
+    fi
   fi
 
   # host_symlink existing link refusal (rc 1)
