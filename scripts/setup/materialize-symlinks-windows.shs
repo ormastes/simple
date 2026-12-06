@@ -37,7 +37,25 @@
 
 SELF=materialize-symlinks-windows
 
-_msw_self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || _msw_self_dir=""
+# Fork-free self-dir resolution: ${0%/*} is dirname(1) for every shape $0 can
+# take here (an executed script path never has a trailing slash; a bare name
+# means the current directory), and cd+pwd run in-place instead of inside a
+# $(...) subshell -- MSYS fork is the startup bottleneck on a loaded host.
+case $0 in
+    */*) _msw_self_rel=${0%/*}; [ -n "$_msw_self_rel" ] || _msw_self_rel=/ ;;
+    *) _msw_self_rel=. ;;
+esac
+_msw_self_pwd=$PWD
+if CDPATH= cd -- "$_msw_self_rel"; then
+    _msw_self_dir=$PWD
+else
+    _msw_self_dir=""
+fi
+# Restore needs no `--`: $PWD is absolute (never option-shaped), and a POSIX
+# sh whose cd rejects `--` must still reach the Windows gate below (the guard
+# test runs this script under dash on Linux).
+CDPATH= cd "$_msw_self_pwd" || { echo "$SELF: cannot restore working directory" >&2; exit 1; }
+unset _msw_self_rel _msw_self_pwd
 if ! command -v host_os >/dev/null 2>&1; then
     for _msw_cand in \
         "${SIMPLE_HOST_SHS_PATH:-}" \
@@ -231,16 +249,17 @@ fi
 esac
 [ -n "$receipt_path" ] && strict_missing=1
 if [ -z "$repo_root" ]; then
-    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
-    repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd) || exit 1
+    [ -n "$_msw_self_dir" ] || exit 1
+    repo_root=$(CDPATH= cd -- "$_msw_self_dir/../.." && pwd) || exit 1
 fi
 repo_root=$(CDPATH= cd -- "$repo_root" && pwd) || { echo "$SELF: cannot resolve repo root '$repo_root'" >&2; exit 1; }
 # Resolve this script before cd: a relative $0 is meaningless inside the target repo.
-self_dir_abs=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+# _msw_self_dir was computed from $0 at the top of this script, before any cd.
+[ -n "$_msw_self_dir" ] || exit 1
+self_dir_abs=$_msw_self_dir
 
 cd "$repo_root" || exit 1
-git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "$SELF: '$repo_root' is not a git repository" >&2; exit 1; }
-git_root=$(git rev-parse --show-toplevel) || exit 1
+git_root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "$SELF: '$repo_root' is not a git repository" >&2; exit 1; }
 case "$git_root" in
     /*) ;;
     *)
@@ -258,16 +277,28 @@ esac
 # differently from `cygpath -u` of git's toplevel. Compare through the
 # native spelling so both sides normalize identically. repo_root itself
 # keeps the caller's lexical spelling: receipt paths must stay cygpath-free.
-if command -v host_path_posix >/dev/null 2>&1 && command -v host_path_native >/dev/null 2>&1; then
-    repo_root_cmp=$(host_path_posix "$(host_path_native "$repo_root" w)") || exit 1
-    git_root_cmp=$(host_path_posix "$(host_path_native "$git_root" w)") || exit 1
-elif command -v cygpath >/dev/null 2>&1; then
-    repo_root_cmp=$(cygpath -u "$(cygpath -w "$repo_root")") || exit 1
-    git_root_cmp=$(cygpath -u "$(cygpath -w "$git_root")") || exit 1
-else
-    repo_root_cmp=$repo_root
-    git_root_cmp=$git_root
-fi
+msw_native_cmp_path() {
+    if command -v host_path_posix >/dev/null 2>&1 && command -v host_path_native >/dev/null 2>&1; then
+        host_path_posix "$(host_path_native "$1" w)" || return 1
+    elif command -v cygpath >/dev/null 2>&1; then
+        cygpath -u "$(cygpath -w "$1")" || return 1
+    else
+        printf '%s\n' "$1"
+    fi
+}
+# A canonical /<drive>/... spelling (one lowercase letter as the first
+# component -- exactly what pwd and cygpath -u produce) round-trips through
+# the native spelling byte-identically, so skip the forked conversions for
+# it. Drive roots (/c), uppercase drives, and multi-letter roots such as
+# /tmp keep the slow path above.
+case "$repo_root" in
+    /[a-z]/*) repo_root_cmp=$repo_root ;;
+    *) repo_root_cmp=$(msw_native_cmp_path "$repo_root") || exit 1 ;;
+esac
+case "$git_root" in
+    /[a-z]/*) git_root_cmp=$git_root ;;
+    *) git_root_cmp=$(msw_native_cmp_path "$git_root") || exit 1 ;;
+esac
 [ "$git_root_cmp" = "$repo_root_cmp" ] || {
     echo "$SELF: repository root does not match Git toplevel" >&2
     exit 1
@@ -294,11 +325,17 @@ case "$materializer_git_dir" in
     /*|[A-Za-z]:*) ;;
     *) materializer_git_dir="$repo_root/$materializer_git_dir" ;;
 esac
-if command -v host_path_posix >/dev/null 2>&1; then
-    materializer_git_dir=$(host_path_posix "$materializer_git_dir" 2>/dev/null) || :
-elif command -v cygpath >/dev/null 2>&1; then
-    materializer_git_dir=$(cygpath -u "$materializer_git_dir" 2>/dev/null) || :
-fi
+case "$materializer_git_dir" in
+    # Canonical POSIX spelling already (a relative --git-dir was anchored to
+    # repo_root above): the -u conversion is the identity, skip its forks.
+    /[a-z]/*) : ;;
+    *)
+        if command -v host_path_posix >/dev/null 2>&1; then
+            materializer_git_dir=$(host_path_posix "$materializer_git_dir" 2>/dev/null) || :
+        elif command -v cygpath >/dev/null 2>&1; then
+            materializer_git_dir=$(cygpath -u "$materializer_git_dir" 2>/dev/null) || :
+        fi ;;
+esac
 materializer_manifest_path="$materializer_git_dir/simple-materializer-manifest.tsv"
 
 # Never materialize into, or remove anything recorded under, a build-output
@@ -436,9 +473,12 @@ head_sha=$(git rev-parse --verify HEAD) || {
     echo "$SELF: cannot bind Git HEAD" >&2
     exit 1
 }
-producer_path=$self_dir_abs/$(basename -- "$0")
+# ${0##*/} is basename(1) for an executed script path (never a trailing slash).
+producer_path=$self_dir_abs/${0##*/}
 producer_sha256=$(sha256_hex "$producer_path") || exit 1
-producer_dir=$(dirname -- "$producer_path")
+# producer_path is $self_dir_abs plus one leaf component, so its dirname is
+# $self_dir_abs by construction -- no dirname(1) fork.
+producer_dir=$self_dir_abs
 policy_path="$producer_dir/windows-materialized-pending-policy.tsv"
 policy_sha256=$(sha256_hex "$policy_path") || exit 1
 case "$producer_sha256:$policy_sha256" in *[!0-9A-Fa-f:]*|*:*:*|:*) exit 1 ;; esac
@@ -1470,18 +1510,31 @@ POWERSHELL
 [ "$?" -eq 0 ] || materializer_fail "cannot write native helper"
 
 start_native_batch() {
-    export MATERIALIZER_JOURNAL="$(to_win_path "$work_dir/journal")" MATERIALIZER_BLOB="$(to_win_path "$blob_file")"
-    export MATERIALIZER_POLICY="$(to_win_path "$policy_path")" MATERIALIZER_ROOT="$(to_win_path "$repo_root")"
-    export MATERIALIZER_TREE="$(to_win_path "$raw_links_list")" MATERIALIZER_APPROVE_CONVERSION="$approve_conversion"
-    export MATERIALIZER_LINKS="$(to_win_path "$links_list")"
+    # One fork-free path conversion per distinct root: every batch input
+    # except the policy/root pair lives directly under $work_dir with a plain
+    # leaf name, so converting the directory once and appending the leaf is
+    # byte-identical to converting each child path (twp_v/to_win_path only
+    # rewrite the parent spelling). twp_v handles the canonical /<drive>/...
+    # spelling without any subprocess and falls back to to_win_path for the
+    # rest. A failed conversion aborts startup here instead of exporting an
+    # empty variable (the previous export VAR="$(to_win_path ...)" form
+    # masked to_win_path's non-zero rc behind export's own success).
+    twp_v native_work_dir "$work_dir"
+    [ -n "$native_work_dir" ] || return 1
+    twp_v snb_policy_win "$policy_path"
+    [ -n "$snb_policy_win" ] || return 1
+    twp_v snb_root_win "$repo_root"
+    [ -n "$snb_root_win" ] || return 1
+    export MATERIALIZER_JOURNAL="$native_work_dir\\journal" MATERIALIZER_BLOB="$native_work_dir\\blob"
+    export MATERIALIZER_POLICY="$snb_policy_win" MATERIALIZER_ROOT="$snb_root_win"
+    export MATERIALIZER_TREE="$native_work_dir\\raw" MATERIALIZER_APPROVE_CONVERSION="$approve_conversion"
+    export MATERIALIZER_LINKS="$native_work_dir\\list"
     export MATERIALIZER_HEAD="$head_sha" MATERIALIZER_ROOT_POSIX_B64="$(printf '%s' "$repo_root" | base64 -w0)"
     export MATERIALIZER_PRODUCER_SHA256="$producer_sha256" MATERIALIZER_POLICY_SHA256="$policy_sha256"
     # Add-Type needs a writable compiler temp directory. Native PowerShell can
     # otherwise fall back to C:\Windows when the launcher has no usable
     # TEMP/TMP, failing before the materializer API starts.
-    native_work_dir=$(to_win_path "$work_dir") || return 1
-    [ -n "$native_work_dir" ] || return 1
-    coproc MATERIALIZER_BATCH { TEMP="$native_work_dir" TMP="$native_work_dir" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(to_win_path "$work_dir/api.ps1")"; }
+    coproc MATERIALIZER_BATCH { TEMP="$native_work_dir" TMP="$native_work_dir" powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$native_work_dir\\api.ps1"; }
     batch_pid=$MATERIALIZER_BATCH_PID
     exec 8>&${MATERIALIZER_BATCH[1]} 9<&${MATERIALIZER_BATCH[0]}
     IFS= read -r -t 60 ready <&9 || return 1
