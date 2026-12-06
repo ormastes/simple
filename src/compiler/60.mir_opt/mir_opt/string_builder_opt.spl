@@ -14,8 +14,8 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 # Lowering may interleave suffix computations (e.g. `Const "\n"`) between
 # chain calls and emit `rt_string_free(cj)` drops of consumed chain temps.
 #
-# When it is provably safe, this pass rewrites the loop to the runtime
-# builder (`std.common.string_builder.RtStringBuilder`'s externs):
+# The structural rewrite models the following calls to the runtime builder
+# (`std.common.string_builder.RtStringBuilder`'s externs):
 #
 #   preheader:  sb = call rt_string_builder_new()
 #               call rt_string_builder_push(sb, s)      # keep s's prior value
@@ -38,13 +38,13 @@ use compiler.mir.mir_instruction_support.{MirCallOrigin}
 #      terminator escapes with the handle live).
 #   5. Any instruction kind this pass does not model counts as a use of `s`.
 #
-# Opt-in (SIMPLE_MIR_STRING_BUILDER_OPT=1) until the rewrite is verified on
-# the native lane; see the bug record.
+# Production keeps the original MIR even with SIMPLE_MIR_STRING_BUILDER_OPT=1.
+# Concat panics on allocation failure. A builder push returns zero on failure,
+# and the structural emission below discards that result.
 
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions (MirModule, MirFunction, MirBlock)
 use compiler.mir_opt.loop_detect (LoopInfo, LoopDetector)
-use std.io_runtime.{env_get_opt}
 
 val SB_CONCAT_FN: text = "rt_strcat_tagged"
 val SB_NEW_FN: text = "rt_string_builder_new"
@@ -58,6 +58,21 @@ class StringBuilderOpt:
 impl StringBuilderOpt:
     static fn new() -> StringBuilderOpt:
         StringBuilderOpt(detector: LoopDetector.new(), transforms_applied: 0)
+
+    fn optimize_function(func: MirFunction) -> MirFunction:
+        func
+
+    fn stats_summary() -> text:
+        "StringBuilderOpt: {self.transforms_applied} loops transformed"
+
+# Internal implementation for structural MIR tests. Production entry points
+# retain concat until the builder can preserve its allocation-failure behavior.
+class _SbStructuralRewrite:
+    detector: LoopDetector
+
+impl _SbStructuralRewrite:
+    static fn new() -> _SbStructuralRewrite:
+        _SbStructuralRewrite(detector: LoopDetector.new())
 
     me optimize_function(func: MirFunction) -> MirFunction:
         self.detector.detect_loops(func)
@@ -83,7 +98,6 @@ impl StringBuilderOpt:
             val exits = self.exit_blocks(current, loop_set)
             if exits.len() == 0:
                 return current
-            self.transforms_applied = self.transforms_applied + 1
             current = self.apply(current, loop_set, c, preheader, exits)
         current
 
@@ -293,9 +307,6 @@ impl StringBuilderOpt:
                 insts.push(MirInst(kind: MirInstKind.Call(no_dest_push, sb_fn_operand(SB_PUSH_FN, MirType.i64()), [sb_op, MirOperand(kind: MirOperandKind.Copy(s_local))]), span: None))
             blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
         MirFunction(..func, locals: locals, blocks: blocks)
-
-    fn stats_summary() -> text:
-        "StringBuilderOpt: {self.transforms_applied} loops transformed"
 
 struct SbConcatStep:
     inst_index: i64
@@ -723,12 +734,6 @@ fn sb_successors(term: MirTerminator) -> [i64]:
             out
         case _: []
 
-fn string_builder_opt_enabled_for(raw: text) -> bool:
-    raw == "1"
-
-fn string_builder_opt_enabled() -> bool:
-    string_builder_opt_enabled_for(env_get_opt("SIMPLE_MIR_STRING_BUILDER_OPT") ?? "")
-
 # ============================================================================
 # Factory Functions
 # ============================================================================
@@ -737,7 +742,4 @@ fn create_string_builder_opt_pass() -> StringBuilderOpt:
     StringBuilderOpt.new()
 
 fn string_builder_opt_run_on_function(sb_pass: StringBuilderOpt, func: MirFunction) -> MirFunction:
-    if not string_builder_opt_enabled():
-        return func
-    var p = sb_pass
-    p.optimize_function(func)
+    sb_pass.optimize_function(func)

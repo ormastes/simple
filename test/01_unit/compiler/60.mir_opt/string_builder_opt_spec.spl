@@ -2,13 +2,14 @@
 """
 # MIR string-builder rewrite (bug c_runtime_string_concat_quadratic_2026-08-22)
 
-Owner decision 2026-11-07, part C. A local text `s` that is only appended
+The structural matcher identifies a local text `s` that is only appended
 inside a loop (`s = s + x` / `s += x`, both lowered to
-`tmp = rt_strcat_tagged(s, x); s = tmp`) is rewritten to
+`tmp = rt_strcat_tagged(s, x); s = tmp`). The structural emitter produces
 `sb = rt_string_builder_new(); rt_string_builder_push(sb, s)` in the
 preheader, `rt_string_builder_push(sb, x)` in the loop, and
 `s = rt_string_builder_finish(sb)` at every loop exit. The rewrite applies
-only when it is provably safe; every unsafe shape below must stay unchanged.
+only to the matching shapes below. The production pass preserves concat
+because an unchecked builder push can silently lose text on allocation failure.
 
 Hand-built MIR, one fixture per safety condition.
 """
@@ -27,11 +28,10 @@ use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_lowering.{MirLowering}
 # Retargeted 2026-11-12: string_builder_opt_run_on_function is package-visible
-# and re-exported by the mir_opt facade; the gate is tested through it
-# (string_builder_opt_enabled_for is an internal helper, not API).
-use compiler.mir_opt.string_builder_opt.{StringBuilderOpt}
+# and re-exported by the mir_opt facade.
+use compiler.mir_opt.string_builder_opt.{_SbStructuralRewrite}
 use compiler.mir_opt.{string_builder_opt_run_on_function, create_string_builder_opt_pass}
-use std.io_runtime.{env_get, env_set_process}
+use std.io_runtime.{env_get_nullable, env_set_process, env_remove_process}
 
 val S_ID: i64 = 1
 val X_ID: i64 = 2
@@ -127,7 +127,7 @@ fn call_names(b: MirBlock) -> [text]:
     names
 
 fn run(f: MirFunction) -> MirFunction:
-    var p = StringBuilderOpt.new()
+    var p = _SbStructuralRewrite.new()
     p.optimize_function(f)
 
 fn find_block(f: MirFunction, id: i64) -> MirBlock:
@@ -543,18 +543,27 @@ describe "StringBuilderOpt leaves unsafe shapes unchanged":
         expect(call_names(find_block(out_split, 4))).to_equal(["rt_strcat_tagged", "-"])
 
 describe "StringBuilderOpt pipeline gate":
-    it "is opt-in until native verification lands":
+    it "preserves concat even when the unchecked builder rewrite is requested":
         # @req REQ-COMP-MIROPT-SBOPT-003
         # @capture(statistics): gate values
-        step("Verify: SIMPLE_MIR_STRING_BUILDER_OPT=1 enables, anything else disables")
-        val saved_gate = env_get("SIMPLE_MIR_STRING_BUILDER_OPT")
-        val _on = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", "1")
-        val enabled = string_builder_opt_run_on_function(create_string_builder_opt_pass(), canonical_loop(concat_pair(), [cond_inst()]))
-        val _off = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", "0")
-        val disabled = string_builder_opt_run_on_function(create_string_builder_opt_pass(), canonical_loop(concat_pair(), [cond_inst()]))
-        val _unset = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", "")
-        val unset = string_builder_opt_run_on_function(create_string_builder_opt_pass(), canonical_loop(concat_pair(), [cond_inst()]))
-        val _restore = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", saved_gate)
-        expect(call_names(find_block(enabled, 2))).to_equal(["rt_string_builder_push"])  # oracle: explicit opt-in rewrites
-        expect(call_names(find_block(disabled, 2))).to_equal(call_names(find_block(canonical_loop(concat_pair(), [cond_inst()]), 2)))  # oracle: explicit off leaves the loop body
-        expect(call_names(find_block(unset, 2))).to_equal(call_names(find_block(canonical_loop(concat_pair(), [cond_inst()]), 2)))  # oracle: default off
+        step("compare the original loop with production results for each environment setting")
+        val original = canonical_loop(concat_pair(), [cond_inst()])
+        val saved_gate = env_get_nullable("SIMPLE_MIR_STRING_BUILDER_OPT")
+        val on = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", "1")
+        val enabled = string_builder_opt_run_on_function(create_string_builder_opt_pass(), original)
+        val direct = create_string_builder_opt_pass().optimize_function(original)
+        val off = env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", "0")
+        val disabled = string_builder_opt_run_on_function(create_string_builder_opt_pass(), original)
+        val removed = env_remove_process("SIMPLE_MIR_STRING_BUILDER_OPT")
+        val unset = string_builder_opt_run_on_function(create_string_builder_opt_pass(), original)
+        val restored = if saved_gate.is_some():
+            env_set_process("SIMPLE_MIR_STRING_BUILDER_OPT", saved_gate.unwrap())
+        else:
+            env_remove_process("SIMPLE_MIR_STRING_BUILDER_OPT")
+        expect(on and off and removed and restored).to_equal(true)
+        for result in [enabled, direct, disabled, unset]:
+            expect(result.locals.len()).to_equal(original.locals.len())
+            expect(result.blocks.len()).to_equal(original.blocks.len())
+            expect(call_names(find_block(result, 2))).to_equal(["rt_strcat_tagged", "-"])
+            for original_block in original.blocks:
+                expect(call_names(find_block(result, original_block.id.id))).to_equal(call_names(original_block))
