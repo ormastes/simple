@@ -2,7 +2,8 @@ use std.spec.{describe, it, expect, fail}
 use std.common.crypto.sha256.{sha256_text}
 use std.io_runtime.{dir_create_all}
 use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_size, file_modified_time, file_atomic_write, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_delete, file_size, file_modified_time, file_atomic_write, file_is_regular_no_follow, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, sleep_ms}
 use std.scv.compile_source_inventory.{
     CompileSourceInventoryEntryV1,
@@ -189,5 +190,88 @@ describe "Windows SCV persisted stat cache":
             if res3.events.len() == 1:
                 expect(res3.events[0].source_identity).to_equal(rel_settled)
                 expect(res3.events[0].operation).to_equal("delete")
+
+        dir_remove_all(root)
+
+    it "never trusts stat cache for symlinked entries and fails closed to hashing":
+        val root = secure_temp_dir_raw(".", ".win-stat-cache-symlink-")
+        if root == "":
+            fail("could not create temp directory")
+            return
+        val cache_root = root + "/build/scv"
+        if not dir_create_all(root + "/src") or not dir_create_all(cache_root + "/compile-events"):
+            dir_remove_all(root)
+            fail("could not create fixture directories")
+            return
+        val rel_link = "src/link_probe.spl"
+        val v1_text = "val probe = 10\n"
+        val v2_text = "val probe = 20\n"
+        expect(v1_text.len()).to_equal(v2_text.len())
+        val same_target = root + "/src/target_same.spl"
+        val diff_target = root + "/src/target_diff.spl"
+        if (not file_write(root + "/" + rel_link, v1_text) or
+                not file_write(same_target, v1_text) or
+                not file_write(diff_target, v2_text)):
+            dir_remove_all(root)
+            fail("could not write symlink fixture files")
+            return
+
+        # Wait past the 2s racy-clean window so all files have settled timestamps
+        sleep_ms(3100)
+
+        val ev = compile_source_inventory_git_event_v1("create", rel_link, v1_text)
+        val entry = CompileSourceInventoryEntryV1(
+            source_identity: rel_link, content_digest: ev.content_digest,
+            semantic_digest: ev.semantic_digest, export_digest: ev.export_digest,
+            initializer_digest: ev.initializer_digest, provider_digest: ev.provider_digest,
+            byte_count: ev.byte_count)
+
+        # Prime and verify regular settled file skips hashing
+        val prime = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [entry], [])
+        expect(prime.is_ok()).to_equal(true)
+        val settled = compiler_inventory_content_changes_cached_v1(
+            root, cache_root, ["src"], [entry], [])
+        expect(settled.is_ok()).to_equal(true)
+        if settled.is_ok():
+            expect(settled.unwrap().stat_skipped_count).to_equal(1)
+            expect(settled.unwrap().hashed_count).to_equal(0)
+
+        # Replace with a symlink to a same-content settled file; skip if host cannot create symlinks
+        expect(file_delete(root + "/" + rel_link)).to_equal(true)
+        val (_lo, _le, ln_same_rc) = process_run_bounded(
+            "ln", ["-s", "target_same.spl", root + "/" + rel_link], 300000, 1024 * 1024)
+        if ln_same_rc == 0 and not file_is_regular_no_follow(root + "/" + rel_link):
+            val link_same_check = compiler_inventory_content_changes_cached_v1(
+                root, cache_root, ["src"], [entry], [])
+            expect(link_same_check.is_ok()).to_equal(true)
+            if link_same_check.is_ok():
+                val res_same = link_same_check.unwrap()
+                expect(res_same.stat_skipped_count).to_equal(0)
+                expect(res_same.hashed_count).to_equal(1)
+            val after_same = win_stat_cache_read_v1(cache_root)
+            expect(after_same.valid).to_equal(true)
+            expect(after_same.entries.has(rel_link)).to_equal(false)
+
+            # Re-prime with regular file, then swap to symlink pointing to same-size settled diff target
+            expect(file_delete(root + "/" + rel_link)).to_equal(true)
+            expect(file_write(root + "/" + rel_link, v1_text)).to_equal(true)
+            expect(compiler_inventory_content_changes_cached_v1(
+                root, cache_root, ["src"], [entry], []).is_ok()).to_equal(true)
+            expect(file_delete(root + "/" + rel_link)).to_equal(true)
+            val (_lo2, _le2, ln_diff_rc) = process_run_bounded(
+                "ln", ["-s", "target_diff.spl", root + "/" + rel_link], 300000, 1024 * 1024)
+            expect(ln_diff_rc).to_equal(0)
+            val link_diff_check = compiler_inventory_content_changes_cached_v1(
+                root, cache_root, ["src"], [entry], [])
+            expect(link_diff_check.is_ok()).to_equal(true)
+            if link_diff_check.is_ok():
+                val res_diff = link_diff_check.unwrap()
+                expect(res_diff.stat_skipped_count).to_equal(0)
+                expect(res_diff.hashed_count).to_equal(1)
+                expect(res_diff.events.len()).to_equal(1)
+                if res_diff.events.len() == 1:
+                    expect(res_diff.events[0].operation).to_equal("modify")
+                    expect(res_diff.events[0].content_digest).to_equal(sha256_text(v2_text))
 
         dir_remove_all(root)

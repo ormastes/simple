@@ -890,6 +890,8 @@ fn _compiler_inventory_seed_win_stat_cache_v1(
         if ev.operation == "delete" or ev.byte_count < 0:
             continue
         val abs = root_prefix + ev.source_identity
+        if not file_is_regular_no_follow(abs):
+            continue
         val mt_s = file_modified_time(abs)
         if mt_s > 0:
             seeded[ev.source_identity] = WinStatCacheEntryV1(
@@ -946,7 +948,8 @@ fn compiler_inventory_content_changes_cached_v1(
         var live_size: i64 = -1
         var live_mtime_s: i64 = 0
         var stat_matched_racy = false
-        if clock_ok:
+        val is_regular = if clock_ok: file_is_regular_no_follow(absolute) else: false
+        if clock_ok and is_regular:
             live_size = file_size(absolute)
             if live_size >= 0 and live_size == entry.byte_count:
                 live_mtime_s = file_modified_time(absolute)
@@ -967,13 +970,17 @@ fn compiler_inventory_content_changes_cached_v1(
             racy_hashed_count = racy_hashed_count + 1
         val digest = file_hash_sha256(absolute)
         if digest.is_some() and digest! == entry.content_digest:
-            if cache_root != "" and clock_ok and live_size >= 0 and live_mtime_s > 0:
+            if cache_root != "" and clock_ok and is_regular and live_size >= 0 and live_mtime_s > 0:
                 cache_entries[path] = WinStatCacheEntryV1(
                     content_digest: entry.content_digest,
                     byte_count: live_size,
                     mtime_ns: live_mtime_s * 1_000_000_000,
                     snapshot_ns: scan_started_ns
                 )
+                cache_dirty = true
+            elif cache_entries.has(path) and not removed_from_cache.has(path):
+                removed_from_cache[path] = true
+                has_removed = true
                 cache_dirty = true
             continue
         if cache_entries.has(path) and not removed_from_cache.has(path):
