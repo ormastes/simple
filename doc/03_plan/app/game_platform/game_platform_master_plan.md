@@ -1,5 +1,13 @@
 # Game Platform Master Plan — production framework + tools for 2D/3D
 
+> **2026-12-06 Carbon Update (`release/1.0.0` at `3799aac2636`):**
+> - The July 2026 P0 codec and wire foundations (`src/lib/common/net/byte_cursor.spl`, `src/lib/common/image/png_encode.spl`, `src/lib/common/audio/wav_encode.spl`) are now landed on `release/1.0.0`.
+> - The active execution roadmap is the Carbon-reviewed vertical-slice plan (`G0`–`G6`) delivering two first-party starter projects (**Coin Garden 2D** and **Sky Steps 3D**):
+>   - Proposal: [simple_game_framework_proposal_2026-12-06.md](simple_game_framework_proposal_2026-12-06.md)
+>   - Carbon Review & Replan: [simple_game_framework_carbon_review_replan_2026-12-06.md](simple_game_framework_carbon_review_replan_2026-12-06.md)
+>   - Carbon Architecture v1: [simple_game_framework_carbon_architecture_v1.md](../../../05_design/app/game_platform/simple_game_framework_carbon_architecture_v1.md)
+>   - Carbon Agent Tasks: [simple_game_framework_carbon.md](../../agent_tasks/simple_game_framework_carbon.md)
+
 Synthesis of six research/plan lanes (2026-07-03; opus/sonnet/haiku research,
 fable review). Per-lane docs:
 
