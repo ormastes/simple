@@ -524,7 +524,7 @@ impl DbFsDriver:
             return Err(FsError.StaleHandle)
         if _dbfs_fds[fd_idx].is_dir:
             return Err(FsError.InvalidArg)
-        val inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+        var inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
         if inode_idx < 0:
             return Err(FsError.StaleHandle)
         if length == 0:
@@ -532,6 +532,36 @@ impl DbFsDriver:
         val old = _dbfs_inodes[inode_idx]
         if old.content_generation == 0x7FFFFFFFFFFFFFFFu64:
             return Err(FsError.TooLarge)
+        if self.arena_base >= 0 and offset == old.size:
+            # Append at EOF: extend the tail blob in place instead of rewriting
+            # the whole image.  The device owns the bytes (reads never use the
+            # in-memory mirror), so the inode carries metadata only.
+            val grown = DbFsInode(
+                inst_id:  old.inst_id,
+                id:       old.id,
+                content_generation: old.content_generation + 1u64,
+                kind:     old.kind,
+                name:     old.name,
+                content:  "",
+                content_bytes: [],
+                parent:   old.parent,
+                size:     old.size + length,
+                unlinked: old.unlinked,
+            )
+            _dbfs_inodes.remove(inode_idx)
+            _dbfs_inodes.push(grown)
+            val extended = self._extend_inode_bytes_on_device_locked(old.id, patch)
+            if extended.is_ok() and extended.unwrap():
+                return Ok(length)
+            _restore_inode_locked(old)
+            if extended.is_err():
+                return Err(extended.unwrap_err())
+            # The restore re-pushed `old` at the end of the inode table, so the
+            # index captured above no longer names it; find it again before the
+            # rebuild path removes it by index.
+            inode_idx = _fd_inode_idx_locked(self.inst_id, handle.id as u64)
+            if inode_idx < 0:
+                return Err(FsError.StaleHandle)
         # Reject an image the owner can never hold BEFORE materializing it: the
         # copy-on-write loop below pushes one byte per offset, so an offset of
         # 1 TiB would otherwise spin effectively forever.  Device-backed files
