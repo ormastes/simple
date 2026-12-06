@@ -82,9 +82,12 @@ receipt() { # dir module hir_start obj_done
 selftest() {
   st=$(mktemp -d 2>/dev/null || mktemp -d -t pfoverlap) || { echo "ERROR — nothing was checked (selftest: mktemp)"; exit 2; }
   trap 'rm -rf "$st"' EXIT
-  mkdir -p "$st/ok/sub" "$st/barrier" "$st/empty" "$st/single" "$st/dup/hir" "$st/dup/mir"
+  mkdir -p "$st/ok/sub" "$st/barrier" "$st/empty" "$st/single" "$st/dup/hir" "$st/dup/mir" "$st/batched"
   # overlap: a's object (t=500) finishes before c's HIR starts (t=700)
   receipt "$st/ok" a 0 500; receipt "$st/ok" b 100 900; receipt "$st/ok/sub" c 700 1200
+  # batched overlap with telemetry fields across two worker rounds
+  printf 'module=m1\nhir_start_ms=10\nhir_done_ms=40\ndeps_ready_ms=-1\nmir_done_ms=90\nobj_done_ms=120\nstatus=PASS\nobject=/o/m1.o\nworker_pid=1234\nlibrary_id=simple-compiler\ncache_result=miss\nwait_reason=none\n' >"$st/batched/m1.receipt"
+  printf 'module=m2\nhir_start_ms=150\nhir_done_ms=180\ndeps_ready_ms=-1\nmir_done_ms=210\nobj_done_ms=240\nstatus=PASS\nobject=/o/m2.o\nworker_pid=1234\nlibrary_id=simple-compiler\ncache_result=hit\nwait_reason=deps\n' >"$st/batched/m2.receipt"
   # whole-program barrier: every HIR starts before any object exists
   receipt "$st/barrier" a 0 900; receipt "$st/barrier" b 100 950; receipt "$st/barrier" c 200 1000
   # one module cannot witness a pair
@@ -95,6 +98,8 @@ selftest() {
   [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS — 3 receipt(s) checked, overlap a obj_done=500 < c hir_start=700' &&
     printf '%s\n' "$out" | grep -q '^first_object_ms=500$' &&
     printf '%s\n' "$out" | grep -q '^objects_per_min=150.0$' || { echo "selftest: overlap fixture: rc=$rc $out"; selftest_fail=1; }
+  out=$(scan_dirs "$st/batched"); rc=$?
+  [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q '^PASS — 2 receipt(s) checked, overlap m1 obj_done=120 < m2 hir_start=150' || { echo "selftest: batched-telemetry fixture: rc=$rc $out"; selftest_fail=1; }
   out=$(scan_dirs "$st/barrier"); rc=$?
   [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -q '^FAIL' || { echo "selftest: barrier fixture: rc=$rc $out"; selftest_fail=1; }
   out=$(scan_dirs "$st/single"); rc=$?
@@ -114,7 +119,7 @@ case "${1:-}" in --selftest) selftest_only=1; shift ;; esac
 selftest_fail=0
 selftest
 if [ "$selftest_only" -eq 1 ]; then
-  echo "PASS — selftest: 6 fixture(s) checked"
+  echo "PASS — selftest: 7 fixture(s) checked"
   exit 0
 fi
 [ "$#" -gt 0 ] || { echo "ERROR — nothing was checked (usage: $0 [--selftest] RECEIPT_DIR...)"; exit 2; }

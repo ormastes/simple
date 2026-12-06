@@ -1,0 +1,117 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write}
+use std.nogc_sync_mut.io_runtime.{getpid, time_now_unix_micros}
+use compiler.driver.cache.macro_forward_candidate_contract_v1.{macro_forward_candidate_unknown_v1}
+use compiler.driver.driver_build.native_file_worker_incremental_v1.{
+    FileWorkerIncRowV1,
+    file_worker_inc_manifest_encode_v1,
+    file_worker_inc_manifest_encode_v2,
+    file_worker_inc_manifest_v2_header_digests_v1,
+    file_worker_inc_manifest_selected_scope_digest_v2,
+    file_worker_inc_manifest_inventory_digest_v2}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    FileWorkerIncSnapshotV1,
+    file_worker_inc_prepare_with_snapshot_v1}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    NativeFileWorkerReceiptV1,
+    native_file_worker_receipt_encode_v1,
+    native_file_worker_receipt_parse_v1}
+
+fn _sample_row(path: text) -> FileWorkerIncRowV1:
+    FileWorkerIncRowV1(
+        path: path,
+        source_digest: "src-digest-1",
+        iface_digest: "iface-digest-1",
+        imports_known: true,
+        imports: ["lib.std"],
+        object_digest: "obj-digest-1",
+        cached_object: "",
+        functions: 3,
+        statics: 1,
+        capsule: "cap-1",
+        macro_candidate: macro_forward_candidate_unknown_v1())
+
+describe "native_file_worker_incremental v2 header digest fast path":
+    it "extracts scope and inventory digests without splitting full manifest rows":
+        val rows = [_sample_row("src/a.spl"), _sample_row("src/b.spl")]
+        val v2 = file_worker_inc_manifest_encode_v2(
+            rows, "out-digest", "prod-1", "scope-abc", "inv-xyz")
+        expect(v2 != "").to_equal(true)
+        val (scope_d, inv_d) = file_worker_inc_manifest_v2_header_digests_v1(v2, "prod-1")
+        expect(scope_d).to_equal("scope-abc")
+        expect(inv_d).to_equal("inv-xyz")
+        expect(file_worker_inc_manifest_selected_scope_digest_v2(v2, "prod-1")).to_equal("scope-abc")
+        expect(file_worker_inc_manifest_inventory_digest_v2(v2, "prod-1")).to_equal("inv-xyz")
+
+        # Rejects wrong producer, v1 manifest, and short (<5 lines) header.
+        expect(file_worker_inc_manifest_selected_scope_digest_v2(v2, "other-prod")).to_equal("")
+        expect(file_worker_inc_manifest_inventory_digest_v2(v2, "")).to_equal("")
+        val v1 = file_worker_inc_manifest_encode_v1(rows, "out-digest", "prod-1")
+        expect(file_worker_inc_manifest_selected_scope_digest_v2(v1, "prod-1")).to_equal("")
+        expect(file_worker_inc_manifest_selected_scope_digest_v2("file-worker-incremental-v2\tprod-1\nout\nscope\ninv", "prod-1")).to_equal("")
+
+    it "short-circuits prepare on scope/inventory mismatch before row parsing":
+        val dir = "build/test_tmp/inc_short_circuit_{getpid()}_{time_now_unix_micros()}"
+        expect(dir_create_all(dir)).to_equal(true)
+        val v2 = file_worker_inc_manifest_encode_v2(
+            [_sample_row("src/a.spl")], "out-digest", "prod-1", "scope-old", "inv-old")
+        expect(file_write("{dir}/manifest", v2)).to_equal(true)
+        var digests: Dict<text, text> = {}
+        digests["src/a.spl"] = "src-digest-1"
+        val res = file_worker_inc_prepare_with_snapshot_v1(
+            dir, "prod-1", ["src/a.spl"], digests, "scope-new", "inv-old", "",
+            FileWorkerIncSnapshotV1())
+        expect(res.reuse_path).to_equal("")
+        expect(res.reused).to_equal(0)
+        expect(res.counters.manifest_reads).to_equal(1)
+        expect(res.counters.disk_source_hashes).to_equal(0)
+        val _clean = dir_remove_all(dir)
+
+describe "NativeFileWorkerReceiptV1 telemetry fields":
+    it "preserves v1 encoding when telemetry fields are default and round-trips extended fields":
+        val legacy = NativeFileWorkerReceiptV1(
+            module: "compiler.foo",
+            hir_start_ms: 10,
+            hir_done_ms: 20,
+            deps_ready_ms: -1,
+            mir_done_ms: 30,
+            obj_done_ms: 40,
+            status: "PASS",
+            object: "/o/foo.o")
+        val legacy_text = native_file_worker_receipt_encode_v1(legacy)
+        expect(legacy_text.contains("worker_pid=")).to_equal(false)
+        expect(legacy_text.contains("library_id=")).to_equal(false)
+        val legacy_back = native_file_worker_receipt_parse_v1(legacy_text).unwrap()
+        expect(legacy_back.worker_pid).to_equal(-1)
+        expect(legacy_back.library_id).to_equal("")
+        expect(legacy_back.cache_result).to_equal("")
+        expect(legacy_back.wait_reason).to_equal("")
+
+        val rich = NativeFileWorkerReceiptV1(
+            module: "compiler.bar",
+            hir_start_ms: 15,
+            hir_done_ms: 25,
+            deps_ready_ms: 28,
+            mir_done_ms: 45,
+            obj_done_ms: 60,
+            status: "PASS",
+            object: "/o/bar.o",
+            source_path: "src/compiler/bar.spl",
+            worker_pid: 4321,
+            library_id: "simple-compiler",
+            cache_result: "miss",
+            wait_reason: "none")
+        val rich_text = native_file_worker_receipt_encode_v1(rich)
+        val rich_back = native_file_worker_receipt_parse_v1(rich_text).unwrap()
+        expect(rich_back.worker_pid).to_equal(4321)
+        expect(rich_back.library_id).to_equal("simple-compiler")
+        expect(rich_back.cache_result).to_equal("miss")
+        expect(rich_back.wait_reason).to_equal("none")
+
+        # Fail closed on malformed telemetry values.
+        val bad_cache = rich_text.replace("cache_result=miss", "cache_result=stale")
+        expect(native_file_worker_receipt_parse_v1(bad_cache).is_err()).to_equal(true)
+        val bad_wait = rich_text.replace("wait_reason=none", "wait_reason=unknown")
+        expect(native_file_worker_receipt_parse_v1(bad_wait).is_err()).to_equal(true)
+        val bad_pid = rich_text.replace("worker_pid=4321", "worker_pid=-9")
+        expect(native_file_worker_receipt_parse_v1(bad_pid).is_err()).to_equal(true)

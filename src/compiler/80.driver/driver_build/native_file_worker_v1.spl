@@ -71,6 +71,8 @@ pub const NATIVE_FILE_WORKER_SINGLE_LOW_MEMORY_ENV_V1: text = "SIMPLE_FILE_WORKE
 pub const NATIVE_BUILD_POOL_FIBERS_ENV_V1: text = "SIMPLE_BUILD_POOL_FIBERS"
 pub const NATIVE_BUILD_CRASH_DEDICATED_FAILOVER_ENV_V1: text = "SIMPLE_BUILD_CRASH_DEDICATED_FAILOVER"
 
+# Wire-format receipt fields (millisecond timestamps and OS PID) serialized verbatim to key=value receipt files.
+@allow(primitive_api)
 pub struct NativeFileWorkerReceiptV1:
     module: text
     hir_start_ms: i64
@@ -82,6 +84,10 @@ pub struct NativeFileWorkerReceiptV1:
     object: text
     # Empty for historical, split, batched or unproved source attribution.
     source_path: text = ""
+    worker_pid: i64 = -1
+    library_id: text = ""
+    cache_result: text = ""
+    wait_reason: text = ""
 
 # The coordinator selects the file-worker pool only when the resolved
 # SIMPLE_FILE_WORKERS value is 1 (unset => NATIVE_PER_FILE_PIPELINE_DEFAULT_V1).
@@ -328,11 +334,27 @@ pub fn native_file_worker_mir_count_v1(scheduled: i64, batch: i64) -> i64:
     if count > 0: count else: 1
 
 pub fn native_file_worker_receipt_encode_v1(r: NativeFileWorkerReceiptV1) -> text:
-    val base = "module={r.module}\nhir_start_ms={r.hir_start_ms}\nhir_done_ms={r.hir_done_ms}\ndeps_ready_ms={r.deps_ready_ms}\nmir_done_ms={r.mir_done_ms}\nobj_done_ms={r.obj_done_ms}\nstatus={r.status}\nobject={r.object}\n"
-    if r.source_path == "": base else: base + "source_path={r.source_path}\n"
+    var out = "module={r.module}\nhir_start_ms={r.hir_start_ms}\nhir_done_ms={r.hir_done_ms}\ndeps_ready_ms={r.deps_ready_ms}\nmir_done_ms={r.mir_done_ms}\nobj_done_ms={r.obj_done_ms}\nstatus={r.status}\nobject={r.object}\n"
+    if r.source_path != "":
+        out = out + "source_path={r.source_path}\n"
+    if r.worker_pid >= 0:
+        out = out + "worker_pid={r.worker_pid}\n"
+    if r.library_id != "":
+        out = out + "library_id={r.library_id}\n"
+    if r.cache_result != "":
+        out = out + "cache_result={r.cache_result}\n"
+    if r.wait_reason != "":
+        out = out + "wait_reason={r.wait_reason}\n"
+    out
 
 fn native_file_worker_status_valid_v1(status: text) -> bool:
     status == "PASS" or status == "FAILED" or status == "CLOSURE-INCOMPLETE"
+
+fn native_file_worker_cache_result_valid_v1(cache_result: text) -> bool:
+    cache_result == "" or cache_result == "hit" or cache_result == "miss" or cache_result == "reused"
+
+fn native_file_worker_wait_reason_valid_v1(wait_reason: text) -> bool:
+    wait_reason == "" or wait_reason == "deps" or wait_reason == "memory" or wait_reason == "io" or wait_reason == "none"
 
 pub fn native_file_worker_receipt_parse_v1(content: text) -> Result<NativeFileWorkerReceiptV1, text>:
     var fields: {text: text} = {}
@@ -356,9 +378,22 @@ pub fn native_file_worker_receipt_parse_v1(content: text) -> Result<NativeFileWo
     val od = fields["obj_done_ms"].to_i64() ?? -2
     if hs < -1 or hd < -1 or dr < -1 or md < -1 or od < -1:
         return Err("receipt timestamp malformed")
+    val wpid = if fields.contains_key("worker_pid"): fields["worker_pid"].to_i64() ?? -2 else: -1
+    if wpid < -1:
+        return Err("receipt worker_pid malformed")
+    val cache_res = if fields.contains_key("cache_result"): fields["cache_result"] else: ""
+    if not native_file_worker_cache_result_valid_v1(cache_res):
+        return Err("receipt cache_result invalid")
+    val wait_rsn = if fields.contains_key("wait_reason"): fields["wait_reason"] else: ""
+    if not native_file_worker_wait_reason_valid_v1(wait_rsn):
+        return Err("receipt wait_reason invalid")
     Ok(NativeFileWorkerReceiptV1(module: fields["module"], hir_start_ms: hs, hir_done_ms: hd,
         deps_ready_ms: dr, mir_done_ms: md, obj_done_ms: od, status: status, object: fields["object"],
-        source_path: if fields.contains_key("source_path"): fields["source_path"] else: ""))
+        source_path: if fields.contains_key("source_path"): fields["source_path"] else: "",
+        worker_pid: wpid,
+        library_id: if fields.contains_key("library_id"): fields["library_id"] else: "",
+        cache_result: cache_res,
+        wait_reason: wait_rsn))
 
 # Pure positive attribution proof for the opt-in wall-time receipt. Claim lists
 # belong to the sealed unit owners. The recorded_source is the existing MIR
@@ -387,7 +422,7 @@ pub fn native_file_worker_receipt_path_v1(queue: text, key: text) -> text:
     "{queue}/{sha256_text(key)}.receipt"
 
 pub fn native_file_worker_receipt_publish_v1(queue: text, r: NativeFileWorkerReceiptV1) -> bool:
-    if r.module == "" or r.module.contains("\n") or r.object.contains("\n") or r.source_path.contains("\n") or r.source_path.contains("\r"):
+    if r.module == "" or r.module.contains("\n") or r.object.contains("\n") or r.source_path.contains("\n") or r.source_path.contains("\r") or r.library_id.contains("\n") or r.library_id.contains("\r") or r.cache_result.contains("\n") or r.wait_reason.contains("\n"):
         return false
     val path = native_file_worker_receipt_path_v1(queue, r.module)
     file_atomic_write(path, native_file_worker_receipt_encode_v1(r))
