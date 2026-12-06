@@ -406,3 +406,20 @@ The rejected Stage 2 compiler from run 47595713519 (SHA-256 d8bb13a0b09167119712
 Across the selected modules the 51 paired intervals totaled 25.817 s for 521 functions. The largest inter-module gap lasted 24.599 s before custom_primitive_info and ended with staged native code generation releasing eight modules. The first module began lowering at 19.380 s. Structured MIR progress remained at zero until 79.893 s. A separate liveness line appeared at 50/51. The worker claimed all 51 modules. One module failed MIR lowering at data_semantic_type_identity_v1.spl line 121 while resolving text.from_bytes. Its eight-module batch aborted. The process exited 1 and emitted no object.
 
 The function trace records names without per-function timestamps. Before changing dsl_profile_catalog, measure individual function boundaries with a module-filtered trace to distinguish provider setup from lowering its 29 functions. The measured times establish neither a redundant import nor a semantics-preserving source reduction.
+
+### Isolated catalog module
+
+An object-only control using the same compiler, target, profile and source revision compiled the unmodified 25,938-byte dsl_profile_catalog.spl and a caller on Linux tmpfs. Exit was 0. The 98,184-byte ELF object had SHA-256 2c0655c7de0e21d1a18ae59a7f7d62289e7b4808b93eee9ffd662254c4171031. The module has no imports. This control used line-buffered compiler output and monotonic timestamps from an external observer that sampled the worker spool every 5 ms. The internal module duration was 3,440 ms and the corresponding external interval was 3,443 ms.
+
+| Interval in the source module | Observed duration |
+|---|---:|
+| Module start to first function marker | 741 ms |
+| dsl_profile_descriptors_v1 start to body completion | 613 ms |
+| dsl_block_file_mappings_v1 start to body completion | 39 ms |
+| Last function body completion to module completion | 1,660 ms |
+
+The descriptor function is the slowest measured body. Lines 124–411 construct 30 profile entries, including eight calls to _with_sc03. The two boundary intervals are larger. Neither interval measures a single operation.
+
+At revision 3be3083f, driver_pipeline_lowering.spl brackets lower_module_transient_scoped and reports 3,433 ms inside that call. In _MirLowering/module_lowering.spl the module-lowering path prepares or reuses the provider session index and processes module and symbol metadata before function bodies. The body-done marker in _MirLowering/function_lowering.spl precedes function finalization. On the scoped path, returned MIR, surviving owner state and registries can require promotion before transient scope teardown. These operations are inside the module timing. Downstream object serialization and staged native code generation occur outside this interval.
+
+The existing SIMPLE_MIR_SCOPE_TRACE_MODULE selector emits decision outcomes for one named module. Those outcomes do not separately time registry promotion or transient scope teardown. The next discriminating measurement on an integrated producer is a scoped interval around lower_module return and around the promotion and scope-end calls. Preserve their existing ownership and failure semantics until observations isolate the cost.
