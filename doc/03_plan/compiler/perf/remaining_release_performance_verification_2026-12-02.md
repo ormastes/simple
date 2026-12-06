@@ -547,3 +547,37 @@ peak RSS 454652 and 454448 KiB, respectively. These are not comparative performa
 qualifications. The new SSpec is pending execution on the integrated admitted
 runner. A changed bit is not proof of actual redraw or presentation. Actual OS
 input, useful-frame delivery, startup, closure and memory qualification remain open.
+
+### U03 bounded useful offscreen content control (2026-12-06)
+
+Selected source at `0388c330e460270f586f3b3c72aa0b7186deafc5`, retained
+historical native Linux P1 SHA-256
+`765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`, one worker;
+17 source-closure files. Exact Tiny GUI state/event dispatch, draw writer/software
+backend and existing `TinyMemoryPresent` adapter, no competing renderer or OS window.
+The fixture manually authors a matching 8 x 6 ARGB label/button stream, delivers
+the result to a bounded memory surface and dispatches a synthetic click. This
+does not test automatic UI-to-draw conversion or OS presentation.
+
+Actual native output and exit 0, empty stderr:
+
+```text
+frame=0,0,1,1,48
+pixels=-16777216,-65536,-1,-65536,-1
+click=0,0,true
+offscreen component exact
+```
+
+Checksum equality was checked; two 48-word pixel buffers have a logical payload
+of 384 bytes (not measured process memory). ELF file 114992 B, GNU size
+text/data/BSS 73977/2012/537729 B; DT_NEEDED libc.so.6, ld-linux-x86-64.so.2,
+libm.so.6. These are historical diagnostic artifact attributes, not product
+deployment closure. Compile elapsed 82.932 s and sampled aggregate compiler
+group peak 543104 KiB, not application startup or runtime RSS. ELF SHA-256
+`d1dd36400d588f1b2955fff2f12a9ef53fb1678294e4d3685f090e729c98726b`.
+Retained source/control/build/receipt/artifact:
+`C:/dev/wt-perf/tiny-gui-offscreen-evidence-20261206/`
+(`source.tar`, `control.spl`, `build.py`, `before.log`, `before-result.sdn`, `before`).
+Modern SSpec covers the corresponding component scenario but awaits execution on
+the integrated admitted runner. U03 real input, automatic widget drawing,
+presentation, lifecycle startup, deployment and memory measurements remain open.
