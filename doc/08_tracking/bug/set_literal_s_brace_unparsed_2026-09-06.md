@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-09-06
-**Status:** OPEN (feature gap, not a defect in landed code)
+**Status:** CLOSED 2026-12-06 (lane p3-k1) — feature landed 2026-11-09 in both parsers (see lane p3-k2 addendum below); verified on the deployed Windows seed `simple-local-20261202-carbon.exe`: `test/03_system/feature/usage/set_literal_spec.spl` 13/13 (`outcome=OK`), and a bare `s{1, 2, 3}` probe parses and runs (rc=0). Residual JIT no-import resolution gap filed as `jit_set_literal_global_load_unresolved_2026-12-06.md`.
 **Severity:** P3 — the set TYPE and all its OPERATIONS now work; only the literal
 sugar is missing, and `Set.from([...])` is a complete substitute.
 
