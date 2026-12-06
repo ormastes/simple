@@ -1,0 +1,340 @@
+# std.game.schema_sdn — Versioned SDN v1 Game/Scene Loader, Staged Validator & Content Hash
+#
+# Parses `data/game.sdn` and `data/course.sdn` via `std.common.sdn.parser`.
+# Enforces two-pass validation:
+#   Pass 1: schema_version, dimension, object prefabs, finite positions, positive sizes, unique IDs, no parent cycles.
+#   Pass 2: valid Spawn, required Goal `requires_checkpoint` existence and kind check.
+# Computes canonical `scene_content_hash` ignoring display-only `label` renames.
+
+use std.common.sdn.parser.{parse_with_spans}
+use std.common.sdn.value.{SdnValue}
+use std.common.numeric_round.{is_nan_f64, is_inf_f64}
+use std.crypto.sha256.{sha256_text}
+use std.common.game.errors.{GameError, SceneError}
+use std.common.game.units.{is_finite_positive, is_finite_number}
+
+class GameManifestV1:
+    schema_version: i64
+    title: text
+    dimension: i64
+    startup_scene: text
+    fixed_step_hz: i64
+    input_preset: text
+    player_preset: text
+    camera_preset: text
+    hud_preset: text
+    fall_below: f64
+    window_width: i64
+    window_height: i64
+
+class SceneObjectDescV1:
+    id: text
+    label: text
+    prefab: text
+    parent: text
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+    size_x: f64
+    size_y: f64
+    size_z: f64
+    has_size: bool
+    rot_y_deg: f64
+    requires_checkpoint: text
+    asset_key: text
+
+class SceneDescV1:
+    schema_version: i64
+    dimension: i64
+    file_path: text
+    objects: [SceneObjectDescV1]
+
+fn _dict_get(d: Dict<text, SdnValue>, key: text) -> SdnValue?:
+    if d.contains(key):
+        return Some(d[key])
+    None
+
+fn _as_text(v: SdnValue, fallback: text) -> text:
+    match v:
+        case SdnValue.String(s): s
+        case _: fallback
+
+fn _as_i64(v: SdnValue, fallback: i64) -> i64:
+    match v:
+        case SdnValue.Int(i): i
+        case SdnValue.Float(f): f as i64
+        case _: fallback
+
+fn _as_f64(v: SdnValue) -> f64?:
+    match v:
+        case SdnValue.Float(f):
+            if is_finite_number(f):
+                return Some(f)
+            None
+        case SdnValue.Int(i):
+            Some((i as f64))
+        case _:
+            None
+
+fn _prefab_dimension(prefab: text) -> i64:
+    if prefab.ends_with("2D"):
+        return 2
+    if prefab.ends_with("3D"):
+        return 3
+    0
+
+fn _prefab_is_supported(prefab: text) -> bool:
+    prefab == "Platform2D" or prefab == "Sprite2D" or prefab == "Spawn2D" or
+    prefab == "Pickup2D" or prefab == "Checkpoint2D" or prefab == "Goal2D" or
+    prefab == "Trigger2D" or prefab == "TileLayer2D" or
+    prefab == "Platform3D" or prefab == "Part3D" or prefab == "Model3D" or
+    prefab == "Spawn3D" or prefab == "Pickup3D" or prefab == "Checkpoint3D" or
+    prefab == "Goal3D" or prefab == "Trigger3D"
+
+fn _prefab_requires_size(prefab: text) -> bool:
+    prefab == "Platform2D" or prefab == "Platform3D" or prefab == "Part3D"
+
+fn parse_game_manifest_sdn(file_path: text, source: text) -> Result<GameManifestV1, GameError>:
+    val parsed_res = parse_with_spans(source)
+    match parsed_res:
+        case Err(msg):
+            return Err(GameError.create("GAME-SDN-001", file_path, "", "game", msg))
+        case Ok(pair):
+            val root = pair.0
+            match root:
+                case SdnValue.Dict(top):
+                    if not top.contains("game"):
+                        return Err(GameError.create("GAME-SDN-002", file_path, "", "game", "missing top-level 'game' mapping"))
+                    match top["game"]:
+                        case SdnValue.Dict(g):
+                            val ver = if g.contains("schema_version"): _as_i64(g["schema_version"], 0) else: 1
+                            if ver != 1:
+                                return Err(GameError.create("GAME-SDN-003", file_path, "", "game.schema_version", "unsupported schema_version {ver}"))
+                            val title = if g.contains("title"): _as_text(g["title"], "Simple Game") else: "Simple Game"
+                            val dim = if g.contains("dimension"): _as_i64(g["dimension"], 2) else: 2
+                            if dim != 2 and dim != 3:
+                                return Err(GameError.create("GAME-SDN-004", file_path, "", "game.dimension", "dimension must be 2 or 3"))
+                            val startup_scene = if g.contains("startup_scene"): _as_text(g["startup_scene"], "") else: ""
+                            if startup_scene.trim() == "":
+                                return Err(GameError.create("GAME-SDN-005", file_path, "", "game.startup_scene", "startup_scene is required"))
+                            var hz: i64 = if g.contains("fixed_step_hz"): _as_i64(g["fixed_step_hz"], 60) else: 60
+                            if hz <= 0:
+                                return Err(GameError.create("GAME-SDN-006", file_path, "", "game.fixed_step_hz", "fixed_step_hz must be > 0"))
+                            val input_preset = if g.contains("input_preset"): _as_text(g["input_preset"], "platformer") else: "platformer"
+                            val player_preset = if g.contains("player_preset"): _as_text(g["player_preset"], "platformer") else: "platformer"
+                            val camera_preset = if g.contains("camera_preset"): _as_text(g["camera_preset"], "side_follow") else: "side_follow"
+                            val hud_preset = if g.contains("hud_preset"): _as_text(g["hud_preset"], "score_goal") else: "score_goal"
+                            var fall_below: f64 = -5.0
+                            if g.contains("fall_below"):
+                                match _as_f64(g["fall_below"]):
+                                    case Some(fb): fall_below = fb
+                                    case None: return Err(GameError.create("GAME-SDN-007", file_path, "", "game.fall_below", "fall_below must be finite number"))
+                            var win_w: i64 = 800
+                            var win_h: i64 = 600
+                            if g.contains("window"):
+                                match g["window"]:
+                                    case SdnValue.Dict(wd):
+                                        if wd.contains("width"): win_w = _as_i64(wd["width"], 800)
+                                        if wd.contains("height"): win_h = _as_i64(wd["height"], 600)
+                                    case _: pass_do_nothing
+                            return Ok(GameManifestV1(
+                                schema_version: ver,
+                                title: title,
+                                dimension: dim,
+                                startup_scene: startup_scene,
+                                fixed_step_hz: hz,
+                                input_preset: input_preset,
+                                player_preset: player_preset,
+                                camera_preset: camera_preset,
+                                hud_preset: hud_preset,
+                                fall_below: fall_below,
+                                window_width: win_w,
+                                window_height: win_h
+                            ))
+                        case _:
+                            return Err(GameError.create("GAME-SDN-002", file_path, "", "game", "'game' must be a mapping"))
+                case _:
+                    return Err(GameError.create("GAME-SDN-002", file_path, "", "game", "expected top-level SDN mapping"))
+
+fn _parse_vec_numbers(file_path: text, obj_id: text, field_path: text, v: SdnValue, expected_len: i64) -> Result<[f64], SceneError>:
+    match v:
+        case SdnValue.Array(items):
+            if items.len() != expected_len:
+                return Err(SceneError.create("GAME-SCENE-004", file_path, obj_id, field_path, "expected {expected_len} components, got {items.len()}"))
+            var out: [f64] = []
+            var i: i64 = 0
+            while i < items.len():
+                match _as_f64(items[i]):
+                    case Some(n): out.push(n)
+                    case None: return Err(SceneError.create("GAME-SCENE-005", file_path, obj_id, field_path, "non-numeric or non-finite component at index {i}"))
+                i = i + 1
+            Ok(out)
+        case _:
+            Err(SceneError.create("GAME-SCENE-004", file_path, obj_id, field_path, "expected array of {expected_len} numbers"))
+
+fn _has_parent_cycle(objs: [SceneObjectDescV1]) -> text?:
+    var i: i64 = 0
+    while i < objs.len():
+        var cur = objs[i].parent
+        var steps: i64 = 0
+        while cur != "":
+            if cur == objs[i].id:
+                return Some(objs[i].id)
+            if steps > objs.len():
+                return Some(objs[i].id)
+            var found_parent = ""
+            var j: i64 = 0
+            while j < objs.len():
+                if objs[j].id == cur:
+                    found_parent = objs[j].parent
+                    break
+                j = j + 1
+            cur = found_parent
+            steps = steps + 1
+        i = i + 1
+    None
+
+fn _find_object(objs: [SceneObjectDescV1], id: text) -> SceneObjectDescV1?:
+    var i: i64 = 0
+    while i < objs.len():
+        if objs[i].id == id:
+            return Some(objs[i])
+        i = i + 1
+    None
+
+fn parse_scene_sdn(file_path: text, source: text, expected_dim: i64) -> Result<SceneDescV1, SceneError>:
+    val parsed_res = parse_with_spans(source)
+    match parsed_res:
+        case Err(msg):
+            return Err(SceneError.create("GAME-SCENE-001", file_path, "", "scene", msg))
+        case Ok(pair):
+            val root = pair.0
+            match root:
+                case SdnValue.Dict(top):
+                    if not top.contains("scene"):
+                        return Err(SceneError.create("GAME-SCENE-002", file_path, "", "scene", "missing top-level 'scene' mapping"))
+                    match top["scene"]:
+                        case SdnValue.Dict(sc):
+                            val ver = if sc.contains("schema_version"): _as_i64(sc["schema_version"], 0) else: 0
+                            if ver != 1:
+                                return Err(SceneError.create("GAME-SCENE-002", file_path, "", "schema_version", "unsupported scene schema_version {ver}"))
+                            if not sc.contains("objects"):
+                                return Err(SceneError.create("GAME-SCENE-002", file_path, "", "objects", "missing 'objects' map"))
+                            match sc["objects"]:
+                                case SdnValue.Dict(obj_map):
+                                    var objs: [SceneObjectDescV1] = []
+                                    var seen_ids: [text] = []
+                                    for obj_id in obj_map.keys():
+                                        var k: i64 = 0
+                                        while k < seen_ids.len():
+                                            if seen_ids[k] == obj_id:
+                                                return Err(SceneError.create("GAME-SCENE-006", file_path, obj_id, "id", "duplicate object id '{obj_id}'"))
+                                            k = k + 1
+                                        seen_ids.push(obj_id)
+                                        match obj_map[obj_id]:
+                                            case SdnValue.Dict(od):
+                                                val prefab = if od.contains("prefab"): _as_text(od["prefab"], "") else: ""
+                                                if not _prefab_is_supported(prefab):
+                                                    return Err(SceneError.create("GAME-SCENE-007", file_path, obj_id, "prefab", "unsupported prefab '{prefab}'"))
+                                                val pdim = _prefab_dimension(prefab)
+                                                if expected_dim > 0 and pdim != 0 and pdim != expected_dim:
+                                                    return Err(SceneError.create("GAME-SCENE-008", file_path, obj_id, "prefab", "prefab '{prefab}' dimension {pdim} mismatches game dimension {expected_dim}"))
+                                                if not od.contains("position"):
+                                                    return Err(SceneError.create("GAME-SCENE-004", file_path, obj_id, "position", "missing position"))
+                                                val pos = _parse_vec_numbers(file_path, obj_id, "position", od["position"], expected_dim)?
+                                                var sx = 1.0
+                                                var sy = 1.0
+                                                var sz = 1.0
+                                                var has_size = false
+                                                if od.contains("size"):
+                                                    val sv = _parse_vec_numbers(file_path, obj_id, "size", od["size"], expected_dim)?
+                                                    has_size = true
+                                                    sx = sv[0]
+                                                    sy = sv[1]
+                                                    sz = if expected_dim == 3: sv[2] else: 1.0
+                                                    if not is_finite_positive(sx) or not is_finite_positive(sy) or (expected_dim == 3 and not is_finite_positive(sz)):
+                                                        return Err(SceneError.create("GAME-SIZE-001", file_path, obj_id, "size", "size components must be finite and > 0"))
+                                                elif _prefab_requires_size(prefab):
+                                                    return Err(SceneError.create("GAME-SIZE-001", file_path, obj_id, "size", "size is required for '{prefab}'"))
+                                                val label = if od.contains("label"): _as_text(od["label"], obj_id) else: obj_id
+                                                val parent = if od.contains("parent"): _as_text(od["parent"], "") else: ""
+                                                var rot_y = 0.0
+                                                if od.contains("rotation_deg"):
+                                                    match _as_f64(od["rotation_deg"]):
+                                                        case Some(r): rot_y = r
+                                                        case None: return Err(SceneError.create("GAME-SCENE-005", file_path, obj_id, "rotation_deg", "invalid rotation_deg"))
+                                                val req_cp = if od.contains("requires_checkpoint"): _as_text(od["requires_checkpoint"], "") else: ""
+                                                val asset_key = if od.contains("asset"): _as_text(od["asset"], "") else: ""
+                                                objs.push(SceneObjectDescV1(
+                                                    id: obj_id,
+                                                    label: label,
+                                                    prefab: prefab,
+                                                    parent: parent,
+                                                    pos_x: pos[0],
+                                                    pos_y: pos[1],
+                                                    pos_z: if expected_dim == 3: pos[2] else: 0.0,
+                                                    size_x: sx,
+                                                    size_y: sy,
+                                                    size_z: sz,
+                                                    has_size: has_size,
+                                                    rot_y_deg: rot_y,
+                                                    requires_checkpoint: req_cp,
+                                                    asset_key: asset_key
+                                                ))
+                                            case _:
+                                                return Err(SceneError.create("GAME-SCENE-002", file_path, obj_id, "", "object entry must be a mapping"))
+
+                                    # Pass 2: parent references, cycle check, spawn presence, goal.requires_checkpoint
+                                    var has_spawn = false
+                                    var idx: i64 = 0
+                                    while idx < objs.len():
+                                        val obj = objs[idx]
+                                        if obj.prefab == "Spawn2D" or obj.prefab == "Spawn3D":
+                                            has_spawn = true
+                                        if obj.parent != "":
+                                            match _find_object(objs, obj.parent):
+                                                case None:
+                                                    return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "parent", "missing parent '{obj.parent}'"))
+                                                case Some(_): pass_do_nothing
+                                        if obj.requires_checkpoint != "":
+                                            match _find_object(objs, obj.requires_checkpoint):
+                                                case None:
+                                                    return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "missing checkpoint '{obj.requires_checkpoint}'"))
+                                                case Some(cp_obj):
+                                                    if cp_obj.prefab != "Checkpoint2D" and cp_obj.prefab != "Checkpoint3D":
+                                                        return Err(SceneError.create("GAME-SCENE-003", file_path, obj.id, "requires_checkpoint", "target '{obj.requires_checkpoint}' is '{cp_obj.prefab}', expected Checkpoint"))
+                                        idx = idx + 1
+
+                                    match _has_parent_cycle(objs):
+                                        case Some(cyc_id):
+                                            return Err(SceneError.create("GAME-SCENE-009", file_path, cyc_id, "parent", "cyclic parent chain involving '{cyc_id}'"))
+                                        case None: pass_do_nothing
+
+                                    if not has_spawn:
+                                        return Err(SceneError.create("GAME-SCENE-010", file_path, "", "objects", "scene requires at least one Spawn object"))
+
+                                    return Ok(SceneDescV1(
+                                        schema_version: ver,
+                                        dimension: expected_dim,
+                                        file_path: file_path,
+                                        objects: objs
+                                    ))
+                                case _:
+                                    return Err(SceneError.create("GAME-SCENE-002", file_path, "", "objects", "'objects' must be a mapping"))
+                        case _:
+                            return Err(SceneError.create("GAME-SCENE-002", file_path, "", "scene", "'scene' must be a mapping"))
+                case _:
+                    return Err(SceneError.create("GAME-SCENE-002", file_path, "", "scene", "expected top-level SDN mapping"))
+
+# Canonical content hash excludes display-only `label` so display renames preserve authored identity & hashes.
+fn scene_content_hash(scene: SceneDescV1) -> text:
+    var parts: [text] = ["v{scene.schema_version}:d{scene.dimension}"]
+    var i: i64 = 0
+    while i < scene.objects.len():
+        val o = scene.objects[i]
+        parts.push("{o.id}|{o.prefab}|{o.parent}|{o.pos_x},{o.pos_y},{o.pos_z}|{o.size_x},{o.size_y},{o.size_z}|{o.rot_y_deg}|{o.requires_checkpoint}|{o.asset_key}")
+        i = i + 1
+    sha256_text(parts.join(";"))
+
+export GameManifestV1, SceneObjectDescV1, SceneDescV1
+export parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash

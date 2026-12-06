@@ -1,0 +1,235 @@
+# std.game.progress — Transactional Player, Pickup, Checkpoint, Goal & Post-Commit Channel
+#
+# User callbacks take value parameters:
+#   fn collect_coin(player: Player, coin: Pickup):
+#       if coin.claim(player):
+#           player.score.add(1)
+#
+# All handles share one CallbackTxBox per dispatch boundary so staged claims,
+# score deltas, checkpoint activations, and finish commit atomically, and
+# expire immediately after the callback exits (`expired = true`).
+
+use std.common.game.ids.{WorldId, ObjectId}
+use std.common.game.units.{Points}
+
+class HudMessage:
+    text_body: text
+    duration_sec: f64
+
+class CallbackTxBox:
+    world_id: WorldId
+    player_id: ObjectId
+    committed_score: i64
+    staged_score_delta: i64
+    already_claimed: [text]
+    staged_claims: [text]
+    active_checkpoint: ObjectId
+    staged_checkpoint: ObjectId
+    checkpoint_changed: bool
+    finished_goal: ObjectId
+    finish_staged: bool
+    hud_messages: [HudMessage]
+    expired: bool
+    violation: text
+
+    static fn open(
+        world_id: WorldId,
+        player_id: ObjectId,
+        committed_score: i64,
+        already_claimed: [text],
+        active_checkpoint: ObjectId
+    ) -> CallbackTxBox:
+        CallbackTxBox(
+            world_id: world_id,
+            player_id: player_id,
+            committed_score: committed_score,
+            staged_score_delta: 0,
+            already_claimed: already_claimed,
+            staged_claims: [],
+            active_checkpoint: active_checkpoint,
+            staged_checkpoint: active_checkpoint,
+            checkpoint_changed: false,
+            finished_goal: ObjectId.literal(""),
+            finish_staged: false,
+            hud_messages: [],
+            expired: false,
+            violation: ""
+        )
+
+    me expire():
+        self.expired = true
+
+    me _has_claim(id_text: text) -> bool:
+        var i: i64 = 0
+        while i < self.already_claimed.len():
+            if self.already_claimed[i] == id_text:
+                return true
+            i = i + 1
+        var j: i64 = 0
+        while j < self.staged_claims.len():
+            if self.staged_claims[j] == id_text:
+                return true
+            j = j + 1
+        false
+
+    me try_claim(pickup_id: ObjectId) -> bool:
+        if self.expired:
+            self.violation = "GAME-LIFE-001: Pickup.claim called on expired callback token"
+            return false
+        val id_text = pickup_id.as_text()
+        if id_text == "" or self._has_claim(id_text):
+            return false
+        self.staged_claims.push(id_text)
+        true
+
+    me add_score(delta: i64):
+        if self.expired:
+            self.violation = "GAME-LIFE-001: ScoreTracker.add called on expired callback token"
+            return
+        if delta <= 0:
+            return
+        self.staged_score_delta = self.staged_score_delta + delta
+
+    fn current_score() -> i64:
+        self.committed_score + self.staged_score_delta
+
+    me try_activate_checkpoint(mark_id: ObjectId) -> bool:
+        if self.expired:
+            self.violation = "GAME-LIFE-001: CheckpointTracker.activate called on expired callback token"
+            return false
+        if mark_id.is_empty():
+            return false
+        if self.staged_checkpoint.eq(mark_id):
+            return false
+        self.staged_checkpoint = mark_id
+        self.checkpoint_changed = true
+        true
+
+    fn current_checkpoint() -> ObjectId:
+        self.staged_checkpoint
+
+    me stage_finish(goal_id: ObjectId):
+        if self.expired:
+            self.violation = "GAME-LIFE-001: Player.finish called on expired callback token"
+            return
+        self.finished_goal = goal_id
+        self.finish_staged = true
+
+    me stage_hud_message(msg: text, duration_sec: f64):
+        if self.expired:
+            self.violation = "GAME-LIFE-001: Hud.show called on expired callback token"
+            return
+        self.hud_messages.push(HudMessage(text_body: msg, duration_sec: duration_sec))
+
+struct ScoreTracker:
+    tx: CallbackTxBox
+
+impl ScoreTracker:
+    fn add(points: i64):
+        self.tx.add_score(points)
+
+    fn value() -> i64:
+        self.tx.current_score()
+
+    fn points() -> Points:
+        Points.of(self.tx.current_score())
+
+struct CheckpointTracker:
+    tx: CallbackTxBox
+
+impl CheckpointTracker:
+    fn activate(mark: Checkpoint) -> bool:
+        self.tx.try_activate_checkpoint(mark.object_id)
+
+    fn active_id() -> ObjectId?:
+        val id = self.tx.current_checkpoint()
+        if id.is_empty():
+            return None
+        Some(id)
+
+struct Player:
+    object_id: ObjectId
+    score: ScoreTracker
+    checkpoints: CheckpointTracker
+    tx: CallbackTxBox
+
+impl Player:
+    static fn in_tx(tx: CallbackTxBox) -> Player:
+        Player(
+            object_id: tx.player_id,
+            score: ScoreTracker(tx: tx),
+            checkpoints: CheckpointTracker(tx: tx),
+            tx: tx
+        )
+
+    fn id() -> ObjectId:
+        self.object_id
+
+    fn finish(goal: Goal):
+        self.tx.stage_finish(goal.object_id)
+
+struct Pickup:
+    object_id: ObjectId
+    tx: CallbackTxBox
+
+impl Pickup:
+    static fn in_tx(object_id: ObjectId, tx: CallbackTxBox) -> Pickup:
+        Pickup(object_id: object_id, tx: tx)
+
+    fn id() -> ObjectId:
+        self.object_id
+
+    fn claim(player: Player) -> bool:
+        if not player.tx.world_id.eq(self.tx.world_id):
+            self.tx.violation = "GAME-HANDLE-002: cross-world Pickup.claim"
+            return false
+        self.tx.try_claim(self.object_id)
+
+struct Checkpoint:
+    object_id: ObjectId
+    tx: CallbackTxBox
+
+impl Checkpoint:
+    static fn in_tx(object_id: ObjectId, tx: CallbackTxBox) -> Checkpoint:
+        Checkpoint(object_id: object_id, tx: tx)
+
+    fn id() -> ObjectId:
+        self.object_id
+
+struct Goal:
+    object_id: ObjectId
+    required_checkpoint_id: ObjectId
+    tx: CallbackTxBox
+
+impl Goal:
+    static fn in_tx(object_id: ObjectId, required_checkpoint_id: ObjectId, tx: CallbackTxBox) -> Goal:
+        Goal(
+            object_id: object_id,
+            required_checkpoint_id: required_checkpoint_id,
+            tx: tx
+        )
+
+    fn id() -> ObjectId:
+        self.object_id
+
+    fn requires_checkpoint() -> ObjectId?:
+        if self.required_checkpoint_id.is_empty():
+            return None
+        Some(self.required_checkpoint_id)
+
+enum CommitEventKind:
+    PickupClaimed
+    CheckpointActivated
+    GoalFinished
+    PlayerRespawned
+
+struct CommittedProgressEvent:
+    kind: CommitEventKind
+    tick: i64
+    actor_id: ObjectId
+    target_id: ObjectId
+    score_after: i64
+
+export HudMessage, CallbackTxBox, ScoreTracker, CheckpointTracker
+export Player, Pickup, Checkpoint, Goal
+export CommitEventKind, CommittedProgressEvent

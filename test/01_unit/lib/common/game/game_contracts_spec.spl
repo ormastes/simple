@@ -1,0 +1,116 @@
+"""
+# Pure std.game Contracts Unit Tests
+
+Tests semantic IDs, generational Handle<T>, Size2/Size3 validation,
+Actions multi-device mapping + Menu context capture, CallbackTxBox staging
+and token expiry, two-pass SDN v1 scene validation, and SaveState encoding.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.game.{
+    WorldId, SceneAssetId, ObjectId, EntityKind, Handle,
+    GameError, SpawnError, SceneError, HandleError, SaveError,
+    Points, Revision, Size2, Size3, AngleRange, Axis2, Placement2, Placement3,
+    Action, InputContext, DeviceKind, ActionFrame, Actions,
+    action_frame_from_keyboard, action_frame_from_controller, action_frame_from_touch,
+    CallbackTxBox, Player, Pickup, Checkpoint, Goal,
+    parse_game_manifest_sdn, parse_scene_sdn, scene_content_hash,
+    SaveState, encode_save_state_sdn, decode_save_state_sdn, migrate_save_object_ids
+}
+
+describe "std.game pure contracts":
+    describe "Size2, Size3 and Handle<T>":
+        it "rejects zero or negative Size2 and Size3":
+            val bad2 = Size2.metres(0.0, 1.0)
+            expect(bad2.is_err()).to_equal(true)
+            val bad3 = Size3.metres(5.0, -1.0, 3.0)
+            expect(bad3.is_err()).to_equal(true)
+
+        it "computes exact half extents from Size3":
+            val ok3 = Size3.metres(5.0, 1.0, 3.0)
+            expect(ok3.is_ok()).to_equal(true)
+            val s = ok3.unwrap()
+            expect(s.half_x()).to_equal(2.5)
+            expect(s.half_y()).to_equal(0.5)
+            expect(s.half_z()).to_equal(1.5)
+
+        it "validates world, generation, and kind on Handle<T>":
+            val h: Handle<Pickup> = Handle.create(
+                WorldId.of(1), 4, 2, EntityKind.Pickup, ObjectId.literal("coin_1")
+            )
+            expect(h.matches(WorldId.of(1), 2, EntityKind.Pickup)).to_equal(true)
+            expect(h.matches(WorldId.of(2), 2, EntityKind.Pickup)).to_equal(false)
+            expect(h.matches(WorldId.of(1), 3, EntityKind.Pickup)).to_equal(false)
+            expect(h.matches(WorldId.of(1), 2, EntityKind.Checkpoint)).to_equal(false)
+
+    describe "Actions multi-device and Menu capture":
+        it "maps keyboard, controller, and touch identically for move and jump":
+            val kf = action_frame_from_keyboard([100, 32], [32], InputContext.Gameplay)
+            val cf = action_frame_from_controller(1.0, 0.0, true, true, false, false, InputContext.Gameplay)
+            val tf = action_frame_from_touch(1.0, 0.0, true, true, false, false, InputContext.Gameplay)
+            var ka = Actions.from_frame(kf)
+            var ca = Actions.from_frame(cf)
+            var ta = Actions.from_frame(tf)
+            expect(ka.move().x).to_equal(1.0)
+            expect(ca.move().x).to_equal(1.0)
+            expect(ta.move().x).to_equal(1.0)
+            # Single press edge consumed once across multi-tick frame
+            expect(ka.pressed(Action.Jump)).to_equal(true)
+            expect(ka.pressed(Action.Jump)).to_equal(false)
+            expect(ca.pressed(Action.Jump)).to_equal(true)
+            expect(ta.pressed(Action.Jump)).to_equal(true)
+
+        it "consumes gameplay inputs when InputContext.Menu is active":
+            val kf = action_frame_from_keyboard([100, 32], [32], InputContext.Menu)
+            var ka = Actions.from_frame(kf)
+            expect(ka.move().x).to_equal(0.0)
+            expect(ka.pressed(Action.Jump)).to_equal(false)
+            expect(ka.held(Action.Jump)).to_equal(false)
+
+    describe "CallbackTxBox transactional staging and expiry":
+        it "stages claims once and rejects calls after token expiry":
+            val tx = CallbackTxBox.open(WorldId.of(1), ObjectId.literal("player"), 0, [], ObjectId.literal(""))
+            val p = Player.in_tx(tx)
+            val c1 = Pickup.in_tx(ObjectId.literal("coin_1"), tx)
+            expect(c1.claim(p)).to_equal(true)
+            expect(c1.claim(p)).to_equal(false)
+            p.score.add(1)
+            expect(p.score.value()).to_equal(1)
+            tx.expire()
+            val c2 = Pickup.in_tx(ObjectId.literal("coin_2"), tx)
+            expect(c2.claim(p)).to_equal(false)
+            expect(tx.violation.contains("GAME-LIFE-001")).to_equal(true)
+
+    describe "Two-pass SDN schema validation and content hash":
+        it "rejects dangling goal.requires_checkpoint with field path":
+            val sdn = "scene:\n  schema_version: 1\n  objects:\n    start: { prefab: \"Spawn3D\", position: [0.0, 0.1, 0.0] }\n    finish: { prefab: \"Goal3D\", position: [0.0, 0.5, -17.0], requires_checkpoint: \"missing_cp\" }\n"
+            val res = parse_scene_sdn("data/course.sdn", sdn, 3)
+            expect(res.is_err()).to_equal(true)
+            val err = res.unwrap_err()
+            expect(err.object_id).to_equal("finish")
+            expect(err.field_path).to_equal("requires_checkpoint")
+
+        it "preserves scene_content_hash when only display labels change":
+            val a = "scene:\n  schema_version: 1\n  objects:\n    deck: { label: \"Rest Deck\", prefab: \"Platform3D\", position: [0.0, 0.25, -9.0], size: [5.0, 1.0, 3.0] }\n    start: { prefab: \"Spawn3D\", position: [0.0, 0.1, 0.0] }\n"
+            val b = "scene:\n  schema_version: 1\n  objects:\n    deck: { label: \"Renamed Display\", prefab: \"Platform3D\", position: [0.0, 0.25, -9.0], size: [5.0, 1.0, 3.0] }\n    start: { prefab: \"Spawn3D\", position: [0.0, 0.1, 0.0] }\n"
+            val sa = parse_scene_sdn("a.sdn", a, 3).unwrap()
+            val sb = parse_scene_sdn("b.sdn", b, 3).unwrap()
+            expect(scene_content_hash(sa)).to_equal(scene_content_hash(sb))
+
+    describe "SaveState SDN roundtrip and ID migration":
+        it "roundtrips SaveState and migrates renamed ObjectIds":
+            val st = SaveState.create(
+                Revision.of(3),
+                SceneAssetId.of("data/course.sdn"),
+                ObjectId.literal("midway"),
+                Points.of(2),
+                ["coin_1", "coin_2"]
+            )
+            val encoded = encode_save_state_sdn(st)
+            val decoded = decode_save_state_sdn("save/slot0.sdn", encoded).unwrap()
+            expect(decoded.revision.value).to_equal(3)
+            expect(decoded.score.value).to_equal(2)
+            expect(decoded.checkpoint_id.as_text()).to_equal("midway")
+            val migrated = migrate_save_object_ids(decoded, ["midway", "coin_1"], ["midway_v2", "gem_1"])
+            expect(migrated.checkpoint_id.as_text()).to_equal("midway_v2")
+            expect(migrated.claimed_ids[0]).to_equal("gem_1")
