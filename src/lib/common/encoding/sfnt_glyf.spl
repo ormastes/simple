@@ -1,8 +1,8 @@
 use std.common.encoding.sfnt.{OtFont, OtTable, read_u16_be, read_i16_be, read_u32_be, find_table, parse_offset_table}
-use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into}
+use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id, sfnt_cmap_glyph_ids_into, sfnt_cmap_glyph_ids_in_ranges, sfnt_cmap_glyph_ids_into_and_in_ranges}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px, SFNT_RASTER_MAX_SIZE_PX}
 use std.common.encoding.sfnt_af_latin.{
-    AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE,
+    AF_STYLE_LATN, AF_STYLE_CYRL, AF_STYLE_GREK, AF_STYLE_DEVA, AF_STYLE_NONE, AF_STYLE_ARAB,
     af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
     af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
     af_style_prepare_glyph, af_style_hint_prepared
@@ -1504,7 +1504,7 @@ fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _Af
     var faces: [[i64]] = []
     var face_ready: [bool] = []
     var si: i64 = 0
-    while si < 7:
+    while si < 8:
         faces.push([])
         face_ready.push(false)
         si = si + 1
@@ -1523,7 +1523,7 @@ fn _af_active_font_map(font: OtFont, head_offset: i64, units_per_em: i64) -> _Af
 # (`AF_STYLE_NONE` returns 0 blue zones for neutral stem hinting).
 # One cmap pass for the standard character(s) and blue characters.
 fn _af_face(font: OtFont, fmap: _AfFontStyleMap, units_per_em: i64, style: i64) -> [i64]:
-    if style >= 0 and style < 7 and fmap.face_ready[style]:
+    if style >= 0 and style < 8 and fmap.face_ready[style]:
         return fmap.faces[style]
     val std_chars = af_style_standard_chars(style)
     val blue_chars = af_style_blue_codepoints(style)
@@ -1555,7 +1555,7 @@ fn _af_face(font: OtFont, fmap: _AfFontStyleMap, units_per_em: i64, style: i64) 
         blue_pts.push(pts)
         gi = gi + 1
     val face = af_style_face_metrics(style, units_per_em, std_pts, blue_pts)
-    if style >= 0 and style < 7:
+    if style >= 0 and style < 8:
         fmap.faces[style] = face
         fmap.face_ready[style] = true
     face
@@ -1809,14 +1809,16 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
     _af_append_range(codepoints, 0x1FBD, 0x1FFE)
     # Devanagari main + nonbase ranges.
     _af_append_range(codepoints, 0x0900, 0x097F)
-    # Arabic main + presentation ranges (`AF_STYLE_NONE`, keeps GSUB shapes unwarped by Latin zones).
-    _af_append_range(codepoints, 0x0600, 0x06FF)
-    _af_append_range(codepoints, 0x0750, 0x077F)
-    _af_append_range(codepoints, 0x08A0, 0x08FF)
-    _af_append_range(codepoints, 0xFB50, 0xFDFF)
-    _af_append_range(codepoints, 0xFE70, 0xFEFF)
     var glyph_ids: [i64] = [0; codepoints.len()]
-    sfnt_cmap_glyph_ids_into(font, codepoints, glyph_ids)
+    # Arabic (FreeType `af_arab_uniranges`), mapped in the same cmap parse and
+    # only where the cmap has a segment: a font without Arabic adds one binary
+    # search per range.
+    val arab_pairs = sfnt_cmap_glyph_ids_into_and_in_ranges(font, codepoints, glyph_ids, [0x0600, 0x06FF, 0x0750, 0x07FF, 0x0870, 0x08FF, 0xFB50, 0xFDFF, 0xFE70, 0xFEFF, 0x10EC0, 0x10EFF, 0x1EE00, 0x1EEFF])
+    var ap: i64 = 0
+    while ap < arab_pairs.len():
+        codepoints.push(arab_pairs[ap])
+        glyph_ids.push(arab_pairs[ap + 1])
+        ap = ap + 2
     var num_glyphs: i64 = 0
     if val Some(maxp_table) = find_table(font, 1835104368):
         if _table_is_bounded(font, maxp_table, 6):
@@ -1842,13 +1844,16 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
             if prev >= 0:
                 prev_st = prev >> 1
                 prev_nb = prev & 1
-            val next_st = if st != AF_STYLE_NONE or prev_st < 0: st else: prev_st
-            val next_nb = if prev_nb != 0 or af_style_is_nonbase(st, c): 1 else: 0
-            val packed = (next_st << 1) | next_nb
-            if gid < meta_arr.len():
-                meta_arr[gid] = packed
-            else:
-                fmap.glyph_meta[gid] = packed
+            if st == AF_STYLE_ARAB:
+                # `arab` precedes every other scanned style in FreeType's
+                # style order (skrifa `GlyphStyle::maybe_assign`); the
+                # non-base bit accumulates.
+                val nb = if prev_nb != 0 or af_style_is_nonbase(st, c): 1 else: 0
+                _af_meta_set(fmap, meta_arr, gid, (AF_STYLE_ARAB << 1) | nb)
+            else if prev_st != AF_STYLE_ARAB:
+                val next_st = if st != AF_STYLE_NONE or prev_st < 0: st else: prev_st
+                val next_nb = if prev_nb != 0 or af_style_is_nonbase(st, c): 1 else: 0
+                _af_meta_set(fmap, meta_arr, gid, (next_st << 1) | next_nb)
             if i < 5:
                 latn_n = latn_n + 1
             else if st == AF_STYLE_CYRL:
@@ -1858,6 +1863,9 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
             else if st == AF_STYLE_DEVA:
                 deva_n = deva_n + 1
         i = i + 1
+    # skrifa script coverage for `arab` runs before the input-to-output
+    # propagation fills the remaining GSUB outputs.
+    _af_assign_gsub_script_outputs(font, fmap, meta_arr, 0x61726162, AF_STYLE_ARAB)
     if meta_arr.len() > 0:
         _af_propagate_gsub_meta(font, meta_arr, meta_arr.len())
         fmap.glyph_meta_arr = meta_arr
@@ -1871,6 +1879,276 @@ fn _af_ensure_glyph_style_map(font: OtFont, fmap: _AfFontStyleMap):
             dom = AF_STYLE_GREK
     fmap.default_style = dom
     fmap.scanned = true
+
+# Packed style meta of `gid` from the per-font array, else the overflow dict;
+# -1 when unassigned.
+fn _af_meta_get(fmap: _AfFontStyleMap, meta_arr: [i64], gid: i64) -> i64:
+    if gid >= 0 and gid < meta_arr.len():
+        return meta_arr[gid]
+    match fmap.glyph_meta.get(gid):
+        Some(meta): meta
+        None: -1
+
+fn _af_meta_set(fmap: _AfFontStyleMap, mut meta_arr: [i64], gid: i64, packed: i64):
+    if gid >= 0 and gid < meta_arr.len():
+        meta_arr[gid] = packed
+    else:
+        fmap.glyph_meta[gid] = packed
+
+fn _gsub_u16(blob: [u8], at: i64) -> i64:
+    read_u16_be(blob, at) as i64
+
+fn _gsub_u32(blob: [u8], at: i64) -> i64:
+    (_gsub_u16(blob, at) << 16) | _gsub_u16(blob, at + 2)
+
+fn _gsub_capture(g: i64, mut captured: [bool]):
+    if g >= 0 and g < captured.len():
+        captured[g] = true
+
+# A glyph count followed by that many glyph ids.
+fn _gsub_capture_array(blob: [u8], at: i64, mut captured: [bool]):
+    val n = _gsub_u16(blob, at)
+    var k: i64 = 0
+    while k < n:
+        _gsub_capture(_gsub_u16(blob, at + 2 + k * 2), captured)
+        k = k + 1
+
+# Every glyph of a Coverage table plus `delta` (single substitution format 1).
+fn _gsub_capture_coverage(blob: [u8], cov: i64, delta: i64, mut captured: [bool]):
+    val format = _gsub_u16(blob, cov)
+    val n = _gsub_u16(blob, cov + 2)
+    var k: i64 = 0
+    while k < n:
+        if format == 1:
+            _gsub_capture((_gsub_u16(blob, cov + 4 + k * 2) + delta) & 0xFFFF, captured)
+        else if format == 2:
+            var g = _gsub_u16(blob, cov + 4 + k * 6)
+            val last = _gsub_u16(blob, cov + 6 + k * 6)
+            while g <= last:
+                _gsub_capture((g + delta) & 0xFFFF, captured)
+                g = g + 1
+        k = k + 1
+
+# `count` SequenceLookup / SubstLookup records at `at`: recurse into each.
+# reason: one recursion step of the lookup walk shares its visited and captured sets.
+# @allow(too_many_arguments)
+fn _gsub_nested(blob: [u8], lookup_list: i64, at: i64, count: i64, depth: i64, mut visited: [bool], mut captured: [bool]):
+    var k: i64 = 0
+    while k < count:
+        _gsub_lookup(blob, lookup_list, _gsub_u16(blob, at + k * 4 + 2), depth + 1, visited, captured)
+        k = k + 1
+
+# The rules of the (chained) sequence rule sets whose offset array starts at
+# `head` (count, then offsets from `st`); each rule's lookup records recurse.
+# reason: one recursion step of the lookup walk shares its visited and captured sets.
+# @allow(too_many_arguments)
+fn _gsub_rule_sets(blob: [u8], lookup_list: i64, st: i64, head: i64, chained: bool, depth: i64, mut visited: [bool], mut captured: [bool]):
+    val set_count = _gsub_u16(blob, head)
+    var si: i64 = 0
+    while si < set_count:
+        val set_off = _gsub_u16(blob, head + 2 + si * 2)
+        if set_off != 0:
+            val set_abs = st + set_off
+            val rule_count = _gsub_u16(blob, set_abs)
+            var ri: i64 = 0
+            while ri < rule_count:
+                val rule = set_abs + _gsub_u16(blob, set_abs + 2 + ri * 2)
+                if chained:
+                    var p = rule + 2 + _gsub_u16(blob, rule) * 2
+                    val input = _gsub_u16(blob, p)
+                    p = p + 2 + (if input > 0: input - 1 else: 0) * 2
+                    p = p + 2 + _gsub_u16(blob, p) * 2
+                    _gsub_nested(blob, lookup_list, p + 2, _gsub_u16(blob, p), depth, visited, captured)
+                else:
+                    val input = _gsub_u16(blob, rule)
+                    _gsub_nested(blob, lookup_list, rule + 4 + (if input > 0: input - 1 else: 0) * 2, _gsub_u16(blob, rule + 2), depth, visited, captured)
+                ri = ri + 1
+        si = si + 1
+
+# Output glyphs of one GSUB subtable of lookup type `kind` (skrifa
+# `GsubHandler::process_lookup_inner`).
+# reason: one recursion step of the lookup walk shares its visited and captured sets.
+# @allow(too_many_arguments)
+fn _gsub_subtable(blob: [u8], lookup_list: i64, kind: i64, st: i64, depth: i64, mut visited: [bool], mut captured: [bool]):
+    val format = _gsub_u16(blob, st)
+    if kind == 1:
+        if format == 1:
+            _gsub_capture_coverage(blob, st + _gsub_u16(blob, st + 2), _gsub_u16(blob, st + 4), captured)
+        else if format == 2:
+            _gsub_capture_array(blob, st + 4, captured)
+    else if kind == 2 or kind == 3:
+        if format == 1:
+            val n = _gsub_u16(blob, st + 4)
+            var k: i64 = 0
+            while k < n:
+                val off = _gsub_u16(blob, st + 6 + k * 2)
+                if off != 0:
+                    _gsub_capture_array(blob, st + off, captured)
+                k = k + 1
+    else if kind == 4:
+        if format == 1:
+            val n = _gsub_u16(blob, st + 4)
+            var k: i64 = 0
+            while k < n:
+                val set_off = _gsub_u16(blob, st + 6 + k * 2)
+                if set_off != 0:
+                    val set_abs = st + set_off
+                    val lig_count = _gsub_u16(blob, set_abs)
+                    var j: i64 = 0
+                    while j < lig_count:
+                        _gsub_capture(_gsub_u16(blob, set_abs + _gsub_u16(blob, set_abs + 2 + j * 2)), captured)
+                        j = j + 1
+                k = k + 1
+    else if kind == 5:
+        if format == 1:
+            _gsub_rule_sets(blob, lookup_list, st, st + 4, false, depth, visited, captured)
+        else if format == 2:
+            _gsub_rule_sets(blob, lookup_list, st, st + 6, false, depth, visited, captured)
+        else if format == 3:
+            val glyph_count = _gsub_u16(blob, st + 2)
+            _gsub_nested(blob, lookup_list, st + 6 + glyph_count * 2, _gsub_u16(blob, st + 4), depth, visited, captured)
+    else if kind == 6:
+        if format == 1:
+            _gsub_rule_sets(blob, lookup_list, st, st + 4, true, depth, visited, captured)
+        else if format == 2:
+            _gsub_rule_sets(blob, lookup_list, st, st + 10, true, depth, visited, captured)
+        else if format == 3:
+            var p = st + 4 + _gsub_u16(blob, st + 2) * 2
+            p = p + 2 + _gsub_u16(blob, p) * 2
+            p = p + 2 + _gsub_u16(blob, p) * 2
+            _gsub_nested(blob, lookup_list, p + 2, _gsub_u16(blob, p), depth, visited, captured)
+    else if kind == 8:
+        if format == 1:
+            var p = st + 6 + _gsub_u16(blob, st + 4) * 2
+            p = p + 2 + _gsub_u16(blob, p) * 2
+            _gsub_capture_array(blob, p, captured)
+
+# One lookup, once per walk, at most 64 deep (skrifa `MAX_NESTING_DEPTH`);
+# an Extension subtable (type 7) stands for its wrapped subtable.
+fn _gsub_lookup(blob: [u8], lookup_list: i64, index: i64, depth: i64, mut visited: [bool], mut captured: [bool]):
+    if depth >= 64 or index >= visited.len() or visited[index]:
+        return
+    visited[index] = true
+    val lookup = lookup_list + _gsub_u16(blob, lookup_list + 2 + index * 2)
+    val kind = _gsub_u16(blob, lookup)
+    val count = _gsub_u16(blob, lookup + 4)
+    var s: i64 = 0
+    while s < count:
+        val st = lookup + _gsub_u16(blob, lookup + 6 + s * 2)
+        if kind == 7:
+            _gsub_subtable(blob, lookup_list, _gsub_u16(blob, st + 2), st + _gsub_u32(blob, st + 4), depth, visited, captured)
+        else:
+            _gsub_subtable(blob, lookup_list, kind, st, depth, visited, captured)
+        s = s + 1
+
+# The lookups of the Feature table at `feature`.
+fn _gsub_feature_lookups(blob: [u8], lookup_list: i64, feature: i64, mut visited: [bool], mut captured: [bool]):
+    val n = _gsub_u16(blob, feature + 2)
+    var k: i64 = 0
+    while k < n:
+        _gsub_lookup(blob, lookup_list, _gsub_u16(blob, feature + 4 + k * 2), 0, visited, captured)
+        k = k + 1
+
+# Every codepoint range of `af_style_for_codepoint` other than `arab` and
+# `none` (latn, with the latb / latp ranges outside it, cyrl, grek, deva): in
+# skrifa the cmap pass assigns their glyphs before GSUB coverage, so a GSUB
+# output that cmap reaches through one of them keeps that style.
+val _AF_OTHER_STYLE_RANGES: [i64] = [0x0020, 0x007F, 0x00A0, 0x02AF, 0x02B0, 0x02B8, 0x02B9, 0x036F, 0x0370, 0x03FF, 0x0400, 0x052F, 0x0900, 0x093B, 0x093D, 0x0950, 0x0953, 0x0963, 0x0966, 0x097F, 0x1AB0, 0x1ABE, 0x1C80, 0x1C8F, 0x1D00, 0x1DFF, 0x1E00, 0x1EFF, 0x1F00, 0x1FFF, 0x2000, 0x206F, 0x2070, 0x209C, 0x20A0, 0x20CF, 0x2150, 0x218F, 0x2C60, 0x2C7F, 0x2DE0, 0x2DFF, 0x2E00, 0x2E7F, 0xA640, 0xA69F, 0xA720, 0xA7FF, 0xA8E0, 0xA8FF, 0xAB30, 0xAB6F, 0xFB00, 0xFB06, 0x1D400, 0x1D7FF]
+
+# skrifa `Shaper::compute_coverage` (script coverage, `autohint_shaping` on):
+# every glyph a GSUB lookup of script `script_tag` outputs -- lookups of all
+# its features under every LangSys and the default one, FeatureVariations
+# alternates included, contextual lookups followed into their nested lookups
+# -- takes `style` unless the cmap pass gave it a style. A font without that
+# script takes no step here.
+fn _af_assign_gsub_script_outputs(font: OtFont, fmap: _AfFontStyleMap, mut meta_arr: [i64], script_tag: i64, style: i64):
+    val gsub = match find_table(font, 1196643650):
+        Some(value): value
+        None: return
+    val maxp = match find_table(font, 1835104368):
+        Some(value): value
+        None: return
+    val blob = font.blob
+    val base = gsub.offset as i64
+    if (gsub.length as i64) < 10 or _gsub_u16(blob, base) != 1:
+        return
+    val script_list = base + _gsub_u16(blob, base + 4)
+    var script_abs: i64 = -1
+    val script_count = _gsub_u16(blob, script_list)
+    var s: i64 = 0
+    while s < script_count and script_abs < 0:
+        val rec = script_list + 2 + s * 6
+        if _gsub_u32(blob, rec) == script_tag:
+            script_abs = script_list + _gsub_u16(blob, rec + 4)
+        s = s + 1
+    if script_abs < 0:
+        return
+    val feature_list = base + _gsub_u16(blob, base + 6)
+    val lookup_list = base + _gsub_u16(blob, base + 8)
+    val variations = if _gsub_u16(blob, base + 2) >= 1 and (gsub.length as i64) >= 14 and _gsub_u32(blob, base + 10) != 0: base + _gsub_u32(blob, base + 10) else: -1
+    var langsys: [i64] = []
+    val lang_count = _gsub_u16(blob, script_abs + 2)
+    var l: i64 = 0
+    while l < lang_count:
+        val off = _gsub_u16(blob, script_abs + 8 + l * 6)
+        if off != 0:
+            langsys.push(script_abs + off)
+        l = l + 1
+    if _gsub_u16(blob, script_abs) != 0:
+        langsys.push(script_abs + _gsub_u16(blob, script_abs))
+    val glyph_count = _gsub_u16(blob, maxp.offset as i64 + 4)
+    var visited: [bool] = [false; _gsub_u16(blob, lookup_list)]
+    var captured: [bool] = [false; glyph_count]
+    val feature_count = _gsub_u16(blob, feature_list)
+    for ls in langsys:
+        val n = _gsub_u16(blob, ls + 4)
+        var k: i64 = 0
+        while k < n:
+            val fi = _gsub_u16(blob, ls + 6 + k * 2)
+            if fi < feature_count:
+                _gsub_feature_lookups(blob, lookup_list, feature_list + _gsub_u16(blob, feature_list + 6 + fi * 6), visited, captured)
+                if variations >= 0:
+                    val records = _gsub_u32(blob, variations + 4)
+                    var r: i64 = 0
+                    while r < records:
+                        val subst_off = _gsub_u32(blob, variations + 8 + r * 8 + 4)
+                        if subst_off != 0:
+                            val subst = variations + subst_off
+                            val subst_count = _gsub_u16(blob, subst + 4)
+                            var j: i64 = 0
+                            var found = false
+                            while j < subst_count and not found:
+                                if _gsub_u16(blob, subst + 6 + j * 6) == fi:
+                                    found = true
+                                    val alt = _gsub_u32(blob, subst + 8 + j * 6)
+                                    if alt != 0:
+                                        _gsub_feature_lookups(blob, lookup_list, subst + alt, visited, captured)
+                                j = j + 1
+                        r = r + 1
+            k = k + 1
+    var outputs: [i64] = []
+    var g: i64 = 1
+    while g < glyph_count:
+        if captured[g]:
+            val meta = _af_meta_get(fmap, meta_arr, g)
+            val open_slot = meta < 0 or (meta >> 1) == AF_STYLE_NONE
+            if open_slot:
+                outputs.push(g)
+        g = g + 1
+    if outputs.len() == 0:
+        return
+    val other_pairs = sfnt_cmap_glyph_ids_in_ranges(font, _AF_OTHER_STYLE_RANGES)
+    var taken: [bool] = [false; glyph_count]
+    var op: i64 = 1
+    while op < other_pairs.len():
+        if other_pairs[op] < glyph_count:
+            taken[other_pairs[op]] = true
+        op = op + 2
+    for id in outputs:
+        if not taken[id]:
+            val meta = _af_meta_get(fmap, meta_arr, id)
+            val nb = if meta < 0: 0 else: meta & 1
+            _af_meta_set(fmap, meta_arr, id, (style << 1) | nb)
 
 fn _af_glyph_meta(font: OtFont, fmap: _AfFontStyleMap, glyph_id: i64) -> i64:
     _af_ensure_glyph_style_map(font, fmap)
@@ -2136,7 +2414,7 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
     val fmap = _af_active_font_map(font, head_table.offset as i64, units_per_em)
     # Chrome hints a glyf outline with the autohinter in light mode at its
     # 26.6 size, routed by script style (`latn`, `latb`, `latp`, `cyrl`,
-    # `grek`, `deva`, or neutral `none`).
+    # `grek`, `deva`, `arab`, or neutral `none`).
     val area = false
     var lcd_cache_key: i64 = -1
     if not gray and parsed_outline.sgo_points.len() > 0:

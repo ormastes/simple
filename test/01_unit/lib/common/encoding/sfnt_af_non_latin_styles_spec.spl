@@ -1,14 +1,14 @@
 # Unit tests for multi-style SFNT autohinter metrics and hinting:
 # Cyrillic (`cyrl`), Greek (`grek`), Latin sub/superscript (`latb`/`latp`),
-# Devanagari (`deva`), and fallback neutral (`none`).
+# Devanagari (`deva`), Arabic (`arab`), and fallback neutral (`none`).
 
 use std.spec.*
-use std.common.encoding.sfnt.{parse_offset_table}
+use std.common.encoding.sfnt.{parse_offset_table, find_table}
 use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
-use std.common.encoding.sfnt_glyf.{parse_sfnt_glyf_outline}
+use std.common.encoding.sfnt_glyf.{parse_sfnt_glyf_outline, _sfnt_font_memo, _af_active_font_map, _af_glyph_meta}
 use std.common.encoding.sfnt_af_latin.{
     AF_STYLE_LATN, AF_STYLE_LATB, AF_STYLE_LATP, AF_STYLE_CYRL, AF_STYLE_GREK,
-    AF_STYLE_DEVA, AF_STYLE_NONE,
+    AF_STYLE_DEVA, AF_STYLE_NONE, AF_STYLE_ARAB,
     af_style_for_codepoint, af_style_is_nonbase, af_style_standard_chars,
     af_style_top_to_bottom, af_style_blue_zone_count, af_style_blue_zone_flags,
     af_style_blue_codepoints, af_style_face_metrics, af_latin_scaled_metrics,
@@ -19,6 +19,7 @@ use std.nogc_sync_mut.sffi.io.{file_exists, file_read_bytes}
 val SANS: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
 val DEJA: text = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 val DEVA: text = "assets/fonts/google-fonts/ofl/notosansdevanagari/NotoSansDevanagari[wdth,wght].ttf"
+val ARAB: text = "assets/fonts/google-fonts/ofl/notosansarabic/NotoSansArabic[wdth,wght].ttf"
 
 fn _build_style_face(font_path: text, upem: i64, style: i64) -> (OtFont, [i64]):
     val blob = file_read_bytes(font_path)
@@ -170,3 +171,73 @@ describe "SFNT autohinter non-Latin styles and blue-zone metrics":
         val h_u = af_style_hint_points(AF_STYLE_DEVA, ol_u.sgo_points, deva_face, deva_sc, false)
         expect(h_u[0 * 2 + 1]).to_equal(-261)
         expect(h_u[21 * 2 + 1]).to_equal(3)
+
+    it "classifies Arabic codepoints and non-base marks per FreeType af_arab ranges":
+        expect(af_style_for_codepoint(0x0627)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0x0750)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0x08A0)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0xFEDF)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0x10EC0)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0x1EE00)).to_equal(AF_STYLE_ARAB)
+        expect(af_style_for_codepoint(0x0860)).to_equal(AF_STYLE_NONE)
+        expect(af_style_is_nonbase(AF_STYLE_ARAB, 0x064E)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_ARAB, 0x0670)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_ARAB, 0xFE70)).to_equal(true)
+        expect(af_style_is_nonbase(AF_STYLE_ARAB, 0xFE71)).to_equal(false)
+        expect(af_style_is_nonbase(AF_STYLE_ARAB, 0x0627)).to_equal(false)
+        expect(af_style_standard_chars(AF_STYLE_ARAB)).to_equal([0x0644, 0x062D, 0x0640])
+        expect(af_style_top_to_bottom(AF_STYLE_ARAB)).to_equal(false)
+        expect(af_style_blue_zone_count(AF_STYLE_ARAB)).to_equal(3)
+        expect(af_style_blue_codepoints(AF_STYLE_ARAB)).to_equal([0x0627, 0x0625, 0x0644, 0x0643, 0x0637, 0x0638, 0x062A, 0x062B, 0x0637, 0x0638, 0x0643, 0x0640])
+        expect(af_style_blue_zone_flags(AF_STYLE_ARAB, 0)).to_equal(2)
+        expect(af_style_blue_zone_flags(AF_STYLE_ARAB, 1)).to_equal(0)
+        expect(af_style_blue_zone_flags(AF_STYLE_ARAB, 2)).to_equal(4)
+
+    it "hints Noto Sans Arabic at 16px with Arabic blue zones exactly as FreeType 2.13.2 light autohint":
+        step("Reference: FT_Load_Glyph(FT_LOAD_TARGET_LIGHT | FT_LOAD_FORCE_AUTOHINT) at 16 ppem, outline y in 26.6. Latin zones put the alef top at 768 (12 px, Chrome's row 41 painted one row high)")
+        val pair = _build_style_face(ARAB, 1000, AF_STYLE_ARAB)
+        val face = pair.1
+        expect(face[1]).to_equal(82)
+        expect(face[19]).to_equal(3)
+        expect([face[20], face[21], face[24]]).to_equal([714, 714, 2])
+        expect([face[25], face[26], face[29]]).to_equal([-21, -21, 0])
+        expect([face[30], face[31], face[34]]).to_equal([-5, -5, 4])
+        val sc = af_latin_scaled_metrics(face, 16 * 64)
+        expect(sc[1]).to_equal(67109)
+        expect([sc[5], sc[10], sc[15]]).to_equal([704, 0, 0])
+        val alef = parse_sfnt_glyf_outline(pair.0, sfnt_cmap_glyph_id(pair.0, 0x0627u32)).unwrap()
+        var alef_y: [i64] = []
+        val h_alef = af_style_hint_points(AF_STYLE_ARAB, alef.sgo_points, face, sc, true)
+        var i: i64 = 0
+        while i < 4:
+            alef_y.push(h_alef[i * 2 + 1])
+            i = i + 1
+        expect(alef_y).to_equal([-27, 704, 704, -27])
+        val lam_init = parse_sfnt_glyf_outline(pair.0, sfnt_cmap_glyph_id(pair.0, 0xFEDFu32)).unwrap()
+        val h_lam = af_style_hint_points(AF_STYLE_ARAB, lam_init.sgo_points, face, sc, true)
+        var lam_y: [i64] = []
+        i = 0
+        while i < h_lam.len() / 2:
+            lam_y.push(h_lam[i * 2 + 1])
+            i = i + 1
+        expect(lam_y).to_equal([0, 84, 84, 105, 160, 209, 704, 704, 214, 163, 82, 28, 0])
+        val alef_fina = parse_sfnt_glyf_outline(pair.0, sfnt_cmap_glyph_id(pair.0, 0xFE8Eu32)).unwrap()
+        val h_fina = af_style_hint_points(AF_STYLE_ARAB, alef_fina.sgo_points, face, sc, true)
+        var fina_y: [i64] = []
+        i = 0
+        while i < h_fina.len() / 2:
+            fina_y.push(h_fina[i * 2 + 1])
+            i = i + 1
+        expect(fina_y).to_equal([0, 0, 35, 110, 168, 704, 704, 203, 155, 103, 84, 84, 84, 60, 44, 28, 0])
+
+    it "gives the Arabic style to Noto Sans Arabic glyphs that only GSUB reaches":
+        step("Shaping `مرحبا بالعالم` yields gids 16, 19 and 317, which no cmap codepoint maps; skrifa's script coverage assigns them `arab` (they took the Latin default before)")
+        val font = _sfnt_font_memo(file_read_bytes(ARAB)).unwrap()
+        val head = find_table(font, 1751474532).unwrap()
+        val fmap = _af_active_font_map(font, head.offset as i64, 1000)
+        expect(_af_glyph_meta(font, fmap, 16) >> 1).to_equal(AF_STYLE_ARAB)
+        expect(_af_glyph_meta(font, fmap, 19) >> 1).to_equal(AF_STYLE_ARAB)
+        expect(_af_glyph_meta(font, fmap, 317) >> 1).to_equal(AF_STYLE_ARAB)
+        expect(_af_glyph_meta(font, fmap, sfnt_cmap_glyph_id(font, 0x0627u32) as i64)).to_equal(AF_STYLE_ARAB << 1)
+        expect(_af_glyph_meta(font, fmap, sfnt_cmap_glyph_id(font, 0x064Eu32) as i64)).to_equal((AF_STYLE_ARAB << 1) | 1)
+        expect(_af_glyph_meta(font, fmap, sfnt_cmap_glyph_id(font, 0x0020u32) as i64) >> 1).to_equal(AF_STYLE_LATN)

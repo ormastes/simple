@@ -258,12 +258,14 @@ fn cmap_lookup(cmap: CmapFormat4, codepoint: u32) -> u32:
 # exactly what `sfnt_cmap_glyph_id` returns for the same codepoint, since this
 # runs the same two lookups in the same order over the same parsed subtables.
 fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
+    _cmap_ids_into(parse_cmap_format12(font), parse_cmap_format4(font), codepoints, out)
+
+fn _cmap_ids_into(maybe_format12: Option<CmapFormat12>, maybe_format4: Option<CmapFormat4>, codepoints: [i64], mut out: [i64]):
     val count = if codepoints.len() < out.len(): codepoints.len() else: out.len()
     var i: i64 = 0
     while i < count:
         out[i] = 0
         i = i + 1
-    val maybe_format12 = parse_cmap_format12(font)
     match maybe_format12:
         case Some(cmap12):
             i = 0
@@ -273,7 +275,6 @@ fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
                     out[i] = cmap12_lookup(cmap12, cp as u32) as i64
                 i = i + 1
         case None: ()
-    val maybe_format4 = parse_cmap_format4(font)
     match maybe_format4:
         case Some(cmap4):
             i = 0
@@ -284,6 +285,75 @@ fn sfnt_cmap_glyph_ids_into(font: OtFont, codepoints: [i64], mut out: [i64]):
                         out[i] = cmap_lookup(cmap4, cp as u32) as i64
                 i = i + 1
         case None: ()
+
+# First index of sorted `end_codes` (length `n`) whose end is >= `codepoint`.
+fn _cmap_first_end_at_least(end_codes: [u32], n: i64, codepoint: i64) -> i64:
+    var lo: i64 = 0
+    var hi: i64 = n
+    while lo < hi:
+        val mid = (lo + hi) / 2
+        if (end_codes[mid] as i64) < codepoint:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
+# `[codepoint, glyph id]` pairs, in range order, for every codepoint of
+# `ranges` (`[first, last]` pairs) that maps to a glyph -- the same ids
+# `sfnt_cmap_glyph_ids_into` gives (format 12 first, then format 4), but only
+# the codepoints inside a cmap group or segment are looked up, so a script block
+# the font lacks costs one binary search instead of a lookup per codepoint.
+fn sfnt_cmap_glyph_ids_in_ranges(font: OtFont, ranges: [i64]) -> [i64]:
+    _cmap_ids_in_ranges(parse_cmap_format12(font), parse_cmap_format4(font), ranges)
+
+# `sfnt_cmap_glyph_ids_into` and `sfnt_cmap_glyph_ids_in_ranges` over one parse
+# of the cmap subtables.
+fn sfnt_cmap_glyph_ids_into_and_in_ranges(font: OtFont, codepoints: [i64], mut out: [i64], ranges: [i64]) -> [i64]:
+    val maybe_format12 = parse_cmap_format12(font)
+    val maybe_format4 = parse_cmap_format4(font)
+    _cmap_ids_into(maybe_format12, maybe_format4, codepoints, out)
+    _cmap_ids_in_ranges(maybe_format12, maybe_format4, ranges)
+
+fn _cmap_ids_in_ranges(maybe_format12: Option<CmapFormat12>, maybe_format4: Option<CmapFormat4>, ranges: [i64]) -> [i64]:
+    var out: [i64] = []
+    var r: i64 = 0
+    while r + 1 < ranges.len():
+        val first = ranges[r]
+        val last = ranges[r + 1]
+        var ids: [i64] = [0; last - first + 1]
+        match maybe_format12:
+            case Some(cmap12):
+                val n = cmap12.group_count as i64
+                var g = _cmap_first_end_at_least(cmap12.end_codes, n, first)
+                while g < n and (cmap12.start_codes[g] as i64) <= last:
+                    var cp = if (cmap12.start_codes[g] as i64) > first: cmap12.start_codes[g] as i64 else: first
+                    val stop = if (cmap12.end_codes[g] as i64) < last: cmap12.end_codes[g] as i64 else: last
+                    while cp <= stop:
+                        ids[cp - first] = cmap12_lookup(cmap12, cp as u32) as i64
+                        cp = cp + 1
+                    g = g + 1
+            case None: ()
+        match maybe_format4:
+            case Some(cmap4):
+                val n = cmap4.seg_count as i64
+                var s = _cmap_first_end_at_least(cmap4.end_codes, n, first)
+                while s < n and (cmap4.start_codes[s] as i64) <= last:
+                    var cp = if (cmap4.start_codes[s] as i64) > first: cmap4.start_codes[s] as i64 else: first
+                    val stop = if (cmap4.end_codes[s] as i64) < last: cmap4.end_codes[s] as i64 else: last
+                    while cp <= stop:
+                        if ids[cp - first] == 0:
+                            ids[cp - first] = cmap_lookup(cmap4, cp as u32) as i64
+                        cp = cp + 1
+                    s = s + 1
+            case None: ()
+        var k: i64 = 0
+        while k < ids.len():
+            if ids[k] != 0:
+                out.push(first + k)
+                out.push(ids[k])
+            k = k + 1
+        r = r + 2
+    out
 
 fn sfnt_cmap_glyph_id(font: OtFont, codepoint: u32) -> u32:
     val maybe_format12 = parse_cmap_format12(font)

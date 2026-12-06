@@ -1648,3 +1648,33 @@ Vulkan (NVIDIA GB10) is byte-identical to cpu_simd on the 8 catalog pages and
 the 8 canvas_chrome probe pages at 1x and 4x, and at odd, narrow and 4K
 viewports, so a catalog gap against Chrome CPU is never Vulkan-specific today.
 Numbers and traps: `../engine2d_vulkan_parity/skill.md`, same date.
+
+## Arabic autohint style (2026-12-07)
+
+- **Cause of the k=1 Arabic extra top row** (`glyph_vertical_raster_phase_chrome159`
+  AC-3, row 40 vs Chrome 41): the light autohinter had no `arab` style, so
+  Noto Sans Arabic codepoints fell to `none` and its shaped glyph ids (which
+  have no cmap entry) took the Latin default. Latin zones fit the alef top to
+  768 (12 px); FreeType's Arabic zones fit it to 704 (11 px).
+- **Port** (`sfnt_af_latin.spl`, `sfnt_glyf.spl`): `AF_STYLE_ARAB` = 7
+  (`none` stays 6, so cache keys do not move). Blue zones from `afblue.dat`
+  (top ا إ ل ك ط ظ, bottom ت ث ط ظ ك, neutral joining ـ), standard chars
+  ل ح ـ, bottom-to-top, `af_arab_uniranges` / nonbase ranges from
+  `afranges.c`. A neutral zone keeps flat extrema only (aflatin.c, skrifa
+  `blues.rs`); applied to `arab` alone so `deva` stays byte-identical.
+- **GSUB coverage** (skrifa `Shaper::compute_coverage`, `autohint_shaping` is
+  a default feature): output glyphs of every lookup under script `arab` (all
+  LangSys + default, FeatureVariations alternates, contextual lookups followed
+  into nested lookups, Extension unwrapped) take `arab` unless a cmap
+  codepoint of another scanned style reaches them. A font without an `arab`
+  GSUB script takes no extra step.
+- **Exactness check:** a clang-built probe over the system FreeType 2.13.2
+  (`FT_LOAD_TARGET_LIGHT | FT_LOAD_FORCE_AUTOHINT`) gives the same hinted
+  y (26.6) as `af_style_hint_points(AF_STYLE_ARAB, ...)` for 26 Noto Sans
+  Arabic glyphs at 13 sizes (11..40 px, 338 outlines), and the same for 13
+  Noto Sans Devanagari glyphs at 4 sizes (the Devanagari row-81 gap is not
+  the cmap-glyph hinter).
+- **Not modelled, stated:** skrifa assigns still-unassigned glyphs to `hani`
+  (afglobal.h `AF_STYLE_FALLBACK`); Simple keeps its dominant-script default
+  (`latn` for Noto Sans Arabic, e.g. the space). Scripts Simple has no style
+  for (hebr, armn, ...) are not part of the cmap-first exclusion.
