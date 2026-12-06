@@ -1,0 +1,45 @@
+# Seed JIT: `s{...}` / `Set.from` without an explicit `Set` import fails GlobalLoad, demotes to interpreter
+
+- **Id:** jit_set_literal_global_load_unresolved_2026-12-06
+- **Severity:** P3 (perf/parity, fail-safe) — behavior is correct because the
+  engine demotes to the interpreter; the JIT lane just cannot compile it.
+- **Status:** open
+- **Found:** 2026-12-06, lane p3-k1, while closing
+  `set_literal_s_brace_unparsed_2026-09-06`.
+- **Component:** Rust seed Cranelift JIT (global/import resolution for the
+  parse-time `Set.from` lowering)
+
+## Repro
+
+```
+fn main():
+    val s = s{1, 2, 3}
+    print("len = {s.len()}")
+```
+
+No `use ...Set` import. On seed `simple-local-20261202-carbon.exe` (Windows):
+
+- Parse: OK (the 2026-11-09 `SetLitStart` production).
+- JIT: `[CODEGEN BODY] Function 'main' body compilation failed: GlobalLoad:
+  unresolved identifier 'Set' (not a global, function, const-data name, or
+  import)` → `engine-demotion reason=jit-compile-error` → interpreter
+  fallback runs the file correctly, rc=0.
+- The interpreter resolves the lowered `Set.from([...])` without the import
+  (prelude); the JIT's GlobalLoad resolution does not.
+
+With an explicit `use std.nogc_sync_mut.src.set.{Set}` both lanes work
+(`test/03_system/feature/usage/set_literal_spec.spl` 13/13, `outcome=OK`).
+
+## Why it matters
+
+Any `s{...}` user who relies on the same import-free resolution the
+interpreter allows silently loses the JIT lane (compile cost + demotion
+noise on every run). Either the JIT should resolve the prelude `Set` the
+way the interpreter does, or the parse-time lowering should emit a
+fully-qualified `Set.from` reference that both lanes resolve identically.
+
+## Next action
+
+Rust seed lane: align JIT GlobalLoad resolution for prelude names with the
+interpreter (or qualify the lowering). Needs cargo seed rebuild — out of
+scope for pure-Simple lanes.
