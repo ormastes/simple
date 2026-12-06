@@ -1023,6 +1023,8 @@ fn _xnode_edge_leaf(nodes: [HNode], child_index: HtmlChildIndex, styles: [Style]
             return -1
         val e = if first: b[0] else: b[b.len() - 1]
         if e == 32 or e == 9 or e == 10 or e == 13:
+            if not first and (styles[idx].letter_spacing_milli != 0 or styles[idx].word_spacing_milli != 0) and nodes[idx].text_trimmed.len() > 0:
+                return idx
             return -1
         return idx
     if styles[idx].display != "inline":
@@ -1067,13 +1069,16 @@ fn _apply_cross_node_kerning(nodes: [HNode], child_index: HtmlChildIndex, mut st
 fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
     val ls = styles[left]
     val rs = styles[right]
-    if ls.resolved_font_width_milli < 0 or rs.resolved_font_width_milli < 0:
+    val is_spaced = ls.letter_spacing_milli != 0 or ls.word_spacing_milli != 0 or rs.letter_spacing_milli != 0 or rs.word_spacing_milli != 0
+    if not is_spaced and (ls.resolved_font_width_milli < 0 or rs.resolved_font_width_milli < 0):
+        return
+    if is_spaced and (ls.resolved_font_identity == "" or rs.resolved_font_identity == ""):
         return
     if ls.font_family != rs.font_family or ls.bold != rs.bold or ls.font_style_italic != rs.font_style_italic:
         return
     if ls.font_size != rs.font_size or ls.font_size_milli != rs.font_size_milli or ls.resolved_font_identity != rs.resolved_font_identity:
         return
-    if ls.letter_spacing_milli != 0 or rs.letter_spacing_milli != 0 or ls.word_spacing_milli != 0 or rs.word_spacing_milli != 0:
+    if is_spaced and (ls.letter_spacing_milli != rs.letter_spacing_milli or ls.word_spacing_milli != rs.word_spacing_milli):
         return
     if ls.text_transform != "" and ls.text_transform != "none":
         return
@@ -1087,7 +1092,29 @@ fn _xnode_kern_pair(nodes: [HNode], left: i32, right: i32, mut styles: [Style]):
         return
     val language = _html_text_language(nodes, left, ls)
     val family = browser_font_family_for_style(ls.font_family, ls.bold, ls.font_style_italic)
-    val k = cross_node_kern(family, font_milli_of(ls.font_size, ls.font_size_milli), language, lcps[lcps.len() - 1], rcps[0])
+    val font_milli = font_milli_of(ls.font_size, ls.font_size_milli)
+    if is_spaced:
+        val llast = lcps[lcps.len() - 1]
+        if llast != 32 and llast != 9 and llast != 10 and llast != 13:
+            return
+        val k = cross_node_kern(family, font_milli, language, 32, rcps[0])
+        if k[0] == 0:
+            return
+        var st = renderer_default_style()
+        st.copy_from(ls)
+        var base_trail = st.resolved_trail_space_milli
+        if base_trail <= 0:
+            val sp = resolve_font_metrics_with_language_milli(family, " ", font_milli, language)
+            if not sp.valid or sp.width_milli <= 0:
+                return
+            base_trail = sp.width_milli + spaced_extra_milli([32], ls.letter_spacing_milli, ls.word_spacing_milli)
+        if base_trail + k[0] <= 0:
+            return
+        st.resolved_trail_space_milli = base_trail + k[0]
+        st.resolved_trail_space_q20 = -1
+        styles[left] = st
+        return
+    val k = cross_node_kern(family, font_milli, language, lcps[lcps.len() - 1], rcps[0])
     if k[0] == 0:
         return
     var st = renderer_default_style()
@@ -2198,6 +2225,24 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
                                         if trail_e[0] > 0:
                                             st.resolved_trail_space_milli = trail_e[0]
                                             st.resolved_trail_space_q20 = trail_e[1]
+                elif has_spacing and metrics.width_milli >= 0 and not st.white_space_nowrap and (not st.direction_rtl or metric_text == metric_text_logical) and metric_text.len() > 0:
+                    val font_milli = font_milli_of(st.font_size, st.font_size_milli)
+                    val nd_bytes = nd.text_data.bytes()
+                    val nd_n = nd_bytes.len()
+                    val lead_ws = nd_n > 1 and (nd_bytes[0] == 32 or nd_bytes[0] == 9 or nd_bytes[0] == 10 or nd_bytes[0] == 13)
+                    val trail_ws = nd_n > 1 and (nd_bytes[nd_n - 1] == 32 or nd_bytes[nd_n - 1] == 9 or nd_bytes[nd_n - 1] == 10 or nd_bytes[nd_n - 1] == 13)
+                    if lead_ws or trail_ws:
+                        val extra_sp = spaced_extra_milli([32], st.letter_spacing_milli, st.word_spacing_milli)
+                        val edge_cps = text_codepoints(metric_text)
+                        if edge_cps.len() > 0:
+                            if lead_ws:
+                                val lead_e = edge_space_kerned(metric_family, font_milli, language, edge_cps[0], true)
+                                if lead_e[0] > 0 and lead_e[0] + extra_sp > 0:
+                                    st.resolved_lead_space_milli = lead_e[0] + extra_sp
+                            if trail_ws:
+                                val trail_e = edge_space_kerned(metric_family, font_milli, language, edge_cps[edge_cps.len() - 1], false)
+                                if trail_e[0] > 0 and trail_e[0] + extra_sp > 0:
+                                    st.resolved_trail_space_milli = trail_e[0] + extra_sp
                 st.resolved_font_line_height = metrics.line_height
                 # Only a FALLBACK face widens the line box; the primary face already is the strut.
                 val fkey_units = "{st.font_family}\t{st.bold}\t{st.font_style_italic}"
