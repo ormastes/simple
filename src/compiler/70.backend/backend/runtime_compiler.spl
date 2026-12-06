@@ -14,7 +14,8 @@ use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
 use compiler.common.mir_target_context.{mir_target_context_normalize_arch}
 use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
 use compiler.backend.runtime_object_cache_windows.{runtime_windows_cache_toolchain_v1,
-    runtime_windows_cached_compile_v1, runtime_windows_cache_publish_batch_v1,
+    runtime_windows_cached_compile_v1, runtime_windows_cached_compile_batch_v1,
+    runtime_windows_cache_publish_batch_v1,
     runtime_windows_revalidate_cached_deps_v1, runtime_windows_settled_sha256_v1,
     runtime_windows_bundle_key_v1, runtime_windows_bundle_warm_lookup_v1,
     runtime_windows_bundle_publish_v1}
@@ -1732,6 +1733,11 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
     var rt_pending_objs: [text] = []
     var rt_pending_caches: [text] = []
     var rt_pending_argvs: [[text]] = []
+    var win_pending_names: [text] = []
+    var win_pending_srcs: [text] = []
+    var win_pending_objs: [text] = []
+    var win_pending_argvs: [[text]] = []
+    var win_runtime_context: [text] = []
     if trace:
         print "[RT-COMPILE] starting loop over {sources.len()} sources (workers={rt_parallel_workers})"
 
@@ -1879,19 +1885,14 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                     return Err("runtime C compiler authority changed")
             val runtime_context: [text] = ["target=" + target, "profile=" + runtime_profile, "alloc_observer_v1={alloc_observer}", "abi=" + abi_policy, "host=" + host_arch()]
             if windows_toolchain != "":
-                val result = runtime_windows_cached_compile_v1(windows_cache_root, cc,
-                    windows_compiler_digest, windows_toolchain, comp_args, src_path, obj_path,
-                    runtime_context, trace, windows_verified_deps)
-                comp_out = result.stdout
-                comp_err = result.stderr
-                comp_code = result.exit_code
-                windows_pending_key = result.pending_key
-                windows_bundle_keys.push(result.content_key)
-                for dep in result.cached_deps:
-                    if not windows_verified_deps.contains_key(dep.path):
-                        windows_verified_deps[dep.path] = dep.sha256
-                if comp_code == 0: windows_published_any = true
-                print "[runtime-c] {object_count + 1}/{sources.len()} {name}"
+                win_runtime_context = runtime_context
+                resolved_objects.push(obj_path)
+                win_pending_names.push(name)
+                win_pending_srcs.push(src_path)
+                win_pending_objs.push(obj_path)
+                win_pending_argvs.push(comp_args)
+                object_count = object_count + 1
+                continue
             elif rt_parallel_eligible:
                 rt_pending_slots.push(resolved_objects.len())
                 resolved_objects.push(obj_path)
@@ -1959,6 +1960,33 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             resolved_objects.push(obj_path)
 
         object_count = object_count + 1
+
+    if win_pending_names.len() > 0:
+        val win_workers = if native_tool_strict_requested_v1(): 1 else: rt_parallel_workers
+        if trace:
+            print "[RT-COMPILE] Windows batch compile ({win_pending_names.len()} sources, workers={win_workers})"
+        val win_batch = runtime_windows_cached_compile_batch_v1(
+            windows_cache_root, cc, windows_compiler_digest, windows_toolchain,
+            win_pending_names, win_pending_argvs, win_pending_srcs, win_pending_objs,
+            win_runtime_context, win_workers, trace, windows_verified_deps)
+        if win_batch.failed_error != "":
+            cleanup_runtime_objects(objects)
+            return Err(win_batch.failed_error)
+        windows_verified_deps = win_batch.verified_deps
+        for wk in win_batch.bundle_keys:
+            windows_bundle_keys.push(wk)
+        var widx = 0
+        while widx < win_pending_names.len():
+            if core_c_profile and win_pending_names[widx] == "runtime_native":
+                match runtime_tagged_callback_owner_v1(win_pending_srcs[widx], win_pending_objs[widx]):
+                    case Ok(_): ()
+                    case Err(reason):
+                        cleanup_runtime_objects(objects)
+                        return Err(reason)
+            widx = widx + 1
+        windows_pending_keys = win_batch.pending_keys
+        windows_pending_objects = win_batch.pending_objects
+        windows_published_any = true
 
     if rt_pending_names.len() > 0:
         val batch_err = runtime_c_compile_parallel_batch_v1(cc, rt_pending_names, rt_pending_srcs,

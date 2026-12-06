@@ -1,23 +1,11 @@
 # Actual selected core-C object admission for the tagged callback primitives.
-use std.io_runtime.{file_hash_sha256_or_empty, process_run}
+use std.io_runtime.{file_hash_sha256_or_empty, file_read_bytes_result, process_run}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1, native_tool_strict_resolve_v1}
 use compiler.backend.llvm_capability.{find_nm_portable}
+use compiler.backend.linker.coff.coff_object.{coff_scan_symbols_only}
 
-pub fn runtime_tagged_callback_owner_v1(source: text, object_path: text) -> Result<bool, text>:
-    # The caller supplies the source/object pair from compile_runtime_objects'
-    # closed core-C inventory. Existing cache admission keys retain the actual
-    # source/header/tool bytes; inspect the materialized output too.
-    if file_hash_sha256_or_empty(source) == "" or file_hash_sha256_or_empty(object_path) == "":
-        return Err("tagged callback runtime owner has missing source/object identity")
-    val nm = if native_tool_strict_requested_v1():
-        native_tool_strict_resolve_v1("nm")?
-    else:
-        find_nm_portable()
-    if nm == "": return Err("tagged callback runtime owner has no symbol inspection tool")
-    val (stdout, stderr, code) = process_run(nm, [object_path])
-    if code != 0:
-        return Err("tagged callback runtime owner symbol inspection failed: " + stderr)
-    var required: {text: bool} = {
+fn _required_tagged_callback_symbols() -> {text: bool}:
+    {
         "rt_tagged_add": false,
         "rt_value_int_wide": false,
         "rt_value_float": false,
@@ -31,6 +19,43 @@ pub fn runtime_tagged_callback_owner_v1(source: text, object_path: text) -> Resu
         "rt_transient_array_scope_end": false,
         "rt_transient_array_scope_state_v1": false
     }
+
+fn _verify_required_tagged_callback_symbols(required: {text: bool}) -> Result<bool, text>:
+    for name in required.keys():
+        if not required[name]:
+            return Err("selected core-C tagged callback owner lacks defined function " + name)
+    Ok(true)
+
+pub fn runtime_tagged_callback_owner_v1(source: text, object_path: text) -> Result<bool, text>:
+    # The caller supplies the source/object pair from compile_runtime_objects'
+    # closed core-C inventory. Existing cache admission keys retain the actual
+    # source/header/tool bytes; inspect the materialized output too.
+    if file_hash_sha256_or_empty(source) == "" or file_hash_sha256_or_empty(object_path) == "":
+        return Err("tagged callback runtime owner has missing source/object identity")
+    var required = _required_tagged_callback_symbols()
+    val obj_bytes_res = file_read_bytes_result(object_path)
+    if obj_bytes_res.is_ok():
+        match coff_scan_symbols_only(obj_bytes_res.unwrap()):
+            case Ok(syms):
+                for sym in syms:
+                    # External defined symbol in COFF: section_number > 0 and storage_class == 2 (IMAGE_SYM_CLASS_EXTERNAL)
+                    if sym.section_number > 0 and sym.storage_class == 2:
+                        var sym_name = sym.name
+                        if sym_name.starts_with("_"):
+                            sym_name = sym_name.substring(1)
+                        if required.has(sym_name):
+                            required[sym_name] = true
+                return _verify_required_tagged_callback_symbols(required)
+            case Err(_):
+                ()
+    val nm = if native_tool_strict_requested_v1():
+        native_tool_strict_resolve_v1("nm")?
+    else:
+        find_nm_portable()
+    if nm == "": return Err("tagged callback runtime owner has no symbol inspection tool")
+    val (stdout, stderr, code) = process_run(nm, [object_path])
+    if code != 0:
+        return Err("tagged callback runtime owner symbol inspection failed: " + stderr)
     for line in stdout.split("\n"):
         var parts: [text] = []
         for part in line.trim().split(" "):
@@ -48,7 +73,4 @@ pub fn runtime_tagged_callback_owner_v1(source: text, object_path: text) -> Resu
             if name.starts_with("_"):
                 name = name.substring(1)
             if kind == "T" and required.has(name): required[name] = true
-    for name in required.keys():
-        if not required[name]:
-            return Err("selected core-C tagged callback owner lacks defined function " + name)
-    Ok(true)
+    _verify_required_tagged_callback_symbols(required)
