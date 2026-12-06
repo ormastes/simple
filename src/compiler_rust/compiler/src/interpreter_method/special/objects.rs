@@ -436,6 +436,32 @@ pub fn handle_constructor_methods(
             .filter(|m| !m.params.iter().any(|p| p.name == "self"))
             .map(|m| m.name.as_str())
             .collect();
+        static DEBUG_STATIC_MISS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DEBUG_STATIC_MISS.get_or_init(|| std::env::var_os("SIMPLE_DEBUG_DUPDISPATCH").is_some()) {
+            let describe = |m: &FunctionDef| {
+                format!(
+                    "{}(static={},self={})",
+                    m.name,
+                    m.is_static,
+                    m.params.iter().any(|p| p.name == "self")
+                )
+            };
+            eprintln!(
+                "[static-miss] class={class_name} method={method} candidates={} class_def.methods={} threaded_impl=[{}] global_impl=[{}]",
+                candidates.len(),
+                class_def.methods.len(),
+                impl_methods
+                    .get(class_name)
+                    .map(|ms| ms.iter().map(|m| describe(m)).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default(),
+                GLOBAL_IMPL_METHODS.with(|cell| {
+                    cell.borrow()
+                        .get(class_name)
+                        .map(|ms| ms.iter().map(|m| describe(m)).collect::<Vec<_>>().join(","))
+                        .unwrap_or_default()
+                }),
+            );
+        }
         let mut msg = if candidates.is_empty() {
             format!(
                 "unknown static method {method} on class {}",
