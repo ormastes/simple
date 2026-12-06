@@ -1,5 +1,3 @@
-# @tag:in-development
-# Reason: source contract assertions out of sync with vulkan swapchain bridge sources
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read}
 
@@ -7,53 +5,65 @@ describe "Vulkan Engine2D canonical swapchain bridge":
     it "adopts one presentation device before legacy resources exist":
         val core = file_read(
             "src/compiler_rust/runtime/src/vulkan_graphics_runtime_core.rs")
-        val bridge = file_read(
-            "src/compiler_rust/runtime/src/value/gpu_vulkan/vulkan_sffi/swapchain.rs")
+        val swapchain_rt = file_read(
+            "src/compiler_rust/runtime/src/vulkan_graphics_runtime_swapchain.rs")
 
-        expect(core).to_contain("pub(crate) fn adopt_canonical_device")
-        expect(core).to_contain("if state.has_device_resources()")
-        expect(core).to_contain("Arc::ptr_eq(current, &device)")
-        expect(bridge).to_contain("rt_vk_engine2d_adopt_device")
+        expect(core).to_contain("pub fn install_selected_device(")
+        expect(core).to_contain("pub fn has_device_resources(")
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_init_window_present(")
+        expect(swapchain_rt).to_contain("if state.device.is_some() || state.has_device_resources()")
+        expect(swapchain_rt).to_contain("state.install_selected_device(device.clone())")
 
     it "copies the legacy framebuffer on-device and queue-presents it":
         val swapchain = file_read(
             "src/compiler_rust/runtime/src/vulkan/swapchain.rs")
-        val bridge = file_read(
-            "src/compiler_rust/runtime/src/value/gpu_vulkan/vulkan_sffi/swapchain.rs")
+        val swapchain_rt = file_read(
+            "src/compiler_rust/runtime/src/vulkan_graphics_runtime_swapchain.rs")
+        val prod_rt = swapchain_rt.split("#[cfg(all(test")[0]
 
         expect(swapchain).to_contain("vk::ImageUsageFlags::TRANSFER_DST")
         expect(swapchain).to_contain("vk::ImageLayout::TRANSFER_DST_OPTIMAL")
         expect(swapchain).to_contain("cmd_copy_buffer_to_image")
         expect(swapchain).to_contain("vk::ImageLayout::PRESENT_SRC_KHR")
         expect(swapchain).to_contain("self.present(image_index, &[])")
-        expect(bridge).to_contain(
-            "rt_vk_swapchain_copy_engine2d_buffer_and_present")
-        expect(bridge).to_contain(
-            "crate::vulkan_graphics_runtime::engine2d_buffer")
-        expect(bridge.contains("download")).to_equal(false)
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_present_buffer(")
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_present_buffer_regions_raw(")
+        expect(swapchain_rt).to_contain("state.buffers.get(&buffer)")
+        expect(swapchain_rt).to_contain("swapchain.copy_buffer_and_present(")
+        expect(swapchain_rt).to_contain("swapchain.copy_buffer_regions_and_present(")
+        expect(prod_rt.contains("download")).to_equal(false)
 
     it "uses valid acquisition synchronization and tracks image initialization":
         val swapchain = file_read(
             "src/compiler_rust/runtime/src/vulkan/swapchain.rs")
 
-        expect(swapchain).to_contain("Some(Fence::new")
-        expect(swapchain).to_contain("fence.wait(timeout_ns)?")
-        expect(swapchain).to_contain("image_initialized: Vec<bool>")
+        expect(swapchain).to_contain("let acquire_fence = Fence::new(device.clone(), false)?;")
+        expect(swapchain).to_contain("acquire_fence.wait(u64::MAX)?;")
+        expect(swapchain).to_contain("image_revision: Mutex<Vec<i64>>")
+        expect(swapchain).to_contain("let was_presented = prior_revision >= 0;")
         expect(swapchain).to_contain(
-            "self.image_initialized[image_index as usize] = true")
+            "self.image_revision.lock()[image_index as usize] = content_revision;")
 
-    it "owns production window lifecycle and presents showcase output":
-        val bridge = file_read(
-            "src/compiler_rust/runtime/src/value/gpu_vulkan/vulkan_sffi/swapchain.rs")
-        val host = file_read(
-            "src/app/ui_showcase/hosts/host_2d_vulkan.spl")
+    it "owns production window lifecycle and presents window output":
+        val swapchain = file_read(
+            "src/compiler_rust/runtime/src/vulkan/swapchain.rs")
+        val swapchain_rt = file_read(
+            "src/compiler_rust/runtime/src/vulkan_graphics_runtime_swapchain.rs")
+        val backend = file_read(
+            "src/lib/gc_async_mut/gpu/engine2d/backend_vulkan.spl")
+        val producer = file_read(
+            "src/app/wm_compare/strict_semantic_vulkan_window_producer.spl")
 
-        expect(bridge).to_contain("rt_vk_engine2d_presenter_create")
-        expect(bridge).to_contain("rt_vk_engine2d_presenter_present")
-        expect(bridge).to_contain("rt_vk_engine2d_presenter_destroy")
-        expect(bridge).to_contain("acquire_next_image(None, u64::MAX)")
-        expect(bridge).to_contain("let (image_index, _suboptimal)")
-        expect(bridge.contains("if suboptimal {\n            return 1;")).to_equal(false)
-        expect(host).to_contain("VulkanEngine2dPresenter.open(w, h)")
-        expect(host).to_contain("self.presenter.present(result.backend_handle)")
-        expect(host).to_contain("present_mode=swapchain device_present=true")
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_init_window_present(")
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_init_external_window_present(")
+        expect(swapchain_rt).to_contain("pub extern \"C\" fn rt_vulkan_destroy_swapchain(")
+        expect(swapchain).to_contain(
+            ".acquire_next_image(self.swapchain, u64::MAX, vk::Semaphore::null(), acquire_fence.handle())")
+        expect(swapchain).to_contain("let (image_index, acquire_suboptimal)")
+        expect(swapchain_rt).to_contain("if suboptimal {\n                2\n            } else {\n                1\n            }")
+        expect(backend).to_contain("me present_window_device() -> bool:")
+        expect(backend).to_contain("self._present_device(\"window-swapchain\")")
+        expect(backend).to_contain("self.frame_device_present = true")
+        expect(producer).to_contain("Engine2D.create_vulkan_window_present(width, height, true)")
+        expect(producer).to_contain("result.present_mode == \"window-swapchain\"")
+        expect(producer).to_contain("result.device_present")
