@@ -56,7 +56,7 @@ fn _test_exit_is_crash_v1(exit_code: i64, result: TestFileResult) -> bool:
     runtime abort/segfault) eligible for dedicated isolated process failover."""
     if result.timed_out:
         return false
-    if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:"):
+    if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:") or result.error.starts_with("RECEIPT-PERSISTENCE-FAILED:") or result.error.starts_with("OWNED-COMPLETION-MISSING:") or result.error.starts_with("SHARED-SCHEDULER-FAILED:"):
         return false
     if exit_code >= 128 or (exit_code < 0 and exit_code != -2):
         return true
@@ -348,12 +348,51 @@ fn spawn_fork_test(file_path: text, options: TestOptions) -> TestFileResult:
 # Parallel Execution with Timeout Check
 # ============================================================================
 
+fn _apply_owned_completion_disposition(file_path: text, result: TestFileResult,
+        has_receipt: bool, tree_reaped: bool, still_running: bool,
+        failure_reason: text) -> (TestFileResult, text):
+    """Apply owned_completion_disposition to a collected child result.
+    Returns (adjusted_result, sticky_error)."""
+    val disposition = owned_completion_disposition(has_receipt, tree_reaped, still_running)
+    if disposition == "sticky":
+        # Ownership of the child is unresolved: stay fail-closed.
+        val sticky = if has_receipt:
+            "owned Windows child tree is not reaped"
+        else:
+            "owned Windows child completion evidence is unavailable: " + failure_reason
+        return (result, sticky)
+    if disposition == "contained":
+        # The child is collected and its tree released; only its receipt
+        # is missing. Fail this spec and keep its original verdict text.
+        # Further admission is still blocked by the spawn guard
+        # (_windows_redirected_cleanup_blocked / slot accounting), not here.
+        val evidence_error = "owned Windows child completion evidence is unavailable: " + failure_reason
+        val original_error = if result.error != "": "\n" + result.error else: ""
+        val contained = _parallel_admission_failure(file_path,
+            "OWNED-COMPLETION-MISSING: " + evidence_error + original_error, result.duration_ms)
+        return (contained, "")
+    (result, "")
+
+fn _collect_owned_child_disposition(run: AsyncTestRun, result: TestFileResult) -> (TestFileResult, text):
+    """Evaluate owned-child receipt and liveness; returns (adjusted_result, sticky_error)."""
+    if sosix_test_has_owned_completion(run.pid):
+        val has_receipt = result.process_completion.?
+        var tree_reaped = false
+        match result.process_completion:
+            case Some(completion): tree_reaped = completion.tree_reaped
+            case None: pass
+        return _apply_owned_completion_disposition(
+            run.file_path, result, has_receipt, tree_reaped,
+            process_is_running(run.pid), sosix_test_process_failure_reason(run.pid))
+    elif process_is_running(run.pid):
+        return (result, "owned child remains running after collection")
+    (result, "")
+
 fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
         run: AsyncTestRun, observed_exit_code: i64, options: TestOptions,
         deadline_expired: bool = false, receipt_directory: text = "") -> ScheduledAsyncTestResultV1:
     var result = collect_async_result(run, observed_exit_code, deadline_expired, true)
     var next = schedule
-    var evidence_error = ""
     # A quarantined cleanup must not release a reservation or admit siblings.
     if result.error.starts_with("NATIVE-CACHE-CLEANUP-FAILED:"):
         if not persist_collected_result(receipt_directory, result, run.inventory_index, run.pid, observed_exit_code, deadline_expired, run.stdout_file, run.stderr_file, run.evidence_file):
@@ -364,32 +403,14 @@ fn _collect_scheduled_async_result_v1(schedule: TaskExecutionScheduleV1,
         next = task_execution_spawn_denied_v1(next, run.inventory_index)
         next = task_execution_block_v1(next, run.inventory_index)
     else:
-        if sosix_test_has_owned_completion(run.pid):
-            val has_receipt = result.process_completion.?
-            var tree_reaped = false
-            match result.process_completion:
-                case Some(completion): tree_reaped = completion.tree_reaped
-                case None: pass
-            val disposition = owned_completion_disposition(has_receipt, tree_reaped, process_is_running(run.pid))
-            if disposition == "sticky":
-                # Ownership of the child is unresolved: stay fail-closed.
-                next.error = if has_receipt: "owned Windows child tree is not reaped" else: "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
-            elif disposition == "contained":
-                # The child is collected and its tree released; only its receipt
-                # is missing. Fail this spec and keep its original verdict text.
-                # Further admission is still blocked by the spawn guard
-                # (_windows_redirected_cleanup_blocked / slot accounting), not here.
-                evidence_error = "owned Windows child completion evidence is unavailable: " + sosix_test_process_failure_reason(run.pid)
-        elif process_is_running(run.pid):
-            next.error = "owned child remains running after collection"
+        val (disp_result, sticky_err) = _collect_owned_child_disposition(run, result)
+        result = disp_result
+        if sticky_err != "":
+            next.error = sticky_err
         if next.error == "":
             next = task_execution_reap_v1(next, run.inventory_index)
             next = task_execution_finish_v1(next, run.inventory_index,
-                if result.is_ok() and evidence_error == "": "SUCCEEDED" else: "FAILED")
-    if evidence_error != "":
-        val original_error = if result.error != "": "\n" + result.error else: ""
-        result = _parallel_admission_failure(run.file_path,
-            "OWNED-COMPLETION-MISSING: " + evidence_error + original_error, result.duration_ms)
+                if result.is_ok(): "SUCCEEDED" else: "FAILED")
     if next.error != "":
         result = _parallel_admission_failure(run.file_path,
             "SHARED-SCHEDULER-FAILED: " + next.error, result.duration_ms)
@@ -421,15 +442,9 @@ fn _collect_dedicated_async_result_v1(run: AsyncTestRun, observed_exit_code: i64
         return result
     var reap_err = ""
     if run.pid > 0:
-        if sosix_test_has_owned_completion(run.pid):
-            match result.process_completion:
-                case Some(completion):
-                    if not completion.tree_reaped:
-                        reap_err = "owned Windows child tree is not reaped"
-                case None:
-                    reap_err = "owned Windows child completion evidence is unavailable"
-        elif process_is_running(run.pid):
-            reap_err = "owned child remains running after collection"
+        val (disp_result, sticky_err) = _collect_owned_child_disposition(run, result)
+        result = disp_result
+        reap_err = sticky_err
     if reap_err != "":
         result = _parallel_admission_failure(run.file_path,
             "SHARED-SCHEDULER-FAILED: " + reap_err, result.duration_ms)
