@@ -27,6 +27,11 @@ use common.ui.render_opt.damage_plan.{
     DamagePlan, DamagePlanPolicy, build_damage_plan, DAMAGE_PLAN_NONE,
     DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
 }
+use common.ui.render_opt.wm_retained_damage_consumer.{WmRetainedDamageConsumer}
+use common.ui.render_opt.retained_frame_schedule.{
+    RetainedFrameSchedule, RETAINED_SCHEDULE_EXECUTE
+}
+use common.perf.perf_stats.{perf_stats_p95}
 use std.gc_async_mut.gpu.browser_engine.web_draw_ir_damage_consumer.{
     web_draw_ir_consume_damage
 }
@@ -56,6 +61,8 @@ fn engine2d_revision_result_payload_cacheable(width: i32, height: i32) -> bool:
 # frame, so warmup cost is bounded and the pre-admission behavior is exactly
 # the established full composition path.
 val _ENGINE2D_RETAINED_DAMAGE_MIN_FULL_SAMPLES: i64 = 3
+val _ENGINE2D_RETAINED_CALIBRATION_MIN_SAMPLES: i64 = 3
+val _ENGINE2D_RETAINED_FRAME_BUDGET_NS: i64 = 16666667
 
 # Owner-issued calibration seed for retained-damage replay. The receipt is
 # created by seed_retained_damage_calibration(), accumulates presented
@@ -309,7 +316,12 @@ class Engine2dCompositorBackend:
     cpu_damage_seeded: bool = false
     cpu_damage_rects: [i64] = []
     # Retained-damage calibration lifecycle (owner = presenting host).
+    retained_damage_consumer: WmRetainedDamageConsumer
     retained_damage_calibration: Engine2dRetainedDamageCalibrationReceipt? = nil
+    retained_full_sample_ns: [i64] = []
+    retained_row_p95_ns: i64 = 0
+    last_render_was_full_frame: bool = true
+    last_full_frame_calibration_rejected: bool = false
     # Vulkan presentation-owner identity binding (vulkan_present_damage_gate):
     # bound once from the first accepted swapchain receipt, then every later
     # present must match the exact tuple or the frame is rejected fail-closed.
@@ -327,6 +339,8 @@ class Engine2dCompositorBackend:
         val height = engine.height()
         val pyramid = DirtyTilePyramid.create(
             width.to_i64(), height.to_i64(), [64, 256], [64, 256])
+        val retained_consumer = WmRetainedDamageConsumer.create(
+            width.to_i64(), height.to_i64())
         Engine2dCompositorBackend(
             id: id,
             engine: engine,
@@ -344,7 +358,8 @@ class Engine2dCompositorBackend:
             last_composition_id: "",
             last_scene_key: "",
             last_web_content_image_count: 0,
-            damage_pyramid: pyramid
+            damage_pyramid: pyramid,
+            retained_damage_consumer: retained_consumer
         )
 
     # Backend-by-name factory — the WM "gpu process" fix: ONE persistent
@@ -482,6 +497,8 @@ class Engine2dCompositorBackend:
         self.last_composition_id = ""
         self.last_scene_key = ""
         self.last_web_content_image_count = 0
+        self.last_render_was_full_frame = true
+        self.last_full_frame_calibration_rejected = false
 
     fn set_pixel_buffer_override(pixels: [u32]):
         self.invalidate_frame_receipt()
@@ -524,11 +541,24 @@ class Engine2dCompositorBackend:
         val selected = self.engine.backend_name()
         val gpu_available = _engine2d_compositor_gpu_backend(selected)
         val result = engine2d_draw_ir_adv_composition_with_images(self.engine, composition, gpu_available, images)
+        val full_valid = (
+            not result.fallback_required and
+            result.skipped_command_count == 0 and
+            result.rendered_command_count > 0 and
+            result.pixels.len() == self.w * self.h
+        )
+        val gpu_unproven = (
+            gpu_available and
+            (result.readback_source != "device_readback" or
+             result.device_identity <= 0)
+        )
+        self.last_render_was_full_frame = true
+        self.last_full_frame_calibration_rejected = (not full_valid) or gpu_unproven
         self.last_backend = result.selected_backend
         self.last_readback_source = result.readback_source
         self.last_backend_handle = result.backend_handle
         self.last_readback_checksum = result.readback_checksum
-        if not result.fallback_required and result.skipped_command_count == 0 and result.rendered_command_count > 0 and result.pixels.len() == self.w * self.h:
+        if full_valid:
             self.last_readback_completed = true
             self.last_readback_width = self.w
             self.last_readback_height = self.h
@@ -637,17 +667,30 @@ class Engine2dCompositorBackend:
                 presented: false, basis: "full-seed-warmup"))
 
     me record_retained_damage_full_sample(started_ns: i64, finished_ns: i64):
-        if self.retained_damage_calibration.is_none() or finished_ns <= started_ns:
+        if (self.retained_damage_calibration.is_none() or
+            finished_ns <= started_ns or
+            not self.last_render_was_full_frame or
+            self.last_full_frame_calibration_rejected):
             return
         var receipt = self.retained_damage_calibration.unwrap()
         receipt.full_samples = receipt.full_samples + 1
         self.retained_damage_calibration = Some(receipt)
+        val elapsed_ns = finished_ns - started_ns
+        val row_count = if self.h > 0: self.h.to_i64() else: 1
+        val upper_bound_row_ns = (elapsed_ns + row_count - 1) / row_count
+        val sample_ns = if upper_bound_row_ns > 0: upper_bound_row_ns else: 1
+        self.retained_full_sample_ns.push(sample_ns)
+        if self.retained_full_sample_ns.len().to_i64() >= _ENGINE2D_RETAINED_CALIBRATION_MIN_SAMPLES:
+            self.retained_row_p95_ns = perf_stats_p95(self.retained_full_sample_ns)
 
     me complete_retained_damage_full_present(started_ns: i64, finished_ns: i64):
         """Host commit: called strictly AFTER the host presenter has presented
         the full seed frame. This is the ONLY place a full sample is counted,
         so a frame contributes exactly one sample and only when presented."""
-        if self.retained_damage_calibration.is_none() or finished_ns <= started_ns:
+        if (self.retained_damage_calibration.is_none() or
+            finished_ns <= started_ns or
+            not self.last_render_was_full_frame or
+            self.last_full_frame_calibration_rejected):
             return
         self.record_retained_damage_full_sample(started_ns, finished_ns)
         var receipt = self.retained_damage_calibration.unwrap()
@@ -656,11 +699,11 @@ class Engine2dCompositorBackend:
         self.retained_damage_calibration = Some(receipt)
 
     # The retained-replay admission token. nil = execute the established
-    # full composition path; Some(plan) = the owner seed is presented, warm,
-    # and this session's damage sink produced a measured clipped plan.
+    # full composition path; Some(schedule) = the owner seed is presented, warm,
+    # calibrated, and the multiscale consumer produced an executable local plan.
     me admitted_retained_damage_schedule(
         external_presenter: bool
-    ) -> DamagePlan?:
+    ) -> RetainedFrameSchedule?:
         if self.retained_damage_calibration.is_some():
             val receipt = self.retained_damage_calibration.unwrap()
             # Owner-token validation: the receipt must have been seeded by
@@ -673,17 +716,27 @@ class Engine2dCompositorBackend:
             if not receipt.presented:
                 self.last_retained_replay_reason = "presenter-full-seed-unpresented"
                 return nil
-            if receipt.full_samples < _ENGINE2D_RETAINED_DAMAGE_MIN_FULL_SAMPLES:
+            if (receipt.full_samples < _ENGINE2D_RETAINED_CALIBRATION_MIN_SAMPLES or
+                self.retained_row_p95_ns <= 0):
                 self.last_retained_replay_reason = "full-seed-warmup"
                 return nil
             if external_presenter:
                 self.last_retained_replay_reason = "presenter-full-seed-unpresented"
                 return nil
+            val schedule = self.retained_damage_consumer.schedule(
+                self.damage,
+                external_presenter,
+                _ENGINE2D_RETAINED_FRAME_BUDGET_NS,
+                self.w.to_i64(),
+                self.retained_row_p95_ns,
+                "same-session-full-frame-upper-bound-row")
+            if (schedule.status != RETAINED_SCHEDULE_EXECUTE or
+                not schedule.execute_now or
+                schedule.plan.mode != DAMAGE_PLAN_LOCAL):
+                self.last_retained_replay_reason = schedule.reason
+                return nil
             self.last_retained_replay_reason = "owner-token-retained-replay"
-            self.damage_pyramid.begin_frame()
-            damage_tiles_mark_property_damage(self.damage_pyramid, self.damage)
-            return Some(build_damage_plan(
-                self.damage_pyramid, 0, DamagePlanPolicy.create(256, 60)))
+            return Some(schedule)
         self.last_retained_replay_reason = "immediate-mode-no-replay-receipt"
         nil
 
@@ -698,6 +751,79 @@ class Engine2dCompositorBackend:
             presented = receipt.presented
         "reason={self.last_retained_replay_reason};plan_mode={self.last_retained_replay_plan_mode};seeded={seeded};presented={presented};full_samples={samples};min_full_samples={_ENGINE2D_RETAINED_DAMAGE_MIN_FULL_SAMPLES}"
 
+    fn retained_damage_resource_manifest() -> text:
+        """Greppable resource/schedule calibration manifest for evidence harnesses."""
+        val seeded = self.retained_damage_calibration.is_some()
+        val backend = self.engine.backend_name()
+        val generation = self.retained_damage_consumer.frame_generation
+        "backend={backend};width={self.w};height={self.h};seeded={seeded};row_p95_ns={self.retained_row_p95_ns};sample_count={self.retained_full_sample_ns.len()};frame_generation={generation};plan_mode={self.last_damage_plan_mode};plan_rects={self.last_damage_plan_rect_count};plan_pixels={self.last_damage_plan_pixels}"
+
+    me render_draw_ir_composition_scheduled(
+        composition: DrawIrComposition,
+        images: [Engine2dResolvedDrawIrImage],
+        schedule: RetainedFrameSchedule
+    ) -> Engine2dDrawIrAdvResult:
+        """Execute an admitted local RetainedFrameSchedule on this engine,
+        falling back to full composition on any non-local or rejected plan."""
+        if (schedule.status != RETAINED_SCHEDULE_EXECUTE or
+            not schedule.execute_now or
+            schedule.plan.mode != DAMAGE_PLAN_LOCAL or
+            schedule.plan.rects.len() == 0 or
+            schedule.plan.rects.len() % 4 != 0):
+            return self.render_draw_ir_composition(composition, images)
+        _engine2d_compositor_clear_override(self.id)
+        self.invalidate_frame_receipt()
+        self.cpu_damage_seeded = false
+        self.cpu_damage_rects = []
+        val selected = self.engine.backend_name()
+        val replay = engine2d_draw_ir_render_composition_damaged_with_images(
+            self.engine, composition, images, schedule.plan.rects, true)
+        val expected_pixels = self.w.to_i64() * self.h.to_i64()
+        val gpu_unproven = (
+            _engine2d_compositor_gpu_backend(selected) and
+            (replay.readback.source != "device_readback" or
+             replay.readback.device_identity <= 0)
+        )
+        if (replay.unsupported_kinds == "none" and
+            replay.ops_rendered > 0 and
+            replay.ops_skipped == replay.ops_culled_by_damage and
+            replay.readback.source != "preflight_rejected" and
+            replay.engine.backend_name() == selected and
+            replay.readback.pixels.len().to_i64() == expected_pixels and
+            not gpu_unproven):
+            self.engine = replay.engine
+            self.revision_render_count = self.revision_render_count + 1
+            self.last_render_was_full_frame = false
+            self.last_backend = replay.engine.backend_name()
+            self.last_readback_source = replay.readback.source
+            self.last_backend_handle = replay.readback.backend_handle
+            self.last_readback_checksum = replay.readback.checksum
+            self.last_readback_completed = true
+            self.last_readback_width = self.w
+            self.last_readback_height = self.h
+            self.last_readback_stride = self.w * 4
+            self.last_readback_format = "argb8888"
+            self.last_composition_id = composition.composition_id
+            self.last_scene_key = composition.scene_key
+            self.last_damage_plan_mode = schedule.plan.mode
+            self.last_damage_plan_rect_count = schedule.plan.output_rect_count
+            self.last_damage_plan_pixels = schedule.plan.planned_pixels
+            self.last_damage_ops_rendered = replay.ops_rendered
+            return Engine2dDrawIrAdvResult(
+                schema: composition.schema,
+                unit_id: composition.composition_id,
+                selected_backend: replay.engine.backend_name(),
+                fallback_required: false,
+                fallback_reason: "",
+                rendered_command_count: replay.ops_rendered,
+                skipped_command_count: 0,
+                pixels: replay.readback.pixels,
+                readback_source: replay.readback.source,
+                backend_handle: replay.readback.backend_handle,
+                device_identity: replay.readback.device_identity,
+                readback_checksum: replay.readback.checksum)
+        return self.render_draw_ir_composition(composition, images)
+
     # Production retained entry: use exactly the compositor-owned damage sink
     # and exactly this Engine2D session's calibration receipt. A missing/
     # unseeded/unpresented/under-warmed receipt — or a replay rejection —
@@ -706,10 +832,14 @@ class Engine2dCompositorBackend:
         composition: DrawIrComposition,
         images: [Engine2dResolvedDrawIrImage]
     ) -> Engine2dDrawIrAdvResult:
-        val retained_plan = self.admitted_retained_damage_schedule(false)
-        if retained_plan != nil:
-            val plan = retained_plan.unwrap()
+        val retained_schedule = self.admitted_retained_damage_schedule(false)
+        if retained_schedule.is_some():
+            val schedule = retained_schedule.unwrap()
+            val plan = retained_schedule.unwrap().plan
             self.last_retained_replay_plan_mode = plan.mode
+            self.last_damage_plan_mode = plan.mode
+            self.last_damage_plan_rect_count = plan.output_rect_count
+            self.last_damage_plan_pixels = plan.planned_pixels
             var dirty_rects: [i64] = []
             var di: i64 = 0
             while di < self.damage_rect_count():
@@ -727,6 +857,7 @@ class Engine2dCompositorBackend:
                 self.present_cpu_damage()
                 if pixels.len() == self.w * self.h:
                     self.clear_damage()
+                    self.last_render_was_full_frame = false
                     return Engine2dDrawIrAdvResult(
                         schema: composition.schema,
                         unit_id: composition.composition_id,
@@ -742,6 +873,10 @@ class Engine2dCompositorBackend:
                         readback_checksum: (
                             _engine2d_compositor_pixels_checksum(pixels)))
                 self.abort_cpu_damage()
+            val scheduled_result = self.render_draw_ir_composition_scheduled(
+                composition, images, schedule)
+            self.clear_damage()
+            return scheduled_result
         else:
             self.last_retained_replay_plan_mode = DAMAGE_PLAN_FULL
         # Deliberately NO record_retained_damage_full_sample here: the host's
