@@ -1,0 +1,53 @@
+"""
+## Purpose and audience
+Purpose: At device scale k > 1, tables and rows with authored `td`, `tr`, or
+`table` `height` keep their LayoutUnit fractional height and pass the
+residual to following blocks (Chrome 159, k=4, 13.333px Arial, td padding 0).
+Also verifies `table { height }` acts as a minimum height (content overflow
+wins) and `position: relative` on an authored-height table keeps its offset.
+Audience: web renderer table and block layout.
+"""
+
+"""
+Traceability: REQ-WEB-LAYOUT-UNIT-FRACTION-009 — authored td/tr/table heights keep their LayoutUnit fraction at k > 1.
+"""
+# @tag: unit, browser_engine, layout, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val PAGE_AUTH: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;font:13.333px Arial}} td{{padding:0}} table{{border-collapse:collapse;border-spacing:0}} .b{{height:6px;background:#000;width:60px}}</style></head><body><table><tr><td style=\"width:40px;height:20.5px\">aa</td></tr></table><div class=b></div><table><tr><td style=\"width:40px;height:20.25px\">aa</td></tr></table><div class=b></div><table><tr style=\"height:20.5px\"><td style=\"width:40px\">aa</td></tr></table><div class=b></div><table style=\"height:50.5px\"><tr><td style=\"width:40px\">aa</td></tr><tr><td style=\"width:40px\">bb</td></tr></table><div class=b></div><table style=\"height:20.5px\"><tr><td style=\"width:40px\">aa bb cc dd</td></tr></table><div class=b></div><table style=\"position:relative;top:1px;height:20.5px;background:#0f0\"><tr><td style=\"width:40px\">aa</td></tr></table><div class=b></div><table style=\"border-collapse:separate;border-spacing:0\"><tr><td style=\"width:40px;height:20.5px\">aa</td></tr></table><div class=b></div></body></html>"
+
+fn _dark(px: [u32], y: i32) -> bool:
+    val p = px[y * 1600 + 200]
+    val r = (p >> 16u32) & 0xFFu32
+    val g = (p >> 8u32) & 0xFFu32
+    val b = p & 0xFFu32
+    r < 64u32 and g < 64u32 and b < 64u32
+
+fn _green(px: [u32], y: i32) -> bool:
+    val p = px[y * 1600 + 2]
+    val r = (p >> 16u32) & 0xFFu32
+    val g = (p >> 8u32) & 0xFFu32
+    val b = p & 0xFFu32
+    r < 64u32 and g > 200u32 and b < 64u32
+
+fn _edges_of(page: text, ys: [i32]) -> text:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(page, 400, 260, 4, "cpu_simd")
+    var s = ""
+    for y in ys:
+        s = s + "{y}={if _dark(px, y - 1): 'D' else: 'L'}{if _dark(px, y): 'D' else: 'L'} "
+    s
+
+describe "Authored td/tr/table heights keep their LayoutUnit fraction at k > 1 (Chrome 159)":
+    it "AC-1: 4x, bars after td 20.5 / td 20.25 / tr 20.5 / table 50.5 / overflow table 20.5 / rel table / separate td 20.5":
+        expect(_edges_of(PAGE_AUTH, [82, 106, 187, 211, 293, 317, 519, 543, 665, 689, 771, 795, 877, 901])).to_equal("82=LD 106=DL 187=LD 211=DL 293=LD 317=DL 519=LD 543=DL 665=LD 689=DL 771=LD 795=DL 877=LD 901=DL ")
+
+    it "AC-2: 4x, position:relative;top:1px table with authored height:20.5px keeps its +4 dev px offset":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE_AUTH, 400, 260, 4, "cpu_simd")
+        expect(_green(px, 692)).to_equal(false)
+        expect(_green(px, 693)).to_equal(true)
+        expect(_green(px, 774)).to_equal(true)
+        expect(_green(px, 775)).to_equal(false)
