@@ -6,7 +6,11 @@ name: Whole Test Lanes
 # Compiler authority policy:
 #   - NEVER builds from Rust seed, Phase 1, or Phase 2.
 #   - Only Phase 3 or later (compiler_phase_floor >= 3) may produce Phase 4.
-#   - Whole-test lanes execute on a Phase 4+ full CLI supporting `test --help`.
+#   - One upstream job resolves/builds ONE attested Phase 4+ full CLI per
+#     candidate/host, computes its SHA-256 digest and producer identity, and
+#     distributes that exact artifact to all four whole-test lanes.
+#   - If resolution fails, a structured SDN blocked receipt (executed=0) is
+#     written and uploaded before failing closed.
 
 on:
   workflow_dispatch:
@@ -54,38 +58,46 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  whole-test-lanes:
-    name: Whole Test Lane (${{ matrix.lane }})
+  resolve-phase4-cli:
+    name: Resolve Attested Phase 4 CLI
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      # The `matrix` context is not available in a job-level `if:` (GitHub
-      # rejects the whole file as a "workflow file issue"), so the
-      # workflow_dispatch lane selection narrows the matrix itself instead.
-      matrix:
-        lane: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lanes != '' && inputs.lanes != 'all') && format('["{0}"]', inputs.lanes) || '["md","comment","unit","sspec"]') }}
+    timeout-minutes: 45
+    outputs:
+      cli_digest: ${{ steps.resolve.outputs.cli_digest }}
+      producer_phase: ${{ steps.resolve.outputs.producer_phase }}
+      producer_digest: ${{ steps.resolve.outputs.producer_digest }}
+      producer_source: ${{ steps.resolve.outputs.producer_source }}
+      artifact_name: ${{ steps.resolve.outputs.artifact_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Resolve Phase 4 full CLI (from Phase >= 3 only)
+      - name: Resolve or build single attested Phase 4 full CLI (Phase >= 3 floor)
+        id: resolve
         shell: sh
         env:
           GH_TOKEN: ${{ github.token }}
           COMPILER_PHASE_FLOOR: ${{ inputs.compiler_phase_floor || '3' }}
+          TEST_MODE: ${{ inputs.mode || 'interpreter' }}
         run: |
           set -eu
+          bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
+          mkdir -p "$bundle_dir/bin"
+
           floor=$COMPILER_PHASE_FLOOR
           case "$floor" in
             ''|*[!0-9]*)
-              echo "ERROR: compiler_phase_floor must be an integer >= 3 (got '$floor')" >&2
+              sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
+                --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
+                --write-blocked-receipt "invalid compiler_phase_floor='$floor' (integer >= 3 required)" || true
               exit 2 ;;
           esac
           if [ "$floor" -lt 3 ]; then
-            echo "ERROR: refusing compiler_phase_floor=$floor (< 3); Rust seed / Phase 1 / Phase 2 are forbidden" >&2
+            sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
+              --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
+              --write-blocked-receipt "refusing compiler_phase_floor=$floor (< 3); Rust seed / Phase 1 / Phase 2 are forbidden" || true
             exit 2
           fi
 
@@ -101,6 +113,11 @@ jobs:
           }
 
           resolved=""
+          producer_phase=4
+          producer_digest=""
+          producer_source="local"
+          asset_root=""
+
           # 1. Local Phase 4 full CLI if already materialized on runner.
           for cand in \
             "$PWD/bin/release/x86_64-unknown-linux-gnu/simple" \
@@ -108,13 +125,15 @@ jobs:
             "$PWD/build/bootstrap/stage4/simple"; do
             if is_p4_cli "$cand"; then
               resolved=$cand
+              producer_phase=4
+              producer_source="runner-local:$cand"
               echo "Using local Phase 4 CLI: $resolved"
               break
             fi
           done
 
           # 2. Download a Phase >= floor package (simple-bootstrap-*-linux-x86_64.spk).
-          #    If Phase >= 4 full CLI, use directly; if Phase 3, build Phase 4 from it.
+          #    If Phase >= 4 full CLI, use directly; if Phase 3, build Phase 4 from it once.
           if [ -z "$resolved" ]; then
             dl_root="$RUNNER_TEMP/whole-test-compiler"
             mkdir -p "$dl_root"
@@ -122,6 +141,8 @@ jobs:
               --jq '.[] | select(.draft == false) | select(.tag_name | test("^(rc-|v)")) | select(.assets | any(.name | test("^simple-bootstrap-.*-linux-x86_64\\.spk$"))) | .tag_name' \
               2>/dev/null || true)
             p3_bin=""
+            p3_tag=""
+            p3_root=""
             for tag in $tags; do
               dl="$dl_root/$tag"
               rm -rf "$dl" && mkdir -p "$dl"
@@ -144,7 +165,9 @@ jobs:
               fi
               if [ "$phase" -ge 4 ] && is_p4_cli "$cand"; then
                 resolved=$cand
-                echo "SIMPLE_ASSET_ROOT=$pkg_root" >> "$GITHUB_ENV"
+                asset_root=$pkg_root
+                producer_phase=$phase
+                producer_source="release:$tag"
                 echo "Using downloaded Phase $phase full CLI from $tag: $resolved"
                 break
               fi
@@ -156,7 +179,10 @@ jobs:
             done
 
             if [ -z "$resolved" ] && [ -n "$p3_bin" ]; then
-              echo "Building Phase 4 full CLI from Phase 3 release $p3_tag ($p3_bin) — never from Rust seed/P1/P2"
+              producer_phase=3
+              producer_digest=$(sha256sum "$p3_bin" | awk '{print $1}')
+              producer_source="release-p3-built-p4:$p3_tag"
+              echo "Building Phase 4 full CLI once from Phase 3 release $p3_tag ($p3_bin) — never from Rust seed/P1/P2"
               SIMPLE_ASSET_ROOT="$p3_root" sh scripts/bootstrap/build-phase3-phase4.shs \
                 --phase=p4 \
                 --p3b-bin="$p3_bin" \
@@ -170,21 +196,100 @@ jobs:
           fi
 
           if [ -z "$resolved" ]; then
-            echo "ERROR: no Phase >= $floor compiler available to provide a Phase 4+ full CLI (Rust seed/P1/P2 fallback is forbidden)" >&2
+            sh scripts/check/run-whole-test-lanes.shs --lane all --mode "$TEST_MODE" \
+              --results-dir "$bundle_dir" --source-commit "$GITHUB_SHA" \
+              --producer-phase "$floor" \
+              --write-blocked-receipt "no acceptable Phase >= $floor producer available to provide Phase 4+ full CLI (Rust seed/P1/P2 fallback forbidden)" || true
             exit 2
           fi
 
-          echo "SIMPLE_WHOLE_TEST_COMPILER=$resolved" >> "$GITHUB_ENV"
+          cp -f "$resolved" "$bundle_dir/bin/simple"
+          chmod +x "$bundle_dir/bin/simple"
+          printf '4\n' > "$bundle_dir/PHASE"
+          if [ -n "$asset_root" ] && [ -d "$asset_root/lib" ]; then
+            cp -R "$asset_root/lib" "$bundle_dir/lib"
+          fi
+
+          cli_digest=$(sha256sum "$bundle_dir/bin/simple" | awk '{print $1}')
+          if [ -z "$producer_digest" ]; then
+            producer_digest=$cli_digest
+          fi
+
+          cat > "$bundle_dir/resolution-receipt.sdn" <<EOF
+# Attested Phase 4 CLI resolution receipt (SDN)
+whole_test_cli_resolution:
+  schema: simple-whole-test-cli-resolution-v1
+  source_commit: "$GITHUB_SHA"
+  host_triple: "x86_64-unknown-linux-gnu"
+  compiler_phase_floor: $floor
+  producer_phase: $producer_phase
+  producer_digest: "$producer_digest"
+  producer_source: "$producer_source"
+  cli_digest: "$cli_digest"
+  status: resolved
+EOF
+          echo "cli_digest=$cli_digest" >> "$GITHUB_OUTPUT"
+          echo "producer_phase=$producer_phase" >> "$GITHUB_OUTPUT"
+          echo "producer_digest=$producer_digest" >> "$GITHUB_OUTPUT"
+          echo "producer_source=$producer_source" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=whole-test-phase4-cli-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload attested Phase 4 CLI bundle or blocked receipt
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whole-test-phase4-cli-${{ github.run_id }}
+          path: build/whole-test-lanes/p4-cli-bundle
+          if-no-files-found: warn
+          retention-days: 7
+
+  whole-test-lanes:
+    name: Whole Test Lane (${{ matrix.lane }})
+    needs: resolve-phase4-cli
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # The `matrix` context is not available in a job-level `if:` (GitHub
+      # rejects the whole file as a "workflow file issue"), so the
+      # workflow_dispatch lane selection narrows the matrix itself instead.
+      matrix:
+        lane: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.lanes != '' && inputs.lanes != 'all') && format('["{0}"]', inputs.lanes) || '["md","comment","unit","sspec"]') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download attested Phase 4 CLI bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.resolve-phase4-cli.outputs.artifact_name }}
+          path: build/whole-test-lanes/p4-cli-bundle
 
       - name: Run whole-test lane (${{ matrix.lane }})
         shell: sh
         env:
           LANE: ${{ matrix.lane }}
           TEST_MODE: ${{ inputs.mode || 'interpreter' }}
+          CLI_DIGEST: ${{ needs.resolve-phase4-cli.outputs.cli_digest }}
+          PRODUCER_PHASE: ${{ needs.resolve-phase4-cli.outputs.producer_phase }}
+          PRODUCER_DIGEST: ${{ needs.resolve-phase4-cli.outputs.producer_digest }}
         run: |
+          set -eu
+          bundle_dir="$PWD/build/whole-test-lanes/p4-cli-bundle"
+          cli_bin="$bundle_dir/bin/simple"
+          chmod +x "$cli_bin"
+          if [ -d "$bundle_dir/lib" ]; then
+            export SIMPLE_ASSET_ROOT="$bundle_dir"
+          fi
           sh scripts/check/run-whole-test-lanes.shs \
             --lane "$LANE" \
-            --compiler "$SIMPLE_WHOLE_TEST_COMPILER" \
+            --compiler "$cli_bin" \
+            --cli-digest "$CLI_DIGEST" \
+            --producer-phase "$PRODUCER_PHASE" \
+            --producer-digest "$PRODUCER_DIGEST" \
+            --source-commit "$GITHUB_SHA" \
             --mode "$TEST_MODE" \
             --results-dir "build/whole-test-lanes/$LANE"
 
