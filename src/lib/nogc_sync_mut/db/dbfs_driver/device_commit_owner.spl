@@ -7,7 +7,7 @@
 
 use std.fs_driver.block_device.{BlockDevice}
 use std.fs_driver.error.{FsError}
-use std.common.hash.adler32.{adler32}
+use std.common.hash.adler32.{adler32, adler32_extend}
 use std.common.string_core.{text_to_bytes}
 use std.thread_sffi.{mutex_raw_create, mutex_raw_lock, mutex_raw_unlock}
 use std.io_runtime.{platform_name}
@@ -123,6 +123,9 @@ val _DBFS_DEVICE_OWNER_MUTEX: i64 =
 var _owner_inst_ids: [i64] = []
 var _owner_devices: [BlockDevice] = []
 var _owner_next_offsets: [i64] = []
+# Total payload bytes handed to the device by `_write_bytes` (all instances).
+# Observable cost counter: an append that copies the file moves O(file) bytes.
+var _owner_data_bytes_written: i64 = 0
 var _owner_durable_generations: [i64] = []
 var _owner_durable_slots: [i32] = []
 var _owner_pending_generations: [i64] = []
@@ -381,6 +384,7 @@ fn _write_bytes(inst_id: i64, base_block: i64, block_count: i64, offset: i64, da
         # be acknowledged.  This includes unbound passthrough writes, which do
         # not publish a namespace generation.
         _owner_device_dirty[idx] = true
+    _owner_data_bytes_written = _owner_data_bytes_written + written
     Ok(written)
 
 fn _device_read_bytes_locked(inst_id: i64, base_block: i64, block_count: i64, offset: i64, length: i64) -> Result<[u8], FsError>:
@@ -447,6 +451,37 @@ fn _device_commit_blob_locked(inst_id: i64, base_block: i64, block_count: i64,
     if appended.is_err():
         return Err(appended.unwrap_err())
     _record_blob(inst_id, inode_id, appended.unwrap(), data.len() as i64, adler32(data))
+    Ok(true)
+
+fn _device_extend_tail_blob_locked(inst_id: i64, base_block: i64, block_count: i64,
+        inode_id: u64, patch: [u8]) -> Result<bool, FsError>:
+    """Append `patch` to the inode's blob in place when that blob ends the arena.
+
+    Returns Ok(false) (nothing written) when the inode has no blob or another
+    blob follows it; the caller then rebuilds the image.  Bytes past the blob
+    end are unreferenced by any published namespace generation, so a crash
+    before the namespace publish leaves the previous generation intact.
+    """
+    val idx = _owner_idx(inst_id)
+    if idx < 0:
+        return Err(FsError.Unsupported)
+    val binding = _device_blob_binding_locked(inst_id, inode_id)
+    if not binding.exists or binding.offset < 0 or binding.length < 0:
+        return Ok(false)
+    if binding.offset > 9223372036854775807 - binding.length:
+        return Err(FsError.Corrupt)
+    val end = binding.offset + binding.length
+    if end != _owner_next_offsets[idx]:
+        return Ok(false)
+    _advance_mutation_epoch_locked(inst_id)
+    val written = _write_bytes(inst_id, base_block, block_count, end, patch)
+    if written.is_err():
+        return Err(written.unwrap_err())
+    if written.unwrap() != patch.len() as i64:
+        return Err(FsError.IoError(code: 0u32))
+    _owner_next_offsets[idx] = end + patch.len() as i64
+    _record_blob(inst_id, inode_id, binding.offset, binding.length + patch.len() as i64,
+        adler32_extend(binding.checksum, patch))
     Ok(true)
 
 fn _namespace_lba(base_block: i64, block_count: i64, slot: i32) -> u64:
@@ -793,6 +828,15 @@ fn dbfs_device_commit_blob_locked(inst_id: i64, base_block: i64,
         block_count: i64, inode_id: u64, data: [u8]) -> Result<bool, FsError>:
     _device_commit_blob_locked(inst_id, base_block, block_count, inode_id, data)
 
+fn dbfs_device_extend_tail_blob_locked(inst_id: i64, base_block: i64,
+        block_count: i64, inode_id: u64, patch: [u8]) -> Result<bool, FsError>:
+    _device_extend_tail_blob_locked(inst_id, base_block, block_count, inode_id, patch)
+
+fn dbfs_device_data_bytes_written() -> i64:
+    """Cumulative payload bytes written to any DBFS device (copy-cost counter)."""
+    if not _owner_lock(): return -1
+    _finish_i64(_owner_data_bytes_written, -1)
+
 fn dbfs_device_append_unbound_locked(inst_id: i64, base_block: i64,
         block_count: i64, data: [u8]) -> Result<i64, FsError>:
     val appended = _device_append_locked(inst_id, base_block, block_count, data)
@@ -825,12 +869,13 @@ export dbfs_device_data_capacity
 export dbfs_device_registration_count
 export dbfs_device_blob_binding, dbfs_device_restore_blob
 export dbfs_device_commit_blob, dbfs_device_append_unbound, dbfs_device_read_bytes
+export dbfs_device_data_bytes_written
 export dbfs_device_recover, dbfs_device_persist_namespace, dbfs_device_flush
 export dbfs_owner_transaction_begin, dbfs_owner_transaction_end
 export dbfs_owner_quarantined
 export dbfs_device_register_locked, dbfs_device_unregister_locked
 export dbfs_device_data_capacity_locked, dbfs_device_blob_binding_locked
-export dbfs_device_append_room_locked
+export dbfs_device_append_room_locked, dbfs_device_extend_tail_blob_locked
 export dbfs_device_mount_seal_epoch_locked
 export dbfs_device_restore_blob_locked, dbfs_device_commit_blob_locked
 export dbfs_device_append_unbound_locked, dbfs_device_read_bytes_locked
