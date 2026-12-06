@@ -1,19 +1,76 @@
-# @tag:in-development  # incomplete spec skeleton missing render_scene/frame_checksum/mismatch_count
 # codex-system-test
 # @req REQ-020 REQ-021
 # @evidence-display: links
 """
 # x86 Engine2D SIMD Execution
 
-Requires the production facade to execute real SSE2 or AVX2 rendering chunks,
-not wrapper calls or scalar aliases, and compares the result exactly with an
-independently executed scalar oracle.
+Requires the production facade to execute real target-native SIMD rendering
+chunks (SSE2/AVX2 on x86_64, NEON on aarch64, RVV on riscv64), not wrapper
+calls or scalar aliases, and compares the result exactly with an independently
+executed scalar oracle.
 """
 
 use std.spec.*
+use std.gc_async_mut.gpu.engine2d.backend_cpu.{CpuBackend}
+use std.gpu.engine2d.simd_kernels.{native_pixel_rows_enabled}
+use std.gpu.engine2d.simd_provider.{reset_simd_hits, simd_hit_counts}
 
-fn pending_x86_simd_execution():
-    fail("strict cpu_simd_x86 execution evidence is required")
+fn render_scene(mut backend: CpuBackend) -> [u32]:
+    val ok = backend.init(64, 64)
+    expect(ok).to_equal(true)
+    # 1. Contiguous clear (fill_hits)
+    backend.clear(0xFF102030u32)
+    # 2. Opaque partial-width rect fill (fill_hits via sw_fill_rect_rows)
+    backend.draw_rect_filled(4, 4, 24, 16, 0xFFE04020u32)
+    # 3. Semi-transparent constant-alpha rect fill (alpha_hits via _sw_blend_const_rect_rows)
+    backend.draw_rect_filled(8, 8, 24, 16, 0x8020A0E0u32)
+    # 4. Opaque image copy (copy_hits via draw_image)
+    var copy_img: [u32] = [0u32; 16 * 16]
+    var i = 0
+    while i < 256:
+        val r = ((i * 7) % 256).to_u32()
+        val g = ((i * 13) % 256).to_u32()
+        val b = ((i * 29) % 256).to_u32()
+        copy_img[i] = 0xFF000000u32 | (r << 16) | (g << 8) | b
+        i = i + 1
+    backend.draw_image(36, 4, 16, 16, copy_img)
+    # 5. Semi-transparent image alpha blend (alpha_hits via draw_image_blend)
+    var blend_img: [u32] = [0u32; 16 * 16]
+    var j = 0
+    while j < 256:
+        val mod4 = j % 4
+        if mod4 == 0:
+            blend_img[j] = 0x00000000u32
+        elif mod4 == 1:
+            blend_img[j] = 0x80FF4020u32
+        elif mod4 == 2:
+            blend_img[j] = 0x4020C080u32
+        else:
+            blend_img[j] = 0xFF3060E0u32
+        j = j + 1
+    backend.draw_image_blend(20, 28, 16, 16, blend_img)
+    backend.present()
+    val pixels = backend.read_pixels()
+    backend.shutdown()
+    pixels
+
+fn frame_checksum(pixels: [u32]) -> i64:
+    var sum: i64 = 0
+    var i = 0
+    while i < pixels.len():
+        sum = sum + pixels[i].to_i64() * ((i + 1) as i64)
+        i = i + 1
+    sum
+
+fn mismatch_count(a: [u32], b: [u32]) -> i64:
+    var mismatches: i64 = 0
+    val max_len = if a.len() > b.len(): a.len() else: b.len()
+    var i = 0
+    while i < max_len:
+        if i >= a.len() or i >= b.len() or a[i] != b[i]:
+            mismatches = mismatches + 1
+        i = i + 1
+    mismatches
 
 describe "x86 Engine2D target-native SIMD":
     # @capture(log)
