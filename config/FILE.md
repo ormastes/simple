@@ -9,6 +9,7 @@ Configuration files for build, test, packaging, and tooling.
 | `api` | API group registry (`api_registry.sdn`) — one schema for every callable API surface |
 | `bootstrap.sdn` | Bootstrap configuration |
 | `ci` | CI registries: `components.sdn` (separately built kernels/plugins/SIMD variants, read by scripts/ci/plan-components.shs) |
+| `ci_platform_tiers.sdn` | Whole-platform CI tier classification across GitHub Actions RC, Tools & MCP, and Release workflows |
 | `cef` | CEF (Chromium Embedded Framework) binary-distribution pin (`cef_pin.sdn`) — version + per-platform archive digests for the Chrome render dynlib |
 | `container` | Container images for tooling (`caret_agent.Containerfile`: caret-suite agent image for `cs --container`) |
 | `critical_files.sdn` | Critical file guard configuration |
@@ -32,9 +33,11 @@ Configuration files for build, test, packaging, and tooling.
 | `sdoctest.sdn` | Documentation test configuration |
 | `simple.intensive.sdn` | Intensive test configuration |
 | `simple.test.sdn` | Test configuration |
+| `spipe` | SPipe file-tool and skill enforcement policy registry (`file_tool_policy.sdn`) |
 | `t32` | TRACE32 configurations |
 | `t32_stm_linux_hidden.t32` | TRACE32 STM configuration |
 | `themes` | Theme definitions |
+| `traceability` | Traceability enforcement policies, namespace registry, and legacy baseline (`policy.sdn`, `namespaces.sdn`, `legacy_baseline.sdn`) |
 | `traceability.sdn` | Traceability configuration |
 | `tools` | Product/source/version/evidence inventory; see [tools/FILE.md](tools/FILE.md) |
 | `workspace` | Workspace lifecycle, protection profiles, and bounded exceptions; see [workspace/FILE.md](workspace/FILE.md) |
