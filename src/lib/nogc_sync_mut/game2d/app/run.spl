@@ -12,7 +12,7 @@
 
 use std.nogc_sync_mut.game2d.app.app.{App}
 use std.nogc_sync_mut.game2d.app.config.{GameConfig, WindowConfig, RuntimeConfig}
-use std.nogc_sync_mut.game2d.backend.trait.{GameBackend}
+use std.nogc_sync_mut.game2d.backend.trait.{GameBackend, WindowConfig as BackendWindowConfig, FullscreenMode, VsyncMode, Event}
 use std.nogc_sync_mut.game2d.backend.sdl_backend.{SdlBackend}
 use std.nogc_sync_mut.game2d.backend.headless.{HeadlessBackend}
 use std.nogc_sync_mut.game2d.loop.driver.{LoopDriver}
@@ -27,11 +27,24 @@ fn _is_headless() -> bool:
     v == "1"
 
 
+fn _max_frames() -> i64:
+    val raw = env_get("SIMPLE_GAME_MAX_FRAMES").trim()
+    if raw == "":
+        return 0
+    val parsed = raw.to_int() ?? 0
+    if parsed > 0:
+        return parsed
+    0
+
+
 fn run_config(app: App, config: GameConfig):
     if config.runtime.deterministic:
         set_deterministic_mode(true)
-    val driver = LoopDriver.new(config.runtime.fixed_step_hz as i32)
+    val hz = if config.runtime.fixed_step_hz > 0: config.runtime.fixed_step_hz else: 60
+    val step_ns: i64 = (1_000_000_000 as i64) / hz
+    val driver = LoopDriver.new(hz as i32)
     var snapshot = InputSnapshot.create()
+    val max_f = _max_frames()
     if _is_headless():
         var backend = HeadlessBackend.create(
             config.window.width as i64,
@@ -40,13 +53,35 @@ fn run_config(app: App, config: GameConfig):
         enter_callback(0)
         app.load()
         leave_callback()
-        driver.step(app, backend, snapshot, 16_666_667)
+        val limit = if max_f > 0: max_f else: 1
+        var frame_idx: i64 = 0
+        while frame_idx < limit:
+            driver.step(app, backend, snapshot, step_ns)
+            frame_idx = frame_idx + 1
     else:
         var backend = SdlBackend.create()
+        val fs_mode = if config.window.fullscreen: FullscreenMode.Fullscreen else: FullscreenMode.Windowed
+        val vs_mode = if config.window.vsync: VsyncMode.On else: VsyncMode.Off
+        val win_cfg = BackendWindowConfig(
+            title: config.title,
+            width: config.window.width as i64,
+            height: config.window.height as i64,
+            fullscreen: fs_mode,
+            vsync: vs_mode,
+            pixel_scale: config.window.pixel_scale as i64
+        )
+        val _ = backend.gb_create_window(win_cfg)
         enter_callback(0)
         app.load()
         leave_callback()
-        driver.step(app, backend, snapshot, 16_666_667)
+        var frame_idx: i64 = 0
+        var empty_events: [Event] = []
+        while not backend.should_close_flag and (max_f == 0 or frame_idx < max_f):
+            val _ = backend.poll_native_events(empty_events)
+            val snap = backend.gb_current_input()
+            driver.step(app, backend, snap, step_ns)
+            frame_idx = frame_idx + 1
+        backend.gb_shutdown()
 
 
 fn run(app: App, title: text, w: i32, h: i32):

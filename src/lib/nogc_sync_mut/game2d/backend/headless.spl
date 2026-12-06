@@ -16,13 +16,16 @@
 # step per snapshot. See `class ScriptedInput` below.
 
 use std.common.engine.color.{EngineColor}
+use std.common.engine.ids.{TextureId}
 use std.common.engine.rect.{Rect2}
 use std.common.engine.math2d.{Vec2}
+use std.common.math.math.{math_cos, math_sin}
 use std.nogc_sync_mut.engine.render.command.{RenderCommand, RenderCommandBuffer, FontId}
 use std.nogc_sync_mut.game2d.backend.trait.{GameBackend, WindowConfig, Window, Event}
 use std.nogc_sync_mut.game2d.backend.frame_hash.{frame_hash}
 use std.nogc_sync_mut.game2d.render.canvas.{Canvas}
 use std.nogc_sync_mut.game2d.render.image.{Image, RenderError}
+use std.nogc_sync_mut.game2d.render.pixel_store.{pixel_store_has, pixel_store_width, pixel_store_height, pixel_store_sample}
 use std.nogc_sync_mut.game2d.audio.{Sound, AudioError}
 use std.nogc_sync_mut.game2d.input.snapshot.{InputSnapshot}
 
@@ -186,6 +189,66 @@ class HeadlessBackend:
                 dx = dx + 1
             dy = dy + 1
 
+    me _draw_sprite_sampled(self, tid: TextureId, dst: Rect2, rot_rad: f64, tint: EngineColor):
+        if not pixel_store_has(tid):
+            self._draw_rect_filled(dst, tint)
+            return
+        val src_w = pixel_store_width(tid)
+        val src_h = pixel_store_height(tid)
+        if src_w <= 0 or src_h <= 0:
+            return
+        val dw = dst.width
+        val dh = dst.height
+        if dw <= 0.0 or dh <= 0.0:
+            return
+        val cx = dst.x + dw * 0.5
+        val cy = dst.y + dh * 0.5
+        val cos_t = math_cos(rot_rad)
+        val sin_t = math_sin(rot_rad)
+        val abs_c = if cos_t < 0.0: -cos_t else: cos_t
+        val abs_s = if sin_t < 0.0: -sin_t else: sin_t
+        val half_bw = (dw * abs_c + dh * abs_s) * 0.5 + 1.0
+        val half_bh = (dw * abs_s + dh * abs_c) * 0.5 + 1.0
+        var x0 = (cx - half_bw) as i64
+        var y0 = (cy - half_bh) as i64
+        var x1 = (cx + half_bw) as i64 + 1
+        var y1 = (cy + half_bh) as i64 + 1
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > self.width:
+            x1 = self.width
+        if y1 > self.height:
+            y1 = self.height
+        var py = y0
+        while py < y1:
+            var px = x0
+            while px < x1:
+                val dx = (px * 1.0 + 0.5) - cx
+                val dy = (py * 1.0 + 0.5) - cy
+                val lx = dx * cos_t + dy * sin_t
+                val ly = -dx * sin_t + dy * cos_t
+                val u = (lx + dw * 0.5) / dw
+                val v = (ly + dh * 0.5) / dh
+                if u >= -0.000001 and u < 0.999999 and v >= -0.000001 and v < 0.999999:
+                    var sx = (u * (src_w * 1.0)) as i64
+                    var sy = (v * (src_h * 1.0)) as i64
+                    if sx < 0:
+                        sx = 0
+                    if sx >= src_w:
+                        sx = src_w - 1
+                    if sy < 0:
+                        sy = 0
+                    if sy >= src_h:
+                        sy = src_h - 1
+                    val texel = pixel_store_sample(tid, sx, sy)
+                    val ta = (texel >> 24) & 0xFF
+                    if ta > 0:
+                        self._put_pixel(px, py, texel)
+                px = px + 1
+            py = py + 1
+
     me gb_execute_commands(self, cmds: RenderCommandBuffer):
         """Software-rasterize a RenderCommandBuffer into the framebuffer."""
         var i: i64 = 0
@@ -205,8 +268,10 @@ class HeadlessBackend:
                     self._draw_circle_outlined(cx as i64, cy as i64, radius as i64, color)
                 case DrawLine(x1, y1, x2, y2, _, color, _):
                     self._draw_line_bresenham(x1 as i64, y1 as i64, x2 as i64, y2 as i64, color)
-                case DrawSprite(_, _, dst, tint, _, _):
-                    self._draw_rect_filled(dst, tint)
+                case DrawSprite(tid, _, dst, tint, _, _):
+                    self._draw_sprite_sampled(tid, dst, 0.0, tint)
+                case DrawSpriteRotated(tid, _, dst, rot_rad, tint, _, _):
+                    self._draw_sprite_sampled(tid, dst, rot_rad, tint)
                 case DrawText(_, content, pos, color, _):
                     val w = content.len() * 8
                     val r = Rect2(x: pos.x, y: pos.y, width: w * 1.0, height: 8.0)
