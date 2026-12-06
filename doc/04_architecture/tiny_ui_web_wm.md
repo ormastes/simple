@@ -88,3 +88,24 @@ All boundaries return numeric typed results for capacity, ABI, malformed input, 
 ## Architecture acceptance
 
 Acceptance requires dependency gates proving no full-stack leakage, static/dynamic capability parity, identical pane resolution for render/hit paths, strict backend selection, host nested-pane/browser evidence, staged RV32 boot/framebuffer/input evidence, and the 409,600-byte gates.
+
+### Selected hosted Tiny presentation implementation
+
+The optional `os.compositor.host_services.tiny_sdl2_present.TinySdl2Present`
+implements the existing TinyPresentPortV1 over the canonical no-GC
+`window_sffi` owner. The caller owns the live Window and event loop and invokes
+this synchronous borrowed adapter on the owner thread. Binding validates live
+generation and exact dimensions, bounded pixel count (including checked
+multiplication), and damage capacity before allocating one reusable packed
+RGBA staging array. Native ARGB and RGB565 surfaces retain their validated
+TinyRenderedSurfaceV1 identity and checksum; conversion is deterministic and
+SDL's checked boolean must succeed. The adapter does not instantiate another
+renderer or load a second window provider. Tiny core does not import hosted services.
+
+The existing SDL backend takes whole-frame submissions, so damage count is
+admitted but not claimed as a partial update. The adapter closes the frame
+transaction on finish, rejects a stale or resized window and malformed
+surface, and requires an explicit new bind after caller resize. The native
+array owner bridge preserves the checked integer staging representation.
+A software submission is not an external presentation event; actual desktop
+first useful frame and input remain separate qualification gates.
