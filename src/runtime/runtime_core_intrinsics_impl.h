@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "runtime_bounds_panic_private.h"
 
 int64_t __simple_pow(int64_t base, int64_t exp) {
     if (exp < 0) return 0;
@@ -68,9 +69,7 @@ int64_t __simple_intrinsic_unlikely(int64_t cond) {
 
 int64_t __simple_intrinsic_bounds_check(int64_t index, int64_t len) {
     if (index < 0 || index >= len) {
-        fprintf(stderr, "PANIC: bounds_check intrinsic index=%lld len=%lld\n",
-                (long long)index, (long long)len);
-        exit(1);
+        rt_bounds_panic_private(index, len);
     }
     return 0;
 }

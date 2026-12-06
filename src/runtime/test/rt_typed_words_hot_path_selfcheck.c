@@ -209,6 +209,103 @@ static void check_flat_scalars(void) {
     }
 }
 
+/* The checked leaves preserve the source guard's process failure, while the
+ * old getters deliberately retain negative-index/zero-on-OOB behavior. */
+static void check_strict_index_panic(SplArray* array, int64_t idx, int64_t len, int bits) {
+    int fds[2];
+    if (pipe(fds) != 0) { CHECK(0, "strict panic pipe: %s", strerror(errno)); return; }
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); CHECK(0, "strict panic fork"); return; }
+    if (pid == 0) {
+        close(fds[0]);
+        if (dup2(fds[1], STDERR_FILENO) < 0) _exit(98);
+        close(fds[1]);
+        if (bits == 32) (void)rt_typed_words_u32_checked_at(array, idx);
+        else if (bits == 64) (void)rt_typed_words_u64_checked_at(array, idx);
+        else (void)__simple_intrinsic_bounds_check(idx, len);
+        _exit(99); /* trap must not return */
+    }
+    close(fds[1]);
+    char actual[256], expected[128];
+    size_t used = 0;
+    int invalid = 0;
+    for (;;) {
+        char chunk[128];
+        ssize_t n = read(fds[0], chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { invalid = 1; break; }
+        if (n == 0) break;
+        if ((size_t)n > sizeof(actual) - used) { invalid = 1; continue; }
+        memcpy(actual + used, chunk, (size_t)n);
+        used += (size_t)n;
+    }
+    close(fds[0]);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    int n = snprintf(expected, sizeof(expected), "PANIC: bounds_check intrinsic index=%lld len=%lld\n",
+                     (long long)idx, (long long)len);
+    CHECK(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1,
+          "strict u%d failure must exit 1, status=%d", bits, status);
+    CHECK(!invalid && n >= 0 && (size_t)n < sizeof(expected) && used == (size_t)n &&
+          memcmp(actual, expected, used) == 0, "strict u%d failure must preserve exact stderr", bits);
+}
+
+static void check_strict_word_index(void) {
+    CHECK(__simple_intrinsic_bounds_check(0, 1) == 0, "canonical successful guard unchanged");
+    check_strict_index_panic(NULL, -1, 3, 0);
+    check_strict_index_panic(NULL, 3, 3, 0);
+    for (int packed = 0; packed <= 1; ++packed) {
+        SplArray* a32 = packed ? rt_array_new_with_cap_u64(3) : rt_array_new(3);
+        SplArray* a64 = packed ? rt_array_new_with_cap_u64(3) : rt_array_new(3);
+        CHECK(a32 != NULL && a64 != NULL, "strict arrays allocated");
+        CHECK(rt_typed_words_u32_push(a32, 0) && rt_typed_words_u32_push(a32, UINT32_C(0x80000000)) &&
+              rt_typed_words_u32_push(a32, UINT32_MAX), "push typed u32 values");
+        CHECK(rt_typed_words_u64_push(a64, 0) && rt_typed_words_u64_push(a64, INT64_MIN) &&
+              rt_typed_words_u64_push(a64, -1), "push typed u64 values");
+        CHECK(rt_typed_words_u32_checked_at(a32, 0) == 0 && rt_typed_words_u64_checked_at(a64, 0) == 0,
+              "valid zero is not failure");
+        CHECK(rt_typed_words_u32_checked_at(a32, 1) == UINT32_C(0x80000000) &&
+              rt_typed_words_u32_checked_at(a32, 2) == UINT32_MAX, "u32 high bit retained");
+        CHECK((uint64_t)rt_typed_words_u64_checked_at(a64, 1) == UINT64_C(0x8000000000000000), "u64 high bit retained");
+        CHECK((uint64_t)rt_typed_words_u64_checked_at(a64, 2) == UINT64_MAX, "u64 highest word retained");
+        for (int64_t i = 0; i < 3; ++i) {
+            CHECK(rt_typed_words_u32_checked_at(a32, i) == rt_typed_words_u32_at(a32, i), "u32 decode parity");
+            CHECK(rt_typed_words_u64_checked_at(a64, i) == rt_typed_words_u64_at(a64, i), "u64 decode parity");
+        }
+        const int64_t indices[] = {-1, 3, INT64_MIN, INT64_MAX};
+        for (size_t j = 0; j < sizeof(indices)/sizeof(indices[0]); ++j) {
+            check_strict_index_panic(a32, indices[j], 3, 32);
+            check_strict_index_panic(a64, indices[j], 3, 64);
+        }
+        CHECK(rt_typed_words_u32_at(a32, -1) == UINT32_MAX && rt_typed_words_u64_at(a64, 3) == 0,
+              "permissive getters retain their distinct contract");
+        CHECK(rt_typed_words_u32_push(a32, 99) && rt_typed_words_u64_push(a64, 99), "grow current descriptors");
+        CHECK(rt_typed_words_u32_checked_at(a32, 3) == 99 && rt_typed_words_u64_checked_at(a64, 3) == 99,
+              "strict read uses current length after growth");
+        check_strict_index_panic(a32, 4, 4, 32);
+        check_strict_index_panic(a64, 4, 4, 64);
+        rt_array_free(a32);
+        rt_array_free(a64);
+    }
+    SplArray* empty = rt_array_new(0);
+    check_strict_index_panic(empty, 0, 0, 32);
+    check_strict_index_panic(empty, -1, 0, 64);
+    rt_array_free(empty);
+    check_strict_index_panic(NULL, 0, 0, 32);
+    check_strict_index_panic((SplArray*)(intptr_t)9, 0, 0, 64);
+    /* Hosted typed getters normalize byte-backed storage; a pure provider
+     * must not inherit this storage convention without its own proof. */
+    SplArray* b = rt_byte_array_new(2);
+    CHECK(rt_typed_bytes_u8_push(b, 0) && rt_typed_bytes_u8_push(b, 255), "hosted byte storage");
+    CHECK(rt_typed_words_u32_checked_at(b, 1) == 255 && rt_typed_words_u64_checked_at(b, 1) == 255,
+          "strict hosted read preserves byte normalization");
+    check_strict_index_panic(b, -1, 2, 32);
+    check_strict_index_panic(b, 2, 2, 64);
+    rt_array_free(b);
+}
+
 static void check_bytes_trap(void) {
     SplArray* b = rt_byte_array_new(4);
     RtCoreArray* array = rt_core_array_ptr(b);
@@ -323,6 +420,7 @@ int main(void) {
     check_cached_non_array();
     check_flat_scalars();
     check_bytes_trap();
+    check_strict_word_index();
     check_registry();
     check_second_thread(); /* last: the process is multi-threaded afterwards */
     if (failures) {
