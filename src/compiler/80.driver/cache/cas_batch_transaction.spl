@@ -4,13 +4,12 @@ use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.cache_text_join.{cache_text_join_v1}
 use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
-use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock}
+use std.nogc_sync_mut.io.file_ops.{file_lock, file_unlock, file_exists}
 use std.io_runtime.{dir_remove_all, process_is_running}
 use compiler.driver.cache.package_archive_types.{PackageActionKeyV1, PackageArchiveReceiptV1, package_action_key_digest_v1, package_archive_receipt_digest_v1, package_archive_receipt_action_digest_v1}
 
 extern fn rt_getpid() -> i64
 extern fn rt_time_now_unix_micros() -> i64
-extern fn rt_file_exists(path: text) -> bool
 extern fn rt_file_rename(from_path: text, to_path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
@@ -202,7 +201,7 @@ fn cas_batch_begin_v1(
     val next_generation = sha256_text("generation|{expected_current_generation}|{scc_id}|{required_value}|{transaction_id}")
     val transaction = CasBatchTransactionV1(transaction_id, expected_current_generation, next_generation, scc_id, required, store_root)
     val directory = cas_batch_transaction_dir_v1(store_root, transaction_id)
-    if rt_file_exists(directory):
+    if file_exists(directory):
         return cas_batch_error_v1(CasBatchTransactionErrorV1.transaction_exists)
     if not rt_dir_create_all("{directory}/objects"):
         val _cleaned = dir_remove_all(directory)
@@ -220,7 +219,7 @@ fn cas_batch_stage_object_v1(
     archive_receipt: PackageArchiveReceiptV1,
 ) -> Result<(), CasBatchTransactionErrorV1>:
     val directory = cas_batch_transaction_dir_v1(transaction.store_root, transaction.transaction_id)
-    if not rt_file_exists("{directory}/TRANSACTION") or rt_file_exists("{directory}/SEALED"):
+    if not file_exists("{directory}/TRANSACTION") or file_exists("{directory}/SEALED"):
         return cas_batch_error_v1(CasBatchTransactionErrorV1.transaction_closed)
     if not transaction.required_package_keys.contains(package_key):
         return cas_batch_error_v1(CasBatchTransactionErrorV1.mapping_authority_mismatch)
@@ -249,7 +248,7 @@ fn cas_batch_publish_v1(
     val store_root = transaction.store_root
     val root = cas_batch_root_v1(store_root)
     val directory = cas_batch_transaction_dir_v1(store_root, transaction.transaction_id)
-    if not rt_file_exists("{directory}/TRANSACTION") or rt_file_exists("{directory}/SEALED"):
+    if not file_exists("{directory}/TRANSACTION") or file_exists("{directory}/SEALED"):
         return cas_batch_error_v1(CasBatchTransactionErrorV1.transaction_closed)
     var mappings: [text] = []
     for package_key in transaction.required_package_keys:
@@ -341,7 +340,7 @@ fn cas_batch_abort_v1(
 ) -> Result<(), CasBatchTransactionErrorV1>:
     val store_root = transaction.store_root
     val directory = cas_batch_transaction_dir_v1(store_root, transaction.transaction_id)
-    if rt_file_exists("{directory}/SEALED"):
+    if file_exists("{directory}/SEALED"):
         return cas_batch_error_v1(CasBatchTransactionErrorV1.transaction_closed)
     for name in dir_list_or_empty("{directory}/objects"):
         if name != "" and name != "." and name != "..":
@@ -369,7 +368,7 @@ fn cas_batch_recover_v1(store_root: text) -> Result<i64, CasBatchTransactionErro
                 owner_count = owner_count + 1
         if owner_count != 1:
             owner = -1
-        if rt_file_exists("{directory}/SEALED") or owner <= 0:
+        if file_exists("{directory}/SEALED") or owner <= 0:
             continue
         if process_is_running(owner):
             val _unlocked = file_unlock(lock)
