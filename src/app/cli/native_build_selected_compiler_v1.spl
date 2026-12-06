@@ -1,0 +1,40 @@
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.io_runtime.{file_exists, file_hash_sha256_or_shell}
+use std.nogc_sync_mut.io.file_ops.{file_hash_sha256}
+use std.nogc_sync_mut.io.held_file_digest_v1.{HeldFileDigestV1, held_file_digest_v1,
+    held_file_digest_supported_v1, held_running_file_matches_v1}
+use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
+
+# The kernel pins the running executable until exec or exit. Only the warm
+# coordinator can mint this witness, outside both reclaimable allocators.
+pub struct NativeBuildSelectedCompilerV1:
+    pri path: text
+    pri measured: HeldFileDigestV1
+
+fn _selected_held_digest_available_v1() -> bool:
+    process_runtime_is_aot_native_v1() and held_file_digest_supported_v1() and file_exists("/proc/self/exe")
+
+pub(package) fn native_build_measure_selected_compiler_v1(path: text) -> (text, NativeBuildSelectedCompilerV1?):
+    if not _selected_held_digest_available_v1():
+        return (file_hash_sha256_or_shell(path), None)
+    val selected = held_file_digest_v1(path, true)
+    if selected.is_none(): return ("", None)
+    val measured = selected.unwrap()
+    if not sha256_lower_hex_valid(measured.digest): return ("", None)
+    if measured.running_image and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        return (measured.digest, Some(NativeBuildSelectedCompilerV1(path, measured)))
+    (measured.digest, None)
+
+pub(package) fn native_build_closure_compiler_digest_v1(path: text, selected: NativeBuildSelectedCompilerV1?) -> text?:
+    if _selected_held_digest_available_v1():
+        if val witness = selected:
+            if witness.path == path and held_running_file_matches_v1(path, witness.measured):
+                return Some(witness.measured.digest)
+        val measured = held_file_digest_v1(path)
+        if measured.is_none(): return None
+        val digest = measured.unwrap().digest
+        if not sha256_lower_hex_valid(digest): return None
+        return Some(digest)
+    file_hash_sha256(path)

@@ -23,7 +23,7 @@ use app.startup.launch_metadata.{launch_metadata_for_native_build,
 use compiler.common.structural_contracts.frontend_offload_switch.{frontend_offload_rows}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.backend.runtime_compiler.{find_runtime_source_dir}
-use std.nogc_sync_mut.io.held_file_digest_v1.{held_file_digest_supported_v1, held_file_digest_v1}
+use app.cli.native_build_selected_compiler_v1.{NativeBuildSelectedCompilerV1, native_build_measure_selected_compiler_v1}
 use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_into_v1, descriptor_stat_word_v1}
 use std.nogc_sync_mut.io.process_ops.{process_runtime_is_aot_native_v1}
@@ -461,21 +461,10 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".",
         env_set("SIMPLE_SCV_SOURCE_DRIFTED", "")
     bound
 
-fn _warm_frontend_compiler_digest(simple_bin: text) -> text:
-    # A replacement compiler can have the same size and modification time.
-    if process_runtime_is_aot_native_v1() and held_file_digest_supported_v1() and file_exists("/proc/self/exe"):
-        val measured = held_file_digest_v1(simple_bin)
-        if measured.is_none(): return ""
-        return measured.unwrap().digest
-    file_hash_sha256_or_shell(simple_bin)
-
 fn _warm_frontend_identity(
-    args: [text], simple_bin: text, environment_variant_policy_identity: text,
+    args: [text], binary_digest: text, environment_variant_policy_identity: text,
     index_binding: text, runtime_source_identity: text
 ) -> (text, text):
-    if (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
-        return ("", "")
-    val binary_digest = _warm_frontend_compiler_digest(simple_bin)
     if not _warm_valid_digest(binary_digest):
         return ("", "")
     val scv_binding = _warm_scv_binding()
@@ -1232,22 +1221,30 @@ pub fn native_build_warm_receipt_prepare_with_snapshot_v1(
     coordinator_authority: CompilerSourceAuthorityV1? = None,
     snapshot_reader: WarmGenerationSnapshotReaderV1? = None
 ) -> NativeBuildWarmReceiptState:
+    val (state, _selected) = native_build_warm_receipt_prepare_selected_v1(
+        args, simple_bin, environment_variant_policy_identity, coordinator_authority, snapshot_reader)
+    state
+
+pub(package) fn native_build_warm_receipt_prepare_selected_v1(
+    args: [text], simple_bin: text, environment_variant_policy_identity: text,
+    coordinator_authority: CompilerSourceAuthorityV1?, snapshot_reader: WarmGenerationSnapshotReaderV1? = None
+) -> (NativeBuildWarmReceiptState, NativeBuildSelectedCompilerV1?):
     if collection_planner_options(args).error != "":
-        return _warm_empty_state()
+        return (_warm_empty_state(), None)
     # The lightweight parent cannot resolve compile_targets' default output
     # without duplicating that policy. Explicit clean/no-incremental builds are
     # also commands to run the real worker, not artifact-reuse requests.
     if (not _warm_has_entry_closure(args) or not _warm_has_explicit_output(args) or
             not _warm_args_paths_supported(args) or _warm_reuse_forbidden(args)):
-        return _warm_empty_state()
+        return (_warm_empty_state(), None)
     val index_binding = _warm_index_binding()
     if index_binding == "":
-        return _warm_empty_state()
+        return (_warm_empty_state(), None)
     if not _warm_scv_prepare(args, ".", coordinator_authority):
-        return _warm_empty_state()
+        return (_warm_empty_state(), None)
     if ((env_get("SIMPLE_FRONTEND_CACHE") ?? "") == "0" or
             (env_get("SIMPLE_HIR_CACHE") ?? "") == "0"):
-        return _warm_empty_state()
+        return (_warm_empty_state(), None)
     var counters = _warm_empty_counters()
     var active_reader = _warm_empty_snapshot_reader()
     if val authority = coordinator_authority:
@@ -1265,23 +1262,24 @@ pub fn native_build_warm_receipt_prepare_with_snapshot_v1(
             counters.snapshot_manifest_reads = counters.snapshot_manifest_reads + 1
             active_reader = native_build_warm_snapshot_open_v1(authority)
             if not active_reader.valid:
-                return _warm_empty_state()
+                return (_warm_empty_state(), None)
     val (runtime_source_identity, counters_after_rt) = _warm_runtime_source_identity_with_counters(
         args, active_reader, counters)
     counters = counters_after_rt
-    if runtime_source_identity == "":
-        return _warm_empty_state()
+    if runtime_source_identity == "" or (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
+        return (_warm_empty_state(), None)
+    val (binary_digest, selected) = native_build_measure_selected_compiler_v1(simple_bin)
     val identity = _warm_frontend_identity(
-        args, simple_bin, environment_variant_policy_identity, index_binding, runtime_source_identity)
+        args, binary_digest, environment_variant_policy_identity, index_binding, runtime_source_identity)
     val key = identity[0]
     if key == "":
-        return _warm_empty_state()
+        return (_warm_empty_state(), selected)
     val output_path = _warm_output_path(args)
     if output_path == "":
-        return _warm_empty_state()
+        return (_warm_empty_state(), selected)
     val root = _warm_cache_dir(args) + "/warm-artifact-v2"
     if not dir_create_all(root):
-        return _warm_empty_state()
+        return (_warm_empty_state(), selected)
     val receipt_path = root + "/" + key + ".receipt"
     val candidate_path = root + "/candidate-" + getpid().to_text() + ".receipt"
     val artifact_path = root + "/" + key + ".artifact"
@@ -1289,7 +1287,7 @@ pub fn native_build_warm_receipt_prepare_with_snapshot_v1(
     val (closure_count, artifact_digest, counters_after_hit) = _warm_receipt_hit_with_witness(
         receipt_path, key, artifact_path, _warm_scv_binding(),
         active_reader.witnessed_digests, counters)
-    NativeBuildWarmReceiptState(
+    val state = NativeBuildWarmReceiptState(
         eligible: true, hit: closure_count > 0, key: key,
         receipt_path: receipt_path, candidate_path: candidate_path,
         artifact_path: artifact_path, output_path: output_path, args: args,
@@ -1300,6 +1298,7 @@ pub fn native_build_warm_receipt_prepare_with_snapshot_v1(
         counters: counters_after_hit,
         witnessed_sources: active_reader.witnessed_digests,
         snapshot_root: active_reader.snapshot_root)
+    (state, selected)
 
 pub fn native_build_warm_receipt_prepare(
     args: [text], simple_bin: text, environment_variant_policy_identity: text = "",
