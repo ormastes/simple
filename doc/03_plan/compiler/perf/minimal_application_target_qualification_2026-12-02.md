@@ -256,3 +256,29 @@ The M20 linker arguments and inputs were captured from the live process. Replayi
 Both the normal current mold M00 and historical LLD M00 have 4,640 bytes in .text and zero defined dynamic exports. Against the historical file, the normal current mold result has 10,344 more bytes in .symtab, 6,960 in .dynsym, 4,629 in .strtab and 3,326 in .dynstr. Standalone stripped copies of the current and historical files measured 27,536 and 16,096 bytes and both exited 0. The existing POSIX linker selector accepts `SIMPLE_LINKER=lld` when LLD is available. The matched numbers above come from direct final-link replay.
 
 The normal M00 and M20 mold SHA-256 values are `e0226e5e482a02af7c37a5c8fbef6477eaa1e67d258278f8667247bc41dcaf48` and `6611abb0295663fd3ef166fe887184d9782e8d0be0734da181ef51014bd23885`. The corresponding LLD outputs are `030c8fbe5a0c8923a35d3f55df5bf221baca5b6563888339b983a50e7da18b74` and `b05b57f29b484606322ee1de00e120b4081fef112d2de432cfd1cb2d17d6a557`.
+
+### Compiler image size and the cost of a full-file SHA-256 (2026-12-06)
+
+The rejected Stage2 ELF from run 47627857821 occupies 187,061,432 bytes. The historical Linux P1 from run 47112955590 occupies 66,650,728 bytes (SHA-256 `765d694965b856596ce25116f7609f4fa373f72aec81d6690592d984b4af143b`). These are different compiler generations. Static inspection attributes most of the 120,410,704-byte difference to read-only data and machine code.
+
+| ELF section group, file bytes | Stage2 | Historical P1 |
+|---|---:|---:|
+| .rodata | 62,616,501 | 2,471,003 |
+| .text | 81,591,968 | 43,267,792 |
+| .symtab and .strtab | 28,191,822 | 14,196,028 |
+| .eh_frame and .eh_frame_hdr | 9,581,740 | 2,312,028 |
+| .debug sections | 3,237,155 | 3,541,497 |
+
+The Stage2 ELF retained all-target LLVM initialization wrappers and Inkwell’s `Target::initialize_all`. Its .rodata contains a 4,193,592-byte AMDGPU operand matcher, 3,665,400 bytes of AMDGPU register-class storage, a 2,849,333-byte RISC-V instruction-selection table, and 1,950,672 bytes of Hexagon transition information. P1’s defined symbols lack these all-target initialization wrappers. These symbol sizes identify concrete retained tables without assigning every byte of the size difference to LLVM.
+
+| Static construction | Stage2 file bytes | Stage2 SHA-256 ms | P1 file bytes | P1 SHA-256 ms |
+|---|---:|---:|---:|---:|
+| Original | 187,061,432 | 652.32 | 66,650,728 | 226.24 |
+| GNU strip --strip-debug | 183,630,000 | — | 63,060,712 | — |
+| GNU strip --strip-all | 155,631,448 | 521.12 | 48,912,120 | 167.55 |
+
+Hash times are medians of five alternating warm tmpfs measurements under WSL Linux x86-64 using `/usr/bin/sha256sum`. Each observation includes process launch, reading the entire file and computing its digest. One Stage2 pass exceeded the 500 ms application-build target on this host even after stripping. The timings describe this hash tool and host. They do not isolate time spent inside the compiler's hash implementation.
+
+The stripped constructions were separate read-only diagnostic files. Their entry addresses, program-header layouts, and all allocated section addresses, sizes and contents matched their respective originals. This includes loaded code, unwind data and dynamic-symbol information. Full stripping removed the static symbol and debug information used by offline diagnostics and changed the executable digest. The constructions were inspected without execution.
+
+At `676eb35f`, the Stage2 bootstrap native-build invocation omits `--strip`. The focused native-build parser defaults stripping to false and accepts the explicit option. The Rust seed's Cargo bootstrap size profile is a separate build path. The Linux Rust compiler dependency configuration preserves the complete static LLVM target set. The Simple `backends_host_only` overlay restricts the Simple static backend registry. The LLVM 23.1 provider setup accepts a separate `--targets` list, including an X86-only construction. FreeBSD has an explicit RISC-V-only Inkwell dependency configuration. A Linux compiler linked with a reduced target provider would need its own host and cross-target capability tests and size measurement.
