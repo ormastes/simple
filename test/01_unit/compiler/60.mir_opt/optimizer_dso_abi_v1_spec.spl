@@ -1,0 +1,474 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+
+"""
+# Dynamic Optimizer DSO ABI (`simple.opt.mir.v1`) Specification
+
+Tests the fail-closed `simple.opt.mir.v1` DSO plugin ABI contract:
+1. Canonical MIR SDN round-trip encode/decode + structural integrity digest
+2. Valid round-trip DSO execution on MirFunction and MirModule
+3. ABI tag and ABI version refusal (fail-closed)
+4. SHA-256 allowlist pinning and mismatch refusal (fail-closed)
+5. Corrupt round-trip MIR payload refusal (digest mismatch, malformed SDN, invalid MIR schema, kind mismatch)
+6. `optimizer_plugin_run_dso_on_function` and `optimizer_plugin_run_dso_on_module` integration
+"""
+
+use std.spec
+use std.spec.step
+use std.crypto.sha256.{sha256_text}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir_data.*
+use compiler.mir_opt.mod.{PassKind, PassScope, OptLevel}
+use compiler.mir_opt.optimizer_manifest.{
+    ManifestPassContract,
+    manifest_pass_entry_new,
+    dynamic_pass_registry_new,
+    dynamic_pass_registry_register,
+    dynamic_pass_registry_lookup,
+    load_manifest_v1_from_parsed
+}
+use compiler.mir_opt.optimizer_plugin.{
+    ApplyMode,
+    optimizer_plugin_mir,
+    optimizer_plugin_source,
+    optimizer_plugin_from_dynamic_descriptor,
+    optimizer_plugin_registry_new,
+    optimizer_plugin_registry_register,
+    optimizer_plugin_run_dso_on_function,
+    optimizer_plugin_run_dso_on_module
+}
+use compiler.mir_opt.optimizer_dso_abi_v1.{
+    OPTIMIZER_DSO_ABI_TAG_V1,
+    OPTIMIZER_DSO_ABI_VERSION_V1,
+    OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1,
+    OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1,
+    OptimizerDsoHeaderV1,
+    OptimizerDsoAllowlistV1,
+    OptimizerDsoMirEnvelopeV1,
+    OptimizerDsoRegistryV1,
+    optimizer_dso_header_v1,
+    optimizer_dso_header_validate_v1,
+    optimizer_dso_allowlist_new_v1,
+    optimizer_dso_allowlist_pin_v1,
+    optimizer_dso_allowlist_verify_header_v1,
+    optimizer_dso_envelope_digest_v1,
+    optimizer_dso_envelope_encode_function_v1,
+    optimizer_dso_envelope_encode_module_v1,
+    optimizer_dso_envelope_decode_function_v1,
+    optimizer_dso_envelope_decode_module_v1,
+    optimizer_dso_registry_new_v1,
+    optimizer_dso_registry_register_pass_v1,
+    optimizer_dso_registry_register_handler_v1,
+    optimizer_dso_registry_execute_function_v1,
+    optimizer_dso_registry_execute_module_v1
+}
+
+fn _fixture_span() -> Span:
+    Span(start: 0, end: 0, line: 1, col: 1, file: "fixture/dso_abi.spl", length: 0)
+
+fn _make_test_function(name: text, symbol_id: i64) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val local0 = MirLocal(
+        id: LocalId(id: 0),
+        name: Some("x"),
+        type_: i64_ty,
+        kind: LocalKind.Arg(0),
+        is_ghost: false
+    )
+    val local1 = MirLocal(
+        id: LocalId(id: 1),
+        name: Some("dead_tmp"),
+        type_: i64_ty,
+        kind: LocalKind.Temp,
+        is_ghost: false
+    )
+    val dead_const = MirInst(
+        kind: MirInstKind.Const(LocalId(id: 1), MirConstValue.Int(42), i64_ty),
+        span: Some(_fixture_span())
+    )
+    val ret_op = MirOperand(kind: MirOperandKind.Copy(LocalId(id: 0)))
+    val entry = MirBlock(
+        id: BlockId(id: 0),
+        label: Some("entry"),
+        instructions: [dead_const],
+        terminator: MirTerminator.Ret(Some(ret_op))
+    )
+    MirFunction(
+        symbol: SymbolId(id: symbol_id),
+        name: name,
+        signature: MirSignature(params: [i64_ty], return_type: i64_ty, is_variadic: false, params_known: true),
+        locals: [local0, local1],
+        blocks: [entry],
+        entry_block: BlockId(id: 0),
+        span: _fixture_span(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false,
+        unroll_factor: 0,
+        pipeline_ii: 0,
+        memory_banks: 0
+    )
+
+fn _make_test_module(mod_name: text, func: MirFunction) -> MirModule:
+    MirModule(
+        name: mod_name,
+        functions: {func.symbol: func},
+        statics: {},
+        constants: {},
+        types: {}
+    )
+
+fn _good_sha256(tag: text) -> text:
+    sha256_text("optimizer-dso-artifact:" + tag)
+
+fn _corrupt_digest_handler(env: OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    Ok(OptimizerDsoMirEnvelopeV1(
+        abi_tag: env.abi_tag,
+        abi_version: env.abi_version,
+        kind: env.kind,
+        plugin_name: env.plugin_name,
+        entry_symbol: env.entry_symbol,
+        payload_sdn: env.payload_sdn + " ",
+        payload_sha256: env.payload_sha256
+    ))
+
+fn _malformed_sdn_handler(env: OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    val bad_sdn = "[[unclosed_sdn"
+    val digest = optimizer_dso_envelope_digest_v1(env.kind, env.plugin_name, env.entry_symbol, bad_sdn)
+    Ok(OptimizerDsoMirEnvelopeV1(
+        abi_tag: env.abi_tag,
+        abi_version: env.abi_version,
+        kind: env.kind,
+        plugin_name: env.plugin_name,
+        entry_symbol: env.entry_symbol,
+        payload_sdn: bad_sdn,
+        payload_sha256: digest
+    ))
+
+fn _invalid_mir_record_handler(env: OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    val bad_record_sdn = "[1, 2, 3]"
+    val digest = optimizer_dso_envelope_digest_v1(env.kind, env.plugin_name, env.entry_symbol, bad_record_sdn)
+    Ok(OptimizerDsoMirEnvelopeV1(
+        abi_tag: env.abi_tag,
+        abi_version: env.abi_version,
+        kind: env.kind,
+        plugin_name: env.plugin_name,
+        entry_symbol: env.entry_symbol,
+        payload_sdn: bad_record_sdn,
+        payload_sha256: digest
+    ))
+
+fn _passthrough_handler(env: OptimizerDsoMirEnvelopeV1) -> Result<OptimizerDsoMirEnvelopeV1, text>:
+    Ok(env)
+
+describe "Dynamic Optimizer DSO ABI (simple.opt.mir.v1)":
+    it "round-trips MirFunction and MirModule through OptimizerDsoMirEnvelopeV1":
+        step("encode and decode MirFunction and MirModule with structural integrity digest")
+        val digest = _good_sha256("roundtrip")
+        val header = optimizer_dso_header_v1("dso_roundtrip", digest, "dso_roundtrip_entry")
+        val func = _make_test_function("compute_sum", 101)
+        val module = _make_test_module("dso_test_mod", func)
+
+        val fn_env_res = optimizer_dso_envelope_encode_function_v1(header, func)
+        expect(fn_env_res.?).to_equal(true)
+        val fn_env = fn_env_res.unwrap()
+        expect(fn_env.abi_tag).to_equal("simple.opt.mir.v1")
+        expect(fn_env.abi_version).to_equal(1)
+        expect(fn_env.kind).to_equal(OPTIMIZER_DSO_ENVELOPE_KIND_FUNCTION_V1)
+        expect(fn_env.payload_sha256).to_equal(
+            optimizer_dso_envelope_digest_v1(fn_env.kind, header.plugin_name, header.entry_symbol, fn_env.payload_sdn)
+        )
+
+        val decoded_fn_res = optimizer_dso_envelope_decode_function_v1(fn_env)
+        expect(decoded_fn_res.?).to_equal(true)
+        val decoded_fn = decoded_fn_res.unwrap()
+        expect(decoded_fn.name).to_equal("compute_sum")
+        expect(decoded_fn.symbol.id).to_equal(101)
+        expect(decoded_fn.blocks.len()).to_equal(1)
+
+        val mod_env_res = optimizer_dso_envelope_encode_module_v1(header, module)
+        expect(mod_env_res.?).to_equal(true)
+        val mod_env = mod_env_res.unwrap()
+        expect(mod_env.kind).to_equal(OPTIMIZER_DSO_ENVELOPE_KIND_MODULE_V1)
+
+        val decoded_mod_res = optimizer_dso_envelope_decode_module_v1(mod_env)
+        expect(decoded_mod_res.?).to_equal(true)
+        val decoded_mod = decoded_mod_res.unwrap()
+        expect(decoded_mod.name).to_equal("dso_test_mod")
+        expect(decoded_mod.functions.len()).to_equal(1)
+
+    it "executes registered allowlist-pinned DSO pass on MirFunction and MirModule":
+        step("register PassKind-backed DSO plugin with SHA-256 allowlist pin and execute")
+        val digest = _good_sha256("dce-plugin")
+        val header = optimizer_dso_header_v1("dso_dce", digest, "dso_dce_entry")
+        val allowlist = optimizer_dso_allowlist_pin_v1(
+            optimizer_dso_allowlist_new_v1(),
+            "dso_dce",
+            "dso_dce_entry",
+            digest
+        ).unwrap()
+        val dso_reg = optimizer_dso_registry_register_pass_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            header,
+            PassKind.DeadCodeElimination
+        ).unwrap()
+
+        val func = _make_test_function("dce_target", 202)
+        val fn_out = optimizer_dso_registry_execute_function_v1(dso_reg, allowlist, "dso_dce", func)
+        expect(fn_out.?).to_equal(true)
+        expect(fn_out.unwrap().name).to_equal("dce_target")
+
+        val module = _make_test_module("dce_mod", func)
+        val mod_out = optimizer_dso_registry_execute_module_v1(dso_reg, allowlist, "dso_dce", module)
+        expect(mod_out.?).to_equal(true)
+        expect(mod_out.unwrap().name).to_equal("dce_mod")
+
+    it "refuses wrong ABI tag and wrong ABI version fail-closed":
+        step("reject wrong abi_tag and abi_version at header, allowlist, registry, and envelope")
+        val digest = _good_sha256("bad-abi")
+        val allowlist = optimizer_dso_allowlist_pin_v1(
+            optimizer_dso_allowlist_new_v1(),
+            "bad_abi_plugin",
+            "bad_abi_entry",
+            digest
+        ).unwrap()
+
+        val bad_tag_header = OptimizerDsoHeaderV1(
+            abi_tag: "simple.opt.mir.v0",
+            abi_version: 1,
+            plugin_name: "bad_abi_plugin",
+            sha256_hex: digest,
+            entry_symbol: "bad_abi_entry"
+        )
+        val bad_tag_reg = optimizer_dso_registry_register_pass_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            bad_tag_header,
+            PassKind.DeadCodeElimination
+        )
+        expect(bad_tag_reg.?).to_equal(false)
+
+        val bad_ver_header = OptimizerDsoHeaderV1(
+            abi_tag: OPTIMIZER_DSO_ABI_TAG_V1,
+            abi_version: 2,
+            plugin_name: "bad_abi_plugin",
+            sha256_hex: digest,
+            entry_symbol: "bad_abi_entry"
+        )
+        val bad_ver_reg = optimizer_dso_registry_register_pass_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            bad_ver_header,
+            PassKind.DeadCodeElimination
+        )
+        expect(bad_ver_reg.?).to_equal(false)
+
+        val good_header = optimizer_dso_header_v1("bad_abi_plugin", digest, "bad_abi_entry")
+        val env = optimizer_dso_envelope_encode_function_v1(good_header, _make_test_function("f", 1)).unwrap()
+        val bad_env_tag = OptimizerDsoMirEnvelopeV1(
+            abi_tag: "wrong.abi",
+            abi_version: env.abi_version,
+            kind: env.kind,
+            plugin_name: env.plugin_name,
+            entry_symbol: env.entry_symbol,
+            payload_sdn: env.payload_sdn,
+            payload_sha256: env.payload_sha256
+        )
+        expect(optimizer_dso_envelope_decode_function_v1(bad_env_tag).?).to_equal(false)
+
+        val bad_env_ver = OptimizerDsoMirEnvelopeV1(
+            abi_tag: env.abi_tag,
+            abi_version: 99,
+            kind: env.kind,
+            plugin_name: env.plugin_name,
+            entry_symbol: env.entry_symbol,
+            payload_sdn: env.payload_sdn,
+            payload_sha256: env.payload_sha256
+        )
+        expect(optimizer_dso_envelope_decode_function_v1(bad_env_ver).?).to_equal(false)
+
+    it "refuses unpinned or mismatched SHA-256 allowlist digests":
+        step("reject empty allowlist, mismatched digest, invalid hex, and execution-time allowlist rotation")
+        val pinned_digest = _good_sha256("pinned")
+        val wrong_digest = _good_sha256("wrong")
+        val header = optimizer_dso_header_v1("pinned_plugin", pinned_digest, "pinned_entry")
+
+        val empty_allowlist = optimizer_dso_allowlist_new_v1()
+        expect(optimizer_dso_allowlist_verify_header_v1(empty_allowlist, header).?).to_equal(false)
+        expect(
+            optimizer_dso_registry_register_pass_v1(
+                optimizer_dso_registry_new_v1(),
+                empty_allowlist,
+                header,
+                PassKind.DeadCodeElimination
+            ).?
+        ).to_equal(false)
+
+        val wrong_allowlist = optimizer_dso_allowlist_pin_v1(
+            empty_allowlist,
+            "pinned_plugin",
+            "pinned_entry",
+            wrong_digest
+        ).unwrap()
+        expect(optimizer_dso_allowlist_verify_header_v1(wrong_allowlist, header).?).to_equal(false)
+        expect(
+            optimizer_dso_registry_register_pass_v1(
+                optimizer_dso_registry_new_v1(),
+                wrong_allowlist,
+                header,
+                PassKind.DeadCodeElimination
+            ).?
+        ).to_equal(false)
+
+        expect(
+            optimizer_dso_allowlist_pin_v1(empty_allowlist, "pinned_plugin", "pinned_entry", "not-a-sha256").?
+        ).to_equal(false)
+
+        val good_allowlist = optimizer_dso_allowlist_pin_v1(
+            empty_allowlist,
+            "pinned_plugin",
+            "pinned_entry",
+            pinned_digest
+        ).unwrap()
+        val reg = optimizer_dso_registry_register_pass_v1(
+            optimizer_dso_registry_new_v1(),
+            good_allowlist,
+            header,
+            PassKind.DeadCodeElimination
+        ).unwrap()
+
+        val func = _make_test_function("pinned_fn", 303)
+        val rotated_exec = optimizer_dso_registry_execute_function_v1(reg, wrong_allowlist, "pinned_plugin", func)
+        expect(rotated_exec.?).to_equal(false)
+
+    it "refuses corrupt round-trip MIR payloads with zero silent passthrough":
+        step("reject tampered digest, malformed SDN, invalid MIR schema, and envelope kind mismatch")
+        val digest = _good_sha256("corrupt-check")
+        val header = optimizer_dso_header_v1("corrupt_plugin", digest, "corrupt_entry")
+        val allowlist = optimizer_dso_allowlist_pin_v1(
+            optimizer_dso_allowlist_new_v1(),
+            "corrupt_plugin",
+            "corrupt_entry",
+            digest
+        ).unwrap()
+        val func = _make_test_function("corrupt_fn", 404)
+        val module = _make_test_module("corrupt_mod", func)
+
+        # Direct envelope kind mismatch
+        val fn_env = optimizer_dso_envelope_encode_function_v1(header, func).unwrap()
+        expect(optimizer_dso_envelope_decode_module_v1(fn_env).?).to_equal(false)
+
+        # Handler returning tampered payload with stale digest
+        val reg_digest = optimizer_dso_registry_register_handler_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            header,
+            _corrupt_digest_handler
+        ).unwrap()
+        expect(optimizer_dso_registry_execute_function_v1(reg_digest, allowlist, "corrupt_plugin", func).?).to_equal(false)
+        expect(optimizer_dso_registry_execute_module_v1(reg_digest, allowlist, "corrupt_plugin", module).?).to_equal(false)
+
+        # Handler returning malformed SDN even with matching digest
+        val reg_sdn = optimizer_dso_registry_register_handler_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            header,
+            _malformed_sdn_handler
+        ).unwrap()
+        expect(optimizer_dso_registry_execute_function_v1(reg_sdn, allowlist, "corrupt_plugin", func).?).to_equal(false)
+
+        # Handler returning valid SDN that is not a MirFunction/MirModule record
+        val reg_schema = optimizer_dso_registry_register_handler_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            header,
+            _invalid_mir_record_handler
+        ).unwrap()
+        expect(optimizer_dso_registry_execute_function_v1(reg_schema, allowlist, "corrupt_plugin", func).?).to_equal(false)
+        expect(optimizer_dso_registry_execute_module_v1(reg_schema, allowlist, "corrupt_plugin", module).?).to_equal(false)
+
+    it "bridges OptimizerPluginRegistry with DSO ABI via optimizer_plugin_run_dso_on_*":
+        step("execute dynamic manifest plugin through optimizer_plugin_run_dso_on_function and _on_module")
+        val entry = manifest_pass_entry_new(
+            "dso_bridge_pass",
+            ["dso_bridge_alias"],
+            PassScope.Function,
+            [],
+            ManifestPassContract(inputs: ["typed_mir"], outputs: ["canonical_mir"], purity: "pure"),
+            "dso_bridge_entry"
+        )
+        val manifest = load_manifest_v1_from_parsed(
+            1,
+            OPTIMIZER_DSO_ABI_TAG_V1,
+            "dso_bridge_plugin",
+            "1.0.0",
+            "0.9.0",
+            [entry]
+        ).unwrap()
+        val dyn_reg = dynamic_pass_registry_register(dynamic_pass_registry_new(), manifest).unwrap()
+        val dyn_desc = dynamic_pass_registry_lookup(dyn_reg, "dso_bridge_pass").unwrap()
+        val plugin_desc = optimizer_plugin_from_dynamic_descriptor(dyn_desc, OptLevel.Speed)
+        val static_only = optimizer_plugin_mir(
+            "static_only_pass",
+            [],
+            PassKind.DeadCodeElimination,
+            PassScope.Function,
+            ApplyMode.Static,
+            OptLevel.Speed,
+            "cheap"
+        )
+        val source_only = optimizer_plugin_source(
+            "source_only_pass",
+            [],
+            ApplyMode.Dynamic,
+            OptLevel.Speed,
+            ["TODO"]
+        )
+
+        var plugin_reg = optimizer_plugin_registry_new()
+        plugin_reg = optimizer_plugin_registry_register(plugin_reg, plugin_desc)
+        plugin_reg = optimizer_plugin_registry_register(plugin_reg, static_only)
+        plugin_reg = optimizer_plugin_registry_register(plugin_reg, source_only)
+
+        val digest = _good_sha256("bridge")
+        val header = optimizer_dso_header_v1("dso_bridge_pass", digest, dyn_desc.entry_symbol)
+        val allowlist = optimizer_dso_allowlist_pin_v1(
+            optimizer_dso_allowlist_new_v1(),
+            "dso_bridge_pass",
+            dyn_desc.entry_symbol,
+            digest
+        ).unwrap()
+        val dso_reg = optimizer_dso_registry_register_handler_v1(
+            optimizer_dso_registry_new_v1(),
+            allowlist,
+            header,
+            _passthrough_handler
+        ).unwrap()
+
+        val func = _make_test_function("bridged_fn", 505)
+        val module = _make_test_module("bridged_mod", func)
+
+        # Success via canonical name and alias
+        val fn_res = optimizer_plugin_run_dso_on_function(plugin_reg, dso_reg, allowlist, "dso_bridge_pass", func)
+        expect(fn_res.?).to_equal(true)
+        expect(fn_res.unwrap().name).to_equal("bridged_fn")
+
+        val alias_mod_res = optimizer_plugin_run_dso_on_module(plugin_reg, dso_reg, allowlist, "dso_bridge_alias", module)
+        expect(alias_mod_res.?).to_equal(true)
+        expect(alias_mod_res.unwrap().name).to_equal("bridged_mod")
+
+        # Fail-closed rejections through plugin adapter
+        expect(optimizer_plugin_run_dso_on_function(plugin_reg, dso_reg, allowlist, "unknown_pass", func).?).to_equal(false)
+        expect(optimizer_plugin_run_dso_on_function(plugin_reg, dso_reg, allowlist, "static_only_pass", func).?).to_equal(false)
+        expect(optimizer_plugin_run_dso_on_function(plugin_reg, dso_reg, allowlist, "source_only_pass", func).?).to_equal(false)
+        expect(optimizer_plugin_run_dso_on_module(plugin_reg, dso_reg, optimizer_dso_allowlist_new_v1(), "dso_bridge_pass", module).?).to_equal(false)
