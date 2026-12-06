@@ -784,3 +784,63 @@ the matching scene/frame/component-click oracle but awaits the current
 integrated admitted runner. Actual click, automatic widget drawing,
 physical presentation, current lifecycle startup/deployment/memory
 qualification remain open.
+
+## Integrated retained Stage2 continuation and next verification checkpoint — 2026-12-07
+
+No current admitted release compiler. Linux smoke run `47656618817`, exact
+source `3d830617f3b12c4a1a5bdb0c38fce6054ee97f5a`, original CLI124, same-run
+continuation campaign deadline124 after 5285.84 s; retained candidate
+`335c9cb830129a3139f10ae7a2dba1eb20176c5590f69e26f081c13aeca94821`
+(187102832 B), exact matched runtime capsule, both **REJECTED diagnostic-only**.
+No Stage3/4 handoff or test runner admission. Retained artifacts and receipts:
+`C:/dev/wt-perf/remaining-host-bootstrap-20261202/remote-47656618817/`.
+#14986 adds continuation progress reporting, not a passed gate.
+
+The opt-in final-leaf V2 three-build controller (`C:/dev/wt-perf/post-mir-v2-stage2-result-47656618817/`)
+validated exact executable and capsule lineage, version/help exit0; sole prime
+failed exit1 in 6.1953605 s after HIR/MIR 2/2, weaving complete, and
+`aot:native_session_open:ok`, effective release LLVM. Broad plain-route guard
+refused; no executable, app-edit or library-edit run, no actual library hit.
+#14987 (`c06f47a54f5f1bb0e6f45fe54e7b6db529fcc887`) corrects the ordinary
+versioned builtin LLVM route using the live canonical loader origin, exact
+owner/generation/token, normalized x86_64 request and canonical admitted
+receipt. Dynamic/injected/closed/substituted providers remain refused.
+The other 17 route conditions retain their rejection policy with bounded
+reason codes. Exact independent source review and 16 local blocking guards
+passed; actual new SSpec and integrated candidate hit remain **unrun**.
+
+Independent strict V1 attribution on the same settled candidate image
+(`C:/dev/wt-perf/stage2-3d830617-warm-image-47656618817/receipt.md`,
+`roles.log`, `receipt.log`): prime fib 3030 ms (3 coordinator + 1 worker SHA
+reads), independent fresh dot 2629 ms (2 coordinator + 1 worker SHA reads,
+561308496 B counted), rebuilt1/reused0 each, object-only single observations,
+not full-link or suite timing. #14989 (`f4750f2307436172f4bb7702d96512bb93f93b1a`)
+implements same-caller digest handoff; ten component controls prove 2→1 reads
+for that pair, fallback preserved. No additive speedup or integrated build
+saving is asserted. Actual prior warm-C full application 6.0471 s still reused
+zero user modules; C/Rust reference 124.782/123.136 ms from prior exact lane;
+Linux Go unavailable there. The ≤500 ms fresh-app/warm-user-library gate
+requires actual unchanged greeting object digest, inode, mtime, hit witness,
+fresh app output, and edited-library invalidation on a rebuilt producer.
+
+The A01–A16 plan baseline includes historical native components and normal
+retained Stage2 applications (see primary plan §§8.7–8.20 and
+`doc/09_report/compiler/a*_retained_stage2_application_2026-12-06.md`,
+A09 native Stage2 report, A10 phase-isolation report); these modes must not
+be merged into one release qualification. #14918 opt-in callback ABI
+corrects A16: original retained program failed 8/36 sums; corrected
+component relink passed 36/36. Both C providers and retained Rust control
+validated their declared ABI behavior; no current integrated A16 timing.
+#14925 hosted decimal component passed 50,125 controls; A10 normal
+JSON/task and fixed grammar qualification remain target-specific.
+#14928 six native startup variants, 1010 correct warm launches, report exact
+bytes and completion latency only; no cold/useful-output qualification.
+
+All prior TodoDB statuses unchanged. Next verification sequence: single
+full-default Linux smoke from the integrated reviewed source with retention
+of rejected candidate and matching runtime if necessary, established
+same-run continuation and progress receipt; no simultaneous intermediate
+smoke. Only an admitted product compiler qualifies SSpec, native/JIT/interp,
+MCP/LSP, platform matrix, UI presentation/input, startup/memory and
+≤500 ms warm-user-library target. Retained diagnostic artifacts can
+exercise exact targeted controls but cannot establish that admission.
