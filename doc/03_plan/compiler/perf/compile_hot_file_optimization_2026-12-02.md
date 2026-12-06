@@ -298,3 +298,89 @@ Gate full-loader and fresh-app/warm-library improvements separately with exact
 SCV identity/options and admitted compiler provenance. This proposal has no
 production ABI change, no end-to-end speed claim, and no completion mark for
 current release qualification.
+
+### Selected snapshot manifest: same-reader duplicate ingest — 2026-12-06
+
+A distinct current route inspected at `e032f1f9095eb4fe94a9847a6406fa6422dd1cb5`
+repeats work on the **selected snapshot manifest**, not necessarily the wider
+49,687-row source inventory above. The historical actual
+`phase3:cold-hir-receipts:done scope=closure count=2` event in the retained
+same-project build establishes receipt capture on that route. The current
+`cold_hir_typed_receipts_from_reader_owned_snapshot_v1` in
+`cold_hir_semantic_seed_v1.spl` calls `scv_compile_snapshot_open_v1`. Its existing
+private `scv_compile_snapshot_open_unscoped_with_rows_v1` reads the bounded
+regular/no-follow `SCV_COMPILE_INVENTORY`, verifies the digest, count and row
+framing, and validates provenance, owner and receipt. The compact open returns
+only `ScvCompileSnapshotV1`, discarding the rows. The receipt reader then reads
+the selected manifest again, and `_cold_hir_source_inventory_admit_v1` in
+`cold_hir_source_inventory_admission_v1.spl` hashes and splits it again, matching
+every selected identity/content digest/byte count against the independently
+admitted wider source inventory. The latter membership checks are required and
+must not be removed. Existing fresh acquired ownership already rechecks exact
+generation/manifest bytes without decoding the wider graph; inherited workers
+must still validate their carried authority independently. A parent-set
+environment/digest is not proof of a canonical inventory in a new process.
+
+The authentic matching historical producer `8dd47263` retains a selected
+manifest under `build/scv/snapshots/scv-revision-v2-e198a908585d7ff8cdb5e3bc154558241b8cfc6d8ab0f805d00fb6394d6751c4/SCV_COMPILE_INVENTORY`.
+It contains **19,535 rows, 2,423,930 bytes**; SHA-256
+`7483507652d8d6e0bcf1d7ddc75db9c14c27fbf6b0e87b65e74e81d8767b9d87`
+matches the retained `SCV_COMPILE_SNAPSHOT` and `SCV_COMPILE_RECEIPT`.
+An independent byte-level oracle verifies all 19,535 selected identities are
+unique and their exact content SHA/size matches the retained wider 49,687-row
+generation (`6a3e253745a50e3a22166545d645dc82ff5a7cd1569b54ff80c9b075c7e4b285`).
+
+The exact current row-validator functions `scv_metadata_path_safe`,
+`scv_worktree_path_safe` and `scv_compile_snapshot_inventory_rows_error_v1`
+were compiled by the same retained Linux LLVM P1 (`0420ce10`) in a diagnostic
+split-and-validate wrapper. Source identity is pinned in `source-receipts.json`;
+object SHA-256 `87aca325d28291617c616f433b5d157ab8fd831942a864a83c559162b2a095c2`.
+The linked component used the same 53 genuine historical runtime objects,
+independently matching the retained warm-cache receipt. A separate native
+`rt_string_bytes` + `rt_tls13_sha256` accelerator path checked the exact 32-byte
+SHA of the same manifest before timing. This is not the entire `sha256_text`
+wrapper or its pure/interpreter fallback. Five fresh pinned-CPU processes each
+verified the row count and exact digest plus four malformed-row controls before
+measuring these two separate prepared-content operations:
+
+| Prepared diagnostic operation | Median, ms | Observed range, ms |
+|---|---:|---:|
+| Split text into rows + actual snapshot row validator | 47.142 | 42.901–49.274 |
+| Native byte copy + SHA-256 accelerator, including digest check | 27.986 | 25.979–28.859 |
+
+Process lifecycle RSS median was 44,880 KiB, including input preparation,
+correctness controls and both operations; it is not the memory for either
+operation alone. The five observations are not p95/p99 qualification. The
+operations were timed separately rather than as the actual open/capture path;
+do not add their medians as a predicted compile saving. This diagnostic
+excludes actual file I/O, provenance/receipt checks, wider inventory decode and
+native HIR membership construction. The earlier 19.1 MB full-row diagnostic is
+also not a measurement of this 2.4 MB selected-manifest pass. Raw files:
+`C:/dev/wt-perf/scv-selected-manifest-native-diagnostic-20261206/` contains
+`oracle.json`, `source-receipts.json`, `artifacts.sha256`, exact runtime hash
+checks, actual `probe.o`, controller, build log and five `.log/.time/.rc` sets.
+
+**Proposed acceptance, not an authority change:** keep the existing private
+reader-owned rows helper as the owner. Introduce a scoped same-read handoff only
+if the caller can consume the verified rows and exact digest without exporting
+a process-global mutable graph or a separately supplied digest/rows pair. The
+one bounded no-follow read must retain all provenance/owner/path/count/digest
+validation; the consuming HIR membership owner must still validate every row
+against the current admitted wider inventory. Preserve old public compact open,
+fail-closed diagnostics, and independent new-process verification. No trust in
+bare inherited env, no stale generation, no promotion of caller-owned transient
+rows. If the language cannot enforce a single reader-owned lifetime/constructor
+boundary, retain the separate validation until an equivalent safe owner exists.
+
+Modern SSpec acceptance and actual worker controls must check: same pinned
+snapshot with advanced CURRENT still selects the original admitted generation;
+wrong owner, missing/altered manifest, malformed/count/duplicate entries, wrong
+content SHA/size and forged/mismatched provenance/receipt fail closed; nofollow
+symlink/ambiguous path refuses; active or paused caller scope remains owned by
+caller; verified rows never outlive that scope. The production positive test
+must show one actual selected-manifest ingest per reader context while retaining
+all generation/membership/receipt correctness, identical emitted artifacts and
+current measured phase/counter receipts. Repeat under a genuine selected worker
+and compare direct compile time and memory before/after. Do not claim the 500 ms
+fresh-app/warm-library goal from this isolated component; no production API or
+cache authority was changed here.
