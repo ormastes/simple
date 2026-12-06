@@ -1651,6 +1651,297 @@ fn _af_gsub_coverage_gids(blob: [u8], cov_off: i64, gend: i64, num_glyphs: i64) 
             i = i + 1
     out
 
+fn _af_gsub_record_output(blob: [u8], gdef_cd: [i64], mut meta_arr: [i64], num_glyphs: i64, og: i64, style: i64) -> bool:
+    if og > 0 and og < num_glyphs and meta_arr[og] < 0:
+        val nb = if _af_gdef_is_mark(blob, gdef_cd, og): 1 else: 0
+        meta_arr[og] = (style << 1) | nb
+        return true
+    false
+
+fn _af_gsub_collect_subst_records(blob: [u8], pos: i64, scnt: i64, gend: i64, total_lu: i64, mut visited: [bool], mut queue: [i64]):
+    var m: i64 = 0
+    while m < scnt and pos + m * 4 + 4 <= gend:
+        val nested_li = read_u16_be(blob, pos + m * 4 + 2) as i64
+        if nested_li >= 0 and nested_li < total_lu and not visited[nested_li]:
+            visited[nested_li] = true
+            queue.push(nested_li)
+        m = m + 1
+
+fn _af_gsub_collect_nested_lookups(blob: [u8], lu_off: i64, gend: i64, total_lu: i64, mut visited: [bool], mut queue: [i64]):
+    if lu_off + 6 > gend:
+        return
+    val ltype = read_u16_be(blob, lu_off) as i64
+    val scnt = read_u16_be(blob, lu_off + 4) as i64
+    var s: i64 = 0
+    while s < scnt and lu_off + 8 + s * 2 <= gend:
+        var st_off = lu_off + (read_u16_be(blob, lu_off + 6 + s * 2) as i64)
+        var etype = ltype
+        if etype == 7 and st_off + 8 <= gend:
+            etype = read_u16_be(blob, st_off + 2) as i64
+            st_off = st_off + (read_u32_be(blob, st_off + 4) as i64)
+        if etype == 5 and st_off + 6 <= gend:
+            val fmt = read_u16_be(blob, st_off) as i64
+            if fmt == 1:
+                val cnt = read_u16_be(blob, st_off + 4) as i64
+                var k: i64 = 0
+                while k < cnt and st_off + 8 + k * 2 <= gend:
+                    val rs = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                    if rs + 2 <= gend:
+                        val rc = read_u16_be(blob, rs) as i64
+                        var r: i64 = 0
+                        while r < rc and rs + 4 + r * 2 <= gend:
+                            val rule = rs + (read_u16_be(blob, rs + 2 + r * 2) as i64)
+                            if rule + 4 <= gend:
+                                val gc = read_u16_be(blob, rule) as i64
+                                val sc2 = read_u16_be(blob, rule + 2) as i64
+                                val p = rule + 4 + (if gc > 0: (gc - 1) * 2 else: 0)
+                                _af_gsub_collect_subst_records(blob, p, sc2, gend, total_lu, visited, queue)
+                            r = r + 1
+                    k = k + 1
+            elif fmt == 2 and st_off + 8 <= gend:
+                val cnt = read_u16_be(blob, st_off + 6) as i64
+                var k: i64 = 0
+                while k < cnt and st_off + 10 + k * 2 <= gend:
+                    val rel = read_u16_be(blob, st_off + 8 + k * 2) as i64
+                    if rel > 0:
+                        val cs = st_off + rel
+                        if cs + 2 <= gend:
+                            val rc = read_u16_be(blob, cs) as i64
+                            var r: i64 = 0
+                            while r < rc and cs + 4 + r * 2 <= gend:
+                                val rule = cs + (read_u16_be(blob, cs + 2 + r * 2) as i64)
+                                if rule + 4 <= gend:
+                                    val gc = read_u16_be(blob, rule) as i64
+                                    val sc2 = read_u16_be(blob, rule + 2) as i64
+                                    val p = rule + 4 + (if gc > 0: (gc - 1) * 2 else: 0)
+                                    _af_gsub_collect_subst_records(blob, p, sc2, gend, total_lu, visited, queue)
+                                r = r + 1
+                    k = k + 1
+            elif fmt == 3:
+                val gc = read_u16_be(blob, st_off + 2) as i64
+                val sc2 = read_u16_be(blob, st_off + 4) as i64
+                _af_gsub_collect_subst_records(blob, st_off + 6 + gc * 2, sc2, gend, total_lu, visited, queue)
+        elif etype == 6 and st_off + 4 <= gend:
+            val fmt = read_u16_be(blob, st_off) as i64
+            if fmt == 1 and st_off + 6 <= gend:
+                val cnt = read_u16_be(blob, st_off + 4) as i64
+                var k: i64 = 0
+                while k < cnt and st_off + 8 + k * 2 <= gend:
+                    val rs = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                    if rs + 2 <= gend:
+                        val rc = read_u16_be(blob, rs) as i64
+                        var r: i64 = 0
+                        while r < rc and rs + 4 + r * 2 <= gend:
+                            val rule = rs + (read_u16_be(blob, rs + 2 + r * 2) as i64)
+                            if rule + 2 <= gend:
+                                val bc = read_u16_be(blob, rule) as i64
+                                var p = rule + 2 + bc * 2
+                                if p + 2 <= gend:
+                                    val ic = read_u16_be(blob, p) as i64
+                                    p = p + 2 + (if ic > 0: (ic - 1) * 2 else: 0)
+                                    if p + 2 <= gend:
+                                        val lc = read_u16_be(blob, p) as i64
+                                        p = p + 2 + lc * 2
+                                        if p + 2 <= gend:
+                                            val sc2 = read_u16_be(blob, p) as i64
+                                            _af_gsub_collect_subst_records(blob, p + 2, sc2, gend, total_lu, visited, queue)
+                            r = r + 1
+                    k = k + 1
+            elif fmt == 2 and st_off + 12 <= gend:
+                val cnt = read_u16_be(blob, st_off + 10) as i64
+                var k: i64 = 0
+                while k < cnt and st_off + 14 + k * 2 <= gend:
+                    val rel = read_u16_be(blob, st_off + 12 + k * 2) as i64
+                    if rel > 0:
+                        val cs = st_off + rel
+                        if cs + 2 <= gend:
+                            val rc = read_u16_be(blob, cs) as i64
+                            var r: i64 = 0
+                            while r < rc and cs + 4 + r * 2 <= gend:
+                                val rule = cs + (read_u16_be(blob, cs + 2 + r * 2) as i64)
+                                if rule + 2 <= gend:
+                                    val bc = read_u16_be(blob, rule) as i64
+                                    var p = rule + 2 + bc * 2
+                                    if p + 2 <= gend:
+                                        val ic = read_u16_be(blob, p) as i64
+                                        p = p + 2 + (if ic > 0: (ic - 1) * 2 else: 0)
+                                        if p + 2 <= gend:
+                                            val lc = read_u16_be(blob, p) as i64
+                                            p = p + 2 + lc * 2
+                                            if p + 2 <= gend:
+                                                val sc2 = read_u16_be(blob, p) as i64
+                                                _af_gsub_collect_subst_records(blob, p + 2, sc2, gend, total_lu, visited, queue)
+                                r = r + 1
+                    k = k + 1
+            elif fmt == 3:
+                val bc = read_u16_be(blob, st_off + 2) as i64
+                var p = st_off + 4 + bc * 2
+                if p + 2 <= gend:
+                    val ic = read_u16_be(blob, p) as i64
+                    p = p + 2 + ic * 2
+                    if p + 2 <= gend:
+                        val lc = read_u16_be(blob, p) as i64
+                        p = p + 2 + lc * 2
+                        if p + 2 <= gend:
+                            val sc2 = read_u16_be(blob, p) as i64
+                            _af_gsub_collect_subst_records(blob, p + 2, sc2, gend, total_lu, visited, queue)
+        s = s + 1
+
+fn _af_gsub_claim_lookup_outputs(blob: [u8], gdef_cd: [i64], lu_off: i64, gend: i64, num_glyphs: i64, mut meta_arr: [i64], style: i64):
+    if lu_off + 6 > gend:
+        return
+    val ltype = read_u16_be(blob, lu_off) as i64
+    val scnt = read_u16_be(blob, lu_off + 4) as i64
+    var s: i64 = 0
+    while s < scnt and lu_off + 8 + s * 2 <= gend:
+        var st_off = lu_off + (read_u16_be(blob, lu_off + 6 + s * 2) as i64)
+        var etype = ltype
+        if etype == 7 and st_off + 8 <= gend:
+            etype = read_u16_be(blob, st_off + 2) as i64
+            st_off = st_off + (read_u32_be(blob, st_off + 4) as i64)
+        if st_off + 6 <= gend and (etype == 1 or etype == 2 or etype == 3 or etype == 4 or etype == 8):
+            val cov_rel = read_u16_be(blob, st_off + 2) as i64
+            if etype == 1:
+                val fmt = read_u16_be(blob, st_off) as i64
+                if fmt == 1:
+                    val delta = read_i16_be(blob, st_off + 4) as i64
+                    val cov_gids = _af_gsub_coverage_gids(blob, st_off + cov_rel, gend, num_glyphs)
+                    for in_g in cov_gids:
+                        _af_gsub_record_output(blob, gdef_cd, meta_arr, num_glyphs, (in_g + delta) & 65535, style)
+                elif fmt == 2:
+                    val gcnt = read_u16_be(blob, st_off + 4) as i64
+                    var gi: i64 = 0
+                    while gi < gcnt and st_off + 8 + gi * 2 <= gend:
+                        val og = read_u16_be(blob, st_off + 6 + gi * 2) as i64
+                        _af_gsub_record_output(blob, gdef_cd, meta_arr, num_glyphs, og, style)
+                        gi = gi + 1
+            elif etype == 2 or etype == 3:
+                val cnt = read_u16_be(blob, st_off + 4) as i64
+                var k: i64 = 0
+                while k < cnt and st_off + 8 + k * 2 <= gend:
+                    val seq = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                    if seq + 2 <= gend:
+                        val gcnt = read_u16_be(blob, seq) as i64
+                        var gi: i64 = 0
+                        while gi < gcnt and seq + 4 + gi * 2 <= gend:
+                            val og = read_u16_be(blob, seq + 2 + gi * 2) as i64
+                            _af_gsub_record_output(blob, gdef_cd, meta_arr, num_glyphs, og, style)
+                            gi = gi + 1
+                    k = k + 1
+            elif etype == 4:
+                val lscnt = read_u16_be(blob, st_off + 4) as i64
+                var k: i64 = 0
+                while k < lscnt and st_off + 8 + k * 2 <= gend:
+                    val lset = st_off + (read_u16_be(blob, st_off + 6 + k * 2) as i64)
+                    if lset + 2 <= gend:
+                        val lcnt = read_u16_be(blob, lset) as i64
+                        var j: i64 = 0
+                        while j < lcnt and lset + 4 + j * 2 <= gend:
+                            val lig = lset + (read_u16_be(blob, lset + 2 + j * 2) as i64)
+                            if lig + 2 <= gend:
+                                val og = read_u16_be(blob, lig) as i64
+                                _af_gsub_record_output(blob, gdef_cd, meta_arr, num_glyphs, og, style)
+                            j = j + 1
+                    k = k + 1
+            elif etype == 8:
+                val bcnt = read_u16_be(blob, st_off + 4) as i64
+                var pos = st_off + 6 + bcnt * 2
+                if pos + 2 <= gend:
+                    val lcnt = read_u16_be(blob, pos) as i64
+                    pos = pos + 2 + lcnt * 2
+                    if pos + 2 <= gend:
+                        val gcnt = read_u16_be(blob, pos) as i64
+                        pos = pos + 2
+                        var gi: i64 = 0
+                        while gi < gcnt and pos + gi * 2 + 2 <= gend:
+                            val og = read_u16_be(blob, pos + gi * 2) as i64
+                            _af_gsub_record_output(blob, gdef_cd, meta_arr, num_glyphs, og, style)
+                            gi = gi + 1
+        s = s + 1
+
+fn _af_gsub_claim_langsys_features(blob: [u8], ls_off: i64, fl: i64, feat_cnt: i64, feat_tag_filter: i64, gend: i64, total_lu: i64, mut visited: [bool], mut queue: [i64]):
+    if ls_off + 6 > gend:
+        return
+    val req = read_u16_be(blob, ls_off + 2) as i64
+    val fcnt = read_u16_be(blob, ls_off + 4) as i64
+    var fi: i64 = -1
+    while fi < fcnt:
+        val fidx = if fi < 0: req else: (if ls_off + 8 + fi * 2 <= gend: read_u16_be(blob, ls_off + 6 + fi * 2) as i64 else: -1)
+        if fidx >= 0 and fidx < feat_cnt and fl + 8 + fidx * 6 <= gend:
+            val ftag = read_u32_be(blob, fl + 2 + fidx * 6) as i64
+            if feat_tag_filter == 0 or ftag == feat_tag_filter:
+                val ft = fl + (read_u16_be(blob, fl + 6 + fidx * 6) as i64)
+                if ft + 4 <= gend:
+                    val lcnt = read_u16_be(blob, ft + 2) as i64
+                    var m: i64 = 0
+                    while m < lcnt and ft + 6 + m * 2 <= gend:
+                        val lu_idx = read_u16_be(blob, ft + 4 + m * 2) as i64
+                        if lu_idx >= 0 and lu_idx < total_lu and not visited[lu_idx]:
+                            visited[lu_idx] = true
+                            queue.push(lu_idx)
+                        m = m + 1
+        fi = fi + 1
+
+# FreeType `af_face_globals_compute_style_coverage` script-priority GSUB claim:
+# iterates styles in FreeType order (`arab`, `cyrl`, `deva`/`dev2`, `grek`,
+# `latb`, `latp`, `latn`) and assigns each closed lookup's output glyphs to
+# the first claiming style before generic fallback propagation.
+fn _af_gsub_claim_style_coverage(blob: [u8], base: i64, gend: i64, lu_list: i64, total_lu: i64, gdef_cd: [i64], mut meta_arr: [i64], num_glyphs: i64):
+    val sl_rel = read_u16_be(blob, base + 4) as i64
+    val fl_rel = read_u16_be(blob, base + 6) as i64
+    if sl_rel <= 0 or fl_rel <= 0:
+        return
+    val sl = base + sl_rel
+    val fl = base + fl_rel
+    if sl + 2 > gend or fl + 2 > gend:
+        return
+    val sc_cnt = read_u16_be(blob, sl) as i64
+    val feat_cnt = read_u16_be(blob, fl) as i64
+    # Priority order: arab, cyrl, deva/dev2, grek, latb (subs), latp (sups), latn.
+    val styles: [i64] = [AF_STYLE_ARAB, AF_STYLE_CYRL, AF_STYLE_DEVA, AF_STYLE_GREK, AF_STYLE_LATB, AF_STYLE_LATP, AF_STYLE_LATN]
+    val tag1s: [i64] = [1634885986, 1668903532, 1684370994, 1735550315, 1818326126, 1818326126, 1818326126]
+    val tag2s: [i64] = [0, 0, 1684371041, 0, 0, 0, 0]
+    val feats: [i64] = [0, 0, 0, 0, 1937072755, 1937076339, 0]
+    var si: i64 = 0
+    while si < styles.len():
+        val style = styles[si]
+        val t1 = tag1s[si]
+        val t2 = tag2s[si]
+        val ffilter = feats[si]
+        var visited: [bool] = [false; total_lu]
+        var queue: [i64] = []
+        var i: i64 = 0
+        while i < sc_cnt and sl + 8 + i * 6 <= gend:
+            val stag = read_u32_be(blob, sl + 2 + i * 6) as i64
+            if stag == t1 or (t2 != 0 and stag == t2):
+                val sc = sl + (read_u16_be(blob, sl + 6 + i * 6) as i64)
+                if sc + 4 <= gend:
+                    val dflt_rel = read_u16_be(blob, sc) as i64
+                    if dflt_rel > 0:
+                        _af_gsub_claim_langsys_features(blob, sc + dflt_rel, fl, feat_cnt, ffilter, gend, total_lu, visited, queue)
+                    val lcnt = read_u16_be(blob, sc + 2) as i64
+                    var j: i64 = 0
+                    while j < lcnt and sc + 10 + j * 6 <= gend:
+                        val ls_rel = read_u16_be(blob, sc + 8 + j * 6) as i64
+                        _af_gsub_claim_langsys_features(blob, sc + ls_rel, fl, feat_cnt, ffilter, gend, total_lu, visited, queue)
+                        j = j + 1
+            i = i + 1
+        var qi: i64 = 0
+        while qi < queue.len():
+            val li = queue[qi]
+            qi = qi + 1
+            if lu_list + 4 + li * 2 <= gend:
+                val lu_off = lu_list + (read_u16_be(blob, lu_list + 2 + li * 2) as i64)
+                _af_gsub_collect_nested_lookups(blob, lu_off, gend, total_lu, visited, queue)
+        if queue.len() > 0:
+            var li: i64 = 0
+            while li < total_lu:
+                if visited[li] and lu_list + 4 + li * 2 <= gend:
+                    val lu_off = lu_list + (read_u16_be(blob, lu_list + 2 + li * 2) as i64)
+                    _af_gsub_claim_lookup_outputs(blob, gdef_cd, lu_off, gend, num_glyphs, meta_arr, style)
+                li = li + 1
+        si = si + 1
+
 fn _af_propagate_gsub_meta(font: OtFont, mut meta_arr: [i64], num_glyphs: i64):
     val gsub_opt = find_table(font, 1196643650)
     val gsub = match gsub_opt:
@@ -1669,6 +1960,7 @@ fn _af_propagate_gsub_meta(font: OtFont, mut meta_arr: [i64], num_glyphs: i64):
     if lu_list + 2 + total_lu * 2 > gend:
         return
     val gdef_cd = _af_gdef_glyph_class_def(font)
+    _af_gsub_claim_style_coverage(blob, base, gend, lu_list, total_lu, gdef_cd, meta_arr, num_glyphs)
     var round_i: i64 = 0
     while round_i < 4:
         var changed = false
@@ -2181,6 +2473,15 @@ fn _glyph_outline(blob: [u8], selector_kind: i64, selector_value: i64, size_px: 
                 return None
             val bottom_px = _floor_glyf(y_bounds[1] * scale + 0.0001)
             val top_px = _ceil_glyf(y_bounds[2] * scale - 0.0001)
+            height = if top_px > bottom_px: top_px - bottom_px else: 1
+            raster_top = 0.0 - (bottom_px + height) as f64
+            bearing_y = bottom_px
+        else:
+            # Unhinted outline with no script blue zones (e.g. cyrl-claimed
+            # Devanagari abvs/rphf glyphs): anchor vertically on the baseline
+            # like FreeType+Skia rather than the ink-top fallback.
+            val bottom_px = _floor_glyf(bounds.top * scale + 0.0001)
+            val top_px = _ceil_glyf(bounds.bottom * scale - 0.0001)
             height = if top_px > bottom_px: top_px - bottom_px else: 1
             raster_top = 0.0 - (bottom_px + height) as f64
             bearing_y = bottom_px
@@ -4878,23 +5179,17 @@ fn _gray_aaa_replay(rec: [i64], shift: i64, aw: i64, h: i64, irl: i64, irr: i64,
     _aaa_flush(o)
     o
 
-# 4x4 supersampled grayscale raster of a slight-hinted `SfntLcdOutline`,
-# preserving `sfnt_render_glyph_into`'s rounded `bearing_x` (`slo_left * scale`)
-# when callers pass whole-px device pens (`device-glyph-xs`) without quarter phases.
+# Grayscale Skia AAA raster of a slight-hinted (or unhinted when blue-zone
+# metrics are absent) baseline-anchored `SfntLcdOutline` at phase 0.
 pub fn sfnt_hinted_gray_4x4_raster(outline: SfntLcdOutline) -> Option<SfntLcdGlyph>:
-    val scale = outline.slo_scale
-    val width = _ceil_glyf_dimension((outline.slo_right - outline.slo_left) * scale)
-    val height = outline.slo_height
-    if width <= 0 or height <= 0 or width > 4096 or height > 4096:
-        return None
-    val edges = _outline_edges(outline.slo_commands, scale, outline.slo_left * scale, outline.slo_raster_top)
-    val alpha_buf = _glyf_raster_alpha(edges, width, height)
-    Some(SfntLcdGlyph(
-        slg_width: width, slg_height: height,
-        slg_advance: outline.slo_advance,
-        slg_bearing_x: _round_glyf_metric(outline.slo_left * scale),
-        slg_bearing_y: outline.slo_bearing_y,
-        slg_gray: alpha_buf, slg_rgb: []))
+    if val Some(g) = sfnt_gray_outline_raster(outline, 0):
+        return Some(SfntLcdGlyph(
+            slg_width: g.slg_width, slg_height: g.slg_height,
+            slg_advance: outline.slo_advance,
+            slg_bearing_x: g.slg_bearing_x,
+            slg_bearing_y: g.slg_bearing_y,
+            slg_gray: g.slg_gray, slg_rgb: []))
+    None
 
 # reason: SFNT selector/size scalars and Skia's quarter-pixel index are the
 # font-table domain; consumed by text_layout/font_renderer.spl.

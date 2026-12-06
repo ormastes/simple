@@ -732,6 +732,27 @@ fn _html_draw_ir_merge_text_props(computed_style: [DrawIrStyleProp], tail_props:
 fn _html_text_fill_color(st: Style) -> u32:
     if st.text_fill_color_set: st.text_fill_color else: st.fg
 
+# Encode shaped 1/64 CSS px pen positions as comma-separated `unit`-scaled ints
+# (rounded when `round_nearest` is true for quarter-pixel phases, floored otherwise).
+fn _html_draw_ir_shaped_pen_csv(
+    pens_64: [i32], clusters: [i64], run_cps: [i64], unit: i64, round_nearest: bool,
+    letter_spacing_milli: i32, word_spacing_milli: i32
+) -> text:
+    var pens: [i32] = []
+    for p in pens_64:  # cpu-lane-loop-ok: one pass over THIS shaped run's glyphs; bound is its glyph count
+        val scaled = p as i64 * unit
+        val v = if round_nearest:
+            if scaled >= 0: (scaled + 32) / 64 else: 0 - ((32 - scaled) / 64)
+        else:
+            if scaled >= 0: scaled / 64 else: 0 - ((63 - scaled) / 64)
+        pens.push(v as i32)
+    if letter_spacing_milli != 0 or word_spacing_milli != 0:
+        pens = spaced_glyph_xs_milli(pens, clusters, run_cps, letter_spacing_milli * (unit as i32), word_spacing_milli * (unit as i32))
+    var pens_csv = ""
+    for q in pens:  # cpu-lane-loop-ok: one pass over THIS shaped run's glyphs; bound is its glyph count
+        pens_csv = if pens_csv == "": q.to_text() else: pens_csv + "," + q.to_text()
+    pens_csv
+
 fn _html_draw_ir_resolved_text_command(
     nodes: [HNode], i: i32, node: HNode, st: Style, cid: text,
     tx: i32, ty: i32, txt: text, computed_style: [DrawIrStyleProp],
@@ -888,26 +909,22 @@ fn _html_draw_ir_resolved_text_command(
             tail_props.push(draw_ir_style_prop("device-advance-widths", device_csv))
     # A shaped run's glyph xs are whole CSS px. Chrome starts each glyph on its
     # exact pen: floor(k x pen) device px at k > 1 (ड़ुँ's candrabindu at 8.768
-    # px: device 35, not k x 8 = 32), and on the nearest quarter px at 1x, for
-    # the LCD subpixel phase (مرحبا بالعالم's last letter at 88.6875 px inks to
-    # 96, not 95). Both come from the run's 1/64 px pens; no second shaping.
-    # Spacing is applied in the target unit, as the glyph xs take it.
+    # px: device 35, not k x 8 = 32), and on the nearest quarter device px via
+    # `glyph-pen-q4` at 1x or `device-glyph-pen-q4` (promoted to `glyph-pen-q4`
+    # by the device pass) at k > 1 for subpixel phase selection.
     val pens_64 = metrics.glyph_pens_64
     if shaped_run and pens_64.len() == glyph_run.glyph_ids.len():
-        val unit: i64 = if device_k > 1: device_k as i64 else: 4
-        var pens: [i32] = []
-        for p in pens_64:  # cpu-lane-loop-ok: one pass over THIS shaped run's glyphs; bound is its glyph count
-            val scaled = p as i64 * unit
-            val v = if device_k > 1: (if scaled >= 0: scaled / 64 else: 0 - ((63 - scaled) / 64)) else: (scaled + 32) / 64
-            pens.push(v as i32)
-        if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
-            pens = spaced_glyph_xs_milli(pens, glyph_run.clusters, text_codepoints(txt), st.letter_spacing_milli * (unit as i32), st.word_spacing_milli * (unit as i32))
-        var pens_csv = ""
-        for q in pens:  # cpu-lane-loop-ok: one pass over THIS shaped run's glyphs; bound is its glyph count
-            pens_csv = if pens_csv == "": q.to_text() else: pens_csv + "," + q.to_text()
-        # The device pass strips both keys; `device-glyph-xs` replaces the
-        # scaled xs, `glyph-pen-q4` reaches the 1x stager.
-        tail_props.push(draw_ir_style_prop(if device_k > 1: "device-glyph-xs" else: "glyph-pen-q4", pens_csv))
+        val run_cps = text_codepoints(txt)
+        val q4_unit: i64 = (if device_k > 1: device_k as i64 else: 1) * 4
+        if device_k > 1:
+            tail_props.push(draw_ir_style_prop(
+                "device-glyph-xs",
+                _html_draw_ir_shaped_pen_csv(pens_64, glyph_run.clusters, run_cps, device_k as i64, false, st.letter_spacing_milli, st.word_spacing_milli)
+            ))
+        tail_props.push(draw_ir_style_prop(
+            if device_k > 1: "device-glyph-pen-q4" else: "glyph-pen-q4",
+            _html_draw_ir_shaped_pen_csv(pens_64, glyph_run.clusters, run_cps, q4_unit, true, st.letter_spacing_milli, st.word_spacing_milli)
+        ))
     # The selected-run stager hangs a shaped run from the SHAPING face's ascent
     # (hhea, rounded at the size it paints), while layout put the command top
     # one primary-font ascent above the line's baseline (Chrome's baseline is
