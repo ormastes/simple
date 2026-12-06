@@ -24,6 +24,7 @@ export STAGE3_POLICY_SDN
 PHASE=""
 FORCE_MENU=0
 COMPILE_MODE="${SIMPLE_P3_COMPILE_MODE:-file}"
+FILE_WORKER_BATCH="${SIMPLE_FILE_WORKER_BATCH:-64}"
 LINK_MODE="${SIMPLE_P3_LINK_MODE:-one-binary}"
 P4_LINK_MODE="${SIMPLE_P4_LINK_MODE:-one-binary}"
 P4_NEEDED_BACKENDS="${SIMPLE_P4_NEEDED_BACKENDS:-auto}"
@@ -81,6 +82,7 @@ Options:
   --p4-stage5-tools=all|none     Build Stage 5 essential tools during P4b (DEFAULT: all)
   --library-units                Pass --library-units to Phase 4 native-build invocations (opt-in static archives)
   --no-library-units             Pass --no-library-units to Phase 4 native-build invocations (DEFAULT: src -> .o)
+  --file-worker-batch=<N>        Modules per file-worker unit when compile-mode=file (DEFAULT: 64)
   --linker=auto|internal|external
                                  Native linker engine for builds (DEFAULT: auto; internal exports SIMPLE_LINKER=internal)
   --win-config=mingw|msvc        Windows toolchain config (DEFAULT: mingw; optional: msvc)
@@ -136,6 +138,8 @@ while [ "$#" -gt 0 ]; do
     --p4-stage5-tools=*) P4_STAGE5_TOOLS=${1#*=}; shift ;;
     --library-units) P4_LIBRARY_UNITS="1"; shift ;;
     --no-library-units) P4_LIBRARY_UNITS="0"; shift ;;
+    --file-worker-batch) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; FILE_WORKER_BATCH=$2; shift 2 ;;
+    --file-worker-batch=*) FILE_WORKER_BATCH=${1#*=}; shift ;;
     --linker) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; BUILD_LINKER=$2; shift 2 ;;
     --linker=*) BUILD_LINKER=${1#*=}; shift ;;
     --win-config) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; WIN_CONFIG=$2; shift 2 ;;
@@ -568,6 +572,15 @@ case "$P4_LIBRARY_UNITS" in
     echo "ERROR: invalid library units setting '$P4_LIBRARY_UNITS' (expected 0 or 1)" >&2
     exit 2 ;;
 esac
+case "$FILE_WORKER_BATCH" in
+  ''|*[!0-9]*)
+    echo "ERROR: --file-worker-batch must be a positive integer (got '$FILE_WORKER_BATCH')" >&2
+    exit 2 ;;
+esac
+if [ "$FILE_WORKER_BATCH" -le 0 ] 2>/dev/null; then
+  echo "ERROR: --file-worker-batch must be a positive integer (got '$FILE_WORKER_BATCH')" >&2
+  exit 2
+fi
 case "$BUILD_LINKER" in
   auto|internal|external) ;;
   *)
@@ -1047,6 +1060,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "P3_PROFILE=dev-plain-debug"
   fi
   echo "P4_ORDER=p4a_then_p4b"
+  echo "FILE_WORKER_BATCH=$FILE_WORKER_BATCH"
   echo "SIMULATE_P4A_FAIL=$SIMULATE_P4A_FAIL"
   stage3_print_policy_env "$STAGE3_RESOLVED_TARGET" "$COMPILE_MODE" "$WIN_CONFIG" "$LINK_MODE"
   if [ "$STAGE3_HOST_PLATFORM" = "windows" ] && [ "$WIN_CONFIG" = "msvc" ]; then
@@ -1440,6 +1454,7 @@ run_stage4_backend_dynlibs() {
         export SIMPLE_MIR_SHARDING="1"
       else
         export SIMPLE_FILE_WORKERS="1"
+        export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
         if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
       fi
       set -- \
@@ -1562,6 +1577,7 @@ run_p4a_debug_spy() {
       export SIMPLE_MIR_SHARDING="1"
     else
       export SIMPLE_FILE_WORKERS="1"
+      export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
       if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
     fi
 
@@ -1673,6 +1689,26 @@ run_p4b_release() {
     "$P4_DIR/dynlibs-release/tmp" "$P4_DIR/dynlibs-release/cache/frontend" "$P4_DIR/dynlibs-release/cache/hir" \
     "$P4_DIR/tools-cache/frontend" "$P4_DIR/tools-cache/hir" "$LOG_DIR"
 
+  # Reuse P4a's frontend and HIR caches across P4b CLI and Stage-5 tools (same P3B producer).
+  if [ -d "$P4_DIR/cli-debug/cache" ]; then
+    for _dst_cache in "$P4_DIR/cli-release/cache" "$P4_DIR/tools-cache"; do
+      if [ -d "$P4_DIR/cli-debug/cache/frontend" ] && rmdir "$_dst_cache/frontend" 2>/dev/null; then
+        cp -cR "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || \
+          cp -R -p "$P4_DIR/cli-debug/cache/frontend" "$_dst_cache/frontend" 2>/dev/null || true
+      fi
+      if [ -d "$P4_DIR/cli-debug/cache/hir" ] && rmdir "$_dst_cache/hir" 2>/dev/null; then
+        cp -cR "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || \
+          cp -R -p "$P4_DIR/cli-debug/cache/hir" "$_dst_cache/hir" 2>/dev/null || true
+        rm -rf "$_dst_cache/hir"/queue-* \
+               "$_dst_cache/hir"/mir-queue-* \
+               "$_dst_cache/hir/mir-run-latest" \
+               "$_dst_cache/hir/owners" \
+               "$_dst_cache/hir"/*.peak_kib 2>/dev/null || true
+      fi
+      mkdir -p "$_dst_cache/frontend" "$_dst_cache/hir"
+    done
+  fi
+
   p4_rel_bin="$P4_DIR/bin/simple${EXE_EXT}"
 
   echo "=== [P4b:cli-release] Building Stage 4 Release CLI ($p4_rel_bin) ==="
@@ -1711,6 +1747,7 @@ run_p4b_release() {
       export SIMPLE_MIR_SHARDING="1"
     else
       export SIMPLE_FILE_WORKERS="1"
+      export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
       if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
     fi
 
@@ -1805,6 +1842,7 @@ run_p4b_release() {
           export SIMPLE_MIR_SHARDING="1"
         else
           export SIMPLE_FILE_WORKERS="1"
+          export SIMPLE_FILE_WORKER_BATCH="$FILE_WORKER_BATCH"
           if unset SIMPLE_HIR_SHARDING SIMPLE_MIR_SHARDING 2>/dev/null; then :; fi
         fi
         set -- \

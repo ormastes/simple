@@ -112,6 +112,10 @@ grep -q 'G-P4A-DYN-SPY-SANITY' "$log" || fail "phase4 --simulate-p4a-fail missin
 grep -q '^CMD_P4_RELEASE:' "$log" && fail "phase4 --simulate-p4a-fail must block CMD_P4_RELEASE"
 
 # Argument validation / fail-closed checks
+run_p4 --dry-run --file-worker-batch=256 --simulate-host=linux-x86_64
+[ "$code" -eq 0 ] || fail "phase4 --file-worker-batch=256 dry-run exit $code"
+grep -q '^FILE_WORKER_BATCH=256$' "$log" || fail "phase4 --file-worker-batch=256 mismatch"
+run_p4 --dry-run --file-worker-batch=0;         [ "$code" -eq 2 ] || fail "bad file-worker-batch=0 exit $code"
 run_p4 --dry-run --debug-only --release-only; [ "$code" -eq 2 ] || fail "debug+release conflict exit $code"
 run_p4 --dry-run --link-mode=dynlib;           [ "$code" -eq 2 ] || fail "link-mode=dynlib exit $code"
 run_p4 --dry-run --p4-link-mode=dynload;       [ "$code" -eq 2 ] || fail "p4-link-mode=dynload exit $code"
@@ -330,8 +334,18 @@ grep -Eq '^BUILD\|.*/bin/simple(\.exe)?\|' "$trace_file" && fail "Step A: phase3
 [ "$(cat "$live_out/p4-from-p3b/p4a-sanity.status")" = "PASS" ] || fail "Step A: p4a-sanity.status not PASS"
 key_a=$(sed -n 's/^cache_key=//p' "$live_out/p4-from-p3b/debug-build.cache-key")
 
-# Step B: P4 (not from P3) on identical source & compiler -> SKIPS debug build, runs P4b + test_runner + lint
+# Step B: P4 (not from P3) on identical source & compiler -> SKIPS debug build, seeds P4a frontend/HIR caches, runs P4b + test_runner + lint
+mkdir -p "$live_out/p4-from-p3b/cli-debug/cache/frontend" "$live_out/p4-from-p3b/cli-debug/cache/hir/queue-stale"
+printf 'fe\n' >"$live_out/p4-from-p3b/cli-debug/cache/frontend/seed.idx"
+printf 'hir\n' >"$live_out/p4-from-p3b/cli-debug/cache/hir/seed.hir"
+rm -rf "$live_out/p4-from-p3b/cli-release" "$live_out/p4-from-p3b/tools-cache"
 run_live_p4
+[ "$code" -eq 0 ] || fail "Step B: live phase4 cache-hit exit $code"
+[ -f "$live_out/p4-from-p3b/cli-release/cache/frontend/seed.idx" ] || fail "Step B: missing seeded cli-release frontend cache"
+[ -f "$live_out/p4-from-p3b/cli-release/cache/hir/seed.hir" ] || fail "Step B: missing seeded cli-release hir cache"
+[ -f "$live_out/p4-from-p3b/tools-cache/hir/seed.hir" ] || fail "Step B: missing seeded tools-cache hir cache"
+[ ! -e "$live_out/p4-from-p3b/cli-release/cache/hir/queue-stale" ] || fail "Step B: stale queue dir leaked into seeded cli-release hir cache"
+[ ! -e "$live_out/p4-from-p3b/tools-cache/hir/queue-stale" ] || fail "Step B: stale queue dir leaked into seeded tools-cache hir cache"
 [ "$code" -eq 0 ] || fail "Step B: live phase4 cache-hit exit $code"
 grep -q 'Skipping debug build (content-keyed key=' "$log" || fail "Step B: phase4 did not skip debug build on cache hit"
 grep -q '^BUILD|.*/bin/simple-debug' "$trace_file" && fail "Step B: simple-debug must not rebuild on cache hit"
