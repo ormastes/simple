@@ -60,6 +60,8 @@ extern fn rt_secure_temp_dir(parent: text, prefix: text) -> text
 extern fn rt_file_publish_noreplace(staged_path: text, destination: text) -> i64
 @unsafe(reason: "creates a second name for a regular file; no follow, no replace", capabilities: [ffi])
 extern fn rt_file_link_create_excl_no_follow(source: text, destination: text) -> bool
+@unsafe(reason: "block-clones a regular file into a new name; no follow, no replace, false where unsupported", capabilities: [ffi])
+extern fn rt_file_clone_extents(source: text, destination: text) -> bool
 @unsafe(reason: "raw chmod ABI; 0 is success, the Windows runtime stub also answers 0", capabilities: [ffi])
 extern fn rt_package_chmod(path: text, mode: i32) -> i32
 @unsafe(reason: "raw runtime ABI for rt_file_mode; negative is the failure sentinel", capabilities: [ffi])
@@ -415,6 +417,20 @@ pub fn file_hardlink(source: text, destination: text) -> bool:
         return false
     unsafe(capabilities: [ffi]):
         rt_file_link_create_excl_no_follow(host_path_native(source), host_path_native(destination))
+
+# Block-clone (copy-on-write) `source` into the not-yet-existing `destination`:
+# FSCTL_DUPLICATE_EXTENTS_TO_FILE on ReFS / Dev Drive, FICLONE on btrfs / XFS,
+# clonefile on APFS. True only when every source byte is cloned; false on a
+# volume without block-clone support, a cross-volume pair, a missing or
+# non-regular source, or an existing destination -- with no destination left
+# behind, so callers fall back to a byte copy.
+@allow(primitive_api) # reason: mirrors file_hardlink's (text, text) -> bool FFI-twin signature; this layer predates domain path types
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_clone_extents", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+pub fn file_clone_extents(source: text, destination: text) -> bool:
+    if source == "" or destination == "" or source == destination:
+        return false
+    unsafe(capabilities: [ffi]):
+        rt_file_clone_extents(host_path_native(source), host_path_native(destination))
 
 # Seal a regular file read-only (0444) so that an in-place write through ANY of
 # its names (fopen "wb" truncates the shared inode) fails instead of rewriting

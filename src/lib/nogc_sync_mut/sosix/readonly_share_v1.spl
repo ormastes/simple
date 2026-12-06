@@ -1,7 +1,9 @@
 """SOSIX read-only sharing of one regular file under a second name.
 
-One portable body: hard link, seal read-only where the host can seal, copy only
-when the caller allows it and the link failed. It never branches on the OS.
+One portable body: hard link, seal read-only where the host can seal; when the
+link failed and the caller allows a copy, try a block clone (copy-on-write:
+ReFS / Dev Drive, btrfs / XFS reflink, APFS) before the byte copy. It never
+branches on the OS.
 Windows cannot seal here (`file_seal_readonly` answers false: chmod is a no-op); the A2
 container view layer seals the linked base with `attrib +R`, which makes the store object
 read-only permanently (the attribute is per file). See
@@ -10,7 +12,7 @@ doc/04_architecture/platform/container/pure_simple_container.md section 4.4.
 
 use std.common.contracts.sosix.containment_v1.{SosixContainFlagV1}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_hardlink, file_seal_readonly, secure_temp_dir_raw, file_publish_noreplace_raw,
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_hardlink, file_clone_extents, file_seal_readonly, secure_temp_dir_raw, file_publish_noreplace_raw,
     file_read_regular_no_follow_bounded_bytes, file_write_bytes,
     file_is_regular_no_follow}
 
@@ -39,6 +41,13 @@ pub fn sosix_fs_link_readonly_v1(source: text, destination: text,
         return SosixFsShareV1(status: "linked", reason: "")
     if not allow_copy.value:
         return _sfs_rejected("share-link-failed")
+    # A block clone is a private copy-on-write copy (ReFS / Dev Drive, btrfs /
+    # XFS reflink, APFS): same "copied" semantics as the byte copy below, at
+    # metadata cost. A volume without clone support refuses and the byte copy
+    # runs instead.
+    if file_clone_extents(source, destination):
+        file_seal_readonly(destination)
+        return SosixFsShareV1(status: "copied", reason: "")
     sosix_fs_copy_readonly_v1(source, destination)
 
 # Bounded private copy for hosts or volume pairs that cannot hard link. The

@@ -1266,6 +1266,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_file_copy",
     "rt_file_copy_create_excl_no_follow",
     "rt_file_link_create_excl_no_follow",
+    "rt_file_clone_extents",
     "rt_file_remove",
     "rt_file_size",
     "rt_file_hash_sha256",

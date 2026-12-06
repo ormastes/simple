@@ -99,6 +99,8 @@ int64_t rt_simple_abi_version_deferred(void) {
 #include <fcntl.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/types.h>
@@ -108,6 +110,7 @@ int64_t rt_simple_abi_version_deferred(void) {
 #endif
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <sys/clonefile.h>
 #elif defined(__FreeBSD__)
 #include <sys/user.h>
 #endif
@@ -2114,6 +2117,60 @@ SPL_RUNTIME_NATIVE_TWIN int rt_file_link_create_excl_no_follow(
     close(input);
     free(src); free(dst);
     return ok;
+#endif
+}
+
+/* Weak twin of the runtime_native.c block-clone share (FICLONE / clonefile /
+ * FSCTL_DUPLICATE_EXTENTS_TO_FILE); see that definition for the contract. */
+SPL_RUNTIME_NATIVE_TWIN int rt_file_clone_extents(
+        const char* source, int64_t source_len,
+        const char* destination, int64_t destination_len) {
+#if defined(_WIN32)
+    char* src = rt_m3_owned_path(source, source_len);
+    char* dst = rt_m3_owned_path(destination, destination_len);
+    int ok = src && dst && rt_win_file_clone_extents(src, dst);
+    free(src); free(dst);
+    return ok;
+#elif defined(__linux__) && defined(FICLONE) && defined(O_NOFOLLOW)
+    char* src = rt_m3_owned_path(source, source_len);
+    char* dst = rt_m3_owned_path(destination, destination_len);
+    if (!src || !dst) { free(src); free(dst); return 0; }
+    int input = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat source_stat;
+    if (input < 0 || fstat(input, &source_stat) != 0 ||
+            !S_ISREG(source_stat.st_mode)) {
+        if (input >= 0) close(input);
+        free(src); free(dst); return 0;
+    }
+    int output = open(dst,
+        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (output < 0) {
+        close(input); free(src); free(dst); return 0;
+    }
+    int ok = ioctl(output, FICLONE, input) == 0;
+    if (close(output) != 0) ok = 0;
+    if (!ok) unlink(dst);
+    close(input);
+    free(src); free(dst);
+    return ok;
+#elif defined(__APPLE__) && defined(O_NOFOLLOW)
+    char* src = rt_m3_owned_path(source, source_len);
+    char* dst = rt_m3_owned_path(destination, destination_len);
+    if (!src || !dst) { free(src); free(dst); return 0; }
+    int input = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat source_stat;
+    if (input < 0 || fstat(input, &source_stat) != 0 ||
+            !S_ISREG(source_stat.st_mode)) {
+        if (input >= 0) close(input);
+        free(src); free(dst); return 0;
+    }
+    close(input);
+    int ok = clonefile(src, dst, CLONE_NOFOLLOW) == 0;
+    free(src); free(dst);
+    return ok;
+#else
+    (void)source; (void)source_len; (void)destination; (void)destination_len;
+    return 0;
 #endif
 }
 

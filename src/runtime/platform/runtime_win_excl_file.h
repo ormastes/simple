@@ -17,7 +17,21 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <winioctl.h>
 #include "runtime_win_long_path.h"
+
+/* Block-clone definitions are ABI-fixed by the OS but missing from older
+ * Windows SDKs and the llvm-mingw winioctl.h, so provide them locally. */
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA)
+#endif
+typedef struct _RT_WIN_DUPE_EXTENTS_DATA {
+    HANDLE SourceFileHandle;
+    LARGE_INTEGER SourceStartOffset;
+    LARGE_INTEGER TargetStartOffset;
+    LARGE_INTEGER ByteCount;
+} RT_WIN_DUPE_EXTENTS_DATA;
 
 static inline HANDLE rt_win_excl_open_regular_no_follow(
         const wchar_t* wide, BY_HANDLE_FILE_INFORMATION* info) {
@@ -104,6 +118,58 @@ static inline int rt_win_file_link_create_excl_no_follow(
     }
 done:
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    free(wsrc);
+    free(wdst);
+    return ok;
+}
+
+/* Block-clone (copy-on-write) share of one regular file into a new name via
+ * FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive). The source admission is
+ * the same as the link twin (regular, no reparse point at the final
+ * component); the destination is CREATE_NEW, so an existing name of any kind
+ * is refused and never overwritten. True only when every source byte is
+ * cloned; a volume without block-clone support, a cross-volume pair, a
+ * sparse/compressed/encrypted source, or any other refusal answers 0 with no
+ * destination left behind, and callers fall back to a byte copy. An empty
+ * source clones to the empty destination without the ioctl. The whole file
+ * [0, size) is cloned, which is the cluster-alignment exemption case. */
+static inline int rt_win_file_clone_extents(
+        const char* source, const char* destination) {
+    wchar_t* wsrc = rt_win_long_path_widen(source);
+    wchar_t* wdst = rt_win_long_path_widen(destination);
+    int ok = 0;
+    HANDLE in = INVALID_HANDLE_VALUE;
+    HANDLE out = INVALID_HANDLE_VALUE;
+    if (!wsrc || !wdst) goto done;
+    BY_HANDLE_FILE_INFORMATION info;
+    in = rt_win_excl_open_regular_no_follow(wsrc, &info);
+    if (in == INVALID_HANDLE_VALUE) goto done;
+    out = CreateFileW(wdst, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (out == INVALID_HANDLE_VALUE) goto done;
+    {
+        LARGE_INTEGER size;
+        ok = GetFileSizeEx(in, &size) != 0;
+        if (ok && size.QuadPart > 0) {
+            RT_WIN_DUPE_EXTENTS_DATA dup_extents;
+            DWORD returned = 0;
+            ZeroMemory(&dup_extents, sizeof(dup_extents));
+            dup_extents.SourceFileHandle = in;
+            dup_extents.SourceStartOffset.QuadPart = 0;
+            dup_extents.TargetStartOffset.QuadPart = 0;
+            dup_extents.ByteCount.QuadPart = size.QuadPart;
+            ok = DeviceIoControl(out, FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                &dup_extents, (DWORD)sizeof(dup_extents), NULL, 0,
+                &returned, NULL) != 0;
+        }
+        if (ok && !FlushFileBuffers(out)) ok = 0;
+        if (!CloseHandle(out)) ok = 0;
+        out = INVALID_HANDLE_VALUE;
+        if (!ok) DeleteFileW(wdst);
+    }
+done:
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     free(wsrc);
     free(wdst);
     return ok;

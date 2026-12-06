@@ -2004,6 +2004,9 @@ int         rt_file_copy_create_excl_no_follow(
 int         rt_file_link_create_excl_no_follow(
                     const char* source, int64_t source_len,
                     const char* destination, int64_t destination_len);
+int         rt_file_clone_extents(
+                    const char* source, int64_t source_len,
+                    const char* destination, int64_t destination_len);
 int64_t     rt_mem_snapshot_open(const char* path, int64_t path_len);
 int         rt_mem_snapshot_append_flush(int64_t fd, const char* record, int64_t record_len);
 int         rt_mem_snapshot_record(int64_t fd, int64_t seq,

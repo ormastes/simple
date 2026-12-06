@@ -202,6 +202,21 @@ pub fn rt_file_link_create_excl_no_follow(args: &[Value]) -> Result<Value, Compi
     Ok(Value::Bool(ok))
 }
 
+pub fn rt_file_clone_extents(args: &[Value]) -> Result<Value, CompileError> {
+    const NAME: &str = "rt_file_clone_extents";
+    let source = text_arg(args, 0, NAME)?;
+    let destination = text_arg(args, 1, NAME)?;
+    let ok = unsafe {
+        simple_runtime::value::sffi::file_io::file_ops::rt_file_clone_extents(
+            source.as_ptr(),
+            source.len() as u64,
+            destination.as_ptr(),
+            destination.len() as u64,
+        )
+    };
+    Ok(Value::Bool(ok))
+}
+
 pub fn rt_pinned_archive_open_beneath_v1(args: &[Value]) -> Result<Value, CompileError> {
     const NAME: &str = "rt_pinned_archive_open_beneath_v1";
     let root = RuntimeText::new(text_arg(args, 0, NAME)?);

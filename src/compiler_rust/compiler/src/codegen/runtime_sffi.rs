@@ -2388,6 +2388,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_pinned_archive_close_v1", &[I64], &[I8]),
     RuntimeFuncSpec::new("rt_file_copy_create_excl_no_follow", &[I64, I64, I64, I64], &[I8]), // src, dest -> bool (O_EXCL|O_NOFOLLOW)
     RuntimeFuncSpec::new("rt_file_link_create_excl_no_follow", &[I64, I64, I64, I64], &[I8]), // src, dest -> bool (link, O_NOFOLLOW)
+    RuntimeFuncSpec::new("rt_file_clone_extents", &[I64, I64, I64, I64], &[I8]), // src, dest -> bool (block clone / reflink)
     RuntimeFuncSpec::new("rt_mem_snapshot_open", &[I64, I64], &[I64]),        // path -> owned fd
     RuntimeFuncSpec::new(
         "rt_mem_snapshot_record",
