@@ -184,3 +184,56 @@ describe "HIR origin table follows multi-hop function return summaries":
             expect(a.root_origin).to_equal("call")
         else:
             expect("a row").to_equal("missing")
+
+# Nested returns: the foreign `return` sits inside if/match/loop bodies or behind a cast.
+val NEST_IF_SRC = "extern fn c_read() -> i32\nfn guarded(n: i64) -> i32:\n    if n > 0:\n        val r = c_read()\n        return r\n    0\nfn consumer() -> i32:\n    val a = guarded(1)\n    a\n"
+val NEST_LOOP_SRC = "extern fn c_read() -> i32\nfn spin(n: i64) -> i32:\n    while n > 0:\n        if n == 3:\n            return c_read()\n    0\nfn consumer() -> i32:\n    val a = spin(1)\n    a\n"
+val NEST_MATCH_SRC = "extern fn c_read() -> i32\nfn pick(n: i64) -> i32:\n    match n:\n        case 1:\n            return c_read()\n        case _:\n            return 0\nfn consumer() -> i32:\n    val a = pick(1)\n    a\n"
+val NEST_CAST_SRC = "extern fn c_read() -> i32\nfn widen() -> i64:\n    return c_read() as i64\nfn widen_tail() -> i64:\n    c_read() as i64\nfn consumer() -> i64:\n    val a = widen()\n    val b = widen_tail()\n    a\n"
+val NEST_DEEP_SRC = "extern fn c_read() -> i32\nfn deep(n: i64) -> i32:\n    for i in 0..n:\n        if i > 1:\n            if i > 2:\n                return c_read()\n    0\nfn outer() -> i32:\n    deep(5)\nfn consumer() -> i32:\n    val a = outer()\n    a\n"
+val NEST_ADAPTER_SRC = "extern fn c_read() -> i32\n@unsafe(reason: \"adapter\", capabilities: [ffi])\nfn tame(n: i64) -> i32:\n    if n > 0:\n        return c_read() as i32\n    0\nfn wrap(n: i64) -> i32:\n    if n > 0:\n        return tame(n)\n    0\nfn consumer() -> i32:\n    val a = wrap(1)\n    a\n"
+val NEST_PLAIN_SRC = "extern fn c_read() -> i32\nfn plain(n: i64) -> i32:\n    if n > 0:\n        return 7\n    val r = c_read()\n    0\nfn consumer() -> i32:\n    val a = plain(1)\n    a\n"
+
+fn consumer_root(src: text, subject: text) -> text:
+    if val a = row_of(table_of(src), subject):
+        return a.root_origin
+    "missing"
+
+describe "HIR origin table sees nested returns and casts in function summaries":
+    """fn_ret must see `return` inside if/match/loop bodies and through casts."""
+
+    it "sees a return nested in an if body":
+        # @req: REQ-DIAG-POLICY-001
+        step("guarded returns c_read() inside `if`")
+        expect(consumer_root(NEST_IF_SRC, "a")).to_equal("extern_return")
+
+    it "sees a return nested in a loop and if":
+        # @req: REQ-DIAG-POLICY-001
+        step("spin returns c_read() inside while/if")
+        expect(consumer_root(NEST_LOOP_SRC, "a")).to_equal("extern_return")
+
+    it "sees a return in a match arm":
+        # @req: REQ-DIAG-POLICY-001
+        step("pick returns c_read() in a match arm")
+        expect(consumer_root(NEST_MATCH_SRC, "a")).to_equal("extern_return")
+
+    it "looks through a cast on return and tail values":
+        # @req: REQ-DIAG-POLICY-001
+        step("`return raw as i64` and tail `raw as i64` stay foreign")
+        expect(consumer_root(NEST_CAST_SRC, "a")).to_equal("extern_return")
+        expect(consumer_root(NEST_CAST_SRC, "b")).to_equal("extern_return")
+
+    it "composes deep nesting with a wrapper hop":
+        # @req: REQ-DIAG-POLICY-001
+        step("for/if/if return, then outer() wraps deep()")
+        expect(consumer_root(NEST_DEEP_SRC, "a")).to_equal("extern_return")
+
+    it "does not flag a nested return that passes through an ffi adapter":
+        # @req: REQ-DIAG-POLICY-001
+        step("tame is the boundary; wrap/consumer stay non-foreign")
+        expect(consumer_root(NEST_ADAPTER_SRC, "a")).to_equal("call")
+
+    it "does not flag a nested return of a non-foreign value":
+        # @req: REQ-DIAG-POLICY-001
+        step("an unused extern call elsewhere in the body is not the return value")
+        expect(consumer_root(NEST_PLAIN_SRC, "a")).to_equal("call")
