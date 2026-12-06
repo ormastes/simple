@@ -36,6 +36,24 @@ use std.common.web.browser_renderer_history_protocol.{
 use std.common.gpu.simpleos_host_gpu_draw_ir.{
     SimpleOsHostGpuImageResourceRevision
 }
+use common.ui.draw_ir.{
+    DRAW_IR_COMMAND_EDGE,
+    DRAW_IR_COMMAND_GROUP,
+    DRAW_IR_COMMAND_PATH,
+    DRAW_IR_COMMAND_PORT,
+    DRAW_IR_COMMAND_TEXT,
+    DRAW_IR_SCHEMA_VERSION,
+    DRAW_IR_SCHEMA_VERSION_V4,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrPoint,
+    draw_ir_commands_schema
+}
+use common.ui.draw_ir_transform.{
+    draw_ir_command_is_identity_transform,
+    draw_ir_cpu_transform_paint_rect
+}
 use common.ui.render_opt.damage_plan.{
     DAMAGE_PLAN_FULL, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_NONE
 }
@@ -209,6 +227,372 @@ fn _worker_clip_damage_rects(
         i = i + 4
     clipped
 
+fn _worker_rects_intersect(
+    ax0: i64, ay0: i64, ax1: i64, ay1: i64,
+    bx0: i64, by0: i64, bx1: i64, by1: i64
+) -> bool:
+    (ax1 > ax0 and ay1 > ay0 and bx1 > bx0 and by1 > by0 and
+        ax1 > bx0 and ax0 < bx1 and ay1 > by0 and ay0 < by1)
+
+fn _worker_parse_prop_i64(value: text, fallback: i64) -> i64:
+    value.trim().to_i64() ?? fallback
+
+fn _worker_abs_i64(value: i64) -> i64:
+    if value < 0: 0 - value else: value
+
+fn _worker_points_bounds(points: [DrawIrPoint]) -> (bool, i64, i64, i64, i64):
+    if points.len() == 0:
+        return (false, 0, 0, 0, 0)
+    var min_x = points[0].x.to_i64()
+    var max_x = min_x
+    var min_y = points[0].y.to_i64()
+    var max_y = min_y
+    var i = 1
+    while i < points.len():
+        val px = points[i].x.to_i64()
+        val py = points[i].y.to_i64()
+        if px < min_x: min_x = px
+        if px > max_x: max_x = px
+        if py < min_y: min_y = py
+        if py > max_y: max_y = py
+        i = i + 1
+    (true, min_x - 1, min_y - 1, max_x + 1, max_y + 1)
+
+fn _worker_v4_bounds(command: DrawIrCommand) -> (bool, i64, i64, i64, i64):
+    var x = command.x.to_f64()
+    var y = command.y.to_f64()
+    var w = command.width.to_f64()
+    var h = command.height.to_f64()
+    if val Some(geom) = command.fractional_geometry:
+        x = geom.x
+        y = geom.y
+        w = geom.width
+        h = geom.height
+    var xs: [f64] = [x, x + w, x, x + w]
+    var ys: [f64] = [y, y, y + h, y + h]
+    if val Some(matrix) = command.affine_transform:
+        var i = 0
+        while i < 4:
+            val ox = xs[i]
+            val oy = ys[i]
+            xs[i] = matrix.a * ox + matrix.c * oy + matrix.tx
+            ys[i] = matrix.b * ox + matrix.d * oy + matrix.ty
+            i = i + 1
+    var left = xs[0]
+    var right = xs[0]
+    var top = ys[0]
+    var bottom = ys[0]
+    var i = 0
+    while i < 4:
+        if not (xs[i] >= -2147483648.0 and xs[i] <= 2147483647.0 and
+                ys[i] >= -2147483648.0 and ys[i] <= 2147483647.0):
+            return (false, 0, 0, 0, 0)
+        if xs[i] < left: left = xs[i]
+        if xs[i] > right: right = xs[i]
+        if ys[i] < top: top = ys[i]
+        if ys[i] > bottom: bottom = ys[i]
+        i = i + 1
+    var l = left.to_i64()
+    var t = top.to_i64()
+    var r = right.to_i64()
+    var b = bottom.to_i64()
+    if l.to_f64() > left: l = l - 1
+    if t.to_f64() > top: t = t - 1
+    if r.to_f64() < right: r = r + 1
+    if b.to_f64() < bottom: b = b + 1
+    (true, l, t, r, b)
+
+fn _worker_shadow_layer_prefix(key: text) -> text:
+    if not key.starts_with("box-shadow-layer-"):
+        return ""
+    val rest = key.slice(17, key.len())
+    val dash = rest.index_of("-")
+    if dash <= 0:
+        return ""
+    val index_part = rest.slice(0, dash)
+    val parsed_idx = index_part.to_i64() ?? -1
+    if parsed_idx < 0:
+        return ""
+    "box-shadow-layer-{index_part}-"
+
+fn _worker_flush_shadow_layer(
+    kind: text, ox: i64, oy: i64, blur: i64, spread: i64,
+    base_x0: i64, base_y0: i64, base_x1: i64, base_y1: i64,
+    x0: i64, y0: i64, x1: i64, y1: i64
+) -> (i64, i64, i64, i64):
+    if kind == "inset":
+        return (x0, y0, x1, y1)
+    val blur_pad = if blur > 0: blur else: 1
+    val spread_pad = if spread > 0: spread else: 0
+    val pad = blur_pad + spread_pad
+    val sx0 = base_x0 + ox - pad
+    val sy0 = base_y0 + oy - pad
+    val sx1 = base_x1 + ox + pad
+    val sy1 = base_y1 + oy + pad
+    (
+        if sx0 < x0: sx0 else: x0,
+        if sy0 < y0: sy0 else: y0,
+        if sx1 > x1: sx1 else: x1,
+        if sy1 > y1: sy1 else: y1
+    )
+
+fn _worker_expand_bounds_for_effects(
+    command: DrawIrCommand,
+    base_x0: i64, base_y0: i64, base_x1: i64, base_y1: i64
+) -> (bool, i64, i64, i64, i64):
+    var x0 = base_x0
+    var y0 = base_y0
+    var x1 = base_x1
+    var y1 = base_y1
+    var outline_w: i64 = 0
+    var outline_offset: i64 = 0
+    var text_shadow_blur: i64 = 0
+    var device_dx: i64 = 0
+    var device_extra_w: i64 = 0
+    var device_extra_h: i64 = 0
+    var has_shadow_schema = false
+    var has_raw_shadow = false
+    var has_legacy_shadow = false
+
+    var cur_prefix = ""
+    var cur_kind = ""
+    var cur_ox: i64 = 0
+    var cur_oy: i64 = 0
+    var cur_blur: i64 = 0
+    var cur_spread: i64 = 0
+
+    for prop in command.computed_style:
+        val k = prop.key
+        val v = prop.value
+        if k == "outline-width":
+            outline_w = _worker_parse_prop_i64(v, 0)
+        elif k == "outline-offset":
+            outline_offset = _worker_parse_prop_i64(v, 0)
+        elif k == "text-shadow-blur-px":
+            val tb = _worker_parse_prop_i64(v, 0)
+            if tb > text_shadow_blur:
+                text_shadow_blur = tb
+        elif k == "device-x-offset":
+            device_dx = _worker_parse_prop_i64(v, 0)
+        elif k == "device-extra-width":
+            device_extra_w = _worker_parse_prop_i64(v, 0)
+        elif k == "device-extra-height":
+            device_extra_h = _worker_parse_prop_i64(v, 0)
+        elif k == "box-shadow-layer-schema" and v == "web-box-shadow-layers-v1":
+            has_shadow_schema = true
+        elif k == "box-shadow-raw":
+            val trimmed = v.trim()
+            if trimmed != "" and trimmed != "none":
+                has_raw_shadow = true
+        elif k == "box-shadow":
+            val trimmed = v.trim()
+            if trimmed != "" and trimmed != "none":
+                has_legacy_shadow = true
+        else:
+            val prefix = _worker_shadow_layer_prefix(k)
+            if prefix != "":
+                if prefix != cur_prefix:
+                    if cur_prefix != "":
+                        val (nx0, ny0, nx1, ny1) = _worker_flush_shadow_layer(
+                            cur_kind, cur_ox, cur_oy, cur_blur, cur_spread,
+                            base_x0, base_y0, base_x1, base_y1, x0, y0, x1, y1
+                        )
+                        x0 = nx0
+                        y0 = ny0
+                        x1 = nx1
+                        y1 = ny1
+                    cur_prefix = prefix
+                    cur_kind = ""
+                    cur_ox = 0
+                    cur_oy = 0
+                    cur_blur = 0
+                    cur_spread = 0
+                val field = k.slice(prefix.len(), k.len())
+                if field == "kind":
+                    cur_kind = v.trim()
+                elif field == "offset-x":
+                    cur_ox = _worker_parse_prop_i64(v, 0)
+                elif field == "offset-y":
+                    cur_oy = _worker_parse_prop_i64(v, 0)
+                elif field == "blur-radius":
+                    cur_blur = _worker_parse_prop_i64(v, 0)
+                elif field == "spread-radius":
+                    cur_spread = _worker_parse_prop_i64(v, 0)
+
+    if cur_prefix != "":
+        val (nx0, ny0, nx1, ny1) = _worker_flush_shadow_layer(
+            cur_kind, cur_ox, cur_oy, cur_blur, cur_spread,
+            base_x0, base_y0, base_x1, base_y1, x0, y0, x1, y1
+        )
+        x0 = nx0
+        y0 = ny0
+        x1 = nx1
+        y1 = ny1
+
+    if (has_raw_shadow or has_legacy_shadow) and not has_shadow_schema:
+        return (true, x0, y0, x1, y1)
+
+    if outline_w > 0:
+        val opad = outline_w + _worker_abs_i64(outline_offset)
+        x0 = x0 - opad
+        y0 = y0 - opad
+        x1 = x1 + opad
+        y1 = y1 + opad
+    if text_shadow_blur > 0:
+        x0 = x0 - text_shadow_blur
+        y0 = y0 - text_shadow_blur
+        x1 = x1 + text_shadow_blur
+        y1 = y1 + text_shadow_blur
+    if device_dx < 0:
+        x0 = x0 + device_dx
+    elif device_dx > 0:
+        x1 = x1 + device_dx
+    if device_extra_w > 0:
+        x1 = x1 + device_extra_w
+    if device_extra_h > 0:
+        y1 = y1 + device_extra_h
+    (false, x0, y0, x1, y1)
+
+fn _worker_command_intersects_viewport(
+    command: DrawIrCommand,
+    offset_x: i64,
+    offset_y: i64,
+    width: i32,
+    height: i32
+) -> bool:
+    val vw = width.to_i64()
+    val vh = height.to_i64()
+    if vw <= 0 or vh <= 0:
+        return false
+    if (command.component_id == "html-canvas" or
+        command.kind == DRAW_IR_COMMAND_GROUP or
+        command.kind == DRAW_IR_COMMAND_PORT):
+        return true
+    if command.clip_rect.present:
+        val cx0 = offset_x + command.clip_rect.x.to_i64()
+        val cy0 = offset_y + command.clip_rect.y.to_i64()
+        val cx1 = cx0 + command.clip_rect.width.to_i64()
+        val cy1 = cy0 + command.clip_rect.height.to_i64()
+        if not _worker_rects_intersect(cx0, cy0, cx1, cy1, 0, 0, vw, vh):
+            return false
+
+    var bx0: i64 = 0
+    var by0: i64 = 0
+    var bx1: i64 = 0
+    var by1: i64 = 0
+    if command.affine_transform.is_some() or command.fractional_geometry.is_some():
+        val (valid, vx0, vy0, vx1, vy1) = _worker_v4_bounds(command)
+        if not valid:
+            return true
+        bx0 = vx0
+        by0 = vy0
+        bx1 = vx1
+        by1 = vy1
+    elif command.has_transform and not draw_ir_command_is_identity_transform(command):
+        val rotation = ((command.rotation_deg_milli % 360000) + 360000) % 360000
+        if (command.skew_x_deg_milli != 0 or command.skew_y_deg_milli != 0 or
+            (rotation != 0 and rotation != 90000 and
+                rotation != 180000 and rotation != 270000)):
+            return true
+        val tr = draw_ir_cpu_transform_paint_rect(command)
+        bx0 = tr.x.to_i64()
+        by0 = tr.y.to_i64()
+        bx1 = bx0 + tr.width.to_i64()
+        by1 = by0 + tr.height.to_i64()
+    elif command.kind == DRAW_IR_COMMAND_EDGE:
+        val edge_points = if val Some(edge) = command.edge: edge.points else: command.points
+        val (valid, px0, py0, px1, py1) = _worker_points_bounds(edge_points)
+        if not valid:
+            return true
+        bx0 = px0
+        by0 = py0
+        bx1 = px1
+        by1 = py1
+    elif command.kind == DRAW_IR_COMMAND_PATH:
+        if command.width <= 0 or command.height <= 0:
+            return true
+        bx0 = command.x.to_i64()
+        by0 = command.y.to_i64()
+        bx1 = bx0 + command.width.to_i64()
+        by1 = by0 + command.height.to_i64()
+    else:
+        var w = command.width.to_i64()
+        var h = command.height.to_i64()
+        if command.kind == DRAW_IR_COMMAND_TEXT and (w <= 0 or h <= 0):
+            var est_h: i64 = 32
+            for prop in command.computed_style:
+                if prop.key == "line-height":
+                    val lh = _worker_parse_prop_i64(prop.value, 0)
+                    if lh > est_h:
+                        est_h = lh
+                elif prop.key == "font-size":
+                    val fs = _worker_parse_prop_i64(prop.value, 0)
+                    if fs * 2 > est_h:
+                        est_h = fs * 2
+            if w <= 0:
+                w = if command.text_value.len() > 0:
+                    command.text_value.len().to_i64() * est_h
+                else:
+                    est_h
+            if h <= 0:
+                h = est_h
+        bx0 = command.x.to_i64()
+        by0 = command.y.to_i64()
+        bx1 = bx0 + (if w > 0: w else: 0)
+        by1 = by0 + (if h > 0: h else: 0)
+
+    val (keep_unconditionally, ex0, ey0, ex1, ey1) = _worker_expand_bounds_for_effects(
+        command, bx0, by0, bx1, by1
+    )
+    if keep_unconditionally:
+        return true
+    _worker_rects_intersect(
+        offset_x + ex0, offset_y + ey0, offset_x + ex1, offset_y + ey1,
+        0, 0, vw, vh
+    )
+
+fn _worker_cull_composition_to_viewport(
+    composition: DrawIrComposition, width: i32, height: i32
+) -> DrawIrComposition:
+    """Cull offscreen DrawIR commands against the scrolled viewport while keeping root/fixed/visible commands."""
+    if width <= 0 or height <= 0:
+        return composition
+    var culled_batches: [DrawIrBatch] = []
+    var schema = DRAW_IR_SCHEMA_VERSION
+    var batch_idx = 0
+    while batch_idx < composition.batches.len():
+        val batch = composition.batches[batch_idx]
+        val ox = batch.embedding.x.to_i64()
+        val oy = batch.embedding.y.to_i64()
+        var kept: [DrawIrCommand] = []
+        for command in batch.commands:
+            if _worker_command_intersects_viewport(command, ox, oy, width, height):
+                kept.push(command)
+        if batch_idx == 0 or kept.len() > 0:
+            val batch_schema = if batch.schema == DRAW_IR_SCHEMA_VERSION_V4:
+                draw_ir_commands_schema(kept)
+            else:
+                batch.schema
+            if batch_schema == DRAW_IR_SCHEMA_VERSION_V4:
+                schema = DRAW_IR_SCHEMA_VERSION_V4
+            culled_batches.push(DrawIrBatch(
+                schema: batch_schema,
+                batch_id: batch.batch_id,
+                backend_target: batch.backend_target,
+                source: batch.source,
+                embedding: batch.embedding,
+                commands: kept
+            ))
+        batch_idx = batch_idx + 1
+    DrawIrComposition(
+        schema: schema,
+        composition_id: composition.composition_id,
+        scene_key: composition.scene_key,
+        backend_target: composition.backend_target,
+        batches: culled_batches,
+        generation: composition.generation
+    )
+
 fn _worker_frame(
     session: BrowserSession,
     render_session: SimpleWebRenderSession,
@@ -250,8 +634,11 @@ fn _worker_frame(
         session.animation_start_time_ms + layout.animation_next_ms
     else:
         -1
+    val culled_composition = _worker_cull_composition_to_viewport(
+        layout.composition, width, height
+    )
     val frame_image_resources = browser_renderer_referenced_image_resources(
-        layout.composition, session.image_resources
+        culled_composition, session.image_resources
     )
     val composition_revision = render_session.counters.composition_revision
     val document_title = if session.current_title == session.current_url:
@@ -280,7 +667,7 @@ fn _worker_frame(
                 history_proposal = value
     val legacy_encoded = if history_proposal != "":
         browser_renderer_frame_encode_with_history_proposal(
-            layout.composition,
+            culled_composition,
             message.generation,
             response_request_id,
             message.request_id,
@@ -328,7 +715,7 @@ fn _worker_frame(
                 [0, 0, width.to_i64(), height.to_i64()]
             )
         browser_renderer_frame_encode_with_retained_damage(
-            layout.composition,
+            culled_composition,
             message.generation,
             response_request_id,
             message.request_id,
@@ -1260,11 +1647,14 @@ pub fn hosted_browser_renderer_handle_init(
         session.animation_start_time_ms + layout.animation_next_ms
     else:
         -1
+    val culled_composition = _worker_cull_composition_to_viewport(
+        layout.composition, width, height
+    )
     val frame_image_resources = browser_renderer_referenced_image_resources(
-        layout.composition, session.image_resources
+        culled_composition, session.image_resources
     )
     browser_renderer_frame_encode_with_state_and_images(
-        layout.composition,
+        culled_composition,
         message.generation,
         response_request_id,
         message.request_id,
