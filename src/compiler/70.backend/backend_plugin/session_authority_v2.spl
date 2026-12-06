@@ -4,7 +4,7 @@
 
 use compiler.common.backend_plugin.model.{
     BackendCapabilityAttestationKindV2,
-    BackendPluginRequestV1, BackendPluginDescriptorV1,
+    BackendPluginRequestV1, BackendPluginDescriptorV1, BackendRole, BackendCapability,
     backend_plugin_is_provider_attested_v2,
     backend_plugin_is_bridge_projected_v2
 }
@@ -15,6 +15,8 @@ use compiler.backend.backend_plugin.loader.{
     load_backend, load_backend_with_descriptor_v2
 }
 use compiler.backend.backend_plugin.session.{BackendSession}
+use compiler.backend.backend_plugin.admission.{admit_backend_plugin}
+use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1, BUILTIN_SESSION_HANDLE, resolve_builtin_backend}
 use compiler.backend.codegen_types.{CodegenOutput, CodegenOutputKind}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use compiler.mir.mir_instructions.{MirModule}
@@ -161,6 +163,7 @@ struct _BackendSessionAuthorityRecordV2:
     session: BackendSession
     state: BackendSessionAuthorityStateV2
     uses: [_BackendSessionCompileUseRecordV2]
+    canonical_loader_origin: bool
 
 var _next_backend_session_owner_identity_v2: u64 = 1u64
 
@@ -365,7 +368,7 @@ pub fn backend_session_authority_open_v2(
         receipt_hash: loaded.receipt.hash())
     owner.records.push(_BackendSessionAuthorityRecordV2(
         token: token, session: loaded,
-        state: BackendSessionAuthorityStateV2.Accepting, uses: []))
+        state: BackendSessionAuthorityStateV2.Accepting, uses: [], canonical_loader_origin: true))
     owner.next_generation = owner.next_generation + 1u64
     Ok(token)
 
@@ -394,7 +397,7 @@ pub fn backend_session_authority_open_with_descriptor_v2(
         receipt_hash: loaded.receipt.hash())
     owner.records.push(_BackendSessionAuthorityRecordV2(
         token: token, session: loaded,
-        state: BackendSessionAuthorityStateV2.Accepting, uses: []))
+        state: BackendSessionAuthorityStateV2.Accepting, uses: [], canonical_loader_origin: false))
     owner.next_generation = owner.next_generation + 1u64
     Ok(token)
 
@@ -857,6 +860,47 @@ pub class BackendSessionOwnedLeaseV2:
             authority: authority, token: token,
             backend_name: projection.provider_identity,
             receipt_hash: projection.receipt_hash, retired: false))
+
+    # Re-project the live owner rather than treating a facade's name or receipt
+    # as permission. Descriptor-injection and dynamic routes are deliberately
+    # outside the post-MIR leaf cache's built-in provider contract.
+    fn builtin_llvm_cache_receipt_v2(target: text) -> Result<text, text>:
+        if self.retired:
+            return Err("retired")
+        val index = _backend_session_record_index_v2(self.authority, self.token)
+        if index < 0:
+            return Err("unknown-or-substituted")
+        val record = self.authority.records[index]
+        if record.state != BackendSessionAuthorityStateV2.Accepting or record.uses.len() != 0:
+            return Err("not-idle-accepting")
+        val session = record.session
+        val request = session.request
+        val receipt = session.receipt
+        if not record.canonical_loader_origin or request.has_plugin_path or request.plugin_path != "" or
+                session.dynamic_adapter.is_some() or session.handle != BUILTIN_SESSION_HANDLE or session.adapter.is_none() or
+                session.closed or session.cancelled:
+            return Err("not-live-canonical-builtin")
+        if request.backend_name != "llvm" or request.role != BackendRole.CompilerAot or
+                request.target != target or request.mir_abi_digest != BUILTIN_MIR_ABI_DIGEST_V1 or
+                request.features.len() != 0 or request.required_capabilities.len() != 1 or
+                request.required_capabilities[0] != BackendCapability.ObjectEmit:
+            return Err("not-llvm-aot-request")
+        if session.descriptor.provider_identity != "llvm" or receipt.provider_identity != "llvm" or
+                receipt.plugin_path_policy != "builtin" or receipt.target != target or
+                receipt.role != request.role or receipt.optimization != request.optimization or
+                receipt.mir_abi_digest != request.mir_abi_digest or
+                self.backend_name != "llvm" or self.receipt_hash != self.token.receipt_hash or
+                receipt.hash() != self.token.receipt_hash:
+            return Err("provider-receipt-mismatch")
+        val canonical_descriptor = match resolve_builtin_backend(request):
+            case Err(_): return Err("canonical-descriptor-unavailable")
+            case Ok(value): value
+        val canonical_receipt = match admit_backend_plugin(request, canonical_descriptor):
+            case Err(_): return Err("canonical-receipt-unavailable")
+            case Ok(value): value
+        if canonical_receipt.hash() != self.token.receipt_hash:
+            return Err("canonical-receipt-mismatch")
+        Ok(self.token.receipt_hash)
 
     fn compile_owned_aot_into_path_v2(
         module: MirModule, is_release: bool, opt_level: i64, target_cpu: text,
