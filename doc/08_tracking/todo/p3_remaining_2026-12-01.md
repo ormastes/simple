@@ -327,3 +327,10 @@ Open pure-Simple work carried forward:
    `simpleos_freestanding_array_sort_provider` ~6). Mining correction:
    `calloc`/`free` are probe-bound (their one untagged decl is in the
    packed-bytes probe) — exclusions alongside `rt_array_bytes_basis_ptr`.
+   Batch 16b (2026-12-07, #15022) COMPLETED the `rt_file_read_text` family
+   (last 5 spec decls tagged, 39 wraps incl. one for-in-lines hoist and one
+   manual multiline wrap caught by the straggler check): um 5 -> 0,
+   `migration_required -> evidence_required`; `migration` 3758 -> 3757
+   expected; baseline -2 (11220 -> 11218). Remaining heavy lanes:
+   `rt_alloc`/`rt_env_get` (7-decl), `rt_file_read_bytes` (5), the
+   `rt_thread_*` family, `rt_channel_is_closed`.
