@@ -41,7 +41,7 @@ use compiler.mir._MirLoweringExpr.enum_payload_type_identity.{mir_hir_type_is_sy
 # - Method calls (instance, trait, static, free function / UFCS)
 # - Array, tuple, set, and constant expression lowering
 # - Field access
-use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, TYPE_I64}
+use compiler.frontend.core.types.{custom_primitive_underlying_type_tag_by_symbol, custom_primitive_underlying_type_tag_by_name, TYPE_I64, TYPE_F64}
 
 use compiler.mir.mir_data.*
 use compiler.mir._MirLoweringExpr.function_signature_owner.*
@@ -7042,13 +7042,18 @@ impl MirLowering:
         binary operand, else -1. Only a declared type counts: a layout-name
         note alone proves nothing. The canonical symbol, not the spelling,
         identifies the unit: two modules may each declare a unit of one name."""
+        self.binary_operand_tagged_unit_symbol_v1(operand, local, TYPE_I64)
+
+    me binary_operand_tagged_unit_symbol_v1(operand: HirExpr, local: LocalId, want_tag: i64) -> i64:
+        """Canonical type-symbol id of the declared `unit` type of a binary
+        operand when the unit's underlying type tag is `want_tag`, else -1."""
         if val declared = self.receiver_declared_or_result_type(operand, local):
             match declared.kind:
                 case HirTypeKind.Named(unit_sym, _):
                     if not self.hir_named_is_declared_unit(unit_sym):
                         return -1
                     val unit_name = self.symbols.symbol_name_scalar_raw(unit_sym.id)
-                    if custom_primitive_underlying_type_tag_by_name(unit_name) == TYPE_I64:
+                    if custom_primitive_underlying_type_tag_by_name(unit_name) == want_tag:
                         return self.canonical_mir_type_symbol(unit_sym).id
                 case _: ()
         -1
@@ -7072,6 +7077,28 @@ impl MirLowering:
             word = b.emit_load(mir_operand_copy(local), MirType.i64())
         else:
             word = b.emit_bitcast(mir_operand_copy(local), MirType.i64())
+        self.builder = b
+        word
+    me local_is_f64_scalar_v1(local: LocalId) -> bool:
+        if val t = self.local_mir_type_of(local):
+            match t.kind:
+                case MirTypeKind.F64: return true
+                case _: return false
+        false
+    me unit_order_f64_payload(local: LocalId) -> LocalId:
+        """f64 payload of an f64-backed unit operand, the float twin of
+        unit_div_payload_word: a raw f64 is itself; a one-field record wrapper
+        is a POINTER, so its f64 field 0 is loaded (an i64 load + compare
+        would order the bit pattern, not the value); any other word is
+        bit-cast, which preserves the payload bits."""
+        if self.local_is_f64_scalar_v1(local):
+            return local
+        var b = self.builder
+        var word = local
+        if self.box_runtime_value_local_is_record(local):
+            word = b.emit_load(mir_operand_copy(local), MirType.f64())
+        else:
+            word = b.emit_bitcast(mir_operand_copy(local), MirType.f64())
         self.builder = b
         word
     me rewrap_unit_word_like(unit_local: LocalId, word: LocalId) -> LocalId:
@@ -7930,12 +7957,16 @@ impl MirLowering:
                                 case _:
                                     return binop_eq_local
                     if not binop_dispatched:
-                        # Ordering between two values of the SAME i64-backed
-                        # `unit` (bug arm64_native_unit_ordering_lifecycle_journal):
+                        # Ordering between two values of the SAME i64- or
+                        # f64-backed `unit` (bug arm64_native_unit_ordering_lifecycle_journal;
+                        # f64 arm: mir_unit_ordering_non_i64_units_2026-11-30):
                         # the unit operator matrix (30.types/units/unit_ops.spl)
                         # allows comparisons for every role, and a plain unit
-                        # declares no __lt__. Compare the payload words. Mixed
-                        # units, unit-vs-scalar and non-i64 units stay refused.
+                        # declares no __lt__. Compare the payload words (i64)
+                        # or payload floats (f64). Mixed units, unit-vs-scalar,
+                        # f32- and narrow-int-backed units stay refused: their
+                        # payload needs its own width/signedness-correct load,
+                        # which is unverified.
                         var unit_order_op = MirBinOp.Eq
                         var unit_order_admitted = false
                         match op:
@@ -7968,6 +7999,14 @@ impl MirLowering:
                                 val unit_order_local = b_unit_order.emit_binop(unit_order_op, mir_operand_copy(unit_left_word), mir_operand_copy(unit_right_word), MirType.bool())
                                 self.builder = b_unit_order
                                 return unit_order_local
+                            val unit_order_f_left = self.binary_operand_tagged_unit_symbol_v1(left, left_local, TYPE_F64)
+                            if unit_order_f_left >= 0 and unit_order_f_left == self.binary_operand_tagged_unit_symbol_v1(right, right_local, TYPE_F64):
+                                val unit_left_f = self.unit_order_f64_payload(left_local)
+                                val unit_right_f = self.unit_order_f64_payload(right_local)
+                                var b_unit_forder = self.builder
+                                val unit_order_f_local = b_unit_forder.emit_binop(unit_order_op, mir_operand_copy(unit_left_f), mir_operand_copy(unit_right_f), MirType.bool())
+                                self.builder = b_unit_forder
+                                return unit_order_f_local
                     if not binop_dispatched:
                         # No matching (or an ambiguous) dunder method for
                         # this op -- the generic emit_binop below is
