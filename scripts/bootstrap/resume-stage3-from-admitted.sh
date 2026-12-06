@@ -1459,11 +1459,14 @@ bootstrap_stage_sanity() (
   version_status=0; version=$(run_timeout 10 "$candidate_sanity" --version 2>&1) || version_status=$?
   version_match_status=1
   if [ "$version_expect_status" -eq 0 ] && \
-    [ "$version" = "simple-bootstrap $version_expected" ]; then
+    [ "$version" = "Simple v$version_expected" ]; then
     version_match_status=0
   fi
+  # Negative control for the current src/app/cli/main.spl entry (the same
+  # route bootstrap-from-scratch.sh records): an unknown token exits 2 with
+  # "file not found:"; main.spl accepts `run`, so the retired probe cannot pass.
   unsupported_status=0
-  unsupported=$(run_timeout 10 "$candidate_sanity" run scripts/check/cert/redeploy_gate/fixtures/p2_add.spl 2>&1) || unsupported_status=$?
+  unsupported=$(run_timeout 10 "$candidate_sanity" bootstrap-retired-entry-probe 2>&1) || unsupported_status=$?
   frontend_status=0
   CANDIDATE_FRONTEND_BACKEND="$stage2_backend" \
     CANDIDATE_FRONTEND_BOOTSTRAP=0 \
@@ -1488,7 +1491,7 @@ bootstrap_stage_sanity() (
   sanity_status=fail
   if [ "$version_status" -eq 0 ] && [ "$version_expect_status" -eq 0 ] && \
     [ "$version_match_status" -eq 0 ] && \
-    [ "$unsupported_status" -eq 1 ] && case "$unsupported" in *"unknown command 'run'"*) true;; *) false;; esac && \
+    [ "$unsupported_status" -eq 2 ] && case "$unsupported" in *"file not found: bootstrap-retired-entry-probe"*) true;; *) false;; esac && \
     [ "$frontend_status" -eq 0 ] && [ "$before" = "$after" ]; then sanity_status=pass; fi
   { echo schema=simple-bootstrap-sanity-evidence-v1; echo status="$sanity_status"; \
     echo candidate_sha256_before="$before"; echo version_status="$version_status"; \
