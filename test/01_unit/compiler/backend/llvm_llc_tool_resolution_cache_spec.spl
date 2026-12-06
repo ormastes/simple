@@ -8,11 +8,11 @@ Bug: doc/08_tracking/bug/native_build_llc_probe_per_unit_transient_not_found_202
 # @cover src/compiler/95.interp/interpreter/llvm/tools.spl
 # @req REQ-LLVM-TOOL-PROBE-CACHE
 
-use std.spec.{describe, it, expect, step}
+use std.spec.{describe, it, expect, step, skip}
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
 use compiler.backend.llvm_backend_tools.{
     llvm_llc_not_found_message_v1,
-    llvm_combine_tool_probe_diagnostics_v1
+    llvm_object_tool_v1, llvm_combine_tool_probe_diagnostics_v1
 }
 use compiler.interp.interpreter.llvm.tools.{
     ToolProbeOutcome,
@@ -24,6 +24,13 @@ use compiler.interp.interpreter.llvm.tools.{
     tool_probe_diagnostic_for_candidates,
     find_tool_cache_lock_is_free
 }
+
+@when(os="linux"):
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, env_get_nullable, env_set, env_remove_process, file_write, process_run}
+use std.nogc_sync_mut.io.sysinfo_ops.getpid
+use std.nogc_sync_mut.io.native_tool_authority_v1.native_tool_strict_requested_v1
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+@end
 
 describe "LLVM object tool resolution cache and per-tool diagnostics":
     it "exposes canonical llc and clang candidate lists":
@@ -89,3 +96,36 @@ describe "LLVM object tool resolution cache and per-tool diagnostics":
         expect(body).to_contain("llvm_combine_tool_probe_diagnostics_v1(")
         # Must not call llvm_object_llc_v1() and then find_clang() a second time.
         expect(body.contains("llvm_object_llc_v1()")).to_equal(false)
+
+    @when(os="linux"):
+    it "executes one successful override probe when tool globals cannot persist":
+        if native_tool_strict_requested_v1():
+            skip("unmanaged LLVM warm probe", "managed tool authority excludes the PATH override under test")
+            return
+        step("install a private clang candidate that records each version probe")
+        val root = "{cwd()}/build/test/llvm_warm_probe_{getpid()}"
+        val tool = "{root}/clang-23"
+        val script = "#!/bin/sh\nprintf 'probe\\n' >> \"$0.probes\"\nexit 0\n"
+        val created = dir_create_all(root) and file_write(tool, script)
+        val (out, err, status) = process_run("/bin/chmod", ["+x", tool])
+        val previous = env_get_nullable("SIMPLE_LLVM_BIN")
+        val previous_cache = env_get_nullable("SIMPLE_TOOL_PROBE_NOCACHE")
+        val uncached = env_set("SIMPLE_TOOL_PROBE_NOCACHE", "1")
+        val configured = env_set("SIMPLE_LLVM_BIN", root)
+        reset_find_tool_cache()
+        step("resolve inside a transient scope and compare before releasing its storage")
+        val started = transient_scope_begin()
+        var matched = false
+        var ended = false
+        if started:
+            matched = llvm_object_tool_v1() == tool
+            ended = transient_scope_end()
+        val probes = file_read_text("{tool}.probes")
+        val restored = if previous.is_some(): env_set("SIMPLE_LLVM_BIN", previous.unwrap()) else: env_remove_process("SIMPLE_LLVM_BIN")
+        val cache_restored = if previous_cache.is_some(): env_set("SIMPLE_TOOL_PROBE_NOCACHE", previous_cache.unwrap()) else: env_remove_process("SIMPLE_TOOL_PROBE_NOCACHE")
+        val removed = dir_remove_all(root)
+        expect(created and configured and restored and uncached and cache_restored and removed).to_equal(true)
+        expect(status).to_equal(0)
+        expect(started and ended and matched).to_equal(true)
+        expect(probes).to_equal("probe\n")
+    @end
