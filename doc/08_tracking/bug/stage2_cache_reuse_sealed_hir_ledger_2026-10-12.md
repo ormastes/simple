@@ -1,6 +1,6 @@
 # Stage2 cache reuse lane blocked by admission seal ordering (2026-10-12)
 
-Status: OPEN (P1). Blocks warm-cache step-1 reruns; workaround is
+Status: fix-implemented-verification-pending (2026-12-07: writable fallback ledger added in `src/app/cli/shard_ledger_queue_v1.spl` + `native_build_main.spl` and owner-write restore on validated Stage-2 cache reuse in `bootstrap-from-scratch.sh`; pending Stage-2/3 binary rebuild + two-cycle bootstrap reuse verification). Blocks warm-cache step-1 reruns; workaround was
 `--invalidate-cache=stage2` (full rebuild) for every cycle.
 
 ## Symptom

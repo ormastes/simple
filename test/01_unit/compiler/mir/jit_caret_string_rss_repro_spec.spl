@@ -1,0 +1,77 @@
+# Reproducer spec for caret_cs_jit_lane_never_frees_rss_growth_2026-11-14:
+# The `keep = "x" + i.to_text()` overwrite loop and self-append patterns from
+# `cs_main.spl` must execute with bounded RSS rather than leaking temporaries.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @req REQ-SSPEC-COMPILER
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, file_exists, file_read, file_write, dir_create_all, dir_remove_all, process_run, process_run_timeout, getpid, time_now_unix_micros}
+
+fn _rss_kb_self() -> i64:
+    val content = file_read("/proc/self/status")
+    for line in content.split("\n"):
+        if line.starts_with("VmRSS:"):
+            val cleaned = line.replace("VmRSS:", "").replace("kB", "").trim()
+            return cleaned.to_i64() ?? -1
+    -1
+
+fn _seed_or_simple_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "" and file_exists(from_env):
+        return from_env
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    val (exe_out, _exe_err, exe_rc) = process_run("/bin/readlink", ["-f", "/proc/self/exe"])
+    val trimmed = exe_out.trim()
+    if exe_rc == 0 and trimmed != "" and file_exists(trimmed):
+        return trimmed
+    "bin/simple"
+
+describe "caret cs string temporary reclamation reproducer":
+    it "keeps string overwrite loop RSS bounded in-process":
+        val before = _rss_kb_self()
+        var keep = ""
+        var i = 0
+        while i < 50000:
+            keep = "x" + i.to_text()
+            i = i + 1
+        expect(keep).to_equal("x49999")
+        val after = _rss_kb_self()
+        if before > 0 and after > 0:
+            expect(after - before < 32768).to_equal(true)
+
+    it "keeps string overwrite loop RSS bounded under --mode=jit":
+        val dir = "build/test_tmp/jit_caret_rss_{getpid()}_{time_now_unix_micros()}"
+        val _ = dir_create_all(dir)
+        val probe = dir + "/probe.spl"
+        val _w = file_write(probe,
+            "use app.io.mod.{{file_read}}\n" +
+            "fn rss_kb() -> i64:\n" +
+            "    for line in file_read(\"/proc/self/status\").split(\"\\n\"):\n" +
+            "        if line.starts_with(\"VmRSS:\"):\n" +
+            "            return line.replace(\"VmRSS:\", \"\").replace(\"kB\", \"\").trim().to_i64() ?? -1\n" +
+            "    -1\n" +
+            "fn main() -> i64:\n" +
+            "    val start = rss_kb()\n" +
+            "    var keep = \"\"\n" +
+            "    var i = 0\n" +
+            "    while i < 100000:\n" +
+            "        keep = \"x\" + i.to_text()\n" +
+            "        i = i + 1\n" +
+            "    val end_rss = rss_kb()\n" +
+            "    val delta = if start > 0 and end_rss > 0: end_rss - start else: 0\n" +
+            "    val rss_ok = delta < 8192\n" +
+            "    print \"JIT_RSS delta={{delta}} rss_ok={{rss_ok}} keep={{keep}}\"\n" +
+            "    0\n")
+        val bin = _seed_or_simple_bin()
+        val (out, err, rc) = process_run_timeout(bin, ["run", probe, "--mode=jit"], 120000)
+        val _rm = dir_remove_all(dir)
+        if rc != 0:
+            print "JIT_PROBE_FAIL bin={bin} rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("keep=x99999")
+        expect(out).to_contain("rss_ok=true")
