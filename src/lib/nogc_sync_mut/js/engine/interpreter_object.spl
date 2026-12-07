@@ -406,6 +406,7 @@ impl JsInterpreter:
             roots.push(body_t_id)
         # Host bindings and well-known prototypes.
         roots.push(self.host_window_id)
+        roots.push(self.standalone_global_id)
         roots.push(self.host_document_id)
         roots.push(self.host_body_id)
         roots.push(self.host_location_id)
@@ -629,7 +630,7 @@ impl JsInterpreter:
 
         # The window object is the global scope (todo 635): a write to a name
         # the script declared (`var gv; window.gv = 5`) is that binding.
-        if obj_id == self.host_window_id and obj_id >= 0:
+        if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
             if self._is_unforgeable_host_global(key) or self._host_global_attached(key):
                 return
             if self.env_stack.get_var_scope_binding(key).is_some() or self.global_var_dict.has(key) or _js_is_builtin_global_name(key):
@@ -653,7 +654,7 @@ impl JsInterpreter:
                 self.object_store.set_obj_proto_id_from_val(obj_id, stored_value)
         elif key.starts_with("__simple_"):
             self.object_store.mark_special_object(obj_id)
-        elif (obj_id >= 1 and obj_id != self.host_window_id and obj_id != self.host_document_id
+        elif (obj_id >= 1 and obj_id != self.host_window_id and obj_id != self.standalone_global_id and obj_id != self.host_document_id
                 and obj_id != self.host_body_id and obj_id != self.host_location_id
                 and obj_id != self.host_navigator_id and obj_id != self.host_chrome_id
                 and obj_id != self.host_session_storage_id and obj_id != self.host_local_storage_id
@@ -750,9 +751,18 @@ impl JsInterpreter:
                     pass_dn
         # The window object mirrors the global scope: a top-level `var X`
         # or undeclared assignment is readable as `window.X`. Miss path only.
-        if obj_id == self.host_window_id and obj_id >= 0:
-            if key == "window" or key == "self" or key == "globalThis":
+        if (obj_id == self.host_window_id or obj_id == self.standalone_global_id) and obj_id >= 0:
+            if key == "globalThis":
+                return JsValue.Object(id: obj_id)
+            if obj_id == self.host_window_id and (key == "window" or key == "self"):
                 return JsValue.Object(id: self.host_window_id)
+            if self.node_compat_enabled:
+                if key == "Buffer":
+                    return self._native_node_buffer_global()
+                if key == "process":
+                    return self._native_node_process_object()
+                if key == "require":
+                    return self._native_node_require_function()
             if val Some(global_value) = self.lookup_global_value(key):
                 return global_value
             # Builtins resolved by the identifier path (`Array`, `Math`,

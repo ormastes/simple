@@ -102,3 +102,26 @@ describe "JS engine per-call RSS and frame bounds":
                 Err(e):
                     out = "ERR: {e.message}"
         expect(out).to_equal("180000")
+
+    it "does not charge released scopes on non-empty tree-walked calls":
+        val logger = JsLogger.new("js-call-tw-budget-spec", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        var cache = interp.bytecode
+        cache.enabled = false
+        interp.bytecode = cache
+        # At 20 steps/scope, 2,500 calls would burn 50,000 scope steps alone and
+        # exhaust a 45,000-step budget; refunding released frames keeps cost to
+        # expression steps only.
+        interp.execution_step_budget = 45000
+
+        val src = "function add1(x) { return x + 1; } var n = 0; var s = 0; while (n < 2500) { s = add1(n); n = n + 1; } var r = '' + n + ':' + s;"
+        val prog = JsParser.new(src, logger).parse_program()
+        var out = ""
+        if val Ok(stmts) = prog:
+            match interp.execute(stmts):
+                Ok(_):
+                    if val Some(v) = interp.lookup_global_value("r"):
+                        out = js_to_string(v)
+                Err(e):
+                    out = "ERR: {e.message}"
+        expect(out).to_equal("2500:2500")
