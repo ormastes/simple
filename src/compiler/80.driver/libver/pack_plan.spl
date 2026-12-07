@@ -185,27 +185,12 @@ fn carbon_lib_plan_action_name(action: i64) -> text:
         case 4: "VERSION_BUMP_REQUIRED"
         case _: "UNKNOWN"
 
-fn carbon_lib_plan_compute(plan: CarbonLibPackPlanV1) -> CarbonLibPackPlanV1:
-    if plan.error != "":
-        return plan
-    val n = plan.names.len()
+fn _pack_compute_topo_waves(n: i64, dep_from: [i64], dep_to: [i64]) -> (bool, i64, [i64]):
     var waves: [i64] = []
-    var actions: [i64] = []
-    var reasons: [text] = []
-    var iface_changed: [bool] = []
-    var dep_body_changed: [bool] = []
-    var dep_iface_changed: [bool] = []
     var i = 0
     while i < n:
         waves.push(-1)
-        actions.push(PACK_ACTION_UP_TO_DATE)
-        reasons.push("up-to-date")
-        iface_changed.push(false)
-        dep_body_changed.push(false)
-        dep_iface_changed.push(false)
         i = i + 1
-
-    # Iterative topological wave assignment (Kahn-style depth pass).
     var placed: i64 = 0
     var max_wave: i64 = 0
     var wave_iter: i64 = 0
@@ -217,8 +202,8 @@ fn carbon_lib_plan_compute(plan: CarbonLibPackPlanV1) -> CarbonLibPackPlanV1:
             if waves[u] < 0:
                 var all_deps_placed = true
                 var e = 0
-                while e < plan.dep_from.len():
-                    if plan.dep_from[e] == u and waves[plan.dep_to[e]] < 0:
+                while e < dep_from.len():
+                    if dep_from[e] == u and waves[dep_to[e]] < 0:
                         all_deps_placed = false
                         break
                     e = e + 1
@@ -235,8 +220,28 @@ fn carbon_lib_plan_compute(plan: CarbonLibPackPlanV1) -> CarbonLibPackPlanV1:
         if not progressed:
             break
         wave_iter = wave_iter + 1
+    (placed < n, max_wave, waves)
 
-    if placed < n:
+fn carbon_lib_plan_compute(plan: CarbonLibPackPlanV1) -> CarbonLibPackPlanV1:
+    if plan.error != "":
+        return plan
+    val n = plan.names.len()
+    var actions: [i64] = []
+    var reasons: [text] = []
+    var iface_changed: [bool] = []
+    var dep_body_changed: [bool] = []
+    var dep_iface_changed: [bool] = []
+    var i = 0
+    while i < n:
+        actions.push(PACK_ACTION_UP_TO_DATE)
+        reasons.push("up-to-date")
+        iface_changed.push(false)
+        dep_body_changed.push(false)
+        dep_iface_changed.push(false)
+        i = i + 1
+
+    val (has_cycle, max_wave, waves) = _pack_compute_topo_waves(n, plan.dep_from, plan.dep_to)
+    if has_cycle:
         return CarbonLibPackPlanV1(
             names: plan.names, domains: plan.domains, semvers: plan.semvers,
             abi_majors: plan.abi_majors, abi_minors: plan.abi_minors,
@@ -364,3 +369,446 @@ fn carbon_lib_plan_summary_sdn(plan: CarbonLibPackPlanV1) -> text:
     if rows.len() > 0:
         out = out + rows.join("\n") + "\n"
     out
+
+# Extended flat-SoA planner (`CarbonLibPackPlanV2`) adding:
+#   - `spec_facts_digests`: body-sensitive consumer-leaking facts
+#     (type/layout/effect facts, generic bodies/args, inline/@inline bodies,
+#      macro definitions, AOP/aspect advice, const values)
+#   - `compat_digests`: target triple, cpu_tier, ABI, semantic_mode,
+#     build_profile (debug/spy/release), compiler_identity, runtime_identity
+#   - per-pack work counters (`parsed_files`, `typed_files`, `lowered_files`,
+#     `emitted_files`) where `UP_TO_DATE` and `RELINK_ONLY` record 0/0/0/0.
+struct CarbonLibPackPlanV2:
+    names: [text]
+    domains: [text]
+    semvers: [text]
+    abi_majors: [i64]
+    abi_minors: [i64]
+    file_counts: [i64]
+    source_digests: [text]
+    iface_digests: [text]
+    spec_facts_digests: [text]
+    compat_digests: [text]
+    prev_source_digests: [text]
+    prev_iface_digests: [text]
+    prev_spec_facts_digests: [text]
+    prev_compat_digests: [text]
+    prev_semvers: [text]
+    prev_abi_majors: [i64]
+    is_executable: [bool]
+    dep_from: [i64]
+    dep_to: [i64]
+    actions: [i64]
+    waves: [i64]
+    reasons: [text]
+    invalidation_causes: [text]
+    parsed_files: [i64]
+    typed_files: [i64]
+    lowered_files: [i64]
+    emitted_files: [i64]
+    has_cycle: bool
+    error: text
+    strict_version_bump: bool
+
+fn carbon_lib_plan_v2_new(strict_version_bump: bool) -> CarbonLibPackPlanV2:
+    CarbonLibPackPlanV2(
+        names: [], domains: [], semvers: [],
+        abi_majors: [], abi_minors: [], file_counts: [],
+        source_digests: [], iface_digests: [],
+        spec_facts_digests: [], compat_digests: [],
+        prev_source_digests: [], prev_iface_digests: [],
+        prev_spec_facts_digests: [], prev_compat_digests: [],
+        prev_semvers: [], prev_abi_majors: [],
+        is_executable: [],
+        dep_from: [], dep_to: [],
+        actions: [], waves: [], reasons: [], invalidation_causes: [],
+        parsed_files: [], typed_files: [], lowered_files: [], emitted_files: [],
+        has_cycle: false, error: "",
+        strict_version_bump: strict_version_bump
+    )
+
+fn carbon_lib_plan_v2_add_pack(
+    plan: CarbonLibPackPlanV2,
+    name: text,
+    domain: text,
+    semver: text,
+    abi_major: i64,
+    abi_minor: i64,
+    file_count: i64,
+    source_digest: text,
+    iface_digest: text,
+    spec_facts_digest: text,
+    compat_digest: text,
+    prev_source_digest: text,
+    prev_iface_digest: text,
+    prev_spec_facts_digest: text,
+    prev_compat_digest: text,
+    prev_semver: text,
+    prev_abi_major: i64,
+    is_executable: bool
+) -> CarbonLibPackPlanV2:
+    if _pack_index_of(plan.names, name) >= 0:
+        return CarbonLibPackPlanV2(
+            names: plan.names, domains: plan.domains, semvers: plan.semvers,
+            abi_majors: plan.abi_majors, abi_minors: plan.abi_minors, file_counts: plan.file_counts,
+            source_digests: plan.source_digests, iface_digests: plan.iface_digests,
+            spec_facts_digests: plan.spec_facts_digests, compat_digests: plan.compat_digests,
+            prev_source_digests: plan.prev_source_digests, prev_iface_digests: plan.prev_iface_digests,
+            prev_spec_facts_digests: plan.prev_spec_facts_digests, prev_compat_digests: plan.prev_compat_digests,
+            prev_semvers: plan.prev_semvers, prev_abi_majors: plan.prev_abi_majors,
+            is_executable: plan.is_executable,
+            dep_from: plan.dep_from, dep_to: plan.dep_to,
+            actions: plan.actions, waves: plan.waves, reasons: plan.reasons,
+            invalidation_causes: plan.invalidation_causes,
+            parsed_files: plan.parsed_files, typed_files: plan.typed_files,
+            lowered_files: plan.lowered_files, emitted_files: plan.emitted_files,
+            has_cycle: plan.has_cycle, error: "duplicate-pack: " + name,
+            strict_version_bump: plan.strict_version_bump
+        )
+    var names = plan.names
+    var domains = plan.domains
+    var semvers = plan.semvers
+    var abi_majors = plan.abi_majors
+    var abi_minors = plan.abi_minors
+    var file_counts = plan.file_counts
+    var source_digests = plan.source_digests
+    var iface_digests = plan.iface_digests
+    var spec_facts_digests = plan.spec_facts_digests
+    var compat_digests = plan.compat_digests
+    var prev_source_digests = plan.prev_source_digests
+    var prev_iface_digests = plan.prev_iface_digests
+    var prev_spec_facts_digests = plan.prev_spec_facts_digests
+    var prev_compat_digests = plan.prev_compat_digests
+    var prev_semvers = plan.prev_semvers
+    var prev_abi_majors = plan.prev_abi_majors
+    var is_exec = plan.is_executable
+    var actions = plan.actions
+    var waves = plan.waves
+    var reasons = plan.reasons
+    var causes = plan.invalidation_causes
+    var parsed_files = plan.parsed_files
+    var typed_files = plan.typed_files
+    var lowered_files = plan.lowered_files
+    var emitted_files = plan.emitted_files
+
+    names.push(name)
+    domains.push(domain)
+    semvers.push(semver)
+    abi_majors.push(abi_major)
+    abi_minors.push(abi_minor)
+    file_counts.push(file_count)
+    source_digests.push(source_digest)
+    iface_digests.push(iface_digest)
+    spec_facts_digests.push(spec_facts_digest)
+    compat_digests.push(compat_digest)
+    prev_source_digests.push(prev_source_digest)
+    prev_iface_digests.push(prev_iface_digest)
+    prev_spec_facts_digests.push(prev_spec_facts_digest)
+    prev_compat_digests.push(prev_compat_digest)
+    prev_semvers.push(prev_semver)
+    prev_abi_majors.push(prev_abi_major)
+    is_exec.push(is_executable)
+    actions.push(PACK_ACTION_UP_TO_DATE)
+    waves.push(-1)
+    reasons.push("")
+    causes.push("none")
+    parsed_files.push(0)
+    typed_files.push(0)
+    lowered_files.push(0)
+    emitted_files.push(0)
+
+    CarbonLibPackPlanV2(
+        names: names, domains: domains, semvers: semvers,
+        abi_majors: abi_majors, abi_minors: abi_minors, file_counts: file_counts,
+        source_digests: source_digests, iface_digests: iface_digests,
+        spec_facts_digests: spec_facts_digests, compat_digests: compat_digests,
+        prev_source_digests: prev_source_digests, prev_iface_digests: prev_iface_digests,
+        prev_spec_facts_digests: prev_spec_facts_digests, prev_compat_digests: prev_compat_digests,
+        prev_semvers: prev_semvers, prev_abi_majors: prev_abi_majors,
+        is_executable: is_exec,
+        dep_from: plan.dep_from, dep_to: plan.dep_to,
+        actions: actions, waves: waves, reasons: reasons, invalidation_causes: causes,
+        parsed_files: parsed_files, typed_files: typed_files,
+        lowered_files: lowered_files, emitted_files: emitted_files,
+        has_cycle: plan.has_cycle, error: plan.error,
+        strict_version_bump: plan.strict_version_bump
+    )
+
+fn carbon_lib_plan_v2_add_dep(
+    plan: CarbonLibPackPlanV2,
+    consumer_name: text,
+    provider_name: text
+) -> CarbonLibPackPlanV2:
+    val from_idx = _pack_index_of(plan.names, consumer_name)
+    val to_idx = _pack_index_of(plan.names, provider_name)
+    if from_idx < 0 or to_idx < 0 or from_idx == to_idx:
+        val bad = if from_idx < 0: consumer_name else: provider_name
+        val msg = if from_idx == to_idx: "self-dependency: " + consumer_name else: "unknown-pack-in-dep: " + bad
+        return CarbonLibPackPlanV2(
+            names: plan.names, domains: plan.domains, semvers: plan.semvers,
+            abi_majors: plan.abi_majors, abi_minors: plan.abi_minors, file_counts: plan.file_counts,
+            source_digests: plan.source_digests, iface_digests: plan.iface_digests,
+            spec_facts_digests: plan.spec_facts_digests, compat_digests: plan.compat_digests,
+            prev_source_digests: plan.prev_source_digests, prev_iface_digests: plan.prev_iface_digests,
+            prev_spec_facts_digests: plan.prev_spec_facts_digests, prev_compat_digests: plan.prev_compat_digests,
+            prev_semvers: plan.prev_semvers, prev_abi_majors: plan.prev_abi_majors,
+            is_executable: plan.is_executable,
+            dep_from: plan.dep_from, dep_to: plan.dep_to,
+            actions: plan.actions, waves: plan.waves, reasons: plan.reasons,
+            invalidation_causes: plan.invalidation_causes,
+            parsed_files: plan.parsed_files, typed_files: plan.typed_files,
+            lowered_files: plan.lowered_files, emitted_files: plan.emitted_files,
+            has_cycle: plan.has_cycle, error: msg,
+            strict_version_bump: plan.strict_version_bump
+        )
+    var dep_from = plan.dep_from
+    var dep_to = plan.dep_to
+    dep_from.push(from_idx)
+    dep_to.push(to_idx)
+    CarbonLibPackPlanV2(
+        names: plan.names, domains: plan.domains, semvers: plan.semvers,
+        abi_majors: plan.abi_majors, abi_minors: plan.abi_minors, file_counts: plan.file_counts,
+        source_digests: plan.source_digests, iface_digests: plan.iface_digests,
+        spec_facts_digests: plan.spec_facts_digests, compat_digests: plan.compat_digests,
+        prev_source_digests: plan.prev_source_digests, prev_iface_digests: plan.prev_iface_digests,
+        prev_spec_facts_digests: plan.prev_spec_facts_digests, prev_compat_digests: plan.prev_compat_digests,
+        prev_semvers: plan.prev_semvers, prev_abi_majors: plan.prev_abi_majors,
+        is_executable: plan.is_executable,
+        dep_from: dep_from, dep_to: dep_to,
+        actions: plan.actions, waves: plan.waves, reasons: plan.reasons,
+        invalidation_causes: plan.invalidation_causes,
+        parsed_files: plan.parsed_files, typed_files: plan.typed_files,
+        lowered_files: plan.lowered_files, emitted_files: plan.emitted_files,
+        has_cycle: plan.has_cycle, error: plan.error,
+        strict_version_bump: plan.strict_version_bump
+    )
+
+fn carbon_lib_plan_v2_compute(plan: CarbonLibPackPlanV2) -> CarbonLibPackPlanV2:
+    if plan.error != "":
+        return plan
+    val n = plan.names.len()
+    var actions: [i64] = []
+    var reasons: [text] = []
+    var causes: [text] = []
+    var parsed_files: [i64] = []
+    var typed_files: [i64] = []
+    var lowered_files: [i64] = []
+    var emitted_files: [i64] = []
+    var iface_changed: [bool] = []
+    var spec_changed: [bool] = []
+    var compat_changed: [bool] = []
+    var dep_body_changed: [bool] = []
+    var dep_iface_changed: [bool] = []
+    var dep_spec_changed: [bool] = []
+    var dep_compat_changed: [bool] = []
+    var i = 0
+    while i < n:
+        actions.push(PACK_ACTION_UP_TO_DATE)
+        reasons.push("up-to-date")
+        causes.push("none")
+        parsed_files.push(0)
+        typed_files.push(0)
+        lowered_files.push(0)
+        emitted_files.push(0)
+        iface_changed.push(false)
+        spec_changed.push(false)
+        compat_changed.push(false)
+        dep_body_changed.push(false)
+        dep_iface_changed.push(false)
+        dep_spec_changed.push(false)
+        dep_compat_changed.push(false)
+        i = i + 1
+
+    val (has_cycle, max_wave, waves) = _pack_compute_topo_waves(n, plan.dep_from, plan.dep_to)
+    if has_cycle:
+        return CarbonLibPackPlanV2(
+            names: plan.names, domains: plan.domains, semvers: plan.semvers,
+            abi_majors: plan.abi_majors, abi_minors: plan.abi_minors, file_counts: plan.file_counts,
+            source_digests: plan.source_digests, iface_digests: plan.iface_digests,
+            spec_facts_digests: plan.spec_facts_digests, compat_digests: plan.compat_digests,
+            prev_source_digests: plan.prev_source_digests, prev_iface_digests: plan.prev_iface_digests,
+            prev_spec_facts_digests: plan.prev_spec_facts_digests, prev_compat_digests: plan.prev_compat_digests,
+            prev_semvers: plan.prev_semvers, prev_abi_majors: plan.prev_abi_majors,
+            is_executable: plan.is_executable,
+            dep_from: plan.dep_from, dep_to: plan.dep_to,
+            actions: actions, waves: waves, reasons: reasons, invalidation_causes: causes,
+            parsed_files: parsed_files, typed_files: typed_files,
+            lowered_files: lowered_files, emitted_files: emitted_files,
+            has_cycle: true, error: "cycle-detected",
+            strict_version_bump: plan.strict_version_bump
+        )
+
+    var w = 0
+    while w <= max_wave:
+        var u = 0
+        while u < n:
+            if waves[u] == w:
+                var any_dep_rebuilt = false
+                var any_dep_iface = false
+                var any_dep_spec = false
+                var any_dep_compat = false
+                var any_dep_bump_err = false
+                var e = 0
+                while e < plan.dep_from.len():
+                    if plan.dep_from[e] == u:
+                        val d = plan.dep_to[e]
+                        val d_act = actions[d]
+                        if d_act == PACK_ACTION_VERSION_BUMP_REQUIRED:
+                            any_dep_bump_err = true
+                        if d_act == PACK_ACTION_REBUILD_LIB or d_act == PACK_ACTION_REBUILD_AND_RELINK or dep_body_changed[d]:
+                            any_dep_rebuilt = true
+                        if iface_changed[d] or dep_iface_changed[d]:
+                            any_dep_iface = true
+                        if spec_changed[d] or dep_spec_changed[d]:
+                            any_dep_spec = true
+                        if compat_changed[d] or dep_compat_changed[d]:
+                            any_dep_compat = true
+                    e = e + 1
+
+                dep_body_changed[u] = any_dep_rebuilt
+                dep_iface_changed[u] = any_dep_iface
+                dep_spec_changed[u] = any_dep_spec
+                dep_compat_changed[u] = any_dep_compat
+
+                val cold = plan.prev_source_digests[u] == "" or plan.prev_iface_digests[u] == ""
+                val own_src_changed = (not cold) and (plan.source_digests[u] != plan.prev_source_digests[u])
+                val own_iface_changed = (not cold) and (plan.iface_digests[u] != plan.prev_iface_digests[u])
+                val own_spec_changed = (not cold) and (plan.spec_facts_digests[u] != plan.prev_spec_facts_digests[u])
+                val own_compat_changed = (not cold) and (plan.compat_digests[u] != plan.prev_compat_digests[u])
+                iface_changed[u] = own_iface_changed
+                spec_changed[u] = own_spec_changed
+                compat_changed[u] = own_compat_changed
+
+                val unbumped = own_iface_changed and plan.strict_version_bump and
+                    plan.semvers[u] == plan.prev_semvers[u] and
+                    plan.abi_majors[u] == plan.prev_abi_majors[u]
+
+                if unbumped:
+                    actions[u] = PACK_ACTION_VERSION_BUMP_REQUIRED
+                    reasons[u] = "iface-changed-without-version-bump"
+                    causes[u] = "unbumped-public-api"
+                elif any_dep_bump_err:
+                    actions[u] = PACK_ACTION_REBUILD_AND_RELINK
+                    reasons[u] = "dep-version-bump-blocked"
+                    causes[u] = "dep-version-bump-blocked"
+                elif cold:
+                    actions[u] = if plan.is_executable[u]: PACK_ACTION_REBUILD_AND_RELINK else: PACK_ACTION_REBUILD_LIB
+                    reasons[u] = "cold-build"
+                    causes[u] = "cold-build"
+                elif own_compat_changed:
+                    actions[u] = if plan.is_executable[u]: PACK_ACTION_REBUILD_AND_RELINK else: PACK_ACTION_REBUILD_LIB
+                    reasons[u] = "compat-changed-rebuild"
+                    causes[u] = "compat-flag-or-target"
+                elif own_iface_changed:
+                    actions[u] = if plan.is_executable[u]: PACK_ACTION_REBUILD_AND_RELINK else: PACK_ACTION_REBUILD_LIB
+                    reasons[u] = "iface-changed-rebuild-dependents"
+                    causes[u] = "public-iface"
+                elif own_spec_changed:
+                    actions[u] = if plan.is_executable[u]: PACK_ACTION_REBUILD_AND_RELINK else: PACK_ACTION_REBUILD_LIB
+                    reasons[u] = "spec-facts-changed-rebuild-dependents"
+                    causes[u] = "spec-facts-leak"
+                elif any_dep_compat:
+                    actions[u] = PACK_ACTION_REBUILD_AND_RELINK
+                    reasons[u] = "dep-compat-changed"
+                    causes[u] = "dep-compat"
+                elif any_dep_iface:
+                    actions[u] = PACK_ACTION_REBUILD_AND_RELINK
+                    reasons[u] = "dep-iface-changed"
+                    causes[u] = "dep-iface"
+                elif any_dep_spec:
+                    actions[u] = PACK_ACTION_REBUILD_AND_RELINK
+                    reasons[u] = "dep-spec-facts-changed"
+                    causes[u] = "dep-spec-facts"
+                elif own_src_changed:
+                    actions[u] = if plan.is_executable[u]: PACK_ACTION_REBUILD_AND_RELINK else: PACK_ACTION_REBUILD_LIB
+                    reasons[u] = "body-changed-relink-consumers"
+                    causes[u] = "private-body"
+                elif any_dep_rebuilt:
+                    if plan.is_executable[u]:
+                        actions[u] = PACK_ACTION_RELINK_ONLY
+                        reasons[u] = "dep-lib-body-rebuilt-relink-only"
+                        causes[u] = "dep-body-relink"
+                    else:
+                        actions[u] = PACK_ACTION_UP_TO_DATE
+                        reasons[u] = "dep-lib-body-rebuilt-lib-up-to-date"
+                        causes[u] = "dep-body-lib-unaffected"
+                else:
+                    actions[u] = PACK_ACTION_UP_TO_DATE
+                    reasons[u] = "up-to-date"
+                    causes[u] = "none"
+
+                val act = actions[u]
+                if act == PACK_ACTION_REBUILD_LIB or act == PACK_ACTION_REBUILD_AND_RELINK:
+                    val work_n = if plan.file_counts[u] > 0: plan.file_counts[u] else: 1
+                    parsed_files[u] = work_n
+                    typed_files[u] = work_n
+                    lowered_files[u] = work_n
+                    emitted_files[u] = work_n
+            u = u + 1
+        w = w + 1
+
+    CarbonLibPackPlanV2(
+        names: plan.names, domains: plan.domains, semvers: plan.semvers,
+        abi_majors: plan.abi_majors, abi_minors: plan.abi_minors, file_counts: plan.file_counts,
+        source_digests: plan.source_digests, iface_digests: plan.iface_digests,
+        spec_facts_digests: plan.spec_facts_digests, compat_digests: plan.compat_digests,
+        prev_source_digests: plan.prev_source_digests, prev_iface_digests: plan.prev_iface_digests,
+        prev_spec_facts_digests: plan.prev_spec_facts_digests, prev_compat_digests: plan.prev_compat_digests,
+        prev_semvers: plan.prev_semvers, prev_abi_majors: plan.prev_abi_majors,
+        is_executable: plan.is_executable,
+        dep_from: plan.dep_from, dep_to: plan.dep_to,
+        actions: actions, waves: waves, reasons: reasons, invalidation_causes: causes,
+        parsed_files: parsed_files, typed_files: typed_files,
+        lowered_files: lowered_files, emitted_files: emitted_files,
+        has_cycle: false, error: "",
+        strict_version_bump: plan.strict_version_bump
+    )
+
+fn carbon_lib_plan_v2_summary_sdn(plan: CarbonLibPackPlanV2) -> text:
+    var up_to_date: i64 = 0
+    var rebuild_lib: i64 = 0
+    var relink_only: i64 = 0
+    var rebuild_and_relink: i64 = 0
+    var bump_required: i64 = 0
+    var rows: [text] = []
+    var i = 0
+    while i < plan.names.len():
+        val act = plan.actions[i]
+        if act == PACK_ACTION_UP_TO_DATE:
+            up_to_date = up_to_date + 1
+        elif act == PACK_ACTION_REBUILD_LIB:
+            rebuild_lib = rebuild_lib + 1
+        elif act == PACK_ACTION_RELINK_ONLY:
+            relink_only = relink_only + 1
+        elif act == PACK_ACTION_REBUILD_AND_RELINK:
+            rebuild_and_relink = rebuild_and_relink + 1
+        elif act == PACK_ACTION_VERSION_BUMP_REQUIRED:
+            bump_required = bump_required + 1
+        rows.push("    " + plan.names[i] + ", " + plan.domains[i] + ", " +
+            plan.semvers[i] + ", " + plan.waves[i].to_text() + ", " +
+            carbon_lib_plan_action_name(act) + ", " + plan.invalidation_causes[i] + ", " +
+            plan.parsed_files[i].to_text() + ", " + plan.typed_files[i].to_text() + ", " +
+            plan.lowered_files[i].to_text() + ", " + plan.emitted_files[i].to_text() + ", " +
+            plan.reasons[i])
+        i = i + 1
+    var out = "schema: simple-carbon-lib-pack-plan-v2\n"
+    out = out + "has_cycle: " + (if plan.has_cycle: "true" else: "false") + "\n"
+    out = out + "error: \"" + plan.error + "\"\n"
+    out = out + "up_to_date: " + up_to_date.to_text() + "\n"
+    out = out + "rebuild_lib: " + rebuild_lib.to_text() + "\n"
+    out = out + "relink_only: " + relink_only.to_text() + "\n"
+    out = out + "rebuild_and_relink: " + rebuild_and_relink.to_text() + "\n"
+    out = out + "version_bump_required: " + bump_required.to_text() + "\n"
+    out = out + "packs |name, domain, semver, wave, action, cause, parsed, typed, lowered, emitted, reason|\n"
+    if rows.len() > 0:
+        out = out + rows.join("\n") + "\n"
+    out
+
+export PACK_ACTION_UP_TO_DATE, PACK_ACTION_REBUILD_LIB, PACK_ACTION_RELINK_ONLY
+export PACK_ACTION_REBUILD_AND_RELINK, PACK_ACTION_VERSION_BUMP_REQUIRED
+export CarbonLibPackPlanV1, carbon_lib_plan_new, carbon_lib_plan_add_pack
+export carbon_lib_plan_add_dep, carbon_lib_plan_action_name
+export carbon_lib_plan_compute, carbon_lib_plan_summary_sdn
+export CarbonLibPackPlanV2, carbon_lib_plan_v2_new, carbon_lib_plan_v2_add_pack
+export carbon_lib_plan_v2_add_dep, carbon_lib_plan_v2_compute
+export carbon_lib_plan_v2_summary_sdn
