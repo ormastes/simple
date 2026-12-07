@@ -406,8 +406,16 @@ impl NativeLinker {
         // The runtime dir may contain both libsimple_runtime.a and .so;
         // the .so has weak __libc_start_main stubs that break the binary.
         let has_static_runtime_lib = options.libraries.iter().any(|l| l.starts_with("simple_"));
+        let elf_as_needed = !gnu_pe
+            && (target.is_some_and(|t| matches!(t.os, TargetOS::Linux | TargetOS::FreeBSD))
+                || (target.is_none() && cfg!(any(target_os = "linux", target_os = "freebsd"))));
+        let mut in_as_needed_group = false;
         for lib in ordered_libraries_for_static_runtime(&options.libraries) {
             if lib.starts_with("simple_") {
+                if in_as_needed_group {
+                    cmd.arg("--no-as-needed");
+                    in_as_needed_group = false;
+                }
                 // Force static linking for Simple runtime libraries
                 if !matches!(self, Self::Ld) || !cfg!(target_os = "macos") {
                     cmd.arg("-Bstatic");
@@ -417,8 +425,15 @@ impl NativeLinker {
                     cmd.arg("-Bdynamic");
                 }
             } else {
+                if elf_as_needed && !in_as_needed_group {
+                    cmd.arg("--as-needed");
+                    in_as_needed_group = true;
+                }
                 cmd.arg(format!("-l{}", lib));
             }
+        }
+        if in_as_needed_group {
+            cmd.arg("--no-as-needed");
         }
 
         // Add rpath for runtime library loading — skip paths that only

@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -370,12 +370,62 @@ val _ = file_delete(GATE_SMOKE_OUT)
 
 </details>
 
+#### Native startup spl_init_args and -Wl,--as-needed minimal link pruning
+
+#### wires spl_init_args, --as-needed, and runtime section splitting across Rust seed and hosted link
+
+- Verify NativeLinkOptions minimal -Wl,--as-needed and core-C size-linker policy
+   - Expected: default_linked.extra_flags equals `["first"]`
+   - Expected: llvm_native_prefers_size_linker_v1(stripped_elf, 1) is true
+- Verify Rust seed stubs.rs, native.rs, and runtime_native.c contracts
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 29 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify NativeLinkOptions minimal -Wl,--as-needed and core-C size-linker policy")
+var stripped_elf = NativeLinkOptions.default()
+stripped_elf.target_triple = "aarch64-unknown-linux-gnu"
+stripped_elf.strip_output = true
+stripped_elf.runtime_bundle = "core-c"
+val linked = llvm_apply_explicit_link_options(NativeLinkConfig.default(), stripped_elf)
+expect(linked.extra_flags).to_contain("-Wl,--as-needed")
+
+var default_opts = NativeLinkOptions.default()
+default_opts.libraries = ["LLVM-C.lib"]
+default_opts.linker_flags = ["first"]
+val default_linked = llvm_apply_explicit_link_options(NativeLinkConfig.default(), default_opts)
+expect(default_linked.extra_flags).to_equal(["first"])
+
+if host_os() == "linux":
+    expect(llvm_native_prefers_size_linker_v1(stripped_elf, 1)).to_equal(true)
+
+step("Verify Rust seed stubs.rs, native.rs, and runtime_native.c contracts")
+val stubs_src = file_read("src/compiler_rust/compiler/src/linker/native_binary/stubs.rs")
+expect(stubs_src).to_contain("spl_init_args(argc, argv);")
+expect(stubs_src.contains("__attribute__((weak)) void rt_set_args(int argc, char** argv) {")).to_be(false)
+
+val native_rs = file_read("src/compiler_rust/compiler/src/linker/native.rs")
+expect(native_rs).to_contain("\"--as-needed\"")
+expect(native_rs).to_contain("\"--no-as-needed\"")
+
+val rt_c = file_read("src/runtime/runtime_native.c")
+expect(rt_c).to_contain("SPL_BSS_SECTION(\"spl_startup_args\")")
+expect(rt_c).to_contain("SPL_DATA_SECTION(")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

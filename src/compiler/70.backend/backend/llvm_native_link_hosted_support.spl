@@ -93,17 +93,34 @@ impl NativeLinkOptions:
             debug_storage: "auto"
         )
 
+fn llvm_native_effective_runtime_bundle_v1(options: NativeLinkOptions) -> text:
+    if options.runtime_bundle != "":
+        return options.runtime_bundle
+    env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+
+fn llvm_native_is_elf_hosted_target_v1(target_triple: text) -> bool:
+    if target_triple == "" or target_triple == "host" or target_triple == "native":
+        return host_os() == "linux" or host_os() == "freebsd"
+    target_triple.contains("linux") or target_triple.contains("freebsd")
+
+fn llvm_native_minimal_as_needed_enabled_v1(options: NativeLinkOptions) -> bool:
+    if options.bare_metal or native_tool_strict_requested_v1():
+        return false
+    if not llvm_native_is_elf_hosted_target_v1(options.target_triple):
+        return false
+    val effective_bundle = llvm_native_effective_runtime_bundle_v1(options)
+    val is_core_c_bundle = effective_bundle != "" and not native_all_allowed_for_runtime_bundle(effective_bundle)
+    options.strip_output or is_core_c_bundle
+
 fn llvm_native_prefers_size_linker_v1(options: NativeLinkOptions, user_object_count: i64) -> bool:
     if options.opt_level == 1: return true
     if host_os() != "linux" or options.bare_metal:
         return false
     if requested_linker_override() != "" or (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1":
         return false
-    val effective_bundle = if options.runtime_bundle != "":
-        options.runtime_bundle
-    else:
-        env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
-    if effective_bundle != "core-c-bootstrap":
+    val effective_bundle = llvm_native_effective_runtime_bundle_v1(options)
+    val is_core_c_bundle = effective_bundle != "" and not native_all_allowed_for_runtime_bundle(effective_bundle)
+    if not is_core_c_bundle:
         return false
     val linux_target = options.target_triple == "" or
         options.target_triple == "host" or
@@ -112,7 +129,7 @@ fn llvm_native_prefers_size_linker_v1(options: NativeLinkOptions, user_object_co
     if not linux_target:
         return false
     # Single-module Linux core builds always prefer LLD (it prunes discarded
-    # runtime sections). Multi-object size/prod Linux core-c-bootstrap builds
+    # runtime sections). Multi-object size/prod Linux core-c builds
     # (stripped, no-startup-extensions, or non-debug optimized builds) also
     # prefer LLD so dead runtime/object sections and symtab bloat are pruned.
     if user_object_count == 1:
@@ -130,6 +147,11 @@ fn llvm_apply_explicit_link_options(config: NativeLinkConfig, options: NativeLin
     result.libraries = options.libraries
     result.library_paths = options.library_paths
     result.extra_flags = config.extra_flags + options.linker_flags
+    if llvm_native_minimal_as_needed_enabled_v1(options):
+        val has_as_needed = result.extra_flags.contains("-Wl,--as-needed") or
+            result.extra_flags.contains("--as-needed")
+        if not has_as_needed:
+            result.extra_flags = ["-Wl,--as-needed"] + result.extra_flags
     if options.lto_mode == "thin":
         result.lto_mode = "thin"
         if not result.extra_flags.contains("-flto=thin"):

@@ -223,6 +223,17 @@ static int rt_msvc_clock_gettime(int clock_id, struct timespec* ts) {
 #endif
 #endif
 
+/* Isolate subsystem static storage into dedicated ELF sections so
+ * LLVM/Clang's GlobalMerge pass does not co-locate unrelated .bss/.data
+ * globals with startup argv state under -fdata-sections --gc-sections. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define SPL_BSS_SECTION(name) __attribute__((section(".bss." name)))
+#define SPL_DATA_SECTION(name) __attribute__((section(".data." name)))
+#else
+#define SPL_BSS_SECTION(name)
+#define SPL_DATA_SECTION(name)
+#endif
+
 /* OS CSPRNG bytes encoded as lowercase hexadecimal.  This is the native
  * provider for std.nogc_sync_mut.io.crypto_sffi.random_hex. Returns a
  * RuntimeValue (nil == 3) like its Rust twin: it used to return the raw `char*`,
@@ -407,30 +418,30 @@ static int rt_core_array_capacity_valid(int64_t cap, uint8_t flags) {
 #define RT_HOST_GPU_QUEUE_STATUS_UNAVAILABLE 4
 #define RT_HOST_GPU_QUEUE_CAPACITY 1024
 
-static int64_t rt_host_gpu_lane_event_total = 0;
-static int64_t rt_host_gpu_lane_begin_total = 0;
-static int64_t rt_host_gpu_lane_end_total = 0;
-static int64_t rt_host_gpu_lane_last_lane_code = 0;
-static int64_t rt_host_gpu_lane_last_phase_code = 0;
-static int64_t rt_host_gpu_queue_next_packet_id = 1;
-static int64_t rt_host_gpu_queue_head = 0;
-static int64_t rt_host_gpu_queue_depth = 0;
-static int64_t rt_host_gpu_queue_packet_total = 0;
-static int64_t rt_host_gpu_queue_submitted_total = 0;
-static int64_t rt_host_gpu_queue_completed_total = 0;
-static int64_t rt_host_gpu_queue_last_status_code = RT_HOST_GPU_QUEUE_STATUS_EMPTY;
-static int64_t rt_host_gpu_queue_last_backend_handle_value = 0;
-static int64_t rt_host_gpu_queue_last_payload_size_value = 0;
-static int64_t rt_host_gpu_queue_last_payload_hash_value = 0;
-static int64_t rt_host_gpu_queue_last_device_time_us_value = 0;
-static char rt_host_gpu_queue_last_payload_text_value[4096];
-static int64_t rt_host_gpu_queue_lane_codes[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_backend_handles[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_payload_sizes[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_payload_hashes[RT_HOST_GPU_QUEUE_CAPACITY];
-static char rt_host_gpu_queue_payload_texts[RT_HOST_GPU_QUEUE_CAPACITY][4096];
-static int64_t rt_host_gpu_queue_in_flight_head = 0;
-static int64_t rt_host_gpu_queue_in_flight_depth = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_lane_event_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_lane_begin_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_lane_end_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_lane_last_lane_code = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_lane_last_phase_code = 0;
+SPL_DATA_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_next_packet_id = 1;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_head = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_depth = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_packet_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_submitted_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_completed_total = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_last_status_code = RT_HOST_GPU_QUEUE_STATUS_EMPTY;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_last_backend_handle_value = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_last_payload_size_value = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_last_payload_hash_value = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_last_device_time_us_value = 0;
+SPL_BSS_SECTION("spl_host_gpu") static char rt_host_gpu_queue_last_payload_text_value[4096];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_lane_codes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_backend_handles[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_payload_sizes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_payload_hashes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static char rt_host_gpu_queue_payload_texts[RT_HOST_GPU_QUEUE_CAPACITY][4096];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_head = 0;
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_depth = 0;
 static int64_t rt_host_gpu_queue_in_flight_lane_codes[RT_HOST_GPU_QUEUE_CAPACITY];
 static int64_t rt_host_gpu_queue_in_flight_backend_handles[RT_HOST_GPU_QUEUE_CAPACITY];
 static int64_t rt_host_gpu_queue_in_flight_payload_sizes[RT_HOST_GPU_QUEUE_CAPACITY];
@@ -1605,7 +1616,7 @@ typedef struct RtCoreDict {
 _Static_assert(offsetof(RtCoreDict, len) == 8, "RtCoreDict len must match RuntimeDict");
 _Static_assert(offsetof(RtCoreDict, cap) == 16, "RtCoreDict cap must match RuntimeDict");
 
-static _Atomic int64_t rt_core_dict_read_owner_counter = 0;
+SPL_BSS_SECTION("spl_core_heap") static _Atomic int64_t rt_core_dict_read_owner_counter = 0;
 
 /* Heap-boxed f64 (see RT_VALUE_HEAP_FLOAT). A leaf object: the full double is
  * stored verbatim so container/Any floats round-trip exactly. Discrimination is
@@ -1645,11 +1656,11 @@ static int64_t* core_dict_ordered_slots(RtCoreDict* d, int64_t* count);
 static int rt_core_dict_has(RtCoreDict* d, int64_t key);
 static int rt_core_dict_del(RtCoreDict* d, int64_t key, int64_t* removed);
 
-static _Atomic size_t rt_core_heap_registry_count = 0;
+SPL_BSS_SECTION("spl_core_heap") static _Atomic size_t rt_core_heap_registry_count = 0;
 /* Successful heap-object registrations since process start. Unlike the live
  * registry count, releases never decrement this counter; duplicate registrations
  * and registry rehashing do not increment it. Mirrors Rust total_allocs. */
-static _Atomic int64_t rt_core_heap_total_allocs = 0;
+SPL_BSS_SECTION("spl_core_heap") static _Atomic int64_t rt_core_heap_total_allocs = 0;
 
 /* Aux-byte accounting: container BACKING buffers (RtCoreArray.data,
  * RtCoreDict.entries) live in allocations separate from the object header,
@@ -1658,8 +1669,8 @@ static _Atomic int64_t rt_core_heap_total_allocs = 0;
  * rt_heap_array_capacity_bytes). Relaxed atomics only: diagnostic counters,
  * never used for correctness. Every site that allocates, reallocs or frees a
  * backing buffer must call one of the helpers below. */
-static _Atomic int64_t g_core_aux_live_bytes = 0;
-static _Atomic int64_t g_core_array_cap_bytes = 0;
+SPL_BSS_SECTION("spl_core_heap") static _Atomic int64_t g_core_aux_live_bytes = 0;
+SPL_BSS_SECTION("spl_core_heap") static _Atomic int64_t g_core_array_cap_bytes = 0;
 
 static inline int64_t core_aux_array_data_bytes(const RtCoreArray* a) {
     if (!a || !a->data || a->cap <= 0) return 0;
@@ -1698,8 +1709,8 @@ static inline void core_aux_dict_entries_free(RtCoreDict* d) {
     free(d->entries);
     d->entries = NULL;
 }
-static _Atomic(RtCoreString*) rt_core_short_string_cache[257];
-static atomic_flag rt_core_short_string_cache_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_short_string_cache") static _Atomic(RtCoreString*) rt_core_short_string_cache[257];
+SPL_BSS_SECTION("spl_short_string_cache") static atomic_flag rt_core_short_string_cache_lock = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t rt_core_transient_array_scope_next_id = 1;
 static _Thread_local uint32_t rt_core_transient_array_scope_id = 0;
 static _Thread_local int rt_core_transient_array_scope_active = 0;
@@ -1743,14 +1754,14 @@ extern int32_t rt_transient_raw_promote(uintptr_t ptr);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
 #endif
-static RtCoreMutex** rt_core_mutex_registry = NULL;
-static size_t rt_core_mutex_registry_len = 0;
-static size_t rt_core_mutex_registry_cap = 0;
-static atomic_flag rt_core_mutex_registry_lock = ATOMIC_FLAG_INIT;
-static RtCoreRwLock** rt_core_rwlock_registry = NULL;
-static size_t rt_core_rwlock_registry_len = 0;
-static size_t rt_core_rwlock_registry_cap = 0;
-static atomic_flag rt_core_rwlock_registry_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_sync_pin") static RtCoreMutex** rt_core_mutex_registry = NULL;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_mutex_registry_len = 0;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_mutex_registry_cap = 0;
+SPL_BSS_SECTION("spl_sync_pin") static atomic_flag rt_core_mutex_registry_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_sync_pin") static RtCoreRwLock** rt_core_rwlock_registry = NULL;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_rwlock_registry_len = 0;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_rwlock_registry_cap = 0;
+SPL_BSS_SECTION("spl_sync_pin") static atomic_flag rt_core_rwlock_registry_lock = ATOMIC_FLAG_INIT;
 
 static int rt_core_register_immortal_ptr(void* ptr);
 static int rt_core_is_registered_immortal_ptr(void* ptr);
@@ -1759,7 +1770,7 @@ static void rt_core_reclaim_transient_immortal(uint32_t scope_id);
 static void rt_core_reclaim_transient_raw(void);
 static void core_transient_share_forget(uintptr_t ptr);
 static void core_transient_share_reset(void);
-static atomic_flag rt_core_heap_lifecycle_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_core_heap") static atomic_flag rt_core_heap_lifecycle_lock = ATOMIC_FLAG_INIT;
 
 static void rt_core_heap_lifecycle_acquire(void) {
     while (atomic_flag_test_and_set_explicit(
@@ -2284,11 +2295,11 @@ typedef struct RtCoreClosurePin {
     int64_t pins;
     int orphaned;
 } RtCoreClosurePin;
-static RtCoreClosurePin* rt_core_closure_pins = NULL;
-static size_t rt_core_closure_pin_len = 0;
-static size_t rt_core_closure_pin_cap = 0;
-static int64_t rt_core_closure_pin_retains = 0;
-static int64_t rt_core_closure_pin_releases = 0;
+SPL_BSS_SECTION("spl_sync_pin") static RtCoreClosurePin* rt_core_closure_pins = NULL;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_closure_pin_len = 0;
+SPL_BSS_SECTION("spl_sync_pin") static size_t rt_core_closure_pin_cap = 0;
+SPL_BSS_SECTION("spl_sync_pin") static int64_t rt_core_closure_pin_retains = 0;
+SPL_BSS_SECTION("spl_sync_pin") static int64_t rt_core_closure_pin_releases = 0;
 
 /* Lifecycle lock held. */
 static RtCoreClosurePin* spl_closure_pin_find_locked(const void* closure) {
@@ -2431,7 +2442,7 @@ static inline void core_immortal_st_recent_forget(uintptr_t p) {
     }
 }
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
-static atomic_int rt_core_immortal_nonempty = 0;
+SPL_BSS_SECTION("spl_core_heap") static atomic_int rt_core_immortal_nonempty = 0;
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
  * dict scope-read view and for the fork selfchecks that hold it. */
 #define rt_core_immortal_registry_lock (rt_core_immortal_shards[0].lock)
@@ -2464,7 +2475,7 @@ typedef struct {
     _Alignas(128) atomic_long active;
 } RtCoreImmortalReaderStripe;
 static RtCoreImmortalReaderStripe rt_core_immortal_readers[RT_CORE_IMMORTAL_READER_STRIPES];
-static atomic_uint rt_core_immortal_reader_next = 0;
+SPL_BSS_SECTION("spl_core_heap") static atomic_uint rt_core_immortal_reader_next = 0;
 static _Thread_local int rt_core_immortal_reader_slot = -1;
 
 static inline RtCoreImmortalReaderStripe* core_immortal_reader_stripe(void) {
@@ -2878,16 +2889,16 @@ _Static_assert(RT_CORE_FLOAT_SLAB_MAX_CHUNKS * 2 <= RT_CORE_FLOAT_SLAB_DIR_SLOTS
     "float slab directory must stay at most half full");
 
 static _Atomic uintptr_t core_float_slab_dir[RT_CORE_FLOAT_SLAB_DIR_SLOTS];
-static _Atomic size_t core_float_slab_chunk_count = 0;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic size_t core_float_slab_chunk_count = 0;
 /* [lo, hi) covers every published chunk; widened before the chunk is used. */
-static _Atomic uintptr_t core_float_slab_lo = UINTPTR_MAX;
-static _Atomic uintptr_t core_float_slab_hi = 0;
+SPL_DATA_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_lo = UINTPTR_MAX;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_hi = 0;
 /* Base of the chunk blocks are carved from; its first word is the carve offset. */
-static _Atomic uintptr_t core_float_slab_current = 0;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_current = 0;
 static _Thread_local RtCoreFloat* core_float_slab_tls_next = NULL;
 static _Thread_local RtCoreFloat* core_float_slab_tls_end = NULL;
 /* A chunk mapped by the loser of a growth race, waiting to become current. */
-static _Atomic uintptr_t core_float_slab_spare = 0;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_spare = 0;
 /* Released slots this thread can reuse, linked through the dead slot's
  * transient_scope_id as slot references; at most BATCH_SLOTS - 1 long. */
 static _Thread_local RtCoreFloat* core_float_slab_tls_free = NULL;
@@ -2895,7 +2906,7 @@ static _Thread_local uint32_t core_float_slab_tls_free_count = 0;
 static _Thread_local int core_float_slab_tls_exit_armed = 0;
 /* Shared stack of released batches: (pop counter << 32) | head slot reference.
  * A batch head's value word holds (slot count << 32) | next batch reference. */
-static _Atomic uint64_t core_float_slab_shared = 0;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic uint64_t core_float_slab_shared = 0;
 #define RT_CORE_FLOAT_SLAB_BATCH_SLOTS 256u
 #define RT_CORE_FLOAT_SLAB_REF_SLOT_BITS 18 /* 4 MiB / 16 B slots per chunk */
 _Static_assert(RT_CORE_FLOAT_SLAB_CHUNK_BYTES / sizeof(RtCoreFloat) == ((size_t)1 << RT_CORE_FLOAT_SLAB_REF_SLOT_BITS) &&
@@ -3009,8 +3020,8 @@ static void core_float_slab_thread_exit(void* armed) {
     }
 }
 
-static _Atomic int core_float_slab_exit_key_state = 0; /* 0 none, 1 creating, 2 ready, 3 unavailable */
-static pthread_key_t core_float_slab_exit_key;
+SPL_BSS_SECTION("spl_float_slab") static _Atomic int core_float_slab_exit_key_state = 0; /* 0 none, 1 creating, 2 ready, 3 unavailable */
+SPL_BSS_SECTION("spl_float_slab") static pthread_key_t core_float_slab_exit_key;
 
 /* Make this thread run core_float_slab_thread_exit. A thread that finds the
  * key still being created just tries again at its next refill or release. */
@@ -3630,10 +3641,10 @@ static inline RtCoreString* rt_core_as_string(int64_t value) {
  * used; ordinary compiler/CLI startup never loads AppKit or a GUI dylib.
  * One process-lifetime handle is retained, and the hot path does one atomic
  * readiness check plus one borrowed-byte call (no repeated dlopen/dlsym). */
-static atomic_bool rt_gui_html_ready = ATOMIC_VAR_INIT(false);
-static atomic_flag rt_gui_html_init_lock = ATOMIC_FLAG_INIT;
-static void *rt_gui_html_library = NULL;
-static int64_t (*rt_gui_html_present)(const uint8_t *, uint64_t) = NULL;
+SPL_BSS_SECTION("spl_gui") static atomic_bool rt_gui_html_ready = ATOMIC_VAR_INIT(false);
+SPL_BSS_SECTION("spl_gui") static atomic_flag rt_gui_html_init_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_gui") static void *rt_gui_html_library = NULL;
+SPL_BSS_SECTION("spl_gui") static int64_t (*rt_gui_html_present)(const uint8_t *, uint64_t) = NULL;
 #if !defined(_WIN32)
 static _Thread_local int rt_gui_html_initializing = 0;
 #endif
@@ -3680,14 +3691,14 @@ static void rt_gui_html_load(void) {
 
 /* Event sessions are deliberately separate from the concurrent, standalone
  * HTML v1 API. All session state is owned by the macOS main thread. */
-static bool rt_gui_event_active = false;
-static bool rt_gui_event_ready = false;
+SPL_BSS_SECTION("spl_gui") static bool rt_gui_event_active = false;
+SPL_BSS_SECTION("spl_gui") static bool rt_gui_event_ready = false;
 /* Nonnegative = admitted standalone calls; -1 = exclusive event session.
  * Reserve before provider admission, and release only after callbacks finish. */
-static atomic_int rt_gui_call_gate = ATOMIC_VAR_INIT(0);
+SPL_BSS_SECTION("spl_gui") static atomic_int rt_gui_call_gate = ATOMIC_VAR_INIT(0);
 static _Thread_local bool rt_gui_event_in_callback = false;
-static int64_t (*rt_gui_event_poll)(uint8_t *, uint64_t, uint64_t) = NULL;
-static int64_t (*rt_gui_event_shutdown)(void) = NULL;
+SPL_BSS_SECTION("spl_gui") static int64_t (*rt_gui_event_poll)(uint8_t *, uint64_t, uint64_t) = NULL;
+SPL_BSS_SECTION("spl_gui") static int64_t (*rt_gui_event_shutdown)(void) = NULL;
 static int64_t splc_utf8_valid_up_to(const uint8_t *bytes, int64_t length);
 
 static void rt_gui_event_owner(void) {
@@ -3802,7 +3813,7 @@ void rt_gui_end_session(void) {
     atomic_store_explicit(&rt_gui_call_gate, 0, memory_order_release);
 }
 
-static atomic_bool rt_core_invalid_array_reported = ATOMIC_VAR_INIT(false);
+SPL_BSS_SECTION("spl_core_heap") static atomic_bool rt_core_invalid_array_reported = ATOMIC_VAR_INIT(false);
 
 static void rt_core_report_invalid_array_once(int64_t value) {
     if (atomic_exchange_explicit(
@@ -5460,11 +5471,11 @@ typedef struct RtLiteralInternNode {
  * Grow the flat hash table on misses; all access and publication stays
  * protected by the existing lock. A failed growth leaves the old table
  * usable, with no change to string lifetime or insertion semantics. */
-static RtLiteralInternNode* rt_literal_intern_initial[RT_LITERAL_INTERN_INITIAL_BUCKETS];
-static RtLiteralInternNode** rt_literal_intern_table = rt_literal_intern_initial;
-static uint32_t rt_literal_intern_mask = RT_LITERAL_INTERN_INITIAL_BUCKETS - 1u;
-static uint64_t rt_literal_intern_count;
-static atomic_flag rt_literal_intern_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_literal_intern") static RtLiteralInternNode* rt_literal_intern_initial[RT_LITERAL_INTERN_INITIAL_BUCKETS];
+SPL_DATA_SECTION("spl_literal_intern") static RtLiteralInternNode** rt_literal_intern_table = rt_literal_intern_initial;
+SPL_DATA_SECTION("spl_literal_intern") static uint32_t rt_literal_intern_mask = RT_LITERAL_INTERN_INITIAL_BUCKETS - 1u;
+SPL_BSS_SECTION("spl_literal_intern") static uint64_t rt_literal_intern_count;
+SPL_BSS_SECTION("spl_literal_intern") static atomic_flag rt_literal_intern_lock = ATOMIC_FLAG_INIT;
 
 static inline uint32_t rt_literal_intern_hash(const uint8_t* bytes, uint64_t len) {
     return (uint32_t)((((uint64_t)(uintptr_t)bytes) * 0x9E3779B97F4A7C15ull ^ len) >> 32);
@@ -9928,9 +9939,9 @@ SPL_WEAK bool rt_math_is_finite(double value) {
     return isfinite(value);
 }
 
-static int rt_core_argc = 0;
-static char** rt_core_argv = NULL;
-static char** rt_core_filtered_argv = NULL;
+SPL_BSS_SECTION("spl_startup_args") static int rt_core_argc = 0;
+SPL_BSS_SECTION("spl_startup_args") static char** rt_core_argv = NULL;
+SPL_BSS_SECTION("spl_startup_args") static char** rt_core_filtered_argv = NULL;
 
 SPL_WEAK void spl_init_args(int argc, char** argv) {
     rt_core_argc = simple_runtime_filter_startup_args(
@@ -14144,7 +14155,7 @@ typedef struct RtEnumInternEntry {
 } RtEnumInternEntry;
 static RtEnumInternEntry rt_enum_intern_table[RT_ENUM_INTERN_MAX];
 /* Entries reserved so far; an entry is visible only through the index. */
-static _Atomic int rt_enum_intern_count = 0;
+SPL_BSS_SECTION("spl_enum") static _Atomic int rt_enum_intern_count = 0;
 /* Open-addressing index over the table: entry number + 1, 0 = empty. The
  * table used to be searched linearly, so once it was full every box with a
  * fresh payload (`Some(ptr)`) compared all 4096 entries before allocating.
@@ -14994,10 +15005,10 @@ int64_t rt_map(int64_t receiver, int64_t closure_value) {
     return rt_option_map(receiver, closure_value);
 }
 
-static _Atomic int64_t rt_bdd_passed = 0;
-static _Atomic int64_t rt_bdd_failed = 0;
-static int rt_bdd_current_failed = 0;
-static int64_t rt_bdd_skipped = 0;
+SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_passed = 0;
+SPL_BSS_SECTION("spl_bdd") static _Atomic int64_t rt_bdd_failed = 0;
+SPL_BSS_SECTION("spl_bdd") static int rt_bdd_current_failed = 0;
+SPL_BSS_SECTION("spl_bdd") static int64_t rt_bdd_skipped = 0;
 
 static void rt_bdd_print_text(int64_t value) {
     RtCoreString* s = rt_core_as_string(value);
@@ -16635,8 +16646,8 @@ int64_t rt_path_separator(void) {
  * (LCG_A=1_664_525, LCG_C=1_013_904_223, LCG_M=2^32, seeded from wall-clock
  * microseconds) with an independent static state -- not thread-safe, matching
  * this lane's general no-locking convention (e.g. rt_atomic_* excepted). */
-static uint64_t rt_bucket2_random_state = 0;
-static int rt_bucket2_random_initialized = 0;
+SPL_BSS_SECTION("spl_bucket2") static uint64_t rt_bucket2_random_state = 0;
+SPL_BSS_SECTION("spl_bucket2") static int rt_bucket2_random_initialized = 0;
 #define RT_BUCKET2_LCG_A 1664525ULL
 #define RT_BUCKET2_LCG_C 1013904223ULL
 #define RT_BUCKET2_LCG_M 4294967296ULL /* 2^32 */
@@ -18183,9 +18194,9 @@ typedef struct {
     int in_use;
 } RtHttpClientSlot;
 
-static RtHttpClientSlot rt_http_clients[RT_HTTP_CLIENT_CAPACITY];
-static atomic_flag rt_http_clients_lock = ATOMIC_FLAG_INIT;
-static uint64_t rt_http_client_next_generation = 1;
+SPL_BSS_SECTION("spl_http") static RtHttpClientSlot rt_http_clients[RT_HTTP_CLIENT_CAPACITY];
+SPL_BSS_SECTION("spl_http") static atomic_flag rt_http_clients_lock = ATOMIC_FLAG_INIT;
+SPL_DATA_SECTION("spl_http") static uint64_t rt_http_client_next_generation = 1;
 
 static void rt_http_clients_acquire(void) {
     while (atomic_flag_test_and_set_explicit(&rt_http_clients_lock, memory_order_acquire)) {}
@@ -19526,12 +19537,12 @@ int64_t rt_env_get_value(int64_t key) {
     return result;
 }
 
-static atomic_flag rt_lexer_source_lock = ATOMIC_FLAG_INIT;
-static uint8_t* rt_lexer_source_bytes = NULL;
-static uint64_t rt_lexer_source_length = 0;
-static bool rt_lexer_source_ascii = true;
-static uint64_t rt_lexer_cursor_char = 0;
-static uint64_t rt_lexer_cursor_byte = 0;
+SPL_BSS_SECTION("spl_lexer") static atomic_flag rt_lexer_source_lock = ATOMIC_FLAG_INIT;
+SPL_BSS_SECTION("spl_lexer") static uint8_t* rt_lexer_source_bytes = NULL;
+SPL_BSS_SECTION("spl_lexer") static uint64_t rt_lexer_source_length = 0;
+SPL_DATA_SECTION("spl_lexer") static bool rt_lexer_source_ascii = true;
+SPL_BSS_SECTION("spl_lexer") static uint64_t rt_lexer_cursor_char = 0;
+SPL_BSS_SECTION("spl_lexer") static uint64_t rt_lexer_cursor_byte = 0;
 
 static void rt_lexer_source_acquire(void) {
     while (atomic_flag_test_and_set_explicit(&rt_lexer_source_lock, memory_order_acquire)) {}
@@ -24701,7 +24712,7 @@ typedef struct {
     size_t used;
 } RtDnsJob;
 
-static atomic_int rt_dns_in_flight = 0;
+SPL_BSS_SECTION("spl_dns") static atomic_int rt_dns_in_flight = 0;
 
 static void rt_dns_job_release(RtDnsJob* job) {
     if (atomic_fetch_sub(&job->refs, 1) == 1) free(job);

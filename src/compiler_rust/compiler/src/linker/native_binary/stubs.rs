@@ -426,23 +426,189 @@ _start:
         let cc = detect_c_compiler(&self.options.target);
         let stub_c = temp_path.join("_main_shim.c");
         let stub_o = temp_path.join("_main_shim.o");
-        std::fs::write(
-            &stub_c,
+        let obj_path = temp_path.join("main.o");
+        let has_runtime = obj_path.exists() && self.object_has_undefined_symbols(&obj_path);
+        let defined_syms = if has_runtime {
+            self.real_runtime_defined_symbols()
+        } else {
+            None
+        };
+        let has_spl_init_args = defined_syms
+            .as_ref()
+            .is_some_and(|syms| syms.contains("spl_init_args"));
+        let has_rt_set_args = defined_syms
+            .as_ref()
+            .is_some_and(|syms| syms.contains("rt_set_args"));
+
+        let shim_source = if !has_runtime {
+            if is_msvc_compiler(&cc) {
+                r#"
+extern int spl_main(void);
+void __module_init_default(void) {}
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
+#else
+#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
+#endif
+extern void __module_init(void);
+int main(void) {
+    __module_init();
+    return spl_main();
+}
+"#
+            } else if self.options.target.os == TargetOS::MacOS {
+                r#"
+extern int spl_main(void);
+__attribute__((weak)) void __module_init(void) {}
+int main(void) {
+    __module_init();
+    return spl_main();
+}
+"#
+            } else {
+                r#"
+extern int spl_main(void);
+extern void __attribute__((weak)) __module_init(void);
+int main(void) {
+    if (__module_init) __module_init();
+    return spl_main();
+}
+"#
+            }
+        } else if is_msvc_compiler(&cc) {
+            if has_spl_init_args {
+                r#"
+extern int spl_main(void);
+extern void spl_init_args(int argc, char** argv);
+void __module_init_default(void) {}
+void __simple_runtime_init_default(void) {}
+void __simple_runtime_shutdown_default(void) {}
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
+#pragma comment(linker, "/alternatename:___simple_runtime_init=___simple_runtime_init_default")
+#pragma comment(linker, "/alternatename:___simple_runtime_shutdown=___simple_runtime_shutdown_default")
+#else
+#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
+#pragma comment(linker, "/alternatename:__simple_runtime_init=__simple_runtime_init_default")
+#pragma comment(linker, "/alternatename:__simple_runtime_shutdown=__simple_runtime_shutdown_default")
+#endif
+extern void __module_init(void);
+extern void __simple_runtime_init(void);
+extern void __simple_runtime_shutdown(void);
+int main(int argc, char** argv) {
+    spl_init_args(argc, argv);
+    __simple_runtime_init();
+    __module_init();
+    int r = spl_main();
+    __simple_runtime_shutdown();
+    return r;
+}
+"#
+            } else {
+                r#"
+extern int spl_main(void);
+extern void rt_set_args(int argc, char** argv);
+void __module_init_default(void) {}
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
+#else
+#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
+#endif
+extern void __module_init(void);
+int main(int argc, char** argv) {
+    rt_set_args(argc, argv);
+    __module_init();
+    return spl_main();
+}
+"#
+            }
+        } else if self.options.target.os == TargetOS::MacOS {
+            if has_spl_init_args {
+                r#"
+extern int spl_main(void);
+extern void spl_init_args(int argc, char** argv);
+extern void __simple_runtime_init(void);
+extern void __simple_runtime_shutdown(void);
+__attribute__((weak)) void __module_init(void) {}
+int main(int argc, char** argv) {
+    spl_init_args(argc, argv);
+    __simple_runtime_init();
+    __module_init();
+    int r = spl_main();
+    __simple_runtime_shutdown();
+    return r;
+}
+"#
+            } else if has_rt_set_args {
+                r#"
+extern int spl_main(void);
+extern void rt_set_args(int argc, char** argv);
+__attribute__((weak)) void __module_init(void) {}
+int main(int argc, char** argv) {
+    rt_set_args(argc, argv);
+    __module_init();
+    return spl_main();
+}
+"#
+            } else {
+                r#"
+extern int spl_main(void);
+__attribute__((weak)) void __module_init(void) {}
+extern void __attribute__((weak_import)) spl_init_args(int argc, char** argv);
+int main(int argc, char** argv) {
+    if (spl_init_args) spl_init_args(argc, argv);
+    __module_init();
+    return spl_main();
+}
+"#
+            }
+        } else if has_spl_init_args {
             r#"
 extern int spl_main(void);
 extern void __attribute__((weak)) __module_init(void);
-__attribute__((weak)) void rt_set_args(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+extern void spl_init_args(int argc, char** argv);
+extern void __attribute__((weak)) __simple_runtime_init(void);
+extern void __attribute__((weak)) __simple_runtime_shutdown(void);
+int main(int argc, char** argv) {
+    spl_init_args(argc, argv);
+    if (__simple_runtime_init) __simple_runtime_init();
+    if (__module_init) __module_init();
+    int r = spl_main();
+    if (__simple_runtime_shutdown) __simple_runtime_shutdown();
+    return r;
 }
+"#
+        } else if has_rt_set_args {
+            r#"
+extern int spl_main(void);
+extern void __attribute__((weak)) __module_init(void);
+extern void rt_set_args(int argc, char** argv);
 int main(int argc, char** argv) {
     rt_set_args(argc, argv);
     if (__module_init) __module_init();
     return spl_main();
 }
-"#,
-        )
-        .map_err(|e| LinkerError::LinkFailed(format!("failed to write main shim: {}", e)))?;
+"#
+        } else {
+            r#"
+extern int spl_main(void);
+extern void __attribute__((weak)) __module_init(void);
+extern void __attribute__((weak)) spl_init_args(int argc, char** argv);
+extern void __attribute__((weak)) __simple_runtime_init(void);
+extern void __attribute__((weak)) __simple_runtime_shutdown(void);
+int main(int argc, char** argv) {
+    if (spl_init_args) spl_init_args(argc, argv);
+    if (__simple_runtime_init) __simple_runtime_init();
+    if (__module_init) __module_init();
+    int r = spl_main();
+    if (__simple_runtime_shutdown) __simple_runtime_shutdown();
+    return r;
+}
+"#
+        };
+
+        std::fs::write(&stub_c, shim_source)
+            .map_err(|e| LinkerError::LinkFailed(format!("failed to write main shim: {}", e)))?;
         let status = std::process::Command::new(&cc)
             .args(compile_c_args(&cc, &stub_o, &stub_c))
             .status()
