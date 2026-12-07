@@ -52,8 +52,8 @@
 # Environment:
 #   ORCH_QUAL_SSH_PORT (2299)            ORCH_QUAL_SPEC_TIMEOUT (1800 s)
 #   ORCH_QUAL_PEER_BUILD_TIMEOUT (14400) ORCH_QUAL_NATIVE_BUILD_ARGS ("--threads 4")
-#   ORCH_QUAL_MEM_MAX (60% of MemAvailable, min 30G; 0 = no cgroup cap;
-#                      needs `systemd-run --user`)
+#   ORCH_QUAL_MEM_MAX (60% of MemAvailable, min 30G; a bare number means GiB;
+#                      0 = no cgroup cap; needs `systemd-run --user`)
 #   ORCH_QUAL_CACHE_SCOPE (orch-native-qual)
 #   ORCH_QUAL_PEER_SCOPE / ORCH_QUAL_PEER_SETSID (1; 0 disables one peer-build
 #                      containment, used by --selftest to prove each alone)
@@ -101,6 +101,16 @@ default_mem_max() {
     echo "${dm_g}G"
 }
 MEM_MAX="${ORCH_QUAL_MEM_MAX:-$(default_mem_max)}"
+# A bare number means GiB. systemd reads a unit-less MemoryMax as BYTES, so
+# ORCH_QUAL_MEM_MAX=16 became a 16-byte cap: the cgroup OOM killer SIGKILLed
+# the runner on its first allocation (rc=137, empty spec log, peer never
+# invoked; kernel log "memory: usage 0kB, limit 0kB"), reported as FAIL_OOM
+# ~50s in (the selftest) on every runner. Seen 2026-12-07 with 10/16/24.
+case "$MEM_MAX" in
+    0) ;;
+    *[!0-9]*) ;;            # already carries a unit (30G, 512M); systemd validates it
+    *) MEM_MAX="${MEM_MAX}G" ;;
+esac
 CACHE_SCOPE="${ORCH_QUAL_CACHE_SCOPE:-orch-native-qual}"
 # 8 default workers under a 30G cap were OOM-killed (rc=143) on 2026-11-27; 4 fit.
 PEER_BUILD_ARGS="${ORCH_QUAL_NATIVE_BUILD_ARGS---threads 4}"
@@ -348,6 +358,19 @@ FAKE
             selftest_fail "case3e: peak_rss_kb='$st_pk', wanted about one scoped child ($st_single kB), not two ($(grep seqpeak "$ST/out/last-run.txt"))"
     fi
 
+    # 3f. a bare ORCH_QUAL_MEM_MAX number means GiB, not bytes. Passed through
+    #     unit-less, systemd caps the runner scope at that many BYTES and the
+    #     cgroup OOM killer SIGKILLs the runner on its first allocation
+    #     (rc=137, no verdict line) even though the fake spec needs no memory.
+    if systemd-run --user --scope -q true >/dev/null 2>&1; then
+        printf 'cited t/pass_spec.spl\n' > "$ST/l3f"
+        # shellcheck disable=SC2086
+        env ORCH_QUAL_MEM_MAX=2 ORCH_QUAL_IN_SELFTEST=1 sh "$0" $st_common --no-ssh --list "$ST/l3f" "$ST/fake" > "$ST/out.txt" 2>&1
+        st_rc=$?
+        [ "$st_rc" -eq 0 ] || selftest_fail "case3f bare mem max: exit $st_rc, wanted 0 ($(tail -n 2 "$ST/out.txt" | tr '\n' ' '))"
+        selftest_expect "$ST/out/last-run.txt" '^PASS t/pass_spec.spl' "case3f"
+    fi
+
     # 4. a listed path that does not exist, and an empty selection, are ERRORs.
     printf 'cited t/pass_spec.spl\ncited t/missing_spec.spl\n' > "$ST/l4"
     # shellcheck disable=SC2086
@@ -421,7 +444,7 @@ FAKE
     fi
 
     rm -rf "$ST"
-    echo "selftest: OK (classification, timed-out tree peak, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
+    echo "selftest: OK (classification, timed-out tree peak, bare mem max in GiB, non-vacuity, missing path, guest pass-through, peer build failure, peer tree kill, peer scratch location)"
 }
 
 # ---------------------------------------------------------------------------
