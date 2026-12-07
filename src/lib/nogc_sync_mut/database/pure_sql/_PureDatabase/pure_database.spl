@@ -29,6 +29,63 @@ use nogc_sync_mut.db.db_query.{query_fts_match, query_page_summary_scan}
 use nogc_sync_mut.db.page_summary.{PageSummaryIndex}
 use std.common.crypto.sha256.{sha256_text}
 
+@unsafe(reason: "raw SIMD text search ABI; negative result is not found", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
+
+val _PDB_SIMD_MIN_BYTES: i64 = 256
+
+fn _pdb_escape_fast(value: text) -> text:
+    if value.byte_len() < _PDB_SIMD_MIN_BYTES:
+        return _pdb_v2_escape(value)
+    if (rt_simd_str_search(value, "%") < 0 and rt_simd_str_search(value, "|") < 0 and
+            rt_simd_str_search(value, "\t") < 0 and rt_simd_str_search(value, "\r") < 0 and
+            rt_simd_str_search(value, "\n") < 0):
+        return value
+    _pdb_v2_escape(value)
+
+fn _pdb_unescape_fast(value: text) -> text?:
+    if value.byte_len() < _PDB_SIMD_MIN_BYTES:
+        return _pdb_v2_unescape(value)
+    if (rt_simd_str_search(value, "|") >= 0 or rt_simd_str_search(value, "\t") >= 0 or
+            rt_simd_str_search(value, "\r") >= 0 or rt_simd_str_search(value, "\n") >= 0):
+        return None
+    if rt_simd_str_search(value, "%") < 0:
+        return Some(value)
+    _pdb_v2_unescape(value)
+
+fn _pdb_like_fast_plan(pat: text) -> (bool, text):
+    val plen = pat.byte_len()
+    if plen == 0:
+        return (false, "")
+    var has_underscore = false
+    var segment_count: i32 = 0
+    var best_anchor = ""
+    var seg_start: i64 = -1
+    var i: i64 = 0
+    while i < plen:
+        val ch = pat.slice(i, i + 1)
+        if ch == "%" or ch == "_":
+            if ch == "_":
+                has_underscore = true
+            if seg_start >= 0:
+                val seg_len = i - seg_start
+                segment_count = segment_count + 1
+                if seg_len > best_anchor.byte_len():
+                    best_anchor = pat.slice(seg_start, i)
+                seg_start = -1
+        else:
+            if seg_start < 0:
+                seg_start = i
+        i = i + 1
+    if seg_start >= 0:
+        val seg_len = plen - seg_start
+        segment_count = segment_count + 1
+        if seg_len > best_anchor.byte_len():
+            best_anchor = pat.slice(seg_start, plen)
+    val is_pure_contains = (pat.starts_with("%") and pat.ends_with("%") and
+        (not has_underscore) and segment_count == 1 and best_anchor.byte_len() > 0)
+    (is_pure_contains, best_anchor)
+
 # Optional row-bitmap reducer contract. This owner-facing trait is deliberately
 # provider-neutral: the default PureDatabase query path does not import the
 # dynamic loader or any vector-provider adapter. Implementations return their
@@ -1618,7 +1675,7 @@ class PureDatabase:
                         val row_ser = typed[si]
                         if row_ser.len() != expected_cols:
                             return Err(DbError.Other(message: "PureDatabase row arity does not match table schema"))
-                        lines.push(row_prefix + _pdb_v2_escape(_serialize_row_v2(row_ser)))
+                        lines.push(row_prefix + _pdb_escape_fast(_serialize_row_v2(row_ser)))
                     si = si + 1
             else:
                 val visible = tbl.scan(snap)
@@ -1627,7 +1684,7 @@ class PureDatabase:
                     val legacy_values = _deserialize_row(visible[ri])
                     if legacy_values.len() != expected_cols:
                         return Err(DbError.Other(message: "PureDatabase row arity does not match table schema"))
-                    lines.push(row_prefix + _pdb_v2_escape(_serialize_row_v2(legacy_values)))
+                    lines.push(row_prefix + _pdb_escape_fast(_serialize_row_v2(legacy_values)))
                     ri = ri + 1
             self._tbl_data[ti] = tbl
             ti = ti + 1
@@ -1687,7 +1744,7 @@ class PureDatabase:
             ))
             oi = oi + 1
         val payload = op_lines.join("\n")
-        val esc_payload = _pdb_v2_escape(payload)
+        val esc_payload = _pdb_escape_fast(payload)
         val frame = "TX|" + esc_payload.byte_len().to_text() + "|" + sha256_text(esc_payload) + "|" + esc_payload + "\n"
         val expected_base_disk = if is_txn: self._txn_disk_base else: self._loaded_disk_image
         val expected_wal_len = if is_txn: self._txn_wal_base_len else: self._wal_loaded_len
@@ -1794,7 +1851,7 @@ class PureDatabase:
         if op_kind == "P":
             if parts.len() != 3:
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL put"))
-            val dec_row = _pdb_v2_unescape(parts[2])
+            val dec_row = _pdb_unescape_fast(parts[2])
             if dec_row.is_none():
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL put escape"))
             val row_opt = _deserialize_row_v2(dec_row.unwrap())
@@ -1821,7 +1878,7 @@ class PureDatabase:
             val dec_pk_col = _pdb_v2_unescape(parts[2])
             val dec_pk_val = _pdb_v2_unescape(parts[3])
             val dec_col = _pdb_v2_unescape(parts[4])
-            val dec_val = _pdb_v2_unescape(parts[5])
+            val dec_val = _pdb_unescape_fast(parts[5])
             if dec_pk_col.is_none() or dec_pk_val.is_none() or dec_col.is_none() or dec_val.is_none():
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-col escape"))
             val pk_vals_opt = _deserialize_row_v2(dec_pk_val.unwrap())
@@ -1854,7 +1911,7 @@ class PureDatabase:
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL update-row"))
             val dec_pk_col = _pdb_v2_unescape(parts[2])
             val dec_pk_val = _pdb_v2_unescape(parts[3])
-            val dec_row = _pdb_v2_unescape(parts[4])
+            val dec_row = _pdb_unescape_fast(parts[4])
             if dec_pk_col.is_none() or dec_pk_val.is_none() or dec_row.is_none():
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-row escape"))
             val pk_vals_opt = _deserialize_row_v2(dec_pk_val.unwrap())
@@ -1966,7 +2023,7 @@ class PureDatabase:
                     self._wal_force_full = true
                     break
                 return Err(DbError.ConnectionFailed(path: wal_path, message: "corrupt pure database WAL frame checksum"))
-            val payload_opt = _pdb_v2_unescape(esc_payload)
+            val payload_opt = _pdb_unescape_fast(esc_payload)
             if payload_opt.is_none():
                 if li >= n_lines - 2:
                     self._wal_force_full = true
@@ -2037,12 +2094,12 @@ class PureDatabase:
             var record_payload = parts[2]
             if disk_v2 or disk_v3:
                 val decoded_table = _pdb_v2_unescape(table_name)
-                val decoded_payload = _pdb_v2_unescape(record_payload)
+                val decoded_payload = _pdb_unescape_fast(record_payload)
                 if decoded_table.is_none() or decoded_payload.is_none():
                     return Err(DbError.ConnectionFailed(path: self._path, message: "invalid pure database record escape"))
                 table_name = decoded_table.unwrap()
                 record_payload = decoded_payload.unwrap()
-                if disk_v3 and (_pdb_v2_escape(table_name) != parts[1] or _pdb_v2_escape(record_payload) != parts[2]):
+                if disk_v3 and (_pdb_v2_escape(table_name) != parts[1] or _pdb_escape_fast(record_payload) != parts[2]):
                     return Err(DbError.ConnectionFailed(path: self._path, message: "noncanonical pure database v3 record escape"))
                 if disk_v3:
                     val decoded_owner = _deserialize_row_v2(table_name)
@@ -4101,18 +4158,34 @@ class PureDatabase:
                 if like_pat != "":
                     val like_pre = _like_any_prefix(sel.where_expr)
                     val has_pre = like_pre != ""
+                    val like_plan = _pdb_like_fast_plan(like_pat)
+                    val is_pure_contains = like_plan.0
+                    val like_anchor = like_plan.1
+                    val has_anchor = like_anchor.byte_len() > 0
                     var ri: i32 = 0
                     while ri < n_tuples:
                         if vis[ri]:
                             val rv = typed[ri]
                             if like_col < rv.len() as i32:
                                 val sv = rv[like_col].to_text()
-                                var pre_ok = true
-                                if has_pre:
-                                    pre_ok = sv.starts_with(like_pre)
-                                if pre_ok:
-                                    if _like_match(like_pat, sv):
-                                        base_rows.push(rv)
+                                if sv.byte_len() >= _PDB_SIMD_MIN_BYTES and has_anchor:
+                                    if is_pure_contains:
+                                        if rt_simd_str_search(sv, like_anchor) >= 0:
+                                            base_rows.push(rv)
+                                    else:
+                                        var pre_ok = true
+                                        if has_pre:
+                                            pre_ok = sv.starts_with(like_pre)
+                                        if pre_ok and rt_simd_str_search(sv, like_anchor) >= 0:
+                                            if _like_match(like_pat, sv):
+                                                base_rows.push(rv)
+                                else:
+                                    var pre_ok = true
+                                    if has_pre:
+                                        pre_ok = sv.starts_with(like_pre)
+                                    if pre_ok:
+                                        if _like_match(like_pat, sv):
+                                            base_rows.push(rv)
                         ri = ri + 1
                     used_like_typed = true
 

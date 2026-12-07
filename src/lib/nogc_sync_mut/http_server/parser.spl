@@ -45,10 +45,18 @@ val SCALAR_LINE_OK: i32 = 0
 val SCALAR_LINE_EOF: i32 = 1
 val SCALAR_LINE_ERROR: i32 = 2
 val SCALAR_LINE_TOO_LONG: i32 = 3
+val _SYNC_HTTP_SIMD_MIN_BYTES: i64 = 1024
+
+@unsafe(reason: "strict UTF-8 byte array decode; nil on malformed UTF-8", capabilities: [ffi])
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+@unsafe(reason: "raw SIMD text search ABI; negative result is not found", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
 
 class HttpScalarReadAheadV1:
     chunk: [u8]
     cursor: i64
+    chunk_text: text
+    chunk_text_ok: bool
 
 class HttpScalarLineOwnedV1:
     ahead: HttpScalarReadAheadV1
@@ -83,6 +91,39 @@ fn _scalar_read_line(stream: TcpStream, ahead: HttpScalarReadAheadV1, max_bytes:
                         return _scalar_decode_line(out, bytes)
                     out.chunk = chunk
                     out.cursor = 0
+                    if chunk.len() >= _SYNC_HTTP_SIMD_MIN_BYTES:
+                        if val decoded = rt_bytes_to_text(chunk):
+                            out.chunk_text = decoded
+                            out.chunk_text_ok = true
+                        else:
+                            out.chunk_text = ""
+                            out.chunk_text_ok = false
+                    else:
+                        out.chunk_text = ""
+                        out.chunk_text_ok = false
+        if bytes.len() == 0 and out.chunk_text_ok and (out.chunk.len() - out.cursor >= _SYNC_HTTP_SIMD_MIN_BYTES or out.cursor > 0):
+            val nl_pos = if out.cursor == 0:
+                rt_simd_str_search(out.chunk_text, "\n")
+            else:
+                out.chunk_text.index_of("\n", out.cursor)
+            if nl_pos >= 0:
+                val line_len = (nl_pos - out.cursor) + 1
+                if line_len > max_bytes:
+                    out.cursor = out.cursor + max_bytes + 1
+                    return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{max_bytes + 1}")
+                val line_text = out.chunk_text.slice(out.cursor, nl_pos + 1)
+                out.cursor = nl_pos + 1
+                return _scalar_line(out, line_text, SCALAR_LINE_OK, "")
+            val rem = out.chunk.len() - out.cursor
+            if rem > max_bytes:
+                out.cursor = out.cursor + max_bytes + 1
+                return _scalar_line(out, "", SCALAR_LINE_TOO_LONG, "{max_bytes + 1}")
+            var ci = out.cursor
+            while ci < out.chunk.len():
+                bytes.push(out.chunk[ci as i32])
+                ci = ci + 1
+            out.cursor = out.chunk.len()
+            continue
         val b = out.chunk[out.cursor as i32]
         out.cursor = out.cursor + 1
         bytes.push(b)
@@ -181,7 +222,7 @@ fn parse_request_with_limits(stream: TcpStream, max_request_line: i32, max_heade
     return parse_request_with_policy_limits(stream, max_request_line, max_header_count, max_header_line, max_body, max_header_count + 1)
 
 fn parse_request_with_policy_limits(stream: TcpStream, max_request_line: i32, max_header_count: i32, max_header_line: i32, max_body: i32, max_read_iters: i32) -> Result<HttpRequest, text>:
-    var ahead = HttpScalarReadAheadV1(chunk: [], cursor: 0)
+    var ahead = HttpScalarReadAheadV1(chunk: [], cursor: 0, chunk_text: "", chunk_text_ok: false)
     val first = _scalar_read_line(stream, ahead, (max_request_line as i64) + 2)
     ahead = first.ahead
     if first.status == SCALAR_LINE_TOO_LONG:
