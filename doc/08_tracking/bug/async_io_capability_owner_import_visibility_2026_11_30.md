@@ -1,6 +1,6 @@
 # Async I/O capability owner imports are private
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2) — `pub fn net_backend_capabilities` and `pub fn rdma_is_enabled` verified in tree with `capability_owner_imports_spec.spl` (2/2 PASS) and `capability_owner_imports_prevention_spec.spl` (2/2 PASS, seed interpreter)
 
 The frozen Windows whole source-doctest campaign failed the `IoDriver` Usage example before execution because its explicit `std.io.net_backend.net_backend_capabilities` import was private. The capability owner also imports private `std.io.rdma.rdma_is_enabled`.
 

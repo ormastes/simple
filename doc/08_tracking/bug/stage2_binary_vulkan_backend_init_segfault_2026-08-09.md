@@ -155,3 +155,10 @@ been observed** from a self-hosted binary. Status stays **open**.
 Close only on `VK_PROBE PASS` from the Stage 2-built executable. An exit of 139 confirms this
 record. `INIT_FAIL`, or unresolved `rt_vulkan*` symbols at link, means the record cannot be
 verified on this artifact; name that gap rather than closing.
+
+## 2026-12-07 Re-verification (goal-a3-a2-4, linux-aarch64 NVIDIA Thor)
+
+- Host ICD `/etc/vulkan/icd.d/nvidia_icd.json`: `NVIDIA Thor` (`vendorID = 0x10de`, driver `595.78`).
+- Rust seed `SIMPLE_EXECUTION_MODE=interpret`: `VK_PROBE PASS` (exit 0). `SIMPLE_JIT_STRICT=1`: `INIT_FAIL` (`[engine-demotion] reason=hybrid-interp-splice detail=rt_bytes_alloc,rt_vulkan_selected_device_index`, exit 1).
+- `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_drawing_spec.spl` (seed interpreter): `44 passed, 0 failed`.
+- Prebuilt Stage-3 CLI (`/home/yoon/dev/simple/bin/simple`) exposes only `compile` and `native-build` (no `run`); `timeout 300s` `native-build` of `vk_probe2.spl` exited `124` after 1 of ~215 modules. Status remains **OPEN**.

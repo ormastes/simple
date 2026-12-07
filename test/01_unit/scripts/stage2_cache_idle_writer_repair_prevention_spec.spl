@@ -1,0 +1,43 @@
+"""
+# Prevention spec for stage2_cache_idle_writer_repair_unavailable_2026-10-12
+
+Preserves existing stale-writer and escaped-writer refusal guarantees while
+preventing regressions in execution-owner receipt registration and invalidate
+reclamation.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_read, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "Stage2 cache idle-writer repair prevention":
+    it "passes stale-writer and escaped-writer shell unit contracts":
+        # @req REQ-SSPEC-UNIT
+        val (stale_out, stale_err, stale_rc) = process_run_bounded(
+            "sh", ["scripts/bootstrap/tests/bootstrap-cache-stale-writer-test.shs"], 30000, 1048576)
+        if stale_rc != 0:
+            print "stale-writer test failed: {stale_out}{stale_err}"
+        expect(stale_rc).to_equal(0)
+        expect(stale_out).to_contain("PASS: writer marker selftest")
+
+        val root = secure_temp_dir(get_temp_dir(), "stage2-escaped-writer-").unwrap()
+        val (esc_out, esc_err, esc_rc) = process_run_bounded(
+            "env",
+            ["BOOTSTRAP_CACHE_TEST_ROOT=" + root, "sh", "test/01_unit/scripts/bootstrap_cache_escaped_writer_test.shs"],
+            30000, 1048576)
+        val _ = dir_remove_all(root)
+        if esc_rc != 0:
+            print "escaped-writer test failed: {esc_out}{esc_err}"
+        expect(esc_rc).to_equal(0)
+        expect(esc_out).to_contain("PASS escaped writer")
+
+    it "keeps execution-owner validation and fail-closed wrapper refusal in bootstrap-cache-lineage.shs":
+        # @req REQ-SSPEC-UNIT
+        val src = (file_read("scripts/bootstrap/bootstrap-cache-lineage.shs") ?? "").replace("\r\n", "\n")
+        expect(src).to_contain("bootstrap_cache_writer_register_execution_owner()")
+        expect(src).to_contain("bootstrap_cache_writer_process_state()")
+        expect(src).to_contain("bootstrap_cache_writer_acquire \"$2\" \"$7\"")
+        expect(src).to_contain("execution ownership unproven: wrapper PID/group evidence cannot authorize repair")
+        expect(src).to_contain("bootstrap-cache: idle writer repaired:")
