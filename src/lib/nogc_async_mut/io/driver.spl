@@ -46,6 +46,7 @@ val _OP_UDP_RECV: i64 = 12
 val _OP_UDP_SEND: i64 = 13
 val _OP_UDP_BIND: i64 = 14
 val _OP_SEND_BYTES: i64 = 15
+val _OP_UDP_SEND_BYTES: i64 = 16
 
 # One timer wait may use only the remaining caller budget and the next
 # deadline. The helper is private; source-context tests supply exact clocks.
@@ -315,7 +316,7 @@ class IoDriver:
     fn _op_interest_mode(self, op_type: i64) -> i64:
         if op_type == _OP_ACCEPT or op_type == _OP_RECV or op_type == _OP_UDP_RECV:
             return 0
-        if op_type == _OP_SEND or op_type == _OP_SEND_BYTES or op_type == _OP_SENDFILE or op_type == _OP_UDP_SEND:
+        if op_type == _OP_SEND or op_type == _OP_SEND_BYTES or op_type == _OP_SENDFILE or op_type == _OP_UDP_SEND or op_type == _OP_UDP_SEND_BYTES:
             return 1
         -1
 
@@ -584,6 +585,11 @@ class IoDriver:
     me submit_udp_send(fd: i64, data: text, addr: text) -> i64:
         return self._push_op(_OP_UDP_SEND, fd, 0, data, 0, 0, data.len(), addr, 0)
 
+    me submit_udp_send_bytes(fd: i64, data: [u8], addr: text) -> i64:
+        val id = self._push_op(_OP_UDP_SEND_BYTES, fd, 0, "", 0, 0, data.len(), addr, 0)
+        self._store_send_bytes(id, data)
+        return id
+
     # ---- File I/O Operations ----
 
     me submit_read(fd: i64, buf_size: i64, offset: i64) -> i64:
@@ -720,7 +726,7 @@ class IoDriver:
             val fd = self._p_fd[i]
             val oid = self._p_id[i]
 
-            if fd < 0 and (ot == _OP_ACCEPT or ot == _OP_RECV or ot == _OP_SEND or ot == _OP_SEND_BYTES or ot == _OP_SENDFILE or ot == _OP_CLOSE or ot == _OP_UDP_RECV or ot == _OP_UDP_SEND):
+            if fd < 0 and (ot == _OP_ACCEPT or ot == _OP_RECV or ot == _OP_SEND or ot == _OP_SEND_BYTES or ot == _OP_SENDFILE or ot == _OP_CLOSE or ot == _OP_UDP_RECV or ot == _OP_UDP_SEND or ot == _OP_UDP_SEND_BYTES):
                 self._complete_fd(oid, -1, 0, "", fd)
                 i = i + 1
                 continue
@@ -901,6 +907,15 @@ class IoDriver:
                 val udp_bytes = text_to_bytes(self._p_data[i])
                 val udp_sent = unsafe(capabilities: [ffi]):
                     rt_io_udp_send_to(fd, udp_bytes, self._p_path[i])
+                self._complete_fd(oid, udp_sent, 0, "", fd)
+                i = i + 1
+                continue
+
+            elif ot == _OP_UDP_SEND_BYTES:
+                val udp_bytes = self._load_send_bytes(oid)
+                val udp_sent = unsafe(capabilities: [ffi]):
+                    rt_io_udp_send_to(fd, udp_bytes, self._p_path[i])
+                self._store_send_bytes(oid, [])
                 self._complete_fd(oid, udp_sent, 0, "", fd)
                 i = i + 1
                 continue

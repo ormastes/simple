@@ -1,0 +1,435 @@
+"""RFC 1035 binary DNS wire-format encoder and decoder for async DNS."""
+
+use std.common.string_core.{char_from_code}
+use std.nogc_async_mut.dns.types.{
+    DNS_TYPE_A, DNS_TYPE_NS, DNS_TYPE_CNAME, DNS_TYPE_PTR,
+    DNS_TYPE_MX, DNS_TYPE_TXT, DNS_TYPE_AAAA,
+    DNS_CLASS_IN,
+    dns_create_header, dns_create_question, dns_create_rr, dns_create_message
+}
+
+fn wire_push_u8(buf: [u8], v: i64) -> [u8]:
+    buf.push((v & 0xff) as u8)
+    buf
+
+fn wire_push_u16(buf: [u8], v: i64) -> [u8]:
+    buf.push(((v >> 8) & 0xff) as u8)
+    buf.push((v & 0xff) as u8)
+    buf
+
+fn wire_push_u32(buf: [u8], v: i64) -> [u8]:
+    buf.push(((v >> 24) & 0xff) as u8)
+    buf.push(((v >> 16) & 0xff) as u8)
+    buf.push(((v >> 8) & 0xff) as u8)
+    buf.push((v & 0xff) as u8)
+    buf
+
+fn wire_read_u8(bytes: [u8], offset: i64) -> i64:
+    if offset < 0 or offset >= bytes.len():
+        return -1
+    bytes[offset] as i64
+
+fn wire_read_u16(bytes: [u8], offset: i64) -> i64:
+    if offset < 0 or offset + 1 >= bytes.len():
+        return -1
+    val hi: i64 = bytes[offset] as i64
+    val lo: i64 = bytes[offset + 1] as i64
+    (hi << 8) | lo
+
+fn wire_read_u32(bytes: [u8], offset: i64) -> i64:
+    if offset < 0 or offset + 3 >= bytes.len():
+        return -1
+    val b0: i64 = bytes[offset] as i64
+    val b1: i64 = bytes[offset + 1] as i64
+    val b2: i64 = bytes[offset + 2] as i64
+    val b3: i64 = bytes[offset + 3] as i64
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+
+fn wire_encode_name(buf: [u8], name: text) -> [u8]:
+    var out = buf
+    if name == "" or name == ".":
+        return wire_push_u8(out, 0)
+    val labels = name.split(".")
+    var i = 0
+    while i < labels.len():
+        val label = labels[i]
+        val llen = label.len()
+        if llen > 63:
+            return []
+        if llen > 0:
+            out = wire_push_u8(out, llen)
+            var j = 0
+            while j < llen:
+                val code: i64 = label.char_code_at(j)
+                out = wire_push_u8(out, code)
+                j = j + 1
+        i = i + 1
+    wire_push_u8(out, 0)
+
+fn wire_decode_name(bytes: [u8], offset: i64) -> (text, i64):
+    if offset < 0 or offset >= bytes.len():
+        return ("", 0)
+    var labels: [text] = []
+    var pos = offset
+    var consumed = 0
+    var followed_pointer = 0
+    var max_jump_target = bytes.len()
+    var safety = 0
+
+    while safety < 128:
+        safety = safety + 1
+        if pos < 0 or pos >= bytes.len():
+            return ("", 0)
+        val b: i64 = bytes[pos] as i64
+        if b == 0:
+            if followed_pointer == 0:
+                consumed = pos - offset + 1
+            return (labels.join("."), consumed)
+        val tag = b & 0xC0
+        if tag == 0xC0:
+            if pos + 1 >= bytes.len():
+                return ("", 0)
+            val lo: i64 = bytes[pos + 1] as i64
+            val ptr = ((b & 0x3F) << 8) | lo
+            if ptr < 0 or ptr >= bytes.len() or ptr >= max_jump_target:
+                return ("", 0)
+            if followed_pointer == 0:
+                consumed = pos - offset + 2
+            max_jump_target = ptr
+            followed_pointer = 1
+            pos = ptr
+        elif tag != 0:
+            # Reserved label header bits (0x40 / 0x80) are invalid in standard DNS wire format
+            return ("", 0)
+        else:
+            val llen = b
+            if llen > 63:
+                return ("", 0)
+            pos = pos + 1
+            if pos + llen > bytes.len():
+                return ("", 0)
+            var chars: [text] = []
+            var k = 0
+            while k < llen:
+                chars.push(char_from_code(bytes[pos + k] as i64))
+                k = k + 1
+            labels.push(chars.join(""))
+            pos = pos + llen
+
+    ("", 0)
+
+fn _parse_decimal_octet(s: text) -> i64:
+    if s.len() == 0 or s.len() > 3:
+        return -1
+    var val_num = 0
+    var i = 0
+    while i < s.len():
+        val c = s.char_code_at(i)
+        if c < 48 or c > 57:
+            return -1
+        val_num = val_num * 10 + (c - 48)
+        i = i + 1
+    if val_num > 255:
+        return -1
+    val_num
+
+fn _hex_nibble(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    val idx = n & 15
+    digits.substring(idx, idx + 1)
+
+fn _format_u16_hex(v: i64) -> text:
+    var out = ""
+    val n3 = (v >> 12) & 15
+    val n2 = (v >> 8) & 15
+    val n1 = (v >> 4) & 15
+    val n0 = v & 15
+    if n3 != 0:
+        return _hex_nibble(n3) + _hex_nibble(n2) + _hex_nibble(n1) + _hex_nibble(n0)
+    if n2 != 0:
+        return _hex_nibble(n2) + _hex_nibble(n1) + _hex_nibble(n0)
+    if n1 != 0:
+        return _hex_nibble(n1) + _hex_nibble(n0)
+    _hex_nibble(n0)
+
+fn _wire_encode_rr(buf: [u8], rr: (text, i64, i64, i64, text)) -> [u8]:
+    var out = wire_encode_name(buf, rr.0)
+    if out.len() == 0:
+        return []
+    val rtype = rr.1
+    val rclass = rr.2
+    val ttl = rr.3
+    val rdata = rr.4
+    out = wire_push_u16(out, rtype)
+    out = wire_push_u16(out, rclass)
+    out = wire_push_u32(out, ttl)
+    if rtype == DNS_TYPE_A:
+        val parts = rdata.split(".")
+        if parts.len() != 4:
+            return []
+        out = wire_push_u16(out, 4)
+        var k = 0
+        while k < 4:
+            val oct = _parse_decimal_octet(parts[k])
+            if oct < 0:
+                return []
+            out = wire_push_u8(out, oct)
+            k = k + 1
+        return out
+    if rtype == DNS_TYPE_CNAME or rtype == DNS_TYPE_NS or rtype == DNS_TYPE_PTR:
+        val encoded_name = wire_encode_name([], rdata)
+        if encoded_name.len() == 0:
+            return []
+        out = wire_push_u16(out, encoded_name.len())
+        var ni = 0
+        while ni < encoded_name.len():
+            out.push(encoded_name[ni])
+            ni = ni + 1
+        return out
+    if rtype == DNS_TYPE_TXT:
+        val tlen = rdata.len()
+        if tlen > 255:
+            return []
+        out = wire_push_u16(out, tlen + 1)
+        out = wire_push_u8(out, tlen)
+        var ti = 0
+        while ti < tlen:
+            out = wire_push_u8(out, rdata.char_code_at(ti))
+            ti = ti + 1
+        return out
+    # Fallback opaque bytes from text octets
+    out = wire_push_u16(out, rdata.len())
+    var ri = 0
+    while ri < rdata.len():
+        out = wire_push_u8(out, rdata.char_code_at(ri))
+        ri = ri + 1
+    out
+
+fn dns_wire_encode_message(message: ((i64, i64, i64, i64, i64, i64), [(text, i64, i64)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)])) -> [u8]:
+    val header = message.0
+    val questions = message.1
+    val answers = message.2
+    val authority = message.3
+    val additional = message.4
+
+    var buf: [u8] = []
+    buf = wire_push_u16(buf, header.0)
+    buf = wire_push_u16(buf, header.1)
+    buf = wire_push_u16(buf, questions.len())
+    buf = wire_push_u16(buf, answers.len())
+    buf = wire_push_u16(buf, authority.len())
+    buf = wire_push_u16(buf, additional.len())
+
+    var qi = 0
+    while qi < questions.len():
+        val q = questions[qi]
+        buf = wire_encode_name(buf, q.0)
+        if buf.len() == 0:
+            return []
+        buf = wire_push_u16(buf, q.1)
+        buf = wire_push_u16(buf, q.2)
+        qi = qi + 1
+
+    var ai = 0
+    while ai < answers.len():
+        buf = _wire_encode_rr(buf, answers[ai])
+        if buf.len() == 0:
+            return []
+        ai = ai + 1
+
+    var nsi = 0
+    while nsi < authority.len():
+        buf = _wire_encode_rr(buf, authority[nsi])
+        if buf.len() == 0:
+            return []
+        nsi = nsi + 1
+
+    var ari = 0
+    while ari < additional.len():
+        buf = _wire_encode_rr(buf, additional[ari])
+        if buf.len() == 0:
+            return []
+        ari = ari + 1
+
+    buf
+
+fn dns_wire_encode_query(id: i64, domain: text, qtype: i64) -> [u8]:
+    val header = dns_create_header(id, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0)
+    val q = dns_create_question(domain, qtype, DNS_CLASS_IN)
+    val msg = dns_create_message(header, [q], [], [], [])
+    dns_wire_encode_message(msg)
+
+struct _WireRrDecode:
+    valid: bool
+    rr: (text, i64, i64, i64, text)
+    next_pos: i64
+
+struct _WireSectionDecode:
+    valid: bool
+    records: [(text, i64, i64, i64, text)]
+    next_pos: i64
+
+struct DnsWireDecodeResult:
+    valid: bool
+    message: ((i64, i64, i64, i64, i64, i64), [(text, i64, i64)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)])
+
+fn _empty_wire_rr() -> (text, i64, i64, i64, text):
+    ("", 0, 0, 0, "")
+
+fn _empty_wire_message() -> ((i64, i64, i64, i64, i64, i64), [(text, i64, i64)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)], [(text, i64, i64, i64, text)]):
+    ((0, 0, 0, 0, 0, 0), [], [], [], [])
+
+fn _decode_rr(bytes: [u8], offset: i64) -> _WireRrDecode:
+    val npair = wire_decode_name(bytes, offset)
+    val name = npair.0
+    val consumed = npair.1
+    if consumed <= 0:
+        return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+    var pos = offset + consumed
+    if pos + 10 > bytes.len():
+        return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+    val rtype = wire_read_u16(bytes, pos)
+    val rclass = wire_read_u16(bytes, pos + 2)
+    val ttl = wire_read_u32(bytes, pos + 4)
+    val rdlen = wire_read_u16(bytes, pos + 8)
+    pos = pos + 10
+    if rdlen < 0 or pos + rdlen > bytes.len():
+        return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+
+    var rdata = ""
+    if rtype == DNS_TYPE_A:
+        if rdlen != 4:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        val a0: i64 = bytes[pos] as i64
+        val a1: i64 = bytes[pos + 1] as i64
+        val a2: i64 = bytes[pos + 2] as i64
+        val a3: i64 = bytes[pos + 3] as i64
+        rdata = "{a0}.{a1}.{a2}.{a3}"
+    elif rtype == DNS_TYPE_AAAA:
+        if rdlen != 16:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        var groups: [text] = []
+        var gi = 0
+        while gi < 8:
+            val w = wire_read_u16(bytes, pos + gi * 2)
+            groups.push(_format_u16_hex(w))
+            gi = gi + 1
+        rdata = groups.join(":")
+    elif rtype == DNS_TYPE_CNAME or rtype == DNS_TYPE_NS or rtype == DNS_TYPE_PTR:
+        val target = wire_decode_name(bytes, pos)
+        if target.1 <= 0:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        rdata = target.0
+    elif rtype == DNS_TYPE_MX:
+        if rdlen < 3:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        val pref = wire_read_u16(bytes, pos)
+        val exch = wire_decode_name(bytes, pos + 2)
+        if exch.1 <= 0:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        rdata = "{pref} {exch.0}"
+    elif rtype == DNS_TYPE_TXT:
+        if rdlen < 1:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        val tlen: i64 = bytes[pos] as i64
+        if 1 + tlen > rdlen:
+            return _WireRrDecode(valid: false, rr: _empty_wire_rr(), next_pos: offset)
+        var chars: [text] = []
+        var ti = 0
+        while ti < tlen:
+            chars.push(char_from_code(bytes[pos + 1 + ti] as i64))
+            ti = ti + 1
+        rdata = chars.join("")
+    else:
+        var hex_parts: [text] = []
+        var ri = 0
+        while ri < rdlen:
+            val b: i64 = bytes[pos + ri] as i64
+            hex_parts.push(_hex_nibble((b >> 4) & 15) + _hex_nibble(b & 15))
+            ri = ri + 1
+        rdata = hex_parts.join("")
+
+    val rr = dns_create_rr(name, rtype, rclass, ttl, rdata)
+    _WireRrDecode(valid: true, rr: rr, next_pos: pos + rdlen)
+
+fn _decode_rr_section(bytes: [u8], offset: i64, count: i64) -> _WireSectionDecode:
+    var records: [(text, i64, i64, i64, text)] = []
+    var pos = offset
+    var i = 0
+    while i < count:
+        val decoded = _decode_rr(bytes, pos)
+        if not decoded.valid:
+            return _WireSectionDecode(valid: false, records: [], next_pos: offset)
+        records.push(decoded.rr)
+        pos = decoded.next_pos
+        i = i + 1
+    _WireSectionDecode(valid: true, records: records, next_pos: pos)
+
+fn dns_wire_decode_message(bytes: [u8]) -> DnsWireDecodeResult:
+    if bytes.len() < 12:
+        return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+    val id = wire_read_u16(bytes, 0)
+    val flags = wire_read_u16(bytes, 2)
+    val qd = wire_read_u16(bytes, 4)
+    val an = wire_read_u16(bytes, 6)
+    val ns = wire_read_u16(bytes, 8)
+    val ar = wire_read_u16(bytes, 10)
+    val header = (id, flags, qd, an, ns, ar)
+
+    var pos = 12
+    var questions: [(text, i64, i64)] = []
+    var qi = 0
+    while qi < qd:
+        val npair = wire_decode_name(bytes, pos)
+        if npair.1 <= 0:
+            return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+        pos = pos + npair.1
+        if pos + 4 > bytes.len():
+            return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+        val qtype = wire_read_u16(bytes, pos)
+        val qclass = wire_read_u16(bytes, pos + 2)
+        pos = pos + 4
+        questions.push(dns_create_question(npair.0, qtype, qclass))
+        qi = qi + 1
+
+    val ans_sec = _decode_rr_section(bytes, pos, an)
+    if not ans_sec.valid:
+        return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+    val answers = ans_sec.records
+    pos = ans_sec.next_pos
+
+    val ns_sec = _decode_rr_section(bytes, pos, ns)
+    if not ns_sec.valid:
+        return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+    val authority = ns_sec.records
+    pos = ns_sec.next_pos
+
+    val ar_sec = _decode_rr_section(bytes, pos, ar)
+    if not ar_sec.valid:
+        return DnsWireDecodeResult(valid: false, message: _empty_wire_message())
+    val additional = ar_sec.records
+
+    DnsWireDecodeResult(valid: true, message: dns_create_message(header, questions, answers, authority, additional))
+
+fn dns_bytes_to_wire_text(bytes: [u8]) -> text:
+    var chars: [text] = []
+    var i = 0
+    while i < bytes.len():
+        chars.push(char_from_code(bytes[i] as i64))
+        i = i + 1
+    chars.join("")
+
+fn dns_wire_text_to_bytes(data: text) -> [u8]:
+    var bytes: [u8] = []
+    var i = 0
+    while i < data.len():
+        bytes.push((data.char_code_at(i) & 0xff) as u8)
+        i = i + 1
+    bytes
+
+export wire_push_u8, wire_push_u16, wire_push_u32
+export wire_read_u8, wire_read_u16, wire_read_u32
+export wire_encode_name, wire_decode_name
+export DnsWireDecodeResult
+export dns_wire_encode_message, dns_wire_encode_query, dns_wire_decode_message
+export dns_bytes_to_wire_text, dns_wire_text_to_bytes

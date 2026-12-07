@@ -1,4 +1,5 @@
 # ARM64 QEMU ivshmem BAR2 mapping blocker
+Status: FIX-IMPLEMENTED-VERIFICATION-PENDING (P2)
 ## Open 2026-09-16 — needs owner triage
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
@@ -63,3 +64,8 @@ ECAM/BAR access) is kernel/driver code that cannot be exercised on this
 Windows host. The 2026-11-03 source-review state stands: the x0-retention
 startup prerequisite is landed, the bug is genuinely still OPEN, and no
 hardcoded-ECAM or synthetic-vendor shortcut is acceptable. No code change made.
+
+## 2026-12-07 Wait-Verify Status
+
+- ECAM base + DTB `pci-host-ecam-generic` `reg` decode + MMIO ECAM config R/W (`src/os/drivers/pci/pci.spl`) and `pci_bar64_decode` (`src/os/kernel/ipc/host_gpu_ivshmem_map.spl`) are in-tree (`test/01_unit/os/drivers/pci_ecam_config_repro_spec.spl` 3/3 and `test/01_unit/os/drivers/pci_ecam_arm64_rv64_prevention_spec.spl` 3/3 pass).
+- Remaining check: decode FDT `bus-range` and `ranges` for `pci-host-ecam-generic` and run live `qemu-system-aarch64` ivshmem BAR2 preboot verification (`scripts/check/check-simpleos-arm64-unified-live.shs`).

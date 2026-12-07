@@ -1,14 +1,8 @@
-# @tag:in-development
 """
-# Async DNS Resolver Prototype
+# Async DNS Resolver
 
-**Status:** In development — DNS wire integration is unfinished.
-**Tracking:** doc/08_tracking/bug/async_dns_resolver_wire_integration_unfinished_2026_11_30.md
-
-This source models cache-aware resolver wiring, but its current builder and
-parser use a diagnostic DNS-MESSAGE representation rather than DNS wire
-packets. Provider imports and real UDP query/response integration remain
-unfinished. Cache or byte-conversion helpers do not qualify DNS interoperability.
+RFC 1035 wire-format async DNS A-record resolver backed by `IoDriver` and
+`AsyncUdpSocket`.
 
 ## Components
 
@@ -18,10 +12,7 @@ unfinished. Cache or byte-conversion helpers do not qualify DNS interoperability
 | DnsCache | TTL-aware DNS lookup cache |
 | AsyncResolver | Async DNS A-record resolver with cache and nameserver failover |
 
-## Illustrative usage — NOT RUN
-
-The former comment-only code fence had no executed query or assertion. This
-one unfinished workflow is illustrative text, not a passing doctest:
+## Usage
 
 ```text
 val driver = IoDriver.new()
@@ -34,13 +25,17 @@ resolver.clear_cache()
 use std.io.types.{IoError, IoErrorKind}
 use std.nogc_async_mut.io.driver.{IoDriver}
 use std.nogc_async_mut.io.udp.{AsyncUdpSocket}
-use std.async.future.{Future}
-use std.nogc_async_mut.async_core.{Poll}
-use std.nogc_async_mut.dns.build.{dns_build_a_query}
-use std.nogc_async_mut.dns.parse.{dns_parse_response, dns_extract_answers, dns_filter_a_records}
-use std.nogc_async_mut.dns.query.{dns_get_message_header, dns_get_rcode, dns_is_success, dns_get_rr_data, dns_get_rr_ttl}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_async_mut.dns.build.{dns_build_a_query_bytes}
+use std.nogc_async_mut.dns.parse.{dns_parse_wire_response, dns_extract_answers, dns_filter_a_records}
+use std.nogc_async_mut.dns.query.{
+    dns_get_message_header, dns_get_header_id, dns_is_response,
+    dns_get_rcode, dns_is_success, dns_get_rr_data, dns_get_rr_ttl
+}
+use std.nogc_async_mut.dns.resolve.{dns_validate_domain}
 use std.nogc_async_mut.dns.utilities.{dns_rcode_to_string}
 use std.nogc_async_mut.io.file_ops.{file_read_text}
+use std.io_runtime.{time_now_unix_micros}
 use std.nogc_sync_mut.io.time_ops.{current_time_unix}
 use std.common.string_core.{char_from_code}
 
@@ -75,8 +70,8 @@ class DnsCache:
     fn lookup(hostname: text) -> Option<[text]>:
         val now = current_time_unix()
         var i = 0
-        while i < self.entries.size():
-            val entry = self.entries.get(i)
+        while i < self.entries.len():
+            val entry = self.entries[i]
             if entry.hostname == hostname:
                 if entry.expires_at > now:
                     return Some(entry.addresses)
@@ -91,8 +86,8 @@ class DnsCache:
 
         var new_entries: [CacheEntry] = []
         var i = 0
-        while i < self.entries.size():
-            val existing = self.entries.get(i)
+        while i < self.entries.len():
+            val existing = self.entries[i]
             if existing.hostname != hostname:
                 new_entries.push(existing)
             i = i + 1
@@ -103,8 +98,8 @@ class DnsCache:
         val now = current_time_unix()
         var kept: [CacheEntry] = []
         var i = 0
-        while i < self.entries.size():
-            val entry = self.entries.get(i)
+        while i < self.entries.len():
+            val entry = self.entries[i]
             if entry.expires_at > now:
                 kept.push(entry)
             i = i + 1
@@ -157,7 +152,7 @@ class AsyncResolver:
         self.resolve_uncached(hostname)
 
     fn resolve_uncached(hostname: text) -> Result<[text], IoError>:
-        if self.nameservers.size() == 0:
+        if self.nameservers.len() == 0:
             return Err(IoError(
                 kind: IoErrorKind.Other,
                 message: "no nameservers configured",
@@ -172,8 +167,8 @@ class AsyncResolver:
 
         # Try each nameserver until one succeeds
         var ns_idx = 0
-        while ns_idx < self.nameservers.size():
-            val ns = self.nameservers.get(ns_idx)
+        while ns_idx < self.nameservers.len():
+            val ns = self.nameservers[ns_idx]
             val result = self.query_nameserver(hostname, ns)
             match result:
                 case Ok(addrs):
@@ -190,47 +185,66 @@ class AsyncResolver:
     # --- internal helpers ---
 
     fn query_nameserver(hostname: text, nameserver: text) -> Result<[text], IoError>:
-        val query_id = dns_query_id_from_hostname(hostname)
-        val query_packet = dns_build_a_query(query_id, hostname)
-        val query_bytes = query_packet.bytes()
+        if dns_validate_domain(hostname) != 1:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "invalid dns hostname: {hostname}", source: nil))
 
-        # Bind ephemeral UDP socket (bind returns Future.from_value -- always ready)
-        val bind_future = AsyncUdpSocket.bind("0.0.0.0:0")
-        val bind_result = poll_bind_with_timeout(bind_future, self.timeout_ms)
-        val socket = match bind_result:
+        val query_id = dns_query_id_from_hostname(hostname)
+        val query_bytes = dns_build_a_query_bytes(query_id, hostname)
+        if query_bytes.len() == 0:
+            return Err(IoError(kind: IoErrorKind.InvalidInput, message: "failed to encode dns query for {hostname}", source: nil))
+
+        var drv = self.driver
+        val bind_result = AsyncUdpSocket.bind(drv, "0.0.0.0:0")
+        var socket = match bind_result:
             Ok(bound_socket):
                 bound_socket
             Err(err):
                 return Err(err)
 
-        # Send query to nameserver:53
-        val dest = nameserver + ":53"
-        val send_future = socket.send_to(query_bytes, dest)
-        val send_result = poll_future_with_timeout(send_future, self.timeout_ms)
-        val sent = match send_result:
-            Ok(bytes_sent):
-                bytes_sent
+        val dest = if nameserver.contains(":"): nameserver else: nameserver + ":53"
+        val send_op = socket.send_bytes_to(query_bytes, dest)
+        if send_op < 0:
+            socket.close()
+            return Err(IoError(kind: IoErrorKind.Other, message: "failed to submit dns send to {dest}", source: nil))
+        val _flushed_send = drv.flush()
+
+        val send_res = _poll_driver_op_bytes(drv, send_op, self.timeout_ms)
+        val sent = match send_res:
+            Ok(pair):
+                pair.0
             Err(err):
+                socket.close()
                 return Err(err)
         if sent <= 0:
-            return Err(IoError(kind: IoErrorKind.Other, message: "dns send returned 0 bytes", source: nil))
+            socket.close()
+            return Err(IoError(kind: IoErrorKind.Other, message: "dns send failed ({sent}) to {dest}", source: nil))
 
-        # Receive response
-        val recv_future = socket.recv_from(MAX_UDP_SIZE)
-        val recv_result = poll_recv_with_timeout(recv_future, self.timeout_ms)
-        val pair = match recv_result:
-            Ok(response_pair):
-                response_pair
+        val recv_op = socket.recv_from(MAX_UDP_SIZE)
+        if recv_op < 0:
+            socket.close()
+            return Err(IoError(kind: IoErrorKind.Other, message: "failed to submit dns recv from {dest}", source: nil))
+        val _flushed_recv = drv.flush()
+
+        val recv_res = _poll_driver_op_bytes(drv, recv_op, self.timeout_ms)
+        socket.close()
+        val data = match recv_res:
+            Ok(pair):
+                if pair.0 < 0:
+                    return Err(IoError(kind: IoErrorKind.Other, message: "dns recv failed ({pair.0}) from {nameserver}", source: nil))
+                pair.1
             Err(err):
                 return Err(err)
-        val data = pair.0
-        val response_text = dns_response_bytes_to_text(data)
 
-        val message = dns_parse_response(response_text)
-        if message == nil:
-            return Err(IoError(kind: IoErrorKind.InvalidData, message: "failed to parse dns response from {nameserver}", source: nil))
+        val parsed = dns_parse_wire_response(data)
+        if not parsed.valid:
+            return Err(IoError(kind: IoErrorKind.InvalidData, message: "failed to parse dns wire response from {nameserver}", source: nil))
+        val message = parsed.message
 
         val header = dns_get_message_header(message)
+        if dns_is_response(header) != 1:
+            return Err(IoError(kind: IoErrorKind.InvalidData, message: "dns packet from {nameserver} is not a response", source: nil))
+        if dns_get_header_id(header) != query_id:
+            return Err(IoError(kind: IoErrorKind.InvalidData, message: "dns response id mismatch from {nameserver}", source: nil))
         val rcode = dns_get_rcode(header)
         if dns_is_success(rcode) != 1:
             val rcode_str = dns_rcode_to_string(rcode)
@@ -241,15 +255,15 @@ class AsyncResolver:
         var addresses: [text] = []
         var ttl = DEFAULT_TTL
         var ri = 0
-        while ri < a_records.size():
-            val rr = a_records.get(ri)
+        while ri < a_records.len():
+            val rr = a_records[ri]
             addresses.push(dns_get_rr_data(rr))
             val record_ttl = dns_get_rr_ttl(rr)
             if record_ttl > 0:
                 ttl = record_ttl
             ri = ri + 1
 
-        if addresses.size() == 0:
+        if addresses.len() == 0:
             return Err(IoError(kind: IoErrorKind.Other, message: "no A records in response from {nameserver}", source: nil))
 
         self.cache.insert(hostname, addresses, ttl)
@@ -259,41 +273,26 @@ class AsyncResolver:
 # Poll Helpers
 # ============================================================================
 
-fn poll_bind_with_timeout(future: Future<Result<AsyncUdpSocket, IoError>>, timeout_ms: i64) -> Result<AsyncUdpSocket, IoError>:
-    var steps = 0
-    val max_steps = timeout_ms * 10
-    while steps < max_steps:
-        val p = future.poll()
-        match p:
-            case Poll.Ready(result):
-                return result
-            case Poll.Pending:
-                steps = steps + 1
-    Err(IoError(kind: IoErrorKind.TimedOut, message: "udp bind timed out", source: nil))
-
-fn poll_future_with_timeout(future: Future<Result<i64, IoError>>, timeout_ms: i64) -> Result<i64, IoError>:
-    var steps = 0
-    val max_steps = timeout_ms * 10
-    while steps < max_steps:
-        val p = future.poll()
-        match p:
-            case Poll.Ready(result):
-                return result
-            case Poll.Pending:
-                steps = steps + 1
-    Err(IoError(kind: IoErrorKind.TimedOut, message: "dns operation timed out", source: nil))
-
-fn poll_recv_with_timeout(future: Future<Result<([u8], text), IoError>>, timeout_ms: i64) -> Result<([u8], text), IoError>:
-    var steps = 0
-    val max_steps = timeout_ms * 10
-    while steps < max_steps:
-        val p = future.poll()
-        match p:
-            case Poll.Ready(result):
-                return result
-            case Poll.Pending:
-                steps = steps + 1
-    Err(IoError(kind: IoErrorKind.TimedOut, message: "dns recv timed out", source: nil))
+fn _poll_driver_op_bytes(driver: IoDriver, op_id: i64, timeout_ms: i64) -> Result<(i64, [u8]), IoError>:
+    var drv = driver
+    val started_us = time_now_unix_micros()
+    val budget_ms = if timeout_ms > 0: timeout_ms else: 1
+    while true:
+        val elapsed_ms = (time_now_unix_micros() - started_us) / 1000
+        if elapsed_ms >= budget_ms:
+            return Err(IoError(kind: IoErrorKind.TimedOut, message: "dns io operation timed out", source: nil))
+        val remaining = budget_ms - elapsed_ms
+        val slice_ms = if remaining > 20: 20 elif remaining < 1: 1 else: remaining
+        val count = drv.poll_count(64, slice_ms)
+        var idx = 0
+        while idx < count:
+            if drv.poll_id(idx) == op_id:
+                val res = drv.poll_result(idx)
+                val bytes = drv.poll_recv_bytes(idx)
+                return Ok((res, bytes))
+            idx = idx + 1
+        sleep_ms(1)
+    Err(IoError(kind: IoErrorKind.TimedOut, message: "dns io operation timed out", source: nil))
 
 fn dns_response_bytes_to_text(bytes: [u8]) -> text:
     var result = ""
@@ -325,15 +324,15 @@ fn parse_resolv_conf() -> [text]:
     val lines = content.split("\n")
     var servers: [text] = []
     var i = 0
-    while i < lines.size():
-        val line = lines.get(i).trim()
+    while i < lines.len():
+        val line = lines[i].trim()
         if line.starts_with("nameserver "):
-            val addr = line.substring(11, line.size()).trim()
-            if addr.size() > 0:
+            val addr = line.substring(11, line.len()).trim()
+            if addr.len() > 0:
                 servers.push(addr)
         i = i + 1
 
-    if servers.size() == 0:
+    if servers.len() == 0:
         return fallback
     servers
 
@@ -344,7 +343,7 @@ fn parse_resolv_conf() -> [text]:
 fn dns_query_id_from_hostname(hostname: text) -> i64:
     var h = 0
     var i = 0
-    while i < hostname.size():
+    while i < hostname.len():
         h = (h * 31 + i + 1) % 65536
         i = i + 1
     if h == 0:

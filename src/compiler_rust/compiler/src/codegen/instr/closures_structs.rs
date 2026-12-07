@@ -3510,7 +3510,10 @@ fn try_compile_builtin_method_call<M: Module>(
         let val = if runtime_func == "rt_collection_set" {
             super::methods::wrap_value(ctx, builder, *arg, raw)
         } else if box_dict_key && arg_i == 0 && key_is_int {
-            builder.ins().ishl_imm(raw, 3)
+            // `raw << 3` shifts off the upper 3 bits and corrupts any i64
+            // outside [-2^60, 2^60 - 1]. `wrap_value` emits `rt_value_int`,
+            // allocating a heap Int object when needed and matching `rt_collection_set`.
+            super::methods::wrap_value(ctx, builder, *arg, raw)
         } else if runtime_func == "rt_unwrap_or_value"
             && arg_i == 0
             && (matches!(builder.func.dfg.value_type(raw), types::F32 | types::F64)
