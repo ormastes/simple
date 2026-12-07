@@ -1,0 +1,373 @@
+# Portable SPK1 / ML-DSA-87 v2 / Rust<->Simple golden & OS-signed trailer qualification fixture.
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.ml_dsa.{ml_dsa_keygen_87}
+use std.common.crypto.purpose.{TaggedDigest, sign_release_manifest_ml_dsa_87}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.spk.format.{
+    SpkManifestSection, SpkRuntimeVariant, SpkSimdTier, default_spk_limits
+}
+use std.common.spk.reader.{
+    inspect_spk_bytes, read_spk_resource_bytes, spk_crc32_bytes,
+    spk_select_embedded_runtime
+}
+use std.common.spk.rle.{spk_rle_compress, spk_rle_decompress_bounded}
+use std.common.spk.writer.{SpkResourceInput, build_spk_bytes, spk_executable_options}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
+use std.nogc_sync_mut.sffi.system.{args_get}
+use app.pkg.archive.{package_online_archive_limits}
+use app.pkg.digest_contract.{dual_archive_hasher_v2_new}
+use app.pkg.pack.{pack_package_archive}
+use app.pkg.pack_spk.{SpkPackRequest, pack_spk_container}
+use app.pkg.registry_trust_v2.{SpkReleaseMetadataV2, spk_metadata_v2_to_release_manifest}
+use compiler.loader.settlement.ssmf_wire.{
+    SSMF_FLAG_EXECUTABLE, default_ssmf_header_v1, encode_ssmf_header_v1
+}
+use os.tools.pkg.spk_simpleos_adapter.{
+    simpleos_inspect_spk_bytes, simpleos_validate_spk_target
+}
+
+fn _list_to_u8(lst: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < (lst.len() as i64):
+        val item: i64 = (lst[i] + 0)
+        out.push((item & 0xFF).to_u8())
+        i = i + 1
+    out
+
+fn _run_core_checks() -> i64:
+    val limits = default_spk_limits()
+    var payload: [u8] = []
+    var k: i64 = 0
+    while k < 254:
+        payload.push((k & 0xFF).to_u8())
+        k = k + 1
+    var m: i64 = 0
+    while m < 128:
+        payload.push(0x41u8)
+        m = m + 1
+
+    val compressed = spk_rle_compress(payload)
+    val decompressed = match spk_rle_decompress_bounded(compressed, 382, limits.max_resources_expanded_bytes):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL rle_decompress: {msg}"
+            return 1
+    if (decompressed.len() as i64) != 382 or spk_crc32_bytes(decompressed) != spk_crc32_bytes(payload):
+        print "FAIL rle_254_roundtrip"
+        return 1
+    print "PASS test_rle_and_crc32"
+
+    val ssmf = match encode_ssmf_header_v1(default_ssmf_header_v1(2, SSMF_FLAG_EXECUTABLE), [0xC3u8], [0x01u8]):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL ssmf: {msg}"
+            return 1
+    val manifest = SpkManifestSection(
+        manifest_toml: "[package]\nname = \"@golden/simple\"\nversion = \"1.0.0\"\n",
+        lock_toml: None,
+        target_triple: Some("aarch64-unknown-simpleos"),
+        simd_tier: SpkSimdTier.Aarch64Neon,
+        runtime_variants: [
+            SpkRuntimeVariant(
+                target_triple: "aarch64-unknown-simpleos",
+                simd_tier: SpkSimdTier.Aarch64Neon,
+                resource_path: "rt/neon.so"
+            )
+        ]
+    )
+    val resources = [
+        SpkResourceInput(path: "data/rle254.bin", data: payload),
+        SpkResourceInput(path: "rt/neon.so", data: text_to_bytes_linear("neon-simple-golden-payload"))
+    ]
+    val built = match build_spk_bytes(spk_executable_options([0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]), ssmf, Some(manifest), resources, limits):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL build_spk_bytes: {msg}"
+            return 1
+
+    val sim_info = match simpleos_inspect_spk_bytes(built):
+        case Ok(info): info
+        case Err(msg):
+            print "FAIL simpleos_inspect_spk_bytes: {msg}"
+            return 1
+    match simpleos_validate_spk_target(sim_info, "aarch64-unknown-simpleos", SpkSimdTier.Aarch64Neon):
+        case Ok(_): ()
+        case Err(msg):
+            print "FAIL simpleos_validate_spk_target: {msg}"
+            return 1
+    match spk_select_embedded_runtime(sim_info, "aarch64-unknown-simpleos", SpkSimdTier.Aarch64Sve):
+        case Ok(sel):
+            if sel.path != "rt/neon.so":
+                print "FAIL selected wrong runtime: {sel.path}"
+                return 1
+        case Err(msg):
+            print "FAIL spk_select_embedded_runtime: {msg}"
+            return 1
+
+    val golden_dir = env_get("SPK_GOLDEN_DIR") ?? ""
+    if golden_dir != "":
+        val out_path = "{golden_dir}/from_simple.spk"
+        if not file_atomic_write_bytes_tagged_native(out_path, built):
+            print "FAIL write from_simple.spk to {out_path}"
+            return 1
+        print "WROTE {out_path}"
+
+    print "ALL_QUALIFY_CORE_PASS"
+    0
+
+fn _inspect_rust_fixture(path: text) -> i64:
+    val limits = default_spk_limits()
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, limits.max_file_bytes):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL read rust fixture: {msg}"
+            return 1
+    val info = match inspect_spk_bytes(bytes, limits):
+        case Ok(i): i
+        case Err(msg):
+            print "FAIL inspect rust fixture: {msg}"
+            return 1
+    val got = match read_spk_resource_bytes(bytes, info, "data/rust_golden.bin", limits):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL read rust_golden.bin: {msg}"
+            return 1
+    if (got.len() as i64) != 382:
+        print "FAIL rust_golden.bin length: {got.len()}"
+        return 1
+    var k: i64 = 0
+    while k < 254:
+        if (got[k].to_i64() & 0xFF) != k:
+            print "FAIL rust_golden.bin byte mismatch at {k}"
+            return 1
+        k = k + 1
+    while k < 382:
+        if (got[k].to_i64() & 0xFF) != 0x41:
+            print "FAIL rust_golden.bin run byte mismatch at {k}"
+            return 1
+        k = k + 1
+    print "PASS rust->simple golden fixture"
+    0
+
+fn _sign_installer_fixture(
+    outer_path: text,
+    inner_path: text,
+    out_manifest: text,
+    out_trust: text,
+    pkg_name: text,
+    version: text,
+    target: text,
+    role: text,
+    entry_point: text
+) -> i64:
+    val limits = default_spk_limits()
+    val outer_bytes = match file_read_regular_no_follow_bounded_bytes(outer_path, limits.max_file_bytes):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL read outer: {msg}"
+            return 1
+    val inner_bytes = match file_read_regular_no_follow_bounded_bytes(inner_path, limits.max_file_bytes):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL read inner: {msg}"
+            return 1
+    var oh = dual_archive_hasher_v2_new()
+    val _ou = oh.update(outer_bytes)
+    val od = match oh.finalize():
+        case Ok(d): d
+        case Err(msg):
+            print "FAIL hash outer: {msg}"
+            return 1
+    var ih = dual_archive_hasher_v2_new()
+    val _iu = ih.update(inner_bytes)
+    val id = match ih.finalize():
+        case Ok(d): d
+        case Err(msg):
+            print "FAIL hash inner: {msg}"
+            return 1
+
+    var xi = []
+    var i: i64 = 0
+    while i < 32:
+        xi.push(i + 19)
+        i = i + 1
+    val kp = ml_dsa_keygen_87(xi)
+    val pk = _list_to_u8(kp.0)
+    val sk = _list_to_u8(kp.1)
+
+    val meta = SpkReleaseMetadataV2(
+        schema_version: 2,
+        registry: "simple.official",
+        package_name: pkg_name,
+        version: version,
+        kind: "app",
+        role: role,
+        entry_point: entry_point,
+        target: target,
+        profile: "release",
+        expires_unix_seconds: 2000000000,
+        snapshot_generation: 5,
+        rollback_epoch: 10,
+        outer_digest: TaggedDigest(algo: "sha512", hex: od.sha512_hex),
+        outer_length: od.byte_length,
+        inner_digest: TaggedDigest(algo: "sha512", hex: id.sha512_hex),
+        inner_length: id.byte_length,
+        inner_sha256_alias: Some(id.sha256_hex),
+        closure_digests: [],
+        signer_role: "release-signer",
+        sig_algo: "ml-dsa-87",
+        key_id: "release-k2",
+        revoked_key_ids: []
+    )
+    val rel_m = spk_metadata_v2_to_release_manifest(meta)
+    val sig = match sign_release_manifest_ml_dsa_87(sk, rel_m, [9u8; 32]):
+        case Ok(s): s
+        case Err(msg):
+            print "FAIL ml_dsa sign: {msg}"
+            return 1
+
+    val m_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "schema_version": SdnValue.Int(2),
+        "registry": SdnValue.String("simple.official"),
+        "package": SdnValue.String(pkg_name),
+        "version": SdnValue.String(version),
+        "kind": SdnValue.String("app"),
+        "role": SdnValue.String(role),
+        "entry_point": SdnValue.String(entry_point),
+        "entrypoints": SdnValue.Array([SdnValue.String(entry_point)]),
+        "target": SdnValue.String(target),
+        "profile": SdnValue.String("release"),
+        "expires_unix_seconds": SdnValue.Int(2000000000),
+        "snapshot_generation": SdnValue.Int(5),
+        "rollback_epoch": SdnValue.Int(10),
+        "outer_digest": SdnValue.String("sha512:" + od.sha512_hex),
+        "outer_length": SdnValue.Int(od.byte_length),
+        "inner_digest": SdnValue.String("sha512:" + id.sha512_hex),
+        "inner_length": SdnValue.Int(id.byte_length),
+        "inner_sha256_alias": SdnValue.String(id.sha256_hex),
+        "signer_role": SdnValue.String("release-signer"),
+        "sig_algo": SdnValue.String("ml-dsa-87"),
+        "key_id": SdnValue.String("release-k2"),
+        "ed25519_sig_hex": SdnValue.String(""),
+        "ml_dsa_87_sig_hex": SdnValue.String(bytes_to_hex(sig))
+    }))
+    val k_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "key_id": SdnValue.String("release-k2"),
+        "ed25519_pk_hex": SdnValue.String(""),
+        "ml_dsa_87_pk_hex": SdnValue.String(bytes_to_hex(pk))
+    }))
+    if not file_atomic_write_bytes_tagged_native(out_manifest, text_to_bytes_linear(m_sdn)):
+        print "FAIL write manifest {out_manifest}"
+        return 1
+    if not file_atomic_write_bytes_tagged_native(out_trust, text_to_bytes_linear(k_sdn)):
+        print "FAIL write trust {out_trust}"
+        return 1
+    print "SIGNED_V2_FIXTURE_OK"
+    0
+
+fn _verify_signed_tail(path: text) -> i64:
+    val limits = default_spk_limits()
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, limits.max_file_bytes):
+        case Ok(b): b
+        case Err(msg):
+            print "FAIL read signed binary: {msg}"
+            return 1
+    val info = match inspect_spk_bytes(bytes, limits):
+        case Ok(i): i
+        case Err(msg):
+            print "FAIL inspect signed SPK1: {msg}"
+            return 1
+    print "PASS signed_tail container={info.container} trailer_offset={info.trailer_offset} trailing_signature_bytes={info.trailing_signature_bytes} resources={info.resource_index.len()}"
+    0
+
+fn _pack_exec_cmd(
+    stub_path: text,
+    demo_path: text,
+    greeting_path: text,
+    target: text,
+    simd: text,
+    out_path: text
+) -> i64:
+    val req = SpkPackRequest(
+        format: "executable",
+        output: out_path,
+        target: target,
+        stub_path: stub_path,
+        settlement_path: "",
+        manifest_toml_path: "",
+        archive_path: "",
+        resource_specs: ["app/program={demo_path}", "assets/greeting.txt={greeting_path}"],
+        closure_specs: [],
+        compress_resources: true,
+        simd_tier: simd,
+        standalone: false
+    )
+    match pack_spk_container(req):
+        case Ok(art):
+            print "PACKED_EXEC output={art.output} len={art.length} sha512={art.sha512}"
+            0
+        case Err(msg):
+            print "FAIL pack_exec: {msg}"
+            1
+
+fn _pack_archive_cmd(plan_path: text, payload_root: text, target: text, out_path: text) -> i64:
+    val limits = package_online_archive_limits()
+    match pack_package_archive(plan_path, payload_root, out_path, target, limits, false, false, false):
+        case Ok(art):
+            print "PACKED_ARCHIVE output={art.output} len={art.length} sha256={art.sha256}"
+            0
+        case Err(msg):
+            print "FAIL pack_archive: {msg}"
+            1
+
+fn _pack_installer_cmd(
+    stub_path: text,
+    archive_path: text,
+    target: text,
+    simd: text,
+    out_path: text
+) -> i64:
+    val req = SpkPackRequest(
+        format: "installer",
+        output: out_path,
+        target: target,
+        stub_path: stub_path,
+        settlement_path: "",
+        manifest_toml_path: "",
+        archive_path: archive_path,
+        resource_specs: [],
+        closure_specs: [],
+        compress_resources: false,
+        simd_tier: simd,
+        standalone: false
+    )
+    match pack_spk_container(req):
+        case Ok(art):
+            print "PACKED_INSTALLER output={art.output} len={art.length} inner_sha512={art.inner_archive_sha512} sha512={art.sha512}"
+            0
+        case Err(msg):
+            print "FAIL pack_installer: {msg}"
+            1
+
+fn main() -> i64:
+    val args = args_get()
+    if (args.len() as i64) >= 3 and args[1] == "--inspect-rust-fixture":
+        return _inspect_rust_fixture(args[2])
+    if (args.len() as i64) >= 3 and args[1] == "--verify-signed-tail":
+        return _verify_signed_tail(args[2])
+    if (args.len() as i64) >= 8 and args[1] == "--pack-exec":
+        return _pack_exec_cmd(args[2], args[3], args[4], args[5], args[6], args[7])
+    if (args.len() as i64) >= 6 and args[1] == "--pack-archive":
+        return _pack_archive_cmd(args[2], args[3], args[4], args[5])
+    if (args.len() as i64) >= 7 and args[1] == "--pack-installer":
+        return _pack_installer_cmd(args[2], args[3], args[4], args[5], args[6])
+    if (args.len() as i64) >= 11 and args[1] == "--sign-installer-fixture":
+        return _sign_installer_fixture(
+            args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9], args[10]
+        )
+    _run_core_checks()
