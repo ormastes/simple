@@ -344,14 +344,81 @@ bootstrap_cache_pid_birth() {
 bootstrap_cache_host() {
   hostname 2>/dev/null || uname -n 2>/dev/null || printf unknown
 }
+# Evaluate a recorded snapshot file (process.env or execution.env) inside $1.
+# Prints "dead", "live", or "unknown".
+bootstrap_cache_writer_process_state() {
+  bc_ps_dir=$1 bc_ps_file=$2
+  bc_ps_path="$bc_ps_dir/$bc_ps_file"
+  [ -f "$bc_ps_path" ] && [ ! -L "$bc_ps_path" ] || { printf 'unknown\n'; return 0; }
+  bc_ps_host=$(sed -n 's/^host=//p' "$bc_ps_path" 2>/dev/null || true)
+  if [ -z "$bc_ps_host" ]; then
+    bc_ps_host=$(cat "$bc_ps_dir/host" 2>/dev/null || true)
+  fi
+  if [ -n "$bc_ps_host" ] && [ "$bc_ps_host" != "$(bootstrap_cache_host)" ]; then
+    printf 'unknown\n'; return 0
+  fi
+  bc_ps_pid=$(sed -n 's/^pid=//p' "$bc_ps_path" 2>/dev/null || true)
+  bc_ps_start=$(sed -n 's/^start_hex=//p' "$bc_ps_path" 2>/dev/null || true)
+  bc_ps_pgid=$(sed -n 's/^pgid=//p' "$bc_ps_path" 2>/dev/null || true)
+  case "$bc_ps_pid" in ''|*[!0-9]*|0|1) printf 'unknown\n'; return 0 ;; esac
+  case "$bc_ps_pgid" in ''|*[!0-9]*|0) printf 'unknown\n'; return 0 ;; esac
+  [ -n "$bc_ps_start" ] || { printf 'unknown\n'; return 0; }
+  bc_ps_helper=${BOOTSTRAP_CACHE_PROCESS_HELPER_PATH:-${PORTABLE_LOCK_ATOMIC_HELPER_PATH:-}}
+  if [ -z "$bc_ps_helper" ] || [ ! -f "$bc_ps_helper" ] || [ -L "$bc_ps_helper" ]; then
+    printf 'unknown\n'; return 0
+  fi
+  bc_ps_state=$(perl "$bc_ps_helper" claim-state "$bc_ps_pid" "$bc_ps_start" "$bc_ps_pgid" 2>/dev/null || true)
+  case "$bc_ps_state" in
+    dead|live) printf '%s\n' "$bc_ps_state" ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+# Register the actual execution owner for an acquired writer lock so idle-writer
+# repair can verify the execution process group rather than wrapper-only records.
+bootstrap_cache_writer_register_execution_owner() {
+  [ "$#" -eq 1 ] || return 1
+  bc_reg_lock="$1.writer"
+  [ -d "$bc_reg_lock" ] && [ ! -L "$bc_reg_lock" ] || return 1
+  [ "$(cat "$bc_reg_lock/owner" 2>/dev/null || true)" = "$(id -u)" ] || return 1
+  bc_reg_helper=${BOOTSTRAP_CACHE_PROCESS_HELPER_PATH:-${PORTABLE_LOCK_ATOMIC_HELPER_PATH:-}}
+  [ -n "$bc_reg_helper" ] && [ -f "$bc_reg_helper" ] && [ ! -L "$bc_reg_helper" ] || return 1
+  bc_reg_tmp="$bc_reg_lock/execution.env.pending.$$"
+  if ! perl "$bc_reg_helper" owner-snapshot > "$bc_reg_tmp" 2>/dev/null; then
+    rm -f "$bc_reg_tmp"
+    return 1
+  fi
+  printf 'host=%s\n' "$(bootstrap_cache_host)" >> "$bc_reg_tmp" || { rm -f "$bc_reg_tmp"; return 1; }
+  mv "$bc_reg_tmp" "$bc_reg_lock/execution.env" || { rm -f "$bc_reg_tmp"; return 1; }
+}
 # Decide whether an existing writer marker is stale. Prints a reason and returns
-# 0 only when the recorded owner (same host) is provably gone: PID not alive, or
-# alive with a different start time (PID reused). Anything unprovable is held.
+# 0 only when the recorded owner (same host) is provably gone:
+# - execution.env present: execution owner + process group confirmed dead;
+# - process.env only: wrapper + process group confirmed dead AND not reuse mode;
+# - synthetic PID-only marker: PID not alive or PID reused.
+# Anything live, foreign, or unprovable is held.
 bootstrap_cache_writer_stale_reason() {
+  bc_w_mode=${2:-reclaim}
   bc_w_pid=$(cat "$1/pid" 2>/dev/null) || bc_w_pid=
   case "$bc_w_pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
   bc_w_host=$(cat "$1/host" 2>/dev/null || true)
   if [ -n "$bc_w_host" ] && [ "$bc_w_host" != "$(bootstrap_cache_host)" ]; then return 1; fi
+  if [ -e "$1/execution.env" ] && [ ! -L "$1/execution.env" ]; then
+    bc_w_exec_state=$(bootstrap_cache_writer_process_state "$1" execution.env)
+    if [ "$bc_w_exec_state" = "dead" ]; then
+      printf 'execution owner dead (pid %s)\n' "$bc_w_pid"; return 0
+    fi
+    return 1
+  fi
+  if [ -e "$1/process.env" ] && [ ! -L "$1/process.env" ]; then
+    bc_w_proc_state=$(bootstrap_cache_writer_process_state "$1" process.env)
+    if [ "$bc_w_proc_state" != "dead" ]; then
+      return 1
+    fi
+    if [ "$bc_w_mode" = "reuse" ]; then
+      return 1
+    fi
+    printf 'wrapper pid %s and process group dead (%s lane)\n' "$bc_w_pid" "$bc_w_mode"; return 0
+  fi
   if ! bootstrap_cache_pid_alive "$bc_w_pid"; then
     printf 'pid %s not alive\n' "$bc_w_pid"; return 0
   fi
@@ -373,8 +440,9 @@ bootstrap_cache_writer_diag() {
   esac
 }
 bootstrap_cache_writer_acquire() {
+  bc_acq_mode=${2:-reclaim}
   if ! mkdir "$1.writer" 2>/dev/null; then
-    if bc_stale=$(bootstrap_cache_writer_stale_reason "$1.writer"); then
+    if bc_stale=$(bootstrap_cache_writer_stale_reason "$1.writer" "$bc_acq_mode"); then
       # Atomic rename so exactly one contender reclaims; a loser just retries mkdir.
       bc_grave="$1.writer.stale.$$"
       if mv "$1.writer" "$bc_grave" 2>/dev/null; then
@@ -400,7 +468,7 @@ bootstrap_cache_writer_acquire() {
 bootstrap_cache_writer_release() {
   [ -f "$1.writer/pid" ] || return 0
   [ "$(cat "$1.writer/pid")" = "$$" ] || return 1
-  rm -f "$1.writer/pid" "$1.writer/nonce" "$1.writer/owner" "$1.writer/host" "$1.writer/birth" "$1.writer/process.env" && rmdir "$1.writer"
+  rm -f "$1.writer/pid" "$1.writer/nonce" "$1.writer/owner" "$1.writer/host" "$1.writer/birth" "$1.writer/process.env" "$1.writer/execution.env" && rmdir "$1.writer"
 }
 bootstrap_cache_release_all() {
   [ -n "${BOOTSTRAP_CACHE_WRITERS:-}" ] || return 0
@@ -450,7 +518,7 @@ bootstrap_cache_report_log() {
 bootstrap_cache_clean() (
   [ "$#" -eq 2 ] || return 1
   bootstrap_cache_validate_paths "$1" "$2" || return 1
-  bootstrap_cache_writer_acquire "$2" || return 1
+  bootstrap_cache_writer_acquire "$2" reuse || return 1
   trap 'bc_clean_status=$?; bootstrap_cache_writer_release "$2"; exit "$bc_clean_status"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -468,12 +536,24 @@ bootstrap_cache_repair_idle_writer() (
   [ "$(cat "$bc_lock/owner")" = "$(id -u)" ] && [ "$(cat "$bc_lock/nonce")" = "$3" ] || return 1
   bc_pid=$(cat "$bc_lock/pid")
   case "$bc_pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
-  # Current records identify the acquiring wrapper only. A compiler may run
-  # in a different session, cgroup or systemd unit, so even an absent wrapper
-  # group does not prove the actual cache writer stopped. No execution-owner
-  # receipt is currently registered here: preserve the lock until one exists.
-  bootstrap_cache_error 'execution ownership unproven: wrapper PID/group evidence cannot authorize repair; writer and cache retained; genuine execution-owner repair remains unavailable'
-  return 1
+  if [ ! -f "$bc_lock/execution.env" ] || [ -L "$bc_lock/execution.env" ]; then
+    # Current records identify the acquiring wrapper only. A compiler may run
+    # in a different session, cgroup or systemd unit, so even an absent wrapper
+    # group does not prove the actual cache writer stopped. No execution-owner
+    # receipt is currently registered here: preserve the lock until one exists.
+    bootstrap_cache_error 'execution ownership unproven: wrapper PID/group evidence cannot authorize repair; writer and cache retained; genuine execution-owner repair remains unavailable'
+    return 1
+  fi
+  bc_exec_state=$(bootstrap_cache_writer_process_state "$bc_lock" execution.env)
+  if [ "$bc_exec_state" != "dead" ]; then
+    bootstrap_cache_error "execution owner active or unprovable ($bc_exec_state); writer and cache retained"
+    return 1
+  fi
+  bc_repaired="$bc_lock.repaired.$$"
+  mv "$bc_lock" "$bc_repaired" || return 1
+  rm -rf -- "$bc_repaired"
+  echo "bootstrap-cache: idle writer repaired: $bc_lock (execution owner dead)" >&2
+  return 0
 )
 bootstrap_cache_refresh_source() {
   # ROOT CACHE PHASE PRODUCER OLD-INPUTS NEW-INPUTS ENTRY OLD-COMPONENTS
@@ -496,7 +576,7 @@ bootstrap_cache_refresh_source() {
   bootstrap_cache_new_path_validate "${10}" || return 1
   case "${10}" in "$2"|"$2"/*|"$2.writer"|"$2.writer"/*) return 1 ;; esac
   [ ! -e "${10}" ] && [ ! -L "${10}" ] || return 1
-  bootstrap_cache_writer_acquire "$2" || return 1
+  bootstrap_cache_writer_acquire "$2" reuse || return 1
   bc_refresh_old=$(bootstrap_cache_binding "$3" "$4" "$5" "$7")
   if [ "$(cat "$2/.bootstrap-cache-binding")" != "$bc_refresh_old" ]; then
     bootstrap_cache_error 'source refresh rejected: predecessor context/producer/phase/entry mismatch; cache preserved'
@@ -540,7 +620,7 @@ bootstrap_cache_prepare() {
   bootstrap_cache_root_claim "$1" || return 1
   mkdir -p "$2" || return 1
   bootstrap_cache_validate_paths "$1" "$2" || bootstrap_cache_error 'cache paths must be canonical and owned' || return 1
-  bootstrap_cache_writer_acquire "$2" || return 1
+  bootstrap_cache_writer_acquire "$2" "$7" || return 1
   bc_expected=$(bootstrap_cache_binding "$3" "$4" "$5" "$6")
   bc_binding="$2/.bootstrap-cache-binding"
   bc_status=0

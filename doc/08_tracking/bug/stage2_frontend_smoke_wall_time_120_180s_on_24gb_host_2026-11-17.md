@@ -1,6 +1,6 @@
 # Stage 2 frontend smoke: 120–180 s wall time for p2_add on a 24 GB host (2026-11-17)
 
-- **Status:** open (perf)
+- **Status:** FIX-IMPLEMENTED-VERIFICATION-PENDING (P2; `49723ba327e` + `4bfc90ab3db` + `native_build_focused_capsule_shards_v1` small-closure parse-shard skip fix in `src/app/cli/native_build_main.spl`, awaiting fresh Stage-2/3 binary deploy & 24 GB host `p2_add` timing verification; see `test/01_unit/app/cli/stage2_frontend_smoke_small_closure_{repro,prevention}_spec.spl`)
 - **Severity:** P2. It blocks Stage 2 admission on small hosts at the default timeout.
 - **Lane:** release/1.0.0. Stage 2 bootstrap on WSL Ubuntu-24.04 (23 GiB RAM, 2 GiB swap). The binary was pinned at `ca03d60c15a`.
 

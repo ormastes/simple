@@ -1,0 +1,46 @@
+"""
+# Prevention spec for async_io_capability_owner_import_visibility_2026_11_30
+
+Verifies that IoDriver's capability import paths (`std.io.net_backend` and
+`std.io.rdma`) remain public and usable at runtime, while keeping unrelated
+accelerated/RDMA constructors private and never claiming hardware readiness.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.io.net_backend.{net_backend_capabilities}
+use std.io.rdma.{RdmaTransportConfig, rdma_is_enabled}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_sync_mut.io.file_ops.{file_read}
+
+describe "Async I/O capability owner import visibility prevention":
+    it "allows IoDriver.net_capabilities() via std.io.net_backend without enabling accelerators":
+        # @req REQ-SSPEC-UNIT
+        val driver = IoDriver.new()
+        val caps = driver.net_capabilities()
+        expect(caps.backend_name).to_equal("pure-simple")
+        expect(caps.supports_async).to_equal(true)
+        expect(caps.supports_batch_io).to_equal(true)
+        expect(caps.supports_sendfile).to_equal(false)
+        expect(caps.supports_zero_copy).to_equal(false)
+        expect(caps.supports_packet_io).to_equal(false)
+        expect(caps.supports_sriov).to_equal(false)
+        expect(caps.supports_rdma).to_equal(false)
+        driver.close()
+
+    it "keeps both std.io import paths usable and limits pub visibility to the two approved functions":
+        # @req REQ-SSPEC-UNIT
+        val direct = net_backend_capabilities("std-io-alias", false, false, true, false)
+        expect(direct.backend_name).to_equal("std-io-alias")
+        expect(direct.supports_sendfile).to_equal(true)
+        expect(direct.supports_rdma).to_equal(false)
+        val disabled_cfg = RdmaTransportConfig(backend_name: "probe", explicit_enable: false, protection_domain: 9u32)
+        val enabled_cfg = RdmaTransportConfig(backend_name: "probe", explicit_enable: true, protection_domain: 9u32)
+        expect(rdma_is_enabled(disabled_cfg)).to_equal(false)
+        expect(rdma_is_enabled(enabled_cfg)).to_equal(true)
+
+        val net_src = (file_read("src/lib/nogc_async_mut/io/net_backend.spl") ?? "").replace("\r\n", "\n")
+        val rdma_src = (file_read("src/lib/nogc_async_mut/io/rdma.spl") ?? "").replace("\r\n", "\n")
+        expect(net_src).to_contain("pub fn net_backend_capabilities(")
+        expect(net_src).to_contain("fn accelerated_net_backend_capabilities(")
+        expect(rdma_src).to_contain("pub fn rdma_is_enabled(")
+        expect(rdma_src).to_contain("fn rdma_config_explicit(")

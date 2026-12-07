@@ -1,6 +1,6 @@
 # IoDriver timer polling does not wait or refresh its clock
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2) — `io_timer_wait_budget_ms_v1`, `sleep_ms(ev_timeout)`, and post-wait `_now_ms()` refresh verified in `driver.spl` with `driver_timer_wait_spec.spl` (3/3 PASS) and `driver_timer_wait_prevention_spec.spl` (3/3 PASS, seed interpreter)
 
 The independently repaired capability-owner imports reveal a real timer bug: the actual driver example submits a 100 ms timeout, polls for up to 200 ms and returns no completion. The original example lacked an assertion, so an exit-zero-only check would hide that failure.
 

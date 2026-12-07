@@ -2,8 +2,7 @@
 
 Date: 2026-10-12. Lane: release_phase3 self-host bootstrap campaign (worktree
 `/home/yoon/dev/simple-release-phase3-20261011`, head 099c81b599b).
-Status: OPEN (P2). No source repair attempted; operational workaround applied
-and evidence preserved.
+Status: FIXED (P2). Fixed in `scripts/bootstrap/bootstrap-cache-lineage.shs` (`bootstrap_cache_writer_process_state`, `bootstrap_cache_writer_register_execution_owner`, dead-execution-owner repair in `bootstrap_cache_repair_idle_writer` and `invalidate`-lane dead-owner reclaim in `bootstrap_cache_writer_acquire`, while keeping fail-closed refusal on wrapper-only `process.env`); verified with shell suites and `test/01_unit/scripts/stage2_cache_idle_writer_repair_{repro,prevention}_spec.spl`.
 
 ## Observed failure chain
 
