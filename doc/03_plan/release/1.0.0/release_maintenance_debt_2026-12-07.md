@@ -57,3 +57,5 @@ Phase 1 source-only notes: 32 exact additional removals (237 cumulative pinned r
   2. `check-simpleos-server-fs-launch-qemu.shs` -> `FAIL simpleos_server_fs_launch missing_web_artifact` (`build-simpleos-server-artifacts.shs` requires an admitted Stage-4 CLI + x86_64 SimpleOS sysroot + `libsimple_runtime.a`).
   3. `check-simpleos-arm64-servers-qemu.shs` -> `FAIL: missing required command: socat` (and requires Stage-4 compiler admission receipt + `build/os/sysroot-aarch64`).
   4. `test/03_system/os/server/simpleos_server_execution_matrix_spec.spl` -> `0/6` on seed (no `socat`/Stage-4 artifacts for ARM64 QEMU, no physical UNO Q or Linux comparison target).
+
+Phase 1 source-only batch 80: 80 exact further removals (317 cumulative pinned removals; 785 remaining). Phase 6 profiler clock-origin fix landed #15206 with 3 passing focused tests. See [batch 80 report](release_maintenance_source_only_batch80_2026-12-07.md).
