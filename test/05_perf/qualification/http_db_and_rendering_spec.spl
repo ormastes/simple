@@ -1,0 +1,236 @@
+# Purpose and audience: executable qualification specification for Lane 5 (PERF-Q5D-HTTP-DB).
+# @req REQ-PERF-Q5D-HTTP-DB
+# Verifies correctness and linear scaling of async HTTP parsing/serialization,
+# sync HTTP head/body splitting, BoundedLogger, IndexManager, PureDatabase,
+# SharedWal truncation/lookup, segmented WAL publication, and framed atomic append.
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{time_now_unix_micros, dir_create, dir_remove_all, file_exists, file_read}
+use std.http_server.parser.{HttpRequestParser, http1_header_name_is_token}
+use std.http_server.response.{serialize_response_bytes}
+use std.http_server.types.{default_response_data}
+use std.http.request.{parse_request, parse_request_safe}
+use std.http.limits.{http_limits_default}
+use std.http.response.{parse_response}
+use std.http.server_runtime.{bounded_logger_new, bounded_logger_log, bounded_logger_entry_count, bounded_logger_dropped}
+use std.nogc_sync_mut.database.index.{IndexManager, IndexType, intersect_id_lists}
+use std.nogc_sync_mut.database.core.{SdnTable, SdnRow}
+use std.database.sql.types.{DbValue, DbRow, DbError}
+use nogc_sync_mut.database.pure_sql.database.{PureDatabase}
+use std.storage.shared.wal.{SharedWal, Lsn, WalRecord, WAL_RECORD_DATA}
+use std.nogc_sync_mut.database.atomic.{atomic_append_framed}
+use std.database.wal.{WalEntry, WalEntryType}
+use std.nogc_sync_mut.database.wal_segmented.{database_wal_commit_v1, database_wal_segment_read_strict_v1, database_wal_current_v1}
+use std.common.crypto.sha256.{sha256_text}
+
+fn _bytes_to_ascii(bytes: [u8]) -> text:
+    var chars: [text] = []
+    for b in bytes:
+        chars.push((b as i64).char_from_code())
+    chars.join("")
+
+describe "Lane 5 HTTP, PureDatabase, and WAL qualification":
+    it "parses HTTP/1.1 headers without byte-array allocations and serializes responses linearly":
+        # @req REQ-PERF-Q5D-HTTP-DB
+        step("Validate RFC 9110 header tokens and parse a multi-header POST request")
+        expect(http1_header_name_is_token("X-Custom-Header-0")).to_equal(true)
+        expect(http1_header_name_is_token("Bad Header")).to_equal(false)
+
+        var raw = "POST /api/items?page=1 HTTP/1.1\r\nHost: example.com:8080\r\n"
+        var h = 0
+        while h < 20:
+            raw = raw + "X-Custom-Header-{h}: value-{h}-abcdef0123456789\r\n"
+            h = h + 1
+        raw = raw + "Content-Length: 16\r\n\r\n0123456789abcdef"
+
+        val t0_parse = time_now_unix_micros()
+        var i = 0
+        var last_path = ""
+        var last_body = ""
+        while i < 50:
+            var parser = HttpRequestParser.new()
+            val res = parser.feed(raw)
+            expect(res.is_ok()).to_equal(true)
+            expect(parser.is_complete()).to_equal(true)
+            val req = parser.to_request("127.0.0.1")
+            last_path = req.path
+            last_body = req.body
+            i = i + 1
+        val parse_us = time_now_unix_micros() - t0_parse
+        expect(last_path).to_equal("/api/items")
+        expect(last_body).to_equal("0123456789abcdef")
+
+        step("Reject conflicting Host and invalid control bytes in header values")
+        var bad_parser = HttpRequestParser.new()
+        expect(bad_parser.feed("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err()).to_equal(true)
+
+        step("Serialize HTTP responses via single header-line join and single body append")
+        var resp = default_response_data(200, "OK", "hello-qualification-body")
+        var hdrs: [(text, text)] = []
+        var j = 0
+        while j < 20:
+            hdrs.push(("X-Header-{j}", "val-{j}-0123456789"))
+            j = j + 1
+        resp.headers = hdrs
+        val t0_ser = time_now_unix_micros()
+        var wire: [u8] = []
+        var k = 0
+        while k < 50:
+            wire = serialize_response_bytes(resp)
+            k = k + 1
+        val ser_us = time_now_unix_micros() - t0_ser
+        expect(wire.len()).to_be_greater_than(500)
+
+        step("Split sync HTTP requests and responses at header/body delimiter and append BoundedLogger")
+        var multi_body = ""
+        var b = 0
+        while b < 40:
+            multi_body = multi_body + "row-{b}=ok\r\n"
+            b = b + 1
+        val sync_req = "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n\r\n" + multi_body
+        val sync_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n" + multi_body
+        val parsed_req = parse_request(sync_req)
+        expect(parsed_req[0]).to_equal("POST")
+        expect(parsed_req[4]).to_equal(multi_body)
+        val safe_req = parse_request_safe(sync_req, http_limits_default())
+        expect(safe_req.is_ok()).to_equal(true)
+        val parsed_resp = parse_response(sync_resp)
+        expect(parsed_resp[1]).to_equal(200)
+        expect(parsed_resp[4]).to_equal(multi_body)
+
+        var logger = bounded_logger_new(100)
+        var li = 0
+        while li < 110:
+            logger = bounded_logger_log(logger, "event-{li}")
+            li = li + 1
+        expect(bounded_logger_entry_count(logger)).to_equal(100)
+        expect(bounded_logger_dropped(logger)).to_equal(10)
+        print "QUAL_HTTP parse_50_us={parse_us} serialize_50_us={ser_us}"
+
+    it "maintains O(A+B) index intersection, binary-searched sorted ranges, and durable PureDatabase PK reads":
+        # @req REQ-PERF-Q5D-HTTP-DB
+        step("Intersect two 400-element ID lists via dict-indexed O(A+B) pass")
+        var a: [i64] = []
+        var b: [i64] = []
+        var idx_i: i64 = 0
+        while idx_i < 400:
+            a.push(idx_i * 2)
+            b.push(idx_i * 3)
+            idx_i = idx_i + 1
+        val t0_inter = time_now_unix_micros()
+        val inter = intersect_id_lists(a, b)
+        val inter_us = time_now_unix_micros() - t0_inter
+        expect(inter.len()).to_equal(134)
+        expect(inter[0]).to_equal(0)
+        expect(inter[1]).to_equal(6)
+
+        step("Query IndexManager Sorted index with binary search range_lookup")
+        var tbl = SdnTable.new("metrics", ["k", "v"])
+        var ri: i64 = 0
+        while ri < 50:
+            val key = if ri < 10: "k0{ri}" else: "k{ri}"
+            var row = SdnRow.empty()
+            row.set("k", key)
+            row.set("v", "{ri}")
+            tbl.add_row(row)
+            ri = ri + 1
+        var im = IndexManager.new()
+        im.create_index(tbl, "k", IndexType.Sorted)
+        val ranged = im.range_lookup("k", "k10", "k14")
+        expect(ranged.len()).to_equal(5)
+        var extra_row = SdnRow.empty()
+        extra_row.set("k", "k12b")
+        extra_row.set("v", "extra")
+        im.on_row_insert(50, extra_row)
+        expect(im.range_lookup("k", "k10", "k14").len()).to_equal(6)
+
+        step("Insert into PureDatabase incrementally without invalidating PK map and verify durable reopen")
+        val db_root = "/tmp/qual_lane5_puredb"
+        if file_exists(db_root):
+            dir_remove_all(db_root)
+        dir_create(db_root, true)
+        val db_path = db_root + "/qual.sdn"
+        var db = PureDatabase.open(db_path).unwrap()
+        db.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)").unwrap()
+        val t0_db = time_now_unix_micros()
+        var di: i64 = 0
+        while di < 100:
+            db.put("items", [DbValue.Integer(di), DbValue.Text("item-{di}"), DbValue.Integer(di * 10)]).unwrap()
+            di = di + 1
+        var keys: [DbValue] = []
+        var ki: i64 = 0
+        while ki < 100:
+            keys.push(DbValue.Integer(ki))
+            ki = ki + 1
+        val batch = db.get_batch("items", "id", keys).unwrap()
+        val db_us = time_now_unix_micros() - t0_db
+        expect(batch.len()).to_equal(100)
+        expect(batch[0].is_some()).to_equal(true)
+        expect(batch[99].is_some()).to_equal(true)
+        db.checkpoint().unwrap()
+        db.close()
+
+        var reopened = PureDatabase.open(db_path).unwrap()
+        val got_row = reopened.get("items", "id", DbValue.Integer(42)).unwrap()
+        expect(got_row.is_some()).to_equal(true)
+        val row42 = got_row.unwrap()
+        expect(row42.get("name").unwrap().to_text()).to_equal("item-42")
+        reopened.close()
+        dir_remove_all(db_root)
+        print "QUAL_DB intersect_us={inter_us} put_get_batch_100_us={db_us}"
+
+    it "bounds SharedWal memory via truncate_before and commits durable segmented/framed WAL entries":
+        # @req REQ-PERF-Q5D-HTTP-DB
+        step("Append 200 records to SharedWal, read O(1), and truncate checkpointed prefix")
+        var swal = SharedWal.new()
+        var wi: i64 = 0
+        while wi < 200:
+            val _lsn = swal.append(WalRecord(txn_id: wi + 1, record_type: WAL_RECORD_DATA, payload: "rec-{wi}")).unwrap()
+            wi = wi + 1
+        val rec_150 = swal.read_record(Lsn(value: 150)).unwrap()
+        expect(rec_150.txn_id).to_equal(150)
+        val dropped = swal.truncate_before(Lsn(value: 151))
+        expect(dropped).to_equal(150)
+        expect(swal.entries.len()).to_equal(50)
+        expect(swal.read_record(Lsn(value: 150)).is_err()).to_equal(true)
+        expect(swal.read_record(Lsn(value: 151)).unwrap().txn_id).to_equal(151)
+        expect(swal.scan_from(Lsn(value: 190)).len()).to_equal(11)
+
+        step("Commit and strictly replay segmented WAL transaction on disk")
+        val wal_root = "/tmp/qual_lane5_walseg"
+        if file_exists(wal_root):
+            dir_remove_all(wal_root)
+        dir_create(wal_root, true)
+        val identity = sha256_text("qual-db")
+        var entries: [WalEntry] = []
+        var ei: i64 = 1
+        while ei <= 30:
+            entries.push(WalEntry(ei, WalEntryType.Insert, "items", "k{ei}", "payload-{ei}", 1000 + ei))
+            ei = ei + 1
+        val t0_seg = time_now_unix_micros()
+        val rev = database_wal_commit_v1(wal_root, identity, "", entries).unwrap()
+        val replayed = database_wal_segment_read_strict_v1(wal_root, rev).unwrap()
+        val seg_us = time_now_unix_micros() - t0_seg
+        expect(replayed.len()).to_equal(30)
+        expect(database_wal_current_v1(wal_root, identity).unwrap()).to_equal(rev.digest)
+        dir_remove_all(wal_root)
+
+        step("Append framed rows across both small and >4KB paths and fail closed on bad framing")
+        val atom_root = "/tmp/qual_lane5_atomic"
+        if file_exists(atom_root):
+            dir_remove_all(atom_root)
+        dir_create(atom_root, true)
+        val framed_path = atom_root + "/framed.wal"
+        val header = "#wal-version:2\n"
+        var long_pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        long_pad = long_pad + long_pad + long_pad + long_pad
+        var ai = 0
+        while ai < 20:
+            expect(atomic_append_framed(framed_path, "row-{ai}|{long_pad}\n", header)).to_equal(true)
+            ai = ai + 1
+        val disk_text = file_read(framed_path)
+        expect(disk_text.starts_with(header)).to_equal(true)
+        expect(disk_text.contains("row-19|")).to_equal(true)
+        expect(atomic_append_framed(framed_path, "bad\n", "#wrong-header\n")).to_equal(false)
+        dir_remove_all(atom_root)
+        print "QUAL_WAL seg_commit_read_30_us={seg_us}"

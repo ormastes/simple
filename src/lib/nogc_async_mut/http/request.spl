@@ -20,6 +20,24 @@ use std.common.types.{Count, ByteSize}
 fn parse_request(text: text) -> tuple:
     if text == "":
         return ("GET", "/", "HTTP/1.1", [], "")
+    val sep = text.index_of("\r\n\r\n")
+    if sep >= 0:
+        val head = text.substring(0, sep)
+        val body = text.substring(sep + 4, text.byte_len())
+        val lines = head.split("\r\n")
+        val request_line = if lines.length() > 0: lines[0] else: ""
+        val request_parts = parse_request_line(request_line)
+        val method = request_parts[0]
+        val path = request_parts[1]
+        val version = request_parts[2]
+        var header_lines = []
+        var j = 1
+        while j < lines.length():
+            header_lines.push(lines[j])
+            j = j + 1
+        val headers = common_parse_headers(header_lines)
+        return (method, path, version, headers, body)
+
     val lines = text.split("\r\n")
 
     # Parse request line (first line)
@@ -61,9 +79,27 @@ fn parse_request(text: text) -> tuple:
 
 # Hardened parse with configurable limits — returns Result
 fn parse_request_safe(raw: text, limits: HttpLimits) -> Result<tuple, HttpParseError>:
-    val lines = raw.split("\r\n")
-    if lines.length() == 0:
-        return Err(HttpParseError.MalformedRequestLine(""))
+    val sep = raw.index_of("\r\n\r\n")
+    var lines: [text] = []
+    var header_end = 1
+    var body = ""
+    if sep >= 0:
+        val head = raw.substring(0, sep)
+        body = raw.substring(sep + 4, raw.byte_len())
+        lines = head.split("\r\n")
+        if lines.length() == 0:
+            return Err(HttpParseError.MalformedRequestLine(""))
+        header_end = lines.length()
+    else:
+        lines = raw.split("\r\n")
+        if lines.length() == 0:
+            return Err(HttpParseError.MalformedRequestLine(""))
+        var i = 1
+        while i < lines.length():
+            if lines[i] == "":
+                header_end = i
+                break
+            i = i + 1
 
     val request_line = lines[0]
     val line_err = check_request_line(request_line, limits)
@@ -80,14 +116,6 @@ fn parse_request_safe(raw: text, limits: HttpLimits) -> Result<tuple, HttpParseE
 
     if not is_valid_method(method):
         return Err(HttpParseError.InvalidMethod(method))
-
-    var header_end = 1
-    var i = 1
-    while i < lines.length():
-        if lines[i] == "":
-            header_end = i
-            break
-        i = i + 1
 
     val header_count = header_end - 1
     val count_err = check_header_count(Count(value: header_count), limits)
@@ -116,12 +144,13 @@ fn parse_request_safe(raw: text, limits: HttpLimits) -> Result<tuple, HttpParseE
 
     val headers = common_parse_headers(header_lines)
 
-    var body_lines = []
-    var k = header_end + 1
-    while k < lines.length():
-        body_lines.push(lines[k])
-        k = k + 1
-    val body = "\r\n".join(body_lines)
+    if sep < 0:
+        var body_lines = []
+        var k = header_end + 1
+        while k < lines.length():
+            body_lines.push(lines[k])
+            k = k + 1
+        body = "\r\n".join(body_lines)
 
     val body_err = check_body_size(ByteSize(value: body.length()), limits)
     match body_err:

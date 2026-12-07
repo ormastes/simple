@@ -22,15 +22,15 @@ fn remove_from_index(index: Dict<text, [i64]>, key: text, id: i64):
     index[key] = next
 
 fn intersect_id_lists(a: [i64], b: [i64]) -> [i64]:
+    if a.len() == 0 or b.len() == 0:
+        return []
+    var seen: Dict<i64, bool> = {}
+    for id in b:
+        seen[id] = true
     var result: [i64] = []
-    var i: i32 = 0
-    while i < a.len() as i32:
-        var j: i32 = 0
-        while j < b.len() as i32:
-            if a[i] == b[j]:
-                result.push(a[i])
-            j = j + 1
-        i = i + 1
+    for id in a:
+        if seen.contains_key(id):
+            result.push(id)
     result
 
 fn pad_i64(v: i64) -> text:
@@ -52,11 +52,71 @@ struct ColumnIndex:
     index_type: IndexType
     entries: Dict<text, [i64]>  # value -> list of row indices
 
+fn _sort_text_keys(keys: [text]) -> [text]:
+    val n = keys.len() as i32
+    if n <= 1:
+        return keys
+    val mid = n / 2
+    var left_in: [text] = []
+    var right_in: [text] = []
+    var i: i32 = 0
+    while i < mid:
+        left_in.push(keys[i])
+        i = i + 1
+    while i < n:
+        right_in.push(keys[i])
+        i = i + 1
+    val left = _sort_text_keys(left_in)
+    val right = _sort_text_keys(right_in)
+    var out: [text] = []
+    var li: i32 = 0
+    var ri: i32 = 0
+    val ln = left.len() as i32
+    val rn = right.len() as i32
+    while li < ln and ri < rn:
+        if left[li] <= right[ri]:
+            out.push(left[li])
+            li = li + 1
+        else:
+            out.push(right[ri])
+            ri = ri + 1
+    while li < ln:
+        out.push(left[li])
+        li = li + 1
+    while ri < rn:
+        out.push(right[ri])
+        ri = ri + 1
+    out
+
+fn _insert_sorted_key(keys: [text], key: text) -> [text]:
+    val n = keys.len() as i32
+    var lo: i32 = 0
+    var hi: i32 = n
+    while lo < hi:
+        val mid = lo + (hi - lo) / 2
+        if keys[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo < n and keys[lo] == key:
+        return keys
+    var out: [text] = []
+    var i: i32 = 0
+    while i < lo:
+        out.push(keys[i])
+        i = i + 1
+    out.push(key)
+    while i < n:
+        out.push(keys[i])
+        i = i + 1
+    out
+
 class IndexManager:
     indexes: Dict<text, ColumnIndex>
+    sorted_keys: Dict<text, [text]>
 
     static fn new() -> IndexManager:
-        IndexManager(indexes: {})
+        IndexManager(indexes: {}, sorted_keys: {})
 
     me create_index(table: SdnTable, column: text, index_type: IndexType):
         var entries: Dict<text, [i64]> = {}
@@ -71,10 +131,21 @@ class IndexManager:
             row_idx = row_idx + 1
         val idx = ColumnIndex(column: column, index_type: index_type, entries: entries)
         self.indexes[column] = idx
+        match index_type:
+            case IndexType.Sorted:
+                var raw_keys: [text] = []
+                for (k, _) in entries:
+                    raw_keys.push(k)
+                self.sorted_keys[column] = _sort_text_keys(raw_keys)
+            case _:
+                if self.sorted_keys.contains_key(column):
+                    self.sorted_keys.remove(column)
 
     me drop_index(column: text):
         if self.indexes.contains_key(column):
             self.indexes.remove(column)
+        if self.sorted_keys.contains_key(column):
+            self.sorted_keys.remove(column)
 
     fn lookup(column: text, value: text) -> [i64]?:
         if not self.indexes.contains_key(column):
@@ -90,6 +161,29 @@ class IndexManager:
             return []
         val idx = self.indexes[column]
         var result: [i64] = []
+        match idx.index_type:
+            case IndexType.Sorted:
+                if self.sorted_keys.contains_key(column):
+                    val keys = self.sorted_keys[column]
+                    val total = keys.len() as i32
+                    var lo: i32 = 0
+                    var hi: i32 = total
+                    while lo < hi:
+                        val mid = lo + (hi - lo) / 2
+                        if keys[mid] < low:
+                            lo = mid + 1
+                        else:
+                            hi = mid
+                    var i: i32 = lo
+                    while i < total and keys[i] <= high:
+                        val k = keys[i]
+                        if idx.entries.contains_key(k):
+                            for r in idx.entries[k]:
+                                result.push(r)
+                        i = i + 1
+                    return result
+            case _:
+                pass_do_nothing("non-sorted index uses scan")
         for (v, rows) in idx.entries:
             if v >= low and v <= high:
                 for r in rows:
@@ -101,8 +195,16 @@ class IndexManager:
             val val_opt = row.get(column)
             match val_opt:
                 Some(value):
+                    val was_new = not idx.entries.contains_key(value)
                     add_to_index(idx.entries, value, row_idx)
                     self.indexes[column] = idx
+                    if was_new:
+                        match idx.index_type:
+                            case IndexType.Sorted:
+                                val existing_keys = if self.sorted_keys.contains_key(column): self.sorted_keys[column] else: []
+                                self.sorted_keys[column] = _insert_sorted_key(existing_keys, value)
+                            case _:
+                                pass_do_nothing("non-sorted index")
                 nil:
                     pass_do_nothing("row missing indexed column")
 
@@ -122,6 +224,7 @@ class IndexManager:
 
     me rebuild(table: SdnTable):
         var rebuilt: Dict<text, ColumnIndex> = {}
+        var rebuilt_sorted: Dict<text, [text]> = {}
         for (column, idx) in self.indexes:
             var entries: Dict<text, [i64]> = {}
             var row_idx: i64 = 0
@@ -134,4 +237,13 @@ class IndexManager:
                         pass_do_nothing("row missing indexed column")
                 row_idx = row_idx + 1
             rebuilt[column] = ColumnIndex(column: column, index_type: idx.index_type, entries: entries)
+            match idx.index_type:
+                case IndexType.Sorted:
+                    var raw_keys: [text] = []
+                    for (k, _) in entries:
+                        raw_keys.push(k)
+                    rebuilt_sorted[column] = _sort_text_keys(raw_keys)
+                case _:
+                    pass_do_nothing("non-sorted index")
         self.indexes = rebuilt
+        self.sorted_keys = rebuilt_sorted
