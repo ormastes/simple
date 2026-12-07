@@ -1,6 +1,6 @@
 # native-build: shard estimate exceeds budget; no-verdict MIR fallback is unbounded
 
-Status: fix-implemented-verification-pending (P1, blocks phase 3)
+Status: wait-verify (P1, blocks phase 3)
 
 ## Evidence (stage3 attempt 1, C:/dev/p3new/stage2new/build_s3.log)
 - `:11754` `[mir-shard] measured worker peak commit=18727136 kB (static estimate 27262976 kB, previous run 0 kB)`
