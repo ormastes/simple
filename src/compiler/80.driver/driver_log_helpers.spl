@@ -11,6 +11,10 @@ use std.common.build_progress.{BUILD_PROGRESS_SCHEMA_V1, BuildProgressSnapshot,
     BuildProgressState, BuildLinkState, build_progress_state_text}
 use std.env.{env_get, env_get_or}
 use std.io_runtime.{time_now_monotonic_ms}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
+use std.nogc_sync_mut.sffi.process_memory.{proc_status_kib}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use compiler.common.build_phase_accounting.{build_phase_succeeded_units_v1,
     build_phase_snapshot_compiled_units_v1, build_phase_terminal_known_failures_v1}
 
@@ -253,6 +257,49 @@ pub fn phase_rss_enabled_v1(raw: text) -> bool:
 pub fn phase_rss_suffix_v1(rss_kib: i64, peak_kib: i64, retained_objs: i64) -> text:
     " rss_kib={rss_kib} peak_kib={peak_kib} retained_objs={retained_objs}"
 
+# The process's own VmSwap, appended AFTER the existing fields so parsers that
+# read rss_kib/peak_kib/retained_objs see the same bytes as before. A page
+# that was swapped out is not resident: with swap in use RSS undercounts, and
+# a run read 1346 MiB of parse growth where 2140 is the level (bug
+# doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md). The RSS gates
+# refuse any line with a non-zero value. Unknown (negative) prints nothing.
+# reason: KiB count read from the /proc status table; negative is unknown
+@allow(primitive_api)
+pub fn phase_swap_suffix_v1(swap_kib: i64) -> text:
+    if swap_kib < 0: "" else: " swap_kib={swap_kib}"
+
+# reason: decodes the VmSwap row of a /proc status table; -1 when absent
+@allow(primitive_api)
+pub fn phase_status_swap_kib_v1(table: text) -> i64:
+    proc_status_kib(table, "VmSwap:")
+
+var _g_phase_swap_kib: i64 = -1
+var _g_phase_swap_warm: bool = false
+
+# Reads /proc/self/status. The table text is scratch: outside a scope it is
+# read in its own transient scope, inside a running scope the owner frees it.
+# While a scope is PAUSED an allocation would never be freed, so the last
+# value read is reported instead. A failed read keeps the last value too;
+# before any successful read the value is unknown and the field is omitted.
+fn _phase_swap_kib_now_v1() -> i64:
+    val state = transient_array_scope_state_v1()
+    if state == 2:
+        return _g_phase_swap_kib
+    # First read outside any scope: whatever the file layer initialises once
+    # per process must not be allocated in scratch.
+    val warming = state == 0 and not _g_phase_swap_warm
+    if warming:
+        _g_phase_swap_warm = true
+    val scoped = state == 0 and not warming and transient_scope_begin()
+    if state == 0 and not warming and not scoped:
+        return _g_phase_swap_kib
+    val table = file_read_nullable("/proc/self/status") ?? ""
+    val swap = if table == "": -1 else: phase_status_swap_kib_v1(table)
+    if scoped and not transient_scope_end(): panic("phase swap scratch end failed")
+    if swap >= 0:
+        _g_phase_swap_kib = swap
+    _g_phase_swap_kib
+
 pub fn phase_rss_set_retained_objects_v1(n: i64):
     _g_phase_retained_objects = n
 
@@ -264,7 +311,7 @@ pub fn phase_rss_retained_objects_v1() -> i64:
 pub fn log_phase(msg: text, diagnostics_to_stderr: bool = false):
     val rss_on = phase_rss_enabled_v1(env_get("SIMPLE_PHASE_RSS"))
     if driver_phase_trace_enabled() or rss_on:
-        val rss_part = if rss_on: phase_rss_suffix_v1(rt_process_rss_kib(), rt_process_hwm_kib(), _g_phase_retained_objects) else: ""
+        val rss_part = if rss_on: phase_rss_suffix_v1(rt_process_rss_kib(), rt_process_hwm_kib(), _g_phase_retained_objects) + phase_swap_suffix_v1(_phase_swap_kib_now_v1()) else: ""
         val line = "[BOOTSTRAP-PHASE] +{_phase_elapsed_ms()}ms {msg}{rss_part}"
         eprint(line)
         # The native-build worker's stderr is dropped by the parent's
