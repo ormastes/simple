@@ -298,6 +298,72 @@ RuntimeValue rt_sosix_collector_nonce_echo(void)
     return 1;
 }
 
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (n >= 4U && (((uintptr_t)d ^ (uintptr_t)s) & 3U) == 0U) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        while (n >= 16U) {
+            const uint32_t *ws = (const uint32_t *)s;
+            volatile uint32_t *wd = (volatile uint32_t *)d;
+            wd[0] = ws[0];
+            wd[1] = ws[1];
+            wd[2] = ws[2];
+            wd[3] = ws[3];
+            d += 16;
+            s += 16;
+            n -= 16U;
+        }
+        while (n >= 4U) {
+            *(volatile uint32_t *)d = *(const uint32_t *)s;
+            d += 4;
+            s += 4;
+            n -= 4U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
+    }
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n)
+{
+    unsigned char b = (unsigned char)c;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    if (n >= 4U) {
+        while (((uintptr_t)d & 3U) != 0U) {
+            *d++ = b;
+            n--;
+        }
+        uint32_t pat = (uint32_t)b * 0x01010101U;
+        while (n >= 16U) {
+            volatile uint32_t *wd = (volatile uint32_t *)d;
+            wd[0] = pat;
+            wd[1] = pat;
+            wd[2] = pat;
+            wd[3] = pat;
+            d += 16;
+            n -= 16U;
+        }
+        while (n >= 4U) {
+            *(volatile uint32_t *)d = pat;
+            d += 4;
+            n -= 4U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = b;
+        n--;
+    }
+    return dst;
+}
+
 __attribute__((naked, section(".text.entry"))) void _start(void)
 {
     __asm__ volatile(

@@ -229,9 +229,22 @@ static void rt_io_write32(spl_u64 base, spl_u64 off, spl_u32 value) {
 }
 
 static void rt_memzero(void *ptr, spl_u64 bytes) {
-    spl_u8 *data = (spl_u8 *)ptr;
-    for (spl_u64 i = 0; i < bytes; i = i + 1) {
-        data[i] = 0;
+    volatile spl_u8 *data = (volatile spl_u8 *)ptr;
+    spl_u64 rem = bytes;
+    if (rem >= 8ULL) {
+        while (((spl_u64)data & 7ULL) != 0ULL) {
+            *data++ = 0;
+            rem--;
+        }
+        while (rem >= 8ULL) {
+            *(volatile spl_u64 *)data = 0ULL;
+            data += 8;
+            rem -= 8ULL;
+        }
+    }
+    while (rem > 0ULL) {
+        *data++ = 0;
+        rem--;
     }
 }
 
@@ -703,9 +716,26 @@ static void rt_gpu_fill_rect(spl_u32 x, spl_u32 y, spl_u32 w, spl_u32 h, spl_u32
     if (max_y > (spl_u64)g_rt_gpu_height) {
         max_y = (spl_u64)g_rt_gpu_height;
     }
+    if ((spl_u64)x >= max_x || (spl_u64)y >= max_y) {
+        return;
+    }
+    spl_u64 cols = max_x - (spl_u64)x;
+    spl_u64 pair = (spl_u64)color | ((spl_u64)color << 32);
+    spl_u64 stride = (spl_u64)g_rt_gpu_width;
     for (spl_u64 py = (spl_u64)y; py < max_y; py = py + 1ULL) {
-        for (spl_u64 px = (spl_u64)x; px < max_x; px = px + 1ULL) {
-            fb[py * (spl_u64)g_rt_gpu_width + px] = color;
+        volatile spl_u32 *row = fb + py * stride + (spl_u64)x;
+        spl_u64 rem = cols;
+        if (rem > 0ULL && (((spl_u64)row) & 7ULL) != 0ULL) {
+            *row++ = color;
+            rem--;
+        }
+        while (rem >= 2ULL) {
+            *(volatile spl_u64 *)row = pair;
+            row += 2;
+            rem -= 2ULL;
+        }
+        if (rem > 0ULL) {
+            *row = color;
         }
     }
 }

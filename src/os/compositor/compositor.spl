@@ -2640,16 +2640,18 @@ class Compositor:
         var row: i32 = 0
         # cpu-lane-loop-ok: fixed 12x19 cursor sprite rasterization (228 pixels max)
         while row < CURSOR_HEIGHT:
-            var col: i32 = 0
-            # cpu-lane-loop-ok: fixed 12-px cursor sprite row (12 pixels)
-            while col < CURSOR_WIDTH:
-                val px = bmp[row * CURSOR_WIDTH + col]
-                if px != 0u32:
-                    val sx = ox + col
-                    val sy = oy + row
-                    if sx >= 0 and sy >= 0 and sx < self.screen_width and sy < self.screen_height:
-                        self.backend.put_pixel(sx, sy, px)
-                col = col + 1
+            val sy = oy + row
+            if sy >= 0 and sy < self.screen_height:
+                val row_off = row * CURSOR_WIDTH
+                var col: i32 = 0
+                # cpu-lane-loop-ok: fixed 12-px cursor sprite row (12 pixels)
+                while col < CURSOR_WIDTH:
+                    val px = bmp[row_off + col]
+                    if px != 0u32:
+                        val sx = ox + col
+                        if sx >= 0 and sx < self.screen_width:
+                            self.backend.put_pixel(sx, sy, px)
+                    col = col + 1
             row = row + 1
 
     me render_all():
@@ -2786,21 +2788,28 @@ class Compositor:
                         )
                         if length == content_w * content_h:
                             # ponytail: scalar fallback avoids the broken
-                            # aggregate pixel ABI; use backend handle blits
-                            # when large surfaces need more throughput.
+                            # aggregate pixel ABI; use incremental row/col to
+                            # avoid per-pixel modulo and division.
+                            val base_x = s.x + 4
+                            val base_y = s.y + 32
                             var pixel: i64 = 0
-                            # cpu-lane-loop-ok: genuine CPU lane per-pixel blit of a window pixel-content buffer into the framebuffer; this is the CPU lane rasterisation work the dual-algorithm design exists to describe
-                            while pixel < length:
-                                self.backend.put_pixel(
-                                    s.x + 4 + (pixel % content_w) as i32,
-                                    s.y + 32 + (pixel / content_w) as i32,
-                                    pixel_content_store_color(
-                                        self.pixel_content_registry_addr,
-                                        s.content_handle,
-                                        pixel
+                            var py: i64 = 0
+                            while py < content_h:
+                                val dst_y = base_y + py as i32
+                                var px: i64 = 0
+                                while px < content_w:
+                                    self.backend.put_pixel(
+                                        base_x + px as i32,
+                                        dst_y,
+                                        pixel_content_store_color(
+                                            self.pixel_content_registry_addr,
+                                            s.content_handle,
+                                            pixel
+                                        )
                                     )
-                                )
-                                pixel = pixel + 1
+                                    pixel = pixel + 1
+                                    px = px + 1
+                                py = py + 1
             if s.dirty:
                 s.dirty = false
                 self.surfaces[i] = s

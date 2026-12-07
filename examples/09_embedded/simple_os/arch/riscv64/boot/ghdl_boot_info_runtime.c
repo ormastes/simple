@@ -137,9 +137,35 @@ void *realloc(void *ptr, size_t size)
 
 void *memcpy(void *dst, const void *src, size_t n)
 {
-    unsigned char *d = (unsigned char *)dst;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    if (n >= 8U && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        while (n >= 32U) {
+            const uint64_t *ws = (const uint64_t *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[0] = ws[0];
+            wd[1] = ws[1];
+            wd[2] = ws[2];
+            wd[3] = ws[3];
+            d += 32;
+            s += 32;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            d += 8;
+            s += 8;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
+    }
     return dst;
 }
 

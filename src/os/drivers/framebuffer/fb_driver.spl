@@ -7,7 +7,7 @@
 # Uses double buffering: draw to back buffer, swap to front on vsync.
 
 use os.kernel.boot.ports.{FramebufferInfo, framebuffer_info_phys_addr}
-use os.kernel.boot.mmio.{mmio_write32, mmio_read32}
+use os.kernel.boot.mmio.{mmio_write32, mmio_read32, mmio_write64}
 use std.gpu.engine2d.framebuffer_surface.{FramebufferSurface}
 use std.gpu.engine2d.color.{blend}
 use std.gpu.engine2d.simd_kernels.{
@@ -211,12 +211,8 @@ impl FramebufferDriver:
 
         See the wm_compare backend parity specs.
         """
-        var buf: [u32] = []
-        var i: u32 = 0
-        val total = width * height
-        while i < total:
-            buf = buf + [0u32]
-            i = i + 1
+        val total = (width * height).to_i64()
+        var buf: [u32] = [0u32; total]
         FramebufferDriver(
             front_addr: 0,
             back_buffer: [],
@@ -360,11 +356,10 @@ impl FramebufferDriver:
         self.clear_dirty()
         true
 
-    me put_pixel(x: u32, y: u32, color: FbColor):
-        """Set a single pixel on the active surface (MMIO or host buffer)."""
+    me put_pixel_u32(x: u32, y: u32, pixel: u32):
+        """Set a single packed ARGB8888 pixel on the active surface."""
         if x >= self.width or y >= self.height:
             return
-        val pixel = color.to_u32()
         if self.front_addr != 0:
             val offset = (y * self.width + x) * 4
             mmio_write32(self.front_addr + offset.to_u64(), pixel)
@@ -374,43 +369,115 @@ impl FramebufferDriver:
                 self.host_buffer[idx] = pixel
         self.mark_dirty_rect(x, y, 1, 1)
 
+    me blit_argb32(dst_x: u32, dst_y: u32, w: u32, h: u32, pixels: [u32]):
+        """Blit a packed ARGB8888 pixel buffer to the active surface."""
+        if dst_x >= self.width or dst_y >= self.height or w == 0u32 or h == 0u32:
+            return
+        var rw = w
+        if dst_x + rw > self.width:
+            rw = self.width - dst_x
+        var rh = h
+        if dst_y + rh > self.height:
+            rh = self.height - dst_y
+        val stride = self.width
+        val src_w = w.to_i64()
+        val pix_len = pixels.len()
+        if self.front_addr == 0:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val src_base = row.to_i64() * src_w
+                val dst_base = ((dst_y + row) * stride + dst_x).to_i64()
+                var col: u32 = 0
+                while col < rw:
+                    val s_idx = src_base + col.to_i64()
+                    val d_idx = dst_base + col.to_i64()
+                    if s_idx < pix_len and d_idx < cap:
+                        self.host_buffer[d_idx] = pixels[s_idx]
+                    col = col + 1
+                row = row + 1
+        else:
+            val rw_i = rw.to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val src_base = row.to_i64() * src_w
+                var addr = self.front_addr + (((dst_y + row) * stride + dst_x) * 4).to_u64()
+                var col: i64 = 0
+                if col < rw_i and (addr & 7u64) != 0u64:
+                    val s_idx = src_base + col
+                    if s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                    addr = addr + 4u64
+                    col = col + 1
+                while col + 1 < rw_i:
+                    val s_idx = src_base + col
+                    if s_idx + 1 < pix_len:
+                        val pair = pixels[s_idx].to_u64() | (pixels[s_idx + 1].to_u64() << 32)
+                        mmio_write64(addr, pair)
+                    elif s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                    addr = addr + 8u64
+                    col = col + 2
+                if col < rw_i:
+                    val s_idx = src_base + col
+                    if s_idx < pix_len:
+                        mmio_write32(addr, pixels[s_idx])
+                row = row + 1
+        self.mark_dirty_rect(dst_x, dst_y, rw, rh)
+
+    me put_pixel(x: u32, y: u32, color: FbColor):
+        """Set a single pixel on the active surface (MMIO or host buffer)."""
+        self.put_pixel_u32(x, y, color.to_u32())
+
     me fill_rect(x: u32, y: u32, w: u32, h: u32, color: FbColor):
         """Fill a rectangle on the active surface (MMIO or host buffer)."""
+        if x >= self.width or y >= self.height or w == 0u32 or h == 0u32:
+            return
+        var rw = w
+        if x + rw > self.width:
+            rw = self.width - x
+        var rh = h
+        if y + rh > self.height:
+            rh = self.height - y
         val pixel = color.to_u32()
         val host_backed = self.front_addr == 0
         if not host_backed and self.back_buffer.len() == 0:
-            if x < self.width and y < self.height and w > 0 and h > 0:
-                var clamped_w = w
-                if x + clamped_w > self.width:
-                    clamped_w = self.width - x
-                var clamped_h = h
-                if y + clamped_h > self.height:
-                    clamped_h = self.height - y
-                val xy = (x.to_u64() << 32) | y.to_u64()
-                val wh = (clamped_w.to_u64() << 32) | clamped_h.to_u64()
-                rt_gui_fill4(xy, wh, pixel.to_u64(), 0u64)
-            self.mark_dirty_rect(x, y, w, h)
+            val xy = (x.to_u64() << 32) | y.to_u64()
+            val wh = (rw.to_u64() << 32) | rh.to_u64()
+            rt_gui_fill4(xy, wh, pixel.to_u64(), 0u64)
+            self.mark_dirty_rect(x, y, rw, rh)
             return
-        var row: u32 = 0
-        while row < h:
-            val py = y + row
-            if py >= self.height:
-                row = h
-            else:
+        val stride = self.width
+        if host_backed:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val dst_base = ((y + row) * stride + x).to_i64()
                 var col: u32 = 0
-                while col < w:
-                    val px = x + col
-                    if px < self.width:
-                        if host_backed:
-                            val idx = (py * self.width + px).to_i64()
-                            if idx < self.host_buffer.length().to_i64():
-                                self.host_buffer[idx] = pixel
-                        else:
-                            val offset = (py * self.width + px) * 4
-                            mmio_write32(self.front_addr + offset.to_u64(), pixel)
+                while col < rw:
+                    val idx = dst_base + col.to_i64()
+                    if idx < cap:
+                        self.host_buffer[idx] = pixel
                     col = col + 1
                 row = row + 1
-        self.mark_dirty_rect(x, y, w, h)
+        else:
+            val pair = pixel.to_u64() | (pixel.to_u64() << 32)
+            var row: u32 = 0
+            while row < rh:
+                var addr = self.front_addr + (((y + row) * stride + x) * 4).to_u64()
+                var rem = rw
+                if rem > 0u32 and (addr & 7u64) != 0u64:
+                    mmio_write32(addr, pixel)
+                    addr = addr + 4u64
+                    rem = rem - 1u32
+                while rem >= 2u32:
+                    mmio_write64(addr, pair)
+                    addr = addr + 8u64
+                    rem = rem - 2u32
+                if rem > 0u32:
+                    mmio_write32(addr, pixel)
+                row = row + 1
+        self.mark_dirty_rect(x, y, rw, rh)
 
     me draw_char_8x16(x: u32, y: u32, ch: u8, fg: FbColor, bg: FbColor):
         """Draw a single character using built-in 8x16 bitmap font.
@@ -418,19 +485,34 @@ impl FramebufferDriver:
         Each character is 8 pixels wide, 16 pixels tall.
         Font data from VGA ROM bitmap (PSF format).
         """
+        if x >= self.width or y >= self.height:
+            return
+        val rw = if y + 16u32 > self.height: self.height - y else: 16u32
+        val cw = if x + 8u32 > self.width: self.width - x else: 8u32
         val glyph = get_glyph_8x16(ch)
+        val fg_px = fg.to_u32()
+        val bg_px = bg.to_u32()
+        val stride = self.width
+        val host_backed = self.front_addr == 0
+        val cap = self.host_buffer.length().to_i64()
         var row: u32 = 0
-        while row < 16:
+        while row < rw:
             val bits = glyph[row]
+            val py = y + row
             var col: u32 = 0
-            while col < 8:
+            while col < cw:
                 val mask = 0x80 >> col
-                val color = if (bits & mask) != 0: fg else: bg
-                val px = x + col
-                val py = y + row
-                self.put_pixel(px, py, color)
+                val px_val = if (bits & mask) != 0: fg_px else: bg_px
+                if host_backed:
+                    val idx = (py * stride + x + col).to_i64()
+                    if idx < cap:
+                        self.host_buffer[idx] = px_val
+                else:
+                    val offset = ((py * stride + x + col) * 4).to_u64()
+                    mmio_write32(self.front_addr + offset, px_val)
                 col = col + 1
             row = row + 1
+        self.mark_dirty_rect(x, y, cw, rw)
 
     me draw_text(x: u32, y: u32, text_str: text, fg: FbColor, bg: FbColor):
         """Draw a text string using 8x16 font."""
@@ -524,13 +606,61 @@ impl FramebufferDriver:
 
     me blend_rect(x: u32, y: u32, w: u32, h: u32, color: FbColor, alpha: u8):
         """Alpha-blend a filled rectangle directly on the hardware framebuffer."""
-        var row: u32 = 0
-        while row < h:
-            var col: u32 = 0
-            while col < w:
-                self.blend_pixel(x + col, y + row, color, alpha)
-                col = col + 1
-            row = row + 1
+        if x >= self.width or y >= self.height or w == 0u32 or h == 0u32 or alpha == 0u8:
+            return
+        var rw = w
+        if x + rw > self.width:
+            rw = self.width - x
+        var rh = h
+        if y + rh > self.height:
+            rh = self.height - y
+        if alpha == 255u8:
+            val opaque = FbColor(r: color.r, g: color.g, b: color.b, a: 255)
+            self.fill_rect(x, y, rw, rh, opaque)
+            return
+        val a32 = alpha.to_u32()
+        val inv = 255u32 - a32
+        val sr_a = color.r.to_u32() * a32 + 127u32
+        val sg_a = color.g.to_u32() * a32 + 127u32
+        val sb_a = color.b.to_u32() * a32 + 127u32
+        val stride = self.width
+        if self.front_addr == 0:
+            val cap = self.host_buffer.length().to_i64()
+            var row: u32 = 0
+            while row < rh:
+                val row_base = ((y + row) * stride + x).to_i64()
+                var col: u32 = 0
+                while col < rw:
+                    val idx = row_base + col.to_i64()
+                    if idx < cap:
+                        val dst = self.host_buffer[idx]
+                        val dr = (dst >> 16) & 0xFF
+                        val dg = (dst >> 8) & 0xFF
+                        val db = dst & 0xFF
+                        val rr = (sr_a + dr * inv) / 255u32
+                        val rg = (sg_a + dg * inv) / 255u32
+                        val rb = (sb_a + db * inv) / 255u32
+                        self.host_buffer[idx] = 0xFF000000u32 | (rr << 16) | (rg << 8) | rb
+                    col = col + 1
+                row = row + 1
+        else:
+            var row: u32 = 0
+            while row < rh:
+                var addr = self.front_addr + (((y + row) * stride + x) * 4).to_u64()
+                var col: u32 = 0
+                while col < rw:
+                    val dst = mmio_read32(addr)
+                    val dr = (dst >> 16) & 0xFF
+                    val dg = (dst >> 8) & 0xFF
+                    val db = dst & 0xFF
+                    val rr = (sr_a + dr * inv) / 255u32
+                    val rg = (sg_a + dg * inv) / 255u32
+                    val rb = (sb_a + db * inv) / 255u32
+                    mmio_write32(addr, 0xFF000000u32 | (rr << 16) | (rg << 8) | rb)
+                    addr = addr + 4u64
+                    col = col + 1
+                row = row + 1
+        self.mark_dirty_rect(x, y, rw, rh)
 
     fn read_pixel(x: u32, y: u32) -> u32:
         """Read a pixel from the active surface (MMIO or host buffer)."""
@@ -566,7 +696,7 @@ impl FramebufferSurface for FramebufferDriver:
         self.fill_rect(x, y, w, h, framebuffer_argb_to_color(color))
 
     me framebuffer_put_pixel_argb(x: u32, y: u32, color: u32):
-        self.put_pixel(x, y, framebuffer_argb_to_color(color))
+        self.put_pixel_u32(x, y, color)
 
     me framebuffer_blend_span_argb(x: u32, y: u32, src: [u32], src_offset: i32, count: i32):
         if y >= self.height or x >= self.width or src_offset < 0 or count <= 0:

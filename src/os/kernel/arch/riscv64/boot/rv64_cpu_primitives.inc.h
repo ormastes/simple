@@ -49,24 +49,53 @@ RtRiscv64SbiRet rt_riscv64_sbi_call(spl_u64 ext, spl_u64 fid,
 
 
 void *rt_memcpy(void *dst, const void *src, spl_i64 n) {
-    unsigned char *d = (unsigned char *)dst;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
     if (n <= 0) {
         return dst;
     }
-    for (spl_i64 i = 0; i < n; i = i + 1) {
-        d[i] = s[i];
+    spl_u64 rem = (spl_u64)n;
+    if (rem >= 8ULL && ((((spl_u64)d) ^ ((spl_u64)s)) & 7ULL) == 0ULL) {
+        while (((spl_u64)d & 7ULL) != 0ULL) {
+            *d++ = *s++;
+            rem--;
+        }
+        while (rem >= 8ULL) {
+            *(volatile spl_u64 *)d = *(const spl_u64 *)s;
+            d += 8;
+            s += 8;
+            rem -= 8ULL;
+        }
+    }
+    while (rem > 0ULL) {
+        *d++ = *s++;
+        rem--;
     }
     return dst;
 }
 
 void *rt_memset(void *dst, signed char val, spl_i64 n) {
-    unsigned char *d = (unsigned char *)dst;
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    unsigned char b = (unsigned char)val;
     if (n <= 0) {
         return dst;
     }
-    for (spl_i64 i = 0; i < n; i = i + 1) {
-        d[i] = (unsigned char)val;
+    spl_u64 rem = (spl_u64)n;
+    if (rem >= 8ULL) {
+        while (((spl_u64)d & 7ULL) != 0ULL) {
+            *d++ = b;
+            rem--;
+        }
+        spl_u64 pat = (spl_u64)b * 0x0101010101010101ULL;
+        while (rem >= 8ULL) {
+            *(volatile spl_u64 *)d = pat;
+            d += 8;
+            rem -= 8ULL;
+        }
+    }
+    while (rem > 0ULL) {
+        *d++ = b;
+        rem--;
     }
     return dst;
 }
