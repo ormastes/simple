@@ -1,0 +1,43 @@
+# Release 1.0.0 maintenance debt execution register
+
+Baseline: `810bba72e18e45cb9b8970583db04f650d3a59cd` (`release/1.0.0`, 2026-12-07). This supplements, not supersedes, the December 6 production-readiness plans. Owner: maintenance coordinator; branch `work/release-maintenance-debt-20261207`; isolated worktree `C:/dev/wt/release-maintenance-debt-20261207`. Research lanes: Sol (tracking/warnings/tests), Astra (platform qualification). Baseline inventory is not closure evidence.
+
+## Baseline census
+
+- Bug aggregate: 1,421 active-table IDs and 1,512 base-table IDs with zero intersection; 2,933 distinct IDs, 2,927 valid. Valid rows: 598 open, 391 fix-implemented-verification-pending, 45 fixing, 4 verification-pending, 2 blocked. Ten P0 and 132 P1 implemented fixes await verification; 18 P1 open, 3 P1 verification-pending, 1 P1 fix-in-progress-verification-pending. There are also 1,089 per-record SDN shards and checksum sidecars; reconcile against aggregate before lifecycle updates.
+- TODO: 791 rows, 348 open (3 P0, 71 P1, 166 P2, 107 P3, 1 N2), 122 blocked (63 P1, 42 P2, 17 P3), 321 closed.
+- Test DB: 1,345 rows, 830 unknown, 484 failed, 31 passed. Six resource-run rows do not prove current release qualification.
+- Existing warning root-cause plan: `doc/03_plan/infra/misc/warning_allow_root_cause_cleanup.md`. Do not add broad suppression to obtain green checks.
+
+## Ordered phases and exit criteria
+
+| Phase | TODO | Scope | Exit evidence | State |
+|---|---:|---|---|---|
+| 1 | 952 | DB integrity and ownership: audit shards, duplicates, orphan records, lifecycle conflicts; distinguish historical and active records | Registration selftest and full audit; per-ID reconciled inventory, with unresolved records retained | Open |
+| 2 | 953 | P0/P1 bugs, including verification-pending, prioritized by impact and reproducibility | Claimed IDs, focused regression, exact fix/verification receipts and owner lifecycle decisions | Open |
+| 3 | 954 | Remaining bug and TODO debt in bounded area batches | Every active ID assigned to fixed, verified, duplicate/superseded with evidence, or blocked with concrete prerequisite; no silent deletion | Open |
+| 4 | 955 | Warnings, lint, deprecation and allow-list root causes | Strict lint/compile results and intentional exceptions with reasons; no warning suppression as repair | Open |
+| 5 | 956 | Failed/unknown tests and test-infrastructure debt | Test DB identity/runner reconciliation, actual execution on admitted compiler, executed/failed/skipped counts and receipt; no unknown converted to pass | Open |
+| 6 | 957 | Other maintenance: build, packaging, dependency, docs, performance, architecture and deployment debt | Audited inventory by owner and traced closure or environment blocker; release gates unchanged | Open |
+| 7 | 958–962 | Platform matrix below, independently qualified | Per-platform receipts and linked TODO statuses; unavailable environment remains blocked | Open |
+| 8 | 963 | Final release maintenance census and review | Reconcile all IDs, evidence, remaining blockers and merged PRs; SPipe acceptance review; no claim of release readiness without existing promotion gates | Open |
+
+## Phase 7 platform lanes
+
+| TODO | Environment | Readiness prerequisite | Execution evidence |
+|---:|---|---|---|
+| 958 | Linux x86-64 | Confirm Ubuntu/runner arch, toolchain, source-matched admitted full CLI | Hello, runtime smoke, compiler/lib/tool checks and representative test/consumer suite; `.github/workflows/linux-selfhosted-runtime-smoke.yml` |
+| 959 | Linux ARM64 | Actual ARM64 runner or guest with target execution and admitted compiler; no extrapolation from x86 | Same suite and target receipt, including architecture and artifact hashes |
+| 960 | macOS | Prepared macOS runner for each supported architecture; SDK, admitted compiler, native execution | `macos-arm64-p4-ci.yml`, native smoke/test receipts; retain existing TODO IDs 320–322, 331 as independent prerequisites |
+| 961 | FreeBSD | QEMU binary, image, cloud-init, SSH/rsync and toolchain; verify guest identity before run | `sh scripts/check/check-freebsd-bootstrap-qemu.shs --smoke`, then `--full`; cross-reference TODO 319 |
+| 962 | SimpleOS QEMU | Available QEMU targets, boot images and current-source admitted compiler; no identity-only qualification | Boot and current server bytes filesystem launch; `SimpleOsServerExecutionReceiptV1` for each supported target; cross-reference TODO 334 |
+
+On Windows coordinator, `wsl --list --quiet` reports `ubuntu-p2` and `docker-desktop`; WSL presence does not prove Linux readiness. QEMU executables were not found on PATH; neither macOS nor ARM runner readiness was established. Reopen each blocked platform TODO only once its prerequisite has been checked. Newly uncovered platform-specific work must be registered individually in the canonical TODO DB, cross-linked to this matrix and existing IDs, not merely written in a report.
+
+## Execution protocol
+
+Use `doc/07_guide/infra/tracking/sync_tracking_db_status.md` and canonical bug/TODO/test records. Run registration owner selftest and full audit from a complete checkout; use status reconciliation dry-run only initially. Missing files/changed wording are not closure evidence. Preserve numeric IDs, status, valid flags, seals and generated projection ownership. Claim individual bugs before editing; record per-item baseline, scope, owner, phase, test command, actual result and PR. No direct protected-branch pushes. Each batch is isolated and follows SPipe intake, research, design, executable spec, implementation, refactor, verification and ship; a maximum of six changed verify/fix cycles per feature. Use admitted self-hosted binaries, never seed as default test runner. Do not rerun green checks without an input change. Preserve external/vendor exclusions. Follow existing production-readiness and promotion gates.
+
+## Fixed/handled log
+
+No bug or test is claimed fixed by this initial plan. Update with exact IDs, dispositions, evidence paths and merged PRs as phases run; blocked entries must record prerequisite and next owner action. Research and baseline counts are complete for intake, not phase 1 reconciliation.
