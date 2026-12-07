@@ -14,25 +14,32 @@ if [ ! -x "$SEED" ]; then
     done
 fi
 [ -x "$SEED" ] || { echo "ERROR — nothing was checked: seed missing at $SEED"; exit 2; }
-ROOTS="${*:-src/os}"
+[ "$#" -gt 0 ] || set -- src/os
 OUT=build/os/entstore/parse_errors.txt
 . "$ROOT/scripts/tool/storage-roots.shs"
-simple_tool_storage_init "$ROOT" os-parse-sweep
-TMP="$SIMPLE_TOOL_TMP_ROOT/sweep"
-rm -rf "$TMP"; mkdir -p "$TMP" build/os/entstore
+simple_tool_storage_init "$ROOT" os-parse-sweep || exit 2
+TMP=$(simple_tool_mktemp_dir sweep) || exit 2
+trap 'rm -rf -- "$TMP"' EXIT HUP INT TERM
+mkdir -p build/os/entstore || exit 2
 export SEED TMP
-find $ROOTS -name '*.spl' -print0 \
-  | xargs -0 -P 12 -n 1 sh -c '
+find "$@" -name '*.spl' -print0 > "$TMP/files" || {
+    echo "ERROR — source discovery failed" >&2
+    exit 2
+}
+N=$(tr -cd '\000' < "$TMP/files" | wc -c)
+: > "$TMP/hits.txt" || exit 2
+if [ -s "$TMP/files" ]; then
+    xargs -0 -P 12 -n 1 sh -c '
       f="$1"
       msg=$(timeout 60 "$SEED" compile "$f" -o /dev/null 2>&1 \
             | grep -m1 -iE "failed to parse|Unexpected token|Lex error")
       [ -n "$msg" ] && printf "%s\t%s\n" "$f" "$msg" >> "$TMP/hits.txt"
       exit 0
-    ' _
-sort -u "$TMP/hits.txt" 2>/dev/null > "$OUT" || : > "$OUT"
-N=$(find $ROOTS -name '*.spl' | wc -l)
+    ' _ < "$TMP/files" || exit 2
+fi
+sort -u "$TMP/hits.txt" > "$OUT" || exit 2
 K=$(wc -l < "$OUT")
-echo "--- swept $N file(s) under: $ROOTS"
+echo "--- swept $N file(s) under: $*"
 echo "--- parse-class failures: $K  (full list: $OUT)"
 cut -f1 "$OUT"
 echo "--- classes:"
