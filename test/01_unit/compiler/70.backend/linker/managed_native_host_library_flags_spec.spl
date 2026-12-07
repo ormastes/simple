@@ -1,0 +1,43 @@
+# @req REQ-SSPEC-COMPILER
+# Managed (strict-tool) linking must admit the host-library flags the compiler
+# itself appends. The core-C TLS owner (B9) appends
+# `-Wl,--as-needed -lssl -lcrypto -Wl,--no-as-needed` and the libsystemd owner
+# (B10) appends `-Wl,--as-needed -l:libsystemd.so.0 -Wl,--no-as-needed`; the
+# Stage 2 test_runner_build row failed with "managed native extra flag is not
+# admitted: -Wl,--as-needed". Admission stays a closed vocabulary: only a
+# balanced --as-needed group of known host libraries (or the bare macOS pair).
+use std.spec.*
+use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1}
+use compiler.backend.runtime_compiler.{runtime_core_c_platform_link_flags_v1, runtime_host_libsystemd_link_flags_v1}
+
+describe "managed native admission of compiler-appended host library flags":
+    it "admits the core-C TLS link flags on every OS that emits them":
+        expect(managed_native_extra_args_error_v1(runtime_core_c_platform_link_flags_v1("linux", true))).to_equal("")
+        expect(managed_native_extra_args_error_v1(runtime_core_c_platform_link_flags_v1("freebsd", true))).to_equal("")
+        expect(managed_native_extra_args_error_v1(runtime_core_c_platform_link_flags_v1("macos", true))).to_equal("")
+
+    it "admits the libsystemd link flags":
+        expect(managed_native_extra_args_error_v1(runtime_host_libsystemd_link_flags_v1("linux", true))).to_equal("")
+
+    it "admits both groups after the origin rpath, as the orchestrator orders them":
+        var flags: [text] = ["-Wl,-rpath,$ORIGIN"]
+        for flag in runtime_core_c_platform_link_flags_v1("linux", true): flags.push(flag)
+        for flag in runtime_host_libsystemd_link_flags_v1("linux", true): flags.push(flag)
+        expect(managed_native_extra_args_error_v1(flags)).to_equal("")
+
+    it "refuses libraries outside the closed host set":
+        expect(managed_native_extra_args_error_v1(["-lfoo"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-l:../x.so"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed", "-lfoo", "-Wl,--no-as-needed"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed", "-l:/tmp/libsystemd.so.0", "-Wl,--no-as-needed"]) != "").to_equal(true)
+
+    it "refuses unbalanced or empty --as-needed groups":
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed", "-lssl"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed", "-Wl,--no-as-needed"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--no-as-needed"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["-Wl,--as-needed", "-lssl", "-Wl,--wrap=x", "-Wl,--no-as-needed"]) != "").to_equal(true)
+
+    it "still refuses other linker forwarding options":
+        expect(managed_native_extra_args_error_v1(["-Wl,--wrap=x"]) != "").to_equal(true)
+        expect(managed_native_extra_args_error_v1(["@resp.txt"]) != "").to_equal(true)

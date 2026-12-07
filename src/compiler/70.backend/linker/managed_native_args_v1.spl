@@ -1,4 +1,5 @@
-# Managed suite linking currently needs only its generated origin rpath.
+# Managed suite linking needs its generated origin rpath plus the host-library
+# groups the compiler itself appends (closed set, see below).
 # Keep this closed vocabulary: response files and driver config/forwarding
 # options can hide executable or runtime-provider substitutions.
 pub fn managed_native_extra_args_error_v1(args: [text]) -> text:
@@ -28,9 +29,29 @@ pub fn managed_native_extra_args_error_v1(args: [text]) -> text:
                 args[index] == "-Wl,--no-gc-sections" or args[index] == "-export_dynamic" or
                 args[index] == "--export-dynamic" or args[index] == "--no-gc-sections"):
             index = index + 1
+        elif args[index] == "-Wl,--as-needed":
+            # The compiler's own host-library groups (runtime_compiler.spl:
+            # core-C TLS -lssl/-lcrypto, B9; -l:libsystemd.so.0, B10). Only a
+            # balanced group of closed-set libraries is admitted: an unclosed
+            # --as-needed would change how every later provider links.
+            var end = index + 1
+            while end < args.len() and managed_native_host_library_flag_admitted_v1(args[end]):
+                end = end + 1
+            if end == index + 1 or end >= args.len() or args[end] != "-Wl,--no-as-needed":
+                val offending = if end < args.len() and end > index + 1: args[end] else: args[index]
+                return "managed native extra flag is not admitted: " + offending
+            index = end + 1
+        elif managed_native_host_library_flag_admitted_v1(args[index]):
+            # macOS links the TLS pair bare (Apple ld has no --as-needed).
+            index = index + 1
         else:
             return "managed native extra flag is not admitted: " + args[index]
     ""
+
+# Host system libraries the compiler itself links by name. Exact spellings
+# only: a `-l:` prefix can name any file, so it is never admitted as a pattern.
+fn managed_native_host_library_flag_admitted_v1(flag: text) -> bool:
+    flag == "-lssl" or flag == "-lcrypto" or flag == "-l:libsystemd.so.0"
 
 fn _managed_native_has_windows_drive_prefix_v1(dir: text) -> bool:
     if dir.byte_len() < 3:
