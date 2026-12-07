@@ -1778,6 +1778,18 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   The C runtime's `rt_enum_register_name` / `rt_core_format_enum` (seed codegen registers names at
   construction) stays unwired in pure Simple, so any native path that reaches `rt_to_string` with a
   user enum (e.g. a bare `print c`, not covered by this change, not measured) gets its opaque fallback.
+- 2026-12-07 (work/enum-render-shared-fn, TODO 1007): the variant branches live in ONE function per
+  enum per module, `__enum_to_text_<Enum>_<hash16>` (`fn(handle) -> text`; hash over
+  `current_module_id` + variant-table key), built by `enum_render_function_v1` and published through
+  `native_trait_thunks` (so lambda lifts copy it in/back and both publish lanes emit it). Every site
+  (interpolation, Optional, `d.get`, `.to_text()`, `print`/`println`/`eprint`) emits one call. A
+  placeholder is pushed BEFORE the body is lowered, so a recursive enum calls itself (no depth cap).
+  Trap: lowering a synthesized function inside `self` needs a fresh `MirBuilder` (module carried
+  over, copied back) AND every `reset_function_local_tracking` table saved/reset/restored -- LocalIds
+  restart at 0, so a leaked `fresh_text_temps[n]` becomes a stray free in the caller. Payload slots
+  follow the interpreter's `value_to_string` (never bare): char `rt_char_from_code`, Optional
+  `Option::Some(v)`, `[i64]`/`[text]` `rt_to_string`, tuple/dict constant `<tuple>`/`<dict>`. Open:
+  generic `T` slots and other array element types render `<?>`.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 
