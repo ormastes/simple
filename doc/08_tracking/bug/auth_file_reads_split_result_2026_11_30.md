@@ -1,6 +1,6 @@
 # Auth file readers use the synchronous File API and handle read failures
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 Bug: `auth_file_reads_split_result_2026_11_30`. Requirement:
 `REQ-SECURITY-AUTH-FILE-RESULT`.
@@ -64,3 +64,10 @@ these focused diagnostics do not assert production or release qualification.
 Provider input/output/cache token usage and a comparable per-bug cohort are
 unavailable in the session. No usage estimate or ratio is invented. Merged
 closure remains the parent campaign's responsibility.
+
+## 2026-12-07: Verified and closed (goal-a2-a2-5)
+
+Verified landed synchronous `File.exists`/`File.read` match repairs in both GC and no-GC auth
+owners (`ef2bdde7a6a`) on ARM64 Linux (seed T0/SSpec `--mode=interpreter`):
+- `test/02_integration/security/auth_file_read_results_spec.spl`: 4 total, 4 passed, 0 failed
+- `test/02_integration/security/nogc_async_auth_file_read_results_spec.spl`: 4 total, 4 passed, 0 failed

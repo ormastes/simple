@@ -1,7 +1,7 @@
 # Block source examples confuse literal templates and unfinished builder API; built hook types contradict Option matches
 
 - **ID:** `block_doc_templates_and_optional_hook_types_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
 - **Updated:** 2026-11-30
@@ -19,3 +19,11 @@
 ## Difficulty
 
 - Level 2: Three bounded example causes plus direct optional-hook type owner, preserve working Tier1/Tier3 and distinguish unfinished fluent workflow
+
+## 2026-12-07: Verified and closed (goal-a2-a2-5)
+
+Verified landed `BuiltBlockDef` `Option` hook contracts, Tier1 public exports, and block owner
+examples (`0e6b4ad45f7`) on ARM64 Linux:
+- Stage-3 `/home/yoon/dev/simple/bin/simple compile src/compiler/15.blocks/blocks/builder.spl --format=smf`: exit 0
+- Seed T0/SSpec `--mode=interpreter` `test/01_unit/compiler/blocks/block_owner_examples_spec.spl`: 2 total, 2 passed, 0 failed
+- Seed T0/SSpec `--mode=interpreter` `test/01_unit/compiler/blocks/typed_parser_highlighting_spec.spl`: 12 total, 12 passed, 0 failed

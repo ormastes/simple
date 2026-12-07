@@ -1,7 +1,7 @@
 # Fluent Tier2 BlockBuilder workflow has no build operation and only placeholder test coverage
 
 - **ID:** `block_builder_fluent_workflow_in_development_2026_11_30`
-- **Status:** OPEN (P2)
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
 - **Updated:** 2026-11-30
@@ -17,3 +17,19 @@
 ## Difficulty
 
 - Level 3: Complete fluent operation surface and real assertions rather than placeholder tests, preserving optional-hook contracts
+
+## 2026-12-07: Implemented and verified (goal-a2-a2-5)
+
+Implemented fluent `impl BlockBuilder:` methods (`static fn new`, `lexer_mode`, `raw_text`,
+`math_mode`, `normal_mode`, `enable_feature`, `disable_feature`, `enable_all_math`,
+`enable_pipelines`, `enable_deep_learning`, `simple_parser`, `parser`, `simple_validator`,
+`validator`, `const_eval`, `highlighter`, `completer`, `hover_provider`, `doc`, `example`,
+`build`, `try_build`) and `blockbuilder_build` in `src/compiler/15.blocks/blocks/builder.spl`,
+fixed `blockbuilder_example` `has_output` and `blockbuilder_simple_parser` / `BuiltBlockDef.parse_payload`,
+updated `src/compiler/15.blocks/blocks/mod.spl` docs, and replaced placeholder guards in
+`builder_api_basic_spec.spl` and `builder_api_spec.spl` with real assertions (removed `@tag:in-development`).
+
+Verified on ARM64 Linux:
+- Stage-3 `/home/yoon/dev/simple/bin/simple compile src/compiler/15.blocks/blocks/builder.spl --format=smf`: exit 0
+- Seed T0/SSpec `--mode=interpreter` `test/01_unit/compiler/blocks/builder_api_basic_spec.spl`: 26 total, 26 passed, 0 failed
+- Seed T0/SSpec `--mode=interpreter` `test/01_unit/compiler/blocks/builder_api_spec.spl`: 33 total, 33 passed, 0 failed
