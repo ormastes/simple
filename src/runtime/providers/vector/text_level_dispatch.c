@@ -7,7 +7,7 @@
 #include "text_kernel_private.h"
 #include "vector_level_private.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #define TEXT_ARCH_LEVELS 4
 #elif defined(__aarch64__)
 #define TEXT_ARCH_LEVELS 3

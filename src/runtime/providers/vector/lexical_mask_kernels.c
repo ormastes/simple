@@ -89,7 +89,7 @@ static int simple_lexical_classify_small_scalar(
     return 0;
 }
 
-#if defined(__x86_64__) && defined(__AVX512BW__)
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX512BW__)
 #include <immintrin.h>
 
 static inline void simple_lexical_block64_avx512(
@@ -219,7 +219,7 @@ int simple_lexical_classify_kernel(
     return 0;
 }
 
-#elif defined(__x86_64__) && defined(__AVX2__)
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
 #include <immintrin.h>
 
 static inline void simple_lexical_block32_avx2(
