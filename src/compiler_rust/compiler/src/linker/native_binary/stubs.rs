@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 use simple_common::target::{TargetArch, TargetOS};
 
 use crate::linker::error::{LinkerError, LinkerResult};
@@ -377,7 +378,276 @@ fn gen_stub_code(
     code
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainShimRequirements {
+    has_runtime: bool,
+    needs_args: bool,
+    needs_runtime_init: bool,
+    needs_runtime_shutdown: bool,
+    needs_module_init: bool,
+}
+
+fn is_cli_args_symbol(sym: &str) -> bool {
+    matches!(
+        sym,
+        "spl_init_args"
+            | "spl_arg_count"
+            | "spl_get_arg"
+            | "rt_get_args"
+            | "rt_get_argc"
+            | "rt_get_arg_count"
+            | "sys_get_args"
+            | "rt_cli_get_args"
+            | "rt_cli_args"
+            | "rt_cli_arg_count"
+            | "rt_cli_arg_at"
+            | "rt_set_args"
+            | "rt_set_args_wide"
+    )
+}
+
+fn normalize_object_symbol(name: &str, target_os: TargetOS) -> &str {
+    if target_os == TargetOS::MacOS {
+        name.strip_prefix('_').unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+fn scan_object_reloc_requirements(
+    path: &Path,
+    target_os: TargetOS,
+    reloc_undefs: &mut HashSet<String>,
+    defines_module_init: &mut bool,
+) -> bool {
+    let Ok(data) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(obj) = object::File::parse(&*data) else {
+        return false;
+    };
+    for sym in obj.symbols() {
+        if sym.is_definition()
+            && sym
+                .name()
+                .ok()
+                .is_some_and(|n| normalize_object_symbol(n, target_os) == "__module_init")
+        {
+            *defines_module_init = true;
+        }
+    }
+    for section in obj.sections() {
+        for (_, reloc) in section.relocations() {
+            if let RelocationTarget::Symbol(sym_idx) = reloc.target() {
+                if let Ok(sym) = obj.symbol_by_index(sym_idx) {
+                    if sym.is_undefined() {
+                        if let Ok(name) = sym.name() {
+                            let normalized = normalize_object_symbol(name, target_os);
+                            if !normalized.is_empty() {
+                                reloc_undefs.insert(normalized.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn generate_main_shim_source(
+    reqs: MainShimRequirements,
+    is_msvc: bool,
+    target_os: TargetOS,
+    has_spl_init_args: bool,
+    has_rt_set_args: bool,
+) -> String {
+    let mut decls = String::from("extern int spl_main(void);\n");
+    let mut pre_calls = String::new();
+    let mut post_calls = String::new();
+
+    if reqs.needs_module_init {
+        if is_msvc {
+            decls.push_str("void __module_init_default(void) {}\n");
+            decls.push_str("#if defined(_M_IX86)\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:___module_init=___module_init_default\")\n");
+            decls.push_str("#else\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:__module_init=__module_init_default\")\n");
+            decls.push_str("#endif\n");
+            decls.push_str("extern void __module_init(void);\n");
+            pre_calls.push_str("    __module_init();\n");
+        } else if target_os == TargetOS::MacOS {
+            decls.push_str("__attribute__((weak)) void __module_init(void) {}\n");
+            pre_calls.push_str("    __module_init();\n");
+        } else {
+            decls.push_str("extern void __attribute__((weak)) __module_init(void);\n");
+            pre_calls.push_str("    if (__module_init) __module_init();\n");
+        }
+    }
+
+    let mut args_calls = String::new();
+    if reqs.has_runtime && reqs.needs_args {
+        if is_msvc {
+            if has_spl_init_args {
+                decls.push_str("extern void spl_init_args(int argc, char** argv);\n");
+                args_calls.push_str("    spl_init_args(argc, argv);\n");
+            } else {
+                decls.push_str("extern void rt_set_args(int argc, char** argv);\n");
+                args_calls.push_str("    rt_set_args(argc, argv);\n");
+            }
+        } else if target_os == TargetOS::MacOS {
+            if has_spl_init_args {
+                decls.push_str("extern void spl_init_args(int argc, char** argv);\n");
+                args_calls.push_str("    spl_init_args(argc, argv);\n");
+            } else if has_rt_set_args {
+                decls.push_str("extern void rt_set_args(int argc, char** argv);\n");
+                args_calls.push_str("    rt_set_args(argc, argv);\n");
+            } else {
+                decls.push_str("extern void __attribute__((weak_import)) spl_init_args(int argc, char** argv);\n");
+                args_calls.push_str("    if (spl_init_args) spl_init_args(argc, argv);\n");
+            }
+        } else if has_spl_init_args {
+            decls.push_str("extern void spl_init_args(int argc, char** argv);\n");
+            args_calls.push_str("    spl_init_args(argc, argv);\n");
+        } else if has_rt_set_args {
+            decls.push_str("extern void rt_set_args(int argc, char** argv);\n");
+            args_calls.push_str("    rt_set_args(argc, argv);\n");
+        } else {
+            decls.push_str("extern void __attribute__((weak)) spl_init_args(int argc, char** argv);\n");
+            args_calls.push_str("    if (spl_init_args) spl_init_args(argc, argv);\n");
+        }
+    }
+
+    let mut runtime_init_calls = String::new();
+    if reqs.has_runtime && reqs.needs_runtime_init {
+        if is_msvc {
+            decls.push_str("void __simple_runtime_init_default(void) {}\n");
+            decls.push_str("#if defined(_M_IX86)\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:___simple_runtime_init=___simple_runtime_init_default\")\n");
+            decls.push_str("#else\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:__simple_runtime_init=__simple_runtime_init_default\")\n");
+            decls.push_str("#endif\n");
+            decls.push_str("extern void __simple_runtime_init(void);\n");
+            runtime_init_calls.push_str("    __simple_runtime_init();\n");
+        } else if target_os == TargetOS::MacOS {
+            if has_spl_init_args {
+                decls.push_str("extern void __simple_runtime_init(void);\n");
+                runtime_init_calls.push_str("    __simple_runtime_init();\n");
+            } else if !has_rt_set_args {
+                decls.push_str("extern void __attribute__((weak_import)) __simple_runtime_init(void);\n");
+                runtime_init_calls.push_str("    if (__simple_runtime_init) __simple_runtime_init();\n");
+            }
+        } else if !has_rt_set_args || has_spl_init_args {
+            decls.push_str("extern void __attribute__((weak)) __simple_runtime_init(void);\n");
+            runtime_init_calls.push_str("    if (__simple_runtime_init) __simple_runtime_init();\n");
+        }
+    }
+
+    if reqs.has_runtime && reqs.needs_runtime_shutdown {
+        if is_msvc {
+            decls.push_str("void __simple_runtime_shutdown_default(void) {}\n");
+            decls.push_str("#if defined(_M_IX86)\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:___simple_runtime_shutdown=___simple_runtime_shutdown_default\")\n");
+            decls.push_str("#else\n");
+            decls.push_str("#pragma comment(linker, \"/alternatename:__simple_runtime_shutdown=__simple_runtime_shutdown_default\")\n");
+            decls.push_str("#endif\n");
+            decls.push_str("extern void __simple_runtime_shutdown(void);\n");
+            post_calls.push_str("    __simple_runtime_shutdown();\n");
+        } else if target_os == TargetOS::MacOS {
+            if has_spl_init_args {
+                decls.push_str("extern void __simple_runtime_shutdown(void);\n");
+                post_calls.push_str("    __simple_runtime_shutdown();\n");
+            } else if !has_rt_set_args {
+                decls.push_str("extern void __attribute__((weak_import)) __simple_runtime_shutdown(void);\n");
+                post_calls.push_str("    if (__simple_runtime_shutdown) __simple_runtime_shutdown();\n");
+            }
+        } else if !has_rt_set_args || has_spl_init_args {
+            decls.push_str("extern void __attribute__((weak)) __simple_runtime_shutdown(void);\n");
+            post_calls.push_str("    if (__simple_runtime_shutdown) __simple_runtime_shutdown();\n");
+        }
+    }
+
+    let sig = if reqs.has_runtime && reqs.needs_args {
+        "int main(int argc, char** argv) {\n"
+    } else {
+        "int main(void) {\n"
+    };
+    let mut out = decls;
+    out.push_str(sig);
+    out.push_str(&args_calls);
+    out.push_str(&runtime_init_calls);
+    out.push_str(&pre_calls);
+    if post_calls.is_empty() {
+        out.push_str("    return spl_main();\n");
+    } else {
+        out.push_str("    int r = spl_main();\n");
+        out.push_str(&post_calls);
+        out.push_str("    return r;\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
 impl NativeBinaryBuilder {
+    fn main_shim_requirements(&self, obj_path: &Path) -> MainShimRequirements {
+        let has_compiler_archive = self.options.libraries.iter().any(|l| l == "simple_compiler");
+        let mut reloc_undefs = HashSet::new();
+        let mut defines_module_init = false;
+        let mut has_unparsed_extra = false;
+
+        let parsed_main = obj_path.exists()
+            && scan_object_reloc_requirements(
+                obj_path,
+                self.options.target.os,
+                &mut reloc_undefs,
+                &mut defines_module_init,
+            );
+        if !parsed_main {
+            let has_undef = obj_path.exists() && self.object_has_undefined_symbols(obj_path);
+            return MainShimRequirements {
+                has_runtime: has_undef || has_compiler_archive,
+                needs_args: has_undef || has_compiler_archive,
+                needs_runtime_init: has_undef || has_compiler_archive,
+                needs_runtime_shutdown: has_undef || has_compiler_archive,
+                needs_module_init: true,
+            };
+        }
+
+        if let Ok(extra) = std::env::var("SIMPLE_LINK_OBJECTS") {
+            for raw in extra.split(':') {
+                let p = raw.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let extra_path = Path::new(p);
+                if !scan_object_reloc_requirements(
+                    extra_path,
+                    self.options.target.os,
+                    &mut reloc_undefs,
+                    &mut defines_module_init,
+                ) {
+                    has_unparsed_extra = true;
+                }
+            }
+        }
+
+        let conservative = has_compiler_archive || has_unparsed_extra;
+        let has_runtime = conservative || !reloc_undefs.is_empty();
+        let needs_args = conservative || reloc_undefs.iter().any(|sym| is_cli_args_symbol(sym));
+        let needs_runtime_init = conservative || reloc_undefs.contains("__simple_runtime_init");
+        let needs_runtime_shutdown = conservative || reloc_undefs.contains("__simple_runtime_shutdown");
+        let needs_module_init =
+            conservative || defines_module_init || reloc_undefs.contains("__module_init");
+
+        MainShimRequirements {
+            has_runtime,
+            needs_args,
+            needs_runtime_init,
+            needs_runtime_shutdown,
+            needs_module_init,
+        }
+    }
+
     pub(super) fn supports_runtime_free_start_shim(&self) -> bool {
         matches!(
             (self.options.target.os, self.options.target.arch),
@@ -427,8 +697,8 @@ _start:
         let stub_c = temp_path.join("_main_shim.c");
         let stub_o = temp_path.join("_main_shim.o");
         let obj_path = temp_path.join("main.o");
-        let has_runtime = obj_path.exists() && self.object_has_undefined_symbols(&obj_path);
-        let defined_syms = if has_runtime {
+        let reqs = self.main_shim_requirements(&obj_path);
+        let defined_syms = if reqs.has_runtime && reqs.needs_args {
             self.real_runtime_defined_symbols()
         } else {
             None
@@ -440,174 +710,15 @@ _start:
             .as_ref()
             .is_some_and(|syms| syms.contains("rt_set_args"));
 
-        let shim_source = if !has_runtime {
-            if is_msvc_compiler(&cc) {
-                r#"
-extern int spl_main(void);
-void __module_init_default(void) {}
-#if defined(_M_IX86)
-#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
-#else
-#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
-#endif
-extern void __module_init(void);
-int main(void) {
-    __module_init();
-    return spl_main();
-}
-"#
-            } else if self.options.target.os == TargetOS::MacOS {
-                r#"
-extern int spl_main(void);
-__attribute__((weak)) void __module_init(void) {}
-int main(void) {
-    __module_init();
-    return spl_main();
-}
-"#
-            } else {
-                r#"
-extern int spl_main(void);
-extern void __attribute__((weak)) __module_init(void);
-int main(void) {
-    if (__module_init) __module_init();
-    return spl_main();
-}
-"#
-            }
-        } else if is_msvc_compiler(&cc) {
-            if has_spl_init_args {
-                r#"
-extern int spl_main(void);
-extern void spl_init_args(int argc, char** argv);
-void __module_init_default(void) {}
-void __simple_runtime_init_default(void) {}
-void __simple_runtime_shutdown_default(void) {}
-#if defined(_M_IX86)
-#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
-#pragma comment(linker, "/alternatename:___simple_runtime_init=___simple_runtime_init_default")
-#pragma comment(linker, "/alternatename:___simple_runtime_shutdown=___simple_runtime_shutdown_default")
-#else
-#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
-#pragma comment(linker, "/alternatename:__simple_runtime_init=__simple_runtime_init_default")
-#pragma comment(linker, "/alternatename:__simple_runtime_shutdown=__simple_runtime_shutdown_default")
-#endif
-extern void __module_init(void);
-extern void __simple_runtime_init(void);
-extern void __simple_runtime_shutdown(void);
-int main(int argc, char** argv) {
-    spl_init_args(argc, argv);
-    __simple_runtime_init();
-    __module_init();
-    int r = spl_main();
-    __simple_runtime_shutdown();
-    return r;
-}
-"#
-            } else {
-                r#"
-extern int spl_main(void);
-extern void rt_set_args(int argc, char** argv);
-void __module_init_default(void) {}
-#if defined(_M_IX86)
-#pragma comment(linker, "/alternatename:___module_init=___module_init_default")
-#else
-#pragma comment(linker, "/alternatename:__module_init=__module_init_default")
-#endif
-extern void __module_init(void);
-int main(int argc, char** argv) {
-    rt_set_args(argc, argv);
-    __module_init();
-    return spl_main();
-}
-"#
-            }
-        } else if self.options.target.os == TargetOS::MacOS {
-            if has_spl_init_args {
-                r#"
-extern int spl_main(void);
-extern void spl_init_args(int argc, char** argv);
-extern void __simple_runtime_init(void);
-extern void __simple_runtime_shutdown(void);
-__attribute__((weak)) void __module_init(void) {}
-int main(int argc, char** argv) {
-    spl_init_args(argc, argv);
-    __simple_runtime_init();
-    __module_init();
-    int r = spl_main();
-    __simple_runtime_shutdown();
-    return r;
-}
-"#
-            } else if has_rt_set_args {
-                r#"
-extern int spl_main(void);
-extern void rt_set_args(int argc, char** argv);
-__attribute__((weak)) void __module_init(void) {}
-int main(int argc, char** argv) {
-    rt_set_args(argc, argv);
-    __module_init();
-    return spl_main();
-}
-"#
-            } else {
-                r#"
-extern int spl_main(void);
-__attribute__((weak)) void __module_init(void) {}
-extern void __attribute__((weak_import)) spl_init_args(int argc, char** argv);
-int main(int argc, char** argv) {
-    if (spl_init_args) spl_init_args(argc, argv);
-    __module_init();
-    return spl_main();
-}
-"#
-            }
-        } else if has_spl_init_args {
-            r#"
-extern int spl_main(void);
-extern void __attribute__((weak)) __module_init(void);
-extern void spl_init_args(int argc, char** argv);
-extern void __attribute__((weak)) __simple_runtime_init(void);
-extern void __attribute__((weak)) __simple_runtime_shutdown(void);
-int main(int argc, char** argv) {
-    spl_init_args(argc, argv);
-    if (__simple_runtime_init) __simple_runtime_init();
-    if (__module_init) __module_init();
-    int r = spl_main();
-    if (__simple_runtime_shutdown) __simple_runtime_shutdown();
-    return r;
-}
-"#
-        } else if has_rt_set_args {
-            r#"
-extern int spl_main(void);
-extern void __attribute__((weak)) __module_init(void);
-extern void rt_set_args(int argc, char** argv);
-int main(int argc, char** argv) {
-    rt_set_args(argc, argv);
-    if (__module_init) __module_init();
-    return spl_main();
-}
-"#
-        } else {
-            r#"
-extern int spl_main(void);
-extern void __attribute__((weak)) __module_init(void);
-extern void __attribute__((weak)) spl_init_args(int argc, char** argv);
-extern void __attribute__((weak)) __simple_runtime_init(void);
-extern void __attribute__((weak)) __simple_runtime_shutdown(void);
-int main(int argc, char** argv) {
-    if (spl_init_args) spl_init_args(argc, argv);
-    if (__simple_runtime_init) __simple_runtime_init();
-    if (__module_init) __module_init();
-    int r = spl_main();
-    if (__simple_runtime_shutdown) __simple_runtime_shutdown();
-    return r;
-}
-"#
-        };
+        let shim_source = generate_main_shim_source(
+            reqs,
+            is_msvc_compiler(&cc),
+            self.options.target.os,
+            has_spl_init_args,
+            has_rt_set_args,
+        );
 
-        std::fs::write(&stub_c, shim_source)
+        std::fs::write(&stub_c, &shim_source)
             .map_err(|e| LinkerError::LinkFailed(format!("failed to write main shim: {}", e)))?;
         let status = std::process::Command::new(&cc)
             .args(compile_c_args(&cc, &stub_o, &stub_c))
@@ -1027,5 +1138,90 @@ static inline int64_t _rt_wall_nanos(void) {{
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_and_pure_stdout_skip_spl_init_args_and_runtime_lifecycle() {
+        let exit_reqs = MainShimRequirements {
+            has_runtime: false,
+            needs_args: false,
+            needs_runtime_init: false,
+            needs_runtime_shutdown: false,
+            needs_module_init: false,
+        };
+        let exit_shim = generate_main_shim_source(exit_reqs, false, TargetOS::Linux, true, false);
+        assert!(exit_shim.contains("int main(void)"));
+        assert!(!exit_shim.contains("spl_init_args"));
+        assert!(!exit_shim.contains("__simple_runtime_init"));
+        assert!(!exit_shim.contains("__simple_runtime_shutdown"));
+        assert!(!exit_shim.contains("__module_init"));
+
+        let hello_reqs = MainShimRequirements {
+            has_runtime: true,
+            needs_args: false,
+            needs_runtime_init: false,
+            needs_runtime_shutdown: false,
+            needs_module_init: false,
+        };
+        let hello_shim = generate_main_shim_source(hello_reqs, false, TargetOS::Linux, true, false);
+        assert!(hello_shim.contains("int main(void)"));
+        assert!(!hello_shim.contains("spl_init_args"));
+        assert!(!hello_shim.contains("__simple_runtime_init"));
+        assert!(!hello_shim.contains("__simple_runtime_shutdown"));
+    }
+
+    #[test]
+    fn cli_args_consumer_wires_spl_init_args_and_optional_lifecycle() {
+        let args_reqs = MainShimRequirements {
+            has_runtime: true,
+            needs_args: true,
+            needs_runtime_init: false,
+            needs_runtime_shutdown: false,
+            needs_module_init: false,
+        };
+        let args_shim = generate_main_shim_source(args_reqs, false, TargetOS::Linux, true, false);
+        assert!(args_shim.contains("int main(int argc, char** argv)"));
+        assert!(args_shim.contains("spl_init_args(argc, argv);"));
+        assert!(!args_shim.contains("__simple_runtime_init"));
+        assert!(!args_shim.contains("__simple_runtime_shutdown"));
+
+        let full_reqs = MainShimRequirements {
+            has_runtime: true,
+            needs_args: true,
+            needs_runtime_init: true,
+            needs_runtime_shutdown: true,
+            needs_module_init: true,
+        };
+        let full_shim = generate_main_shim_source(full_reqs, false, TargetOS::Linux, true, false);
+        assert!(full_shim.contains("spl_init_args(argc, argv);"));
+        assert!(full_shim.contains("if (__simple_runtime_init) __simple_runtime_init();"));
+        assert!(full_shim.contains("if (__module_init) __module_init();"));
+        assert!(full_shim.contains("if (__simple_runtime_shutdown) __simple_runtime_shutdown();"));
+    }
+
+    #[test]
+    fn cli_args_symbol_classifier_covers_all_runtime_entry_points() {
+        for sym in [
+            "spl_init_args",
+            "spl_arg_count",
+            "spl_get_arg",
+            "rt_get_args",
+            "rt_get_argc",
+            "sys_get_args",
+            "rt_cli_get_args",
+            "rt_cli_arg_count",
+            "rt_cli_arg_at",
+            "rt_set_args",
+        ] {
+            assert!(is_cli_args_symbol(sym), "{sym} should require argv wiring");
+        }
+        for sym in ["rt_println_value", "rt_string_new_literal", "rt_file_read_text_rv"] {
+            assert!(!is_cli_args_symbol(sym), "{sym} should not require argv wiring");
+        }
     }
 }

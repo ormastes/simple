@@ -372,9 +372,9 @@ val _ = file_delete(GATE_SMOKE_OUT)
 
 #### Native startup spl_init_args and -Wl,--as-needed minimal link pruning
 
-#### wires spl_init_args, --as-needed, and runtime section splitting across Rust seed and hosted link
+#### wires spl_init_args, --as-needed, --icf=all, --build-id=none, and runtime section splitting across Rust seed and hosted link
 
-- Verify NativeLinkOptions minimal -Wl,--as-needed and core-C size-linker policy
+- Verify NativeLinkOptions minimal -Wl,--as-needed, --build-id=none, --icf=all, and core-C size-linker policy
    - Expected: default_linked.extra_flags equals `["first"]`
    - Expected: llvm_native_prefers_size_linker_v1(stripped_elf, 1) is true
 - Verify Rust seed stubs.rs, native.rs, and runtime_native.c contracts
@@ -383,17 +383,38 @@ val _ = file_delete(GATE_SMOKE_OUT)
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 29 lines folded for reproduction.
+Runnable source: 59 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("Verify NativeLinkOptions minimal -Wl,--as-needed and core-C size-linker policy")
+step("Verify NativeLinkOptions minimal -Wl,--as-needed, --build-id=none, --icf=all, and core-C size-linker policy")
 var stripped_elf = NativeLinkOptions.default()
 stripped_elf.target_triple = "aarch64-unknown-linux-gnu"
 stripped_elf.strip_output = true
 stripped_elf.runtime_bundle = "core-c"
 val linked = llvm_apply_explicit_link_options(NativeLinkConfig.default(), stripped_elf)
 expect(linked.extra_flags).to_contain("-Wl,--as-needed")
+expect(linked.extra_flags).to_contain("-Wl,--build-id=none")
+if host_os() == "linux" and host_arch() == "aarch64":
+    expect(linked.extra_flags).to_contain("-Wl,--icf=all")
+
+var cross_stripped = NativeLinkOptions.default()
+cross_stripped.target_triple = "riscv64-unknown-freebsd"
+cross_stripped.strip_output = true
+cross_stripped.runtime_bundle = "core-c"
+val cross_linked = llvm_apply_explicit_link_options(NativeLinkConfig.default(), cross_stripped)
+expect(cross_linked.extra_flags).to_contain("-Wl,--build-id=none")
+expect(cross_linked.extra_flags.contains("-Wl,--icf=all")).to_be(false)
+
+var debug_stripped = NativeLinkOptions.default()
+debug_stripped.target_triple = "aarch64-unknown-linux-gnu"
+debug_stripped.strip_output = true
+debug_stripped.debug = true
+debug_stripped.runtime_bundle = "core-c"
+val debug_linked = llvm_apply_explicit_link_options(NativeLinkConfig.default(), debug_stripped)
+expect(debug_linked.extra_flags).to_contain("-Wl,--as-needed")
+expect(debug_linked.extra_flags.contains("-Wl,--build-id=none")).to_be(false)
+expect(debug_linked.extra_flags.contains("-Wl,--icf=all")).to_be(false)
 
 var default_opts = NativeLinkOptions.default()
 default_opts.libraries = ["LLVM-C.lib"]
@@ -407,15 +428,24 @@ if host_os() == "linux":
 step("Verify Rust seed stubs.rs, native.rs, and runtime_native.c contracts")
 val stubs_src = file_read("src/compiler_rust/compiler/src/linker/native_binary/stubs.rs")
 expect(stubs_src).to_contain("spl_init_args(argc, argv);")
+expect(stubs_src).to_contain("scan_object_reloc_requirements")
+expect(stubs_src).to_contain("is_cli_args_symbol")
 expect(stubs_src.contains("__attribute__((weak)) void rt_set_args(int argc, char** argv) {")).to_be(false)
 
 val native_rs = file_read("src/compiler_rust/compiler/src/linker/native.rs")
 expect(native_rs).to_contain("\"--as-needed\"")
 expect(native_rs).to_contain("\"--no-as-needed\"")
+expect(native_rs).to_contain("\"--build-id=none\"")
+expect(native_rs).to_contain("\"--icf=all\"")
 
 val rt_c = file_read("src/runtime/runtime_native.c")
 expect(rt_c).to_contain("SPL_BSS_SECTION(\"spl_startup_args\")")
 expect(rt_c).to_contain("SPL_DATA_SECTION(")
+expect(rt_c).to_contain("SPL_RODATA_SECTION(")
+expect(rt_c).to_contain("SPL_TEXT_SECTION(")
+expect(rt_c).to_contain("SPL_BSS_SECTION(\"spl_enum_names\")")
+expect(rt_c).to_contain("SPL_BSS_SECTION(\"spl_enum_intern\")")
+expect(rt_c).to_contain("rt_core_push_array_elements")
 ```
 
 </details>

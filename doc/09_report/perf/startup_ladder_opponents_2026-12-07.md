@@ -212,3 +212,48 @@
 - `simple compile --native` now passes **5/6 tiers** (fixing `hello-args` and `hello-file` from `exit 2` to `exit 0` via `spl_init_args` wiring in `stubs.rs`).
 - `--as-needed` eliminates `libm.so.6` and `libgcc_s.so.1` from `DT_NEEDED` across all 5 native-compiled tiers (`libc.so.6` only) and eliminates `libm.so.6` from all `simple-c-rt-clang-lld` / `simple-c-rt-clang-mold` tiers.
 - Using `SIMPLE_LINKER=lld` cuts `simple-seed-native` stripped size to **`7,096 B`** (`exit`, **2.34×** smaller than Before `16,600 B`), **`27,800 B`** (`hello`), **`31,600 B`** (`hello-args`), **`38,208 B`** (`hello-file`), and **`32,880 B`** (`tui-core`), with **`0.457–0.762 ms` p50** startup and **`932–1,256 KiB`** peak RSS.
+
+---
+
+## 5. Wave 6C Update — Conditional `stubs.rs` Entry, `runtime_native.c` Dead-Strip, and `--icf=all --build-id=none` (2026-12-07)
+
+**Branch / Base:** `work/perf-w6c-min-binary-parity-20261207` on `origin/release/1.0.0` (`b6f4a4dfe078`)  
+**Detail Report:** [w6c_minimal_binary_c_parity_2026-12-07.md](w6c_minimal_binary_c_parity_2026-12-07.md)  
+**Changes Measured:**
+1. `src/compiler_rust/compiler/src/linker/native_binary/stubs.rs` (`build_main_shim`): inspects relocated undefined symbols in `main.o` (`object::ObjectSection::relocations`), emitting `spl_init_args(argc, argv)`, `__simple_runtime_init()`, `__simple_runtime_shutdown()`, and `__module_init()` only when referenced (`exit` and pure-stdout `hello` skip `spl_init_args` / crash-handler / `fflush` lifecycle; `hello-args` and `hello-file` keep `spl_init_args(argc, argv)` and pass `exit 0`).
+2. `src/compiler_rust/compiler/src/linker/native.rs` (`link_with_target`) & `src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl`: add `--build-id=none` on stripped minimal ELF links and `--icf=all` for `lld`/`mold` (guarding GNU `ld`).
+3. `src/runtime/runtime_native.c`: adds `SPL_RODATA_SECTION` and `SPL_TEXT_SECTION`, isolates `spl_enum_names` vs `spl_enum_intern`, `spl_immortal_*`, crypto/glyph/xxh3 tables, and eliminates `rt_value_float` / `core_float_slab` / `rt_array_len` / `rt_array_get` pulling from `rt_to_string` (`rt_core_push_array_elements` formats `F64_PACKED` via `rt_raw_f64_to_string`).
+
+### 5.1 Before -> After: `simple-seed-native` (`compile --native` on ARM64, `2` warmups / `30` runs)
+
+| Tier | Config | Status | Launch p50 (ms) | Launch p95 (ms) | Peak RSS (KiB) | Unstripped (B) | Stripped (B) | `DT_NEEDED` | Stripped Binary SHA-256 |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `exit` (`M00`) | **Before** (Wave 5A `lld`) | complete | 0.671 | 0.765 | 932 | 7,392 | 7,096 | `libc.so.6` | — |
+| `exit` (`M00`) | **After** (W6-C `SIMPLE_LINKER=lld`) | complete | **0.629** | **0.755** | **876** | **5,648** | **3,816** | `libc.so.6` | `84af67d77cfae2673d9ab194e9cd127db03a972e719f6e08bf585aef8f43762f` |
+| `exit` (`M00`) | **After** (W6-C `mold`) | complete | **0.593** | **0.700** | **888** | 28,624 | **15,832** | `libc.so.6` | `649233518cdc4edc513313646a78bded1317ec88b1b6c821ab7d76e120897dee` |
+| `hello` (`M01`) | **Before** (Wave 5A `lld`) | complete | 0.712 | 0.841 | 1,092 | 28,088 | 27,800 | `libc.so.6` | — |
+| `hello` (`M01`) | **After** (W6-C `SIMPLE_LINKER=lld`) | complete | **0.689** | **0.833** | **1,080** | **24,184** | **16,320** | `libc.so.6` | `ff40dda273ff9b5495d8808959db8542184b166dbd58a068aa60493090f954cc` |
+| `hello` (`M01`) | **After** (W6-C `mold`) | complete | 0.735 | 0.851 | 1,092 | 47,368 | **27,712** | `libc.so.6` | `b4b0224d4ae633948a3f4133b618b6ca981c0eb7dee8c2c4cd3cfa81b27c390a` |
+| `hello-args` (`M02`) | **Before** (Wave 5A `lld`) | complete (`exit_0`) | 0.499 | 0.845 | 1,092 | 31,888 | 31,600 | `libc.so.6` | — |
+| `hello-args` (`M02`) | **After** (W6-C `SIMPLE_LINKER=lld`) | **complete (`exit_0`)** | 0.717 | 0.817 | 1,084 | 31,472 | **21,784** | `libc.so.6` | `fe65e83d7589f7d44b0e137cf22b3814120c856499636ba787cd3ceae678442e` |
+| `hello-args` (`M02`) | **After** (W6-C `mold`) | **complete (`exit_0`)** | 0.748 | 0.957 | 1,096 | 54,552 | **32,696** | `libc.so.6` | `4a694a3744fc8924bf9a4bf91043fb2fe2d01c16add88b31fc16e64eb53812b1` |
+| `hello-file` (`M03`) | **Before** (Wave 5A `lld`) | complete (`exit_0`) | 0.762 | 1.048 | 1,100 | 38,496 | 38,208 | `libc.so.6` | — |
+| `hello-file` (`M03`) | **After** (W6-C `SIMPLE_LINKER=lld`) | **complete (`exit_0`)** | **0.716** | **0.820** | 1,136 | 37,840 | **26,152** | `libc.so.6` | `ee075b46615d588713cd9037f9b5021ee20df427ca5d03076bb4d4a4fc9eeaa9` |
+| `hello-file` (`M03`) | **After** (W6-C `mold`) | **complete (`exit_0`)** | **0.695** | **0.859** | 1,100 | 60,840 | **36,752** | `libc.so.6` | `1b5600a2465028ad35d1a55da2581d60b2b241641c2dc0254a0e0140071e7ff8` |
+| `tui-core` | **Before** (Wave 5A `lld`) | complete | 0.457 | 0.814 | 1,256 | 33,168 | 32,880 | `libc.so.6` | — |
+| `tui-core` | **After** (W6-C `SIMPLE_LINKER=lld`) | complete | 0.703 | **0.794** | **1,244** | 32,872 | **21,432** | `libc.so.6` | `bf5b0d7a0c357493d9f99120cc47441b3bd390ffe73f356f91fcb0848c1627e9` |
+| `tui-core` | **After** (W6-C `mold`) | complete | 0.690 | 0.890 | 1,252 | 52,224 | **30,680** | `libc.so.6` | `72206cb1502daa8c72f0358d6a0ae073ae3f1ed7e2d88d70e4b379bdc229e1c0` |
+| `tui-heavy` | **After** (W6-C `lld`) | unavailable (`seed-native-compile-failed`) | — | — | — | — | — | `semantic: native binary requires a main function` | — |
+
+### 5.2 After: `simple-c-rt-clang-lld` with `--icf=all --build-id=none` & Section Isolation
+
+| Tier | Producer | Status | Launch p50 (ms) | Launch p95 (ms) | Peak RSS (KiB) | Unstripped (B) | Stripped (B) | `DT_NEEDED` | Stripped Binary SHA-256 |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `exit` (`M00`) | `simple-c-rt-clang-lld` | complete | 0.636 | 0.727 | 932 | 10,800 | **7,040** (`-592 B`) | `libc.so.6` | `dde530fec50401fb262df624f1f9c33f02ac12e9df3c29a06fef803bd2583539` |
+| `hello` (`M01`) | `simple-c-rt-clang-lld` | complete | 0.625 | 0.768 | 1,072 | 11,552 | **7,504** (`-464 B`) | `libc.so.6` | `f155025a7a59e128452c1aad837e19855d3f5feb1b85aeed157be81652628f14` |
+| `hello-args` (`M02`) | `simple-c-rt-clang-lld` | complete | 0.640 | 0.758 | 1,072 | 11,928 | **7,720** (`-192 B`) | `libc.so.6` | `e856a74a42afda23d61b2ad5b0f568bde235e3c758e1643c1c68a4a259a160b6` |
+| `hello-file` (`M03`) | `simple-c-rt-clang-lld` | complete | 0.673 | 0.779 | 1,316 | 11,840 | **7,728** (`-672 B`) | `libc.so.6` | `ca4eb35e8e8e8e593061384be2eb502403f1a62c8d12f95ea8584ff79163174f` |
+
+**Wave 6C Summary:**
+- `exit` (`M00`) with `SIMPLE_LINKER=lld` shrinks from `7,096 B` to **`3,816 B`** (**-46.2%** vs Wave 5A, **13% smaller than `c-clang-mold` `4,384 B`** and **17% smaller than `c-clang-lld` `4,600 B`**), with `0.629 ms` p50 and `876 KiB` peak RSS.
+- `hello` (`M01`) shrinks from `27,800 B` to **`16,320 B`** (**-41.3%**), `hello-args` (`M02`) from `31,600 B` to **`21,784 B`** (**-31.1%**), `hello-file` (`M03`) from `38,208 B` to **`26,152 B`** (**-31.6%**), and `tui-core` from `32,880 B` to **`21,432 B`** (**-34.8%**), with `libc.so.6` as the sole `DT_NEEDED` entry.
