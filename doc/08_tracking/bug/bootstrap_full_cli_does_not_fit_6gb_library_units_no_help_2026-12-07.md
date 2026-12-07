@@ -55,7 +55,7 @@ target, never archived). The frontend still selects the whole entry closure
 26,424,115 kB ceiling. This is an admission price, not a measured RSS. Its
 9.0 GB floor already exceeds 6 GB, so with the default price (no
 `SIMPLE_MIR_SHARD_WORKER_KB` override) no MIR shard worker is admitted under
-`MemoryMax=6G` at any closure size. A MIR shard worker holds the
+`MemoryMax=6G` at any multi-file closure size. A MIR shard worker holds the
 whole-closure HIR (run 11: 25.2 GiB while claiming ~382 modules), so its
 memory follows closure size, not the modules a unit owns. The units are large
 anyway: `src/lib` has 10,362 `.spl` files, `src/compiler` 2,968 and `src/app`
