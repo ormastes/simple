@@ -6,6 +6,16 @@ use std.common.build_manager.contracts.{builder_digest_valid_v1}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_path_valid_v1}
 use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_read_regular_no_follow_bounded}
 
+# Shared cheap preclosed proof eligibility. Source loading sees the transport
+# role; AOT additionally requires its live staged object flush. Never acquire
+# the ordinary proof for serial, link, or specialized output routes.
+pub fn native_ordinary_scv_file_worker_transport_allowed_v1(file_worker_unit: text,
+        mir_spec: text, mir_queue: text, mir_owner: text, hir_queue: text,
+        link_ledger: text, output_mode: text, special_output: bool) -> bool:
+    file_worker_unit == "1" and mir_spec == "0/1" and
+        mir_queue != "" and mir_owner != "" and hir_queue != "" and
+        link_ledger == "" and output_mode == "" and not special_output
+
 pub struct NativeEntryClosureBindingV1:
     revision: text
     commit: text
@@ -85,10 +95,11 @@ fn _native_post_mir_loaded_selection_v1(root: text, binding_digest: text,
 # fabricated/mutated rows or aliases are not eligible for this narrow proof.
 # reason: the canonical preclosed request supplies its checked i64 generation; this owner adapter does not invent a second epoch type.
 @allow(primitive_api)
-pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
+pub fn native_source_admission_from_loaded_or_subset_v1(root: text,
         source_inventory_digest: text, inventory_generation: i64,
         selection: NativeEntryClosureSelectionV1, selection_receipt_digest: text,
-        paths: [text], digests: [text], byte_counts: [i64]) -> Result<NativePostMirSourceAdmissionV1, text>:
+        paths: [text], digests: [text], byte_counts: [i64],
+        allow_strict_subset: bool) -> Result<NativePostMirSourceAdmissionV1?, text>:
     if not builder_digest_valid_v1(source_inventory_digest) or inventory_generation <= 0 or
             not builder_digest_valid_v1(selection_receipt_digest):
         return Err("post-mir-source-acquisition-invalid")
@@ -100,7 +111,8 @@ pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
     # Verify membership independent of phase-1 traversal order, then seal the
     # *actual* ordered owner rows for the later phase boundary. An alias or
     # repeated selection is not a proof of an exactly selected source set.
-    if loaded.identities.len() != selection.identities.len():
+    if loaded.identities.len() > selection.identities.len() or
+            (not allow_strict_subset and loaded.identities.len() != selection.identities.len()):
         return Err("post-mir-source-owner-selection-mismatch")
     var selected_rows: {text: text} = {}
     for row in 0..selection.identities.len():
@@ -112,10 +124,25 @@ pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
         if not selected_rows.contains_key(identity) or
                 selected_rows[identity] != loaded.digests[row] + "|" + loaded.byte_counts[row].to_text():
             return Err("post-mir-source-owner-selection-mismatch")
+    # A strict subset is admitted only for fallback to the full environment.
+    # Every loaded row was checked against the authenticated selected vector.
+    if loaded.identities.len() < selection.identities.len():
+        return Ok(None)
     val loaded_wire = _native_entry_closure_selection_wire_v1(loaded)?
-    Ok(NativePostMirSourceAdmissionV1(root, source_inventory_digest,
+    Ok(Some(NativePostMirSourceAdmissionV1(root, source_inventory_digest,
         inventory_generation, selection.binding_digest, selection_receipt_digest,
-        sha256_text(loaded_wire), paths.len()))
+        sha256_text(loaded_wire), paths.len())))
+
+@allow(primitive_api)
+pub fn native_post_mir_source_admission_from_loaded_v1(root: text,
+        source_inventory_digest: text, inventory_generation: i64,
+        selection: NativeEntryClosureSelectionV1, selection_receipt_digest: text,
+        paths: [text], digests: [text], byte_counts: [i64]) -> Result<NativePostMirSourceAdmissionV1, text>:
+    val checked = native_source_admission_from_loaded_or_subset_v1(root,
+        source_inventory_digest, inventory_generation, selection, selection_receipt_digest,
+        paths, digests, byte_counts, false)?
+    if checked.is_none(): return Err("post-mir-source-owner-selection-mismatch")
+    Ok(checked.unwrap())
 
 pub fn native_post_mir_source_admission_validate_v1(proof: NativePostMirSourceAdmissionV1,
         paths: [text], digests: [text], byte_counts: [i64]) -> Result<(), text>:

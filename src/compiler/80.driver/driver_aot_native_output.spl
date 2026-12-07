@@ -240,9 +240,9 @@ use compiler.driver.driver_ice_boundary.{
     ice_boundary_finalize}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.cache.native_build_environment_identity.{NativeBuildEnvironmentFingerprintV1, native_build_module_environment_fingerprint_v1,
-    native_build_post_mir_environment_pair_v2}
+    native_build_post_mir_environment_pair_v2, native_build_ordinary_scv_environment_pair_v1}
 use compiler.driver.driver_build.native_entry_closure_receipt.{native_post_mir_source_admission_validate_v1, native_post_mir_source_admission_unpack_v1,
-    native_post_mir_reuse_authority_unpack_v2}
+    native_post_mir_reuse_authority_unpack_v2, native_ordinary_scv_file_worker_transport_allowed_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
 use compiler.driver.driver_build.native_group_request.{native_group_request_path_v1,
     native_group_request_v1}
@@ -953,6 +953,25 @@ fn driver_native_build_cache_scope_for_compiler_id(
     val scope = "s" + sha256_text(scope_raw).substring(0, 32)
     val cache_scope_root = _sffi_path_join(cache_dir, scope)
     (cache_scope_root, scope)
+
+# The file-unit route owns only module objects and returns before package/link
+# codegen. The parent link consumes authenticated ledger object paths, not a
+# recomputed module scope. Other ordinary routes keep full transport identity.
+pub fn driver_native_ordinary_scv_object_scope_allowed_v1(file_worker_unit: text,
+        staged_flushing: bool, mir_spec: text, mir_queue: text, mir_owner: text,
+        hir_queue: text, link_ledger: text, output_mode: text,
+        special_output: bool) -> bool:
+    staged_flushing and native_ordinary_scv_file_worker_transport_allowed_v1(
+        file_worker_unit, mir_spec, mir_queue, mir_owner, hir_queue,
+        link_ledger, output_mode, special_output)
+
+# Frame the projection, symbol mode and target profile in the compiler
+# component itself, independent of the legacy optional symbol suffix.
+pub fn driver_native_ordinary_scv_scope_compiler_id_v1(compiler_id: text,
+        symbol_mode: text, profile: text, projected_environment: text) -> text:
+    sha256_text("ordinary-scv-module-object-scope-v1\n" +
+        sha256_text(compiler_id) + "\n" + sha256_text(symbol_mode) + "\n" +
+        sha256_text(profile) + "\n" + projected_environment)
 
 fn driver_native_build_cache_scope(backend: text, cache_dir: text, target: text,
                                    target_cpu: text, opt_level: i64,
@@ -2412,8 +2431,45 @@ impl CompilerDriver:
                 if pair.is_err(): return CompileResult.CodegenError(pair.unwrap_err())
                 post_mir_transport_environment = pair.unwrap().0
                 post_mir_semantic_environment = pair.unwrap().1
+        var ordinary_scv_transport_environment = ""
+        var ordinary_scv_module_environment = ""
+        if ctx.native_ordinary_scv_source_admission_owner_v1.len() > 0 or
+                ctx.native_ordinary_scv_authority_owner_v1.len() > 0:
+            if post_mir_reuse_requested or (env_get_nullable("SIMPLE_NATIVE_POST_MIR_SOURCE_PROOF") ?? "") == "1":
+                return CompileResult.CodegenError("ordinary SCV source proof mode changed after admission")
+            val unpacked = native_post_mir_source_admission_unpack_v1(
+                ctx.native_ordinary_scv_source_admission_owner_v1)
+            if unpacked.is_err(): return CompileResult.CodegenError(unpacked.unwrap_err())
+            val proof = unpacked.unwrap()
+            val checked = native_post_mir_source_admission_validate_v1(
+                proof, ctx.source_paths_owner, ctx.source_identities_owner, ctx.source_byte_lengths_owner)
+            if checked.is_err(): return CompileResult.CodegenError(checked.unwrap_err())
+            val authority = native_post_mir_reuse_authority_unpack_v2(
+                ctx.native_ordinary_scv_authority_owner_v1, proof)
+            if authority.is_err(): return CompileResult.CodegenError(authority.unwrap_err())
+            val pair = native_build_ordinary_scv_environment_pair_v1(Some(authority.unwrap()))
+            if pair.is_err(): return CompileResult.CodegenError(pair.unwrap_err())
+            ordinary_scv_transport_environment = pair.unwrap().0
+            val ordinary_scope_allowed = driver_native_ordinary_scv_object_scope_allowed_v1(
+                env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? "",
+                self.native_staged_codegen.active and self.native_staged_codegen.flushing,
+                env_get_nullable("SIMPLE_MIR_SHARD") ?? "", native_mir_shard_queue_v1(),
+                env_get_nullable("SIMPLE_MIR_SHARD_OWNER") ?? "",
+                env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                native_mir_shard_link_ledger_v1(), native_output_mode,
+                native_group_request_path_v1() != "" or ctx.options.collection_memory_budget_bytes >= 0 or
+                    (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_READ") ?? "") != "" or
+                    (env_get_nullable("SIMPLE_PHASE2_COMPATIBILITY_MANIFEST_WRITE") ?? "") != "")
+            if ordinary_scope_allowed:
+                ordinary_scv_module_environment = pair.unwrap().1
+                if trace:
+                    print "native-ordinary-scv-module-env-v1 role=file-worker-object transport={ordinary_scv_transport_environment} projected={ordinary_scv_module_environment}"
+            elif trace:
+                print "native-ordinary-scv-module-env-v1 role=full-transport reason=not-admitted-file-worker-object-scope"
         val environment_identity = if post_mir_reuse_requested:
             NativeBuildEnvironmentFingerprintV1(true, post_mir_transport_environment, "ok")
+        elif ordinary_scv_transport_environment != "":
+            NativeBuildEnvironmentFingerprintV1(true, ordinary_scv_transport_environment, "ok")
         else:
             native_build_module_environment_fingerprint_v1()
         if not environment_identity.valid:
@@ -2437,6 +2493,13 @@ impl CompilerDriver:
             options_identity: "backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={environment_identity.digest}|target-policy={native_profile_identity}",
             provider_identity: provider_receipt_hash,
             emitter_scheme: NATIVE_CACHE_EMITTER_SCHEME_V1)
+        # The ordinary witness uses the authenticated semantic projection;
+        # keep the original config for scope, transport and dynlib ownership.
+        val witness_cache_config = if ordinary_scv_module_environment != "":
+            NativeModuleConfigFactV1(..module_cache_config,
+                options_identity: "backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={ordinary_scv_module_environment}|target-policy={native_profile_identity}")
+        else:
+            module_cache_config
         val leaf_semantic_options = if post_mir_reuse_requested:
             "post-mir-leaf-v2|backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={post_mir_semantic_environment}|target-policy={native_profile_identity}"
         else:
@@ -2460,6 +2523,19 @@ impl CompilerDriver:
             driver_opt_level, symbol_mode, storage_identity,
             (if post_mir_reuse_requested: post_mir_semantic_environment else: environment_identity.digest),
             native_profile_identity, provider_receipt_hash, ctx.options.debug_info)
+        val (module_cache_scope_root, module_cache_scope_name) = if ordinary_scv_module_environment != "":
+            driver_native_build_cache_scope_for_compiler_id(
+                effective_backend, cache_dir, native_target, native_cpu,
+                driver_opt_level, symbol_mode, storage_identity,
+                ordinary_scv_module_environment, native_profile_identity,
+                driver_native_ordinary_scv_scope_compiler_id_v1(
+                    native_build_object_producer_identity(ctx.options.debug_info),
+                    symbol_mode, native_profile_identity, ordinary_scv_module_environment),
+                provider_receipt_hash)
+        else:
+            (base_cache_scope_root, base_cache_scope_name)
+        if trace and ordinary_scv_module_environment != "":
+            print "native-ordinary-scv-module-scope-v1 scope={module_cache_scope_name}"
         # Bounded: every compiler/option identity gets its own scope dir and
         # nothing removed old ones. Keep the current scope plus the newest,
         # SIMPLE_NATIVE_CACHE_SCOPES_KEEP (default 6: the default root is shared
@@ -2485,7 +2561,7 @@ impl CompilerDriver:
                 _native_cache_scope_retention_first_call_v1():
             val _scopes_evicted = native_cache_scope_midbuild_sweep_v1(
                 lease,
-                base_cache_scope_name,
+                module_cache_scope_name,
                 env_get_nullable("SIMPLE_HIR_CACHE_DIR") ?? "",
                 env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "",
                 env_get_nullable("SIMPLE_MIR_SHARD_LINK") ?? "",
@@ -2500,7 +2576,7 @@ impl CompilerDriver:
         # options, and provider), so partitioning by the coarse closure digest
         # merely hid safe reusable objects before their witness could be read.
         # The closure digest remains comparison/diagnostic metadata.
-        val cache_scope_root = base_cache_scope_root
+        val cache_scope_root = module_cache_scope_root
         val clean_requested = (env_get_nullable("SIMPLE_NATIVE_BUILD_CLEAN") ?? "") == "1"
         if not self.native_staged_codegen.active or
                 self.native_staged_codegen.batches_flushed == 0 or
@@ -2511,9 +2587,9 @@ impl CompilerDriver:
         # previously compiled object in this scope can be reused. Consume the
         # flag (clear the env) so it applies to this build only.
         if clean_requested:
-            if not _sffi_dir_remove_all(base_cache_scope_root):
+            if not _sffi_dir_remove_all(cache_scope_root):
                 return CompileResult.CodegenError(
-                    "native-build failed to remove clean cache scope {base_cache_scope_root}")
+                    "native-build failed to remove clean cache scope {cache_scope_root}")
             if not env_set("SIMPLE_NATIVE_BUILD_CLEAN", ""):
                 return CompileResult.CodegenError(
                     "native-build failed to consume SIMPLE_NATIVE_BUILD_CLEAN")
@@ -2534,7 +2610,7 @@ impl CompilerDriver:
         # scripts/check/check-cache-scope-ownership.shs). Reuse itself is already
         # partitioned by the scope DIRECTORY, which now carries `lane=`.
         if not _sffi_file_write_text(
-            _sffi_path_join(base_cache_scope_root, ".cache_scope"),
+            _sffi_path_join(cache_scope_root, ".cache_scope"),
             "lane={native_build_cache_lane()}\n"):
             return CompileResult.CodegenError(
                 "native-build failed to write cache ownership marker")
@@ -2797,7 +2873,7 @@ impl CompilerDriver:
                         source_identity
                 val (expected_witness, expected_witness_reason, computed_mir_id) =
                     driver_native_shadow_witness_with_mir_identity_v1(
-                        ctx, name, ctx.mir_modules[name], module_cache_config,
+                        ctx, name, ctx.mir_modules[name], witness_cache_config,
                         if source_snapshot_matches: leaf_semantic_options else: "")
                 precomputed_shadow_witnesses[name] = expected_witness
                 precomputed_shadow_witness_reasons[name] = expected_witness_reason
@@ -3022,7 +3098,7 @@ impl CompilerDriver:
                     val (frozen_witness, frozen_witness_reason, computed_mir_id) =
                         driver_native_shadow_witness_with_mir_identity_v1(
                             ctx, witness_name, ctx.mir_modules[witness_name],
-                            module_cache_config)
+                            witness_cache_config)
                     frozen_module_witnesses[witness_name] = frozen_witness
                     frozen_module_witness_reasons[witness_name] = frozen_witness_reason
                     if computed_mir_id.len() == 64 and

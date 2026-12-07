@@ -37,3 +37,15 @@ mode, manifest, schema, decisions, timing, and max RSS.
   structural native-driver admission gate.
 - REQ-003 and REQ-004: stable cross-revision root, complete-witness authority,
   closure-comparison-only receipt, and canonical ordering.
+
+
+## Authenticated ordinary source-generation projection
+
+The ordinary file-worker object flush may use a separate projected module
+scope only after exact authenticated source admission and live environment
+validation. The complete witness remains the object authority. Unproved
+or non-file-worker routes retain the original full transport scope. The
+parent still admits link objects only through the exact ledger and capsule
+receipts. See the environment identity unit manual for route, scope and
+subset tests; no native object-hit qualification is claimed by this source
+change.
