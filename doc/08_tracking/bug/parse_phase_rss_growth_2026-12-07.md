@@ -1,8 +1,11 @@
 # Parse phase adds 2.7 GB to a frontend child on the full CLI (2026-12-07)
 
-Status: PARTLY FIXED. The input fact snapshots no longer keep their scratch
-(669 -> 37 MiB on the full CLI). The per-file loop and the registry freeze still add
-2048 MiB; most of that is not live heap. See "What remains".
+Status: OPEN, partly fixed. The input fact snapshots no longer keep their
+scratch (669 -> 37 MiB on the full CLI). The per-file loop and the registry
+freeze still add about 2.1 GB; most of that is not live heap. See "What
+remains". Target: parse end growth within 96 MiB + 220 KiB per source row
+(1660 MiB on the full CLI; measured 2140). The gate budgets (300 and 440
+KiB/row) are a ratchet above that target and may only go down.
 
 Parent record: `hir_mir_shard_retention_symbol_tables_2026-12-07.md`
 ("What remains above 6 GB", item 3).
@@ -25,7 +28,8 @@ release/1.0.0 `145b636bf83`.
 Binaries. Both are built from `145b636bf83` with the SCV incremental admission
 commits reverted in the build tree only (`7a80508a29c`, `d25c0f109cd`,
 `f8dfc0a9eef`): with them the coordinator reaches 12.5 GB and no shard child
-starts, see `scv_incremental_admission_coordinator_12gb_2026-12-07.md`.
+starts, see `scv_incremental_admission_coordinator_rss_12gb_2026-12-07.md`
+(PR #15228; fixed by #15258).
 - base stage2 `f5b20c451283ae73`: that tree plus phase marks with heap counters;
 - fix stage2 `94438a6ae1c9d129`: that tree plus this change.
 
@@ -89,15 +93,23 @@ Checks:
 - `src/app/test_runner_new/main.spl`, full build, base vs fix:
   229 objects, the linked app and the 4 libs are byte-identical. Largest single
   process peak 5538 -> 5498 MiB, wall time 19:02 -> 21:00 (shared host).
-
-Gate: `test/05_perf/compiler/driver/parse_phase_rss_budget.shs` (new, 15
-selftest fixtures). Budget per process: 96 MiB + 220 KiB per source row (a
-ratchet at the head level below; the attribution runs were judged at 300),
-between `phase2:parse:start` and `phase2:parse:returned`.
-- full CLI: base `FAIL — 1 process(es) checked, parse-phase RSS growth 2722 MiB (7280 rows) > budget 2228 MiB`,
-  fix `PASS — ... 2084 MiB (7280 rows) <= budget 2228 MiB`.
-- `test_runner_new`: base `PASS — 8 process(es) checked, parse-phase RSS growth 157 MiB (499 rows) <= budget 242 MiB`,
-  fix `PASS — ... 131 MiB`. The gate does not discriminate on this closure.
+Gate: `test/05_perf/compiler/driver/parse_phase_rss_budget.shs` (25 selftest
+fixtures). Per process it judges two growths over `phase2:parse:start`: the
+end value at `phase2:parse:returned` (96 MiB + 300 KiB per source row) and
+the highest RSS of any phase-2 line up to it (96 MiB + 440 KiB per row; the
+freeze peaks inside its scope). A process cut inside phase 2 FAILs when its
+highest RSS is over budget. ERRORs: interleaved or overlapping children,
+`ok=false`, and any phase-2 mark below the `parse:start` value (a swapped
+run; this catches only dips that land on a mark, and the retracted run below
+still reads PASS).
+The budgets are a ratchet at the release-tip level below and may only go down.
+- full CLI, attribution base: `FAIL — 1 process(es) checked, parse-phase RSS growth 2722 MiB (7280 rows) > budget 2228 MiB`.
+- full CLI, attribution fix: `PASS — ... 2084 MiB (7280 rows) <= budget 2228 MiB; highest 2999 MiB <= 3224 MiB`.
+- full CLI, release tip `92d3b9aa6b5` (the fix is merged) plus the warm-ups: `PASS — ... 2140 MiB (7280 rows) <= budget 2228 MiB; highest 3151 MiB <= 3224 MiB`.
+  The highest mark is `registry:freeze:done`: 4492 - 1340 MiB.
+- `test_runner_new`: base 157 MiB, fix 131 MiB against 242 MiB; highest 234
+  and 237 MiB against 310 MiB. Both PASS: the gate does not discriminate on
+  this closure.
 
 ## What remains
 
@@ -128,25 +140,31 @@ Parse still adds 2084 MiB on the full CLI.
 3. The frontend-cache hit path (shards 1-7, warm builds) was not measured on
    the full CLI.
 
-## At the rebased head (2026-12-08)
+## At the release tip (2026-12-08)
 
-release/1.0.0 moved 72 commits while this was measured. Stage2
-`883a5f5dfb3743cc`, built from `66301b46394` plus this change with nothing
-reverted, same route, cold caches (`hits=0 misses=4286`):
+Stage2 `79fa8a2fa003cbe5`, built from `92d3b9aa6b5` (which contains the fix)
+plus the warm-ups below, nothing reverted, same route, cold caches:
 
 | mark | RSS MiB |
 |---|---|
-| `phase2:parse:start` | 1341 |
-| `phase2:surface:loop:done` | 1674 |
-| `phase2:surface:registry:freeze:done` | 3567 |
-| `phase2:surface:registry:done` | 2622 |
-| `phase2:surface:fact_snapshots:done` | 2687 |
-| `phase2:parse:returned` | 2687 |
+| `phase2:parse:start` | 1340 |
+| `phase2:surface:loop:done` | 2827 |
+| `phase2:surface:registry:freeze:done` (inside the scope; the highest mark) | 4492 |
+| `phase2:surface:registry:done` | 3443 |
+| `phase2:surface:fact_snapshots:done` | 3481 |
+| `phase2:parse:returned` | 3481 |
 
-- Parse adds 1346 MiB there, not 2084. The snapshot step is 65 MiB. The loop
-  and freeze together add 1281 MiB instead of 2048. Which of the 72 commits
-  did that is not established, and the head without this change was not
-  measured.
-- The coordinator peaks at 684 MiB: `93a9ba1ae45` fixed the SCV growth.
-- Gate at head: `PASS — 1 process(es) checked, parse-phase RSS growth 1346 MiB (7280 rows) <= budget 1660 MiB`.
-  The two attribution runs FAIL the 220 KiB/row default (2722 and 2084 MiB).
+- Parse adds 2140 MiB, in line with the attribution fix run (2084). The
+  snapshot step is 38 MiB and takes 6.8 s (base 6.8 s, first fix 5.7 s).
+- Follow-up in this run: the SHA-256 table is filled before the first scratch
+  scope, and the registry lookup's bucket memo is built once outside any
+  scope. Built inside a module scope it was rebuilt for every module.
+
+**Retracted: "parse adds 1346 MiB, parse end 2687 MiB at the rebased head".**
+That run (stage2 `883a5f5dfb3743cc`, `66301b46394` plus the fix) is not a
+measurement. Its RSS fell twice by 1.2 GB in one second mid-loop and went
+below its own `parse:start` value (1010 MiB at a point where 1341 MiB is the
+floor); the host had 13 of 15 GiB of swap in use. Pages swapped out are not
+resident, so RSS undercounted. The PR #15275 body and the 220 KiB/row budget
+it shipped were based on that run; the budget is corrected here. RSS runs on
+this host need a swap check.

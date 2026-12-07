@@ -5,32 +5,52 @@
 # pins the step before it.
 #
 # Reads a native-build log produced with SIMPLE_PHASE_RSS=1. A process opens at
-# its `phase1:load_sources:start` line; the gate takes the rss_kib of that
-# process's `phase2:parse:start` and `phase2:parse:returned`, and the row count
-# of its `phase1:load_sources:done n_sources=<n>`. Its budget is
-#     96 MiB + n_sources x <budget_kib_per_row>
-# The verdict is the process that is furthest over its budget, among those
-# with at least 100 source rows. A process with fewer rows, or one that never
-# reached parse:returned, is named in a NOTE and not judged; no judged process
-# at all is an ERROR.
+# its `phase1:load_sources:start` line. The gate takes the row count of its
+# `phase1:load_sources:done n_sources=<n>` and judges two growths over the
+# rss_kib of its `phase2:parse:start`:
+#   end   rss_kib of `phase2:parse:returned`
+#           budget 96 MiB + n_sources x <end_kib_per_row>
+#   high  the highest rss_kib of any phase2 line up to `phase2:parse:returned`
+#         (the registry freeze peaks inside its scope, above the end value)
+#           budget 96 MiB + n_sources x <high_kib_per_row>
+# Either one over its budget is a FAIL. Processes with fewer than 100 source
+# rows are named in a NOTE and not judged.
+# A process that never printed `phase2:parse:returned` (killed, out of
+# memory) is judged on `high` alone, against its own row count or, without
+# one, the largest budget among the judged processes: over budget is a FAIL,
+# else it is named in a NOTE.
+# ERROR, never a verdict: no judged process; `phase2:parse:returned ok=false`;
+# a phase-2 RSS below the process's parse:start value (swapped run); two
+# different lines for one mark in one process, or a parse:returned before
+# that process's parse:start (interleaved or overlapping children: phase lines
+# carry no process id, so the children must run one at a time).
 #
 #   sh test/05_perf/compiler/driver/parse_phase_rss_budget.shs --selftest
-#   sh test/05_perf/compiler/driver/parse_phase_rss_budget.shs <build.log> [budget_kib_per_row]
+#   sh test/05_perf/compiler/driver/parse_phase_rss_budget.shs <build.log> [end_kib_per_row] [high_kib_per_row]
 #
 # Producing a log: the route in prehir_floor_rss_budget.shs; the run may be
 # stopped once the first child prints phase3:hir_typecheck:start.
 #
-# Budget default 220 KiB per source row: a ratchet at the level measured on
-# release/1.0.0 66301b46394 plus this change (stage2 883a5f5dfb3743cc, full
-# CLI: 1346 MiB against a 1660 MiB budget), not a claim that the level is
-# acceptable. Attribution runs, measured 2026-12-07 at 300 KiB/row, seed
-# c688899df5f4d1b1, release/1.0.0 145b636bf83 (SCV incremental admission
-# reverted in the build tree, see the bug record), base stage2
-# f5b20c451283ae73, fix stage2 94438a6ae1c9d129:
-#   full CLI (4,286 parsed sources, 7,280 rows), MIR shard 0, budget 2228 MiB:
-#     base 2722 MiB (FAIL); fix 2084 MiB (PASS)
-#   src/app/test_runner_new/main.spl (499 rows), 8 MIR shard children, budget 242 MiB:
-#     base 157 MiB (PASS); fix 131 MiB (PASS). Not discriminating on this closure.
+# Defaults 300 (end) and 440 (high) KiB per source row: a ratchet at the level
+# measured on release/1.0.0 92d3b9aa6b5, not a claim that the level is
+# acceptable. Seed c688899df5f4d1b1, full CLI (4,286 parsed sources, 7,280
+# rows), MIR shard 0, budgets 2228 MiB (end) and 3224 MiB (high):
+#   stage2 79fa8a2fa003cbe5 (92d3b9aa6b5 plus the warm-ups): end 2140, high 3151 (PASS)
+# Attribution runs on release/1.0.0 145b636bf83 with the SCV incremental
+# admission reverted in the build tree (see the bug record):
+#   base stage2 f5b20c451283ae73: end 2722, high 3006 (FAIL)
+#   fix stage2 94438a6ae1c9d129:  end 2084, high 2999 (PASS)
+# The budgets may only go down. The target for the end budget is 220 KiB/row
+# (doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md stays OPEN until
+# then); raising either default to make a run pass is not a fix.
+# RSS undercounts when the host swaps. A phase-2 mark below the parse:start
+# value is therefore an ERROR. That catches a swapped run only when a MARK
+# dips: the retracted reading (stage2 883a5f5dfb3743cc, 13 of 15 GiB swap in
+# use, end 1346) dipped between marks and still reads PASS here. Check swap
+# (free, VmSwap of the child) before trusting a PASS.
+# src/app/test_runner_new/main.spl (499 rows), 8 MIR shard children, budgets
+# 242 and 310 MiB: base end 157, fix end 131, high 234 and 237 (all PASS: not
+# discriminating).
 # The step this gate was written for is the input fact snapshots
 # (`phase2:surface:registry:done` -> `phase2:surface:fact_snapshots:done`):
 # 669 MiB on base, 37 MiB with the fix.
@@ -38,112 +58,206 @@
 # Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 
 FIXED_KIB=98304
-DEFAULT_KIB_PER_ROW=220
+DEFAULT_END_KIB_PER_ROW=300
+DEFAULT_HIGH_KIB_PER_ROW=440
 
-floors() {
-  # stdin: build log; $1 budget KiB per row. stdout: one
-  # "<over_kib> <rows> <growth_kib> <allowed_kib>" per judged process, then
-  # "skip <process> <reason>" per process that is not judged.
+growths() {
+  # stdin: build log; $1 end budget KiB per row; $2 high budget KiB per row.
+  # stdout, one line per process:
+  #   "<rows> <end_growth> <end_allowed> <high_growth> <high_allowed>"  judged
+  #   "dead <over_kib> <rows|unknown> <high_growth> <high_allowed>"  no parse:returned,
+  #       yet its highest phase-2 RSS is already over the high budget
+  #   "failed <process>"                 parse:returned ok=false
+  #   "swapped <process>"                a phase-2 RSS below the parse:start value
+  #   "conflict <process> <mark>"        two different lines for one mark
+  #   "skip <process> <reason>"          not judged
   # Phase lines are printed twice (stderr + stdout twin) and the twin need not
-  # be adjacent: within a process only the FIRST line of each mark counts, and
-  # a load_sources:start line with the text of the open process's own start is
-  # its twin while that process has not reached parse:returned.
-  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" '
+  # be adjacent: a second line of a mark with the SAME text is the twin, and a
+  # load_sources:start line with the text of the open process's own start is
+  # its twin while that process has not reached parse:returned. A twin stream
+  # that lags a whole process behind repeats that process as a second one with
+  # the same growth: the count is inflated, the verdict value is not.
+  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v hper="$2" -v fixed="$FIXED_KIB" '
     function rss(line) { return match(line, / rss_kib=[0-9]+/) ? substr(line, RSTART + 9, RLENGTH - 9) : "" }
     { line = $0; sub(/\+[0-9]+ms /, "", line) }
     / phase1:load_sources:start / {
       if (seg > 0 && done[seg] == "" && line == open) next
       seg++; open = line; next }
     seg == 0 { next }
-    / phase1:load_sources:done n_sources=[0-9]+/ && rows[seg] == "" {
-      match(line, /n_sources=[0-9]+/); rows[seg] = substr(line, RSTART + 10, RLENGTH - 10); next }
-    / phase2:parse:start / && parse[seg] == "" { parse[seg] = rss(line); next }
-    / phase2:parse:returned / && done[seg] == "" { done[seg] = rss(line) }
+    / phase1:load_sources:done n_sources=[0-9]+/ {
+      if (rows[seg] == "") { dline[seg] = line; match(line, /n_sources=[0-9]+/); rows[seg] = substr(line, RSTART + 10, RLENGTH - 10) }
+      else if (line != dline[seg]) bad[seg] = "load_sources:done"
+      next }
+    / phase2:parse:start / {
+      if (parse[seg] == "") { pline[seg] = line; parse[seg] = rss(line); top[seg] = parse[seg] }
+      else if (line != pline[seg]) bad[seg] = "parse:start"
+      next }
+    / phase2:parse:returned / {
+      if (parse[seg] == "") bad[seg] = "parse:returned-before-parse:start"
+      else if (done[seg] == "") { rline[seg] = line; done[seg] = rss(line)
+        if (done[seg] != "" && done[seg] + 0 < parse[seg] + 0) low[seg] = 1
+        if (line ~ / ok=false/) failed[seg] = 1
+        if (done[seg] != "" && done[seg] + 0 > top[seg] + 0) top[seg] = done[seg] }
+      else if (line != rline[seg]) bad[seg] = "parse:returned"
+      next }
+    / phase2:/ && parse[seg] != "" && done[seg] == "" { r = rss(line); if (r != "") { if (r + 0 > top[seg] + 0) top[seg] = r; if (r + 0 < parse[seg] + 0) low[seg] = 1 } }
     END { for (s = 1; s <= seg; s++) {
-            if (parse[s] == "" || done[s] == "" || rows[s] == "") { printf "skip %d incomplete\n", s; continue }
-            if (rows[s] + 0 < 100) { printf "skip %d %s-rows\n", s, rows[s]; continue }
-            growth = done[s] - parse[s]; allowed = fixed + rows[s] * per
-            printf "%d %d %d %d\n", growth - allowed, rows[s], growth, allowed } }'
+            if (bad[s] != "" || failed[s] || parse[s] == "" || done[s] == "" || rows[s] == "" || rows[s] + 0 < 100) continue
+            allowed = fixed + rows[s] * hper; if (allowed > most) most = allowed }
+          for (s = 1; s <= seg; s++) {
+            if (bad[s] != "") { printf "conflict %d %s\n", s, bad[s]; continue }
+            if (failed[s]) { printf "failed %d\n", s; continue }
+            if (low[s]) { printf "swapped %d\n", s; continue }
+            if (parse[s] == "") { printf "skip %d incomplete\n", s; continue }
+            if (rows[s] != "" && rows[s] + 0 < 100) { printf "skip %d %s-rows\n", s, rows[s]; continue }
+            if (done[s] == "") {
+              # Cut inside phase 2. Its own row count if it has one, else the
+              # largest high budget among the judged processes.
+              allowed = (rows[s] != "") ? fixed + rows[s] * hper : most
+              growth = top[s] - parse[s]
+              if (allowed > 0 && growth > allowed) printf "dead %d %s %d %d\n", growth - allowed, (rows[s] != "") ? rows[s] : "unknown", growth, allowed
+              else printf "skip %d incomplete\n", s
+              continue }
+            if (rows[s] == "") { printf "skip %d incomplete\n", s; continue }
+            printf "%d %d %d %d %d\n", rows[s], done[s] - parse[s], fixed + rows[s] * per, top[s] - parse[s], fixed + rows[s] * hper } }'
+}
+
+budget_ok() {
+  case "$1" in ''|*[!0-9]*|0*) return 1;; esac
+  return 0
 }
 
 verdict() {
-  # $1 log, $2 budget KiB per source row -> prints verdict, returns 0/1/2
-  case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/row)"; return 2;; esac
+  # $1 log, $2 end budget KiB/row, $3 high budget KiB/row -> prints verdict, returns 0/1/2
+  budget_ok "$2" || { echo "ERROR — nothing was checked (end budget '$2' is not a positive integer KiB/row)"; return 2; }
+  budget_ok "$3" || { echo "ERROR — nothing was checked (high budget '$3' is not a positive integer KiB/row)"; return 2; }
   [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
-  fits=$(floors "$2" < "$1")
+  fits=$(growths "$2" "$3" < "$1")
+  clash=$(printf '%s\n' "$fits" | awk '$1 == "conflict" { printf "#%s(%s) ", $2, $3 }')
+  if [ -n "$clash" ]; then
+    echo "ERROR — nothing was checked (two different lines for one mark in process ${clash}: the children interleaved; phase lines carry no process id, rerun them one at a time)"
+    return 2
+  fi
+  broken=$(printf '%s\n' "$fits" | awk '$1 == "failed" { printf "#%s ", $2 }')
+  low=$(printf '%s\n' "$fits" | awk '$1 == "swapped" { printf "#%s ", $2 }')
+  if [ -n "$low" ]; then
+    echo "ERROR — nothing was checked (phase-2 RSS below the parse:start value in process ${low}: resident pages were swapped out or RSS is otherwise undercounted; rerun without swap pressure)"
+    return 2
+  fi
+  if [ -n "$broken" ]; then
+    echo "ERROR — nothing was checked (phase2:parse:returned ok=false in process ${broken}: a failed parse is not a measurement)"
+    return 2
+  fi
   skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s) ", $2, $3 }')
   [ -z "$skipped" ] || echo "NOTE — process(es) not judged: $skipped"
-  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | sort -k1 -n | tail -1) \
-    $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | wc -l)
-  if [ $# -lt 7 ]; then
+  erule="$((FIXED_KIB / 1024)) MiB + $2 KiB/row"
+  hrule="$((FIXED_KIB / 1024)) MiB + $3 KiB/row"
+  set -- $(printf '%s\n' "$fits" | awk '$1 == "dead" && NF == 5 { print $2, $3, $4, $5 }' | sort -k1 -n | tail -1)
+  if [ $# -eq 4 ]; then
+    echo "FAIL — a process that never reached parse:returned has parse-phase RSS $(($3 / 1024)) MiB above parse:start ($2 rows) > budget $(($4 / 1024)) MiB ($hrule)"
+    return 1
+  fi
+  judged=$(printf '%s\n' "$fits" | awk 'NF == 5 && $1 ~ /^[0-9]+$/')
+  procs=$(printf '%s\n' "$judged" | awk 'NF == 5' | wc -l)
+  if [ "$procs" -eq 0 ]; then
     echo "ERROR — nothing was checked (no process with load_sources:done n_sources>=100, parse:start and parse:returned carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
     return 2
   fi
-  over=$3 rows=$4 growth=$5 allowed=$6 procs=$7
-  case "$over$growth$allowed" in ''|*[!0-9-]*) echo "ERROR — nothing was checked (unparsable growth '$over $growth $allowed')"; return 2;; esac
-  rule="$((FIXED_KIB / 1024)) MiB + $2 KiB/row"
-  if [ "$over" -gt 0 ]; then
-    echo "FAIL — $procs process(es) checked, parse-phase RSS growth $((growth / 1024)) MiB (${rows} rows) > budget $((allowed / 1024)) MiB ($rule)"
+  # Worst process per growth: "<over> <rows> <growth> <allowed>".
+  set -- $(printf '%s\n' "$judged" | awk '{ print $2 - $3, $1, $2, $3 }' | sort -k1 -n | tail -1) \
+    $(printf '%s\n' "$judged" | awk '{ print $4 - $5, $1, $4, $5 }' | sort -k1 -n | tail -1)
+  case "$1$3$4$5$7$8" in ''|*[!0-9-]*) echo "ERROR — nothing was checked (unparsable growth '$*')"; return 2;; esac
+  [ $# -eq 8 ] || { echo "ERROR — nothing was checked (unparsable growth '$*')"; return 2; }
+  if [ "$1" -gt 0 ]; then
+    echo "FAIL — $procs process(es) checked, parse-phase RSS growth $(($3 / 1024)) MiB ($2 rows) > budget $(($4 / 1024)) MiB ($erule)"
     return 1
   fi
-  echo "PASS — $procs process(es) checked, parse-phase RSS growth $((growth / 1024)) MiB (${rows} rows) <= budget $((allowed / 1024)) MiB ($rule)"
+  if [ "$5" -gt 0 ]; then
+    echo "FAIL — $procs process(es) checked, highest parse-phase RSS $(($7 / 1024)) MiB above parse:start ($6 rows) > budget $(($8 / 1024)) MiB ($hrule)"
+    return 1
+  fi
+  echo "PASS — $procs process(es) checked, parse-phase RSS growth $(($3 / 1024)) MiB ($2 rows) <= budget $(($4 / 1024)) MiB ($erule); highest $(($7 / 1024)) MiB <= $(($8 / 1024)) MiB ($hrule)"
   return 0
 }
 
 fixture() {
-  # $1 growth KiB, $2 rows, $3 processes; every line has its twin.
-  awk -v g="$1" -v c="$2" -v p="$3" 'BEGIN { for (s = 1; s <= p; s++) for (m = 0; m < 4; m++) for (d = 0; d < 2; d++) {
+  # $1 end growth KiB, $2 rows, $3 processes, $4 in-phase peak KiB above
+  # parse:start (default 0: no line above the end value), $5 ok (default
+  # true), $6 mid-phase dip KiB below parse:start (default 0: none). Every
+  # line has its twin. Process s differs in every mark's text.
+  awk -v g="$1" -v c="$2" -v p="$3" -v k="${4:-0}" -v ok="${5:-true}" -v dip="${6:-0}" 'BEGIN { for (s = 1; s <= p; s++) for (m = 0; m < 5; m++) for (d = 0; d < 2; d++) {
     if (m == 0) printf "[BOOTSTRAP-PHASE] +%dms phase1:load_sources:start rss_kib=%d peak_kib=0 retained_objs=0\n", d, 369000 + s
     if (m == 1) printf "[BOOTSTRAP-PHASE] +%dms phase1:load_sources:done n_sources=%d rss_kib=%d peak_kib=0 retained_objs=0\n", 40000 + d, c, 1325000 + s
     if (m == 2) printf "[BOOTSTRAP-PHASE] +%dms phase2:parse:start rss_kib=%d peak_kib=0 retained_objs=0\n", 40001 + d, 1325000 + s
-    if (m == 3) printf "[BOOTSTRAP-PHASE] +%dms phase2:parse:returned ok=true errors=0 rss_kib=%d peak_kib=0 retained_objs=0\n", 900000 + d, 1325000 + s + g } }'
+    if (m == 3 && k > 0) printf "[BOOTSTRAP-PHASE] +%dms phase2:surface:registry:freeze:done rss_kib=%d peak_kib=0 retained_objs=0\n", 800000 + d, 1325000 + s + k
+    if (m == 3 && dip > 0) printf "[BOOTSTRAP-PHASE] +%dms phase2:surface:loop:done rss_kib=%d peak_kib=0 retained_objs=0\n", 700000 + d, 1325000 + s - dip
+    if (m == 4) printf "[BOOTSTRAP-PHASE] +%dms phase2:parse:returned ok=%s errors=0 rss_kib=%d peak_kib=0 retained_objs=0\n", 900000 + d, ok, 1325000 + s + g } }'
 }
 
 selftest() {
   d=$(mktemp -d) || return 2
-  per=$DEFAULT_KIB_PER_ROW
+  per=$DEFAULT_END_KIB_PER_ROW
+  hper=$DEFAULT_HIGH_KIB_PER_ROW
   edge=$((FIXED_KIB + 7271 * per))
+  hedge=$((FIXED_KIB + 7271 * hper))
   fixture $((edge + 1)) 7271 1 > "$d/fail"; fixture "$edge" 7271 2 > "$d/pass"; fixture 900000 99 1 > "$d/small"
   # The incident: +2,718 MiB on the full CLI (7,271 rows).
   fixture 2783232 7271 1 > "$d/cli"
   # One process over its budget after one under it still FAILs.
   { fixture 10000 499 1; fixture 2783232 7271 1; } > "$d/mixed"
   fixture 2783232 7271 1 | tr '\n' '\000' > "$d/nul"
-  # Killed before parse:returned: nothing judged -> ERROR, never PASS.
+  # Killed before parse:returned with nothing over budget: nothing judged -> ERROR.
   fixture 10000 7271 1 | grep -v 'phase2:parse:returned' > "$d/cut"
-  # A judged process plus a cut one: the cut one is noted, the verdict stands.
-  { fixture 10000 7271 1; fixture 10000 7271 1 | grep -v 'phase2:parse:returned'; } > "$d/tail"
+  # A judged process plus a cut one that stayed under budget: noted, verdict stands.
+  { fixture 10000 7271 1; fixture 10000 7271 1 20000 | grep -v 'phase2:parse:returned'; } > "$d/tail"
+  # A cut process whose in-phase RSS is over the high budget FAILs, with its
+  # own rows (dead) and, without a row count, against the judged budget (deadn).
+  { fixture 10000 499 1; fixture 10000 7271 1 $((hedge + 1)) | grep -v 'phase2:parse:returned'; } > "$d/dead"
+  { fixture 10000 7271 1; fixture 10000 7271 1 $((hedge + 1)) | grep -v 'phase2:parse:returned\|load_sources:done'; } > "$d/deadn"
+  # A cut process alone, over budget, with rows: FAIL, never ERROR.
+  fixture 10000 7271 1 $((hedge + 1)) | grep -v 'phase2:parse:returned' > "$d/deadonly"
   # Twins NOT adjacent (stdout buffered behind stderr): all first copies, then
   # all twins. The true growth must still FAIL, never ERROR or halve.
   { fixture 2783232 7271 1 | awk 'NR % 2 == 1'; fixture 2783232 7271 1 | awk 'NR % 2 == 0'; } > "$d/lag"
+  # Two children interleaved line by line: two different lines per mark -> ERROR.
+  fixture 10000 7271 2 | awk 'NR % 2 == 1' | awk '{ a[(NR - 1) % 4 "," int((NR - 1) / 4)] = $0 } END { for (m = 0; m < 4; m++) for (s = 0; s < 2; s++) print a[m "," s] }' > "$d/inter"
+  # In-phase peak over the high budget with a small end growth: FAIL; at the edge: PASS.
+  fixture 10000 7271 1 $((hedge + 1)) > "$d/peak"; fixture 10000 7271 1 "$hedge" > "$d/peakok"
+  # parse:returned ok=false is not a measurement: ERROR.
+  fixture 10000 7271 1 0 false > "$d/notok"
+  # Zero rows with a huge growth: not judged -> ERROR, never PASS.
+  fixture 9010000 0 1 > "$d/zero"
   # No rss_kib= (SIMPLE_PHASE_RSS unset): ERROR.
   fixture 10000 7271 1 | sed 's/ rss_kib=[0-9]*//' > "$d/norss"
-  # RSS that falls across parse is a PASS, not an unparsable value.
+  # RSS below the parse:start value inside phase 2 is a swapped (or otherwise
+  # undercounted) run: ERROR, at the end value (neg) or mid-phase with a
+  # passing end value, the shape of the retracted 1346 MiB reading (swapped).
   fixture -5000 7271 1 > "$d/neg"
-  verdict "$d/fail" "$per" >/dev/null; f=$?
-  verdict "$d/pass" "$per" >/dev/null; p=$?
-  verdict "$d/small" "$per" >/dev/null; s=$?
-  verdict "$d/cli" "$per" >/dev/null; ci=$?
-  verdict "$d/mixed" "$per" >/dev/null; x=$?
-  verdict "$d/nul" "$per" >/dev/null; z=$?
-  verdict "$d/cut" "$per" >/dev/null; c=$?
-  verdict "$d/tail" "$per" >/dev/null; t=$?
-  verdict "$d/lag" "$per" >/dev/null; g=$?
-  lagn=$(verdict "$d/lag" "$per" | grep -c '^FAIL — [12] process(es) checked, parse-phase RSS growth 2718 MiB (7271 rows) > budget ')
-  verdict "$d/norss" "$per" >/dev/null; r=$?
-  verdict "$d/neg" "$per" >/dev/null; n=$?
-  verdict "$d/missing" "$per" >/dev/null; m=$?
-  verdict "$d/pass" 0.2k >/dev/null; b=$?
-  verdict "$d/pass" 0 >/dev/null; zb=$?
+  fixture 1377000 7271 1 0 true 347000 > "$d/swapped"
+  # Child B starts while child A is in phase 2: A's parse:returned lands in
+  # B's process before B's parse:start, then B is cut at 12 GB -> ERROR.
+  fixture 10000 7271 2 12000000 | awk 'NR % 2 == 1' | awk '{ a[NR] = $0 } END { print a[1]; print a[2]; print a[3]; print a[6]; print a[5]; print a[7]; print a[8]; print a[9] }' > "$d/overlap"
+  v() { verdict "$d/$1" "$per" "$hper" >/dev/null; echo $?; }
+  got="fail=$(v fail) pass=$(v pass) small=$(v small) cli=$(v cli) mixed=$(v mixed) nul=$(v nul) cut=$(v cut) tail=$(v tail)"
+  got="$got dead=$(v dead) deadn=$(v deadn) deadonly=$(v deadonly) lag=$(v lag) inter=$(v inter) peak=$(v peak) peakok=$(v peakok)"
+  got="$got notok=$(v notok) zero=$(v zero) norss=$(v norss) neg=$(v neg) swapped=$(v swapped) overlap=$(v overlap) missing=$(v missing)"
+  lagn=$(verdict "$d/lag" "$per" "$hper" | grep -c '^FAIL — [12] process(es) checked, parse-phase RSS growth 2718 MiB (7271 rows) > budget ')
+  deadm=$(verdict "$d/deadn" "$per" "$hper" | grep -c '^FAIL — a process that never reached parse:returned .* (unknown rows) > budget ')
+  interm=$(verdict "$d/inter" "$per" "$hper" | grep -c '^ERROR — nothing was checked (two different lines for one mark')
+  peakm=$(verdict "$d/peak" "$per" "$hper" | grep -c '^FAIL — 1 process(es) checked, highest parse-phase RSS ')
+  verdict "$d/pass" 0.2k "$hper" >/dev/null; b=$?
+  verdict "$d/pass" 0 "$hper" >/dev/null; zb=$?
+  verdict "$d/pass" "$per" x >/dev/null; hb=$?
   rm -rf "$d"
-  if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $ci -eq 1 ] && [ $x -eq 1 ] && [ $z -eq 1 ] &&
-      [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $r -eq 2 ] && [ $n -eq 0 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ]; then
-    echo "selftest PASS — 15 fixture(s)"; return 0
+  want="fail=1 pass=0 small=2 cli=1 mixed=1 nul=1 cut=2 tail=0 dead=1 deadn=1 deadonly=1 lag=1 inter=2 peak=1 peakok=0 notok=2 zero=2 norss=2 neg=2 swapped=2 overlap=2 missing=2"
+  if [ "$got" = "$want" ] && [ "$lagn" -eq 1 ] && [ "$deadm" -eq 1 ] && [ "$interm" -eq 1 ] && [ "$peakm" -eq 1 ] &&
+      [ $b -eq 2 ] && [ $zb -eq 2 ] && [ $hb -eq 2 ]; then
+    echo "selftest PASS — 25 fixture(s)"; return 0
   fi
-  echo "selftest FAIL — fail=$f pass=$p small=$s cli=$ci mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r neg=$n missing=$m badbudget=$b zerobudget=$zb"; return 2
+  echo "selftest FAIL — $got (want $want) lag=$lagn deadn=$deadm inter=$interm peak=$peakm badbudget=$b zerobudget=$zb badhigh=$hb"; return 2
 }
 
 selftest || exit 2
 [ "${1:-}" = --selftest ] && exit 0
 [ -n "${1:-}" ] || { echo "ERROR — nothing was checked (no build log given)"; exit 2; }
-verdict "$1" "${2:-$DEFAULT_KIB_PER_ROW}"
+verdict "$1" "${2:-$DEFAULT_END_KIB_PER_ROW}" "${3:-$DEFAULT_HIGH_KIB_PER_ROW}"

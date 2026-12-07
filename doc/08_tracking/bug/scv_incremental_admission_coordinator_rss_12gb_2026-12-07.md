@@ -1,6 +1,8 @@
 # native-build coordinator exceeds 12 GB after SCV decode (2026-12-07)
 
-Status: OPEN. Not root-caused. Found while measuring the HIR slope
+Status: FIXED by PR #15258 (`93a9ba1ae45` "perf(scv): select projected
+inventory rows in linear work, not entries x prefixes", `e497fbc2430`; both
+on release/1.0.0). Found while measuring the HIR slope
 (`hir_mir_shard_retention_symbol_tables_2026-12-07.md`, "HIR loop scratch");
 the measurements there were taken with the suspect change reversed.
 
@@ -45,3 +47,18 @@ Any stage2 built from `145b636bf83`, row env above, 12 GB cgroup:
 `native-build --entry src/app/test_runner_new/main.spl --backend=llvm
 --low-memory --mode dynload --entry-closure --threads 2`. Sample the
 coordinator RSS once a second; it passes 8 GB within two minutes.
+
+## Second sighting and fix confirmation (parse-phase lane)
+
+Same defect, found independently on the full-CLI entry
+(`src/app/cli/_CliMain/main_and_help.spl`) in a clean worktree at
+`145b636bf83`. The suspect is the same change: PR #15228 is the three commits
+`7a80508a29c`, `d25c0f109cd` and `f8dfc0a9eef`.
+
+| stage2 | source tree | coordinator peak RSS |
+|---|---|---|
+| `1bd109886580bcbf` | `145b636bf83` plus phase marks | 12.5 GB (`RssAnon: 12553216 kB`), three runs: cold init, warm decode, and after an older binary had completed an admission in the same worktree |
+| `f5b20c451283ae73` | `145b636bf83` plus phase marks, the three commits reverted | 636 MiB |
+| `883a5f5dfb3743cc` | `66301b46394` (contains #15258) plus the parse fix | 684 MiB (host was swapping during this run; the coordinator still spawned its shard child, which the broken binaries never did) |
+
+So the fix holds on the full-CLI row as well.
