@@ -982,12 +982,18 @@ class PureDatabase:
             self._last_changes = 1
             if not self._tbl_mvcc_stale[ti]:
                 self._tbl_mvcc_stale[ti] = true
+            if ti < self._fts_valid.len() as i32 and self._fts_valid[ti]:
+                self._fts_valid[ti] = false
+            if ti < self._fts_search_key.len() as i32 and self._fts_search_key[ti] != "":
+                self._fts_search_key[ti] = ""
+                self._fts_search_res[ti] = []
             if self._scan_cache_key[ti] != "":
                 self._scan_cache_key[ti] = ""
             if self._sel_cache_key[ti] != "":
                 self._sel_cache_key[ti] = ""
             if self._path != "" and not self._wal_force_full:
                 self._wal_push_op(_WAL_OP_PUT, table, "", DbValue.Null, "", DbValue.Null, row_copy)
+            if self._path != "":
                 if not self._auto_checkpoint or self._in_transaction:
                     self._dirty = true
                 else:
@@ -1011,6 +1017,11 @@ class PureDatabase:
         self._last_rowid = self._tbl_rowids[ti]
         self._txn.commit(tid)
         self._last_changes = 1
+        if ti < self._fts_valid.len() as i32 and self._fts_valid[ti]:
+            self._fts_valid[ti] = false
+        if ti < self._fts_search_key.len() as i32 and self._fts_search_key[ti] != "":
+            self._fts_search_key[ti] = ""
+            self._fts_search_res[ti] = []
         if ti < self._scan_cache_key.len() as i32 and self._scan_cache_key[ti] != "":
             self._scan_cache_key[ti] = ""
         if ti < self._sel_cache_key.len() as i32 and self._sel_cache_key[ti] != "":
@@ -1802,6 +1813,7 @@ class PureDatabase:
             self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
             self._last_rowid = self._tbl_rowids[ti]
             self._tbl_mvcc_stale[ti] = true
+            self._invalidate_fts(ti)
             return Ok(())
         if op_kind == "U":
             if parts.len() != 6:
@@ -1835,6 +1847,7 @@ class PureDatabase:
                         row[ci] = col_vals[0]
                         typed_u[tidx] = row
                         self._tbl_typed[ti] = typed_u
+                        self._invalidate_fts(ti)
             return Ok(())
         if op_kind == "R":
             if parts.len() != 5:
@@ -1869,6 +1882,7 @@ class PureDatabase:
                             pkm_mut.remove(old_key_txt)
                             pkm_mut[new_key_txt] = tidx
                             self._tbl_pk_map[ti] = pkm_mut
+                    self._invalidate_fts(ti)
             return Ok(())
         if op_kind == "D":
             if parts.len() != 4:
@@ -1900,6 +1914,7 @@ class PureDatabase:
                     typed_d.pop()
                     self._tbl_typed[ti] = typed_d
                     self._tbl_mvcc_stale[ti] = true
+                    self._invalidate_fts(ti)
             return Ok(())
         Err(DbError.ConnectionFailed(path: wal_path, message: "unknown WAL operation kind"))
 
@@ -2727,6 +2742,8 @@ class PureDatabase:
         val terms = _text_tokens(query)
         if terms.len() == 0:
             return Ok([])
+        if ti < self._tbl_mvcc_stale.len() as i32 and self._tbl_mvcc_stale[ti]:
+            self._ensure_mvcc_sync(ti)
         val col_names = self._tbl_cols[ti]
         var results: [PureSearchResult] = []
         # ── Search result cache: return immediately on identical query ──
