@@ -10,6 +10,10 @@ use compiler.driver.cache.native_module_witness_facts.{
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
     transient_scope_end, transient_promote}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_registry_index}
+
+var _g_input_fact_scratch_sha256_warm: bool = false
 
 fn _native_module_input_fact_set_v1(
     module_name: text, surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1
@@ -38,6 +42,11 @@ fn _native_module_input_fact_set_v1(
 fn _native_module_input_fact_set_scratch_v1(
     module_name: text, surfaces: ModuleSurfacesByName, index: NativeSourceInterfaceIndexV1
 ) -> NativeModuleCacheFactSetV1:
+    # The slice digests can take sha256's pure-Simple fallback, which fills a
+    # process-wide table on first use: fill it before scratch.
+    if not _g_input_fact_scratch_sha256_warm and transient_array_scope_state_v1() == 0:
+        val _warm = sha256_text("")
+        _g_input_fact_scratch_sha256_warm = true
     val scoped = transient_array_scope_state_v1() == 0 and transient_scope_begin()
     val facts = _native_module_input_fact_set_v1(module_name, surfaces, index)
     if not scoped:
@@ -61,6 +70,11 @@ fn _native_module_input_fact_snapshots_filtered_v1(
             snapshots[module_name] = native_module_cache_fact_set_invalid_v1(
                 module_name, "unfrozen-native-input-surfaces")
         return snapshots
+    # The registry lookup keeps a bucket memo tied to the scope it was built
+    # in. Built inside a module scope it is rebuilt for every module; built
+    # here, outside any scope, it serves them all.
+    if transient_array_scope_state_v1() == 0 and surfaces.ordered_names.len() > 0:
+        val _warm_index = module_surface_registry_index(surfaces, surfaces.ordered_names[0])
     for module_name in surfaces.ordered_names:
         if filter_targets and not target_modules.contains_key(module_name): continue
         if snapshots.contains_key(module_name): continue
