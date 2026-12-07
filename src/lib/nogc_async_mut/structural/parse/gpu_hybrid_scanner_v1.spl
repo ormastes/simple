@@ -1,7 +1,8 @@
-# Hybrid GPU Lexical Scanner Stage (Wave 8: W8-GPU-PARSER).
+# Hybrid GPU Lexical Scanner Stage (Wave 8/9: W8-GPU-PARSER / W9-VULKAN-AMD).
 #
 # Provides batched multi-file lexical candidate classification via the
-# zero-SDK CUDA Driver API provider (`libsimple_gpu_lexical_provider_v1.so`)
+# zero-SDK CUDA Driver API provider (`libsimple_gpu_lexical_provider_v1.*`) or
+# zero-SDK Vulkan 1.1+ compute provider (`libsimple_gpu_lexical_vulkan_provider_v1.*`),
 # paired with per-file 22-state transition composition (`lexical_block_summary_v1`).
 #
 # Key invariants:
@@ -54,6 +55,10 @@ use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
 }
 use std.nogc_async_mut.structural.parse.lexical_advisory_wrapper_v1.{
     lexical_advisory_divergence_bits_v1
+}
+use std.nogc_async_mut.structural.parse.gpu_vulkan_lexical_provider_v1.{
+    VULKAN_LEXICAL_BACKEND_NAME_V1, CUDA_LEXICAL_BACKEND_NAME_V1,
+    lexical_vulkan_provider_candidates_v1
 }
 use std.nogc_async_mut.io.time_ops.{time_now_nanos}
 use std.nogc_sync_mut.sffi.dynamic.{
@@ -164,6 +169,7 @@ var _ghs_fn_device_name: i64 = 0
 var _ghs_fn_scan_batch: i64 = 0
 var _ghs_fn_cpu_scan_c: i64 = 0
 var _ghs_cached_device_name: text = ""
+var _ghs_backend_name: text = CUDA_LEXICAL_BACKEND_NAME_V1
 
 @allow(primitive_api) # Diagnostic counter for dlopen calls in bypass contract tests
 pub fn gpu_hybrid_dlopen_count_v1() -> i64:
@@ -184,13 +190,17 @@ pub fn gpu_hybrid_reset_session_v1():
     _ghs_fn_scan_batch = 0
     _ghs_fn_cpu_scan_c = 0
     _ghs_cached_device_name = ""
+    _ghs_backend_name = CUDA_LEXICAL_BACKEND_NAME_V1
+
+fn _ghs_default_cuda_provider_path() -> text:
+    val ext = platform_lib_extension()
+    "build/bootstrap/gpu-lexical/libsimple_gpu_lexical_provider_v1{ext}"
 
 fn _ghs_default_provider_path() -> text:
     val env_path = env_get("SIMPLE_GPU_LEXICAL_PROVIDER_PATH") ?? ""
     if env_path != "":
         return env_path
-    val ext = platform_lib_extension()
-    "build/bootstrap/gpu-lexical/libsimple_gpu_lexical_provider_v1{ext}"
+    _ghs_default_cuda_provider_path()
 
 fn _ghs_resolve_provider_path(explicit: text) -> text:
     if explicit != "":
@@ -200,12 +210,12 @@ fn _ghs_resolve_provider_path(explicit: text) -> text:
 fn _ghs_ensure_provider_loaded(path: text) -> Result<bool, text>:
     if _ghs_lib_handle > 0 and _ghs_lib_path == path:
         return Ok(true)
-    if _ghs_lib_handle > 0:
-        gpu_hybrid_reset_session_v1()
     if path == "":
         return Err("empty provider path")
     if (path.contains("/") or path.contains("\\")) and not file_exists(path):
         return Err("provider artifact missing: {path}")
+    if _ghs_lib_handle > 0:
+        gpu_hybrid_reset_session_v1()
     _ghs_dlopen_calls = _ghs_dlopen_calls + 1
     val handle = spl_dlopen(path)
     if handle <= 0:
@@ -230,7 +240,54 @@ fn _ghs_ensure_provider_loaded(path: text) -> Result<bool, text>:
     _ghs_fn_scan_batch = fn_scan
     _ghs_fn_cpu_scan_c = fn_cpu
     _ghs_cached_device_name = ""
+    _ghs_backend_name = if path.contains("vulkan"): VULKAN_LEXICAL_BACKEND_NAME_V1 else: CUDA_LEXICAL_BACKEND_NAME_V1
     Ok(true)
+
+fn _ghs_ensure_available_provider(explicit: text) -> Result<bool, text>:
+    if explicit != "":
+        match _ghs_ensure_provider_loaded(explicit):
+            case Err(e): return Err(e)
+            case Ok(_): pass
+        if spl_wffi_call_i64(_ghs_fn_is_available, [], 0) != 1:
+            return Err("gpu_driver_or_device_missing")
+        return Ok(true)
+
+    val env_path = env_get("SIMPLE_GPU_LEXICAL_PROVIDER_PATH") ?? ""
+    if env_path != "":
+        match _ghs_ensure_provider_loaded(env_path):
+            case Err(e): return Err(e)
+            case Ok(_): pass
+        if spl_wffi_call_i64(_ghs_fn_is_available, [], 0) != 1:
+            return Err("gpu_driver_or_device_missing")
+        return Ok(true)
+
+    if _ghs_lib_handle > 0:
+        if spl_wffi_call_i64(_ghs_fn_is_available, [], 0) == 1:
+            return Ok(true)
+        return Err("gpu_driver_or_device_missing")
+
+    val cuda_path = _ghs_default_cuda_provider_path()
+    match _ghs_ensure_provider_loaded(cuda_path):
+        case Ok(_):
+            if spl_wffi_call_i64(_ghs_fn_is_available, [], 0) == 1:
+                return Ok(true)
+            gpu_hybrid_reset_session_v1()
+        case Err(_):
+            0
+
+    val vk_candidates = lexical_vulkan_provider_candidates_v1()
+    var ci = 0
+    while ci < vk_candidates.len():
+        match _ghs_ensure_provider_loaded(vk_candidates[ci]):
+            case Ok(_):
+                if spl_wffi_call_i64(_ghs_fn_is_available, [], 0) == 1:
+                    return Ok(true)
+                gpu_hybrid_reset_session_v1()
+            case Err(_):
+                0
+        ci = ci + 1
+
+    Err("no CUDA or Vulkan lexical provider available")
 
 fn _ghs_query_device_name() -> text:
     if _ghs_cached_device_name != "":
@@ -480,20 +537,13 @@ pub fn gpu_hybrid_scan_batch_with_options_v1(
             return Err("{GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: forced_unavailable")
         return _ghs_run_cpu_batch(files, options, GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
 
-    val provider_path = _ghs_resolve_provider_path(options.provider_path)
-    match _ghs_ensure_provider_loaded(provider_path):
+    match _ghs_ensure_available_provider(options.provider_path):
         case Err(load_err):
             if options.fallback == OffloadFallbackPolicy.RequireRequested:
                 return Err("{GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: {load_err}")
             return _ghs_run_cpu_batch(files, options, GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
         case Ok(_):
             0
-
-    val avail = spl_wffi_call_i64(_ghs_fn_is_available, [], 0)
-    if avail != 1:
-        if options.fallback == OffloadFallbackPolicy.RequireRequested:
-            return Err("{GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: cuda_driver_or_device_missing")
-        return _ghs_run_cpu_batch(files, options, GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
 
     # 3. Empty file batch: no kernel launch required, still authenticates device.
     val device_name = _ghs_query_device_name()
@@ -777,9 +827,14 @@ pub fn gpu_hybrid_scan_raw_bench_v1(
     receipt_ptr: i64,
     use_gpu: bool
 ) -> Result<i64, text>:
-    match _ghs_ensure_provider_loaded(_ghs_resolve_provider_path(provider_path)):
-        case Err(e): return Err(e)
-        case Ok(_): 0
+    if provider_path != "":
+        match _ghs_ensure_provider_loaded(provider_path):
+            case Err(e): return Err(e)
+            case Ok(_): 0
+    elif _ghs_lib_handle <= 0:
+        match _ghs_ensure_available_provider(""):
+            case Err(e): return Err(e)
+            case Ok(_): 0
     val fptr = if use_gpu: _ghs_fn_scan_batch else: _ghs_fn_cpu_scan_c
     if fptr <= 0:
         return Err("missing benchmark function pointer")
@@ -792,9 +847,14 @@ pub fn gpu_hybrid_scan_raw_bench_v1(
 
 @allow(primitive_api) # Test seam toggle for C provider forced unavailability
 pub fn gpu_hybrid_set_c_force_unavailable_v1(provider_path: text, force: bool) -> Result<i64, text>:
-    match _ghs_ensure_provider_loaded(_ghs_resolve_provider_path(provider_path)):
-        case Err(e): return Err(e)
-        case Ok(_): 0
+    if provider_path != "":
+        match _ghs_ensure_provider_loaded(provider_path):
+            case Err(e): return Err(e)
+            case Ok(_): 0
+    elif _ghs_lib_handle <= 0:
+        match _ghs_ensure_available_provider(""):
+            case Err(e): return Err(e)
+            case Ok(_): 0
     val flag: i64 = if force: 1 else: 0
     Ok(spl_wffi_call_i64(_ghs_fn_set_force_unavail, [flag], 1))
 
@@ -925,7 +985,7 @@ pub fn parse_request_gpu_hybrid(
 
     val r = batch.receipt
     val base = cpu_ref.receipt
-    val backend_name = if r.gpu_executed: "cuda_gpu_lexical_v1" else: PARSE_BACKEND_CPU_REFERENCE
+    val backend_name = if r.gpu_executed: _ghs_backend_name else: PARSE_BACKEND_CPU_REFERENCE
     val fb_count = if r.gpu_executed: 0 else: 1
     val fb_reason = if r.gpu_executed: PARSE_FALLBACK_NONE else: r.fallback_reason
     val receipt = StageReceipt(

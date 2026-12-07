@@ -1,0 +1,232 @@
+# Purpose and audience: live AMD Radeon 8065S Vulkan 1.4.349 parity and shared-contract integration spec for Wave 9 GPU hybrid parser.
+# @req REQ-W9-VULKAN-001 Build libsimple_gpu_lexical_vulkan_provider_v1 via build-gpu-vulkan-lexical-provider.shs
+# @req REQ-W9-VULKAN-002 Bit-exact 9-mask, 22-state composition, and delimiter offset parity on real compiler .spl batches
+# @req REQ-W9-VULKAN-003 Shared ParseRuntime/ParseResult (parse_results_equal) and StructuralIndex parity with backend == "vulkan_gpu_lexical_v1"
+# @req REQ-W9-VULKAN-004 Warm resident reuse, zero-dlopen below min_gpu_bytes, and fail-closed RequireRequested
+
+use std.spec.*
+use std.io_runtime.{file_read, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use compiler.common.structural_contracts.offload_profile.{
+    OffloadMode, OffloadFallbackPolicy
+}
+use std.common.structural.parse.*
+use std.common.structural.identity.{hash128, artifact_id, snapshot_id}
+use std.nogc_async_mut.structural.parse.runtime.{
+    ParseRuntime, parse_runtime, parse_request_cpu_reference, parse_results_equal
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LexicalQuoteKindV1
+}
+use std.nogc_async_mut.structural.parse.gpu_vulkan_lexical_provider_v1.{
+    VULKAN_LEXICAL_BACKEND_NAME_V1,
+    lexical_vulkan_default_provider_path_v1
+}
+use std.nogc_async_mut.structural.parse.gpu_hybrid_scanner_v1.{
+    GPU_HYBRID_FALLBACK_BELOW_THRESHOLD_V1,
+    GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1,
+    GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1,
+    gpu_hybrid_default_options_v1,
+    gpu_hybrid_dlopen_count_v1,
+    gpu_hybrid_reset_session_v1,
+    gpu_hybrid_set_c_force_unavailable_v1,
+    gpu_hybrid_scan_batch_v1,
+    gpu_hybrid_scan_batch_with_options_v1,
+    gpu_hybrid_scan_texts_v1,
+    build_structural_index_gpu_hybrid,
+    parse_request_gpu_hybrid
+}
+
+fn _vk_collect_compiler_spl_files(max_files: i64) -> [[u8]]:
+    var out: [[u8]] = []
+    val dirs = ["src/compiler/00.common", "src/compiler/10.frontend/core"]
+    var di = 0
+    while di < dirs.len() and out.len() < max_files:
+        val entries = dir_list(dirs[di])
+        var ei = 0
+        while ei < entries.len() and out.len() < max_files:
+            val name = entries[ei]
+            if name.ends_with(".spl"):
+                val full = "{dirs[di]}/{name}"
+                val content = file_read(full)
+                if content.len() > 0:
+                    out.push(content.bytes())
+            ei = ei + 1
+        di = di + 1
+    out
+
+fn _vk_parity_dialect() -> ParseDialect:
+    var bclass: [u8] = []
+    var b = 0
+    while b < 256:
+        var cls = 0
+        if b >= 48 and b <= 57:
+            cls = 1
+        elif b == 32 or b == 10:
+            cls = 2
+        elif (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95:
+            cls = 3
+        bclass = bclass.push(cls as u8)
+        b = b + 1
+    val no = PARSE_NO_ID
+    val trans: [u32] = [
+        no, 1u32, 2u32, 3u32,
+        no, 1u32, no, no,
+        no, no, 2u32, no,
+        no, 3u32, no, 3u32
+    ]
+    val prog = parse_lex_program(
+        17u32, 4, 4, 0u32, bclass, trans,
+        [0u16, 1u16, 2u16, 3u16],
+        [PARSE_STATE_FLAG_NONE, PARSE_STATE_FLAG_NONE, PARSE_STATE_FLAG_SKIP, PARSE_STATE_FLAG_NONE]
+    )
+    parse_dialect_lexical(21u32, prog)
+
+describe "Wave 9 GPU hybrid parser live AMD Vulkan parity":
+    it "discovers the built Vulkan lexical provider DSO":
+        step("Verify Vulkan lexical provider DSO exists at default bootstrap path")
+        val dso_path = lexical_vulkan_default_provider_path_v1()
+        expect(file_exists(dso_path)).to_equal(true)
+
+    it "bypasses small batches below min_gpu_bytes with zero dlopen calls":
+        step("Verify zero dlopen when batch is smaller than min_gpu_bytes")
+        gpu_hybrid_reset_session_v1()
+        val dl_before = gpu_hybrid_dlopen_count_v1()
+        val res = gpu_hybrid_scan_batch_v1(
+            ["fn small(a, b): a + b\n".bytes()],
+            OffloadMode.HybridVectorGpu,
+            OffloadFallbackPolicy.AllowCpu,
+            16384
+        ).unwrap()
+        expect(gpu_hybrid_dlopen_count_v1()).to_equal(dl_before)
+        expect(res.receipt.gpu_executed).to_equal(false)
+        expect(res.receipt.selected_mode).to_equal(OffloadMode.CpuReference)
+        expect(res.receipt.fallback_reason).to_equal(GPU_HYBRID_FALLBACK_BELOW_THRESHOLD_V1)
+
+    it "matches CPU scalar masks, 22-state composition, and delimiter offsets across real compiler .spl files on live Vulkan":
+        step("Collect real compiler .spl files and run auto-discovered Vulkan hybrid scan with advisory verification")
+        gpu_hybrid_reset_session_v1()
+        val files = _vk_collect_compiler_spl_files(24)
+        expect(files.len()).to_be_greater_than(15)
+
+        var gpu_opts = gpu_hybrid_default_options_v1(
+            OffloadMode.HybridVectorGpu, OffloadFallbackPolicy.RequireRequested, 0)
+        gpu_opts.verify_parity = true
+
+        val gpu_res = gpu_hybrid_scan_batch_with_options_v1(files, gpu_opts).unwrap()
+        expect(gpu_res.receipt.gpu_executed).to_equal(true)
+        expect(gpu_res.receipt.selected_mode).to_equal(OffloadMode.HybridVectorGpu)
+        expect(gpu_res.receipt.fallback_reason).to_equal("")
+        expect(gpu_res.receipt.device_name.len()).to_be_greater_than(0)
+        expect(gpu_res.receipt.divergence_blocks).to_equal(0)
+        expect(gpu_res.receipt.first_divergence_bits).to_equal(0u64)
+        expect(gpu_res.receipt.files_scanned).to_equal(files.len())
+        expect(gpu_res.receipt.blocks_scanned).to_be_greater_than(0)
+
+        var cpu_opts = gpu_hybrid_default_options_v1(
+            OffloadMode.CpuReference, OffloadFallbackPolicy.AllowCpu, 0)
+        val cpu_res = gpu_hybrid_scan_batch_with_options_v1(files, cpu_opts).unwrap()
+        expect(cpu_res.receipt.gpu_executed).to_equal(false)
+        expect(gpu_res.files.len()).to_equal(cpu_res.files.len())
+        expect(gpu_res.blocks.len()).to_equal(cpu_res.blocks.len())
+        expect(gpu_res.receipt.total_structural).to_equal(cpu_res.receipt.total_structural)
+
+        var fi = 0
+        while fi < gpu_res.files.len():
+            val gf = gpu_res.files[fi]
+            val cf = cpu_res.files[fi]
+            expect(gf.byte_count).to_equal(cf.byte_count)
+            expect(gf.block_count).to_equal(cf.block_count)
+            expect(gf.output_state).to_equal(cf.output_state)
+            expect(gf.fallback_bits).to_equal(cf.fallback_bits)
+            expect(gf.canonical_usable).to_equal(cf.canonical_usable)
+            expect(gf.structural_offsets).to_equal(cf.structural_offsets)
+            fi = fi + 1
+
+        var bi = 0
+        while bi < gpu_res.blocks.len():
+            val gb = gpu_res.blocks[bi]
+            val cb = cpu_res.blocks[bi]
+            expect(gb.masks).to_equal(cb.masks)
+            expect(gb.structural_count).to_equal(cb.structural_count)
+            expect(gb.summary).to_equal(cb.summary)
+            bi = bi + 1
+
+    it "isolates unclosed quotes and line comments across multi-file boundaries on live Vulkan":
+        step("Run live Vulkan batch where file 0 has unclosed quote and file 2 has unclosed # comment")
+        var gpu_opts = gpu_hybrid_default_options_v1(
+            OffloadMode.ResidentGpu, OffloadFallbackPolicy.RequireRequested, 0)
+        gpu_opts.verify_parity = true
+        val sources = [
+            "val unclosed = \"this quote never closes",
+            "fn isolated(a, b): [a, b]",
+            "# line comment without trailing newline",
+            "val after = (10, 20)"
+        ]
+        val gpu_res = gpu_hybrid_scan_texts_v1(sources, gpu_opts).unwrap()
+        expect(gpu_res.receipt.gpu_executed).to_equal(true)
+        expect(gpu_res.receipt.divergence_blocks).to_equal(0)
+        expect(gpu_res.files[0].output_state.quote_kind).to_equal(LexicalQuoteKindV1.Double)
+        expect(gpu_res.files[1].output_state.quote_kind).to_equal(LexicalQuoteKindV1.None)
+        expect(gpu_res.files[1].structural_offsets.len()).to_equal(7)
+        expect(gpu_res.files[2].output_state.in_line_comment).to_equal(true)
+        expect(gpu_res.files[3].output_state.in_line_comment).to_equal(false)
+        expect(gpu_res.files[3].structural_offsets.len()).to_equal(3)
+
+    it "preserves shared ParseRuntime/ParseResult and StructuralIndex parity with vulkan_gpu_lexical_v1 backend":
+        step("Verify parse_results_equal, backend == vulkan_gpu_lexical_v1, and build_structural_index_gpu_hybrid")
+        val dialect = _vk_parity_dialect()
+        val rt = parse_runtime(dialect).unwrap()
+        val src_text = "alpha 123 beta 456 gamma 789\ndelta 10 epsilon 20\n"
+        val req = parse_request(
+            parse_source_blob_from_text(src_text),
+            0u32,
+            PARSE_OUTPUT_TOKENS | PARSE_OUTPUT_DIAGNOSTICS,
+            PARSE_TAG_DEMAND_OFF,
+            PARSE_MODE_HYBRID_VECTOR_GPU,
+            parse_capacity_manifest(8192, 512, 64)
+        )
+        val cpu_ref = parse_request_cpu_reference(rt, req)
+        val gpu_res = parse_request_gpu_hybrid(rt, req, 0).unwrap()
+        expect(parse_results_equal(cpu_ref, gpu_res)).to_equal(true)
+        expect(gpu_res.receipt.candidate_backend).to_equal(PARSE_MODE_HYBRID_VECTOR_GPU)
+        expect(gpu_res.receipt.backend).to_equal(VULKAN_LEXICAL_BACKEND_NAME_V1)
+        expect(gpu_res.receipt.fallback_count).to_equal(0)
+        expect(gpu_res.receipt.submitted).to_equal(true)
+        expect(gpu_res.receipt.synchronized).to_equal(true)
+        expect(gpu_res.receipt.device_readback).to_equal(true)
+
+        val snap = SourceSnapshot(
+            id: snapshot_id(artifact_id(hash128(3u64, 4u64), 1u32), 1u64),
+            parent_id: nil,
+            bytes: "fn pair(x, y): [x, y]\n".bytes(),
+            newline_starts: [0]
+        )
+        val gpu_idx = build_structural_index_gpu_hybrid(dialect, snap, 0, FallbackPolicy.RequireRequested).unwrap()
+        val cpu_idx = build_structural_index_gpu_hybrid(dialect, snap, 65536, FallbackPolicy.AllowScalar).unwrap()
+        expect(gpu_idx.positions).to_equal(cpu_idx.positions)
+        expect(gpu_idx.kinds).to_equal(cpu_idx.kinds)
+        expect(gpu_idx.blocks.len()).to_equal(cpu_idx.blocks.len())
+
+    it "reuses resident Vulkan session and enforces RequireRequested fail-closed on force_unavailable":
+        step("Verify warm_reuse on ResidentGpu and fail-closed RequireRequested behavior")
+        val dso_path = lexical_vulkan_default_provider_path_v1()
+        var warm_opts = gpu_hybrid_default_options_v1(
+            OffloadMode.ResidentGpu, OffloadFallbackPolicy.RequireRequested, 0)
+        val r1 = gpu_hybrid_scan_texts_v1(["val warm1 = [1, 2, 3]\n"], warm_opts).unwrap()
+        expect(r1.receipt.gpu_executed).to_equal(true)
+        expect(r1.receipt.warm_reuse).to_equal(true)
+
+        expect(gpu_hybrid_set_c_force_unavailable_v1(dso_path, true).unwrap()).to_equal(1)
+        val forced_req = gpu_hybrid_scan_texts_v1(["val x = (1, 2)\n"], warm_opts)
+        expect(forced_req.is_err()).to_equal(true)
+        expect(forced_req.unwrap_err()).to_contain(GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1)
+
+        var allow_opts = gpu_hybrid_default_options_v1(
+            OffloadMode.ResidentGpu, OffloadFallbackPolicy.AllowCpu, 0)
+        val forced_fb = gpu_hybrid_scan_texts_v1(["val x = (1, 2)\n"], allow_opts).unwrap()
+        expect(forced_fb.receipt.gpu_executed).to_equal(false)
+        expect(forced_fb.receipt.selected_mode).to_equal(OffloadMode.CpuReference)
+        expect(forced_fb.receipt.fallback_reason).to_equal(GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1)
+
+        expect(gpu_hybrid_set_c_force_unavailable_v1(dso_path, false).unwrap()).to_equal(0)

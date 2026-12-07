@@ -1,0 +1,80 @@
+#!/bin/sh
+# Build the zero-SDK Vulkan lexical candidate-mask provider DSO (W9-VULKAN-AMD).
+#
+#   build-gpu-vulkan-lexical-provider.shs [OUT_DIR]
+#
+# Output:
+#   OUT_DIR/lexical_vulkan_kernel.spv
+#   OUT_DIR/lexical_vulkan_kernel.spv.sha256
+#   OUT_DIR/libsimple_gpu_lexical_vulkan_provider_v1.<so|dylib|dll>
+#   OUT_DIR/libsimple_gpu_lexical_vulkan_provider_v1.<ext>.sha256
+# Exit: 0 built, 1 build failed, 2 unsupported host/toolchain.
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+out=${1:-$_hs_root/build/bootstrap/gpu-lexical}
+src=$_hs_root/src/runtime/providers/vulkan
+
+cc=${CC:-cc}
+if ! command -v "$cc" >/dev/null 2>&1; then
+    cc=${CLANG:-clang}
+fi
+if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "build-vulkan-lexical-provider: C compiler not found" >&2
+    exit 2
+fi
+
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*) ext=dll; exe_ext=.exe;;
+    Darwin*) ext=dylib; exe_ext="";;
+    *) ext=so; exe_ext="";;
+esac
+
+mkdir -p "$out"
+w="$out/.obj-vulkan"
+rm -rf "$w"
+mkdir -p "$w"
+
+gen_bin="$w/gen_lexical_vulkan_spv$exe_ext"
+spv_bin="$out/lexical_vulkan_kernel.spv"
+spv_h="$w/lexical_vulkan_kernel_spv.h"
+
+"$cc" -std=c11 -O2 -Wall -Wextra -Werror "$src/gen_lexical_vulkan_spv.c" -o "$gen_bin"
+"$gen_bin" "$spv_bin" "$spv_h"
+
+art="$out/libsimple_gpu_lexical_vulkan_provider_v1.$ext"
+rm -f "$art" "$art.sha256"
+
+case "$ext" in
+    dll)
+        def_file="$w/lexical_gpu_vulkan_provider_v1.def"
+        cat > "$def_file" <<'EOF'
+EXPORTS
+    simple_gpu_lexical_init
+    simple_gpu_lexical_shutdown
+    simple_gpu_lexical_is_available
+    simple_gpu_lexical_set_force_unavailable
+    simple_gpu_lexical_device_name
+    simple_gpu_lexical_last_error
+    simple_gpu_lexical_scan_batch
+    simple_cpu_lexical_scan_batch_c
+EOF
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -shared -fvisibility=hidden \
+            -Wl,--no-insert-timestamp \
+            -I"$src" -I"$w" "$src/lexical_gpu_vulkan_provider_v1.c" "$def_file" -o "$art"
+        ;;
+    dylib)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -pthread -fvisibility=hidden \
+            -I"$src" -I"$w" "$src/lexical_gpu_vulkan_provider_v1.c" -ldl -o "$art"
+        ;;
+    *)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -pthread -fvisibility=hidden \
+            -I"$src" -I"$w" "$src/lexical_gpu_vulkan_provider_v1.c" -ldl -o "$art"
+        ;;
+esac
+
+rm -rf "$w"
+sha=$(host_sha256_file "$art" || true)
+printf '%s\n' "$sha" > "$art.sha256"
+printf '%s\n' "$art"
