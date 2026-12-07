@@ -449,6 +449,9 @@ void     rt_alloc_probe_reset_v1(void);
 int64_t  rt_alloc_probe_count_v1(void);
 int64_t  rt_alloc_probe_coverage_v1(void);
 void*    rt_alloc(int64_t size);
+/* rt_alloc with a pointer map: bit i set = word i may hold a reference; clear =
+ * declared scalar, never followed by the transient walk (rt_ptrmap.h). */
+void*    rt_alloc_ptrmap(int64_t size, int64_t ptrmap);
 void*    rt_struct_alloc(int64_t size);
 int8_t   rt_struct_receiver_valid(int64_t receiver, int64_t byte_offset, int64_t access_width);
 void*    rt_realloc(void* ptr, int64_t size);
@@ -598,6 +601,8 @@ uint32_t rt_session_heap_id(void);
  * registry; an alternate rt_alloc provider must register through this API. */
 int8_t rt_transient_raw_owner_register(void* ptr, uint64_t bytes);
 int8_t rt_transient_raw_owner_register_state(void* ptr, uint64_t bytes, int8_t owned);
+/* `bytes` is the registry size word: the byte size, or rt_ptrmap_pack(size, map)
+ * for a block allocated by rt_alloc_ptrmap.  Decode with rt_ptrmap_size(). */
 int8_t rt_transient_raw_owner_query(void* ptr, uint64_t* bytes, int8_t* owned);
 void rt_transient_raw_owner_unregister(void* ptr);
 int8_t rt_transient_raw_owner_thread_allows(void);

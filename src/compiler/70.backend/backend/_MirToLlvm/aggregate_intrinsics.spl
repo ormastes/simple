@@ -178,7 +178,7 @@ impl MirToLlvm:
                     val elem_value = self.store_field_bits_verbatim(raw_elem, self.fresh_operand_type(operands[i]), "i64", self.get_operand_unsigned_at(operands, i))
                     self.builder.emit("  call i8 @rt_array_push(ptr {dest_name}, i64 {elem_value})")
                 return
-            case Struct(_):
+            case Struct(struct_symbol):
                 # Struct value = pointer to N i64 words. Reserve N words, store
                 # each field, and yield the POINTER (do NOT load by value). The
                 # per-field GEP form is byte-identical to translate_get_field
@@ -205,7 +205,18 @@ impl MirToLlvm:
                 self.unknown_func_decls["rt_alloc"] = true
                 val word_bytes = natural_alignment(nit)
                 val alloc_bytes = if n > 0: n * word_bytes else: word_bytes
-                self.builder.emit("  {agg} = call ptr @rt_alloc(i64 {alloc_bytes})")
+                # A struct whose declared field types prove some words scalar is
+                # allocated with a pointer map, so the transient promote/adopt
+                # walk never takes an integer field for a block pointer
+                # (src/runtime/rt_ptrmap.h). Same block, same field offsets.
+                val struct_ptrmap = self.struct_alloc_ptrmap(struct_symbol, operands)
+                if struct_ptrmap >= 0:
+                    self.remember_function_return_type("rt_alloc_ptrmap", "ptr")
+                    self.remember_function_param_types("rt_alloc_ptrmap", ["i64", "i64"])
+                    self.unknown_func_decls["rt_alloc_ptrmap"] = true
+                    self.builder.emit("  {agg} = call ptr @rt_alloc_ptrmap(i64 {alloc_bytes}, i64 {struct_ptrmap})")
+                else:
+                    self.builder.emit("  {agg} = call ptr @rt_alloc(i64 {alloc_bytes})")
                 for i in 0..n:
                     val raw = self.translate_operand_at(operands, i)
                     # Cycle-151: verbatim word store (no value_types re-tag).
@@ -285,6 +296,49 @@ impl MirToLlvm:
             self.builder.emit("  {elem_ptr} = getelementptr inbounds {agg_ty}, ptr {agg_ptr}, i32 0, i32 {i}")
             self.builder.emit_store(elem_ty, elem_val, elem_ptr)
         self.builder.emit_load(dest_name, agg_ty, agg_ptr)
+
+    me remember_struct_scalar_word_masks(module: MirModule):
+        """Record the declared-scalar word mask of every struct typedef of `module`."""
+        var masks: Dict<i64, i64> = {}
+        var counts: Dict<i64, i64> = {}
+        if self.struct_ptrmap_enabled:
+            for symbol in module.types.keys():
+                val type_def = module.types[symbol]
+                if type_def.scalar_word_mask != 0:
+                    match type_def.kind:
+                        case MirTypeDefKind.Struct(fields):
+                            masks[symbol.id] = type_def.scalar_word_mask
+                            counts[symbol.id] = fields.len()
+                        case _: ()
+        self.struct_scalar_word_masks = masks
+        self.struct_field_counts = counts
+
+    me struct_alloc_ptrmap(symbol: SymbolId, operands: [MirOperand]) -> i64:
+        """Pointer map for rt_alloc_ptrmap: bit i set = word i may hold a
+        reference, clear = word i is a declared scalar. -1 = allocate an
+        unmapped block with rt_alloc: no typedef mask for the struct, a word
+        count that is not the declared field count, a block the runtime cannot
+        map (over 30 words, non-64-bit words), or no scalar word at all. A word
+        is scalar only when the field is declared scalar AND the value stored
+        at construction is not pointer-typed."""
+        val n = operands.len()
+        if n < 1 or n > 30 or self.native_int() != "i64":
+            return -1
+        if not self.struct_scalar_word_masks.has(symbol.id):
+            return -1
+        if self.struct_field_counts[symbol.id] != n:
+            return -1
+        val scalar_mask = self.struct_scalar_word_masks[symbol.id]
+        var ptrmap = 0
+        var scalar_words = 0
+        for i in 0..n:
+            if ((scalar_mask >> i) & 1) == 1 and self.fresh_operand_type(operands[i]) != "ptr":
+                scalar_words = scalar_words + 1
+            else:
+                ptrmap = ptrmap | (1 << i)
+        if scalar_words == 0:
+            return -1
+        ptrmap
 
     me emit_module_constant_global(decl: text):
         """Append one module-level constant global declaration through the active sink."""

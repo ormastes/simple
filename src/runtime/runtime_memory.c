@@ -23,6 +23,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
 #endif
 
 #include "runtime_memory_guard.h"
+#include "rt_ptrmap.h"
 
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
 /* runtime_native.c owns transient graph reachability.  This allocator is only
@@ -64,6 +65,7 @@ static int rt_struct_alloc_lookup_size(void* ptr, size_t* bytes_out);
 static int rt_persistent_raw_register(void* ptr, size_t bytes);
 static void rt_persistent_raw_unregister(void* ptr);
 static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out);
+static int rt_persistent_raw_lookup_stored(void* ptr, size_t* bytes_out);
 
 static size_t rt_transient_raw_hash(uintptr_t ptr) {
     uint64_t value = (uint64_t)ptr;
@@ -186,41 +188,150 @@ int32_t rt_transient_raw_scope_pause(void) {
     return 1;
 }
 
-int64_t rt_transient_raw_words(
-    int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr) {
-    if ((((uintptr_t)value) & (uintptr_t)7) > 1) return -1;
+/* Registry lookup shared by the walk entry points: the block's word array and
+ * its size word as registered (byte size plus an optional pointer map). */
+static int rt_transient_raw_block_stored(int64_t value, uintptr_t* block, size_t* stored_out) {
+    if ((((uintptr_t)value) & (uintptr_t)7) > 1) return 0;
     uintptr_t ptr = ((uintptr_t)value) & ~(uintptr_t)7;
-    if (ptr == 0) return -1;
+    if (ptr == 0) return 0;
+    *block = ptr;
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     uint64_t bytes = 0;
     if (rt_transient_raw_owner_query((void*)ptr, &bytes, NULL)) {
-        if (words) *words = (const uintptr_t*)ptr;
-        if (canonical_ptr) *canonical_ptr = ptr;
-        return (int64_t)(bytes / sizeof(uintptr_t));
+        *stored_out = (size_t)bytes;
+        return 1;
     }
 #else
     RtTransientRawAlloc* entry = rt_transient_raw_lookup(ptr);
     if (entry) {
-        if (words) *words = (const uintptr_t*)ptr;
-        if (canonical_ptr) *canonical_ptr = ptr;
-        return (int64_t)((entry->bytes & RT_TRANSIENT_RAW_SIZE_MASK) / sizeof(uintptr_t));
+        *stored_out = entry->bytes & RT_TRANSIENT_RAW_SIZE_MASK;
+        return 1;
     }
 #endif
     /* A lowering owner or persistent raw container (e.g. SymbolTable.scopes[0]
      * / Scope(0), or a promoted Scope-1 block queried in Scope 2) lives outside
      * the current transient allocation table, yet its fields are roots through
      * which scope-owned arrays, dicts, and strings must be discovered. */
-    size_t raw_bytes = 0;
-    if (rt_persistent_raw_lookup_size((void*)ptr, &raw_bytes)) {
-        if (words) *words = (const uintptr_t*)ptr;
-        if (canonical_ptr) *canonical_ptr = ptr;
-        return (int64_t)(raw_bytes / sizeof(uintptr_t));
-    }
+    if (rt_persistent_raw_lookup_stored((void*)ptr, stored_out)) return 1;
     size_t struct_bytes = 0;
-    if (!rt_struct_alloc_lookup_size((void*)ptr, &struct_bytes)) return -1;
+    if (!rt_struct_alloc_lookup_size((void*)ptr, &struct_bytes)) return 0;
+    *stored_out = struct_bytes;
+    return 1;
+}
+
+static RT_MEMORY_THREAD_LOCAL uint64_t rt_ptrmap_census_blocks = 0;
+static RT_MEMORY_THREAD_LOCAL uint64_t rt_ptrmap_census_hits = 0;
+#define RT_PTRMAP_CENSUS_LOG_LIMIT ((uint64_t)4096)
+
+/* Census mode: report each declared-scalar word of a mapped block that
+ * resolves to a live raw block.  Such a word is either an integer that
+ * aliases a block start (the defect the map removes) or a real reference
+ * kept in a scalar-typed field (which enforcement would stop following). */
+static void rt_ptrmap_census_block(uintptr_t block, size_t stored) {
+    uint64_t bits = rt_ptrmap_bits(stored);
+    size_t words = rt_ptrmap_size(stored) / sizeof(uintptr_t);
+    rt_ptrmap_census_blocks++;
+    /* Progress line at 1, 2, 4, ... mapped blocks, so a run with no hit is
+     * distinguishable from a run in which no mapped block reached the walk
+     * (that one prints nothing at all). Counters are per thread. */
+    if ((rt_ptrmap_census_blocks & (rt_ptrmap_census_blocks - 1)) == 0) {
+        fprintf(stderr, "[ptrmap-census] summary mapped_blocks=%llu hits=%llu\n",
+            (unsigned long long)rt_ptrmap_census_blocks,
+            (unsigned long long)rt_ptrmap_census_hits);
+    }
+    for (size_t i = 0; i < words; i++) {
+        if (rt_ptrmap_word_walked(bits, i)) continue;
+        uintptr_t word = ((const uintptr_t*)block)[i];
+        uintptr_t target = 0;
+        size_t target_stored = 0;
+        if (!rt_transient_raw_block_stored((int64_t)word, &target, &target_stored)) continue;
+        rt_ptrmap_census_hits++;
+        if (rt_ptrmap_census_hits > RT_PTRMAP_CENSUS_LOG_LIMIT) continue;
+        fprintf(stderr,
+            "[ptrmap-census] block=%p words=%zu map=0x%llx slot=%zu word=0x%llx "
+            "target_words=%zu target_mapped=%d hits=%llu blocks=%llu\n",
+            (void*)block, words, (unsigned long long)bits, i,
+            (unsigned long long)word, rt_ptrmap_size(target_stored) / sizeof(uintptr_t),
+            rt_ptrmap_is_mapped(target_stored),
+            (unsigned long long)rt_ptrmap_census_hits,
+            (unsigned long long)rt_ptrmap_census_blocks);
+    }
+}
+
+/* Mapped blocks visited and scalar words that resolved to a live block, on
+ * this thread, since the counters were last read with reset != 0. */
+void spl_transient_ptrmap_census_v1(uint64_t* blocks, uint64_t* hits, int32_t reset) {
+    if (blocks) *blocks = rt_ptrmap_census_blocks;
+    if (hits) *hits = rt_ptrmap_census_hits;
+    if (reset) {
+        rt_ptrmap_census_blocks = 0;
+        rt_ptrmap_census_hits = 0;
+    }
+}
+
+/* Recorded pointer map of the block `value` names, whatever the mode:
+ * RT_PTRMAP_ALL for an unmapped block or a word that is no registered block.
+ * For a walker that runs its own census of non-raw (heap object) targets. */
+uint64_t spl_transient_ptrmap_recorded_v1(int64_t value) {
+    uintptr_t ptr = 0;
+    size_t stored = 0;
+    if (!rt_transient_raw_block_stored(value, &ptr, &stored)) return RT_PTRMAP_ALL;
+    return rt_ptrmap_bits(stored);
+}
+
+/* Census hit found by the walker: declared-scalar word `slot` of mapped
+ * `block` holds `word`, which is a live runtime heap object. */
+void spl_transient_ptrmap_census_note_v1(
+    uintptr_t block, uint64_t words, uint64_t map, uint64_t slot, uint64_t word) {
+    rt_ptrmap_census_hits++;
+    if (rt_ptrmap_census_hits > RT_PTRMAP_CENSUS_LOG_LIMIT) return;
+    fprintf(stderr,
+        "[ptrmap-census] block=%p words=%llu map=0x%llx slot=%llu word=0x%llx "
+        "target=heap-object hits=%llu blocks=%llu\n",
+        (void*)block, (unsigned long long)words, (unsigned long long)map,
+        (unsigned long long)slot, (unsigned long long)word,
+        (unsigned long long)rt_ptrmap_census_hits,
+        (unsigned long long)rt_ptrmap_census_blocks);
+}
+
+/* Reads (mode < 0) or sets the SIMPLE_TRANSIENT_PTRMAP mode of this
+ * translation unit; returns the mode in effect before the call. */
+int32_t spl_transient_ptrmap_mode_v1(int32_t mode) {
+    int32_t previous = (int32_t)rt_ptrmap_mode();
+    if (mode >= RT_PTRMAP_MODE_OFF && mode <= RT_PTRMAP_MODE_CENSUS) {
+        rt_ptrmap_mode_cache = mode;
+    }
+    return previous;
+}
+
+/* rt_transient_raw_words plus the block's pointer map: bit i of *ptrmap set =
+ * word i is walked.  *ptrmap is RT_PTRMAP_ALL for an unmapped block and
+ * whenever maps are not enforced (rt_ptrmap.h). */
+int64_t spl_transient_raw_words_ptrmap_v1(
+    int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr,
+    uint64_t* ptrmap) {
+    uintptr_t ptr = 0;
+    size_t stored = 0;
+    if (!rt_transient_raw_block_stored(value, &ptr, &stored)) return -1;
     if (words) *words = (const uintptr_t*)ptr;
     if (canonical_ptr) *canonical_ptr = ptr;
-    return (int64_t)(struct_bytes / sizeof(uintptr_t));
+    if (ptrmap) {
+        *ptrmap = RT_PTRMAP_ALL;
+        if (rt_ptrmap_is_mapped(stored)) {
+            int mode = rt_ptrmap_mode();
+            if (mode == RT_PTRMAP_MODE_ENFORCE) {
+                *ptrmap = rt_ptrmap_bits(stored);
+            } else if (mode == RT_PTRMAP_MODE_CENSUS) {
+                rt_ptrmap_census_block(ptr, stored);
+            }
+        }
+    }
+    return (int64_t)(rt_ptrmap_size(stored) / sizeof(uintptr_t));
+}
+
+int64_t rt_transient_raw_words(
+    int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr) {
+    return spl_transient_raw_words_ptrmap_v1(value, words, canonical_ptr, NULL);
 }
 
 int32_t rt_transient_raw_promote(uintptr_t ptr) {
@@ -437,6 +548,7 @@ int64_t rt_mem_harden_check_native(void) {
     return tampered;
 }
 
+/* `size` is the registry size word: a byte size, or rt_ptrmap_pack(size, map). */
 static int rt_raw_register_alloc(void* ptr, size_t size) {
     if (!rt_transient_raw_register(ptr, size)) return 0;
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
@@ -459,12 +571,14 @@ static int rt_raw_register_alloc(void* ptr, size_t size) {
     return 1;
 }
 
-uint8_t* rt_alloc(int64_t size) {
+/* rt_alloc with the registry size word chosen by the caller. */
+static uint8_t* rt_alloc_registered(int64_t size, uint64_t ptrmap) {
     if (size <= 0) return NULL;
+    const size_t stored = rt_ptrmap_pack((size_t)size, ptrmap);
     if (rt_mem_guard_should_sample((size_t)size)) {
         void* guarded = rt_mem_guard_alloc_sampled((size_t)size);
         if (guarded != NULL) {
-            if (!rt_raw_register_alloc(guarded, (size_t)size)) {
+            if (!rt_raw_register_alloc(guarded, stored)) {
                 rt_mem_guard_free_sampled(guarded);
                 return NULL;
             }
@@ -480,18 +594,30 @@ uint8_t* rt_alloc(int64_t size) {
         if (!base) return NULL;
         *(size_t*)base = (size_t)size;
         uint8_t* user = base + RT_MEM_HARDEN_HEADER_BYTES;
-        if (!rt_raw_register_alloc(user, (size_t)size)) {
+        if (!rt_raw_register_alloc(user, stored)) {
             free(base);
             return NULL;
         }
         return user;
     }
     uint8_t* ptr = (uint8_t*)rt_observed_calloc_v1(1, (size_t)size);
-    if (ptr && !rt_raw_register_alloc(ptr, (size_t)size)) {
+    if (ptr && !rt_raw_register_alloc(ptr, stored)) {
         free(ptr);
         return NULL;
     }
     return ptr;
+}
+
+uint8_t* rt_alloc(int64_t size) {
+    return rt_alloc_registered(size, RT_PTRMAP_ALL);
+}
+
+/* rt_alloc for a block whose word layout is known to the code generator:
+ * bit i of `ptrmap` set = word i may hold a reference, clear = word i is a
+ * declared scalar that the promote/adopt walk must not follow (rt_ptrmap.h).
+ * A block that cannot carry a map is allocated exactly like rt_alloc. */
+uint8_t* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
+    return rt_alloc_registered(size, (uint64_t)ptrmap);
 }
 
 #define STRUCT_ALLOC_REGISTRY_HASH(ptr) rt_transient_raw_hash(ptr)
@@ -577,12 +703,13 @@ void* rt_realloc(void* ptr, int64_t size) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     transient_tracked =
         rt_transient_raw_owner_query(ptr, &transient_bytes, &transient_owned) != 0;
+    transient_bytes = (uint64_t)rt_ptrmap_size((size_t)transient_bytes);
 #else
     {
         RtTransientRawAlloc* tracked = rt_transient_raw_lookup((uintptr_t)ptr);
         if (tracked) {
             transient_tracked = 1;
-            transient_bytes = (uint64_t)(tracked->bytes & RT_TRANSIENT_RAW_SIZE_MASK);
+            transient_bytes = (uint64_t)rt_ptrmap_size(tracked->bytes);
             transient_owned = (tracked->bytes & RT_TRANSIENT_RAW_OWNED_BIT) != 0 ? 1 : 0;
         }
     }

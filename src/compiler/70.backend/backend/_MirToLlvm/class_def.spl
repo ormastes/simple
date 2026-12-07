@@ -25,6 +25,25 @@ extern fn rt_env_get(key: text) -> text?  # nil when unset; callers here use `??
 # MIR to LLVM IR Translation
 # ============================================================================
 
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in llvm_env_flag_is_one", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn llvm_env_flag_is_one(key: text) -> bool:
+    """True when environment variable `key` is exactly "1" (unset reads as empty)."""
+    var enabled = false
+    unsafe(capabilities: [ffi]):
+        enabled = (rt_env_get(key) ?? "") == "1"
+    enabled
+
+fn llvm_struct_ptrmap_target_supported(target_os: text, bare_metal: bool) -> bool:
+    """True for hosted targets linked against src/runtime (runtime_memory.c or the
+    runtime_native.c fallback), which define rt_alloc_ptrmap. SimpleOS, WASI and
+    bare-metal images link their own rt_alloc provider, which has no such entry."""
+    if bare_metal:
+        return false
+    for hosted in ["linux", "freebsd", "darwin", "macos", "windows"]:
+        if target_os.starts_with(hosted):
+            return true
+    false
+
 class MirToLlvm:
     """Translates MIR to LLVM IR."""
     builder: LlvmIRBuilder
@@ -76,6 +95,18 @@ class MirToLlvm:
     function_return_unsigned: Dict<text, bool>
     function_param_types: Dict<text, [text]>
     unknown_func_decls: Dict<text, bool>
+    # Struct symbol id -> MirTypeDef.scalar_word_mask and declared field count
+    # of the module being translated; struct_alloc_ptrmap turns them into the
+    # pointer map passed to rt_alloc_ptrmap. OPT-IN: only SIMPLE_LLVM_STRUCT_PTRMAP=1
+    # emits it; otherwise every struct block is a plain, unmapped rt_alloc. It
+    # stays opt-in until a native build has linked and run the emitted call
+    # (bug mir_unit_per_module_cost_scales_with_closure_2026-11-28, round 5).
+    # Never on for targets whose runtime does not provide rt_alloc_ptrmap
+    # (llvm_struct_ptrmap_target_supported). The variable is not part of any
+    # object cache key: use a private SIMPLE_CACHE_SCOPE when flipping it.
+    struct_scalar_word_masks: Dict<i64, i64>
+    struct_field_counts: Dict<i64, i64>
+    struct_ptrmap_enabled: bool
     defined_func_names: Dict<text, bool>
     native_int_type: text      # "i32" for 32-bit targets, "i64" for 64-bit
     current_return_type: text
@@ -202,7 +233,7 @@ class MirToLlvm:
             return false
         var enabled = false
         unsafe(capabilities: [ffi]):
-            enabled = (rt_env_get("SIMPLE_BOOTSTRAP_DEBUG") ?? "") == "1"
+            enabled = llvm_env_flag_is_one("SIMPLE_BOOTSTRAP_DEBUG")
         enabled
 
     @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in bootstrap_real_llvm_enabled", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -211,7 +242,7 @@ class MirToLlvm:
             return false
         var enabled = false
         unsafe(capabilities: [ffi]):
-            enabled = (rt_env_get("SIMPLE_BOOTSTRAP_REAL_LLVM") ?? "") == "1"
+            enabled = llvm_env_flag_is_one("SIMPLE_BOOTSTRAP_REAL_LLVM")
         enabled
 
     me begin_function_translation(name: text):
@@ -448,7 +479,7 @@ class MirToLlvm:
         var no_mangle = false
         if allow_ambient_codegen_policy:
             unsafe(capabilities: [ffi]):
-                no_mangle = (rt_env_get("SIMPLE_NATIVE_BUILD_NO_MANGLE") ?? "") == "1"
+                no_mangle = llvm_env_flag_is_one("SIMPLE_NATIVE_BUILD_NO_MANGLE")
 
         MirToLlvm(
             builder: builder,
@@ -476,6 +507,9 @@ class MirToLlvm:
             function_return_unsigned: {},
             function_param_types: {},
             unknown_func_decls: {},
+            struct_scalar_word_masks: {},
+            struct_field_counts: {},
+            struct_ptrmap_enabled: llvm_struct_ptrmap_target_supported(target_os, bare_metal) and llvm_env_flag_is_one("SIMPLE_LLVM_STRUCT_PTRMAP"),
             defined_func_names: {},
             native_int_type: nit,
             current_return_type: "void",

@@ -1,0 +1,55 @@
+#!/bin/sh
+# Build and run src/runtime/test/rt_ptrmap_selfcheck.c against the core-C
+# runtime composition (runtime_native.c walk + runtime_memory.c allocator,
+# SIMPLE_RUNTIME_MEMORY_OWNER=1), the same composition native-build links.
+#
+# usage: sh src/runtime/test/check_rt_ptrmap.shs
+# Last stdout line: "PASS - ..." (exit 0), "FAIL - ..." (exit 1) or
+# "ERROR - nothing was checked (<reason>)" (exit 2).
+set -u
+
+root=$(cd "$(dirname "$0")/../../.." && pwd) || { echo "ERROR - nothing was checked (no repo root)"; exit 2; }
+cc=${CC:-clang}
+command -v "$cc" >/dev/null 2>&1 || { echo "ERROR - nothing was checked (no compiler: $cc)"; exit 2; }
+out=$(mktemp -d "${TMPDIR:-/tmp}/rt-ptrmap-selfcheck.XXXXXX") || { echo "ERROR - nothing was checked (mktemp failed)"; exit 2; }
+trap 'rm -rf "$out"' EXIT
+
+flags="-std=c11 -O2 -g -ffunction-sections -fdata-sections -DSIMPLE_RUNTIME_MEMORY_OWNER=1 -I$root/src/runtime"
+objects=""
+for unit in runtime runtime_native runtime_memory runtime_memtrack; do
+    feature=""
+    case "$unit" in runtime_memory|runtime_memtrack) feature="-D_GNU_SOURCE" ;; esac
+    # shellcheck disable=SC2086
+    "$cc" $flags $feature -c "$root/src/runtime/$unit.c" -o "$out/$unit.o" > "$out/$unit.log" 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        head -20 "$out/$unit.log"
+        echo "ERROR - nothing was checked (compiling $unit.c failed, rc=$rc)"
+        exit 2
+    fi
+    objects="$objects $out/$unit.o"
+done
+# shellcheck disable=SC2086
+"$cc" $flags -D_GNU_SOURCE -c "$root/src/runtime/test/rt_ptrmap_selfcheck.c" -o "$out/test.o" > "$out/test.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    head -20 "$out/test.log"
+    echo "ERROR - nothing was checked (compiling the selfcheck failed, rc=$rc)"
+    exit 2
+fi
+# The ordinary runtime link uses the same flag for pre-existing duplicate C exports.
+# shellcheck disable=SC2086
+"$cc" -Wl,--gc-sections -Wl,--allow-multiple-definition "$out/test.o" $objects -lm -lpthread -ldl -o "$out/selfcheck" > "$out/link.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    head -20 "$out/link.log"
+    echo "ERROR - nothing was checked (link failed, rc=$rc)"
+    exit 2
+fi
+"$out/selfcheck"
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    echo "FAIL - selfcheck crashed, rc=$rc"
+    exit 1
+fi
+exit "$rc"

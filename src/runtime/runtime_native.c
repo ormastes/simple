@@ -45,6 +45,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
+#include "rt_ptrmap.h"
 #include "runtime_bounds_panic_private.h"
 #include "runtime_env_owned.h"
 #include "runtime_startup_args.h"
@@ -1756,6 +1757,9 @@ extern int32_t rt_transient_raw_scope_begin(void);
 extern int32_t rt_transient_raw_scope_pause(void);
 extern int64_t rt_transient_raw_words(
     int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr);
+extern int64_t spl_transient_raw_words_ptrmap_v1(
+    int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr,
+    uint64_t* ptrmap);
 extern int32_t rt_transient_raw_promote(uintptr_t ptr);
 extern int32_t rt_transient_raw_scope_end(void);
 extern void spl_free_batch_v1(uint8_t** ptrs, size_t count);
@@ -4071,11 +4075,14 @@ static int rt_core_transient_text_data_pointer(int64_t value, RtCoreTransientNod
 static int rt_core_transient_classify(int64_t value, RtCoreTransientNode* node) {
 #if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
     uintptr_t raw_ptr = 0;
-    int64_t word_count = rt_transient_raw_words(value, NULL, &raw_ptr);
+    uint64_t raw_ptrmap = RT_PTRMAP_ALL;
+    int64_t word_count = spl_transient_raw_words_ptrmap_v1(value, NULL, &raw_ptr, &raw_ptrmap);
     if (word_count >= 0) {
+        /* node.bytes carries the size word: byte size plus the enforced
+         * pointer map, decoded where the block words are walked. */
         *node = (RtCoreTransientNode){
             (void*)raw_ptr, RT_CORE_TRANSIENT_RAW,
-            (size_t)word_count * sizeof(uintptr_t)};
+            rt_ptrmap_pack((size_t)word_count * sizeof(uintptr_t), raw_ptrmap)};
         return 1;
     }
 #else
@@ -4087,13 +4094,14 @@ static int rt_core_transient_classify(int64_t value, RtCoreTransientNode* node) 
             if (allocation) {
                 *node = (RtCoreTransientNode){
                     (void*)raw_ptr, RT_CORE_TRANSIENT_RAW,
-                    allocation->bytes & RT_CORE_TRANSIENT_RAW_SIZE_MASK};
+                    rt_ptrmap_walk_stored(allocation->bytes)};
                 return 1;
             }
             size_t raw_bytes = 0;
-            if (rt_persistent_raw_lookup_size((void*)raw_ptr, &raw_bytes)) {
+            if (rt_persistent_raw_lookup_stored((void*)raw_ptr, &raw_bytes)) {
                 *node = (RtCoreTransientNode){
-                    (void*)raw_ptr, RT_CORE_TRANSIENT_RAW, raw_bytes};
+                    (void*)raw_ptr, RT_CORE_TRANSIENT_RAW,
+                    rt_ptrmap_walk_stored(raw_bytes)};
                 return 1;
             }
         }
@@ -4136,6 +4144,104 @@ static int rt_core_transient_classify(int64_t value, RtCoreTransientNode* node) 
         }
     }
     return 0;
+}
+
+/* ---- Pointer-map census (rt_ptrmap.h, SIMPLE_TRANSIENT_PTRMAP=census) ------
+ * The walk stays conservative and reports every declared-scalar word of a
+ * mapped block that holds a live reference.  Same hit classes as the Rust walk
+ * (collections.rs transient_ptrmap_census_heap_words) plus runtime_memory.c:
+ * raw-block targets and runtime heap objects (array, dict, enum, closure,
+ * boxed number, text, and an untagged text data pointer). */
+int32_t spl_transient_ptrmap_mode_v1(int32_t mode);
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+/* runtime_memory.c owns the registries: it counts mapped blocks and reports
+ * raw-block targets when the block is classified; this unit adds the heap
+ * object targets, which only the graph owner can classify. */
+extern uint64_t spl_transient_ptrmap_recorded_v1(int64_t value);
+extern void spl_transient_ptrmap_census_note_v1(
+    uintptr_t block, uint64_t words, uint64_t map, uint64_t slot, uint64_t word);
+#else
+static _Thread_local uint64_t rt_core_ptrmap_census_blocks = 0;
+static _Thread_local uint64_t rt_core_ptrmap_census_hits = 0;
+
+uint64_t spl_transient_ptrmap_recorded_v1(int64_t value) {
+    uintptr_t raw = (uintptr_t)value;
+    if ((raw & RT_VALUE_TAG_MASK) > 1) return RT_PTRMAP_ALL;
+    uintptr_t ptr = raw & ~RT_VALUE_TAG_MASK;
+    if (ptr == 0) return RT_PTRMAP_ALL;
+    RtCoreTransientRawAlloc* allocation = rt_core_transient_raw_lookup(ptr);
+    if (allocation) return rt_ptrmap_bits(allocation->bytes);
+    size_t stored = 0;
+    if (rt_persistent_raw_lookup_stored((void*)ptr, &stored)) return rt_ptrmap_bits(stored);
+    return RT_PTRMAP_ALL;
+}
+
+void spl_transient_ptrmap_census_note_v1(
+    uintptr_t block, uint64_t words, uint64_t map, uint64_t slot, uint64_t word) {
+    rt_core_ptrmap_census_hits++;
+    if (rt_core_ptrmap_census_hits > 4096) return;
+    fprintf(stderr,
+        "[ptrmap-census] block=%p words=%llu map=0x%llx slot=%llu word=0x%llx "
+        "target=live-reference hits=%llu blocks=%llu\n",
+        (void*)block, (unsigned long long)words, (unsigned long long)map,
+        (unsigned long long)slot, (unsigned long long)word,
+        (unsigned long long)rt_core_ptrmap_census_hits,
+        (unsigned long long)rt_core_ptrmap_census_blocks);
+}
+
+void spl_transient_ptrmap_census_v1(uint64_t* blocks, uint64_t* hits, int32_t reset) {
+    if (blocks) *blocks = rt_core_ptrmap_census_blocks;
+    if (hits) *hits = rt_core_ptrmap_census_hits;
+    if (reset) {
+        rt_core_ptrmap_census_blocks = 0;
+        rt_core_ptrmap_census_hits = 0;
+    }
+}
+#endif
+
+/* 1 when `word` names a registered runtime heap object or the data of a
+ * registered string.  Membership is checked before any header is read. */
+static int rt_core_ptrmap_word_is_heap_object(int64_t word) {
+    RtCoreTransientNode ignored;
+    if (rt_core_transient_text_data_pointer(word, &ignored) >= 0) return 1;
+    if (!rt_core_is_heap(word)) return 0;
+    void* ptr = (void*)(uintptr_t)(((uint64_t)word) & ~RT_VALUE_TAG_MASK);
+    return rt_core_is_registered_immortal_ptr(ptr);
+}
+
+/* Census of one raw block about to be walked; a no-op outside census mode. */
+static void rt_core_ptrmap_census_block(const void* block, size_t size) {
+    if (spl_transient_ptrmap_mode_v1(-1) != RT_PTRMAP_MODE_CENSUS) return;
+    const uint64_t recorded = spl_transient_ptrmap_recorded_v1((int64_t)(uintptr_t)block);
+    if (recorded == RT_PTRMAP_ALL) return;
+    const size_t words = size / sizeof(int64_t);
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    rt_core_ptrmap_census_blocks++;
+    if ((rt_core_ptrmap_census_blocks & (rt_core_ptrmap_census_blocks - 1)) == 0) {
+        fprintf(stderr, "[ptrmap-census] summary mapped_blocks=%llu hits=%llu\n",
+            (unsigned long long)rt_core_ptrmap_census_blocks,
+            (unsigned long long)rt_core_ptrmap_census_hits);
+    }
+#endif
+    for (size_t i = 0; i < words; i++) {
+        if (rt_ptrmap_word_walked(recorded, i)) continue;
+        int64_t word;
+        memcpy(&word, (const uint8_t*)block + i * sizeof(int64_t), sizeof(word));
+        int hit = rt_core_ptrmap_word_is_heap_object(word);
+#if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+        if (!hit) {
+            const uintptr_t raw = (uintptr_t)word;
+            const uintptr_t target = raw & ~RT_VALUE_TAG_MASK;
+            hit = (raw & RT_VALUE_TAG_MASK) <= 1 && target != 0 &&
+                (rt_core_transient_raw_lookup(target) != NULL ||
+                 rt_persistent_raw_lookup_stored((void*)target, NULL));
+        }
+#endif
+        if (hit) {
+            spl_transient_ptrmap_census_note_v1(
+                (uintptr_t)block, (uint64_t)words, recorded, (uint64_t)i, (uint64_t)word);
+        }
+    }
 }
 
 static int rt_core_transient_add(RtCoreTransientPlan* plan, int64_t value) {
@@ -4339,8 +4445,12 @@ int8_t rt_transient_heap_promote(int64_t value) {
                 ok = core_transient_add_child(&plan, closure->captures[j]) == 1;
             }
         } else if (node.kind == RT_CORE_TRANSIENT_RAW) {
-            for (size_t offset = 0; offset + sizeof(int64_t) <= node.bytes && ok;
+            const size_t raw_size = rt_ptrmap_size(node.bytes);
+            const uint64_t raw_ptrmap = rt_ptrmap_bits(node.bytes);
+            rt_core_ptrmap_census_block(node.ptr, raw_size);
+            for (size_t offset = 0; offset + sizeof(int64_t) <= raw_size && ok;
                     offset += sizeof(int64_t)) {
+                if (!rt_ptrmap_word_walked(raw_ptrmap, offset / sizeof(int64_t))) continue;
                 int64_t child;
                 memcpy(&child, (const uint8_t*)node.ptr + offset, sizeof(child));
                 ok = core_transient_add_child(&plan, child) == 1;
@@ -4568,8 +4678,12 @@ int8_t rt_transient_heap_adopt(int64_t value) {
                 ok = core_adopt_add(&plan, closure->captures[j], module_id) == 1;
             }
         } else if (node.kind == RT_CORE_TRANSIENT_RAW) {
-            for (size_t offset = 0; offset + sizeof(int64_t) <= node.bytes && ok;
+            const size_t raw_size = rt_ptrmap_size(node.bytes);
+            const uint64_t raw_ptrmap = rt_ptrmap_bits(node.bytes);
+            rt_core_ptrmap_census_block(node.ptr, raw_size);
+            for (size_t offset = 0; offset + sizeof(int64_t) <= raw_size && ok;
                     offset += sizeof(int64_t)) {
+                if (!rt_ptrmap_word_walked(raw_ptrmap, offset / sizeof(int64_t))) continue;
                 int64_t child;
                 memcpy(&child, (const uint8_t*)node.ptr + offset, sizeof(child));
                 ok = core_adopt_add(&plan, child, module_id) == 1;
@@ -10281,6 +10395,7 @@ static void rt_core_transient_raw_reclaim_batch(void** raws, size_t count) {
  * SIMPLE_CORE_C_STANDALONE: a native-all link needs the hosted providers below
  * even though it still compiles runtime_memory.c beside runtime_native.c. */
 #if !defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+/* `size` is the registry size word: a byte size, or rt_ptrmap_pack(size, map). */
 static int rt_core_raw_register_alloc(void* ptr, size_t size) {
     if (!rt_core_transient_raw_register(ptr, size)) return 0;
     if (!rt_core_transient_array_scope_active || rt_core_transient_array_scope_paused) {
@@ -10292,8 +10407,9 @@ static int rt_core_raw_register_alloc(void* ptr, size_t size) {
     return 1;
 }
 
-void* rt_alloc(int64_t size) {
+static void* rt_core_alloc_registered(int64_t size, uint64_t ptrmap) {
     if (size < 0) return NULL;
+    const size_t stored = rt_ptrmap_pack((size_t)size, ptrmap);
     if (rt_mem_guard_should_sample((size_t)size)) {
         void* guarded = rt_mem_guard_alloc_sampled((size_t)size);
         if (guarded != NULL) {
@@ -10304,7 +10420,7 @@ void* rt_alloc(int64_t size) {
              * could not classify a tagged raw root that happened to be
              * sampled, so it refused, and a promoted live graph was reported
              * unpromotable under SIMPLE_MEM_GUARD_RATE. */
-            if (!rt_core_raw_register_alloc(guarded, (size_t)size)) {
+            if (!rt_core_raw_register_alloc(guarded, stored)) {
                 rt_mem_guard_free_sampled(guarded);
                 return NULL;
             }
@@ -10315,11 +10431,31 @@ void* rt_alloc(int64_t size) {
          * sampling decision that isn't itself an OOM. */
     }
     void* ptr = rt_observed_calloc_v1(1, (size_t)size);
-    if (ptr && !rt_core_raw_register_alloc(ptr, (size_t)size)) {
+    if (ptr && !rt_core_raw_register_alloc(ptr, stored)) {
         free(ptr);
         return NULL;
     }
     return ptr;
+}
+
+void* rt_alloc(int64_t size) {
+    return rt_core_alloc_registered(size, RT_PTRMAP_ALL);
+}
+
+/* Twin of runtime_memory.c rt_alloc_ptrmap: bit i of `ptrmap` clear = word i
+ * is a declared scalar the promote/adopt walk must not follow (rt_ptrmap.h). */
+void* rt_alloc_ptrmap(int64_t size, int64_t ptrmap) {
+    return rt_core_alloc_registered(size, (uint64_t)ptrmap);
+}
+
+/* Twin of runtime_memory.c: reads (mode < 0) or sets this unit's
+ * SIMPLE_TRANSIENT_PTRMAP mode; returns the mode in effect before. */
+int32_t spl_transient_ptrmap_mode_v1(int32_t mode) {
+    int32_t previous = (int32_t)rt_ptrmap_mode();
+    if (mode >= RT_PTRMAP_MODE_OFF && mode <= RT_PTRMAP_MODE_CENSUS) {
+        rt_ptrmap_mode_cache = mode;
+    }
+    return previous;
 }
 
 void* rt_struct_alloc(int64_t size) {
@@ -10370,7 +10506,7 @@ void* rt_realloc(void* ptr, int64_t size) {
      * rt_core_transient_raw_allocs and free the backing array. */
     int tracked_found = tracked != NULL;
     size_t tracked_old_size = tracked
-        ? (tracked->bytes & RT_CORE_TRANSIENT_RAW_SIZE_MASK)
+        ? rt_ptrmap_size(tracked->bytes)
         : 0;
     int tracked_owned = tracked
         ? ((tracked->bytes & RT_CORE_TRANSIENT_RAW_OWNED_BIT) != 0)
@@ -25304,7 +25440,9 @@ int64_t rt_cpuid_tuple(int32_t leaf, int32_t subleaf) {
  * of calling rt_tuple_get. Rust twin: env_process.rs. */
 int64_t* rt_cpuid_tuple_block(int32_t leaf, int32_t subleaf) {
     RtCpuidResult regs = rt_cpuid(leaf, subleaf);
-    int64_t* block = (int64_t*)rt_alloc(4 * (int64_t)sizeof(int64_t));
+    /* Four register values: no word is a reference (pointer map 0; the Rust
+     * twin in sffi/env_process.rs does the same). */
+    int64_t* block = (int64_t*)rt_alloc_ptrmap(4 * (int64_t)sizeof(int64_t), 0);
     if (!block) return NULL;
     block[0] = (int64_t)regs.a;
     block[1] = (int64_t)regs.b;

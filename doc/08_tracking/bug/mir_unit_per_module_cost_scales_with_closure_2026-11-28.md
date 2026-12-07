@@ -6,6 +6,8 @@
   branch `work/mir-per-module-closure-cost-20261207` (pending review, needs a
   Stage 2 rebuild to take effect). The underlying runtime defect stays open:
   see "2026-12-07 (round 3)" and the tag census in "(round 4)" at the end.
+  Round 5: per-block pointer maps (owner option 2) are implemented on branch
+  `work/runtime-int-alias-ptrmap-20261207`, enforcement off until a census run.
 
 ## Symptom
 
@@ -493,3 +495,135 @@ word).
   unmapped blocks walk as today).
 - Option 3 is not recommended: it rewrites the array ABI contract and every
   field access for the same result as 1 + 2.
+
+## 2026-12-07 (round 5): option 2 implemented, enforcement off until a census
+
+**Status: per-block pointer maps are implemented on branch
+`work/runtime-int-alias-ptrmap-20261207` and verified at unit level. Not yet
+run in a native build. The walk still behaves as before by default; honouring
+the maps is a runtime switch, to be turned on after the census below.**
+
+Owner decision (2026-12-07): option 2 of round 4.
+
+### Design
+
+- **Map.** One bit per 8-byte word: set = the word may hold a reference and is
+  walked as before; clear = the word is a declared scalar and is never
+  followed. Blocks of 1..30 whole words can be mapped. Anything else, and
+  every block allocated with plain `rt_alloc`, is unmapped and walked
+  conservatively, word by word, as before.
+- **Where it lives.** In spare bits of the size word of the block's registry
+  entry (`src/runtime/rt_ptrmap.h`: bit 62 mapped, bits 32-61 the map, bits
+  0-31 the size). No side table, no extra memory, no extra hash probe: the map
+  is created with the entry, moves with it from the transient table to the
+  persistent raw registry on promotion, and is dropped by `rt_free` and
+  `rt_realloc`. 4,693 of 4,721 struct/class declarations in `src/compiler`
+  have 30 fields or fewer.
+- **ABI.** `rt_alloc_ptrmap(size: i64, ptrmap: i64) -> ptr` next to
+  `rt_alloc`. `rt_transient_raw_owner_register_state` / `_query` carry the
+  size word unchanged (decode with `rt_ptrmap_size`).
+- **Walk.** `spl_transient_raw_words_ptrmap_v1` returns the word array plus
+  the map. The Rust walk (`collections.rs` promote and adopt) and the C walk
+  (`runtime_native.c` promote and adopt, both owner modes) skip the clear
+  words. The Simple twin (`core_memory.spl`) registers every block unmapped,
+  so it keeps the conservative walk.
+- **Codegen (pure-Simple LLVM lane, hosted targets only).**
+  `MirTypeDef.scalar_word_mask` is computed at struct/class lowering from the
+  DECLARED HIR field types (`mir_declared_scalar_word_mask_v1`): only
+  `Int`, `Float`, `Bool`, `Char` are scalar. It is not derived from
+  `MirFieldDef.type_`, because `lower_type` erases unresolved, generic and
+  nominal types to `I64`. The struct aggregate emits `rt_alloc_ptrmap` when the
+  module has the typedef, the operand count equals the declared field count
+  and at least one word is scalar; a declared-scalar word built from a
+  pointer-typed value stays a reference word. SimpleOS, WASI and bare-metal
+  targets keep `rt_alloc` (their runtimes have no such entry).
+  Emission is OPT-IN: only `SIMPLE_LLVM_STRUCT_PTRMAP=1` in the compiler's
+  environment emits `rt_alloc_ptrmap`; otherwise the IR is unchanged. It stays
+  opt-in until steps 1-2 below have linked and run the call. The variable is
+  not part of any object cache key: use a private `SIMPLE_CACHE_SCOPE`.
+- **Switch.** `SIMPLE_TRANSIENT_PTRMAP` (read once by the runtime): unset =
+  maps recorded, walk conservative; `enforce` = scalar words not followed;
+  `census` = conservative walk, and every declared-scalar word that resolves
+  to a live raw block or a live runtime heap object is logged, by the Rust
+  walk and by the C walk alike (core-C owner composition tested; the
+  non-owner `runtime_native.c` fallback is syntax-checked only)
+  (`[ptrmap-census] block= words= map= slot= word= ...`, first 4,096 hits).
+
+### Why enforcement is not the default yet
+
+A field declared `i64` may hold a real reference: an `rt_alloc` result or an
+extern handle kept as an integer (14 files in `src/compiler` and 73 in
+`src/lib` call a raw allocator). With enforcement such a block is no longer
+promoted through that field and is reclaimed at scope end: a use-after-free
+where today there is only over-retention. No unit test can prove the absence
+of such fields in the compiler. The census measures it on a real run.
+
+A census hit is either an integer that aliases a block (the defect) or a real
+reference in a scalar-typed field. They differ in shape: a real reference
+shows on every instance of one `(words, map, slot)` layout; an alias is
+scattered. Group the log by those three fields.
+
+### Measured (unit level, aarch64 host, Rust runtime tests)
+
+| case | before (conservative) | after (`enforce`) |
+|---|---|---|
+| 256 mapped structs, each with an i64 equal to the head of a 2,048-block chain: chain blocks wrongly promoted | 2,048 | 0 |
+| same: promote time | 360-550 µs | 21-37 µs |
+| `rt_alloc` vs `rt_alloc_ptrmap`, 48-byte block, 2M allocations | 199-200 ns alloc, 177 ns free | 199-202 ns alloc, 176-179 ns free |
+
+### What this does not cover
+
+- Integers in dict values and array elements (`id << 3`): option 1 of round 4.
+  #15121 covers the canonical type tables.
+- Tuples, closure captures and enum payloads: still unmapped.
+- Struct copies and resized blocks made through plain `rt_alloc` /
+  `rt_realloc`: unmapped (conservative).
+- Typedefs rebuilt by `loop_module_shape_projection_v1` carry mask 0, and a
+  struct whose typedef is not in the module's `types` is unmapped. Whether
+  the Stage 3 shard lane reaches the backend with the masks was **not
+  measured**; the census run shows it (`blocks=` stays 0 if not).
+- The Rust seed's code generators and the pure-Simple Cranelift adapter do not
+  emit `rt_alloc_ptrmap`.
+
+### Pending native verification (heavy slot)
+
+Run from the branch worktree, each under
+`systemd-run --user --scope -q -p MemoryMax=12G`.
+
+1. Build a Stage 2 from the branch (the sanctioned script, receipt-free stop):
+   `sh scripts/bootstrap/bootstrap-from-scratch.sh --stop-after-stage2`.
+   Steps 2-4 then run that compiler with `SIMPLE_LLVM_STRUCT_PTRMAP=1` and a
+   private `SIMPLE_CACHE_SCOPE`; without the variable no map is emitted and
+   the census is vacuous.
+2. IR check on a small program with a struct that has an `i64` field:
+   `SIMPLE_LLVM_STRUCT_PTRMAP=1 SIMPLE_BOOTSTRAP=1 <stage2>/simple native-build <prog.spl> -o /tmp/ptrmap_probe`
+   and confirm the binary references the entry (`nm /tmp/ptrmap_probe | grep rt_alloc_ptrmap`);
+   run it.
+3. Census: replay MIR shard worker 0/9 of the closure-1649 lane as in round 3
+   with `SIMPLE_TRANSIENT_PTRMAP=census`, stderr to a file, then
+   `grep -o 'words=[0-9]* map=0x[0-9a-f]* slot=[0-9]*' census.log | sort | uniq -c | sort -rn | head -40`.
+   The run must print `[ptrmap-census] summary mapped_blocks=N` lines (at 1,
+   2, 4, ... mapped blocks per thread). No such line means no mapped block
+   reached the walk, and the census proves nothing. The replay argv and
+   environment are those of the round 3 transcript; they are not repeated
+   here, so this step is not copy-paste exact.
+| sort | uniq -c | sort -rn | head -40`.
+4. If `mapped_blocks` is above 0 and no layout shows a systematic hit: the same replay with
+   `SIMPLE_TRANSIENT_PTRMAP=enforce`; compare s2/s3 section times and RSS
+   with the unset run, and run the Stage 2 sanity suite under `enforce`.
+5. One shard replay has dynamic coverage only (review F5: about 620 fields
+   named like `ptr/handle/addr/buf: i64` exist). Before any default flips, run
+   the census over a full bootstrap plus the test suite, or add a static rule
+   (an explicit field opt-out, or no `rt_alloc`/extern result stored into a
+   mapped scalar word).
+6. Only then make emission and `enforce` the default (one line in `rt_ptrmap_mode`,
+   `src/runtime/rt_ptrmap.h`) and admit a Stage 3.
+
+### Tests
+
+- `src/runtime/test/rt_ptrmap_selfcheck.c` via
+  `sh src/runtime/test/check_rt_ptrmap.shs` (core-C lane, promote and adopt).
+- `cargo test -p simple-runtime --lib ptrmap` (Rust lane, 7 tests, one
+  ignored allocation-cost benchmark).
+- `test/01_unit/compiler/backend/llvm_struct_ptrmap_spec.spl` (IR text, mask
+  derivation, portable codec).
