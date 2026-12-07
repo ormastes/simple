@@ -159,9 +159,9 @@ class ModuleIndex:
                     if not name.endswith(".spl"):
                         continue
                     full = os.path.join(dirpath, name)
-                    rel = os.path.relpath(full, repo_root)
+                    rel = os.path.relpath(full, repo_root).replace(os.sep, "/")
                     self.files.add(rel)
-                    parts = list(rel[: -len(".spl")].split(os.sep))
+                    parts = rel[: -len(".spl")].split("/")
                     self._register(parts, rel)
                     if name in ("__init__.spl", "mod.spl"):
                         self._register(parts[:-1], rel, package=True)
