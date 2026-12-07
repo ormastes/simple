@@ -152,19 +152,52 @@ describe "Stage4 selected archive projection":
             dir_remove_all(stage_dir)
             expect(dir_create_all(stage_dir)).to_be(true)
             val raw_obj = stage_dir + "/runtime_audio.o"
+            val deps_src = stage_dir + "/audio_deps.c"
+            val deps_obj = stage_dir + "/audio_deps.o"
+            val combined_obj = stage_dir + "/runtime_audio_combined.o"
             val loc_obj = stage_dir + "/runtime_audio_local.o"
             val loc_syms_path = stage_dir + "/localize.syms"
-            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-I", "src/runtime", "-o", raw_obj, "src/runtime/runtime_audio.c"])
+            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-fcommon", "-I", "src/runtime", "-o", raw_obj, "src/runtime/runtime_audio.c"])
             expect(cc_code).to_equal(0)
             expect(cc_err.contains("error:")).to_be(false)
             val (nm_out, _, nm_code) = process_run(nm, ["-g", "-p", raw_obj])
             expect(nm_code).to_equal(0)
             expect(nm_out.contains(" C ma_atomic_global_lock")).to_be(false)
             expect(nm_out.contains(" C _ma_atomic_global_lock")).to_be(false)
+            expect(nm_out.contains(" B ma_atomic_global_lock") or nm_out.contains(" B _ma_atomic_global_lock")).to_be(true)
+            val deps_code_text = (
+                "#include \"runtime.h\"\n" +
+                "SplValue spl_array_get(SplArray* a, int64_t idx) {{\n" +
+                "    (void)a;\n" +
+                "    (void)idx;\n" +
+                "    SplValue v;\n" +
+                "    v.tag = SPL_NIL;\n" +
+                "    v.as_int = 0;\n" +
+                "    return v;\n" +
+                "}}\n" +
+                "double spl_as_float(SplValue v) {{\n" +
+                "    (void)v;\n" +
+                "    return 0.0;\n" +
+                "}}\n"
+            )
+            expect(file_write(deps_src, deps_code_text)).to_be(true)
+            val (_, deps_err, deps_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-I", "src/runtime", "-o", deps_obj, deps_src])
+            expect(deps_code).to_equal(0)
+            expect(deps_err.contains("error:")).to_be(false)
+            val (_, link_err, link_code) = process_run(cc, ["-r", "-nostdlib", "-o", combined_obj, raw_obj, deps_obj])
+            expect(link_code).to_equal(0)
+            expect(link_err.contains("error:")).to_be(false)
+            val (combined_nm_out, _, combined_nm_code) = process_run(nm, ["-g", "-p", combined_obj])
+            expect(combined_nm_code).to_equal(0)
+            expect(combined_nm_out.contains(" U rt_") or combined_nm_out.contains(" U _rt_")).to_be(false)
+            expect(combined_nm_out.contains(" U spl_") or combined_nm_out.contains(" U _spl_")).to_be(false)
             val obj_fmt = if os == "macos": "macho" else: "elf"
-            val loc_syms = stage4_projection_localization_symbols(nm_out, obj_fmt, ["rt_audio_init"]).unwrap()
+            val loc_res = stage4_projection_localization_symbols(combined_nm_out, obj_fmt, ["rt_audio_init"])
+            expect(loc_res.is_ok()).to_be(true)
+            val loc_syms = loc_res.unwrap()
+            expect(loc_syms.contains("ma_atomic_global_lock") or loc_syms.contains("_ma_atomic_global_lock")).to_be(true)
             expect(file_write(loc_syms_path, loc_syms.join("\n") + "\n")).to_be(true)
-            val (_, objcopy_err, objcopy_code) = process_run(objcopy, ["--localize-symbols=" + loc_syms_path, raw_obj, loc_obj])
+            val (_, objcopy_err, objcopy_code) = process_run(objcopy, ["--localize-symbols=" + loc_syms_path, combined_obj, loc_obj])
             expect(objcopy_code).to_equal(0)
             expect(objcopy_err.trim()).to_equal("")
             val (loc_nm_out, _, loc_nm_code) = process_run(nm, ["-g", "-p", loc_obj])
