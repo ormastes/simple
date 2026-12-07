@@ -1,0 +1,164 @@
+#![allow(primitive_api)] # SPK1 pack flags, resource compression toggles, and container byte length
+# SPK1 Executable, Stubless Library, and WP6 Self-Installer Packing
+#
+# Builds spk-executable/1, spk-library/1, and spk-installer/1 containers over
+# the shared std.common.spk owner and std.nogc_sync_mut.spk.file_io boundary.
+# Self-installers embed the exact canonical .spk archive uncompressed
+# (compress_resources: false) alongside optional offline closure archives.
+
+use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.spk.format.{
+    SpkLimits, SpkManifestSection, SpkSimdTier, SpkRuntimeVariant,
+    default_spk_limits, spk_simd_tier_from_str
+}
+use std.common.spk.platform.{spk_parse_platform_target}
+use std.common.spk.writer.{
+    SpkBuildOptions, SpkResourceInput, build_spk_bytes
+}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.spk.file_io.{write_spk_file_with_mode}
+use compiler.loader.settlement.ssmf_wire.{
+    SSMF_FLAG_EXECUTABLE, SSMF_FLAG_RELOADABLE,
+    default_ssmf_header_v1, encode_ssmf_header_v1
+}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.digest_contract.{
+    DualPackageDigestV2, dual_archive_hasher_v2_new
+}
+
+pub struct SpkPackRequest:
+    format: text                  # "executable" | "library" | "installer"
+    output: text
+    target: text
+    stub_path: text
+    settlement_path: text
+    manifest_toml_path: text
+    archive_path: text            # required for "installer"
+    resource_specs: [text]        # "internal_path=host_file"
+    closure_specs: [text]         # host paths to dependency .spk archives
+    compress_resources: bool
+    simd_tier: text
+    standalone: bool
+
+pub struct PackedSpkArtifact:
+    format: text
+    container: text
+    target: text
+    sha512: text
+    sha256: text
+    length: i64
+    inner_archive_sha512: text
+    inner_archive_sha256: text
+    output: text
+
+fn _dual_hash_bytes(bytes: [u8]) -> Result<DualPackageDigestV2, text>:
+    var hasher = dual_archive_hasher_v2_new()
+    hasher.update(bytes)?
+    hasher.finalize()
+
+fn _default_settlement_bytes(executable: bool) -> Result<[u8], text>:
+    val flags = if executable: SSMF_FLAG_EXECUTABLE else: SSMF_FLAG_RELOADABLE
+    val hdr = default_ssmf_header_v1(0, flags)
+    encode_ssmf_header_v1(hdr, [], [])
+
+pub fn pack_spk_container(req: SpkPackRequest) -> Result<PackedSpkArtifact, text>:
+    if req.output == "":
+        return Err("Specify --output=FILE for SPK packing")
+    if req.target != "":
+        val _t = spk_parse_platform_target(req.target)?
+
+    val limits = default_spk_limits()
+    val is_executable = req.format == "executable" or req.format == "installer"
+    val is_library = req.format == "library"
+    if not is_executable and not is_library:
+        return Err("Unsupported SPK format: {req.format}")
+
+    var stub_bytes: [u8] = []
+    if is_executable:
+        if req.stub_path == "":
+            return Err("Format '{req.format}' requires --stub=FILE")
+        stub_bytes = file_read_regular_no_follow_bounded_bytes(req.stub_path, limits.max_file_bytes)?
+
+    val settlement_bytes = if req.settlement_path != "":
+        file_read_regular_no_follow_bounded_bytes(req.settlement_path, limits.max_settlement_bytes)?
+    else:
+        _default_settlement_bytes(is_executable)?
+
+    val manifest_toml = if req.manifest_toml_path != "":
+        val mb = file_read_regular_no_follow_bounded_bytes(req.manifest_toml_path, limits.max_manifest_bytes)?
+        base_encoding_bytes_to_text(mb)
+    else:
+        "[package]\nname = \"spk-bundle\"\nversion = \"1.0.0\"\nkind = \"app\"\nrole = \"{req.format}\"\n"
+
+    val tier = if req.simd_tier == "": SpkSimdTier.Scalar else: spk_simd_tier_from_str(req.simd_tier)?
+    val target_opt: text? = if req.target == "": None else: Some(req.target)
+    val manifest = SpkManifestSection(
+        manifest_toml: manifest_toml,
+        lock_toml: None,
+        target_triple: target_opt,
+        simd_tier: tier,
+        runtime_variants: []
+    )
+
+    var resources: [SpkResourceInput] = []
+    var inner_sha512 = ""
+    var inner_sha256 = ""
+    var compress = req.compress_resources
+
+    if req.format == "installer":
+        if req.archive_path == "":
+            return Err("Format 'installer' requires --archive=FILE")
+        val archive_bytes = file_read_regular_no_follow_bounded_bytes(req.archive_path, limits.max_resources_compressed_bytes)?
+        val inner_dual = _dual_hash_bytes(archive_bytes)?
+        inner_sha512 = inner_dual.sha512_hex
+        inner_sha256 = inner_dual.sha256_hex
+        # WP1: embed exact canonical .spk uncompressed inside installer wrapper
+        compress = false
+        resources.push(SpkResourceInput(path: "installer/package.spk", data: archive_bytes))
+        for dep_path in req.closure_specs:
+            val dep_bytes = file_read_regular_no_follow_bounded_bytes(dep_path, limits.max_resources_compressed_bytes)?
+            val dep_dual = _dual_hash_bytes(dep_bytes)?
+            resources.push(SpkResourceInput(
+                path: "installer/closure/{dep_dual.sha512_hex}.spk",
+                data: dep_bytes
+            ))
+
+    for spec in req.resource_specs:
+        val eq = spec.index_of("=")
+        if eq < 1 or eq + 1 >= (spec.byte_len() as i64):
+            return Err("Resource mapping requires --resource=archive/path=host/file: {spec}")
+        val res_path = spec.substring(0, eq)
+        val host_file = spec.substring(eq + 1)
+        val res_bytes = file_read_regular_no_follow_bounded_bytes(host_file, limits.max_resources_expanded_bytes)?
+        resources.push(SpkResourceInput(path: res_path, data: res_bytes))
+
+    val options = SpkBuildOptions(
+        executable: is_executable,
+        stub_bytes: stub_bytes,
+        compress_resources: compress,
+        include_stdlib: false,
+        standalone: req.standalone or req.format == "installer"
+    )
+    val spk_bytes = build_spk_bytes(options, settlement_bytes, Some(manifest), resources, limits)?
+    val outer_dual = _dual_hash_bytes(spk_bytes)?
+    val _written = write_spk_file_with_mode(req.output, spk_bytes, is_executable)?
+
+    val container = match req.format:
+        case "executable": "spk-executable/1"
+        case "library": "spk-library/1"
+        case "installer": "spk-installer/1"
+        case _: "spk-unknown"
+
+    Ok(PackedSpkArtifact(
+        format: req.format,
+        container: container,
+        target: req.target,
+        sha512: outer_dual.sha512_hex,
+        sha256: outer_dual.sha256_hex,
+        length: outer_dual.byte_length,
+        inner_archive_sha512: inner_sha512,
+        inner_archive_sha256: inner_sha256,
+        output: req.output
+    ))

@@ -1,0 +1,248 @@
+#![allow(primitive_api)] # Bounded SPK1 binary container inspector fields, resource offsets, and CRC-32
+# Pure-Simple SPK1 Reader, Inspector, Resource Accessor & SIMD Variant Selector
+#
+# Operates over bounded byte buffers or retained file handles without executing
+# payloads. Enforces section bounds, CRC-32 checksums, unique safe resource
+# paths, exact entry lengths, and aggregate expanded-size caps before decoding.
+
+use std.common.crypto.crc32.{crc32_init, crc32_update_portable, crc32_finalize}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.spk.format.{
+    SpkLimits, SpkTrailer, SpkLocatedTrailer, SpkManifestSection, SpkSimdTier,
+    SpkRuntimeVariant,
+    locate_spk_trailer, spk_trailer_has_resources, spk_trailer_has_manifest,
+    spk_trailer_resources_compressed, spk_read_u16_le, spk_read_u32_le,
+    spk_slice_bytes, decode_manifest_section,
+    spk_simd_tier_compatible, spk_simd_tier_rank, spk_simd_tier_best_available
+}
+use std.common.spk.rle.{spk_rle_decompress_bounded}
+
+pub struct SpkResourceIndexEntry:
+    path: text
+    data_offset: i64
+    stored_len: i64
+    uncompressed_size: i64
+    checksum: u32
+    compressed: bool
+
+pub struct SpkInspection:
+    container: text
+    version: i64
+    trailer: SpkTrailer
+    trailer_offset: i64
+    trailing_signature_bytes: i64
+    is_executable: bool
+    is_library: bool
+    has_manifest: bool
+    has_resources: bool
+    resources_compressed: bool
+    manifest: SpkManifestSection?
+    resource_index: [SpkResourceIndexEntry]
+    total_uncompressed_resource_bytes: i64
+
+pub fn spk_crc32_bytes(data: [u8]) -> u32:
+    crc32_finalize(crc32_update_portable(crc32_init(), data))
+
+pub fn validate_spk_resource_path(path: text, max_path_bytes: i64) -> Result<bool, text>:
+    val n = path.byte_len()
+    if n == 0 or n > max_path_bytes:
+        return Err("Invalid SPK resource path length")
+    if path.starts_with("/") or path.starts_with("\\") or path.contains("\\") or path.contains(":"):
+        return Err("Unsafe SPK resource path prefix/separator: {path}")
+    var idx = 0
+    while idx < n:
+        val b = path.byte_at(idx)
+        if b < 32 or b == 127:
+            return Err("Control byte in SPK resource path: {path}")
+        idx = idx + 1
+    for part in path.split("/"):
+        if part == "" or part == "." or part == "..":
+            return Err("Unsafe SPK resource path component in: {path}")
+    Ok(true)
+
+fn _parse_resource_index(
+    bytes: [u8],
+    trailer: SpkTrailer,
+    limits: SpkLimits
+) -> Result<([SpkResourceIndexEntry], i64), text>:
+    if not spk_trailer_has_resources(trailer) or trailer.resources_size == 0:
+        return Ok(([], 0))
+    val res_bytes = spk_slice_bytes(bytes, trailer.resources_offset, trailer.resources_size)?
+    val actual_crc = spk_crc32_bytes(res_bytes)
+    if actual_crc != trailer.resources_checksum:
+        return Err("SPK resources section CRC-32 mismatch")
+    val total = res_bytes.len() as i64
+    if total < 4:
+        return Err("Truncated SPK resources header")
+    val count = spk_read_u32_le(res_bytes, 0)?
+    if count > limits.max_resource_count:
+        return Err("SPK resource count {count} exceeds limit {limits.max_resource_count}")
+
+    val compressed = spk_trailer_resources_compressed(trailer)
+    var offset: i64 = 4
+    var seen: Dict<text, bool> = {}
+    var entries: [SpkResourceIndexEntry] = []
+    var total_expanded: i64 = 0
+    var idx = 0
+    while idx < count:
+        val path_len = spk_read_u16_le(res_bytes, offset)?
+        offset = offset + 2
+        val path_slice = spk_slice_bytes(res_bytes, offset, path_len)?
+        offset = offset + path_len
+        val path = match bytes_to_text_checked(path_slice):
+            case Ok(s): s
+            case Err(_): return Err("Invalid UTF-8 in SPK resource path")
+        validate_spk_resource_path(path, limits.max_path_bytes)?
+        if seen.contains_key(path):
+            return Err("Duplicate SPK resource path: {path}")
+        seen[path] = true
+
+        val stored_len = spk_read_u32_le(res_bytes, offset)?
+        offset = offset + 4
+        var uncompressed_size = stored_len
+        if compressed:
+            uncompressed_size = spk_read_u32_le(res_bytes, offset)?
+            offset = offset + 4
+        if uncompressed_size < 0 or uncompressed_size > limits.max_resources_expanded_bytes:
+            return Err("SPK resource expanded size exceeds limit: {path}")
+        if total_expanded > limits.max_resources_expanded_bytes - uncompressed_size:
+            return Err("SPK aggregate expanded resource size exceeds limit")
+        total_expanded = total_expanded + uncompressed_size
+
+        if offset + stored_len + 4 > total:
+            return Err("Truncated SPK resource entry payload/checksum: {path}")
+        val data_offset = trailer.resources_offset + offset
+        offset = offset + stored_len
+        val checksum = spk_read_u32_le(res_bytes, offset)? as u32
+        offset = offset + 4
+
+        entries.push(SpkResourceIndexEntry(
+            path: path,
+            data_offset: data_offset,
+            stored_len: stored_len,
+            uncompressed_size: uncompressed_size,
+            checksum: checksum,
+            compressed: compressed
+        ))
+        idx = idx + 1
+
+    if offset != total:
+        return Err("Trailing bytes in SPK resources section")
+    Ok((entries, total_expanded))
+
+pub fn inspect_spk_bytes(bytes: [u8], limits: SpkLimits) -> Result<SpkInspection, text>:
+    val located = locate_spk_trailer(bytes, limits)?
+    val trailer = located.trailer
+    val settlement_slice = spk_slice_bytes(bytes, trailer.settlement_offset, trailer.settlement_size)?
+    if spk_crc32_bytes(settlement_slice) != trailer.settlement_checksum:
+        return Err("SPK settlement CRC-32 mismatch")
+
+    var manifest: SpkManifestSection? = None
+    if spk_trailer_has_manifest(trailer) and trailer.manifest_size > 0:
+        val m_slice = spk_slice_bytes(bytes, trailer.manifest_offset, trailer.manifest_size)?
+        manifest = Some(decode_manifest_section(m_slice)?)
+
+    val parsed = _parse_resource_index(bytes, trailer, limits)?
+    val index = parsed.0
+    val total_expanded = parsed.1
+    val is_exe = trailer.stub_size > 0
+    var container = if is_exe: "spk-executable/1" else: "spk-library/1"
+    for entry in index:
+        if entry.path == "installer/package.spk":
+            container = "spk-installer/1"
+            break
+
+    Ok(SpkInspection(
+        container: container,
+        version: trailer.version,
+        trailer: trailer,
+        trailer_offset: located.trailer_offset,
+        trailing_signature_bytes: located.trailing_signature_bytes,
+        is_executable: is_exe,
+        is_library: not is_exe,
+        has_manifest: spk_trailer_has_manifest(trailer),
+        has_resources: spk_trailer_has_resources(trailer),
+        resources_compressed: spk_trailer_resources_compressed(trailer),
+        manifest: manifest,
+        resource_index: index,
+        total_uncompressed_resource_bytes: total_expanded
+    ))
+
+pub fn read_spk_settlement_bytes(bytes: [u8], inspection: SpkInspection) -> Result<[u8], text>:
+    val t = inspection.trailer
+    val slice = spk_slice_bytes(bytes, t.settlement_offset, t.settlement_size)?
+    if spk_crc32_bytes(slice) != t.settlement_checksum:
+        return Err("SPK settlement CRC-32 mismatch")
+    Ok(slice)
+
+pub fn read_spk_resource_bytes(
+    bytes: [u8],
+    inspection: SpkInspection,
+    resource_path: text,
+    limits: SpkLimits
+) -> Result<[u8], text>:
+    for entry in inspection.resource_index:
+        if entry.path == resource_path:
+            val raw = spk_slice_bytes(bytes, entry.data_offset, entry.stored_len)?
+            val payload = if entry.compressed:
+                spk_rle_decompress_bounded(raw, entry.uncompressed_size, limits.max_resources_expanded_bytes)?
+            else:
+                raw
+            if (payload.len() as i64) != entry.uncompressed_size:
+                return Err("SPK resource length mismatch: {resource_path}")
+            if spk_crc32_bytes(payload) != entry.checksum:
+                return Err("SPK resource entry CRC-32 mismatch: {resource_path}")
+            return Ok(payload)
+    Err("SPK resource not found: {resource_path}")
+
+pub fn spk_validate_host_variant(
+    manifest: SpkManifestSection,
+    host_triple: text,
+    host_tier: SpkSimdTier
+) -> Result<bool, text>:
+    if val expected_target = manifest.target_triple:
+        if expected_target != "" and expected_target != host_triple:
+            return Err("Incompatible SPK target: expected {expected_target}, host {host_triple}")
+    if not spk_simd_tier_compatible(manifest.simd_tier, host_tier):
+        return Err("Incompatible SPK SIMD tier")
+    Ok(true)
+
+pub fn spk_select_embedded_runtime(
+    inspection: SpkInspection,
+    host_triple: text,
+    host_tier: SpkSimdTier
+) -> Result<SpkResourceIndexEntry, text>:
+    val manifest = match inspection.manifest:
+        case Some(m): m
+        case None: return Err("SPK missing manifest for runtime variant selection")
+    val effective_host = spk_simd_tier_best_available(host_tier)
+
+    var best_rank: i64 = -1
+    var best_entry: SpkResourceIndexEntry? = None
+    var best_count: i64 = 0
+
+    for variant in manifest.runtime_variants:
+        if variant.target_triple != host_triple:
+            continue
+        val normalized_req = spk_simd_tier_best_available(variant.simd_tier)
+        if not spk_simd_tier_compatible(normalized_req, effective_host):
+            continue
+        var matched_entry: SpkResourceIndexEntry? = None
+        for entry in inspection.resource_index:
+            if entry.path == variant.resource_path:
+                matched_entry = Some(entry)
+                break
+        if val entry = matched_entry:
+            val rank = spk_simd_tier_rank(normalized_req)
+            if rank > best_rank:
+                best_rank = rank
+                best_entry = Some(entry)
+                best_count = 1
+            elif rank == best_rank:
+                best_count = best_count + 1
+
+    if best_count > 1:
+        return Err("Ambiguous equal-rank embedded runtime variants for {host_triple}")
+    if val selected = best_entry:
+        return Ok(selected)
+    Err("No compatible embedded runtime variant for {host_triple}")

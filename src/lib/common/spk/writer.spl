@@ -1,0 +1,168 @@
+#![allow(primitive_api)] # SPK1 binary writer option booleans (executable, compress_resources, standalone)
+# Pure-Simple Deterministic Unsigned SPK1 Writer
+#
+# Builds stubless libraries (spk-library/1), native executables (spk-executable/1),
+# and self-installer containers (spk-installer/1) with bounded path validation,
+# raw or RLE-compressed resources, and 80-byte LE SPK1 trailer.
+
+use std.common.spk.format.{
+    SPK_MAGIC, SPK_VERSION_V1,
+    SPK_FLAG_HAS_RESOURCES, SPK_FLAG_HAS_MANIFEST,
+    SPK_FLAG_COMPRESSED_RESOURCES, SPK_FLAG_HAS_STDLIB, SPK_FLAG_STANDALONE,
+    SpkLimits, SpkTrailer, SpkManifestSection,
+    encode_spk_trailer, encode_manifest_section,
+    spk_push_u16_le, spk_push_u32_le, spk_append_bytes
+}
+use std.common.spk.reader.{spk_crc32_bytes, validate_spk_resource_path}
+use std.common.spk.rle.{spk_rle_compress}
+use std.common.base_encoding.utilities.{base_encoding_text_to_bytes}
+
+pub struct SpkBuildOptions:
+    executable: bool
+    stub_bytes: [u8]
+    compress_resources: bool
+    include_stdlib: bool
+    standalone: bool
+
+pub struct SpkResourceInput:
+    path: text
+    data: [u8]
+
+pub fn spk_executable_options(stub_bytes: [u8]) -> SpkBuildOptions:
+    SpkBuildOptions(
+        executable: true,
+        stub_bytes: stub_bytes,
+        compress_resources: true,
+        include_stdlib: false,
+        standalone: true
+    )
+
+pub fn spk_library_options() -> SpkBuildOptions:
+    SpkBuildOptions(
+        executable: false,
+        stub_bytes: [],
+        compress_resources: true,
+        include_stdlib: false,
+        standalone: false
+    )
+
+fn _encode_resources_blob(
+    resources: [SpkResourceInput],
+    compress: bool,
+    limits: SpkLimits
+) -> Result<[u8], text>:
+    if (resources.len() as i64) > limits.max_resource_count:
+        return Err("Resource count exceeds SPK limit")
+    var out: [u8] = []
+    out = spk_push_u32_le(out, resources.len() as i64)?
+    var seen: Dict<text, bool> = {}
+    var total_expanded: i64 = 0
+    for res in resources:
+        validate_spk_resource_path(res.path, limits.max_path_bytes)?
+        if seen.contains_key(res.path):
+            return Err("Duplicate SPK resource path: {res.path}")
+        seen[res.path] = true
+        val data_len = res.data.len() as i64
+        if total_expanded > limits.max_resources_expanded_bytes - data_len:
+            return Err("Aggregate SPK resource size exceeds expanded limit")
+        total_expanded = total_expanded + data_len
+
+        val path_bytes = base_encoding_text_to_bytes(res.path)
+        out = spk_push_u16_le(out, path_bytes.len() as i64)?
+        out = spk_append_bytes(out, path_bytes)
+
+        val crc = spk_crc32_bytes(res.data)
+        if compress:
+            val compressed = spk_rle_compress(res.data)
+            out = spk_push_u32_le(out, compressed.len() as i64)?
+            out = spk_push_u32_le(out, data_len)?
+            out = spk_append_bytes(out, compressed)
+        else:
+            out = spk_push_u32_le(out, data_len)?
+            out = spk_append_bytes(out, res.data)
+        out = spk_push_u32_le(out, (crc as i64) & 0xFFFFFFFF)?
+    if (out.len() as i64) > limits.max_resources_compressed_bytes:
+        return Err("Encoded SPK resources exceed compressed limit")
+    Ok(out)
+
+pub fn build_spk_bytes(
+    options: SpkBuildOptions,
+    settlement_bytes: [u8],
+    manifest: SpkManifestSection?,
+    resources: [SpkResourceInput],
+    limits: SpkLimits
+) -> Result<[u8], text>:
+    if (settlement_bytes.len() as i64) > limits.max_settlement_bytes:
+        return Err("SPK settlement exceeds max_settlement_bytes")
+    if options.executable and options.stub_bytes.len() == 0:
+        return Err("Executable SPK requires non-empty stub bytes")
+    if not options.executable and options.stub_bytes.len() > 0:
+        return Err("Stubless SPK library cannot carry stub bytes")
+
+    var out: [u8] = []
+    var current_pos: i64 = 0
+    val stub_offset = current_pos
+    var stub_size: i64 = 0
+    if options.executable:
+        out = spk_append_bytes(out, options.stub_bytes)
+        stub_size = options.stub_bytes.len() as i64
+        current_pos = current_pos + stub_size
+
+    val settlement_offset = current_pos
+    val settlement_size = settlement_bytes.len() as i64
+    val settlement_crc = spk_crc32_bytes(settlement_bytes)
+    out = spk_append_bytes(out, settlement_bytes)
+    current_pos = current_pos + settlement_size
+
+    var flags: i64 = 0
+    val resources_offset = current_pos
+    var resources_size: i64 = 0
+    var resources_crc: u32 = 0
+    if resources.len() > 0:
+        flags = flags | SPK_FLAG_HAS_RESOURCES
+        if options.compress_resources:
+            flags = flags | SPK_FLAG_COMPRESSED_RESOURCES
+        val res_blob = _encode_resources_blob(resources, options.compress_resources, limits)?
+        resources_crc = spk_crc32_bytes(res_blob)
+        resources_size = res_blob.len() as i64
+        out = spk_append_bytes(out, res_blob)
+        current_pos = current_pos + resources_size
+
+    val manifest_offset = current_pos
+    var manifest_size: i64 = 0
+    if val m = manifest:
+        val m_bytes = encode_manifest_section(m)?
+        if (m_bytes.len() as i64) > limits.max_manifest_bytes:
+            return Err("SPK manifest exceeds max_manifest_bytes")
+        if m_bytes.len() > 0:
+            flags = flags | SPK_FLAG_HAS_MANIFEST
+            manifest_size = m_bytes.len() as i64
+            out = spk_append_bytes(out, m_bytes)
+            current_pos = current_pos + manifest_size
+
+    if options.include_stdlib:
+        flags = flags | SPK_FLAG_HAS_STDLIB
+    if options.standalone:
+        flags = flags | SPK_FLAG_STANDALONE
+
+    if current_pos + 80 > limits.max_file_bytes:
+        return Err("SPK total output exceeds max_file_bytes")
+
+    val trailer = SpkTrailer(
+        stub_offset: stub_offset,
+        stub_size: stub_size,
+        settlement_offset: settlement_offset,
+        settlement_size: settlement_size,
+        resources_offset: resources_offset,
+        resources_size: resources_size,
+        manifest_offset: manifest_offset,
+        manifest_size: manifest_size,
+        settlement_checksum: settlement_crc,
+        resources_checksum: resources_crc,
+        flags: flags,
+        version: SPK_VERSION_V1,
+        magic: SPK_MAGIC
+    )
+    val trailer_bytes = encode_spk_trailer(trailer)?
+    out = spk_append_bytes(out, trailer_bytes)
+    Ok(out)

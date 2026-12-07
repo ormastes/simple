@@ -239,6 +239,10 @@ impl ManifestSection {
             });
         }
 
+        if offset + 4 > bytes.len() {
+            return None;
+        }
+
         let lock_len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().ok()?) as usize;
         offset += 4;
 

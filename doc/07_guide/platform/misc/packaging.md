@@ -375,3 +375,41 @@ python test/fixtures/pkg/verify_review_remote.py /absolute/native-simple --reque
 On Windows, pass `--mock-launcher` with the executable built from
 `test/fixtures/pkg/review_mock_launcher_windows.c`. The launcher smoke test
 verified exact argument handling and exit propagation through the Python mock.
+
+---
+
+## Native Executable, Library, and Self-Installing SPK Workflows (All Platforms + SimpleOS)
+
+Alongside canonical distribution `.spk` (`simple-spk-archive/1` tar/gzip), the package manager and `src/app/spk_stub/` support native SPK1 containers across Linux (GNU/musl), Windows (MSVC/GNU), macOS, FreeBSD, Wasm, and SimpleOS (`x86_64/aarch64/riscv64/riscv32-unknown-simpleos`):
+
+1. **Pack a standalone executable (`spk-executable/1`) or stubless library (`spk-library/1`):**
+
+```text
+simple pkg pack --format=executable --target=aarch64-unknown-linux-gnu --stub=/path/to/spk_stub --resource=app/program=/path/to/my_app --output=/tmp/my_app.spk
+simple pkg pack --format=library --target=aarch64-unknown-simpleos --resource=lib/core.smf=/path/to/core.smf --output=/tmp/my_lib.spk
+```
+
+2. **Pack a WP6 offline self-installer (`spk-installer/1`):**
+   Embeds the canonical `.spk` with RLE compression disabled (`installer/package.spk`) plus any offline closure dependencies (`installer/closure/<sha512>.spk`):
+
+```text
+simple pkg pack --format=installer --target=aarch64-unknown-linux-gnu --stub=/path/to/spk_stub --archive=/tmp/sdk.spk --output=/tmp/simple_setup
+```
+
+3. **Inspect any container without launching:**
+
+```text
+simple pkg inspect --archive /tmp/simple_setup
+```
+
+4. **Install from an authenticated archive or standalone setup (`SHA-512` + `ML-DSA-87` / dual `Ed25519+ML-DSA-87`):**
+
+```text
+simple pkg install --archive=/tmp/sdk.spk --detached-manifest=/tmp/sdk.v2.sdn --trust-root=/tmp/root.sdn --prefix=/opt/simple
+/tmp/simple_setup --inspect
+/tmp/simple_setup --unattended --prefix=/opt/simple --detached-manifest=/tmp/setup.v2.sdn --trust-root=/tmp/root.sdn
+simple pkg rollback --prefix=/opt/simple --package=@alice/sdk --generation=<gen-id>
+simple pkg uninstall --prefix=/opt/simple --package=@alice/sdk
+```
+
+Loose unauthenticated `--archive` installs are refused fail-closed (`unauthenticated_loose_archive`). On SimpleOS, `pkg inspect` and `spk_simpleos_adapter` target `/usr/bin`, `/bin`, `/sys/apps`, and `/SYS/SIMPLETOOL.SDN`. See [Secure Coding Guide — SPK release signing and first install](../../crypto/secure_coding.md#11-spk-release-signing-and-first-install).

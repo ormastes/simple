@@ -799,4 +799,76 @@ mod tests {
         let err = reader.load_from_bytes(&bytes).unwrap_err();
         assert!(matches!(err, PackageError::CompressionError(_)));
     }
+
+    #[test]
+    fn test_rle_254_non_repeating_prefix_roundtrip() {
+        let writer = PackageWriter::new();
+        let reader = PackageReader::new();
+        let mut payload: Vec<u8> = (0u8..254u8).collect();
+        payload.extend(std::iter::repeat(0x41u8).take(128));
+        let manifest = ManifestSection {
+            manifest_toml: "name = \"rle254\"".to_string(),
+            ..Default::default()
+        };
+        let settlement = empty_settlement();
+        let resources = vec![ResourceEntry {
+            path: "data/rle254.bin".to_string(),
+            data: payload.clone(),
+            uncompressed_size: payload.len() as u32,
+            checksum: crc32(&payload),
+        }];
+        let spk_bytes = writer.build_to_vec(&settlement, &manifest, &resources).unwrap();
+        let loaded = reader.load_from_bytes(&spk_bytes).unwrap();
+        assert_eq!(loaded.resources.len(), 1);
+        assert_eq!(loaded.resources[0].data, payload);
+    }
+
+    #[test]
+    fn test_bidirectional_golden_if_dir_set() {
+        let writer = PackageWriter::new();
+        let reader = PackageReader::new();
+        let mut payload: Vec<u8> = (0u8..254u8).collect();
+        payload.extend(std::iter::repeat(0x41u8).take(128));
+        let manifest = ManifestSection {
+            manifest_toml: "name = \"rust_golden\"".to_string(),
+            ..Default::default()
+        };
+        let settlement = empty_settlement();
+        let resources = vec![ResourceEntry {
+            path: "data/rust_golden.bin".to_string(),
+            data: payload.clone(),
+            uncompressed_size: payload.len() as u32,
+            checksum: crc32(&payload),
+        }];
+        let spk_bytes = writer.build_to_vec(&settlement, &manifest, &resources).unwrap();
+        let loaded = reader.load_from_bytes(&spk_bytes).unwrap();
+        assert_eq!(loaded.resources.len(), 1);
+        assert_eq!(loaded.resources[0].path, "data/rust_golden.bin");
+        assert_eq!(loaded.resources[0].data, payload);
+
+        if let Ok(dir) = std::env::var("SPK_GOLDEN_DIR") {
+            let dir_path = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir_path).unwrap();
+            let rust_path = dir_path.join("from_rust.spk");
+            std::fs::write(&rust_path, &spk_bytes).unwrap();
+
+            let simple_path = dir_path.join("from_simple.spk");
+            if simple_path.exists() {
+                let simple_bytes = std::fs::read(&simple_path).unwrap();
+                let loaded_simple = reader.load_from_bytes(&simple_bytes).unwrap();
+                let rle_res = loaded_simple
+                    .resources
+                    .iter()
+                    .find(|r| r.path == "data/rle254.bin")
+                    .expect("from_simple.spk must contain data/rle254.bin");
+                assert_eq!(rle_res.data, payload);
+                let rt_res = loaded_simple
+                    .resources
+                    .iter()
+                    .find(|r| r.path == "rt/neon.so")
+                    .expect("from_simple.spk must contain rt/neon.so");
+                assert!(!rt_res.data.is_empty());
+            }
+        }
+    }
 }

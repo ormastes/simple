@@ -1,24 +1,45 @@
 use app.pkg.archive.{package_buffered_archive_limits, package_online_archive_limits}
 use app.pkg.pack.{pack_package_archive}
+use app.pkg.pack_spk.{SpkPackRequest, pack_spk_container}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
 use std.log.{error}
 
 struct PackagePackArguments:
+    format: text
     plan: text
     root: text
     output: text
     target: text
+    stub: text
+    settlement: text
+    manifest_toml: text
+    archive_path: text
+    resources: [text]
+    closures: [text]
+    compress_resources: bool
+    simd_tier: text
+    standalone: bool
     release_sidecar: bool
     streaming_stored: bool
     streaming_fixed: bool
 
 fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, text>:
+    var format = "archive"
     var plan = ""
     var root = ""
     var output = ""
     var target = ""
+    var stub = ""
+    var settlement = ""
+    var manifest_toml = ""
+    var archive_path = ""
+    var resources: [text] = []
+    var closures: [text] = []
+    var compress_resources = true
+    var simd_tier = "scalar"
+    var standalone = false
     var release_sidecar = false
     var streaming_stored = false
     var streaming_fixed = false
@@ -36,12 +57,23 @@ fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, te
                 return Err("Duplicate package pack option: --release-sidecar")
             release_sidecar = true
             continue
+        if arg == "--compress-resources":
+            compress_resources = true
+            continue
+        if arg == "--no-compress-resources":
+            compress_resources = false
+            continue
+        if arg == "--standalone":
+            standalone = true
+            continue
         val equals = arg.index_of("=")
         if equals < 1 or equals + 1 >= arg.byte_len():
             return Err("Package pack options require --name=value")
         val option = arg.substring(0, equals)
         val value = arg.substring(equals + 1)
-        if option == "--plan" and plan == "":
+        if option == "--format":
+            format = value
+        elif option == "--plan" and plan == "":
             plan = value
         elif option == "--payload-root" and root == "":
             root = value
@@ -49,13 +81,38 @@ fn parse_package_pack_arguments(args: [text]) -> Result<PackagePackArguments, te
             output = value
         elif option == "--target" and target == "":
             target = value
+        elif option == "--stub" and stub == "":
+            stub = value
+        elif option == "--settlement" and settlement == "":
+            settlement = value
+        elif option == "--manifest-toml" and manifest_toml == "":
+            manifest_toml = value
+        elif option == "--archive" and archive_path == "":
+            archive_path = value
+        elif option == "--resource":
+            resources.push(value)
+        elif option == "--closure":
+            closures.push(value)
+        elif option == "--simd-tier":
+            simd_tier = value
         else:
             return Err("Unknown or duplicate package pack option: {option}")
     if streaming_stored and streaming_fixed: return Err("Select only one streaming gzip profile")
-    if plan == "" or root == "" or output == "":
-        return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
-    Ok(PackagePackArguments(plan: plan, root: root, output: output, target: target,
-        release_sidecar: release_sidecar, streaming_stored: streaming_stored, streaming_fixed: streaming_fixed))
+    if format == "archive":
+        if plan == "" or root == "" or output == "":
+            return Err("Specify --plan=FILE, --payload-root=DIR and --output=FILE")
+    elif format == "executable" or format == "library" or format == "installer":
+        if output == "":
+            return Err("Specify --output=FILE for --format={format}")
+    else:
+        return Err("Unsupported --format={format} (expected archive, executable, library, or installer)")
+    Ok(PackagePackArguments(
+        format: format, plan: plan, root: root, output: output, target: target,
+        stub: stub, settlement: settlement, manifest_toml: manifest_toml,
+        archive_path: archive_path, resources: resources, closures: closures,
+        compress_resources: compress_resources, simd_tier: simd_tier, standalone: standalone,
+        release_sidecar: release_sidecar, streaming_stored: streaming_stored, streaming_fixed: streaming_fixed
+    ))
 
 fn run_package_pack_command(args: [text], as_json: bool) -> i64:
     val options = match parse_package_pack_arguments(args):
@@ -63,6 +120,52 @@ fn run_package_pack_command(args: [text], as_json: bool) -> i64:
         case Err(reason):
             error("pkg", "pkg pack: {reason}")
             return 1
+    if options.format != "archive":
+        val req = SpkPackRequest(
+            format: options.format,
+            output: options.output,
+            target: options.target,
+            stub_path: options.stub,
+            settlement_path: options.settlement,
+            manifest_toml_path: options.manifest_toml,
+            archive_path: options.archive_path,
+            resource_specs: options.resources,
+            closure_specs: options.closures,
+            compress_resources: options.compress_resources,
+            simd_tier: options.simd_tier,
+            standalone: options.standalone
+        )
+        val packed = match pack_spk_container(req):
+            case Ok(v): v
+            case Err(reason):
+                error("pkg", "pkg pack: {reason}")
+                return 1
+        if as_json:
+            print json_value_serialize(json_value_object_from([
+                ("status", JsonValue.Str("packed")),
+                ("container", JsonValue.Str(packed.container)),
+                ("format", JsonValue.Str(packed.format)),
+                ("target", JsonValue.Str(packed.target)),
+                ("sha512", JsonValue.Str(packed.sha512)),
+                ("sha256", JsonValue.Str(packed.sha256)),
+                ("length", JsonValue.Int(packed.length)),
+                ("inner_archive_sha512", JsonValue.Str(packed.inner_archive_sha512)),
+                ("output", JsonValue.Str(packed.output))
+            ]))
+        else:
+            print sdn_encode_canonical(SdnValue.Dict({
+                "status": SdnValue.String("packed"),
+                "container": SdnValue.String(packed.container),
+                "format": SdnValue.String(packed.format),
+                "target": SdnValue.String(packed.target),
+                "sha512": SdnValue.String(packed.sha512),
+                "sha256": SdnValue.String(packed.sha256),
+                "length": SdnValue.Int(packed.length),
+                "inner_archive_sha512": SdnValue.String(packed.inner_archive_sha512),
+                "output": SdnValue.String(packed.output)
+            }))
+        return 0
+
     val limits = if options.streaming_stored or options.streaming_fixed: package_online_archive_limits() else: package_buffered_archive_limits()
     if as_json and options.release_sidecar:
         error("pkg", "pkg pack: --release-sidecar emits canonical SDN. Choose the default output mode.")

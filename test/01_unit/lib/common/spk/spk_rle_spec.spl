@@ -1,0 +1,51 @@
+# @req REQ-SPK-002 REQ-SPK-003
+# @manual_section SPK1 RLE codec, 0xFE sentinel safety, and bounded decompression
+
+use std.spec.*
+use std.common.spk.rle.{
+    SPK_RLE_MAX_LITERAL, spk_rle_compress, spk_rle_decompress_bounded
+}
+
+describe "SPK1 RLE resource codec":
+    it "handles empty input and compressible runs":
+        val empty_enc = spk_rle_compress([])
+        expect(empty_enc.len() as i64).to_equal(0)
+        val empty_dec = spk_rle_decompress_bounded(empty_enc, 0, 1024).unwrap()
+        expect(empty_dec.len() as i64).to_equal(0)
+
+        var runs: [u8] = []
+        var i = 0
+        while i < 300:
+            runs.push(0x41u8)
+            i = i + 1
+        val comp = spk_rle_compress(runs)
+        expect((comp.len() as i64) < 300).to_equal(true)
+        val restored = spk_rle_decompress_bounded(comp, 300, 1024).unwrap()
+        expect(restored.len() as i64).to_equal(300)
+        expect(restored[299] as i64).to_equal(0x41)
+
+    it "prevents 0xFE marker collision on 254-byte non-repeating prefixes":
+        var payload: [u8] = []
+        var b = 0
+        while b < 254:
+            payload.push(b.to_u8())
+            b = b + 1
+        var r = 0
+        while r < 128:
+            payload.push(0x55u8)
+            r = r + 1
+        val comp = spk_rle_compress(payload)
+        expect(SPK_RLE_MAX_LITERAL).to_equal(253)
+        expect((comp[0] as i64) != 0xFE).to_equal(true)
+        val restored = spk_rle_decompress_bounded(comp, payload.len() as i64, 4096).unwrap()
+        expect(restored.len() as i64).to_equal(payload.len() as i64)
+        expect(restored[0] as i64).to_equal(0)
+        expect(restored[253] as i64).to_equal(253)
+        expect(restored[381] as i64).to_equal(0x55)
+
+    it "rejects excessive expansion, truncated streams, and zero-length tokens":
+        val comp = spk_rle_compress([0x42u8; 64])
+        expect(spk_rle_decompress_bounded(comp, 64, 32).is_err()).to_equal(true)
+        expect(spk_rle_decompress_bounded([0xFFu8, 10u8], 10, 64).is_err()).to_equal(true)
+        expect(spk_rle_decompress_bounded([0x00u8, 0x41u8], 1, 64).is_err()).to_equal(true)
+        expect(spk_rle_decompress_bounded([0xFEu8, 10u8, 0u8], 10, 64).is_err()).to_equal(true)

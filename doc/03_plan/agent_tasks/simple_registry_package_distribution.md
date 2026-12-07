@@ -3,6 +3,8 @@
 Date: 2026-11-30. Target: user-authorized `release/1.0.0` work lane, landed
 through reviewed PRs. Canonical contract:
 [design](../../05_design/infra/simple_registry_package_distribution.md).
+Companion executable and self-installing SPK proposal (WP6 adapter and v2 crypto contract, 2026-12-07):
+[Complete executable and self-installing SPK in Simple](../release/1.0.0/complete_executable_and_self_installing_spk_2026-12-07.md).
 User selected the supplied consolidated architecture. This ledger preserves the
 full scope; incomplete rows must not become done marks through partial tests.
 
@@ -930,3 +932,19 @@ support/download rows, parent/child ownership and submodule inventory, actual
 config/tools and config/registry consumers, import adapters and resolver-SFFI audit.
 Do not duplicate this whole design into separately edited phase folders. Append
 research with attribution rather than overwrite other sessions' work.
+
+## WP6 Native SPK1 Executable & Self-Installer Verification (2026-12-07)
+
+- Host: `Linux thor 6.8.12-1021-tegra #1 SMP PREEMPT Thu Aug  6 21:56:04 PDT 2026 aarch64 aarch64 aarch64 GNU/Linux`
+- Rust↔Simple SPK1 parity: `cargo test ... -p simple-runtime --lib loader::package` -> `33 passed; 0 failed` (including `test_rle_254_non_repeating_prefix_roundtrip` and `test_bidirectional_golden_if_dir_set` with `SPK_GOLDEN_DIR`), paired with native `spk_verify --inspect-rust-fixture` (`PASS rust->simple golden fixture`).
+- Executable SPK (`demo_app.spk`, `spk-executable/1`, 741,938 bytes, SHA-512 `55df8c71788e14b23ee3322578c66f7e1cb0cb75173071478885be452eab68d8d14f9e29a8147a1e17a895f0482c50be3a3032ee6db6301ab94fa6ec78a5a6c8`) packed via native `simple_pkg` and executed from `/tmp` with minimal environment `PATH=/usr/bin:/bin` under UTF-8/spaced path `/tmp/spk clean host 테스트/demo_app.spk`:
+  - Cold launch (`hello world`): `DEMO_APP_OK args=hello,world`, exit `7`, `18.35 ms`, max RSS `10752 KiB`, zero install receipts, zero leftover temp scratch dirs.
+  - Warm launch (`hello world`): `18.17 ms`, max RSS `10880 KiB`.
+  - Lazy compressed resource read (`SPK_PRINT_RESOURCE=assets/greeting.txt`): `Hello from bundled SPK resource!`, exit `0`, `9.84 ms`, max RSS `11008 KiB`.
+- Canonical Archive SPK (`demo-1.0.0.spk`, 575 bytes, SHA-512 `25c38a6a0d3a6292a5161b4ee6fe74ed3accefa08a5fce5deac270d42e8d110d2d7c2994e5414c433067867227a68638094e03330913933a1056dd1a28c39a25`) and WP6 Self-Installer (`simple_setup`, `spk-installer/1`, 633,027 bytes, SHA-512 `00265550b2cfb2ae80c60a6be32afbbf5ce9e41f9ce41c0b3a8950cd1de845b1293ce4d95855e7287f061723d170ef4a085ef47c685aa8dcfb3bb0ee38eafae7`) with ML-DSA-87 v2 detached release manifest:
+  - `--inspect` read-only output (`rc=0`), unattended guard without `--yes`/`--unattended` (`rc=2`).
+  - Clean offline install: `494.35 ms`, max RSS `69688 KiB`, inner SHA-512 matched `25c38a6a...`, installed `@demo/hello` executed `HELLO_FROM_INSTALLED_PKG` (`rc=0`).
+  - Warm repeat install: `476.62 ms`, max RSS `69692 KiB`, `status: already_active`.
+  - Direct `simple_pkg install --archive=demo-1.0.0.spk` parity: identical `gen-1.0.0-25c38a6a0d3a6292` and inner SHA-512; loose `--archive` without metadata refused (`unauthenticated_loose_archive`, `rc=1`).
+  - Tampered SPK1 payload copy refused (`SPK resources section CRC-32 mismatch`, `rc=126`, no activation); `--uninstall` cleanly removed entrypoint wrapper and `active.sdn` (`rc=0`).
+- Qualification boundary: natively qualified on `aarch64-unknown-linux-gnu`; off-host targets (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu`, `aarch64-apple-darwin`, `x86_64-unknown-freebsd`, and SimpleOS guest image) retain `pending` native execution status.

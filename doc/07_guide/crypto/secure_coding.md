@@ -65,16 +65,23 @@ match check:
         pass_do_nothing
 ```
 
-### 4. Signed Release Manifest Verification (`SHA-512` + `Ed25519` baseline)
+### 4. Signed Release Manifest Verification (`SHA-512` + `Ed25519` legacy compat baseline)
+
+> **Compatibility scope:** `verify_release_manifest_ed25519` is the `LegacyCompat` baseline (`CryptoPolicyProfile.LegacyCompat`: `release-digest -> sha256`/`sha512`, `sign -> ed25519`). New high-value SPK releases target `HighMargin` (`release-digest -> sha512`, `sign -> ml-dsa-87` or dual `ed25519+ml-dsa-87`, `offline-root-sign -> slh-dsa-sha2-256s`).
 
 ```simple
 use std.common.crypto.purpose.{
     ReleaseManifestV1, VerifyReleaseResult,
-    release_digest_sha512, verify_release_manifest_ed25519
+    streaming_release_digest_new, verify_release_manifest_ed25519_digest
 }
 
-# Build manifest from release_digest_sha512(image_bytes) and verify against pinned root:
-val res = verify_release_manifest_ed25519(trusted_pk, "rel-root-2026", 1, manifest, signature, image_bytes)
+# Stream file chunks into streaming_release_digest_new() and verify against pinned v1 root:
+var streamer = streaming_release_digest_new()
+streamer.update(chunk)
+val res = verify_release_manifest_ed25519_digest(
+    trusted_pk, "rel-root-2026", 1, manifest, signature,
+    streamer.finalize(), streamer.total_bytes()
+)
 match res:
     case VerifyReleaseResult.Ok(verified):
         # Safe to consume verified.release_version and verified.digest_hex
@@ -169,3 +176,37 @@ match ml_kem_1024_encaps_checked(peer_ek1568, random_m32):
 
 - **Storage encryption (`src/os/services/nvfs/core/encryption_v2.spl`):** Requires 32-byte non-zero CSPRNG entropy (`nvfs_v2_accept_entropy`), derives keys via `hkdf_sha512`, seals blocks with `nvfs_v2_seal_record` (`AES-256-GCM` + partitioned writer nonce counters + snapshot-rollback detection), and supports resumable journaled migration (`NvfsMigrationJournalV2`).
 - **Update authentication (`src/os/services/update/tuf_versioned_v2.spl`):** Reads v1 (`Ed25519` + `SHA-256`), v2 (`ML-DSA-87` + `SHA-512`), and dual-root rotation (`tuf_v2_verify_dual_root_rotation`), enforces monotonic `TufRollbackFloor`, and rejects schema `> 2` with `TUF_V2_UPGRADE_REQUIRED`.
+
+### 11. SPK release signing and first install (`purpose` IDs: `release-digest`, `sign`, `offline-root-sign`)
+
+Package releases and WP6 self-installers authenticate through `std.common.crypto.purpose` (`HighMargin` policy: `release-digest -> sha512`, `sign -> ml-dsa-87` or dual `ed25519+ml-dsa-87`, `offline-root-sign -> slh-dsa-sha2-256s`) and `app.pkg.registry_trust_v2`. Never trust keys or checksums shipped solely inside an unverified download; bootstrap trust in the outer setup via OS code signing or an externally pinned root key and detached signed v2 metadata.
+
+1. **Signed offline archive example (`ML-DSA-87` + streaming `SHA-512`):**
+
+```simple
+use std.common.crypto.purpose.{
+    ReleaseManifestV1, streaming_release_digest_new,
+    sign_release_manifest_ml_dsa_87, verify_release_manifest_ml_dsa_87_digest
+}
+use app.pkg.digest_contract.{package_file_dual_digest_streaming}
+use app.pkg.registry_trust_v2.{
+    SpkReleaseMetadataV2, SpkTrustKeysV2, default_v2_trust_floor,
+    verify_spk_release_v2_streaming
+}
+
+val floor = default_v2_trust_floor(1, 1)
+val verified = verify_spk_release_v2_streaming(
+    "/opt/offline/objects/sha512/my_pkg.spk", 536870912,
+    meta_v2, floor, pinned_keys,
+    "simple.official", "@alice/sdk", "distribution", "aarch64-unknown-linux-gnu",
+    now_unix, [], mldsa_sig
+)
+```
+
+2. **Independently authenticated WP6 installer example (`ed25519+ml-dsa-87` dual signature):**
+   - Outer setup digest (`meta_v2.outer_digest`, `sha512`) and inner canonical archive digest (`meta_v2.inner_digest`, `sha512`) are bound together in detached signed metadata verified against an independently provisioned root before `spk-installer/1` unpacks `installer/package.spk`.
+
+3. **Negative case (archive and adjacent checksum both replaced):**
+   - An attacker replaces both `my_pkg.spk` and its adjacent `.sha256` / `.sha512` checksum file without the pinned `ML-DSA-87` / dual signing key.
+   - `verify_spk_release_v2_streaming` computes the actual SHA-512 over `my_pkg.spk`, rejects the forged manifest/signature (`policy_verification_failed`), and leaves the active generation pointer untouched.
+   - Once `RegistryTrustFloorV2.min_schema_version == 2` is pinned, offering a v1 (`schema_version: 1`) manifest or downgraded `ed25519`-only signature fails closed with `policy_downgrade_schema` / `policy_downgrade_signature_suite`, even on offline/cache hits.

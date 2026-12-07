@@ -1,0 +1,136 @@
+#![allow(primitive_api)] # Fixed 248-byte binary SSMF wire header integer offsets, sizes, and flags
+# Rust-Compatible 248-Byte SSMF Settlement Header Wire Codec
+#
+# Matches src/compiler_rust/loader/src/smf/settlement.rs (SettlementHeader,
+# 248 bytes, little-endian on Tier-1 targets, magic "SSMF", version 1).
+# Reused by SPK1 builders/readers so Pure-Simple settlement sections remain
+# wire-compatible with Rust SettlementHeader inspection.
+
+use std.common.spk.format.{
+    spk_read_u16_le, spk_read_u32_le, spk_read_u64_le,
+    spk_push_u16_le, spk_push_u32_le, spk_push_u64_le, spk_append_bytes
+}
+
+pub val SSMF_MAGIC: text = "SSMF"
+pub val SSMF_VERSION_V1: i64 = 1
+pub val SSMF_HEADER_SIZE: i64 = 248
+
+pub val SSMF_FLAG_EXECUTABLE: i64 = 1
+pub val SSMF_FLAG_RELOADABLE: i64 = 2
+pub val SSMF_FLAG_HAS_NATIVES: i64 = 4
+pub val SSMF_FLAG_COMPRESSED: i64 = 8
+pub val SSMF_FLAG_DEBUG: i64 = 16
+
+@allow(primitive_api)
+pub struct SsmfHeaderV1:
+    version: i64
+    flags: i64
+    arch: i64
+    code_offset: i64
+    code_size: i64
+    data_offset: i64
+    data_size: i64
+    entry_point_index: i64
+    func_count: i64
+    module_count: i64
+
+pub fn default_ssmf_header_v1(arch: i64, flags: i64) -> SsmfHeaderV1:
+    SsmfHeaderV1(
+        version: SSMF_VERSION_V1,
+        flags: flags,
+        arch: arch,
+        code_offset: SSMF_HEADER_SIZE,
+        code_size: 0,
+        data_offset: SSMF_HEADER_SIZE,
+        data_size: 0,
+        entry_point_index: 0,
+        func_count: 0,
+        module_count: 1
+    )
+
+pub fn encode_ssmf_header_v1(header: SsmfHeaderV1, code_bytes: [u8], data_bytes: [u8]) -> Result<[u8], text>:
+    var out: [u8] = []
+    # 0x00..0x04: magic "SSMF"
+    out.push(0x53u8)
+    out.push(0x53u8)
+    out.push(0x4Du8)
+    out.push(0x46u8)
+    # 0x04..0x06: version u16, 0x06..0x08: flags u16
+    out = spk_push_u16_le(out, header.version)?
+    out = spk_push_u16_le(out, header.flags)?
+    # 0x08: arch u8, 0x09..0x10: reserved/padding (7 bytes to align u64 at 0x10)
+    out.push((header.arch & 0xFF).to_u8())
+    var pad = 0
+    while pad < 7:
+        out.push(0u8)
+        pad = pad + 1
+
+    # 12 (offset, size) u64 LE pairs (192 bytes: 0x10..0xD0)
+    # 0: string_table, 1: code, 2: data, 3..11: zeroed tables
+    val code_off = SSMF_HEADER_SIZE
+    val code_sz = code_bytes.len() as i64
+    val data_off = code_off + code_sz
+    val data_sz = data_bytes.len() as i64
+
+    out = spk_push_u64_le(out, SSMF_HEADER_SIZE)?
+    out = spk_push_u64_le(out, 0)?
+    out = spk_push_u64_le(out, code_off)?
+    out = spk_push_u64_le(out, code_sz)?
+    out = spk_push_u64_le(out, data_off)?
+    out = spk_push_u64_le(out, data_sz)?
+    var pair_idx = 3
+    while pair_idx < 12:
+        out = spk_push_u64_le(out, 0)?
+        out = spk_push_u64_le(out, 0)?
+        pair_idx = pair_idx + 1
+
+    # 0xD0..0xF8: 10 u32 counts/checksums (40 bytes)
+    out = spk_push_u32_le(out, header.func_count)?
+    out = spk_push_u32_le(out, 0)?  # global_count
+    out = spk_push_u32_le(out, 0)?  # type_count
+    out = spk_push_u32_le(out, header.module_count)?
+    out = spk_push_u32_le(out, 0)?  # native_lib_count
+    out = spk_push_u32_le(out, 0)?  # dep_count
+    out = spk_push_u32_le(out, header.entry_point_index)?
+    out = spk_push_u32_le(out, 0)?  # flags2 / reserved
+    out = spk_push_u32_le(out, 0)?  # code_crc
+    out = spk_push_u32_le(out, 0)?  # data_crc
+
+    out = spk_append_bytes(out, code_bytes)
+    out = spk_append_bytes(out, data_bytes)
+    Ok(out)
+
+pub fn decode_ssmf_header_v1(bytes: [u8]) -> Result<SsmfHeaderV1, text>:
+    val total = bytes.len() as i64
+    if total < SSMF_HEADER_SIZE:
+        return Err("SSMF buffer smaller than 248-byte header")
+    if (bytes[0] as i64) != 0x53 or (bytes[1] as i64) != 0x53 or (bytes[2] as i64) != 0x4D or (bytes[3] as i64) != 0x46:
+        return Err("Invalid SSMF magic")
+    val version = spk_read_u16_le(bytes, 4)?
+    if version != SSMF_VERSION_V1:
+        return Err("Unsupported SSMF version: {version}")
+    val flags = spk_read_u16_le(bytes, 6)?
+    val arch = bytes[8] as i64
+    val code_offset = spk_read_u64_le(bytes, 0x20)?
+    val code_size = spk_read_u64_le(bytes, 0x28)?
+    val data_offset = spk_read_u64_le(bytes, 0x30)?
+    val data_size = spk_read_u64_le(bytes, 0x38)?
+    if code_offset < SSMF_HEADER_SIZE or code_offset > total or code_size > total - code_offset:
+        return Err("SSMF code section out of bounds")
+    if data_offset < SSMF_HEADER_SIZE or data_offset > total or data_size > total - data_offset:
+        return Err("SSMF data section out of bounds")
+    val func_count = spk_read_u32_le(bytes, 0xD0)?
+    val module_count = spk_read_u32_le(bytes, 0xDC)?
+    val entry_point_index = spk_read_u32_le(bytes, 0xE8)?
+    Ok(SsmfHeaderV1(
+        version: version,
+        flags: flags,
+        arch: arch,
+        code_offset: code_offset,
+        code_size: code_size,
+        data_offset: data_offset,
+        data_size: data_size,
+        entry_point_index: entry_point_index,
+        func_count: func_count,
+        module_count: module_count
+    ))
