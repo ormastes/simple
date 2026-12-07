@@ -3694,7 +3694,8 @@ impl MirLowering:
         result
 
     me dict_get_f64_option_handle(base: HirExpr, raw: LocalId, value_type: MirType, value_hir_type: HirType?) -> LocalId:
-        """`d.get(k)` over `Dict<_, f64>`: the canonical `f64?` Option handle.
+        """`d.get(k)` over `Dict<_, f64>` / `Dict<_, f32>`: the canonical
+        `f64?` / `f32?` Option handle.
 
         The decoded double has no spare bits, so a miss used to read back as
         a float and `== nil`, `??`, `if val`, `.is_some()` and `{x}` ran
@@ -3710,8 +3711,15 @@ impl MirLowering:
           that of every other Option handle (ensure_option_handle, Some(x)).
 
         The result is an i64 handle typed `f64?`, so every consumer takes
-        its `f64?` handle lowering unchanged."""
-        var inner_hir = HirType(kind: HirTypeKind.Float(64), span: base.span)
+        its `f64?` handle lowering unchanged. Over f32 the decoded F32 is
+        widened by emit_option_handle_with_disc, so the handle holds f64 bits
+        like every `f32?` handle, and it is typed `f32?` (the shortest-f32
+        `{x}` render, the narrowing unwrap)."""
+        var float_bits = 64
+        match value_type.kind:
+            case MirTypeKind.F32: float_bits = 32
+            case _: ()
+        var inner_hir = HirType(kind: HirTypeKind.Float(float_bits), span: base.span)
         if val declared_inner = value_hir_type:
             inner_hir = declared_inner
         val option_hir = HirType(kind: HirTypeKind.Optional(inner_hir), span: base.span)
@@ -3987,23 +3995,24 @@ impl MirLowering:
                     bool_value_type = bool_value_hir
                 self.remember_local_hir_type(get_local.id, HirType(kind: HirTypeKind.Optional(bool_value_type), span: base.span), 0, 0)
                 return get_local
-            var value_is_f64 = false
+            var value_is_float = false
             match dict_result_type.kind:
-                case MirTypeKind.F64: value_is_f64 = true
+                case MirTypeKind.F64 | MirTypeKind.F32: value_is_float = true
                 case _: ()
-            if as_option and value_is_f64:
-                # A float has no spare bits for absence, so the decoded double
-                # cannot carry the miss: return the real `f64?` Option handle
-                # instead (owner decision 2026-12-07, TODO 889).
+            if as_option and value_is_float:
+                # A float has no spare bits for absence, so the decoded
+                # f64 / f32 cannot carry the miss: return the real `f64?` /
+                # `f32?` Option handle instead (owner decision 2026-12-07,
+                # TODO 889).
                 return self.dict_get_f64_option_handle(base, get_local, dict_result_type, dict_value_hir_type)
             var decoded = self.decode_runtime_value(get_local, dict_result_type)
             # Only the decode arms that TRANSFORM the raw word destroy the miss
             # sentinel, and only those may be guarded: the struct / enum /
             # array / dict arms already pass `3` through untouched (so nil
             # already survives), and re-casting the sentinel into one of their
-            # aggregate representations would be nonsense. `d.get(k)` over f64
-            # never reaches here: it returned its Option handle above
-            # (dict_get_f64_option_handle).
+            # aggregate representations would be nonsense. `d.get(k)` over
+            # f64 / f32 never reaches here: it returned its Option handle
+            # above (dict_get_f64_option_handle).
             val guardable_value_type = self.mir_type_is_integer(dict_result_type) or self.mir_type_is_str(dict_result_type)
             if as_option and guardable_value_type:
                 decoded = self.dict_get_preserve_flat_nil(get_local, decoded, dict_result_type)
@@ -4203,11 +4212,13 @@ impl MirLowering:
           `bool?` word (`d.get(k)` over bool, decoded in place, no handle):
           branch on rt_is_none, render the unwrapped payload with its scalar
           renderer;
-        - a struct / class Optional: branch on rt_is_none, render the
-          interpreter's constant `<Name>` / `<object>` label;
-        - any other payload type (enums) keeps the old lowering. A
-          `d.get(k)` over f64 is an `f64?` handle
-          (dict_get_f64_option_handle) and takes the handle arm.
+        - a struct / class / user-enum Optional: branch on rt_is_none,
+          render the interpreter's constant `<Name>` / `<object>` label
+          (an enum handle is never Option-tagged, so rt_is_none reads it as
+          present; the `d.get(k)` miss word 3 as absent);
+        - any other payload type keeps the old lowering. A `d.get(k)` over
+          f64 / f32 is an `f64?` / `f32?` handle (dict_get_f64_option_handle)
+          and takes the handle arm.
         A payload-typed `if val` binder is not Optional-typed and is skipped.
         doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
         var inner_kind = 0
@@ -4239,7 +4250,7 @@ impl MirLowering:
             return None
         val bare = not debug
         if inner_kind == 5:
-            # A struct / class Optional (TODO 889 P1). Its MIR type is the
+            # A struct / class / user-enum Optional (TODO 889). Its MIR type is the
             # `(bool, T)` tuple, so the generic render read fields off the
             # Option word: `(false, )` when present, SIGSEGV when absent.
             # Presence comes from rt_is_none -- the `== None` predicate,
@@ -4278,7 +4289,8 @@ impl MirLowering:
                 # Read it in place, allocating nothing: rt_is_none answers 3
                 # (and a None handle), rt_unwrap_or_self leaves the flat word
                 # (or unwraps a handle's 0/1), and enum_payload_value takes
-                # both true forms (1, 11). Flat f64/f32 words stay open.
+                # both true forms (1, 11). A `d.get(k)` over f64 / f32 is a
+                # handle (dict_get_f64_option_handle), never a flat word.
                 if not self.is_runtime_value_local(local.id):
                     return None
                 match option_type.kind:
@@ -4347,13 +4359,16 @@ impl MirLowering:
 
     me nominal_interp_label(hir_type: HirType) -> text:
         """The interpreter's interpolation text of a record value: `<Name>`
-        for a struct, `<object>` for a class, "" for anything else."""
+        for a struct or a user enum (value_to_string's `<type_name>`, which
+        is the enum's name for every variant), `<object>` for a class, ""
+        for anything else. Result / Option are not Named enum types here
+        (pinned: a plain `{r}` and an `Option<i64>` take no label)."""
         match hir_type.kind:
             case HirTypeKind.Named(owner, _):
                 val nominal_kind = enum_payload_nominal_kind(owner, self.symbols)
                 if nominal_kind == 1:
                     return "<object>"
-                if nominal_kind == 2:
+                if nominal_kind == 2 or nominal_kind == 3:
                     val parts = self.symbols.symbol_name_scalar_raw(owner.id).split(".")
                     val short = parts[parts.len() - 1]
                     if short != "":

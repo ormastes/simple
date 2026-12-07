@@ -197,3 +197,57 @@ describe "payload-typed uses of the d.get(k) handle match an f64? parameter":
 
     it "var x = d.get(k); x = 2.0 re-boxes the new value":
         expect(same_as_param_control("fn f(k: text) -> bool:\n" + F64D + "    var x = d.get(k)\n    x = 2.0\n    x == nil\n", "fn f(y: f64?) -> bool:\n    var x = y\n    x = 2.0\n    x == nil\n")).to_equal(true)
+
+val F32D = "    var d: Dict<text, f32> = {}\n    d[\"a\"] = 0.1\n"
+
+fn f32_consumer_reads_handle(src: text, consumer: text) -> bool:
+    val s = shape_of(src)
+    if not builds_f64_handle(s):
+        return false
+    first_index(s.callees, consumer) > first_index(s.callees, "rt_enum_new")
+
+describe "native d.get(k) over f32 keeps absence in a real f32? Option handle":
+    it "x == nil tests the handle":
+        expect(f32_consumer_reads_handle("fn f(k: text) -> bool:\n" + F32D + "    val x = d.get(k)\n    x == nil\n", "rt_is_none")).to_equal(true)
+
+    it "if val v = d.get(k) tests the handle":
+        val src = "fn f(k: text) -> f32:\n" + F32D + "    if val v = d.get(k):\n        return v\n    0.0\n"
+        expect(f32_consumer_reads_handle(src, "rt_is_some")).to_equal(true)
+        expect(count_of(shape_of(src).labels, "exists_check_some")).to_equal(1)
+
+    it "x.is_some() tests the handle":
+        expect(f32_consumer_reads_handle("fn f(k: text) -> bool:\n" + F32D + "    val x = d.get(k)\n    x.is_some()\n", "rt_is_some")).to_equal(true)
+
+    it "a returned d.get(k) is the handle itself":
+        expect(builds_f64_handle(shape_of("fn f(k: text) -> f32?:\n" + F32D + "    d.get(k)\n"))).to_equal(true)
+
+    it "{x} renders bare through the shortest-f32 renderer, or nil":
+        val s = shape_of("fn f(k: text) -> text:\n" + F32D + "    val x = d.get(k)\n    \"v={{x}}\"\n")
+        expect(builds_f64_handle(s)).to_equal(true)
+        expect(count_of(s.labels, "interp_opt_some") == 1 and count_of(s.labels, "interp_opt_none") == 1).to_equal(true)
+        expect(count_of(s.calls, "interp_opt_some/rt_raw_f32_to_string")).to_equal(1)
+        expect(count_of(s.callees, "rt_raw_f64_to_string")).to_equal(0)
+        expect(count_of(s.strings, "nil") == 1 and count_of(s.strings, "Option::Some(") == 0).to_equal(true)
+
+    it "{x:?} renders Option::Some(v) / Option::None":
+        val s = shape_of("fn f(k: text) -> text:\n" + F32D + "    val x = d.get(k)\n    \"v={{x:?}}\"\n")
+        expect(builds_f64_handle(s)).to_equal(true)
+        expect(count_of(s.calls, "interp_opt_some/rt_raw_f32_to_string")).to_equal(1)
+        expect(count_of(s.strings, "Option::Some(") == 1 and count_of(s.strings, "Option::None") == 1 and count_of(s.strings, "nil") == 0).to_equal(true)
+
+    it "d[k] over f32 decodes the float and builds no handle":
+        val s = shape_of("fn f(k: text) -> f32:\n" + F32D + "    d[k]\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_value_as_float") == 1 and count_of(s.callees, "rt_enum_new") == 0).to_equal(true)
+
+describe "payload-typed uses of the f32 d.get(k) handle match an f32? parameter":
+    it "narrowed x + 1.0 unwraps the handle first":
+        expect(same_as_param_control("fn f(k: text) -> f32:\n" + F32D + "    val x = d.get(k)\n    if x != nil:\n        return x + 1.0\n    0.0\n", "fn f(x: f32?) -> f32:\n    if x != nil:\n        return x + 1.0\n    0.0\n")).to_equal(true)
+
+    it "d.get(k) == 1.5 compares the unwrapped payload behind a presence test":
+        expect(same_as_param_control("fn f(k: text) -> bool:\n" + F32D + "    d.get(k) == 1.5\n", "fn f(x: f32?) -> bool:\n    x == 1.5\n")).to_equal(true)
+
+    it "d.get(k) ?? 0.0 matches an f32? parameter":
+        expect(same_as_param_control("fn f(k: text) -> f32:\n" + F32D + "    d.get(k) ?? 0.0\n", "fn f(x: f32?) -> f32:\n    x ?? 0.0\n")).to_equal(true)
+
+    it "var x = d.get(k); x = 2.0 re-boxes the new value":
+        expect(same_as_param_control("fn f(k: text) -> bool:\n" + F32D + "    var x = d.get(k)\n    x = 2.0\n    x == nil\n", "fn f(y: f32?) -> bool:\n    var x = y\n    x = 2.0\n    x == nil\n")).to_equal(true)

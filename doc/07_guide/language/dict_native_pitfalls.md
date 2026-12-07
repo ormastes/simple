@@ -170,7 +170,7 @@ exposure — always also search for `: {`-style dict declarations.
 | `d.len()` / `d.length()` | correct count since 2026-08-01 (measured: local **and** function parameter). The old **-1** does not reproduce; struct-field receivers remain unmeasured | yes for locals/params |
 | `d.get(k)` — miss, `V` = `i64` / `bool` | correct `nil` since 2026-08-01 — `== nil` true, `?? default` fires | yes |
 | `d.get(k)` — miss, `V` = `text` | correct `nil` — re-verified 2026-08-07 on current source (see re-verification note above); the row title below was stale | yes |
-| `d.get(k)` — miss, `V` = `f64` | **FIXED in the seed (2026-08-18)** by the float-vs-nil arm in `src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs` (compares against the f64 whose BITS are the nil word, not numeric 3.0). Re-verified 2026-11-03 on the deployed seed: probe `PROBE F64MISS: true` under both `interpret` and `jit`; canary `test/01_unit/compiler/dict_get_miss_returns_nil_spec.spl` 14/14. **Pure-Simple MIR path (2026-12-07, owner decision, TODO 889):** `d.get(k)` over f64 now returns a real `f64?` Option handle (`dict_get_f64_option_handle` in `expr_dispatch.spl`: miss = bare nil word, hit = `rt_enum_new` handle, no presence bit, no NaN sentinel), so `== nil`, `??`, `if val`, `.is_some()`, `{x}` and `{x:?}` take the `f64?` handle lowering (MIR-shape spec `test/01_unit/compiler/50.mir/dict_get_f64_option_handle_spec.spl`, 15/15; the seed float-vs-nil arm is a separate path and unchanged). `V = f32` is NOT covered and still loses the miss. Not yet run natively on a self-hosted binary. Record: `doc/08_tracking/bug/native_dict_f64_get_nil_sentinel_collides_with_stored_3_2026-08-17.md` | **YES** (seed JIT) |
+| `d.get(k)` — miss, `V` = `f64` | **FIXED in the seed (2026-08-18)** by the float-vs-nil arm in `src/compiler_rust/compiler/src/mir/lower/lowering_expr_ops.rs` (compares against the f64 whose BITS are the nil word, not numeric 3.0). Re-verified 2026-11-03 on the deployed seed: probe `PROBE F64MISS: true` under both `interpret` and `jit`; canary `test/01_unit/compiler/dict_get_miss_returns_nil_spec.spl` 14/14. **Pure-Simple MIR path (2026-12-07, owner decision, TODO 889):** `d.get(k)` over f64 now returns a real `f64?` Option handle (`dict_get_f64_option_handle` in `expr_dispatch.spl`: miss = bare nil word, hit = `rt_enum_new` handle, no presence bit, no NaN sentinel), so `== nil`, `??`, `if val`, `.is_some()`, `{x}` and `{x:?}` take the `f64?` handle lowering (MIR-shape spec `test/01_unit/compiler/50.mir/dict_get_f64_option_handle_spec.spl`; the seed float-vs-nil arm is a separate path and unchanged). `V = f32` takes the same path since the follow-up (branch `work/889-f32-dget-enum`): an `f32?` handle over f64 bits, `{x}` through the shortest-f32 `rt_raw_f32_to_string` (same spec, 26/26). Not yet run natively on a self-hosted binary. Record: `doc/08_tracking/bug/native_dict_f64_get_nil_sentinel_collides_with_stored_3_2026-08-17.md` | **YES** (seed JIT) |
 | `d.get(k)` — hit, `V` = `bool`, value `true` | correct since 2026-08-01 (`.get()` on a bool dict now returns the raw 3-state word) | yes |
 | `d.get(k)` — hit, `V` = `i64` / `text` | correct since `7e83e92ce314` (was `7`→`56`) | yes |
 | `d.get(k)` — hit, `V` = struct/class/enum | correct since `7e83e92ce314` (was a segfaulting corrupt `Option`) | yes |
@@ -251,9 +251,9 @@ exposure — always also search for `: {`-style dict declarations.
   `text`, `.get(k)`'s miss handling (`== nil`, `?? default`) is correct on the
   current native/JIT lane — the guard above is still the right default for
   everything else (struct/enum/array/dict decode is unmeasured on a miss; `f64`
-  returns a real `f64?` Option handle in the pure-Simple MIR since 2026-12-07
-  but is unverified at runtime on the self-hosted lane; `f32` is still
-  unguarded — so treat both as unsafe until a native run proves them).
+  and `f32` return a real `f64?` / `f32?` Option handle in the pure-Simple MIR
+  since 2026-12-07 but are unverified at runtime on the self-hosted lane — so
+  treat both as unsafe until a native run proves them).
 - **Count** — `d.len()` is correct again as of 2026-08-01 for local and
   parameter receivers; the `d.keys().len()` workaround is no longer required
   for those, though it stays correct. Struct-field receivers have **not** been
