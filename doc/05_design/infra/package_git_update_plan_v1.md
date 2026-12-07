@@ -50,7 +50,7 @@ not repoint a mutable live cache before commit. Before publication recheck exact
 manifest/lock bytes and witnesses; journal every swap and recovery phase under the
 writer lock. Existing multi-path operations do not provide instantaneous global
 old-or-new view+lock visibility; that requires a shared generation pointer/read
-authority. This owner does not claim that guarantee or reinstate snpm update.
+authority. This owner does not claim that guarantee or reinstate spm update.
 
 Tests: pure focused spec covers complete snapshot/dev preservation and early
 frozen/offline/unknown/path/duplicate/input mismatch refusal. Runtime qualification

@@ -37,7 +37,7 @@ passing scenarios. See the
 |---|---|
 | Initial hosting | GitHub admission/policy repository, trusted CI, static HTTPS reads, publisher-owned Releases for artifacts; OCI/GHCR optional |
 | Registry owner | `ormastes` controls official namespace admission, trust roots, moderation and provider policy |
-| Client | `src/app/pkg/` is the canonical facade; `simple add/install/publish` and `simple snpm` delegate through compatibility adapters |
+| Client | `src/app/pkg/` is the canonical facade; `simple add/install/publish` and `simple spm` delegate through compatibility adapters |
 | Archive | `.spk` distribution is real tar plus gzip with canonical SDN metadata; package algorithms execute in pure Simple |
 | Native bundle | Loader SPK1 remains a separate executable/module format and can be an archive payload |
 | Platforms | Same logical version, explicitly distinct host/ABI/profile/role/CPU/compatibility variants and digests |
@@ -60,8 +60,8 @@ new admission even if compiled payload bytes are reused.
 
 The supplied source audit found real Git/path, SDN manifest, storage and receipt
 machinery in `app/pkg`; registry dependencies and transitive/frozen/no-op
-semantics remain incomplete. Legacy `app/install` and snpm installation paths
-contain placeholder success; snpm range-prefix stripping is not SemVer solving.
+semantics remain incomplete. Legacy `app/install` and spm installation paths
+contain placeholder success; spm range-prefix stripping is not SemVer solving.
 Both `app/package.registry` and `app/package/registry` claim a logical registry
 namespace, with conflicting HTTP/OCI/cache implementation and stubs. Map actual
 imports and dispatch before moving files; retain tested forwarding modules only
@@ -421,7 +421,7 @@ Organization delegation and admission remain separate work.
 [GitHub repository REST API](https://docs.github.com/en/rest/repos/repos#get-a-repository)
 
 CLI target contract (new/extended unless already proved): existing `simple pkg`,
-`simple snpm`, top-level aliases; `pkg login --provider github`, `register
+`simple spm`, top-level aliases; `pkg login --provider github`, `register
 --repository`, `pack --target`, `inspect --archive`, `publish --channel`,
 `publish status --request`, `sync --frozen`, `search --kind`, global install,
 update and verify. Publish returns `uploaded|submitted|pending|accepted|rejected`
@@ -474,7 +474,7 @@ gzip/tar layouts have explicit imports; pseudo-tar is rejected. Native
 `spk-executable/1` SPK1 preserves Settlement/custom resource RLE/TOML/trailer
 semantics pending separate compatibility specification; no silent codec flag reuse.
 
-One typed `PackageManifest` has explicit adapters from project `simple.sdn`, snpm
+One typed `PackageManifest` has explicit adapters from project `simple.sdn`, spm
 `package.sdn`, SimpleOS and native bundle TOML. Conflicts fail. New archives put
 canonical `metadata/package.sdn` first, then integrity metadata, then sorted
 normalized payload paths; generated root compatibility manifests must agree.
@@ -832,7 +832,7 @@ real byte, network, policy, protocol, concurrency or promotion behavior.
 
 The supplied audit's Simple sources are pinned beneath
 [Simple baseline](https://github.com/ormastes/simple/tree/6a7fa7e1b0e97c7b9c0a0cb1ed665c32151953e4):
-`src/app/pkg`, `install`, `snpm`, both registry trees; `src/lib/common/compress`,
+`src/app/pkg`, `install`, `spm`, both registry trees; `src/lib/common/compress`,
 `archive/zip.spl`, `crypto/sha256.spl`; SimpleOS tar/registry; Rust loader package
 format/writer/reader (external compatibility inspection only); release version,
 support and `src/app/release`; candidate/release/publish/T32 workflows; bootstrap

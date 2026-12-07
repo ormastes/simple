@@ -50,4 +50,4 @@ known newer rollback floor and all profile budgets. No execution is claimed here
 Remaining work: root-owned command adapter/output, real signed fixture execution,
 hosted sparse/generated search-index protocol with authentication and moderation,
 ranking/description fields, pagination and measured memory/performance. Existing
-snpm placeholder search must not claim this profile until explicitly adapted.
+spm placeholder search must not claim this profile until explicitly adapted.

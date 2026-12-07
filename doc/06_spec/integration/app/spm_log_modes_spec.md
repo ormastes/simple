@@ -1,6 +1,6 @@
-# snpm-log_modes_spec
+# spm-log_modes_spec
 
-> Purpose: This spec proves snpm log mode CLI options.
+> Purpose: This spec proves spm log mode CLI options.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -9,9 +9,9 @@
 <details>
 <summary>Full Scenario Manual</summary>
 
-# snpm-log_modes_spec
+# spm-log_modes_spec
 
-Purpose: This spec proves snpm log mode CLI options.
+Purpose: This spec proves spm log mode CLI options.
 
 ## At a Glance
 
@@ -19,17 +19,17 @@ Purpose: This spec proves snpm log mode CLI options.
 |-------|-------|
 | Category | Application |
 | Status | Active |
-| Source | `test/integration/app/snpm-log_modes_spec.spl` |
+| Source | `test/integration/app/spm-log_modes_spec.spl` |
 | Updated | 2026-08-26 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Purpose and audience
-Purpose: This spec proves snpm log mode CLI options.
+Purpose: This spec proves spm log mode CLI options.
 Audience: Maintainers of the Simple integration suite reviewing this behavior.
 
 ## Scenarios
 
-### snpm log mode CLI options
+### spm log mode CLI options
 
 #### shows shared log options in help
 
@@ -48,9 +48,9 @@ Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# @req: REQ-SNPMLOGMODES-001
+# @req: REQ-SPMLOGMODES-001
 step("shows shared log options in help")
-val (out, err, code) = _run_snpm(["--help"])
+val (out, err, code) = _run_spm(["--help"])
 expect(code).to_equal(0)
 expect(out).to_contain("--log-mode")
 expect(out).to_contain("--progress")
@@ -75,9 +75,9 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-INTEGRATION
 step("supports log-mode json for usage output")
 step("supports log-mode json for usage output")
-val (out, err, code) = _run_snpm(["--log-mode=json"])
+val (out, err, code) = _run_spm(["--log-mode=json"])
 expect(code).to_equal(0)
-expect(out).to_contain("\"command\":\"snpm\"")
+expect(out).to_contain("\"command\":\"spm\"")
 expect(out).to_contain("\"status\":\"usage\"")
 ```
 
@@ -100,10 +100,10 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-INTEGRATION
 step("supports dot progress for usage output")
 step("supports dot progress for usage output")
-val (out, err, code) = _run_snpm(["--progress=dot"])
+val (out, err, code) = _run_spm(["--progress=dot"])
 expect(code).to_equal(0)
 expect(out).to_start_with(".")
-expect(out).to_contain("Usage: simple snpm")
+expect(out).to_contain("Usage: simple spm")
 ```
 
 </details>
@@ -125,7 +125,7 @@ Reproduction: this block contains the complete executable scenario source.
 # @req REQ-SSPEC-INTEGRATION
 step("rejects invalid log mode")
 step("rejects invalid log mode")
-val (out, err, code) = _run_snpm(["--log-mode=noisy"])
+val (out, err, code) = _run_spm(["--log-mode=noisy"])
 expect(code).to_equal(1)
 ```
 
@@ -150,7 +150,7 @@ expect(code).to_equal(1)
 Requirements covered by the scenarios in this manual:
 
 - `REQ-SSPEC-INTEGRATION`
-- `REQ-SNPMLOGMODES-001`
+- `REQ-SPMLOGMODES-001`
 <!-- sspec-maintain:traceability:end -->
 
 <!-- sspec-maintain:provenance:start -->
@@ -169,29 +169,29 @@ Analyzer: `1`; rules: `ssdoc-rules/1`
 Raw score: **86/100**; effective score: **86/100**; blockers: **0**.
 
 SSpec documentization score: 86/100
-source: test/integration/app/snpm_log_modes_spec.spl
-mirror: doc/06_spec/integration/app/snpm_log_modes_spec.md (current)
+source: test/integration/app/spm_log_modes_spec.spl
+mirror: doc/06_spec/integration/app/spm_log_modes_spec.md (current)
 findings: 6 blockers: 0
   narrative=100 structure=100 oracle=70
   traceability=100 evidence=70 coverage=100 maintainability=70
   cache=not-used suppressed=0
   lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
-doc/06_spec/integration/app/snpm_log_modes_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
+doc/06_spec/integration/app/spm_log_modes_spec.md:1:1: advice SSDOC-MNT-005 [maintainability] (-10): generated manual lacks verification or troubleshooting guidance
   why: Operators need recovery and evidence interpretation guidance.
   improve: Author verification and recovery facts in SSpec and regenerate.
-doc/06_spec/integration/app/snpm_log_modes_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
+doc/06_spec/integration/app/spm_log_modes_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: scope, assumptions/preconditions, primary workflow, unsupported/limitations, recovery/troubleshooting
   why: A test dump is not a complete professional specification manual.
   improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
-test/integration/app/snpm_log_modes_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 4 unexplained numeric expected value(s)
+test/integration/app/spm_log_modes_spec.spl:1:1: advice SSDOC-ORA-003 [oracle] (-30): 4 unexplained numeric expected value(s)
   why: Reviewers need to know why a magic expected value is authoritative.
   improve: Name the authoritative expected value or add a '# oracle:' explanation.
-test/integration/app/snpm_log_modes_spec.spl:26:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'shows shared log options in help' has no retained capture or evidence
+test/integration/app/spm_log_modes_spec.spl:26:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'shows shared log options in help' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/integration/app/snpm_log_modes_spec.spl:34:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'supports log-mode json for usage output' has no retained capture or evidence
+test/integration/app/spm_log_modes_spec.spl:34:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'supports log-mode json for usage output' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
-test/integration/app/snpm_log_modes_spec.spl:43:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'supports dot progress for usage output' has no retained capture or evidence
+test/integration/app/spm_log_modes_spec.spl:43:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'supports dot progress for usage output' has no retained capture or evidence
   why: Professional manuals need retained observable evidence.
   improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
 <!-- sspec-maintain:scorecard:end -->

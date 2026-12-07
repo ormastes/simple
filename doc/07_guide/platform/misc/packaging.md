@@ -152,9 +152,9 @@ an existing `simple.sdn` project as well. It includes development dependencies
 and preserves `simple.lock`. It writes real package views to `packages/` for
 `package.sdn` or `simple_modules/` for `simple.sdn`.
 
-The `snpm install` compatibility command uses `spl_modules/` for project
+The `spm install` compatibility command uses `spl_modules/` for project
 views and shares `package.lock.sdn`. Its direct registry selectors use
-`@scope/name`. `snpm pack` takes the same explicit pack plan and payload root
+`@scope/name`. `spm pack` takes the same explicit pack plan and payload root
 as `pkg pack`. See the [manual and test evidence](../../../03_plan/agent_tasks/simple_registry_package_distribution.md)
 for the qualification status of each entrypoint.
 
@@ -243,7 +243,7 @@ host without claiming runtime qualification for that target.
 The filesystem operations are read-only. The report proves consistency of the
 local inputs. Registry submission and admission are separate operations. Keep
 the exact validated files for submission. `simple publish` and
-`simple snpm publish` accept the same options and require `--dry-run`.
+`simple spm publish` accept the same options and require `--dry-run`.
 
 ## Troubleshooting
 
