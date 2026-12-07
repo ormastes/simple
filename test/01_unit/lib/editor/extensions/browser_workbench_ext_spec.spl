@@ -1,0 +1,119 @@
+# Phase 3 Browser workbench extension, lazy visual presenter, hot-swap drain,
+# versioned scoped service, failure fallback, and deactivation hygiene spec.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count}
+use std.editor.extensions.host.{ExtensionHost, extension_host_with_builtins, extension_host_with_builtin_handlers}
+use std.editor.extensions.scoped_view_service.{ScopedViewServiceRegistry}
+use std.editor.extensions.builtin.browser_workbench_ext.{
+    browser_workbench_ext_load,
+    browser_workbench_ext_manifest,
+    browser_workbench_activation_reset,
+    browser_workbench_visual_loaded,
+    browser_workbench_mark_visual_loaded,
+    browser_sidebar_reused_caret_providers
+}
+
+describe "Phase 3 browser.workbench extension & ScopedViewServiceRegistry":
+
+    it "1. activates lazily on onCommand:browser.show without loading visual presenter":
+        browser_workbench_activation_reset()
+        val loaded = browser_workbench_ext_load()
+        expect(loaded.manifest.name).to_equal("browser.workbench")
+        expect(loaded.manifest.contributes_commands.len()).to_equal(6)
+        expect(loaded.manifest.contributes_views.len()).to_equal(3)
+
+        val host = extension_host_with_builtin_handlers()
+        expect(host.is_active("browser.workbench")).to_equal(false)
+        expect(browser_workbench_visual_loaded()).to_equal(false)
+
+        expect(host.activate_command("browser.show")).to_equal(1)
+        expect(host.is_active("browser.workbench")).to_equal(true)
+        expect(browser_workbench_visual_loaded()).to_equal(false)
+
+        match host.dispatch_command("browser.show", "tab-1"):
+            case Ok(cmd_line): expect(cmd_line).to_equal("/browser show tab-1")
+            case Err(e): expect(e).to_equal("")
+
+    it "2. supports lazy visual load, second attach, and safe fallback on visual failure":
+        var reg = ScopedViewServiceRegistry.new()
+        reg.register_provider("browser.workbench", "browser.semantic_service", Count(value: 1))
+        val h = reg.acquire_service("browser.workbench", "browser.semantic_service", Count(value: 1), "caret-1", "tab-1").unwrap()
+        expect(h.revoked).to_equal(false)
+
+        val att1 = reg.attach_view("browser.workbench", "browser.semantic_subtree", "smux", "pane-1", "tab-1")
+        val att2 = reg.attach_view("browser.workbench", "browser.targets", "smux", "pane-2", "tab-1")
+        expect(reg.active_attachment_count("browser.workbench").value).to_equal(2)
+
+        reg.register_presenter("browser.workbench", "browser.lazy_visual_presenter", "compact_v1")
+        val fail_res = reg.load_visual_presenter("browser.lazy_visual_presenter", true, "gpu_surface_init_failed")
+        expect(fail_res.is_err()).to_be(true)
+        # Task / semantic handle and views remain usable after presenter load failure:
+        expect(reg.active_handle_count("browser.workbench").value).to_equal(1)
+        expect(reg.active_attachment_count("browser.workbench").value).to_equal(2)
+        expect(reg.loaded_presenter_count("browser.workbench").value).to_equal(0)
+
+        val ok_res = reg.load_visual_presenter("browser.lazy_visual_presenter", false, "").unwrap()
+        browser_workbench_mark_visual_loaded()
+        expect(ok_res.loaded).to_be(true)
+        expect(browser_workbench_visual_loaded()).to_be(true)
+        reg.detach_view(att1.attachment_id)
+        expect(reg.active_attachment_count("browser.workbench").value).to_equal(1)
+
+    it "3. drains in-flight commands before hot-swapping presenter variant":
+        var reg = ScopedViewServiceRegistry.new()
+        reg.register_presenter("browser.workbench", "browser.lazy_visual_presenter", "v1_compact")
+        reg.load_visual_presenter("browser.lazy_visual_presenter", false, "")
+        reg.begin_command("browser.lazy_visual_presenter")
+
+        val busy_swap = reg.hot_swap_presenter("browser.lazy_visual_presenter", "v2_split")
+        expect(busy_swap.is_err()).to_be(true)
+
+        reg.end_command("browser.lazy_visual_presenter")
+        val clean_swap = reg.hot_swap_presenter("browser.lazy_visual_presenter", "v2_split").unwrap()
+        expect(clean_swap.active_variant).to_equal("v2_split")
+        expect(clean_swap.swap_count.value).to_equal(1)
+
+    it "4. rejects incompatible scoped service provider major version":
+        var reg = ScopedViewServiceRegistry.new()
+        reg.register_provider("browser.workbench", "browser.semantic_service", Count(value: 2))
+        val bad = reg.acquire_service("browser.workbench", "browser.semantic_service", Count(value: 1), "caret-1", "tab-1")
+        expect(bad.is_err()).to_be(true)
+
+    it "5. leaves zero leftovers on deactivation and supports clean reactivation":
+        val host = extension_host_with_builtins()
+        expect(host.activate("browser.workbench")).to_equal(true)
+
+        var reg = ScopedViewServiceRegistry.new()
+        reg.register_provider("browser.workbench", "browser.semantic_service", Count(value: 1))
+        reg.acquire_service("browser.workbench", "browser.semantic_service", Count(value: 1), "caret-1", "tab-1")
+        reg.attach_view("browser.workbench", "browser.semantic_subtree", "smux", "pane-1", "tab-1")
+        reg.register_presenter("browser.workbench", "browser.lazy_visual_presenter", "v1_compact")
+        reg.load_visual_presenter("browser.lazy_visual_presenter", false, "")
+        expect(reg.leftover_count("browser.workbench").value).to_equal(3)
+
+        expect(host.deactivate("browser.workbench")).to_equal(true)
+        reg.deactivate_extension("browser.workbench")
+        expect(host.is_active("browser.workbench")).to_equal(false)
+        expect(reg.leftover_count("browser.workbench").value).to_equal(0)
+
+        expect(host.activate("browser.workbench")).to_equal(true)
+        expect(host.is_active("browser.workbench")).to_equal(true)
+
+    it "6. wires Caret A2UI handlers and reuses Caret sidebar providers without duplicating tasks":
+        val providers = browser_sidebar_reused_caret_providers()
+        expect(providers.contains("caret.session_roster")).to_be(true)
+        expect(providers.contains("caret.attention_queue")).to_be(true)
+        expect(providers.contains("caret.active_terminal")).to_be(true)
+        expect(providers.contains("caret.active_composer")).to_be(true)
+
+        val host = extension_host_with_builtin_handlers()
+        match host.dispatch_command("caret.a2ui.hotswap", "v2_detailed"):
+            case Ok(out): expect(out).to_equal("/a2ui hotswap v2_detailed")
+            case Err(e): expect(e).to_equal("")
+        match host.dispatch_command("caret.a2ui.compose", "full"):
+            case Ok(out): expect(out).to_equal("/a2ui compose full")
+            case Err(e): expect(e).to_equal("")
+        match host.dispatch_command("caret.continue", "task-42"):
+            case Ok(out): expect(out).to_equal("/caret continue task-42")
+            case Err(e): expect(e).to_equal("")
