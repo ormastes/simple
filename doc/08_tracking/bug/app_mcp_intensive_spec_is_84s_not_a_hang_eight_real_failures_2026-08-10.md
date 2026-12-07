@@ -1,6 +1,6 @@
 # `app_mcp_intensive_spec` is not hung — it is an 84s spec, RED with 8 real failures
 
-Status: OPEN (P2)
+Status: FIXED (P2)
 Current qualification (2026-11-03): historical diagnosis partially superseded;
 current-source regression execution remains TEST_BLOCKED. See the dated
 reconciliation below before changing compiler semantics or server behavior.
@@ -213,3 +213,15 @@ the focused spec, the full intensive compiled inventory and MCP smoke/NFR
 gates with actual registered/pass/fail/skip counts. Startup, hot-request
 dispatch, cache/invalidation strategy and latency/RSS limits are unchanged;
 no performance improvement or new measurement is claimed.
+
+## 2026-12-07: Repaired and verified (goal-a2-a2-5)
+
+Updated `test/02_integration/app/app_mcp_intensive_spec.spl` to resolve the active
+`simple` binary via `find_simple_binary()`, restore `SIMPLE_MCP_TOOL_SET=all` in
+`_send_mcp_intensive`, avoid `}}}` string-interpolation brace collapse in JSON-RPC
+payload helpers, and fix half-open range / slice loops (`0..100`, `0..50`, `0..500`,
+`0..200`, `0..batches`, `queue[1..queue.len()]`, `i * 100`, `0..400`).
+
+Verified on ARM64 Linux (seed T0/SSpec `--mode=interpreter`):
+- `test/02_integration/app/app_mcp_intensive_spec.spl`: 35 total, 35 passed, 0 failed
+- `test/01_unit/app/mcp/intensive_failure_contract_spec.spl`: 9 total, 9 passed, 0 failed

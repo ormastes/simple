@@ -1,7 +1,7 @@
 # Bounded process admission waits forever and QEMU withholds normal terminal receipts
 
 - **ID:** `bounded_process_admission_and_parallel_receipts_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
 - **Updated:** 2026-11-30
@@ -19,3 +19,10 @@
 ## Difficulty
 
 - Level 3: Deadline transfer across admission and child execution plus progress classification and exact-once final verdict ownership
+
+## 2026-12-07: Verified and closed (goal-a2-a2-5)
+
+Verified landed bounded admission deadline, tracked child slot registration/release, and
+durable parallel progress/checkpoint ownership on ARM64 Linux (seed T0/SSpec `--mode=interpreter`):
+- `test/01_unit/app/test_runner_new/parallel_progress_admission_spec.spl`: 8 total, 8 passed, 0 failed
+- `test/01_unit/app/test_runner_new/parallel_checkpoint_ownership_spec.spl`: 4 total, 4 passed, 0 failed

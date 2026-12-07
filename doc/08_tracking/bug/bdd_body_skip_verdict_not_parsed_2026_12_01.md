@@ -1,6 +1,6 @@
 # Explicit BDD body skips rejected by the parent result mapper
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 The immutable8c campaign child for llvm_env_get_local_owner_native_spec exited0 with four skip-in-body events, an anchored zero-example/zero-failure BDD summary, and a terminal same-file verdict declaring at least4, executed4, skipped4, passed0, failed0, blocked0, dropped0. The parent recorded ERROR/failed1/no parseable summary. The original raw ERROR record is preserved, including in test fixture original-result.sdn; it is not rewritten or promoted to PASS.
 
@@ -25,3 +25,11 @@ Root review identified two additional defects before commit: prefix.len used cod
 Only two newly added criteria ran after this source repair:2passed0failed,exit0,35.1s,peak277.3MiB. The heading criterion includes nonzero/duplicate-summary negatives and remains preserved. The Unicode criterion was then strengthened to a three-byte UTF8 CJK path and an explicit byte_len-minus-len==2 assertion: only this changed criterion ran,1passed0failed,exit0,32.5s,peak268.9MiB. This closes the separator-tolerance gap in the initial single-accent fixture. No unchanged thirteen or heading criterion was replayed. The fifteen logical criteria are covered by retained initial13, retained new heading and strengthened Unicode receipts; no final full15file rerun is claimed. Focused cycles used3of6, without reset.
 
 Final matching15scenario manual and metadata scan supersede the old13-source manual/hash; old runtime/manual logs remain immutable. Three byte-pinned raw fixture files require explicit git add -f of the owned paths; they were not omitted from the11file manifest. Agent did not stage or commit.
+
+## 2026-12-07: Verified and closed (goal-a2-a2-5)
+
+Verified landed all-skipped BDD verdict parsing and SKIP presentation in
+`src/lib/nogc_sync_mut/test_runner/test_executor_parsing.spl` on ARM64 Linux
+(seed T0/SSpec `--mode=interpreter`):
+- `test/01_unit/lib/test_runner/bdd_all_skipped_result_spec.spl`: 15 total, 15 passed, 0 failed
+- `test/01_unit/app/test_runner_new/child_result_mapping_spec.spl`: 39 total, 39 passed, 0 failed
