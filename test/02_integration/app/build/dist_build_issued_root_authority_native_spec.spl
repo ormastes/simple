@@ -1,0 +1,34 @@
+# Prevention integration spec for:
+# doc/08_tracking/bug/dist_build_issued_root_authority_2026-09-27.md
+
+use std.spec.*
+use app.io.mod.{file_exists, file_read_text, dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded}
+use app.build.scheduler.parent_issued_staged_main.{parse_parent_issued_staged_args_v1}
+use app.build.scheduler.parent_issued_graph_main.{parse_parent_issued_graph_args_v1}
+use app.build.scheduler.parent_issued_plan_store.{load_issued_parent_plan_v1}
+use app.build.scheduler.parent_issued_graph_store.{load_issued_parent_graph_v1}
+
+val SAMPLE_DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+describe "Distributed-build issued root authority defense-in-depth":
+    it "fails closed when loading issued staged/graph records from missing or world-writable roots":
+        val staged_args = parse_parent_issued_staged_args_v1(["--issued-plan", SAMPLE_DIGEST])
+        expect(staged_args.valid).to_be(true)
+        val graph_args = parse_parent_issued_graph_args_v1(["--issued-plan", SAMPLE_DIGEST])
+        expect(graph_args.valid).to_be(true)
+
+        expect(load_issued_parent_plan_v1("/tmp", SAMPLE_DIGEST).valid).to_be(false)
+        expect(load_issued_parent_graph_v1("/tmp", SAMPLE_DIGEST).valid).to_be(false)
+        expect(dir_is_root_owned_no_follow("/tmp")).to_be(false)
+        expect(file_read_root_owned_no_follow_bounded("/tmp/nonexistent.wire", 4096).is_err()).to_be(true)
+
+    it "wires root-owned authority validation into both C and Rust runtime owners":
+        expect(file_exists("src/runtime/test/rt_root_owned_read_selfcheck.c")).to_be(true)
+        val c_src = file_read_text("src/runtime/runtime_native.c")
+        expect(c_src).to_contain("rt_dir_is_root_owned_no_follow_tagged_v1")
+        expect(c_src).to_contain("rt_file_read_root_owned_no_follow_bounded_tagged_v1")
+        val plan_store = file_read_text("src/app/build/scheduler/parent_issued_plan_store.spl")
+        expect(plan_store).to_contain("dir_is_root_owned_no_follow")
+        expect(plan_store).to_contain("file_read_root_owned_no_follow_bounded")
+        val graph_store = file_read_text("src/app/build/scheduler/parent_issued_graph_store.spl")
+        expect(graph_store).to_contain("file_read_root_owned_no_follow_bounded")

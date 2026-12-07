@@ -1,0 +1,78 @@
+# Reproducer & regression spec for:
+# doc/08_tracking/bug/dist_build_issued_root_authority_2026-09-27.md
+
+use std.spec.*
+use app.io.mod.{
+    dir_create_all, dir_remove_all, file_exists, file_write_bytes,
+    dir_is_root_owned_no_follow, file_read_root_owned_no_follow_bounded,
+    cwd, getpid, time_now_unix_micros
+}
+use app.build.scheduler.parent_issued_plan_store.{
+    issued_store_root_valid_v1, load_issued_parent_plan_v1, publish_issued_parent_plan_v1
+}
+use app.build.scheduler.parent_issued_graph_store.{
+    load_issued_parent_graph_v1, publish_issued_parent_graph_v1
+}
+use std.common.crypto.sha256.{sha256_text}
+
+val ROOT_AUTH_DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+val ROOT_AUTH_MANIFEST = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+fn _sample_plan_wire() -> text:
+    "schema=parent-issued-plan-v1\nplan-digest=" + ROOT_AUTH_DIGEST +
+    "\nexecutor=/trusted/bin/exec\naction-count=1\n" +
+    "action=0:compile\ntemplate=/trusted/link.template\n" +
+    "worker-count=1\nworker=/trusted/bin/worker-a\n" +
+    "config-count=1\nconfig=/trusted/worker-a.conf\n"
+
+fn _sample_graph_wire() -> text:
+    "schema=parent-issued-graph-v1\nplan-digest=" + ROOT_AUTH_DIGEST +
+    "\ngraph-manifest=/trusted/graph.manifest\n" +
+    "graph-digest=" + ROOT_AUTH_MANIFEST + "\n" +
+    "executor=/trusted/bin/exec\naction-count=1\n" +
+    "action=0:compile\ntemplate=/trusted/graph.template\n" +
+    "worker-count=1\nworker=/trusted/bin/worker-a\n" +
+    "config-count=1\nconfig=/trusted/worker-a.conf\n"
+
+describe "Issued distributed-build root authority enforcement":
+    it "rejects unprivileged user-owned root directories even with valid wire payloads":
+        val root = cwd() + "/build/test/dist-root-auth-" +
+            getpid().to_text() + "-" + time_now_unix_micros().to_text()
+        expect(dir_create_all(root + "/staged-plans")).to_be(true)
+        expect(dir_create_all(root + "/graph-plans")).to_be(true)
+
+        val plan_wire = _sample_plan_wire()
+        val plan_digest = sha256_text(plan_wire)
+        expect(file_write_bytes(root + "/staged-plans/" + plan_digest + ".wire", plan_wire.bytes())).to_be(true)
+
+        val graph_wire = _sample_graph_wire()
+        val graph_digest = sha256_text(graph_wire)
+        expect(file_write_bytes(root + "/graph-plans/" + graph_digest + ".wire", graph_wire.bytes())).to_be(true)
+
+        expect(dir_is_root_owned_no_follow(root)).to_be(false)
+        expect(issued_store_root_valid_v1(root)).to_be(false)
+        expect(load_issued_parent_plan_v1(root, plan_digest).valid).to_be(false)
+        expect(publish_issued_parent_plan_v1(root, plan_wire).published).to_be(false)
+        expect(load_issued_parent_graph_v1(root, graph_digest).valid).to_be(false)
+        expect(publish_issued_parent_graph_v1(root, graph_wire).published).to_be(false)
+        expect(dir_remove_all(root)).to_be(true)
+
+    it "rejects world-writable /tmp, relative paths, dot-dot traversal, and trailing slashes":
+        expect(dir_is_root_owned_no_follow("/tmp")).to_be(false)
+        expect(issued_store_root_valid_v1("/tmp")).to_be(false)
+        expect(dir_is_root_owned_no_follow("etc")).to_be(false)
+        expect(issued_store_root_valid_v1("relative/root")).to_be(false)
+        expect(dir_is_root_owned_no_follow("/etc/../etc")).to_be(false)
+        expect(issued_store_root_valid_v1("/etc/")).to_be(false)
+        expect(file_read_root_owned_no_follow_bounded("/etc/", 4096).is_err()).to_be(true)
+        expect(file_read_root_owned_no_follow_bounded("/etc", 4096).is_err()).to_be(true)
+
+    it "accepts root-owned non-writable POSIX system dirs and rejects symlinks":
+        if file_exists("/etc/hosts"):
+            expect(dir_is_root_owned_no_follow("/etc")).to_be(true)
+            expect(issued_store_root_valid_v1("/etc")).to_be(true)
+            val hosts = file_read_root_owned_no_follow_bounded("/etc/hosts", 65536)
+            expect(hosts.is_ok()).to_be(true)
+            expect(hosts.unwrap().len() > 0).to_be(true)
+        if file_exists("/etc/os-release"):
+            expect(file_read_root_owned_no_follow_bounded("/etc/os-release", 65536).is_err()).to_be(true)

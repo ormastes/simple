@@ -1,7 +1,7 @@
 # String literal ending in `\"}}` loses one closing brace at compile time
 
 - **Date:** 2026-09-25
-- **Status:** open — worked around in `.spipe/spipe/src/spipe_mcp/main.spl` (`spm_init_json` carries a compensating extra `}`)
+- **Status:** FIXED — intentional `{{`/`}}` brace-escape contract pinned in Rust seed (`src/compiler_rust/parser/src/lexer/strings.rs`), pure-Simple lexer (`src/compiler/10.frontend/core/string_interpolation_expand.spl`), `test/01_unit/compiler/lexer_brace_escape_spec.spl` (8/8), `test/01_unit/compiler/string_literal_escaped_quote_double_brace_spec.spl` (4/4), and Stage-3 `native-build` (`"X\"}}"` -> `X"}`, `"X\"}}}}"` -> `X"}}`).
 - **Severity:** P1 (silently corrupts string data; breaks JSON emitted by MCP servers)
 - **Area:** seed compiler string-literal scanning/lowering (both JIT and interpreter paths of `bin/simple`, Sep 14 2026 build `src/compiler_rust/target/bootstrap/simple`)
 

@@ -85,6 +85,8 @@ fn host_import_capability_id(name: &str) -> Option<u64> {
         | "rt_file_read_regular_no_follow_bounded"
         | "rt_file_read_regular_no_follow_bounded_bytes"
         | "rt_file_read_under_root_bytes"
+        | "rt_dir_is_root_owned_no_follow_tagged_v1"
+        | "rt_file_read_root_owned_no_follow_bounded_tagged_v1"
         | "rt_file_read_text_rv"
         | "rt_file_canonicalize"
         | "rt_file_exists"

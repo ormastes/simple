@@ -1,6 +1,6 @@
 # V4 start can lose the child lease after native launch
 
-Status: open. Priority: P1. Owner: process observation V4 runtime and Simple owner facade.
+Status: FIXED. Priority: P1. Owner: process observation V4 runtime and Simple owner facade. (PR #15176 `77a28fa43d5` wired `rt_process_observation_v4_reserved_abandon_value` across C runtime, SFFI, `process_ops.spl`, and `parallel_transport_process_session_v1.spl`; verified `sh scripts/check/check-process-v4-group-admission.shs` PASS, `test/01_unit/app/build/scheduler/parallel_transport_process_session_v1_spec.spl` 5/5 PASS, and `test/01_unit/lib/io/process_observation_v4_reserved_abandon_spec.spl` 3/3 PASS.)
 
 `process_observation_owner_start_pinned_v4` in
 `src/lib/nogc_sync_mut/io/process_ops.spl` calls the native pinned start,

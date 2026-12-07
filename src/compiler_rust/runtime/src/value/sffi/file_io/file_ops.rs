@@ -1551,6 +1551,50 @@ pub extern "C" fn rt_file_apply_under_root_mode_tagged_v1(root: RuntimeValue, re
     unsafe { rt_file_apply_under_root_posix_mode(root_ptr, root_len as u64, rel_ptr, rel_len as u64, mode) }
 }
 
+/// Tagged-text ABI: 1 when `path` and all ancestors back to `/` are non-symlinks,
+/// directories, UID 0-owned, and not group/world writable; 0 otherwise.
+#[no_mangle]
+pub extern "C" fn rt_dir_is_root_owned_no_follow_tagged_v1(path: RuntimeValue) -> i64 {
+    if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) {
+        return 0;
+    }
+    let (ptr, len) = (rt_string_data(path), rt_string_len(path));
+    if ptr.is_null() || len <= 0 {
+        return 0;
+    }
+    let Ok(path_str) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len as usize) }) else {
+        return 0;
+    };
+    if super::under_root::dir_is_root_owned_no_follow(path_str) { 1 } else { 0 }
+}
+
+/// Tagged-text ABI: bounded no-follow regular-file read where every ancestor
+/// directory back to `/` and the leaf file itself are UID 0-owned and not group/world writable.
+#[no_mangle]
+pub extern "C" fn rt_file_read_root_owned_no_follow_bounded_tagged_v1(
+    path: RuntimeValue,
+    max_bytes: i64,
+) -> RuntimeValue {
+    if !runtime_capability_allowed(READ_FILE_CAPABILITY_ID) {
+        return read_no_follow_fail(READ_NF_CAPABILITY);
+    }
+    let (ptr, len) = (rt_string_data(path), rt_string_len(path));
+    if ptr.is_null() || len <= 0 {
+        return read_no_follow_fail(READ_NF_BAD_ARGS);
+    }
+    let Ok(path_str) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(ptr, len as usize) }) else {
+        return read_no_follow_fail(READ_NF_BAD_UTF8_PATH);
+    };
+    match super::under_root::read_root_owned_no_follow(path_str, max_bytes) {
+        Ok(raw) => {
+            let value = unsafe { bytes_to_runtime_array(&raw) };
+            READ_NO_FOLLOW_LAST_FAILURE.with(|cell| cell.set(READ_NF_OK));
+            value
+        }
+        Err(code) => read_no_follow_fail(code),
+    }
+}
+
 /// Synchronize the cached write-at handle when it matches `path`.
 ///
 /// Falls back to `rt_file_fsync` when the current thread has no matching

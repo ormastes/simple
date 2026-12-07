@@ -20835,29 +20835,19 @@ static int rt_ur_walk(const char* root, char** segs, int dirs, int create) {
     return fd;
 }
 
-static int rt_ur_read(const char* root, const char* rel, int64_t max_bytes, uint8_t** out, size_t* out_len) {
-    char buf[RT_TEXT_PATH_MAX];
-    char* segs[RT_UR_MAX_DEPTH];
-    int n = 0;
+static int rt_read_fd_bounded_common(int fd, int64_t max_bytes, struct stat* out_st, uint8_t** out, size_t* out_len) {
     *out = NULL;
     *out_len = 0;
-    if (max_bytes < 0 || (uint64_t)max_bytes >= (uint64_t)SIZE_MAX || !rt_ur_split(rel, buf, sizeof(buf), segs, &n)) return 2;
-    int parent = rt_ur_walk(root, segs, n - 1, 0);
-    if (parent < 0) return -parent;
-    int fd = openat(parent, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    int open_errno = errno;
-    rt_crt_close(parent);
-    if (fd < 0) return open_errno == ELOOP ? 8 : 4;
     int error = 100;
     uint8_t* bytes = NULL;
     size_t total = 0;
     struct stat st;
-    if (fstat(fd, &st) != 0) { error = 5; goto done; }
-    if (!S_ISREG(st.st_mode)) { error = 6; goto done; }
-    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) { error = 7; goto done; }
+    if (fstat(fd, &st) != 0) return 5;
+    if (!S_ISREG(st.st_mode)) return 6;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) return 7;
     size_t capacity = (size_t)st.st_size + 1;
     bytes = (uint8_t*)rt_observed_malloc_v1(capacity);
-    if (!bytes) { error = 9; goto done; }
+    if (!bytes) return 9;
     for (;;) {
         if (total == capacity) {
             size_t limit = (size_t)max_bytes + 1;
@@ -20878,11 +20868,130 @@ static int rt_ur_read(const char* root, const char* rel, int64_t max_bytes, uint
     }
     if (total > (size_t)max_bytes) error = 7;
 done:
-    rt_crt_close(fd);
     if (error != 100) { free(bytes); return error; }
+    if (out_st) *out_st = st;
     *out = bytes;
     *out_len = total;
     return 100;
+}
+
+static int rt_ur_read(const char* root, const char* rel, int64_t max_bytes, uint8_t** out, size_t* out_len) {
+    char buf[RT_TEXT_PATH_MAX];
+    char* segs[RT_UR_MAX_DEPTH];
+    int n = 0;
+    *out = NULL;
+    *out_len = 0;
+    if (max_bytes < 0 || (uint64_t)max_bytes >= (uint64_t)SIZE_MAX || !rt_ur_split(rel, buf, sizeof(buf), segs, &n)) return 2;
+    int parent = rt_ur_walk(root, segs, n - 1, 0);
+    if (parent < 0) return -parent;
+    int fd = openat(parent, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int open_errno = errno;
+    rt_crt_close(parent);
+    if (fd < 0) return open_errno == ELOOP ? 8 : 4;
+    int error = rt_read_fd_bounded_common(fd, max_bytes, NULL, out, out_len);
+    rt_crt_close(fd);
+    return error;
+}
+
+static int rt_stat_is_root_owned_safe(const struct stat* st, int want_dir) {
+    if (!st) return 0;
+    if (want_dir ? !S_ISDIR(st->st_mode) : !S_ISREG(st->st_mode)) return 0;
+    if (st->st_uid != 0) return 0;
+    if ((st->st_mode & (S_IWGRP | S_IWOTH)) != 0) return 0;
+    return 1;
+}
+
+static int rt_root_owned_split_abs(int64_t path_value, char* split_buf, size_t split_cap,
+        char** segs, int* count) {
+    const char* data = NULL;
+    size_t len = 0;
+    if (!rt_text_view_abi(path_value, &data, &len) || !data || len == 0 || len >= RT_TEXT_PATH_MAX)
+        return 0;
+    if (memchr(data, '\0', len) != NULL || data[0] != '/') return 0;
+    if (len == 1) {
+        *count = 0;
+        return 1;
+    }
+    if (data[len - 1] == '/') return 0;
+    char rel_buf[RT_TEXT_PATH_MAX];
+    if (len >= sizeof(rel_buf)) return 0;
+    memcpy(rel_buf, data + 1, len - 1);
+    rel_buf[len - 1] = '\0';
+    return rt_ur_split(rel_buf, split_buf, split_cap, segs, count);
+}
+
+static int rt_root_owned_walk_dirs(char** segs, int dirs, int* out_err) {
+    if (out_err) *out_err = 100;
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (out_err) *out_err = (errno == ELOOP || errno == ENOTDIR) ? 8 : 4;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        rt_crt_close(fd);
+        if (out_err) *out_err = 5;
+        return -1;
+    }
+    if (!rt_stat_is_root_owned_safe(&st, 1)) {
+        rt_crt_close(fd);
+        if (out_err) *out_err = S_ISDIR(st.st_mode) ? 1 : 6;
+        return -1;
+    }
+    for (int i = 0; i < dirs; i++) {
+        int next = openat(fd, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int open_errno = errno;
+        rt_crt_close(fd);
+        if (next < 0) {
+            if (out_err) *out_err = (open_errno == ELOOP || open_errno == ENOTDIR) ? 8 : 4;
+            return -1;
+        }
+        if (fstat(next, &st) != 0) {
+            rt_crt_close(next);
+            if (out_err) *out_err = 5;
+            return -1;
+        }
+        if (!rt_stat_is_root_owned_safe(&st, 1)) {
+            rt_crt_close(next);
+            if (out_err) *out_err = S_ISDIR(st.st_mode) ? 1 : 6;
+            return -1;
+        }
+        fd = next;
+    }
+    return fd;
+}
+
+static int rt_root_owned_read(int64_t path_value, int64_t max_bytes, uint8_t** out, size_t* out_len) {
+    *out = NULL;
+    *out_len = 0;
+    if (max_bytes < 0 || (uint64_t)max_bytes >= (uint64_t)SIZE_MAX) return 2;
+    char split_buf[RT_TEXT_PATH_MAX];
+    char* segs[RT_UR_MAX_DEPTH];
+    int count = 0;
+    if (!rt_root_owned_split_abs(path_value, split_buf, sizeof(split_buf), segs, &count) || count <= 0)
+        return 2;
+    int err = 100;
+    int parent = rt_root_owned_walk_dirs(segs, count - 1, &err);
+    if (parent < 0) return err;
+    int fd = openat(parent, segs[count - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int open_errno = errno;
+    rt_crt_close(parent);
+    if (fd < 0) return open_errno == ELOOP ? 8 : 4;
+    struct stat pre;
+    if (fstat(fd, &pre) != 0) { rt_crt_close(fd); return 5; }
+    if (!S_ISREG(pre.st_mode)) { rt_crt_close(fd); return 6; }
+    if (!rt_stat_is_root_owned_safe(&pre, 0)) { rt_crt_close(fd); return 1; }
+    struct stat read_st;
+    err = rt_read_fd_bounded_common(fd, max_bytes, &read_st, out, out_len);
+    if (err == 100) {
+        struct stat post;
+        if (fstat(fd, &post) != 0) err = 5;
+        else if (post.st_dev != pre.st_dev || post.st_ino != pre.st_ino ||
+                 !rt_stat_is_root_owned_safe(&post, 0)) err = 1;
+        if (err != 100) { free(*out); *out = NULL; *out_len = 0; }
+    }
+    rt_crt_close(fd);
+    return err;
 }
 
 static int rt_ur_write(const char* root, const char* rel, const uint8_t* data, size_t len) {
@@ -20926,17 +21035,8 @@ done:
 
 #include "platform/runtime_payload_root_read_private.h"
 
-int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len,
-        const uint8_t* rel_ptr, uint64_t rel_len, int64_t max_bytes) {
+static int64_t rt_bytes_buffer_to_array(int status, uint8_t* bytes, size_t total) {
     const int64_t rt_nil = 3;
-    char root[RT_TEXT_PATH_MAX];
-    char rel[RT_TEXT_PATH_MAX];
-    if (root_len == 0 || rel_len == 0 ||
-        !rt_text_arg_to_path(root_ptr, root_len, root, sizeof(root)) ||
-        !rt_text_arg_to_path(rel_ptr, rel_len, rel, sizeof(rel))) return RT_RNF_FAIL(2);
-    uint8_t* bytes;
-    size_t total;
-    int status = rt_ur_read(root, rel, max_bytes, &bytes, &total);
     if (status != 100) return RT_RNF_FAIL(status);
     rt_rnf_last_failure = 100;
     SplArray* result = rt_byte_array_new_len((uint64_t)total);
@@ -20945,6 +21045,51 @@ int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len
     if (total > 0 && array) memcpy(array->data, bytes, total);
     free(bytes);
     return (int64_t)(uintptr_t)result;
+}
+
+int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len,
+        const uint8_t* rel_ptr, uint64_t rel_len, int64_t max_bytes) {
+    const int64_t rt_nil = 3;
+    char root[RT_TEXT_PATH_MAX];
+    char rel[RT_TEXT_PATH_MAX];
+    if (root_len == 0 || rel_len == 0 ||
+        !rt_text_arg_to_path(root_ptr, root_len, root, sizeof(root)) ||
+        !rt_text_arg_to_path(rel_ptr, rel_len, rel, sizeof(rel))) return RT_RNF_FAIL(2);
+    uint8_t* bytes = NULL;
+    size_t total = 0;
+    int status = rt_ur_read(root, rel, max_bytes, &bytes, &total);
+    return rt_bytes_buffer_to_array(status, bytes, total);
+}
+
+int64_t rt_dir_is_root_owned_no_follow_tagged_v1(int64_t path_value) {
+#if defined(_WIN32)
+    (void)path_value;
+    return 0;
+#else
+    char split_buf[RT_TEXT_PATH_MAX];
+    char* segs[RT_UR_MAX_DEPTH];
+    int count = 0;
+    if (!rt_root_owned_split_abs(path_value, split_buf, sizeof(split_buf), segs, &count))
+        return 0;
+    int fd = rt_root_owned_walk_dirs(segs, count, NULL);
+    if (fd < 0) return 0;
+    rt_crt_close(fd);
+    return 1;
+#endif
+}
+
+int64_t rt_file_read_root_owned_no_follow_bounded_tagged_v1(int64_t path_value, int64_t max_bytes) {
+#if defined(_WIN32)
+    const int64_t rt_nil = 3;
+    (void)path_value;
+    (void)max_bytes;
+    return RT_RNF_FAIL(1);
+#else
+    uint8_t* bytes = NULL;
+    size_t total = 0;
+    int status = rt_root_owned_read(path_value, max_bytes, &bytes, &total);
+    return rt_bytes_buffer_to_array(status, bytes, total);
+#endif
 }
 
 /* Apply and verify permissions on an owned, unaliased regular file. Always
