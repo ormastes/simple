@@ -1,0 +1,148 @@
+# @req REQ-SSPEC-UNIT
+# Reproducer spec for p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29:
+# builds a dynlib bundle with DT_RUNPATH [$ORIGIN:$ORIGIN/lib] and an absolute-RUNPATH
+# negative fixture, then drives runtime_process_owned.c directly to verify:
+#   1. absolute DT_RUNPATH is refused by rt_process_pin_executable_owned
+#   2. $ORIGIN:$ORIGIN/lib bundle pins, yields distinct bundle digest vs producer_digest
+#   3. sealed memfd launch succeeds and outputs PIN_OK:42 even after deleting the on-disk .so
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.file_ops.{file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.io_runtime.{platform_name}
+
+describe "dynlib $ORIGIN RUNPATH bundle pin":
+    it "pins and runs an $ORIGIN:$ORIGIN/lib bundle while refusing absolute RUNPATH":
+        if platform_name() != "linux":
+            expect(platform_name() != "").to_be(true)
+        else:
+            val root = "/tmp/dynlib_runpath_pin_repro_{getpid()}"
+            val ok_dir = "{root}/bundle"
+            val lib_dir = "{ok_dir}/lib"
+            val bad_dir = "{root}/bad"
+            expect(dir_create_all(lib_dir)).to_be(true)
+            expect(dir_create_all(bad_dir)).to_be(true)
+
+            val lib_c = "{root}/pinlib.c"
+            val bad_c = "{root}/badmain.c"
+            val driver_c = "{root}/pin_repro_driver.c"
+            expect(file_write(lib_c, "int pin_val(void) {{ return 42; }}\n")).to_be(true)
+            expect(file_write(bad_c, "int main(void) {{ return 0; }}\n")).to_be(true)
+
+            val so_path = "{lib_dir}/libpinbundle.so"
+            val exe_path = "{ok_dir}/simple"
+            val bad_exe = "{bad_dir}/simple"
+
+            val r_so = process_run("clang", ["-shared", "-fPIC", "-fuse-ld=lld", "-Wl,-soname,libpinbundle.so", lib_c, "-o", so_path])
+            expect(r_so[2]).to_equal(0)
+            val r_bad = process_run("clang", ["-fuse-ld=lld", "-Wl,-rpath,{bad_dir}", bad_c, "-o", bad_exe])
+            expect(r_bad[2]).to_equal(0)
+
+            val c_lines = [
+                "#define _GNU_SOURCE",
+                "#include \"src/runtime/runtime.h\"",
+                "#include <assert.h>",
+                "#include <stdint.h>",
+                "#include <stdio.h>",
+                "#include <stdlib.h>",
+                "#include <string.h>",
+                "#include <unistd.h>",
+                "int pin_val(void);",
+                "typedef struct TestText {{ int64_t handle; uint8_t* bytes; int64_t length; }} TestText;",
+                "static TestText texts[128]; static int text_count;",
+                "static int64_t text_of(const char* s) {{ size_t n = strlen(s); uint8_t* c = malloc(n + 1); memcpy(c, s, n + 1); int64_t h = 0x910000 + text_count; texts[text_count++] = (TestText){{h, c, (int64_t)n}}; return h; }}",
+                "int64_t rt_string_len(int64_t v) {{ for (int i = 0; i < text_count; i++) if (texts[i].handle == v) return texts[i].length; return -1; }}",
+                "const uint8_t* rt_string_data(int64_t v) {{ for (int i = 0; i < text_count; i++) if (texts[i].handle == v) return texts[i].bytes; return NULL; }}",
+                "int64_t rt_string_new(const uint8_t* b, uint64_t n) {{ char buf[256]; size_t m = n < 255 ? (size_t)n : 255; if (b) memcpy(buf, b, m); buf[m] = 0; return text_of(buf); }}",
+                "SplArray* rt_array_new(int64_t cap) {{ SplArray* a = calloc(1, sizeof(*a)); a->cap = cap > 0 ? cap : 1; a->items = calloc((size_t)a->cap, sizeof(*a->items)); return a; }}",
+                "int64_t rt_array_len(SplArray* a) {{ return a ? a->len : -1; }}",
+                "int64_t rt_array_get(SplArray* a, int64_t i) {{ return a && i >= 0 && i < a->len ? a->items[i].as_int : 0; }}",
+                "int8_t rt_array_push(SplArray* a, int64_t v) {{ if (!a) return 0; if (a->len >= a->cap) {{ a->cap *= 2; a->items = realloc(a->items, (size_t)a->cap * sizeof(*a->items)); }} a->items[a->len++].as_int = v; return 1; }}",
+                "int8_t rt_array_set(SplArray* a, int64_t i, int64_t v) {{ if (!a || i < 0 || i >= a->len) return 0; a->items[i].as_int = v; return 1; }}",
+                "void rt_array_free(SplArray* a) {{ if (a) {{ free(a->items); free(a); }} }}",
+                "int64_t rt_value_int(int64_t v) {{ return v; }}",
+                "int64_t rt_value_as_int(int64_t v) {{ return v; }}",
+                "int64_t rt_value_bool(int64_t v) {{ return v ? 1 : 0; }}",
+                "int8_t rt_value_is_int(int64_t v) {{ (void)v; return 1; }}",
+                "int64_t rt_tuple_new(int64_t len) {{ return (int64_t)(uintptr_t)rt_array_new(len); }}",
+                "int8_t rt_tuple_set(int64_t t, int64_t i, int64_t v) {{ return rt_array_set((SplArray*)(uintptr_t)t, i, v); }}",
+                "void* rt_alloc(int64_t sz) {{ return sz > 0 ? calloc(1, (size_t)sz) : NULL; }}",
+                "void rt_free(void* v) {{ free(v); }}",
+                "int64_t rt_free_deep(int64_t v) {{ (void)v; return 1; }}",
+                "int64_t rt_array_get_text(SplArray* a, int64_t i) {{ return rt_array_get(a, i); }}",
+                "int64_t rt_array_bytes_validate(int64_t v) {{ SplArray* a = (SplArray*)(uintptr_t)v; return a ? a->len : -1; }}",
+                "int64_t rt_array_bytes_copy_checked(int64_t v, uint8_t* o, int64_t c) {{ SplArray* a = (SplArray*)(uintptr_t)v; if (!a || a->len > c) return -1; for (int64_t i = 0; i < a->len; i++) o[i] = (uint8_t)rt_array_get(a, i); return a->len; }}",
+                "SplArray* rt_byte_array_new_len(uint64_t len) {{ SplArray* a = rt_array_new((int64_t)len); for (uint64_t i = 0; i < len; i++) rt_array_push(a, 0); return a; }}",
+                "int64_t rt_array_bytes_basis_len(SplArray* a) {{ (void)a; return -1; }}",
+                "int64_t rt_array_bytes_basis_ptr(SplArray* a) {{ (void)a; return 0; }}",
+                "void rt_fork_child_exit(int64_t c) {{ _exit((int)c); }}",
+                "int64_t rt_fork_child_setup(void) {{ return -1; }}",
+                "int64_t rt_fork_parent_peak_rss_bytes(void) {{ return 0; }}",
+                "bool rt_fork_parent_signaled(void) {{ return false; }}",
+                "const char* rt_fork_parent_stderr(void) {{ return \"\"; }}",
+                "const char* rt_fork_parent_stdout(void) {{ return \"\"; }}",
+                "bool rt_fork_parent_timed_out(void) {{ return false; }}",
+                "int64_t rt_fork_parent_wait(int64_t p, int64_t t) {{ (void)p; (void)t; return -1; }}",
+                "int64_t rt_fork_parent_wait_bounded(int64_t p, int64_t t, uint64_t m) {{ (void)p; (void)t; (void)m; return -1; }}",
+                "int64_t rt_fork_parent_user_cpu_micros(void) {{ return 0; }}",
+                "int64_t rt_fork_parent_system_cpu_micros(void) {{ return 0; }}",
+                "int64_t simple_fork_child_setup_capture_v2(int64_t e, int sp[2]) {{ (void)e; (void)sp; return -1; }}",
+                "int64_t simple_fork_parent_capture_flags_v1(void) {{ return 0; }}",
+                "void simple_fork_parent_capture_lengths(uint64_t* o, uint64_t* e) {{ if (o) *o = 0; if (e) *e = 0; }}",
+                "void simple_fork_parent_capture_release_v1(void) {{}}",
+                "int64_t simple_fork_parent_wait_bounded_bytes(int64_t p, int64_t t, uint64_t m) {{ (void)p; (void)t; (void)m; return -1; }}",
+                "int simple_local_unix_origin_v1(void) {{ return 0; }}",
+                "int simple_process_launch_admission_check_v1(int64_t e) {{ (void)e; return 0; }}",
+                "#include \"src/runtime/runtime_process.c\"",
+                "#include \"src/runtime/runtime_process_owned.c\"",
+                "int main(int argc, char** argv) {{",
+                "    if (argc >= 2 && strcmp(argv[1], \"--child\") == 0) {{",
+                "        printf(\"PIN_OK:%d\\n\", pin_val());",
+                "        return 0;",
+                "    }}",
+                "    if (argc < 4) return 2;",
+                "    int64_t bad = rt_process_pin_executable_owned(argv[2]);",
+                "    if (bad > 0) {{ fprintf(stderr, \"FAIL: absolute runpath was not refused\\n\"); return 3; }}",
+                "    int64_t h = rt_process_pin_executable_owned(argv[1]);",
+                "    if (h <= 0) {{ fprintf(stderr, \"FAIL: $ORIGIN bundle pin refused\\n\"); return 4; }}",
+                "    SplArray* bd = rt_process_pinned_executable_sha256_value(h);",
+                "    SplArray* pd = rt_process_pinned_executable_producer_sha256_value(h);",
+                "    if (!bd || !pd || rt_array_len(bd) != 32 || rt_array_len(pd) != 32) return 5;",
+                "    int diff = 0;",
+                "    for (int i = 0; i < 32; i++) if (rt_array_get(bd, i) != rt_array_get(pd, i)) diff = 1;",
+                "    if (!diff) {{ fprintf(stderr, \"FAIL: bundle digest equaled producer digest\\n\"); return 6; }}",
+                "    if (unlink(argv[3]) != 0) {{ fprintf(stderr, \"FAIL: unlink bundle so\\n\"); return 7; }}",
+                "    SplArray* args = rt_array_new(1); rt_array_push(args, text_of(\"--child\"));",
+                "    SplArray* start = rt_process_owned_v3_start_pinned_value(h, args, rt_array_new(1), 5000, 20, 4096);",
+                "    if (!start || rt_array_get(start, 0) <= 0 || rt_array_get(start, 2) != 1) return 8;",
+                "    int64_t proc = rt_array_get(start, 0);",
+                "    char out[256]; size_t used = 0; int term = 0, drained = 0;",
+                "    for (int k = 0; k < 200 && drained < 3; k++) {{",
+                "        SplArray* p = rt_process_owned_v3_poll_value(proc, 20, 4096, 4096);",
+                "        if (!p || rt_array_len(p) < 3) break;",
+                "        SplArray* o = (SplArray*)(uintptr_t)rt_array_get(p, 0);",
+                "        SplArray* rec = (SplArray*)(uintptr_t)rt_array_get(p, 2);",
+                "        int64_t n = rt_array_len(o);",
+                "        for (int64_t i = 0; i < n && used + 1 < sizeof(out); i++) out[used++] = (char)rt_array_get(o, i);",
+                "        out[used] = 0;",
+                "        if (rt_array_len(rec) > 2 && rt_array_get(rec, 2)) term = 1;",
+                "        if (term) drained = n > 0 ? 0 : drained + 1;",
+                "    }}",
+                "    SplArray* res = rt_process_owned_v3_collect_value(proc);",
+                "    (void)rt_process_close_pinned_executable_owned(h);",
+                "    if (!res || rt_array_len(res) < 2 || rt_array_get(res, 1) != 0) return 9;",
+                "    if (!strstr(out, \"PIN_OK:42\")) {{ fprintf(stderr, \"FAIL: bad stdout: %s\\n\", out); return 10; }}",
+                "    return 0;",
+                "}}"
+            ]
+            expect(file_write(driver_c, c_lines.join("\n"))).to_be(true)
+            val r_drv = process_run("clang", [
+                "-std=gnu11", "-O0", "-pthread", "-fuse-ld=lld", "-I.",
+                "-Wl,-rpath,$ORIGIN:$ORIGIN/lib",
+                driver_c, "src/runtime/runtime_process_tree.c", so_path, "-o", exe_path
+            ])
+            expect(r_drv[2]).to_equal(0)
+            val r_run = process_run("env", ["TMPDIR={root}", exe_path, exe_path, bad_exe, so_path])
+            expect(r_run[2]).to_equal(0)
+            val _cleanup = process_run("rm", ["-rf", root])

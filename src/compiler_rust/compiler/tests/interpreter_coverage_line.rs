@@ -433,3 +433,73 @@ main = short_circuit_or(5)"#;
     let result = run_interpreter(code).unwrap();
     assert_eq!(result, 1);
 }
+
+// Regression test for seed_defer_skipped_on_question_mark_2026-11-30:
+// `defer` must execute when an `Err` unwinds through a frame via `?`,
+// mutating `self` inside that frame's scope rather than leaking onto the caller.
+#[test]
+fn test_interpreter_defer_runs_on_question_mark_propagation() {
+    let code = r#"class Ctr:
+    depth: i64
+
+    me inner(n: i64) -> Result<i64, text>:
+        self.depth = self.depth + 1
+        defer self.depth = self.depth - 1
+        if n == 99:
+            return Err("boom")
+        if n <= 0:
+            return Ok(0)
+        val r = self.inner(n - 1)?
+        Ok(r + 1)
+
+fn probe() -> i32:
+    var c = Ctr(depth: 0)
+    val ok_res = c.inner(5)
+    if c.depth != 0:
+        return 10 + c.depth as i32
+    match ok_res:
+        case Ok(v):
+            if v != 5:
+                return 20
+        case Err(_):
+            return 21
+    val err_res = c.inner(102)
+    if c.depth != 0:
+        return 30 + c.depth as i32
+    match err_res:
+        case Err(msg):
+            if msg != "boom":
+                return 40
+        case Ok(_):
+            return 41
+    1
+
+main = probe()"#;
+
+    assert_eq!(run_interpreter(code).unwrap(), 1);
+}
+
+#[test]
+fn test_interpreter_defer_nested_block_and_lifo_on_question_mark() {
+    let code = r#"var ORDER: i32 = 0
+
+fn fail_step() -> Result<i32, text>:
+    Err("nope")
+
+fn outer(use_nested: bool) -> Result<i32, text>:
+    defer ORDER = ORDER * 10 + 1
+    defer ORDER = ORDER * 10 + 2
+    if use_nested:
+        defer ORDER = ORDER * 10 + 3
+        val x = fail_step()?
+        return Ok(x)
+    Ok(0)
+
+fn read_order() -> i32:
+    val _ = outer(true)
+    ORDER
+
+main = read_order()"#;
+
+    assert_eq!(run_interpreter(code).unwrap(), 321);
+}

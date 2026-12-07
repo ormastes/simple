@@ -1,7 +1,7 @@
 # Caret JIT run splices 392 externs through the interpreter (unregistered JIT symbols)
 
 - **Filed:** 2026-11-13
-- **Status:** OPEN (392 -> 309 after waves 1-3; 309 -> 53 after wave 4). Out of scope for lane `work/jit-dynamic-dispatch-20261113`; tracked here only.
+- **Status:** fix-implemented-verification-pending (392 -> 309 after waves 1-3; 309 -> 53 after wave 4; 2026-12-07 wave 5 partial: `@when` platform_event gating + 45 `RUNTIME_SYMBOL_NAMES` added, manifest missing 55 -> 10; awaiting seed rebuild + `linux_machine_policy_owner_v1.spl` `getpid` HIR fix).
 - **Related:** `doc/05_design/compiler/jit/jit_trait_dispatch_and_cross_module_link.md` (row 5)
 
 ## Symptom

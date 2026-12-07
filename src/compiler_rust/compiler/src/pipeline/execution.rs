@@ -1187,6 +1187,35 @@ impl CompilerPipeline {
             }
         }
 
+        // Drop unreachable dead functions (e.g. unreferenced stdlib helpers)
+        // before checking standalone native compilability so an unused imported
+        // helper with `.?` never blocks a native executable that never reaches it.
+        let non_compilable: HashSet<String> = if !options.shared && !bootstrap_mode {
+            let reachable_names = crate::mir::reachable_function_names(&mir_module);
+            let referenced_names = crate::mir::referenced_function_names(&mir_module);
+            let active_tails: HashSet<String> = reachable_names
+                .iter()
+                .chain(referenced_names.iter())
+                .flat_map(|name| {
+                    let tail_dot = name.rsplit('.').next().unwrap_or(name);
+                    let tail_dunder = tail_dot.rsplit("__").next().unwrap_or(tail_dot);
+                    let base = tail_dunder.split('$').next().unwrap_or(tail_dunder);
+                    [
+                        name.clone(),
+                        tail_dot.to_string(),
+                        tail_dunder.to_string(),
+                        base.to_string(),
+                    ]
+                })
+                .collect();
+            non_compilable
+                .into_iter()
+                .filter(|name| active_tails.contains(name.as_str()))
+                .collect()
+        } else {
+            non_compilable
+        };
+
         if !non_compilable.is_empty() {
             // A standalone native binary has NO embedded interpreter: rewriting
             // calls into `rt_interp_call` (the hybrid-execution fallback) makes
@@ -1862,5 +1891,57 @@ fn main():
         let bytes = compile_library_smf(&[("lib.spl", "val K = 5\n\nfn add_k(x: i64) -> i64:\n    x + K\n")]);
         assert!(bytes.len() > 219, "got the {}-byte stub, not real code", bytes.len());
         assert!(contains_bytes(&bytes, b"add_k"), "exported function missing from SMF");
+    }
+
+    #[test]
+    fn native_generic_future_and_await_now_preserve_ready_value() {
+        let src = r#"enum Poll<T>:
+    Ready(T)
+    Pending
+
+class Future<T>:
+    poll_result: Poll<T>
+
+    static fn from_value(value: T) -> Future<T>:
+        Future(poll_result: Poll.Ready(value))
+
+    static fn pending() -> Future<T>:
+        Future(poll_result: Poll.Pending)
+
+    fn poll() -> Poll<T>:
+        self.poll_result
+
+fn await_polls_probe<T>(f: Future<T>, max_polls: i64) -> Poll<T>:
+    var n = 0
+    while n < max_polls:
+        val p: Poll<T> = f.poll()
+        match p:
+            case Poll.Ready(v): return Poll.Ready(v)
+            case Poll.Pending: n = n + 1
+    Poll.Pending
+
+fn await_now_probe<T>(f: Future<T>) -> T:
+    val p: Poll<T> = await_polls_probe(f, 100)
+    match p:
+        case Poll.Ready(v): v
+        case Poll.Pending: panic("pending")
+
+@representation_boundary(kind: "ffi", reason: "dead boundary helper")
+fn unused_boundary() -> i64:
+    1
+
+fn unused_exists(o: i64?) -> bool:
+    o.?
+
+fn main():
+    val f = Future<i64>.from_value(41)
+    val p = f.poll()
+    match p:
+        case Poll.Ready(v): print "direct={v}"
+        case Poll.Pending: print "direct=pending"
+    val awaited = await_now_probe(f)
+    print "awaited={awaited}"
+"#;
+        assert_eq!(native_stdout(src), "direct=41\nawaited=41\n");
     }
 }
