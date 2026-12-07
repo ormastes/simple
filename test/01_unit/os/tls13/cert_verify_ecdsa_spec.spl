@@ -17,8 +17,8 @@
 #   2. Happy path: sign → DER-encode → verify with correct SPKI → CertVerifyResult.Ok
 #   3. Wrong key: verify with different SPKI → CertVerifyResult.Err
 #   4. Corrupted DER sig: flip a byte → CertVerifyResult.Err
-#   5. sig_scheme 0x0503 (P-384) → Err "P-384 primitive not in tree"
-#   6. sig_scheme 0x0603 (P-521) → Err "P-521 primitive not in tree"
+#   5. sig_scheme 0x0503 (P-384) → Err "CertificateVerify signature invalid (ecdsa_secp384r1_sha384)"
+#   6. sig_scheme 0x0603 (P-521) → Err "CertificateVerify signature invalid (ecdsa_secp521r1_sha512)"
 #
 # Reference: RFC 8446 §4.2.3, §4.4.3
 
@@ -149,9 +149,27 @@ fn _flip_byte_at(bytes: [u8], idx: u64) -> [u8]:
         i = i + 1
     out
 
-# Sign the test message and produce a DER-encoded ECDSA-P256 signature
+fn _certverify_content(transcript_hash: [u8]) -> [u8]:
+    var content: [u8] = []
+    var i: u64 = 0
+    while i < 64:
+        content.push(0x20u8)
+        i = i + 1
+    for b in [0x54u8, 0x4Cu8, 0x53u8, 0x20u8, 0x31u8, 0x2Eu8, 0x33u8, 0x2Cu8, 0x20u8,
+              0x73u8, 0x65u8, 0x72u8, 0x76u8, 0x65u8, 0x72u8, 0x20u8,
+              0x43u8, 0x65u8, 0x72u8, 0x74u8, 0x69u8, 0x66u8, 0x69u8, 0x63u8,
+              0x61u8, 0x74u8, 0x65u8, 0x56u8, 0x65u8, 0x72u8, 0x69u8, 0x66u8,
+              0x79u8, 0x00u8]:
+        content.push(b)
+    i = 0
+    while i < transcript_hash.len():
+        content.push(transcript_hash[i])
+        i = i + 1
+    content
+
+# Sign the RFC 8446 §4.4.3 CertificateVerify signed content and DER-encode it
 fn _sign_msg_der() -> [u8]:
-    val fixed64 = ecdsa_p256_sign_fixed(_pkcs8(), _test_msg())
+    val fixed64 = ecdsa_p256_sign_fixed(_pkcs8(), _certverify_content(_test_msg()))
     _fixed64_to_der(fixed64)
 
 # ============================================================================
@@ -178,7 +196,7 @@ describe "ECDSA-P256 DER sig decode":
         # Sign → DER-encode → decode back to fixed64 → verify
         # This tests the DER decoder path that cert_verify uses internally
         val msg = _test_msg()
-        val fixed64 = ecdsa_p256_sign_fixed(_pkcs8(), msg)
+        val fixed64 = ecdsa_p256_sign_fixed(_pkcs8(), _certverify_content(msg))
         val der = _fixed64_to_der(fixed64)
         # Decode the DER back to fixed64 via the cert_verify API
         # (We test via verify_certificate_verify_msg_scheme which uses the decoder)
@@ -224,8 +242,8 @@ describe "verify_certificate_verify_msg_scheme ECDSA-P256-SHA-256 (0x0403)":
         step("rejects a DER signature with a flipped byte")
         val msg = _test_msg()
         val der_sig = _sign_msg_der()
-        # Flip a byte inside the signature content (byte 4 = first byte of r value)
-        val bad_sig = _flip_byte_at(der_sig, 4u64)
+        # Flip the last byte inside s so DER framing remains valid while signature fails
+        val bad_sig = _flip_byte_at(der_sig, der_sig.len() - 1u64)
         val result = verify_certificate_verify_msg_scheme(_spki(), 0x0403u16, msg, bad_sig)
         if val CertVerifyResult.Err(err_msg) = result:
             expect(bad_sig[0u64]).to_equal(0x30u8)
@@ -234,29 +252,29 @@ describe "verify_certificate_verify_msg_scheme ECDSA-P256-SHA-256 (0x0403)":
             fail("ECDSA-P256 CertificateVerify unexpectedly accepted a flipped DER signature byte")
 
 # ============================================================================
-# Unsupported ECDSA schemes — explicit error messages (no P-384 / P-521 primitive)
+# Wired ECDSA P-384 / P-521 schemes — invalid dummy signatures are rejected
 # ============================================================================
 
-describe "verify_certificate_verify_msg_scheme unsupported ECDSA schemes":
+describe "verify_certificate_verify_msg_scheme P-384 / P-521 schemes":
 
-    it "sig_scheme 0x0503 (ecdsa_secp384r1_sha384) returns unsupported error":
+    it "sig_scheme 0x0503 (ecdsa_secp384r1_sha384) rejects dummy signature":
         # @req REQ-SSPEC-UNIT
-        step("sig_scheme 0x0503 (ecdsa_secp384r1_sha384) returns unsupported error")
+        step("sig_scheme 0x0503 (ecdsa_secp384r1_sha384) rejects dummy signature")
         val msg = _test_msg()
         val dummy_sig: [u8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8]
         val result = verify_certificate_verify_msg_scheme(_spki(), 0x0503u16, msg, dummy_sig)
         if val CertVerifyResult.Err(err_msg) = result:
-            expect(err_msg.contains("P-384")).to_equal(true)
+            expect(err_msg).to_equal("CertificateVerify signature invalid (ecdsa_secp384r1_sha384)")
         else:
-            fail("unsupported ECDSA P-384 signature scheme was accepted")
+            fail("invalid ECDSA P-384 dummy signature was accepted")
 
-    it "sig_scheme 0x0603 (ecdsa_secp521r1_sha512) returns unsupported error":
+    it "sig_scheme 0x0603 (ecdsa_secp521r1_sha512) rejects dummy signature":
         # @req REQ-SSPEC-UNIT
-        step("sig_scheme 0x0603 (ecdsa_secp521r1_sha512) returns unsupported error")
+        step("sig_scheme 0x0603 (ecdsa_secp521r1_sha512) rejects dummy signature")
         val msg = _test_msg()
         val dummy_sig: [u8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8]
         val result = verify_certificate_verify_msg_scheme(_spki(), 0x0603u16, msg, dummy_sig)
         if val CertVerifyResult.Err(err_msg) = result:
-            expect(err_msg.contains("P-521")).to_equal(true)
+            expect(err_msg).to_equal("CertificateVerify signature invalid (ecdsa_secp521r1_sha512)")
         else:
-            fail("unsupported ECDSA P-521 signature scheme was accepted")
+            fail("invalid ECDSA P-521 dummy signature was accepted")
