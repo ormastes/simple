@@ -19,3 +19,12 @@ This is a source-contract manual, not a claim of hosted cache execution or a
 measured warm-build improvement. The native cache behavior is covered separately
 by `runtime_object_cache_windows_gnu_spec.spl` and
 `windows_runtime_cache_batch_perf_spec.spl`.
+
+Windows projects its workflow-owned runtime cache after restore and before
+save. Regular objects named by SHA-256, their compile-key indexes, and direct
+dependency manifests survive. The runtime compiler rechecks dependency and
+object digests when consuming these rows. Each runner rebuilds its toolchain
+stat memos, bundle metadata, staged entry objects, and archives locally.
+
+The projection fixture changes a header while preserving file size and
+timestamp, then checks that only rows subject to content validation survive.
