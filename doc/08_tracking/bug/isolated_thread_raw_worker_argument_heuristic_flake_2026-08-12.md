@@ -231,3 +231,22 @@ compiler/runtime; a Rust-seed result cannot establish self-hosted qualification.
   Stage 2 `native-build` refused by 24576 MiB RAM reserve with 22619 MiB
   available during concurrent P3a bootstrap), `cargo test`, aarch64, and board runs.
   Status kept `fix-implemented-verification-pending`.
+
+## Linux aarch64 Verification (2026-12-07, goal-a-a0-2)
+
+- `sh scripts/check/check-rt-thread-owner-contract.shs`: **PASS**
+  (`rt_thread_owner_contract_selfcheck: ok`, 43 core-C objects linked).
+- `cargo test -p simple-runtime --lib isolated_thread`: **18 passed, 0 failed**.
+- Seed T0 SSpecs (`--mode=interpreter`):
+  `isolated_thread_barrier_spec.spl` (3/3), `isolated_thread_spawn_barrier_spec.spl`
+  (2/2), `thread_sffi_spec.spl` (5/5), `thread_handle_unique_spec.spl` (1/1) PASS.
+- Stage-3 LLVM `native-build` (`SIMPLE_FILE_WORKERS=0 --threads 1`) of
+  `test/01_unit/lib/nogc_async_mut/thread_spawn_with_args_native.spl`: compiled
+  and linked, **FAILED at runtime with `rt_exit(42)`**. `add_pair(10, 32)` returned
+  `42`, while the lambda `\seed, iters: lcg_pair(seed, iters)` returned `98760`
+  (expected `734865450`). `llvm-objdump` proves commit `ab4f2b4f0c` changed
+  `runtime_thread.c:1019` (`rt_native_address_is_code`) from `*raw = 0` to
+  `*raw = 1` (untagging `(56, 88) -> (7, 11)`), while Stage-3 LLVM lowered
+  `__lambda_lift_0` with `rt_value_as_int_wide` (`7>>3=0, 11>>3=1, lcg_pair(0,1)=12345`)
+  and `rt_value_int_wide` (`12345<<3=98760`). Status stays
+  `fix-implemented-verification-pending`.
