@@ -62,8 +62,9 @@ fn _driver_resolver_scratch_begin_v1() -> bool:
     var started = false
     unsafe(capabilities: [ffi]):
         started = rt_transient_array_scope_begin()
-    if not started: panic("resolver scratch begin failed")
-    true
+    # A refused scope is not fatal: the caller runs unscoped, as it did before
+    # the scratch existed, and its end helper is then a no-op.
+    started
 
 # Two concrete owners on purpose: the promote extern is called with the
 # answer's real type at each site, never through an erased generic carrier.
@@ -113,6 +114,12 @@ fn _driver_resolver_scratch_finish_v1():
 # reason: digest of raw source text; the result is the lowercase hex digest
 @allow(primitive_api)
 pub fn driver_scratch_sha256_text_v1(data: text) -> text:
+    # sha256's pure-Simple fallback fills a process-wide round-constant table
+    # on first use. Fill it before scratch, or the scope would free it while
+    # its ready flag stays set.
+    if not _g_scratch_sha256_warm and transient_array_scope_state_v1() == 0:
+        val _warm = sha256_text("")
+        _g_scratch_sha256_warm = true
     val scratch = _driver_resolver_scratch_begin_v1()
     val digest = sha256_text(data)
     _driver_resolver_scratch_end_text_v1(scratch, digest)
@@ -176,6 +183,8 @@ var _g_resolved_source_root_import_cache: Dict<text, text> = {}
 var _g_resolved_entry_import_cache: Dict<text, text> = {}
 var _g_last_scv_snapshot_root: text = ""
 var _g_last_resolver_cwd: text = ""
+# Set once sha256_text has run outside any scratch scope in this process.
+var _g_scratch_sha256_warm: bool = false
 # Scalar diagnostics only; no source or scratch object escapes the worker.
 var _g_worker_owner_epoch_checks: i64 = 0
 var _g_worker_owner_scopes: i64 = 0
