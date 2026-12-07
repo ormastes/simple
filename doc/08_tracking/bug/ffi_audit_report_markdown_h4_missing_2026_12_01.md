@@ -1,6 +1,6 @@
 # FFI audit finding reports call a missing MarkdownBuilder h4 method
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 The replaced audit spec now exercises18 real FFI collector/report criteria, rather than18 constant placeholders claiming unrelated security/dependency features. A bounded requirements check found no APP-AUDIT-001 declaration promising those invented checks; this change adds no development tags or new API exports.
 
@@ -17,3 +17,10 @@ P1lazy5 build156d68b87ed07d900f0ee4b354a390bd026bf5f0, SHA2566a34e043d409575d970
 Every executable fixture was physically under fixes/.simple/test, with explicit fixes project/lib affinity. Each collector used an owned unique cwd containing only its tiny flat src/test fixtures, restored cwd before returning assertions, and removed its exact owned directory. Only private read collectors and pure renderer were called under normal test privilege; no main/audit_ffi_usage/analyze_* or real checkout scan/mutation was called. No pub/export was added. Source text heuristics and flat discovery limits remain explicit.
 
 Raw first and repaired receipts, guard timings, source pins and preserved-thirteen.sdn are under common build/verify/windows-whole-tests-20261130/whole-policy-ready/audit-quality-triage. Matching generated manual and one final blocker scan are retained separately. The fixing claim remains codex-windows-audit-real-boundaries-20261201 for root integration; no commit or merge is claimed here. Per-bug provider token telemetry is unavailable.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Verified `src/app/utils/markdown.spl:37` implements `me h4(text: text)` forwarding to `self.heading(4, text)`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/app/audit/audit_spec.spl`: 18/18 PASS
+  - `test/01_unit/app/utils/markdown_builder_spec.spl`: 2/2 PASS
