@@ -2,23 +2,43 @@
 set -eu -o pipefail
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work/cache" "$work/out"
+mkdir -p "$work/cache/runtime-objects-v1" "$work/out"
+printf one > "$work/cache/runtime-objects-v1/old"
 printf 'seed' > "$work/cache/old"
 rc=0
-bash scripts/resource/measure-windows-phase-rung.shs "$work" \
-    bash -c 'printf hello > "$1/out/new"; perl -e '\''my $buffer = "x" x (20 * 1024 * 1024); sleep 1'\''; exit 17' sh "$work" || rc=$?
+SIMPLE_RT_OBJ_CACHE_DIR="$work/cache/runtime-objects-v1" bash scripts/resource/measure-windows-phase-rung.shs "$work" \
+    bash -c 'printf hello > "$1/out/new"; printf rt > "$1/cache/runtime-objects-v1/new"; perl -e '\''my $buffer = "x" x (20 * 1024 * 1024); sleep 6'\''; exit 17' sh "$work" || rc=$?
 metrics=$work/evidence/windows-rung-metrics.sdn
 cat "$metrics"
 test "$rc" = 17
 grep -Fxq 'supervised_exit_status: 17' "$metrics"
-grep -Fxq 'cache_regular_file_bytes_before: 4' "$metrics"
-grep -Fxq 'cache_regular_file_bytes_after: 4' "$metrics"
+grep -Fxq 'cache_regular_file_bytes_before: 7' "$metrics"
+grep -Fxq 'cache_regular_file_bytes_after: 9' "$metrics"
 grep -Fxq 'handoff_regular_file_bytes_before: 0' "$metrics"
 grep -Fxq 'handoff_regular_file_bytes_after: 5' "$metrics"
 awk '$1=="sampled_job_peak_rss_kib:" && $2+0 >= 20480 {ok=1} END {exit !ok}' "$metrics"
-awk '$1=="supervised_elapsed_ms:" && $2+0 >= 1000 {ok=1} END {exit !ok}' "$metrics"
+awk '$1=="supervised_elapsed_ms:" && $2+0 >= 6000 {ok=1} END {exit !ok}' "$metrics"
 grep -Eq '^rss_samples: [1-9][0-9]*$' "$metrics"
 
+grep -Fxq 'runtime_cache_scope: included' "$metrics"
+grep -Fxq 'runtime_cache_regular_file_bytes_before: 3' "$metrics"
+grep -Fxq 'runtime_cache_regular_file_bytes_after: 5' "$metrics"
+grep -Fxq 'combined_regular_file_bytes_before: 7' "$metrics"
+grep -Fxq 'combined_regular_file_bytes_after: 14' "$metrics"
+awk '$1=="ladder_volume_free_kib_min:" && $2 ~ /^[0-9]+$/ && $2+0 > 0 {ok=1} END {exit !ok}' "$metrics"
+awk '$1=="ladder_volume_free_samples:" && $2+0 >= 3 {ok=1} END {exit !ok}' "$metrics"
+
+# The control arm's default cache is outside the rung root. Count it too.
+mkdir -p "$work/default-appdata/Simple/cache/runtime-objects-v1" "$work/external/out"
+printf seed > "$work/default-appdata/Simple/cache/runtime-objects-v1/old"
+SIMPLE_RT_OBJ_CACHE_DIR= LOCALAPPDATA="$work/default-appdata" bash scripts/resource/measure-windows-phase-rung.shs "$work/external" \
+    bash -c 'printf rt > "$1/default-appdata/Simple/cache/runtime-objects-v1/new"; printf x > "$1/external/out/new"' sh "$work"
+external=$work/external/evidence/windows-rung-metrics.sdn
+grep -Fxq 'runtime_cache_scope: external' "$external"
+grep -Fxq 'runtime_cache_regular_file_bytes_before: 4' "$external"
+grep -Fxq 'runtime_cache_regular_file_bytes_after: 6' "$external"
+grep -Fxq 'combined_regular_file_bytes_before: 4' "$external"
+grep -Fxq 'combined_regular_file_bytes_after: 7' "$external"
 rc=0
 CC="$work/missing-compiler" bash scripts/resource/measure-windows-phase-rung.shs \
     "$work/invalid" sh -c 'exit 0' || rc=$?

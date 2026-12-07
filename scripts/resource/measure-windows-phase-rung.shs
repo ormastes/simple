@@ -2,12 +2,21 @@
 # Measure one Windows phase-ladder invocation. The existing native Job Object
 # supervisor follows descendants through MSYS exec and compiler worker forks.
 set -u -o pipefail
-root=$1
+root=$(cygpath -au "$1") || exit 1
+root=$(realpath -m -- "$root") || exit 1
 shift
 evidence=$root/evidence
 mkdir -p "$evidence" || exit 1
 scratch=$(mktemp -d) || exit 1
-trap 'rm -rf -- "$scratch"' EXIT
+sampler_pid=
+stop_sampler() {
+    if [[ -n $sampler_pid ]]; then
+        : > "$scratch/stop"
+        wait "$sampler_pid" || :
+        sampler_pid=
+    fi
+}
+trap 'stop_sampler; rm -rf -- "$scratch"' EXIT
 owner=$scratch/owner.env
 
 # Logical regular-file bytes, counting each path. Walk each tree only at
@@ -26,13 +35,81 @@ clock_ms() {
     perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f\n", 1000 * clock_gettime(CLOCK_MONOTONIC)'
 }
 
+# Resolve the same runtime-cache default as the Windows runtime compiler.
+# Include an external runtime cache in the accounting boundary; do not count
+# a retained runtime cache twice when it is inside the ladder cache/handoff.
+runtime_cache=${SIMPLE_RT_OBJ_CACHE_DIR:-}
+if [[ -z $runtime_cache && -n ${LOCALAPPDATA:-} ]]; then
+    runtime_cache=$LOCALAPPDATA/Simple/cache/runtime-objects-v1
+fi
+if [[ -n $runtime_cache ]]; then
+    runtime_cache=$(cygpath -au "$runtime_cache" 2>/dev/null) || runtime_cache=
+    if [[ -n $runtime_cache ]]; then
+        runtime_cache=$(realpath -m -- "$runtime_cache") || runtime_cache=
+    fi
+fi
+runtime_scope=unavailable
+if [[ -n $runtime_cache ]]; then
+    case "${runtime_cache,,}/" in
+        "${root,,}/cache/"*|"${root,,}/out/"*) runtime_scope=included ;;
+        *)
+            case "${root,,}/cache/" in "${runtime_cache,,}/"*) runtime_scope=overlap ;; *) runtime_scope=external ;; esac
+            case "${root,,}/out/" in "${runtime_cache,,}/"*) runtime_scope=overlap ;; esac
+            ;;
+    esac
+fi
+runtime_file_bytes() {
+    [[ -n $runtime_cache ]] || return 1
+    regular_file_bytes "$runtime_cache"
+}
+combined_file_bytes() {
+    local cache=$1 out=$2 runtime=$3
+    [[ $cache =~ ^[0-9]+$ && $out =~ ^[0-9]+$ && $runtime =~ ^[0-9]+$ ]] || return 1
+    case "$runtime_scope" in
+        included) echo "$((cache + out))" ;;
+        external) echo "$((cache + out + runtime))" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Sample free space, not a recursive tree walk. This is volume-wide free
+# space (other processes may affect it), NOT per-build allocated bytes.
+# Sample both volumes, even when the runtime cache path does not yet exist.
+runtime_probe=$runtime_cache
+while [[ -n $runtime_probe && ! -e $runtime_probe ]]; do
+    parent=$(dirname -- "$runtime_probe")
+    if [[ $parent == "$runtime_probe" ]]; then runtime_probe=; break; fi
+    runtime_probe=$parent
+done
+sample_free() {
+    local path=$1
+    [[ -n $path ]] || { echo unavailable; return; }
+    local free
+    free=$(df -Pk -- "$path" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ { print $4; ok=1 } END { if (!ok) exit 1 }') || { echo unavailable; return; }
+    echo "$free"
+}
+sample_volumes() {
+    printf '%s %s\n' "$(sample_free "$root")" "$(sample_free "$runtime_probe")" >> "$scratch/volumes.tsv"
+}
+volume_summary() {
+    awk -v col="$1" 'BEGIN { min=-1 } { x=$col; if (x !~ /^[0-9]+$/) { bad++; next } if (n==0) first=x; last=x; if (min<0 || x<min) min=x; n++ } END { if (bad || !n) print "unavailable", "unavailable", "unavailable", n+0; else print first, min, last, n }' "$scratch/volumes.tsv"
+}
 cache_before=$(regular_file_bytes "$root/cache") || cache_before=unavailable
 out_before=$(regular_file_bytes "$root/out") || out_before=unavailable
+runtime_before=$(runtime_file_bytes) || runtime_before=unavailable
+combined_before=$(combined_file_bytes "$cache_before" "$out_before" "$runtime_before") || combined_before=unavailable
+sample_volumes
+( while [[ ! -e $scratch/stop ]]; do sleep 5; [[ -e $scratch/stop ]] || sample_volumes; done ) &
+sampler_pid=$!
 start=$(clock_ms) || start=
 perl scripts/resource/process-tree-rss-watchdog.pl \
     --rss-cap-mode=monitor --interval-ms=100 "--receipt=$owner" -- "$@"
 rc=$?
 end=$(clock_ms) || end=
+stop_sampler
+sample_volumes
+read -r ladder_free_before ladder_free_min ladder_free_after ladder_free_samples <<< "$(volume_summary 1)"
+read -r runtime_free_before runtime_free_min runtime_free_after runtime_free_samples <<< "$(volume_summary 2)"
 elapsed=unavailable
 if [[ $start =~ ^[0-9]+$ && $end =~ ^[0-9]+$ && $end -ge $start ]]; then
     elapsed=$((end - start))
@@ -58,9 +135,12 @@ else
 fi
 cache_after=$(regular_file_bytes "$root/cache") || cache_after=unavailable
 out_after=$(regular_file_bytes "$root/out") || out_after=unavailable
+runtime_after=$(runtime_file_bytes) || runtime_after=unavailable
+combined_after=$(combined_file_bytes "$cache_after" "$out_after" "$runtime_after") || combined_after=unavailable
+cp -T -- "$scratch/volumes.tsv" "$evidence/windows-rung-volume-free.tsv" || exit 1
 summary=$(mktemp "$evidence/.windows-rung-metrics.XXXXXX") || exit 1
 {
-    echo 'schema: windows-phase-ladder-metrics-v1'
+    echo 'schema: windows-phase-ladder-metrics-v2'
     echo "supervised_exit_status: $rc"
     echo "supervised_elapsed_ms: $elapsed"
     echo "sampled_job_peak_rss_kib: $peak"
@@ -69,6 +149,20 @@ summary=$(mktemp "$evidence/.windows-rung-metrics.XXXXXX") || exit 1
     echo "cache_regular_file_bytes_after: $cache_after"
     echo "handoff_regular_file_bytes_before: $out_before"
     echo "handoff_regular_file_bytes_after: $out_after"
+    echo "runtime_cache_scope: $runtime_scope"
+    echo "runtime_cache_regular_file_bytes_before: $runtime_before"
+    echo "runtime_cache_regular_file_bytes_after: $runtime_after"
+    echo "combined_regular_file_bytes_before: $combined_before"
+    echo "combined_regular_file_bytes_after: $combined_after"
+    echo "volume_free_sample_interval_seconds: 5"
+    echo "ladder_volume_free_kib_before: $ladder_free_before"
+    echo "ladder_volume_free_kib_min: $ladder_free_min"
+    echo "ladder_volume_free_kib_after: $ladder_free_after"
+    echo "ladder_volume_free_samples: $ladder_free_samples"
+    echo "runtime_volume_free_kib_before: $runtime_free_before"
+    echo "runtime_volume_free_kib_min: $runtime_free_min"
+    echo "runtime_volume_free_kib_after: $runtime_free_after"
+    echo "runtime_volume_free_samples: $runtime_free_samples"
 } > "$summary" || exit 1
 mv -T -- "$summary" "$evidence/windows-rung-metrics.sdn" || exit 1
 exit "$rc"

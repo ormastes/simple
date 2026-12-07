@@ -1,19 +1,27 @@
-# Windows phase ladder resource measurements
+﻿# Windows phase ladder resource measurements
 
-Each supervised rung writes `windows-rung-metrics.sdn` and its raw
-`windows-rung-rss.env` beside the ladder attempt receipt. The elapsed interval
-includes Job Object supervisor setup and teardown. Helper compilation on a
-cold host belongs to that interval. Use matching helper-cache states for a
-baseline and candidate comparison.
+Source: `test/01_unit/scripts/windows_phase_rung_metrics_spec.spl`.
+
+The Windows phase ladder supervises one complete rung using the existing native
+Job Object owner in monitor mode. The elapsed field includes supervisor setup
+and command execution, but excludes endpoint file inventories and post-exit
+sampler shutdown. Use matching helper-cache states for a baseline and candidate.
 
 The sampled peak sums the working sets of job members, including shared pages
 per process. The raw receipt contains sampling gaps and a separate Windows
-peak commit counter. The cache and handoff fields count logical bytes of
-regular files at the two endpoints, before the workflow prunes its cache.
-Transient disk usage and allocated filesystem blocks require separate evidence.
+peak commit counter. Cache, handoff, and runtime cache fields count logical
+regular-file bytes at endpoints. Combined bytes include the external default
+runtime cache when it is outside the rung, without double-counting a retained
+cache within the rung; ambiguous overlapping roots report unavailable.
 
-The Windows fixture starts a child holding 20 MiB, writes five handoff bytes,
-preserves a four-byte cache file, and exits with status 17. It checks the
-resource receipt and propagated exit code. A separate supervisor setup failure
-must emit an unavailable RSS value. Run the fixture through
-`test/01_unit/scripts/windows_phase_rung_metrics_spec.spl`.
+The sampler observes free volume KiB every five seconds and at endpoints. It
+reports the minimum and observation count for both the ladder and runtime
+volumes. These are volume-wide observations (possibly the same volume, affected
+by other processes), not exact per-build allocated or transient bytes. Do not
+sum their minima. Missing observations report unavailable rather than zero.
+
+The Windows fixture starts a child holding 20 MiB for six seconds, writes five
+handoff bytes, and grows a nested runtime cache. It checks propagated exit 17,
+interior volume samples, and deduplicated totals. A second workload verifies
+that the external default cache is included. A deliberately broken supervisor
+must emit unavailable RSS. Run the fixture through the SPipe spec above.
