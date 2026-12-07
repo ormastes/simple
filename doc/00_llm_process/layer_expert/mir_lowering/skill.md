@@ -1759,6 +1759,6 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Follow-up: F32 takes the same helper (handle holds widened f64 bits, typed `f32?` so `{x}` uses
   `rt_raw_f32_to_string`); spec 26/26.
 - Enum Optionals: `nominal_interp_label` returns `<Name>` for a user enum (symbol kind 3) like a
-  struct, matching the interpreter's `<type_name>`; built-in `Result`/`Option` excluded by name.
+  struct, matching the interpreter's `<type_name>`; `Result`/`Option` are not `Named` enums, so no exclusion is needed (pinned).
   Trap: an enum Optional's MIR type is the `(bool, T)` tuple, so without a label it fell into the
   tuple render. `rt_is_none` is safe on a user enum handle (only `enum_id` 1 is Option).

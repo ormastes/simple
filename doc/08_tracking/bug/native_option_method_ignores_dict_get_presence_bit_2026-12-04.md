@@ -461,22 +461,24 @@ word or an Option-tagged (`enum_id` 1) handle, so a user enum handle is
 present and the `d.get(k)` miss word 3 is absent. Unit-only enums are
 `rt_enum_new` handles too (probe: `Some(Color.Green)` emits two
 `rt_enum_new`), so no fieldless variant is a flat word that could equal 3.
-Built-in `Result` / `Option` are excluded by name (the interpreter prints
-`<result>` / the Option form); a plain `{r}` over `Result<i64, text>` keeps its
-previous callee sequence (pinned).
+Built-in `Result` / `Option` never reach the label: they are not `Named`
+enum types in HIR. A name exclusion was tried and removed as dead code
+(deleting it left every case green); a plain `{r}` over `Result<i64, text>`
+keeps its previous callee sequence, and `Option<i64>` / `Result<..>?` render
+no label (pinned).
 
 Specs (red -> green):
 - `dict_get_f64_option_handle_spec`: 11 new f32 cases, base 10 red (the
   `d[k]` guard was green), fix 26/26. Includes `same_as_param_control`
   against an `f32?` parameter for `x + 1.0`, `== 1.5`, `?? 0.0` and
   reassignment.
-- `optional_interpolation_render_spec`: 7 new native enum cases (6 red on
-  base; the Result guard green) and 2 interpreter cases pinning
+- `optional_interpolation_render_spec`: 9 new native enum cases (6 red on
+  base; the 3 Result / Option guards green) and 2 interpreter cases pinning
   `<Color> <Color> nil Option::Some(<Color>) Option::None <Shape> Option::Some(<Shape>)`
-  and the f32 `d.get` text `0.1 nil Option::Some(0.1) Option::None`; fix 71/71.
-- Unchanged verdicts vs base: `mir_lowering_silent_fallback_spec` (8/12),
+  and the f32 `d.get` text `0.1 nil Option::Some(0.1) Option::None`; fix 73/73.
+- Same pass/fail counts as base: `mir_lowering_silent_fallback_spec` (8/12),
   `native_optional_payload_extraction_class_spec` (0/5),
-  `jit_erased_option_text_form_spec` (0/4) fail identically on base;
+  `jit_erased_option_text_form_spec` (0/4) (counts compared, not case names);
   `infer_type_lowering_diagnostic_spec`, `hir_expr_to_mir_coverage_spec` green.
 
 **Owner question (not blocking).** The Rust seed prints a plain enum as
