@@ -2118,6 +2118,22 @@ int64_t rt_gpu_provider_unload(int64_t backend_bit) {
     ret name(t1 a1, t2 a2, t3 a3, t4 a4) { typedef ret (*Fn)(t1,t2,t3,t4); SimpleGpuCallPinV1 pin; ret result; \
         if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
         result = ((Fn)pin.symbol)(a1,a2,a3,a4); simple_gpu_call_release_v1(&pin); return result; }
+#define GPU_CALL5(ret, name, bit, provider_name, unavailable, t1, t2, t3, t4, t5) \
+    ret name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5) { typedef ret (*Fn)(t1,t2,t3,t4,t5); SimpleGpuCallPinV1 pin; ret result; \
+        if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
+        result = ((Fn)pin.symbol)(a1,a2,a3,a4,a5); simple_gpu_call_release_v1(&pin); return result; }
+#define GPU_CALL6(ret, name, bit, provider_name, unavailable, t1, t2, t3, t4, t5, t6) \
+    ret name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6) { typedef ret (*Fn)(t1,t2,t3,t4,t5,t6); SimpleGpuCallPinV1 pin; ret result; \
+        if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
+        result = ((Fn)pin.symbol)(a1,a2,a3,a4,a5,a6); simple_gpu_call_release_v1(&pin); return result; }
+#define GPU_CALL7(ret, name, bit, provider_name, unavailable, t1, t2, t3, t4, t5, t6, t7) \
+    ret name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6, t7 a7) { typedef ret (*Fn)(t1,t2,t3,t4,t5,t6,t7); SimpleGpuCallPinV1 pin; ret result; \
+        if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
+        result = ((Fn)pin.symbol)(a1,a2,a3,a4,a5,a6,a7); simple_gpu_call_release_v1(&pin); return result; }
+#define GPU_CALL10(ret, name, bit, provider_name, unavailable, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10) \
+    ret name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5, t6 a6, t7 a7, t8 a8, t9 a9, t10 a10) { typedef ret (*Fn)(t1,t2,t3,t4,t5,t6,t7,t8,t9,t10); SimpleGpuCallPinV1 pin; ret result; \
+        if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
+        result = ((Fn)pin.symbol)(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10); simple_gpu_call_release_v1(&pin); return result; }
 
 GPU_CALL0(int64_t, rt_cuda_available, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_provider_available", 0)
 GPU_CALL0(int64_t, rt_cuda_device_count, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_provider_device_count", 0)
@@ -2227,10 +2243,6 @@ int64_t rt_cuda_launch_kernel_ex(int64_t module, const char *func_name,
  * capability/device_identity 0 and device_name "No CUDA"). Without these a
  * native program that queries a device does not link
  * (native_c_runtime_missing_cuda_provider_forwarders_2026-11-22). */
-#define GPU_CALL5(ret, name, bit, provider_name, unavailable, t1, t2, t3, t4, t5) \
-    ret name(t1 a1, t2 a2, t3 a3, t4 a4, t5 a5) { typedef ret (*Fn)(t1,t2,t3,t4,t5); SimpleGpuCallPinV1 pin; ret result; \
-        if (!simple_gpu_call_acquire_v1(bit, provider_name, &pin)) return unavailable; \
-        result = ((Fn)pin.symbol)(a1,a2,a3,a4,a5); simple_gpu_call_release_v1(&pin); return result; }
 GPU_CALL1(int64_t, rt_cuda_device_get, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_get", -3, int64_t)
 GPU_CALL1(int64_t, rt_cuda_device_compute_capability, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_compute_capability", 0, int64_t)
 GPU_CALL1(int64_t, rt_cuda_device_identity, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_identity", 0, int64_t)
@@ -2465,7 +2477,6 @@ GPU_CALL0(int64_t, rt_cuda_sync, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_sync", -3)
  * text_extern_abi.spl rows. */
 GPU_CALL2(int64_t, rt_cuda_module_load, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_module_load", -3, const uint8_t *, uint64_t)
 GPU_CALL2(int64_t, rt_cuda_module_load_data, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_module_load_data", -3, const uint8_t *, uint64_t)
-#undef GPU_CALL5
 
 int64_t rt_cuda_f64_slice_2d(int64_t dst, int64_t src, int64_t source_cols,
                              int64_t row_start, int64_t row_step, int64_t row_count,
@@ -2804,6 +2815,131 @@ int64_t rt_vulkan_async_session_snapshot_word(int64_t session, int64_t snapshot,
         "rt_vulkan_async_session_snapshot_word", session, snapshot, index, -1);
 }
 GPU_CALL2(int64_t, rt_vulkan_alloc_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_alloc_buffer", 0, int64_t, int64_t)
+
+int64_t rt_vulkan_api_version(int64_t id) {
+    typedef int64_t (*Fn)(int64_t);
+    SimpleGpuCallPinV1 pin;
+    int64_t result;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_api_version", &pin)) {
+        int64_t tuple = rt_tuple_new(3);
+        if (tuple == rt_value_nil()) return tuple;
+        rt_tuple_set(tuple, 0, rt_value_int(0));
+        rt_tuple_set(tuple, 1, rt_value_int(0));
+        rt_tuple_set(tuple, 2, rt_value_int(0));
+        return tuple;
+    }
+    result = ((Fn)pin.symbol)(id);
+    simple_gpu_call_release_v1(&pin);
+    return result;
+}
+
+GPU_CALL0(int64_t, rt_vulkan_accepted_compute_submit_count, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_accepted_compute_submit_count", 0)
+GPU_CALL2(int64_t, rt_vulkan_alloc_external_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_alloc_external_buffer", 0, int64_t, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_begin_compute, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_begin_compute", 0)
+GPU_CALL0(int64_t, rt_vulkan_begin_graphics, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_begin_graphics", 0)
+GPU_CALL7(int8_t, rt_vulkan_begin_render_pass_gfx, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_begin_render_pass_gfx", 0, int64_t, int64_t, int64_t, double, double, double, double)
+GPU_CALL3(int8_t, rt_vulkan_bind_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_buffer", 0, int64_t, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_bind_descriptors, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_descriptors", 0, int64_t, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_bind_font_texture, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_font_texture", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_bind_graphics_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_graphics_pipeline", 0, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_bind_index_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_index_buffer", 0, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_bind_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_pipeline", 0, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_bind_vertex_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_bind_vertex_buffer", 0, int64_t, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_cmd_compute_barrier, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_cmd_compute_barrier", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_compile_glsl, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_glsl", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_compile_spirv, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_compile_spirv_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv_array", 0, int64_t)
+GPU_CALL2(int64_t, rt_vulkan_compile_spirv_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_compile_spirv_raw", 0, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_copy_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_buffer", 0, int64_t, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_copy_from_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_copy_from_buffer_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_array", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_copy_from_buffer_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_raw", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_copy_from_buffer_regions, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_regions", 0, int64_t, int64_t, int64_t)
+GPU_CALL5(int64_t, rt_vulkan_copy_from_buffer_regions_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_regions_raw", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL6(int8_t, rt_vulkan_copy_from_buffer_strided, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_strided", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL7(int64_t, rt_vulkan_copy_from_buffer_strided_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_buffer_strided_raw", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_copy_from_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_from_image", 0, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_copy_to_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_copy_to_buffer_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_array", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_copy_to_buffer_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_raw", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_copy_to_buffer_u32, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_u32", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_copy_to_buffer_u32_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_buffer_u32_array", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_copy_to_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_copy_to_image", 0, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_create_compute_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_compute_pipeline", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_create_compute_pipeline_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_compute_pipeline_raw", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_create_descriptor_set, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_descriptor_set", 0, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_create_external_semaphore, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_external_semaphore", 0)
+GPU_CALL4(int64_t, rt_vulkan_create_font_graphics_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_font_graphics_pipeline", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_create_font_sampler, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_font_sampler", 0, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_create_font_world_graphics_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_font_world_graphics_pipeline", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL6(int64_t, rt_vulkan_create_framebuffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_framebuffer", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL10(int64_t, rt_vulkan_create_graphics_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_graphics_pipeline", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int8_t, int8_t, int8_t, int64_t, int64_t)
+GPU_CALL5(int64_t, rt_vulkan_create_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_image", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_create_offscreen_render_pass, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_offscreen_render_pass", 0, int64_t, int64_t, int64_t)
+GPU_CALL5(int64_t, rt_vulkan_create_render_pass, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_render_pass", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_create_sampler, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_sampler", 0, int64_t)
+GPU_CALL6(int64_t, rt_vulkan_create_swapchain, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_create_swapchain", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_descriptor_set, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_descriptor_set", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_fence, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_fence", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_framebuffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_framebuffer", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_graphics_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_graphics_pipeline", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_image, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_image", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_pipeline, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_pipeline", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_render_pass, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_render_pass", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_sampler, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_sampler", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_semaphore, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_semaphore", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_shader, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_shader", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_destroy_swapchain, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_destroy_swapchain", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_device_driver_identity", rt_string_new(NULL, 0), int64_t)
+GPU_CALL1(int64_t, rt_vulkan_device_memory, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_device_memory", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_device_name, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_device_name", rt_string_new(NULL, 0), int64_t)
+GPU_CALL1(int64_t, rt_vulkan_device_type, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_device_type", rt_string_new(NULL, 0), int64_t)
+GPU_CALL0(int64_t, rt_vulkan_device_uuid_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_device_uuid_identity", 0)
+GPU_CALL1(int8_t, rt_vulkan_discard_command, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_discard_command", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_discard_graphics_command, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_discard_graphics_command", 0, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_dispatch, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_dispatch", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_dispatch_nobarrier, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_dispatch_nobarrier", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_draw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_draw", 0, int64_t, int64_t)
+GPU_CALL2(int8_t, rt_vulkan_draw_indexed, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_draw_indexed", 0, int64_t, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_end_compute, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_end_compute", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_end_graphics, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_end_graphics", 0, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_end_render_pass_gfx, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_end_render_pass_gfx", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_export_buffer_fd, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_export_buffer_fd", -1, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_export_semaphore_fd, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_export_semaphore_fd", -1, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_fence_submission_supported, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_fence_submission_supported", 0)
+GPU_CALL1(int8_t, rt_vulkan_free_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_free_buffer", 0, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_get_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_get_device", -1)
+GPU_CALL0(int64_t, rt_vulkan_get_last_error, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_get_last_error", rt_string_new(NULL, 0))
+GPU_CALL6(int64_t, rt_vulkan_init_external_window_present, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init_external_window_present", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_init_headless_present, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init_headless_present", 0, int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_init_window_present, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_init_window_present", 0, int64_t, int64_t, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_last_present_copy_bytes, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_last_present_copy_bytes", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_last_present_copy_rects, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_last_present_copy_rects", 0, int64_t)
+GPU_CALL5(int64_t, rt_vulkan_present_buffer, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_present_buffer", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL6(int64_t, rt_vulkan_present_buffer_regions, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_present_buffer_regions", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL7(int64_t, rt_vulkan_present_buffer_regions_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_present_buffer_regions_raw", 0, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int8_t, rt_vulkan_push_constants, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_push_constants", 0, int64_t, int64_t, int64_t)
+GPU_CALL4(int8_t, rt_vulkan_push_constants_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_push_constants_array", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL4(int64_t, rt_vulkan_push_constants_raw, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_push_constants_raw", 0, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_read_buffer_bytes, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_read_buffer_bytes", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_readback_u32_array, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array", (int64_t)(intptr_t)rt_array_new(0), int64_t, int64_t, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_readback_u32_array_checksum, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_readback_u32_array_checksum", 0, int64_t, int64_t, int64_t)
+GPU_CALL1(int8_t, rt_vulkan_select_device, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_select_device", 0, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity", rt_string_new(NULL, 0))
+GPU_CALL0(int64_t, rt_vulkan_selected_device_driver_identity_hash, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_driver_identity_hash", 0)
+GPU_CALL0(int64_t, rt_vulkan_selected_device_name, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_name", rt_string_new(NULL, 0))
+GPU_CALL0(int64_t, rt_vulkan_selected_device_type, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_selected_device_type", rt_string_new(NULL, 0))
+GPU_CALL5(int8_t, rt_vulkan_set_scissor, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_set_scissor", 0, int64_t, int64_t, int64_t, int64_t, int64_t)
+GPU_CALL5(int8_t, rt_vulkan_set_viewport, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_set_viewport", 0, int64_t, double, double, double, double)
+GPU_CALL0(int8_t, rt_vulkan_shutdown, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_shutdown", 0)
+GPU_CALL1(int8_t, rt_vulkan_submit_and_wait, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_submit_and_wait", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_submit_and_wait_fence, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_submit_and_wait_fence", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_submit_graphics_and_wait_fence, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_submit_graphics_and_wait_fence", 0, int64_t)
+GPU_CALL1(int64_t, rt_vulkan_submit_no_wait, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_submit_no_wait", 0, int64_t)
+GPU_CALL3(int64_t, rt_vulkan_submit_with_semaphores, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_submit_with_semaphores", 0, int64_t, int64_t, int64_t)
+GPU_CALL0(int64_t, rt_vulkan_supports_external_interop, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_supports_external_interop", 0)
+GPU_CALL2(int8_t, rt_vulkan_wait_fence, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_wait_fence", 0, int64_t, int64_t)
+GPU_CALL0(int8_t, rt_vulkan_wait_idle, SIMPLE_GPU_BACKEND_VULKAN, "rt_vulkan_wait_idle", 0)
 
 static int simple_gpu_array_to_bytes(int64_t array_value, uint8_t **bytes, int64_t *length) {
     SplArray *array = (SplArray *)(intptr_t)array_value;
