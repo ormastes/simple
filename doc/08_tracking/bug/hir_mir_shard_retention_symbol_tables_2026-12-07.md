@@ -235,8 +235,9 @@ Not fixed here:
    - Next step: release it after that module's MIR is produced.
 3. **Frontend floor before HIR** on the full CLI: 6.4 GB at parse end, now
    4.0 GB (see "Pre-HIR floor" below).
-   - parse: +2.7 GB, 19 min. This is now the largest single step and is not
-     attributed.
+   - parse: +2.7 GB, 19 min, now +2.1 GB (3.4 GB at parse end). Attributed in
+     `parse_phase_rss_growth_2026-12-07.md`: per-file loop 1.5 GB, registry
+     freeze 0.6 GB, input fact snapshots 0.7 GB (fixed).
    - phase 1: +0.9 GB, of which the alias walk in shard 0 is 354 MiB.
 4. **MIR phase peak.** On the 260-module closure, one shard child peaks at
    5.5 GB during MIR while its HIR end is 0.9-1.0 GB. That is not yet

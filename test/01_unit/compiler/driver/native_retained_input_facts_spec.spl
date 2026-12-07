@@ -3,10 +3,12 @@
 use std.spec.*
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.common.diagnostics.span.{Span}
-use compiler.frontend.parser_types.{ParserImport}
+use compiler.frontend.parser_types.{ParserImport, ImportItem}
 use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName}
 use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_import_resolution_trace_v1}
-use compiler.driver.cache.native_source_interface_index.{native_source_interface_index_from_sources_v1}
+use compiler.driver.cache.native_source_interface_index.{native_source_interface_index_from_sources_v1,
+    native_direct_dependency_facts_from_index_v1}
+use compiler.driver.cache.native_module_witness_facts.{native_resolution_facts_v1}
 use compiler.driver.cache.native_module_input_fact_snapshots.{native_module_input_fact_snapshots_v1, native_module_input_fact_snapshots_for_modules_v1}
 use compiler.driver.cache.native_module_witness.{NativeModuleConfigFactV1, native_module_cache_witness_v1}
 
@@ -93,3 +95,80 @@ describe "native compact retained input facts":
         val scoped_w = native_module_cache_witness_v1("app.main", "current-mir",
             scoped["app.main"].dependencies, scoped["app.main"].resolutions, [], object_reuse_config())
         expect(scoped_w.digest()).to_equal(full_w.digest())
+
+    # Each module's fact set is built in its own scratch scope and only the set
+    # is kept (bug hir_mir_shard_retention_symbol_tables_2026-12-07): every
+    # retained dependency digest and resolution probe must still read as the
+    # direct computation after later modules reuse the released scratch.
+    it "keeps every module's sliced dependency and resolution facts once later modules are built":
+        val dep_body = "pub fn alpha() -> i64:\n    1\n\npub fn beta() -> i64:\n    alpha() + 1\n\npub fn gamma() -> i64:\n    3\n\nstruct Pair:\n    left: i64\n    right: i64\n"
+        val item_names = ["alpha", "beta", "gamma", "Pair"]
+        var dependency = ModuleSurface.empty("lib.dep")
+        dependency.preferred_registry_name = "lib.dep"
+        dependency.canonical_path = "src/lib/dep.spl"
+        var all_surfaces: [ModuleSurface] = [dependency]
+        var index_by_name: Dict<text, i64> = {"lib.dep": 0}
+        var ordered_names: [text] = ["lib.dep"]
+        var ordered_indices: [i64] = [0]
+        var i = 0
+        while i < 24:
+            val name = "app.m{i}"
+            var consumer = ModuleSurface.empty(name)
+            consumer.preferred_registry_name = name
+            consumer.canonical_path = "src/app/m{i}.spl"
+            consumer.imports = [ParserImport(module: "lib.dep",
+                items: [ImportItem(name: item_names[i % 4], has_alias: false, alias: "")],
+                is_lazy: false, span: Span.empty())]
+            consumer.import_target_indices = [0]
+            consumer.import_target_names = ["lib.dep"]
+            all_surfaces.push(consumer)
+            index_by_name[name] = i + 1
+            ordered_names.push(name)
+            ordered_indices.push(i + 1)
+            i = i + 1
+        var registry = ModuleSurfacesByName(surfaces: all_surfaces,
+            index_by_name: index_by_name, ordered_names: ordered_names,
+            ordered_indices: ordered_indices, generation: 1, frozen: true)
+        i = 0
+        while i < 24:
+            var traced = registry.surfaces[i + 1]
+            traced.import_resolution_traces = [
+                module_surface_import_resolution_trace_v1(registry, traced, "lib.dep")]
+            registry.surfaces[i + 1] = traced
+            i = i + 1
+        val index = native_source_interface_index_from_sources_v1([
+            SourceFile(path: "src/lib/dep.spl", content: dep_body, module_name: "lib.dep")])
+        val snapshots = native_module_input_fact_snapshots_v1(registry, index)
+        expect(snapshots.len()).to_equal(25)
+        var slice_digests: Dict<text, bool> = {}
+        i = 0
+        while i < 24:
+            val name = "app.m{i}"
+            val kept = snapshots[name]
+            val direct_deps = native_direct_dependency_facts_from_index_v1(name, registry, index)
+            val direct_res = native_resolution_facts_v1(name, registry)
+            expect(kept.valid).to_equal(true)
+            expect(kept.reason).to_equal("ok")
+            expect(kept.module_id).to_equal(name)
+            expect(kept.layouts.len()).to_equal(0)
+            expect(kept.dependencies.len()).to_equal(1)
+            expect(kept.dependencies[0].module_id).to_equal("lib.dep")
+            expect(kept.dependencies[0].iface_digest.len()).to_equal(64)
+            expect(kept.dependencies[0].iface_digest).to_equal(direct_deps.dependencies[0].iface_digest)
+            slice_digests[kept.dependencies[0].iface_digest] = true
+            expect(kept.resolutions.len()).to_equal(1)
+            expect(kept.resolutions[0].import_id).to_equal("lib.dep")
+            expect(kept.resolutions[0].selected).to_equal(direct_res.resolutions[0].selected)
+            expect(kept.resolutions[0].dir_generation).to_equal(direct_res.resolutions[0].dir_generation)
+            expect(kept.resolutions[0].resolver_version).to_equal(direct_res.resolutions[0].resolver_version)
+            expect(kept.resolutions[0].probes.len()).to_equal(direct_res.resolutions[0].probes.len())
+            var p = 0
+            while p < kept.resolutions[0].probes.len():
+                expect(kept.resolutions[0].probes[p].path).to_equal(direct_res.resolutions[0].probes[p].path)
+                expect(kept.resolutions[0].probes[p].found).to_equal(direct_res.resolutions[0].probes[p].found)
+                p = p + 1
+            i = i + 1
+        # Four distinct import items select at least two distinct slices.
+        expect(slice_digests.len()).to_be_greater_than(1)
+        expect(snapshots["lib.dep"].valid).to_equal(true)
+        expect(snapshots["lib.dep"].dependencies.len()).to_equal(0)
