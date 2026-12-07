@@ -1,0 +1,386 @@
+# Retained Optimization Variant Registry (Wave 3, §9).
+#
+# Every build-performance optimization variant is registered explicitly with:
+#   - stable ID, owner, dependencies, target/profile applicability
+#   - ON / OFF / AUTO control mode
+#   - measured crossover policy with hysteresis (enter/exit thresholds)
+#   - machine-readable reason codes
+# Disabled or superseded variants are retained with explicit OFF mode and
+# retained_reason rather than deleted.
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
+use std.common.crypto.sha256.{sha256_text}
+
+pub enum VariantControlModeV1:
+    On
+    Off
+    Auto
+
+pub fn variant_mode_label_v1(mode: VariantControlModeV1) -> text:
+    match mode:
+        case VariantControlModeV1.On: "ON"
+        case VariantControlModeV1.Off: "OFF"
+        case VariantControlModeV1.Auto: "AUTO"
+
+pub fn variant_mode_parse_v1(raw: text) -> VariantControlModeV1?:
+    val norm = raw.trim().upper()
+    if norm == "ON" or norm == "1" or norm == "TRUE":
+        return Some(VariantControlModeV1.On)
+    if norm == "OFF" or norm == "0" or norm == "FALSE":
+        return Some(VariantControlModeV1.Off)
+    if norm == "AUTO":
+        return Some(VariantControlModeV1.Auto)
+    None
+
+pub struct VariantApplicabilityV1:
+    targets: [text]         # empty = all targets
+    profiles: [text]        # empty = all profiles
+
+pub struct VariantCrossoverPolicyV1:
+    metric_name: text
+    direction: text         # "gte" (metric >= enter) or "lte" (metric <= enter)
+    enter_threshold: i64
+    exit_threshold: i64
+
+pub struct RetainedOptimizationVariantV1:
+    id: text
+    owner: text
+    dependencies: [text]
+    applicability: VariantApplicabilityV1
+    default_mode: VariantControlModeV1
+    crossover: VariantCrossoverPolicyV1
+    description: text
+    retained_reason: text
+
+pub struct VariantSelectionInputV1:
+    target: text
+    profile: text
+    metrics: Dict<text, i64>
+    previous_active: Dict<text, bool>
+    mode_overrides: Dict<text, VariantControlModeV1>
+
+pub struct VariantDecisionV1:
+    id: text
+    owner: text
+    mode: VariantControlModeV1
+    active: bool
+    reason_code: text
+    metric_value: i64
+    enter_threshold: i64
+    exit_threshold: i64
+
+pub fn variant_crossover_valid_v1(crossover: VariantCrossoverPolicyV1) -> bool:
+    if crossover.metric_name == "":
+        return false
+    if crossover.direction == "gte":
+        return crossover.exit_threshold <= crossover.enter_threshold
+    if crossover.direction == "lte":
+        return crossover.exit_threshold >= crossover.enter_threshold
+    false
+
+fn _variant_matches_filter_v1(allowed: [text], actual: text) -> bool:
+    if allowed.len() == 0:
+        return true
+    val norm = actual.trim().lower()
+    if norm == "":
+        return false
+    for pattern in allowed:
+        val p = pattern.trim().lower()
+        if p == "*" or p == "all" or p == norm or norm.contains(p):
+            return true
+    false
+
+pub fn variant_evaluate_crossover_v1(
+    crossover: VariantCrossoverPolicyV1,
+    metrics: Dict<text, i64>,
+    was_active: bool
+) -> (bool, text, i64):
+    if not variant_crossover_valid_v1(crossover):
+        return (false, "crossover-policy-invalid", 0)
+    if not metrics.contains_key(crossover.metric_name):
+        return (false, "auto-metric-missing:" + crossover.metric_name, 0)
+    val value = metrics[crossover.metric_name]
+    if crossover.direction == "gte":
+        if was_active:
+            if value <= crossover.exit_threshold:
+                return (false, "auto-exited-below-threshold", value)
+            return (true, if value < crossover.enter_threshold: "auto-hysteresis-held-active" else: "auto-entered-above-threshold", value)
+        if value >= crossover.enter_threshold:
+            return (true, "auto-entered-above-threshold", value)
+        return (false, if value > crossover.exit_threshold: "auto-hysteresis-held-inactive" else: "auto-below-enter-threshold", value)
+    # direction == "lte"
+    if was_active:
+        if value >= crossover.exit_threshold:
+            return (false, "auto-exited-above-threshold", value)
+        return (true, if value > crossover.enter_threshold: "auto-hysteresis-held-active" else: "auto-entered-below-threshold", value)
+    if value <= crossover.enter_threshold:
+        return (true, "auto-entered-below-threshold", value)
+    (false, if value < crossover.exit_threshold: "auto-hysteresis-held-inactive" else: "auto-above-enter-threshold", value)
+
+pub class RetainedVariantRegistryV1:
+    variants: [RetainedOptimizationVariantV1]
+    index_by_id: Dict<text, i64>
+
+    static fn empty() -> RetainedVariantRegistryV1:
+        RetainedVariantRegistryV1(variants: [], index_by_id: {})
+
+    me register(variant: RetainedOptimizationVariantV1) -> Result<bool, text>:
+        if variant.id == "" or variant.owner == "":
+            return Err("variant-id-or-owner-empty")
+        if self.index_by_id.contains_key(variant.id):
+            return Err("variant-duplicate-id:" + variant.id)
+        if not variant_crossover_valid_v1(variant.crossover):
+            return Err("variant-invalid-crossover:" + variant.id)
+        for dep in variant.dependencies:
+            if dep == variant.id:
+                return Err("variant-self-dependency:" + variant.id)
+        val idx = self.variants.len()
+        self.variants = self.variants.push(variant)
+        self.index_by_id[variant.id] = idx
+        Ok(true)
+
+    fn contains(id: text) -> bool:
+        self.index_by_id.contains_key(id)
+
+    fn get(id: text) -> RetainedOptimizationVariantV1?:
+        if not self.index_by_id.contains_key(id):
+            return None
+        Some(self.variants[self.index_by_id[id]])
+
+    fn all_variants() -> [RetainedOptimizationVariantV1]:
+        self.variants
+
+    fn count() -> i64:
+        self.variants.len()
+
+    fn evaluate_all(input: VariantSelectionInputV1) -> [VariantDecisionV1]:
+        var cache: Dict<text, VariantDecisionV1> = {}
+        var visiting: Dict<text, bool> = {}
+        var out: [VariantDecisionV1] = []
+        for v in self.variants:
+            val dec = self._eval_rec(v.id, input, cache, visiting)
+            cache[v.id] = dec
+            out.push(dec)
+        out
+
+    fn evaluate_one(id: text, input: VariantSelectionInputV1) -> VariantDecisionV1:
+        var cache: Dict<text, VariantDecisionV1> = {}
+        var visiting: Dict<text, bool> = {}
+        self._eval_rec(id, input, cache, visiting)
+
+    fn _eval_rec(
+        id: text,
+        input: VariantSelectionInputV1,
+        mut cache: Dict<text, VariantDecisionV1>,
+        mut visiting: Dict<text, bool>
+    ) -> VariantDecisionV1:
+        if cache.contains_key(id):
+            return cache[id]
+        if not self.index_by_id.contains_key(id):
+            return VariantDecisionV1(
+                id: id, owner: "", mode: VariantControlModeV1.Off,
+                active: false, reason_code: "variant-unregistered",
+                metric_value: 0, enter_threshold: 0, exit_threshold: 0)
+        val v = self.variants[self.index_by_id[id]]
+        val effective_mode = if input.mode_overrides.contains_key(id):
+            input.mode_overrides[id]
+        else:
+            v.default_mode
+        if visiting.contains_key(id):
+            val cyc = VariantDecisionV1(
+                id: v.id, owner: v.owner, mode: effective_mode,
+                active: false, reason_code: "dependency-cycle",
+                metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                exit_threshold: v.crossover.exit_threshold)
+            cache[id] = cyc
+            return cyc
+        visiting[id] = true
+        val mode_text = variant_mode_label_v1(effective_mode)
+        if mode_text == "OFF":
+            visiting.remove(id)
+            val off_dec = VariantDecisionV1(
+                id: v.id, owner: v.owner, mode: effective_mode,
+                active: false, reason_code: "mode-off-retained",
+                metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                exit_threshold: v.crossover.exit_threshold)
+            cache[id] = off_dec
+            return off_dec
+        if not _variant_matches_filter_v1(v.applicability.targets, input.target):
+            visiting.remove(id)
+            val targ_dec = VariantDecisionV1(
+                id: v.id, owner: v.owner, mode: effective_mode,
+                active: false, reason_code: "target-inapplicable",
+                metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                exit_threshold: v.crossover.exit_threshold)
+            cache[id] = targ_dec
+            return targ_dec
+        if not _variant_matches_filter_v1(v.applicability.profiles, input.profile):
+            visiting.remove(id)
+            val prof_dec = VariantDecisionV1(
+                id: v.id, owner: v.owner, mode: effective_mode,
+                active: false, reason_code: "profile-inapplicable",
+                metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                exit_threshold: v.crossover.exit_threshold)
+            cache[id] = prof_dec
+            return prof_dec
+        for dep_id in v.dependencies:
+            if not self.index_by_id.contains_key(dep_id):
+                visiting.remove(id)
+                val miss_dec = VariantDecisionV1(
+                    id: v.id, owner: v.owner, mode: effective_mode,
+                    active: false, reason_code: "dependency-missing:" + dep_id,
+                    metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                    exit_threshold: v.crossover.exit_threshold)
+                cache[id] = miss_dec
+                return miss_dec
+            val dep_dec = self._eval_rec(dep_id, input, cache, visiting)
+            if not dep_dec.active:
+                visiting.remove(id)
+                val dep_off = VariantDecisionV1(
+                    id: v.id, owner: v.owner, mode: effective_mode,
+                    active: false, reason_code: "dependency-inactive:" + dep_id,
+                    metric_value: 0, enter_threshold: v.crossover.enter_threshold,
+                    exit_threshold: v.crossover.exit_threshold)
+                cache[id] = dep_off
+                return dep_off
+        visiting.remove(id)
+        if mode_text == "ON":
+            val on_dec = VariantDecisionV1(
+                id: v.id, owner: v.owner, mode: effective_mode,
+                active: true, reason_code: "mode-on-forced",
+                metric_value: input.metrics[v.crossover.metric_name] ?? 0,
+                enter_threshold: v.crossover.enter_threshold,
+                exit_threshold: v.crossover.exit_threshold)
+            cache[id] = on_dec
+            return on_dec
+        val was_active = input.previous_active[v.id] ?? false
+        val (active, reason, metric_val) = variant_evaluate_crossover_v1(
+            v.crossover, input.metrics, was_active)
+        val auto_dec = VariantDecisionV1(
+            id: v.id, owner: v.owner, mode: effective_mode,
+            active: active, reason_code: reason,
+            metric_value: metric_val,
+            enter_threshold: v.crossover.enter_threshold,
+            exit_threshold: v.crossover.exit_threshold)
+        cache[id] = auto_dec
+        auto_dec
+
+pub fn retained_variant_decisions_to_sdn_v1(decisions: [VariantDecisionV1]) -> text:
+    var lines: [text] = ["variant_decisions_v1:"]
+    for d in decisions:
+        val mode_str = variant_mode_label_v1(d.mode)
+        lines.push("  - id: \"{d.id}\"")
+        lines.push("    owner: \"{d.owner}\"")
+        lines.push("    mode: {mode_str}")
+        lines.push("    active: {d.active}")
+        lines.push("    reason_code: \"{d.reason_code}\"")
+        lines.push("    metric_value: {d.metric_value}")
+        lines.push("    enter_threshold: {d.enter_threshold}")
+        lines.push("    exit_threshold: {d.exit_threshold}")
+    lines.join("\n") + "\n"
+
+pub fn retained_variant_default_registry_v1() -> RetainedVariantRegistryV1:
+    var reg = RetainedVariantRegistryV1.empty()
+    val _r1 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.tldr_extended_cutoff.v1",
+        owner: "cache.package_tldr_metadata",
+        dependencies: [],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "module_count", direction: "gte",
+            enter_threshold: 1, exit_threshold: 0),
+        description: "TLDR extended metadata early cutoff (negative match, new decl, IO, generic deps)",
+        retained_reason: "active-incremental-authority"
+    ))
+    val _r2 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.scc_wave_schedule.v1",
+        owner: "cache.package_scc_scheduler",
+        dependencies: ["bp.tldr_extended_cutoff.v1"],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "dirty_count", direction: "gte",
+            enter_threshold: 1, exit_threshold: 0),
+        description: "O(V+E) indexed Tarjan SCC + canonical Kahn wave scheduling",
+        retained_reason: "active-normal-build-scheduler"
+    ))
+    val _r3 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.direct_fast_path.v1",
+        owner: "driver_build.direct_fast_path_v1",
+        dependencies: [],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "dirty_count", direction: "lte",
+            enter_threshold: 4, exit_threshold: 8),
+        description: "Direct in-process fast path for exact cache hits and small closures",
+        retained_reason: "eliminates-worker-pool-spawn-overhead-on-small-closures"
+    ))
+    val _r4 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.file_worker_pool.v1",
+        owner: "driver_build.native_file_worker_v1",
+        dependencies: ["bp.scc_wave_schedule.v1"],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "dirty_count", direction: "gte",
+            enter_threshold: 9, exit_threshold: 5),
+        description: "Parallel per-file unit worker pool for medium/large dirty closures",
+        retained_reason: "amortizes-process-spawn-over-larger-closures"
+    ))
+    val _r5 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.link_recipe_cache.v1",
+        owner: "linker.link_recipe_cache",
+        dependencies: [],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "object_count", direction: "gte",
+            enter_threshold: 1, exit_threshold: 0),
+        description: "Cached resolved link recipe, flags, CRT, and library paths across linkers",
+        retained_reason: "avoids-repeated-toolchain-discovery-and-flag-resolution"
+    ))
+    val _r6 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.archive_index_cache.v1",
+        owner: "linker.elf.archive_closure",
+        dependencies: ["bp.link_recipe_cache.v1"],
+        applicability: VariantApplicabilityV1(targets: [], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "archive_count", direction: "gte",
+            enter_threshold: 1, exit_threshold: 0),
+        description: "Content-addressed archive symbol index reuse across links",
+        retained_reason: "avoids-reparsing-unchanged-static-archives"
+    ))
+    val _r7 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.section_gc_reuse.v1",
+        owner: "linker.elf.section_gc",
+        dependencies: ["bp.link_recipe_cache.v1"],
+        applicability: VariantApplicabilityV1(targets: ["linux", "freebsd", "elf"], profiles: []),
+        default_mode: VariantControlModeV1.Auto,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "object_count", direction: "gte",
+            enter_threshold: 2, exit_threshold: 1),
+        description: "Sound section-GC live mask reuse when object symbol/reloc graph is unchanged",
+        retained_reason: "skips-reloc-graph-gc-walk-on-code-body-only-edits"
+    ))
+    val _r8 = reg.register(RetainedOptimizationVariantV1(
+        id: "bp.legacy_two_pass_shard.v1",
+        owner: "driver_build.native_file_worker_v1",
+        dependencies: [],
+        applicability: VariantApplicabilityV1(targets: [], profiles: ["bootstrap", "debug", "release"]),
+        default_mode: VariantControlModeV1.Off,
+        crossover: VariantCrossoverPolicyV1(
+            metric_name: "dirty_count", direction: "gte",
+            enter_threshold: 64, exit_threshold: 32),
+        description: "Legacy two-pass HIR-then-MIR shard barrier pool",
+        retained_reason: "retained-off-for-SIMPLE_FILE_WORKERS=0-regression-baseline"
+    ))
+    reg
+
+export VariantControlModeV1, VariantApplicabilityV1, VariantCrossoverPolicyV1
+export RetainedOptimizationVariantV1, VariantSelectionInputV1, VariantDecisionV1
+export RetainedVariantRegistryV1
+export variant_mode_label_v1, variant_mode_parse_v1
+export variant_crossover_valid_v1, variant_evaluate_crossover_v1
+export retained_variant_decisions_to_sdn_v1, retained_variant_default_registry_v1

@@ -5,6 +5,8 @@ use compiler.backend.linker.elf_parser.{
     elf_section_link, SHN_UNDEF, STB_LOCAL, STB_GLOBAL
 }
 use compiler.backend.linker.sym_resolver.{SymResolution}
+use compiler.backend.linker.link_recipe_cache.{LinkRecipeCacheStoreV1, LinkSectionGcCacheEntryV1}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_fast_hex}
 
 val SHN_COMMON_GC: i64 = 0xfff2
 val SHF_ALLOC_GC: i64 = 0x2
@@ -390,4 +392,78 @@ fn elf_gc_undefined(objects: [ElfObject], live: [[bool]], res: SymResolution) ->
         oi = oi + 1
     out
 
+fn elf_section_gc_graph_digest(
+    objects: [ElfObject],
+    res: SymResolution,
+    entry: text,
+    retained: [text],
+    root_patterns: [text]
+) -> text:
+    """Structural digest of section headers, symbol resolutions, relocations, and .eh_frame bytes.
+
+    Two object sets with identical structural digests have identical section-GC
+    reachability graphs, even if non-relocated instruction bytes inside a section
+    body changed.
+    """
+    var parts: [text] = [
+        "simple/elf-section-gc-graph/v1",
+        "entry={entry}",
+        "retained=" + retained.join(","),
+        "patterns=" + root_patterns.join(",")
+    ]
+    var oi: i64 = 0
+    while oi < objects.len():
+        val obj = objects[oi]
+        parts.push("obj:{oi}:{obj.header.e_machine}:{obj.sections.len()}")
+        var si: i64 = 0
+        while si < obj.sections.len():
+            val sec = obj.sections[si]
+            val sname = elf_section_name(obj, si)
+            val link = if obj.raw.len() >= 64 and obj.header.e_shoff >= 0 and
+                    obj.header.e_shoff + (si + 1) * 64 <= obj.raw.len():
+                elf_section_link(obj, si)
+            else:
+                0
+            parts.push("sec:{si}:{sname}:{sec.sh_type}:{sec.sh_flags}:{link}")
+            if sname == ".eh_frame" and sec.sh_addr >= 0 and sec.sh_addr + sec.sh_size <= obj.raw.len():
+                parts.push("eh:" + sha256_u8_fast_hex(obj.raw[sec.sh_addr:sec.sh_addr + sec.sh_size]))
+            si = si + 1
+        for reloc in obj.relocations:
+            val sym_idx = elf_reloc_sym(reloc)
+            val rtype = elf_reloc_type(reloc)
+            var sym_desc = ""
+            if sym_idx > 0 and sym_idx < obj.symbols.len():
+                val sym = obj.symbols[sym_idx]
+                sym_desc = "{sym.name}:{sym.st_shndx}:{elf_symbol_binding(sym)}"
+            parts.push("rel:{reloc.target_section_idx}:{reloc.r_offset}:{rtype}:{sym_desc}")
+        oi = oi + 1
+    for name in res.defined.keys():
+        val e = res.defined[name]
+        parts.push("def:{name}:{e.obj_idx}:{e.section_idx}")
+    sha256_text(parts.join("\n"))
+
+fn elf_section_gc_cached(
+    objects: [ElfObject],
+    res: SymResolution,
+    entry: text,
+    retained: [text],
+    root_patterns: [text],
+    cache: LinkRecipeCacheStoreV1
+) -> (ElfSectionGc, bool):
+    """Run section GC with sound structural-graph caching. Returns (gc, cache_hit)."""
+    val graph_digest = elf_section_gc_graph_digest(objects, res, entry, retained, root_patterns)
+    val retained_digest = sha256_text(retained.join(",") + "|" + root_patterns.join(","))
+    if val hit = cache.lookup_section_gc(graph_digest, entry, retained_digest):
+        return (ElfSectionGc(live: hit.live, common_live: hit.common_live), true)
+    val gc = elf_section_gc(objects, res, entry, retained, root_patterns)
+    cache.store_section_gc(LinkSectionGcCacheEntryV1(
+        graph_digest: graph_digest,
+        entry: entry,
+        retained_digest: retained_digest,
+        live: gc.live,
+        common_live: gc.common_live
+    ))
+    (gc, false)
+
 export ElfSectionGc, elf_section_gc, elf_section_keep_all, elf_gc_undefined
+export elf_section_gc_graph_digest, elf_section_gc_cached

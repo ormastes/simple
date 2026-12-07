@@ -485,6 +485,300 @@ fn package_scc_schedule_v1(
 ) -> PackageCompileScheduleV1:
     package_scc_schedule_with_metrics_v1(headers, variant, dirty_roots).0
 
+# O(V+E) indexed Tarjan SCC + canonical Kahn wave scheduling directly from a
+# validated PackageModuleIndexGenerationV1 and a variant digest. Handles both
+# DAG and cyclic package graphs in linear time without header re-encoding.
+pub fn package_scc_schedule_from_index_with_variant_digest_v1(
+    generation: PackageModuleIndexGenerationV1,
+    dirty_roots: [text],
+    variant_digest: text
+) -> (PackageCompileScheduleV1, PackageSccWorkMetricsV1):
+    val started_us = time_now_unix_micros()
+    val entry_count = generation.entries.len()
+    var edge_count: i64 = 0
+    for e in generation.entries:
+        edge_count = edge_count + e.direct_imports.len()
+    var header_lookups: i64 = 0
+    var graph_visits: i64 = 0
+    var sort_comparisons: i64 = 0
+
+    if variant_digest == "":
+        return package_scc_fail_schedule_v1(
+            "variant-invalid", "", [], [], [],
+            entry_count, edge_count, header_lookups,
+            graph_visits, sort_comparisons, started_us)
+
+    var mod_index: Dict<text, i64> = {}
+    var idx = 0
+    while idx < entry_count:
+        val e = generation.entries[idx]
+        if mod_index.has(e.module_identity):
+            return package_scc_fail_schedule_v1(
+                "duplicate-module:{e.module_identity}", variant_digest,
+                [], [], [], entry_count, edge_count, header_lookups,
+                graph_visits, sort_comparisons, started_us)
+        mod_index[e.module_identity] = idx
+        idx = idx + 1
+
+    var direct_indices: [[i64]] = []
+    var reverse_indices: [[i64]] = []
+    idx = 0
+    while idx < entry_count:
+        val e = generation.entries[idx]
+        var d_list: [i64] = []
+        for imp in e.direct_imports:
+            header_lookups = header_lookups + 1
+            if not mod_index.has(imp):
+                return package_scc_fail_schedule_v1(
+                    "reverse-edge-invalid:{e.module_identity}:{imp}",
+                    variant_digest, [], [], [], entry_count, edge_count,
+                    header_lookups, graph_visits, sort_comparisons, started_us)
+            d_list.push(mod_index[imp])
+        var r_list: [i64] = []
+        for dep in e.reverse_dependents:
+            header_lookups = header_lookups + 1
+            if not mod_index.has(dep):
+                return package_scc_fail_schedule_v1(
+                    "direct-edge-invalid:{e.module_identity}:{dep}",
+                    variant_digest, [], [], [], entry_count, edge_count,
+                    header_lookups, graph_visits, sort_comparisons, started_us)
+            r_list.push(mod_index[dep])
+        direct_indices.push(d_list)
+        reverse_indices.push(r_list)
+        idx = idx + 1
+
+    val roots = package_scc_sorted_unique_v1(dirty_roots)
+    var dirty_flag: [bool] = []
+    idx = 0
+    while idx < entry_count:
+        dirty_flag.push(false)
+        idx = idx + 1
+    var dirty_queue: [i64] = []
+    for root in roots:
+        header_lookups = header_lookups + 1
+        if not mod_index.has(root):
+            return package_scc_fail_schedule_v1(
+                "dirty-root-missing:{root}", variant_digest, [], [], [],
+                entry_count, edge_count, header_lookups,
+                graph_visits, sort_comparisons, started_us)
+        val r_idx = mod_index[root]
+        if not dirty_flag[r_idx]:
+            dirty_flag[r_idx] = true
+            dirty_queue.push(r_idx)
+
+    var q_cursor = 0
+    while q_cursor < dirty_queue.len():
+        val u = dirty_queue[q_cursor]
+        q_cursor = q_cursor + 1
+        graph_visits = graph_visits + 1
+        for dep_idx in reverse_indices[u]:
+            if not dirty_flag[dep_idx]:
+                dirty_flag[dep_idx] = true
+                dirty_queue.push(dep_idx)
+
+    var dirty_packages_raw: [text] = []
+    idx = 0
+    while idx < entry_count:
+        if dirty_flag[idx]:
+            dirty_packages_raw.push(generation.entries[idx].package_identity)
+        idx = idx + 1
+    val dirty_packages = package_scc_sorted_unique_v1(dirty_packages_raw)
+    val num_pkgs = dirty_packages.len()
+
+    var pkg_to_id: Dict<text, i64> = {}
+    var raw_pkg_edges: [[i64]] = []
+    var pkg_edge_mark: [i64] = []
+    var p_idx = 0
+    while p_idx < num_pkgs:
+        pkg_to_id[dirty_packages[p_idx]] = p_idx
+        raw_pkg_edges.push([])
+        pkg_edge_mark.push(-1)
+        p_idx = p_idx + 1
+
+    idx = 0
+    while idx < entry_count:
+        if dirty_flag[idx]:
+            val from_pkg = pkg_to_id[generation.entries[idx].package_identity]
+            for target_idx in direct_indices[idx]:
+                if dirty_flag[target_idx]:
+                    val to_pkg = pkg_to_id[generation.entries[target_idx].package_identity]
+                    if from_pkg != to_pkg:
+                        raw_pkg_edges[from_pkg].push(to_pkg)
+        idx = idx + 1
+
+    var pkg_adj: [[i64]] = []
+    p_idx = 0
+    while p_idx < num_pkgs:
+        var dedup: [i64] = []
+        for target_pkg in raw_pkg_edges[p_idx]:
+            if pkg_edge_mark[target_pkg] != p_idx:
+                pkg_edge_mark[target_pkg] = p_idx
+                dedup.push(target_pkg)
+        pkg_adj.push(dedup)
+        p_idx = p_idx + 1
+
+    var index_of: [i64] = []
+    var lowlink: [i64] = []
+    var on_stack: [bool] = []
+    var comp_of: [i64] = []
+    var next_edge: [i64] = []
+    p_idx = 0
+    while p_idx < num_pkgs:
+        index_of.push(-1)
+        lowlink.push(-1)
+        on_stack.push(false)
+        comp_of.push(-1)
+        next_edge.push(0)
+        p_idx = p_idx + 1
+
+    var tarjan_stack: [i64] = []
+    var dfs_stack: [i64] = []
+    var current_index: i64 = 0
+    var scc_members_by_id: [[text]] = []
+    var pkgs_in_scc: [[i64]] = []
+
+    var start = 0
+    while start < num_pkgs:
+        if index_of[start] == -1:
+            index_of[start] = current_index
+            lowlink[start] = current_index
+            current_index = current_index + 1
+            tarjan_stack.push(start)
+            on_stack[start] = true
+            dfs_stack.push(start)
+            graph_visits = graph_visits + 1
+            while dfs_stack.len() > 0:
+                val v = dfs_stack[dfs_stack.len() - 1]
+                val edge_pos = next_edge[v]
+                val adj = pkg_adj[v]
+                if edge_pos < adj.len():
+                    val w = adj[edge_pos]
+                    next_edge[v] = edge_pos + 1
+                    graph_visits = graph_visits + 1
+                    if index_of[w] == -1:
+                        index_of[w] = current_index
+                        lowlink[w] = current_index
+                        current_index = current_index + 1
+                        tarjan_stack.push(w)
+                        on_stack[w] = true
+                        dfs_stack.push(w)
+                        graph_visits = graph_visits + 1
+                    elif on_stack[w]:
+                        if index_of[w] < lowlink[v]:
+                            lowlink[v] = index_of[w]
+                else:
+                    dfs_stack.pop()
+                    if dfs_stack.len() > 0:
+                        val parent = dfs_stack[dfs_stack.len() - 1]
+                        if lowlink[v] < lowlink[parent]:
+                            lowlink[parent] = lowlink[v]
+                    if lowlink[v] == index_of[v]:
+                        val scc_id = scc_members_by_id.len()
+                        var members: [text] = []
+                        var pkg_ids_here: [i64] = []
+                        while true:
+                            val w = tarjan_stack[tarjan_stack.len() - 1]
+                            tarjan_stack.pop()
+                            on_stack[w] = false
+                            comp_of[w] = scc_id
+                            members.push(dirty_packages[w])
+                            pkg_ids_here.push(w)
+                            if w == v:
+                                break
+                        scc_members_by_id.push(package_scc_sorted_unique_v1(members))
+                        pkgs_in_scc.push(pkg_ids_here)
+        start = start + 1
+
+    val num_sccs = scc_members_by_id.len()
+    var scc_identities: [text] = []
+    var scc_first_members: [text] = []
+    var dependents_of_scc: [[i64]] = []
+    var in_degree: [i64] = []
+    var dep_mark: [i64] = []
+    var scc_id = 0
+    while scc_id < num_sccs:
+        val members = scc_members_by_id[scc_id]
+        scc_identities.push(package_scc_identity_v1(members, variant_digest))
+        scc_first_members.push(members[0])
+        dependents_of_scc.push([])
+        in_degree.push(0)
+        dep_mark.push(-1)
+        scc_id = scc_id + 1
+
+    var groups_by_scc: [PackageSccGroupV1] = []
+    scc_id = 0
+    while scc_id < num_sccs:
+        var dep_ids: [text] = []
+        var deg: i64 = 0
+        for pkg_idx in pkgs_in_scc[scc_id]:
+            for dep_pkg_idx in pkg_adj[pkg_idx]:
+                val to_scc = comp_of[dep_pkg_idx]
+                if to_scc != scc_id and dep_mark[to_scc] != scc_id:
+                    dep_mark[to_scc] = scc_id
+                    dep_ids.push(scc_identities[to_scc])
+                    dependents_of_scc[to_scc].push(scc_id)
+                    deg = deg + 1
+        in_degree[scc_id] = deg
+        groups_by_scc.push(PackageSccGroupV1(
+            scc_identities[scc_id],
+            scc_members_by_id[scc_id],
+            package_scc_sorted_unique_v1(dep_ids)))
+        scc_id = scc_id + 1
+
+    val sorted_groups_res = package_scc_sort_groups_with_count_v1(groups_by_scc)
+    val groups = sorted_groups_res.0
+    sort_comparisons = sort_comparisons + sorted_groups_res.1
+
+    var ready_ids: [i64] = []
+    scc_id = 0
+    while scc_id < num_sccs:
+        if in_degree[scc_id] == 0:
+            ready_ids.push(scc_id)
+        scc_id = scc_id + 1
+
+    var committed_count: i64 = 0
+    var waves: [PackageSccWaveV1] = []
+    while committed_count < num_sccs:
+        if ready_ids.len() == 0:
+            return package_scc_fail_schedule_v1(
+                "condensation-cycle", variant_digest, dirty_packages,
+                groups, waves, entry_count, edge_count, header_lookups,
+                graph_visits, sort_comparisons, started_us)
+        val sorted_ready = package_scc_merge_sort_indices_v1(
+            ready_ids, scc_first_members)
+        sort_comparisons = sort_comparisons + sorted_ready.1
+        var wave_groups: [PackageSccGroupV1] = []
+        var next_ready_ids: [i64] = []
+        for gid in sorted_ready.0:
+            wave_groups.push(groups_by_scc[gid])
+            committed_count = committed_count + 1
+            graph_visits = graph_visits + 1
+            for dep_gid in dependents_of_scc[gid]:
+                graph_visits = graph_visits + 1
+                in_degree[dep_gid] = in_degree[dep_gid] - 1
+                if in_degree[dep_gid] == 0:
+                    next_ready_ids.push(dep_gid)
+        waves.push(PackageSccWaveV1(waves.len(), wave_groups))
+        ready_ids = next_ready_ids
+
+    var elapsed_us = time_now_unix_micros() - started_us
+    if elapsed_us < 0:
+        elapsed_us = 0
+    val schedule = PackageCompileScheduleV1(
+        true, "ok", variant_digest, dirty_packages, groups, waves)
+    val metrics = PackageSccWorkMetricsV1(
+        entry_count, edge_count, groups.len(), header_lookups,
+        graph_visits, sort_comparisons, elapsed_us)
+    (schedule, metrics)
+
+pub fn package_scc_schedule_from_index_v1(
+    generation: PackageModuleIndexGenerationV1,
+    dirty_roots: [text],
+    variant: ConfigVariantKeyV1
+) -> (PackageCompileScheduleV1, PackageSccWorkMetricsV1):
+    package_scc_schedule_from_index_with_variant_digest_v1(
+        generation, dirty_roots, config_variant_digest_v1(variant))
+
 fn package_scc_publication_batch_v1(
     group: PackageSccGroupV1, results: [PackageCompileResultV1]
 ) -> PackagePublicationBatchV1:
@@ -668,5 +962,7 @@ export PackageCompileResultV1, PackagePublicationBatchV1
 export PackageIndexScheduleConsumptionV1
 export package_scc_identity_v1, package_scc_schedule_v1
 export package_scc_schedule_with_metrics_v1
+export package_scc_schedule_from_index_with_variant_digest_v1
+export package_scc_schedule_from_index_v1
 export package_scc_publication_batch_v1
 export package_scc_consume_index_schedule_v1

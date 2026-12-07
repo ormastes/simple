@@ -23,6 +23,11 @@ use compiler.backend.linker.linker_wrapper.{NativeLinkConfig, link_to_native_wit
 
 # Override selection only; successful identity comes from the execution result.
 use compiler.backend.linker.mold.{requested_linker_override}
+use compiler.backend.linker.link_recipe_cache.{
+    LinkRecipeKeyInputV1, LinkRecipeV1, LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1,
+    LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
+    link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1
+}
 
 # ============================================================================
 # A3-local target vocabulary
@@ -390,6 +395,82 @@ pub fn link_request_to_native_with_config(req: LinkRequestV1, policy: LinkExecut
     debug("link-engine-external", "link failed ({outcome.name()}): {message}")
     base_receipt(req, policy, engine_id_for_outcome(outcome), outcome, LinkAccountingClassV1.NotCertified)
 
+pub fn link_request_classify_linker_kind_v1(override_name: text, engine_id: text) -> text:
+    val ov = override_name.trim().lower()
+    val eng = engine_id.trim().lower()
+    if ov == "internal" or eng.starts_with("internal:"):
+        return LINKER_KIND_SIMPLE_INTERNAL_V1
+    if ov == "lld" or ov == "ld.lld" or ov == "lld-link" or eng.contains("lld"):
+        return LINKER_KIND_LLD_V1
+    if ov == "mold" or eng.contains("mold"):
+        return LINKER_KIND_MOLD_V1
+    LINKER_KIND_NATIVE_V1
+
+pub fn link_request_recipe_key_input_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text = ""
+) -> LinkRecipeKeyInputV1:
+    val triple = if config.target_triple != "": config.target_triple else: link_target_triple(req.target)
+    val abi = if config.linker_abi != "": config.linker_abi else: native_linker_abi_for_target(triple)
+    LinkRecipeKeyInputV1(
+        linker_kind: linker_kind,
+        linker_path: linker_path,
+        linker_digest: linker_digest,
+        target_triple: triple,
+        linker_abi: abi,
+        output_format: "{req.target.object_format}",
+        pie: config.pie,
+        gc_sections: gc_sections,
+        libraries: config.libraries,
+        library_paths: config.library_paths,
+        crt_files: [],
+        retained_symbols: config.retained_symbols,
+        extra_flags: config.extra_flags,
+        archive_digests: archive_digests,
+        input_graph_digest: input_graph_digest
+    )
+
+pub fn link_request_recipe_resolve_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkRecipeLookupResultV1:
+    val key_input = link_request_recipe_key_input_v1(
+        req, config, linker_kind, linker_path, linker_digest,
+        gc_sections, archive_digests, input_graph_digest)
+    cache.lookup_recipe(key_input)
+
+pub fn link_request_recipe_record_v1(
+    req: LinkRequestV1,
+    config: NativeLinkConfig,
+    linker_kind: text,
+    linker_path: text,
+    linker_digest: text,
+    gc_sections: bool,
+    archive_digests: [text],
+    input_graph_digest: text,
+    resolved_args: [text],
+    mut cache: LinkRecipeCacheStoreV1
+) -> LinkRecipeV1:
+    val key_input = link_request_recipe_key_input_v1(
+        req, config, linker_kind, linker_path, linker_digest,
+        gc_sections, archive_digests, input_graph_digest)
+    val recipe = link_recipe_build_v1(key_input, resolved_args, "", input_graph_digest)
+    cache.store_recipe(key_input, recipe)
+    recipe
+
 export LINK_ARCH_X86_64, LINK_ARCH_AARCH64
 export LINK_OS_LINUX, LINK_OS_MACOS, LINK_OS_FREEBSD, LINK_OS_WINDOWS
 export LINK_ABI_GNU, LINK_ABI_MSVC
@@ -399,3 +480,5 @@ export link_target_triple, native_host_link_target
 export link_request_to_native_config, link_request_to_native, link_request_to_native_with_config
 export link_request_target_error_v1
 export classify_link_error
+export link_request_classify_linker_kind_v1, link_request_recipe_key_input_v1
+export link_request_recipe_resolve_v1, link_request_recipe_record_v1

@@ -366,6 +366,194 @@ fn package_tldr_early_cutoff_v1(
         previous.reverse_projection_digest == rebuilt.reverse_projection_digest and
         previous.interface_archive_digest == rebuilt.interface_archive_digest
 
+# ------------------------------------------------------------------
+# Extended TLDR dependency facts: negative matches, new declarations,
+# expanded compile-time I/O, and generic template body dependencies.
+# Kept as an additive contract beside PackageTldrHeaderV1 so formal
+# EarlyCutoffV1 equality over the 12 header fields stays invariant.
+# ------------------------------------------------------------------
+
+pub struct PackageTldrNegativeQueryV1:
+    scope_or_module: text
+    symbol_name: text
+    query_kind: text        # "symbol" | "trait-impl" | "macro" | "module"
+
+pub struct PackageTldrIoInputV1:
+    path: text
+    content_digest: text
+    kind: text              # "embed" | "include" | "config" | "macro-io"
+
+pub struct PackageTldrGenericDepV1:
+    provider_module: text
+    symbol_id: text
+    body_digest: text
+
+pub struct PackageTldrExtendedFactsV1:
+    module_identity: text
+    declared_symbols: [text]
+    wildcard_consumers: [text]
+    negative_queries: [PackageTldrNegativeQueryV1]
+    expanded_io_inputs: [PackageTldrIoInputV1]
+    generic_deps: [PackageTldrGenericDepV1]
+
+pub struct PackageTldrExtendedAdmissionV1:
+    admitted: bool
+    reason: text
+    early_cutoff_allowed: bool
+    invalidated_reasons: [text]
+    affected_wildcard_consumers: [text]
+
+fn _package_tldr_ext_sorted_unique_v1(values: [text]) -> [text]:
+    val sorted = canonical_identity_sort_texts(values)
+    var out: [text] = []
+    for v in sorted:
+        if v != "" and (out.len() == 0 or out[out.len() - 1] != v):
+            out = out.push(v)
+    out
+
+pub fn package_tldr_extended_facts_digest_v1(facts: PackageTldrExtendedFactsV1) -> text:
+    if not package_tldr_text_valid_v1(facts.module_identity):
+        return ""
+    var parts: [text] = [
+        "simple/package-tldr-extended-facts/v1",
+        package_tldr_frame_v1(facts.module_identity),
+        package_tldr_list_v1(facts.declared_symbols),
+        package_tldr_list_v1(facts.wildcard_consumers)
+    ]
+    var neg_rows: [text] = []
+    for q in facts.negative_queries:
+        neg_rows.push("{q.query_kind}|{q.scope_or_module}|{q.symbol_name}")
+    parts.push(package_tldr_list_v1(neg_rows))
+    var io_rows: [text] = []
+    for io in facts.expanded_io_inputs:
+        io_rows.push("{io.kind}|{io.path}|{io.content_digest}")
+    parts.push(package_tldr_list_v1(io_rows))
+    var gen_rows: [text] = []
+    for gd in facts.generic_deps:
+        gen_rows.push("{gd.provider_module}|{gd.symbol_id}|{gd.body_digest}")
+    parts.push(package_tldr_list_v1(gen_rows))
+    sha256_text(parts.join(""))
+
+pub fn package_tldr_check_negative_matches_v1(
+    queries: [PackageTldrNegativeQueryV1],
+    current_declarations_by_scope: Dict<text, [text]>
+) -> [text]:
+    var invalidated: [text] = []
+    for q in queries:
+        if q.scope_or_module == "" or q.symbol_name == "":
+            invalidated.push("negative-query-malformed")
+            continue
+        if current_declarations_by_scope.contains_key(q.scope_or_module):
+            val decls = current_declarations_by_scope[q.scope_or_module]
+            if q.query_kind == "module":
+                # Module previously absent now has declarations/exists in scope
+                invalidated.push("negative-match-hit:module:{q.scope_or_module}")
+            elif decls.contains(q.symbol_name):
+                invalidated.push("negative-match-hit:{q.query_kind}:{q.scope_or_module}.{q.symbol_name}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+pub fn package_tldr_check_new_declarations_v1(
+    prev_decls: [text],
+    curr_decls: [text],
+    wildcard_consumers: [text]
+) -> ([text], [text]):
+    var prev_set: Dict<text, bool> = {}
+    for d in prev_decls:
+        prev_set[d] = true
+    var added: [text] = []
+    for d in curr_decls:
+        if d != "" and not prev_set.contains_key(d):
+            added.push(d)
+    val sorted_added = _package_tldr_ext_sorted_unique_v1(added)
+    if sorted_added.len() == 0:
+        return ([], [])
+    (sorted_added, _package_tldr_ext_sorted_unique_v1(wildcard_consumers))
+
+pub fn package_tldr_check_expanded_io_v1(
+    recorded_io: [PackageTldrIoInputV1],
+    current_digests: Dict<text, text>
+) -> [text]:
+    var invalidated: [text] = []
+    for io in recorded_io:
+        if io.path == "" or io.content_digest == "":
+            invalidated.push("expanded-io-invalid:{io.path}")
+            continue
+        if not current_digests.contains_key(io.path):
+            invalidated.push("expanded-io-missing:{io.kind}:{io.path}")
+        else:
+            val now_digest = current_digests[io.path]
+            if now_digest == "" or now_digest != io.content_digest:
+                invalidated.push("expanded-io-changed:{io.kind}:{io.path}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+pub fn package_tldr_check_generic_deps_v1(
+    recorded_generics: [PackageTldrGenericDepV1],
+    current_generic_digests: Dict<text, text>
+) -> [text]:
+    var invalidated: [text] = []
+    for gd in recorded_generics:
+        val key = "{gd.provider_module}::{gd.symbol_id}"
+        if gd.provider_module == "" or gd.symbol_id == "" or gd.body_digest == "":
+            invalidated.push("generic-dep-invalid:{key}")
+            continue
+        if not current_generic_digests.contains_key(key):
+            invalidated.push("generic-dep-missing:{key}")
+        else:
+            val now_digest = current_generic_digests[key]
+            if now_digest == "" or now_digest != gd.body_digest:
+                invalidated.push("generic-dep-changed:{key}")
+    _package_tldr_ext_sorted_unique_v1(invalidated)
+
+pub fn package_tldr_admit_extended_v1(
+    header: PackageTldrHeaderV1?,
+    expected_variant: ConfigVariantKeyV1,
+    current_source_digest: text,
+    source_marked_dirty: bool,
+    dependency_interface_keys: [text],
+    prev_facts: PackageTldrExtendedFactsV1,
+    curr_declared_symbols: [text],
+    current_declarations_by_scope: Dict<text, [text]>,
+    current_io_digests: Dict<text, text>,
+    current_generic_digests: Dict<text, text>
+) -> PackageTldrExtendedAdmissionV1:
+    val base = package_tldr_admit_v1(
+        header, expected_variant, current_source_digest,
+        source_marked_dirty, dependency_interface_keys)
+    var reasons: [text] = []
+    if not base.valid:
+        reasons.push(base.reason)
+    val neg_hits = package_tldr_check_negative_matches_v1(
+        prev_facts.negative_queries, current_declarations_by_scope)
+    for r in neg_hits:
+        reasons.push(r)
+    val io_hits = package_tldr_check_expanded_io_v1(
+        prev_facts.expanded_io_inputs, current_io_digests)
+    for r in io_hits:
+        reasons.push(r)
+    val gen_hits = package_tldr_check_generic_deps_v1(
+        prev_facts.generic_deps, current_generic_digests)
+    for r in gen_hits:
+        reasons.push(r)
+    val (added_decls, affected_wildcards) = package_tldr_check_new_declarations_v1(
+        prev_facts.declared_symbols, curr_declared_symbols, prev_facts.wildcard_consumers)
+    if added_decls.len() > 0:
+        for decl in added_decls:
+            reasons.push("new-declaration:{decl}")
+    val unique_reasons = _package_tldr_ext_sorted_unique_v1(reasons)
+    if unique_reasons.len() > 0:
+        return PackageTldrExtendedAdmissionV1(
+            admitted: false,
+            reason: unique_reasons[0],
+            early_cutoff_allowed: false,
+            invalidated_reasons: unique_reasons,
+            affected_wildcard_consumers: affected_wildcards)
+    PackageTldrExtendedAdmissionV1(
+        admitted: true,
+        reason: "ok",
+        early_cutoff_allowed: base.early_cutoff_allowed,
+        invalidated_reasons: [],
+        affected_wildcard_consumers: [])
+
 export PACKAGE_TLDR_SCHEMA_V1
 export ConfigVariantKeyV1, PackageSmfSectionV1, PackageExportSmfV1
 export PackageSmfPayloadSectionV1, PackageExportSmfBytesV1
@@ -377,3 +565,9 @@ export package_export_smf_section_v1
 export package_tldr_header_validate_v1, package_tldr_interface_key_v1
 export package_tldr_action_key_v1, package_tldr_admit_v1
 export package_tldr_early_cutoff_v1
+export PackageTldrNegativeQueryV1, PackageTldrIoInputV1, PackageTldrGenericDepV1
+export PackageTldrExtendedFactsV1, PackageTldrExtendedAdmissionV1
+export package_tldr_extended_facts_digest_v1
+export package_tldr_check_negative_matches_v1, package_tldr_check_new_declarations_v1
+export package_tldr_check_expanded_io_v1, package_tldr_check_generic_deps_v1
+export package_tldr_admit_extended_v1
