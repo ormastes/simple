@@ -1,0 +1,199 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Native `d.get(k)` over `Dict<_, f64>` returns a real Option handle
+
+Owner decision 2026-12-07 (TODO 889 leftover). `d.get(k)` on a Dict whose
+values are f64 used to decode the hit with `rt_value_as_float` and hand every
+consumer the decoded double. A float has no spare bits for absence, so the
+miss was lost at the decode: `== nil`, `??`, `if val`, `.is_some()` and `{x}`
+called `rt_is_none` / `rt_is_some` / `rt_unwrap_or_self` on the double itself.
+
+The read now builds the same tagged Option handle an `f64?` value uses: the
+miss edge yields the bare nil word (no allocation), the hit edge decodes the
+float and wraps it with `rt_enum_new` (one small allocation per hit, accepted
+by the owner). No presence-bit side channel and no NaN sentinel. Every
+consumer then lowers exactly as it does for an `f64?` parameter.
+
+`d.get(k)` over bool / i64 / text / struct and a plain `d[k]` over f64 keep
+their lowering: no handle is built for them.
+
+See doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md.
+"""
+
+# @tag: unit, compiler, mir
+
+use std.spec
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+struct DgetShape:
+    calls: [text]
+    callees: [text]
+    labels: [text]
+    strings: [text]
+    errors: i64
+
+fn shape_of(src: text) -> DgetShape:
+    """Callees in order, each also recorded as `<block label>/<callee>`."""
+    val file = "testdata/dict_get_f64_option_handle_spec.spl"
+    val parsed = parse_full_frontend(src, file, "dict_get_f64_option_handle_spec", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(file)
+    val hir = hir_lowering.lower_module(parsed)
+    var lowering = MirLowering.new_for_target(hir.symbols, driver_mir_target_context(driver_core_compile_options_default()))
+    val mir = lowering.lower_module(hir)
+    var calls: [text] = []
+    var callees: [text] = []
+    var labels: [text] = []
+    var strings: [text] = []
+    for function in mir.functions.values():
+        if not (function.name == "f" or function.name.ends_with(".f")):
+            continue
+        for block in function.blocks:
+            var here = ""
+            if val label = block.label:
+                labels = labels.push(label)
+                here = label
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees = callees.push(name)
+                                calls = calls.push(here + "/" + name)
+                            case _: pass
+                    case MirInstKind.Const(_, MirConstValue.Str(lit), _):
+                        strings = strings.push(lit)
+                    case _: pass
+    DgetShape(calls: calls, callees: callees, labels: labels, strings: strings, errors: lowering.errors.len())
+
+fn count_of(lst: [text], item: text) -> i64:
+    var n = 0
+    for x in lst:
+        if x == item:
+            n = n + 1
+    n
+
+fn first_index(lst: [text], item: text) -> i64:
+    var i = 0
+    for x in lst:
+        if x == item:
+            return i
+        i = i + 1
+    -1
+
+val F64D = "    var d: Dict<text, f64> = {}\n    d[\"a\"] = 1.5\n"
+
+fn builds_f64_handle(s: DgetShape) -> bool:
+    """One handle per read, built on the hit edge only (the miss edge is the
+    bare nil word and allocates nothing); the float is decoded on the hit
+    edge, never before the presence test."""
+    builds_f64_handle_on_hit(s) and count_of(s.callees, "rt_enum_new") == 1
+
+fn builds_f64_handle_on_hit(s: DgetShape) -> bool:
+    """The read itself: one rt_enum_new on the hit edge, none on the miss
+    edge. Later code may build other handles (a reassignment)."""
+    if s.errors != 0:
+        return false
+    if count_of(s.labels, "dict_get_f64_some") != 1 or count_of(s.labels, "dict_get_f64_none") != 1:
+        return false
+    if count_of(s.calls, "dict_get_f64_some/rt_enum_new") != 1 or count_of(s.calls, "dict_get_f64_none/rt_enum_new") != 0:
+        return false
+    count_of(s.callees, "rt_value_as_float") == 1 and count_of(s.calls, "dict_get_f64_some/rt_value_as_float") == 1
+
+fn consumer_reads_handle(src: text, consumer: text) -> bool:
+    """The presence test runs after the handle is built, so it reads the
+    handle, not a decoded double."""
+    val s = shape_of(src)
+    if not builds_f64_handle(s):
+        return false
+    val at = first_index(s.callees, consumer)
+    at > first_index(s.callees, "rt_enum_new")
+
+describe "native d.get(k) over f64 keeps absence in a real Option handle":
+    it "x == nil tests the handle":
+        expect(consumer_reads_handle("fn f(k: text) -> bool:\n" + F64D + "    val x = d.get(k)\n    x == nil\n", "rt_is_none")).to_equal(true)
+
+    it "d.get(k) ?? 0.0 tests the handle and unwraps the payload bits":
+        val src = "fn f(k: text) -> f64:\n" + F64D + "    d.get(k) ?? 0.0\n"
+        expect(consumer_reads_handle(src, "rt_is_some")).to_equal(true)
+        expect(count_of(shape_of(src).labels, "null_coalesce_left")).to_equal(1)
+
+    it "if val v = d.get(k) tests the handle":
+        val src = "fn f(k: text) -> f64:\n" + F64D + "    if val v = d.get(k):\n        return v\n    0.0\n"
+        expect(consumer_reads_handle(src, "rt_is_some")).to_equal(true)
+        expect(count_of(shape_of(src).labels, "exists_check_some")).to_equal(1)
+
+    it "x.is_some() tests the handle":
+        expect(consumer_reads_handle("fn f(k: text) -> bool:\n" + F64D + "    val x = d.get(k)\n    x.is_some()\n", "rt_is_some")).to_equal(true)
+
+    it "a returned d.get(k) is the handle itself":
+        expect(builds_f64_handle(shape_of("fn f(k: text) -> f64?:\n" + F64D + "    d.get(k)\n"))).to_equal(true)
+
+    it "{x} renders bare: the float, or nil":
+        val s = shape_of("fn f(k: text) -> text:\n" + F64D + "    val x = d.get(k)\n    \"v={{x}}\"\n")
+        expect(builds_f64_handle(s)).to_equal(true)
+        expect(count_of(s.labels, "interp_opt_some") == 1 and count_of(s.labels, "interp_opt_none") == 1).to_equal(true)
+        expect(count_of(s.calls, "interp_opt_some/rt_raw_f64_to_string")).to_equal(1)
+        expect(first_index(s.callees, "rt_is_none") > first_index(s.callees, "rt_enum_new")).to_equal(true)
+        expect(count_of(s.strings, "nil") == 1 and count_of(s.strings, "Option::Some(") == 0).to_equal(true)
+
+    it "{x:?} renders Option::Some(v) / Option::None":
+        val s = shape_of("fn f(k: text) -> text:\n" + F64D + "    val x = d.get(k)\n    \"v={{x:?}}\"\n")
+        expect(builds_f64_handle(s)).to_equal(true)
+        expect(count_of(s.calls, "interp_opt_some/rt_raw_f64_to_string")).to_equal(1)
+        expect(count_of(s.strings, "Option::Some(") == 1 and count_of(s.strings, "Option::None") == 1 and count_of(s.strings, "nil") == 0).to_equal(true)
+
+describe "other d.get(k) payloads and plain f64 reads are unchanged":
+    it "d[k] over f64 decodes the float and builds no handle":
+        val s = shape_of("fn f(k: text) -> f64:\n" + F64D + "    d[k]\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_value_as_float") == 1 and count_of(s.callees, "rt_enum_new") == 0).to_equal(true)
+        expect(count_of(s.labels, "dict_get_f64_some")).to_equal(0)
+
+    it "d.get(k) over i64 keeps the presence-word lowering":
+        val s = shape_of("fn f(k: text) -> bool:\n    var d: Dict<text, i64> = {}\n    d[\"a\"] = 3\n    val x = d.get(k)\n    x == nil\n")
+        expect(s.errors == 0 and count_of(s.labels, "dict_get_miss_nil") == 1 and count_of(s.callees, "rt_enum_new") == 0).to_equal(true)
+        expect(count_of(s.labels, "dict_get_f64_some")).to_equal(0)
+
+    it "d.get(k) over text keeps the decoded-text lowering":
+        val s = shape_of("fn f(k: text) -> bool:\n    var d: Dict<text, text> = {}\n    d[\"a\"] = \"hi\"\n    val x = d.get(k)\n    x == nil\n")
+        expect(s.errors == 0 and count_of(s.labels, "dict_get_miss_nil") == 1 and count_of(s.callees, "rt_enum_new") == 0).to_equal(true)
+
+    it "d.get(k) over bool keeps the flat tagged word":
+        val s = shape_of("fn f(k: text) -> bool:\n    var d: Dict<text, bool> = {}\n    d[\"a\"] = true\n    val x = d.get(k)\n    x == nil\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_enum_new") == 0 and count_of(s.labels, "dict_get_f64_some") == 0).to_equal(true)
+
+    it "d.get(k) over a struct keeps the raw record word":
+        val s = shape_of("struct Pt:\n    x: i64\nfn f(k: text) -> bool:\n    var d: Dict<text, Pt> = {}\n    d[\"a\"] = Pt(x: 1)\n    val x = d.get(k)\n    x == nil\n")
+        expect(s.errors == 0 and count_of(s.callees, "rt_enum_new") == 0 and count_of(s.labels, "dict_get_f64_some") == 0).to_equal(true)
+
+fn same_as_param_control(dget_src: text, param_src: text) -> bool:
+    """After the handle is built, the d.get(k) read lowers exactly like the
+    same code over an `f64?` parameter: the handle is never used as a raw
+    double (arithmetic, compare or argument on the handle word)."""
+    val s = shape_of(dget_src)
+    val c = shape_of(param_src)
+    if not builds_f64_handle_on_hit(s) or c.errors != 0:
+        return false
+    val start = first_index(s.callees, "rt_enum_new") + 1
+    var tail: [text] = []
+    var i = 0
+    for name in s.callees:
+        if i >= start:
+            tail = tail.push(name)
+        i = i + 1
+    tail.join(" ") == c.callees.join(" ")
+
+describe "payload-typed uses of the d.get(k) handle match an f64? parameter":
+    it "narrowed x + 1.0 unwraps the handle first":
+        expect(same_as_param_control("fn f(k: text) -> f64:\n" + F64D + "    val x = d.get(k)\n    if x != nil:\n        return x + 1.0\n    0.0\n", "fn f(x: f64?) -> f64:\n    if x != nil:\n        return x + 1.0\n    0.0\n")).to_equal(true)
+
+    it "d.get(k) == 1.5 compares the unwrapped payload behind a presence test":
+        expect(same_as_param_control("fn f(k: text) -> bool:\n" + F64D + "    d.get(k) == 1.5\n", "fn f(x: f64?) -> bool:\n    x == 1.5\n")).to_equal(true)
+
+    it "var x = d.get(k); x = 2.0 re-boxes the new value":
+        expect(same_as_param_control("fn f(k: text) -> bool:\n" + F64D + "    var x = d.get(k)\n    x = 2.0\n    x == nil\n", "fn f(y: f64?) -> bool:\n    var x = y\n    x = 2.0\n    x == nil\n")).to_equal(true)
