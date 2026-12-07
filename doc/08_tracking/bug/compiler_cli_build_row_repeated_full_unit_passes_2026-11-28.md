@@ -530,7 +530,19 @@ worker fails is fatal (`HIR aggregate failure`), where the refusal fell back
 to serial HIR. The admission runs in the compiled coordinator, so a row sees
 this only through a Stage 2 built from it.
 
+**Wider admission change (review finding).** `NATIVE_PER_FILE_PIPELINE_DEFAULT_V1`
+is `"1"`, so before this fix an *unset* `SIMPLE_FILE_WORKERS` also counted as
+"unit pool selected" on the coordinator route. Every default two-pass build
+priced HIR warm-up workers at the unit price, and read only `file-worker` peak
+records for HIR and MIR admission; that route writes none of those, so it fell
+back to the static defaults. Now those builds use the whole-inventory HIR
+budget and their own `hir-shard` / `mir-shard` peak history. That includes
+the MIR shard admission of this row (no `SIMPLE_MIR_SHARD_WORKER_KB` is set),
+so admitted HIR/MIR parallelism can drop where real peaks exceed the static
+default. That direction is fail-closed. It changes worker counts only, never
+the shard count (`SIMPLE_MIR_SHARD_COUNT`) and never object bytes.
+
 Specs: `worker_hir_profile_v1_spec` (pins flipped, new row-env-shape example)
 red 50/53 -> green 53/53; `native_file_worker_v1_spec` (new pricing predicate)
-red 16/17 -> green 17/17. `native_build_shard_admission_spec` fails 1/11 on
+red 16/17 -> green 17/17, plus a wiring pin (red 17/18 with the `= true` line removed, green 18/18). `native_build_shard_admission_spec` fails 1/11 on
 the base too (`val requested_parse_shards = ...` text pin absent on base).
