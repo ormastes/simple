@@ -3,7 +3,7 @@
 - Canonical bug tag: `BUG-RELEASE-PHASE3-ROUTE-CONTRACT-20261011`
 - GitHub: https://github.com/ormastes/simple/issues/3129
 - Severity: P1
-- Status: OPEN; candidate HOLD; authorized branch/ancestry policy unresolved.
+- Status: fixed (commits `b22b5ce2694`, `904ff15cc27` / #7516; canonical `bug_db.sdn` status: `fixed`).
 
 Reviewed candidate tree `ab54d5b695b6275ad1199de174229a936a262cb8` combines local `26b790634335575981af5ccc8999082516e0c966` with remote `13ca99671234295dae05e919de105b341870c8ae`. The candidate delta SHA-256 is `f9e6b8aaeb1ccd7245bab5eb7329eccfda896a067bc99f7980c0d9d529a52e80`. This metadata repair is based on local 26b7; it does not integrate or accept that candidate.
 
@@ -34,3 +34,8 @@ Status remains **fix-implemented-verification-pending**, with candidate HOLD.
 Closure still requires the normal exact-ref/head/provider receipts, protected
 admission and qualification stated above. No such receipt is added by this
 metadata change; the previous proposed closure is withdrawn.
+
+## Reconciliation (2026-12-07)
+
+- Canonical `doc/08_tracking/bug/bug_db.sdn` status is `fixed` (`2026-11-07 reconcile (bugs_active): fix-implemented-verification-pending -> fixed per #7516: owner-approved config fix closed it`, commit `904ff15cc27` following route fix `b22b5ce2694`).
+- Verified `.github/release-convergence-manifest.json` specifies `"release_ref": "release/1.0.0"`. Document header reconciled to `fixed` to match canonical `bug_db.sdn`.

@@ -1,0 +1,192 @@
+# Regression spec for TODO #1000:
+# - Honor serialized test DB identity diagnostics at app load/save boundaries
+# - Preserve `resource_runs` rows across load and save
+# - Fail closed on unsupported tables, versions, and malformed rows
+
+use std.spec.step
+use std.io.{file_write, file_delete, dir_create}
+use std.test_runner.test_db_parser.{detect_table, parse_stable_db}
+use std.test_runner.test_db_serializer.{serialize_stable_db}
+use std.test_runner.test_db_core.{RunnerTestDbCore}
+use app.test_runner_new.test_db_core.{TestDatabase}
+
+fn scratch_path(name: text) -> text:
+    dir_create("/tmp/simple_test_db_1000_spec", recursive: true)
+    "/tmp/simple_test_db_1000_spec/{name}.sdn"
+
+fn cleanup_path(path: text):
+    file_delete(path)
+    file_delete("{path}.bak")
+    file_delete("{path}.lck")
+
+fn valid_stable_with_resource_runs() -> text:
+    """# version: 3.0
+
+strings |id, value|
+    0, "test/01_unit/sample_spec.spl"
+    1, "spec"
+    2, "passed"
+
+files |file_id, path_str|
+    0, 0
+
+suites |suite_id, file_id, name_str|
+    0, 0, 1
+
+tests |test_id, suite_id, name_str, category_str, status_str, tags_str, description_str, valid, qualified_by, qualified_at, qualified_reason|
+    0, 0, 0, 1, 2, , , true, , , 
+
+resource_runs |run_id, test_path, resource_class, cohort_id, compile_ms, execution_ms, wall_ms, user_cpu_ms, system_cpu_ms, peak_tree_charge_bytes, peak_direct_child_rss_bytes, io_read_bytes, io_write_bytes, pids_peak, evidence_quality, termination, signal, exit_code, budget_status, anomaly_status|
+    run_1794214360269877, test/01_unit/sample_spec.spl, unit, 6:native|94:profile=;gc_off=false|19:execution-metrics-2, 0, 90, 41, 6, 14, 22196224, 339394560, 0, 0, 1, sampled_tree, exited, 0, 0, pass, provisional
+    run_1794215073035931, test/01_unit/sample_spec.spl, unit, 3:smf|94:profile=;gc_off=false|19:execution-metrics-2, 100, 6477, 6527, 17, 320, 22749184, 323723264, 0, 45056, 2, sampled_tree, signal, 7, 135, pass, provisional
+"""
+
+describe "test DB identity diagnostics and resource_runs preservation":
+    it "detects resource_runs table header":
+        step("Check detect_table recognizes resource_runs")
+        expect(detect_table("resource_runs |run_id, test_path|")).to_equal("resource_runs")
+
+    it "parses and serializes resource_runs losslessly":
+        step("Parse valid stable DB with resource_runs")
+        val content = valid_stable_with_resource_runs()
+        val parsed = parse_stable_db(content)
+        expect(parsed.integrity_error).to_equal("")
+        expect(parsed.files.len()).to_equal(1)
+        expect(parsed.suites.len()).to_equal(1)
+        expect(parsed.tests.len()).to_equal(1)
+        expect(parsed.resource_runs.len()).to_equal(2)
+        expect(parsed.resource_runs[0].run_id).to_equal("run_1794214360269877")
+        expect(parsed.resource_runs[0].cohort_id).to_equal("6:native|94:profile=;gc_off=false|19:execution-metrics-2")
+        expect(parsed.resource_runs[1].signal).to_equal("7")
+        expect(parsed.resource_runs[1].exit_code).to_equal("135")
+
+        step("Serialize and re-parse to verify lossless round-trip")
+        val serialized = serialize_stable_db(
+            parsed.interner, parsed.files, parsed.suites, parsed.tests, parsed.resource_runs
+        )
+        val reparsed = parse_stable_db(serialized)
+        expect(reparsed.integrity_error).to_equal("")
+        expect(reparsed.resource_runs.len()).to_equal(2)
+        expect(reparsed.resource_runs[0].run_id).to_equal("run_1794214360269877")
+        expect(reparsed.resource_runs[0].peak_tree_charge_bytes).to_equal("22196224")
+        expect(reparsed.resource_runs[1].run_id).to_equal("run_1794215073035931")
+        expect(reparsed.resource_runs[1].anomaly_status).to_equal("provisional")
+
+    it "fails closed on unsupported stable DB inputs":
+        step("Reject unknown top-level table header")
+        val unknown_tbl = """strings |id, value|
+    0, spec
+
+mystery_table |a, b|
+    1, 2
+"""
+        expect(parse_stable_db(unknown_tbl).integrity_error != "").to_equal(true)
+
+        step("Reject volatile table inside stable DB")
+        val volatile_in_stable = """strings |id, value|
+    0, spec
+
+counters |test_id, total_runs|
+    0, 1
+"""
+        expect(parse_stable_db(volatile_in_stable).integrity_error != "").to_equal(true)
+
+        step("Reject wrong resource_runs header schema")
+        val bad_rr_hdr = """strings |id, value|
+    0, spec
+
+resource_runs |run_id, test_path|
+    run_1, test/a_spec.spl
+"""
+        expect(parse_stable_db(bad_rr_hdr).integrity_error).to_equal("unsupported resource_runs schema")
+
+        step("Reject malformed resource_runs row")
+        val bad_rr_row = """strings |id, value|
+    0, spec
+
+resource_runs |run_id, test_path, resource_class, cohort_id, compile_ms, execution_ms, wall_ms, user_cpu_ms, system_cpu_ms, peak_tree_charge_bytes, peak_direct_child_rss_bytes, io_read_bytes, io_write_bytes, pids_peak, evidence_quality, termination, signal, exit_code, budget_status, anomaly_status|
+    run_1, test/a_spec.spl, unit
+"""
+        expect(parse_stable_db(bad_rr_row).integrity_error).to_equal("resource_runs row does not match the 20-field schema")
+
+        step("Reject non-integer file ID instead of coercing to 0")
+        val non_int_id = """strings |id, value|
+    0, spec
+
+files |file_id, path_str|
+    abc, 0
+"""
+        expect(parse_stable_db(non_int_id).integrity_error).to_equal("file IDs must be unique and contiguous")
+
+        step("Reject data row before any table header")
+        val orphan_row = "    0, spec\n"
+        expect(parse_stable_db(orphan_row).integrity_error != "").to_equal(true)
+
+        step("Reject unsupported version header")
+        val bad_ver = "# version: 2.0\nstrings |id, value|\n    0, spec\n"
+        expect(parse_stable_db(bad_ver).integrity_error != "").to_equal(true)
+
+    it "app TestDatabase.load_from rejects corrupted identity and preserves resource_runs on save_to":
+        step("Verify TestDatabase.load_from fails closed on duplicate file IDs")
+        val bad_path = scratch_path("app_bad_dup")
+        cleanup_path(bad_path)
+        file_write(bad_path, """strings |id, value|
+    0, "test/a_spec.spl"
+    1, "spec"
+    2, "failed"
+
+files |file_id, path_str|
+    0, 0
+    0, 0
+
+suites |suite_id, file_id, name_str|
+    0, 0, 1
+
+tests |test_id, suite_id, name_str, category_str, status_str, tags_str, description_str, valid, qualified_by, qualified_at, qualified_reason|
+    0, 0, 0, 1, 2, , , true, , , 
+""")
+        val bad_res = TestDatabase.load_from(bad_path)
+        expect(bad_res.is_err()).to_equal(true)
+        cleanup_path(bad_path)
+
+        step("Verify TestDatabase.load_from and save_to preserve resource_runs")
+        val good_path = scratch_path("app_good_rr")
+        cleanup_path(good_path)
+        file_write(good_path, valid_stable_with_resource_runs())
+        val loaded = TestDatabase.load_from(good_path)
+        expect(loaded.is_ok()).to_equal(true)
+        var db = loaded.unwrap()
+        expect(db.resource_runs.len()).to_equal(2)
+        val save_res = db.save_to(good_path)
+        expect(save_res.is_ok()).to_equal(true)
+
+        val reloaded = TestDatabase.load_from(good_path)
+        expect(reloaded.is_ok()).to_equal(true)
+        val db2 = reloaded.unwrap()
+        expect(db2.resource_runs.len()).to_equal(2)
+        expect(db2.resource_runs[0].run_id).to_equal("run_1794214360269877")
+        expect(db2.resource_runs[1].run_id).to_equal("run_1794215073035931")
+        cleanup_path(good_path)
+
+    it "RunnerTestDbCore preserves resource_runs across load_from and save_to":
+        val core_path = scratch_path("core_good_rr")
+        cleanup_path(core_path)
+        file_write(core_path, valid_stable_with_resource_runs())
+        val loaded = RunnerTestDbCore.load_from(core_path)
+        expect(loaded.is_ok()).to_equal(true)
+        var db = loaded.unwrap()
+        expect(db.resource_runs.len()).to_equal(2)
+        expect(db.save_to(core_path).is_ok()).to_equal(true)
+
+        val reloaded = RunnerTestDbCore.load_from(core_path)
+        expect(reloaded.is_ok()).to_equal(true)
+        val db2 = reloaded.unwrap()
+        expect(db2.resource_runs.len()).to_equal(2)
+        expect(db2.resource_runs[0].cohort_id).to_equal("6:native|94:profile=;gc_off=false|19:execution-metrics-2")
+        cleanup_path(core_path)
+
+    it "TestDatabase.load accepts the tracked test_db.sdn and retains its 6 resource_runs rows":
+        val loaded = TestDatabase.load()
+        expect(loaded.is_ok()).to_equal(true)
+        val db = loaded.unwrap()
+        expect(db.resource_runs.len()).to_equal(6)

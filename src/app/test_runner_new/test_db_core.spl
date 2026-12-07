@@ -5,8 +5,8 @@
 
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid, hostname}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, timestamp_year, timestamp_month, timestamp_day, timestamp_hour, timestamp_minute, timestamp_second}
-use std.test_runner.string_interner.StringInterner
-use std.test_runner.test_db_types.{TestStatus, TrdFileRecord, TrdSuiteRecord, TrdTestRecord, TrdCounterRecord, TrdTimingSummary, TrdTimingRun, TrdChangeEvent, TrdRunRecord, TimingConfig, status_to_str, change_type_str, is_flaky_change}
+use std.test_runner.string_interner.TestDbStringInterner
+use std.test_runner.test_db_types.{TestStatus, TrdFileRecord, TrdSuiteRecord, TrdTestRecord, TrdCounterRecord, TrdTimingSummary, TrdTimingRun, TrdChangeEvent, TrdRunRecord, TrdResourceRunRecord, TimingConfig, status_to_str, change_type_str, is_flaky_change}
 use std.test_runner.test_db_io.{DB_PATH, RUNS_PATH, read_db_file, write_db_file_locked}
 use std.test_runner.test_db_parser.{parse_stable_db, parse_volatile_db, ParsedStableDb, ParsedVolatileDb}
 use std.test_runner.test_db_serializer.{serialize_stable_db, serialize_volatile_db}
@@ -17,7 +17,7 @@ use std.test_runner.test_stats.{compute_statistics, compute_percentiles, detect_
 # =========================================================================
 
 struct TestDatabase:
-    interner: StringInterner
+    interner: TestDbStringInterner
     files: List<TrdFileRecord>
     suites: List<TrdSuiteRecord>
     tests: List<TrdTestRecord>
@@ -26,6 +26,7 @@ struct TestDatabase:
     timing_runs: List<TrdTimingRun>
     changes: List<TrdChangeEvent>
     test_runs: List<TrdRunRecord>
+    resource_runs: List<TrdResourceRunRecord>
     dirty: bool
     # Perf indexes — O(1) lookups instead of linear scans
     _file_index: Dict<i64, i64>        # path_str -> file_id
@@ -36,7 +37,7 @@ struct TestDatabase:
 impl TestDatabase:
     static fn empty() -> TestDatabase:
         TestDatabase(
-            interner: StringInterner.empty(),
+            interner: TestDbStringInterner.empty(),
             files: [],
             suites: [],
             tests: [],
@@ -45,6 +46,7 @@ impl TestDatabase:
             timing_runs: [],
             changes: [],
             test_runs: [],
+            resource_runs: [],
             dirty: false,
             _file_index: {},
             _suite_index: {},
@@ -89,10 +91,13 @@ impl TestDatabase:
             Err(message): return Err(message)
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
+            if parsed.integrity_error != "":
+                return Err("Invalid test database: {parsed.integrity_error}")
             db.interner = parsed.interner
             db.files = parsed.files
             db.suites = parsed.suites
             db.tests = parsed.tests
+            db.resource_runs = parsed.resource_runs
 
         # Load volatile data
         val volatile_result = read_db_file(RUNS_PATH)
@@ -119,8 +124,11 @@ impl TestDatabase:
     me save() -> Result<(), text>:
         # Save stable data
         val stable_content = serialize_stable_db(
-            self.interner, self.files, self.suites, self.tests
+            self.interner, self.files, self.suites, self.tests, self.resource_runs
         )
+        val stable_check = parse_stable_db(stable_content)
+        if stable_check.integrity_error != "":
+            return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
         val stable_result = write_db_file_locked(DB_PATH, stable_content)
         match stable_result:
             Ok(_): ()
@@ -151,17 +159,23 @@ impl TestDatabase:
             Err(message): return Err(message)
         if stable_content.trim() != "":
             val parsed = parse_stable_db(stable_content)
+            if parsed.integrity_error != "":
+                return Err("Invalid test database: {parsed.integrity_error}")
             db.interner = parsed.interner
             db.files = parsed.files
             db.suites = parsed.suites
             db.tests = parsed.tests
+            db.resource_runs = parsed.resource_runs
         db.rebuild_indexes()
         Ok(db)
 
     me save_to(path: text) -> Result<(), text>:
         val stable_content = serialize_stable_db(
-            self.interner, self.files, self.suites, self.tests
+            self.interner, self.files, self.suites, self.tests, self.resource_runs
         )
+        val stable_check = parse_stable_db(stable_content)
+        if stable_check.integrity_error != "":
+            return Err("Refusing to save invalid test database: {stable_check.integrity_error}")
         val stable_result = write_db_file_locked(path, stable_content)
         match stable_result:
             Ok(_): ()
