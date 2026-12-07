@@ -1,7 +1,6 @@
 # cranelift-direct extern `text` cstr bridge breaks boxed-handle runtime ABI: `rt_file_write_text_at` returns -1 with zero syscalls (2026-10-10)
 
-Status: OPEN (P1 — release-blocking for the strict bootstrap receipt chain;
-call-site workaround landed in `fix/release-receipt-write-2026-10-10`)
+Status: FIXED (P1 — `boxed_text_arg_indices` fix landed in `6762abd345f` in `src/compiler/50.mir/text_extern_abi.spl`).
 
 ## Symptom
 
@@ -92,3 +91,14 @@ doc/05_design/compiler/codegen/pure_simple_text_extern_abi_fix_plan.md §4.2/4.3
 - /tmp/beta-qual-evidence/planner.strace (zero write syscalls)
 - /tmp/beta-qual-evidence/stage2.log (`planner-execution-nonzero-exit`)
 - /tmp/beta-qual-4159b0b6/QUALIFICATION_EVIDENCE.md
+
+
+## Verification & Close (2026-12-07, session `goal-a2-a1-4`)
+- Fix already landed on `origin/release/1.0.0` (`6762abd345f`: `boxed_text_arg_indices` includes `rt_file_write_text_at` -> `[0, 2]`, `rt_file_write_text_at_cached` -> `[1]`, `rt_file_write_text_at_cached_repeat` -> `[1]` in `src/compiler/50.mir/text_extern_abi.spl:347-349`).
+- Verified:
+  - Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend llvm` of `rt_file_write_text_at` probe: `BUILD_LLVM_RC=0`, native execution printed `WRITE_TEXT_AT_CRANELIFT_OK` (`RUN_LLVM_RC=0`). (Note: Stage-3 `--backend cranelift` AOT config wrapper `spl_cranelift_new_aot_module_config_v2` is separately stubbed in `core-c-bootstrap`; `cranelift_codegen_adapter.spl` `cl_translate_call` passes `MirCallOrigin.Foreign` `i64` boxed handles directly via `cl_import_call_signature`.)
+  - `test/01_unit/compiler/mir/atomic_write_text_extern_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/write_text_at_boxed_extern_abi_spec.spl`: `4 total, 4 passed, 0 failed` (MIR lowers `rt_file_write_text_at`, `_cached`, `_cached_repeat` with `rt_string_new` and zero `rt_interp_cstr`).
+  - `test/01_unit/compiler/backend/cranelift_runtime_import_seed_parity_spec.spl`: `5 total, 5 passed, 0 failed`.
+  - `test/01_unit/compiler/backend/cranelift_aot_object_emission_spec.spl`: `5 total, 5 passed, 0 failed`.
+- Close evidence: `reproducer=test/01_unit/compiler/mir/atomic_write_text_extern_spec.spl`, `prevention=test/01_unit/compiler/mir/write_text_at_boxed_extern_abi_spec.spl`.

@@ -1,6 +1,6 @@
 # Bug: seed JIT dispatches a class's SECOND trait through its FIRST trait's vtable (2026-12-01)
 
-Status: OPEN (compiler). Severity: P1 — silent wrong result, no diagnostic.
+Status: FIXED (compiler). Severity: P1 — silent wrong result, no diagnostic.
 Seed: `bin/local/simple` sha256 `db800f2d82523104` (vulkan,cuda), base
 `origin/release/1.0.0` `5cdbf19f94d`.
 
@@ -69,3 +69,12 @@ dispatch under the JIT goes through the `CompositorBackend` vtable.
 new `CompositorPixelBuffer` trait is implemented by small adapter classes that
 implement ONLY that trait and hold the backend (composition), so no class
 carries two dispatched traits.
+
+
+## Verification & Close (2026-12-07, session `goal-a2-a1-4`)
+- Root cause already landed on `origin/release/1.0.0` (`eb253c874ba`: `vtable_trait_redirects` + `redirect_to_trait_vtable` in `src/compiler_rust/compiler/src/codegen/common_backend.rs` and `instr/closures_structs.rs`).
+- Verified:
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler -j 2 --lib -- test_cranelift_jit_second_trait_dispatches_through_its_own_vtable`: `ok` (`1 passed; 0 failed`).
+  - `SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/driver/jit_two_trait_vtable_spec.spl --mode=interpreter`: `3 total, 3 passed, 0 failed`.
+  - `SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/driver/jit_two_trait_vtable_prevention_spec.spl --mode=interpreter`: `2 total, 2 passed, 0 failed` (3-trait JIT vs interpreter parity).
+- Close evidence: `reproducer=test/01_unit/compiler/driver/jit_two_trait_vtable_spec.spl`, `prevention=test/01_unit/compiler/driver/jit_two_trait_vtable_prevention_spec.spl`.

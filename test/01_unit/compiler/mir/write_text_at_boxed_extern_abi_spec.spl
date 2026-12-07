@@ -1,0 +1,115 @@
+# Bug cranelift_extern_text_cstr_bridge_vs_handle_abi_2026-10-10
+# Reproducer & verification spec: `rt_file_write_text_at` and its cached
+# variants take boxed handle arguments (not raw const char* C-strings) so
+# Cranelift and LLVM MIR lowering must emit `rt_string_new` boxing instead of
+# `rt_interp_cstr` handle-unwrapping.
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io_runtime.{read_file_text}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+val WRITE_AT_SOURCE = """
+extern fn rt_file_write_text_at(path: text, offset: i64, content: text) -> i64
+extern fn rt_file_write_text_at_cached(handle: i64, content: text) -> i64
+extern fn rt_file_write_text_at_cached_repeat(handle: i64, content: text, count: i64) -> i64
+extern fn rt_dir_delete(path: text) -> bool
+
+fn write_at_param(path: text, content: text) -> i64:
+    rt_file_write_text_at(path, 0, content)
+
+fn write_cached_param(handle: i64, content: text) -> i64:
+    rt_file_write_text_at_cached(handle, content)
+
+fn write_cached_repeat_param(handle: i64, content: text) -> i64:
+    rt_file_write_text_at_cached_repeat(handle, content, 2)
+
+fn delete_cstr_control(path: text) -> bool:
+    rt_dir_delete(path)
+
+fn main() -> i64:
+    val a = write_at_param("a", "b")
+    val b = write_cached_param(1, "c")
+    val c = write_cached_repeat_param(1, "d")
+    val d = delete_cstr_control("a")
+    a + b + c
+"""
+
+fn _lower_write_at(src: text, path: text, mod_name: text) -> (MirModule, text):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: path, content: src, module_name: mod_name)]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module(mod_name, surfaces)
+    val hir = lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    var prescan_mods: Dict<text, HirModule> = {}
+    prescan_mods["main_hir"] = hir
+    mir_lowering.prescan_module_struct_names(prescan_mods, "main_hir")
+    val mir = mir_lowering.lower_module(hir, [hir])
+    var errs: [text] = []
+    for e in mir_lowering.errors:
+        if e.fatal:
+            errs.push("MIR_FATAL:" + e.message)
+    (mir, errs.join(" | "))
+
+fn _fn_blocks(mir: MirModule, name: text) -> text:
+    for fid in mir.functions.keys():
+        val f = mir.functions[fid]
+        if f.name == name or f.name.ends_with("." + name):
+            return "{f.blocks}"
+    ""
+
+describe "rt_file_write_text_at boxed text handle ABI in MIR":
+    it "boxes text args for rt_file_write_text_at without rt_interp_cstr":
+        val (mir, errs) = _lower_write_at(WRITE_AT_SOURCE, "app/write_at.spl", "app.write_at")
+        expect(errs).to_equal("")
+        val body = _fn_blocks(mir, "write_at_param")
+        expect(body).to_contain("rt_file_write_text_at")
+        expect(body).to_contain("rt_string_new")
+        expect(body.contains("rt_interp_cstr")).to_equal(false)
+
+    it "boxes content args for cached write_text_at variants without rt_interp_cstr":
+        val (mir, errs) = _lower_write_at(WRITE_AT_SOURCE, "app/write_at.spl", "app.write_at")
+        expect(errs).to_equal("")
+        val cached = _fn_blocks(mir, "write_cached_param")
+        expect(cached).to_contain("rt_file_write_text_at_cached")
+        expect(cached).to_contain("rt_string_new")
+        expect(cached.contains("rt_interp_cstr")).to_equal(false)
+        val rep = _fn_blocks(mir, "write_cached_repeat_param")
+        expect(rep).to_contain("rt_file_write_text_at_cached_repeat")
+        expect(rep).to_contain("rt_string_new")
+        expect(rep.contains("rt_interp_cstr")).to_equal(false)
+
+    it "keeps rt_interp_cstr bridge for true C-string extern rt_dir_delete":
+        val (mir, errs) = _lower_write_at(WRITE_AT_SOURCE, "app/write_at.spl", "app.write_at")
+        expect(errs).to_equal("")
+        val ctrl = _fn_blocks(mir, "delete_cstr_control")
+        expect(ctrl).to_contain("rt_interp_cstr")
+        expect(ctrl.contains("rt_string_new")).to_equal(false)
+
+    it "handles string literals passed to rt_file_write_text_at without rt_interp_cstr":
+        val lit_src = """
+extern fn rt_file_write_text_at(path: text, offset: i64, content: text) -> i64
+
+fn main() -> i64:
+    val n1 = rt_file_write_text_at("/tmp/a.txt", 0, "hello ")
+    val n2 = rt_file_write_text_at("/tmp/a.txt", 6, "world")
+    n1 + n2
+"""
+        val (mir, errs) = _lower_write_at(lit_src, "app/write_at_lit.spl", "app.write_at_lit")
+        expect(errs).to_equal("")
+        val main_body = _fn_blocks(mir, "main")
+        expect(main_body).to_contain("rt_file_write_text_at")
+        expect(main_body.contains("rt_interp_cstr")).to_equal(false)
