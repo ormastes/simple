@@ -9,8 +9,8 @@
 # are not a proof of three HTTP hops. Live endpoint qualification is pending.
 use app.scv.db.github_provider.{DbGithubTransport, DbGithubProcessReply, db_github_response}
 use app.io.mod.{process_run_bounded}
-use std.common.json.parser.{json_parse_strict_with_error}
-use std.common.json.types.{json_get_type, json_to_object}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_type,
+    json_value_get, json_value_as_text, json_value_as_i64, json_value_as_array}
 use std.common.base_encoding.base64.{base64_decode_bytes, base64_encode_bytes}
 use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, base_encoding_text_to_bytes}
 use std.common.crypto.sha1.{sha1_u8_hex}
@@ -109,28 +109,28 @@ fn scv_gateway_github_policy_validate_v1(policy: ScvGithubReadPolicyV1) -> Resul
         identities.push(identity)
     Ok(true)
 
-fn scv_gh_field_v1(object: any, key: text) -> Result<any, text>:
-    if json_get_type(object) != "object": return Err("GithubReadSchemaMismatch")
-    val fields: Dict<text, any> = json_to_object(object)
-    if not fields.has(key): return Err("GithubReadSchemaMismatch")
-    Ok(fields[key])
+fn scv_gh_field_v1(object: JsonValue, key: text) -> Result<JsonValue, text>:
+    if json_value_type(object) != "object": return Err("GithubReadSchemaMismatch")
+    match json_value_get(object, key):
+        case Some(value): Ok(value)
+        case _: Err("GithubReadSchemaMismatch")
 
-fn scv_gh_text_v1(object: any, key: text) -> Result<text, text>:
+fn scv_gh_text_v1(object: JsonValue, key: text) -> Result<text, text>:
     val field = scv_gh_field_v1(object, key)?
-    if json_get_type(field) != "string": return Err("GithubReadSchemaMismatch")
-    val value: text = field.1
-    Ok(value)
+    match json_value_as_text(field):
+        case Some(value): Ok(value)
+        case _: Err("GithubReadSchemaMismatch")
 
-fn scv_gh_number_v1(object: any, key: text) -> Result<u64, text>:
+fn scv_gh_number_v1(object: JsonValue, key: text) -> Result<u64, text>:
     val field = scv_gh_field_v1(object, key)?
-    if json_get_type(field) != "number": return Err("GithubReadSchemaMismatch")
-    val value: f64 = field.1
-    if value < 0 or value > 9007199254740991: return Err("GithubReadUnsafeNumber")
-    val integer = value as u64
-    if integer as f64 != value: return Err("GithubReadUnsafeNumber")
-    Ok(integer)
+    if json_value_type(field) != "number": return Err("GithubReadSchemaMismatch")
+    val integer = match json_value_as_i64(field):
+        case Some(value): value
+        case _: return Err("GithubReadUnsafeNumber")
+    if integer < 0 or integer > 9007199254740991: return Err("GithubReadUnsafeNumber")
+    Ok(integer as u64)
 
-fn scv_gh_request_v1(policy: ScvGithubReadPolicyV1, repository: ScvGithubRepositoryV1, transport: DbGithubTransport, endpoint: text, completed: u64) -> Result<any, text>:
+fn scv_gh_request_v1(policy: ScvGithubReadPolicyV1, repository: ScvGithubRepositoryV1, transport: DbGithubTransport, endpoint: text, completed: u64) -> Result<JsonValue, text>:
     if completed >= policy.maximum_requests: return Err("GithubReadRequestBudgetExceeded")
     if transport.lease_held(): return Err("GithubNetworkForbiddenUnderLease")
     val args = ["api", "--hostname", repository.host, "--method", "GET", "--include", "-H", "Accept: application/vnd.github+json", "-H", "X-GitHub-Api-Version: 2022-11-28", endpoint]
@@ -139,11 +139,13 @@ fn scv_gh_request_v1(policy: ScvGithubReadPolicyV1, repository: ScvGithubReposit
     # visible redirects, timeout, quota exhaustion and malformed/deep JSON.
     # It cannot detect redirects followed internally by gh before output.
     val body = db_github_response(reply, policy.maximum_response_bytes)?
-    val (parsed, parse_error) = json_parse_strict_with_error(body)
-    if parse_error != "" or json_get_type(parsed) != "object": return Err("GithubReadMalformedJson")
+    val parsed = match json_parse_value_strict(body):
+        case Ok(value): value
+        case Err(_): return Err("GithubReadMalformedJson")
+    if json_value_type(parsed) != "object": return Err("GithubReadMalformedJson")
     Ok(parsed)
 
-fn scv_gh_repository_check_v1(value: any, expected: ScvGithubRepositoryV1) -> Result<bool, text>:
+fn scv_gh_repository_check_v1(value: JsonValue, expected: ScvGithubRepositoryV1) -> Result<bool, text>:
     val id = scv_gh_number_v1(value, "id")?
     if id.to_text() != expected.github_repository_id: return Err("GithubReadRepositoryIdentityMismatch")
     if scv_gh_text_v1(value, "name")? != expected.repository: return Err("GithubReadRepositoryNameMismatch")
@@ -268,8 +270,9 @@ fn scv_gateway_github_read_v1(policy: ScvGithubReadPolicyV1, request: ScvGithubR
             tree_oid = scv_gh_text_v1(tree, "sha")?
             if not scv_gh_sha1_v1(tree_oid): return Err("GithubReadInvalidTreeOid")
             val parent_field = scv_gh_field_v1(object, "parents")?
-            if json_get_type(parent_field) != "array": return Err("GithubReadSchemaMismatch")
-            val values: [any] = parent_field.1
+            val values = match json_value_as_array(parent_field):
+                case Some(items): items
+                case _: return Err("GithubReadSchemaMismatch")
             if values.len() > 64: return Err("GithubReadParentBoundExceeded")
             for value in values:
                 val parent = scv_gh_text_v1(value, "sha")?

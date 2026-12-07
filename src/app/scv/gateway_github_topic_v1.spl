@@ -14,8 +14,8 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use app.io.mod.{process_run_bounded, process_bounded_timed_out}
-use std.common.json.parser.{json_parse_strict_with_error}
-use std.common.json.types.{json_get_type, json_to_object}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_type,
+    json_value_get, json_value_as_text, json_value_as_i64}
 
 pub struct ScvGithubTopicRefObservationV1:
     repository_id: text
@@ -130,17 +130,17 @@ fn _scv_gh_topic_store_v1(policy: ScvGatewayGithubPublishPolicyV2,
         return Err("SCV_GH_TOPIC_DURABILITY")
     Ok(receipt)
 
-fn _scv_gh_topic_json_field_v1(object: any, key: text) -> Result<any, text>:
-    if json_get_type(object) != "object": return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
-    val fields: Dict<text, any> = json_to_object(object)
-    if not fields.has(key): return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
-    Ok(fields[key])
+fn _scv_gh_topic_json_field_v1(object: JsonValue, key: text) -> Result<JsonValue, text>:
+    if json_value_type(object) != "object": return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
+    match json_value_get(object, key):
+        case Some(value): Ok(value)
+        case _: Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
 
-fn _scv_gh_topic_json_text_v1(object: any, key: text) -> Result<text, text>:
+fn _scv_gh_topic_json_text_v1(object: JsonValue, key: text) -> Result<text, text>:
     val field = _scv_gh_topic_json_field_v1(object, key)?
-    if json_get_type(field) != "string": return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
-    val value: text = field.1
-    Ok(value)
+    match json_value_as_text(field):
+        case Some(value): Ok(value)
+        case _: Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
 
 fn _scv_gh_topic_json_depth_v1(value: text) -> Result<bool, text>:
     var depth = 0
@@ -217,15 +217,18 @@ fn _scv_gh_topic_repo_identity_v1(policy: ScvGithubReadPolicyV1,
         "repositories/{repository.github_repository_id}", lease_held)?
     if status != 200: return Err("SCV_GH_TOPIC_REPOSITORY_UNAVAILABLE")
     _scv_gh_topic_json_depth_v1(body)?
-    val (parsed, parse_error) = json_parse_strict_with_error(body)
-    if parse_error != "" or json_get_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    val parsed = match json_parse_value_strict(body):
+        case Ok(value): value
+        case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+    if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
     val id_value = _scv_gh_topic_json_field_v1(parsed, "id")?
-    if json_get_type(id_value) != "number": return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
-    val numeric_id: f64 = id_value.1
-    if numeric_id < 1 or numeric_id > 9007199254740991:
+    if json_value_type(id_value) != "number": return Err("SCV_GH_TOPIC_RESPONSE_SCHEMA")
+    val integer_id = match json_value_as_i64(id_value):
+        case Some(value): value
+        case _: return Err("SCV_GH_TOPIC_REPOSITORY_IDENTITY")
+    if integer_id < 1 or integer_id > 9007199254740991:
         return Err("SCV_GH_TOPIC_RESPONSE_ID")
-    val integer_id = numeric_id as u64
-    if integer_id as f64 != numeric_id or integer_id.to_text() != repository.github_repository_id:
+    if (integer_id as u64).to_text() != repository.github_repository_id:
         return Err("SCV_GH_TOPIC_REPOSITORY_IDENTITY")
     if _scv_gh_topic_json_text_v1(parsed, "name")? != repository.repository or
        _scv_gh_topic_json_text_v1(parsed, "full_name")? != "{repository.owner}/{repository.repository}":
@@ -249,8 +252,10 @@ pub fn scv_gateway_github_topic_read_ref_live_v1(policy: ScvGithubReadPolicyV1,
     var oid = ""
     if status == 200:
         _scv_gh_topic_json_depth_v1(body)?
-        val (parsed, parse_error) = json_parse_strict_with_error(body)
-        if parse_error != "" or json_get_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+        val parsed = match json_parse_value_strict(body):
+            case Ok(value): value
+            case Err(_): return Err("SCV_GH_TOPIC_RESPONSE_JSON")
+        if json_value_type(parsed) != "object": return Err("SCV_GH_TOPIC_RESPONSE_JSON")
         if _scv_gh_topic_json_text_v1(parsed, "ref")? != selector:
             return Err("SCV_GH_TOPIC_READBACK_IDENTITY")
         val object = _scv_gh_topic_json_field_v1(parsed, "object")?

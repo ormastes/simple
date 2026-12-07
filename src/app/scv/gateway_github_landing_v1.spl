@@ -11,8 +11,9 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use app.io.mod.{process_run_bounded, process_bounded_timed_out}
-use std.common.json.parser.{json_parse_strict_with_error}
-use std.common.json.types.{json_get_type, json_to_object}
+use std.common.json.value.{JsonValue, json_parse_value_strict, json_value_type,
+    json_value_get, json_value_as_text, json_value_as_i64, json_value_as_bool,
+    json_value_as_array, json_value_is_null}
 
 pub struct ScvGithubLandingPullV1:
     number: u64
@@ -80,41 +81,41 @@ fn _scv_gh_landing_base_ref_valid_v1(value: text) -> bool:
                 return false
     true
 
-fn _scv_gh_landing_json_field_v1(value: any, key: text) -> Result<any, text>:
-    if json_get_type(value) != "object": return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    val fields: Dict<text, any> = json_to_object(value)
-    if not fields.has(key): return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    Ok(fields[key])
+fn _scv_gh_landing_json_field_v1(value: JsonValue, key: text) -> Result<JsonValue, text>:
+    if json_value_type(value) != "object": return Err("SCV_GH_LANDING_JSON_SCHEMA")
+    match json_value_get(value, key):
+        case Some(field): Ok(field)
+        case _: Err("SCV_GH_LANDING_JSON_SCHEMA")
 
-fn _scv_gh_landing_json_text_v1(value: any, key: text) -> Result<text, text>:
+fn _scv_gh_landing_json_text_v1(value: JsonValue, key: text) -> Result<text, text>:
     val field = _scv_gh_landing_json_field_v1(value, key)?
-    if json_get_type(field) != "string": return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    val result: text = field.1
-    Ok(result)
+    match json_value_as_text(field):
+        case Some(result): Ok(result)
+        case _: Err("SCV_GH_LANDING_JSON_SCHEMA")
 
-fn _scv_gh_landing_json_number_v1(value: any, key: text) -> Result<u64, text>:
+fn _scv_gh_landing_json_number_v1(value: JsonValue, key: text) -> Result<u64, text>:
     val field = _scv_gh_landing_json_field_v1(value, key)?
-    if json_get_type(field) != "number": return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    val number: f64 = field.1
-    if number < 1 or number > 9007199254740991: return Err("SCV_GH_LANDING_JSON_NUMBER")
-    val integer = number as u64
-    if integer as f64 != number: return Err("SCV_GH_LANDING_JSON_NUMBER")
-    Ok(integer)
+    if json_value_type(field) != "number": return Err("SCV_GH_LANDING_JSON_SCHEMA")
+    val integer = match json_value_as_i64(field):
+        case Some(number): number
+        case _: return Err("SCV_GH_LANDING_JSON_NUMBER")
+    if integer < 1 or integer > 9007199254740991: return Err("SCV_GH_LANDING_JSON_NUMBER")
+    Ok(integer as u64)
 
-fn _scv_gh_landing_json_bool_v1(value: any, key: text) -> Result<bool, text>:
+fn _scv_gh_landing_json_bool_v1(value: JsonValue, key: text) -> Result<bool, text>:
     val field = _scv_gh_landing_json_field_v1(value, key)?
-    if json_get_type(field) != "boolean": return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    val result: bool = field.1
-    Ok(result)
+    match json_value_as_bool(field):
+        case Some(result): Ok(result)
+        case _: Err("SCV_GH_LANDING_JSON_SCHEMA")
 
-fn _scv_gh_landing_json_optional_text_v1(value: any, key: text) -> Result<text, text>:
+fn _scv_gh_landing_json_optional_text_v1(value: JsonValue, key: text) -> Result<text, text>:
     val field = _scv_gh_landing_json_field_v1(value, key)?
-    if json_get_type(field) == "null": return Ok("")
-    if json_get_type(field) != "string": return Err("SCV_GH_LANDING_JSON_SCHEMA")
-    val result: text = field.1
-    Ok(result)
+    if json_value_is_null(field): return Ok("")
+    match json_value_as_text(field):
+        case Some(result): Ok(result)
+        case _: Err("SCV_GH_LANDING_JSON_SCHEMA")
 
-fn _scv_gh_landing_json_v1(source: text, maximum_bytes: i64) -> Result<any, text>:
+fn _scv_gh_landing_json_v1(source: text, maximum_bytes: i64) -> Result<JsonValue, text>:
     if source.len() == 0 or source.len() >= maximum_bytes: return Err("SCV_GH_LANDING_RESPONSE_BOUND")
     var depth = 0
     var quoted = false
@@ -132,14 +133,14 @@ fn _scv_gh_landing_json_v1(source: text, maximum_bytes: i64) -> Result<any, text
             depth = depth - 1
             if depth < 0: return Err("SCV_GH_LANDING_RESPONSE_JSON")
     if quoted or depth != 0: return Err("SCV_GH_LANDING_RESPONSE_JSON")
-    val (parsed, parse_error) = json_parse_strict_with_error(source)
-    if parse_error != "": return Err("SCV_GH_LANDING_RESPONSE_JSON")
-    Ok(parsed)
+    match json_parse_value_strict(source):
+        case Ok(parsed): Ok(parsed)
+        case Err(_): Err("SCV_GH_LANDING_RESPONSE_JSON")
 
 fn _scv_gh_landing_repo_valid_v1(policy: ScvGithubReadPolicyV1,
         body: text) -> Result<bool, text>:
     val parsed = _scv_gh_landing_json_v1(body, policy.maximum_response_bytes)?
-    if json_get_type(parsed) != "object": return Err("SCV_GH_LANDING_REPOSITORY_SCHEMA")
+    if json_value_type(parsed) != "object": return Err("SCV_GH_LANDING_REPOSITORY_SCHEMA")
     val repository = policy.allowlist[0]
     val id = _scv_gh_landing_json_number_v1(parsed, "id")?
     if id.to_text() != repository.github_repository_id or
@@ -152,7 +153,7 @@ fn _scv_gh_landing_repo_valid_v1(policy: ScvGithubReadPolicyV1,
     Ok(true)
 
 fn _scv_gh_landing_pull_identity_v1(policy: ScvGithubReadPolicyV1,
-        value: any, topic_ref: text, base_ref: text) -> Result<ScvGithubLandingPullV1, text>:
+        value: JsonValue, topic_ref: text, base_ref: text) -> Result<ScvGithubLandingPullV1, text>:
     val number = _scv_gh_landing_json_number_v1(value, "number")?
     val head = _scv_gh_landing_json_field_v1(value, "head")?
     val base = _scv_gh_landing_json_field_v1(value, "base")?
@@ -285,8 +286,9 @@ fn _scv_gh_landing_decode_ref_v1(policy: ScvGithubReadPolicyV1,
 fn _scv_gh_landing_raw_page_v1(policy: ScvGithubReadPolicyV1,
         source: text, topic_ref: text, base_ref: text) -> Result<[ScvGithubLandingPullV1], text>:
     val parsed = _scv_gh_landing_json_v1(source, policy.maximum_response_bytes)?
-    if json_get_type(parsed) != "array": return Err("SCV_GH_LANDING_PAGE_SCHEMA")
-    val values: [any] = parsed.1
+    val values = match json_value_as_array(parsed):
+        case Some(items): items
+        case _: return Err("SCV_GH_LANDING_PAGE_SCHEMA")
     if values.len() > 100: return Err("SCV_GH_LANDING_PAGE_BOUND")
     var pulls: [ScvGithubLandingPullV1] = []
     for value in values:
