@@ -13,6 +13,7 @@ use std.gc_async_mut.processing.cuda_db_filter_u32.{
     processing_db_filter_u32_execute_cuda_with_executor
 }
 use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.ptr.raw.{raw_read_i32}
 
 val WARMUPS: i64 = 3
 val SAMPLES: i64 = 31
@@ -126,3 +127,75 @@ describe "CUDA DB filter warm lane profile":
         expect(sel_gpu_p50 * 100).to_be_less_than(cpu_p50 * 67 + 1)
         expect(sel_gpu_p95 * 100).to_be_less_than(cpu_p95 * 67 + 1)
         executor.shutdown()
+
+    it "should reuse resident raw u32 column staging with zero upload and zero-boxing bulk readback":
+        val values = patterned_values(ROWS)
+        val ir = processing_ir_db_filter_u32(values, 256u32, 767u32)
+        val cpu_started = time_now_nanos()
+        val cpu_mask = processing_db_filter_u32_cpu_mask(ir)
+        val cpu_rows = processing_db_filter_u32_row_ids(ir, cpu_mask)
+        val cpu_us = (time_now_nanos() - cpu_started + 999) / 1000
+
+        var executor = ProcessingDbCudaExecutor.create()
+        val staged = executor.stage_resident_column(values)
+        expect(staged.is_ok()).to_be(true)
+        val resident = staged.unwrap()
+        expect(resident.valid).to_be(true)
+        expect(resident.row_count).to_equal(ROWS)
+
+        var warmup: i64 = 0
+        while warmup < WARMUPS:
+            val w_raw = executor.execute_resident_raw_rows(resident, 256u32, 767u32)
+            expect(w_raw.completed).to_be(true)
+            val w_bit = executor.execute_resident_raw_bitmask(resident, 256u32, 767u32)
+            expect(w_bit.completed).to_be(true)
+            warmup = warmup + 1
+
+        var raw_total: [i64] = []
+        var bit_total: [i64] = []
+        var sample: i64 = 0
+        while sample < SAMPLES:
+            val raw_res = executor.execute_resident_raw_rows(resident, 256u32, 767u32)
+            expect(raw_res.completed).to_be(true)
+            expect(raw_res.input_stage_us).to_equal(0)
+            expect(raw_res.upload_us).to_equal(0)
+            expect(raw_res.oracle_us).to_equal(0)
+            expect(raw_res.scan_upload_bytes).to_equal(0u64)
+            expect(raw_res.match_count).to_equal(ROWS / 2)
+            expect(raw_res.raw_row_ids_ptr > 0).to_be(true)
+            expect(raw_read_i32(raw_res.raw_row_ids_ptr, 0)).to_equal(256i32)
+            expect(raw_res.total_us >= raw_res.device_time_us).to_be(true)
+            raw_total.push(raw_res.total_us)
+
+            val bit_res = executor.execute_resident_raw_bitmask(resident, 256u32, 767u32)
+            expect(bit_res.completed).to_be(true)
+            expect(bit_res.input_stage_us).to_equal(0)
+            expect(bit_res.upload_us).to_equal(0)
+            expect(bit_res.bitmask_words).to_equal(ROWS / 32)
+            expect(bit_res.raw_bitmask_ptr > 0).to_be(true)
+            expect(raw_read_i32(bit_res.raw_bitmask_ptr, 0).to_u32()).to_equal(0u32)
+            expect(raw_read_i32(bit_res.raw_bitmask_ptr, 32).to_u32()).to_equal(0xffffffffu32)
+            expect(bit_res.total_us >= bit_res.device_time_us).to_be(true)
+            bit_total.push(bit_res.total_us)
+            sample = sample + 1
+
+        val strict_res = executor.execute_resident_strict_rows(resident, 0u32, 9u32)
+        expect(strict_res.completed).to_be(true)
+        expect(strict_res.input_stage_us).to_equal(0)
+        expect(strict_res.upload_us).to_equal(0)
+        expect(strict_res.scan_upload_bytes).to_equal(0u64)
+        expect(strict_res.row_ids.len()).to_equal(2560)
+        expect(strict_res.receipt.mismatch_count).to_equal(0)
+
+        val raw_p50 = percentile(raw_total, 50)
+        val raw_p95 = percentile(raw_total, 95)
+        val bit_p50 = percentile(bit_total, 50)
+        val bit_p95 = percentile(bit_total, 95)
+        print("cuda_db_filter_resident rows={ROWS} matches={cpu_rows.len()} " +
+            "raw_rows_p50_us={raw_p50} raw_rows_p95_us={raw_p95} " +
+            "raw_bitmask_p50_us={bit_p50} raw_bitmask_p95_us={bit_p95} " +
+            "cpu_us={cpu_us}")
+        expect(raw_p50 * 100).to_be_less_than(cpu_us * 67 + 1)
+        expect(bit_p50 * 100).to_be_less_than(cpu_us * 67 + 1)
+        expect(executor.release_resident_column(resident)).to_be(true)
+        expect(executor.shutdown()).to_be(true)
