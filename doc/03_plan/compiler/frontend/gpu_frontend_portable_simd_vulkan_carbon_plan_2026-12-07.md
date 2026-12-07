@@ -3,6 +3,7 @@
 **Date:** 2026-12-07 KST  
 **Branch Base:** `origin/release/1.0.0`  
 **Detail Design & Architecture Specification:** [gpu_frontend_and_portable_simd_plan_2026-12-07.md](../../../05_design/compiler/frontend/gpu_frontend_and_portable_simd_plan_2026-12-07.md)  
+**Shared CPU/GPU Parser Interface Contract:** [gpu_parser_cpu_shared_interface_carbon_design_v1.md](../../../05_design/compiler/frontend/gpu_parser_cpu_shared_interface_carbon_design_v1.md)  
 **Wave 4–8 Carbon Ledger:** [carbon_wave4_gap_and_architecture_ledger_2026-12-07.md](../../../09_report/perf/carbon_wave4_gap_and_architecture_ledger_2026-12-07.md)  
 **Cross-ISA SIMD x86/RISC-V Companion Plan:** [simd_x86_riscv_carbon_plan_2026-12-07.md](../perf/simd_x86_riscv_carbon_plan_2026-12-07.md)
 
