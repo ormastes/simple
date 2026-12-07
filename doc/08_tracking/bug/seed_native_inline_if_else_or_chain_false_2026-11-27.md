@@ -82,3 +82,11 @@ change is redeployed and the phase-ladder rung 2 hello build passes natively.
 
 - **Workaround site:** `src/app/cli/shard_worker_reap_v1.spl:217-229` (`shard_worker_reaped_stopped_v1`, tagged `# @workaround bug=seed_native_inline_if_else_or_chain_false_2026-11-27`).
 - **Shard:** `doc/08_tracking/bug/db/seed_native_inline_if_else_or_chain_false_2026-11-27.sdn` (`status=open`, pending Rust seed native lowering fix for inline `if/else` short-circuit `or`/`and` chains).
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib runtime_h_bool_returns_use_i8_abi`: `1 passed; 0 failed`
+- `cargo test -p simple-compiler --test inline_if_else_logical_chain_jit`: `1 passed; 0 failed`
+- Dec-5 seed specs (`--mode=interpreter`): `shard_worker_reap_spec.spl` (`25 total, 25 passed, 0 failed`)
+- Stage-3 LLVM `native-build` combined probe (`p_combined.spl` covering inline `if/else` `or`/`and` chain): `BUILD_RC=0`, `PASS combined_a1_v4` (`RUN_RC=0`)
+- Remaining (`wait-verify`): redeploying rebuilt Rust seed + phase-ladder rung-2 native hello verification (`seed_native_inline_if_else_or_chain_false_2026-11-27`).

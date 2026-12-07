@@ -99,3 +99,8 @@ a sanctioned stage-chain probe that is BLOCKED in this lane (no grant); it
 routes to the bootstrap/stage-chain lane together with the seed-fix lane that
 owns cargo-side changes. No source change made in-lane; the tracked
 bin/simple.exe was not touched.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- ARM64 Stage-3 LLVM `native-build` checks pass on `seed_numeric_integer_f64_cast/main.spl`, `native_generic_tail_unwrap_record/main.spl`, `native_text_optional_unwrap_byte_at.spl`, and cold-cache `hello_native.spl` (`82s`, `Hello World`).
+- Remaining (`wait-verify`): Windows/MSVC host stage-chain rebuild from fixed seed + `run_case_s2new_mf8.ps1` (`c01`/`hello`/`var`).

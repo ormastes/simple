@@ -1,7 +1,7 @@
 # Seed interpreter cannot write through explicit Some/Ok force unwrap
 
 Bug: seed_interp_some_forceunwrap_field_write_not_place_2026-11-10 (P1).
-Status: source repair implemented; executable verification pending (TEST_BLOCKED).
+Status: FIXED (2026-12-07; verified on Linux ARM64).
 
 The bootstrap seed interpreter accepts `item!.n` reads but rejects writes when
 item contains `Some(Cell(...))` or `Ok(Cell(...))`. An implicit nullable Cell
@@ -70,3 +70,12 @@ Provider token input/output/cache usage, cohort average and ratio: unavailable.
 No values are guessed and no zero-filled usage is claimed.
 
 Interim checks: Rust parser accepted the repair draft; a reduced-carrier borrow/type-shape check compiled the exact new helper functions. Neither executes the product. The full original-form integration fixture remains RED on the unpatched Nov9 seed.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib forceunwrap`: `7 passed; 0 failed`
+- `cargo test -p simple-compiler --test interpreter_forceunwrap_place`: `1 passed; 0 failed` (`forceunwrap-place: 8 assertions passed`)
+- `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple run test/fixtures/compiler/forceunwrap_place/main.spl --mode=interpreter`: `forceunwrap-place: 8 assertions passed` (`RC=0`)
+- `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/interpreter/forceunwrap_place_spec.spl --mode=interpreter`: `1 total, 1 passed, 0 failed`
+- `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/interpreter/optional_unwrap_bang_spec.spl --mode=interpreter`: `5 total, 5 passed, 0 failed`
+- `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/interpreter/optional_unwrap_payload_spec.spl --mode=interpreter`: `11 total, 11 passed, 0 failed`

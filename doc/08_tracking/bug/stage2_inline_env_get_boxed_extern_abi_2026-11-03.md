@@ -62,3 +62,9 @@ not the fix. The two examples now assert no `@rt_env_get*` rewrite and a one-wor
 `llvm_env_get_local_owner_spec` models the runtime cases with `MirCallOrigin.Runtime` and pins that a
 Source `env_get` keeps its callee. Seed: inline_text_extern_abi 5/5, llvm_env_get_local_owner 4/4,
 llvm_runtime_call_origin 4/4. Native stage3 / group-E proof is still pending.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- Dec-5 seed specs (`--mode=interpreter`): `inline_text_extern_abi_spec.spl` (`5/5`), `llvm_env_get_local_owner_spec.spl` (`4/4`), `llvm_runtime_call_origin_spec.spl` (`4/4`)
+- Stage-3 LLVM `native-build` on `test/fixtures/compiler/llvm_env_get_owner/{local_before,local_after,local_integer}/main.spl`: all 3 `BUILD_RC=0`, `RUN_RC=0` (`imported_alias` intentionally failed clang link on undefined `env_get` per `22f021ced66` Foreign authority model).
+- Remaining (`wait-verify`): full Stage-2/3 bootstrap / group-E proof and retirement of source workarounds in `driver_aot_native_output.spl` / `driver_bootstrap.spl`.

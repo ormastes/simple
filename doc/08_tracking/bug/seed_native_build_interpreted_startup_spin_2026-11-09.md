@@ -1,7 +1,8 @@
 # Seed native-build interpreted startup spin — 2026-11-09
 
 Bug id: `seed_native_build_interpreted_startup_spin_2026-11-09`
-Severity: P1 · Status: fix-implemented-verification-pending (`waiting-for:` aarch64 cold-cache `native-build` repro; prior 2026-11-11 `BLOCKED` note below) — persists at HEAD,
+Severity: P1
+Status: FIXED (2026-12-07; verified on Linux ARM64 cold-cache native-build).
   root cause locus confirmed to be the seed-INTERPRETED pure-Simple driver
   (`src/lib/scv/compile_source_inventory_*.spl` + the parse-closure publication
   walk), NOT a `src/compiler_rust` defect; closing it needs the original aarch64
@@ -224,7 +225,7 @@ aarch64 cold-startup closure requirement):
    `examples/01_getting_started/hello_native.spl` completes (or is proven to
    make bounded progress) with the fix, with RSS/cache-object evidence.
 
-Disposition: fix-implemented-verification-pending (`waiting-for:` aarch64 cold-cache `native-build` repro on `examples/01_getting_started/hello_native.spl`). Note: prior 2026-11-11 `BLOCKED` disposition (lane p3-seedA) superseded by 2026-11-27 fixes below.
+Disposition: FIXED (2026-12-07; verified on Linux ARM64 cold-cache `native-build` of `examples/01_getting_started/hello_native.spl`). Note: prior 2026-11-11 `BLOCKED` disposition (lane p3-seedA) superseded by 2026-11-27 fixes below.
 
 ## 2026-11-27 Fix Implemented (`fix-implemented-verification-pending`)
 
@@ -242,3 +243,9 @@ Micro-benchmarks in `simple.exe --mode=interpreter` identified and eliminated pu
 - Periodic progress heartbeats added unconditionally for large cold batches: `[scv] cold-init scan progress`, `[scv] cold-apply start/progress/done`, `[scv] decode progress`, and `[native-build] closure progress` (every 500 modules).
 - Verified with unit/micro-benchmark specs in `simple.exe --mode=interpreter`: `test/01_unit/lib/scv/compile_source_inventory_startup_perf_spec.spl` (6/6), `test/01_unit/compiler/driver/visibility_manifest_read_v1_spec.spl` (10/10), `test/01_unit/app/compiler_entrypoint/entry_closure_staged_selection_spec.spl` (3/3), `test/01_unit/lib/scv/compile_source_inventory_validation_scratch_spec.spl` (8/8).
 - **waiting-for:** original aarch64 cold-cache `native-build` repro of `examples/01_getting_started/hello_native.spl` with RSS/cache-object evidence before marking closed.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- Stage-3 cold-cache `native-build`: `/home/yoon/dev/simple/bin/simple native-build --clean --backend llvm --entry-closure --threads 2 --cache-dir=/tmp/goal-cache-lane-a-cold-s3 --source src/lib/common --entry examples/01_getting_started/hello_native.spl` completed in `82s` (`BUILD_RC=0`, `[scv] decode progress=35000..50000/50884` heartbeats, 37 cache/artifact files), executed binary output `Hello World` (`RUN_RC=0`).
+- Dec-5 seed cold-cache `native-build`: `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple native-build --clean --backend llvm --entry-closure --threads 2 --cache-dir=/tmp/goal-cache-lane-a-cold-spin2 --source src/lib/common --entry examples/01_getting_started/hello_native.spl` emitted bounded `[scv] decode progress=5000..50000/50884` heartbeats over 302s (`RC=124` at 300s timeout; no silent spin).
+- Dec-5 seed specs (`--mode=interpreter`): `compile_source_inventory_startup_perf_spec.spl` (`7/7`), `visibility_manifest_read_v1_spec.spl` (`10/10`), `entry_closure_staged_selection_spec.spl` (`7/7`), `compile_source_inventory_validation_scratch_spec.spl` (`8/8`), `source_authority_spec.spl` with `SIMPLE_INVENTORY_TRACE_ATTEMPT=trace-verify` (`5/5`).

@@ -69,3 +69,9 @@ Implemented deterministic abnormal-exit stderr capture, module/batch attribution
   - Wired `native_staged_codegen_batch_attribute_v1` into `CompilerDriver.native_staged_codegen_flush_v1` on staged batch failures, registry rejections, and withheld batches.
   - Added pre-seal in-flight module claim attribution + HIR residency context + `diagnostics/` capture in MIR fork/shard workers (`native_mir_shard_in_flight_modules_v1`, `native_mir_shard_attribute_abort_v1` routed through `native_mir_shard_diagnostic_parity_v1`, `mir_shard_hir_residency_abort_context_v1`), and enriched `mir-shard` early exit receipts with `diagnostics/` capture and `SIMPLE_MIR_SHARDING=0 SIMPLE_NATIVE_BUILD_THREADS=1` rerun parity.
 - **waiting-for:** live aarch64 Stage 2 Cranelift `native-build` repro (`--threads 2` and `--threads 1` parity) of `src/app/test_runner_new/main.spl` confirming the aborting module attribution and `diagnostics/` stderr file end-to-end.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- Dec-5 seed specs (`--mode=interpreter`): `build_outcome_classification_spec.spl` (`18/18`), `native_codegen_pool_v1_spec.spl` (`30/30`), `native_codegen_pool_determinism_spec.spl` (`1/1`)
+- Stage-3 live staged-codegen abort diagnostic verified during `p_combined` probe development (prior to fixing the probe): `[ERROR] [staged-codegen] batch-abort batch=1 EXIT_1 modules=[...] diag=.simple/build/diagnostics/staged-batch-abort-8119ec1773277976.log`.
+- Remaining (`wait-verify`): live aarch64 Stage-2 Cranelift `native-build` repro (`--threads 2` and `--threads 1` parity) of `src/app/test_runner_new/main.spl`.
