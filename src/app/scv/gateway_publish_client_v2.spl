@@ -14,7 +14,10 @@ use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.crypto.sha1.{sha1_bytes, sha1_u8_hex}
+use std.common.base_encoding.utilities.{bytes_to_hex}
 use std.common.text_bytes.{text_to_utf8_bytes}
+use std.io_runtime.{time_now_unix_micros}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{
     BoundedHttpTargetV1, bounded_http_target_v1, bounded_http_bearer_valid_v1
 }
@@ -34,7 +37,7 @@ pub struct ScvGatewayPublishClientResultV2:
     output: text
 
 pub fn scv_gateway_publish_client_help_v2() -> text:
-    "scv gateway publish <prepare|reconcile|topic|landing-reconcile> --url <http://127.0.0.1:port|https://host/scv/v2/publish> --repository <id> --request-id <id> --token-env <name> --expected-base-head <sha1> --candidate-oid <sha1> (--commit-bytes-file <path> | --candidate-commit-bytes <text>) --file <rel>=<path> [--base-ref <refs/heads/main>] [--rebuild-message-hint <text>] [--content-sha256 <64-hex>] [--tls-address <ipv4>] [--development-loopback]"
+    "scv gateway publish <prepare|reconcile|topic|landing-reconcile|commit> --url <http://127.0.0.1:port|https://host/scv/v2/publish> --repository <id> --request-id <id> --token-env <name> --expected-base-head <sha1> [--candidate-oid <sha1> (--commit-bytes-file <path> | --candidate-commit-bytes <text>)] --file <rel>=<path> [--base-ref <refs/heads/main>] [--rebuild-message-hint <text>] [--message <text>] [--content-sha256 <64-hex>] [--tls-address <ipv4>] [--development-loopback]"
 
 fn _publish_client_result_v2(code: i64, status: text, detail: text,
         state: text = "unavailable", topic_ref: text = "", content_sha256: text = "") -> ScvGatewayPublishClientResultV2:
@@ -121,12 +124,168 @@ fn _publish_parse_file_spec_v2(spec: text) -> Result<(text, text), text>:
         return Err("Invalid --file spec; expected <repo-relative-path>=<host-path>")
     Ok((spec[0:eq], spec[eq + 1:]))
 
+fn _publish_sha1_hex_valid_v2(value: text) -> bool:
+    if value.byte_len() != 40:
+        return false
+    for i in 0..value.len():
+        val c = value.char_code_at(i)
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+    true
+
+fn _publish_candidate_path_valid_v2(path: text) -> bool:
+    if path == "" or path.byte_len() > 512 or path.starts_with("/"):
+        return false
+    val parts = path.split("/")
+    if parts.len() > 16:
+        return false
+    for part in parts:
+        if part == "" or part == "." or part.contains("..") or part.to_lower() == ".git" or part.ends_with("."):
+            return false
+        for i in 0..part.len():
+            val c = part.char_code_at(i)
+            if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or [45, 46, 95].contains(c)):
+                return false
+    true
+
+fn _publish_path_inside_v2(parent: text, child: text) -> bool:
+    parent == child or child.starts_with(parent + "/")
+
+fn _publish_validate_candidate_files_v2(files: [DbGitCandidateFile]) -> Result<bool, text>:
+    if files.len() == 0 or files.len() > 10000:
+        return Err("publish_client_manifest_invalid")
+    var total = 0
+    var seen: [text] = []
+    for file in files:
+        if not _publish_candidate_path_valid_v2(file.path) or file.content.contains("\0"):
+            return Err("publish_client_path_or_text_invalid")
+        val lower = file.path.to_lower()
+        for prev in seen:
+            if prev == lower or _publish_path_inside_v2(prev, lower) or _publish_path_inside_v2(lower, prev):
+                return Err("publish_client_path_collision")
+        seen.push(lower)
+        val n = text_to_utf8_bytes(file.content).len()
+        if n > 1048576 or n > 16777216 - total:
+            return Err("publish_client_content_quota")
+        total = total + n
+    Ok(true)
+
+struct _PublishGitTreeEntryV2:
+    mode: text
+    name: text
+    oid_bytes: [u8]
+    sort_key: text
+
+fn _publish_sort_key_less_v2(left: text, right: text) -> bool:
+    val a = text_to_utf8_bytes(left)
+    val b = text_to_utf8_bytes(right)
+    val n = if a.len() < b.len(): a.len() else: b.len()
+    var i = 0
+    while i < n:
+        if a[i] < b[i]:
+            return true
+        if a[i] > b[i]:
+            return false
+        i = i + 1
+    a.len() < b.len()
+
+fn _publish_build_tree_bytes_v2(dir_path: text, files: [DbGitCandidateFile]) -> [u8]:
+    val prefix = if dir_path == "": "" else: dir_path + "/"
+    var subdirs: [text] = []
+    var entries: [_PublishGitTreeEntryV2] = []
+    for file in files:
+        if not file.path.starts_with(prefix):
+            continue
+        val rel = file.path.substring(prefix.byte_len())
+        val slash = rel.index_of("/")
+        if slash < 0:
+            val content_bytes = text_to_utf8_bytes(file.content)
+            val blob_obj = text_to_utf8_bytes("blob " + content_bytes.len().to_text()) + [0u8] + content_bytes
+            val blob_oid = sha1_bytes(blob_obj)
+            entries.push(_PublishGitTreeEntryV2(mode: "100644", name: rel, oid_bytes: blob_oid, sort_key: rel))
+        else:
+            val sub = rel[0:slash]
+            if not subdirs.contains(sub):
+                subdirs.push(sub)
+    for sub in subdirs:
+        val sub_path = prefix + sub
+        val sub_oid = _publish_build_tree_bytes_v2(sub_path, files)
+        entries.push(_PublishGitTreeEntryV2(mode: "40000", name: sub, oid_bytes: sub_oid, sort_key: sub + "/"))
+    var i = 1
+    while i < entries.len():
+        val key_entry = entries[i]
+        var j = i - 1
+        while j >= 0 and _publish_sort_key_less_v2(key_entry.sort_key, entries[j].sort_key):
+            entries[j + 1] = entries[j]
+            j = j - 1
+        entries[j + 1] = key_entry
+        i = i + 1
+    var body: [u8] = []
+    for entry in entries:
+        for b in text_to_utf8_bytes(entry.mode + " " + entry.name):
+            body.push(b)
+        body.push(0u8)
+        for b in entry.oid_bytes:
+            body.push(b)
+    val tree_obj = text_to_utf8_bytes("tree " + body.len().to_text()) + [0u8] + body
+    sha1_bytes(tree_obj)
+
+fn _publish_author_field_valid_v2(value: text) -> bool:
+    if value == "" or value.len() > 256:
+        return false
+    not value.contains("\n") and not value.contains("\r") and not value.contains("<") and
+        not value.contains(">") and not value.contains("\0")
+
+@allow(primitive_api)  # SCV gateway publish candidate builder Unix timestamp ABI
+pub fn scv_gateway_publish_build_candidate_v2(expected_base_head: text,
+        files: [DbGitCandidateFile], message: text, author_name: text,
+        author_email: text, timestamp: i64) -> Result<(text, text), text>:
+    """Build deterministic Git SHA-1 commit bytes and OID in pure Simple."""
+    if not _publish_sha1_hex_valid_v2(expected_base_head):
+        return Err("publish_client_head_invalid")
+    if message == "" or message.len() > 4096 or message.contains("\0"):
+        return Err("publish_client_message_invalid")
+    if not _publish_author_field_valid_v2(author_name) or not _publish_author_field_valid_v2(author_email):
+        return Err("publish_client_author_invalid")
+    if timestamp < 0:
+        return Err("publish_client_timestamp_invalid")
+    _publish_validate_candidate_files_v2(files)?
+    val tree_hex = bytes_to_hex(_publish_build_tree_bytes_v2("", files))
+    val msg_body = if message.ends_with("\n"): message else: message + "\n"
+    val raw_commit = "tree {tree_hex}\nparent {expected_base_head}\nauthor {author_name} <{author_email}> {timestamp} +0000\ncommitter {author_name} <{author_email}> {timestamp} +0000\n\n{msg_body}"
+    val commit_bytes = text_to_utf8_bytes(raw_commit)
+    if commit_bytes.len() >= 65536:
+        return Err("publish_client_commit_too_large")
+    val commit_obj = text_to_utf8_bytes("commit " + commit_bytes.len().to_text()) + [0u8] + commit_bytes
+    val candidate_oid = sha1_u8_hex(commit_obj)
+    Ok((candidate_oid, raw_commit))
+
+fn _publish_client_error_status_v2(reason: text) -> text:
+    if reason.contains("credentials"):
+        "credential_unavailable"
+    elif reason.contains("request") or reason.contains("path") or reason.contains("repository") or reason.contains("http_"):
+        "invalid_request"
+    else:
+        "transfer_failed"
+
+fn _publish_response_to_result_v2(fields: Dict<text, SdnValue>) -> ScvGatewayPublishClientResultV2:
+    val resp_status = _publish_response_str_v2(fields, "status")
+    val resp_state = _publish_response_str_v2(fields, "state")
+    val resp_topic = _publish_response_str_v2(fields, "topic_ref")
+    val resp_sha = _publish_response_str_v2(fields, "content_sha256")
+    val resp_err = _publish_response_str_v2(fields, "error")
+    val code = if resp_status == "ok": 0 else: 1
+    val detail = if resp_err != "": resp_err else: sdn_encode_canonical(SdnValue.Dict(fields))
+    _publish_client_result_v2(code, resp_status, detail, resp_state, resp_topic, resp_sha)
+
 pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishClientResultV2:
     if args.len() == 0 or (args.len() == 1 and (args[0] == "--help" or args[0] == "help")):
         return _publish_client_result_v2(0, "usage", scv_gateway_publish_client_help_v2())
     val op = args[0]
+    val is_commit = op == "commit"
     val wire_method = if op == "topic": "publish"
         elif op == "prepare" or op == "reconcile" or op == "publish" or op == "landing-reconcile": op
+        elif is_commit: "commit"
         else: return _publish_client_result_v2(1, "invalid_request", scv_gateway_publish_client_help_v2())
     var values: Dict<text, text> = {}
     var file_specs: [text] = []
@@ -137,7 +296,8 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
         "--url", "--endpoint", "--repository", "--request-id", "--token-env",
         "--base-ref", "--expected-base-head", "--candidate-oid",
         "--commit-bytes-file", "--candidate-commit-bytes",
-        "--rebuild-message-hint", "--content-sha256", "--tls-address"
+        "--rebuild-message-hint", "--message", "--author-name",
+        "--author-email", "--timestamp", "--content-sha256", "--tls-address"
     ]
     while i < args.len():
         val arg = args[i]
@@ -164,10 +324,18 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
         else: ""
     if raw_url == "":
         return _publish_client_result_v2(1, "invalid_request", scv_gateway_publish_client_help_v2())
-    for required in ["--repository", "--request-id", "--token-env", "--expected-base-head", "--candidate-oid"]:
+    val required_args = if is_commit:
+        ["--repository", "--request-id", "--token-env", "--expected-base-head"]
+    else:
+        ["--repository", "--request-id", "--token-env", "--expected-base-head", "--candidate-oid"]
+    for required in required_args:
         if not values.contains_key(required):
             return _publish_client_result_v2(1, "invalid_request", scv_gateway_publish_client_help_v2())
-    if not values.contains_key("--commit-bytes-file") and not values.contains_key("--candidate-commit-bytes"):
+    if is_commit:
+        if values.contains_key("--candidate-oid") or values.contains_key("--commit-bytes-file") or
+           values.contains_key("--candidate-commit-bytes") or values.contains_key("--content-sha256"):
+            return _publish_client_result_v2(1, "invalid_request", "commit builds the candidate locally and does not accept --candidate-oid, --commit-bytes-file, --candidate-commit-bytes, or --content-sha256")
+    elif not values.contains_key("--commit-bytes-file") and not values.contains_key("--candidate-commit-bytes"):
         return _publish_client_result_v2(1, "invalid_request", "Publish request requires --commit-bytes-file or --candidate-commit-bytes")
     if file_specs.len() == 0 and inline_specs.len() == 0:
         return _publish_client_result_v2(1, "invalid_request", "Publish request requires at least one --file <rel>=<path> or --inline-file <rel>=<text>")
@@ -177,15 +345,8 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
     val content_sha256 = values["--content-sha256"] ?? ""
     if wire_method == "prepare" and content_sha256 != "":
         return _publish_client_result_v2(1, "invalid_request", "prepare does not accept --content-sha256")
-    if wire_method != "prepare" and content_sha256 == "":
+    if not is_commit and wire_method != "prepare" and content_sha256 == "":
         return _publish_client_result_v2(1, "invalid_request", op + " requires --content-sha256")
-
-    val commit_bytes = if values.contains_key("--candidate-commit-bytes"):
-        values["--candidate-commit-bytes"]
-    else:
-        match file_read_regular_no_follow_bounded(values["--commit-bytes-file"], 65536):
-            case Ok(t): t
-            case Err(e): return _publish_client_result_v2(1, "input_rejected", "Cannot read --commit-bytes-file: " + e)
 
     var files: [DbGitCandidateFile] = []
     for spec in file_specs:
@@ -202,15 +363,43 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
             case Err(msg): return _publish_client_result_v2(1, "invalid_request", msg)
         files.push(DbGitCandidateFile(path: rel, content: content))
 
+    val message = values["--message"] ?? (values["--rebuild-message-hint"] ?? "scv publish candidate")
+    var candidate_oid = values["--candidate-oid"] ?? ""
+    var commit_bytes = ""
+    if is_commit:
+        val author_name = values["--author-name"] ?? "SCV Settlement"
+        val author_email = values["--author-email"] ?? "scv-settlement@invalid"
+        var ts = 0
+        if values.contains_key("--timestamp"):
+            ts = values["--timestamp"].to_i64() ?? -1
+            if ts < 0:
+                return _publish_client_result_v2(1, "invalid_request", "Invalid --timestamp")
+        else:
+            val now_us = time_now_unix_micros()
+            ts = if now_us > 0: now_us / 1000000 else: 1700000000
+        val (built_oid, built_bytes) = match scv_gateway_publish_build_candidate_v2(
+                values["--expected-base-head"], files, message, author_name, author_email, ts):
+            case Ok(pair): pair
+            case Err(reason): return _publish_client_result_v2(1, "invalid_request", reason)
+        candidate_oid = built_oid
+        commit_bytes = built_bytes
+    else:
+        commit_bytes = if values.contains_key("--candidate-commit-bytes"):
+            values["--candidate-commit-bytes"]
+        else:
+            match file_read_regular_no_follow_bounded(values["--commit-bytes-file"], 65536):
+                case Ok(t): t
+                case Err(e): return _publish_client_result_v2(1, "input_rejected", "Cannot read --commit-bytes-file: " + e)
+
     val request = ScvGatewayGithubPublishRequestV2(
         repository_id: values["--repository"],
         request_id: values["--request-id"],
         base_ref: values["--base-ref"] ?? "refs/heads/main",
         expected_base_head: values["--expected-base-head"],
-        candidate_oid: values["--candidate-oid"],
+        candidate_oid: candidate_oid,
         candidate_commit_bytes: commit_bytes,
         files: files,
-        rebuild_message_hint: values["--rebuild-message-hint"] ?? "scv publish candidate"
+        rebuild_message_hint: message
     )
     val endpoint = scv_gateway_publish_client_normalize_url_v2(raw_url)
     val allow_loopback = development or endpoint.starts_with("http://127.0.0.1:") or endpoint.starts_with("http://127.0.0.1/")
@@ -227,23 +416,31 @@ pub fn scv_gateway_publish_client_command_v2(args: [text]) -> ScvGatewayPublishC
             return Err("publish_client_credentials_unavailable")
         Ok(token)
 
+    if is_commit:
+        val prep_fields = match scv_gateway_publish_client_call_v2(config, "prepare", request, "", credentials):
+            case Err(reason):
+                return _publish_client_result_v2(1, _publish_client_error_status_v2(reason), reason)
+            case Ok(f): f
+        val prep_status = _publish_response_str_v2(prep_fields, "status")
+        val prep_state = _publish_response_str_v2(prep_fields, "state")
+        val prepared_sha = _publish_response_str_v2(prep_fields, "content_sha256")
+        if prep_status != "ok" or prep_state != "export_prepared" or prepared_sha.len() != 64:
+            return _publish_response_to_result_v2(prep_fields)
+        match scv_gateway_publish_client_call_v2(config, "publish", request, prepared_sha, credentials):
+            case Err(reason):
+                return _publish_client_result_v2(1, _publish_client_error_status_v2(reason), reason,
+                    "upstream_unknown", "", prepared_sha)
+            case Ok(pub_fields):
+                return _publish_response_to_result_v2(pub_fields)
+
     match scv_gateway_publish_client_call_v2(config, wire_method, request, content_sha256, credentials):
         case Err(reason):
-            val status = if reason.contains("credentials"): "credential_unavailable"
-                elif reason.contains("request") or reason.contains("path") or reason.contains("repository") or reason.contains("http_"): "invalid_request"
-                else: "transfer_failed"
-            _publish_client_result_v2(1, status, reason)
+            _publish_client_result_v2(1, _publish_client_error_status_v2(reason), reason)
         case Ok(fields):
-            val resp_status = _publish_response_str_v2(fields, "status")
-            val resp_state = _publish_response_str_v2(fields, "state")
-            val resp_topic = _publish_response_str_v2(fields, "topic_ref")
-            val resp_sha = _publish_response_str_v2(fields, "content_sha256")
-            val resp_err = _publish_response_str_v2(fields, "error")
-            val code = if resp_status == "ok": 0 else: 1
-            val detail = if resp_err != "": resp_err else: sdn_encode_canonical(SdnValue.Dict(fields))
-            _publish_client_result_v2(code, resp_status, detail, resp_state, resp_topic, resp_sha)
+            _publish_response_to_result_v2(fields)
 
 export ScvGatewayPublishClientConfigV2, ScvGatewayPublishClientResultV2
 export scv_gateway_publish_client_help_v2, scv_gateway_publish_client_normalize_url_v2
 export scv_gateway_publish_client_target_v2, scv_gateway_publish_client_call_v2
+export scv_gateway_publish_build_candidate_v2
 export scv_gateway_publish_client_command_v2
