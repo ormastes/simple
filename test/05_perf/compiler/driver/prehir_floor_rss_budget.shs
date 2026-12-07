@@ -40,6 +40,10 @@
 #   src/app/test_runner_new/main.spl (499 rows), 8 MIR shard children, budget 169 MiB:
 #     base 254 MiB (FAIL); fix 112 MiB in shard 0, 73-75 MiB in shards 1-7 (PASS)
 # See doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md.
+# Each line also carries the process's own VmSwap as `swap_kib=<n>`. A
+# swapped-out page is not resident, so RSS undercounts: any non-zero value up
+# to parse:start is an ERROR. A log without the field (written before it
+# existed) is still judged, with a NOTE that swap was not checked.
 # Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 
 FIXED_KIB=98304
@@ -51,6 +55,8 @@ floors() {
   #       yet its highest phase-1 RSS is already over budget
   #   "skip <process> <reason>"                            not judged
   #   "conflict <process> <mark>"                          two different lines for one mark
+  #   "swapped <process>"                                  swap_kib above 0 on a line up to parse:start
+  #   "noswap <process>"                                   judged or dead, but no line carries swap_kib=
   # Phase lines carry no process id, so the log must come from children that
   # run one at a time. Two children that interleave put two different
   # load_sources:done or parse:start lines into one process: that is a
@@ -63,11 +69,13 @@ floors() {
   # the same growth: the count is inflated, the verdict value is not.
   tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" '
     function rss(line) { return match(line, / rss_kib=[0-9]+/) ? substr(line, RSTART + 9, RLENGTH - 9) : "" }
+    function swp(line) { return match(line, / swap_kib=[0-9]+/) ? substr(line, RSTART + 10, RLENGTH - 10) : "" }
     { line = $0; sub(/\+[0-9]+ms /, "", line) }
     / phase1:load_sources:start / {
       if (seg > 0 && parse[seg] == "" && line == open) next
       seg++; open = line; start[seg] = rss(line); top[seg] = start[seg]; next }
     seg == 0 { next }
+    parse[seg] == "" { v = swp(line); if (v != "") { sw[seg] = 1; if (v + 0 > 0) swapped[seg] = 1 } }
     / phase1:/ { r = rss(line); if (r != "" && r + 0 > top[seg] + 0) top[seg] = r }
     / phase1:load_sources:done n_sources=[0-9]+/ {
       if (rows[seg] == "") { dline[seg] = line; match(line, /n_sources=[0-9]+/); rows[seg] = substr(line, RSTART + 10, RLENGTH - 10) }
@@ -83,6 +91,7 @@ floors() {
             allowed = fixed + rows[s] * per; if (allowed > most) most = allowed }
           for (s = 1; s <= seg; s++) {
             if (bad[s] != "") { printf "conflict %d %s\n", s, bad[s]; continue }
+            if (swapped[s]) { printf "swapped %d\n", s; continue }
             if (start[s] == "") { printf "skip %d incomplete\n", s; continue }
             if (parse[s] == "") {
               # Never reached parse:start. Its own row count if any mark gave
@@ -91,7 +100,7 @@ floors() {
               if (n != "" && n + 0 < 100) { printf "skip %d %s-rows\n", s, n; continue }
               allowed = (n != "") ? fixed + n * per : most
               growth = top[s] - start[s]
-              if (allowed > 0 && growth > allowed) printf "dead %d %s %d %d\n", growth - allowed, (n != "") ? n : "unknown", growth, allowed
+              if (allowed > 0 && growth > allowed) { printf "dead %d %s %d %d\n", growth - allowed, (n != "") ? n : "unknown", growth, allowed; if (!sw[s]) printf "noswap %d\n", s }
               else printf "skip %d incomplete\n", s
               continue }
             if (rows[s] == "") { printf "skip %d incomplete\n", s; continue }
@@ -100,7 +109,8 @@ floors() {
             # interleaved child that stopped early lands in this process.
             high = (top[s] + 0 > parse[s] + 0) ? top[s] : parse[s]
             growth = high - start[s]; allowed = fixed + rows[s] * per
-            printf "%d %d %d %d\n", growth - allowed, rows[s], growth, allowed } }'
+            printf "%d %d %d %d\n", growth - allowed, rows[s], growth, allowed
+            if (!sw[s]) printf "noswap %d\n", s } }'
 }
 
 verdict() {
@@ -113,8 +123,15 @@ verdict() {
     echo "ERROR — nothing was checked (two different lines for one mark in process ${clash}: the children interleaved; phase lines carry no process id, rerun them one at a time)"
     return 2
   fi
+  low=$(printf '%s\n' "$fits" | awk '$1 == "swapped" { printf "#%s ", $2 }')
+  if [ -n "$low" ]; then
+    echo "ERROR — nothing was checked (swap_kib above 0 in process ${low}: resident pages were swapped out, so RSS undercounts; rerun without swap pressure)"
+    return 2
+  fi
   skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s) ", $2, $3 }')
   [ -z "$skipped" ] || echo "NOTE — process(es) not judged: $skipped"
+  blind=$(printf '%s\n' "$fits" | awk '$1 == "noswap" { printf "#%s ", $2 }')
+  [ -z "$blind" ] || echo "NOTE — no swap_kib= field in process ${blind}(log from before the field existed): swap was not checked"
   rule="$((FIXED_KIB / 1024)) MiB + $2 KiB/row"
   set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 == "dead" && NF == 5 { print $2, $3, $4, $5 }' | sort -k1 -n | tail -1)
   if [ $# -eq 6 ]; then
@@ -208,14 +225,27 @@ selftest() {
   verdict "$d/missing" 150 >/dev/null; m=$?
   verdict "$d/pass" 0.2k >/dev/null; b=$?
   verdict "$d/pass" 0 >/dev/null; zb=$?
+  # The line carries the process's own VmSwap as swap_kib=. Any non-zero
+  # value is an ERROR: on a judged process (swap) and on one that never
+  # reached parse:start (swapcut). swap_kib=0 on every line PASSes with no
+  # NOTE (swap0); a log without the field (an old log) is judged, with a NOTE.
+  fixture 100000 7271 1 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/; /parse:start/s/swap_kib=0\$/swap_kib=400000/" > "$d/swap"
+  fixture 100000 7271 1 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/" > "$d/swap0"
+  fixture 100000 7271 1 | grep -v "phase2:parse:start" | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=4/" > "$d/swapcut"
+  verdict "$d/swap" 150 >/dev/null; sw=$?
+  verdict "$d/swap0" 150 >/dev/null; s0=$?
+  verdict "$d/swapcut" 150 >/dev/null; swd=$?
+  oldn=$(verdict "$d/pass" 150 | grep -c "^NOTE — no swap_kib= field")
+  newn=$(verdict "$d/swap0" 150 | grep -c "^NOTE")
   rm -rf "$d"
   if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $ci -eq 1 ] && [ $tn -eq 1 ] && [ $x -eq 1 ] && [ $z -eq 1 ] &&
       [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $r -eq 2 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ] &&
       [ $dd -eq 1 ] && [ $td -eq 1 ] && [ $it -eq 2 ] && [ $is -eq 2 ] &&
-      [ $ed -eq 1 ] && [ $er -eq 1 ] && [ $id -eq 1 ]; then
-    echo "selftest PASS — 21 fixture(s)"; return 0
+      [ $ed -eq 1 ] && [ $er -eq 1 ] && [ $id -eq 1 ] &&
+      [ $sw -eq 2 ] && [ $s0 -eq 0 ] && [ $swd -eq 2 ] && [ "$oldn" -eq 1 ] && [ "$newn" -eq 0 ]; then
+    echo "selftest PASS — 24 fixture(s)"; return 0
   fi
-  echo "selftest FAIL — fail=$f pass=$p small=$s cli=$ci trn=$tn mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r missing=$m badbudget=$b zerobudget=$zb dead=$dd taildead=$td inter=$it intersame=$is earlydead=$ed earlyrows=$er interdead=$id"; return 2
+  echo "selftest FAIL — swap=$sw swap0=$s0 swapcut=$swd old=$oldn new=$newn fail=$f pass=$p small=$s cli=$ci trn=$tn mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r missing=$m badbudget=$b zerobudget=$zb dead=$dd taildead=$td inter=$it intersame=$is earlydead=$ed earlyrows=$er interdead=$id"; return 2
 }
 
 selftest || exit 2

@@ -100,8 +100,9 @@ the highest RSS of any phase-2 line up to it (96 MiB + 440 KiB per row; the
 freeze peaks inside its scope). A process cut inside phase 2 FAILs when its
 highest RSS is over budget. ERRORs: interleaved or overlapping children,
 `ok=false`, and any phase-2 mark below the `parse:start` value (a swapped
-run; this catches only dips that land on a mark, and the retracted run below
-still reads PASS).
+run), and any line with `swap_kib` above 0. A log written before that field
+existed is judged with a NOTE; the retracted run below is such a log and
+still reads PASS.
 The budgets are a ratchet at the release-tip level below and may only go down.
 - full CLI, attribution base: `FAIL — 1 process(es) checked, parse-phase RSS growth 2722 MiB (7280 rows) > budget 2228 MiB`.
 - full CLI, attribution fix: `PASS — ... 2084 MiB (7280 rows) <= budget 2228 MiB; highest 2999 MiB <= 3224 MiB`.
@@ -166,5 +167,11 @@ measurement. Its RSS fell twice by 1.2 GB in one second mid-loop and went
 below its own `parse:start` value (1010 MiB at a point where 1341 MiB is the
 floor); the host had 13 of 15 GiB of swap in use. Pages swapped out are not
 resident, so RSS undercounted. The PR #15275 body and the 220 KiB/row budget
-it shipped were based on that run; the budget is corrected here. RSS runs on
-this host need a swap check.
+it shipped were based on that run; the budget is corrected here.
+
+Closed for new logs (2026-12-08): the phase line now ends with the process's
+own VmSwap, `swap_kib=<n>`, and both RSS gates (`parse_phase_rss_budget.shs`,
+`prehir_floor_rss_budget.shs`) return ERROR on any non-zero value. A log
+without the field is still judged, with a NOTE that swap was not checked.
+Checked on `test_runner_new` shard 0 (stage2 `fde1db90f17dd00d`): all 1,126
+phase lines carry `swap_kib=0`, no NOTE, pre-parse growth 113 MiB as before.
