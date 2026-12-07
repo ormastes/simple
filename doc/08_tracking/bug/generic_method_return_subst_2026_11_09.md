@@ -1,0 +1,10 @@
+# generic_method_return_subst_2026_11_09
+
+- Bug ID: `generic_method_return_subst_2026_11_09`
+- Status: fix-implemented-verification-pending
+- Priority: P2
+- Canonical record: [doc/08_tracking/bug/db/generic_method_return_subst_2026_11_09.sdn](db/generic_method_return_subst_2026_11_09.sdn) (exact ID `generic_method_return_subst_2026_11_09`).
+- Source: [src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl](../../../src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl); historical source line `455`.
+- Existing cited test: [test/01_unit/compiler/50.mir/generic_method_return_subst_spec.spl](../../../test/01_unit/compiler/50.mir/generic_method_return_subst_spec.spl).
+
+This is a registration index for the existing canonical record, not a new defect, alias, or verification receipt. Lifecycle and priority are copied unchanged from the canonical row. No test was run and no fix or closure is asserted by this note.
