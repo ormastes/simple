@@ -3,6 +3,7 @@ use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace_raw, file_exists}
 use std.io_runtime.{file_write_exact}
 use compiler.driver.action_graph.build_action_v1.{BuildActionV1, build_action_digest_v1, build_action_pool_name_v1, build_action_pool_parse_v1, build_action_validate_v1}
 
+@unsafe(reason: "raw extern ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
 extern fn rt_file_rename(from_path: text, to_path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
@@ -115,11 +116,13 @@ fn persisted_graph_decode_v1(content: text) -> Result<PersistedBuildGraphV1, tex
     Ok(graph)
 
 fn persisted_graph_load_current_v1(root: text) -> Result<PersistedBuildGraphV1, text>:
-    val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256)
+    unsafe(capabilities: [ffi]):
+        val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256)
     if current.is_none() or current! == "" or current!.contains("/"):
         return Err("current-invalid")
-    val content = rt_file_read_regular_no_follow_bounded(
-        "{root}/generations/{current!}.graph", BUILD_GRAPH_MAX_BYTES_V1)
+    unsafe(capabilities: [ffi]):
+        val content = rt_file_read_regular_no_follow_bounded(
+            "{root}/generations/{current!}.graph", BUILD_GRAPH_MAX_BYTES_V1)
     if content.is_none():
         return Err("generation-missing")
     val graph = persisted_graph_decode_v1(content!)?
@@ -151,7 +154,8 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     val generation_path = "{root}/generations/{graph.generation}.graph"
     val staged_path = "{generation_path}.tmp.{stage_suffix}"
     if file_exists(generation_path):
-        val existing = rt_file_read_regular_no_follow_bounded(generation_path, BUILD_GRAPH_MAX_BYTES_V1)
+        unsafe(capabilities: [ffi]):
+            val existing = rt_file_read_regular_no_follow_bounded(generation_path, BUILD_GRAPH_MAX_BYTES_V1)
         if existing.is_none() or existing! != encoded:
             return "generation-conflict"
         # A previous attempt may have published the blob but failed to advance
@@ -166,7 +170,8 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
         if published != 1:
             # Lost the no-replace race: identical content is benign, anything
             # else under the same content-addressed name is a conflict.
-            val raced = rt_file_read_regular_no_follow_bounded(generation_path, BUILD_GRAPH_MAX_BYTES_V1)
+            unsafe(capabilities: [ffi]):
+                val raced = rt_file_read_regular_no_follow_bounded(generation_path, BUILD_GRAPH_MAX_BYTES_V1)
             if raced.is_none() or raced! != encoded:
                 return "generation-conflict"
     # The generation directory entry (new, raced-in, or left by an earlier
@@ -179,7 +184,8 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     if not file_write_exact(current_stage, graph.generation) or not rt_file_fsync(current_stage):
         rt_file_delete(current_stage)
         return "current-write-failed"
-    val current_before = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
+    unsafe(capabilities: [ffi]):
+        val current_before = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
     if current_before != graph.parent_generation:
         rt_file_delete(current_stage)
         if current_before == graph.generation:
@@ -203,7 +209,8 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     if file_exists(claim_stage):
         rt_file_delete(claim_stage)
     if claimed != 1:
-        val existing_claim = rt_file_read_regular_no_follow_bounded(claim_path, 256)
+        unsafe(capabilities: [ffi]):
+            val existing_claim = rt_file_read_regular_no_follow_bounded(claim_path, 256)
         if existing_claim.is_none():
             rt_file_delete(current_stage)
             return "current-write-failed"
@@ -213,7 +220,8 @@ fn persisted_graph_publish_v1(root: text, graph: PersistedBuildGraphV1) -> text:
     if not persisted_graph_sync_dir_v1("{root}/claims"):
         rt_file_delete(current_stage)
         return "current-write-failed"
-    val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
+    unsafe(capabilities: [ffi]):
+        val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 256) ?? ""
     if current != graph.parent_generation:
         rt_file_delete(current_stage)
         if current == graph.generation:

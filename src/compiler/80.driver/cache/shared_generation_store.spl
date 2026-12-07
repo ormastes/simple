@@ -5,6 +5,7 @@ use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, dir_list_optional}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl, file_read_text_at_checked}
 
 extern fn rt_file_is_regular_no_follow(path: text) -> bool
+@unsafe(reason: "raw extern ABI; contract: the requested text, empty when unavailable", capabilities: [ffi])
 extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
 extern fn rt_file_rename(from_path: text, to_path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
@@ -136,7 +137,8 @@ fn _shared_generation_decode_header_v1(
     Some(ordinal)
 
 fn shared_generation_read_name_v1(root: text) -> text:
-    val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 128)
+    unsafe(capabilities: [ffi]):
+        val current = rt_file_read_regular_no_follow_bounded("{root}/CURRENT", 128)
     if current == nil or not shared_generation_name_valid_v1(current!):
         return ""
     current!
@@ -144,9 +146,10 @@ fn shared_generation_read_name_v1(root: text) -> text:
 fn shared_generation_matches_encoded_v1(
     root: text, generation: text, encoded: text
 ) -> bool:
-    val existing = rt_file_read_regular_no_follow_bounded(
-        "{root}/generations/{generation}.generation",
-        SHARED_GENERATION_MAX_BYTES_V1)
+    unsafe(capabilities: [ffi]):
+        val existing = rt_file_read_regular_no_follow_bounded(
+            "{root}/generations/{generation}.generation",
+            SHARED_GENERATION_MAX_BYTES_V1)
     existing != nil and existing! == encoded
 
 fn shared_generation_publish_v1(
@@ -253,8 +256,9 @@ fn shared_generation_publish_fault_v1(
         val _ = file_unlock(lock)
         return "publication-exceeds-bound"
     if file_exists(generation_path):
-        val existing = rt_file_read_regular_no_follow_bounded(
-            generation_path, SHARED_GENERATION_MAX_BYTES_V1)
+        unsafe(capabilities: [ffi]):
+            val existing = rt_file_read_regular_no_follow_bounded(
+                generation_path, SHARED_GENERATION_MAX_BYTES_V1)
         if existing == nil or existing! != encoded:
             val _ = file_unlock(lock)
             return "immutable-generation-conflict"
@@ -324,9 +328,10 @@ pub fn shared_generation_pin_current_owned_bounded_v2(
         val _ = file_unlock(lock)
         return SharedGenerationReadV1(false, "lease-publication-failed", "", "", "")
     val _ = file_unlock(lock)
-    val content = rt_file_read_regular_no_follow_bounded(
-        "{root}/generations/{generation}.generation",
-        max_bytes)
+    unsafe(capabilities: [ffi]):
+        val content = rt_file_read_regular_no_follow_bounded(
+            "{root}/generations/{generation}.generation",
+            max_bytes)
     if content == nil:
         rt_file_delete(lease_path)
         return SharedGenerationReadV1(false, "pinned-generation-missing", generation, "", lease_id)
@@ -370,8 +375,9 @@ fn shared_generation_active_pins_v1(root: text) -> Result<[text], text>:
     for name in names.sorted():
         if not name.ends_with(".lease"):
             continue
-        val value = rt_file_read_regular_no_follow_bounded(
-            "{root}/leases/{name}", 1024)
+        unsafe(capabilities: [ffi]):
+            val value = rt_file_read_regular_no_follow_bounded(
+                "{root}/leases/{name}", 1024)
         if value == nil:
             return Err("lease-unreadable")
         val lease = shared_generation_lease_decode_v1(value!)
@@ -396,7 +402,8 @@ fn shared_generation_reclaim_dead_leases_v1(
         if not name.ends_with(".lease"):
             continue
         val path = "{root}/leases/{name}"
-        val content = rt_file_read_regular_no_follow_bounded(path, 1024)
+        unsafe(capabilities: [ffi]):
+            val content = rt_file_read_regular_no_follow_bounded(path, 1024)
         if content == nil:
             val _ = file_unlock(lock)
             return Err("lease-unreadable")
@@ -573,7 +580,8 @@ pub fn shared_generation_lease_matches_v2(root: text, lease_id: text,
             lease_id.contains("\n") or not sha256_lower_hex_valid(generation): return false
     val lock = file_lock("{root}/authority.lock", 10)
     if lock < 0: return false
-    val content = rt_file_read_regular_no_follow_bounded("{root}/leases/{lease_id}.lease", 1024)
+    unsafe(capabilities: [ffi]):
+        val content = rt_file_read_regular_no_follow_bounded("{root}/leases/{lease_id}.lease", 1024)
     var matches = false
     if content.is_some():
         val lease = shared_generation_lease_decode_v1(content!)
@@ -608,13 +616,15 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
     for name in names!:
         if not name.ends_with(".lease"): continue
         if name.contains("/"): return Err("quarantine-lease-name-invalid")
-        val bytes = rt_file_read_regular_no_follow_bounded("{root}/leases/{name}", 1024)
+        unsafe(capabilities: [ffi]):
+            val bytes = rt_file_read_regular_no_follow_bounded("{root}/leases/{name}", 1024)
         if bytes.is_none(): return Err("quarantine-lease-unreadable")
         val lease = shared_generation_lease_decode_v1(bytes!)
         if lease.is_none(): return Err("quarantine-lease-invalid")
         if lease!.generation == generation: return Err("quarantine-generation-pinned")
     val source = "{root}/generations/{generation}.generation"
-    val bytes = rt_file_read_regular_no_follow_bounded(source, SHARED_GENERATION_MAX_BYTES_V1)
+    unsafe(capabilities: [ffi]):
+        val bytes = rt_file_read_regular_no_follow_bounded(source, SHARED_GENERATION_MAX_BYTES_V1)
     if bytes.is_none(): return Err("quarantine-source-unreadable")
     if not rt_dir_create_all("{root}/quarantine"): return Err("quarantine-directory-unavailable")
     val evidence = "{root}/quarantine/{generation}.generation"
@@ -623,7 +633,8 @@ fn shared_generation_quarantine_locked_v2(root: text, generation: text) -> Resul
     if resident < 0 or growth > SHARED_GENERATION_MAX_BYTES_V1 - resident:
         return Err("quarantine-exceeds-store-bound")
     if not file_create_excl(evidence, bytes!):
-        val retained = rt_file_read_regular_no_follow_bounded(evidence, SHARED_GENERATION_MAX_BYTES_V1)
+        unsafe(capabilities: [ffi]):
+            val retained = rt_file_read_regular_no_follow_bounded(evidence, SHARED_GENERATION_MAX_BYTES_V1)
         if retained.is_none() or retained! != bytes!: return Err("quarantine-evidence-conflict")
     # Persist the quarantine directory entry in root before deleting source.
     if not rt_file_fsync(evidence) or not rt_file_fsync("{root}/quarantine") or not rt_file_fsync(root):
