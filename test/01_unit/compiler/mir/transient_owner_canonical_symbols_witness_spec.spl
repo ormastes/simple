@@ -1,0 +1,161 @@
+# @cover src/compiler/50.mir/_MirLowering/transient_owner.spl 5%
+# Regression for doc/08_tracking/bug/mir_unit_per_module_cost_scales_with_closure_2026-11-28.md
+# (2026-12-07 root cause): the canonical type symbol ids (1e9 + 30-bit digest)
+# are stored as tag-0 words, and the transient promote walk resolves any tag-0
+# word that equals a registered raw block address as that block. On a 15 GB
+# heap ~3,000 of the 36,136 ids did, so promoting the UNCHANGED id dicts walked
+# the persistent graph for 48-60 s per module. The owner promotion therefore
+# re-walks the two id dicts only when rows were inserted since they were last
+# retained.
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.MirLowering
+use compiler.mir.mir_data.*
+use compiler.mir.mir_types.*
+use compiler.mir._MirLowering.module_lowering.*
+
+fn owner_promotion_body(source: text) -> text:
+    var body = ""
+    var in_body = false
+    for line in source.split("\n"):
+        if line.starts_with("    me promote_transient_owner()"):
+            in_body = true
+            continue
+        if in_body and line.starts_with("    me "):
+            break
+        if in_body and not line.trim().starts_with("#"):
+            body = body + line + "\n"
+    body
+
+describe "MirLowering canonical type symbol promotion witness":
+    it "asks for promotion until the id dicts were retained once":
+        var lowering = MirLowering.new(SymbolTable.new())
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(false)
+
+    it "stays clean across lookups of already minted keys":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        var round = 0
+        while round < 64:
+            val again = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+            expect(again.id).to_equal(first.id)
+            expect(lowering.canonical_mir_type_key_v1(first.id)).to_equal("app.types.Record")
+            round = round + 1
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(false)
+
+    it "asks again after a mint inserted a new key":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val _first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        val _second = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Other")
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(false)
+
+    it "asks again after the legacy reverse fill inserted a name row":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.canonical_type_symbols["legacy.types.Seeded"] = 1000000777
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        expect(lowering.canonical_mir_type_key_v1(1000000777)).to_equal("legacy.types.Seeded")
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+
+    it "asks again after adopting a nested lowering that minted":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val _first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        var nested = MirLowering.new(SymbolTable.new())
+        nested.canonical_type_symbols = lowering.canonical_type_symbols
+        nested.canonical_type_symbol_names = lowering.canonical_type_symbol_names
+        nested.canonical_type_symbols_epoch = lowering.canonical_type_symbols_lend_v1()
+        val minted = nested.canonical_mir_type_symbol_for_key_v1("app.types.Nested")
+        lowering.adopt_canonical_type_symbols_v1(nested.canonical_type_symbols,
+            nested.canonical_type_symbol_names, nested.canonical_type_symbols_epoch)
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+        expect(lowering.canonical_mir_type_key_v1(minted.id)).to_equal("app.types.Nested")
+        expect(lowering.canonical_type_symbols.contains_key("app.types.Record")).to_equal(true)
+
+    it "stays clean after adopting a nested lowering that minted nothing":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        var nested = MirLowering.new(SymbolTable.new())
+        nested.canonical_type_symbols = lowering.canonical_type_symbols
+        nested.canonical_type_symbol_names = lowering.canonical_type_symbol_names
+        nested.canonical_type_symbols_epoch = lowering.canonical_type_symbols_lend_v1()
+        val again = nested.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        expect(again.id).to_equal(first.id)
+        lowering.adopt_canonical_type_symbols_v1(nested.canonical_type_symbols,
+            nested.canonical_type_symbol_names, nested.canonical_type_symbols_epoch)
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(false)
+        expect(lowering.canonical_mir_type_key_v1(first.id)).to_equal("app.types.Record")
+
+    it "asks again when a nested lowering exits without adoption":
+        # A nested lowering that returns early may have inserted through
+        # shared handles; the lend alone must force the next walk.
+        var lowering = MirLowering.new(SymbolTable.new())
+        val _first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        val _lent = lowering.canonical_type_symbols_lend_v1()
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+
+    it "asks again when the owner minted while its dicts were lent":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val _first = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Record")
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        var nested = MirLowering.new(SymbolTable.new())
+        nested.canonical_type_symbols = lowering.canonical_type_symbols
+        nested.canonical_type_symbol_names = lowering.canonical_type_symbol_names
+        nested.canonical_type_symbols_epoch = lowering.canonical_type_symbols_lend_v1()
+        val _owner_mint = lowering.canonical_mir_type_symbol_for_key_v1("app.types.Owner")
+        lowering.adopt_canonical_type_symbols_v1(nested.canonical_type_symbols,
+            nested.canonical_type_symbol_names, nested.canonical_type_symbols_epoch)
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+
+    it "does not depend on the dict length: every change moves the counter":
+        var lowering = MirLowering.new(SymbolTable.new())
+        val at_start = lowering.canonical_type_symbols_epoch
+        val _a = lowering.canonical_mir_type_symbol_for_key_v1("app.types.A")
+        val after_mint = lowering.canonical_type_symbols_epoch
+        expect(after_mint).to_equal(at_start + 1)
+        val _again = lowering.canonical_mir_type_symbol_for_key_v1("app.types.A")
+        expect(lowering.canonical_type_symbols_epoch).to_equal(after_mint)
+        lowering.preseed_canonical_type_symbols_v1([])
+        expect(lowering.canonical_type_symbols_epoch).to_equal(after_mint + 1)
+        lowering.canonical_type_symbols["legacy.types.Seeded"] = 1000000777
+        expect(lowering.canonical_mir_type_key_v1(1000000777)).to_equal("legacy.types.Seeded")
+        expect(lowering.canonical_type_symbols_epoch).to_equal(after_mint + 2)
+
+    it "asks again after a preseed replaced both dicts, even at the same size":
+        var lowering = MirLowering.new(SymbolTable.new())
+        lowering.preseed_canonical_type_symbols_v1([])
+        lowering.canonical_type_symbols_mark_promoted_v1()
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(false)
+        lowering.preseed_canonical_type_symbols_v1([])
+        expect(lowering.canonical_type_symbols_need_promotion_v1()).to_equal(true)
+
+describe "MirLowering transient owner canonical id roots":
+    val owner_file = file_read("src/compiler/50.mir/_MirLowering/transient_owner.spl")
+    val body = owner_promotion_body(owner_file)
+
+    it "walks the two id dicts only behind the insertion witness":
+        val guard = "        if self.canonical_type_symbols_need_promotion_v1():\n"
+        val symbols_root = "            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok\n"
+        val names_root = "            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok\n"
+        expect(body.contains(guard + symbols_root + names_root)).to_equal(true)
+        # Neither dict is also promoted unconditionally.
+        expect(body.contains("\n        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok\n")).to_equal(false)
+        expect(body.contains("\n        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok\n")).to_equal(false)
+
+    it "lends and takes nested id dicts back only through the counted protocol":
+        val lifted = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl")
+        expect(lifted.contains("lw.canonical_type_symbols_epoch = self.canonical_type_symbols_lend_v1()")).to_equal(true)
+        expect(lifted.contains("self.adopt_canonical_type_symbols_v1(lw.canonical_type_symbols, lw.canonical_type_symbol_names, lw.canonical_type_symbols_epoch)")).to_equal(true)
+        expect(lifted.contains("self.canonical_type_symbols = lw.canonical_type_symbols")).to_equal(false)
+        expect(lifted.contains("self.canonical_type_symbol_names = lw.canonical_type_symbol_names")).to_equal(false)
+
+    it "records the witness only after every root was retained":
+        expect(body.contains("        if ok:\n            self.canonical_type_symbols_mark_promoted_v1()\n        ok\n")).to_equal(true)

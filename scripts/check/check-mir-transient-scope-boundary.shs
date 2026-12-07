@@ -185,6 +185,9 @@ scan_tree() {
         /^        if self\.provider_session_needs_promotion:$/ {
             guard = 1; print "provider-session-rebuild"; next
         }
+        /^        if self\.canonical_type_symbols_need_promotion_v1\(\):$/ {
+            guard = 1; print "canonical-symbol-rows-inserted"; next
+        }
         guard && /^            [^[:space:]]/ {
             sub(/^            /, "guarded "); print; next
         }
@@ -200,8 +203,10 @@ scan_tree() {
         _fails="${_fails}${_fails:+; }owner-field-inventory-drift"
     fi
     # Require direct checked promotion of each field. The only conditional
-    # group contains the immutable provider indexes, and only the rebuild
-    # flag can guard those roots. Reject early success and dropped failures.
+    # groups are the immutable provider indexes, guarded by the rebuild flag,
+    # and the two canonical id dicts, guarded by their change counter; that
+    # guard is valid only when the counter is recorded after every root was
+    # retained. Reject early success and dropped failures.
     _checked=$((_checked + 1))
     if ! printf '%s\n' "${_owner_code}" | awk '
         NR == 1 && $0 == "var ok = true" { state = 1; next }
@@ -217,12 +222,37 @@ scan_tree() {
         state == 6 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.provider_layout_rows_by_name]) and ok" {
             state = 1; count++; next
         }
+        state == 1 && !seen_canon && $0 == "canonical-symbol-rows-inserted" {
+            seen_canon = 1; state = 7; next
+        }
+        state == 7 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok" {
+            state = 8; count++; next
+        }
+        state == 8 && $0 == "guarded ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok" {
+            state = 1; count++; next
+        }
         state == 1 && /^ok = promote_and_release_transient_owner_roots\(\[self\.[A-Za-z_0-9.]*\]\) and ok$/ { count++; next }
-        state == 1 && count > 0 && $0 == "ok" { state = 4; next }
+        state == 1 && seen_canon && count > 0 && $0 == "if ok:" { state = 9; next }
+        state == 9 && $0 == "self.canonical_type_symbols_mark_promoted_v1()" { state = 10; next }
+        state == 1 && !seen_canon && count > 0 && $0 == "ok" { state = 4; next }
+        state == 10 && $0 == "ok" { state = 4; next }
         { bad = 1 }
         END { exit (bad || state != 4) }
     '; then
         _fails="${_fails}${_fails:+; }owner-inventory-promotion-lifecycle-invalid"
+    fi
+    # The canonical id guard is only as good as its counter: pin the counter
+    # and record helpers, and the count at every writer (legacy reverse fill,
+    # preseed, mint), the nested lend and the adoption.
+    if printf '%s\n' "${_owner_code}" | grep -q '^canonical-symbol-rows-inserted$'; then
+        _checked=$((_checked + 1))
+        _touches=$(grep -c '^ *self\.canonical_type_symbols_touch_v1()$' "${_lower}")
+        if ! grep -q '^        self\.canonical_type_symbols_epoch = self\.canonical_type_symbols_epoch + 1$' "${_lower}" \
+            || ! grep -q '^        self\.canonical_type_symbols_promoted_epoch = self\.canonical_type_symbols_epoch$' "${_lower}" \
+            || ! grep -q '^        self\.canonical_type_symbols_epoch != self\.canonical_type_symbols_promoted_epoch$' "${_lower}" \
+            || [ "${_touches}" -lt 5 ]; then
+            _fails="${_fails}${_fails:+; }canonical-symbol-counter-invalid"
+        fi
     fi
     _checked=$((_checked + 1))
     grep -q '^use compiler\.mir\._MirLowering\.transient_owner\.\*' "${_lower}" \
@@ -564,6 +594,50 @@ EOF
     sed '/roots(\[self.builder.loop_view_capture_v1\])/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_optional/${OWNER_REL}"
     sed '/roots(\[self.nogc_strict\])/d' "${_tmp}/new_carriers/${OWNER_REL}" > "${_tmp}/missing_scalar/${OWNER_REL}"
 
+    # Canonical id dicts: walked only behind their change counter, which must
+    # be recorded after every root was retained and counted at every writer.
+    # No other root may hide in that group.
+    for _shape in canon_guard canon_no_record canon_extra_root canon_wrong_guard canon_missing_touch canon_no_counter; do
+        cp -R "${_tmp}/fixed" "${_tmp}/${_shape}"
+        printf '    canonical_type_symbols: Dict<text, i64>\n    canonical_type_symbol_names: Dict<i64, text> = {}\n    canonical_type_symbols_epoch: i64 = 0\n    canonical_type_symbols_promoted_epoch: i64 = -1\n' >> "${_tmp}/${_shape}/${TYPES_REL}"
+        cat >> "${_tmp}/${_shape}/${LOWER_REL}" <<'EOF2'
+    me canonical_type_symbols_touch_v1():
+        self.canonical_type_symbols_epoch = self.canonical_type_symbols_epoch + 1
+    fn canonical_type_symbols_need_promotion_v1() -> bool:
+        self.canonical_type_symbols_epoch != self.canonical_type_symbols_promoted_epoch
+    me canonical_type_symbols_mark_promoted_v1():
+        self.canonical_type_symbols_promoted_epoch = self.canonical_type_symbols_epoch
+    me fixture_writers():
+        self.canonical_type_symbols_touch_v1()
+        self.canonical_type_symbols_touch_v1()
+        self.canonical_type_symbols_touch_v1()
+        self.canonical_type_symbols_touch_v1()
+        self.canonical_type_symbols_touch_v1()
+EOF2
+    done
+    sed '/^        ok$/i\
+        if self.canonical_type_symbols_need_promotion_v1():\
+            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols]) and ok\
+            ok = promote_and_release_transient_owner_roots([self.canonical_type_symbol_names]) and ok\
+        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols_epoch]) and ok\
+        ok = promote_and_release_transient_owner_roots([self.canonical_type_symbols_promoted_epoch]) and ok\
+        if ok:\
+            self.canonical_type_symbols_mark_promoted_v1()
+' "${_tmp}/fixed/${OWNER_REL}" > "${_tmp}/canon_guard/${OWNER_REL}"
+    sed '/^        if ok:$/d; /^            self.canonical_type_symbols_mark_promoted_v1()$/d' \
+        "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_no_record/${OWNER_REL}"
+    sed '/roots(\[self.errors\])/d; /roots(\[self.canonical_type_symbol_names\])/a\
+            ok = promote_and_release_transient_owner_roots([self.errors]) and ok
+' "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_extra_root/${OWNER_REL}"
+    sed 's/^        if self.canonical_type_symbols_need_promotion_v1():$/        if self.nogc_strict:/' \
+        "${_tmp}/canon_guard/${OWNER_REL}" > "${_tmp}/canon_wrong_guard/${OWNER_REL}"
+    for _shape in canon_missing_touch canon_no_counter; do
+        cp "${_tmp}/canon_guard/${OWNER_REL}" "${_tmp}/${_shape}/${OWNER_REL}"
+    done
+    sed '$d' "${_tmp}/canon_guard/${LOWER_REL}" > "${_tmp}/canon_missing_touch/${LOWER_REL}"
+    sed '/canonical_type_symbols_epoch = self.canonical_type_symbols_epoch + 1$/d' \
+        "${_tmp}/canon_guard/${LOWER_REL}" > "${_tmp}/canon_no_counter/${LOWER_REL}"
+
     # Current production call arities, concrete HIR binding, abort helper,
     # diagnostic lines, and a publication error after successful scope end.
     _mk "${_tmp}/modern"
@@ -704,6 +778,10 @@ EOF
     for _shape in modern_unpaired broken_abort multiarg_direct multiarg_fallback newheap sibling_cleanup; do
         _expect "${_shape}" fail
     done
+    _expect canon_guard pass
+    for _shape in canon_no_record canon_extra_root canon_wrong_guard canon_missing_touch canon_no_counter; do
+        _expect "${_shape}" fail
+    done
 
     rm -rf "${_tmp}"
     if [ -n "${_st_fail}" ]; then
@@ -725,7 +803,7 @@ done
 # Selftest is unconditional and fatal, exactly like the sibling guards.
 selftest
 if [ "${SELFTEST_ONLY}" = "1" ]; then
-    echo "PASS — 35 selftest fixture(s) checked, scanner rejects unscoped lowering, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
+    echo "PASS — 41 selftest fixture(s) checked, scanner rejects unscoped lowering, invalid cleanup/SFFI forwarding, and incomplete owner inventories"
     exit 0
 fi
 

@@ -1762,3 +1762,32 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   struct, matching the interpreter's `<type_name>`; `Result`/`Option` are not `Named` enums, so no exclusion is needed (pinned).
   Trap: an enum Optional's MIR type is the `(bool, T)` tuple, so without a label it fell into the
   tuple render. `rt_is_none` is safe on a user enum handle (only `enum_id` 1 is Option).
+
+## 2026-12-07 — large integers in promoted roots are walked as pointers
+
+- The transient promote walk (`rt_transient_heap_promote`) asks
+  `rt_transient_raw_words` about every child word. A tag-0 word (an integer,
+  stored as `value << 3`) that equals the start address of a registered raw or
+  struct block is followed as that block. The runtime has no type information,
+  and the C and Simple twins use the same rule.
+- Canonical type ids are `1000000000 + 30-bit digest`, so their words fall at
+  7.45-15.45 GiB. Once the worker heap covers that band, thousands of ids
+  alias live blocks and one promote walks the persistent graph (44-60 s per
+  module at closure 1649, under 0.3 s at closure 513).
+- `promote_transient_owner` therefore walks `canonical_type_symbols` and
+  `canonical_type_symbol_names` only when `canonical_type_symbols_epoch` moved
+  since they were last retained (`canonical_type_symbols_need_promotion_v1`).
+  Every writer must call `canonical_type_symbols_touch_v1` (mint, legacy
+  reverse fill, preseed). A nested lowering gets the dicts through
+  `canonical_type_symbols_lend_v1`, which counts a change up front, and gives
+  them back through `adopt_canonical_type_symbols_v1`; never assign them
+  directly. The counter is explicit so the guard does not rely on
+  `Dict.len()`. `check-mir-transient-scope-boundary.shs` pins the helpers.
+- A new closure-sized table of large integers in a promoted root will hit the
+  same cost. Check it with the gdb method in
+  `doc/08_tracking/bug/mir_unit_per_module_cost_scales_with_closure_2026-11-28.md`
+  ("2026-12-07 (round 3)").
+- In the seed interpreter a Dict assignment copies. On the native lane the
+  dict handle stayed the same across three modules, which suggests sharing but
+  does not prove it. Do not rely on either when a table crosses a nested
+  lowering.
