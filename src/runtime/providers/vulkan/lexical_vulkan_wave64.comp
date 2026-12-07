@@ -1,0 +1,131 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+/* Vulkan AMD GCN/CDNA Wave64 subgroup-ballot lexical candidate classifier (Wave 9).
+ *
+ * Workgroup: 128 invocations = 2 Wave64 subgroups per workgroup, 2 x 32B blocks
+ * per subgroup:
+ *   - lanes  0..31 -> ballot.x for even block (base_block + 0)
+ *   - lanes 32..63 -> ballot.y for odd  block (base_block + 1)
+ * Inactive odd block (block_id >= total_blocks) is masked to 0 and suppressed.
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceBytesBuf {
+    uint src_words[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer FileStartsBuf {
+    uint file_starts[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer FileLensBuf {
+    uint file_lengths[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer FilePrefixBuf {
+    uint file_block_prefix[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer OutBlocksBuf {
+    uint out_blocks[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint file_count;
+    uint total_blocks;
+} pc;
+
+void main() {
+    uint sg_id = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint base_block = sg_id * 2u;
+    if (base_block >= pc.total_blocks || pc.file_count == 0u) {
+        return;
+    }
+
+    uint sg_lane = gl_SubgroupInvocationID;
+    uint half_idx = sg_lane >> 5u;
+    uint lane32 = sg_lane & 31u;
+    uint block_id = base_block + half_idx;
+    bool block_active = (block_id < pc.total_blocks);
+
+    uint file_idx = 0u;
+    uint global_byte_base = 0u;
+    uint valid_bytes = 0u;
+
+    if (lane32 == 0u && block_active) {
+        uint lo = 0u;
+        uint hi = pc.file_count;
+        while (lo + 1u < hi) {
+            uint mid = lo + ((hi - lo) >> 1u);
+            if (file_block_prefix[mid] <= block_id) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        file_idx = lo;
+        uint local_block = block_id - file_block_prefix[file_idx];
+        uint rel_offset = local_block << 5u;
+        uint flen = file_lengths[file_idx];
+        global_byte_base = file_starts[file_idx] + rel_offset;
+        uint rem = (rel_offset < flen) ? (flen - rel_offset) : 0u;
+        valid_bytes = (rem >= 32u) ? 32u : rem;
+    }
+
+    uint f0 = subgroupBroadcast(file_idx, 0u);
+    uint f1 = subgroupBroadcast(file_idx, 32u);
+    file_idx = (half_idx == 0u) ? f0 : f1;
+
+    uint g0 = subgroupBroadcast(global_byte_base, 0u);
+    uint g1 = subgroupBroadcast(global_byte_base, 32u);
+    global_byte_base = (half_idx == 0u) ? g0 : g1;
+
+    uint v0 = subgroupBroadcast(valid_bytes, 0u);
+    uint v1 = subgroupBroadcast(valid_bytes, 32u);
+    valid_bytes = (half_idx == 0u) ? v0 : v1;
+
+    bool active_lane = block_active && (lane32 < valid_bytes);
+    uint b = 0u;
+    if (active_lane) {
+        uint byte_idx = global_byte_base + lane32;
+        uint word = src_words[byte_idx >> 2u];
+        b = (word >> ((byte_idx & 3u) << 3u)) & 0xFFu;
+    }
+
+    uvec4 b_single_quote = subgroupBallot(active_lane && b == 0x27u);
+    uvec4 b_double_quote = subgroupBallot(active_lane && b == 0x22u);
+    uvec4 b_backslash    = subgroupBallot(active_lane && b == 0x5Cu);
+    uvec4 b_hash         = subgroupBallot(active_lane && b == 0x23u);
+    uvec4 b_newline      = subgroupBallot(active_lane && b == 0x0Au);
+    uvec4 b_slash        = subgroupBallot(active_lane && b == 0x2Fu);
+    uvec4 b_star         = subgroupBallot(active_lane && b == 0x2Au);
+    uvec4 b_braces       = subgroupBallot(active_lane && (b == 0x7Bu || b == 0x7Du));
+    uvec4 b_structural   = subgroupBallot(
+        active_lane && (b == 40u || b == 41u || b == 91u || b == 93u ||
+                        b == 123u || b == 125u || b == 44u || b == 58u));
+
+    if (lane32 == 0u && block_active) {
+        uint m_sq  = (half_idx == 0u) ? b_single_quote.x : b_single_quote.y;
+        uint m_dq  = (half_idx == 0u) ? b_double_quote.x : b_double_quote.y;
+        uint m_bs  = (half_idx == 0u) ? b_backslash.x    : b_backslash.y;
+        uint m_h   = (half_idx == 0u) ? b_hash.x         : b_hash.y;
+        uint m_nl  = (half_idx == 0u) ? b_newline.x      : b_newline.y;
+        uint m_sl  = (half_idx == 0u) ? b_slash.x        : b_slash.y;
+        uint m_st  = (half_idx == 0u) ? b_star.x         : b_star.y;
+        uint m_br  = (half_idx == 0u) ? b_braces.x       : b_braces.y;
+        uint m_str = (half_idx == 0u) ? b_structural.x   : b_structural.y;
+
+        uint base = block_id * 12u;
+        out_blocks[base + 0u]  = valid_bytes;
+        out_blocks[base + 1u]  = m_sq;
+        out_blocks[base + 2u]  = m_dq;
+        out_blocks[base + 3u]  = m_bs;
+        out_blocks[base + 4u]  = m_h;
+        out_blocks[base + 5u]  = m_nl;
+        out_blocks[base + 6u]  = m_sl;
+        out_blocks[base + 7u]  = m_st;
+        out_blocks[base + 8u]  = m_br;
+        out_blocks[base + 9u]  = m_str;
+        out_blocks[base + 10u] = uint(bitCount(m_str));
+        out_blocks[base + 11u] = file_idx;
+    }
+}

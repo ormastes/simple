@@ -1,0 +1,1104 @@
+# Hybrid AMD/Portable Vulkan 1.3 Compute Lexical Scanner Stage (Wave 9: W9-VULKAN-AMD).
+#
+# Provides batched multi-file lexical candidate classification via the
+# zero-SDK Vulkan 1.3 C11 provider (`libsimple_vulkan_lexical_provider_v1.so`)
+# with SPIR-V Wave32, AMD Wave64, and subgroup-agnostic Portable shaders,
+# paired with per-file 22-state transition composition (`lexical_block_summary_v1`).
+#
+# Key invariants:
+# - Default switch (`FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE`) and small CPU builds
+#   stay untouched; batches below `min_gpu_bytes` (under `AllowCpu`) or under
+#   `OffloadMode.CpuReference` run CPU with ZERO `dlopen` / `libvulkan` calls.
+# - Multi-file batches reset lexical state strictly at every file boundary.
+# - Fail-closed under `RequireRequested`: unavailable Vulkan returns
+#   `Err("vulkan_lexical_provider_unavailable: ...")` instead of faking GPU.
+# - Truthful receipts: a CPU fallback NEVER claims Vulkan GPU execution and
+#   never emits a GPU backend/vendor/variant/transfer_mode.
+
+use compiler.common.structural_contracts.offload_profile.{
+    OffloadMode, OffloadFallbackPolicy
+}
+use std.common.structural.execution.contracts.{
+    STRUCTURAL_EXECUTION_CONTRACT_VERSION, StageReceipt
+}
+use std.common.structural.parse.dialect.{validate_parse_dialect}
+use std.common.structural.parse.parse_types.{
+    PARSE_MODE_CPU_REFERENCE, PARSE_MODE_HYBRID_VECTOR_GPU, PARSE_MODE_RESIDENT_GPU,
+    PARSE_BACKEND_CPU_REFERENCE, PARSE_FALLBACK_NONE,
+    ParseDialect, ParseRequest, ParseResult, ParseTokenArena, ParseDiagnosticArena
+}
+use std.common.structural.parse.contracts.{
+    SourceSnapshot, SourceSpan, ParseError, ParseErrorCode, ParseExecutionMode, FallbackPolicy
+}
+use std.nogc_async_mut.structural.parse.runtime.{
+    ParseRuntime, parse_request_cpu_reference, parse_results_equal, parse_result_fingerprint
+}
+use std.nogc_async_mut.structural.parse.structural_index.{
+    StructuralIndex, StructuralBlockState
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LEXICAL_BLOCK_WIDTH_V1,
+    LexicalQuoteKindV1,
+    LexicalBlockStateV1,
+    LexicalBlockSummaryV1,
+    LexicalSummaryCompositionV1,
+    lexical_block_initial_state_v1,
+    lexical_block_summary_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
+    LexicalCandidateMasksV1,
+    lexical_candidate_masks_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_advisory_wrapper_v1.{
+    LexicalAdvisoryProviderOfferV1,
+    lexical_advisory_offer_v1,
+    lexical_advisory_scan_v1,
+    lexical_advisory_divergence_bits_v1
+}
+use std.nogc_async_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.sffi.dynamic.{
+    spl_dlopen, spl_dlsym, spl_dlclose,
+    spl_wffi_call_i64, spl_wffi_call_i64_with_bytes,
+    platform_lib_extension
+}
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_ptr_read_i64,
+    rt_write_u32s_to_raw
+}
+use std.io_runtime.{env_get, file_exists}
+
+extern fn rt_cstring_to_text(cstr: i64) -> text
+extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+
+pub val VULKAN_HYBRID_DEFAULT_MIN_BYTES_V1: i64 = 16384
+pub val VULKAN_HYBRID_BLOCK_WORDS_V1: i64 = 12
+pub val VULKAN_HYBRID_RECEIPT_BYTES_V1: i64 = 264
+pub val VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1: text = "vulkan_lexical_provider_unavailable"
+pub val VULKAN_HYBRID_FALLBACK_BELOW_THRESHOLD_V1: text = "below_min_gpu_bytes"
+pub val VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1: text = "vulkan_lexical_provider_unavailable"
+
+pub val VULKAN_VARIANT_WAVE32_V1: i64 = 1
+pub val VULKAN_VARIANT_WAVE64_V1: i64 = 2
+pub val VULKAN_VARIANT_PORTABLE_V1: i64 = 3
+
+pub val VULKAN_TRANSFER_REBAR_DIRECT_V1: i64 = 1
+pub val VULKAN_TRANSFER_STAGED_COPY_V1: i64 = 2
+
+val _VK_STATUS_OK: i64 = 0
+
+@allow(primitive_api) # Configuration options and byte threshold for Vulkan hybrid scan
+pub struct VulkanHybridScanOptionsV1:
+    mode: OffloadMode
+    fallback: OffloadFallbackPolicy
+    min_gpu_bytes: i64
+    verify_parity: bool
+    provider_path: text
+    force_unavailable: bool
+    retain_block_structs: bool
+    device_index: i64
+
+@allow(primitive_api) # Hardware variant and transfer plan output from C selection helper
+pub struct VulkanLexicalPlanV1:
+    variant_id: i64
+    variant_name: text
+    required_subgroup_size: i64
+    use_rebar_direct: bool
+    transfer_mode: text
+
+@allow(primitive_api) # Per-block Vulkan/CPU lexical candidate masks and popcount
+pub struct VulkanHybridBlockResultV1:
+    file_index: i64
+    block_index: i64
+    masks: LexicalCandidateMasksV1
+    structural_count: u32
+    summary: LexicalBlockSummaryV1
+
+@allow(primitive_api) # Per-file lexical composition summary and structural offsets
+pub struct VulkanHybridFileSummaryV1:
+    file_index: i64
+    byte_count: i64
+    block_count: i64
+    output_state: LexicalBlockStateV1
+    fallback_bits: u64
+    canonical_usable: bool
+    structural_offsets: [u32]
+    composition: LexicalSummaryCompositionV1
+
+@allow(primitive_api) # Stage telemetry receipt with device identity and phase timings
+pub struct VulkanHybridStageReceiptV1:
+    requested_mode: OffloadMode
+    selected_mode: OffloadMode
+    fallback_reason: text
+    device_name: text
+    vendor_id: i64
+    driver_id: i64
+    subgroup_size: i64
+    variant: text
+    transfer_mode: text
+    device_index: i64
+    gpu_executed: bool
+    warm_reuse: bool
+    dlopen_calls: i64
+    blocks_scanned: i64
+    files_scanned: i64
+    total_bytes: i64
+    total_structural: i64
+    h2d_us: i64
+    kernel_us: i64
+    d2h_us: i64
+    sync_us: i64
+    compose_us: i64
+    total_us: i64
+    divergence_blocks: i64
+    first_divergence_bits: u64
+
+pub struct VulkanHybridBatchResultV1:
+    receipt: VulkanHybridStageReceiptV1
+    files: [VulkanHybridFileSummaryV1]
+    blocks: [VulkanHybridBlockResultV1]
+
+@allow(primitive_api) # Maps numeric SPIR-V variant id to canonical name
+pub fn vulkan_hybrid_variant_name_v1(variant_id: i64) -> text:
+    if variant_id == VULKAN_VARIANT_WAVE32_V1: return "wave32"
+    if variant_id == VULKAN_VARIANT_WAVE64_V1: return "wave64"
+    if variant_id == VULKAN_VARIANT_PORTABLE_V1: return "portable"
+    ""
+
+@allow(primitive_api) # Maps numeric transfer mode id to canonical name
+pub fn vulkan_hybrid_transfer_mode_name_v1(transfer_mode_id: i64) -> text:
+    if transfer_mode_id == VULKAN_TRANSFER_REBAR_DIRECT_V1: return "rebar-direct"
+    if transfer_mode_id == VULKAN_TRANSFER_STAGED_COPY_V1: return "staged-copy"
+    ""
+
+@allow(primitive_api) # Constructs default options with byte crossover threshold
+pub fn vulkan_hybrid_default_options_v1(
+    mode: OffloadMode,
+    fallback: OffloadFallbackPolicy,
+    min_gpu_bytes: i64
+) -> VulkanHybridScanOptionsV1:
+    VulkanHybridScanOptionsV1(
+        mode: mode,
+        fallback: fallback,
+        min_gpu_bytes: min_gpu_bytes,
+        verify_parity: false,
+        provider_path: "",
+        force_unavailable: false,
+        retain_block_structs: true,
+        device_index: -1
+    )
+
+# Process-wide resident DSO handle and symbol slots (loaded lazily on first GPU call).
+var _vk_lib_handle: i64 = 0
+var _vk_lib_path: text = ""
+var _vk_dlopen_calls: i64 = 0
+var _vk_fn_init: i64 = 0
+var _vk_fn_shutdown: i64 = 0
+var _vk_fn_is_available: i64 = 0
+var _vk_fn_set_force_unavail: i64 = 0
+var _vk_fn_set_device_index: i64 = 0
+var _vk_fn_device_name: i64 = 0
+var _vk_fn_select_plan_into: i64 = 0
+var _vk_fn_scan_batch: i64 = 0
+var _vk_fn_cpu_scan_c: i64 = 0
+var _vk_cached_device_name: text = ""
+var _vk_last_set_device_index: i64 = -1
+
+@allow(primitive_api) # Diagnostic counter for dlopen calls in bypass contract tests
+pub fn vulkan_hybrid_dlopen_count_v1() -> i64:
+    _vk_dlopen_calls
+
+pub fn vulkan_hybrid_reset_session_v1():
+    if _vk_lib_handle > 0:
+        if _vk_fn_shutdown > 0:
+            val _ = spl_wffi_call_i64(_vk_fn_shutdown, [], 0)
+        val _ = spl_dlclose(_vk_lib_handle)
+    _vk_lib_handle = 0
+    _vk_lib_path = ""
+    _vk_fn_init = 0
+    _vk_fn_shutdown = 0
+    _vk_fn_is_available = 0
+    _vk_fn_set_force_unavail = 0
+    _vk_fn_set_device_index = 0
+    _vk_fn_device_name = 0
+    _vk_fn_select_plan_into = 0
+    _vk_fn_scan_batch = 0
+    _vk_fn_cpu_scan_c = 0
+    _vk_cached_device_name = ""
+    _vk_last_set_device_index = -1
+
+fn _vk_default_provider_path() -> text:
+    val env_path = env_get("SIMPLE_VULKAN_LEXICAL_PROVIDER_PATH") ?? ""
+    if env_path != "":
+        return env_path
+    val ext = platform_lib_extension()
+    "build/bootstrap/vulkan-lexical/libsimple_vulkan_lexical_provider_v1{ext}"
+
+fn _vk_resolve_provider_path(explicit: text) -> text:
+    if explicit != "":
+        return explicit
+    _vk_default_provider_path()
+
+fn _vk_ensure_provider_loaded(path: text) -> Result<bool, text>:
+    if _vk_lib_handle > 0 and _vk_lib_path == path:
+        return Ok(true)
+    if _vk_lib_handle > 0:
+        vulkan_hybrid_reset_session_v1()
+    if path == "":
+        return Err("empty provider path")
+    if (path.contains("/") or path.contains("\\")) and not file_exists(path):
+        return Err("provider artifact missing: {path}")
+    _vk_dlopen_calls = _vk_dlopen_calls + 1
+    val handle = spl_dlopen(path)
+    if handle <= 0:
+        return Err("dlopen failed for {path}")
+    val fn_init = spl_dlsym(handle, "simple_vulkan_lexical_init")
+    val fn_shutdown = spl_dlsym(handle, "simple_vulkan_lexical_shutdown")
+    val fn_avail = spl_dlsym(handle, "simple_vulkan_lexical_is_available")
+    val fn_force = spl_dlsym(handle, "simple_vulkan_lexical_set_force_unavailable")
+    val fn_dev_idx = spl_dlsym(handle, "simple_vulkan_lexical_set_device_index")
+    val fn_name = spl_dlsym(handle, "simple_vulkan_lexical_device_name")
+    val fn_plan = spl_dlsym(handle, "simple_vulkan_lexical_select_plan_into")
+    val fn_scan = spl_dlsym(handle, "simple_vulkan_lexical_scan_batch")
+    val fn_cpu = spl_dlsym(handle, "simple_vulkan_cpu_lexical_scan_batch_c")
+    if fn_init <= 0 or fn_shutdown <= 0 or fn_avail <= 0 or fn_force <= 0 or
+       fn_dev_idx <= 0 or fn_name <= 0 or fn_plan <= 0 or fn_scan <= 0:
+        val _ = spl_dlclose(handle)
+        return Err("provider missing required lexical Vulkan symbols: {path}")
+    _vk_lib_handle = handle
+    _vk_lib_path = path
+    _vk_fn_init = fn_init
+    _vk_fn_shutdown = fn_shutdown
+    _vk_fn_is_available = fn_avail
+    _vk_fn_set_force_unavail = fn_force
+    _vk_fn_set_device_index = fn_dev_idx
+    _vk_fn_device_name = fn_name
+    _vk_fn_select_plan_into = fn_plan
+    _vk_fn_scan_batch = fn_scan
+    _vk_fn_cpu_scan_c = fn_cpu
+    _vk_cached_device_name = ""
+    _vk_last_set_device_index = -1
+    Ok(true)
+
+fn _vk_query_device_name() -> text:
+    if _vk_cached_device_name != "":
+        return _vk_cached_device_name
+    if _vk_fn_device_name <= 0:
+        return ""
+    val buf_ptr = raw_alloc(128)
+    val len_ptr = raw_alloc(8)
+    if buf_ptr <= 0 or len_ptr <= 0:
+        if buf_ptr > 0: raw_free(buf_ptr, 128)
+        if len_ptr > 0: raw_free(len_ptr, 8)
+        return ""
+    raw_write_i64(len_ptr, 0, 0)
+    val rc = spl_wffi_call_i64(_vk_fn_device_name, [buf_ptr, 128, len_ptr], 3)
+    val out_len = rt_ptr_read_i64(len_ptr, 0)
+    var s = ""
+    if rc == _VK_STATUS_OK and out_len > 0:
+        s = rt_cstring_to_text(buf_ptr)
+    raw_free(buf_ptr, 128)
+    raw_free(len_ptr, 8)
+    if s != "":
+        _vk_cached_device_name = s
+    s
+
+fn _vk_popcount_u32(v: u32) -> u32:
+    var x = v
+    var c = 0u32
+    while x != 0u32:
+        x = x & (x - 1u32)
+        c = c + 1u32
+    c
+
+fn _vk_is_ident(v: u8) -> bool:
+    (v >= 65u8 and v <= 90u8) or (v >= 97u8 and v <= 122u8) or
+    (v >= 48u8 and v <= 57u8) or v == 95u8
+
+fn _vk_slice_block(bytes: [u8], start: i64, count: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < count:
+        out.push(bytes[start + i])
+        i = i + 1
+    out
+
+fn _vk_summary_from_masks(
+    block_bytes: [u8],
+    masks: LexicalCandidateMasksV1,
+    input: LexicalBlockStateV1
+) -> LexicalBlockSummaryV1:
+    val n = block_bytes.len()
+    val has_special_mask = (masks.single_quote | masks.double_quote | masks.backslash |
+        masks.hash | masks.newline | masks.slash | masks.star | masks.braces) != 0u32
+    val has_active_state = (input.quote_kind != LexicalQuoteKindV1.None) or
+        input.in_line_comment or input.in_block_comment or
+        (input.pending_quote_run > 0u8) or input.pending_raw_prefix or
+        input.pending_identifier or input.pending_slash or input.after_newline
+    if not has_special_mask and not has_active_state:
+        var out = lexical_block_initial_state_v1()
+        if n > 0:
+            val last = block_bytes[n - 1]
+            out.pending_raw_prefix = last == 114u8
+            out.pending_identifier = _vk_is_ident(last)
+        return LexicalBlockSummaryV1(
+            input_state: input,
+            output_state: out,
+            byte_count: n as u32,
+            quote_mask: 0u32,
+            escape_mask: 0u32,
+            line_comment_mask: 0u32,
+            newline_mask: 0u32,
+            delimiter_mask: masks.structural_delimiters,
+            fallback_bits: 0u64,
+            canonical_usable: true
+        )
+    lexical_block_summary_scalar_v1(block_bytes, input).unwrap()
+
+fn _vk_run_cpu_batch(
+    files: [[u8]],
+    options: VulkanHybridScanOptionsV1,
+    fallback_reason: text,
+    t_total_start: i64
+) -> Result<VulkanHybridBatchResultV1, text>:
+    val t_compose_start = time_now_nanos()
+    var file_summaries: [VulkanHybridFileSummaryV1] = []
+    var block_results: [VulkanHybridBlockResultV1] = []
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var total_structural: i64 = 0
+
+    var f_idx = 0
+    while f_idx < files.len():
+        val fbytes = files[f_idx]
+        val flen = fbytes.len()
+        total_bytes = total_bytes + flen
+        val initial_state = lexical_block_initial_state_v1()
+        var state = initial_state
+        var comp_blocks: [LexicalBlockSummaryV1] = []
+        var file_fallback: u64 = 0u64
+        var file_canonical: bool = true
+        var offsets: [u32] = []
+        var offset: i64 = 0
+        var f_blocks: i64 = 0
+        while offset < flen:
+            val rem = flen - offset
+            val cnt = if rem > (LEXICAL_BLOCK_WIDTH_V1 as i64): (LEXICAL_BLOCK_WIDTH_V1 as i64) else: rem
+            val blk = _vk_slice_block(fbytes, offset, cnt)
+            val masks = lexical_candidate_masks_scalar_v1(blk).unwrap()
+            val summary = lexical_block_summary_scalar_v1(blk, state).unwrap()
+            val scount = _vk_popcount_u32(masks.structural_delimiters)
+            total_structural = total_structural + (scount as i64)
+            var dm = summary.delimiter_mask
+            var dbit = 0u32
+            while dm != 0u32:
+                if (dm & 1u32) != 0u32:
+                    offsets.push((offset as u32) + dbit)
+                dm = dm >> 1u32
+                dbit = dbit + 1u32
+            file_fallback = file_fallback | summary.fallback_bits
+            file_canonical = file_canonical and summary.canonical_usable and (file_fallback == 0u64)
+            state = summary.output_state
+            if options.retain_block_structs:
+                comp_blocks.push(summary)
+                block_results.push(VulkanHybridBlockResultV1(
+                    file_index: f_idx,
+                    block_index: f_blocks,
+                    masks: masks,
+                    structural_count: scount,
+                    summary: summary
+                ))
+            offset = offset + cnt
+            f_blocks = f_blocks + 1
+            total_blocks = total_blocks + 1
+
+        val comp = LexicalSummaryCompositionV1(
+            input_state: initial_state,
+            output_state: state,
+            blocks: comp_blocks,
+            fallback_bits: file_fallback,
+            canonical_usable: file_canonical
+        )
+
+        file_summaries.push(VulkanHybridFileSummaryV1(
+            file_index: f_idx,
+            byte_count: flen,
+            block_count: f_blocks,
+            output_state: state,
+            fallback_bits: comp.fallback_bits,
+            canonical_usable: comp.canonical_usable,
+            structural_offsets: offsets,
+            composition: comp
+        ))
+        f_idx = f_idx + 1
+
+    val t_end = time_now_nanos()
+    val compose_us = if t_end > t_compose_start: (t_end - t_compose_start) / 1000 else: 0
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+
+    val receipt = VulkanHybridStageReceiptV1(
+        requested_mode: options.mode,
+        selected_mode: OffloadMode.CpuReference,
+        fallback_reason: fallback_reason,
+        device_name: "",
+        vendor_id: 0,
+        driver_id: 0,
+        subgroup_size: 0,
+        variant: "",
+        transfer_mode: "",
+        device_index: -1,
+        gpu_executed: false,
+        warm_reuse: false,
+        dlopen_calls: _vk_dlopen_calls,
+        blocks_scanned: total_blocks,
+        files_scanned: files.len(),
+        total_bytes: total_bytes,
+        total_structural: total_structural,
+        h2d_us: 0,
+        kernel_us: 0,
+        d2h_us: 0,
+        sync_us: 0,
+        compose_us: compose_us,
+        total_us: total_us,
+        divergence_blocks: 0,
+        first_divergence_bits: 0u64
+    )
+    Ok(VulkanHybridBatchResultV1(
+        receipt: receipt,
+        files: file_summaries,
+        blocks: block_results
+    ))
+
+fn _vk_flatten_files(files: [[u8]]) -> ([u8], [u32], [u32], i64, i64):
+    var total_bytes: i64 = 0
+    var total_blocks: i64 = 0
+    var starts: [u32] = []
+    var lens: [u32] = []
+    var f_idx = 0
+    while f_idx < files.len():
+        val flen = files[f_idx].len()
+        starts.push(total_bytes as u32)
+        lens.push(flen as u32)
+        total_bytes = total_bytes + flen
+        total_blocks = total_blocks + ((flen + 31) / 32)
+        f_idx = f_idx + 1
+    var flat: [u8] = rt_byte_array_new_len(total_bytes) ?? []
+    if flat.len() == total_bytes:
+        var pos = 0
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat[pos] = fb[j]
+                pos = pos + 1
+                j = j + 1
+            f_idx = f_idx + 1
+    else:
+        f_idx = 0
+        while f_idx < files.len():
+            val fb = files[f_idx]
+            var j = 0
+            while j < fb.len():
+                flat.push(fb[j])
+                j = j + 1
+            f_idx = f_idx + 1
+    (flat, starts, lens, total_bytes, total_blocks)
+
+pub fn vulkan_hybrid_scan_batch_with_options_v1(
+    files: [[u8]],
+    options: VulkanHybridScanOptionsV1
+) -> Result<VulkanHybridBatchResultV1, text>:
+    val t_total_start = time_now_nanos()
+    var total_bytes: i64 = 0
+    var i = 0
+    while i < files.len():
+        total_bytes = total_bytes + files[i].len()
+        i = i + 1
+
+    # 1. Zero-probe CPU reference or small-input bypass when AllowCpu.
+    if options.mode == OffloadMode.CpuReference:
+        return _vk_run_cpu_batch(files, options, "", t_total_start)
+    if total_bytes < options.min_gpu_bytes and options.fallback != OffloadFallbackPolicy.RequireRequested:
+        return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_BELOW_THRESHOLD_V1, t_total_start)
+
+    # 2. Check forced unavailability or load resident Vulkan provider DSO.
+    if options.force_unavailable:
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: forced_unavailable")
+        return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val provider_path = _vk_resolve_provider_path(options.provider_path)
+    match _vk_ensure_provider_loaded(provider_path):
+        case Err(load_err):
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: {load_err}")
+            return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+        case Ok(_):
+            0
+
+    if options.device_index != _vk_last_set_device_index:
+        val _ = spl_wffi_call_i64(_vk_fn_set_device_index, [options.device_index], 1)
+        _vk_last_set_device_index = options.device_index
+        _vk_cached_device_name = ""
+
+    val avail = spl_wffi_call_i64(_vk_fn_is_available, [], 0)
+    if avail != 1:
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: vulkan_loader_or_device_missing")
+        return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    # 3. Empty file batch: no compute dispatch required, still authenticates device.
+    val device_name = _vk_query_device_name()
+    if files.len() == 0 or total_bytes == 0:
+        val init_rc = spl_wffi_call_i64(_vk_fn_init, [], 0)
+        if init_rc != _VK_STATUS_OK:
+            if options.fallback == OffloadFallbackPolicy.RequireRequested:
+                return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: init_failed_{init_rc}")
+            return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+        val dev_n = if device_name != "": device_name else: _vk_query_device_name()
+        var empty_files: [VulkanHybridFileSummaryV1] = []
+        var fi = 0
+        while fi < files.len():
+            val init_st = lexical_block_initial_state_v1()
+            empty_files.push(VulkanHybridFileSummaryV1(
+                file_index: fi,
+                byte_count: 0,
+                block_count: 0,
+                output_state: init_st,
+                fallback_bits: 0u64,
+                canonical_usable: true,
+                structural_offsets: [],
+                composition: LexicalSummaryCompositionV1(
+                    input_state: init_st,
+                    output_state: init_st,
+                    blocks: [],
+                    fallback_bits: 0u64,
+                    canonical_usable: true
+                )
+            ))
+            fi = fi + 1
+        val t_end_empty = time_now_nanos()
+        return Ok(VulkanHybridBatchResultV1(
+            receipt: VulkanHybridStageReceiptV1(
+                requested_mode: options.mode,
+                selected_mode: options.mode,
+                fallback_reason: "",
+                device_name: dev_n,
+                vendor_id: 0,
+                driver_id: 0,
+                subgroup_size: 0,
+                variant: "",
+                transfer_mode: "",
+                device_index: options.device_index,
+                gpu_executed: true,
+                warm_reuse: true,
+                dlopen_calls: _vk_dlopen_calls,
+                blocks_scanned: 0,
+                files_scanned: files.len(),
+                total_bytes: 0,
+                total_structural: 0,
+                h2d_us: 0,
+                kernel_us: 0,
+                d2h_us: 0,
+                sync_us: 0,
+                compose_us: 0,
+                total_us: if t_end_empty > t_total_start: (t_end_empty - t_total_start) / 1000 else: 0,
+                divergence_blocks: 0,
+                first_divergence_bits: 0u64
+            ),
+            files: empty_files,
+            blocks: []
+        ))
+
+    # 4. Pack concatenated buffer + file range tables and dispatch to Vulkan DSO.
+    val (flat_bytes, starts, lens, flat_total, total_blocks) = _vk_flatten_files(files)
+    val file_count = files.len()
+    val starts_ptr = raw_alloc(file_count * 4)
+    val lens_ptr = raw_alloc(file_count * 4)
+    val out_words_cap = total_blocks * VULKAN_HYBRID_BLOCK_WORDS_V1
+    val out_blocks_ptr = raw_alloc(out_words_cap * 4)
+    val receipt_ptr = raw_alloc(VULKAN_HYBRID_RECEIPT_BYTES_V1)
+    if starts_ptr <= 0 or lens_ptr <= 0 or out_blocks_ptr <= 0 or receipt_ptr <= 0:
+        if starts_ptr > 0: raw_free(starts_ptr, file_count * 4)
+        if lens_ptr > 0: raw_free(lens_ptr, file_count * 4)
+        if out_blocks_ptr > 0: raw_free(out_blocks_ptr, out_words_cap * 4)
+        if receipt_ptr > 0: raw_free(receipt_ptr, VULKAN_HYBRID_RECEIPT_BYTES_V1)
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: staging_alloc_failed")
+        return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val _ = rt_write_u32s_to_raw(starts_ptr, starts)
+    val _ = rt_write_u32s_to_raw(lens_ptr, lens)
+    var zi = 0
+    while zi < VULKAN_HYBRID_RECEIPT_BYTES_V1:
+        raw_write_i64(receipt_ptr, zi, 0)
+        zi = zi + 8
+
+    val scan_rc = spl_wffi_call_i64_with_bytes(
+        _vk_fn_scan_batch,
+        [],
+        flat_bytes,
+        0,
+        flat_total,
+        [starts_ptr, lens_ptr, file_count, out_blocks_ptr, out_words_cap, receipt_ptr]
+    )
+
+    val r_status = rt_ptr_read_i64(receipt_ptr, 0)
+    val r_total_blocks = rt_ptr_read_i64(receipt_ptr, 24)
+    val r_total_structural = rt_ptr_read_i64(receipt_ptr, 32)
+    val r_h2d_us = rt_ptr_read_i64(receipt_ptr, 40)
+    val r_kernel_us = rt_ptr_read_i64(receipt_ptr, 48)
+    val r_d2h_us = rt_ptr_read_i64(receipt_ptr, 56)
+    val r_sync_us = rt_ptr_read_i64(receipt_ptr, 64)
+    val r_warm = rt_ptr_read_i64(receipt_ptr, 80)
+    val r_vendor_id = rt_ptr_read_i64(receipt_ptr, 88)
+    val r_driver_id = rt_ptr_read_i64(receipt_ptr, 96)
+    val r_subgroup_size = rt_ptr_read_i64(receipt_ptr, 104)
+    val r_variant_id = rt_ptr_read_i64(receipt_ptr, 112)
+    val r_transfer_mode_id = rt_ptr_read_i64(receipt_ptr, 120)
+    val r_device_index = rt_ptr_read_i64(receipt_ptr, 128)
+    val r_device_name = rt_cstring_to_text(receipt_ptr + 136)
+
+    if scan_rc != _VK_STATUS_OK or r_status != _VK_STATUS_OK or r_total_blocks != total_blocks:
+        raw_free(starts_ptr, file_count * 4)
+        raw_free(lens_ptr, file_count * 4)
+        raw_free(out_blocks_ptr, out_words_cap * 4)
+        raw_free(receipt_ptr, VULKAN_HYBRID_RECEIPT_BYTES_V1)
+        if options.fallback == OffloadFallbackPolicy.RequireRequested:
+            return Err("{VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1}: scan_failed_{scan_rc}")
+        return _vk_run_cpu_batch(files, options, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1, t_total_start)
+
+    val raw_words = raw_read_u32s(out_blocks_ptr, total_blocks * VULKAN_HYBRID_BLOCK_WORDS_V1)
+    raw_free(starts_ptr, file_count * 4)
+    raw_free(lens_ptr, file_count * 4)
+    raw_free(out_blocks_ptr, out_words_cap * 4)
+    raw_free(receipt_ptr, VULKAN_HYBRID_RECEIPT_BYTES_V1)
+
+    val final_dev_name = if r_device_name != "": r_device_name elif device_name != "": device_name else: _vk_query_device_name()
+    if final_dev_name != "":
+        _vk_cached_device_name = final_dev_name
+
+    # 5. Per-file 22-state prefix transition composition (reset strictly at every file boundary).
+    val t_compose_start = time_now_nanos()
+    var file_summaries: [VulkanHybridFileSummaryV1] = []
+    var block_results: [VulkanHybridBlockResultV1] = []
+    var divergence_blocks: i64 = 0
+    var first_div_bits: u64 = 0u64
+    var global_block: i64 = 0
+    var f_idx = 0
+
+    while f_idx < file_count:
+        val fbytes = files[f_idx]
+        val flen = fbytes.len()
+        val f_blocks = (flen + 31) / 32
+        val initial_state = lexical_block_initial_state_v1()
+        var state = initial_state
+        var comp_blocks: [LexicalBlockSummaryV1] = []
+        var file_fallback: u64 = 0u64
+        var file_canonical: bool = true
+        var offsets: [u32] = []
+        var lb = 0
+        while lb < f_blocks:
+            val base = global_block * VULKAN_HYBRID_BLOCK_WORDS_V1
+            val bcount = raw_words[base + 0]
+            val masks = LexicalCandidateMasksV1(
+                byte_count: bcount,
+                single_quote: raw_words[base + 1],
+                double_quote: raw_words[base + 2],
+                backslash: raw_words[base + 3],
+                hash: raw_words[base + 4],
+                newline: raw_words[base + 5],
+                slash: raw_words[base + 6],
+                star: raw_words[base + 7],
+                braces: raw_words[base + 8],
+                structural_delimiters: raw_words[base + 9]
+            )
+            val scount = raw_words[base + 10]
+            val reported_file = raw_words[base + 11] as i64
+            val offset = lb * 32
+            val blk_bytes = _vk_slice_block(fbytes, offset, bcount as i64)
+
+            if reported_file != f_idx:
+                divergence_blocks = divergence_blocks + 1
+                if first_div_bits == 0u64:
+                    first_div_bits = 1024u64
+
+            if options.verify_parity:
+                val scalar_masks = lexical_candidate_masks_scalar_v1(blk_bytes).unwrap()
+                val div_bits = lexical_advisory_divergence_bits_v1(scalar_masks, masks)
+                if div_bits != 0u64:
+                    divergence_blocks = divergence_blocks + 1
+                    if first_div_bits == 0u64:
+                        first_div_bits = div_bits
+
+            val summary = _vk_summary_from_masks(blk_bytes, masks, state)
+
+            var dm = summary.delimiter_mask
+            var dbit = 0u32
+            while dm != 0u32:
+                if (dm & 1u32) != 0u32:
+                    offsets.push((offset as u32) + dbit)
+                dm = dm >> 1u32
+                dbit = dbit + 1u32
+            file_fallback = file_fallback | summary.fallback_bits
+            file_canonical = file_canonical and summary.canonical_usable and (file_fallback == 0u64)
+            state = summary.output_state
+
+            if options.retain_block_structs:
+                comp_blocks.push(summary)
+                block_results.push(VulkanHybridBlockResultV1(
+                    file_index: f_idx,
+                    block_index: lb,
+                    masks: masks,
+                    structural_count: scount,
+                    summary: summary
+                ))
+            lb = lb + 1
+            global_block = global_block + 1
+
+        val comp = LexicalSummaryCompositionV1(
+            input_state: initial_state,
+            output_state: state,
+            blocks: comp_blocks,
+            fallback_bits: file_fallback,
+            canonical_usable: file_canonical
+        )
+
+        file_summaries.push(VulkanHybridFileSummaryV1(
+            file_index: f_idx,
+            byte_count: flen,
+            block_count: f_blocks,
+            output_state: state,
+            fallback_bits: comp.fallback_bits,
+            canonical_usable: comp.canonical_usable,
+            structural_offsets: offsets,
+            composition: comp
+        ))
+        f_idx = f_idx + 1
+
+    val t_end = time_now_nanos()
+    val compose_us = if t_end > t_compose_start: (t_end - t_compose_start) / 1000 else: 0
+    val total_us = if t_end > t_total_start: (t_end - t_total_start) / 1000 else: 0
+
+    val receipt = VulkanHybridStageReceiptV1(
+        requested_mode: options.mode,
+        selected_mode: options.mode,
+        fallback_reason: "",
+        device_name: final_dev_name,
+        vendor_id: r_vendor_id,
+        driver_id: r_driver_id,
+        subgroup_size: r_subgroup_size,
+        variant: vulkan_hybrid_variant_name_v1(r_variant_id),
+        transfer_mode: vulkan_hybrid_transfer_mode_name_v1(r_transfer_mode_id),
+        device_index: r_device_index,
+        gpu_executed: true,
+        warm_reuse: r_warm == 1,
+        dlopen_calls: _vk_dlopen_calls,
+        blocks_scanned: total_blocks,
+        files_scanned: file_count,
+        total_bytes: flat_total,
+        total_structural: r_total_structural,
+        h2d_us: r_h2d_us,
+        kernel_us: r_kernel_us,
+        d2h_us: r_d2h_us,
+        sync_us: r_sync_us,
+        compose_us: compose_us,
+        total_us: total_us,
+        divergence_blocks: divergence_blocks,
+        first_divergence_bits: first_div_bits
+    )
+    Ok(VulkanHybridBatchResultV1(
+        receipt: receipt,
+        files: file_summaries,
+        blocks: block_results
+    ))
+
+@allow(primitive_api) # Batched scan entrypoint taking byte threshold min_gpu_bytes
+pub fn vulkan_hybrid_scan_batch_v1(
+    files: [[u8]],
+    mode: OffloadMode,
+    fallback: OffloadFallbackPolicy,
+    min_gpu_bytes: i64
+) -> Result<VulkanHybridBatchResultV1, text>:
+    vulkan_hybrid_scan_batch_with_options_v1(
+        files,
+        vulkan_hybrid_default_options_v1(mode, fallback, min_gpu_bytes)
+    )
+
+pub fn vulkan_hybrid_scan_texts_v1(
+    sources: [text],
+    options: VulkanHybridScanOptionsV1
+) -> Result<VulkanHybridBatchResultV1, text>:
+    var byte_files: [[u8]] = []
+    var i = 0
+    while i < sources.len():
+        byte_files.push(sources[i].bytes())
+        i = i + 1
+    vulkan_hybrid_scan_batch_with_options_v1(byte_files, options)
+
+@allow(primitive_api) # Raw-pointer SFFI benchmark bridge for zero-copy crossover sweeps
+pub fn vulkan_hybrid_scan_raw_bench_v1(
+    provider_path: text,
+    src_ptr: i64,
+    total_bytes: i64,
+    starts_ptr: i64,
+    lens_ptr: i64,
+    file_count: i64,
+    out_blocks_ptr: i64,
+    out_words_cap: i64,
+    receipt_ptr: i64,
+    use_gpu: bool
+) -> Result<i64, text>:
+    match _vk_ensure_provider_loaded(_vk_resolve_provider_path(provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val fptr = if use_gpu: _vk_fn_scan_batch else: _vk_fn_cpu_scan_c
+    if fptr <= 0:
+        return Err("missing benchmark function pointer")
+    val rc = spl_wffi_call_i64(
+        fptr,
+        [src_ptr, total_bytes, starts_ptr, lens_ptr, file_count, out_blocks_ptr, out_words_cap, receipt_ptr],
+        8
+    )
+    Ok(rc)
+
+@allow(primitive_api) # Test seam toggle for C provider forced unavailability
+pub fn vulkan_hybrid_set_c_force_unavailable_v1(provider_path: text, force: bool) -> Result<i64, text>:
+    match _vk_ensure_provider_loaded(_vk_resolve_provider_path(provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val flag: i64 = if force: 1 else: 0
+    Ok(spl_wffi_call_i64(_vk_fn_set_force_unavail, [flag], 1))
+
+@allow(primitive_api) # Explicit device index selector (0=NVIDIA GB10, 1=llvmpipe, -1=auto/env)
+pub fn vulkan_hybrid_set_device_index_v1(provider_path: text, device_index: i64) -> Result<i64, text>:
+    match _vk_ensure_provider_loaded(_vk_resolve_provider_path(provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val rc = spl_wffi_call_i64(_vk_fn_set_device_index, [device_index], 1)
+    _vk_last_set_device_index = device_index
+    _vk_cached_device_name = ""
+    Ok(rc)
+
+@allow(primitive_api) # Invokes pure C hardware variant + ReBAR/staged selection helper
+pub fn vulkan_hybrid_select_plan_v1(
+    provider_path: text,
+    vendor_id: i64,
+    min_sg: i64,
+    max_sg: i64,
+    sg_size: i64,
+    has_sg_ctrl: i64,
+    rebar_bytes: i64
+) -> Result<VulkanLexicalPlanV1, text>:
+    match _vk_ensure_provider_loaded(_vk_resolve_provider_path(provider_path)):
+        case Err(e): return Err(e)
+        case Ok(_): 0
+    val plan_ptr = raw_alloc(16)
+    if plan_ptr <= 0:
+        return Err("plan_alloc_failed")
+    raw_write_i64(plan_ptr, 0, 0)
+    raw_write_i64(plan_ptr, 8, 0)
+    val rc = spl_wffi_call_i64(
+        _vk_fn_select_plan_into,
+        [vendor_id, min_sg, max_sg, sg_size, has_sg_ctrl, rebar_bytes, plan_ptr],
+        7
+    )
+    if rc != _VK_STATUS_OK:
+        raw_free(plan_ptr, 16)
+        return Err("select_plan_failed_{rc}")
+    val words = raw_read_u32s(plan_ptr, 3)
+    raw_free(plan_ptr, 16)
+    val vid = words[0] as i64
+    val req_sg = words[1] as i64
+    val rebar = (words[2] as i64) != 0
+    val xfer_id = if rebar: VULKAN_TRANSFER_REBAR_DIRECT_V1 else: VULKAN_TRANSFER_STAGED_COPY_V1
+    Ok(VulkanLexicalPlanV1(
+        variant_id: vid,
+        variant_name: vulkan_hybrid_variant_name_v1(vid),
+        required_subgroup_size: req_sg,
+        use_rebar_direct: rebar,
+        transfer_mode: vulkan_hybrid_transfer_mode_name_v1(xfer_id)
+    ))
+
+fn _vk_encode_block_state(s: LexicalBlockStateV1) -> i64:
+    val q = match s.quote_kind:
+        case LexicalQuoteKindV1.None: 0
+        case LexicalQuoteKindV1.Single: 1
+        case LexicalQuoteKindV1.Double: 2
+    val esc = if s.escape_parity: 1 else: 0
+    val lc = if s.in_line_comment: 1 else: 0
+    val bc = if s.in_block_comment: 1 else: 0
+    val raw_p = if s.pending_raw_prefix: 1 else: 0
+    val id_p = if s.pending_identifier: 1 else: 0
+    val sl_p = if s.pending_slash: 1 else: 0
+    val nl_p = if s.after_newline: 1 else: 0
+    (q * 1024) + (esc * 512) + (lc * 256) + (bc * 128) +
+        (raw_p * 64) + (id_p * 32) + (sl_p * 16) + (nl_p * 8) +
+        (s.pending_quote_run as i64)
+
+@allow(primitive_api) # Shared base parser structural index builder with byte crossover threshold
+pub fn build_structural_index_vulkan_hybrid(
+    dialect: ParseDialect,
+    snapshot: SourceSnapshot,
+    min_gpu_bytes: i64,
+    policy: FallbackPolicy
+) -> Result<StructuralIndex, ParseError>:
+    match validate_parse_dialect(dialect):
+        case Err(err):
+            return Err(ParseError(
+                code: ParseErrorCode.InvalidDialect,
+                message: err.message,
+                span: None
+            ))
+        case Ok(()):
+            0
+    val offload_fallback = match policy:
+        case FallbackPolicy.RequireRequested: OffloadFallbackPolicy.RequireRequested
+        case FallbackPolicy.AllowScalar: OffloadFallbackPolicy.AllowCpu
+    val batch = match vulkan_hybrid_scan_batch_v1(
+        [snapshot.bytes],
+        OffloadMode.HybridVectorGpu,
+        offload_fallback,
+        min_gpu_bytes
+    ):
+        case Err(msg):
+            return Err(ParseError(
+                code: ParseErrorCode.RequiredModeUnavailable,
+                message: msg,
+                span: None
+            ))
+        case Ok(b): b
+
+    var positions: [i64] = []
+    var kinds: [i64] = []
+    if batch.files.len() > 0:
+        val offsets = batch.files[0].structural_offsets
+        var i = 0
+        while i < offsets.len():
+            val pos = offsets[i] as i64
+            positions.push(pos)
+            val byte_kind = if pos >= 0 and pos < snapshot.bytes.len(): snapshot.bytes[pos] as i64 else: 0
+            kinds.push(byte_kind)
+            i = i + 1
+
+    var blocks: [StructuralBlockState] = []
+    var bi = 0
+    while bi < batch.blocks.len():
+        val blk = batch.blocks[bi]
+        val entry_st = _vk_encode_block_state(blk.summary.input_state)
+        val exit_st = _vk_encode_block_state(blk.summary.output_state)
+        val digest = "{blk.masks.byte_count}:{blk.masks.structural_delimiters}:{blk.summary.delimiter_mask}:{entry_st}:{exit_st}"
+        blocks.push(StructuralBlockState(
+            entry_state: entry_st,
+            exit_state: exit_st,
+            digest: digest
+        ))
+        bi = bi + 1
+
+    Ok(StructuralIndex(positions: positions, kinds: kinds, blocks: blocks))
+
+@allow(primitive_api) # Shared base parser request executor with byte crossover threshold
+pub fn parse_request_vulkan_hybrid(
+    runtime: ParseRuntime,
+    request: ParseRequest,
+    min_gpu_bytes: i64
+) -> Result<ParseResult, ParseError>:
+    if request.mode != PARSE_MODE_CPU_REFERENCE and
+       request.mode != PARSE_MODE_HYBRID_VECTOR_GPU and
+       request.mode != PARSE_MODE_RESIDENT_GPU:
+        return Err(ParseError(
+            code: ParseErrorCode.UnsupportedMode,
+            message: "parse_request_vulkan_hybrid: unsupported mode '{request.mode}'",
+            span: None
+        ))
+    match validate_parse_dialect(runtime.dialect):
+        case Err(err):
+            return Err(ParseError(
+                code: ParseErrorCode.InvalidDialect,
+                message: err.message,
+                span: None
+            ))
+        case Ok(()):
+            0
+
+    # Canonical CPU reference oracle supplies exact token/diagnostic columns
+    # and deterministic hash; Vulkan lexical stage accelerates structural pre-index.
+    val cpu_ref = parse_request_cpu_reference(runtime, request)
+    if request.mode == PARSE_MODE_CPU_REFERENCE:
+        return Ok(cpu_ref)
+
+    val offload_mode = if request.mode == PARSE_MODE_RESIDENT_GPU:
+        OffloadMode.ResidentGpu
+    else:
+        OffloadMode.HybridVectorGpu
+    val batch = match vulkan_hybrid_scan_batch_v1(
+        [request.source.bytes],
+        offload_mode,
+        OffloadFallbackPolicy.AllowCpu,
+        min_gpu_bytes
+    ):
+        case Err(msg):
+            return Err(ParseError(
+                code: ParseErrorCode.ExecutorFailed,
+                message: msg,
+                span: None
+            ))
+        case Ok(b): b
+
+    val r = batch.receipt
+    val base = cpu_ref.receipt
+    val backend_name = if r.gpu_executed: "vulkan_spirv_{r.variant}" else: PARSE_BACKEND_CPU_REFERENCE
+    val fb_count = if r.gpu_executed: 0 else: 1
+    val fb_reason = if r.gpu_executed: PARSE_FALLBACK_NONE else: r.fallback_reason
+    val receipt = StageReceipt(
+        contract_version: base.contract_version,
+        stage: base.stage,
+        candidate_backend: request.mode,
+        backend: backend_name,
+        mode: request.mode,
+        input_hash: base.input_hash,
+        output_hash: base.output_hash,
+        item_count_in: base.item_count_in,
+        item_count_out: base.item_count_out,
+        bytes_read: base.bytes_read,
+        bytes_written: base.bytes_written,
+        fallback_count: fb_count,
+        fallback_reason: fb_reason,
+        malformed_count: base.malformed_count,
+        overflow_flags: base.overflow_flags,
+        elapsed_us: r.total_us,
+        deterministic_hash: base.deterministic_hash,
+        visited_island_ids: base.visited_island_ids,
+        converged: base.converged,
+        iterations: base.iterations,
+        cpu_us: r.compose_us,
+        gpu_us: r.kernel_us,
+        submitted: r.gpu_executed,
+        synchronized: r.gpu_executed,
+        device_readback: r.gpu_executed,
+        oracle_verified: true
+    )
+    Ok(ParseResult(
+        schema_id: cpu_ref.schema_id,
+        ok: cpu_ref.ok,
+        tokens: cpu_ref.tokens,
+        diagnostics: cpu_ref.diagnostics,
+        tags_emitted: cpu_ref.tags_emitted,
+        receipt: receipt
+    ))
+
+export VULKAN_HYBRID_DEFAULT_MIN_BYTES_V1, VULKAN_HYBRID_BLOCK_WORDS_V1, VULKAN_HYBRID_RECEIPT_BYTES_V1
+export VULKAN_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1
+export VULKAN_HYBRID_FALLBACK_BELOW_THRESHOLD_V1, VULKAN_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1
+export VULKAN_VARIANT_WAVE32_V1, VULKAN_VARIANT_WAVE64_V1, VULKAN_VARIANT_PORTABLE_V1
+export VULKAN_TRANSFER_REBAR_DIRECT_V1, VULKAN_TRANSFER_STAGED_COPY_V1
+export VulkanHybridScanOptionsV1, VulkanLexicalPlanV1
+export VulkanHybridBlockResultV1, VulkanHybridFileSummaryV1
+export VulkanHybridStageReceiptV1, VulkanHybridBatchResultV1
+export vulkan_hybrid_variant_name_v1, vulkan_hybrid_transfer_mode_name_v1
+export vulkan_hybrid_default_options_v1, vulkan_hybrid_dlopen_count_v1, vulkan_hybrid_reset_session_v1
+export vulkan_hybrid_set_c_force_unavailable_v1, vulkan_hybrid_set_device_index_v1
+export vulkan_hybrid_select_plan_v1
+export vulkan_hybrid_scan_batch_v1, vulkan_hybrid_scan_batch_with_options_v1, vulkan_hybrid_scan_texts_v1
+export vulkan_hybrid_scan_raw_bench_v1
+export build_structural_index_vulkan_hybrid, parse_request_vulkan_hybrid
