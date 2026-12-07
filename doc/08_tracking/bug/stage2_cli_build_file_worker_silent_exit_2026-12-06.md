@@ -1,7 +1,7 @@
 # Stage 2 matrix `compiler_cli_build`: file-worker pool owner exits 1 silently, 978 modules BLOCKED (2026-12-06)
 
-**Status:** open (P1). Blocks the R10 self-hosted bootstrap deploy (todo 879
-triage outcome; no deploy happened).
+**Status:** fix-implemented-verification-pending (P1). Blocks the R10 self-hosted bootstrap deploy (todo 879
+triage outcome; no deploy happened). Reproducer (`test/01_unit/compiler/driver/file_worker_hir_error_visible_exit_repro_spec.spl`) and prevention (`test/01_unit/compiler/driver/unit_tldr_overlay_owner_metadata_spec.spl`) unit specs pass; pending Stage 2 `compiler_cli_build` matrix verification pass.
 
 ## Symptom
 

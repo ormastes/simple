@@ -1,0 +1,90 @@
+# @req REQ-BUG-P3A-RTI-004
+# @cover src/compiler/10.frontend/core/_ParserDecls/enum_module_body.spl
+# @cover src/compiler/10.frontend/core/parser_decls_use.spl
+# @cover src/compiler/10.frontend/core/parser_use_path.spl
+# @cover src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl
+#
+# Prevention spec for p3a_rti_004_nominal_type_through_unbraced_pub_use_reexport_2026-11-30:
+# Pins frontend export recording for `pub use`, non-glob surface route construction
+# for unbraced `pub use M.Sym`, bare local `pub use Sym` forwarding, and strict glob errors.
+
+use std.spec.{describe, it, expect}
+use std.common.string_core.{char_from_code}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.module_surface_selected_exports_v1.{
+    module_surface_selected_export_lookup_v1,
+    module_surface_selected_export_hop_v1,
+    ModuleSurfaceExportCategoryV1,
+    ModuleSurfaceExportSelectionStateV1
+}
+
+val _LB: text = char_from_code(123)
+val _RB: text = char_from_code(125)
+
+describe "unbraced pub use surface export route invariants":
+    it "records non-glob export route and defining origin for unbraced pub use M.Sym":
+        val log = Logger(level: 0)
+        val types_src = "pub struct ItemV1:\n    name: text\n"
+        val facade_src = "pub use demo.types.ItemV1\n"
+        var modules: Dict<text, Module> = {}
+        modules["demo.types"] = parse_full_frontend(types_src, "demo/types.spl", "demo.types", log)
+        val facade_ast = parse_full_frontend(facade_src, "demo/facade.spl", "demo.facade", log)
+        modules["demo.facade"] = facade_ast
+        expect(facade_ast.exports.len()).to_equal(1)
+        expect(facade_ast.exports[0].items.len()).to_equal(1)
+        expect(facade_ast.exports[0].items[0]).to_equal("demo.types.ItemV1")
+        val surf_res = module_surfaces_from_modules(modules, [
+            SourceFile(path: "demo/types.spl", content: types_src, module_name: "demo.types"),
+            SourceFile(path: "demo/facade.spl", content: facade_src, module_name: "demo.facade")
+        ])
+        expect(surf_res.is_ok()).to_equal(true)
+        val reg = surf_res.unwrap()
+        val types_idx = reg.index_by_name["demo.types"]
+        val facade_idx = reg.index_by_name["demo.facade"]
+        val facade_surf = reg.surfaces[facade_idx]
+        expect(facade_surf.export_route_is_glob.len()).to_equal(1)
+        expect(facade_surf.export_route_is_glob[0]).to_equal(false)
+        expect(facade_surf.export_route_locals[0]).to_equal("ItemV1")
+        expect(facade_surf.export_route_sources[0]).to_equal("ItemV1")
+        expect(facade_surf.export_route_target_names[0]).to_equal("demo.types")
+        val sel = module_surface_selected_export_lookup_v1(reg, facade_idx, ModuleSurfaceExportCategoryV1.Struct, "ItemV1")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(sel.terminal_surface).to_equal(types_idx)
+        expect(sel.terminal_name).to_equal("ItemV1")
+        val hop = module_surface_selected_export_hop_v1(reg, sel, 0).unwrap()
+        expect(hop.target_surface).to_equal(types_idx)
+        expect(hop.target_name).to_equal("ItemV1")
+
+    it "preserves bare pub use forwarding without turning symbol into a glob":
+        val log = Logger(level: 0)
+        val core_src = "pub struct BackendPort:\n    id: i64\n"
+        val fwd_src = "use demo.core." + _LB + "BackendPort" + _RB + "\npub use BackendPort\n"
+        var modules: Dict<text, Module> = {}
+        modules["demo.core"] = parse_full_frontend(core_src, "demo/core.spl", "demo.core", log)
+        modules["demo.fwd"] = parse_full_frontend(fwd_src, "demo/fwd.spl", "demo.fwd", log)
+        val surf_res = module_surfaces_from_modules(modules, [
+            SourceFile(path: "demo/core.spl", content: core_src, module_name: "demo.core"),
+            SourceFile(path: "demo/fwd.spl", content: fwd_src, module_name: "demo.fwd")
+        ])
+        expect(surf_res.is_ok()).to_equal(true)
+        val reg = surf_res.unwrap()
+        val core_idx = reg.index_by_name["demo.core"]
+        val fwd_idx = reg.index_by_name["demo.fwd"]
+        val sel = module_surface_selected_export_lookup_v1(reg, fwd_idx, ModuleSurfaceExportCategoryV1.Struct, "BackendPort")
+        expect(sel.state).to_equal(ModuleSurfaceExportSelectionStateV1.Selected)
+        expect(sel.terminal_surface).to_equal(core_idx)
+        expect(sel.terminal_name).to_equal("BackendPort")
+
+    it "keeps explicit wildcard pub use M.* strict when target module is missing":
+        val log = Logger(level: 0)
+        val facade_src = "pub use demo.missing.*\n"
+        var modules: Dict<text, Module> = {}
+        modules["demo.facade"] = parse_full_frontend(facade_src, "demo/facade.spl", "demo.facade", log)
+        val surf_res = module_surfaces_from_modules(modules, [
+            SourceFile(path: "demo/facade.spl", content: facade_src, module_name: "demo.facade")
+        ])
+        expect(surf_res.is_err()).to_equal(true)

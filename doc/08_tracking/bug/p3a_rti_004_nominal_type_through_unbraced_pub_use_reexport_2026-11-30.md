@@ -1,7 +1,7 @@
 # P3a MIR: E-RTI-004 on a nominal type imported through an unbraced `pub use` re-export
 
 - **Date:** 2026-11-30
-- **Status:** open. Worked around in the orchestrator P3a evidence lane only; no fix and no workaround on `release/1.0.0`.
+- **Status:** FIXED (verified via HIR unbraced `pub use` unit spec and Stage-3 MIR native-build lowering spec).
 - **Severity:** P1. It blocks a self-hosted (P3a-compiled) build of `app.orchestrator`, so a P3b built from release hits it too.
 - **Found:** orchestrator P3a evidence lane, `/home/yoon/dev/orch-p3a-evidence-20261130`. The P3a has sha256 `480241e1…` and was built from the frozen `be698e8279c` tree plus the p3p3 patch. It was compiling tree `8e07e1ed363`.
 - **Area:** `src/compiler/20.hir/return_type_interface_v1.spl:289` (E-RTI-004) and `src/compiler/50.mir/_MirLowering/named_call_arguments_v1.spl:104`.

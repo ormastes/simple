@@ -782,6 +782,31 @@ pub(package) fn module_surfaces_frozen_alignment_error(
 pub(package) fn module_surfaces_frozen_alignment(registry: ModuleSurfacesByName) -> bool:
     module_surfaces_frozen_alignment_error(registry) == ""
 
+fn _msri_split_dotted_parent_member(dotted_path: text, canonical_name: text) -> (text, text):
+    """Split a dotted module.member path into (parent_lookup, member_name), preserving leading-dot relative ancestry."""
+    val path_parts = dotted_path.split(".")
+    if path_parts.len() <= 1:
+        return ("", "")
+    val member_name = path_parts[path_parts.len() - 1]
+    var parent_name = ""
+    var part_index = 0
+    while part_index < path_parts.len() - 1:
+        if part_index > 0:
+            parent_name = parent_name + "."
+        parent_name = parent_name + path_parts[part_index]
+        part_index = part_index + 1
+    var parent_lookup = parent_name
+    var leading_dots = 0
+    while leading_dots < dotted_path.len() and dotted_path.substring(leading_dots, leading_dots + 1) == ".":
+        leading_dots = leading_dots + 1
+    if leading_dots > 0 and leading_dots == parent_name.len() + 1:
+        parent_lookup = canonical_name
+        var dot_index = 0
+        while dot_index < leading_dots:
+            parent_lookup = module_surface_package_name_from_name(parent_lookup)
+            dot_index = dot_index + 1
+    (parent_lookup, member_name)
+
 fn module_surface_resolve_export_sibling_key(
     registry: ModuleSurfacesByName,
     surface: ModuleSurface,
@@ -938,58 +963,40 @@ pub(package) fn module_surfaces_freeze(
             var target_name = resolution_trace.selected
             var fallback_item_name = ""
             # The parser encodes `use a.b.item as local` as an import of
-            # a.b.item with one item named a.b.item. A complete module wins;
-            # only a full-path miss may select the parent module's item.
-            if target_name == "" and item_end == item_start + 1 and
+            # a.b.item with one item named a.b.item, and unbraced
+            # `use a.b.item` / `pub use a.b.item` with empty items. A complete
+            # module wins; only a full-path miss may select the parent module's item.
+            if target_name == "" and ((item_end == item_start + 1 and
                surface.import_item_has_alias[item_start] and
-               surface.import_item_names[item_start] == import_decl.module:
-                val path_parts = import_decl.module.split(".")
-                if path_parts.len() > 1:
-                    val member_name = path_parts[path_parts.len() - 1]
-                    var parent_name = ""
-                    var part_index = 0
-                    while part_index < path_parts.len() - 1:
-                        if part_index > 0:
-                            parent_name = parent_name + "."
-                        parent_name = parent_name + path_parts[part_index]
-                        part_index = part_index + 1
-                    # A dot-only parent names the importing package itself
-                    # (or an ancestor), rather than an empty module path.
-                    var parent_lookup = parent_name
-                    var leading_dots = 0
-                    while leading_dots < import_decl.module.len() and
-                          import_decl.module.substring(leading_dots, leading_dots + 1) == ".":
-                        leading_dots = leading_dots + 1
-                    if leading_dots > 0 and leading_dots == parent_name.len() + 1:
-                        parent_lookup = surface.canonical_name
-                        var dot_index = 0
-                        while dot_index < leading_dots:
-                            parent_lookup = module_surface_package_name_from_name(parent_lookup)
-                            dot_index = dot_index + 1
-                    if parent_lookup != "" and member_name != "":
-                        val parent_trace = module_surface_import_resolution_trace_with_generation_v1(
-                            registry, surface, parent_lookup, stable_resolution_generation)
-                        if parent_trace.selected != "":
-                            target_name = parent_trace.selected
-                            fallback_item_name = member_name
-                            # Keep full-path misses before the parent probes:
-                            # a newly admitted complete module must invalidate
-                            # this selected item route on the next freeze.
-                            var probes = resolution_trace.probes
-                            var seen: [text] = []
-                            for probe in probes:
+               surface.import_item_names[item_start] == import_decl.module) or
+               (item_end == item_start and import_decl.module.contains("."))):
+                val split_parent = _msri_split_dotted_parent_member(import_decl.module, surface.canonical_name)
+                val parent_lookup = split_parent.0
+                val member_name = split_parent.1
+                if parent_lookup != "" and member_name != "":
+                    val parent_trace = module_surface_import_resolution_trace_with_generation_v1(
+                        registry, surface, parent_lookup, stable_resolution_generation)
+                    if parent_trace.selected != "":
+                        target_name = parent_trace.selected
+                        fallback_item_name = member_name
+                        # Keep full-path misses before the parent probes:
+                        # a newly admitted complete module must invalidate
+                        # this selected item route on the next freeze.
+                        var probes = resolution_trace.probes
+                        var seen: [text] = []
+                        for probe in probes:
+                            seen = seen.push(probe.path)
+                        for probe in parent_trace.probes:
+                            if not seen.contains(probe.path):
+                                probes = probes.push(probe)
                                 seen = seen.push(probe.path)
-                            for probe in parent_trace.probes:
-                                if not seen.contains(probe.path):
-                                    probes = probes.push(probe)
-                                    seen = seen.push(probe.path)
-                            resolution_trace = NativeResolutionTraceV1(
-                                consumer_module_id: resolution_trace.consumer_module_id,
-                                import_id: resolution_trace.import_id,
-                                probes: probes, selected: target_name,
-                                selected_count: 1,
-                                dir_generation: resolution_trace.dir_generation,
-                                resolver_version: NATIVE_HIR_IMPORT_RESOLVER_VERSION_V1)
+                        resolution_trace = NativeResolutionTraceV1(
+                            consumer_module_id: resolution_trace.consumer_module_id,
+                            import_id: resolution_trace.import_id,
+                            probes: probes, selected: target_name,
+                            selected_count: 1,
+                            dir_generation: resolution_trace.dir_generation,
+                            resolver_version: NATIVE_HIR_IMPORT_RESOLVER_VERSION_V1)
             var target_index = -1
             if target_name != "":
                 target_index = module_surface_registry_index(registry, target_name)
@@ -997,17 +1004,22 @@ pub(package) fn module_surfaces_freeze(
             import_target_names = import_target_names.push(target_name)
             import_resolution_traces = import_resolution_traces.push(
                 resolution_trace)
-            var item_index = item_start
-            while item_index < item_end:
-                val projected_item_name = if fallback_item_name != "":
-                    fallback_item_name
-                else: surface.import_item_names[item_index]
-                import_item_names = import_item_names.push(projected_item_name)
-                import_item_aliases = import_item_aliases.push(
-                    surface.import_item_aliases[item_index])
-                import_item_has_alias = import_item_has_alias.push(
-                    surface.import_item_has_alias[item_index])
-                item_index = item_index + 1
+            if item_start == item_end and fallback_item_name != "":
+                import_item_names = import_item_names.push(fallback_item_name)
+                import_item_aliases = import_item_aliases.push("")
+                import_item_has_alias = import_item_has_alias.push(false)
+            else:
+                var item_index = item_start
+                while item_index < item_end:
+                    val projected_item_name = if fallback_item_name != "":
+                        fallback_item_name
+                    else: surface.import_item_names[item_index]
+                    import_item_names = import_item_names.push(projected_item_name)
+                    import_item_aliases = import_item_aliases.push(
+                        surface.import_item_aliases[item_index])
+                    import_item_has_alias = import_item_has_alias.push(
+                        surface.import_item_has_alias[item_index])
+                    item_index = item_index + 1
             import_item_offsets = import_item_offsets.push(import_item_names.len())
             import_index = import_index + 1
 
@@ -1044,35 +1056,29 @@ pub(package) fn module_surfaces_freeze(
                         source_name = parts[0]
                         if parts.len() > 1:
                             local_name = parts[1]
+                    elif source_name.contains("."):
+                        val whole_target = if source_name.starts_with("."):
+                            module_surface_resolve_relative_key(registry, surface, source_name)
+                        else:
+                            module_surface_resolve_export_sibling_key(registry, surface, source_name)
+                        if whole_target != "":
+                            export_route_sources = export_route_sources.push(source_name)
+                            export_route_locals = export_route_locals.push("")
+                            export_route_target_names = export_route_target_names.push(whole_target)
+                            export_route_target_indices = export_route_target_indices.push(
+                                module_surface_registry_index(registry, whole_target))
+                            export_route_is_glob = export_route_is_glob.push(true)
+                            continue
                     if source_name.contains("."):
-                        # QUALIFIED export -- `export module.Name` or, after an
-                        # alias split, `export module.Name:alias` (the braced
-                        # re-export form `export use module.{Name as alias}`
-                        # records exactly that). Stored verbatim, the route's
-                        # local name is the whole dotted string, so
-                        # `find_reexport_source_walk`'s `exp_local == wanted`
-                        # test never matches the short name a consumer actually
-                        # writes and the route is skipped outright. That
-                        # surfaced as the hard `unresolved type: CodegenTarget`
-                        # (`src/compiler/70.backend/backend/__init__.spl:326`
-                        # spells it `export backend_api.CodegenTarget`), blamed
-                        # on an innocent importing module. Split the qualifier
-                        # off and record the module it names as the route
-                        # target, exactly as the `.*` glob branch already does.
-                        # The alias local (if any) is preserved.
-                        val qualified_parts = source_name.split(".")
-                        val member_name = qualified_parts[qualified_parts.len() - 1]
-                        var qualifier = ""
-                        var qualifier_index = 0
-                        while qualifier_index < qualified_parts.len() - 1:
-                            if qualifier == "":
-                                qualifier = qualified_parts[qualifier_index]
-                            else:
-                                qualifier = qualifier + "." + qualified_parts[qualifier_index]
-                            qualifier_index = qualifier_index + 1
+                        val split_export = _msri_split_dotted_parent_member(
+                            source_name, surface.canonical_name)
+                        val qualifier = split_export.0
+                        val member_name = split_export.1
                         if qualifier != "" and member_name != "":
-                            route_target_name = module_surface_resolve_export_sibling_key(
-                                registry, surface, qualifier)
+                            route_target_name = if qualifier.starts_with("."):
+                                module_surface_resolve_relative_key(registry, surface, qualifier)
+                            else:
+                                module_surface_resolve_export_sibling_key(registry, surface, qualifier)
                             if route_target_name != "":
                                 source_name = member_name
                                 if not export_item.contains(":"):

@@ -2205,6 +2205,46 @@ fn test_native_hir_resolver_roots_include_project_src_for_narrow_sources() {
 }
 
 #[test]
+fn test_native_hir_resolver_roots_prefer_composition_overlays_over_project_src() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_root = temp.path().join("project");
+    let k1_overlay = project_root.join("src/compositions/kernel_llvm_cranelift");
+    let k1_overlay_file = k1_overlay.join("compiler/driver/bootstrap_k1_selected.spl");
+    let k1_stub_file = project_root.join("src/compiler/80.driver/bootstrap_k1_selected.spl");
+    std::fs::create_dir_all(k1_overlay_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(k1_stub_file.parent().unwrap()).unwrap();
+    std::fs::write(&k1_overlay_file, "pub fn selected_k1_backend_policy_v1() -> text: \"llvm-cranelift\"\n").unwrap();
+    std::fs::write(&k1_stub_file, "pub fn selected_k1_backend_policy_v1() -> text: \"unselected\"\n").unwrap();
+    let caller = project_root.join("src/app/cli/main.spl");
+    std::fs::create_dir_all(caller.parent().unwrap()).unwrap();
+    std::fs::write(&caller, "use compiler.driver.bootstrap_k1_selected.{selected_k1_backend_policy_v1}\n").unwrap();
+
+    let source_dirs = vec![
+        k1_overlay.clone(),
+        project_root.join("src/compiler"),
+        project_root.join("src/app"),
+    ];
+    let roots = native_hir_resolver_roots(&project_root, &source_dirs);
+    let overlay_idx = roots.iter().position(|r| r == &safe_canonicalize(&k1_overlay)).unwrap();
+    let src_idx = roots.iter().position(|r| r == &safe_canonicalize(&project_root.join("src"))).unwrap();
+    assert!(
+        overlay_idx < src_idx,
+        "composition overlay root must precede project_root/src: {roots:?}"
+    );
+
+    let hir_source_root = roots.first().cloned().unwrap();
+    let resolver = crate::module_resolver::ModuleResolver::new(project_root.clone(), hir_source_root)
+        .with_extra_source_roots(roots);
+    let path = simple_parser::ast::ModulePath::new(vec![
+        "compiler".to_string(),
+        "driver".to_string(),
+        "bootstrap_k1_selected".to_string(),
+    ]);
+    let resolved = resolver.resolve(&path, &caller).expect("resolve K1 composition");
+    assert_eq!(safe_canonicalize(&resolved.path), safe_canonicalize(&k1_overlay_file));
+}
+
+#[test]
 fn test_native_hir_loads_common_imported_struct_fields_from_lib_root() {
     let temp = tempfile::tempdir().unwrap();
     let project_root = temp.path().join("project");

@@ -1,7 +1,7 @@
 # P3a names the K1 composition's symbols after its file path, not after the module it overlays
 
 - **Date:** 2026-11-30
-- **Status:** OPEN (P1); tagged workaround in the P4 hand link
+- **Status:** fix-implemented-verification-pending (P1); frontend/HIR overlay module-name fixes implemented (`frontend.spl`, `module_build.spl`, `module_surface_registry.spl`), `frontend_overlay_module_name_binding_spec.spl` 2/2 PASS; pending Stage-3 MIR native-build of `k1_composition_overlay_symbol_prefix_repro_spec.spl` and P3a overlay symbol verification.
 - **Area:** module naming of a `src/compositions/<name>/` overlay
 - **Producer:** P3a `build/phase3-a/simple`, sha256 `480241e1fa8d…`, built from frozen `be698e8279c`
 

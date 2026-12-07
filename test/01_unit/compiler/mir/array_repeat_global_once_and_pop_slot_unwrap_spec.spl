@@ -1,0 +1,92 @@
+# @req REQ-BUG-P3-V21-POP-ARRAY-REPEAT
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+#
+# Prevention spec for p3_v21_pop_option_and_array_repeat_global_lowering_2026-11-30:
+# - `runtime_module_initializer_supported` and `infer_unfolded_static_expr_type_bounded`
+#   support `HirExprKind.ArrayRepeat` so static array-repeat globals never fall
+#   back to per-access re-evaluation.
+# - Optional struct fields (`i32?`) and `[i32?]` arrays preserve their Option box,
+#   while non-optional typed struct fields and `[i32]` arrays unwrap `Option<T>`.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_definitions.{HirConst, HirExpr, HirExprKind}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, SymbolTable}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue, MirTypeKind}
+use compiler.mir._MirLowering.module_lowering.{runtime_module_initializer_supported}
+
+fn _lower_mir(mod_name: text, mod_path: text, src: text) -> MirModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, mod_path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: mod_path, content: src, module_name: mod_name)]
+    val surf = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl = hirlowering_for_module(mod_path, surf)
+    val hm = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hm.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["target"] = hm
+    mir_lowering.prescan_module_struct_names(prescan, "target")
+    mir_lowering.lower_module(hm, [])
+
+fn _count_calls(mir: MirModule, fn_part: text, callee_name: text) -> i64:
+    var count = 0
+    for func in mir.functions.values():
+        if func.name.contains(fn_part):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "ArrayRepeat global predicates and Option slot preservation":
+    it "recognizes HirExprKind.ArrayRepeat in runtime_module_initializer_supported and type inference":
+        val i32_ty = HirType(kind: HirTypeKind.Int(32, true), span: Span.empty())
+        val val_expr = HirExpr(kind: HirExprKind.IntLit(-1, None), type_: i32_ty, has_type_: true, span: Span.empty())
+        val cnt_expr = HirExpr(kind: HirExprKind.IntLit(8, None), type_: i32_ty, has_type_: true, span: Span.empty())
+        val rep_expr = HirExpr(kind: HirExprKind.ArrayRepeat(val_expr, cnt_expr, Some(i32_ty)), type_: HirType(kind: HirTypeKind.Array(i32_ty, None), span: Span.empty()), has_type_: true, span: Span.empty())
+        val hc = HirConst(
+            symbol: SymbolId(id: 1),
+            name: "ARR_REP",
+            type_: HirType(kind: HirTypeKind.Array(i32_ty, None), span: Span.empty()),
+            value: rep_expr,
+            is_mutable: true,
+            visibility: Visibility.Public,
+            span: Span.empty()
+        )
+        expect(runtime_module_initializer_supported(hc)).to_equal(true)
+        var ml = MirLowering.new(SymbolTable.new())
+        val inferred = ml.infer_unfolded_static_expr_type_bounded(rep_expr, 0, 8)
+        expect(inferred.is_some()).to_equal(true)
+        val is_arr = match inferred.unwrap().kind:
+            case MirTypeKind.Array(_, _): true
+            case _: false
+        expect(is_arr).to_equal(true)
+
+    it "preserves Option handles for i32? struct fields and [i32?] arrays while unwrapping non-optional i32 slots":
+        val src = "struct OptHolder:\n    kept: i32?\nstruct PlainHolder:\n    val_i: i32\npub fn keep_optional(xs: [i32]) -> OptHolder:\n    var opts: [i32?] = []\n    val p = xs.pop()\n    opts.push(p)\n    OptHolder(kept: p)\npub fn unwrap_plain(xs: [i32]) -> PlainHolder:\n    val p = xs.pop()\n    PlainHolder(val_i: p)\n"
+        val mir = _lower_mir("app.opt_pres", "app/opt_pres.spl", src)
+        expect(_count_calls(mir, "keep_optional", "rt_unwrap_or_trap")).to_equal(0)
+        expect(_count_calls(mir, "unwrap_plain", "rt_unwrap_or_trap")).to_equal(1)
