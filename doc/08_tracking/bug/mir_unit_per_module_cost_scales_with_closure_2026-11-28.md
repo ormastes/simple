@@ -382,3 +382,84 @@ that resolve as raw blocks across a whole run, and an owner decision.
 The fix is Simple source only: no runtime, seed or ABI change. The Stage 3 lane
 needs a Stage 2 rebuilt from a tree that contains it (the seed does not need
 a redeploy), then a Stage 3 restart from that Stage 2.
+
+## 2026-12-07 (round 4): tag census for the runtime fix; no runtime-only fix is sound
+
+**Status: runtime defect still open; needs an owner decision between the
+options below. No runtime code changed in this round.**
+
+Question: can the promote walk stop following tag-0 words (or use any other
+bit-level rule) so that an integer `id << 3` is never taken for a raw block?
+Answer: no. A read-only census of both code generators at `e448b2cd341`
+shows that an untagged struct pointer in a walked slot is the normal case on
+the LLVM lane, not an exception.
+
+### How each lane writes a struct pointer
+
+| lane | struct value word | evidence |
+|---|---|---|
+| pure-Simple LLVM (AOT; builds Stage 2/3) | bare `rt_alloc` pointer, tag 0 | `70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl:208-221` (`call ptr @rt_alloc`, verbatim field stores, no `or 1` anywhere in `_MirToLlvm`) |
+| pure-Simple Cranelift adapter | `ptr \| 1` | `70.backend/backend/cranelift_codegen_adapter.spl:1215-1216` |
+| Rust seed (Cranelift and LLVM) | `ptr \| 1` at `StructInit` | `codegen/instr/closures_structs.rs:840-841`; untagged exceptions: global struct literals (`common_backend.rs:3980,3989`), extern direct records (`instr/mod.rs:610-615`), raw tuple result blocks (`sffi/env_process.rs:2110`) |
+
+MIR boxing leaves a record word unchanged at every container boundary
+(`50.mir/_MirLoweringExpr/expr_dispatch.spl:3221-3223`), so the word above is
+what lands in the slot.
+
+### What each walked slot can hold (LLVM lane)
+
+| slot | struct pointer | i64 |
+|---|---|---|
+| array element | tag 0 | `n << 3` |
+| dict value | tag 0 | `n << 3` |
+| enum / Option single payload | tag 0 | raw, unshifted (`switch_operators_calls.spl:7114-7118`) |
+| closure capture | tag 0 | raw, unshifted (`:10889-10891`) |
+| tuple element | tag 0 | shifted only when provably signed int (`:9661-9663`) |
+| struct field (raw block word) | tag 0 | raw, unshifted |
+| generic `T` extern argument (the promote root) | tag 0 | `n << 3` |
+
+The contract is written down: "Struct, class, enum and heap pointers are
+stored **unshifted**" (`doc/04_architecture/compiler/array_value_abi_contract.md:53-56`),
+and `returned_struct_free_v1.spl:17-21` accepts "untagged LLVM rt_alloc
+pointers (tag 0) and tagged heap pointers (tag 1)". The C selfcheck
+`src/runtime/test/rt_transient_persistent_raw_root_selfcheck.c` pins both
+forms in dict values and array elements, from a real use-after-free
+(`s3_binding_versions_keys_freed_transient_scope_2026-11-19.md`).
+
+So in every walked slot a struct pointer and an integer can be the same bits.
+Consequences:
+
+- **Ignoring tag-0 words is unsound.** It drops real edges in LLVM-built
+  binaries, which is a use-after-free in the bootstrap. (The round-3 note
+  that `self.builder` was tagged 1 was one element and does not generalise.)
+- **Requiring tag 1 does not remove aliasing either.** Enum payloads, closure
+  captures and struct fields hold raw unshifted integers; any `n` with
+  `n & 7 <= 1` whose masked value is a block start still aliases. Canonical
+  type ids kept in MIR struct fields (1.0-2.07 GiB as addresses, inside the
+  brk heap) are a likely source of the `elf_static_link` s2 residue; not
+  measured.
+- **No stricter provenance test exists at the bit level.** An aliased block is
+  a live, registered block with a valid start address, exactly like a real
+  target.
+- **The existing behaviour is conservative, not unsafe.** A false edge only
+  over-retains and over-walks; it never frees a live object.
+
+### Options (all need a codegen or ABI change)
+
+1. **Typed leaf containers (smallest).** A dict/array created with a
+   statically scalar value type gets a "no pointers in values" header flag
+   that the walk honours, like the existing byte/u64-packed array skip. New
+   additive runtime entry points, one flag bit in `RuntimeDict` and
+   `RtCoreDict`, emission in the LLVM lane, the Cranelift adapter and the
+   seed. Covers `Dict<text,i64>`, `Dict<i64,text>` keys, `[i64]`. Does not
+   cover integers in struct fields, enum payloads or captures.
+2. **Per-block pointer maps.** `rt_alloc` for a struct/tuple carries a layout
+   bitmap (or a layout id) so raw block words are walked by type. Covers
+   struct fields; with option 1 it makes the walk precise. Changes the
+   struct allocation ABI in all three code generators and both runtimes.
+3. **Uniform tagging.** The LLVM lane tags struct pointers like Cranelift,
+   and raw unshifted integers are banned from walked slots. Largest change:
+   every field access, extern boundary and the array ABI contract.
+
+Until one is chosen, the Simple-side pattern of round 3 (epoch-guard a table
+whose values are known integers) is the only safe mitigation, per table.
