@@ -177,8 +177,8 @@ describe "resource synthesized symbols (registry)":
         expect(resource_synth_methods("Bare")).to_equal([])
 
 describe "resource Drop wired to the release hook (MIR)":
-    it "emits a call to the family release extern after the scope-exit Drop":
-        step("Verify: Drop + release call on fall-through")
+    it "emits a call to the family release extern with the scope-exit Drop":
+        step("Verify: Drop and release call on fall-through")
         val (table, res_sym) = setup_with("prefix=rt_res")
         val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(0, 10), 5)
         var lowering = MirLowering.new(table)
@@ -222,3 +222,44 @@ describe "resource Drop wired to the release hook (MIR)":
         var lowering = MirLowering.new(table)
         val fn_result = lowering.lower_function(fn_)
         expect(count_calls_to(fn_result, "rt_res_close")).to_equal(0)
+
+fn release_precedes_drop(fn_result: MirFunction, callee: text) -> bool:
+    # True when, in some block, the release call appears before the Drop and
+    # no Drop appears before the release call.
+    for block in fn_result.blocks:
+        var seen_release = false
+        var drop_before_release = false
+        var release_then_drop = false
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee: seen_release = true
+                        case _: ()
+                case MirInstKind.Drop(_):
+                    if seen_release: release_then_drop = true
+                    else: drop_before_release = true
+                case _: ()
+        if release_then_drop and not drop_before_release:
+            return true
+    false
+
+describe "release hook runs before Drop (no use-after-drop)":
+    it "orders release -> Drop on scope exit":
+        step("Verify: release call precedes Drop")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(0, 10), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(release_precedes_drop(fn_result, "rt_res_close")).to_equal(true)
+
+    it "orders release -> Drop for an explicit .close()":
+        step("Verify: close lowers release before Drop")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val a_sym = SymbolId(id: 1)
+        val close_stmt = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val fn_ = make_fn([resource_param(a_sym, res_sym)], [close_stmt], int_lit(0, 12), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(release_precedes_drop(fn_result, "rt_res_close")).to_equal(true)
