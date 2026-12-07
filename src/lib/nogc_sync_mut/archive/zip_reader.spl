@@ -17,7 +17,10 @@ use std.common.crypto.crc32.{crc32, crc32_init, crc32_update_portable, crc32_fin
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_exact_at, retained_file_identity_unchanged, retained_file_open_under_root_v1}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_read_exact_at, retained_file_identity_unchanged, retained_file_open_under_root_v1, retained_file_sync}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 
 # ============================================================================
 # Constants
@@ -601,3 +604,85 @@ pub fn verify_retained_zip_stage_members(root: text, expected: [RetainedZipMembe
             return Err("ZIP_RETAINED_STAGE_MEMBER_CLOSE")
         result?
     Ok(true)
+
+pub struct RetainedZipExtractedStage:
+    root: text
+    members: [RetainedZipMemberDigest]
+
+fn _extract_retained_member_to_stage(file: RetainedFile, member: RetainedZipMember,
+        expected_digest: RetainedZipMemberDigest, stage_root: text) -> Result<(), text>:
+    var output = retained_file_open(stage_root + "/" + member.name, member.expanded_size, true)?
+    var offset = member.data_offset
+    var remaining = member.compressed_size
+    var hash = sha256_stream_v1_new()
+    while remaining > 0u64:
+        val count = if remaining > 65536u64: 65536 else: remaining as i64
+        val chunk = match retained_file_read_exact_at(file, offset, count):
+            case Ok(bytes): bytes
+            case Err(reason):
+                val _closed = output.close()
+                return Err(reason)
+        match output.write(chunk):
+            case Ok(true): ()
+            case Ok(false):
+                val _closed = output.close()
+                return Err("ZIP_RETAINED_EXTRACT_WRITE")
+            case Err(reason):
+                val _closed = output.close()
+                return Err(reason)
+        if not hash.update(chunk):
+            val _closed = output.close()
+            return Err("ZIP_RETAINED_EXTRACT_HASH")
+        remaining = remaining - (count as u64)
+        offset = offset + (count as u64)
+    if not retained_file_sync(output):
+        val _closed = output.close()
+        return Err("ZIP_RETAINED_EXTRACT_SYNC")
+    if not output.close():
+        return Err("ZIP_RETAINED_EXTRACT_CLOSE")
+    if (hash.finish_hex() ?? "") != expected_digest.sha256:
+        return Err("ZIP_RETAINED_EXTRACT_DIGEST")
+    Ok(())
+
+fn _verify_stage_complete_inventory(stage_root: text, expected: [RetainedZipMemberDigest]) -> Result<(), text>:
+    val actual = dir_list(stage_root)
+    if actual.len() != expected.len():
+        return Err("ZIP_RETAINED_STAGE_INVENTORY_COUNT")
+    for entry in actual:
+        var matched = false
+        for member in expected:
+            if entry == member.name:
+                matched = true
+        if not matched:
+            return Err("ZIP_RETAINED_STAGE_INVENTORY_UNEXPECTED")
+    Ok(())
+
+fn _extract_retained_flat_zip_into_stage(file: RetainedFile, members: [RetainedZipMember],
+        digests: [RetainedZipMemberDigest], stage_root: text) -> Result<(), text>:
+    if members.len() != digests.len():
+        return Err("ZIP_RETAINED_EXTRACT_INVENTORY")
+    for idx in 0..members.len():
+        _extract_retained_member_to_stage(file, members[idx], digests[idx], stage_root)?
+    verify_retained_zip_stage_members(stage_root, digests)?
+    _verify_stage_complete_inventory(stage_root, digests)
+
+# Exclusive bounded streaming extraction for an authenticated flat STORE ZIP.
+# Verifies archive size, digest, strict flat inventory, limits, and member CRCs
+# before creating any output file, streams each member in 64 KiB chunks into a
+# private exclusive stage, verifies readback + complete directory inventory, and
+# rolls back the entire stage directory on any error without partial activation.
+@allow(primitive_api) # reason: exact authenticated archive byte length bound
+pub fn extract_retained_flat_zip_to_private_stage(file: RetainedFile, expected_names: [text],
+        limits: RetainedZipLimits, expected_archive_bytes: u64, expected_archive_sha256: text,
+        owned_parent: text) -> Result<RetainedZipExtractedStage, text>:
+    if not is_absolute_path(owned_parent) or not dir_is_real_no_follow(owned_parent):
+        return Err("ZIP_RETAINED_STAGE_PARENT")
+    val digests = bind_retained_flat_zip_members(file, expected_names, limits, expected_archive_bytes, expected_archive_sha256)?
+    val members = inspect_retained_flat_zip(file, expected_names, limits)?
+    val stage_root = secure_temp_dir(owned_parent, ".simple-zip-stage-")?
+    match _extract_retained_flat_zip_into_stage(file, members, digests, stage_root):
+        case Ok(_):
+            Ok(RetainedZipExtractedStage(root: stage_root, members: digests))
+        case Err(reason):
+            val _cleaned = dir_remove_all(stage_root)
+            Err(reason)

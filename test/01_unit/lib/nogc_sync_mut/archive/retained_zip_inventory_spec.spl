@@ -19,10 +19,10 @@ Execution evidence is pending an admitted runtime.
 """
 use std.spec.*
 use std.spec.step
-use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members, verify_retained_zip_member_readback, verify_retained_zip_stage_members}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, RetainedZipMemberDigest, inspect_retained_flat_zip, verify_retained_flat_zip_payloads, bind_retained_flat_zip_members, verify_retained_zip_member_readback, verify_retained_zip_stage_members, extract_retained_flat_zip_to_private_stage}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
-use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_remove_all, dir_list}
 
 # Standard ZIP32 STORE fixture produced independently with Python zipfile.
 # Two ordinary DOS entries, no comments, extras or descriptors.
@@ -309,4 +309,33 @@ describe "Approved flat staging member batch readback":
         expect(file_remove(root + "/a.bin")).to_equal(true)
         expect(file_remove(root + "/b.sha")).to_equal(true)
         expect(dir_remove(root, false)).to_equal(true)
+
+    it "exclusively extracts bounded flat members into a private stage and rolls back failures":
+        step("Write the authenticated ZIP fixture and extract exclusively to a private parent")
+        val bytes = _fixture()
+        val digest = "99f84d0081959e7dc537427a4921f31cfd50272788331ce93d81ca6f42a303f4"
+        val parent = secure_temp_dir("/tmp", "retained-zip-extract-").unwrap()
+        val archive_path = parent + "/input.zip"
+        var writer = retained_file_open(archive_path, 199u64, true).unwrap()
+        expect(writer.write(bytes).unwrap()).to_equal(true)
+        expect(writer.close()).to_equal(true)
+        val stage_parent = secure_temp_dir("/tmp", "retained-zip-stage-parent-").unwrap()
+
+        var reader = retained_file_open(archive_path, 199u64).unwrap()
+        val extracted = extract_retained_flat_zip_to_private_stage(reader, ["a.bin", "b.sha"],
+            _limits(), 199u64, digest, stage_parent).unwrap()
+        expect(extracted.members.len()).to_equal(2)
+        expect(file_read_regular_no_follow_bounded_bytes(extracted.root + "/a.bin", 3).unwrap()).to_equal([0u8, 255u8, 17u8])
+        expect(file_read_regular_no_follow_bounded_bytes(extracted.root + "/b.sha", 2).unwrap()).to_equal([119u8, 88u8])
+        expect(dir_list(extracted.root).len()).to_equal(2)
+        expect(dir_remove_all(extracted.root)).to_equal(true)
+
+        step("Refuse wrong archive digest or unexpected member list without leaving stage directories")
+        expect(extract_retained_flat_zip_to_private_stage(reader, ["a.bin"], _limits(), 199u64, digest, stage_parent).unwrap_err()).to_equal("ZIP_RETAINED_MEMBER_COUNT")
+        expect(extract_retained_flat_zip_to_private_stage(reader, ["a.bin", "b.sha"], _limits(), 199u64,
+            "0000000000000000000000000000000000000000000000000000000000000000", stage_parent).unwrap_err()).to_equal("ZIP_RETAINED_ARCHIVE_DIGEST")
+        expect(dir_list(stage_parent).len()).to_equal(0)
+        expect(reader.close()).to_equal(true)
+        expect(dir_remove_all(parent)).to_equal(true)
+        expect(dir_remove_all(stage_parent)).to_equal(true)
 @end

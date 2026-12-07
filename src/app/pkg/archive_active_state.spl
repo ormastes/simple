@@ -6,12 +6,15 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_policy.{PackageInstallPolicyContext, require_registry_install_policy}
 use app.pkg.release_sidecar.{_release_integer, _release_text}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
-use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
-use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_list, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_delete, file_lock, file_read_under_root_bytes, file_unlock}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 
 pub struct ActivePackagePointer:
@@ -136,3 +139,150 @@ pub fn active_package_matches_plan(active: ActivePackageGeneration, plan: Packag
     val identity = plan.selection.identity
     Ok(pointer.registry == identity.registry and pointer.package_name == identity.name and pointer.version == identity.version and
         pointer.archive_sha256 == plan.selection.artifact.sha256)
+
+pub struct PackagePreparationLeaseV1:
+    generation: text
+    registry: text
+    package_name: text
+    @allow(primitive_api) # reason: explicit UTC Unix expiry bound for preparation lease coordination
+    expires_unix_seconds: i64
+
+pub struct PackageGenerationGcReportV1:
+    pointer_sha256: text
+    preserved_generations: [text]
+    removed_generations: [text]
+
+fn _lease_path_valid(parent: text, generation: text) -> Result<text, text>:
+    if not dir_is_real_no_follow(parent):
+        return Err("Package preparation lease requires an owned real parent directory")
+    _package_stage_generation(parent, _active_payload_root(parent, generation))?
+    Ok(_active_payload_root(parent, generation) + ".lease.sdn")
+
+fn _read_lease_active(parent: text, generation: text, now_unix_seconds: i64) -> Result<bool, text>:
+    val lease_name = generation + ".lease.sdn"
+    val lease_path = _active_payload_root(parent, generation) + ".lease.sdn"
+    if not path_entry_present(lease_path)?:
+        return Ok(false)
+    val bytes = file_read_under_root_bytes(parent, lease_name, 8192)?
+    val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4, max_nodes: 64,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(value): value
+        case Err(_): return Err("Malformed package preparation lease")
+    if _release_text(doc.value, "schema")? != "simple-package-lease/1" or
+            _release_text(doc.value, "generation")? != generation:
+        return Err("Invalid package preparation lease identity")
+    val expires = _release_integer(doc.value, "expires_unix_seconds")?
+    Ok(expires > now_unix_seconds)
+
+@allow(primitive_api) # reason: explicit UTC Unix clock and lease expiry bound
+pub fn acquire_package_preparation_lease_v1(parent: text, registry: text, package_name: text,
+        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
+    if now_unix_seconds <= 0 or expires_unix_seconds <= now_unix_seconds:
+        return Err("Package preparation lease requires an unexpired positive expiry")
+    if registry == "" or package_name == "":
+        return Err("Package preparation lease requires registry and package identity")
+    val lease_path = _lease_path_valid(parent, generation)?
+    val lock = file_lock(parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire package store writer lock for preparation lease")
+    val outcome = _acquire_lease_locked(parent, lease_path, registry, package_name, generation, now_unix_seconds, expires_unix_seconds)
+    file_unlock(lock)
+    outcome
+
+fn _acquire_lease_locked(parent: text, lease_path: text, registry: text, package_name: text,
+        generation: text, now_unix_seconds: i64, expires_unix_seconds: i64) -> Result<PackagePreparationLeaseV1, text>:
+    if _read_lease_active(parent, generation, now_unix_seconds)?:
+        return Err("Package generation already holds an active preparation lease")
+    val content = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-lease/1"),
+        "registry": SdnValue.String(registry),
+        "package": SdnValue.String(package_name),
+        "generation": SdnValue.String(generation),
+        "expires_unix_seconds": SdnValue.Int(expires_unix_seconds)
+    }))
+    if not file_atomic_write(lease_path, content):
+        return Err("Cannot publish package preparation lease")
+    Ok(PackagePreparationLeaseV1(generation: generation, registry: registry,
+        package_name: package_name, expires_unix_seconds: expires_unix_seconds))
+
+pub fn release_package_preparation_lease_v1(parent: text, generation: text) -> Result<(), text>:
+    val lease_path = _lease_path_valid(parent, generation)?
+    val lock = file_lock(parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire package store writer lock to release preparation lease")
+    val present = path_entry_present(lease_path)
+    val deleted = match present:
+        case Ok(true): file_delete(lease_path)
+        case Ok(false): true
+        case Err(reason):
+            file_unlock(lock)
+            return Err(reason)
+    file_unlock(lock)
+    if not deleted:
+        return Err("Cannot remove package preparation lease")
+    Ok(())
+
+fn _generation_from_store_entry(entry: text) -> text:
+    if not entry.starts_with(".simple-package-stage-"):
+        return ""
+    if entry.ends_with(".lease.sdn"):
+        return entry.substring(0, entry.byte_len() - 10)
+    if entry.ends_with(".sdn"):
+        return entry.substring(0, entry.byte_len() - 4)
+    entry
+
+# Crash-consistent store GC under the exclusive activation lock. Preserves the
+# verified active generation, optional verified rollback generation, and any
+# generation holding an active (or unreadable, fail-closed) preparation lease.
+@allow(primitive_api) # reason: explicit UTC Unix clock for lease expiry comparison
+pub fn gc_unreferenced_package_generations_v1(parent: text, registry: text, package_name: text,
+        now_unix_seconds: i64, rollback_generation: text = "") -> Result<PackageGenerationGcReportV1, text>:
+    if now_unix_seconds <= 0:
+        return Err("Package GC requires a positive UTC clock")
+    if not dir_is_real_no_follow(parent):
+        return Err("Package GC requires an owned real generation parent")
+    if rollback_generation != "":
+        _package_stage_generation(parent, _active_payload_root(parent, rollback_generation))?
+    val lock = file_lock(parent + "/.activation.lock", 0)
+    if lock < 0:
+        return Err("Cannot acquire package store writer lock for GC")
+    val outcome = _gc_generations_locked(parent, registry, package_name, now_unix_seconds, rollback_generation)
+    file_unlock(lock)
+    outcome
+
+fn _gc_generations_locked(parent: text, registry: text, package_name: text,
+        now_unix_seconds: i64, rollback_generation: text) -> Result<PackageGenerationGcReportV1, text>:
+    val active = read_active_package_generation(parent, registry, package_name)?
+    var candidates: [text] = []
+    for entry in dir_list(parent):
+        val gen = _generation_from_store_entry(entry)
+        if gen != "" and not candidates.contains(gen):
+            if _package_stage_generation(parent, _active_payload_root(parent, gen)).is_ok():
+                candidates.push(gen)
+    var preserved: [text] = []
+    var removed: [text] = []
+    for gen in candidates:
+        if gen == active.pointer.generation or (rollback_generation != "" and gen == rollback_generation):
+            preserved.push(gen)
+            continue
+        val leased = match _read_lease_active(parent, gen, now_unix_seconds):
+            case Ok(active_lease): active_lease
+            case Err(_): true
+        if leased:
+            preserved.push(gen)
+            continue
+        val gen_root = _active_payload_root(parent, gen)
+        if dir_is_real_no_follow(gen_root):
+            if not dir_remove_all(gen_root):
+                return Err("Package GC failed removing unreferenced generation directory: " + gen)
+        if path_entry_present(gen_root + ".sdn")?:
+            if not file_delete(gen_root + ".sdn"):
+                return Err("Package GC failed removing unreferenced generation receipt: " + gen)
+        if path_entry_present(gen_root + ".lease.sdn")?:
+            if not file_delete(gen_root + ".lease.sdn"):
+                return Err("Package GC failed removing expired generation lease: " + gen)
+        removed.push(gen)
+    require_unchanged_package_pointer(parent, active.pointer_sha256)?
+    Ok(PackageGenerationGcReportV1(pointer_sha256: active.pointer_sha256,
+        preserved_generations: preserved, removed_generations: removed))

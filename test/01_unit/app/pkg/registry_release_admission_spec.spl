@@ -4,16 +4,19 @@ use std.spec.{describe, it, expect, step}
 use app.pkg.registry_release_admission.{PackageReleaseAdmissionScopeV1, PackageReleaseAdmissionProviderV1,
     PackageReleaseReceiptSubjectV1, TrustedPackageReleaseReceiptV1, PackageReleaseAdmissionVariantV1,
     PackageReleaseAdmissionInputV1, PackageReleaseAdmissionDispositionV1, PreparedPackageReleaseAdmissionV1,
-    prepare_release_admission, release_admission_catalog_sha256_v1, release_admission_catalog_bytes_v1, plan_release_admission_transition_v1}
+    prepare_release_admission, release_admission_catalog_sha256_v1, release_admission_catalog_bytes_v1, plan_release_admission_transition_v1,
+    commit_release_admission_catalog_cas_v1}
 use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, review_package_release_request_v1}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallDenial}
 use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation, PackageSnapshotExportInput, export_unsigned_package_snapshot}
-use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
 use std.common.json.value.{JsonValue, json_value_object_from}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_read_regular_no_follow_bounded_bytes, file_write_bytes}
 
 val ADMISSION_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 val ADMISSION_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -423,10 +426,18 @@ describe "protected release admission evidence preparation":
 
     it "refuses a valid foreign registry catalog even when its digest is independently pinned":
         step("Construct reviewed exports from two separate registry authorities")
-        val foreign = match _fixture_input(ADMISSION_A, false, false, "1.0.0", "simple.foreign"):
-            case Ok(value): value
-            case Err(reason): panic(reason)
-        val old = _must_prepare(foreign).release_export
+        val base = _must_prepare(_must_input()).release_export
+        val foreign_text = validated_utf8_bytes_to_text_linear(base.sidecar_bytes).unwrap().replace("simple.official", "simple.foreign")
+        val foreign_bytes = text_to_bytes_linear(foreign_text)
+        var foreign_sidecar = base.sidecar
+        var foreign_identity = foreign_sidecar.identity
+        foreign_identity.registry = "simple.foreign"
+        foreign_sidecar.identity = foreign_identity
+        foreign_sidecar.sha256 = package_bytes_sha256(foreign_bytes).unwrap()
+        foreign_sidecar.length = foreign_bytes.len()
+        var old = base
+        old.sidecar = foreign_sidecar
+        old.sidecar_bytes = foreign_bytes
         var input = _must_input()
         var scope = input.scope
         scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([old]):
@@ -438,3 +449,44 @@ describe "protected release admission evidence preparation":
         match plan_release_admission_transition_v1(input):
             case Ok(_): panic("Foreign registry rows must not enter this successor")
             case Err(reason): expect(reason).to_equal("admission_catalog_registry_mismatch")
+
+    it "commits exact canonical catalog bytes conditionally under writer lock and preserves idempotent replays":
+        step("Create an isolated private catalog directory and commit the initial release")
+        val root = secure_temp_dir("/tmp", "admission-cas-").unwrap()
+        val catalog_path = root + "/catalog.sdn"
+        val lock_path = root + "/catalog.lock"
+        val first_input = _must_input(true)
+        val first_commit = commit_release_admission_catalog_cas_v1(catalog_path, lock_path, first_input).unwrap()
+        expect(first_commit.committed).to_equal(true)
+        val disk_first = file_read_regular_no_follow_bounded_bytes(catalog_path, 16777216).unwrap()
+        expect(disk_first).to_equal(first_commit.transition.next_catalog_bytes)
+        expect(package_bytes_sha256(disk_first).unwrap()).to_equal(first_commit.persisted_sha256)
+
+        step("Replay the exact same release against the persisted catalog without rewriting")
+        var replay_input = first_input
+        var scope = first_input.scope
+        scope.existing_catalog_sha256 = first_commit.persisted_sha256
+        replay_input.scope = scope
+        replay_input.existing = first_commit.transition.next_catalog
+        val replay_commit = commit_release_admission_catalog_cas_v1(catalog_path, lock_path, replay_input).unwrap()
+        expect(replay_commit.committed).to_equal(false)
+        expect(replay_commit.persisted_sha256).to_equal(first_commit.persisted_sha256)
+
+        step("Refuse a stale-base write if on-disk bytes diverged without mutating the catalog")
+        var next_input = match _fixture_input(ADMISSION_C, false, false, "1.1.0"):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(commit_release_admission_catalog_cas_v1(catalog_path, lock_path, next_input).is_err()).to_equal(true)
+        expect(file_read_regular_no_follow_bounded_bytes(catalog_path, 16777216).unwrap()).to_equal(disk_first)
+
+        step("Advance to v1.1.0 against the verified persisted base")
+        var next_scope = next_input.scope
+        next_scope.existing_catalog_sha256 = first_commit.persisted_sha256
+        next_input.scope = next_scope
+        next_input.existing = first_commit.transition.next_catalog
+        val second_commit = commit_release_admission_catalog_cas_v1(catalog_path, lock_path, next_input).unwrap()
+        expect(second_commit.committed).to_equal(true)
+        expect(second_commit.transition.next_catalog.len()).to_equal(2)
+        val disk_second = file_read_regular_no_follow_bounded_bytes(catalog_path, 16777216).unwrap()
+        expect(package_bytes_sha256(disk_second).unwrap()).to_equal(second_commit.persisted_sha256)
+        expect(dir_remove_all(root)).to_equal(true)
