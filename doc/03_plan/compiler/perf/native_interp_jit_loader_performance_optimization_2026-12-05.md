@@ -2,6 +2,8 @@
 **Consolidated research, architecture, design, implementation and acceptance plan**  
 Date: 2026-12-05 (KST) | Target: ormastes/simple, release/1.0.0 | Status: engineering proposal
 
+> **2026-12-07 Revision:** Superseded for next-step delivery and four-axis qualification by [simple_performance_and_resource_qualification_plan_2026-12-07.md](simple_performance_and_resource_qualification_plan_2026-12-07.md), [simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md](simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md), [simple_performance_and_resource_qualification_carbon_architecture_v1.md](../../../05_design/compiler/perf/simple_performance_and_resource_qualification_carbon_architecture_v1.md), and [simple_performance_and_resource_qualification_carbon.md](../../agent_tasks/simple_performance_and_resource_qualification_carbon.md). Historical §§1–17 below are preserved intact.
+
 ## 1. Objective and evidence boundary
 
 Reach C/Rust-class scalar and dense-collection performance, outperform Go on equivalent native workloads, match or beat Bun on script execution, and compete with warmed Java HotSpot on sustained workloads. Reduce executable deployment size, startup latency, and private resident memory independently. Preserve Simple's checked semantics, GC/nogc profiles, value semantics, container/pointer profile selection, instrumentation and cross-platform operation.

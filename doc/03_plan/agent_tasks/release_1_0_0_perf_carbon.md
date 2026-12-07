@@ -72,3 +72,13 @@ Wave 1 expands the Carbon DOD audit across all 4 comparison axes (**96 items tot
 | **C-CMP-LNK (Compiler Opt, Cache & Linker)** | `80.driver/cache/{shared_generation_store,package_module_index,persistent_code_cache}.spl`, `60.mir_opt/mir_opt/{dce,collection_opt_core,string_builder_opt,_Inline/driver,_Inline/policy}.spl`, `70.backend/linker/{crt_discovery,elf/elf_static_link}.spl` |
 
 Every fix preserves checked semantics, existing unit/integration/selfcheck contracts, and Carbon pack version invariance (`sh scripts/build/build-carbon-libs.shs --check-versions --base origin/release/1.0.0`).
+
+---
+
+## 7. Wave 4 / 2026-12-07 Performance & Resource Qualification Carbon Replan
+
+Next-step delivery and four-axis qualification (`Performance`, `Memory`, `Storage`, `Startup`) are superseded by `PERF-Q0`–`PERF-Q6` in the December 7 Carbon suite:
+- **Source Proposal:** [simple_performance_and_resource_qualification_plan_2026-12-07.md](../compiler/perf/simple_performance_and_resource_qualification_plan_2026-12-07.md)
+- **Carbon Review & Replan:** [simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md](../compiler/perf/simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md)
+- **Carbon Architecture v1:** [simple_performance_and_resource_qualification_carbon_architecture_v1.md](../../05_design/compiler/perf/simple_performance_and_resource_qualification_carbon_architecture_v1.md)
+- **Carbon Agent Tasks (`PERF-Q0`–`PERF-Q6`):** [simple_performance_and_resource_qualification_carbon.md](simple_performance_and_resource_qualification_carbon.md)

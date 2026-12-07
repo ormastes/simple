@@ -1,0 +1,119 @@
+# Agent Tasks – Simple Performance & Resource Qualification (Parallel Carbon Lanes)
+
+**Date:** 2026-12-07 (KST)  
+**Base Branch:** `release/1.0.0` (`0974fe9f715`)  
+**Source Proposal:** [simple_performance_and_resource_qualification_plan_2026-12-07.md](../compiler/perf/simple_performance_and_resource_qualification_plan_2026-12-07.md)  
+**Carbon Review & Replan:** [simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md](../compiler/perf/simple_performance_and_resource_qualification_carbon_review_replan_2026-12-07.md)  
+**Carbon Architecture v1:** [simple_performance_and_resource_qualification_carbon_architecture_v1.md](../../05_design/compiler/perf/simple_performance_and_resource_qualification_carbon_architecture_v1.md)  
+**Prior Perf Carbon Sheet:** [release_1_0_0_perf_carbon.md](release_1_0_0_perf_carbon.md)
+
+---
+
+## 1. Coordination, Stop Guard & Sidecar Policy
+
+- **Merge Owner & Final Reviewer:** Coordinator on `release/1.0.0` (high-capability model).
+- **Isolation Rule:** Never modify `/home/yoon/dev/simple` directly; every lane works in an isolated `work/perf-q*-20261207` worktree branched from admitted `release/1.0.0` and lands via a reviewed PR targeting `release/1.0.0`.
+- **Stop Guard:** Max **3** verify/fix cycles per lane, max **6** total. Every retry must change code or produce new evidence; never re-run green checks in a loop.
+- **Lower-Model Sidecar Policy:**
+  - `N/A` for compiler proof/lowering, ABI, bootstrap sanity, C runtime, and benchmark-oracle lanes (`Q1`, `Q2`, `Q3A`, `Q3B`, `Q4`, `Q5A`, `Q6`).
+  - Optional bounded fixture/manual draft sidecar permitted only for repetitive SSpec manual prose (`Q5B`, `Q5C`, `Q5D`) after high-capability definition of shared interfaces, `step("...")` helper names, and fail-fast `assert(false)` placeholders; final high-capability review required before merge.
+
+---
+
+## 2. Frozen Shared Contracts & SSpec `step("...")` Helper Names
+
+1. **Frozen Shared Types & Schemas:**
+   - `PeerQualificationReceiptV2` / `QualificationAxisVerdictV2` (`schema: "peer-qualification-v2"`, extending [peer_receipt.spl](../../../src/lib/common/spec/evidence/format/peer_receipt.spl)).
+   - `DenseLayoutFactV1` (length, capacity, stride, signedness, alignment, ownership in `compiler_mir`).
+   - `VectorFindSelectivityPolicyV1` (interior discriminating byte + density fallback in [text_level_kernels.c](../../../src/runtime/providers/vector/text_level_kernels.c)).
+   - Canonical traceability workload families (`PERF-ARRAY`, `PERF-ABI`, `PERF-MAP`, `PERF-LIFE`, `PERF-TREE`, `PERF-TEXT`, `PERF-NUM`, `PERF-SYNC`, `PERF-IO`, `PERF-APP`, `PERF-BOOT`, `PERF-HOT`) registered via the existing traceability registry.
+2. **Frozen SSpec `step("...")` Helper Names (fail-fast `assert(false)` until implemented, never `pass_todo` or `expect(true).to_equal(true)`):**
+   - `"Verify admitted producer identity, version contract, and A16 raw/tagged callback controls"`
+   - `"Verify dense typed array bounds, alias invalidation, zero-trip evaluation order, and strict FP64 parity"`
+   - `"Verify float overwrite, nested aggregate drop, tree destruction, and post-drain live-byte plateau"`
+   - `"Verify Appendix A distinctive and repetitive search corpora plus page-boundary and GPU tile crossovers"`
+   - `"Verify HTTP partial-frame backpressure, durable fsync DB recovery, and bounded-scratch rendering"`
+   - `"Verify JS object shapes, UTF-16 code-unit indexing, DOM handle release, and WASM bounds invalidation"`
+   - `"Verify four-axis aggregation preserves individual losses and null-reason counters"`
+
+---
+
+## 3. Disjoint Carbon Parallel Execution Lanes (`PERF-Q0` – `PERF-Q6`)
+
+| Lane ID | Delivery Order | Exclusive Owned Files / Directories | Lower-Model Sidecars | Exit Gate |
+|---|---|---|---|---|
+| `PERF-Q0` | Planning | `doc/03_plan/compiler/perf/simple_performance_and_resource_qualification_*`, `doc/05_design/compiler/perf/simple_performance_and_resource_qualification_*`, `doc/03_plan/agent_tasks/simple_performance_and_resource_qualification_carbon.md`, revision banners in Dec 5 plan & `release_1_0_0_perf_carbon.md` | `N/A` | `build-carbon-libs.shs --check-versions` PASS; `direct-env-runtime-guard.shs` PASS; 0 `.spl` in `doc/06_spec/` |
+| `PERF-Q1-BOOT` | Order 1 | `scripts/bootstrap/*`, `src/compiler/70.backend/backend/callback_trampoline.spl`, `test/03_system/compiler/qualification/producer_identity_and_a16_spec.spl` | `N/A` | Passing Phase Ladder + self-hosted smoke; captured SHA-256 digests; ordinary-build 36/36 `A16` PASS |
+| `PERF-Q2-HARNESS` | Order 2 | `src/lib/common/spec/evidence/format/peer_receipt.spl`, `test/01_unit/lib/perf/peer_receipt_spec.spl`, `scripts/perf/run-carbon-96-matrix.shs`, `test/05_perf/cross_language_suite/**`, `test/05_perf/qualification/statistical_and_storage_gates_spec.spl`, `doc/09_report/perf/startup_ladder_opponents_2026-12-07.md` | `N/A` | `CMP-INT-04`=`fib(28)`, `CMP-LDR-19`=`Simple v<version>`; 6 distinct coverage counters; `peer-qualification-v2` unit specs + startup opponents report PASS |
+| `PERF-Q3A-MIR` | Order 3 | `src/compiler/50.mir/**`, `src/compiler/60.mir_opt/**`, `src/compiler/70.backend/backend/llvm*`, `src/compiler/70.backend/backend/cranelift*`, `test/05_perf/qualification/dense_and_strict_arithmetic_spec.spl` | `N/A` | TODO 759 checked byte parity; `A02`/`A03`/`A13`/`A14` A/B + holdout receipts vs C/Rust; `A01`/`A15` parity retained |
+| `PERF-Q3B-LIFE` | Order 3 | `src/runtime/runtime_native.c`, `src/compiler_rust/runtime/src/value/**`, `test/01_unit/runtime/**`, `test/05_perf/qualification/ownership_and_reload_spec.spl` | `N/A` | C/Rust runtime parity selfchecks PASS; `N-body` & `Binary trees` post-drain live-byte plateau verified |
+| `PERF-Q3C-JSON-STR` | Order 3 | `src/lib/common/json/**`, `src/lib/common/text*`, `src/lib/common/encoding/utf8.spl`, `src/lib/common/crypto/**`, `src/app/compiler_perf/matched_*`, `test/05_perf/qualification/json_utf8_crypto_perf_spec.spl` | `N/A` | `A07`/`A08`/`A09`/`A10` (gen + parse split) paired receipts vs C/Rust; CRC32/SHA256 table cache & Adler-32 NMAX PASS |
+| `PERF-Q4-BUILD-LDR` | Order 4 | `src/compiler/80.driver/driver_build/**`, `src/compiler/80.driver/cache/**`, `src/compiler/70.backend/linker/**`, `src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl`, `src/compiler/99.loader/**`, `src/lib/common/task_runner/fiber_scheduler.spl`, `src/app/spm/{manifest,cmd_init,main}.spl`, `test/05_perf/startup/budgets.sdn`, `test/05_perf/qualification/loader_cache_and_spm_hints_spec.spl` | `N/A` | Every qualifying fresh-app/warm-lib build `≤500 ms`; `M00` segment/LLD policy; `+23.1%` destroy RSS & `+30%` cache p50 resolved; `spm` profile hints & scaffolding PASS |
+| `PERF-Q5A-SIMD` | Order 5 | `src/runtime/providers/vector/text_level_kernels.c`, `src/runtime/providers/vector/text_kernel_private.h`, `src/runtime/simple_vector_kernel_abi_v1.h`, `test/05_perf/qualification/search_and_tile_boundaries_spec.spl`, `doc/09_report/perf/simd_text_search_selectivity_2026-12-07.md` | `N/A` | Selective interior-byte filter + density fallback beats/matches glibc on both Appendix A corpora via public dispatcher |
+| `PERF-Q5B-WEB-SEED` | Order 5 | `src/compiler/10.frontend/core/interpreter/**`, `src/compiler/95.interp/**`, `src/lib/nogc_sync_mut/js/**`, `src/app/ui.browser/{dom_bridge,event_bridge}.spl`, `src/compiler_rust/compiler/src/{codegen/mir_inline.rs,interpreter_call/core/function_exec.rs}`, `test/05_perf/qualification/web_wasm_and_seed_perf_spec.spl` | Optional bounded manual draft (high-cap review) | Object shape caches & DOM bridge zero-copy; WASM rerun vs V8/Wasmtime; Rust seed `mir_inline.rs` move + `function_exec.rs` writeback guard PASS |
+| `PERF-Q5C-GPU-GUI` | Order 5 | `src/lib/nogc_async_mut/gpu/**`, `src/lib/nogc_sync_mut/ui/**`, `src/app/ui.browser/{app,backend,main,renderer}.spl`, `test/05_perf/gui/gpu_offload_perf_budgets.sdn` | Optional bounded manual draft (high-cap review) | `256³`/`1024³` STile crossover + VRAM receipts; hard GUI scratch cap; Chromium asset/layout parity before timing claims |
+| `PERF-Q5D-HTTP-DB` | Order 5 | `src/lib/nogc_async_mut/http/**`, `src/lib/nogc_sync_mut/database/**`, `test/05_perf/qualification/http_db_and_rendering_spec.spl` | Optional bounded manual draft (high-cap review) | Real HTTP request end-to-end load SLO + private bytes/conn; durable `fsync` DB write + crash recovery verified |
+| `PERF-Q6-RELEASE` | Order 6 | `.github/workflows/*perf*`, `scripts/perf/refresh_qualification_index.shs`, `doc/09_report/perf/**`, `doc/06_spec/05_perf/qualification/**` | `N/A` | Physical multi-platform receipts (Linux x86-64/ARM64, Windows, macOS, GPU/device, BSD/SimpleOS) atomically published |
+
+---
+
+## 4. Wave Dependency DAG & First Acceptance Milestone
+
+```mermaid
+flowchart LR
+    Q0["PERF-Q0: Carbon Replan & Arch"] --> Q1["PERF-Q1-BOOT: Admitted Producer + A16"]
+    Q0 --> Q2["PERF-Q2-HARNESS: 4-Axis Receipts + Carbon-96"]
+    Q0 --> Q5A["PERF-Q5A-SIMD: Search Selectivity Probe"]
+    Q0 --> Q5D["PERF-Q5D-HTTP-DB: HTTP & DB Boundary Probe"]
+    Q1 --> Q3A["PERF-Q3A-MIR: Dense & Strict FP64"]
+    Q1 --> Q3B["PERF-Q3B-LIFE: Ownership & Runtime"]
+    Q1 --> Q3C["PERF-Q3C-JSON-STR: JSON/UTF-8/Adler"]
+    Q1 --> Q4["PERF-Q4-BUILD-LDR: <=500ms Build & Loader"]
+    Q2 --> Q3A
+    Q2 --> Q3B
+    Q2 --> Q3C
+    Q2 --> Q4
+    Q3A --> Q5B["PERF-Q5B-WEB-SEED"]
+    Q3B --> Q5B
+    Q3A --> Q5C["PERF-Q5C-GPU-GUI"]
+    Q4 --> Q5C
+    Q3C --> Q5D
+    Q5A --> Q6["PERF-Q6-RELEASE: Multi-Platform Refresh"]
+    Q5B --> Q6
+    Q5C --> Q6
+    Q5D --> Q6
+```
+
+**First Acceptance Milestone Checklist:**
+- [ ] `PERF-Q1-BOOT`: Admitted Linux compiler/runtime pair with SHA-256 digests and `36/36` `A16` controls via ordinary builds.
+- [ ] `PERF-Q2-HARNESS` + `PERF-Q3A/B`: All 16 native families (`A01`–`A16`) checksummed on the admitted producer; paired `A02` and `A13` published against C/Rust with startup, private peak, and installed bytes.
+- [ ] `PERF-Q5A-SIMD` (parallel): Both Appendix A corpora (`needle-at-end-xy` and `aaaaaaaaaaaaaaxa`) rerun through the public Simple search dispatcher.
+- [ ] `PERF-Q5D-HTTP-DB` (parallel): One real HTTP request served end-to-end and one durable DB write transaction profiled from API entry through `fsync`.
+
+---
+
+## 5. SSpec Acceptance Suite & Manual Mapping
+
+| Section 7 Acceptance Group | Executable SSpec (`test/`) | Generated Manual (`doc/06_spec/`) | Owning Lane |
+|---|---|---|---|
+| Producer & runner identity | `test/03_system/compiler/qualification/producer_identity_and_a16_spec.spl` | `doc/06_spec/03_system/compiler/qualification/producer_identity_and_a16_spec.md` | `PERF-Q1-BOOT` |
+| Dense & strict arithmetic | `test/05_perf/qualification/dense_and_strict_arithmetic_spec.spl` | `doc/06_spec/05_perf/qualification/dense_and_strict_arithmetic_spec.md` | `PERF-Q3A-MIR` |
+| Ownership & reload | `test/05_perf/qualification/ownership_and_reload_spec.spl` | `doc/06_spec/05_perf/qualification/ownership_and_reload_spec.md` | `PERF-Q3B-LIFE` |
+| Search & tile boundaries | `test/05_perf/qualification/search_and_tile_boundaries_spec.spl` | `doc/06_spec/05_perf/qualification/search_and_tile_boundaries_spec.md` | `PERF-Q5A-SIMD` |
+| HTTP, database & rendering | `test/05_perf/qualification/http_db_and_rendering_spec.spl` | `doc/06_spec/05_perf/qualification/http_db_and_rendering_spec.md` | `PERF-Q5D-HTTP-DB` |
+| JS, SS, WASM & Rust Seed | `test/05_perf/qualification/web_wasm_and_seed_perf_spec.spl` | `doc/06_spec/05_perf/qualification/web_wasm_and_seed_perf_spec.md` | `PERF-Q5B-WEB-SEED` |
+| Statistical & storage gates | `test/05_perf/qualification/statistical_and_storage_gates_spec.spl` | `doc/06_spec/05_perf/qualification/statistical_and_storage_gates_spec.md` | `PERF-Q2-HARNESS` |
+
+Formal invariants (Lean/TLA+): bounds/range proof soundness (`Q3A`), handle generation/lifetime invariants (`Q3B`), and disk-cache generation state machine (`Q4`).
+
+---
+
+## 6. Mandatory Verification Gates Per Lane
+
+1. `sh scripts/build/build-carbon-libs.shs --check-versions` (`16/16` packs, `0` cycles).
+2. `sh scripts/audit/direct-env-runtime-guard.shs --working` and `--staged`.
+3. `find doc/06_spec -name '*_spec.spl' | wc -l` equals `0`.
+4. `SIMPLE_LIB=src <runtime> check src/compiler src/lib src/app/mcp src/app/simple_lsp_mcp`.
+5. `SIMPLE_LIB=src <runtime> test test/01_unit/compiler/driver/slim_core_closure_ratchet_spec.spl --mode=interpreter` (`CLI_MAIN_CLOSURE_CEILING ≤ 1669`).
+6. `SIMPLE_LIB=src <runtime> test test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter`.
+7. Lane-owned unit/integration/perf specs (`≥95%` branch coverage in changed proof/lowering helpers, `≥85%` in integration targets) + C/Rust selfchecks where runtime files changed.
