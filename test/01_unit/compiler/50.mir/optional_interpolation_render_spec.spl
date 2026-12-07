@@ -26,7 +26,11 @@ the shortest-f32 renderer rt_raw_f32_to_string (TODO 889), as do a plain f32
 `{x}`, `.to_text()` and `print`; a flat `d.get(k)` word over bool is first
 promoted to the handle. A struct / class Optional branches on rt_is_none and
 renders the interpreter's `<Name>` / `<object>` label without reading the
-payload (it used to SIGSEGV when absent). A `d.get(k)` over f64 is a real
+payload (it used to SIGSEGV when absent). A user enum renders its VARIANT
+in every lane (owner decision 2026-12-07): `Color::Red`, payloads in
+parentheses `Shape::Circle(2.0)` / `Fig::Box(3, 4)`, natively by branching
+on rt_enum_discriminant over the static variant table and rendering each
+scalar / text / nested-enum payload slot by its declared type. A `d.get(k)` over f64 is a real
 `f64?` Option handle (TODO 889, 2026-12-07) and renders like any `f64?`.
 The pure-Simple interpreter renders interpolation through
 `interp_value_to_string`; `value_to_string` keeps the Option form for its
@@ -332,26 +336,72 @@ describe "native struct / class Optional interpolation (TODO 889 P1)":
 
 val EN = "enum Color:\n    Red\n    Green\nenum Shape:\n    Circle(r: i64)\n    Dot\n"
 
+fn has_all(lst: [text], items: [text]) -> bool:
+    for item in items:
+        if count_of(lst, item) < 1:
+            return false
+    true
+
+fn renders_enum_variants(s: InterpShape, enum_label: text, names: [text]) -> bool:
+    """A user enum renders its VARIANT (owner decision 2026-12-07): the
+    discriminant is read (rt_enum_discriminant) and each variant arm emits
+    its constant `Enum::Variant` text; the old constant `<Enum>` label is
+    gone (it stays only as the unknown-discriminant fallback arm)."""
+    if s.errors != 0 or count_of(s.callees, "rt_enum_discriminant") < 1:
+        return false
+    if count_of(s.labels, "interp_enum_variant") < 2:
+        return false
+    has_all(s.strings, names) and count_of(s.strings, enum_label) <= 1
+
+fn renders_enum_option(src: text, enum_label: text, names: [text], bare: bool) -> bool:
+    """An enum Optional: presence from rt_is_none, the Some arm renders the
+    variant (renders_enum_variants), the None arm `nil` / `Option::None`."""
+    val s = shape_of(src)
+    if s.errors != 0 or count_of(s.labels, "interp_opt_some") != 1 or count_of(s.labels, "interp_opt_none") != 1:
+        return false
+    if count_of(s.callees, "rt_is_none") != 1:
+        return false
+    if not renders_enum_variants(s, enum_label, names):
+        return false
+    if bare: renders_bare(s) else: renders_option_form(s)
+
+val FIG = "enum Fig:\n    Disc(r: f64)\n    Box(w: i64, h: i64)\n    Tag(t: text)\n    Wrap(c: Color)\n    On(b: bool)\n"
+
 describe "native enum Optional interpolation (TODO 889)":
-    it "renders a Color? parameter bare by presence":
-        expect(renders_nominal_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c}}\"\n", "<Color>", true)).to_equal(true)
+    it "renders a Color? parameter bare as its variant":
+        expect(renders_enum_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c}}\"\n", "<Color>", ["Color::Red", "Color::Green"], true)).to_equal(true)
 
-    it "renders a Color? parameter in the Option form":
-        expect(renders_nominal_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c:?}}\"\n", "<Color>", false)).to_equal(true)
+    it "renders a Color? parameter in the Option form with its variant":
+        expect(renders_enum_option(EN + "fn f(c: Color?) -> text:\n    \"x={{c:?}}\"\n", "<Color>", ["Color::Red", "Color::Green"], false)).to_equal(true)
 
-    it "renders a payload-carrying Shape? parameter by presence":
-        expect(renders_nominal_option(EN + "fn f(s: Shape?) -> text:\n    \"x={{s}}\"\n", "<Shape>", true)).to_equal(true)
+    it "renders a payload-carrying Shape? parameter with its payload":
+        val src = EN + "fn f(s: Shape?) -> text:\n    \"x={{s}}\"\n"
+        expect(renders_enum_option(src, "<Shape>", ["Shape::Circle(", "Shape::Dot", ")"], true)).to_equal(true)
+        val s = shape_of(src)
+        expect(count_of(s.callees, "rt_enum_payload")).to_equal(1)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(1)
 
-    it "renders a Some(Color.Green) local by presence":
-        expect(renders_nominal_option(EN + "fn f() -> text:\n    val c: Color? = Some(Color.Green)\n    \"x={{c}}\"\n", "<Color>", true)).to_equal(true)
+    it "renders a Some(Color.Green) local as its variant":
+        expect(renders_enum_option(EN + "fn f() -> text:\n    val c: Color? = Some(Color.Green)\n    \"x={{c}}\"\n", "<Color>", ["Color::Red", "Color::Green"], true)).to_equal(true)
 
-    it "renders a d.get(k) over an enum by presence":
-        expect(renders_nominal_option(EN + "fn f(k: text) -> text:\n    var d: Dict<text, Color> = {}\n    d[\"a\"] = Color.Green\n    \"x={{d.get(k):?}}\"\n", "<Color>", false)).to_equal(true)
+    it "renders a d.get(k) over an enum as its variant":
+        expect(renders_enum_option(EN + "fn f(k: text) -> text:\n    var d: Dict<text, Color> = {}\n    d[\"a\"] = Color.Green\n    \"x={{d.get(k):?}}\"\n", "<Color>", ["Color::Red", "Color::Green"], false)).to_equal(true)
 
-    it "renders a plain enum as its label, like the interpreter":
+    it "renders a plain enum as its variant, like the interpreter":
         val s = shape_of(EN + "fn f(c: Color) -> text:\n    \"x={{c}}\"\n")
-        expect(s.errors).to_equal(0)
-        expect(count_of(s.strings, "<Color>")).to_equal(1)
+        expect(renders_enum_variants(s, "<Color>", ["Color::Red", "Color::Green"])).to_equal(true)
+
+    it "renders an enum .to_text() as its variant":
+        val s = shape_of(EN + "fn f(c: Color) -> text:\n    c.to_text()\n")
+        expect(renders_enum_variants(s, "<Color>", ["Color::Red", "Color::Green"])).to_equal(true)
+
+    it "renders f64 / multi-field / text / nested enum / bool payloads typed":
+        val s = shape_of(EN + FIG + "fn f(g: Fig) -> text:\n    \"x={{g}}\"\n")
+        expect(renders_enum_variants(s, "<Fig>", ["Fig::Disc(", "Fig::Box(", "Fig::Tag(", "Fig::Wrap(", "Fig::On(", ", ", "Color::Red", "Color::Green"])).to_equal(true)
+        expect(count_of(s.callees, "rt_raw_f64_to_string")).to_equal(1)
+        expect(count_of(s.callees, "rt_raw_bool_to_string")).to_equal(1)
+        expect(count_of(s.callees, "rt_tuple_get")).to_equal(2)
+        expect(count_of(s.callees, "rt_raw_i64_to_string")).to_equal(2)
 
     it "leaves a spelled-out Option<i64> on the integer Option render":
         val s = shape_of("fn f(x: Option<i64>) -> text:\n    \"x={{x}}\"\n")
@@ -457,8 +507,17 @@ describe "interpreter interpolation of an Optional":
     it "prints a struct label even when it defines to_string, and a generic struct by name":
         expect(interp_run_src("struct Sx:\n    v: i64\n    fn to_string() -> text:\n        \"sx\"\nstruct Gb<T>:\n    v: T\nfn main() -> text:\n    val s = Sx(v: 1)\n    val g = Gb(v: 2)\n    \"{{s}} {{g}}\"\n")).to_equal("<Sx> <Gb>")
 
-    it "prints an enum and an enum Optional as the type label":
-        expect(interp_run_src(EN + "fn main() -> text:\n    val p = Color.Red\n    val c: Color? = Some(Color.Green)\n    val n: Color? = None\n    val s: Shape? = Some(Shape.Circle(r: 3))\n    \"{{p}} {{c}} {{n}} {{c:?}} {{n:?}} {{s}} {{s:?}}\"\n")).to_equal("<Color> <Color> nil Option::Some(<Color>) Option::None <Shape> Option::Some(<Shape>)")
+    it "prints an enum and an enum Optional as its variant":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val p = Color.Red\n    val c: Color? = Some(Color.Green)\n    val n: Color? = None\n    val s: Shape? = Some(Shape.Circle(r: 3))\n    \"{{p}} {{c}} {{n}} {{c:?}} {{n:?}} {{s}} {{s:?}}\"\n")).to_equal("Color::Red Color::Green nil Option::Some(Color::Green) Option::None Shape::Circle(3) Option::Some(Shape::Circle(3))")
+
+    it "prints f64 / multi-field / text / nested / struct enum payloads like the seed":
+        expect(interp_run_src(EN + PT + FIG + "enum Hold:\n    Pin(p: Pt)\nfn main() -> text:\n    val d = Fig.Disc(2.0)\n    val b = Fig.Box(3, 4)\n    val t = Fig.Tag(\"ab\")\n    val w = Fig.Wrap(Color.Green)\n    val h = Hold.Pin(Pt(x: 1, y: 2))\n    \"{{d}} {{b}} {{t}} {{w}} {{h}} {{Shape.Dot}}\"\n")).to_equal("Fig::Disc(2.0) Fig::Box(3, 4) Fig::Tag(ab) Fig::Wrap(Color::Green) Hold::Pin(<Pt>) Shape::Dot")
+
+    it "prints a named-slot enum payload positionally in declaration order":
+        expect(interp_run_src(EN + FIG + "fn main() -> text:\n    val b = Fig.Box(w: 3, h: 4)\n    \"{{b}}\"\n")).to_equal("Fig::Box(3, 4)")
+
+    it "prints an enum .to_text() as its variant":
+        expect(interp_run_src(EN + "fn main() -> text:\n    val c = Shape.Circle(r: 5)\n    c.to_text()\n")).to_equal("Shape::Circle(5)")
 
     it "prints a d.get over f32 bare and in the Option form":
         expect(interp_run("    var d: Dict<text, f32> = {}\n    d[\"a\"] = 0.1\n    val h = d.get(\"a\")\n    val m = d.get(\"z\")\n    \"{{h}} {{m}} {{h:?}} {{m:?}}\"\n")).to_equal("0.1 nil Option::Some(0.1) Option::None")
