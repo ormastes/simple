@@ -13,6 +13,7 @@ use super::{
     rt_enum_new,
     rt_enum_payload,
     rt_enum_release_fresh,
+    rt_float_release_fresh,
     rt_object_class_id,
     rt_object_field_count,
     rt_object_field_get,
@@ -815,4 +816,17 @@ fn enum_release_fresh_frees_once_and_refuses_shared_shapes() {
     assert_eq!(rt_enum_release_fresh(ok_true), 0, "bool payload is refused");
     assert_eq!(rt_enum_release_fresh(RuntimeValue::from_int(42)), 0, "non-enum is refused");
     assert_eq!(rt_enum_release_fresh(RuntimeValue::NIL), 0);
+}
+
+#[test]
+fn float_release_fresh_frees_once_and_refuses_non_float() {
+    let f = RuntimeValue::from_float(0.1);
+    assert!(f.is_heap());
+    assert_eq!(rt_float_release_fresh(f), 1);
+    assert_eq!(rt_float_release_fresh(f), 0, "double release is refused");
+    assert_eq!(rt_float_release_fresh(RuntimeValue::from_int(42)), 0);
+    assert_eq!(rt_float_release_fresh(RuntimeValue::NIL), 0);
+    let e = rt_enum_new(0, 0, RuntimeValue::from_int(7));
+    assert_eq!(rt_float_release_fresh(e), 0, "non-float heap object is refused");
+    assert_eq!(rt_enum_release_fresh(e), 1);
 }

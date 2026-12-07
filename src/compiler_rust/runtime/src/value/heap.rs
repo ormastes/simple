@@ -613,6 +613,43 @@ pub fn unregister_heap_ptr_checked(ptr: *mut HeapHeader) -> bool {
     removed
 }
 
+/// Unregister `ptr` in a single shard-lock hold only if it is currently
+/// registered AND its header has `object_type == expected`.
+#[inline]
+pub fn unregister_heap_ptr_checked_typed(ptr: *mut HeapHeader, expected: HeapObjectType) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let shard = heap_registry_shard(ptr as usize);
+    let removed = shard
+        .set
+        .lock()
+        .map(|mut registry| {
+            let key = ptr as usize;
+            if !registry.contains(&key) {
+                return false;
+            }
+            if unsafe { (*ptr).object_type } != expected {
+                return false;
+            }
+            let removed = registry.remove(&key);
+            if removed {
+                shard.epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            removed
+        })
+        .unwrap_or(false);
+    if removed {
+        let (kind, bytes) = unsafe { ((*ptr).object_type as u8, (*ptr).size as u64) };
+        super::dict_scope_read::unregistered(ptr as usize, kind);
+        note_heap_free(kind, bytes);
+        note_attr_free(ptr as usize, bytes);
+        super::collections::transient_promote_share_forget(ptr as usize);
+        super::collections::transient_untrack_freed_addr(ptr as usize);
+    }
+    removed
+}
+
 /// Candidates erased per registry lock hold in `unregister_heap_ptrs_batch`.
 /// Bounds how long other threads' registrations and validations wait
 /// (~50 ns/candidate measured => a few ms per chunk).

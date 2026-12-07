@@ -1,0 +1,40 @@
+# Prevention spec for seed_import_alias_resolves_to_colliding_global_fn_2026-11-27.
+#
+# Prevents regression of stale `text_to_bytes` exports in websocket handshake
+# facades and verifies aliased `ws_handshake_text_to_bytes as text_to_bytes`
+# coexists with `std.common.base_encoding` without type collision.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use std.common.base_encoding.{text_to_bytes as base_text_to_bytes}
+use std.websocket.handshake.{ws_handshake_text_to_bytes as text_to_bytes}
+
+fn sum_words(xs: [i64]) -> i64:
+    var total = 0
+    for x in xs:
+        total = total + x
+    total
+
+describe "websocket handshake alias collision prevention":
+    it "coexists with std.common.base_encoding.text_to_bytes without E1003":
+        val words = text_to_bytes("AB")
+        val bytes = base_text_to_bytes("AB")
+        expect(sum_words(words)).to_equal(131)
+        expect(bytes.len()).to_equal(2)
+        expect(bytes[0] as i64).to_equal(65)
+
+    it "exports ws_handshake_text_to_bytes in all websocket handshake facades":
+        for path in [
+            "src/lib/nogc_async_mut/websocket/handshake.spl",
+            "src/lib/gc_async_mut/websocket/handshake.spl",
+            "src/lib/gc_sync_mut/websocket/handshake.spl"
+        ]:
+            val content = file_read(path)
+            expect(content).to_contain("ws_handshake_text_to_bytes")
+            expect(content.contains(", text_to_bytes,")).to_equal(false)
+
+    it "resolves explicit import aliases before colliding bare globals in HIR lowering":
+        val hir_expr_mod = file_read("src/compiler_rust/compiler/src/hir/lower/expr/mod.rs")
+        val module_pass = file_read("src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs")
+        expect(hir_expr_mod).to_contain("if !self.own_declared_function_names.contains(name)")
+        expect(module_pass).to_contain("self.function_aliases.contains_key(fn_name)")

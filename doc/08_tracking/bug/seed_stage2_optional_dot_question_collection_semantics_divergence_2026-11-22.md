@@ -1,7 +1,7 @@
 # Seed vs Stage 2 divergence on .? for collection optionals
 
 - **Date:** 2026-11-22
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (2026-12-07 lane goal-a2-a2-3: fixed Stage-2 MIR ExistsCheck -> rt_is_present and interpreter_optional interp_exists_absent; 4/4 repro + 2/2 prevention + 3/3 some-empty-text SSpec pass; awaiting Stage-3/4 rebuild)
 - **Severity:** P2
 
 ## Symptom

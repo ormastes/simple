@@ -501,6 +501,20 @@ impl<'a> Parser<'a> {
                     if using_angle_brackets && self.check(&TokenKind::ShiftRight) {
                         break;
                     }
+                    if using_angle_brackets && self.check(&TokenKind::RBracket) {
+                        return Err(ParseError::unexpected_token(
+                            format!("{:?}", TokenKind::Gt),
+                            format!("{:?}", self.current.kind),
+                            self.current.span,
+                        ));
+                    }
+                    if using_square_brackets && self.check(&TokenKind::Gt) {
+                        return Err(ParseError::unexpected_token(
+                            format!("{:?}", TokenKind::RBracket),
+                            format!("{:?}", self.current.kind),
+                            self.current.span,
+                        ));
+                    }
                     self.expect(&TokenKind::Comma)?;
                     if using_angle_brackets {
                         angle_indents += self.skip_newlines_and_indents_for_method_chain();

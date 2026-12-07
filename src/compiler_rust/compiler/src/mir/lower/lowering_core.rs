@@ -3309,6 +3309,20 @@ impl<'a> MirLowerer<'a> {
             let read_only = super::array_move::compute_read_only_params(&hir.functions, &self.borrow_summary);
             self.borrow_summary.set_read_only_params(read_only);
         }
+        if self.struct_releases && hir.aop_advices.is_empty() {
+            let this = &self;
+            let non_escaping = super::array_move::compute_non_escaping_any_params(&hir.functions, &|name: &str| {
+                this.extern_fn_name_set.contains(name)
+                    || this.function_value_globals.contains(name)
+                    || this.private_dup_overloads.contains_key(name)
+                    || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                    || name.starts_with("rt_")
+                    || name.starts_with("__")
+                    || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                    || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+            });
+            self.borrow_summary.set_non_escaping_any_params(non_escaping);
+        }
         // Todo 611: class factories that return a fresh, unaliased instance
         // (same lane and advice gate as the summary above). Classes only:
         // a value struct `copies_as_value_struct` belongs to the

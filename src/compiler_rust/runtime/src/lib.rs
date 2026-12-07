@@ -1063,6 +1063,7 @@ pub use value::{
     rt_enum_register_name,
     rt_enum_payload,
     rt_enum_release_fresh,
+    rt_float_release_fresh,
     rt_option_float_bits,
     rt_option_float_pack,
     rt_option_float_tag,

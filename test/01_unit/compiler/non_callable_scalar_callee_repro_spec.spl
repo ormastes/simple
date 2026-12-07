@@ -1,0 +1,37 @@
+# Reproducer spec for seed_jit_call_through_non_callable_scalar_segfaults_2026-11-28.
+#
+# Calling a non-callable i64 or text local under strict Cranelift JIT must
+# fail cleanly (never SIGSEGV / exit 139); once the fresh seed is deployed, MIR
+# lowering rejects it at compile time.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _seed_bin() -> text:
+    for rel in ["bin/local/simple", "/home/yoon/dev/simple/bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    ""
+
+fn _run_jit(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 '" + runner + "' $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "non-callable scalar and text callee under strict JIT":
+    it "never segfaults on i64 or text local call":
+        val runner = _seed_bin()
+        expect(runner != "").to_equal(true)
+
+        val (rc_int, out_int) = _run_jit(runner, "fn main():\n    val n = 5\n    print(n(4))")
+        expect(rc_int != 0).to_equal(true)
+        expect(rc_int != 139).to_equal(true)
+        expect(out_int).to_contain("not callable")
+
+        val (rc_str, out_str) = _run_jit(runner, "fn main():\n    val s = \"x\"\n    print(s(4))")
+        expect(rc_str != 0).to_equal(true)
+        expect(rc_str != 139).to_equal(true)
+        expect(out_str).to_contain("not callable")

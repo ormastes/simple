@@ -922,15 +922,14 @@ impl Lowerer {
     }
 
     fn named_callable_return_type(&self, name: &str) -> Option<TypeId> {
-        self.method_return_types
-            .get(name)
-            .copied()
-            .or_else(|| self.globals.get(name).copied())
-            .or_else(|| {
-                // A selective import resolves a bare name to one exact owner.
-                // The bare return metadata is intentionally absent when two
-                // imported declarations disagree, so follow that same owner.
-                self.qualified_import_functions.as_ref().and_then(|functions| {
+        // Explicit selective/aliased imports (`use m.{orig as alias}`) must
+        // take precedence over any colliding global function recorded under
+        // the bare alias name in `method_return_types`/`globals`.
+        if !self.own_declared_function_names.contains(name) {
+            if let Some(ret) = self
+                .qualified_import_functions
+                .as_ref()
+                .and_then(|functions| {
                     functions.get(name).and_then(|target| {
                         self.method_return_types
                             .get(target)
@@ -938,15 +937,22 @@ impl Lowerer {
                             .or_else(|| self.globals.get(target).copied())
                     })
                 })
-            })
-            .or_else(|| {
-                self.resolve_function_alias(name).and_then(|target| {
-                    self.method_return_types
-                        .get(target)
-                        .copied()
-                        .or_else(|| self.globals.get(target).copied())
+                .or_else(|| {
+                    self.resolve_function_alias(name).and_then(|target| {
+                        self.method_return_types
+                            .get(target)
+                            .copied()
+                            .or_else(|| self.globals.get(target).copied())
+                    })
                 })
-            })
+            {
+                return Some(ret);
+            }
+        }
+        self.method_return_types
+            .get(name)
+            .copied()
+            .or_else(|| self.globals.get(name).copied())
     }
 
     /// Symbol to emit for an identifier that may be a selective-import alias.

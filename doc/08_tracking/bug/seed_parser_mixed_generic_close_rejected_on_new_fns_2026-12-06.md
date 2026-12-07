@@ -1,6 +1,6 @@
 # Seed parser rejects mixed `<...]` generic close on new top-level fns; established files parse
 
-- **Status:** OPEN
+- **Status:** fix-implemented-verification-pending (2026-12-07 lane goal-a2-a2-3: confirmed Result<[u8], text> parses on bin/local/simple & bin/simple, improved mixed-close diagnostic in parser_types.rs, 24/24 cargo parser tests + 4/4 SSpec pass; awaiting seed rebuild)
 - **Severity:** P2 (repo-convention `Result<...]` signatures fail on the
   bootstrap seed when written in new code; hit by PR #14880, which had to
   switch helpers to the `-> [u8]?` idiom)

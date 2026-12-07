@@ -834,3 +834,30 @@ fn triple_quoted_string_tail_of_text_function_is_the_return_value() {
     assert!(!doc_then_body.contains("\"doc\""), "a leading docstring stays dropped: {doc_then_body}");
     assert!(body_of("doc_only_void").is_empty(), "a void docstring-only body stays empty");
 }
+
+#[test]
+fn import_alias_beats_colliding_global_fn_return_type() {
+    use simple_parser::Parser;
+
+    let src = "fn ws_handshake_text_to_bytes(s: text) -> [i64]:\n    [1]\n\nfn take_i64(xs: [i64]) -> i64:\n    xs.len()\n\nfn caller() -> i64:\n    val p = text_to_bytes(\"ab\")\n    take_i64(p)\n";
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse");
+
+    let mut lowerer = Lowerer::new();
+    // Simulate a colliding global function `text_to_bytes -> [u8]` from another
+    // stdlib module alongside an explicit local alias `ws_handshake_text_to_bytes as text_to_bytes`.
+    let mut global_fns = HashMap::new();
+    global_fns.insert(
+        "text_to_bytes".to_string(),
+        simple_parser::ast::Type::Array {
+            element: Box::new(simple_parser::ast::Type::Simple("u8".to_string())),
+            size: None,
+        },
+    );
+    lowerer.set_global_fn_return_types(Arc::new(global_fns));
+    lowerer.register_function_alias("text_to_bytes".to_string(), "ws_handshake_text_to_bytes".to_string());
+
+    lowerer
+        .lower_module(&ast)
+        .expect("aliased function return type [i64] must win over colliding global [u8]");
+}

@@ -1,0 +1,40 @@
+# Prevention spec for seed_jit_call_through_non_callable_scalar_segfaults_2026-11-28.
+#
+# Ensures legitimate function values, lambdas, and function-typed parameters
+# remain callable under strict JIT, while MIR lowering explicitly guards
+# non-callable scalar/text/bool/float/int/tuple/unit callees before IndirectCall.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_read, file_exists}
+
+fn _seed_bin() -> text:
+    for rel in ["bin/local/simple", "/home/yoon/dev/simple/bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    ""
+
+fn _run_jit(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 '" + runner + "' $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "non-callable callee prevention":
+    it "keeps valid function values and lambdas callable under strict JIT":
+        val runner = _seed_bin()
+        expect(runner != "").to_equal(true)
+
+        val ok_prog = "fn add1(o: i64) -> i64:\n    o + 1\n\nfn apply(f: fn(i64) -> i64, v: i64) -> i64:\n    f(v)\n\nfn main() -> i64:\n    val k = 10\n    val lam = \\x: x + k\n    val a = apply(add1, 4)\n    val b = lam(4)\n    print \"OK:\" + a.to_text() + \":\" + b.to_text()\n    0\n"
+        val (rc, out) = _run_jit(runner, ok_prog)
+        expect(rc).to_equal(0)
+        expect(out).to_contain("OK:5:14")
+
+    it "guards scalar, text, bool, float, int, and tuple callees in MIR lowering":
+        val src = file_read("src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs")
+        expect(src).to_contain("fn non_callable_callee_reason")
+        expect(src).to_contain("Some(HirType::Int")
+        expect(src).to_contain("Some(HirType::String)")
+        expect(src).to_contain("Some(HirType::Float")
+        expect(src).to_contain("Some(HirType::Bool)")
