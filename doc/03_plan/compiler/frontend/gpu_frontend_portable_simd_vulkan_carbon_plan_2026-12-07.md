@@ -31,14 +31,13 @@
 
 | Wave / Lane | Target / Scope | Status | Primary Evidence |
 |---|---|---|---|
-| `W6-A` (`#15174`), `W6-B` (`#15177`), `W6-C` (`#15175`) | `.data.rel.ro*` SMF HTTP (`149,086 req/s`), PureDB Prepared-SQL + WAL (`105 µs`), Minimal `exit` binary (`3,816 B` < C) | **MERGED** | Carbon ledger & perf reports under `doc/09_report/perf/` |
-| `W6-D` | `TODO 759` checked-byte BCE + `EmbeddedHttpServer` per-conn scratch arena | **IN PROGRESS** | Rebase/verify/merge on completion; unblocks `W7-STDLIB` |
+| `W6-A` (`#15174`), `W6-B` (`#15177`), `W6-C` (`#15175`), `W6-D` (`#15211`) | `.data.rel.ro*` SMF HTTP (`149,086 req/s`), PureDB Prepared-SQL + WAL (`105 µs`), Minimal `exit` ELF (`3,816 B` < C), `TODO 759` BCE + HTTP scratch reuse (`48,835.5 req/s`, `+0 kB` `VmHWM`) | **MERGED** | Carbon ledger & perf reports under `doc/09_report/perf/` |
 | `W7-RVV` (`#15179`) | RISC-V Linux `rv64gcv` RVV 1.0 `text_level_kernels.c`, `http_rvv.c`, `bitmap_rvv.c` | **MERGED** | Live `qemu-riscv64` `vlen=128/256/512/1024` (`151,341` checks each) |
 | `W7-X86` (`#15181`) | x86-64 Linux ELF + Windows COFF/PE `.dll` SSE2/AVX2/AVX-512 HTTP, Bitmap, Engine2D + `rt_simd_has_rvv()` | **MERGED** | Live `qemu-x86_64` (`qemu64`/`Haswell`/`max`), `llvm-readobj`/`llvm-objdump` |
 | `W7-COMP` (`#15183`) | Zero-overhead `@simd` / `@simd(enable, prefer_scalable)` / `@simd(disable)` HIR→MIR→LLVM metadata | **MERGED** | `opt`/`llc` (`x86_64` Linux/MSVC + `riscv64 +v`), `0 B` non-`@simd` IR bloat |
-| `W7-STDLIB` | Zero-app-code-change DB (`pure_database.spl`, `index.spl`) & HTTP (`parser.spl` `>= 1 KiB`) SIMD wiring | **QUEUED (after W6-D)** | Integration parity + `< 1 KiB` scalar fast-path non-regression |
-| `W8-LEX-SIMD` | Cross-ISA 9-mask lexical span kernel (`NEON`/`SSE2`/`AVX2`/`AVX-512BW`/`RVV 1.0`, `< 64 B` bypass) + `lexical_simd_provider_v1.spl` | **IN PROGRESS** | Live `qemu-x86_64`, `qemu-riscv64`, Windows COFF, ARM64 NEON parity |
-| `W8-GPU-PARSER` | Hybrid CUDA Driver API warp-ballot lexical scanner (`lexical_gpu_kernel.cu`) + `gpu_hybrid_scanner_v1.spl` | **IN PROGRESS** | Live NVIDIA GB10 differential parity + 31-sample `4 KiB..16 MiB` crossover |
+| `W7-STDLIB` (`#15216`) | Zero-app-code-change DB (`pure_database.spl` `9.36×`, `index.spl` `4.69×`) & HTTP (`parser.spl` `>= 1 KiB` `2.10×`, `550 B` `1.00×–1.06×`) SIMD wiring | **MERGED** | `simd_zero_app_change_db_http_spec` `4/4` PASS + `< 1 KiB` non-regression |
+| `W8-LEX-SIMD` (`#15195`) | Cross-ISA 9-mask lexical span kernel (`NEON` `3.41×`, `SSE2`/`AVX2`/`AVX-512BW`/`RVV 1.0`, `< 64 B` bypass) + `lexical_simd_provider_v1.spl` | **MERGED** | Live `qemu-x86_64`, `qemu-riscv64`, Windows COFF, ARM64 NEON parity |
+| `W8-GPU-PARSER` (`#15197`) | Hybrid CUDA Driver API warp-ballot lexical scanner (`lexical_gpu_kernel.cu`) + `gpu_hybrid_scanner_v1.spl` | **MERGED** | Live NVIDIA GB10 differential parity + `40 KiB` crossover (`5.63×` at `1 MiB`) |
 | `W9-VULKAN-AMD` | **AMD GPU Vulkan Compute hybrid lexical & structural scanner** | **PLANNED (below)** | SPIR-V 1.5 Wave32/Wave64 parity + physical AMD RDNA2/3/4 30-block profile |
 
 ---
