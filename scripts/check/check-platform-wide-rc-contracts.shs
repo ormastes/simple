@@ -57,6 +57,26 @@ check_repo_contracts() {
     return 1
   }
 
+  grep -Fq "github.event_name == 'schedule' || inputs.build_host_from_commit != false" "$_rc_yml" || {
+    echo "FAIL — $_rc_yml missing schedule boolean guard for build_host_from_commit" >&2
+    return 1
+  }
+  grep -Fq "github.event_name == 'schedule' || inputs.publish != false" "$_rc_yml" || {
+    echo "FAIL — $_rc_yml missing schedule boolean guard for publish" >&2
+    return 1
+  }
+
+  for _rs in \
+    "$_cr_root/scripts/release/cross-compile-platform-rc.shs" \
+    "$_cr_root/scripts/release/native-platform-rc.shs" \
+    "$_cr_root/scripts/release/cross-compile-platform-tools.shs"; do
+    [ -f "$_rs" ] || { echo "FAIL — missing $_rs" >&2; return 1; }
+    if grep -Fq 'LIBRARY_UNITS_FLAG="--no-library-units"' "$_rs"; then
+      echo "FAIL — $_rs sets unsupported LIBRARY_UNITS_FLAG=\"--no-library-units\"" >&2
+      return 1
+    fi
+  done
+
   if [ "$RUN_SELFTESTS" -eq 1 ]; then
     sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
     sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
@@ -93,7 +113,10 @@ PYEOF
 run_self_tests() {
   _st_tmp=$(mktemp -d "${TMPDIR:-/tmp}/pwrc-contract-st.XXXXXX")
   trap 'rm -rf "$_st_tmp"' EXIT HUP INT TERM
-  mkdir -p "$_st_tmp/good/.github/workflows" "$_st_tmp/bad/.github/workflows"
+  mkdir -p \
+    "$_st_tmp/good/.github/workflows" "$_st_tmp/good/scripts/release" \
+    "$_st_tmp/bad/.github/workflows" "$_st_tmp/bad/scripts/release" \
+    "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release"
 
   cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
 on:
@@ -105,8 +128,10 @@ on:
         default: '0'
 jobs:
   build:
+    if: always() && (github.event_name == 'schedule' || inputs.publish != false)
     steps:
-      - run: |
+      - if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        run: |
           if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
           gh workflow run platform-wide-tools-rc.yml -f "build_threads=2" -f "file_workers=auto" -f "library_units=0"
@@ -126,9 +151,18 @@ jobs:
           if [ "$FILE_WORKERS" != "auto" ]; then set -- "$@" --file-workers "$FILE_WORKERS"; fi
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
 EOF
+  for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do
+    printf 'LIBRARY_UNITS_FLAG=""\n' > "$_st_tmp/good/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/bad/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badflag/scripts/release/$_sf"
+  done
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
   sed 's/library_units:/library_units:\n          --file-workers 0/' "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" > "$_st_tmp/bad/.github/workflows/platform-wide-rc.yml"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badflag/.github/workflows/platform-wide-rc.yml"
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badflag/.github/workflows/platform-wide-tools-rc.yml"
+  printf 'LIBRARY_UNITS_FLAG="--no-library-units"\n' > "$_st_tmp/badflag/scripts/release/native-platform-rc.shs"
 
   RUN_SELFTESTS=0
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
@@ -136,7 +170,11 @@ EOF
     echo "SELFTEST FAIL: bad fixture with hardcoded --file-workers 0 passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (2 fixtures)"
+  if check_repo_contracts "$_st_tmp/badflag" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badflag fixture with LIBRARY_UNITS_FLAG=\"--no-library-units\" passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (3 fixtures)"
 }
 
 case "${1:-}" in
