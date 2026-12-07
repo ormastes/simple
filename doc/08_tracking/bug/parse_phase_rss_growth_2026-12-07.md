@@ -1,8 +1,11 @@
 # Parse phase adds 2.7 GB to a frontend child on the full CLI (2026-12-07)
 
-Status: PARTLY FIXED. The input fact snapshots no longer keep their scratch
-(669 -> 37 MiB on the full CLI). The per-file loop and the registry freeze still add
-2048 MiB; most of that is not live heap. See "What remains".
+Status: OPEN, partly fixed. The input fact snapshots no longer keep their
+scratch (669 -> 37 MiB on the full CLI). The per-file loop and the registry
+freeze still add about 2.1 GB; most of that is not live heap. See "What
+remains". Target: parse end growth within 96 MiB + 220 KiB per source row
+(1660 MiB on the full CLI; measured 2140). The gate budgets (300 and 440
+KiB/row) are a ratchet above that target and may only go down.
 
 Parent record: `hir_mir_shard_retention_symbol_tables_2026-12-07.md`
 ("What remains above 6 GB", item 3).
@@ -90,16 +93,20 @@ Checks:
 - `src/app/test_runner_new/main.spl`, full build, base vs fix:
   229 objects, the linked app and the 4 libs are byte-identical. Largest single
   process peak 5538 -> 5498 MiB, wall time 19:02 -> 21:00 (shared host).
-Gate: `test/05_perf/compiler/driver/parse_phase_rss_budget.shs` (23 selftest
+Gate: `test/05_perf/compiler/driver/parse_phase_rss_budget.shs` (25 selftest
 fixtures). Per process it judges two growths over `phase2:parse:start`: the
 end value at `phase2:parse:returned` (96 MiB + 300 KiB per source row) and
 the highest RSS of any phase-2 line up to it (96 MiB + 440 KiB per row; the
 freeze peaks inside its scope). A process cut inside phase 2 FAILs when its
-highest RSS is over budget; interleaved children and `ok=false` are ERRORs.
-The budgets are a ratchet at the release-tip level below.
+highest RSS is over budget. ERRORs: interleaved or overlapping children,
+`ok=false`, and any phase-2 mark below the `parse:start` value (a swapped
+run; this catches only dips that land on a mark, and the retracted run below
+still reads PASS).
+The budgets are a ratchet at the release-tip level below and may only go down.
 - full CLI, attribution base: `FAIL — 1 process(es) checked, parse-phase RSS growth 2722 MiB (7280 rows) > budget 2228 MiB`.
 - full CLI, attribution fix: `PASS — ... 2084 MiB (7280 rows) <= budget 2228 MiB; highest 2999 MiB <= 3224 MiB`.
 - full CLI, release tip `92d3b9aa6b5` (the fix is merged) plus the warm-ups: `PASS — ... 2140 MiB (7280 rows) <= budget 2228 MiB; highest 3151 MiB <= 3224 MiB`.
+  The highest mark is `registry:freeze:done`: 4492 - 1340 MiB.
 - `test_runner_new`: base 157 MiB, fix 131 MiB against 242 MiB; highest 234
   and 237 MiB against 310 MiB. Both PASS: the gate does not discriminate on
   this closure.
@@ -140,8 +147,9 @@ plus the warm-ups below, nothing reverted, same route, cold caches:
 
 | mark | RSS MiB |
 |---|---|
-| `phase2:parse:start` | 1300 |
+| `phase2:parse:start` | 1340 |
 | `phase2:surface:loop:done` | 2827 |
+| `phase2:surface:registry:freeze:done` (inside the scope; the highest mark) | 4492 |
 | `phase2:surface:registry:done` | 3443 |
 | `phase2:surface:fact_snapshots:done` | 3481 |
 | `phase2:parse:returned` | 3481 |
