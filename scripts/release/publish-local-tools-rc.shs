@@ -154,11 +154,14 @@ resolve_cross_compile_tools_arg() {
   _rcct_supported=$(sh "$CROSS_COMPILE_SCRIPT" --list-tools 2>/dev/null || true)
 
   if [ "$_rcct_spec" = "caret_devhub" ]; then
-    if sh "$CROSS_COMPILE_SCRIPT" --platform "$PLATFORM" --compiler /bin/true --out "${TMPDIR:-/tmp}/pltr-probe" --tools caret_devhub --dry-run >/dev/null 2>&1; then
+    _rcct_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/pltr-probe.XXXXXX")
+    if sh "$CROSS_COMPILE_SCRIPT" --platform "$PLATFORM" --compiler /bin/true --out "$_rcct_probe_dir" --tools caret_devhub --dry-run >/dev/null 2>&1; then
+      rm -rf "$_rcct_probe_dir"
       CROSS_COMPILE_TOOLS_ARG="caret_devhub"
       CROSS_COMPILE_TOOLS_NOTE="native_preset"
       return 0
     fi
+    rm -rf "$_rcct_probe_dir"
     _rcct_avail=""
     _rcct_missing=""
     for _rcct_t in $(printf '%s' "$_rcct_csv" | tr ',' ' '); do
@@ -298,6 +301,14 @@ discover_latest_simple_rc_tag() {
   ' | LC_ALL=C sort -r | awk -F '\t' 'NR == 1 { print $2 }'
 }
 
+spk_asset_pattern() {
+  if [ "$1" = "windows-x86_64-msvc" ]; then
+    printf '%s\n' "^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk\$"
+  else
+    printf '%s\n' "^simple-bootstrap-.*-${1}\\.spk\$"
+  fi
+}
+
 resolve_compiler_from_rc() {
   _rcf_plat=$1
   _rcf_rc_tag=$2
@@ -315,16 +326,14 @@ resolve_compiler_from_rc() {
     RESOLVED_SIMPLE_RC_TAG="$_rcf_rc_tag"
   fi
 
-  _rcf_pat="^simple-bootstrap-.*-${_rcf_plat}\\.spk\$"
-  if [ "$_rcf_plat" = "windows-x86_64-msvc" ]; then
-    _rcf_pat="^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk\$"
-  fi
+  _rcf_pat=$(spk_asset_pattern "$_rcf_plat")
 
   if [ -n "${REPO:-}" ]; then
-    _rcf_asset=$(gh release view "$_rcf_rc_tag" --repo "$REPO" --json assets --jq ".assets[].name | select(test(\"$_rcf_pat\"))" | head -n 1 || true)
+    _rcf_assets=$(gh release view "$_rcf_rc_tag" --repo "$REPO" --json assets --jq '.assets[].name')
   else
-    _rcf_asset=$(gh release view "$_rcf_rc_tag" --json assets --jq ".assets[].name | select(test(\"$_rcf_pat\"))" | head -n 1 || true)
+    _rcf_assets=$(gh release view "$_rcf_rc_tag" --json assets --jq '.assets[].name')
   fi
+  _rcf_asset=$(printf '%s\n' "$_rcf_assets" | grep -E "$_rcf_pat" | head -n 1 || true)
   [ -n "$_rcf_asset" ] || {
     echo "publish-local-tools-rc: no matching SPK asset for $_rcf_plat in $_rcf_rc_tag" >&2
     return 1
@@ -504,6 +513,28 @@ EOF
   grep -Fq "status: qualified" "$_st_manifest" || { echo "SELFTEST FAIL: platform not qualified in manifest" >&2; exit 1; }
   grep -Fq "tools_archive: simple-tools-1.0.0-rc.9-${_st_host}.tar.gz" "$_st_manifest" || { echo "SELFTEST FAIL: missing tools_archive in manifest" >&2; exit 1; }
   grep -Fq "mcp_archive: simple-mcp-1.0.0-rc.9-${_st_host}.tar.gz" "$_st_manifest" || { echo "SELFTEST FAIL: missing mcp_archive in manifest" >&2; exit 1; }
+
+  # 5. SPK ERE pattern matching (matches .spk and rejects .spk.sha256)
+  _st_assets="simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk.sha256
+simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk
+simple-bootstrap-1.0.0-rc.80-x86_64-pc-windows-msvc.spk.sha256
+simple-bootstrap-1.0.0-rc.80-x86_64-pc-windows-msvc.spk"
+  _st_lin_pat=$(spk_asset_pattern "linux-x86_64")
+  _st_win_pat=$(spk_asset_pattern "windows-x86_64-msvc")
+  _st_lin_hit=$(printf '%s\n' "$_st_assets" | grep -E "$_st_lin_pat" | head -n 1 || true)
+  _st_win_hit=$(printf '%s\n' "$_st_assets" | grep -E "$_st_win_pat" | head -n 1 || true)
+  [ "$_st_lin_hit" = "simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk" ] || {
+    echo "SELFTEST FAIL: SPK linux-x86_64 pattern mismatch (got '$_st_lin_hit')" >&2
+    exit 1
+  }
+  [ "$_st_win_hit" = "simple-bootstrap-1.0.0-rc.80-x86_64-pc-windows-msvc.spk" ] || {
+    echo "SELFTEST FAIL: SPK windows-x86_64-msvc pattern mismatch (got '$_st_win_hit')" >&2
+    exit 1
+  }
+  if printf '%s\n' "simple-bootstrap-1.0.0-rc.80-linux-x86_64.spk.sha256" | grep -Eq "$_st_lin_pat"; then
+    echo "SELFTEST FAIL: SPK pattern matched .spk.sha256" >&2
+    exit 1
+  fi
 
   echo "PASS — publish-local-tools-rc selftest (args, host=$_st_host, dry-run, mock package + payload + manifest qualified)"
   exit 0
