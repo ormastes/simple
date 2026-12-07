@@ -91,6 +91,40 @@ Both observations were real. The discriminator is **(kind, engine)**:
 > Structs copy in the interpreter but ALIAS in the JIT** — on plain
 > assignment, argument passing, return, and container extraction alike.
 
+## `push` results (decided 2026-12-07, todo 898 a)
+
+`p.push(x)` / `p.append(x)` on a builtin array mutates `p` in place and hands
+back `p`'s own buffer. **Ruling:** that result is a value. A second binding of
+it is an array of its own, exactly like `var s = r`; a push onto it
+(`q.push(2).push(3)`) does not land in `q`. The seed interpreter (copy-on-write
+values) has always behaved this way.
+
+**The seed JIT implements the ruling only in part.** It has no reference
+counts, so it binds a private copy only where the copy is proven released and
+can be observed:
+
+- a local bound to `p.push(x)` that the block-end release owns (scalar
+  elements, the local does not escape), when `p` or the local may change while
+  the local is in scope: `var s = r.push(1); s.push(2)` leaves `r` at 1;
+- a local bound to a chain `var u = q.push(2).push(3)` under the same release
+  proof: `q` keeps only its own push.
+
+Everything else still **aliases on the JIT** (todo 1001): a bound result that
+escapes or is returned (`var result = heap.push(v); result`), `[text]` /
+nested / `f64` / `u64` element arrays and `append` results, a store into
+another slot (`d = r.push(2)`, `self.other = self.items.push(x)`,
+`m[0] = r.push(4)`, a global `g = r.push(6)`), plain local re-assignment
+`d = c`, an unbound chain (statement, argument, return value), a place changed
+without being named, and every AOT lane. Until that row closes, **do not
+mutate both a pushed array and a second name for its result**; write the
+result back to the place it came from (`xs = xs.push(x)`), which is in place
+and copy-free on every engine. Captured arrays: todo 1002. The pure-Simple twin
+aliases a bound push result throughout: todo 1003.
+
+Pinned by `src/compiler_rust/driver/tests/jit_error_paths_parity.rs`
+(`bound_push_result_is_a_private_copy_on_both_engines`) and the copies ==
+frees table in `mir/lower/tests/array_release_tests.rs`.
+
 ## Probe
 
 `print`-based standalone probe (no assertions), run from the repo root with

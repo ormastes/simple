@@ -276,6 +276,74 @@ fn keeps_var_grown_by_push_when_the_array_escapes() {
     assert_eq!(frees_in(&mir, "f"), 0);
 }
 
+fn copies_in(mir: &MirModule, function: &str) -> usize {
+    let f = mir
+        .functions
+        .iter()
+        .find(|f| f.name == function)
+        .unwrap_or_else(|| panic!("function {function} not found"));
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_copy")))
+        .count()
+}
+
+/// Todo 898 (a): `p.push(x)` hands back `p`'s own buffer. A local bound to
+/// that result holds a private copy exactly when the block-end proof releases
+/// it and `p` or the local may change while the local is in scope (a bound
+/// chain: always). Every copy has its release; everything else (the result
+/// escapes, is discarded, is stored elsewhere, has unreleasable elements, or
+/// the lane has no release) binds the buffer itself and copies nothing.
+#[test]
+fn bound_push_result_copies_exactly_when_the_copy_is_released() {
+    let class = "class Bag:\n    items: [i64]\n    other: [i64]\n\n";
+    let hp = "fn hp(heap: [i64], v: i64) -> [i64]:\n    var result = heap.push(v)\n    result\n\n";
+    // (source of `f`, copies == frees expected in `f`)
+    let cases: &[(String, usize)] = &[
+        // Covered: the bound local or the pushed place changes afterwards.
+        ("fn f(p: [i64]) -> i64:\n    var s = p.push(1)\n    s.push(2)\n    s.len()\n".into(), 1),
+        ("fn f(p: [i64]) -> i64:\n    val s = p.push(1)\n    p.push(2)\n    s.len()\n".into(), 1),
+        ("fn f(p: [u8]) -> i64:\n    var s = p.push(1u8)\n    s.push(2u8)\n    s.len()\n".into(), 1),
+        ("fn f(p: [[i64]]) -> i64:\n    var s = p[0].push(1)\n    s.push(2)\n    s.len()\n".into(), 1),
+        (format!("{class}fn f(b: Bag) -> i64:\n    var s = b.items.push(1)\n    s.push(2)\n    s.len() + b.items.len()\n"), 1),
+        // Covered: a bound chain keeps the place's own push only.
+        ("fn f(p: [i64]) -> i64:\n    var u = p.push(2).push(3)\n    u.len()\n".into(), 1),
+        ("fn f(p: [i64]) -> i64:\n    var u = p.push(2).push(3).push(4)\n    u.push(5)\n    u.len()\n".into(), 1),
+        // Nothing changes while the local is in scope: the alias is not observable.
+        ("fn f(p: [i64]) -> i64:\n    val s = p.push(1)\n    s.len() + p.len()\n".into(), 0),
+        // The bound local escapes: no release proof, so no copy (the
+        // `h = hp(h, v)` heap pattern must stay O(1) per call).
+        ("fn f(p: [i64]) -> [i64]:\n    var s = p.push(1)\n    s.push(2)\n    s\n".into(), 0),
+        ("fn f(heap: [i64], v: i64) -> [i64]:\n    var result = heap.push(v)\n    result\n".into(), 0),
+        // Elements the block-end release does not cover.
+        ("fn f(p: [text]) -> i64:\n    var s = p.push(\"x\")\n    s.push(\"y\")\n    s.len()\n".into(), 0),
+        ("fn f(p: [[i64]]) -> i64:\n    var s = p.push([1])\n    s.push([2])\n    s.len()\n".into(), 0),
+        // A discarded result, a chain that is not bound, a write-back.
+        ("fn f(p: [i64]) -> i64:\n    p.push(1).push(2)\n    p.len()\n".into(), 0),
+        ("fn f(p: [i64]) -> [i64]:\n    p.push(1).push(2)\n".into(), 0),
+        ("fn f(n: i64) -> i64:\n    var r: [i64] = []\n    var i = 0\n    while i < n:\n        r = r.push(i)\n        r = r.push(i).push(i)\n        i = i + 1\n    r.len()\n".into(), 0),
+        // Field stores never copy a push result: same slot through an index
+        // whose stability cannot be proven, and another slot (still aliased,
+        // todo 1001).
+        (format!("{class}fn f(n: i64) -> i64:\n    var bs = [Bag(items: [n], other: [])]\n    bs[bs.len() - 1].items = bs[bs.len() - 1].items.push(n)\n    bs[0].items.len()\n"), 0),
+        (format!("{class}fn f(n: i64) -> i64:\n    var b = Bag(items: [n], other: [])\n    b.items = b.items.push(n)\n    b.other = b.items.push(n)\n    b.other.len()\n"), 0),
+    ];
+    for (src, expected) in cases {
+        let mir = lower(src, true);
+        assert_eq!(copies_in(&mir, "f"), *expected, "copies: {src}");
+        assert_eq!(frees_in(&mir, "f"), *expected, "every copy is released: {src}");
+        // A lane with no block-end release never copies.
+        assert_eq!(copies_in(&lower(src, false), "f"), 0, "non-JIT: {src}");
+    }
+    // The uncopied `result` of `hp` is the caller's own buffer: `hp` is not a
+    // fresh-array factory, so its caller frees nothing.
+    let src = format!("{hp}fn f(n: i64) -> i64:\n    var h: [i64] = []\n    var i = 0\n    while i < n:\n        h = hp(h, i)\n        i = i + 1\n    h.len()\n");
+    let mir = lower(&src, true);
+    assert_eq!((copies_in(&mir, "f"), frees_in(&mir, "f")), (0, 0), "{src}");
+    assert_eq!((copies_in(&mir, "hp"), frees_in(&mir, "hp")), (0, 0), "{src}");
+}
+
 /// Todo 878 negatives: any write that is not a fresh scalar literal of the
 /// slot's element type, or any escaping read, keeps every buffer (no free at
 /// the assignment either).

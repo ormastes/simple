@@ -52,6 +52,13 @@ pub(crate) struct ArrayMoveSites {
     /// `Analysis::block_release_locals`; lowering additionally requires
     /// that it stored a fresh buffer raw into the slot.
     pub block_release_locals: HashSet<usize>,
+    /// Todo 898 (a): members of `block_release_locals` whose `Let` binds a
+    /// pushed place's result (`var s = r.push(x)`, `var u = q.push(a).push(b)`)
+    /// and must hold a private copy: for the plain form, `r` or `s` may change
+    /// while `s` is in scope; a chain always (its later pushes must not land
+    /// in `q`). Membership means the block-end release frees that copy, so no
+    /// copy is ever left behind; every other bound push result stays an alias.
+    pub push_copy_lets: HashSet<usize>,
     /// S2 exit-edge release: for a `return` / `break` / `continue` statement
     /// (keyed by its address in the analysed function body), the
     /// `block_release_locals` whose declaration lexically dominates it and
@@ -176,6 +183,50 @@ fn place_root_local(e: &HirExpr) -> Option<usize> {
         HirExprKind::Local(idx) => Some(*idx),
         HirExprKind::FieldAccess { receiver, .. } => place_root_local(receiver),
         _ => None,
+    }
+}
+
+/// Todo 898 (a): the place whose buffer `e` hands back. `p.push(x)` /
+/// `p.append(x)` on a builtin array mutates `p` in place and returns `p`'s own
+/// buffer, so the result is an ALIAS of the place `p`, not a fresh array.
+/// The interpreter (copy-on-write values) keeps a second binding of it apart
+/// from `p`; this lane has no reference counts, so it copies only where the
+/// copy is proven released (`ArrayMoveSites::push_copy_lets`) and aliases
+/// everywhere else. `is_array` gates on the receiver's static type, so a user
+/// type's own `push` / `append` method never matches.
+pub(super) fn pushed_array_place<'e>(e: &'e HirExpr, is_array: &dyn Fn(TypeId) -> bool) -> Option<&'e HirExpr> {
+    match &e.kind {
+        HirExprKind::MethodCall {
+            receiver, method, args, ..
+        } if matches!(method.as_str(), "push" | "append")
+            && args.len() == 1
+            && is_place(&receiver.kind)
+            && is_array(receiver.ty) =>
+        {
+            Some(receiver)
+        }
+        _ => None,
+    }
+}
+
+/// Todo 898 (a): for `p.push(a).push(b)...` on a builtin array place `p`, the
+/// innermost `p.push(a)` node. Its result is `p`'s own buffer; a bound chain
+/// that lowering may copy (`ArrayMoveSites::push_copy_lets`) pushes the rest
+/// onto a private copy of it, so `p` keeps only its own push.
+pub(super) fn pushed_chain_head<'e>(value: &'e HirExpr, is_array: &dyn Fn(TypeId) -> bool) -> Option<&'e HirExpr> {
+    let mut node = value;
+    loop {
+        match &node.kind {
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } if matches!(method.as_str(), "push" | "append") && args.len() == 1 && is_array(receiver.ty) => {
+                if pushed_array_place(receiver, is_array).is_some() {
+                    return Some(receiver);
+                }
+                node = receiver;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -868,6 +919,7 @@ pub(crate) fn compute_borrow_summary(
                 obj_init_ok: HashSet::new(),
                 deps: Some(Vec::new()),
                 fresh: None,
+                push_copies: None,
             };
             scan.stmts(&def.body);
             for (idx, slot) in params.iter_mut().enumerate() {
@@ -1086,6 +1138,7 @@ fn compute_fresh_returns(
                     init: HashMap::new(),
                     stored: HashSet::new(),
                 }),
+                push_copies: None,
             };
             scan.stmts(&def.body);
             let fresh_scan = scan.fresh.take().unwrap_or_default();
@@ -1203,6 +1256,7 @@ pub(crate) fn compute_array_move_sites(
                 sites.block_release_locals,
                 sites.exit_release_locals,
                 sites.field_store_move_stmts,
+                sites.push_copy_lets,
             ) = a.block_release_locals(func, &sites.let_locals, &sites.field_store_locals);
             sites.block_release_owned_fields = a.owned_field_plans(func, &sites.block_release_locals);
             (sites.string_overwrite_locals, sites.string_final_drop_locals) = a.string_overwrite_locals(func);
@@ -2240,6 +2294,18 @@ struct ReleaseScan<'x, 'a> {
     deps: Option<Vec<(usize, String, usize, usize)>>,
     /// Fresh-return summary mode (`compute_fresh_returns`).
     fresh: Option<FreshScan>,
+    /// Todo 898 (a), release mode only (`block_release_locals`): see
+    /// `ArrayMoveSites::push_copy_lets`.
+    push_copies: Option<PushCopyScan>,
+}
+
+#[derive(Default)]
+struct PushCopyScan {
+    /// `Let`s of a pushed place's result in whose scope the place or the
+    /// bound local may change.
+    changes: HashSet<usize>,
+    /// `Let`s granted `init_ok` because lowering will bind a private copy.
+    lets: HashSet<usize>,
 }
 
 /// State of a `ReleaseScan` that analyses a function for
@@ -2562,7 +2628,45 @@ impl ReleaseScan<'_, '_> {
             if dead && self.statement_push(stmt) {
                 continue;
             }
+            self.note_push_bind_changes(stmt, rest);
             self.stmt(stmt, dead, loop_dead);
+        }
+    }
+
+    /// Todo 898 (a): `stmt` is `val s = p.push(x)` and `rest` is the scope of
+    /// `s`. Records `s` when `rest` may change `p` or `s`: only then can the
+    /// two be told apart, so only then is a private copy worth binding.
+    fn note_push_bind_changes(&mut self, stmt: &HirStmt, rest: &[HirStmt]) {
+        if self.push_copies.is_none() {
+            return;
+        }
+        let HirStmt::Let {
+            local_index,
+            value: Some(value),
+            ..
+        } = stmt
+        else {
+            return;
+        };
+        let registry = self.a.registry;
+        let Some(place) = pushed_array_place(value, &|ty| registry.get_array_element(ty).is_some()) else {
+            return;
+        };
+        let borrow = self.a.borrow;
+        let ro: ReadsParamOnly<'_> = &|callee, pos, nargs| borrow.is_some_and(|b| b.reads_param_only(callee, pos, nargs));
+        let bound = HirExpr {
+            kind: HirExprKind::Local(*local_index),
+            ty: value.ty,
+        };
+        let root_captured = place_root_local(place).is_some_and(|r| self.a.closure_locals.contains(&r));
+        // An index place (`m[0].push(x)`) is not tracked by the change scan.
+        let changes = matches!(place.kind, HirExprKind::Index { .. })
+            || stmts_may_change_place_with_captures(rest, place, ro, root_captured)
+            || stmts_may_change_place_with_captures(rest, &bound, ro, false);
+        if changes {
+            if let Some(push_copies) = self.push_copies.as_mut() {
+                push_copies.changes.insert(*local_index);
+            }
         }
     }
 
@@ -2578,10 +2682,19 @@ impl ReleaseScan<'_, '_> {
                 };
                 let slot_ty = self.a.local_ty(*local_index);
                 let elem = self.scalar_array_elem(slot_ty);
+                // Todo 898 (a): the result of a pushed place is bound through
+                // a private copy when the copy can matter (see
+                // `note_push_bind_changes`; a chain always).
+                let registry = self.a.registry;
+                let is_array = |ty: TypeId| registry.get_array_element(ty).is_some();
+                let push_copy = self.push_copies.as_ref().is_some_and(|p| {
+                    (p.changes.contains(local_index) && pushed_array_place(value, &is_array).is_some())
+                        || pushed_chain_head(value, &is_array).is_some()
+                });
                 let fresh = match &value.kind {
                     HirExprKind::Array(items) => items.iter().all(|it| is_release_scalar(it.ty)),
                     HirExprKind::ArrayRepeat { value: item, .. } => is_release_scalar(item.ty),
-                    kind => is_place(kind),
+                    kind => is_place(kind) || push_copy,
                 };
                 let fresh_string = slot_ty == TypeId::STRING
                     && value.ty == TypeId::STRING
@@ -2609,6 +2722,11 @@ impl ReleaseScan<'_, '_> {
                 let literal = elem.is_some() && fresh && self.scalar_array_elem(value.ty) == elem;
                 if literal || fresh_call || fresh_string {
                     self.init_ok.insert(*local_index);
+                }
+                if literal && push_copy {
+                    if let Some(push_copies) = self.push_copies.as_mut() {
+                        push_copies.lets.insert(*local_index);
+                    }
                 }
                 // A constructor literal of exactly the slot's type. Lowering
                 // additionally confirms the stored register is that
@@ -3142,7 +3260,12 @@ impl Analysis<'_> {
         func: &HirFunction,
         moved: &HashSet<usize>,
         handed_over_stores: &HashSet<usize>,
-    ) -> (HashSet<usize>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
+    ) -> (
+        HashSet<usize>,
+        HashMap<usize, Vec<usize>>,
+        HashMap<usize, usize>,
+        HashSet<usize>,
+    ) {
         let mut out = HashSet::new();
         // A module-init function only ASSIGNS globals (`module_pass.rs`
         // `lower_dynamic_init`: every module-level binding is an
@@ -3159,6 +3282,7 @@ impl Analysis<'_> {
             obj_init_ok: HashSet::new(),
             deps: None,
             fresh: None,
+            push_copies: Some(PushCopyScan::default()),
         };
         // Todo 878: a function that returns nothing drops its body's tail
         // value (`lower_function` ends it with `Return(None)`), so a
@@ -3226,7 +3350,11 @@ impl Analysis<'_> {
         }
         exit_sites.retain(|_, locals| !locals.is_empty());
         moves.retain(|_, idx| out.contains(idx));
-        (out, exit_sites, moves)
+        let push_copy_lets = scan
+            .push_copies
+            .map(|p| p.lets.into_iter().filter(|idx| out.contains(idx)).collect())
+            .unwrap_or_default();
+        (out, exit_sites, moves, push_copy_lets)
     }
 
     /// Returns (`string_overwrite_locals`, `string_final_drop_locals`). A `Let` in a

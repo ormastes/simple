@@ -1510,3 +1510,104 @@ fn lambda_value_struct_param_byval_matches_interpreter() {
         assert_success_parity(name, program, expected);
     }
 }
+
+/// `r.push(x)` on a builtin array returns the receiver's own buffer. A local
+/// bound to that result is a value of its own on the interpreter; the JIT
+/// used to alias the two (`let 2:2`, `chain 5:5`, `selffield 44 4`). It now
+/// binds a private copy wherever its block-end release frees the copy and
+/// the two arrays can be told apart (todo 898 a). Shapes where the JIT still
+/// aliases (escaping results, `[text]`, stores into other slots, unbound
+/// chains) are todo 1001 and are not asserted here.
+#[test]
+fn bound_push_result_is_a_private_copy_on_both_engines() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "push_result_let_bound.spl",
+            r#"fn main():
+    var r: [i64] = []
+    var s = r.push(1)
+    s.push(2)
+    print "let {r.len()}:{s.len()}"
+    var q: [i64] = [1]
+    var u = q.push(2).push(3)
+    u.push(4)
+    u.push(5)
+    print "chain {q.len()}:{u.len()}"
+    val v = r.push(9)
+    r.push(10)
+    print "val {r.len()}:{v.len()}"
+    var m: [[i64]] = [[1], [2]]
+    var row = m[0].push(5)
+    row.push(6)
+    print "index {m[0].len()}:{row.len()}"
+    var bytes: [u8] = [1u8]
+    var b2 = bytes.push(2u8)
+    b2.push(3u8)
+    print "bytes {bytes.len()}:{b2.len()}"
+main()
+"#,
+            "let 1:2\nchain 2:5\nval 3:2\nindex 2:3\nbytes 2:3\n",
+        ),
+        (
+            "push_result_field_bound.spl",
+            r#"class Box:
+    items: [i64]
+    me addm(x: i64) -> i64:
+        var r = self.items.push(x)
+        r.push(x)
+        r.len() * 10 + self.items.len()
+struct SB:
+    items: [i64]
+fn main():
+    var bx = Box(items: [1, 2])
+    print "selffield {bx.addm(6)} {bx.items.len()}"
+    var sb = SB(items: [1])
+    var t = sb.items.push(2)
+    t.push(3)
+    print "structfield {sb.items.len()}:{t.len()}"
+main()
+"#,
+            "selffield 43 3\nstructfield 2:3\n",
+        ),
+        (
+            // No copy is made for any of these; the engines agree because the
+            // alias is never observed.
+            "push_result_uncopied_shapes_agree.spl",
+            r#"class Row:
+    items: [i64]
+fn hp(heap: [i64], value: i64) -> [i64]:
+    var result = heap.push(value)
+    result
+fn fill(n: i64) -> [i64]:
+    var e: [i64] = []
+    var i = 0
+    while i < n:
+        e = e.push(i)
+        val _ = e.push(i)
+        e.push(i)
+        e = e.push(i).push(i)
+        i = i + 1
+    e
+fn main():
+    val e = fill(4)
+    print "self {e.len()} {e[19]}"
+    var xs: [Row] = [Row(items: []), Row(items: [])]
+    var h: [i64] = []
+    var i = 0
+    while i < 6:
+        xs[i % 2].items = xs[i % 2].items.push(i)
+        xs[xs.len() - 1].items = xs[xs.len() - 1].items.push(i).push(i)
+        h = hp(h, i)
+        i = i + 1
+    print "index {xs[0].items.len()} {xs[1].items.len()} heap {h.len()} {h[5]}"
+    val ro = h.push(7)
+    print "readonly {ro.len()}:{h.len()}"
+main()
+"#,
+            "self 20 3\nindex 3 15 heap 6 5\nreadonly 7:7\n",
+        ),
+    ];
+    for (name, program, expected) in cases {
+        assert_success_parity(name, program, expected);
+    }
+}

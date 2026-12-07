@@ -380,6 +380,29 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Todo 898 (a): the receiver of a one-argument `push` / `append`. For
+    /// the chain a `push_copy_lets` binding lowers (`var u = q.push(a).push(b)`)
+    /// the inner push returns `q`'s own buffer and the rest of the chain
+    /// appends to a private copy of it, so `q` keeps only its own push, as on
+    /// the interpreter. The copy is released with the bound local.
+    pub(super) fn lower_push_receiver(&mut self, receiver: &HirExpr) -> MirLowerResult<VReg> {
+        let receiver_reg = self.lower_expr(receiver)?;
+        if self.push_chain_copy_head != Some(receiver as *const HirExpr as usize) {
+            return Ok(receiver_reg);
+        }
+        self.push_chain_copy_head = None;
+        self.with_func(|func, current_block| {
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: crate::mir::effects::CallTarget::from_name("rt_array_copy"),
+                args: vec![receiver_reg],
+            });
+            dest
+        })
+    }
+
     pub(super) fn lower_method_call_expr(
         &mut self,
         receiver: &HirExpr,
@@ -1773,7 +1796,11 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
-        let mut receiver_reg = self.lower_expr(receiver)?;
+        let mut receiver_reg = if matches!(method, "push" | "append") && args.len() == 1 {
+            self.lower_push_receiver(receiver)?
+        } else {
+            self.lower_expr(receiver)?
+        };
         let mut arg_regs = Vec::new();
         for arg in args {
             arg_regs.push(self.lower_expr(arg)?);
