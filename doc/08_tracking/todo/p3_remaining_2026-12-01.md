@@ -396,7 +396,14 @@ Open pure-Simple work carried forward:
    twin-verified; baseline -35), `io/vulkan_sffi` 34 (the
    graphics-pipeline vulkan family, twin-verified; no baseline rows), and
    `graphics2d_sffi` 48 (the Lyon tessellation family, conventions from
-   the file's own hints + docs.rs/lyon; baseline -48). Frontier remaining:
-   rapier2d_sffi 48, process_ops 59, then torch 138 / sffi 121 /
+   the file's own hints + docs.rs/lyon; baseline -48). Batch 27 (2026-12-07, #15074) took
+   `rapier2d_sffi` 48 (creators non-positive-failed per the file's own
+   hint, bool ops, queries; baseline -48). Batch 28 (2026-12-07, #15076)
+   took `process_ops` 59 (run-family -1 sentinel tuples, runtime-kind
+   probes, last-child metrics, the v3/v4/inspection 'runtime-owned
+   versioned result projection' value bridges, scalar families; 53
+   evidence_required + 6 evidence_claim_unverified name-triggered) — THE
+   nogc_sync_mut/io FRONTIER CLUSTER (588 symbols at the re-measurement)
+   IS FULLY WORKED. Frontier remaining: torch 138 / sffi 121 /
    nogc_async_mut io 62 / simple_core 46 / engine2d 38 /
-   app-interpreter-ffi 17 and the rest.
+   app-interpreter-ffi 17 and the rest of the 1361; 1614 untouched after.
