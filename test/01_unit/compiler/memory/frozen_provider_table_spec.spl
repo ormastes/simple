@@ -1,0 +1,121 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/20.hir/frozen_provider_table_v1.spl 0%
+"""
+# Frozen provider declaration table (`FPT1`) and private importer overlay
+
+**Category:** Compiler / HIR
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Purpose and Audience
+
+Verifies the pseudo-immutable Build -> Seal -> Name -> Publish -> Borrow ->
+Overlay -> Retire contract, bounds validation on corrupt/truncated inputs, and
+deduplicated multi-importer aliasing without HIR declaration replicas.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, FPT_DECL_STRUCT,
+    ProviderDeclInputV1, FrozenProviderArtifactV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_decode_validated_v1,
+    frozen_provider_store_new_v1, frozen_provider_publish_v1,
+    frozen_provider_pin_v1, frozen_provider_retire_pin_v1,
+    frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1,
+    frozen_provider_decl_ref_v1, frozen_provider_resolve_ordinary_v1,
+    frozen_provider_load_inline_body_v1, frozen_provider_stats_sdn_v1}
+
+fn _make_io_provider(gen: i64, read_body_dig: text, inline_body: text) -> Result<FrozenProviderArtifactV1, text>:
+    var b = frozen_provider_builder_new_v1("std.io", "x86_64-linux")
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "read", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+        signature_digest: "sig-read-v1", abi_digest: "abi-c-v1",
+        body_digest: read_body_dig, inline_body_bytes: []
+    )).unwrap()
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "fast_byte", kind: FPT_DECL_FN, is_public: true, is_inline: true,
+        signature_digest: "sig-fast-v1", abi_digest: "abi-c-v1",
+        body_digest: "bdig-" + inline_body,
+        inline_body_bytes: text_to_utf8_bytes(inline_body)
+    )).unwrap()
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "Buffer", kind: FPT_DECL_STRUCT, is_public: true, is_inline: false,
+        signature_digest: "sig-buf-v1", abi_digest: "abi-buf-v1",
+        body_digest: "bdig-buf", inline_body_bytes: []
+    )).unwrap()
+    frozen_provider_seal_v1(b, gen)
+
+describe "Frozen provider table build, seal, and validation":
+    it "rejects truncated artifacts, bad magic, and tampered digests":
+        # @req REQ-SSPEC-COMPILER
+        step("seal a valid FPT1 provider artifact")
+        val art = _make_io_provider(1, "body-read-v1", "inline-v1").unwrap()
+        val decoded = frozen_provider_decode_validated_v1(art.encoded_bytes)
+        assert_true(decoded.is_ok())
+        assert_equal(decoded.unwrap().rows.len(), 3)
+
+        step("reject truncated payload")
+        var truncated: [u8] = []
+        var i = 0
+        while i < 24:
+            truncated.push(art.encoded_bytes[i])
+            i = i + 1
+        assert_true(frozen_provider_decode_validated_v1(truncated).is_err())
+
+        step("reject bad magic")
+        var bad_magic = art.encoded_bytes
+        bad_magic[0] = 0x58u8
+        assert_true(frozen_provider_decode_validated_v1(bad_magic).is_err())
+
+        step("reject out-of-bounds offset even before digest check or checksum failure")
+        var bad_digest = art.encoded_bytes
+        bad_digest[bad_digest.len() - 1] = 0x7Au8
+        assert_true(frozen_provider_decode_validated_v1(bad_digest).is_err())
+
+describe "Frozen provider multi-importer aliasing without replicas":
+    it "shares one frozen row between two workers with distinct aliases":
+        # @req REQ-SSPEC-COMPILER
+        step("publish generation 1 into store")
+        val art = _make_io_provider(1, "body-read-v1", "inline-v1").unwrap()
+        var store = frozen_provider_store_new_v1(1048576, 64, "proc-1")
+        store = frozen_provider_publish_v1(store, art).unwrap()
+        assert_equal(store.artifacts.keys().len(), 1)
+
+        step("two workers pin the same artifact and bind distinct local aliases")
+        val read_ref = frozen_provider_decl_ref_v1(art, "read").unwrap()
+        val p1 = frozen_provider_pin_v1(store, "std.io", 1)
+        assert_true(p1.ok)
+        store = p1.store
+        val p2 = frozen_provider_pin_v1(store, "std.io", 1)
+        assert_true(p2.ok)
+        store = p2.store
+
+        var ov1 = frozen_provider_overlay_new_v1("worker-A")
+        ov1 = frozen_provider_overlay_bind_v1(ov1, "fast_io.read", read_ref, false, "a.spl:10", false)
+        var ov2 = frozen_provider_overlay_new_v1("worker-B")
+        ov2 = frozen_provider_overlay_bind_v1(ov2, "io.read", read_ref, true, "b.spl:22", false)
+
+        val r1 = frozen_provider_resolve_ordinary_v1(store, p1.lease, ov1, "fast_io.read")
+        val r2 = frozen_provider_resolve_ordinary_v1(store, p2.lease, ov2, "io.read")
+        assert_true(r1.ok)
+        assert_true(r2.ok)
+        assert_equal(r1.decl.decl_ref.ordinal, r2.decl.decl_ref.ordinal)
+        assert_equal(r1.decl.name, "read")
+        assert_equal(r2.decl.name, "read")
+        assert_equal(r1.overlay.inline_body_loads, 0)
+        assert_equal(r2.overlay.inline_body_loads, 0)
+
+        step("explicit inline load increments inline_body_loads only for inline decl")
+        val fast_ref = frozen_provider_decl_ref_v1(art, "fast_byte").unwrap()
+        var ov_inl = frozen_provider_overlay_bind_v1(r1.overlay, "io.fast_byte", fast_ref, false, "a.spl:12", true)
+        val bres = frozen_provider_load_inline_body_v1(store, p1.lease, ov_inl, "io.fast_byte")
+        assert_true(bres.ok)
+        assert_equal(bres.overlay.inline_body_loads, 1)
+
+        step("retire pins cleanly and verify SDN summary")
+        store = frozen_provider_retire_pin_v1(store, p1.lease).store
+        store = frozen_provider_retire_pin_v1(store, p2.lease).store
+        val sdn = frozen_provider_stats_sdn_v1(store)
+        assert_true(sdn.contains("active_pins: 0"))

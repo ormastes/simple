@@ -1,0 +1,294 @@
+# @req REQ-MEM-001 REQ-MEM-002 REQ-MEM-003 REQ-MEM-004 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007 REQ-MEM-008
+# @cover src/app/buildrunner/shared_memory_session_v1.spl 80%
+# @manual_section BuildRunner & Compiler Shared Memory Efficiency
+
+"""
+# Carbon Compiler & BuildRunner Shared Memory Specification
+
+**Requirements:** doc/02_requirements/feature/carbon_compiler_buildrunner_shared_memory.md
+**Plan:** doc/03_plan/sys_test/carbon_compiler_buildrunner_shared_memory.md
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Overview
+
+Specifies end-to-end shared-memory and memory-efficiency contracts across the
+Simple compiler (`BatchMemoryCountersV1`, `FrozenProviderStoreV1`,
+`ObjectHandoffQueueV1`, `PointcutMatchCacheV1`) and `BuildRunner`
+(`BuildRunnerSharedMemorySessionV1`).
+
+A single published provider generation (`FPT1`) is pinned once per build ID
+without HIR duplication across importers or workers, bounded by Carbon
+`FiberSchedV1` byte-token backpressure, and unconditionally retired (cleaning
+pins and unpinned stale generations) upon completion, missing provider, or
+mid-pipeline cancellation.
+"""
+
+use std.spec.step
+use std.spec.{describe, context, it, expect, assert_equal, assert_true, assert_false}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.compiler_service.{
+    RUNNER_MODE_ON_WARM,
+    CompilerServiceUnitV1, CompilerServiceRequestV1,
+    CompilerServiceArtifactV1, CompilerServiceDiagnosticV1,
+    compiler_concurrency_policy_default_v1}
+use std.common.task_runner.fiber_scheduler.{fiber_sched_new, fiber_sched_is_backpressured}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use compiler.common.cache_contract.aspect_match_shard_v1.{
+    JoinPointFactV1, directory_join_point_facts_v1,
+    pointcut_selector_parse_v1, pointcut_match_cache_new_v1,
+    pointcut_match_cache_acquire_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchReclaimPortV1,
+    batch_memory_counters_empty_v1, batch_mir_estimate_bytes_v1,
+    batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
+    batch_memory_record_batch_flushed_v1, batch_memory_counters_to_sdn_v1,
+    batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1}
+use compiler.hir.frozen_provider_table_v1.{
+    FPT_DECL_FN, ProviderDeclInputV1, FrozenProviderArtifactV1,
+    frozen_provider_builder_new_v1, frozen_provider_builder_add_v1,
+    frozen_provider_seal_v1, frozen_provider_has_generation_v1,
+    frozen_provider_pin_v1, frozen_provider_retire_pin_v1,
+    frozen_provider_evict_unpinned_v1, frozen_provider_overlay_new_v1,
+    frozen_provider_overlay_bind_v1, frozen_provider_decl_ref_v1,
+    frozen_provider_resolve_ordinary_v1, frozen_provider_consumer_needs_rebuild_v1}
+use compiler.driver.driver_build.smf_object_spool_v1.{
+    smf_object_spool_begin_v1, smf_object_spool_put_v1, smf_object_spool_release_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, ObjectHandoffPolicyV1,
+    object_handoff_from_smf_spool_v1, object_handoff_publish_file_v1,
+    object_handoff_ordered_descriptors_v1, object_handoff_sync_fiber_sched_v1,
+    object_window_begin_v1, object_window_index_descriptor_v1,
+    object_window_read_slice_v1}
+use app.buildrunner.shared_memory_session_v1.{
+    buildrunner_shared_mem_session_new_v1, buildrunner_shared_mem_publish_provider_v1,
+    buildrunner_shared_mem_pin_build_v1, buildrunner_shared_mem_retire_build_v1,
+    buildrunner_shared_mem_execute_pipelined_v1, buildrunner_shared_mem_receipt_sdn_v1}
+
+fn _spipe_provider(provider_id: text, gen: i64, body_dig: text, inline_body: text) -> FrozenProviderArtifactV1:
+    var b = frozen_provider_builder_new_v1(provider_id, "x86_64-linux")
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "read", kind: FPT_DECL_FN, is_public: true, is_inline: false,
+        signature_digest: "sig-read", abi_digest: "c-v1",
+        body_digest: body_dig, inline_body_bytes: []
+    )).unwrap()
+    b = frozen_provider_builder_add_v1(b, ProviderDeclInputV1(
+        name: "fast_inline", kind: FPT_DECL_FN, is_public: true, is_inline: true,
+        signature_digest: "sig-fast", abi_digest: "c-v1",
+        body_digest: "dig-" + inline_body,
+        inline_body_bytes: text_to_utf8_bytes(inline_body)
+    )).unwrap()
+    frozen_provider_seal_v1(b, gen).unwrap()
+
+fn _spipe_elf(seed: i64, n: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i = 4
+    while i < n:
+        out.push(((seed + i * 5) % 251).to_u8())
+        i = i + 1
+    out
+
+fn _spipe_request(unit_names: [text]) -> CompilerServiceRequestV1:
+    val policy = compiler_concurrency_policy_default_v1(RUNNER_MODE_ON_WARM, 2, 2, 2)
+    var units: [CompilerServiceUnitV1] = []
+    for name in unit_names:
+        units.push(CompilerServiceUnitV1(
+            unit_id: name,
+            source_path: "src/{name}.spl",
+            source_digest: sha256_text("src-" + name),
+            iface_digest: sha256_text("iface-" + name),
+            est_bytes: 2048,
+            scc_id: "scc-" + name,
+            has_macro_barrier: false,
+            has_aop_barrier: false,
+            dependencies: [],
+            outputs: ["build/{name}.o"]
+        ))
+    CompilerServiceRequestV1(
+        target_triple: "x86_64-unknown-linux-gnu",
+        backend: "llvm",
+        build_profile: "release",
+        producer_digest: sha256_text("stage2-producer"),
+        toolchain_digest: sha256_text("llvm-23"),
+        concurrency: policy,
+        units: units,
+        previous_verified_digest: ""
+    )
+
+fn _spipe_stage_ok(u: CompilerServiceUnitV1, stage: i64) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>:
+    if stage == 4:
+        val art = CompilerServiceArtifactV1(
+            unit_id: u.unit_id,
+            output_path: u.outputs[0],
+            output_digest: sha256_text("obj-" + u.unit_id),
+            byte_len: 1024
+        )
+        return Ok(([art], []))
+    Ok(([], []))
+
+var _spipe_claimed: [i64] = []
+var _spipe_released: [i64] = []
+
+fn _spipe_share(id: i64) -> bool:
+    _spipe_claimed.push(id)
+    id > 0
+
+fn _spipe_release(id: i64) -> bool:
+    _spipe_released.push(id)
+    true
+
+describe "BuildRunner shared memory & compiler efficiency SPipe specification":
+    context "shared provider deduplication across workers and BuildRunner sessions":
+        it "shares one frozen provider generation across 16 importers and retires pins cleanly":
+            # @req REQ-MEM-002 REQ-MEM-003 REQ-MEM-008
+            val tmp = "build/tmp/spipe_shared_mem_runner"
+            val policy = ObjectHandoffPolicyV1(
+                high_watermark_bytes: 1024, low_watermark_bytes: 256,
+                max_ram_object_bytes: 512, disk_free_reserve_bytes: 256,
+                provider_accepts_buffers: false, single_unit_emergency_reserve_bytes: 128)
+            var session = buildrunner_shared_mem_session_new_v1(
+                1048576, 16, "spipe-runner", "{tmp}/fpt_store", policy, "{tmp}/spool", "{tmp}/cas")
+
+            step("Publish generation 1 of core.io once into BuildRunner session")
+            val art1 = _spipe_provider("core.io", 1, "b1", "inl_v1")
+            session = buildrunner_shared_mem_publish_provider_v1(session, art1).unwrap()
+
+            step("Bind 16 distinct importer overlays against the single resident generation")
+            val pin_read = frozen_provider_pin_v1(session.provider_store, "core.io", 1)
+            assert_true(pin_read.ok)
+            session.provider_store = pin_read.store
+            val decl_ref = frozen_provider_decl_ref_v1(art1, "read").unwrap()
+            var imp = 0
+            while imp < 16:
+                var ov = frozen_provider_overlay_new_v1("importer-{imp}")
+                ov = frozen_provider_overlay_bind_v1(ov, "alias_{imp}.read", decl_ref, false, "m{imp}.spl:1", false)
+                val r = frozen_provider_resolve_ordinary_v1(session.provider_store, pin_read.lease, ov, "alias_{imp}.read")
+                assert_true(r.ok)
+                assert_equal(r.overlay.inline_body_loads, 0)
+                imp = imp + 1
+            session.provider_store = frozen_provider_retire_pin_v1(session.provider_store, pin_read.lease).store
+
+            step("Run pipelined build under BuildRunnerSharedMemorySessionV1 and verify zero leaked pins")
+            val req = _spipe_request(["alpha", "beta", "gamma"])
+            val run1 = buildrunner_shared_mem_execute_pipelined_v1(
+                session, "build-001", ["core.io"], req, 65536, 65536, -1, false, _spipe_stage_ok)
+            assert_true(run1.receipt.ok)
+            assert_false(run1.receipt.cancelled)
+            assert_equal(run1.receipt.providers_pinned, 1)
+            assert_equal(run1.receipt.provider_generations_resident, 1)
+            assert_equal(run1.receipt.provider_active_pins_after_run, 0)
+            val sdn = buildrunner_shared_mem_receipt_sdn_v1(run1.receipt)
+            assert_true(sdn.contains("buildrunner_shared_memory_receipt_v1:"))
+            assert_true(sdn.contains("provider_active_pins_after_run: 0"))
+            dir_remove(tmp, true)
+
+        it "rolls back missing provider pins and releases all pins on mid-pipeline cancellation":
+            # @req REQ-MEM-004 REQ-MEM-008
+            val tmp = "build/tmp/spipe_shared_mem_cancel"
+            val policy = ObjectHandoffPolicyV1(
+                high_watermark_bytes: 1024, low_watermark_bytes: 256,
+                max_ram_object_bytes: 512, disk_free_reserve_bytes: 256,
+                provider_accepts_buffers: false, single_unit_emergency_reserve_bytes: 128)
+            var session = buildrunner_shared_mem_session_new_v1(
+                1048576, 16, "spipe-cancel", "{tmp}/fpt_store", policy, "{tmp}/spool", "{tmp}/cas")
+            session = buildrunner_shared_mem_publish_provider_v1(
+                session, _spipe_provider("core.io", 1, "b1", "inl1")).unwrap()
+
+            step("Missing second provider fails closed with zero partial pin leak")
+            val bad_pin = buildrunner_shared_mem_pin_build_v1(session, "bad-build", ["core.io", "missing.mod"])
+            assert_false(bad_pin.ok)
+            session = bad_pin.session
+            assert_equal(session.active_build_pins.keys().len(), 0)
+
+            step("Publish generation 2 while paused reader holds generation 1, then cancel build-002")
+            val art2 = _spipe_provider("core.io", 2, "b2", "inl2")
+            val p1 = frozen_provider_pin_v1(session.provider_store, "core.io", 1)
+            session.provider_store = p1.store
+            session = buildrunner_shared_mem_publish_provider_v1(session, art2).unwrap()
+
+            val req = _spipe_request(["u1", "u2"])
+            val cancelled_run = buildrunner_shared_mem_execute_pipelined_v1(
+                session, "build-002", ["core.io"], req, 65536, 65536, 2, false, _spipe_stage_ok)
+            assert_false(cancelled_run.receipt.ok)
+            assert_true(cancelled_run.receipt.cancelled)
+            session = cancelled_run.session
+            assert_false(session.active_build_pins.contains_key("build-002"))
+            assert_true(frozen_provider_has_generation_v1(session.provider_store, "core.io", 1))
+
+            step("Retiring the paused reader allows eviction of generation 1")
+            session.provider_store = frozen_provider_retire_pin_v1(session.provider_store, p1.lease).store
+            session.provider_store = frozen_provider_evict_unpinned_v1(session.provider_store, true)
+            assert_false(frozen_provider_has_generation_v1(session.provider_store, "core.io", 1))
+            assert_true(frozen_provider_has_generation_v1(session.provider_store, "core.io", 2))
+            dir_remove(tmp, true)
+
+    context "batch MIR reclamation, AOP witness, and zero-copy object handoff":
+        it "tracks per-batch reclamation, AOP negative match, linker window, and disk-full recovery":
+            # @req REQ-MEM-001 REQ-MEM-005 REQ-MEM-006 REQ-MEM-007
+            _spipe_claimed = []
+            _spipe_released = []
+            val port = BatchReclaimPortV1(share_fn: _spipe_share, release_fn: _spipe_release)
+            var bc = batch_memory_counters_empty_v1()
+            val est = batch_mir_estimate_bytes_v1(5, 2, 0)
+            val claimed = batch_mir_claim_handle_with_v1(101, true, port)
+            assert_true(claimed)
+            bc = batch_memory_record_module_live_v1(bc, est, claimed)
+            val released = batch_mir_reclaim_handle_with_v1(101, claimed, port)
+            bc = batch_memory_record_module_retired_v1(bc, est, released)
+            bc = batch_memory_record_batch_flushed_v1(bc)
+            assert_equal(bc.live_mir_modules, 0)
+            assert_equal(bc.modules_reclaimed, 1)
+            assert_true(batch_memory_counters_to_sdn_v1(bc).contains("modules_reclaimed: 1"))
+
+            step("AOP cached negative match invalidates when generated join point arrives")
+            val sel = pointcut_selector_parse_v1("execution(trace_*)")
+            var cache = pointcut_match_cache_new_v1()
+            val f_empty = directory_join_point_facts_v1("app/mod", ["app/mod/a.spl"], [], [], true)
+            val a1 = pointcut_match_cache_acquire_v1(cache, sel, f_empty)
+            cache = a1.cache
+            assert_equal(a1.shard.sorted_matching_ids.len(), 0)
+            val f_gen = directory_join_point_facts_v1("app/mod", ["app/mod/a.spl", "app/mod/gen.spl"],
+                [JoinPointFactV1(id: "jp_gen", kind: "forward", symbol: "trace_emit", attrs: [],
+                    owner_file: "app/mod/gen.spl", base_body_digest: "dg")], [], true)
+            val a2 = pointcut_match_cache_acquire_v1(cache, sel, f_gen)
+            assert_false(a2.hit)
+            assert_equal(a2.shard.sorted_matching_ids[0], "jp_gen")
+
+            step("Object handoff reuses SMF spool with 0 hit writes, bounded window, and disk-reserve guard")
+            val tmp = "build/tmp/spipe_obj_handoff"
+            val policy = ObjectHandoffPolicyV1(
+                high_watermark_bytes: 512, low_watermark_bytes: 128,
+                max_ram_object_bytes: 256, disk_free_reserve_bytes: 512,
+                provider_accepts_buffers: false, single_unit_emergency_reserve_bytes: 64)
+            var session = buildrunner_shared_mem_session_new_v1(
+                1048576, 8, "spipe-obj", "{tmp}/fpt", policy, "{tmp}/spool", "{tmp}/cas")
+            var spool = smf_object_spool_begin_v1("{tmp}/smf")
+            spool = smf_object_spool_put_v1(spool, "unit.cached", _spipe_elf(3, 96))
+            val adp = object_handoff_from_smf_spool_v1(session.handoff_queue, spool, "unit.cached", 1, 1, "x86_64-linux")
+            assert_true(adp.ok)
+            session.handoff_queue = adp.queue
+            assert_equal(session.handoff_queue.payload_writes_on_hit, 0)
+
+            val full_err = object_handoff_publish_file_v1(
+                session.handoff_queue, OBJ_INPUT_NATIVE, "x86_64-linux", "late.o", 0, 1,
+                _spipe_elf(9, 128), 500, false)
+            assert_false(full_err.ok)
+            assert_equal(full_err.error, "disk-reserve-exhausted")
+
+            val late_ok = object_handoff_publish_file_v1(
+                session.handoff_queue, OBJ_INPUT_NATIVE, "x86_64-linux", "late.o", 0, 1,
+                _spipe_elf(9, 128), 8192, false)
+            assert_true(late_ok.ok)
+            session.handoff_queue = late_ok.queue
+            val ordered = object_handoff_ordered_descriptors_v1(session.handoff_queue)
+            assert_equal(ordered[0].logical_name, "late.o")
+            assert_equal(ordered[1].logical_name, "unit.cached")
+
+            var win = object_window_begin_v1(64)
+            win = object_window_index_descriptor_v1(win, late_ok.descriptor).unwrap()
+            assert_equal(win.live_window_bytes, 0)
+            val sl = object_window_read_slice_v1(win, late_ok.descriptor, 64, 64)
+            assert_true(sl.ok)
+            assert_equal(sl.bytes.len(), 64)
+            val _sp = smf_object_spool_release_v1(spool)
+            dir_remove(tmp, true)

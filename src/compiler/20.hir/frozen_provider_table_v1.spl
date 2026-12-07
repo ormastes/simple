@@ -1,0 +1,963 @@
+# Frozen provider declaration table & private importer overlay (Carbon Cut 2).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §3, §4
+#
+# Implements the pseudo-immutable node contract for TLDR / HIR export surfaces:
+#   Build -> Seal -> Name -> Publish -> Borrow -> Rewrite -> Retire
+#
+# One provider generation is packed into a bounds-validated binary artifact
+# (`FPT1`) and shared across importers/fibers/workers. Importers keep ONLY a
+# lightweight `ImporterBindingOverlayV1` holding local aliases, visibility, and
+# use-site spans, avoiding per-importer HIR/TLDR symbol row replicas.
+#
+# Format `FPT1` (all integers unsigned 32-bit little-endian):
+#   Header (52 bytes):
+#     [0..4]   magic "FPT1"
+#     [4..8]   version = 1
+#     [8..12]  layout_tag = 0x01040201 (LE, 32-bit offsets)
+#     [12..16] row_count
+#     [16..20] provider_id_off (rel to string_pool_offset)
+#     [20..24] provider_id_len
+#     [24..28] variant_off (rel to string_pool_offset)
+#     [28..32] variant_len
+#     [32..36] string_pool_offset (= 52 + row_count * 48)
+#     [36..40] string_pool_len
+#     [40..44] body_section_offset (= string_pool_offset + string_pool_len)
+#     [44..48] body_section_len
+#     [48..52] generation
+#   Row table (row_count * 48 bytes; 12 x u32 LE per row):
+#     name_off, name_len, kind, flags,
+#     sig_digest_off, sig_digest_len,
+#     abi_digest_off, abi_digest_len,
+#     body_digest_off, body_digest_len,
+#     body_off (rel to body_section_offset), body_len
+#   String pool (string_pool_len bytes): strict UTF-8 verified bytes
+#   Inline body section (body_section_len bytes): inline payloads only
+#   Trailer (64 bytes): lowercase SHA-256 hex digest of header..end-of-body
+
+use std.common.crypto.sha256.{sha256_u8_hex, sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
+use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
+    file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
+    secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+
+pub val FPT_HEADER_BYTES_V1: i64 = 52
+pub val FPT_ROW_BYTES_V1: i64 = 48
+pub val FPT_TRAILER_DIGEST_BYTES_V1: i64 = 64
+pub val FPT_VERSION_V1: i64 = 1
+pub val FPT_LAYOUT_TAG_V1: i64 = 17039873  # 0x01040201
+pub val FPT_MAX_ARTIFACT_BYTES_V1: i64 = 268435456  # 256 MiB
+
+pub val FPT_TABLE_DECL: i64 = 1
+pub val FPT_TABLE_INLINE_BODY: i64 = 2
+
+pub val FPT_DECL_FN: i64 = 1
+pub val FPT_DECL_STRUCT: i64 = 2
+pub val FPT_DECL_CLASS: i64 = 3
+pub val FPT_DECL_ENUM: i64 = 4
+pub val FPT_DECL_TRAIT: i64 = 5
+pub val FPT_DECL_CONST: i64 = 6
+pub val FPT_DECL_EXTERN_FN: i64 = 7
+
+val FPT_FLAG_PUBLIC: i64 = 1
+val FPT_FLAG_INLINE: i64 = 2
+
+# reason: declaration metadata DTO carries kind enum tag and visibility/inline flags
+@allow(primitive_api)
+pub struct ProviderDeclInputV1:
+    name: text
+    kind: i64
+    is_public: bool
+    is_inline: bool
+    signature_digest: text
+    abi_digest: text
+    body_digest: text
+    inline_body_bytes: [u8]
+
+# reason: typed boundary reference carries generation version, table kind, and row ordinal
+@allow(primitive_api)
+pub struct ProviderDeclRefV1:
+    artifact_id: text
+    provider_id: text
+    generation: i64
+    table_kind: i64
+    ordinal: i64
+
+# reason: binary FPT1 declaration row stores validated u32 offsets, lengths, kind, and flags
+@allow(primitive_api)
+pub struct FrozenProviderDeclRowV1:
+    name_off: i64
+    name_len: i64
+    kind: i64
+    flags: i64
+    sig_digest_off: i64
+    sig_digest_len: i64
+    abi_digest_off: i64
+    abi_digest_len: i64
+    body_digest_off: i64
+    body_digest_len: i64
+    body_off: i64
+    body_len: i64
+
+# reason: resolved declaration view exposes kind, visibility/inline flags, and inline byte length
+@allow(primitive_api)
+pub struct ResolvedProviderDeclV1:
+    decl_ref: ProviderDeclRefV1
+    name: text
+    kind: i64
+    is_public: bool
+    is_inline: bool
+    signature_digest: text
+    abi_digest: text
+    body_digest: text
+    inline_body_len: i64
+
+# reason: private builder tracks sealed status flag before artifact freeze
+@allow(primitive_api)
+pub struct FrozenProviderBuilderV1:
+    provider_id: text
+    variant_digest: text
+    inputs: [ProviderDeclInputV1]
+    seen_names: Dict<text, bool>
+    sealed: bool
+
+# reason: immutable sealed FPT1 artifact stores binary offsets, lengths, and generation number
+@allow(primitive_api)
+pub struct FrozenProviderArtifactV1:
+    artifact_id: text
+    provider_id: text
+    generation: i64
+    variant_digest: text
+    content_digest: text
+    encoded_bytes: [u8]
+    string_pool_offset: i64
+    string_pool_len: i64
+    body_section_offset: i64
+    body_section_len: i64
+    rows: [FrozenProviderDeclRowV1]
+    name_to_ordinal: Dict<text, i64>
+    backing_path: text
+
+# reason: pin lease tracks generation, monotonic lease ID, and active boolean guard
+@allow(primitive_api)
+pub struct ProviderPinLeaseV1:
+    artifact_id: text
+    provider_id: text
+    generation: i64
+    process_instance_id: text
+    lease_id: i64
+    active: bool
+
+# reason: private importer overlay entry stores reexport and inline-use booleans
+@allow(primitive_api)
+pub struct ImporterBindingEntryV1:
+    local_name: text
+    target_ref: ProviderDeclRefV1
+    is_public_reexport: bool
+    use_site_span_label: text
+    uses_inline_body: bool
+
+# reason: private importer overlay tracks lookup and inline-body load counts
+@allow(primitive_api)
+pub struct ImporterBindingOverlayV1:
+    importer_id: text
+    bindings: Dict<text, ImporterBindingEntryV1>
+    binding_order: [text]
+    ordinary_lookups: i64
+    inline_body_loads: i64
+
+# reason: generation store carries byte/entry capacity limits, eviction stats, and lease counters
+@allow(primitive_api)
+pub struct FrozenProviderStoreV1:
+    artifacts: Dict<text, FrozenProviderArtifactV1>
+    latest_generation: Dict<text, i64>
+    pin_counts: Dict<text, i64>
+    lru_order: [text]
+    resident_bytes: i64
+    max_bytes: i64
+    max_entries: i64
+    evictions: i64
+    next_lease_id: i64
+    process_instance_id: text
+    storage_root: text
+
+# reason: pin operation result carries ok/error status around updated store and lease
+@allow(primitive_api)
+pub struct FrozenProviderPinResultV1:
+    ok: bool
+    error: text
+    store: FrozenProviderStoreV1
+    lease: ProviderPinLeaseV1
+
+# reason: resolve operation result carries ok/error status around resolved declaration and overlay
+@allow(primitive_api)
+pub struct FrozenProviderResolveResultV1:
+    ok: bool
+    error: text
+    decl: ResolvedProviderDeclV1
+    overlay: ImporterBindingOverlayV1
+
+# reason: inline body load result carries ok/error status around body byte payload and overlay
+@allow(primitive_api)
+pub struct FrozenProviderBodyResultV1:
+    ok: bool
+    error: text
+    body_bytes: [u8]
+    overlay: ImporterBindingOverlayV1
+
+fn _fpt_kind_valid(kind: i64) -> bool:
+    kind >= FPT_DECL_FN and kind <= FPT_DECL_EXTERN_FN
+
+fn _fpt_artifact_key(provider_id: text, generation: i64) -> text:
+    "{provider_id}@{generation}"
+
+fn _fpt_range_valid(total_len: i64, offset: i64, length: i64) -> bool:
+    if offset < 0 or length < 0 or total_len < 0:
+        return false
+    if offset > total_len or length > total_len:
+        return false
+    offset + length <= total_len
+
+fn _fpt_push_u32_le(out: [u8], v: i64) -> [u8]:
+    var buf = out
+    buf.push((v & 255).to_u8())
+    buf.push(((v >> 8) & 255).to_u8())
+    buf.push(((v >> 16) & 255).to_u8())
+    buf.push(((v >> 24) & 255).to_u8())
+    buf
+
+fn _fpt_read_u32_le(bytes: [u8], offset: i64) -> i64:
+    val b0 = bytes[offset].to_i64()
+    val b1 = bytes[offset + 1].to_i64()
+    val b2 = bytes[offset + 2].to_i64()
+    val b3 = bytes[offset + 3].to_i64()
+    b0 + (b1 << 8) + (b2 << 16) + (b3 << 24)
+
+fn _fpt_slice_bytes(bytes: [u8], offset: i64, length: i64) -> [u8]:
+    var out: [u8] = []
+    var i = 0
+    while i < length:
+        out.push(bytes[offset + i])
+        i = i + 1
+    out
+
+fn _fpt_append_bytes(dst: [u8], src: [u8]) -> [u8]:
+    var out = dst
+    var i = 0
+    while i < src.len():
+        out.push(src[i])
+        i = i + 1
+    out
+
+fn _fpt_decode_utf8_range(bytes: [u8], section_off: i64, section_len: i64,
+        rel_off: i64, length: i64) -> Result<text, text>:
+    if not _fpt_range_valid(section_len, rel_off, length):
+        return Err("string-range-out-of-bounds")
+    val slice = _fpt_slice_bytes(bytes, section_off + rel_off, length)
+    if not utf8_bytes_valid(slice):
+        return Err("invalid-utf8-span")
+    Ok(bytes_to_text(slice))
+
+fn _fpt_digest_valid(hex: text) -> bool:
+    if hex.byte_len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = hex.byte_at(i) as i64
+        if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _fpt_empty_decl_ref() -> ProviderDeclRefV1:
+    ProviderDeclRefV1(artifact_id: "", provider_id: "", generation: 0,
+        table_kind: FPT_TABLE_DECL, ordinal: -1)
+
+fn _fpt_empty_resolved() -> ResolvedProviderDeclV1:
+    ResolvedProviderDeclV1(decl_ref: _fpt_empty_decl_ref(), name: "",
+        kind: 0, is_public: false, is_inline: false,
+        signature_digest: "", abi_digest: "", body_digest: "",
+        inline_body_len: 0)
+
+fn _fpt_empty_lease(process_instance_id: text) -> ProviderPinLeaseV1:
+    ProviderPinLeaseV1(artifact_id: "", provider_id: "", generation: 0,
+        process_instance_id: process_instance_id, lease_id: 0, active: false)
+
+pub fn frozen_provider_builder_new_v1(provider_id: text,
+        variant_digest: text) -> FrozenProviderBuilderV1:
+    FrozenProviderBuilderV1(
+        provider_id: provider_id,
+        variant_digest: variant_digest,
+        inputs: [],
+        seen_names: {},
+        sealed: false
+    )
+
+pub fn frozen_provider_builder_add_v1(builder: FrozenProviderBuilderV1,
+        decl: ProviderDeclInputV1) -> Result<FrozenProviderBuilderV1, text>:
+    if builder.sealed:
+        return Err("builder-already-sealed")
+    if decl.name == "":
+        return Err("decl-name-empty")
+    if not _fpt_kind_valid(decl.kind):
+        return Err("decl-kind-invalid")
+    if builder.seen_names.contains_key(decl.name):
+        return Err("duplicate-decl-name")
+    var next_inputs = builder.inputs
+    next_inputs.push(decl)
+    var next_seen = builder.seen_names
+    next_seen[decl.name] = true
+    Ok(FrozenProviderBuilderV1(
+        provider_id: builder.provider_id,
+        variant_digest: builder.variant_digest,
+        inputs: next_inputs,
+        seen_names: next_seen,
+        sealed: false
+    ))
+
+# Seal builder into an immutable validated FPT1 artifact.
+# reason: generation is an explicit revision integer on the boundary
+@allow(primitive_api)
+pub fn frozen_provider_seal_v1(builder: FrozenProviderBuilderV1,
+        generation: i64) -> Result<FrozenProviderArtifactV1, text>:
+    if builder.sealed:
+        return Err("builder-already-sealed")
+    if builder.provider_id == "":
+        return Err("provider-id-empty")
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+
+    var string_pool: [u8] = []
+    val prov_bytes = text_to_utf8_bytes(builder.provider_id)
+    if not utf8_bytes_valid(prov_bytes):
+        return Err("provider-id-invalid-utf8")
+    val prov_off = string_pool.len()
+    val prov_len = prov_bytes.len()
+    string_pool = _fpt_append_bytes(string_pool, prov_bytes)
+
+    val var_bytes = text_to_utf8_bytes(builder.variant_digest)
+    if not utf8_bytes_valid(var_bytes):
+        return Err("variant-invalid-utf8")
+    val var_off = string_pool.len()
+    val var_len = var_bytes.len()
+    string_pool = _fpt_append_bytes(string_pool, var_bytes)
+
+    var rows: [FrozenProviderDeclRowV1] = []
+    var body_pool: [u8] = []
+    var name_to_ordinal: Dict<text, i64> = {}
+    var ord = 0
+    while ord < builder.inputs.len():
+        val item = builder.inputs[ord]
+        if item.name == "" or not _fpt_kind_valid(item.kind):
+            return Err("invalid-decl-entry")
+        if name_to_ordinal.contains_key(item.name):
+            return Err("duplicate-decl-name")
+
+        val name_b = text_to_utf8_bytes(item.name)
+        val sig_b = text_to_utf8_bytes(item.signature_digest)
+        val abi_b = text_to_utf8_bytes(item.abi_digest)
+        val bdig_b = text_to_utf8_bytes(item.body_digest)
+        if not (utf8_bytes_valid(name_b) and utf8_bytes_valid(sig_b) and
+                utf8_bytes_valid(abi_b) and utf8_bytes_valid(bdig_b)):
+            return Err("invalid-decl-utf8")
+
+        val name_off = string_pool.len()
+        string_pool = _fpt_append_bytes(string_pool, name_b)
+        val sig_off = string_pool.len()
+        string_pool = _fpt_append_bytes(string_pool, sig_b)
+        val abi_off = string_pool.len()
+        string_pool = _fpt_append_bytes(string_pool, abi_b)
+        val bdig_off = string_pool.len()
+        string_pool = _fpt_append_bytes(string_pool, bdig_b)
+
+        val body_off = body_pool.len()
+        val body_len = if item.is_inline: item.inline_body_bytes.len() else: 0
+        if item.is_inline and item.inline_body_bytes.len() > 0:
+            body_pool = _fpt_append_bytes(body_pool, item.inline_body_bytes)
+
+        var flags = 0
+        if item.is_public: flags = flags + FPT_FLAG_PUBLIC
+        if item.is_inline: flags = flags + FPT_FLAG_INLINE
+
+        rows.push(FrozenProviderDeclRowV1(
+            name_off: name_off, name_len: name_b.len(),
+            kind: item.kind, flags: flags,
+            sig_digest_off: sig_off, sig_digest_len: sig_b.len(),
+            abi_digest_off: abi_off, abi_digest_len: abi_b.len(),
+            body_digest_off: bdig_off, body_digest_len: bdig_b.len(),
+            body_off: body_off, body_len: body_len
+        ))
+        name_to_ordinal[item.name] = ord
+        ord = ord + 1
+
+    val string_pool_offset = FPT_HEADER_BYTES_V1 + rows.len() * FPT_ROW_BYTES_V1
+    val string_pool_len = string_pool.len()
+    val body_section_offset = string_pool_offset + string_pool_len
+    val body_section_len = body_pool.len()
+    val total_payload = body_section_offset + body_section_len
+    if total_payload + FPT_TRAILER_DIGEST_BYTES_V1 > FPT_MAX_ARTIFACT_BYTES_V1:
+        return Err("artifact-exceeds-max-bytes")
+
+    var encoded: [u8] = [0x46u8, 0x50u8, 0x54u8, 0x31u8]  # "FPT1"
+    encoded = _fpt_push_u32_le(encoded, FPT_VERSION_V1)
+    encoded = _fpt_push_u32_le(encoded, FPT_LAYOUT_TAG_V1)
+    encoded = _fpt_push_u32_le(encoded, rows.len())
+    encoded = _fpt_push_u32_le(encoded, prov_off)
+    encoded = _fpt_push_u32_le(encoded, prov_len)
+    encoded = _fpt_push_u32_le(encoded, var_off)
+    encoded = _fpt_push_u32_le(encoded, var_len)
+    encoded = _fpt_push_u32_le(encoded, string_pool_offset)
+    encoded = _fpt_push_u32_le(encoded, string_pool_len)
+    encoded = _fpt_push_u32_le(encoded, body_section_offset)
+    encoded = _fpt_push_u32_le(encoded, body_section_len)
+    encoded = _fpt_push_u32_le(encoded, generation)
+
+    for r in rows:
+        encoded = _fpt_push_u32_le(encoded, r.name_off)
+        encoded = _fpt_push_u32_le(encoded, r.name_len)
+        encoded = _fpt_push_u32_le(encoded, r.kind)
+        encoded = _fpt_push_u32_le(encoded, r.flags)
+        encoded = _fpt_push_u32_le(encoded, r.sig_digest_off)
+        encoded = _fpt_push_u32_le(encoded, r.sig_digest_len)
+        encoded = _fpt_push_u32_le(encoded, r.abi_digest_off)
+        encoded = _fpt_push_u32_le(encoded, r.abi_digest_len)
+        encoded = _fpt_push_u32_le(encoded, r.body_digest_off)
+        encoded = _fpt_push_u32_le(encoded, r.body_digest_len)
+        encoded = _fpt_push_u32_le(encoded, r.body_off)
+        encoded = _fpt_push_u32_le(encoded, r.body_len)
+
+    encoded = _fpt_append_bytes(encoded, string_pool)
+    encoded = _fpt_append_bytes(encoded, body_pool)
+    val content_digest = sha256_u8_hex(encoded)
+    val trailer_bytes = text_to_utf8_bytes(content_digest)
+    if trailer_bytes.len() != FPT_TRAILER_DIGEST_BYTES_V1:
+        return Err("digest-trailer-length-mismatch")
+    encoded = _fpt_append_bytes(encoded, trailer_bytes)
+
+    val artifact_id = sha256_text("{builder.provider_id}@{generation}:{content_digest}")
+    Ok(FrozenProviderArtifactV1(
+        artifact_id: artifact_id,
+        provider_id: builder.provider_id,
+        generation: generation,
+        variant_digest: builder.variant_digest,
+        content_digest: content_digest,
+        encoded_bytes: encoded,
+        string_pool_offset: string_pool_offset,
+        string_pool_len: string_pool_len,
+        body_section_offset: body_section_offset,
+        body_section_len: body_section_len,
+        rows: rows,
+        name_to_ordinal: name_to_ordinal,
+        backing_path: ""
+    ))
+
+# Validate header, layout, section extents, UTF-8 spans, decl kinds, and SHA-256 trailer.
+pub fn frozen_provider_decode_validated_v1(bytes: [u8]) -> Result<FrozenProviderArtifactV1, text>:
+    if bytes.len() < FPT_HEADER_BYTES_V1 + FPT_TRAILER_DIGEST_BYTES_V1:
+        return Err("truncated-header")
+    if bytes.len() > FPT_MAX_ARTIFACT_BYTES_V1:
+        return Err("oversized-artifact")
+    if not (bytes[0].to_i64() == 0x46 and bytes[1].to_i64() == 0x50 and
+            bytes[2].to_i64() == 0x54 and bytes[3].to_i64() == 0x31):
+        return Err("invalid-magic")
+    val version = _fpt_read_u32_le(bytes, 4)
+    if version != FPT_VERSION_V1:
+        return Err("unsupported-version")
+    val layout_tag = _fpt_read_u32_le(bytes, 8)
+    if layout_tag != FPT_LAYOUT_TAG_V1:
+        return Err("unsupported-layout-tag")
+    val row_count = _fpt_read_u32_le(bytes, 12)
+    val prov_off = _fpt_read_u32_le(bytes, 16)
+    val prov_len = _fpt_read_u32_le(bytes, 20)
+    val var_off = _fpt_read_u32_le(bytes, 24)
+    val var_len = _fpt_read_u32_le(bytes, 28)
+    val string_pool_offset = _fpt_read_u32_le(bytes, 32)
+    val string_pool_len = _fpt_read_u32_le(bytes, 36)
+    val body_section_offset = _fpt_read_u32_le(bytes, 40)
+    val body_section_len = _fpt_read_u32_le(bytes, 44)
+    val generation = _fpt_read_u32_le(bytes, 48)
+
+    if generation <= 0 or row_count < 0:
+        return Err("invalid-header-counts")
+    val expected_str_off = FPT_HEADER_BYTES_V1 + row_count * FPT_ROW_BYTES_V1
+    if string_pool_offset != expected_str_off:
+        return Err("string-pool-offset-mismatch")
+    val expected_body_off = string_pool_offset + string_pool_len
+    if body_section_offset != expected_body_off:
+        return Err("body-section-offset-mismatch")
+    val expected_total = body_section_offset + body_section_len + FPT_TRAILER_DIGEST_BYTES_V1
+    if bytes.len() != expected_total:
+        return Err("total-length-mismatch")
+
+    val payload_end = body_section_offset + body_section_len
+    val payload_bytes = _fpt_slice_bytes(bytes, 0, payload_end)
+    val trailer_bytes = _fpt_slice_bytes(bytes, payload_end, FPT_TRAILER_DIGEST_BYTES_V1)
+    if not utf8_bytes_valid(trailer_bytes):
+        return Err("invalid-digest-trailer")
+    val claimed_digest = bytes_to_text(trailer_bytes)
+    if not _fpt_digest_valid(claimed_digest):
+        return Err("malformed-digest-trailer")
+    val actual_digest = sha256_u8_hex(payload_bytes)
+    if actual_digest != claimed_digest:
+        return Err("content-digest-mismatch")
+
+    val prov_res = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, prov_off, prov_len)
+    if prov_res.is_err():
+        return Err(prov_res.unwrap_err())
+    val provider_id = prov_res.unwrap()
+    if provider_id == "":
+        return Err("provider-id-empty")
+
+    val var_res = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, var_off, var_len)
+    if var_res.is_err():
+        return Err(var_res.unwrap_err())
+    val variant_digest = var_res.unwrap()
+
+    var rows: [FrozenProviderDeclRowV1] = []
+    var name_to_ordinal: Dict<text, i64> = {}
+    var ord = 0
+    while ord < row_count:
+        val base = FPT_HEADER_BYTES_V1 + ord * FPT_ROW_BYTES_V1
+        val name_off = _fpt_read_u32_le(bytes, base)
+        val name_len = _fpt_read_u32_le(bytes, base + 4)
+        val kind = _fpt_read_u32_le(bytes, base + 8)
+        val flags = _fpt_read_u32_le(bytes, base + 12)
+        val sig_off = _fpt_read_u32_le(bytes, base + 16)
+        val sig_len = _fpt_read_u32_le(bytes, base + 20)
+        val abi_off = _fpt_read_u32_le(bytes, base + 24)
+        val abi_len = _fpt_read_u32_le(bytes, base + 28)
+        val bdig_off = _fpt_read_u32_le(bytes, base + 32)
+        val bdig_len = _fpt_read_u32_le(bytes, base + 36)
+        val body_off = _fpt_read_u32_le(bytes, base + 40)
+        val body_len = _fpt_read_u32_le(bytes, base + 44)
+
+        if not _fpt_kind_valid(kind):
+            return Err("row-kind-invalid")
+        if not _fpt_range_valid(body_section_len, body_off, body_len):
+            return Err("row-body-offset-out-of-bounds")
+        val name_r = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, name_off, name_len)
+        if name_r.is_err():
+            return Err("row-name-" + name_r.unwrap_err())
+        val sig_r = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, sig_off, sig_len)
+        if sig_r.is_err():
+            return Err("row-sig-" + sig_r.unwrap_err())
+        val abi_r = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, abi_off, abi_len)
+        if abi_r.is_err():
+            return Err("row-abi-" + abi_r.unwrap_err())
+        val bdig_r = _fpt_decode_utf8_range(bytes, string_pool_offset, string_pool_len, bdig_off, bdig_len)
+        if bdig_r.is_err():
+            return Err("row-body-digest-" + bdig_r.unwrap_err())
+        val dname = name_r.unwrap()
+        if dname == "" or name_to_ordinal.contains_key(dname):
+            return Err("row-duplicate-or-empty-name")
+
+        rows.push(FrozenProviderDeclRowV1(
+            name_off: name_off, name_len: name_len,
+            kind: kind, flags: flags,
+            sig_digest_off: sig_off, sig_digest_len: sig_len,
+            abi_digest_off: abi_off, abi_digest_len: abi_len,
+            body_digest_off: bdig_off, body_digest_len: bdig_len,
+            body_off: body_off, body_len: body_len
+        ))
+        name_to_ordinal[dname] = ord
+        ord = ord + 1
+
+    val artifact_id = sha256_text("{provider_id}@{generation}:{claimed_digest}")
+    Ok(FrozenProviderArtifactV1(
+        artifact_id: artifact_id,
+        provider_id: provider_id,
+        generation: generation,
+        variant_digest: variant_digest,
+        content_digest: claimed_digest,
+        encoded_bytes: bytes,
+        string_pool_offset: string_pool_offset,
+        string_pool_len: string_pool_len,
+        body_section_offset: body_section_offset,
+        body_section_len: body_section_len,
+        rows: rows,
+        name_to_ordinal: name_to_ordinal,
+        backing_path: ""
+    ))
+
+# reason: scalar budgets and instance identifier
+@allow(primitive_api)
+pub fn frozen_provider_store_new_v1(max_bytes: i64, max_entries: i64,
+        process_instance_id: text, storage_root: text = "") -> FrozenProviderStoreV1:
+    val bcap = if max_bytes > 0: max_bytes else: 67108864
+    val ecap = if max_entries > 0: max_entries else: 1024
+    FrozenProviderStoreV1(
+        artifacts: {},
+        latest_generation: {},
+        pin_counts: {},
+        lru_order: [],
+        resident_bytes: 0,
+        max_bytes: bcap,
+        max_entries: ecap,
+        evictions: 0,
+        next_lease_id: 1,
+        process_instance_id: process_instance_id,
+        storage_root: storage_root
+    )
+
+fn _fpt_publish_backing_file(storage_root: text, artifact: FrozenProviderArtifactV1) -> Result<text, text>:
+    val dir_path = "{storage_root}/providers/{artifact.content_digest.substring(0, 2)}"
+    if not dir_create_all(dir_path):
+        return Err("provider-dir-create-failed")
+    val dest = "{dir_path}/{artifact.content_digest}.fpt"
+    match file_read_regular_no_follow_bounded_bytes(dest, FPT_MAX_ARTIFACT_BYTES_V1):
+        case Ok(existing):
+            val existing_art = frozen_provider_decode_validated_v1(existing)
+            if existing_art.is_ok() and existing_art.unwrap().content_digest == artifact.content_digest:
+                return Ok(dest)
+            return Err("provider-backing-collision")
+        case Err(_):
+            val stage_dir = secure_temp_dir_raw(dir_path, "fpt-stage")
+            if stage_dir == "":
+                return Err("provider-stage-dir-failed")
+            val staged = "{stage_dir}/table.fpt"
+            if not file_write_bytes(staged, artifact.encoded_bytes):
+                dir_remove(stage_dir, true)
+                return Err("provider-stage-write-failed")
+            match file_read_regular_no_follow_bounded_bytes(staged, FPT_MAX_ARTIFACT_BYTES_V1):
+                case Err(_):
+                    dir_remove(stage_dir, true)
+                    return Err("provider-stage-readback-failed")
+                case Ok(rb):
+                    val parsed_staged = frozen_provider_decode_validated_v1(rb)
+                    if parsed_staged.is_err() or parsed_staged.unwrap().content_digest != artifact.content_digest:
+                        dir_remove(stage_dir, true)
+                        return Err("provider-stage-verify-failed")
+            val pub_status = file_publish_noreplace_raw(staged, dest)
+            dir_remove(stage_dir, true)
+            if pub_status == 1:
+                return Ok(dest)
+            if pub_status == 0:
+                match file_read_regular_no_follow_bounded_bytes(dest, FPT_MAX_ARTIFACT_BYTES_V1):
+                    case Ok(existing2):
+                        val parsed2 = frozen_provider_decode_validated_v1(existing2)
+                        if parsed2.is_ok() and parsed2.unwrap().content_digest == artifact.content_digest:
+                            return Ok(dest)
+                        return Err("provider-concurrent-mismatch")
+                    case Err(_):
+                        return Err("provider-concurrent-read-failed")
+            Err("provider-publish-failed")
+
+# Evict only unpinned entries (pin_count == 0). Never evicts a generation
+# whose pin_count > 0 (`Paused reader` invariant).
+# reason: boolean retention policy controls whether non-latest unpinned generations are pruned
+@allow(primitive_api)
+pub fn frozen_provider_evict_unpinned_v1(store: FrozenProviderStoreV1,
+        keep_latest_only: bool) -> FrozenProviderStoreV1:
+    var out = store
+    var remaining_lru: [text] = []
+    for key in out.lru_order:
+        if not out.artifacts.contains_key(key):
+            continue
+        val art = out.artifacts[key]
+        val pins = out.pin_counts.get(key) ?? 0
+        val latest = out.latest_generation.get(art.provider_id) ?? 0
+        val is_latest = art.generation == latest
+        val over_budget = (out.resident_bytes > out.max_bytes) or
+            (out.artifacts.keys().len() > out.max_entries)
+        val should_evict = pins == 0 and (over_budget or (keep_latest_only and not is_latest))
+        if should_evict:
+            out.resident_bytes = out.resident_bytes - art.encoded_bytes.len()
+            if out.resident_bytes < 0: out.resident_bytes = 0
+            out.artifacts.remove(key)
+            out.pin_counts.remove(key)
+            out.evictions = out.evictions + 1
+        else:
+            remaining_lru.push(key)
+    out.lru_order = remaining_lru
+    out
+
+# Publish an immutable sealed artifact without overwriting earlier generations.
+pub fn frozen_provider_publish_v1(store: FrozenProviderStoreV1,
+        artifact: FrozenProviderArtifactV1) -> Result<FrozenProviderStoreV1, text>:
+    val key = _fpt_artifact_key(artifact.provider_id, artifact.generation)
+    if store.artifacts.contains_key(key):
+        val existing = store.artifacts[key]
+        if existing.content_digest != artifact.content_digest:
+            return Err("generation-digest-conflict")
+        return Ok(store)
+
+    var pub_art = artifact
+    if store.storage_root != "" and pub_art.backing_path == "":
+        val path_res = _fpt_publish_backing_file(store.storage_root, artifact)
+        if path_res.is_err():
+            return Err(path_res.unwrap_err())
+        pub_art.backing_path = path_res.unwrap()
+
+    var out = store
+    out.artifacts[key] = pub_art
+    if not out.pin_counts.contains_key(key):
+        out.pin_counts[key] = 0
+    out.lru_order.push(key)
+    out.resident_bytes = out.resident_bytes + pub_art.encoded_bytes.len()
+    val prev_latest = out.latest_generation.get(pub_art.provider_id) ?? 0
+    if pub_art.generation > prev_latest:
+        out.latest_generation[pub_art.provider_id] = pub_art.generation
+    Ok(frozen_provider_evict_unpinned_v1(out, false))
+
+# Pin a specific generation of a provider.
+# reason: generation is an integer version key
+@allow(primitive_api)
+pub fn frozen_provider_pin_v1(store: FrozenProviderStoreV1, provider_id: text,
+        generation: i64) -> FrozenProviderPinResultV1:
+    val key = _fpt_artifact_key(provider_id, generation)
+    if not store.artifacts.contains_key(key):
+        return FrozenProviderPinResultV1(ok: false, error: "generation-not-found",
+            store: store, lease: _fpt_empty_lease(store.process_instance_id))
+    val art = store.artifacts[key]
+    var out = store
+    val cur_pins = out.pin_counts.get(key) ?? 0
+    out.pin_counts[key] = cur_pins + 1
+    val lease_id = out.next_lease_id
+    out.next_lease_id = lease_id + 1
+    val lease = ProviderPinLeaseV1(
+        artifact_id: art.artifact_id,
+        provider_id: art.provider_id,
+        generation: art.generation,
+        process_instance_id: out.process_instance_id,
+        lease_id: lease_id,
+        active: true
+    )
+    FrozenProviderPinResultV1(ok: true, error: "", store: out, lease: lease)
+
+pub fn frozen_provider_pin_latest_v1(store: FrozenProviderStoreV1,
+        provider_id: text) -> FrozenProviderPinResultV1:
+    if not store.latest_generation.contains_key(provider_id):
+        return FrozenProviderPinResultV1(ok: false, error: "provider-not-found",
+            store: store, lease: _fpt_empty_lease(store.process_instance_id))
+    frozen_provider_pin_v1(store, provider_id, store.latest_generation[provider_id])
+
+pub fn frozen_provider_retire_pin_v1(store: FrozenProviderStoreV1,
+        lease: ProviderPinLeaseV1) -> FrozenProviderPinResultV1:
+    if not lease.active or lease.process_instance_id != store.process_instance_id:
+        return FrozenProviderPinResultV1(ok: false, error: "stale-or-foreign-lease",
+            store: store, lease: lease)
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    var out = store
+    val cur = out.pin_counts.get(key) ?? 0
+    if cur > 0:
+        out.pin_counts[key] = cur - 1
+    val retired_lease = ProviderPinLeaseV1(
+        artifact_id: lease.artifact_id,
+        provider_id: lease.provider_id,
+        generation: lease.generation,
+        process_instance_id: lease.process_instance_id,
+        lease_id: lease.lease_id,
+        active: false
+    )
+    FrozenProviderPinResultV1(ok: true, error: "", store: out, lease: retired_lease)
+
+# reason: generation integer key returns integer active pin count
+@allow(primitive_api)
+pub fn frozen_provider_pin_count_v1(store: FrozenProviderStoreV1,
+        provider_id: text, generation: i64) -> i64:
+    store.pin_counts.get(_fpt_artifact_key(provider_id, generation)) ?? 0
+
+# reason: generation integer key checks artifact residency boolean
+@allow(primitive_api)
+pub fn frozen_provider_has_generation_v1(store: FrozenProviderStoreV1,
+        provider_id: text, generation: i64) -> bool:
+    store.artifacts.contains_key(_fpt_artifact_key(provider_id, generation))
+
+pub fn frozen_provider_overlay_new_v1(importer_id: text) -> ImporterBindingOverlayV1:
+    ImporterBindingOverlayV1(
+        importer_id: importer_id,
+        bindings: {},
+        binding_order: [],
+        ordinary_lookups: 0,
+        inline_body_loads: 0
+    )
+
+# reason: private overlay binding flags record reexport and inline-body dependency
+@allow(primitive_api)
+pub fn frozen_provider_overlay_bind_v1(overlay: ImporterBindingOverlayV1,
+        local_name: text, target_ref: ProviderDeclRefV1, is_public_reexport: bool,
+        use_site_span_label: text, uses_inline_body: bool) -> ImporterBindingOverlayV1:
+    var out = overlay
+    if not out.bindings.contains_key(local_name):
+        out.binding_order.push(local_name)
+    out.bindings[local_name] = ImporterBindingEntryV1(
+        local_name: local_name,
+        target_ref: target_ref,
+        is_public_reexport: is_public_reexport,
+        use_site_span_label: use_site_span_label,
+        uses_inline_body: uses_inline_body
+    )
+    out
+
+pub fn frozen_provider_decl_ref_v1(art: FrozenProviderArtifactV1,
+        decl_name: text) -> Result<ProviderDeclRefV1, text>:
+    if not art.name_to_ordinal.contains_key(decl_name):
+        return Err("decl-not-found")
+    val ord = art.name_to_ordinal[decl_name]
+    Ok(ProviderDeclRefV1(
+        artifact_id: art.artifact_id,
+        provider_id: art.provider_id,
+        generation: art.generation,
+        table_kind: FPT_TABLE_DECL,
+        ordinal: ord
+    ))
+
+fn _fpt_resolve_row_at(art: FrozenProviderArtifactV1, ordinal: i64) -> Result<ResolvedProviderDeclV1, text>:
+    if ordinal < 0 or ordinal >= art.rows.len():
+        return Err("ordinal-out-of-bounds")
+    val row = art.rows[ordinal]
+    val name_r = _fpt_decode_utf8_range(art.encoded_bytes, art.string_pool_offset, art.string_pool_len, row.name_off, row.name_len)
+    if name_r.is_err(): return Err(name_r.unwrap_err())
+    val sig_r = _fpt_decode_utf8_range(art.encoded_bytes, art.string_pool_offset, art.string_pool_len, row.sig_digest_off, row.sig_digest_len)
+    if sig_r.is_err(): return Err(sig_r.unwrap_err())
+    val abi_r = _fpt_decode_utf8_range(art.encoded_bytes, art.string_pool_offset, art.string_pool_len, row.abi_digest_off, row.abi_digest_len)
+    if abi_r.is_err(): return Err(abi_r.unwrap_err())
+    val bdig_r = _fpt_decode_utf8_range(art.encoded_bytes, art.string_pool_offset, art.string_pool_len, row.body_digest_off, row.body_digest_len)
+    if bdig_r.is_err(): return Err(bdig_r.unwrap_err())
+    val is_public = (row.flags & FPT_FLAG_PUBLIC) != 0
+    val is_inline = (row.flags & FPT_FLAG_INLINE) != 0
+    Ok(ResolvedProviderDeclV1(
+        decl_ref: ProviderDeclRefV1(
+            artifact_id: art.artifact_id,
+            provider_id: art.provider_id,
+            generation: art.generation,
+            table_kind: FPT_TABLE_DECL,
+            ordinal: ordinal
+        ),
+        name: name_r.unwrap(),
+        kind: row.kind,
+        is_public: is_public,
+        is_inline: is_inline,
+        signature_digest: sig_r.unwrap(),
+        abi_digest: abi_r.unwrap(),
+        body_digest: bdig_r.unwrap(),
+        inline_body_len: row.body_len
+    ))
+
+# Ordinary import lookup under an active pin lease. Loads ZERO provider bodies.
+pub fn frozen_provider_resolve_ordinary_v1(store: FrozenProviderStoreV1,
+        lease: ProviderPinLeaseV1, overlay: ImporterBindingOverlayV1,
+        local_name: text) -> FrozenProviderResolveResultV1:
+    if not lease.active or lease.process_instance_id != store.process_instance_id:
+        return FrozenProviderResolveResultV1(ok: false, error: "lease-inactive-or-foreign",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    if not overlay.bindings.contains_key(local_name):
+        return FrozenProviderResolveResultV1(ok: false, error: "binding-not-found",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val binding = overlay.bindings[local_name]
+    if binding.target_ref.provider_id != lease.provider_id or
+            binding.target_ref.generation != lease.generation or
+            binding.target_ref.artifact_id != lease.artifact_id:
+        return FrozenProviderResolveResultV1(ok: false, error: "lease-target-mismatch",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    if not store.artifacts.contains_key(key):
+        return FrozenProviderResolveResultV1(ok: false, error: "artifact-missing",
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    val art = store.artifacts[key]
+    val resolved = _fpt_resolve_row_at(art, binding.target_ref.ordinal)
+    if resolved.is_err():
+        return FrozenProviderResolveResultV1(ok: false, error: resolved.unwrap_err(),
+            decl: _fpt_empty_resolved(), overlay: overlay)
+    var next_overlay = overlay
+    next_overlay.ordinary_lookups = next_overlay.ordinary_lookups + 1
+    FrozenProviderResolveResultV1(ok: true, error: "", decl: resolved.unwrap(), overlay: next_overlay)
+
+# Explicit inline-body lookup. Never called for ordinary non-inline callers.
+pub fn frozen_provider_load_inline_body_v1(store: FrozenProviderStoreV1,
+        lease: ProviderPinLeaseV1, overlay: ImporterBindingOverlayV1,
+        local_name: text) -> FrozenProviderBodyResultV1:
+    if not lease.active or lease.process_instance_id != store.process_instance_id:
+        return FrozenProviderBodyResultV1(ok: false, error: "lease-inactive-or-foreign",
+            body_bytes: [], overlay: overlay)
+    if not overlay.bindings.contains_key(local_name):
+        return FrozenProviderBodyResultV1(ok: false, error: "binding-not-found",
+            body_bytes: [], overlay: overlay)
+    val binding = overlay.bindings[local_name]
+    if binding.target_ref.provider_id != lease.provider_id or
+            binding.target_ref.generation != lease.generation or
+            binding.target_ref.artifact_id != lease.artifact_id:
+        return FrozenProviderBodyResultV1(ok: false, error: "lease-target-mismatch",
+            body_bytes: [], overlay: overlay)
+    val key = _fpt_artifact_key(lease.provider_id, lease.generation)
+    if not store.artifacts.contains_key(key):
+        return FrozenProviderBodyResultV1(ok: false, error: "artifact-missing",
+            body_bytes: [], overlay: overlay)
+    val art = store.artifacts[key]
+    val ord = binding.target_ref.ordinal
+    if ord < 0 or ord >= art.rows.len():
+        return FrozenProviderBodyResultV1(ok: false, error: "ordinal-out-of-bounds",
+            body_bytes: [], overlay: overlay)
+    val row = art.rows[ord]
+    if (row.flags & FPT_FLAG_INLINE) == 0:
+        return FrozenProviderBodyResultV1(ok: false, error: "decl-is-not-inline",
+            body_bytes: [], overlay: overlay)
+    if not _fpt_range_valid(art.body_section_len, row.body_off, row.body_len):
+        return FrozenProviderBodyResultV1(ok: false, error: "body-range-out-of-bounds",
+            body_bytes: [], overlay: overlay)
+    val slice = _fpt_slice_bytes(art.encoded_bytes, art.body_section_offset + row.body_off, row.body_len)
+    var next_overlay = overlay
+    next_overlay.inline_body_loads = next_overlay.inline_body_loads + 1
+    FrozenProviderBodyResultV1(ok: true, error: "", body_bytes: slice, overlay: next_overlay)
+
+# Determine whether an importer referencing `old_art` needs rebuild on `new_art`.
+# Ordinary callers return false when only `body_digest` changed (signatures/ABI match).
+# Inline consumers return true if any inline dependency's `body_digest` changed.
+# reason: returns boolean invalidation predicate between two frozen provider generations
+@allow(primitive_api)
+pub fn frozen_provider_consumer_needs_rebuild_v1(old_art: FrozenProviderArtifactV1,
+        new_art: FrozenProviderArtifactV1, overlay: ImporterBindingOverlayV1) -> bool:
+    for local_name in overlay.binding_order:
+        val binding = overlay.bindings[local_name]
+        if binding.target_ref.provider_id != old_art.provider_id:
+            continue
+        val old_res = _fpt_resolve_row_at(old_art, binding.target_ref.ordinal)
+        if old_res.is_err():
+            return true
+        val old_decl = old_res.unwrap()
+        if not new_art.name_to_ordinal.contains_key(old_decl.name):
+            return true
+        val new_res = _fpt_resolve_row_at(new_art, new_art.name_to_ordinal[old_decl.name])
+        if new_res.is_err():
+            return true
+        val new_decl = new_res.unwrap()
+        if (old_decl.kind != new_decl.kind or
+                old_decl.is_public != new_decl.is_public or
+                old_decl.is_inline != new_decl.is_inline or
+                old_decl.signature_digest != new_decl.signature_digest or
+                old_decl.abi_digest != new_decl.abi_digest):
+            return true
+        if binding.uses_inline_body and old_decl.body_digest != new_decl.body_digest:
+            return true
+    false
+
+pub fn frozen_provider_stats_sdn_v1(store: FrozenProviderStoreV1) -> text:
+    var active_pins = 0
+    for k in store.pin_counts.keys():
+        active_pins = active_pins + store.pin_counts[k]
+    var lines: [text] = [
+        "frozen_provider_store_v1:",
+        "  generations_resident: {store.artifacts.keys().len()}",
+        "  resident_bytes: {store.resident_bytes}",
+        "  max_bytes: {store.max_bytes}",
+        "  active_pins: {active_pins}",
+        "  evictions: {store.evictions}"
+    ]
+    lines.join("\n")
+
+export FPT_HEADER_BYTES_V1, FPT_ROW_BYTES_V1, FPT_TRAILER_DIGEST_BYTES_V1, FPT_VERSION_V1
+export FPT_TABLE_DECL, FPT_TABLE_INLINE_BODY
+export FPT_DECL_FN, FPT_DECL_STRUCT, FPT_DECL_CLASS, FPT_DECL_ENUM, FPT_DECL_TRAIT, FPT_DECL_CONST, FPT_DECL_EXTERN_FN
+export ProviderDeclInputV1, ProviderDeclRefV1, FrozenProviderDeclRowV1, ResolvedProviderDeclV1
+export FrozenProviderBuilderV1, FrozenProviderArtifactV1, ProviderPinLeaseV1
+export ImporterBindingEntryV1, ImporterBindingOverlayV1, FrozenProviderStoreV1
+export FrozenProviderPinResultV1, FrozenProviderResolveResultV1, FrozenProviderBodyResultV1
+export frozen_provider_builder_new_v1, frozen_provider_builder_add_v1, frozen_provider_seal_v1
+export frozen_provider_decode_validated_v1
+export frozen_provider_store_new_v1, frozen_provider_publish_v1, frozen_provider_evict_unpinned_v1
+export frozen_provider_pin_v1, frozen_provider_pin_latest_v1, frozen_provider_retire_pin_v1
+export frozen_provider_pin_count_v1, frozen_provider_has_generation_v1
+export frozen_provider_overlay_new_v1, frozen_provider_overlay_bind_v1, frozen_provider_decl_ref_v1
+export frozen_provider_resolve_ordinary_v1, frozen_provider_load_inline_body_v1
+export frozen_provider_consumer_needs_rebuild_v1, frozen_provider_stats_sdn_v1

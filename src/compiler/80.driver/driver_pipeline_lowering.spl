@@ -19,6 +19,10 @@ use compiler.driver.driver_types.{CompileContext}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.driver.driver_aot_pipeline.*  # CompilerDriver.native_staged_codegen_flush_v1 lives in this impl block
 use compiler.driver.driver_build.native_staged_codegen.{native_staged_codegen_flush_due_v1, native_staged_codegen_recovery_flush_due_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_mir_reclaim_enabled_v1,
+    batch_memory_accounting_verbose_v1, batch_mir_module_heap_bytes_v1,
+    batch_mir_estimate_bytes_v1, batch_memory_record_module_live_v1,
+    batch_mir_claim_module_v1}
 use compiler.driver.driver_build.go_to_end.{go_to_end_enabled_v1, GO_TO_END_UNATTRIBUTED_V1}
 use compiler.driver.driver_build.native_mir_shard.{native_mir_shard_spec_v1, native_mir_shard_queue_v1,
     native_mir_shard_claim_cap_v1, native_mir_shard_claim_v1, native_mir_shard_lpt_order_v1,
@@ -1949,6 +1953,23 @@ impl CompilerDriver:
                     self.ctx.mir_modules[name_direct] = mir_direct
                     if name_direct == "app.cli.bootstrap_main":
                         self.ctx.set_bootstrap_entry_mir(name_direct, mir_direct)
+                    val reclaim_on = self.native_staged_codegen.active and
+                        batch_mir_reclaim_enabled_v1() and
+                        name_direct != "app.cli.bootstrap_main"
+                    val runtime_bytes = if reclaim_on or batch_memory_accounting_verbose_v1():
+                        batch_mir_module_heap_bytes_v1(mir_direct)
+                    else:
+                        0
+                    val est_bytes = batch_mir_estimate_bytes_v1(
+                        mir_direct.functions.keys().len(),
+                        mir_direct.statics.keys().len(),
+                        runtime_bytes)
+                    val claimed = batch_mir_claim_module_v1(mir_direct, reclaim_on)
+                    self.native_staged_codegen.module_mir_bytes_est[name_direct] = est_bytes
+                    if claimed:
+                        self.native_staged_codegen.claimed_mir_modules[name_direct] = true
+                    self.native_staged_codegen.memory_counters = batch_memory_record_module_live_v1(
+                        self.native_staged_codegen.memory_counters, est_bytes, claimed)
                 # Drain per-module diagnostics off direct_lowering so each module's
                 # lower_module_transient_scoped promotion does not re-walk and retain
                 # prior modules' errors/advisories across the entire closure.

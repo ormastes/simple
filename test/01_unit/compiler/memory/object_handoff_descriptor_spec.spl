@@ -1,0 +1,135 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/object_handoff_descriptor_v1.spl 0%
+"""
+# File-backed object handoff descriptor and Carbon byte-bounded backpressure
+
+**Category:** Compiler / driver
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Purpose and Audience
+
+Verifies pre-emission object route selection, zero-copy exact hits, `SmfObjectSpoolV1`
+adaptation, deterministic link-recipe ordering independent of worker completion,
+and Carbon `FiberSchedV1` high/low watermark backpressure coupling.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.common.task_runner.fiber_scheduler.{fiber_sched_new, fiber_sched_is_backpressured}
+use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_begin_v1,
+    smf_object_spool_put_v1, smf_object_spool_release_v1}
+use compiler.driver.driver_build.object_handoff_descriptor_v1.{
+    OBJ_INPUT_NATIVE, OBJ_INPUT_ARCHIVE,
+    OBJ_BACKING_PINNED_FILE_RANGE, OBJ_BACKING_OWNED_BUFFER, OBJ_BACKING_SPOOL_FILE,
+    ObjectHandoffPolicyV1,
+    object_handoff_queue_new_v1, object_handoff_choose_route_v1,
+    object_handoff_from_smf_spool_v1, object_handoff_enqueue_owned_buffer_v1,
+    object_handoff_publish_file_v1, object_handoff_admit_cached_v1,
+    object_handoff_retire_pin_v1, object_handoff_ordered_descriptors_v1,
+    object_handoff_linker_input_paths_v1, object_handoff_sync_fiber_sched_v1,
+    object_handoff_stats_sdn_v1}
+
+fn _fake_elf(tag: i64, total_len: i64) -> [u8]:
+    var out: [u8] = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8]
+    var i = 4
+    while i < total_len:
+        out.push(((tag + i) % 251).to_u8())
+        i = i + 1
+    out
+
+describe "Object handoff routing and zero-copy exact hits":
+    it "chooses backing before emission and passes SMF spool hits with zero new writes":
+        # @req REQ-SSPEC-COMPILER
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 512,
+            low_watermark_bytes: 128,
+            max_ram_object_bytes: 256,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: true,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        val tmp = "build/tmp/object_handoff_spec_route"
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+
+        assert_equal(object_handoff_choose_route_v1(q, 128, true), OBJ_BACKING_PINNED_FILE_RANGE)
+        assert_equal(object_handoff_choose_route_v1(q, 128, false), OBJ_BACKING_OWNED_BUFFER)
+        assert_equal(object_handoff_choose_route_v1(q, 1024, false), OBJ_BACKING_SPOOL_FILE)
+
+        step("adapt SMF spool entry straight into pinned descriptor")
+        var spool = smf_object_spool_begin_v1("{tmp}/smf_spool")
+        spool = smf_object_spool_put_v1(spool, "mod.hit", _fake_elf(3, 64))
+        val adapted = object_handoff_from_smf_spool_v1(q, spool, "mod.hit", 0, 1, "x86_64-linux")
+        assert_true(adapted.ok)
+        q = adapted.queue
+        assert_equal(q.cache_hit_direct_count, 1)
+        assert_equal(q.payload_writes_on_hit, 0)
+        assert_equal(adapted.descriptor.backing_kind, OBJ_BACKING_PINNED_FILE_RANGE)
+
+        val _sp = smf_object_spool_release_v1(spool)
+        dir_remove(tmp, true)
+
+describe "Deterministic link ordering and Carbon FiberSchedV1 backpressure":
+    it "preserves logical recipe order + repeated archives independently of completion order":
+        # @req REQ-SSPEC-COMPILER
+        val policy = ObjectHandoffPolicyV1(
+            high_watermark_bytes: 300,
+            low_watermark_bytes: 100,
+            max_ram_object_bytes: 200,
+            disk_free_reserve_bytes: 64,
+            provider_accepts_buffers: true,
+            single_unit_emergency_reserve_bytes: 64
+        )
+        val tmp = "build/tmp/object_handoff_spec_order"
+        var q = object_handoff_queue_new_v1(policy, "{tmp}/spool", "{tmp}/cas")
+
+        step("workers finish out of order: pos 2, repeated archive pos 3, pos 0, archive pos 1")
+        val r2 = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_c.o", 2, 1, _fake_elf(2, 64), 4096, false)
+        assert_true(r2.ok)
+        q = r2.queue
+        val r3 = object_handoff_publish_file_v1(q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libbase.a", 3, 2, _fake_elf(9, 48), 4096, false)
+        assert_true(r3.ok)
+        q = r3.queue
+        val r0 = object_handoff_publish_file_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "unit_a.o", 0, 1, _fake_elf(0, 64), 4096, false)
+        assert_true(r0.ok)
+        q = r0.queue
+        val r1 = object_handoff_admit_cached_v1(q, OBJ_INPUT_ARCHIVE, "x86_64-linux", "libbase.a", 1, 2, r3.descriptor.file_path, 0, r3.descriptor.size_bytes, r3.descriptor.content_digest)
+        assert_true(r1.ok)
+        q = r1.queue
+
+        val ordered = object_handoff_ordered_descriptors_v1(q)
+        assert_equal(ordered.len(), 4)
+        assert_equal(ordered[0].logical_name, "unit_a.o")
+        assert_equal(ordered[1].logical_name, "libbase.a")
+        assert_equal(ordered[2].logical_name, "unit_c.o")
+        assert_equal(ordered[3].logical_name, "libbase.a")
+        assert_equal(q.payload_writes_on_hit, 0)
+
+        val paths_res = object_handoff_linker_input_paths_v1(q)
+        assert_true(paths_res.is_ok())
+        assert_equal(paths_res.unwrap().len(), 4)
+
+        step("trigger RAM watermark backpressure and verify FiberSchedV1 hysteresis")
+        val b1 = object_handoff_enqueue_owned_buffer_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "small1", 4, 1, _fake_elf(4, 160))
+        assert_true(b1.ok)
+        q = b1.queue
+        assert_false(q.spilled_to_storage)
+        val b2 = object_handoff_enqueue_owned_buffer_v1(q, OBJ_INPUT_NATIVE, "x86_64-linux", "small2", 5, 1, _fake_elf(5, 160))
+        assert_true(b2.ok)
+        q = b2.queue
+        assert_true(q.spilled_to_storage)
+
+        var sched = fiber_sched_new([0, 0], 1024)
+        sched = object_handoff_sync_fiber_sched_v1(sched, q)
+        assert_true(fiber_sched_is_backpressured(sched))
+        assert_true(sched.backpressure_pauses >= 1)
+
+        step("releasing buffers below low watermark clears spill hysteresis")
+        q = object_handoff_retire_pin_v1(q, b1.descriptor)
+        assert_true(q.spilled_to_storage)  # 160 > low_watermark 100
+        q = object_handoff_retire_pin_v1(q, b2.descriptor)
+        assert_false(q.spilled_to_storage) # 0 <= low_watermark 100
+        val sdn = object_handoff_stats_sdn_v1(q)
+        assert_true(sdn.contains("payload_writes_on_hit: 0"))
+
+        dir_remove(tmp, true)

@@ -36,6 +36,10 @@ use compiler.driver.driver_build.native_group_request.{native_group_request_path
 use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenStateV1,
     NATIVE_STAGED_CODEGEN_BATCH_ENV_V1, native_staged_codegen_batch_size_v1,
     native_staged_codegen_batch_attribute_v1}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{batch_memory_accounting_verbose_v1,
+    batch_mir_estimate_bytes_v1, batch_mir_reclaim_module_v1,
+    batch_memory_record_module_retired_v1, batch_memory_record_batch_flushed_v1}
+use compiler.mir.mir_instruction_graph.{MirModule}
 use compiler.driver.driver_build.native_mir_shard.{NATIVE_MIR_SHARD_QUEUE_ENV_V1,
     native_mir_shard_spec_v1, native_mir_shard_queue_v1, native_mir_shard_owner_v1,
     native_mir_shard_link_ledger_v1, native_mir_shard_publish_pass_v1,
@@ -828,7 +832,39 @@ impl CompilerDriver:
                 withheld_in_batch, smf_effective_output_is_both_v1(self.ctx.options.output_format)):
             if not self.shard_publish_flushed_batch_v1(batch_names, outcomes_before_batch):
                 self.ctx.add_error("MIR shard ledger refused a staged PASS in batch {batch_index}")
+        var reclaim_targets: [MirModule] = []
+        var reclaim_names: [text] = []
+        var reclaim_bytes: [i64] = []
+        var reclaim_claimed: [bool] = []
+        for held_name in batch_names:
+            if self.ctx.mir_modules.contains_key(held_name):
+                val est = self.native_staged_codegen.module_mir_bytes_est.get(held_name) ??
+                    batch_mir_estimate_bytes_v1(
+                        self.native_staged_codegen.module_functions.get(held_name) ?? 0,
+                        self.native_staged_codegen.module_statics.get(held_name) ?? 0, 0)
+                val was_claimed = self.native_staged_codegen.claimed_mir_modules.get(held_name) ?? false
+                reclaim_targets.push(self.ctx.mir_modules[held_name])
+                reclaim_names.push(held_name)
+                reclaim_bytes.push(est)
+                reclaim_claimed.push(was_claimed)
         self.ctx.evict_mir_modules(batch_names)
+        var r_idx = 0
+        while r_idx < reclaim_targets.len():
+            val r_name = reclaim_names[r_idx]
+            val was_claimed = reclaim_claimed[r_idx]
+            val est = reclaim_bytes[r_idx]
+            val physically_reclaimed = batch_mir_reclaim_module_v1(reclaim_targets[r_idx], was_claimed)
+            if was_claimed:
+                self.native_staged_codegen.claimed_mir_modules.remove(r_name)
+            self.native_staged_codegen.module_mir_bytes_est.remove(r_name)
+            self.native_staged_codegen.memory_counters = batch_memory_record_module_retired_v1(
+                self.native_staged_codegen.memory_counters, est, physically_reclaimed)
+            r_idx = r_idx + 1
+        self.native_staged_codegen.memory_counters = batch_memory_record_batch_flushed_v1(
+            self.native_staged_codegen.memory_counters)
+        if batch_memory_accounting_verbose_v1():
+            val mc = self.native_staged_codegen.memory_counters
+            log_phase("aot:staged_codegen:batch:mem index={batch_index} live_mods={mc.live_mir_modules} live_bytes_est={mc.live_mir_bytes_est} reclaimed_mods={mc.modules_reclaimed} reclaimed_bytes_est={mc.reclaimed_mir_bytes_est}")
         if go_to_end:
             # The verify verdict is per batch under go-to-end (the batch was
             # recorded and withheld above); a later batch must not inherit it.
