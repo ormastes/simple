@@ -569,12 +569,18 @@ fn compile_source_inventory_decode_content_v1(
     scv_admission_telemetry_record_decoded_rows_v1(entries.len())
     CompileSourceInventoryReadV1(true, "ok", digest, Some(inventory))
 
-fn _compile_source_inventory_normalize_prefixes_v1(prefixes: [text]) -> (bool, [text], [text]):
-    # Returns (match_all, exact_markers "p|", dir_markers "p/")
+# Prefix probes made by projected reads in this process (cost observability).
+var _compile_source_inventory_prefix_probes_v1: i64 = 0
+
+fn compile_source_inventory_prefix_probe_count_v1() -> i64:
+    _compile_source_inventory_prefix_probes_v1
+
+fn _compile_source_inventory_normalize_prefixes_v1(prefixes: [text]) -> (bool, [text]):
+    # Returns (match_all, normalized prefixes: first-seen order, no duplicates)
     if prefixes.len() == 0:
-        return (true, [], [])
-    var exact_markers: [text] = []
-    var dir_markers: [text] = []
+        return (true, [])
+    var normalized: [text] = []
+    var seen: Dict<text, bool> = {}
     for raw in prefixes:
         var p = raw.replace("\\", "/")
         while p.starts_with("./"):
@@ -582,23 +588,66 @@ fn _compile_source_inventory_normalize_prefixes_v1(prefixes: [text]) -> (bool, [
         while p.byte_len() > 1 and p.ends_with("/"):
             p = p.substring(0, p.byte_len() - 1)
         if p == "" or p == ".":
-            return (true, [], [])
-        val exact = p + "|"
-        val dir_p = p + "/"
-        if not exact_markers.contains(exact):
-            exact_markers.push(exact)
-            dir_markers.push(dir_p)
-    (false, exact_markers, dir_markers)
+            return (true, [])
+        if not seen.has(p):
+            seen[p] = true
+            normalized.push(p)
+    (false, normalized)
 
-fn _compile_source_inventory_row_matches_markers_v1(
-    row: text, exact_markers: [text], dir_markers: [text]
+fn _compile_source_inventory_prefix_members_v1(normalized: [text]) -> Dict<text, bool>:
+    var members: Dict<text, bool> = {}
+    for p in normalized:
+        members[p] = true
+    members
+
+# A source identity is selected when it is a prefix itself or lies below a
+# prefix directory. The caller projects one prefix per snapshot manifest row
+# (21,212 over a 50,642-entry inventory), so each identity is answered from the
+# prefix set and a per-read directory verdict table: the work is linear in
+# entries plus prefixes, and the only scratch is one parent-directory string
+# for an identity that is not itself a prefix.
+fn _compile_source_inventory_identity_selected_v1(
+    identity: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
 ) -> bool:
-    var i = 0
-    while i < exact_markers.len():
-        if row.starts_with(exact_markers[i]) or row.starts_with(dir_markers[i]):
-            return true
-        i = i + 1
-    false
+    _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+    if members.has(identity):
+        return true
+    val slash = identity.last_index_of("/")
+    if slash <= 0:
+        return false
+    val parent = identity.substring(0, slash)
+    if dir_verdicts.has(parent):
+        return dir_verdicts[parent]
+    _compile_source_inventory_dir_selected_v1(parent, members, dir_verdicts)
+
+fn _compile_source_inventory_dir_selected_v1(
+    dir: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
+) -> bool:
+    # Walk towards the root until a prefix or an already answered directory,
+    # then record that answer for every directory passed on the way.
+    var visited: [text] = []
+    var current = dir
+    var selected = false
+    var walking = true
+    while walking:
+        _compile_source_inventory_prefix_probes_v1 = _compile_source_inventory_prefix_probes_v1 + 1
+        if dir_verdicts.has(current):
+            selected = dir_verdicts[current]
+            walking = false
+        else:
+            visited.push(current)
+            if members.has(current):
+                selected = true
+                walking = false
+            else:
+                val slash = current.last_index_of("/")
+                if slash <= 0:
+                    walking = false
+                else:
+                    current = current.substring(0, slash)
+    for passed in visited:
+        dir_verdicts[passed] = selected
+    selected
 
 # Selector/prefix-projected decoder: validates the immutable generation header
 # and SHA-256 digest once, then decodes ONLY rows matching the explicit
@@ -607,10 +656,12 @@ fn _compile_source_inventory_row_matches_markers_v1(
 pub fn compile_source_inventory_decode_projected_v1(
     content: text, verified_digest: text, prefixes: [text]
 ) -> CompileSourceInventoryReadV1:
-    val (match_all, exact_markers, dir_markers) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
     if match_all:
         return compile_source_inventory_decode_content_v1(content, verified_digest)
     scv_admission_telemetry_record_decode_v1(1)
+    val members = _compile_source_inventory_prefix_members_v1(normalized)
+    var dir_verdicts: Dict<text, bool> = {}
     val lines = content.split("\n")
     if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
             not lines[1].starts_with("generation=") or
@@ -628,7 +679,11 @@ pub fn compile_source_inventory_decode_projected_v1(
     var index = 3
     while index < lines.len():
         val line = lines[index]
-        if _compile_source_inventory_row_matches_markers_v1(line, exact_markers, dir_markers):
+        # A row without a separator keeps its place in the selection so a
+        # malformed row below a selected directory still fails the read.
+        val bar = line.index_of("|")
+        val identity = if bar < 0: line else: line.substring(0, bar)
+        if _compile_source_inventory_identity_selected_v1(identity, members, dir_verdicts):
             val decoded = compile_source_inventory_decode_row_v1(line)
             if val entry = decoded:
                 if not compile_source_inventory_entry_valid_unscoped_v1(entry):
@@ -1159,7 +1214,7 @@ pub fn compile_source_inventory_read_projected_v1(
 pub fn compile_source_inventory_read_admitted_projected_v1(
     cache_root: text, digest: text, prefixes: [text], fresh: bool = false
 ) -> CompileSourceInventoryReadV1:
-    val (match_all, exact_markers, dir_markers) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
     if match_all:
         return compile_source_inventory_read_admitted_digest_v1(cache_root, digest, fresh)
     if (_admitted_generation_memo_v1.valid and _admitted_generation_memo_root_v1 == cache_root and
@@ -1168,24 +1223,17 @@ pub fn compile_source_inventory_read_admitted_projected_v1(
             return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
         val full_inv = _admitted_generation_memo_v1.inventory!
+        val members = _compile_source_inventory_prefix_members_v1(normalized)
+        var dir_verdicts: Dict<text, bool> = {}
         var matched: [CompileSourceInventoryEntryV1] = []
         for entry in full_inv.entries:
-            val id = entry.source_identity
-            var hit = false
-            var pi = 0
-            while pi < exact_markers.len():
-                val ex_m = exact_markers[pi]
-                val p = ex_m.substring(0, ex_m.byte_len() - 1)
-                if id == p or id.starts_with(dir_markers[pi]):
-                    hit = true
-                    break
-                pi = pi + 1
-            if hit:
+            if _compile_source_inventory_identity_selected_v1(
+                    entry.source_identity, members, dir_verdicts):
                 matched.push(entry)
         return CompileSourceInventoryReadV1(
             true, "ok", digest, Some(CompileSourceInventoryV1(
                 full_inv.schema_version, full_inv.generation, matched)))
-    val memo_key = cache_root + "|" + digest + "|" + exact_markers.join("\t")
+    val memo_key = cache_root + "|" + digest + "|" + normalized.join("\t")
     if _projected_generation_memo_key_v1 == memo_key and _projected_generation_memo_v1.valid:
         if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
             return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
@@ -1577,6 +1625,7 @@ export scv_admission_telemetry_record_retry_v1, scv_admission_telemetry_record_d
 export compile_source_inventory_decode_projected_v1
 export compile_source_inventory_read_projected_v1
 export compile_source_inventory_read_admitted_projected_v1
+export compile_source_inventory_prefix_probe_count_v1
 export compile_source_inventory_admitted_handle_reset_v1
 export compile_source_inventory_tool_manifest_memo_reset_v1
 export compile_source_inventory_handle_normalize_path_v1
