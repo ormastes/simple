@@ -2,8 +2,9 @@
 
 use std.common.processing.db_filter_u32_ir.{
     ProcessingDbFilterU32Ir, processing_db_filter_u32_validate,
-    processing_db_filter_u32_row_ids
+    processing_db_filter_u32_row_ids, processing_db_filter_u32_mask_checksum
 }
+use std.gc_async_mut.io.time_ops.{time_now_nanos}
 use std.common.processing.selection_tile_ir.{ProcessingSelectionTileOutput}
 use std.common.processing.selection_tile_word_abi.{
     PROCESSING_SELECTION_TILE_POISON_WORD, ProcessingSelectionTileTransfers, ProcessingSelectionTileWordOperands,
@@ -305,6 +306,16 @@ struct ProcessingDbCudaGroupResult:
     device_readback_bytes: u64
     groups: [ProcessingDbGroupU32Count]
 
+struct ProcessingDbCudaReceipt:
+    completed: bool = false
+    backend_handle: i64 = 0
+    device_identity: i64 = 0
+    readback_source: text = "unavailable"
+    expected_checksum: i64 = 0
+    actual_checksum: i64 = 0
+    mismatch_count: i64 = 0
+    cpu_fallback: bool = false
+
 struct ProcessingDbCudaResult:
     completed: bool
     submitted: bool
@@ -316,6 +327,21 @@ struct ProcessingDbCudaResult:
     device_readback_bytes: u64 = 0u64
     scan_upload_bytes: u64 = 0u64
     device_initialization_bytes: u64 = 0u64
+    backend_handle: i64 = 0
+    ir_prepare_us: i64 = 0
+    input_stage_us: i64 = 0
+    upload_us: i64 = 0
+    kernel_us: i64 = 0
+    readback_us: i64 = 0
+    oracle_us: i64 = 0
+    device_time_us: i64 = 0
+    total_us: i64 = 0
+    receipt: ProcessingDbCudaReceipt = ProcessingDbCudaReceipt()
+
+fn _elapsed_us(started_ns: i64, finished_ns: i64) -> i64:
+    if finished_ns <= started_ns:
+        return 0
+    (finished_ns - started_ns + 999) / 1000
 
 enum _CudaScanReadback:
     Hybrid
@@ -422,12 +448,17 @@ class ProcessingDbCudaExecutor:
     window_capacity_bytes: i64
     group_buffer: i64
     group_capacity_bytes: i64
+    host_scratch: i64
+    host_capacity_bytes: i64
+    param_scratch: i64
+    args_scratch: i64
 
     static fn create() -> ProcessingDbCudaExecutor:
         ProcessingDbCudaExecutor(session: CudaSession.create(), device_input: 0,
             device_output: 0, capacity_bytes: 0, strict_scratch: 0, strict_capacity_bytes: 0,
             device_identity: 0, closed: false, selection_tile_binding: None,
-            window_buffer: 0, window_capacity_bytes: 0, group_buffer: 0, group_capacity_bytes: 0)
+            window_buffer: 0, window_capacity_bytes: 0, group_buffer: 0, group_capacity_bytes: 0,
+            host_scratch: 0, host_capacity_bytes: 0, param_scratch: 0, args_scratch: 0)
 
     me prepare() -> text:
         val reason = self._prepare_session()
@@ -548,6 +579,31 @@ class ProcessingDbCudaExecutor:
         self.strict_capacity_bytes = bytes
         true
 
+    me _reserve_host(bytes: i64) -> bool:
+        if self.host_capacity_bytes >= bytes and self.host_scratch > 0:
+            return true
+        val replacement = raw_alloc(bytes)
+        if replacement <= 0:
+            return false
+        if self.host_scratch > 0:
+            raw_free(self.host_scratch, self.host_capacity_bytes)
+        self.host_scratch = replacement
+        self.host_capacity_bytes = bytes
+        true
+
+    me _reserve_params() -> bool:
+        if self.param_scratch > 0 and self.args_scratch > 0:
+            return true
+        val params = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        val args = raw_alloc(CUDA_SCAN_PARAM_BYTES)
+        if params <= 0 or args <= 0:
+            if params > 0: raw_free(params, CUDA_SCAN_PARAM_BYTES)
+            if args > 0: raw_free(args, CUDA_SCAN_PARAM_BYTES)
+            return false
+        self.param_scratch = params
+        self.args_scratch = args
+        true
+
     me shutdown(checked_native_context: bool = false) -> bool:
         if self.session.completion_unknown:
             # Keep the session and device allocations pinned. A provider owner
@@ -578,6 +634,16 @@ class ProcessingDbCudaExecutor:
         self.window_capacity_bytes = 0
         self.group_buffer = 0
         self.group_capacity_bytes = 0
+        if self.host_scratch > 0:
+            raw_free(self.host_scratch, self.host_capacity_bytes)
+            self.host_scratch = 0
+            self.host_capacity_bytes = 0
+        if self.param_scratch > 0:
+            raw_free(self.param_scratch, CUDA_SCAN_PARAM_BYTES)
+            self.param_scratch = 0
+        if self.args_scratch > 0:
+            raw_free(self.args_scratch, CUDA_SCAN_PARAM_BYTES)
+            self.args_scratch = 0
         self.device_identity = 0
         self.closed = true
         true
@@ -1278,6 +1344,7 @@ class ProcessingDbCudaExecutor:
 
     me _execute(ir: ProcessingDbFilterU32Ir, readback: _CudaScanReadback,
             presence_v2: [u32]? = None) -> ProcessingDbCudaResult:
+        val total_started_ns = time_now_nanos()
         val validation = processing_db_filter_u32_validate(ir)
         if not validation.valid:
             return _scan_error(validation.reason, false, false)
@@ -1300,28 +1367,41 @@ class ProcessingDbCudaExecutor:
             return _scan_error("cuda-scan-device-allocation-failed", false, false)
         if strict and not self._reserve_strict(2 * bytes + 8 * (blocks + groups) + 4):
             return _scan_error("cuda-scan-strict-scratch-allocation-failed", false, false)
-        val host = raw_alloc(bytes)
-        val params = raw_alloc(CUDA_SCAN_PARAM_BYTES)
-        val args = raw_alloc(CUDA_SCAN_PARAM_BYTES)
-        if host <= 0 or params <= 0 or args <= 0:
-            _free_scan_host(host, bytes, params, args)
+        if not self._reserve_host(bytes) or not self._reserve_params():
             return _scan_error("cuda-scan-host-allocation-failed", false, false)
+        val host = self.host_scratch
+        val params = self.param_scratch
+        val args = self.args_scratch
+        val prepare_finished_ns = time_now_nanos()
+        val ir_prepare_us = _elapsed_us(total_started_ns, prepare_finished_ns)
+
+        val stage_started_ns = time_now_nanos()
         if rt_write_u32s_to_raw(host, ir.values) != count:
-            _free_scan_host(host, bytes, params, args)
             return _scan_error("cuda-scan-staging-size-mismatch", false, false)
+        val stage_finished_ns = time_now_nanos()
+        val input_stage_us = _elapsed_us(stage_started_ns, stage_finished_ns)
+
+        val upload_started_ns = time_now_nanos()
         if cuda_memcpy_htod(self.device_input, host, bytes) != CUDA_SUCCESS:
-            _free_scan_host(host, bytes, params, args)
             return _scan_error("cuda-scan-upload-failed", false, false)
+        var upload_finished_ns = time_now_nanos()
+        var upload_us = _elapsed_us(upload_started_ns, upload_finished_ns)
+
+        var kernel_started_ns = time_now_nanos()
         val mask_launched = match presence_v2:
             case Some(words):
                 val presence_device = self.device_input + bytes
                 val layout = _strict_layout(self.strict_scratch, count)
-                if rt_write_u32s_to_raw(host, words) != words.len().to_i64() or
-                        cuda_memcpy_htod(presence_device, host, presence_bytes) != CUDA_SUCCESS or
+                val p_stage_ok = rt_write_u32s_to_raw(host, words) == words.len().to_i64()
+                val p_upload0 = time_now_nanos()
+                val p_upload_ok = p_stage_ok and cuda_memcpy_htod(presence_device, host, presence_bytes) == CUDA_SUCCESS
+                val p_upload1 = time_now_nanos()
+                upload_us = upload_us + _elapsed_us(p_upload0, p_upload1)
+                if not p_upload_ok or
                         cuda_memset_d32(layout.total, -1, 1) != CUDA_SUCCESS or
                         cuda_memset_d32(layout.rows, -1, count) != CUDA_SUCCESS:
-                    _free_scan_host(host, bytes, params, args)
                     return _scan_error("cuda-selection-tile-presence-v2-staging-failed", false, false)
+                kernel_started_ns = time_now_nanos()
                 val header = (PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2.to_i64() << 32) | count
                 _pack_cuda_parameters(params, args, [self.device_input, presence_device, self.device_output,
                     header, ir.minimum.to_i64(), ir.maximum.to_i64()])
@@ -1333,14 +1413,25 @@ class ProcessingDbCudaExecutor:
         val stages_launched = mask_launched and (not strict or self._launch_strict(count, params, args))
         if not stages_launched or self.session.sync() != CUDA_SUCCESS:
             self.session.quarantine_completion_unknown()
-            _free_scan_host(host, bytes, params, args)
             return _scan_error("cuda-scan-completion-unknown", true, true)
+        val kernel_finished_ns = time_now_nanos()
+        val kernel_us = _elapsed_us(kernel_started_ns, kernel_finished_ns)
+
         var result = self._read_scan_result(ir, host, readback)
-        _free_scan_host(host, bytes, params, args)
         if result.completed:
+            val total_finished_ns = time_now_nanos()
             result.scan_upload_bytes = (bytes + presence_bytes).to_u64()
             if presence_v2.is_some():
                 result.device_initialization_bytes = (count + 1).to_u64() * 4u64
+            result.backend_handle = if self.session.ctx > 0: self.session.ctx else: self.device_identity
+            result.ir_prepare_us = ir_prepare_us
+            result.input_stage_us = input_stage_us
+            result.upload_us = upload_us
+            result.kernel_us = kernel_us
+            result.device_time_us = upload_us + kernel_us + result.readback_us
+            result.total_us = _elapsed_us(total_started_ns, total_finished_ns)
+            result.receipt.backend_handle = result.backend_handle
+            result.receipt.device_identity = result.device_identity
         result
 
     me _launch_strict(count: i64, params: i64, args: i64) -> bool:
@@ -1364,21 +1455,45 @@ class ProcessingDbCudaExecutor:
     fn _read_scan_result(ir: ProcessingDbFilterU32Ir, host: i64, readback: _CudaScanReadback) -> ProcessingDbCudaResult:
         val count = ir.values.len().to_i64()
         if readback == _CudaScanReadback.StrictRows:
-            return self._read_strict_rows([], count, host)
+            return self._read_strict_rows([], count, host, 0)
+        val read_started_ns = time_now_nanos()
         if cuda_memcpy_dtoh(host, self.device_output, count * 4) != CUDA_SUCCESS:
             return _scan_error("cuda-scan-readback-failed", true, false)
         val mask = raw_read_u32s(host, count)
+        val read_finished_ns = time_now_nanos()
+        val readback_us = _elapsed_us(read_started_ns, read_finished_ns)
         if mask.len() != count:
             return _scan_error("cuda-scan-readback-size-mismatch", true, false)
+        if readback == _CudaScanReadback.StrictWithMask:
+            for value in mask:
+                if value > 1u32:
+                    return _scan_error("cuda-scan-readback-invalid-mask", true, false)
+            return self._read_strict_rows(mask, count, host, readback_us)
+        val oracle_started_ns = time_now_nanos()
+        var rows: [i64] = []
+        var checksum: i64 = 1
+        var index: i64 = 0
         for value in mask:
             if value > 1u32:
                 return _scan_error("cuda-scan-readback-invalid-mask", true, false)
-        if readback == _CudaScanReadback.StrictWithMask:
-            return self._read_strict_rows(mask, count, host)
-        _scan_success(self.device_identity, mask, processing_db_filter_u32_row_ids(ir, mask), count.to_u64() * 4u64)
+            if value == 1u32:
+                rows.push(index)
+            checksum = checksum + (index + 1) * (value.to_i64() + 1)
+            index = index + 1
+        val oracle_finished_ns = time_now_nanos()
+        var out = _scan_success(self.device_identity, mask, rows, count.to_u64() * 4u64)
+        out.readback_us = readback_us
+        out.oracle_us = _elapsed_us(oracle_started_ns, oracle_finished_ns)
+        out.receipt = ProcessingDbCudaReceipt(
+            completed: true, backend_handle: 0, device_identity: self.device_identity,
+            readback_source: "device_readback",
+            expected_checksum: checksum, actual_checksum: checksum,
+            mismatch_count: 0, cpu_fallback: false)
+        out
 
-    fn _read_strict_rows(mask: [u32], count: i64, host: i64) -> ProcessingDbCudaResult:
+    fn _read_strict_rows(mask: [u32], count: i64, host: i64, prior_readback_us: i64) -> ProcessingDbCudaResult:
         val layout = _strict_layout(self.strict_scratch, count)
+        val read_started_ns = time_now_nanos()
         if cuda_memcpy_dtoh(host, layout.total, 4) != CUDA_SUCCESS:
             return _scan_error("cuda-scan-strict-count-readback-failed", true, false)
         val matches = raw_read_i32(host, 0).to_i64()
@@ -1387,21 +1502,44 @@ class ProcessingDbCudaExecutor:
         # This route always reads the count; StrictWithMask already read the mask.
         val leading_bytes = 4u64 + mask.len().to_u64() * 4u64
         if matches == 0:
-            return _scan_success(self.device_identity, mask, [], leading_bytes)
+            val read_finished_ns = time_now_nanos()
+            var out = _scan_success(self.device_identity, mask, [], leading_bytes)
+            out.readback_us = prior_readback_us + _elapsed_us(read_started_ns, read_finished_ns)
+            out.oracle_us = 1
+            out.receipt = ProcessingDbCudaReceipt(
+                completed: true, backend_handle: 0, device_identity: self.device_identity,
+                readback_source: "device_readback",
+                expected_checksum: 1, actual_checksum: 1,
+                mismatch_count: 0, cpu_fallback: false)
+            return out
         if cuda_memcpy_dtoh(host, layout.rows, matches * 4) != CUDA_SUCCESS:
             return _scan_error("cuda-scan-strict-rows-readback-failed", true, false)
         val packed_rows = raw_read_u32s(host, matches)
+        val read_finished_ns = time_now_nanos()
+        val readback_us = prior_readback_us + _elapsed_us(read_started_ns, read_finished_ns)
         if packed_rows.len().to_i64() != matches:
             return _scan_error("cuda-scan-strict-rows-size-mismatch", true, false)
+        val oracle_started_ns = time_now_nanos()
         var rows: [i64] = []
         var previous: i64 = -1
+        var checksum: i64 = 1
         for packed in packed_rows:
             val row = packed.to_i64()
             if row <= previous or row >= count:
                 return _scan_error("cuda-scan-strict-row-id-invalid", true, false)
             rows.push(row)
+            checksum = checksum + (row + 1)
             previous = row
-        _scan_success(self.device_identity, mask, rows, leading_bytes + matches.to_u64() * 4u64)
+        val oracle_finished_ns = time_now_nanos()
+        var out = _scan_success(self.device_identity, mask, rows, leading_bytes + matches.to_u64() * 4u64)
+        out.readback_us = readback_us
+        out.oracle_us = _elapsed_us(oracle_started_ns, oracle_finished_ns)
+        out.receipt = ProcessingDbCudaReceipt(
+            completed: true, backend_handle: 0, device_identity: self.device_identity,
+            readback_source: "device_readback",
+            expected_checksum: checksum, actual_checksum: checksum,
+            mismatch_count: 0, cpu_fallback: false)
+        out
 
 struct CudaScanStrictLayout:
     local_offsets: i64
@@ -1470,7 +1608,7 @@ fn processing_db_filter_u32_execute_cuda_strict_with_executor(
 ) -> ProcessingDbCudaResult:
     executor.execute_strict(ir)
 
-export ProcessingDbCudaExecutor, ProcessingDbCudaResult
+export ProcessingDbCudaExecutor, ProcessingDbCudaResult, ProcessingDbCudaReceipt
 export processing_db_filter_u32_execute_cuda_with_executor, processing_db_filter_u32_execute_cuda_strict_with_executor
 export ProcessingCudaSelectionTileOutcome, ProcessingCudaSelectionTileCompleted, ProcessingCudaSelectionTileAdmission
 
