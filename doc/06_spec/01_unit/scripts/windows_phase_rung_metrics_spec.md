@@ -25,3 +25,8 @@ handoff bytes, and grows a nested runtime cache. It checks propagated exit 17,
 interior volume samples, and deduplicated totals. A second workload verifies
 that the external default cache is included. A deliberately broken supervisor
 must emit unavailable RSS. Run the fixture through the SPipe spec above.
+
+The native Windows deadline fixture supervises a shell with a sleeping child.
+A real Job Object timeout must return 124 and publish a fresh quiescence
+receipt with at least one RSS sample. A workload returning 124 itself, or a
+deadline already expired at launch, must not produce checkpoint eligibility.

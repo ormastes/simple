@@ -68,6 +68,11 @@ jobs:
                   read -r uptime _ </proc/uptime
                   echo "linux_build_deadline=$((${uptime%%.*} + 320 * 60))" >> "$GITHUB_OUTPUT"
                   ;;
+                windows-*)
+                  # Use the same monotonic clock as the native telemetry wrapper.
+                  deadline=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f", 1000 * clock_gettime(CLOCK_MONOTONIC) + 320 * 60000')
+                  echo "windows_build_deadline_ms=$deadline" >> "$GITHUB_OUTPUT"
+                  ;;
               esac
               ;;
             *) echo "on=false" >> "$GITHUB_OUTPUT" ;;
@@ -89,6 +94,13 @@ jobs:
              grep -Fq 'schema: windows-phase-ladder-metrics-v2' "$metrics" &&
              grep -Fq -- '--before-diagnostics' "$projection"; then
             echo 'supported=true' >> "$GITHUB_OUTPUT"
+            if grep -Fq -- '--deadline-ms' "$metrics"; then
+              echo 'deadline=true' >> "$GITHUB_OUTPUT"
+            else
+              # A historical telemetry pair may measure an ordinary exit only.
+              mkdir -p build/ladder/evidence
+              printf 'status: unavailable\nreason: pinned-helper-lacks-deadline\n' > build/ladder/evidence/windows-rung-deadline.sdn
+            fi
           else
             echo 'supported=false' >> "$GITHUB_OUTPUT"
             mkdir -p build/ladder/evidence
@@ -96,6 +108,7 @@ jobs:
               echo 'schema: windows-phase-ladder-metrics-unavailable-v1'
               echo 'status: unavailable'
               echo 'reason: pinned-source-lacks-compatible-windows-rung-helpers'
+              echo 'windows_rung_deadline: unavailable'
               echo "source_revision: $(git rev-parse HEAD)"
             } > build/ladder/evidence/windows-rung-metrics.sdn
           fi
@@ -475,12 +488,32 @@ jobs:
                     echo 'runtime_metrics_owned=true' >> "$GITHUB_OUTPUT"
                   fi
                   measure=(bash scripts/resource/measure-windows-phase-rung.shs build/ladder)
+                  if [ "${{ steps.windows_tools.outputs.deadline }}" = true ]; then
+                    : > build/ladder/evidence/windows-rung-deadline.sdn
+                    measure+=(--deadline-ms "${{ steps.sel.outputs.windows_build_deadline_ms }}")
+                  fi
                 fi
                 ;;
             esac
             "${measure[@]}" sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
             if [ "$rc" -eq 0 ]; then
               echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+            elif [ "$rc" -eq 124 ] && [ "${{ steps.windows_tools.outputs.deadline }}" = true ] &&
+                 grep -Fxq 'status: timeout' build/ladder/evidence/windows-rung-deadline.sdn; then
+              # Preserve seed-native diagnostics and the existing unchanged-seed
+              # guard. This continuation is for self-hosted cached phases only.
+              echo 'windows_checkpoint=true' >> "$GITHUB_OUTPUT"
+              log=build/ladder/evidence/step.log
+              phase=$(sed -nE 's/^Building phase ([234]) with .+ \(phase [1-4]\)\r?$/\1/p' "$log")
+              if [[ $phase =~ ^[234]$ ]] &&
+                 ! grep -Fq 'phase-ladder: no qualified compiler; building phase 1 with the Rust seed' "$log" &&
+                 [ ! -e build/ladder/evidence/seed-argv-display.txt ] &&
+                 [ ! -e build/ladder/evidence/seed-native-failure.sdn ] &&
+                 [ -s "build/ladder/cache/phase$phase/build_cache.sdn" ]; then
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              fi
             else
               echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
             fi
@@ -505,6 +538,7 @@ jobs:
             build/ladder/evidence/seed-native-failure.sdn
             build/ladder/evidence/windows-rung-metrics.sdn
             build/ladder/evidence/windows-rung-rss.env
+            build/ladder/evidence/windows-rung-deadline.sdn
             build/ladder/evidence/windows-runtime-cache-projection.sdn
           retention-days: 14
           if-no-files-found: warn
@@ -554,10 +588,10 @@ jobs:
       # clean committed HIR/frontend/object entries even after a clean
       # Linux 320m deadline exit (exit 124, quiescent=1). Fail closed on
       # cache_save_safe == 'true' (never save after cancellation, non-quiescent
-      # exit, memory-floor kill, or failed non-Linux climb).
+      # exit, memory-floor kill, or unverified Windows stop).
       - name: Prepare incremental build cache for save
         id: cache_prep
-        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && (!startsWith(matrix.platform, 'windows-') || steps.windows_tools.outputs.supported == 'false' || steps.early_projection.outcome == 'success') && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && (!startsWith(matrix.platform, 'windows-') || steps.windows_tools.outputs.supported == 'false' || steps.early_projection.outcome == 'success' || steps.climb.outputs.windows_checkpoint == 'true') && github.event_name != 'pull_request' }}
         run: |
           if [ -f build/ladder/evidence/mem-kill.txt ] || [ ! -d build/ladder/cache ]; then
             echo 'ready=false' >> "$GITHUB_OUTPUT"
@@ -573,6 +607,15 @@ jobs:
                   echo 'ready=false' >> "$GITHUB_OUTPUT"
                   exit 0
                 fi
+              elif [ "${{ steps.climb.outputs.windows_checkpoint }}" = true ]; then
+                # No child remains. Keep diagnostics above, then remove all
+                # in-flight ownership/queue state before the normal cache save.
+                python -I scripts/check/retain-portable-runtime-cache.py || exit 1
+                find build/ladder/cache -depth \
+                  \( -name '.native-build-leases' -o -name '*.lock' -o -name owner_picks \
+                     -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \
+                     -o -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) \
+                  -exec rm -rf -- {} + || exit 1
               else
                 case "${{ steps.early_projection.outputs.state }}" in
                   projected) ;;
@@ -616,7 +659,7 @@ jobs:
       # retention gate is shape-only; it cannot qualify a compiler itself.
       - name: Detect retained proven handoffs
         id: handoffs
-        if: always() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_safe != 'false'
+        if: always() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_safe != 'false' && (!startsWith(matrix.platform, 'windows-') || steps.climb.outcome == 'success')
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |

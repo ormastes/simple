@@ -43,3 +43,14 @@ compiler's default runtime cache. The receipt records unavailable telemetry
 and the actual source SHA. A restored portable runtime subtree is excluded
 from diagnostic upload and prevents incremental cache publication on this
 path. Legacy caches without this subtree retain their ordinary save policy.
+
+Windows reserves the last 20 minutes of its 340-minute job for evidence and
+cache retention. A deadline-capable pinned supervisor receives the remaining
+monotonic time. A timeout stays a failed rung with exit 124. After diagnostic
+upload, only a quiescent Windows Job timeout with a self-hosted phase cache
+manifest and no seed attempt can enter the cache save path. Runner-local
+runtime metadata, leases, locks, queues and incomplete files are removed
+before the existing size gate. Restored rows still require the native cache
+owner's validation. A failed Windows climb cannot publish a phase handoff.
+Older pinned helpers retain their existing build path and deadline evidence
+is unavailable for them.

@@ -6,8 +6,17 @@ set -u -o pipefail
 root=$(host_path_posix "$1") || exit 1
 root=$(realpath -m -- "$root") || exit 1
 shift
+deadline_ms=
+if [[ ${1:-} == --deadline-ms ]]; then
+    deadline_ms=${2:-}
+    [[ $deadline_ms =~ ^[1-9][0-9]{0,14}$ ]] || exit 2
+    shift 2
+fi
 evidence=$root/evidence
 mkdir -p "$evidence" || exit 1
+if [[ -n $deadline_ms ]]; then
+    printf 'schema: windows-rung-deadline-v1\nstatus: no-checkpoint\nadmission: none\n' > "$evidence/windows-rung-deadline.sdn" || exit 1
+fi
 scratch=$(mktemp -d) || exit 1
 sampler_pid=
 stop_sampler() {
@@ -103,8 +112,19 @@ sample_volumes
 ( while [[ ! -e $scratch/stop ]]; do sleep 5; [[ -e $scratch/stop ]] || sample_volumes; done ) &
 sampler_pid=$!
 start=$(clock_ms) || start=
+limit=()
+if [[ -n $deadline_ms ]]; then
+    [[ $start =~ ^[0-9]+$ ]] || exit 1
+    seconds=$(((deadline_ms - start) / 1000))
+    if (( seconds < 1 )); then
+        printf 'schema: windows-rung-deadline-v1\nstatus: expired-before-launch\nexit_status: 124\nadmission: none\n' > "$evidence/windows-rung-deadline.sdn" || exit 1
+        echo "Windows rung deadline elapsed before workload launch" >&2
+        exit 124
+    fi
+    limit=("--timeout-seconds=$seconds")
+fi
 perl scripts/resource/process-tree-rss-watchdog.pl \
-    --rss-cap-mode=monitor --interval-ms=100 "--receipt=$owner" -- "$@"
+    --rss-cap-mode=monitor --interval-ms=100 "${limit[@]}" "--receipt=$owner" -- "$@"
 rc=$?
 end=$(clock_ms) || end=
 stop_sampler
@@ -120,7 +140,13 @@ peak=unavailable
 samples=unavailable
 if [[ -f $owner ]]; then
     cp -T -- "$owner" "$evidence/windows-rung-rss.env" || exit 1
-    if grep -Fxq 'status=complete' "$owner" &&
+    # A child can exit 124 on its own. Only the native Job Object's own
+    # deadline and verified zero remaining members can authorize a checkpoint.
+    owner_status=complete
+    if [[ -n $deadline_ms && $rc == 124 ]] && grep -Fxq 'status=timeout' "$owner"; then
+        owner_status=timeout
+    fi
+    if grep -Fxq "status=$owner_status" "$owner" &&
        grep -Fxq 'observer_backend=win32-job-object' "$owner" &&
        grep -Fxq "exit_status=$rc" "$owner" && grep -Fxq 'quiescent=1' "$owner"; then
         measured=$(sed -n 's/^peak_rss_kib=//p' "$owner")
@@ -166,4 +192,14 @@ summary=$(mktemp "$evidence/.windows-rung-metrics.XXXXXX") || exit 1
     echo "runtime_volume_free_samples: $runtime_free_samples"
 } > "$summary" || exit 1
 mv -T -- "$summary" "$evidence/windows-rung-metrics.sdn" || exit 1
+if [[ -n $deadline_ms && $rc == 124 && ${owner_status:-} == timeout &&
+      $samples =~ ^[1-9][0-9]*$ ]] &&
+   grep -Fxq 'containment_scope=win32-job-object-no-breakaway' "$owner" &&
+   grep -Fxq 'termination=job-terminate' "$owner"; then
+    # Write only after every measurement and the fresh native receipt have
+    # been published successfully. The caller clears this marker before launch.
+    printf 'schema: windows-rung-deadline-v1\nstatus: timeout\nexit_status: 124\nquiescent: 1\nsamples: %s\nadmission: none\n' \
+        "$samples" > "$scratch/checkpoint.sdn" || exit 1
+    cp -T -- "$scratch/checkpoint.sdn" "$evidence/windows-rung-deadline.sdn" || exit 1
+fi
 exit "$rc"
