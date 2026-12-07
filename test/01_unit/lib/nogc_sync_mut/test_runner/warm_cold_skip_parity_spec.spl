@@ -1,0 +1,45 @@
+"""
+# Warm vs cold skip/pending directive parity prevention
+
+**Requirements:** doc/08_tracking/bug/warm_discovery_raw_markers_drop_valid_specs_2026_11_30.md
+
+## Purpose and audience
+
+Prevention spec verifying exact selection parity between cold discovery
+(`discover_test_files_slow`) and warm manifest discovery
+(`discover_test_files_fast_with_manifest_path`) when files contain literal
+or prose `@skip`/`@pending` markers alongside real anchored directives.
+"""
+# @req REQ-WARM-SELECTION-001
+use std.spec.*
+use std.nogc_sync_mut.test_runner.test_manifest.{manifest_save}
+use std.nogc_sync_mut.test_runner.test_manifest_scanner.{manifest_full_scan}
+use std.nogc_sync_mut.test_runner.test_runner_files.{discover_test_files_slow, discover_test_files_fast_with_manifest_path}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+
+describe "Warm vs cold skip directive parity":
+    it "matches cold discovery identically across literal prose and anchored tags":
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val root = secure_temp_dir(".simple/test", "warm-cold-parity-").unwrap()
+        expect(file_write(root + "/a_quoted_skip_spec.spl", "val msg = \"# @skip in string\"\n")).to_equal(true)
+        expect(file_write(root + "/b_quoted_pending_spec.spl", "val msg = \"# @pending in string\"\n")).to_equal(true)
+        expect(file_write(root + "/c_prose_spec.spl", "# Discusses # @pending without enabling it\n")).to_equal(true)
+        expect(file_write(root + "/d_real_skip_spec.spl", "# @skip\n")).to_equal(true)
+        expect(file_write(root + "/e_real_pending_spec.spl", "    # @pending\n")).to_equal(true)
+        expect(file_write(root + "/f_normal_spec.spl", "describe \"ok\":\n    it \"passes\":\n        expect(1).to_equal(1)\n")).to_equal(true)
+
+        val opts = parse_test_args([root, "--all"])
+        val cold = discover_test_files_slow(root, opts)
+        val manifest = manifest_full_scan([root])
+        expect(manifest_save(manifest, root + "/index.idx")).to_equal(true)
+        val warm = discover_test_files_fast_with_manifest_path(root, opts, true, root + "/index.idx")
+
+        expect(cold.len()).to_equal(4)
+        expect(warm.len()).to_equal(cold.len())
+        for path in cold:
+            expect(warm.contains(path)).to_equal(true)
+        expect(warm.contains(root + "/d_real_skip_spec.spl")).to_equal(false)
+        expect(warm.contains(root + "/e_real_pending_spec.spl")).to_equal(false)
+        expect(dir_remove_all(root)).to_equal(true)

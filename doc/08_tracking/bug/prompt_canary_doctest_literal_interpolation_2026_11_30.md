@@ -1,6 +1,6 @@
 # Canary example interpolates an undeclared placeholder
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 The frozen Windows whole-test campaign reported four passing examples and one failure in `src/lib/nogc_sync_mut/security/validation/prompt_sanitizer.spl`. Its `inject_canary` example passed the ordinary interpolating string `"Hello {user}"` without declaring `user`, so it failed before the function could execute.
 
@@ -15,3 +15,10 @@ After the one-character source-documentation correction, the focused regression 
 This is a documentation-literal regression, not evidence that an external language model will obey a canary instruction. It does not change sanitization behavior or qualify MC/DC on the selected seed. The earlier four passing examples are retained without rerunning them.
 
 Per-bug provider input/output and cache-read/cache-create token counts are unavailable. Comparable cohort average and ratio are unavailable; no usage values were guessed.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified `src/lib/nogc_sync_mut/security/validation/prompt_sanitizer.spl:120` uses raw literal `r"Hello {user}"`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/lib/nogc_sync_mut/security/prompt_canary_owner_example_spec.spl`: 1/1 PASS
+  - `test/01_unit/lib/nogc_sync_mut/security/prompt_sanitizer_canary_spec.spl`: 2/2 PASS

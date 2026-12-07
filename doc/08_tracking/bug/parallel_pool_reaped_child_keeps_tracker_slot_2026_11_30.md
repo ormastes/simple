@@ -1,12 +1,12 @@
 # Collected native child remains tracked and holds admission after a parallel pool returns
 
 - **ID:** `parallel_pool_reaped_child_keeps_tracker_slot_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
-- **Updated:** 2026-11-30
+- **Updated:** 2026-12-07
 - **Location:** `src/lib/nogc_sync_mut/test_runner/runner_lifecycle.spl:104`
-- **Reproducer:** `test/fixtures/test_runner/parallel_pool_owner_probe.spl`
+- **Reproducer:** `test/01_unit/lib/nogc_sync_mut/test_runner/parallel_pool_owner_release_spec.spl`
 
 ## Symptom and Notes
 
@@ -19,3 +19,10 @@
 ## Difficulty
 
 - Level 3: Localize canonical owner identity and terminal untrack ordering without resetting quota or releasing quarantined leases
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified explicit `_same_pid` tracker identity and idempotent `untrack_process` in `src/lib/nogc_sync_mut/test_runner/process_tracker.spl` and `src/lib/nogc_sync_mut/test_runner/runner_lifecycle.spl`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/parallel_pool_owner_release_spec.spl`: 2/2 PASS
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/runner_lifecycle_highword_slot_spec.spl`: 2/2 PASS

@@ -1,6 +1,6 @@
 # Text callback examples use the wrong lambda arity
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 The frozen Windows whole-test campaign found 28 passing doctests and two failures in `src/lib/common/text_advanced.spl`. The `each_char` and `each_line` examples used zero-argument `\:` lambdas, although both APIs accept `fn(text)` and invoke the callback with one text argument. The original failures reported `too many arguments to lambda`.
 
@@ -15,3 +15,10 @@ Evidence is retained under `C:/dev/simple/build/verify/windows-whole-tests-20261
 Focused verification passed once: exit 0, **2 executed, 2 passed, 0 failed**, 70.0 seconds wall time. The log and command receipt are `repaired-temp-parent.log` and `repaired-temp-parent.txt` in that evidence directory. MC/DC probes are unavailable on the explicitly selected Rust seed; this result verifies the examples, not production coverage or self-hosted compiler qualification.
 
 Per-bug provider input/output and cache-read/cache-create token counts are unavailable. A comparable cohort average and ratio are also unavailable; no usage values were estimated.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified `each_char` and `each_line` doctests in `src/lib/common/text_advanced.spl:1130,1145` bind 1-argument lambdas (`\ch:`, `\line:`).
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/lib/common/text_advanced_callback_examples_spec.spl`: 2/2 PASS
+  - `test/01_unit/lib/common/text_advanced_callback_arity_spec.spl`: 2/2 PASS

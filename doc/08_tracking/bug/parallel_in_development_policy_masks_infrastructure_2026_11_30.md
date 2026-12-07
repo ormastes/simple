@@ -1,10 +1,10 @@
 # Parallel runner bypasses in-development policy while sequential adjustment hides infrastructure failures
 
 - **ID:** `parallel_in_development_policy_masks_infrastructure_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
-- **Updated:** 2026-11-30
+- **Updated:** 2026-12-07
 - **Location:** `src/app/test_runner_new/test_runner_main.spl:1026`
 - **Reproducer:** `test/01_unit/app/test_runner_new/in_development_policy_spec.spl`
 
@@ -19,3 +19,11 @@
 ## Difficulty
 
 - Level 3: Share existing policy across orchestration owners while preserving raw evidence and rejecting broad infrastructure neutralization
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified `in_development_decision`, `development_case_failure`, and `persist_in_development_policy` in `src/lib/nogc_sync_mut/test_runner/in_development_policy.spl` and `test_runner_async.spl`.
+- Repaired `test/01_unit/app/test_runner_new/in_development_policy_spec.spl` to use dedicated `@tag:in-development` fixture `test/fixtures/test_runner/in_development_case_fixture.spl` after `builder_api_spec.spl` graduated.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/app/test_runner_new/in_development_policy_spec.spl`: 4/4 PASS
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/in_development_policy_persistence_spec.spl`: 3/3 PASS

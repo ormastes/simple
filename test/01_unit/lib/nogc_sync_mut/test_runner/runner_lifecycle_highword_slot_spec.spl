@@ -1,0 +1,53 @@
+"""
+# High-word i64 owner token tracking and idempotent untrack prevention
+
+**Requirements:** doc/08_tracking/bug/parallel_pool_reaped_child_keeps_tracker_slot_2026_11_30.md
+
+## Purpose and audience
+
+Prevention spec ensuring `process_tracker` and `runner_lifecycle` preserve exact
+high-word 64-bit owner tokens (`2^62`, `2^62 + 1`) during registration, lookup,
+unregistration, and idempotent `untrack_process` without leaking or double-
+releasing `proc_slot_active()` admission slots.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.test_runner.process_tracker.{tracker_register_pid, tracker_has_pid, tracker_unregister_pid, tracker_get_pids, tracker_clear}
+use std.test_runner.runner_lifecycle.{untrack_process}
+use std.nogc_sync_mut.io.process_governor.{proc_slot_active, proc_slot_acquire, proc_slot_release}
+
+val TOKEN_A: i64 = 4611686018427387904
+val TOKEN_B: i64 = 4611686018427387905
+
+describe "High-word i64 tracker identity and idempotent slot release":
+    after_each:
+        tracker_clear()
+
+    it "distinguishes high-word 2^62 and 2^62+1 tokens in tracker_has_pid and unregister":
+        tracker_clear()
+        tracker_register_pid(TOKEN_A)
+        expect(tracker_has_pid(TOKEN_A)).to_equal(true)
+        expect(tracker_has_pid(TOKEN_B)).to_equal(false)
+        tracker_register_pid(TOKEN_B)
+        expect(tracker_get_pids().len()).to_equal(2)
+        tracker_unregister_pid(TOKEN_A)
+        expect(tracker_has_pid(TOKEN_A)).to_equal(false)
+        expect(tracker_has_pid(TOKEN_B)).to_equal(true)
+        tracker_unregister_pid(TOKEN_B)
+        expect(tracker_get_pids().len()).to_equal(0)
+
+    it "releases admission slot exactly once across repeated untrack_process calls":
+        tracker_clear()
+        val baseline = proc_slot_active()
+        proc_slot_acquire()
+        tracker_register_pid(TOKEN_A)
+        expect(proc_slot_active()).to_equal(baseline + 1)
+        untrack_process(TOKEN_A)
+        expect(tracker_has_pid(TOKEN_A)).to_equal(false)
+        expect(proc_slot_active()).to_equal(baseline)
+        # Second untrack of already-consumed token must be a no-op
+        proc_slot_acquire()
+        untrack_process(TOKEN_A)
+        expect(proc_slot_active()).to_equal(baseline + 1)
+        proc_slot_release()
+        expect(proc_slot_active()).to_equal(baseline)

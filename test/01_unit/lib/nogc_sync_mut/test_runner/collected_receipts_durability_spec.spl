@@ -1,0 +1,75 @@
+"""
+# Per-child durable receipt persistence prevention
+
+**Requirements:** doc/08_tracking/bug/parallel_collected_results_not_durable_2026_11_30.md
+
+## Purpose and audience
+
+Verifies that `begin_collected_receipts` and `persist_collected_result` write
+durable per-index SDN files and bounded non-OK raw captures inside the
+invocation directory without modifying OK cleanup policy or failing silently
+on invalid paths.
+"""
+# @req REQ-TESTRUNNER-DISCOVERY-COVERAGE
+use std.spec.*
+use std.test_runner.test_runner_types.{TestFileResult}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.test_runner.collected_receipts.{begin_collected_receipts, persist_collected_result}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_write, file_exists, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+
+fn durability_result(path: text, passed: i64, failed: i64, error: text, timed_out: bool) -> TestFileResult:
+    TestFileResult(path: path, passed: passed, failed: failed, skipped: 0, pending: 0,
+        duration_ms: 12, setup_ms: 0, error: error, timed_out: timed_out, cached: false)
+
+describe "Per-child durable receipt persistence":
+    it "writes invocation manifest and durable OK receipt before cleanup":
+        val files = ["test/a_spec.spl", "test/b_spec.spl"]
+        val options = parse_test_args(["--all", "--parallel", "--mode=interpreter", "--no-db"])
+        val began = begin_collected_receipts(files, options, 2, "bin/simple")
+        expect(began.is_ok()).to_equal(true)
+        val dir = began.unwrap()
+        val manifest = file_read(dir + "/invocation.sdn") ?? ""
+        expect(manifest).to_contain("selected_runtime \"bin/simple\"")
+        expect(manifest).to_contain("0, \"test/a_spec.spl\"")
+        expect(manifest).to_contain("1, \"test/b_spec.spl\"")
+        val ok_res = durability_result("test/a_spec.spl", 2, 0, "", false)
+        expect(persist_collected_result(dir, ok_res, 0, 101, 0, false)).to_equal(true)
+        val receipt = file_read(dir + "/0.sdn") ?? ""
+        expect(receipt).to_contain("inventory_index 0")
+        expect(receipt).to_contain("outcome_class \"OK\"")
+        expect(receipt).to_contain("capture_policy \"verified-cleanup\"")
+        expect(dir_remove_all(dir)).to_equal(true)
+
+    it "escrows non-OK stdout stderr and bdd captures inside invocation dir":
+        expect(dir_create_all(".simple/test")).to_equal(true)
+        val scratch = secure_temp_dir(".simple/test", "collected-captures-").unwrap()
+        val out_p = scratch + "/child.stdout"
+        val err_p = scratch + "/child.stderr"
+        val bdd_p = scratch + "/child.bdd"
+        expect(file_write(out_p, "child stdout failure line\n")).to_equal(true)
+        expect(file_write(err_p, "child stderr detail\n")).to_equal(true)
+        expect(file_write(bdd_p, "bdd_event \"fail\"\n")).to_equal(true)
+        val options = parse_test_args(["--all", "--parallel", "--mode=interpreter", "--no-db"])
+        val dir = begin_collected_receipts(["test/red_spec.spl"], options, 1, "bin/simple").unwrap()
+        val red_res = durability_result("test/red_spec.spl", 0, 1, "✗ assertion failed", false)
+        expect(persist_collected_result(dir, red_res, 0, 202, 1, false, out_p, err_p, bdd_p)).to_equal(true)
+        val receipt = file_read(dir + "/0.sdn") ?? ""
+        expect(receipt).to_contain("capture_policy \"durable-non-ok\"")
+        expect(receipt).to_contain("stdout_capture_path \"0.stdout.bin\"")
+        expect(receipt).to_contain("stderr_capture_path \"0.stderr.bin\"")
+        expect(receipt).to_contain("structured_evidence_path \"0.bdd.sdn\"")
+        expect(receipt).to_contain("stdout_capture_available true")
+        expect(receipt).to_contain("stderr_capture_available true")
+        expect(receipt).to_contain("structured_evidence_available true")
+        expect(file_read(dir + "/0.stdout.bin") ?? "").to_equal("child stdout failure line\n")
+        expect(file_read(dir + "/0.stderr.bin") ?? "").to_equal("child stderr detail\n")
+        expect(file_read(dir + "/0.bdd.sdn") ?? "").to_equal("bdd_event \"fail\"\n")
+        expect(file_exists(out_p)).to_equal(true)
+        expect(dir_remove_all(dir)).to_equal(true)
+        expect(dir_remove_all(scratch)).to_equal(true)
+
+    it "fails closed on empty directory or negative inventory index":
+        val ok_res = durability_result("test/a_spec.spl", 1, 0, "", false)
+        expect(persist_collected_result("", ok_res, 0, 1, 0, false)).to_equal(false)
+        expect(persist_collected_result("tmp", ok_res, -1, 1, 0, false)).to_equal(false)
