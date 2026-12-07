@@ -1,0 +1,197 @@
+# Purpose and audience: contract unit tests for Wave 8 GPU hybrid lexical scanner.
+# @req REQ-W8-GPU-001 Small-input and CpuReference bypass perform zero dlopen/CUDA calls
+# @req REQ-W8-GPU-002 Per-file lexical state isolation across multi-file batches
+# @req REQ-W8-GPU-003 Fail-closed RequireRequested and truthful AllowCpu fallback receipts
+
+use std.spec.*
+use compiler.common.structural_contracts.offload_profile.{
+    OffloadMode, OffloadFallbackPolicy
+}
+use compiler.common.structural_contracts.frontend_offload_switch.{
+    FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE,
+    FrontendOffloadInputs, resolve_frontend_offload
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    LexicalQuoteKindV1
+}
+use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
+    lexical_candidate_masks_valid_v1
+}
+use std.common.structural.parse.*
+use std.common.structural.identity.{hash128, artifact_id, snapshot_id}
+use std.nogc_async_mut.structural.parse.runtime.{
+    ParseRuntime, parse_runtime, parse_request_cpu_reference, parse_results_equal
+}
+use std.nogc_async_mut.structural.parse.gpu_hybrid_scanner_v1.{
+    GPU_HYBRID_FALLBACK_BELOW_THRESHOLD_V1,
+    GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1,
+    GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1,
+    gpu_hybrid_default_options_v1,
+    gpu_hybrid_dlopen_count_v1,
+    gpu_hybrid_reset_session_v1,
+    gpu_hybrid_scan_batch_v1,
+    gpu_hybrid_scan_batch_with_options_v1,
+    gpu_hybrid_scan_texts_v1,
+    build_structural_index_gpu_hybrid,
+    parse_request_gpu_hybrid
+}
+
+fn _contract_dialect() -> ParseDialect:
+    var bclass: [u8] = []
+    var b = 0
+    while b < 256:
+        var cls = 0
+        if b >= 48 and b <= 57:
+            cls = 1
+        elif b == 32:
+            cls = 2
+        elif (b >= 97 and b <= 122) or (b >= 65 and b <= 90):
+            cls = 3
+        bclass = bclass.push(cls as u8)
+        b = b + 1
+    val no = PARSE_NO_ID
+    val trans: [u32] = [
+        no, 1u32, 2u32, 3u32,
+        no, 1u32, no, no,
+        no, no, 2u32, no,
+        no, 3u32, no, 3u32
+    ]
+    val prog = parse_lex_program(
+        7u32, 4, 4, 0u32, bclass, trans,
+        [0u16, 1u16, 2u16, 3u16],
+        [PARSE_STATE_FLAG_NONE, PARSE_STATE_FLAG_NONE, PARSE_STATE_FLAG_SKIP, PARSE_STATE_FLAG_NONE]
+    )
+    parse_dialect_lexical(11u32, prog)
+
+describe "Wave 8 GPU hybrid parser contracts":
+    it "preserves existing frontend offload switch defaults":
+        step("Verify FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE and default switch remain off")
+        expect(FRONTEND_OFFLOAD_GPU_PARSE_AVAILABLE).to_equal(false)
+        val sw = resolve_frontend_offload(FrontendOffloadInputs(
+            cli: "", env: "", config: "",
+            fallback_cli: "", fallback_env: "", fallback_config: "")).unwrap()
+        expect(sw.mode).to_equal(OffloadMode.CpuReference)
+        expect(sw.source).to_equal("default")
+
+    it "bypasses small batches below min_gpu_bytes with zero dlopen calls":
+        step("Reset resident session and scan a small multi-file batch below threshold")
+        gpu_hybrid_reset_session_v1()
+        val dl_before = gpu_hybrid_dlopen_count_v1()
+        val files = [
+            "fn add(a, b): a + b\n".bytes(),
+            "val xs = [1, 2, 3]\n".bytes()
+        ]
+        val res = gpu_hybrid_scan_batch_v1(
+            files, OffloadMode.HybridVectorGpu, OffloadFallbackPolicy.AllowCpu, 16384
+        ).unwrap()
+        expect(gpu_hybrid_dlopen_count_v1()).to_equal(dl_before)
+        expect(res.receipt.requested_mode).to_equal(OffloadMode.HybridVectorGpu)
+        expect(res.receipt.selected_mode).to_equal(OffloadMode.CpuReference)
+        expect(res.receipt.gpu_executed).to_equal(false)
+        expect(res.receipt.fallback_reason).to_equal(GPU_HYBRID_FALLBACK_BELOW_THRESHOLD_V1)
+        expect(res.receipt.device_name).to_equal("")
+        expect(res.receipt.files_scanned).to_equal(2)
+        expect(res.receipt.total_structural).to_be_greater_than(0)
+
+    it "runs CpuReference with zero dlopen calls even when min_gpu_bytes is zero":
+        step("Scan a batch under OffloadMode.CpuReference with min_gpu_bytes=0")
+        gpu_hybrid_reset_session_v1()
+        val dl_before = gpu_hybrid_dlopen_count_v1()
+        val files = ["fn f(x): {{ x }}\n".bytes()]
+        val res = gpu_hybrid_scan_batch_v1(
+            files, OffloadMode.CpuReference, OffloadFallbackPolicy.RequireRequested, 0
+        ).unwrap()
+        expect(gpu_hybrid_dlopen_count_v1()).to_equal(dl_before)
+        expect(res.receipt.selected_mode).to_equal(OffloadMode.CpuReference)
+        expect(res.receipt.gpu_executed).to_equal(false)
+        expect(res.receipt.fallback_reason).to_equal("")
+
+    it "isolates lexical state across multi-file boundaries":
+        step("Scan 4 files where file 0 has an unclosed quote and file 2 has an unclosed # comment")
+        val sources = [
+            "val broken = \"unclosed string without closing quote",
+            "fn clean(a, b): {{ a }}",
+            "# trailing comment with no newline",
+            "val ok = [10, 20]"
+        ]
+        val opts = gpu_hybrid_default_options_v1(
+            OffloadMode.CpuReference, OffloadFallbackPolicy.AllowCpu, 16384)
+        val res = gpu_hybrid_scan_texts_v1(sources, opts).unwrap()
+        expect(res.files.len()).to_equal(4)
+        # File 0 ended inside a double quote.
+        expect(res.files[0].output_state.quote_kind).to_equal(LexicalQuoteKindV1.Double)
+        # File 1 started fresh at code state and recovered its delimiters.
+        expect(res.files[1].output_state.quote_kind).to_equal(LexicalQuoteKindV1.None)
+        expect(res.files[1].structural_offsets.len()).to_equal(6)
+        # File 2 ended inside a line comment.
+        expect(res.files[2].output_state.in_line_comment).to_equal(true)
+        # File 3 started fresh and emitted its delimiters [ , ] (3 delimiters).
+        expect(res.files[3].output_state.in_line_comment).to_equal(false)
+        expect(res.files[3].structural_offsets.len()).to_equal(3)
+
+        # Verify partial-block masks have zero bits outside valid byte_count.
+        for blk in res.blocks:
+            expect(lexical_candidate_masks_valid_v1(blk.masks)).to_equal(true)
+
+    it "fails closed under RequireRequested when GPU provider is forced unavailable or missing":
+        step("Verify RequireRequested returns explicit error instead of CPU fallback")
+        var opts_forced = gpu_hybrid_default_options_v1(
+            OffloadMode.ResidentGpu, OffloadFallbackPolicy.RequireRequested, 0)
+        opts_forced.force_unavailable = true
+        val r1 = gpu_hybrid_scan_batch_with_options_v1(["val x = (1, 2)\n".bytes()], opts_forced)
+        expect(r1.is_err()).to_equal(true)
+        expect(r1.unwrap_err()).to_contain(GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1)
+
+        var opts_missing = gpu_hybrid_default_options_v1(
+            OffloadMode.HybridVectorGpu, OffloadFallbackPolicy.RequireRequested, 0)
+        opts_missing.provider_path = "/tmp/nonexistent_simple_gpu_lexical_provider_v1.so"
+        val r2 = gpu_hybrid_scan_batch_with_options_v1(["val x = (1, 2)\n".bytes()], opts_missing)
+        expect(r2.is_err()).to_equal(true)
+        expect(r2.unwrap_err()).to_contain(GPU_HYBRID_PROVIDER_UNAVAILABLE_ERR_V1)
+
+    it "emits truthful CPU fallback receipt under AllowCpu when provider is unavailable":
+        step("Verify AllowCpu fallback sets selected_mode=CpuReference and non-empty fallback_reason")
+        var opts = gpu_hybrid_default_options_v1(
+            OffloadMode.HybridVectorGpu, OffloadFallbackPolicy.AllowCpu, 0)
+        opts.force_unavailable = true
+        val res = gpu_hybrid_scan_batch_with_options_v1(["fn g(x): (x, x)\n".bytes()], opts).unwrap()
+        expect(res.receipt.requested_mode).to_equal(OffloadMode.HybridVectorGpu)
+        expect(res.receipt.selected_mode).to_equal(OffloadMode.CpuReference)
+        expect(res.receipt.gpu_executed).to_equal(false)
+        expect(res.receipt.device_name).to_equal("")
+        expect(res.receipt.fallback_reason).to_equal(GPU_HYBRID_FALLBACK_PROVIDER_UNAVAILABLE_V1)
+        expect(res.receipt.divergence_blocks).to_equal(0)
+
+    it "shares base parser ParseRuntime/ParseResult and StructuralIndex contracts":
+        step("Verify build_structural_index_gpu_hybrid and parse_request_gpu_hybrid parity on tiny input")
+        gpu_hybrid_reset_session_v1()
+        val dl_before = gpu_hybrid_dlopen_count_v1()
+        val dialect = _contract_dialect()
+        val rt = parse_runtime(dialect).unwrap()
+        val req = parse_request(
+            parse_source_blob_from_text("ab 12 cd"),
+            0u32,
+            PARSE_OUTPUT_TOKENS | PARSE_OUTPUT_DIAGNOSTICS,
+            PARSE_TAG_DEMAND_OFF,
+            PARSE_MODE_HYBRID_VECTOR_GPU,
+            parse_capacity_manifest(4096, 256, 64)
+        )
+        val cpu_ref = parse_request_cpu_reference(rt, req)
+        val gpu_res = parse_request_gpu_hybrid(rt, req, 16384).unwrap()
+        expect(gpu_hybrid_dlopen_count_v1()).to_equal(dl_before)
+        expect(parse_results_equal(cpu_ref, gpu_res)).to_equal(true)
+        expect(gpu_res.receipt.candidate_backend).to_equal(PARSE_MODE_HYBRID_VECTOR_GPU)
+        expect(gpu_res.receipt.backend).to_equal(PARSE_BACKEND_CPU_REFERENCE)
+        expect(gpu_res.receipt.fallback_count).to_equal(1)
+        expect(gpu_res.receipt.fallback_reason).to_equal(GPU_HYBRID_FALLBACK_BELOW_THRESHOLD_V1)
+
+        val snap = SourceSnapshot(
+            id: snapshot_id(artifact_id(hash128(1u64, 2u64), 1u32), 1u64),
+            parent_id: nil,
+            bytes: "fn f(a, b): [1, 2]\n".bytes(),
+            newline_starts: [0]
+        )
+        val idx = build_structural_index_gpu_hybrid(dialect, snap, 16384, FallbackPolicy.AllowScalar).unwrap()
+        expect(gpu_hybrid_dlopen_count_v1()).to_equal(dl_before)
+        expect(idx.positions).to_equal([4, 6, 9, 10, 12, 14, 17])
+        expect(idx.blocks.len()).to_equal(1)

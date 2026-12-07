@@ -1,0 +1,90 @@
+#!/bin/sh
+# Build the CUDA lexical candidate-mask provider DSO for Wave 8 hybrid parsing.
+#
+#   build-gpu-lexical-provider.shs [OUT_DIR]
+#
+# Output:
+#   OUT_DIR/libsimple_gpu_lexical_provider_v1.<so|dylib|dll>
+#   OUT_DIR/libsimple_gpu_lexical_provider_v1.<ext>.sha256
+# Exit: 0 built, 1 build failed, 2 unsupported host/toolchain (nvcc missing).
+set -eu
+_hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
+
+out=${1:-$_hs_root/build/bootstrap/gpu-lexical}
+src=$_hs_root/src/runtime/providers/cuda
+nvcc=${NVCC:-/usr/local/cuda/bin/nvcc}
+if ! command -v "$nvcc" >/dev/null 2>&1; then
+    nvcc=$(command -v nvcc 2>/dev/null || true)
+fi
+if [ -z "$nvcc" ] || [ ! -x "$nvcc" ]; then
+    echo "build-gpu-lexical-provider: nvcc not found" >&2
+    exit 2
+fi
+
+cc=${CC:-cc}
+if ! command -v "$cc" >/dev/null 2>&1; then
+    cc=${CLANG:-clang}
+fi
+if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "build-gpu-lexical-provider: C compiler not found" >&2
+    exit 2
+fi
+
+arch=${CUDA_GPU_ARCH:-compute_80}
+case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*) ext=dll;;
+    Darwin*) ext=dylib;;
+    *) ext=so;;
+esac
+
+mkdir -p "$out"
+w="$out/.obj"
+rm -rf "$w"
+mkdir -p "$w"
+
+ptx="$w/lexical_gpu_kernel.ptx"
+ptx_h="$w/lexical_gpu_kernel_ptx.h"
+
+"$nvcc" --ptx -arch="$arch" "$src/lexical_gpu_kernel.cu" -o "$ptx"
+
+{
+    printf '/* Auto-generated from lexical_gpu_kernel.cu (%s). */\n' "$arch"
+    printf 'static const char simple_gpu_lexical_ptx[] = {\n'
+    od -tx1 -An -v "$ptx" | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                printf "0x%s,", $i
+                col++
+                if (col % 16 == 0) printf "\n"
+            }
+        }
+        END {
+            if (col % 16 != 0) printf "\n"
+        }
+    '
+    printf '0x00\n};\n'
+} > "$ptx_h"
+
+art="$out/libsimple_gpu_lexical_provider_v1.$ext"
+rm -f "$art" "$art.sha256"
+
+case "$ext" in
+    dll)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -shared -fvisibility=hidden \
+            -I"$src" -I"$w" "$src/lexical_gpu_provider_v1.c" -o "$art"
+        ;;
+    dylib)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -pthread -fvisibility=hidden \
+            -I"$src" -I"$w" "$src/lexical_gpu_provider_v1.c" -ldl -o "$art"
+        ;;
+    *)
+        "$cc" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -pthread -fvisibility=hidden \
+            -I"$src" -I"$w" "$src/lexical_gpu_provider_v1.c" -ldl -o "$art"
+        ;;
+esac
+
+rm -rf "$w"
+sha=$(host_sha256_file "$art" || true)
+printf '%s\n' "$sha" > "$art.sha256"
+printf '%s\n' "$art"
