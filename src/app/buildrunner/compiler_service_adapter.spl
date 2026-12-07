@@ -1,0 +1,558 @@
+# Direct and BuildRunner adapters over the shared Compiler Service contract.
+# Ensures runner enablement (OFF / ON cold / ON warm) and process pooling are
+# strictly orthogonal to file_workers, compiler_threads, and io_concurrency,
+# with exact-repeat short-circuiting before graph/journal initialization,
+# tiny-task coalescing, append-only WAL batching, and pipelined/sequential parity.
+use app.io.file_ops.{file_exists, file_read, file_atomic_write, file_append, file_hash_sha256}
+use app.io.dir_ops.{dir_create_all}
+use std.common.build_manager.contracts.{BuildTaskV1, BuildHostV1, BuildRunV1, builder_digest_valid_v1, builder_task_identity_v1}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.task_runner.compiler_service.{
+    RUNNER_MODE_OFF, RUNNER_MODE_ON_COLD, RUNNER_MODE_ON_WARM,
+    CompilerConcurrencyPolicyV1, CompilerServiceUnitV1, CompilerServiceRequestV1,
+    CompilerServiceDiagnosticV1, CompilerServiceArtifactV1, CompilerServiceBatchV1,
+    CompilerServiceResponseV1,
+    compiler_service_request_validate_v1, compiler_service_request_digest_v1,
+    compiler_service_exact_repeat_matches_v1, compiler_service_coalesce_units_v1
+}
+use std.common.task_runner.append_journal.{
+    task_journal_batch_new_v1, task_journal_batch_push_v1,
+    task_journal_wal_header_v1, task_journal_batch_encode_v1
+}
+use std.common.task_runner.scheduler.{
+    task_runner_start, task_runner_dispatch, task_runner_journal_manifest_digest_v1,
+    task_runner_encode_bound_journal_v1
+}
+use std.common.task_runner.fiber_scheduler.{
+    PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC,
+    PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE, PIPELINE_STAGE_DONE,
+    PipelineUnitV1, ByteTokenPipelineConfigV1, ByteTokenPipelineV1,
+    pipeline_config_default_v1, pipeline_new_v1, pipeline_poll_ready_v1,
+    pipeline_complete_stage_v1, pipeline_cancel_cleanup_v1, pipeline_all_done_v1,
+    carbon_pool_config_default, carbon_pool_new, carbon_pool_poll_dispatch,
+    carbon_pool_item_done, carbon_pool_all_done,
+    CARBON_DISPATCH_POOL_BATCH, CARBON_DISPATCH_DEDICATED, CARBON_DISPATCH_NONE
+}
+
+pub struct CompilerServiceVerifiedStampV1:
+    request_digest: text
+    runner_mode: text
+    exit_code: i64
+    artifacts: [CompilerServiceArtifactV1]
+    diagnostics: [CompilerServiceDiagnosticV1]
+
+pub struct CompilerServicePipelineOutcomeV1:
+    response: CompilerServiceResponseV1
+    pipeline: ByteTokenPipelineV1
+
+fn _csa_error_response(req_digest: text, mode: text, msg: text) -> CompilerServiceResponseV1:
+    CompilerServiceResponseV1(
+        ok: false,
+        exit_code: 2,
+        request_digest: req_digest,
+        runner_mode: mode,
+        short_circuited: false,
+        graph_initialized: false,
+        journal_initialized: false,
+        worker_dispatches: 0,
+        coalesced_batches: 0,
+        artifacts: [],
+        diagnostics: [],
+        error: msg)
+
+pub fn compiler_service_stamp_encode_v1(stamp: CompilerServiceVerifiedStampV1) -> text:
+    if not builder_digest_valid_v1(stamp.request_digest):
+        return ""
+    var lines: [text] = [
+        "SIMPLE-COMPILER-VERIFIED-STAMP-1\t" + stamp.request_digest + "\t" + stamp.runner_mode + "\t" + str(stamp.exit_code)
+    ]
+    for a in stamp.artifacts:
+        lines = lines.push("ART\t" + a.unit_id + "\t" + a.output_path + "\t" + a.output_digest + "\t" + str(a.byte_len))
+    for d in stamp.diagnostics:
+        lines = lines.push("DIAG\t" + d.unit_id + "\t" + d.severity + "\t" + d.code + "\t" + d.message.replace("\n", " ").replace("\t", " "))
+    lines.join("\n") + "\n"
+
+pub fn compiler_service_stamp_decode_v1(payload: text) -> Result<CompilerServiceVerifiedStampV1, text>:
+    if payload == "" or not payload.ends_with("\n"):
+        return Err("invalid verified stamp terminator")
+    val lines = payload.split("\n")
+    if lines.len() < 2:
+        return Err("missing verified stamp header")
+    val hf = lines[0].split("\t")
+    if hf.len() != 4 or hf[0] != "SIMPLE-COMPILER-VERIFIED-STAMP-1" or not builder_digest_valid_v1(hf[1]):
+        return Err("invalid verified stamp header")
+    val code = hf[3].to_int() ?? -1
+    if code < 0:
+        return Err("invalid verified stamp exit code")
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    for i in 1..lines.len():
+        val line = lines[i]
+        if line == "": continue
+        val f = line.split("\t")
+        if f[0] == "ART" and f.len() == 5:
+            val blen = f[4].to_int() ?? -1
+            if blen < 0 or not builder_digest_valid_v1(f[3]):
+                return Err("invalid artifact row in verified stamp")
+            artifacts = artifacts.push(CompilerServiceArtifactV1(
+                unit_id: f[1], output_path: f[2], output_digest: f[3], byte_len: blen))
+        elif f[0] == "DIAG" and f.len() == 5:
+            diagnostics = diagnostics.push(CompilerServiceDiagnosticV1(
+                unit_id: f[1], severity: f[2], code: f[3], message: f[4]))
+        else:
+            return Err("unknown row in verified stamp")
+    Ok(CompilerServiceVerifiedStampV1(
+        request_digest: hf[1],
+        runner_mode: hf[2],
+        exit_code: code,
+        artifacts: artifacts,
+        diagnostics: diagnostics))
+
+pub fn compiler_service_verified_outputs_match_v1(
+    stamp: CompilerServiceVerifiedStampV1,
+    output_root: text
+) -> bool:
+    if not builder_digest_valid_v1(stamp.request_digest) or stamp.exit_code != 0:
+        return false
+    if output_root == "":
+        return true
+    for a in stamp.artifacts:
+        val full = output_root + "/" + a.output_path
+        if not file_exists(full):
+            return false
+        val observed = file_hash_sha256(full) ?? ""
+        if observed != a.output_digest:
+            return false
+    true
+
+fn _csa_sort_artifacts(items: [CompilerServiceArtifactV1]) -> [CompilerServiceArtifactV1]:
+    var arr: [CompilerServiceArtifactV1] = []
+    for item in items: arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val move_right = (cur.unit_id > key.unit_id) or (cur.unit_id == key.unit_id and cur.output_path > key.output_path)
+            if move_right:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _csa_sort_diagnostics(items: [CompilerServiceDiagnosticV1]) -> [CompilerServiceDiagnosticV1]:
+    var arr: [CompilerServiceDiagnosticV1] = []
+    for item in items: arr = arr.push(item)
+    var i = 1
+    while i < arr.len():
+        val key = arr[i]
+        var j = i - 1
+        while j >= 0:
+            val cur = arr[j]
+            val move_right = (cur.unit_id > key.unit_id) or (cur.unit_id == key.unit_id and cur.code > key.code)
+            if move_right:
+                arr[j + 1] = cur
+                j = j - 1
+            else:
+                break
+        arr[j + 1] = key
+        i = i + 1
+    arr
+
+fn _csa_batches_to_build_run(req: CompilerServiceRequestV1, batches: [CompilerServiceBatchV1]) -> BuildRunV1:
+    var tasks: [BuildTaskV1] = []
+    for b in batches:
+        tasks = tasks.push(BuildTaskV1(
+            id: b.batch_id,
+            attempt: 1,
+            phase: "module",
+            producer_digest: req.producer_digest,
+            source_digest: req.producer_digest,
+            toolchain_digest: req.toolchain_digest,
+            dependencies: [],
+            program: "compiler-worker",
+            args: b.unit_ids,
+            inputs: [],
+            outputs: [b.batch_id + ".art"],
+            cache_key: req.producer_digest,
+            timeout_ms: 60000,
+            memory_limit_bytes: if b.total_bytes > 0: b.total_bytes else: 4096,
+            links: []))
+    val host = BuildHostV1(
+        id: "local",
+        transport: "local",
+        endpoint: "",
+        workspace: ".",
+        worker_program: "compiler-worker",
+        worker_digest: req.producer_digest,
+        slots: req.concurrency.file_workers)
+    BuildRunV1(tasks: tasks, hosts: [host], keep_going: true, max_attempts: 1)
+
+pub fn compiler_service_direct_execute_v1(
+    req: CompilerServiceRequestV1,
+    stamp: CompilerServiceVerifiedStampV1?,
+    output_root: text,
+    execute_batch_fn: fn(CompilerServiceBatchV1, CompilerConcurrencyPolicyV1) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>
+) -> CompilerServiceResponseV1:
+    val req_err = compiler_service_request_validate_v1(req)
+    if req_err != "":
+        return _csa_error_response("", req.concurrency.runner_mode, req_err)
+    val req_digest = compiler_service_request_digest_v1(req)
+    if val verified = stamp:
+        if compiler_service_exact_repeat_matches_v1(req, verified.request_digest) and
+                compiler_service_verified_outputs_match_v1(verified, output_root):
+            return CompilerServiceResponseV1(
+                ok: verified.exit_code == 0,
+                exit_code: verified.exit_code,
+                request_digest: req_digest,
+                runner_mode: req.concurrency.runner_mode,
+                short_circuited: true,
+                graph_initialized: false,
+                journal_initialized: false,
+                worker_dispatches: 0,
+                coalesced_batches: 0,
+                artifacts: _csa_sort_artifacts(verified.artifacts),
+                diagnostics: _csa_sort_diagnostics(verified.diagnostics),
+                error: "")
+    val batches = compiler_service_coalesce_units_v1(
+        req.units,
+        req.concurrency.coalesce_bytes_threshold,
+        req.concurrency.coalesce_max_tasks)
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    var coalesced_count: i64 = 0
+    var has_error = false
+    for b in batches:
+        if b.coalesced: coalesced_count = coalesced_count + 1
+        match execute_batch_fn(b, req.concurrency):
+            case Ok(res):
+                for a in res.0: artifacts = artifacts.push(a)
+                for d in res.1:
+                    diagnostics = diagnostics.push(d)
+                    if d.severity == "error": has_error = true
+            case Err(reason):
+                return _csa_error_response(req_digest, req.concurrency.runner_mode, reason)
+    CompilerServiceResponseV1(
+        ok: not has_error,
+        exit_code: if has_error: 1 else: 0,
+        request_digest: req_digest,
+        runner_mode: req.concurrency.runner_mode,
+        short_circuited: false,
+        graph_initialized: false,
+        journal_initialized: false,
+        worker_dispatches: batches.len(),
+        coalesced_batches: coalesced_count,
+        artifacts: _csa_sort_artifacts(artifacts),
+        diagnostics: _csa_sort_diagnostics(diagnostics),
+        error: "")
+
+pub fn compiler_service_buildrunner_execute_v1(
+    req: CompilerServiceRequestV1,
+    state_dir: text,
+    output_root: text,
+    use_pool: bool,
+    execute_batch_fn: fn(CompilerServiceBatchV1, CompilerConcurrencyPolicyV1) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>
+) -> CompilerServiceResponseV1:
+    val req_err = compiler_service_request_validate_v1(req)
+    if req_err != "":
+        return _csa_error_response("", req.concurrency.runner_mode, req_err)
+    val req_digest = compiler_service_request_digest_v1(req)
+    if req.concurrency.runner_mode == RUNNER_MODE_OFF:
+        var mem_stamp: CompilerServiceVerifiedStampV1? = None
+        if state_dir != "" and file_exists(state_dir + "/verified_repeat.sdn"):
+            match compiler_service_stamp_decode_v1(file_read(state_dir + "/verified_repeat.sdn")):
+                case Ok(s): mem_stamp = Some(s)
+                case Err(_): ()
+        return compiler_service_direct_execute_v1(req, mem_stamp, output_root, execute_batch_fn)
+    # Exact verified repeat short-circuits BEFORE graph/journal initialization!
+    if req.concurrency.short_circuit_exact_repeat and state_dir != "" and file_exists(state_dir + "/verified_repeat.sdn"):
+        match compiler_service_stamp_decode_v1(file_read(state_dir + "/verified_repeat.sdn")):
+            case Ok(verified):
+                if compiler_service_exact_repeat_matches_v1(req, verified.request_digest) and
+                        compiler_service_verified_outputs_match_v1(verified, output_root):
+                    return CompilerServiceResponseV1(
+                        ok: verified.exit_code == 0,
+                        exit_code: verified.exit_code,
+                        request_digest: req_digest,
+                        runner_mode: req.concurrency.runner_mode,
+                        short_circuited: true,
+                        graph_initialized: false,
+                        journal_initialized: false,
+                        worker_dispatches: 0,
+                        coalesced_batches: 0,
+                        artifacts: _csa_sort_artifacts(verified.artifacts),
+                        diagnostics: _csa_sort_diagnostics(verified.diagnostics),
+                        error: "")
+            case Err(_): ()
+    val batches = compiler_service_coalesce_units_v1(
+        req.units,
+        req.concurrency.coalesce_bytes_threshold,
+        req.concurrency.coalesce_max_tasks)
+    val run = _csa_batches_to_build_run(req, batches)
+    val manifest_digest = task_runner_journal_manifest_digest_v1(run)
+    var state = task_runner_start(run)
+    if state.error != "":
+        return _csa_error_response(req_digest, req.concurrency.runner_mode, state.error)
+    var journal_init = false
+    val wal_path = state_dir + "/journal.events.wal"
+    var wal_batch = task_journal_batch_new_v1(manifest_digest, 1, 64)
+    if state_dir != "":
+        if not dir_create_all(state_dir):
+            return _csa_error_response(req_digest, req.concurrency.runner_mode, "cannot create runner state_dir")
+        val init_snapshot = task_runner_encode_bound_journal_v1(state, manifest_digest)
+        val header = task_journal_wal_header_v1(manifest_digest)
+        if init_snapshot != "" and header != "":
+            val _ok_snap = file_atomic_write(state_dir + "/journal.sdn", init_snapshot)
+            val _ok_wal = file_atomic_write(wal_path, header)
+            journal_init = _ok_snap and _ok_wal
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    var coalesced_count: i64 = 0
+    var dispatches: i64 = 0
+    var has_error = false
+    for b in batches:
+        if b.coalesced: coalesced_count = coalesced_count + 1
+    if use_pool and batches.len() > 0:
+        var weights: [i64] = []
+        for b in batches: weights = weights.push(b.total_bytes)
+        val pool_cfg = carbon_pool_config_default(req.concurrency.file_workers, req.concurrency.compiler_threads)
+        var pool = carbon_pool_new(pool_cfg, weights)
+        while not carbon_pool_all_done(pool):
+            val d = carbon_pool_poll_dispatch(pool)
+            pool = d.pool
+            if d.kind == CARBON_DISPATCH_NONE:
+                break
+            if d.kind == CARBON_DISPATCH_POOL_BATCH or d.kind == CARBON_DISPATCH_DEDICATED:
+                for b_idx in d.item_ids:
+                    state = task_runner_dispatch(state, b_idx, "local")
+                    wal_batch = task_journal_batch_push_v1(
+                        wal_batch, "DISPATCH", state.tasks[b_idx], b_idx, "local", "RUNNING")
+                if journal_init and wal_batch.pending_events.len() > 0:
+                    val encoded_batch = task_journal_batch_encode_v1(manifest_digest, wal_batch.pending_events)
+                    val _app = file_append(wal_path, encoded_batch)
+                    wal_batch = task_journal_batch_new_v1(manifest_digest, wal_batch.next_seq, 64)
+                for b_idx in d.item_ids:
+                    dispatches = dispatches + 1
+                    val b = batches[b_idx]
+                    match execute_batch_fn(b, req.concurrency):
+                        case Ok(res):
+                            for a in res.0: artifacts = artifacts.push(a)
+                            var item_err = false
+                            for diag in res.1:
+                                diagnostics = diagnostics.push(diag)
+                                if diag.severity == "error":
+                                    has_error = true
+                                    item_err = true
+                            pool = carbon_pool_item_done(pool, b_idx, not item_err, "")
+                            wal_batch = task_journal_batch_push_v1(
+                                wal_batch,
+                                if item_err: "ACCEPT_FAIL" else: "ACCEPT_OK",
+                                state.tasks[b_idx], b_idx, "local",
+                                if item_err: "FAILED" else: "SUCCEEDED")
+                        case Err(reason):
+                            pool = carbon_pool_item_done(pool, b_idx, false, reason)
+                            return _csa_error_response(req_digest, req.concurrency.runner_mode, reason)
+                if journal_init and wal_batch.pending_events.len() > 0:
+                    val encoded_done = task_journal_batch_encode_v1(manifest_digest, wal_batch.pending_events)
+                    val _app2 = file_append(wal_path, encoded_done)
+                    wal_batch = task_journal_batch_new_v1(manifest_digest, wal_batch.next_seq, 64)
+    else:
+        for b_idx in 0..batches.len():
+            state = task_runner_dispatch(state, b_idx, "local")
+            wal_batch = task_journal_batch_push_v1(
+                wal_batch, "DISPATCH", state.tasks[b_idx], b_idx, "local", "RUNNING")
+        if journal_init and wal_batch.pending_events.len() > 0:
+            val encoded_batch = task_journal_batch_encode_v1(manifest_digest, wal_batch.pending_events)
+            val _app = file_append(wal_path, encoded_batch)
+            wal_batch = task_journal_batch_new_v1(manifest_digest, wal_batch.next_seq, 64)
+        for b_idx in 0..batches.len():
+            dispatches = dispatches + 1
+            val b = batches[b_idx]
+            match execute_batch_fn(b, req.concurrency):
+                case Ok(res):
+                    for a in res.0: artifacts = artifacts.push(a)
+                    var item_err = false
+                    for diag in res.1:
+                        diagnostics = diagnostics.push(diag)
+                        if diag.severity == "error":
+                            has_error = true
+                            item_err = true
+                    wal_batch = task_journal_batch_push_v1(
+                        wal_batch,
+                        if item_err: "ACCEPT_FAIL" else: "ACCEPT_OK",
+                        state.tasks[b_idx], b_idx, "local",
+                        if item_err: "FAILED" else: "SUCCEEDED")
+                case Err(reason):
+                    return _csa_error_response(req_digest, req.concurrency.runner_mode, reason)
+        if journal_init and wal_batch.pending_events.len() > 0:
+            val encoded_done = task_journal_batch_encode_v1(manifest_digest, wal_batch.pending_events)
+            val _app2 = file_append(wal_path, encoded_done)
+    val sorted_art = _csa_sort_artifacts(artifacts)
+    val sorted_diag = _csa_sort_diagnostics(diagnostics)
+    val code = if has_error: 1 else: 0
+    if state_dir != "" and not has_error:
+        val stamp = CompilerServiceVerifiedStampV1(
+            request_digest: req_digest,
+            runner_mode: req.concurrency.runner_mode,
+            exit_code: code,
+            artifacts: sorted_art,
+            diagnostics: sorted_diag)
+        val _saved = file_atomic_write(state_dir + "/verified_repeat.sdn", compiler_service_stamp_encode_v1(stamp))
+    CompilerServiceResponseV1(
+        ok: not has_error,
+        exit_code: code,
+        request_digest: req_digest,
+        runner_mode: req.concurrency.runner_mode,
+        short_circuited: false,
+        graph_initialized: true,
+        journal_initialized: journal_init,
+        worker_dispatches: dispatches,
+        coalesced_batches: coalesced_count,
+        artifacts: sorted_art,
+        diagnostics: sorted_diag,
+        error: "")
+
+pub fn compiler_service_execute_sequential_v1(
+    req: CompilerServiceRequestV1,
+    stage_fn: fn(CompilerServiceUnitV1, i64) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>
+) -> CompilerServiceResponseV1:
+    val req_err = compiler_service_request_validate_v1(req)
+    if req_err != "":
+        return _csa_error_response("", req.concurrency.runner_mode, req_err)
+    val req_digest = compiler_service_request_digest_v1(req)
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    var has_error = false
+    for u in req.units:
+        for st in 0..5:
+            match stage_fn(u, st):
+                case Ok(res):
+                    for a in res.0: artifacts = artifacts.push(a)
+                    for d in res.1:
+                        diagnostics = diagnostics.push(d)
+                        if d.severity == "error": has_error = true
+                case Err(reason):
+                    return _csa_error_response(req_digest, req.concurrency.runner_mode, reason)
+    CompilerServiceResponseV1(
+        ok: not has_error,
+        exit_code: if has_error: 1 else: 0,
+        request_digest: req_digest,
+        runner_mode: req.concurrency.runner_mode,
+        short_circuited: false,
+        graph_initialized: true,
+        journal_initialized: false,
+        worker_dispatches: req.units.len(),
+        coalesced_batches: 0,
+        artifacts: _csa_sort_artifacts(artifacts),
+        diagnostics: _csa_sort_diagnostics(diagnostics),
+        error: "")
+
+pub fn compiler_service_execute_pipelined_v1(
+    req: CompilerServiceRequestV1,
+    mem_budget: i64,
+    max_byte_tokens: i64,
+    cancel_after_steps: i64,
+    stage_fn: fn(CompilerServiceUnitV1, i64) -> Result<([CompilerServiceArtifactV1], [CompilerServiceDiagnosticV1]), text>
+) -> CompilerServicePipelineOutcomeV1:
+    val cfg = pipeline_config_default_v1(
+        req.concurrency.file_workers,
+        req.concurrency.io_concurrency,
+        mem_budget,
+        max_byte_tokens)
+    var p_units: [PipelineUnitV1] = []
+    for u in req.units:
+        p_units = p_units.push(PipelineUnitV1(
+            unit_id: u.unit_id,
+            scc_id: u.scc_id,
+            est_bytes: if u.est_bytes > 0: u.est_bytes else: 1024,
+            io_tokens: if u.est_bytes > 0: u.est_bytes else: 1024,
+            has_macro_barrier: u.has_macro_barrier,
+            has_aop_barrier: u.has_aop_barrier,
+            dependencies: u.dependencies))
+    var pipeline = pipeline_new_v1(cfg, p_units)
+    val req_err = compiler_service_request_validate_v1(req)
+    if req_err != "":
+        return CompilerServicePipelineOutcomeV1(
+            response: _csa_error_response("", req.concurrency.runner_mode, req_err),
+            pipeline: pipeline)
+    val req_digest = compiler_service_request_digest_v1(req)
+    if pipeline.error != "":
+        return CompilerServicePipelineOutcomeV1(
+            response: _csa_error_response(req_digest, req.concurrency.runner_mode, pipeline.error),
+            pipeline: pipeline)
+    var artifacts: [CompilerServiceArtifactV1] = []
+    var diagnostics: [CompilerServiceDiagnosticV1] = []
+    var has_error = false
+    var steps: i64 = 0
+    var dispatches: i64 = 0
+    while not pipeline_all_done_v1(pipeline):
+        var round_inflight: [(i64, i64)] = []
+        var admitted_more = true
+        while admitted_more:
+            if cancel_after_steps >= 0 and steps >= cancel_after_steps:
+                pipeline = pipeline_cancel_cleanup_v1(pipeline, "cancelled")
+                return CompilerServicePipelineOutcomeV1(
+                    response: CompilerServiceResponseV1(
+                        ok: false,
+                        exit_code: 130,
+                        request_digest: req_digest,
+                        runner_mode: req.concurrency.runner_mode,
+                        short_circuited: false,
+                        graph_initialized: true,
+                        journal_initialized: false,
+                        worker_dispatches: dispatches,
+                        coalesced_batches: 0,
+                        artifacts: _csa_sort_artifacts(artifacts),
+                        diagnostics: _csa_sort_diagnostics(diagnostics),
+                        error: "cancelled"),
+                    pipeline: pipeline)
+            val d = pipeline_poll_ready_v1(pipeline)
+            pipeline = d.pipeline
+            if not d.admitted:
+                admitted_more = false
+            else:
+                steps = steps + 1
+                dispatches = dispatches + 1
+                round_inflight = round_inflight.push((d.unit_index, d.stage))
+        if round_inflight.len() == 0:
+            break
+        for pair in round_inflight:
+            val u_idx = pair.0
+            val st = pair.1
+            match stage_fn(req.units[u_idx], st):
+                case Ok(res):
+                    for a in res.0: artifacts = artifacts.push(a)
+                    for diag in res.1:
+                        diagnostics = diagnostics.push(diag)
+                        if diag.severity == "error": has_error = true
+                case Err(reason):
+                    pipeline = pipeline_cancel_cleanup_v1(pipeline, reason)
+                    return CompilerServicePipelineOutcomeV1(
+                        response: _csa_error_response(req_digest, req.concurrency.runner_mode, reason),
+                        pipeline: pipeline)
+            pipeline = pipeline_complete_stage_v1(pipeline, u_idx, st)
+    CompilerServicePipelineOutcomeV1(
+        response: CompilerServiceResponseV1(
+            ok: not has_error,
+            exit_code: if has_error: 1 else: 0,
+            request_digest: req_digest,
+            runner_mode: req.concurrency.runner_mode,
+            short_circuited: false,
+            graph_initialized: true,
+            journal_initialized: false,
+            worker_dispatches: dispatches,
+            coalesced_batches: 0,
+            artifacts: _csa_sort_artifacts(artifacts),
+            diagnostics: _csa_sort_diagnostics(diagnostics),
+            error: ""),
+        pipeline: pipeline)
+
+export CompilerServiceVerifiedStampV1, CompilerServicePipelineOutcomeV1
+export compiler_service_stamp_encode_v1, compiler_service_stamp_decode_v1
+export compiler_service_verified_outputs_match_v1
+export compiler_service_direct_execute_v1, compiler_service_buildrunner_execute_v1
+export compiler_service_execute_sequential_v1, compiler_service_execute_pipelined_v1

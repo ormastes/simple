@@ -1,0 +1,249 @@
+# Pure Compiler Service request/response contract, orthogonal concurrency
+# policy, exact-repeat verification, and measured tiny-task coalescing.
+# Layer: simple_common (zero OS/filesystem/sync-IO dependencies).
+use std.common.crypto.sha256.{sha256_text}
+use std.common.build_manager.contracts.{builder_digest_valid_v1}
+
+pub val RUNNER_MODE_OFF: text = "off"
+pub val RUNNER_MODE_ON_COLD: text = "on-cold"
+pub val RUNNER_MODE_ON_WARM: text = "on-warm"
+
+pub val COMPILER_COALESCE_DEFAULT_BYTES: i64 = 16384
+pub val COMPILER_COALESCE_DEFAULT_MAX_TASKS: i64 = 8
+
+pub struct CompilerConcurrencyPolicyV1:
+    runner_mode: text
+    file_workers: i64
+    compiler_threads: i64
+    io_concurrency: i64
+    coalesce_bytes_threshold: i64
+    coalesce_max_tasks: i64
+    short_circuit_exact_repeat: bool
+
+pub struct CompilerServiceUnitV1:
+    unit_id: text
+    source_path: text
+    source_digest: text
+    iface_digest: text
+    est_bytes: i64
+    scc_id: text
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    dependencies: [text]
+    outputs: [text]
+
+pub struct CompilerServiceRequestV1:
+    target_triple: text
+    backend: text
+    build_profile: text
+    producer_digest: text
+    toolchain_digest: text
+    concurrency: CompilerConcurrencyPolicyV1
+    units: [CompilerServiceUnitV1]
+    previous_verified_digest: text
+
+pub struct CompilerServiceDiagnosticV1:
+    unit_id: text
+    severity: text
+    code: text
+    message: text
+
+pub struct CompilerServiceArtifactV1:
+    unit_id: text
+    output_path: text
+    output_digest: text
+    byte_len: i64
+
+pub struct CompilerServiceBatchV1:
+    batch_id: text
+    unit_ids: [text]
+    total_bytes: i64
+    coalesced: bool
+
+pub struct CompilerServiceResponseV1:
+    ok: bool
+    exit_code: i64
+    request_digest: text
+    runner_mode: text
+    short_circuited: bool
+    graph_initialized: bool
+    journal_initialized: bool
+    worker_dispatches: i64
+    coalesced_batches: i64
+    artifacts: [CompilerServiceArtifactV1]
+    diagnostics: [CompilerServiceDiagnosticV1]
+    error: text
+
+pub fn compiler_concurrency_policy_default_v1(
+    runner_mode: text,
+    file_workers: i64,
+    compiler_threads: i64,
+    io_concurrency: i64
+) -> CompilerConcurrencyPolicyV1:
+    val mode = if runner_mode == "": RUNNER_MODE_OFF else: runner_mode
+    val fw = if file_workers > 0: file_workers else: 1
+    val ct = if compiler_threads > 0: compiler_threads else: 1
+    val io = if io_concurrency > 0: io_concurrency else: 1
+    CompilerConcurrencyPolicyV1(
+        runner_mode: mode,
+        file_workers: fw,
+        compiler_threads: ct,
+        io_concurrency: io,
+        coalesce_bytes_threshold: COMPILER_COALESCE_DEFAULT_BYTES,
+        coalesce_max_tasks: COMPILER_COALESCE_DEFAULT_MAX_TASKS,
+        short_circuit_exact_repeat: true)
+
+pub fn compiler_concurrency_validate_v1(policy: CompilerConcurrencyPolicyV1) -> text:
+    if (policy.runner_mode != RUNNER_MODE_OFF and
+            policy.runner_mode != RUNNER_MODE_ON_COLD and
+            policy.runner_mode != RUNNER_MODE_ON_WARM):
+        return "invalid runner_mode: " + policy.runner_mode
+    if policy.file_workers <= 0:
+        return "file_workers must be positive"
+    if policy.compiler_threads <= 0:
+        return "compiler_threads must be positive"
+    if policy.io_concurrency <= 0:
+        return "io_concurrency must be positive"
+    if policy.coalesce_bytes_threshold < 0:
+        return "coalesce_bytes_threshold must be non-negative"
+    if policy.coalesce_max_tasks < 1:
+        return "coalesce_max_tasks must be positive"
+    ""
+
+pub fn compiler_service_request_validate_v1(req: CompilerServiceRequestV1) -> text:
+    val policy_err = compiler_concurrency_validate_v1(req.concurrency)
+    if policy_err != "":
+        return policy_err
+    if req.target_triple == "" or req.backend == "" or req.build_profile == "":
+        return "compiler request requires target_triple, backend, and build_profile"
+    if not builder_digest_valid_v1(req.producer_digest) or not builder_digest_valid_v1(req.toolchain_digest):
+        return "compiler request requires valid producer and toolchain digests"
+    var seen_ids: Dict<text, bool> = {}
+    for unit in req.units:
+        if unit.unit_id == "" or unit.unit_id.contains("\n") or unit.unit_id.contains("\t"):
+            return "invalid unit_id"
+        if seen_ids.contains_key(unit.unit_id):
+            return "duplicate unit_id: " + unit.unit_id
+        seen_ids[unit.unit_id] = true
+        if not builder_digest_valid_v1(unit.source_digest):
+            return "invalid source_digest for unit: " + unit.unit_id
+        if unit.est_bytes < 0:
+            return "negative est_bytes for unit: " + unit.unit_id
+    ""
+
+pub fn compiler_service_request_digest_v1(req: CompilerServiceRequestV1) -> text:
+    """Canonical digest over compilation inputs only; strictly orthogonal to
+    runner_mode and concurrency knobs so OFF/ON-cold/ON-warm share identity."""
+    if compiler_service_request_validate_v1(req) != "":
+        return ""
+    var parts: [text] = [
+        "SIMPLE-COMPILER-SERVICE-REQ-1\n",
+        str(req.target_triple.len()) + ":" + req.target_triple,
+        str(req.backend.len()) + ":" + req.backend,
+        str(req.build_profile.len()) + ":" + req.build_profile,
+        req.producer_digest,
+        req.toolchain_digest
+    ]
+    for unit in req.units:
+        val macro_flag = if unit.has_macro_barrier: "1" else: "0"
+        val aop_flag = if unit.has_aop_barrier: "1" else: "0"
+        parts.push("|U:" + str(unit.unit_id.len()) + ":" + unit.unit_id)
+        parts.push(str(unit.source_path.len()) + ":" + unit.source_path)
+        parts.push(unit.source_digest + ":" + unit.iface_digest)
+        parts.push(str(unit.scc_id.len()) + ":" + unit.scc_id + ":" + macro_flag + aop_flag)
+        parts.push("D:" + unit.dependencies.join(","))
+        parts.push("O:" + unit.outputs.join(","))
+    sha256_text(parts.join("\n"))
+
+pub fn compiler_service_exact_repeat_matches_v1(
+    req: CompilerServiceRequestV1,
+    verified_digest: text
+) -> bool:
+    if not req.concurrency.short_circuit_exact_repeat:
+        return false
+    if not builder_digest_valid_v1(verified_digest):
+        return false
+    val current = compiler_service_request_digest_v1(req)
+    current != "" and current == verified_digest
+
+fn _cs_unit_depends_on_any(deps: [text], batch_ids: [text]) -> bool:
+    for dep in deps:
+        for id in batch_ids:
+            if dep == id:
+                return true
+    false
+
+pub fn compiler_service_coalesce_units_v1(
+    units: [CompilerServiceUnitV1],
+    bytes_threshold: i64,
+    max_tasks: i64
+) -> [CompilerServiceBatchV1]:
+    """Coalesce tiny independent units up to measured byte/count dispatch thresholds.
+    Units with macro/AOP barriers, dependencies on current batch members, or sizes
+    above `bytes_threshold` stay in dedicated single-unit batches."""
+    var batches: [CompilerServiceBatchV1] = []
+    if units.len() == 0:
+        return batches
+    val cap_bytes = if bytes_threshold > 0: bytes_threshold else: 0
+    val cap_tasks = if max_tasks > 1: max_tasks else: 1
+    var cur_ids: [text] = []
+    var cur_bytes: i64 = 0
+    var batch_idx: i64 = 0
+    for unit in units:
+        val eligible = (
+            cap_bytes > 0 and
+            cap_tasks > 1 and
+            not unit.has_macro_barrier and
+            not unit.has_aop_barrier and
+            unit.dependencies.len() == 0 and
+            unit.est_bytes <= cap_bytes
+        )
+        if not eligible:
+            if cur_ids.len() > 0:
+                batches = batches.push(CompilerServiceBatchV1(
+                    batch_id: "batch-" + str(batch_idx),
+                    unit_ids: cur_ids,
+                    total_bytes: cur_bytes,
+                    coalesced: cur_ids.len() > 1))
+                batch_idx = batch_idx + 1
+                cur_ids = []
+                cur_bytes = 0
+            batches = batches.push(CompilerServiceBatchV1(
+                batch_id: "batch-" + str(batch_idx),
+                unit_ids: [unit.unit_id],
+                total_bytes: unit.est_bytes,
+                coalesced: false))
+            batch_idx = batch_idx + 1
+        else:
+            val fits_bytes = cur_bytes + unit.est_bytes <= cap_bytes
+            val fits_count = cur_ids.len() < cap_tasks
+            val no_conflict = not _cs_unit_depends_on_any(unit.dependencies, cur_ids)
+            if cur_ids.len() > 0 and fits_bytes and fits_count and no_conflict:
+                cur_ids = cur_ids.push(unit.unit_id)
+                cur_bytes = cur_bytes + unit.est_bytes
+            else:
+                if cur_ids.len() > 0:
+                    batches = batches.push(CompilerServiceBatchV1(
+                        batch_id: "batch-" + str(batch_idx),
+                        unit_ids: cur_ids,
+                        total_bytes: cur_bytes,
+                        coalesced: cur_ids.len() > 1))
+                    batch_idx = batch_idx + 1
+                cur_ids = [unit.unit_id]
+                cur_bytes = unit.est_bytes
+    if cur_ids.len() > 0:
+        batches = batches.push(CompilerServiceBatchV1(
+            batch_id: "batch-" + str(batch_idx),
+            unit_ids: cur_ids,
+            total_bytes: cur_bytes,
+            coalesced: cur_ids.len() > 1))
+    batches
+
+export RUNNER_MODE_OFF, RUNNER_MODE_ON_COLD, RUNNER_MODE_ON_WARM
+export COMPILER_COALESCE_DEFAULT_BYTES, COMPILER_COALESCE_DEFAULT_MAX_TASKS
+export CompilerConcurrencyPolicyV1, CompilerServiceUnitV1, CompilerServiceRequestV1
+export CompilerServiceDiagnosticV1, CompilerServiceArtifactV1, CompilerServiceBatchV1
+export CompilerServiceResponseV1
+export compiler_concurrency_policy_default_v1, compiler_concurrency_validate_v1
+export compiler_service_request_validate_v1, compiler_service_request_digest_v1
+export compiler_service_exact_repeat_matches_v1, compiler_service_coalesce_units_v1

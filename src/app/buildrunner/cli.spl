@@ -17,7 +17,7 @@ use compiler.driver.cache.gateway.scv_build_validation_receipt_archive_v1.{
 use app.io.args_ops.{get_args}
 use app.io.env_ops.{cwd, host_os}
 use app.io.file_ops.{file_exists, file_read, file_read_regular_no_follow_bounded,
-    file_atomic_write, file_lock, file_unlock, file_copy, file_delete,
+    file_atomic_write, file_append, file_lock, file_unlock, file_copy, file_delete,
     file_hash_sha256, file_is_regular_no_follow, file_publish_noreplace,
     secure_temp_dir, path_absolute}
 use std.nogc_sync_mut.io_runtime.{dir_exists, dir_remove}
@@ -31,8 +31,12 @@ use app.bootstrap_builder.contracts.{BuildInputV1, BuildHostV1, BuildTaskV1, Bui
 use app.bootstrap_builder.codec.{builder_read_run_v1, builder_read_result_v1, builder_write_result_v1,
     builder_encode_result_v1}
 use std.common.task_runner.scheduler.{TaskRunnerV1}
+use std.common.task_runner.append_journal.{TaskJournalBatchV1, task_journal_batch_new_v1,
+    task_journal_batch_push_v1, task_journal_batch_needs_checkpoint_v1,
+    task_journal_batch_mark_flushed_v1, task_journal_batch_mark_checkpointed_v1,
+    task_journal_wal_header_v1, task_journal_batch_encode_v1}
 use app.buildrunner.runner.{build_runner_start, build_runner_task_index, build_runner_ready, build_runner_dependencies_ready, build_runner_host_slots, build_runner_dispatch, build_runner_reap, build_runner_unresolved, build_runner_accept, build_runner_resume, build_runner_done, build_runner_succeeded, build_runner_output_error, build_runner_decode_v1,
-    build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
+    build_runner_decode_with_wal_v1, build_runner_journal_manifest_digest_v1, build_runner_encode_bound_journal_v1}
 use app.buildrunner.host_slots_v1.{build_runner_live_host_slots_v1}
 use app.bootstrap_builder.worker.{builder_worker_execute_v1, builder_worker_environment_digest_v1}
 use app.bootstrap_builder.failure_policy.{builder_failure_class_v1}
@@ -56,6 +60,57 @@ fn builder_cli_persist_v1(state: TaskRunnerV1, directory: text, manifest_digest:
         val written = if payload != "": time_sample_monotonic_nanos_or_failure() else: -1
         print build_runner_journal_trace_encode_v1(reason, payload.byte_len(), started, encoded, written, saved)
     saved
+
+fn builder_cli_wal_flush_v1(batch: TaskJournalBatchV1, wal_path: text,
+        trace_stages: bool, reason: text) -> (TaskJournalBatchV1, bool):
+    if batch.pending_events.len() == 0:
+        return (batch, true)
+    val started = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val payload = task_journal_batch_encode_v1(batch.manifest_digest, batch.pending_events)
+    val encoded = if trace_stages: time_sample_monotonic_nanos_or_failure() else: -1
+    val saved = payload != "" and file_append(wal_path, payload)
+    if trace_stages:
+        val written = if payload != "": time_sample_monotonic_nanos_or_failure() else: -1
+        print build_runner_journal_trace_encode_v1(reason, payload.byte_len(), started, encoded, written, saved)
+    if not saved:
+        return (batch, false)
+    (task_journal_batch_mark_flushed_v1(batch), true)
+
+fn builder_cli_wal_compact_v1(state: TaskRunnerV1, batch: TaskJournalBatchV1,
+        directory: text, trace_stages: bool, reason: text) -> (TaskJournalBatchV1, bool):
+    if not builder_cli_persist_v1(state, directory, batch.manifest_digest, trace_stages, reason):
+        return (batch, false)
+    val header = task_journal_wal_header_v1(batch.manifest_digest)
+    if header == "" or not file_atomic_write(directory + "/journal.events.wal", header):
+        return (batch, false)
+    (task_journal_batch_mark_checkpointed_v1(batch), true)
+
+fn builder_cli_exact_repeat_ok_v1(run: BuildRunV1, config: BuilderCliV1,
+        manifest_digest: text, source_root: text, output_root: text,
+        process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1?) -> bool:
+    if manifest_digest == "" or file_exists(config.state + "/cancel.request"):
+        return false
+    val stamp_path = config.state + "/verified_run.sdn"
+    if not file_exists(stamp_path) or not file_exists(config.state + "/journal.sdn"):
+        return false
+    if file_read(stamp_path) != "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n":
+        return false
+    for task in run.tasks:
+        if not builder_cli_inputs_match_v1(task, source_root, scv):
+            return false
+        val receipt_path = config.state + "/receipts/" + task.id + ".sdn"
+        if not file_exists(receipt_path):
+            return false
+        match builder_read_result_v1(receipt_path):
+            case Ok(cached):
+                if cached.status != "OK" or builder_validate_result_v1(task, cached) != "":
+                    return false
+                val observed = builder_cli_hash_outputs_v1(task, output_root, process)
+                if build_runner_output_error(task, cached, observed) != "":
+                    return false
+            case Err(_):
+                return false
+    true
 
 fn builder_cli_host_indices_v1(hosts: [BuildHostV1]) -> Dict<text, i64>:
     var indices: Dict<text, i64> = {}
@@ -242,16 +297,22 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
     build_runner_stage_trace_v1(config.trace_stages, "manager", "scheduler", "begin")
     # Bind to the original manifest before recovery restores attempt numbers.
     val manifest_digest = build_runner_journal_manifest_digest_v1(run)
+    var source_root = config.source_root
+    if source_root == "": source_root = cwd()
+    val output_root = if config.output_root == "": source_root else: config.output_root
+    val wal_path = config.state + "/journal.events.wal"
+    if database.is_none() and semantic_validation.is_none() and
+            builder_cli_exact_repeat_ok_v1(run, config, manifest_digest, source_root, output_root, process, scv):
+        print "builder: completed success=true verified_cache_hits={run.tasks.len()} exact_repeat_short_circuit=true"
+        return 0
     var state = build_runner_start(run)
     if state.error != "":
         print "builder: {state.error}"
         return 2
-    var source_root = config.source_root
-    if source_root == "": source_root = cwd()
-    val output_root = if config.output_root == "": source_root else: config.output_root
     val journal = config.state + "/journal.sdn"
     if file_exists(journal):
-        match build_runner_decode_v1(run, file_read(journal)):
+        val wal_content = if file_exists(wal_path): file_read(wal_path) else: ""
+        match build_runner_decode_with_wal_v1(run, file_read(journal), wal_content):
             case Ok(restored): state = restored
             case Err(message):
                 print "builder: cannot resume: {message}"
@@ -335,7 +396,12 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 val cleaned = builder_cli_cancel_v1(active)
                 print "builder: recovered task has unverified dependencies; cleanup={cleaned}"
                 return 2
-    if not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "initialize"):
+    if file_exists(config.state + "/verified_run.sdn"):
+        val _rm_stamp = file_delete(config.state + "/verified_run.sdn")
+    var wal_batch = task_journal_batch_new_v1(manifest_digest, 1, 64)
+    val init_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "initialize")
+    wal_batch = init_compact.0
+    if not init_compact.1:
         val cleaned = builder_cli_cancel_v1(active)
         print "builder: recovery journal write failed; cleanup={cleaned}"
         return 2
@@ -374,6 +440,8 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                     state.error = "transport returned unknown task"
                 else:
                     val task = state.tasks[index]
+                    val prev_attempt = task.attempt
+                    val prev_status = state.statuses[index]
                     build_runner_stage_trace_v1(config.trace_stages, "manager", "reap", "observed", task, exit_code)
                     var receipt = builder_cli_failure_v1(task, attempt.host.id, "CRASHED", exit_code)
                     var collected_ok = false
@@ -387,6 +455,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                             # A transport/receipt fetch error is not compiler
                             # failure. Preserve this attempt for later recovery.
                             state = build_runner_unresolved(state, task.id, task.attempt)
+                            wal_batch = task_journal_batch_push_v1(wal_batch, "UNRESOLVED", state.tasks[index], index, attempt.host.id, "UNRESOLVED")
                             unknown = unknown.push(attempt)
                             state.error = "worker result collection authority unresolved"
                             print "builder: {task.id} result collection unresolved: {message}"
@@ -396,6 +465,14 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                         val observed = builder_cli_hash_outputs_v1(task,
                             attempt.local_root + "/work", process)
                         state = build_runner_accept(state, receipt, observed)
+                        if state.error == "":
+                            val post_status = state.statuses[index]
+                            if post_status == "SUCCEEDED":
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_OK", state.tasks[index], index, attempt.host.id, "SUCCEEDED")
+                            elif post_status == "FAILED":
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, attempt.host.id, "FAILED")
+                            elif post_status == "PENDING" and state.tasks[index].attempt > prev_attempt:
+                                wal_batch = task_journal_batch_push_v1(wal_batch, "RETRY", state.tasks[index], index, "", "PENDING")
                         if state.error == "" and receipt.status == "OK":
                             build_runner_stage_trace_v1(config.trace_stages, "manager", "publish", "begin", task)
                             if not builder_cli_publish_v1(task, receipt, attempt.local_root,
@@ -431,10 +508,15 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
             val unknown_cleaned = builder_cli_cancel_v1(unknown)
-            val saved = builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "cleanup")
+            val flushed_err = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
+            wal_batch = flushed_err.0
+            val compacted_err = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
+            wal_batch = compacted_err.0
+            val saved = compacted_err.1
             print "builder: {state.error}; cleanup={cleaned}; unknown cleanup={unknown_cleaned}; journal={saved}"
             return 2
         # Dispatch only after dependencies have been admitted and published.
+        var dispatch_wave: [(i64, BuildTaskV1, BuildHostV1)] = []
         for index in build_runner_ready(state):
             val task = state.tasks[index]
             build_runner_stage_trace_v1(config.trace_stages, "manager", "input-admission", "begin", task)
@@ -453,6 +535,7 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                                 builder_cli_cached_modes_v1(task, cached, run, config.state,
                                     output_root, process, host_indices):
                             state = build_runner_resume(state, cached, observed)
+                            wal_batch = task_journal_batch_push_v1(wal_batch, "RESUME", state.tasks[index], index, cached.host_id, "SUCCEEDED")
                             if val session = database:
                                 match session.record_cached(run, task, cached, observed, process):
                                     Ok(_): pass
@@ -477,48 +560,75 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
                 for host in run.hosts:
                     if build_runner_live_host_slots_v1(state, host.id, host.transport, task_worker_kib) > 0:
                         state = build_runner_dispatch(state, index, host.id)
-                        # Journal BEFORE spawning. An interrupted dispatch is
-                        # never silently retried without process ownership.
-                        if not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "dispatch-intent"):
-                            state.error = "cannot persist dispatch intent"
-                            break
-                        state_dirty = false
-                        build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "begin", task)
-                        val attempt = builder_transport_start_v1(task, host, source_root, config.state, process,
-                            build_runner_scv_task_root_v1(scv, task), build_runner_scv_source_paths_v1(scv, task), config.trace_stages)
-                        if file_exists(config.state + "/cancel.request"):
-                            if attempt.pid > 0: active = active.push(attempt)
-                            val cleaned = builder_cli_cancel_v1(active)
-                            val unknown_cleaned = builder_cli_cancel_v1(unknown)
-                            print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
-                            return 130
-                        if attempt.error != "":
-                            # Transport must guarantee no live process on a
-                            # failed start; otherwise it returns a live handle.
-                            state = build_runner_reap(state, task.id, task.attempt)
-                            val failed = builder_cli_failure_v1(task, host.id, "ERROR", 1)
-                            state = build_runner_accept(state, failed, [])
-                            if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", failed):
-                                state.error = "cannot persist launch failure"
-                            print "builder: {task.id} launch failed: {attempt.error}"
-                            state.error = "transport launch failed for " + task.id + ": " + attempt.error
-                            state_dirty = true
-                        else:
-                            build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "started", task)
-                            active = active.push(attempt)
-                            print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
+                        wal_batch = task_journal_batch_push_v1(wal_batch, "DISPATCH", state.tasks[index], index, host.id, "RUNNING")
+                        dispatch_wave = dispatch_wave.push((index, task, host))
+                        state_dirty = true
                         changed = true
                         break
             if state.error != "": break
+        if state.error == "" and dispatch_wave.len() > 0:
+            # Append-only durable batch flush BEFORE spawning any worker in the wave.
+            val flushed_dispatch = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "dispatch-intent")
+            wal_batch = flushed_dispatch.0
+            if not flushed_dispatch.1:
+                state.error = "cannot persist dispatch intent"
+            else:
+                state_dirty = false
+                for item in dispatch_wave:
+                    val index = item.0
+                    val task = item.1
+                    val host = item.2
+                    build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "begin", task)
+                    val attempt = builder_transport_start_v1(task, host, source_root, config.state, process,
+                        build_runner_scv_task_root_v1(scv, task), build_runner_scv_source_paths_v1(scv, task), config.trace_stages)
+                    if file_exists(config.state + "/cancel.request"):
+                        if attempt.pid > 0: active = active.push(attempt)
+                        val cleaned = builder_cli_cancel_v1(active)
+                        val unknown_cleaned = builder_cli_cancel_v1(unknown)
+                        print "builder: cancelled during dispatch; worker cleanup confirmed={cleaned}; unknown cleanup={unknown_cleaned}"
+                        return 130
+                    if attempt.error != "":
+                        # Transport must guarantee no live process on a
+                        # failed start; otherwise it returns a live handle.
+                        state = build_runner_reap(state, task.id, task.attempt)
+                        val failed = builder_cli_failure_v1(task, host.id, "ERROR", 1)
+                        state = build_runner_accept(state, failed, [])
+                        wal_batch = task_journal_batch_push_v1(wal_batch, "ACCEPT_FAIL", state.tasks[index], index, host.id, "FAILED")
+                        if state.error == "" and not builder_write_result_v1(config.state + "/receipts/" + task.id + ".sdn", failed):
+                            state.error = "cannot persist launch failure"
+                        print "builder: {task.id} launch failed: {attempt.error}"
+                        state.error = "transport launch failed for " + task.id + ": " + attempt.error
+                        state_dirty = true
+                        break
+                    else:
+                        build_runner_stage_trace_v1(config.trace_stages, "manager", "dispatch", "started", task)
+                        active = active.push(attempt)
+                        print "builder: {task.id} dispatched host={host.id} attempt={task.attempt}"
         if state.error != "":
             val cleaned = builder_cli_cancel_v1(active)
-            val saved = builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "cleanup")
+            val flushed_err2 = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "cleanup-wal")
+            wal_batch = flushed_err2.0
+            val compacted_err2 = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "cleanup")
+            wal_batch = compacted_err2.0
+            val saved = compacted_err2.1
             print "builder: {state.error}; cleanup={cleaned}; journal={saved}"
             return 2
-        if state_dirty and not builder_cli_persist_v1(state, config.state, manifest_digest, config.trace_stages, "checkpoint"):
-            val cleaned = builder_cli_cancel_v1(active)
-            print "builder: journal write failed; cleanup={cleaned}"
-            return 2
+        if task_journal_batch_needs_checkpoint_v1(wal_batch):
+            val compacted = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "checkpoint")
+            wal_batch = compacted.0
+            if not compacted.1:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: journal checkpoint failed; cleanup={cleaned}"
+                return 2
+            state_dirty = false
+        elif wal_batch.pending_events.len() > 0 or state_dirty:
+            val flushed = builder_cli_wal_flush_v1(wal_batch, wal_path, config.trace_stages, "checkpoint")
+            wal_batch = flushed.0
+            if not flushed.1:
+                val cleaned = builder_cli_cancel_v1(active)
+                print "builder: journal write failed; cleanup={cleaned}"
+                return 2
+            state_dirty = false
         if active.len() == 0 and not changed and not build_runner_done(state):
             print "builder: no further runnable work; unresolved owned attempts={unknown.len()}"
             return 2
@@ -527,10 +637,17 @@ fn builder_cli_run_locked_v1(run: BuildRunV1, config: BuilderCliV1, process: Bui
         elif active.len() > 0:
             sleep_ms(builder_cli_poll_sleep_ms_v1(idle_rounds))
             idle_rounds = idle_rounds + 1
+    val final_compact = builder_cli_wal_compact_v1(state, wal_batch, config.state, config.trace_stages, "complete")
+    if not final_compact.1:
+        print "builder: final journal checkpoint failed"
+        return 2
+    val _rm_wal = file_delete(wal_path)
     val succeeded = build_runner_succeeded(state)
     print "builder: completed success={succeeded} verified_cache_hits={reused}"
     if prune_failed: return 2
     if succeeded:
+        if database.is_none() and semantic_validation.is_none():
+            val _stamp = file_atomic_write(config.state + "/verified_run.sdn", "BUILDER_VERIFIED_RUN_V1\t{manifest_digest}\n")
         if val sv = semantic_validation:
             match builder_cli_validate_and_archive_scv_receipt_v1(
                     config.state, sv.0, sv.1, sv.2, sv.3, sv.4, sv.5, sv.6, sv.7):

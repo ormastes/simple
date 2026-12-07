@@ -13,6 +13,7 @@ use std.common.task_runner.analysis_single_flight.{NegativeDependencyWitnessV1,
     negative_dependency_witness_error_v1, negative_dependency_witness_valid_v1}
 use std.common.task_runner.ready_index.{TaskReadyIndexV1, task_ready_index_v1,
     task_ready_index_update_v1, task_ready_index_select_v1}
+use std.common.task_runner.append_journal.{TaskJournalEventV1, task_journal_replay_wal_v1}
 
 struct TaskRunnerV1:
     run: BuildRunV1
@@ -399,8 +400,7 @@ fn task_runner_encode_v1(state: TaskRunnerV1) -> text:
     if state.error != "": return ""
     task_runner_encode_bound_journal_v1(state, task_runner_journal_manifest_digest_v1(state.run))
 
-fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
-    """Restore reserved slots. Caller must recover every live lease before dispatch."""
+fn _task_runner_decode_raw_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
     var state = _task_runner_start_state_v1(run)
     if state.error != "": return Err(state.error)
     if content.len() > 16777216 or not content.ends_with("\n"):
@@ -438,6 +438,11 @@ fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1,
         state.tasks[i] = task
         state.statuses[i] = status
         state.host_ids[i] = fields[3]
+    Ok(state)
+
+fn _task_runner_finalize_decoded_v1(initial_state: TaskRunnerV1) -> Result<TaskRunnerV1, text>:
+    var state = initial_state
+    val run = state.run
     # Check recorded dependency admission before resetting successes to pending.
     for i in 0..state.tasks.len():
         if state.statuses[i] == "SUCCEEDED" or state.statuses[i] == "FAILED" or state.statuses[i] == "RUNNING" or state.statuses[i] == "REAPED" or state.statuses[i] == "UNRESOLVED":
@@ -463,6 +468,115 @@ fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1,
     state = _task_runner_reopen_successes_v1(state)
     Ok(_task_runner_rebuild_ready_index_v1(state))
 
+fn task_runner_apply_journal_event_v1(state: TaskRunnerV1, ev: TaskJournalEventV1) -> TaskRunnerV1:
+    """Apply one append-only WAL event idempotently to raw or active TaskRunnerV1 state."""
+    var next = state
+    if next.error != "": return next
+    val idx = task_runner_task_index(next, ev.task_id)
+    if idx < 0 or idx != ev.task_index:
+        next.error = "WAL event task index or id differs"
+        return next
+    val cur_attempt = next.tasks[idx].attempt
+    val cur_status = next.statuses[idx]
+    val cur_host = next.host_ids[idx]
+    if ev.attempt < cur_attempt:
+        # Stale/already-superseded attempt event -> idempotent no-op.
+        return next
+    if ev.attempt > next.run.max_attempts:
+        next.error = "WAL event attempt exceeds run budget"
+        return next
+    var candidate_task = next.tasks[idx]
+    candidate_task.attempt = ev.attempt
+    if builder_task_identity_v1(candidate_task) != ev.identity_digest:
+        next.error = "WAL event task identity differs"
+        return next
+    if ev.host_id != "":
+        var known_host = false
+        for host in next.run.hosts:
+            if host.id == ev.host_id: known_host = true
+        if not known_host:
+            next.error = "WAL event host is unknown"
+            return next
+    if ev.op == "DISPATCH":
+        if cur_attempt == ev.attempt and cur_status == "RUNNING" and cur_host == ev.host_id:
+            return next
+        if cur_attempt == ev.attempt and (cur_status == "REAPED" or cur_status == "SUCCEEDED" or cur_status == "FAILED" or cur_status == "UNRESOLVED"):
+            return next
+        if ev.host_id == "":
+            next.error = "WAL dispatch event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "RUNNING"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "REAP":
+        if cur_attempt == ev.attempt and (cur_status == "REAPED" or cur_status == "SUCCEEDED" or cur_status == "FAILED" or cur_status == "UNRESOLVED"):
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "REAPED"
+        return next
+    if ev.op == "ACCEPT_OK" or ev.op == "RESUME":
+        if cur_attempt == ev.attempt and cur_status == "SUCCEEDED" and cur_host == ev.host_id:
+            return next
+        if ev.host_id == "":
+            next.error = "WAL completion event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "SUCCEEDED"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "ACCEPT_FAIL":
+        if cur_attempt == ev.attempt and cur_status == "FAILED" and cur_host == ev.host_id:
+            return next
+        if ev.host_id == "":
+            next.error = "WAL failure event requires host"
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "FAILED"
+        next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "UNRESOLVED":
+        if cur_attempt == ev.attempt and cur_status == "UNRESOLVED":
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "UNRESOLVED"
+        if ev.host_id != "": next.host_ids[idx] = ev.host_id
+        return next
+    if ev.op == "RETRY":
+        if cur_attempt == ev.attempt and cur_status == "PENDING" and cur_host == "":
+            return next
+        next.tasks[idx] = candidate_task
+        next.statuses[idx] = "PENDING"
+        next.host_ids[idx] = ""
+        return next
+    if ev.op == "BLOCK":
+        if cur_status == "BLOCKED":
+            return next
+        next.statuses[idx] = "BLOCKED"
+        next.host_ids[idx] = ""
+        return next
+    next.error = "unknown WAL event op"
+    next
+
+fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1, text>:
+    """Restore reserved slots. Caller must recover every live lease before dispatch."""
+    val state = _task_runner_decode_raw_v1(run, content)?
+    _task_runner_finalize_decoded_v1(state)
+
+fn task_runner_decode_with_wal_v1(run: BuildRunV1, content: text, wal_content: text) -> Result<TaskRunnerV1, text>:
+    """Restore checkpoint snapshot plus append-only durable WAL batches."""
+    var state = _task_runner_decode_raw_v1(run, content)?
+    if wal_content != "":
+        val manifest_digest = task_runner_journal_manifest_digest_v1(run)
+        val replayed = task_journal_replay_wal_v1(manifest_digest, wal_content)
+        if replayed.error != "":
+            return Err(replayed.error)
+        for ev in replayed.events:
+            state = task_runner_apply_journal_event_v1(state, ev)
+            if state.error != "":
+                return Err(state.error)
+    _task_runner_finalize_decoded_v1(state)
+
 export TaskRunnerV1
 export task_runner_start, task_runner_task_index, task_runner_host_slots
 export task_runner_dependencies_ready, task_runner_ready, task_runner_dispatch
@@ -473,4 +587,5 @@ export task_runner_reap, task_runner_accept, task_runner_resume, task_runner_res
 export task_runner_unresolved
 export task_runner_done, task_runner_succeeded
 export task_runner_output_error, task_runner_encode_v1, task_runner_decode_v1
+export task_runner_apply_journal_event_v1, task_runner_decode_with_wal_v1
 export task_runner_journal_manifest_digest_v1, task_runner_encode_bound_journal_v1
