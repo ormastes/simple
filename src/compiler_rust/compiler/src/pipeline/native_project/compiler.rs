@@ -1091,6 +1091,7 @@ pub(crate) fn compile_file_to_object(
             llvm.set_import_map(imports.import_map.clone());
             llvm.set_fn_arities(imports.fn_arities.clone());
             llvm.set_data_exports(imports.data_exports.clone());
+            llvm.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
             llvm.set_use_map(use_map);
             if !no_mangle {
                 llvm.set_module_prefix(module_prefix.clone());
@@ -1156,6 +1157,7 @@ pub(crate) fn compile_file_to_object(
     codegen.set_fn_arities(imports.fn_arities.clone());
     codegen.set_function_return_types(function_return_types);
     codegen.set_enum_defs(imports.enum_defs.clone());
+    codegen.set_vtable_trait_redirects(imports.vtable_trait_redirects.clone());
     // rt_pool_join returns the task's raw i64 result (the C pool unboxes a
     // boxed closure's tagged return), so native-project builds no longer tag it.
     codegen.set_tag_runtime_pool_join_result(false);

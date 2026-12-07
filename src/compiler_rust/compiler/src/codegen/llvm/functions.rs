@@ -2473,12 +2473,13 @@ impl LlvmBackend {
                 vreg_map.insert(*dest, result);
             }
 
-            // MethodCallVirtual — load object[0], then call the selected vtable slot.
+            // MethodCallVirtual — load object[0], redirect if through a non-first trait,
+            // then call the selected vtable slot.
             MirInst::MethodCallVirtual {
                 dest,
                 receiver,
                 vtable_slot,
-                trait_name: _,
+                trait_name,
                 param_types,
                 return_type,
                 args,
@@ -2500,6 +2501,7 @@ impl LlvmBackend {
                     .build_load(ptr_type, object_ptr, "vtable")
                     .map_err(|e| crate::error::factory::llvm_build_failed("load vtable", &e))?
                     .into_pointer_value();
+                let vtable_ptr = self.redirect_to_trait_vtable(vtable_ptr, trait_name.as_deref(), builder)?;
                 let slot_ptr = unsafe {
                     builder.build_gep(
                         ptr_type,
@@ -4246,6 +4248,85 @@ impl LlvmBackend {
         crate::codegen::dispatch::dispatch_instruction(&mut emitter, inst)
             .map_err(|e| crate::error::factory::llvm_build_failed("simd_dispatch", &e))
     }
+
+    #[cfg(feature = "llvm")]
+    fn redirect_to_trait_vtable(
+        &self,
+        vtable_ptr: inkwell::values::PointerValue<'static>,
+        trait_name: Option<&str>,
+        builder: &Builder<'static>,
+    ) -> Result<inkwell::values::PointerValue<'static>, CompileError> {
+        let Some(pairs) = trait_name.and_then(|t| self.vtable_trait_redirects.borrow().get(t).cloned()) else {
+            return Ok(vtable_ptr);
+        };
+        if pairs.is_empty() {
+            return Ok(vtable_ptr);
+        }
+        let i64_type = self.runtime_int_type();
+        let ptr_type = self.context_ref().ptr_type(inkwell::AddressSpace::default());
+        let current_bb = builder
+            .get_insert_block()
+            .ok_or_else(|| crate::error::factory::llvm_build_failed("vtable redirect block", &"missing insert block"))?;
+        let current_fn = current_bb
+            .get_parent()
+            .ok_or_else(|| crate::error::factory::llvm_build_failed("vtable redirect fn", &"missing parent fn"))?;
+        let merge_bb = self.context_ref().append_basic_block(current_fn, "vtable_redirect_merge");
+
+        let vtable_int = builder
+            .build_ptr_to_int(vtable_ptr, i64_type, "vtable_hdr_int")
+            .map_err(|e| crate::error::factory::llvm_build_failed("vtable ptrtoint", &e))?;
+
+        let global_pairs: Vec<(inkwell::values::PointerValue<'static>, inkwell::values::PointerValue<'static>)> = {
+            let module_ref = self.module.borrow();
+            let module = module_ref.as_ref().unwrap();
+            let get_or_declare = |sym: &str| {
+                module
+                    .get_global(sym)
+                    .unwrap_or_else(|| {
+                        let g = module.add_global(ptr_type.array_type(1), None, sym);
+                        g.set_linkage(inkwell::module::Linkage::External);
+                        g
+                    })
+                    .as_pointer_value()
+            };
+            pairs
+                .iter()
+                .map(|(header_sym, trait_sym)| (get_or_declare(header_sym), get_or_declare(trait_sym)))
+                .collect()
+        };
+
+        let mut incoming: Vec<(inkwell::values::BasicValueEnum<'static>, inkwell::basic_block::BasicBlock<'static>)> =
+            Vec::with_capacity(global_pairs.len() + 1);
+        for (header_ptr, trait_ptr) in global_pairs {
+            let header_int = builder
+                .build_ptr_to_int(header_ptr, i64_type, "vtable_expected_int")
+                .map_err(|e| crate::error::factory::llvm_build_failed("header ptrtoint", &e))?;
+            let hit = builder
+                .build_int_compare(inkwell::IntPredicate::EQ, vtable_int, header_int, "vtable_hit")
+                .map_err(|e| crate::error::factory::llvm_build_failed("compare vtable header", &e))?;
+            let next_bb = self.context_ref().append_basic_block(current_fn, "vtable_redirect_next");
+            let from_bb = builder.get_insert_block().unwrap();
+            builder
+                .build_conditional_branch(hit, merge_bb, next_bb)
+                .map_err(|e| crate::error::factory::llvm_build_failed("vtable redirect branch", &e))?;
+            incoming.push((trait_ptr.into(), from_bb));
+            builder.position_at_end(next_bb);
+        }
+        let fallback_bb = builder.get_insert_block().unwrap();
+        builder
+            .build_unconditional_branch(merge_bb)
+            .map_err(|e| crate::error::factory::llvm_build_failed("vtable redirect fallback", &e))?;
+        incoming.push((vtable_ptr.into(), fallback_bb));
+
+        builder.position_at_end(merge_bb);
+        let phi = builder
+            .build_phi(ptr_type, "vtable_redirected")
+            .map_err(|e| crate::error::factory::llvm_build_failed("vtable redirect phi", &e))?;
+        let incoming_refs: Vec<(&dyn inkwell::values::BasicValue<'static>, inkwell::basic_block::BasicBlock<'static>)> =
+            incoming.iter().map(|(v, bb)| (v as &dyn inkwell::values::BasicValue<'static>, *bb)).collect();
+        phi.add_incoming(&incoming_refs);
+        Ok(phi.as_basic_value().into_pointer_value())
+    }
 }
 
 // ============================================================================
@@ -5020,6 +5101,106 @@ mod tests {
         assert!(ir.contains(symbol), "{ir}");
         assert!(ir.contains("virtual_call"), "{ir}");
         assert!(ir.contains("i64 16"), "{ir}");
+        backend.verify().unwrap();
+    }
+
+    #[test]
+    fn virtual_call_second_trait_redirects_from_header_vtable() {
+        let target = Target::new(TargetArch::X86_64, TargetOS::Linux);
+        let mut backend = LlvmBackend::new(target).unwrap();
+        let first_sym = "__vtable__Owner__for__FirstTrait";
+        let second_sym = "__vtable__Owner__for__SecondTrait";
+
+        let mut m1 = MirFunction::new(
+            "Owner_dot_first".to_string(),
+            crate::hir::TypeId::I64,
+            simple_parser::ast::Visibility::Public,
+        );
+        m1.params.push(MirLocal {
+            name: "self".to_string(),
+            ty: crate::hir::TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        m1.blocks[0].instructions.push(MirInst::ConstInt {
+            dest: VReg(1),
+            value: 111,
+        });
+        m1.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+
+        let mut m2 = MirFunction::new(
+            "Owner_dot_second".to_string(),
+            crate::hir::TypeId::I64,
+            simple_parser::ast::Visibility::Public,
+        );
+        m2.params.push(MirLocal {
+            name: "self".to_string(),
+            ty: crate::hir::TypeId::I64,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        });
+        m2.blocks[0].instructions.push(MirInst::ConstInt {
+            dest: VReg(1),
+            value: 222,
+        });
+        m2.blocks[0].terminator = Terminator::Return(Some(VReg(1)));
+
+        let mut caller = MirFunction::new(
+            "call_second_trait".to_string(),
+            crate::hir::TypeId::I64,
+            simple_parser::ast::Visibility::Public,
+        );
+        caller.blocks[0].instructions.push(MirInst::ConstInt {
+            dest: VReg(0),
+            value: 3,
+        });
+        caller.blocks[0].instructions.push(MirInst::StructInit {
+            dest: VReg(1),
+            type_id: crate::hir::TypeId::I64,
+            struct_name: Some("Owner".to_string()),
+            vtable_symbol: Some(first_sym.to_string()),
+            struct_size: 8,
+            field_offsets: vec![0],
+            field_types: vec![crate::hir::TypeId::I64],
+            field_values: vec![VReg(0)],
+        });
+        caller.blocks[0].instructions.push(MirInst::MethodCallVirtual {
+            dest: Some(VReg(2)),
+            receiver: VReg(1),
+            vtable_slot: 0,
+            trait_name: Some("SecondTrait".to_string()),
+            param_types: vec![],
+            return_type: crate::hir::TypeId::I64,
+            args: vec![],
+        });
+        caller.blocks[0].terminator = Terminator::Return(Some(VReg(2)));
+
+        let mut mir = crate::mir::MirModule::new();
+        mir.name = Some("second_trait_dispatch".to_string());
+        mir.functions = vec![m1, m2, caller];
+        mir.vtable_impls.push((
+            crate::hir::TypeId::I64,
+            "Owner".to_string(),
+            first_sym.to_string(),
+            vec![Some("Owner.first".to_string())],
+            true,
+        ));
+        mir.vtable_impls.push((
+            crate::hir::TypeId::I64,
+            "Owner".to_string(),
+            second_sym.to_string(),
+            vec![Some("Owner.second".to_string())],
+            true,
+        ));
+
+        backend.compile(&mir).unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert!(
+            ir.contains("vtable_hit") || ir.contains("vtable_redirect_merge"),
+            "expected LLVM redirect compare/merge in IR:\n{ir}"
+        );
+        assert!(ir.contains(first_sym), "{ir}");
+        assert!(ir.contains(second_sym), "{ir}");
         backend.verify().unwrap();
     }
 

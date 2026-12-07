@@ -607,6 +607,8 @@ pub(crate) struct ModuleImports {
     pub vtable_type_owners: std::sync::Arc<std::collections::HashSet<String>>,
     /// Qualified owner → externally linkable primary vtable symbol.
     pub vtable_symbols: std::sync::Arc<std::collections::HashMap<String, String>>,
+    /// Trait-qualified vtable redirects across compilation units.
+    pub vtable_trait_redirects: std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
     /// Canonical `module_prefix__Type` -> declared field layout.  This is the
     /// authoritative cross-module nominal-layout registry.
     pub struct_defs: std::sync::Arc<std::collections::HashMap<String, Vec<(String, simple_parser::Type)>>>,
@@ -1261,6 +1263,7 @@ impl NativeProjectBuilder {
                 trait_method_names: std::sync::Arc::new(result.trait_method_names),
                 vtable_type_owners: std::sync::Arc::new(result.vtable_type_owners),
                 vtable_symbols: std::sync::Arc::new(result.vtable_symbols),
+                vtable_trait_redirects: std::sync::Arc::new(result.vtable_trait_redirects),
                 struct_defs: std::sync::Arc::new(result.struct_defs),
                 unique_struct_owners: std::sync::Arc::new(result.unique_struct_owners),
                 struct_module_owners: std::sync::Arc::new(result.struct_module_owners),
@@ -1286,6 +1289,7 @@ impl NativeProjectBuilder {
                 trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
                 vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
                 vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+                vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
                 struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
                 unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
                 struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -2136,6 +2140,9 @@ pub(crate) fn cross_module_layout_fingerprint(result: &imports::ImportMapResult)
     for (owner, symbol) in result.vtable_symbols.iter() {
         fp = fold_unordered(fp, hash_one(&("vtable-symbol", owner, symbol)));
     }
+    for (trait_name, pairs) in result.vtable_trait_redirects.iter() {
+        fp = fold_unordered(fp, hash_one(&("vtable-redirect", trait_name, pairs)));
+    }
     for (k, v) in result.struct_defs.iter() {
         fp = fold_unordered(fp, hash_one(&(k, format!("{v:?}"))));
     }
@@ -2594,6 +2601,14 @@ impl InterfaceSliceIndex {
         }
         for (owner, symbol) in result.vtable_symbols.iter() {
             index.add(&key_name_parts(owner), hash_one(&("vts", owner, symbol)), Vec::new(), false);
+        }
+        for (trait_name, pairs) in result.vtable_trait_redirects.iter() {
+            index.add(
+                &key_name_parts(trait_name),
+                hash_one(&("vtr", trait_name, pairs)),
+                Vec::new(),
+                false,
+            );
         }
         for (k, fields) in result.struct_defs.iter() {
             let payload = span_free_debug(fields);

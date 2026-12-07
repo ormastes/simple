@@ -11,8 +11,8 @@ use compiler.core.tokens.{tok_kind_name, keyword_lookup}
 use compiler.core.tokens.{TOK_IDENT, TOK_STRING_LIT}
 use compiler.core.tokens.{TOK_KW_FN, TOK_KW_VAL, TOK_KW_VAR, TOK_KW_LAZY, TOK_KW_STATIC, TOK_KW_ME}
 use compiler.core.tokens.{TOK_KW_USE, TOK_KW_EXPORT}
-use compiler.core.tokens.{TOK_KW_FOR, TOK_KW_WHERE}
-use compiler.core.tokens.{TOK_STAR, TOK_MINUS, TOK_SLASH, TOK_ASSIGN, TOK_ARROW, TOK_SHR}
+use compiler.core.tokens.{TOK_KW_FOR, TOK_KW_WHERE, TOK_KW_TYPE}
+use compiler.core.tokens.{TOK_STAR, TOK_PLUS, TOK_MINUS, TOK_SLASH, TOK_ASSIGN, TOK_ARROW, TOK_SHR}
 use compiler.core.tokens.{TOK_LT, TOK_GT, TOK_LT_GENERIC}
 use compiler.core.tokens.{TOK_LPAREN, TOK_RPAREN, TOK_LBRACKET, TOK_RBRACKET}
 use compiler.core.tokens.{TOK_LBRACE, TOK_RBRACE}
@@ -47,7 +47,7 @@ use compiler.core.ast.{decl_get_imports, decl_get_name, module_add_decl}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
 use compiler.core.ast.{decl_fn, decl_impl_block, decl_ce_block, decl_set_impl_trait_type, decl_set_type_params}
 use compiler.frontend.core._Ast.decl_nodes.{decl_impl_block_typed}
-use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts}
+use compiler.core.ast.{decl_set_param_defaults, decl_set_param_muts, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.frontend.core.parser_identifiers.{declaration_identifier_text}
 use std.nogc_sync_mut.io_runtime.{time_now_unix_micros}
 use std.string_core.{char_code}
@@ -954,6 +954,7 @@ fn parse_impl_decl() -> i64:
     representation_declaration_header_v1(representation_owner)
 
     var method_ids: [i64] = []
+    var assoc_type_entries: [text] = []
 
     while true:
         parser_skip_newlines()
@@ -981,6 +982,27 @@ fn parse_impl_decl() -> i64:
             val mm_id = parse_class_body_method_typed(target_name, false, true, target_type)
             if mm_id >= 0:
                 method_ids.push(mm_id)
+        elif par_kind_get() == TOK_KW_TYPE:
+            parser_advance()
+            var at_name = ""
+            if par_kind_get() == TOK_IDENT:
+                at_name = par_text_get()
+                parser_advance()
+            var at_bounds: [i64] = []
+            if par_kind_get() == TOK_COLON:
+                parser_advance()
+                at_bounds.push(parser_parse_type())
+                while par_kind_get() == TOK_PLUS:
+                    parser_advance()
+                    at_bounds.push(parser_parse_type())
+            var at_default: i64 = -1
+            if par_kind_get() == TOK_ASSIGN:
+                parser_advance()
+                at_default = parser_parse_type()
+            if at_name != "":
+                assoc_type_entries.push(decl_encode_assoc_type_entry(at_name, at_bounds, at_default))
+            parser_skip_newlines_and_semicolons()
+            continue
         elif par_kind_get() == 171:
             # Member-position `@unsafe(reason: ..., capabilities: [...])` and
             # friends before an impl method. The class-body loop has the same
@@ -1000,6 +1022,8 @@ fn parse_impl_decl() -> i64:
     if inherent_target_opaque and trait_name == "":
         impl_type_tag = named_generic_instance_register(target_name, [TYPE_ANY])
     val impl_idx = decl_impl_block_typed(target_name, method_ids, 0, impl_type_tag)
+    if assoc_type_entries.len() > 0:
+        decl_set_assoc_types(impl_idx, assoc_type_entries)
     var all_params = type_params
     for hp in head_params:
         var seen = false

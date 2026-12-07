@@ -4533,9 +4533,9 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
     }
 }
 
-/// The statement the HIR emits to open an inlined sspec example.
+/// The statement the HIR emits to open an inlined sspec `it` or `describe` scope.
 pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
-    matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
+    matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if matches!(name.as_str(), "rt_bdd_it_start_rv" | "rt_bdd_describe_start_rv"))
 }
 
 /// Some statement list in `stmts` (nested ones and expression blocks

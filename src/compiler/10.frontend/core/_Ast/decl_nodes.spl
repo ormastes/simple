@@ -51,7 +51,7 @@ fn _env_remove_required(key: text):
 var ast_decl_mirror_high_slot: [i64] = [0]
 var ast_module_decl_mirror_high_slot: [i64] = [0]
 
-fn ast_parse_i64(raw: text) -> i64:
+pub fn ast_parse_i64(raw: text) -> i64:
     if raw == "":
         return 0
     var value: i64 = 0
@@ -250,7 +250,7 @@ fn ast_i64_list_join(values: [i64]) -> text:
         parts.push(int_to_str(value))
     parts.join(",")
 
-fn ast_i64_list_split(raw: text) -> [i64]:
+pub fn ast_i64_list_split(raw: text) -> [i64]:
     if raw == "":
         return []
     var result: [i64] = []
@@ -381,6 +381,9 @@ var decl_param_mut_text: [text] = []
 # trailing default reached codegen with fewer args than params: the callee then
 # read an UNINITIALIZED register/stack slot for the missing parameter.
 var decl_param_default_text: [text] = []
+# Associated types (`type Item: Bound = Default` in trait, `type Item = T` in impl),
+# encoded per decl as ";"-separated `name|bound1,bound2|default_tag` entries.
+var decl_assoc_types_text: [text] = []
 # Macro facts (plan 2026-10-24 §6, P5): one row per `macro NAME(...)` module
 # declaration and per `name!(...)` invocation outside macro bodies. Flat
 # [text]/[i64] rows (lists comma-joined) so the cache codec never round-trips
@@ -424,6 +427,10 @@ pub fn decl_metadata_pools_reset():
         decl_param_default_text = []
     else:
         decl_param_default_text.clear()
+    if decl_assoc_types_text == nil:
+        decl_assoc_types_text = []
+    else:
+        decl_assoc_types_text.clear()
     macro_facts_reset()
 
 pub fn macro_facts_reset():
@@ -548,6 +555,7 @@ fn decl_push_default_slot(tag: i64, span_id: i64):
     decl_memory_banks.push(0)
     decl_param_mut_text.push("")
     decl_param_default_text.push("")
+    decl_assoc_types_text.push("")
 
 fn decl_ensure_slot(idx: i64, tag: i64, span_id: i64):
     if decl_empty_i64 == nil:
@@ -594,6 +602,7 @@ fn decl_ensure_slot(idx: i64, tag: i64, span_id: i64):
     decl_memory_banks[idx] = 0
     decl_param_mut_text[idx] = ""
     decl_param_default_text[idx] = ""
+    decl_assoc_types_text[idx] = ""
 
 pub fn decl_alloc(tag: i64, span_id: i64) -> i64:
     if decl_tag == nil:
@@ -1261,6 +1270,21 @@ pub fn decl_get_param_defaults(idx: i64) -> [i64]:
         return ast_i64_list_split(env_value)
     []
 
+pub fn decl_encode_assoc_type_entry(name: text, bound_tags: [i64], default_tag: i64) -> text:
+    name + "|" + ast_i64_list_join(bound_tags) + "|" + int_to_str(default_tag)
+
+pub fn decl_set_assoc_types(idx: i64, entries: [text]):
+    if idx >= 0 and idx < decl_assoc_types_text.len():
+        decl_assoc_types_text[idx] = entries.join(";")
+
+pub fn decl_get_assoc_types(idx: i64) -> [text]:
+    if idx < 0 or decl_assoc_types_text == nil or idx >= decl_assoc_types_text.len():
+        return []
+    val raw = decl_assoc_types_text[idx]
+    if raw == "":
+        return []
+    raw.split(";")
+
 # Per-parameter `mut` marker (parallel to PARAM_NAMES; 1 = the parameter was
 # declared `mut name: T`, 0 = plain). native_freefn_mut_param_no_mutate fix:
 # a free function's `mut` param must reach MIR lowering (function_lowering.spl)
@@ -1905,6 +1929,7 @@ pub fn decl_pools_promote_transient_owners() -> bool:
     promoted = _decl_pool_promote_text([decl_import_role_v1]) and promoted
     promoted = _decl_pool_promote_text([decl_param_mut_text]) and promoted
     promoted = _decl_pool_promote_text([decl_param_default_text]) and promoted
+    promoted = _decl_pool_promote_text([decl_assoc_types_text]) and promoted
     promoted = _decl_pool_promote_text([decl_empty_text]) and promoted
     promoted = _decl_pool_promote_text([arm_body_flat]) and promoted
     promoted = _decl_pool_promote_text([arm_binding]) and promoted
@@ -2020,6 +2045,7 @@ pub fn flat_decl_pools_dump() -> text:
     parts = parts.push(flat_pool_enc_text(macro_use_args))
     parts = parts.push(flat_pool_enc_i64(macro_use_line))
     parts = parts.push(flat_pool_enc_i64(macro_use_col))
+    parts = parts.push(flat_pool_enc_text(decl_assoc_types_text))
     parts.join("")
 
 # Returns false when the blob ran short or was malformed; the caller must
@@ -2090,6 +2116,7 @@ pub fn flat_decl_pools_restore(r: FlatPoolReader) -> bool:
     macro_use_args = flat_pool_dec_text_into(macro_use_args, r)
     macro_use_line = flat_pool_dec_i64_into(macro_use_line, r)
     macro_use_col = flat_pool_dec_i64_into(macro_use_col, r)
+    decl_assoc_types_text = flat_pool_dec_text_into(decl_assoc_types_text, r)
     r.ok
 
 # Live line chunks of this family's CLEAR pools, in dump order, for the
@@ -2163,6 +2190,7 @@ pub fn flat_decl_pools_consistent() -> bool:
     if decl_memory_banks.len() != count: return false
     if decl_param_mut_text.len() != count: return false
     if decl_param_default_text.len() != count: return false
+    if decl_assoc_types_text.len() != count: return false
     val macro_defs = macro_def_name.len()
     if macro_def_params.len() != macro_defs or macro_def_contract.len() != macro_defs or
             macro_def_body.len() != macro_defs or macro_def_nested.len() != macro_defs or
@@ -2227,6 +2255,7 @@ pub struct DeclStoreState:
     decl_memory_banks: [i64]
     decl_param_mut_text: [text]
     decl_param_default_text: [text]
+    decl_assoc_types_text: [text]
     macro_def_name: [text]
     macro_def_params: [text]
     macro_def_contract: [text]
@@ -2295,6 +2324,7 @@ pub fn decl_store_state_take() -> DeclStoreState:
         decl_memory_banks: decl_memory_banks,
         decl_param_mut_text: decl_param_mut_text,
         decl_param_default_text: decl_param_default_text,
+        decl_assoc_types_text: decl_assoc_types_text,
         macro_def_name: macro_def_name,
         macro_def_params: macro_def_params,
         macro_def_contract: macro_def_contract,
@@ -2358,6 +2388,7 @@ pub fn decl_store_state_take() -> DeclStoreState:
     decl_memory_banks = []
     decl_param_mut_text = []
     decl_param_default_text = []
+    decl_assoc_types_text = []
     macro_def_name = []
     macro_def_params = []
     macro_def_contract = []
@@ -2432,6 +2463,7 @@ pub fn decl_store_state_install(s: DeclStoreState):
     decl_memory_banks = s.decl_memory_banks
     decl_param_mut_text = s.decl_param_mut_text
     decl_param_default_text = s.decl_param_default_text
+    decl_assoc_types_text = s.decl_assoc_types_text
     macro_def_name = s.macro_def_name
     macro_def_params = s.macro_def_params
     macro_def_contract = s.macro_def_contract
@@ -2559,6 +2591,8 @@ fn decl_pools_ensure_v1():
         decl_vhdl_generic_args = []
     if decl_param_mut_text == nil:
         decl_param_mut_text = []
+    if decl_assoc_types_text == nil:
+        decl_assoc_types_text = []
     if arm_pattern == nil:
         arm_pattern = []
     if arm_guard == nil:
@@ -2613,6 +2647,7 @@ fn decl_pools_clear_v1():
         if decl_clocked_args == nil: decl_clocked_args = [] else: decl_clocked_args.clear()
         if decl_vhdl_generic_args == nil: decl_vhdl_generic_args = [] else: decl_vhdl_generic_args.clear()
         if decl_param_mut_text == nil: decl_param_mut_text = [] else: decl_param_mut_text.clear()
+        if decl_assoc_types_text == nil: decl_assoc_types_text = [] else: decl_assoc_types_text.clear()
         if arm_pattern == nil: arm_pattern = [] else: arm_pattern.clear()
         if arm_guard == nil: arm_guard = [] else: arm_guard.clear()
         if arm_body == nil: arm_body = [] else: arm_body.clear()

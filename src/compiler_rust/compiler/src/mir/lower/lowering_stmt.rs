@@ -3771,17 +3771,18 @@ impl<'a> MirLowerer<'a> {
         self.start_unreachable_block()
     }
 
-    /// `Some(true)` for the `rt_bdd_it_start_rv` statement that opens an
-    /// inlined BDD example, `Some(false)` for the `rt_bdd_it_end` that closes
-    /// it (see `lower_example_return`).
+    /// `Some(true)` for the `rt_bdd_it_start_rv` / `rt_bdd_describe_start_rv`
+    /// statement that opens an inlined BDD scope, `Some(false)` for the
+    /// `rt_bdd_it_end` / `rt_bdd_describe_end` that closes it (see
+    /// `lower_example_return`, todo #699).
     fn bdd_example_marker(stmt: &HirStmt) -> Option<bool> {
         match stmt {
             HirStmt::Expr(HirExpr {
                 kind: HirExprKind::BuiltinCall { name, .. },
                 ..
             }) => match name.as_str() {
-                "rt_bdd_it_start_rv" => Some(true),
-                "rt_bdd_it_end" => Some(false),
+                "rt_bdd_it_start_rv" | "rt_bdd_describe_start_rv" => Some(true),
+                "rt_bdd_it_end" | "rt_bdd_describe_end" => Some(false),
                 _ => None,
             },
             _ => None,
