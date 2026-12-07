@@ -1,0 +1,46 @@
+"""
+# Parallel pool slot release across repeated pools
+
+**Requirements:** doc/08_tracking/bug/parallel_pool_reaped_child_keeps_tracker_slot_2026_11_30.md
+
+## Purpose and audience
+
+Reproducer spec for `parallel_pool_reaped_child_keeps_tracker_slot_2026_11_30`:
+runs two consecutive parallel test pools on a real failing fixture and verifies
+that `proc_slot_active()` and `tracker_get_pids()` return to zero between
+pools and after completion, without counter resets.
+"""
+# @req REQ-SSPEC-UNIT
+use std.spec.*
+use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.process_governor.{proc_slot_active, proc_slot_acquire, proc_slot_release}
+use std.test_runner.process_tracker.{tracker_get_pids}
+use std.test_runner.runner_lifecycle.{untrack_process}
+
+describe "Parallel pool slot release across repeated runs":
+    it "releases tracked process slots after each failing pool without starvation":
+        val path = "test/02_integration/app/fixtures/parallel_collected_receipts/red_spec.spl"
+        val options = parse_test_args([path, "--all", "--parallel", "--max-workers=1", "--mode=interpreter", "--timeout=15", "--no-db"])
+        expect(proc_slot_active()).to_equal(0)
+        for _index in [0, 1]:
+            val results = run_tests_parallel_with_monitoring([path], options, 1)
+            expect(results.len()).to_equal(1)
+            val result = results[0]
+            expect(result.failed).to_equal(1)
+            expect(result.error).to_start_with("✗")
+            match result.process_completion:
+                case Some(completion):
+                    expect(completion.tree_reaped).to_equal(true)
+                case None: pass
+            expect(proc_slot_active()).to_equal(0)
+            expect(tracker_get_pids().len()).to_equal(0)
+
+    it "keeps untrack_process idempotent without releasing an unrelated active slot":
+        proc_slot_acquire()
+        val before = proc_slot_active()
+        expect(before).to_equal(1)
+        untrack_process(4611686018427387904)
+        expect(proc_slot_active()).to_equal(1)
+        proc_slot_release()
+        expect(proc_slot_active()).to_equal(0)

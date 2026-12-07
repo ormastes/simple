@@ -1,0 +1,56 @@
+"""
+# Test kind lane exclusivity prevention
+
+**Requirements:** doc/08_tracking/bug/test_kind_selector_keeps_configured_lanes_2026_11_30.md
+
+## Purpose and audience
+
+Prevention spec verifying that `--kind=sdoctest`, `--kind=spl-doctest`, and
+`--kind=unit` remain mutually exclusive even when repository configuration
+enables all three lanes, across both `plan_test_lanes` and CLI `--list` mode.
+"""
+# @req REQ-TEST-KIND-SELECT-001
+use std.spec.*
+use std.nogc_sync_mut.test_runner.test_lane_plan.{plan_test_lanes}
+use std.nogc_sync_mut.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+
+describe "Test kind lane exclusivity":
+    it "isolates sdoctest and spl-doctest lanes regardless of configured lanes":
+        for spec_cfg in [false, true]:
+            for md_cfg in [false, true]:
+                for src_cfg in [false, true]:
+                    val opts = parse_test_args(["test/01_unit", "--list"])
+                    expect(plan_test_lanes("unit", opts, spec_cfg, md_cfg, src_cfg, true)).to_equal((true, false, false))
+                    expect(plan_test_lanes("sdoctest", opts, spec_cfg, md_cfg, src_cfg, true)).to_equal((false, true, false))
+                    expect(plan_test_lanes("spl-doctest", opts, spec_cfg, md_cfg, src_cfg, true)).to_equal((false, false, true))
+
+    it "lists only the requested category in directory CLI --list mode":
+        expect(dir_create_all("build/test-artifacts")).to_equal(true)
+        val root = secure_temp_dir("build/test-artifacts", "kind-list-").unwrap()
+        val unit_dir = root + "/01_unit"
+        expect(dir_create_all(unit_dir)).to_equal(true)
+        expect(file_write(unit_dir + "/only_unit_spec.spl", "use std.spec.*\ndescribe \"u\":\n    it \"ok\":\n        expect(1).to_equal(1)\n")).to_equal(true)
+        expect(file_write(unit_dir + "/only_md.md", "```simple\nassert(1 == 1)\n```\n")).to_equal(true)
+        expect(file_write(unit_dir + "/only_src.spl", "\"\"\"\n```simple\nassert(1 == 1)\n```\n\"\"\"\n")).to_equal(true)
+        val binary = env_get("SIMPLE_BINARY")
+        expect(binary.len()).to_be_greater_than(0)
+
+        val (out_md, err_md, code_md) = process_run_bounded(binary, ["src/app/test_runner_new/main.spl", unit_dir, "--kind=sdoctest", "--list", "--all", "--no-db", "--no-session-daemon", "--verbose"], 120000, 1048576)
+        expect(code_md).to_equal(0)
+        expect(out_md).to_contain("only_md.md")
+        expect(out_md.contains("only_unit_spec.spl")).to_equal(false)
+        expect(out_md.contains("only_src.spl")).to_equal(false)
+        expect((out_md + err_md).contains("spec=false markdown=true source=false")).to_equal(true)
+
+        val (out_src, err_src, code_src) = process_run_bounded(binary, ["src/app/test_runner_new/main.spl", unit_dir, "--kind=spl-doctest", "--list", "--all", "--no-db", "--no-session-daemon", "--verbose"], 120000, 1048576)
+        expect(code_src).to_equal(0)
+        expect(out_src).to_contain("only_src.spl")
+        expect(out_src.contains("only_unit_spec.spl")).to_equal(false)
+        expect(out_src.contains("only_md.md")).to_equal(false)
+        expect((out_src + err_src).contains("spec=false markdown=false source=true")).to_equal(true)
+
+        expect(dir_remove_all(root)).to_equal(true)

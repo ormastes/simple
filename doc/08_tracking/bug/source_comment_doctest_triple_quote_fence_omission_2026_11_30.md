@@ -1,7 +1,7 @@
 # Comment triple quotes silently drop source doctest fences
 
 - Date: 2026-11-30
-- Status: fixing; parser repair verified, review/merge pending
+- Status: FIXED (P2)
 - Severity: P2
 - Session: codex-comment-triplequote-20261130
 - Owner: src/lib/nogc_sync_mut/test_runner/doctest_runner.spl:75
@@ -76,3 +76,10 @@ other seven staging-context passes, or whole121source green corpus was rerun.
 A larger corpus discovery delta is not claimed by this scoped regression.
 Related compiler module-surface skeleton comment-quote bug is a different owner:
 module_surface_skeleton_comment_triple_quotes_2026_10_25.md.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified recognized-comment guard in `src/lib/nogc_sync_mut/test_runner/doctest_extract.spl:43`; repaired empty `env_get("SIMPLE_COMMENT_EVIDENCE_DIR")` fallback in `comment_triplequote_spec.spl`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/app/test_runner_new/comment_triplequote_spec.spl`: 5/5 PASS
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/doctest_comment_triplequote_prevention_spec.spl`: 2/2 PASS

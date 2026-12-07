@@ -1,10 +1,10 @@
 # Parallel child results remain only in parent memory until the complete pool returns
 
 - **ID:** `parallel_collected_results_not_durable_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
-- **Updated:** 2026-11-30
+- **Updated:** 2026-12-07
 - **Location:** `src/lib/nogc_sync_mut/test_runner/test_runner_async.spl:485`
 - **Reproducer:** `test/01_unit/app/test_runner_new/parallel_collected_receipts_spec.spl`
 
@@ -21,3 +21,10 @@
 ## Difficulty
 
 - Level 3: Bounded per-child durable journal must preserve ownership and quarantine ordering and authenticated outcomes without O(n squared) cumulative writes
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-8)
+
+- Verified `begin_collected_receipts` and `persist_collected_result` in `src/lib/nogc_sync_mut/test_runner/test_runner_async.spl` and `src/lib/nogc_sync_mut/test_runner/collected_receipts.spl`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/app/test_runner_new/parallel_collected_receipts_spec.spl`: 4/4 PASS
+  - `test/01_unit/lib/nogc_sync_mut/test_runner/collected_receipts_durability_spec.spl`: 3/3 PASS
