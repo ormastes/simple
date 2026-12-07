@@ -44,7 +44,7 @@ Binaries:
 
 | | arm off | arm on |
 |---|---|---|
-| HIR modules 500..end, slope | CLI_A_SLOPE | 2023 KiB/module |
+| HIR modules 500..end, slope | ~4 MB/module (R10 run 6, other binary; same-binary run not completed) | 2023 KiB/module |
 | arm decision | n/a | `hir-residency armed` (no nogc-strict / aspect refusal on this closure) |
 
 Floor of the same child before HIR (arm on, base binary):
@@ -100,7 +100,7 @@ Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
 (budget 1600 KiB/module, 8 selftest fixtures added).
 - base: `FAIL — 8 process(es) checked, steepest HIR RSS slope 2104 KiB/module`
 - arm on: `PASS — 8 process(es) checked, steepest HIR RSS slope 1226 KiB/module`
-- fix binary, no env: FIX_GATE_LINE
+- fix binary `7c7efe774490ecec`, no env: `PASS — 8 process(es) checked, steepest HIR RSS slope 1229 KiB/module`. All 229 objects have identical contents; their cache keys differ only by compiler identity. The linked app and 4 libs are byte-identical to base. Wall time 17:55 vs 19:13.
 
 ## What remains above 6 GB
 
