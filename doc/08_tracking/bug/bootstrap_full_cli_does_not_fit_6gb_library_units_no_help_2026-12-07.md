@@ -1,7 +1,10 @@
 # Bootstrap does not fit a 6 GB host; library units do not split the compile
 
-**Status:** open. **Filed:** 2026-12-07. **Owner rule:** the whole build process
-tree must fit in 6 GB; more is a bug, never a cap to raise.
+- **Date:** 2026-12-07
+- **Status:** open
+- **Severity:** P1
+- **Owner rule:** the whole build process tree must fit in 6 GB; more is a bug,
+  never a cap to raise.
 
 ## Question
 
@@ -37,30 +40,38 @@ SIMPLE_NATIVE_LIBRARY_UNITS=1 SIMPLE_PHASE_RSS=1 simple native-build \
 
 ```
 [parse-closure] parent_walks=1 selected=4275 ...
-[hir-shard] admission worker estimate=6815744 kB ...
-[hir-shard] admission worker estimate=26424115 kB ...
+[hir-shard] admission worker estimate=6815744 kB (coordinator peak 557276 kB reserved for the coordinator only); ...
+[hir-shard] admission worker estimate=26424115 kB (coordinator peak 557276 kB reserved for the coordinator only); ...
 [mir-shard] memory budget cannot fit a MIR worker alongside the coordinator
 error: MIR shard admission refused; no serial fallback
 ```
 
 `--library-units` / `StaticUnits` / `--library-units-dynlib` choose the LINK
-layout (one archive or dynlib per `simple.sdn` unit). The frontend still
-selects the whole entry closure (4,275 modules) and one MIR worker is
-estimated at 26.4 GB (about 6.2 MB per module). At that slope a 6 GB process
-holds about 870 modules beside the 0.56 GB coordinator, but the units are
-`simple-std` (`src/lib`, 10,362 files), `simple-compiler` (`src/compiler`,
-2,968 files) and `simple-app` (`src/app`, 4,062 files): even one unit's share
-of the closure exceeds it. Compiling units in separate processes would also
-need each unit to read its dependencies through interfaces (SIF) instead of
-their HIR, which no build path does today
-(`doc/05_design/compiler/incremental_build/library_unit_build_and_link.md`).
+layout: one archive or dynlib per library unit (`simple-app` is the link
+target, never archived). The frontend still selects the whole entry closure
+(4,275 modules), and the MIR-shard admission price is
+`clamp(16015 kB x closure modules, 9000000 kB, 26424115 kB)`
+(`src/app/cli/shard_mem_clamp.spl`); 4,275 modules price at the
+26,424,115 kB ceiling. This is an admission price, not a measured RSS. Its
+9.0 GB floor already exceeds 6 GB, so with the default price (no
+`SIMPLE_MIR_SHARD_WORKER_KB` override) no MIR shard worker is admitted under
+`MemoryMax=6G` at any closure size. A MIR shard worker holds the
+whole-closure HIR (run 11: 25.2 GiB while claiming ~382 modules), so its
+memory follows closure size, not the modules a unit owns. The units are large
+anyway: `src/lib` has 10,362 `.spl` files, `src/compiler` 2,968 and `src/app`
+4,062. Compiling units in separate processes would also need each unit to read
+its dependencies through interface artifacts (`iface.sdn`) instead of their
+HIR, which no build path does today
+(`doc/08_tracking/bug/library_unit_build_slice5_prerequisites_2026-11-13.md`,
+prerequisite 1).
 
 ## Verdict
 
-Not possible today by splitting static and dynamic libraries. The blocker is
-per-module retention in one process (retained HIR / MIR state is never freed
-after a module is lowered), not the link layout. The fix is to free each
-module's HIR/MIR once its object is written (open:
-`hir_phase_rss_slope_retained_bodies_2026-11-19.md`, the 2026-12-07 retained-HIR
-lane). Done when the `compiler_cli_build` row and the Stage 3 full-CLI build
-each finish inside `MemoryMax=6G` with `--jobs=1`.
+Not possible today by splitting static and dynamic libraries. The measured
+35.7 GB and >50 GB rows, with `selected=4275` in one process, show the blocker
+is per-process closure size, not the link layout: every HIR/MIR worker holds
+the whole-closure HIR; the retention driver is still a hypothesis in
+`hir_phase_rss_slope_retained_bodies_2026-11-19.md`. Candidate fix: free each
+module's HIR/MIR once its object is written. Done when the `compiler_cli_build`
+row and the Stage 3 full-CLI build each finish inside `MemoryMax=6G` with
+`--jobs=1`.
