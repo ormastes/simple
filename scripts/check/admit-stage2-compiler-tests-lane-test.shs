@@ -9,6 +9,7 @@
 set -eu
 
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+[ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$repo/scripts/lib/host.shs"
 admit="$repo/scripts/bootstrap/admit-built-stage2-compiler-tests.shs"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-admit-lane.XXXXXX")
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
@@ -221,6 +222,37 @@ SIMPLE_BOOTSTRAP_STAGE3_PROCESS_SNAPSHOT="$scratch/one.snapshot" ADMIT_FIXTURE_M
     >"$scratch/o7.out" 2>"$scratch/o7.err" || rc=$?
 [ "$rc" = 1 ] || fail "one-coordinator: exit $rc, want 1 (stub verifier rejects)"
 [ -f "$scratch/one.leftover" ] || fail 'one-coordinator: verifier never ran'
+checked=$((checked + 1))
+
+# --defer-stage2-compiler-tests: the admit lane runs the full matrix on a
+# deferred output, keeps the marker until a PASS is published (a failed run
+# leaves deferred.env AND rejection.env), and refuses a marker that names a
+# different candidate before anything runs.
+mkout o8 "$plat"
+o8_sha=$(host_sha256_file "$scratch/o8/stage3/$plat/stage2-admitted/simple" || :)
+mkdir -p "$scratch/o8/stage2-compiler-tests/$plat"
+printf 'schema=simple-bootstrap-stage2-compiler-tests-v1\nstatus=deferred\ncandidate_sha256=%s\n' "$o8_sha" \
+    >"$scratch/o8/stage2-compiler-tests/$plat/deferred.env"
+rc=0
+ADMIT_FIXTURE_MODE=deferred sh "$admit" --source-root="$src" --output="$scratch/o8" \
+    --platform="$plat" >"$scratch/o8.out" 2>"$scratch/o8.err" || rc=$?
+[ "$rc" = 1 ] || fail "deferred: exit $rc, want 1 (stub verifier rejects)"
+[ -f "$scratch/deferred.leftover" ] || fail 'deferred: matrix never ran on the deferred output'
+grep -q 'admit-stage2: running the DEFERRED Stage 2 compiler-test matrix' "$scratch/o8.out" ||
+    fail 'deferred: lane does not name the deferral'
+[ -f "$scratch/o8/stage2-compiler-tests/$plat/deferred.env" ] || fail 'deferred: marker dropped by a failed admission'
+[ -f "$scratch/o8/stage2-compiler-tests/$plat/rejection.env" ] || fail 'deferred: failed admission wrote no rejection'
+checked=$((checked + 1))
+mkout o9 "$plat"
+mkdir -p "$scratch/o9/stage2-compiler-tests/$plat"
+printf 'schema=simple-bootstrap-stage2-compiler-tests-v1\nstatus=deferred\ncandidate_sha256=0000\n' \
+    >"$scratch/o9/stage2-compiler-tests/$plat/deferred.env"
+rc=0
+ADMIT_FIXTURE_MODE=foreign sh "$admit" --source-root="$src" --output="$scratch/o9" \
+    --platform="$plat" >"$scratch/o9.out" 2>"$scratch/o9.err" || rc=$?
+[ "$rc" = 1 ] || fail "foreign deferral: exit $rc, want 1"
+grep -q 'deferral marker names a different candidate' "$scratch/o9.err" || fail 'foreign deferral: refusal unexplained'
+[ ! -f "$scratch/foreign.leftover" ] || fail 'foreign deferral: verifier ran'
 checked=$((checked + 1))
 
 printf 'PASS — %s admit-lane case(s) checked\n' "$checked"

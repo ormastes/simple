@@ -33,4 +33,90 @@ if verify >/dev/null 2>&1; then echo 'FAIL: retained Stage 2 rejection admitted'
 rm "$tests_root/rejection.env"
 printf 'changed\n' >>"$summary"
 if verify >/dev/null 2>&1; then echo 'FAIL: changed Stage 2 summary admitted' >&2; exit 1; fi
+# --defer-stage2-compiler-tests: a deferred matrix is never a PASS. The marker
+# is bound to the candidate, clears stale verdicts, and blocks every consumer
+# (managed resume via check mode, legacy Stage 3/4 resume via --if-deferred)
+# until a PASS receipt for the same candidate is published.
+[ "$(sh "$script_root/lib/verify-stage2-compiler-tests.shs" --if-deferred "$tmp" "$platform" "$candidate" "$candidate_sha")" = not-deferred ] ||
+  { echo 'FAIL: undeferred output gated as deferred' >&2; exit 1; }
+printf 'stale\n' >"$tests_root/rejection.env"
+marker=$(sh "$script_root/lib/verify-stage2-compiler-tests.shs" --defer "$tmp" "$platform" "$candidate" "$candidate_sha") ||
+  { echo 'FAIL: deferral marker not written' >&2; exit 1; }
+[ "$marker" = "$tests_root/deferred.env" ] && [ -f "$marker" ] || { echo 'FAIL: deferral marker path' >&2; exit 1; }
+grep -qx 'status=deferred' "$marker" && grep -qx "candidate_sha256=$candidate_sha" "$marker" ||
+  { echo 'FAIL: deferral marker not bound to the candidate' >&2; exit 1; }
+[ ! -e "$receipt" ] && [ ! -e "$tests_root/rejection.env" ] ||
+  { echo 'FAIL: deferral kept a stale verdict' >&2; exit 1; }
+if verify >/dev/null 2>"$tmp/deferred.err"; then echo 'FAIL: deferred matrix admitted by managed resume' >&2; exit 1; fi
+grep -q 'DEFERRED' "$tmp/deferred.err" || { echo 'FAIL: deferred refusal unexplained' >&2; exit 1; }
+gate() { sh "$script_root/lib/verify-stage2-compiler-tests.shs" --if-deferred "$tmp" "$platform" "$candidate" "$candidate_sha"; }
+if gate >/dev/null 2>&1; then echo 'FAIL: deferred matrix passed the Stage 3/4 resume gate' >&2; exit 1; fi
+if sh "$script_root/lib/verify-stage2-compiler-tests.shs" --defer "$tmp" "$platform" "$candidate" 0000 >/dev/null 2>&1; then
+  echo 'FAIL: deferral marker written for a different candidate digest' >&2; exit 1
+fi
+# The admit lane publishes a PASS for the same candidate: both gates open.
+sed -i.bak '/^changed$/d' "$summary" && rm -f "$summary.bak"
+printf 'schema=simple-bootstrap-stage2-compiler-tests-v1\nstatus=pass\ncandidate=%s\ncandidate_sha256=%s\nverification_summary=%s\nverification_summary_sha256=%s\ntest_execution=delegated-seed\n' \
+  "$candidate" "$candidate_sha" "$summary" "$(host_sha256_file "$summary" || :)" >"$receipt"
+[ "$(verify)" = delegated-seed ] && [ "$(gate)" = delegated-seed ] ||
+  { echo 'FAIL: admitted deferred matrix still refused' >&2; exit 1; }
+# A marker naming another candidate is refused even with a PASS receipt.
+chmod u+w "$marker"
+sed -i.bak "s/^candidate_sha256=.*/candidate_sha256=0000/" "$marker" && rm -f "$marker.bak"
+if gate >/dev/null 2>&1; then echo 'FAIL: foreign deferral marker admitted' >&2; exit 1; fi
+# Both legacy resume entrypoints are wired to the deferral gate.
+for resume in resume-stage3-from-admitted.sh resume-stage4-from-admitted.sh; do
+  grep -q 'verify-stage2-compiler-tests.shs" --if-deferred' "$script_root/$resume" ||
+    { echo "FAIL: $resume does not gate on a deferred Stage 2 matrix" >&2; exit 1; }
+done
+# Execute the real deferred-stop branch of bootstrap-from-scratch.sh (between
+# its defer-stage2-matrix markers) with stubbed helpers: exit 0, a DEFERRED
+# verdict that never says passed, the marker written, no PASS receipt.
+branch="$tmp/defer-branch.sh"
+awk '/# -- defer-stage2-matrix begin/{on=1} on{print} /# -- defer-stage2-matrix end/{on=0}' \
+  "$script_root/bootstrap-from-scratch.sh" >"$branch"
+[ "$(grep -c 'defer-stage2-matrix' "$branch")" = 2 ] || { echo 'FAIL: deferred branch markers missing' >&2; exit 1; }
+run_branch() {
+  (
+    set -eu
+    repo_root=$(CDPATH= cd -- "$script_root/../.." && pwd -P)
+    output_dir=$tmp PLATFORM=$platform backend=llvm stage2_tests_sha=$candidate_sha
+    stage2_admitted_absolute=$candidate defer_stage2_compiler_tests=1 stop_after_stage2=$1
+    absolute_path() { printf '%s\n' "$1"; }
+    bootstrap_verdict() { printf 'VERDICT — %s\n' "$1"; }
+    . "$branch"
+    echo 'FAIL: deferred branch fell through to the matrix'
+    exit 1
+  )
+}
+printf 'stale-pass\n' >"$receipt"
+run_branch 1 >"$tmp/branch.out" 2>&1 || { cat "$tmp/branch.out" >&2; echo 'FAIL: deferred stop did not exit 0' >&2; exit 1; }
+grep -q '^VERDICT — DEFERRED: stage=stage2 exit=0 .*matrix=not-run' "$tmp/branch.out" ||
+  { echo 'FAIL: deferred stop printed no DEFERRED verdict' >&2; exit 1; }
+if grep -q 'VERDICT — ADMITTED\|stage2-compiler-tests=.*stage2-compiler-tests.env' "$tmp/branch.out"; then
+  echo 'FAIL: deferred stop claims a pass' >&2; exit 1
+fi
+[ -f "$tests_root/deferred.env" ] && [ ! -e "$receipt" ] ||
+  { echo 'FAIL: deferred stop kept a stale PASS or wrote no marker' >&2; exit 1; }
+if gate >/dev/null 2>&1; then echo 'FAIL: deferred stop output passed the resume gate' >&2; exit 1; fi
+code=0; run_branch 0 >/dev/null 2>&1 || code=$?
+[ "$code" = 64 ] || { echo "FAIL: deferred branch without --stop-after-stage2 exited $code, want 64" >&2; exit 1; }
+# Execute the real Stage 4 resume gate (resume_stage4_prepare) on this output.
+stage4_probe() {
+  (
+    repo_root=$(CDPATH= cd -- "$script_root/../.." && pwd -P)
+    BOOTSTRAP_STAGE3_FACADE_PATH="$repo_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+    export BOOTSTRAP_STAGE3_FACADE_PATH
+    . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+    . "$script_root/resume-stage4-from-admitted.sh"
+    backend=llvm bootstrap_mode=dynload SIMPLE_BOOTSTRAP_PREFLIGHT_RECEIPT="$tmp/no-preflight.env"
+    resume_stage4_prepare "$(CDPATH= cd -- "$tmp" && pwd -P)" "$repo_root" "$platform" "$summary"
+  )
+}
+if stage4_probe >/dev/null 2>"$tmp/stage4.err"; then echo 'FAIL: Stage 4 resume admitted a deferred output' >&2; exit 1; fi
+grep -q 'DEFERRED and is not admitted' "$tmp/stage4.err" || { cat "$tmp/stage4.err" >&2; echo 'FAIL: Stage 4 refusal is not the deferral gate' >&2; exit 1; }
+chmod u+w "$tests_root/deferred.env" && rm -f "$tests_root/deferred.env"
+stage4_probe >/dev/null 2>"$tmp/stage4.err" || :
+! grep -q 'DEFERRED' "$tmp/stage4.err" || { echo 'FAIL: Stage 4 deferral gate fired without a marker' >&2; exit 1; }
+echo 'PASS: deferred Stage 2 matrix marker, consumer refusal and admission'
 echo 'PASS: Stage 2 compiler-test receipt, execution mode and rejection gate'

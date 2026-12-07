@@ -2,6 +2,57 @@
 # Re-admit the mandatory post-admission compiler-test matrix before manager work.
 set -eu
 die() { echo "stage2-tests-resume: $*" >&2; exit 1; }
+# Deferred matrix (bootstrap-from-scratch.sh --defer-stage2-compiler-tests):
+#   --defer OUTPUT PLATFORM CANDIDATE SHA  clears stale verdicts and writes the
+#     candidate-bound OUTPUT/stage2-compiler-tests/PLATFORM/deferred.env marker.
+#     The marker is never removed; it means "matrix owed", and only a verified
+#     PASS receipt for the same candidate (admit-built-stage2-compiler-tests.shs)
+#     satisfies it.
+#   --if-deferred OUTPUT PLATFORM CANDIDATE SHA  prints not-deferred when no
+#     marker exists, otherwise runs the full check below (legacy Stage 3/4
+#     resume gate; managed resume always runs the full check).
+deferred_owed_message='compiler-test matrix DEFERRED (--defer-stage2-compiler-tests) and not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs on this output first'
+if [ "${1:-}" = --defer ]; then
+  shift
+  [ "$#" -eq 4 ] || die "defer requires output, platform, candidate and SHA"
+  output=$1 platform=$2 candidate=$3 expected_sha=$4
+  case "$platform" in ''|*[!A-Za-z0-9_.-]*) die 'invalid platform' ;; esac
+  [ "$candidate" = "$output/stage3/$platform/stage2-admitted/simple" ] ||
+    [ "$candidate" = "$output/stage3/$platform/stage2-admitted/simple.exe" ] || die 'candidate outside selected admission'
+  [ -f "$candidate" ] && [ ! -L "$candidate" ] || die 'deferred candidate missing or symlinked'
+  defer_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P) || die "repository root unavailable"
+  BOOTSTRAP_STAGE3_FACADE_PATH="$defer_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+  export BOOTSTRAP_STAGE3_FACADE_PATH
+  . "$BOOTSTRAP_STAGE3_FACADE_PATH" || die "hash helper unavailable"
+  defer_sha=$(bootstrap_stage3_hash_file "$candidate") || defer_sha=
+  [ -n "$defer_sha" ] && [ "$defer_sha" = "$expected_sha" ] || die 'deferred candidate digest differs'
+  tests_root="$output/stage2-compiler-tests/$platform"
+  mkdir -p "$tests_root" || die 'cannot create compiler-test root'
+  deferred_tmp="$tests_root/deferred.env.tmp.$$"
+  {
+    printf 'schema=simple-bootstrap-stage2-compiler-tests-v1\nstatus=deferred\n'
+    printf 'reason=stage2-compiler-tests-deferred\nmatrix=not-run\n'
+    printf 'candidate=%s\ncandidate_sha256=%s\n' "$candidate" "$expected_sha"
+    printf 'admit_with=scripts/bootstrap/admit-built-stage2-compiler-tests.shs\n'
+  } >"$deferred_tmp" || { rm -f "$deferred_tmp"; die 'cannot write deferral marker'; }
+  chmod 400 "$deferred_tmp"
+  [ ! -f "$tests_root/deferred.env" ] || chmod u+w "$tests_root/deferred.env" 2>/dev/null || :
+  mv "$deferred_tmp" "$tests_root/deferred.env" || { rm -f "$deferred_tmp"; die 'cannot publish deferral marker'; }
+  # Marker first (mv replaces any older one), then the stale verdicts: the
+  # output is never left with neither a marker nor a verdict.
+  rm -f "$tests_root/stage2-compiler-tests.env" "$tests_root/rejection.env" ||
+    die 'cannot clear stale compiler-test verdicts'
+  printf '%s\n' "$tests_root/deferred.env"
+  exit 0
+fi
+if [ "${1:-}" = --if-deferred ]; then
+  shift
+  [ "$#" -eq 4 ] || die "if-deferred requires output, platform, candidate and SHA"
+  if [ ! -e "$1/stage2-compiler-tests/$2/deferred.env" ] && [ ! -L "$1/stage2-compiler-tests/$2/deferred.env" ]; then
+    printf 'not-deferred\n'
+    exit 0
+  fi
+fi
 # Explicit controller publication can qualify an unchanged, separately frozen source.
 if [ "${1:-}" = --publish ]; then
   shift
@@ -188,6 +239,14 @@ tests_root="$output/stage2-compiler-tests/$platform"
 receipt="$tests_root/stage2-compiler-tests.env"
 rejection="$tests_root/rejection.env"
 [ ! -e "$rejection" ] || die "retained compiler-test rejection blocks managed resume"
+deferred="$tests_root/deferred.env"
+if [ -e "$deferred" ] || [ -L "$deferred" ]; then
+  [ -f "$deferred" ] && [ ! -L "$deferred" ] &&
+    [ "$(field status "$deferred")" = deferred ] &&
+    [ "$(field candidate_sha256 "$deferred")" = "$expected_sha" ] ||
+    die "deferral marker names a different candidate than the admitted Stage 2"
+  [ -e "$receipt" ] || [ -L "$receipt" ] || die "$deferred_owed_message"
+fi
 [ -f "$receipt" ] && [ ! -L "$receipt" ] || die "compiler-test PASS receipt unavailable"
 [ "$(field schema "$receipt")" = simple-bootstrap-stage2-compiler-tests-v1 ] &&
   [ "$(field status "$receipt")" = pass ] &&

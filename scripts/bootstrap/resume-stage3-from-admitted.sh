@@ -437,6 +437,12 @@ done
 stage2_sha=$(bootstrap_stage3_hash_file "$stage2")
 admitted_sha=$(bootstrap_stage3_hash_file "$admitted")
 [ "$stage2_sha" = "$admitted_sha" ] || exit 1
+# A Stage 2 built with --defer-stage2-compiler-tests has not passed its
+# compiler-test matrix: refuse until admit-built-stage2-compiler-tests.shs
+# has published the PASS receipt for this exact candidate.
+sh "$root/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --if-deferred \
+  "$output" "$platform" "$admitted" "$admitted_sha" >/dev/null ||
+  bootstrap_stage3_error "Stage 2 compiler-test matrix was DEFERRED and is not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs --output=$output first"
 [ "$(bootstrap_stage3_manifest_value status "$stage2_sanity")" = pass ] || exit 1
 [ "$(bootstrap_stage3_manifest_value candidate_sha256_after "$stage2_sanity")" = "$admitted_sha" ] || exit 1
 stage2_backend=$(bootstrap_stage3_transcript_argv_value_after \

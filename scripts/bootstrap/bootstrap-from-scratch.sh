@@ -121,6 +121,27 @@ while [ "${bootstrap_argc}" -gt 0 ]; do
 done
 # -- argv-normalize end
 
+# --defer-stage2-compiler-tests is opt-in and valid only once, with
+# --stop-after-stage2 and no Stage 3/4 or resume option: refuse anything else
+# before storage setup, strategy dispatch, or builds.
+bootstrap_defer_count=0
+bootstrap_defer_stop2=0
+bootstrap_defer_conflict=0
+for bootstrap_defer_option in "$@"; do
+  case "${bootstrap_defer_option}" in
+    --defer-stage2-compiler-tests) bootstrap_defer_count=$((bootstrap_defer_count + 1)) ;;
+    --stop-after-stage2) bootstrap_defer_stop2=1 ;;
+    --stop-after-stage3|--resume-stage3-from-admitted=*|--resume-stage4-from-admitted=*|\
+    --resume-managed-from-admitted=*) bootstrap_defer_conflict=1 ;;
+  esac
+done
+if [ "${bootstrap_defer_count}" -ne 0 ] &&
+   { [ "${bootstrap_defer_count}" -ne 1 ] || [ "${bootstrap_defer_stop2}" -ne 1 ] ||
+     [ "${bootstrap_defer_conflict}" -ne 0 ]; }; then
+  echo "bootstrap-policy-error: defer-stage2-compiler-tests-requires-stop-after-stage2 (give it once, with --stop-after-stage2 and no Stage 3/4 or resume option)" >&2
+  exit 64
+fi
+
 # Validate typed receipt reasons before storage setup, strategy dispatch, or builds.
 . "${bootstrap_early_repo_root}/scripts/check/lib/bootstrap-planner-admission-bound.shs"
 for bootstrap_receipt_option in "$@"; do
@@ -602,6 +623,16 @@ Options:
                      Stage-2 trust root, run the Stage 2 compiler tests
                      described under --full-bootstrap, then stop before
                      Stage 3. This is the sole receipt-free bootstrap lane.
+  --defer-stage2-compiler-tests
+                     Only with --stop-after-stage2 (refused otherwise, exit
+                     64). Build, sanity-admit and receipt Stage 2 as usual
+                     (including --produce-*-receipt), but do NOT run the
+                     Stage 2 compiler-test matrix: write the candidate-bound
+                     marker <output>/stage2-compiler-tests/<platform>/deferred.env,
+                     print `VERDICT — DEFERRED: ...` and exit 0. The matrix is
+                     NOT passed: every Stage 3/4 resume refuses this output
+                     until scripts/bootstrap/admit-built-stage2-compiler-tests.shs
+                     has run the full matrix there and published its PASS.
   --resume-stage3-from-admitted=<output>
                      Resume only Stage 3 from OUTPUT's frozen admitted Stage 2
                      using a new recovery transcript/evidence lane. --jobs=N
@@ -726,6 +757,7 @@ refresh_stage2_source_cache=""
 release_tests=0
 diagnostic_sweep=0
 stop_after_stage2=0
+defer_stage2_compiler_tests=0
 diagnostic_roots=""
 diagnostic_child_compiler="${SIMPLE_BOOTSTRAP_DIAGNOSTIC_CHILD_COMPILER:-bin/simple}"
 diagnostics_mode="${SIMPLE_BOOTSTRAP_DIAGNOSTICS_MODE:-off}"
@@ -883,6 +915,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --stop-after-stage2)
       stop_after_stage2=1
+      ;;
+    --defer-stage2-compiler-tests)
+      defer_stage2_compiler_tests=1
       ;;
     --stop-after-seed)
       stop_after_seed=1
@@ -6061,7 +6096,13 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # A previous run may have left these 400; clear them so this run records
     # truthfully instead of inheriting a stale verdict (same failure mode the
     # stage2-rejected receipts already guard against above).
-    rm -f "${stage2_tests_evidence}" "${stage2_tests_rejection}"
+    # A deferral (--defer-stage2-compiler-tests) clears them itself only AFTER
+    # its new marker is in place, so the output is never left without both a
+    # marker and a verdict. A prior deferred.env is kept here: it names an
+    # older candidate, so every gate refuses this output until the PASS below
+    # removes it.
+    [ "${defer_stage2_compiler_tests}" -eq 1 ] ||
+      rm -f "${stage2_tests_evidence}" "${stage2_tests_rejection}"
     # Absence of the artifact under test is an ERROR, never a silent pass.
     [ -f "${stage2_admitted_bin}" ] && [ -x "${stage2_admitted_bin}" ] || {
       echo "error: Stage 2 compiler tests have nothing to run: no executable admitted compiler at ${stage2_admitted_bin}" >&2
@@ -6092,6 +6133,31 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       echo "error: cannot hash the admitted Stage 2 compiler for verification (status=${stage2_tests_hash_status}, sha='${stage2_tests_sha}')" >&2
       exit 1
     }
+    # --defer-stage2-compiler-tests (only with --stop-after-stage2, enforced at
+    # startup): Stage 2 is built, sanity-admitted and receipted above, but the
+    # matrix is NOT run here and is NOT passed. The candidate-bound marker
+    # makes every Stage 3/4 resume refuse this output until
+    # admit-built-stage2-compiler-tests.shs runs the full matrix and publishes
+    # its PASS receipt (verify-stage2-compiler-tests.shs check / --if-deferred).
+    # -- defer-stage2-matrix begin (executed by managed-stage2-tests-resume-test.shs)
+    if [ "${defer_stage2_compiler_tests}" -eq 1 ]; then
+      [ "${stop_after_stage2}" -eq 1 ] || {
+        echo "error: --defer-stage2-compiler-tests requires --stop-after-stage2" >&2
+        exit 64
+      }
+      stage2_tests_deferred=$(sh "${repo_root}/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --defer \
+        "$(absolute_path "${output_dir}")" "${PLATFORM}" "${stage2_admitted_absolute}" \
+        "${stage2_tests_sha}") || {
+        echo "error: could not record the deferred Stage 2 compiler-test matrix" >&2
+        exit 1
+      }
+      echo "Stage 2 admitted; compiler-test matrix DEFERRED (not run, not passed); stopping before Stage 3."
+      echo "bootstrap-policy: stage2-compiler-tests=DEFERRED marker=${stage2_tests_deferred}"
+      echo "bootstrap-policy: every Stage 3/4 resume (including any resume command printed above) is refused until: sh scripts/bootstrap/admit-built-stage2-compiler-tests.shs --source-root=${repo_root} --output=$(absolute_path "${output_dir}") --platform=${PLATFORM} --backend=${backend}"
+      bootstrap_verdict "DEFERRED: stage=stage2 exit=0 signal=none reason=stage2-compiler-tests-deferred matrix=not-run marker=${stage2_tests_deferred}"
+      exit 0
+    fi
+    # -- defer-stage2-matrix end
     # Prune stale per-hash cache/output dirs from earlier bootstraps before
     # running. The verifier keys its object cache and built-tool output dirs
     # by this Stage 2 compiler's own hash (perf/mem audit of PR #1458,
@@ -6490,6 +6556,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       fi
       exit 1
     fi
+    # This candidate's matrix passed: a deferral marker left by an earlier
+    # deferred run (it names an older candidate) is superseded.
+    rm -f "${stage2_tests_root}/deferred.env"
     echo "bootstrap-policy: stage2-compiler-tests=${stage2_tests_evidence}"
   fi
 

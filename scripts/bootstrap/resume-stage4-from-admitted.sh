@@ -31,6 +31,22 @@ resume_stage4_snapshot() {
 resume_stage4_prepare() {
   output=$(bootstrap_stage3_canonical_path "$1") || return 1
   root=$2 platform=$3 planner_receipt=$(bootstrap_stage3_canonical_file "$4") || return 1
+  # A deferred Stage 2 compiler-test matrix (--defer-stage2-compiler-tests)
+  # blocks Stage 4 too until admit-built-stage2-compiler-tests.shs passes it.
+  if [ -e "$output/stage2-compiler-tests/$platform/deferred.env" ] ||
+     [ -L "$output/stage2-compiler-tests/$platform/deferred.env" ]; then
+    resume_stage4_stage2="$output/stage3/$platform/stage2-admitted/simple"
+    case "$platform" in *windows*) resume_stage4_stage2="${resume_stage4_stage2}.exe" ;; esac
+    resume_stage4_stage2_sha=$(bootstrap_stage3_hash_file "$resume_stage4_stage2") && [ -n "$resume_stage4_stage2_sha" ] || {
+      echo "error: cannot hash the admitted Stage 2 $resume_stage4_stage2 for the deferred compiler-test gate" >&2
+      return 1
+    }
+    sh "$root/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --if-deferred \
+      "$output" "$platform" "$resume_stage4_stage2" "$resume_stage4_stage2_sha" >/dev/null || {
+      echo "error: Stage 2 compiler-test matrix was DEFERRED and is not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs first" >&2
+      return 1
+    }
+  fi
   preflight_receipt=${SIMPLE_BOOTSTRAP_PREFLIGHT_RECEIPT:-"$output/bootstrap-preflight.env"}
   preflight_seed="$root/src/compiler_rust/target/bootstrap/simple"
   case "$platform" in *windows*) preflight_seed="${preflight_seed}.exe" ;; esac
