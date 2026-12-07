@@ -156,8 +156,36 @@ bool rt_process_kill(int64_t pid) {
     CloseHandle(process);
     return terminated != 0;
 #else
-    if (kill((pid_t)pid, SIGTERM) != 0 && errno != ESRCH) return false;
-    return true;
+    if (kill((pid_t)pid, SIGTERM) != 0) {
+        return false;
+    }
+    int status = 0;
+    for (int i = 0; i < 10; i++) {
+        pid_t w = waitpid((pid_t)pid, &status, WNOHANG);
+        if (w == (pid_t)pid) return true;
+        if (w < 0 && errno == ECHILD && !rt_process_is_running(pid)) {
+            return true;
+        }
+        usleep(10000);
+    }
+    if (kill((pid_t)pid, SIGKILL) != 0) {
+        if (errno == ESRCH) {
+            (void)waitpid((pid_t)pid, &status, WNOHANG);
+            return true;
+        }
+        return false;
+    }
+    for (;;) {
+        pid_t w = waitpid((pid_t)pid, &status, 0);
+        if (w == (pid_t)pid) return true;
+        if (w < 0 && errno == EINTR) continue;
+        break;
+    }
+    for (int i = 0; i < 50; i++) {
+        if (!rt_process_is_running(pid)) return true;
+        usleep(10000);
+    }
+    return !rt_process_is_running(pid);
 #endif
 }
 #endif
@@ -842,6 +870,18 @@ __attribute__((weak)) int64_t rt_process_run_bounded_bytes(const char* cmd, uint
     return (int64_t)(uintptr_t)win_process_run_capture(cmd, cmd_len, args, timeout_ms, max_output_bytes, 1);
 }
 #endif
+
+SplArray* rt_process_run_with_limits(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t timeout_ms, int64_t memory_bytes,
+                                     int64_t cpu_seconds, int64_t max_fds,
+                                     int64_t max_procs) {
+    if (memory_bytes > 0 || cpu_seconds > 0 || max_fds > 0 || max_procs > 0) {
+        return process_timeout_result(
+            "", "rt_process_run_with_limits: process limits are not supported on this host",
+            -1, 0, timeout_ms);
+    }
+    return win_process_run_capture(cmd, cmd_len, args, timeout_ms, -1, 0);
+}
 
 struct WinPipedSlot {
     DWORD pid;
@@ -3078,6 +3118,102 @@ SplArray* rt_process_run_bounded(const char* cmd, uint64_t cmd_len, SplArray* ar
 __attribute__((weak)) int64_t rt_process_run_bounded_bytes(const char* cmd, uint64_t cmd_len, SplArray* args,
                                                          int64_t timeout_ms, int64_t max_output_bytes) {
     return (int64_t)(uintptr_t)posix_process_run_capture(cmd, cmd_len, args, timeout_ms, max_output_bytes, 1);
+}
+
+static bool posix_apply_rlimit_v1(int resource, int64_t value) {
+    if (value <= 0) return true;
+    struct rlimit rl;
+    rl.rlim_cur = (rlim_t)value;
+    rl.rlim_max = (rlim_t)value;
+    return setrlimit(resource, &rl) == 0;
+}
+
+SplArray* rt_process_run_with_limits(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t timeout_ms, int64_t memory_bytes,
+                                     int64_t cpu_seconds, int64_t max_fds,
+                                     int64_t max_procs) {
+    if (!cmd || cmd_len == 0 || cmd_len > SIZE_MAX - 1 || memchr(cmd, '\0', (size_t)cmd_len)) {
+        return process_timeout_result("", "rt_process_run_with_limits: invalid command", -1, 0, timeout_ms);
+    }
+    if (args) {
+        int64_t argc = rt_array_len(args);
+        if (argc < 0 || argc > 32768) {
+            return process_timeout_result("", "rt_process_run_with_limits: invalid args", -1, 0, timeout_ms);
+        }
+        for (int64_t i = 0; i < argc; i++) {
+            int64_t item = rt_array_get(args, i);
+            uint64_t len = rt_string_len(item);
+            const uint8_t* data = rt_string_data(item);
+            if (len > 0 && (!data || memchr(data, '\0', (size_t)len))) {
+                return process_timeout_result("", "rt_process_run_with_limits: invalid arg", -1, 0, timeout_ms);
+            }
+        }
+    }
+    char* cmd_buf = (char*)malloc((size_t)cmd_len + 1);
+    if (!cmd_buf) {
+        return process_timeout_result("", "rt_process_run_with_limits: out of memory", -1, 0, timeout_ms);
+    }
+    memcpy(cmd_buf, cmd, (size_t)cmd_len);
+    cmd_buf[cmd_len] = '\0';
+    char** argv = posix_spawn_argv_v1(cmd_buf, args);
+    if (!argv) {
+        free(cmd_buf);
+        return process_timeout_result("", "rt_process_run_with_limits: out of memory", -1, 0, timeout_ms);
+    }
+    int64_t pid = rt_fork_child_setup();
+    if (pid < 0) {
+        free(argv);
+        free(cmd_buf);
+        return process_timeout_result("", "rt_process_run_with_limits: fork failed", -1, 0, timeout_ms);
+    }
+    if (pid == 0) {
+        bool ok = true;
+#ifdef RLIMIT_AS
+        if (ok && !posix_apply_rlimit_v1(RLIMIT_AS, memory_bytes)) ok = false;
+#else
+        if (memory_bytes > 0) ok = false;
+#endif
+#ifdef RLIMIT_CPU
+        if (ok && !posix_apply_rlimit_v1(RLIMIT_CPU, cpu_seconds)) ok = false;
+#else
+        if (cpu_seconds > 0) ok = false;
+#endif
+#ifdef RLIMIT_NOFILE
+        if (ok && !posix_apply_rlimit_v1(RLIMIT_NOFILE, max_fds)) ok = false;
+#else
+        if (max_fds > 0) ok = false;
+#endif
+#ifdef RLIMIT_NPROC
+        if (ok && !posix_apply_rlimit_v1(RLIMIT_NPROC, max_procs)) ok = false;
+#else
+        if (max_procs > 0) ok = false;
+#endif
+        if (!ok) {
+            perror("rt_process_run_with_limits setrlimit");
+            _exit(126);
+        }
+        execvp(cmd_buf, argv);
+        perror("rt_process_run_with_limits execvp");
+        _exit(127);
+    }
+    int64_t code = rt_fork_parent_wait(pid, timeout_ms);
+    const char* out = rt_fork_parent_stdout();
+    const char* err = rt_fork_parent_stderr();
+    bool timed_out = rt_fork_parent_timed_out();
+    free(argv);
+    free(cmd_buf);
+    if (timed_out) {
+        return process_timeout_result(out ? out : "", (err && *err) ? err : "TIMEOUT", -1, 0, timeout_ms);
+    }
+    if ((code == 127 && err && strstr(err, "rt_process_run_with_limits execvp") != NULL) ||
+        (code == 126 && err && strstr(err, "rt_process_run_with_limits setrlimit") != NULL)) {
+        code = -1;
+    }
+    SplArray* res = rt_array_new(3);
+    rt_array_push(res, rt_string_new((const uint8_t*)(out ? out : ""), out ? (uint64_t)strlen(out) : 0));
+    rt_array_push(res, rt_string_new((const uint8_t*)(err ? err : ""), err ? (uint64_t)strlen(err) : 0));
+    rt_array_push(res, rt_value_int(code));
+    return res;
 }
 
 int64_t rt_editor_spawn_simple_dap(void) {

@@ -1378,7 +1378,7 @@ fn hnode_set_text_in_place(nd: HNode, txt: text) -> HNode:
     var out = hnode_clone(nd)
     val norm = if txt.byte_len() == txt.len(): txt else: text_compose_kana_voicing(txt)
     out.text_data = norm
-    out.text_trimmed = _html_trim_ascii(norm)
+    out.text_trimmed = html_collapse_ascii_ws(norm)
     out.ws_raw = ""
     out
 
@@ -1774,7 +1774,7 @@ fn _html_append_generated_content(html: text, parsed: [HNode]) -> [HNode]:
                     if content_text != "":
                         var text_node = mk_node("#text", pseudo_index)
                         text_node.text_data = content_text
-                        text_node.text_trimmed = _html_trim_ascii(content_text)
+                        text_node.text_trimmed = html_collapse_ascii_ws(content_text)
                         nodes.push(text_node)
         i = i + 1
     if nodes.len() as i32 == real_count:
@@ -1823,6 +1823,75 @@ fn _html_trim_ascii(s: text) -> text:
     if a == 0 and b == n:
         return s
     s.substring(a, b)
+
+fn _html_is_ascii_ws(ch: i64) -> bool:
+    ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
+
+# Collapse CSS collapsible ASCII whitespace (SP, HT, LF, CR, FF) under
+# `white-space: normal`: trim outer edges and collapse every inner run to one
+# ASCII space, with a zero-allocation fast path when no run needs collapsing.
+pub fn html_collapse_ascii_ws(s: text) -> text:
+    val n = s.byte_len() as i32
+    if n == 0:
+        return ""
+    var needs_collapse = _html_is_ascii_ws(s.byte_at(0)) or _html_is_ascii_ws(s.byte_at(n - 1))
+    if not needs_collapse:
+        var k: i32 = 0
+        var prev_space = false
+        while k < n:
+            val ch = s.byte_at(k)
+            if ch == 9 or ch == 10 or ch == 13 or ch == 12:
+                needs_collapse = true
+                break
+            elif ch == 32:
+                if prev_space:
+                    needs_collapse = true
+                    break
+                prev_space = true
+            else:
+                prev_space = false
+            k = k + 1
+    if not needs_collapse:
+        return s
+    var parts: [text] = []
+    var i: i32 = 0
+    while i < n:
+        while i < n and _html_is_ascii_ws(s.byte_at(i)):
+            i = i + 1
+        if i >= n:
+            break
+        val seg_start = i
+        while i < n and not _html_is_ascii_ws(s.byte_at(i)):
+            i = i + 1
+        parts.push(s.substring(seg_start, i))
+    if parts.len() == 0:
+        return ""
+    parts.join(" ")
+
+# Collapse inner whitespace runs for `white-space: nowrap` while preserving at
+# most one leading/trailing space so inline edge-collapsing still detects gaps.
+pub fn html_collapse_keep_edges_ascii_ws(s: text) -> text:
+    val n = s.byte_len() as i32
+    if n == 0:
+        return ""
+    val core = html_collapse_ascii_ws(s)
+    if core == "":
+        return " "
+    val lead = if _html_is_ascii_ws(s.byte_at(0)): " " else: ""
+    val trail = if _html_is_ascii_ws(s.byte_at(n - 1)): " " else: ""
+    lead + core + trail
+
+# Collapse horizontal ASCII whitespace around preserved segment breaks for
+# `white-space: pre-line` (CSS Text 3 §4.1.1-4.1.2).
+pub fn html_collapse_pre_line(s: text) -> text:
+    if s == "":
+        return ""
+    val norm = if s.contains("\r"): s.replace("\r\n", "\n").replace("\r", "\n") else: s
+    val lines = norm.split("\n")
+    var out_lines: [text] = []
+    for line in lines:
+        out_lines.push(html_collapse_ascii_ws(line))
+    out_lines.join("\n")
 
 fn _html_is_ascii_ws(ch: text) -> bool:
     ch == " " or ch == "\t" or ch == "\n" or ch == "\r" or ch == "\x0c"
@@ -1905,7 +1974,7 @@ fn _parse_html_with_limits(
         if flat.parent >= 0:
             prev_child_tag[flat.parent] = flat.tag
         if flat.tag == "#text":
-            val trimmed = _html_trim_ascii(flat.text_data)
+            val trimmed = html_collapse_ascii_ws(flat.text_data)
             val after_element = trimmed.len() == 0 and prev_child_tag_before != "" and prev_child_tag_before != "#text"
             val in_preformatted = parent_pre
             val keep_text_chunk = not after_element and flat.text_data.len() > 0 and (in_preformatted or prev_child_tag_before == "#text")
@@ -1917,7 +1986,7 @@ fn _parse_html_with_limits(
                     var previous = nodes[previous_index]
                     val combined = previous.text_data + text_data
                     previous.text_data = if combined.byte_len() == combined.len(): combined else: text_compose_kana_voicing(combined)
-                    previous.text_trimmed = _html_trim_ascii(previous.text_data)
+                    previous.text_trimmed = html_collapse_ascii_ws(previous.text_data)
                     nodes[previous_index] = previous
                     flat_to_hnode[i] = previous_index
                 else:

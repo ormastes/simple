@@ -2781,6 +2781,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_run_bounded_observed_tuple_v1", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_bounded_environment_tuple_v1", &[I64, I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_run_bounded_admitted_tuple_v1", &[I64, I64, I64, I64, I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_run_with_limits_tuple", &[I64, I64, I64, I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_spawn_async_environment_v1", &[I64, I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_spawn_async_env_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_pty_close", &[I64], &[I64]),

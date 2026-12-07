@@ -110,6 +110,7 @@ const ALLOWED_KNOWN_GAPS: &[(&str, &str)] = &[
     ("rt_process_run_bounded_environment_tuple_v1", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_process_run_bounded_observed_tuple_v1", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_process_run_bounded_tuple", "see rt_process_run_bounded_admitted_tuple_v1"),
+    ("rt_process_run_with_limits_tuple", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_process_run_tuple", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_process_spawn_async_environment_v1", "see rt_process_run_bounded_admitted_tuple_v1"),
     ("rt_stdin_read", "byte-array stdin readers; the interpreter registers the text stdin externs only"),

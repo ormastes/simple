@@ -22330,6 +22330,14 @@ int64_t* rt_process_run_bounded_bytes_tuple(const char* cmd, uint64_t cmd_len, S
         cmd, cmd_len, args, timeout_ms, max_output_bytes));
 }
 
+int64_t* rt_process_run_with_limits_tuple(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                          int64_t timeout_ms, int64_t memory_bytes,
+                                          int64_t cpu_seconds, int64_t max_fds,
+                                          int64_t max_procs) {
+    return rt_process_result_to_tuple(rt_process_run_with_limits(
+        cmd, cmd_len, args, timeout_ms, memory_bytes, cpu_seconds, max_fds, max_procs));
+}
+
 int64_t rt_file_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
     /* Failure is nil (RuntimeValue::NIL, as the Rust definition returns), never a
      * raw 0: the declared type is `[u8]?` and a 0 word is not nil, so a missing
