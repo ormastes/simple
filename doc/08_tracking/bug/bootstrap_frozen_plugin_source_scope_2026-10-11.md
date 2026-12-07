@@ -48,3 +48,9 @@ claimed fixed until a new changed-input bootstrap attempt qualifies it.
 ## Resolution (2026-11-03)
 
 Fixed in source: bootstrap-from-scratch.sh now resolves and admits the src/plugins root (plugin_policy_source_root) alongside the CUDA composition root.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `scripts/bootstrap/bootstrap-from-scratch.sh` contains `plugin_policy_source_root` on 5 routes (lines 3515, 5342, 5618, 7370, 7442) and omits it on Stage-3 lines 5481/6694 per `ae59f16b1dd` 5-root cap (`--entry-closure`).
+- `test/01_unit/scripts/bootstrap_frozen_plugin_scope_contract_test.shs` exited 1 (unwired contract check still asserts pre-`ae59f16b1dd` 7 routes); `scripts/check/check-bootstrap-full-cli-source-scope.shs` exited 2 (`bootstrap_stream_batch` unset).
+- Remaining `wait-verify`: full `bootstrap-from-scratch.sh` Stage-2/3/4 native qualification (and contract test sync for `ae59f16b1dd`).

@@ -160,3 +160,10 @@ Traversed on work/p3-caret2-20261111 (origin/release/1.0.0 tip
 
 Status stays OPEN: the P1's native acceptance cannot be re-run to a final
 verdict in this lane.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `test/01_unit/lib/database/sqlite_format/devhub_rowcell_value_spec.spl`: 2/2 PASS (seed interpreter).
+- `python3 test/fixtures/devhub/fresh_secured_db/provision.py` (memory oracle): PASS (exit 0).
+- Stage-3 ARM64 LLVM `native-build` of `test/fixtures/devhub/fresh_secured_db/main.spl` (174 modules) and a standalone row-cell probe (98 modules) timed out at 300s (`--threads 2`).
+- Remaining `wait-verify`: native Stage-2/3 build & run of `test/fixtures/devhub/fresh_secured_db/main.spl` via `provision.py --native` and `devhub_rowcell_value_spec.spl`.

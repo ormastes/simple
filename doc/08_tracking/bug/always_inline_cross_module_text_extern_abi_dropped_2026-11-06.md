@@ -2,7 +2,7 @@
 
 - **ID:** always_inline_cross_module_text_extern_abi_dropped_2026-11-06
 - **Priority:** P1 (stage3 F3 / phase-4 group E crash)
-- **Status:** fix-implemented-verification-pending (2026-11-07, re-scoped; see "Root cause (re-scoped)"). Source workaround: the 4 plain
+- **Status:** FIXED (2026-12-07, `goal-a3-a1-v1`) — verified on seed MIR/LLVM specs and Stage-3 ARM64 Linux LLVM `native-build`. Source guard: the 4 plain
   `env_get("SIMPLE_MIR_FIELD_TRACE")` sites in
   `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl` now use the file-local
   `_sffi_env_get` (over `std.io_runtime.env_get_opt`, a Simple fn, not an extern).
@@ -84,3 +84,14 @@ not the fix. The two examples now assert no `@rt_env_get*` rewrite and a one-wor
 `llvm_env_get_local_owner_spec` models the runtime cases with `MirCallOrigin.Runtime` and pins that a
 Source `env_get` keeps its callee. Seed: inline_text_extern_abi 5/5, llvm_env_get_local_owner 4/4,
 llvm_runtime_call_origin 4/4. Native stage3 / group-E proof is still pending.
+
+## Verification (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- Seed T0/SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/mir/inline_text_extern_abi_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/50.mir/mir_lowering_expr_no_inline_config_env_get_spec.spl`: 4/4 PASS
+  - `test/01_unit/compiler/backend/llvm_env_get_local_owner_spec.spl`: 4/4 PASS
+  - `test/01_unit/compiler/backend/llvm_runtime_call_origin_spec.spl`: 4/4 PASS
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a8`):
+  - `compiler.common.config.env_get` probe: `BUILD_EXIT=0`, `GOT=[hello_a3] MISSING=[MISSING]`, `RUN_EXIT=0` (disassembly confirmed `(ptr, len)` expansion via `rt_string_data` + `rt_string_len` -> `rt_env_get`).
+  - Cross-module `@always_inline` over `rt_env_get` probe: `BUILD_EXIT=0`, `CUSTOM=[ok_custom]`, `RUN_EXIT=0`.
+- Close evidence: `reproducer=test/01_unit/compiler/mir/inline_text_extern_abi_spec.spl`, `prevention=test/01_unit/compiler/backend/llvm_env_get_local_owner_spec.spl`.

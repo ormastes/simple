@@ -2,7 +2,7 @@
 
 - **ID:** jit_u64_array_push_high_bit_corruption_2026-11-27
 - **Severity:** P1
-- **Status:** fix-implemented-verification-pending (`waiting-for: Rust seed rebuild`)
+- **Status:** FIXED (2026-12-07, `goal-a3-a1-v1`) — verified on deployed Rust seed binary (`f900ca27a8`) and `@workaround` retired in `argon2.spl`.
 - **File:** `src/lib/common/crypto/argon2.spl` (line 284 workaround)
 
 Found 2026-11-27 while flipping the std crypto byte API to `[u8]`
@@ -68,3 +68,12 @@ the repro above prints `xor=0` on the JIT.
 - **Verification:**
   - Rust runtime & Cranelift JIT unit tests (`test_typed_words_u64_push_preserves_high_bits_packed_and_unpacked`, `test_cranelift_jit_u64_array_push_preserves_high_bits`) + Simple spec `test/01_unit/lib/common/crypto/u64_array_push_high_bit_spec.spl`.
   - **Status note (`waiting-for: Rust seed rebuild`):** JIT execution fix lives in `src/compiler_rust/**`; `src/lib/common/crypto/argon2.spl:284` workaround stays in tree until the rebuilt Rust seed binary is rolled out.
+
+## Verification (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- Retired `@workaround bug=jit_u64_array_push_high_bit_corruption_2026-11-27` in `src/lib/common/crypto/argon2.spl` (keeping pre-sized buffers).
+- `cargo test -p simple-runtime --lib test_typed_words_u64_push_preserves_high_bits_packed_and_unpacked`: 1 passed, 0 failed.
+- `cargo test -p simple-compiler --lib -- test_cranelift_jit_u64_array_push_preserves_high_bits`: 1 passed, 0 failed.
+- `test/01_unit/lib/common/crypto/u64_array_push_high_bit_spec.spl`: 3/3 PASS (seed T0/SSpec).
+- `test/01_unit/lib/common/crypto/u64_array_push_high_bit_prevention_spec.spl`: 2/2 PASS (strict JIT `xor=0`, workaround retirement check).
+- Strict Cranelift JIT (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`) reproducer: `xor=0`, exit 0; Argon2id RFC 9106 §5.3 tag `0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659`, exit 0.
+- Close evidence: `reproducer=test/01_unit/lib/common/crypto/u64_array_push_high_bit_spec.spl`, `prevention=test/01_unit/lib/common/crypto/u64_array_push_high_bit_prevention_spec.spl`.

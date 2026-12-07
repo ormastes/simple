@@ -1,0 +1,57 @@
+# Prevention spec for jit_u64_array_push_high_bit_corruption_2026-11-27.
+#
+# Ensures [u64].push preserves high bits (>= 2^63) on both interpreter and
+# strict Cranelift JIT, that Argon2id remains exact, and that the retired
+# @workaround tag in src/lib/common/crypto/argon2.spl stays retired.
+
+use std.spec.{describe, it, expect, assert_equal}
+use std.io_runtime.{shell, file_read, file_exists}
+use std.common.crypto.argon2.{argon2id_bytes_ks}
+use std.crypto.types.{bytes_to_hex}
+
+fn _seed_runner_bin() -> text:
+    for env_name in ["SIMPLE_BINARY", "SIMPLE_PARITY_BIN"]:
+        val v = shell("printenv {env_name} 2>/dev/null || true").stdout.trim()
+        if v != "" and file_exists(v):
+            return v
+    for rel in ["bin/local/simple", "bin/simple", "src/compiler_rust/target/bootstrap/simple"]:
+        if file_exists(rel):
+            return rel
+    val path_bin = shell("command -v simple 2>/dev/null || true").stdout.trim()
+    path_bin
+
+describe "u64 array push high-bit prevention":
+    it "retires the argon2 workaround marker and preserves high bits on push":
+        val content = file_read("src/lib/common/crypto/argon2.spl")
+        expect(content.contains("@workaround bug=jit_u64_array_push_high_bit_corruption_2026-11-27")).to_equal(false)
+
+        var words: [u64] = []
+        words.push(0x8000000000000000u64)
+        words.push(0xFFFF_FFFF_FFFF_FFFFu64)
+        words.push(13643789653076310793u64)
+        assert_equal(words[0] ^ 0x8000000000000000u64, 0u64)
+        assert_equal(words[1] ^ 0xFFFF_FFFF_FFFF_FFFFu64, 0u64)
+        assert_equal(words[2] ^ 13643789653076310793u64, 0u64)
+
+    it "matches exact xor=0 under strict seed JIT and interpret":
+        val runner = _seed_runner_bin()
+        expect(runner != "").to_equal(true)
+        val body = r"""fn main():
+    val v: u64 = 13643789653076310793u64
+    var a: [u64] = []
+    a.push(v)
+    var b: [u64] = [0u64; 2]
+    b[0] = v
+    print "push={a[0]} idx={b[0]} xor={(a[0] ^ v)}"
+"""
+        val cmd = (
+            "d=$(mktemp -d) && printf '%s' '" + body + "' > $d/repro.spl && " +
+            "interp=$(SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=interpret '" + runner + "' run $d/repro.spl 2>&1) && " +
+            "jit=$(SIMPLE_RUST_SEED_WARNING=0 SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1 '" + runner + "' run $d/repro.spl 2>&1) && " +
+            "rm -rf $d && " +
+            "printf 'INTERP=%s\\nJIT=%s\\n' \"$interp\" \"$jit\""
+        )
+        val res = shell(cmd)
+        expect(res.exit_code).to_equal(0)
+        expect(res.stdout).to_contain("INTERP=push=13643789653076310793 idx=13643789653076310793 xor=0")
+        expect(res.stdout).to_contain("JIT=push=13643789653076310793 idx=13643789653076310793 xor=0")

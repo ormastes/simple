@@ -2,8 +2,7 @@
 
 - **Filed:** 2026-12-03
 - **Severity:** P1 — a failing program prints a value and exits 0
-- **Status:** FIX IMPLEMENTED, verification pending (PR on hold for coordinator
-  review; see "Fix" below). All five cases match the interpreter.
+- **Status:** FIXED (2026-12-07, `goal-a3-a1-v1`) — verified on linux-aarch64 Rust parity suite and strict Cranelift JIT SSpecs. All five cases match the interpreter.
 - **Affects:** seed Cranelift JIT lane (`simple run` default for any `fn main`
   program, and mainless scripts under `SIMPLE_JIT_SCRIPT_ENTRY=1`). The
   interpreter is correct in every case below.
@@ -248,6 +247,12 @@ ERROR/CRASHED classification, JIT detection) are tracked in
 - `scripts/check/check-runtime-contract-provider-native.shs` fails to link on
   the unmodified tree (`rt_value_is_float` and nine more undefined); the fix
   adds `rt_trap_div_zero` to that list.
+
+## Verification (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `cargo test -p simple-driver --test jit_error_paths_parity`: 98 passed, 0 failed.
+- `test/01_unit/compiler/jit_parity/jit_error_paths_repro_spec.spl`: 1/1 PASS (verifies all 5 error classes — OOB index, div-by-zero locals & module globals `SIMPLE_JIT_SCRIPT_ENTRY=1`, force-unwrap of `None`, failed `assert`, `panic` — exit 1 with matching interpreter diagnostics under `SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`).
+- `test/01_unit/compiler/jit_parity/jit_error_paths_prevention_spec.spl`: 2/2 PASS (modulo-by-zero, negative indexing, passing force-unwrap/assert controls, trap symbol pins).
+- Close evidence: `reproducer=test/01_unit/compiler/jit_parity/jit_error_paths_repro_spec.spl`, `prevention=test/01_unit/compiler/jit_parity/jit_error_paths_prevention_spec.spl`.
 
 ## Update 2026-12-04
 

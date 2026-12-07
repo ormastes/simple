@@ -449,3 +449,10 @@ lane runnable from this host; no source change, 0 fix cycles.
 - Fix surfaces re-confirmed in current source: driver chain `src/compiler/80.driver/driver_aot_native_output.spl:4502-4508` ("diagnostic file empty" / "payload lost on read" / "diagnostic unreadable" before the bare status); C reader `src/runtime/runtime_native.c:15067-15097` (sentinel 100 on success, distinct arm codes via `RT_RNF_FAIL`); wrapper `src/lib/nogc_sync_mut/io/file_ops.spl:116-134` (arm-code discipline, extern-nil vs payload-lost distinction).
 - Host-limited, NOT run here: the retained-evidence checker (`scripts/check/check-stage2-object-path-diagnostic-evidence.shs` needs the `D:/wk-p1-stage2-object-path` evidence capsule and the stage2 `admission.env` receipt; neither exists on this host), and the native wrapper A/B differential (requires an admitted self-hosted compiler; the seed is bootstrap-only and no self-hosted qualification is claimed from it).
 - Verdict: implementation VERIFIED (host-limited). Full closure still requires the native wrapper A/B through an admitted self-hosted compiler; keep `fix-implemented-verification-pending`. Evidence: `build/review/p1verify-rt-20261110.sdn`.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `test/01_unit/compiler/backend/backend_plugin_failure_diagnostics_source_contract_test.shs`: PASS (exit 0).
+- `test/02_integration/bootstrap/probe_stage2_object_path_diagnostic_read.spl` (seed interpreter): `PROBE-OK len=37`, `PROBE-CONTENT [AOT object destination already exists]` (exit 0).
+- Stage-3 ARM64 LLVM `native-build` of `probe_stage2_object_path_diagnostic_read.spl` timed out at 300s (110 modules under `std.nogc_sync_mut.io`).
+- Remaining `wait-verify`: full Stage-2 bootstrap (`bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2`) and native A/B wrapper differential via `stage2_object_path_diagnostic_read_spec.spl`.
