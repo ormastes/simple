@@ -22,10 +22,10 @@
 #   ERROR  two different batch:done lines for one index (interleaved
 #          children: phase lines carry no process id);
 #   ERROR  a batch:done line without ok=true (a failed or withheld batch emits
-#          no objects; a compiler that predates ok= cannot be judged), or a
-#          batch:start with no batch:done in a process that reached its end
-#          mark (the driver returns before batch:done when the typed storage
-#          registry is malformed; it has no batch:failed line);
+#          no objects; a compiler that predates ok= cannot be judged). The
+#          driver prints ok=false on every failing path, including the early
+#          return on a malformed typed storage registry; it has no
+#          batch:failed line;
 #   ERROR  a phase line more than 64 MiB below the schedule value (swapped or
 #          otherwise undercounted RSS). This catches a swapped run only when a
 #          MARK dips: check swap before trusting a PASS;
@@ -73,8 +73,7 @@ growths() {
   #   "skip <process> <reason>"                            not judged
   #   "conflict <process> <index>"   two different batch:done lines for one index
   #   "swapped <process>"            a phase line more than DIP_KIB below the schedule RSS
-  #   "failed <process> <index>"     a batch that did not report ok=true, or that
-  #       started and has no batch:done although the process reached its end mark
+  #   "failed <process> <index>"     a batch that did not report ok=true
   #   "gap <process>"                batch indices are not 1..n
   # A process opens at its schedule line and ends at the next schedule line or
   # at the first line of another process (compile:start, build-session:). Its
@@ -101,7 +100,6 @@ growths() {
     !open_seg { next }
     { r = rss(line)
       if (r != "") { if (r + 0 > top[seg] + 0) top[seg] = r; if (start[seg] != "" && r + 0 < start[seg] - dip) low[seg] = 1 } }
-    / aot:staged_codegen:batch:start / { i = num(line, " index="); if (i != "" && i + 0 > begun[seg] + 0) begun[seg] = i; next }
     / aot:staged_codegen:batch:done / {
       i = num(line, " index="); n = num(line, " released=")
       if (i == "" || n == "" || r == "") { if (bad[seg] == "") bad[seg] = "failed unreadable"; next }
@@ -112,7 +110,6 @@ growths() {
       next }
     / aot:mir_diagnostics:errors:start / { ended[seg] = 1 }
     END { for (s = 1; s <= seg; s++) {
-            if (bad[s] == "" && ended[s]) for (i = 1; i <= begun[s] + 0; i++) if (!((s, i) in seen)) { bad[s] = "failed " i; break }
             if (bad[s] != "") { printf "%s%s\n", (bad[s] ~ /^conflict/) ? "conflict " s " " : "failed " s " ", substr(bad[s], index(bad[s], " ") + 1); continue }
             if (start[s] == "") { printf "skip %d no-rss\n", s; continue }
             if (low[s]) { printf "swapped %d\n", s; continue }
@@ -233,12 +230,11 @@ selftest() {
   # A few MiB under the schedule value right after it is allocator trim, not swap.
   fixture 1000 4 1 | awk '/index=1 /{ sub(/rss_kib=[0-9]+/, "rss_kib=1246000") } { print }' > "$d/trim"
   # A failed or withheld batch (ok=false) and a batch:done line of a compiler
-  # that predates ok= are never a verdict. Neither is a batch that started
-  # and never printed batch:done in a process that reached its end mark: the
-  # driver returns before batch:done when the typed storage registry is
-  # malformed (native_staged_codegen_flush_v1), and prints no other line.
+  # that predates ok= are never a verdict. `early` is the driver's early
+  # return (malformed typed storage registry): batch:done ok=false is the
+  # last line of the process, with no end mark, after a passing process.
   fixture 1000 4 1 | sed '/index=3 /s/ok=true/ok=false/' > "$d/notok"
-  fixture 1000 4 1 | grep -v 'batch:done index=4 ' > "$d/open"
+  { fixture 1000 4 1; fixture 1000 4 1 | sed '/index=3 /s/ok=true/ok=false/' | grep -v 'index=4 \|errors:start'; } > "$d/early"
   fixture 1000 4 1 | sed 's/ ok=true//' > "$d/nook"
   # A missing batch index: lines were lost.
   fixture 1000 4 1 | grep -v 'index=2 ' > "$d/gap"
@@ -251,7 +247,7 @@ selftest() {
   v() { verdict "$d/$1" "$per" >/dev/null; echo $?; }
   got="fail=$(v fail) pass=$(v pass) trn=$(v trn) mixed=$(v mixed) nul=$(v nul) small=$(v small) cut=$(v cut) tail=$(v tail)"
   got="$got dead=$(v dead) deadonly=$(v deadonly) deadzero=$(v deadzero) lag=$(v lag) dip=$(v dip) peak=$(v peak) peakok=$(v peakok)"
-  got="$got inter=$(v inter) swapped=$(v swapped) notok=$(v notok) open=$(v open) nook=$(v nook) gap=$(v gap) next=$(v next) trim=$(v trim) norss=$(v norss) missing=$(v missing)"
+  got="$got inter=$(v inter) swapped=$(v swapped) notok=$(v notok) early=$(v early) nook=$(v nook) gap=$(v gap) next=$(v next) trim=$(v trim) norss=$(v norss) missing=$(v missing)"
   lagn=$(verdict "$d/lag" "$per" | grep -c '^FAIL — [12] process(es) checked, staged MIR+codegen RSS growth 4293 MiB (32 modules) > budget ')
   deadm=$(verdict "$d/dead" "$per" | grep -c '^FAIL — a process that never reached its end mark .* (16 modules) > budget ')
   interm=$(verdict "$d/inter" "$per" | grep -c '^ERROR — nothing was checked (two different batch:done lines for one index ')
@@ -259,7 +255,7 @@ selftest() {
   verdict "$d/pass" 0.2k >/dev/null; b=$?
   verdict "$d/pass" 0 >/dev/null; zb=$?
   rm -rf "$d"
-  want="fail=1 pass=0 trn=1 mixed=1 nul=1 small=2 cut=2 tail=0 dead=1 deadonly=1 deadzero=1 lag=1 dip=1 peak=1 peakok=0 inter=2 swapped=2 notok=2 open=2 nook=2 gap=2 next=0 trim=0 norss=2 missing=2"
+  want="fail=1 pass=0 trn=1 mixed=1 nul=1 small=2 cut=2 tail=0 dead=1 deadonly=1 deadzero=1 lag=1 dip=1 peak=1 peakok=0 inter=2 swapped=2 notok=2 early=2 nook=2 gap=2 next=0 trim=0 norss=2 missing=2"
   if [ "$got" = "$want" ] && [ "$lagn" -eq 1 ] && [ "$deadm" -eq 1 ] && [ "$interm" -eq 1 ] && [ "$peakm" -eq 1 ] && [ $b -eq 2 ] && [ $zb -eq 2 ]; then
     echo "selftest PASS — 27 fixture(s)"; return 0
   fi
