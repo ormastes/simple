@@ -14,7 +14,7 @@ use Time::HiRes qw(clock_gettime sleep CLOCK_MONOTONIC);
 
 my $O_CLOEXEC = 02000000;
 my $F_DUPFD_CLOEXEC = 1030;
-my $O_TMPFILE = 020200000;
+my $O_TMPFILE = 020000000 | O_DIRECTORY;
 my $AT_SYMLINK_FOLLOW = 0x400;
 my ($SYS_OPENAT, $SYS_LINKAT) = $Config{archname} =~ /(?:aarch64|riscv64)/
     ? (56, 37) : $Config{archname} =~ /x86_64/ ? (257, 265) : (0, 0);
@@ -907,6 +907,7 @@ valid_run_id($o{run_id}) or die "stage3 shared runner: invalid run id\n";
 $o{architecture} =~ /\A(?:x86_64|aarch64|riscv64)-unknown-linux-gnu\z/
     or die "stage3 shared runner: invalid architecture\n";
 for my $key (grep { /sha256\z/ } keys %o) {
+    next if !$darwin && $key eq 'fdwalk_helper_sha256';
     valid_sha($o{$key}) or die "stage3 shared runner: invalid hash option\n";
 }
 for my $key (qw(root unit_evidence active_cgroup_receipt compatibility_marker raw descriptor
@@ -953,7 +954,7 @@ $ENV{LC_ALL} eq 'C' && $ENV{LANG} eq 'C' &&
     $ENV{SIMPLE_NATIVE_BUILD_TARGET} eq $o{architecture} &&
     $ENV{SIMPLE_NATIVE_BUILD_THREADS} eq '1' &&
     $ENV{SIMPLE_NO_STUB_FALLBACK} eq '1' &&
-    $ENV{SIMPLE_STAGE3_STREAMING_SURFACES} eq '1' &&
+    $ENV{SIMPLE_STAGE3_STREAMING_SURFACES} eq '0' &&
     $ENV{SIMPLE_COMPILER_PHASE_PROFILE} eq '1' &&
     $ENV{SIMPLE_BINARY} eq $o{admitted_compiler}
     or die "stage3 shared runner: environment policy mismatch\n";
@@ -1009,8 +1010,13 @@ $held{facade_source} = [$facade_source_fh, $facade_source_identity];
 my @service_environment = map { "$_=$ENV{$_}" } @environment_keys;
 $unit_plan->{environment_sha256} eq vector_hash(@service_environment)
     or die "stage3 shared runner: unit environment vector mismatch\n";
-defined(local_descriptor_number($o{payload_exec})) &&
-    defined(local_descriptor_number($o{runner_exec})) &&
+($darwin
+    ? defined(local_descriptor_number($o{payload_exec})) &&
+      $o{payload_exec} =~ m{\A/dev/fd/} &&
+      defined(local_descriptor_number($o{runner_exec})) &&
+      $o{runner_exec} =~ m{\A/dev/fd/}
+    : $o{payload_exec} =~ m{\A/proc/[1-9][0-9]*/fd/[0-9]+\z} &&
+      $o{runner_exec} =~ m{\A/proc/[1-9][0-9]*/fd/[0-9]+\z}) &&
     $0 eq $o{runner_exec}
     or die "stage3 shared runner: payload executable vector mismatch\n";
 $unit_plan->{payload_argv_sha256} eq
@@ -1890,6 +1896,7 @@ sub capture_verifier {
         close($setup_read_fh)
             or $verifier_child_fail->('process-group', 125);
         $SIG{HUP} = $SIG{INT} = $SIG{QUIT} = $SIG{TERM} = $SIG{CHLD} = 'DEFAULT';
+        $ENV{SIMPLE_ABI_POLICY} = 'v1';
         setpgrp(0, 0) or $verifier_child_fail->('process-group', 125);
         open(STDOUT, '>&', $capture_fh)
             or $verifier_child_fail->('stdout-redirect', 125);
@@ -2308,6 +2315,7 @@ if (!$candidate_builder_pid) {
     $byte eq 'G' or POSIX::_exit(125);
     setpgrp(0, 0) or POSIX::_exit(125);
     redirect_console();
+    $ENV{SIMPLE_ABI_POLICY} = 'v1';
     my @root_st = stat($root_dir_fh);
     exec_held($dash_exec_fh, 'dash', parent_fd_path($helper_capsule_fh), 'stage3',
         '--jobs=1', '--supervised-stage3', "--platform=$o{architecture}",

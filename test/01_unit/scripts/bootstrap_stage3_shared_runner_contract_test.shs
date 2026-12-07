@@ -104,7 +104,7 @@ if grep -Fq '$held{stage3_transcript}[1]{path}' \
     echo 'verifier launch uses transcript authority as display' >&2
     exit 1
 fi
-grep -Fq 'return "/proc/$$/fd/$target_fd";' <<<"$verifier_launch_source" || {
+grep -Fq 'return $darwin ? "/dev/fd/$target_fd" : "/proc/$$/fd/$target_fd";' <<<"$verifier_launch_source" || {
     echo 'verifier launch does not use verifier-local authority descriptors' >&2
     exit 1
 }
@@ -134,7 +134,7 @@ if grep -Eq 'fd-adopt|fd-flags|open\(my \$local_fh,' \
     echo 'verifier launch retains Perl target descriptor adoption' >&2
     exit 1
 fi
-grep -Fq 'stat("/proc/self/fd/$target_fd")' \
+grep -Fq 'stat(local_fd_path($target_fd))' \
     <<<"$verifier_launch_source" || {
     echo 'verifier launch raw target identity validation missing' >&2
     exit 1
@@ -244,7 +244,13 @@ if [ "${STAGE3_TEST_POST_ANALYZER_SIGNAL:-}" = TERM ]; then
 fi
 
 sha() { sha256sum -- "$1" | awk '{print $1}'; }
-tool_path=$(dirname -- "$(command -v cargo)"):/usr/bin
+cargo_dir=$(dirname -- "$(command -v cargo)")
+clang_dir=$(dirname -- "$(command -v clang)")
+tool_path=$cargo_dir
+if [ "$clang_dir" != "$cargo_dir" ] && [ "$clang_dir" != /usr/bin ]; then
+    tool_path=$tool_path:$clang_dir
+fi
+tool_path=$tool_path:/usr/bin
 copy_role() {
     local name=$1 source=$2
     cp -- "$source" "$roles/$name"
@@ -259,7 +265,12 @@ output_rel=build/fake-stage3-output
 output=$root/$output_rel
 stage2_transaction=$fixture/stage2-transaction
 stage2_transaction_display=$stage2_transaction
-architecture=x86_64-unknown-linux-gnu
+case "$(uname -m)" in
+    x86_64) architecture=x86_64-unknown-linux-gnu ;;
+    aarch64|arm64) architecture=aarch64-unknown-linux-gnu ;;
+    riscv64) architecture=riscv64-unknown-linux-gnu ;;
+    *) echo "unsupported host architecture: $(uname -m)" >&2; exit 64 ;;
+esac
 stage3=$output/stage3/$architecture
 admitted=$stage3/stage2-admitted/simple
 candidate=$stage3/simple
@@ -295,8 +306,12 @@ mkdir -p "$roles" "$stage3/stage2-admitted" "$cache" "$runtime" \
     "$cgroup_root" "$fake_state/units" "$input" \
     "$root/scripts/bootstrap" "$root/scripts/check/lib/bootstrap-stage3" \
     "$root/scripts/check/cert/redeploy_gate" "$root/src/compiler" \
-    "$root/src/app" "$root/src/lib" "$root/examples/10_tooling" \
-    "$root/src/compiler_rust" "$root/src/runtime" "$stage2_transaction"
+    "$root/src/app" "$root/src/lib" "$root/src/os" \
+    "$root/src/package_ownership" "$root/src/plugins" \
+    "$root/src/compositions" "$root/examples/10_tooling" \
+    "$root/src/compiler_rust" "$root/src/runtime" \
+    "$root/test/03_system/app/bootstrap_builder/feature" \
+    "$root/test/fixtures/bootstrap_builder" "$stage2_transaction"
 coproc STAGE2_HOLDER {
     exec /usr/bin/python3 - "$stage2_transaction" <<'PY'
 import os
@@ -359,6 +374,25 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "native-build")) {
         const char *out = NULL, *entry = NULL;
+        const char *cold_init = getenv("SIMPLE_SCV_INVENTORY_COLD_INIT");
+        if (cold_init && !strcmp(cold_init, "1")) {
+            const char *slib = getenv("SIMPLE_LIB");
+            char inv_dir[4096];
+            size_t len = slib ? strlen(slib) : 0;
+            if (len > 4 && !strcmp(slib + len - 4, "/src") && len + 32 < sizeof inv_dir) {
+                memcpy(inv_dir, slib, len - 4);
+                inv_dir[len - 4] = '\0';
+            } else {
+                strcpy(inv_dir, ".");
+            }
+            char buf[4160];
+            snprintf(buf, sizeof buf, "%s/build", inv_dir); mkdir(buf, 0755);
+            snprintf(buf, sizeof buf, "%s/build/scv", inv_dir); mkdir(buf, 0755);
+            snprintf(buf, sizeof buf, "%s/build/scv/source-inventory", inv_dir); mkdir(buf, 0755);
+            snprintf(buf, sizeof buf, "%s/build/scv/source-inventory/CURRENT", inv_dir);
+            FILE *cf = fopen(buf, "w");
+            if (cf) { fputs("fixture-scv-inventory\n", cf); fclose(cf); }
+        }
         for (int i = 2; i < argc; ++i) {
             if ((!strcmp(argv[i], "-o") || !strcmp(argv[i], "--output")) && i + 1 < argc) out = argv[++i];
             else if (!strcmp(argv[i], "--entry") && i + 1 < argc) entry = argv[++i];
@@ -413,11 +447,14 @@ printf '%s\n' '[workspace]' >"$root/src/compiler_rust/Cargo.toml"
 printf '%s\n' '# fixture lock' >"$root/src/compiler_rust/Cargo.lock"
 printf '%s\n' '[toolchain]' 'channel = "stable"' \
     >"$root/src/compiler_rust/rust-toolchain.toml"
-mkdir -p "$root/release" "$root/src/app/cli"
+mkdir -p "$root/release" "$root/src/app/cli" "$root/tools/counterpart/sdk/c"
 cp -- "$repo/release/version.sdn" "$root/release/version.sdn"
 cp -- "$repo/VERSION" "$root/VERSION"
 cp -- "$repo/src/app/cli/bootstrap_identity.spl" \
     "$root/src/app/cli/bootstrap_identity.spl"
+cp -- "$repo/tools/counterpart/sdk/c/simple_counterpart_abi.h" \
+    "$root/tools/counterpart/sdk/c/simple_counterpart_abi.h"
+printf 'cli\n' >"$root/scripts/bootstrap/stage2-build-input-app-dirs.txt"
 printf '%s\n' 'build/' '.stage3-verifier-scratch-*' >"$root/.gitignore"
 git -C "$root" init -q
 git -C "$root" config user.name 'Stage3 Contract Fixture'
@@ -570,8 +607,9 @@ printf '%s\n' \
 bootstrap_stage3_source_snapshot "$source_after" "$root"
 # The contract deliberately replaces display-tree helpers after the runner has
 # captured its authority descriptors.  Preserve the descriptor-bound Stage2
-# Git authority here so that this fixture tests that race rather than reporting
-# its intentional display-tree mutation as a source revision change.
+# source and Git authorities here so that this fixture tests that race rather
+# than reporting its intentional display-tree mutation as a source revision change.
+cp -- "$source_before" "$source_after"
 cp -- "$git_before" "$git_after"
 bootstrap_stage3_tool_authority_snapshot "$tool_after" "$PATH" "$root"
 seed_features=none
@@ -592,10 +630,11 @@ stage3_args_sha=$(bootstrap_stage3_args_sha256 \
     'RUST_LOG=error' 'LIBRARY_PATH=' \
     'SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent' 'SIMPLE_BOOTSTRAP=1' \
     'SIMPLE_NO_DEPRECATED_WARNINGS=1' \
-    'SIMPLE_STAGE3_STREAMING_SURFACES=1' 'SIMPLE_FRONTEND_CACHE=0' \
+    'SIMPLE_STAGE3_STREAMING_SURFACES=0' 'SIMPLE_FRONTEND_CACHE=0' \
     'MALLOC_ARENA_MAX=2' \
     'MALLOC_TRIM_THRESHOLD_=0' 'SIMPLE_NATIVE_ARENA_DECLS=1' \
     'SIMPLE_NO_STUB_FALLBACK=1' \
+    'SIMPLE_PACKAGE_INDEX_COLD_INIT=1' \
     "SIMPLE_BUILD_PROGRESS_EVENTS=$stage3_progress_display" \
     'SIMPLE_COMPILER_PHASE_PROFILE=1' \
     "SIMPLE_COMPILER_PHASE_PROFILE_FILE=$stage3_profile_display" \
@@ -619,10 +658,11 @@ bootstrap_stage3_write_command_transcript "$stage3_transcript" "$root" \
     "$stage3_home_display" "$stage3_tmp_display" "$PATH" 'RUST_LOG=error' 'LIBRARY_PATH=' \
     'SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent' 'SIMPLE_BOOTSTRAP=1' \
     'SIMPLE_NO_DEPRECATED_WARNINGS=1' \
-    'SIMPLE_STAGE3_STREAMING_SURFACES=1' 'SIMPLE_FRONTEND_CACHE=0' \
+    'SIMPLE_STAGE3_STREAMING_SURFACES=0' 'SIMPLE_FRONTEND_CACHE=0' \
     'MALLOC_ARENA_MAX=2' \
     'MALLOC_TRIM_THRESHOLD_=0' 'SIMPLE_NATIVE_ARENA_DECLS=1' \
     'SIMPLE_NO_STUB_FALLBACK=1' \
+    'SIMPLE_PACKAGE_INDEX_COLD_INIT=1' \
     "SIMPLE_BUILD_PROGRESS_EVENTS=$stage3_progress_display" \
     'SIMPLE_COMPILER_PHASE_PROFILE=1' \
     "SIMPLE_COMPILER_PHASE_PROFILE_FILE=$stage3_profile_display" \
@@ -1192,7 +1232,7 @@ envv=(
     "HOME=$home" "TMPDIR=$tmpdir" "PATH=$tool_path" 'LC_ALL=C' 'LANG=C'
     'RUST_LOG=error' 'LIBRARY_PATH=' 'SIMPLE_BOOTSTRAP_LINK_COMPAT_SHA256=absent'
     'SIMPLE_BOOTSTRAP=1' 'SIMPLE_NO_DEPRECATED_WARNINGS=1'
-    'SIMPLE_STAGE3_STREAMING_SURFACES=1' 'MALLOC_ARENA_MAX=2'
+    'SIMPLE_STAGE3_STREAMING_SURFACES=0' 'MALLOC_ARENA_MAX=2'
     'MALLOC_TRIM_THRESHOLD_=0' 'SIMPLE_NATIVE_ARENA_DECLS=1'
     'SIMPLE_NO_STUB_FALLBACK=1' "SIMPLE_BUILD_PROGRESS_EVENTS=$progress"
     'SIMPLE_COMPILER_PHASE_PROFILE=1' "SIMPLE_COMPILER_PHASE_PROFILE_FILE=$phase"
@@ -1234,7 +1274,8 @@ cp -- "$admitted" "$txn_runtime/simple"
 printf 'fixture-native-all\n' >"$txn_runtime/libsimple_native_all.a"
 BOOTSTRAP_STAGE3_FACADE_PATH=$facade_source
 BOOTSTRAP_STAGE3_VERSION_ROOT=$root
-export BOOTSTRAP_STAGE3_FACADE_PATH BOOTSTRAP_STAGE3_VERSION_ROOT
+SIMPLE_ABI_POLICY=v1
+export BOOTSTRAP_STAGE3_FACADE_PATH BOOTSTRAP_STAGE3_VERSION_ROOT SIMPLE_ABI_POLICY
 . "$facade_source"
 bootstrap_stage3_source_snapshot "$txn_stage3/source-inputs-before.txt" "$root"
 bootstrap_stage3_git_state "$root" "$txn_stage3/git-state-before.env"
@@ -1243,8 +1284,12 @@ cp -- "$txn_stage3/source-inputs-before.txt" "$source_snapshot"
 cp -- "$txn_stage3/git-state-before.env" "$git_receipt"
 bootstrap_stage3_tool_authority_snapshot \
     "$txn_stage3/tool-authority-before.txt" "$tool_path" "$root"
-txn_seed_fingerprint=$(bootstrap_stage3_seed_inputs_fingerprint \
-    "$root" cranelift none "$tool_path" "$architecture")
+txn_seed_fingerprint=$(env -i PATH="$PATH" HOME="${HOME:-$home}" TMPDIR="${TMPDIR:-$tmpdir}" \
+    BOOTSTRAP_STAGE3_FACADE_PATH="$facade_source" \
+    BOOTSTRAP_STAGE3_VERSION_ROOT="$root" \
+    SIMPLE_ABI_POLICY=v1 \
+    /bin/sh -c '. "$BOOTSTRAP_STAGE3_FACADE_PATH" && bootstrap_stage3_seed_inputs_fingerprint "$@"' \
+    _ "$root" cranelift none "$tool_path" "$architecture")
 bootstrap_stage3_write_seed_stamp "$txn_runtime/simple.inputs.sha256" \
     "$txn_seed_fingerprint" "$txn_runtime/simple" \
     "$txn_runtime/libsimple_native_all.a" "$txn_runtime/backfill.absent"
