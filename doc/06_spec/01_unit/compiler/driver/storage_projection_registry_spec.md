@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 16 | 16 | 0 | 0 |
+| 17 | 17 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -308,7 +308,7 @@ if after.ok and frozen.ok:
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 39 lines folded for reproduction.
+Runnable source: 43 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -333,6 +333,10 @@ _ = first.register_storage_view_evidence_batch("b", [row_b])
 _ = second.register_storage_view_evidence_batch("b", [row_b])
 _ = second.register_storage_view_evidence_batch("a", [row_a])
 assert_equal(first.freeze_storage_registry(), second.freeze_storage_registry())
+val first_map = first.frozen_storage_module_digests_v1()
+val second_map = second.frozen_storage_module_digests_v1()
+assert_equal(first_map["a"], second_map["a"])
+assert_equal(first_map["b"], second_map["b"])
 val first_a = first.frozen_storage_module_snapshot("a")
 val second_a = second.frozen_storage_module_snapshot("a")
 val first_b = first.frozen_storage_module_snapshot("b")
@@ -351,6 +355,73 @@ val after_evict = first.frozen_storage_module_snapshot("a")
 assert_true(after_evict.ok)
 if after_evict.ok and first_a.ok:
     assert_equal(after_evict.module_identity, first_a.module_identity)
+```
+
+</details>
+
+#### projects frozen storage witness digests independent of unrelated batch rows
+
+- projects frozen storage witness digests independent of unrelated batch rows
+- Same module and MIR facts retain the projected digest when an unrelated module is absent.
+- Changing only the relevant layout column changes the ordinary and leaf configuration.
+- Known zero-site projections are valid; unknown and malformed registry rows are refused.
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 49 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source. Execution not yet verified against a rebuilt producer.
+
+```simple
+# @req REQ-SSPEC-COMPILER
+step("projects frozen storage witness digests independent of unrelated batch rows")
+val first = CompileContext.create(driver_core_compile_options_default())
+val second = CompileContext.create(driver_core_compile_options_default())
+val a = MirModule(name: "a", functions: {}, statics: {}, constants: {}, types: {})
+val b = MirModule(name: "b", functions: {}, statics: {}, constants: {}, types: {})
+first.mir_modules["a"] = a
+first.mir_modules["b"] = b
+second.mir_modules["a"] = a
+val row_a = registry_evidence(StorageLayoutKind.SoA, 7, 64, "allocation:a", "snapshot:a")
+val row_b = registry_evidence(StorageLayoutKind.AoS, 9, 0, "allocation:b", "snapshot:b")
+assert_equal(first.register_storage_view_evidence_batch("b", [row_b]), "ok")
+assert_equal(first.register_storage_view_evidence_batch("a", [row_a]), "ok")
+assert_equal(second.register_storage_view_evidence_batch("a", [row_a]), "ok")
+assert_false(first.freeze_storage_registry_for_schedule(["zero"]) == second.freeze_storage_registry_for_schedule(["zero"]))
+val first_map = first.frozen_storage_module_digests_v1()
+val second_map = second.frozen_storage_module_digests_v1()
+assert_equal(first_map.len(), 3)
+assert_equal(second_map.len(), 2)
+assert_true(first_map.has("a"))
+assert_true(first_map.has("zero"))
+assert_false(first_map.has("missing"))
+assert_equal(first_map["a"], second_map["a"])
+assert_equal(first_map["zero"], second_map["zero"])
+for name in first_map.keys():
+    val snapshot = first.frozen_storage_module_snapshot(name)
+    assert_true(snapshot.identity_valid())
+    assert_equal(first_map[name], sha256_text(snapshot.module_identity))
+assert_equal(first.frozen_storage_module_snapshot("zero").sites.len(), 0)
+val config = native_module_storage_config_options_v1("opt=2", first_map["a"])
+val a_digest = first_map["a"]
+assert_equal(config, "opt=2|storage-module-digest-v1={a_digest}")
+assert_equal(config, native_module_storage_config_options_v1("opt=2", second_map["a"]))
+val changed = CompileContext.create(driver_core_compile_options_default())
+changed.mir_modules["a"] = a
+val changed_row = registry_evidence(StorageLayoutKind.SoA, 7, 128, "allocation:a", "snapshot:a")
+assert_equal(changed.register_storage_view_evidence_batch("a", [changed_row]), "ok")
+assert_false(changed.freeze_storage_registry() == "invalid")
+val changed_map = changed.frozen_storage_module_digests_v1()
+assert_true(changed_map.has("a"))
+assert_false(first_map["a"] == changed_map["a"])
+assert_false(config == native_module_storage_config_options_v1("opt=2", changed_map["a"]))
+val leaf_config = native_module_storage_config_options_v1("post-mir-leaf-v2|opt=2", first_map["a"])
+assert_false(config == leaf_config)
+assert_equal(leaf_config, native_module_storage_config_options_v1("post-mir-leaf-v2|opt=2", second_map["a"]))
+assert_false(leaf_config == native_module_storage_config_options_v1("post-mir-leaf-v2|opt=2", changed_map["a"]))
+assert_equal(native_module_storage_config_options_v1("opt=2", "invalid"), "")
+first.frozen_storage_evidence = []
+assert_equal(first.frozen_storage_module_digests_v1().len(), 0)
 ```
 
 </details>

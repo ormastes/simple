@@ -37,3 +37,22 @@ mode, manifest, schema, decisions, timing, and max RSS.
   structural native-driver admission gate.
 - REQ-003 and REQ-004: stable cross-revision root, complete-witness authority,
   closure-comparison-only receipt, and canonical ordering.
+
+
+## Module-local frozen storage witness
+
+The storage projection registry SSpec exercises the production digest owner with
+the same module and MIR facts in two different frozen batches, known zero-site
+modules, registration order, malformed rows, and a relevant layout-column
+change. It checks both ordinary and post-MIR leaf configuration framing. The
+native driver trace `native-module-storage-config-trace-v1` reports the actual
+per-module storage digest and selected witness configuration fingerprint, rather
+than the batch package configuration.
+
+The existing shell invalidation fixture has ordinary leaf/dependent functions,
+not typed storage projection evidence. Neither a live native object-cache hit
+across differing batch memberships nor a miss after the relevant layout change
+has yet been demonstrated by that fixture. Qualification requires a rebuilt
+producer and a typed-storage fixture with independently verified object and
+capsule receipts for both cases; the registry contract is not a substitute for
+that execution evidence.

@@ -306,15 +306,25 @@ fn frozen_storage_module_identity_v1(
     while index < sites.len():
         val site = sites[index]
         val row = evidence[index]
-        val site_id = frozen_storage_site_identity_v1(site, row)
-        if site.function_symbol_id != row.site.function_symbol_id
-            or site.base_local_id != row.site.base_local_id
-            or site_id != frozen_storage_site_identity_v1(row.site, row):
-            return "invalid"
+        val site_id = frozen_storage_module_row_identity_v1(site, row)
+        if site_id == "invalid": return "invalid"
         rows.push(site_id)
         index = index + 1
-    rows = canonical_identity_sort_texts(rows)
-    val joined = rows.join(";")
+    frozen_storage_module_rows_identity_v1(module_name, rows)
+
+fn frozen_storage_module_row_identity_v1(
+    site: MirStorageViewSiteBindingV1, row: MirTypedStorageViewEvidenceV1
+) -> text:
+    val site_id = frozen_storage_site_identity_v1(site, row)
+    if site.function_symbol_id != row.site.function_symbol_id
+        or site.base_local_id != row.site.base_local_id
+        or site_id != frozen_storage_site_identity_v1(row.site, row):
+        return "invalid"
+    site_id
+
+fn frozen_storage_module_rows_identity_v1(module_name: text, rows: [text]) -> text:
+    val sorted_rows = canonical_identity_sort_texts(rows)
+    val joined = sorted_rows.join(";")
     "storage-module-v1|{storage_identity_text_v1(module_name)}|{storage_identity_text_v1(joined)}"
 
 fn frozen_storage_copy_site_v1(site: MirStorageViewSiteBindingV1) -> MirStorageViewSiteBindingV1:
@@ -1038,6 +1048,34 @@ class CompileContext:
         self.frozen_storage_known_module_names = known_names
         self.frozen_source_lookup_key_v1 = ""
         identity
+
+    # Derive all witness storage digests once from the admitted frozen owner,
+    # without cloning site/evidence arrays or rescanning the registry per module.
+    fn frozen_storage_module_digests_v1() -> {text: text}:
+        if not self.storage_registry_frozen or self.frozen_storage_module_names.len() != self.frozen_storage_sites.len()
+            or self.frozen_storage_module_names.len() != self.frozen_storage_evidence.len():
+            return {}
+        var rows_by_module: {text: [text]} = {}
+        for name in self.frozen_storage_known_module_names:
+            if name == "": return {}
+            rows_by_module[name] = []
+        var index = 0
+        while index < self.frozen_storage_module_names.len():
+            val name = self.frozen_storage_module_names[index]
+            val site = self.frozen_storage_sites[index]
+            val evidence = self.frozen_storage_evidence[index]
+            val row_id = frozen_storage_module_row_identity_v1(site, evidence)
+            if name == "" or row_id == "invalid": return {}
+            if not rows_by_module.has(name):
+                rows_by_module[name] = []
+            var module_rows = rows_by_module[name]
+            module_rows.push(row_id)
+            rows_by_module[name] = module_rows
+            index = index + 1
+        var digests: {text: text} = {}
+        for name in rows_by_module.keys():
+            digests[name] = sha256_text(frozen_storage_module_rows_identity_v1(name, rows_by_module[name]))
+        digests
 
     fn frozen_storage_module_snapshot(module_name: text) -> FrozenStorageModuleSnapshotV1:
         if not self.storage_registry_frozen:

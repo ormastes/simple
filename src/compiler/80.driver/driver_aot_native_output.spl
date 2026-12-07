@@ -221,7 +221,7 @@ use compiler.driver.driver_build.incremental.{BuildCache, build_cache_open_nativ
 use compiler.driver.cache.native_module_witness_diagnostics_v1.{
     native_module_witness_mismatch_detail_v1, native_module_config_trace_v1}
 use compiler.driver.cache.native_module_witness.{
-    NativeModuleConfigFactV1, NATIVE_CACHE_EMITTER_SCHEME_V1,
+    NativeModuleConfigFactV1, NATIVE_CACHE_EMITTER_SCHEME_V1, native_module_storage_config_options_v1,
     native_module_cache_witness_v1, NativePostMirLeafBlockerV2, native_module_post_mir_leaf_config_v2,
     native_module_post_mir_initializer_blockers_v2, native_module_post_mir_aspect_option_blockers_v2}
 use compiler.driver.cache.native_module_witness_facts.{
@@ -349,7 +349,7 @@ val NATIVE_MODULE_CACHE_SHADOW_MISMATCH_LIMIT: i64 = 64
 fn _driver_native_shadow_witness_from_mir_id_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
     config: NativeModuleConfigFactV1, mir_identity: text,
-    leaf_semantic_options: text = ""
+    leaf_semantic_options: text = "", storage_digest: text = "", trace: bool = false
 ) -> (text, text):
     # Use facts captured before source/surface eviction. Keeping the complete
     # surface/body graph solely for cache admission defeats low-memory mode.
@@ -430,13 +430,33 @@ fn _driver_native_shadow_witness_from_mir_id_v1(
     if not witness.valid:
         return ("native-module-cache-witness-v1-invalid|{module_name}|{mir_identity}|{witness.reason}",
             witness.reason)
+    if trace:
+        print "native-module-storage-config-trace-v1 module={driver_native_shadow_bounded_module(module_name)} storage={storage_digest} config={witness.config_fingerprint}"
     ("native-module-cache-witness-v1|{module_name}|{mir_identity}|{witness.dependency_fold}|{witness.resolution_fold}|{witness.cross_module_layout_fingerprint}|{witness.config_fingerprint}",
         "ok")
 
+fn driver_native_capsule_storage_digest_matches_v1(capsule: FrozenNativeModuleCapsuleV1,
+    digests: {text: text}, registry_identity: text) -> bool:
+    val snapshot = capsule.storage_snapshot
+    snapshot.registry_identity == registry_identity and snapshot.module_name == capsule.module_name and
+        snapshot.identity_valid() and digests.has(snapshot.module_name) and
+        sha256_text(snapshot.module_identity) == digests[snapshot.module_name]
+
 fn driver_native_shadow_witness_with_mir_identity_v1(
     ctx: CompileContext, module_name: text, module: MirModule,
-    config: NativeModuleConfigFactV1, leaf_semantic_options: text = ""
+    base_config: NativeModuleConfigFactV1, storage_digests: {text: text},
+    base_leaf_options: text = "", trace: bool = false
 ) -> (text, text, text):
+    if not storage_digests.has(module_name):
+        return ("", "missing-frozen-module-storage-digest", "")
+    val digest = storage_digests[module_name]
+    val options = native_module_storage_config_options_v1(base_config.options_identity, digest)
+    if options == "": return ("", "invalid-frozen-module-storage-digest", "")
+    val config = NativeModuleConfigFactV1(..base_config, options_identity: options)
+    val leaf_semantic_options = if base_leaf_options != "":
+        native_module_storage_config_options_v1(base_leaf_options, digest)
+    else:
+        ""
     val mir_identity = native_capsule_mir_identity_v1(module)
     if module_name == "" or mir_identity == "":
         return ("", "missing-module-or-mir-identity", "")
@@ -445,17 +465,17 @@ fn driver_native_shadow_witness_with_mir_identity_v1(
     # and promote only the two compact result strings.
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
-            ctx, module_name, module, config, mir_identity, leaf_semantic_options)
+            ctx, module_name, module, config, mir_identity, leaf_semantic_options, digest, trace)
         return (witness_text, reason_text, mir_identity)
     val (witness_text, reason_text) = _driver_native_shadow_witness_from_mir_id_v1(
-        ctx, module_name, module, config, mir_identity, leaf_semantic_options)
+        ctx, module_name, module, config, mir_identity, leaf_semantic_options, digest, trace)
     val paused = transient_scope_pause()
     val promoted = paused and transient_promote(witness_text) and transient_promote(reason_text)
     val ended = transient_scope_end()
     if paused and promoted and ended:
         return (witness_text, reason_text, mir_identity)
     val (fallback_witness, fallback_reason) = _driver_native_shadow_witness_from_mir_id_v1(
-        ctx, module_name, module, config, mir_identity, leaf_semantic_options)
+        ctx, module_name, module, config, mir_identity, leaf_semantic_options, digest, trace)
     (fallback_witness, fallback_reason, mir_identity)
 
 fn driver_native_shadow_bounded_module(module_name: text) -> text:
@@ -2437,14 +2457,17 @@ impl CompilerDriver:
             options_identity: "backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={environment_identity.digest}|target-policy={native_profile_identity}",
             provider_identity: provider_receipt_hash,
             emitter_scheme: NATIVE_CACHE_EMITTER_SCHEME_V1)
+        val module_storage_digests = ctx.frozen_storage_module_digests_v1()
+        val witness_base_config = NativeModuleConfigFactV1(..module_cache_config,
+            options_identity: "backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|environment={environment_identity.digest}|target-policy={native_profile_identity}")
         val leaf_semantic_options = if post_mir_reuse_requested:
-            "post-mir-leaf-v2|backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|storage={module_storage_digest}|environment={post_mir_semantic_environment}|target-policy={native_profile_identity}"
+            "post-mir-leaf-v2|backend={effective_backend}|opt={driver_opt_level}|release={is_release}|symbols={symbol_mode}|environment={post_mir_semantic_environment}|target-policy={native_profile_identity}"
         else:
             ""
         if trace and post_mir_reuse_requested:
             print "native-post-mir-leaf-v2 semantic-environment={post_mir_semantic_environment}"
         if trace:
-            # Project the actual config terms once per traced native call. Do
+            # Project the batch package config terms once per traced native call. Do
             # not persist an authority record or add digest work to the clean path.
             print native_module_config_trace_v1(
                 sha256_text(module_cache_config.compiler_identity),
@@ -2797,8 +2820,8 @@ impl CompilerDriver:
                         source_identity
                 val (expected_witness, expected_witness_reason, computed_mir_id) =
                     driver_native_shadow_witness_with_mir_identity_v1(
-                        ctx, name, ctx.mir_modules[name], module_cache_config,
-                        if source_snapshot_matches: leaf_semantic_options else: "")
+                        ctx, name, ctx.mir_modules[name], witness_base_config, module_storage_digests,
+                        if source_snapshot_matches: leaf_semantic_options else: "", trace)
                 precomputed_shadow_witnesses[name] = expected_witness
                 precomputed_shadow_witness_reasons[name] = expected_witness_reason
                 if computed_mir_id.len() == 64 and
@@ -2817,7 +2840,7 @@ impl CompilerDriver:
                         candidate_witness_reasons, precomputed_mir_identities)
                     if candidate_capsules.ok:
                         val candidate_capsule = candidate_capsules.find(name)
-                        if candidate_capsule.ok:
+                        if candidate_capsule.ok and driver_native_capsule_storage_digest_matches_v1(candidate_capsule, module_storage_digests, candidate_capsules.registry_identity):
                             val (materialized, handled_path) =
                                 driver_materialize_phase2_native_v1(
                                     phase2_compatibility_manifest.unwrap(),
@@ -2894,7 +2917,8 @@ impl CompilerDriver:
                             cached_module_witness_reasons, precomputed_mir_identities)
                         if cached_capsules.ok:
                             val cached_capsule = cached_capsules.find(name)
-                            if cached_capsule.ok and scoped_outputs[0] == cached_capsule.object_path:
+                            if cached_capsule.ok and scoped_outputs[0] == cached_capsule.object_path and
+                                    driver_native_capsule_storage_digest_matches_v1(cached_capsule, module_storage_digests, cached_capsules.registry_identity):
                                 match _driver_native_capsule_result_bytes_impl_v1(cached_capsule, false):
                                     case Ok((digest, size)):
                                         capsule_matches = true
@@ -3022,7 +3046,7 @@ impl CompilerDriver:
                     val (frozen_witness, frozen_witness_reason, computed_mir_id) =
                         driver_native_shadow_witness_with_mir_identity_v1(
                             ctx, witness_name, ctx.mir_modules[witness_name],
-                            module_cache_config)
+                            witness_base_config, module_storage_digests, "", trace)
                     frozen_module_witnesses[witness_name] = frozen_witness
                     frozen_module_witness_reasons[witness_name] = frozen_witness_reason
                     if computed_mir_id.len() == 64 and
@@ -3048,6 +3072,9 @@ impl CompilerDriver:
                 precomputed_mir_identities)
             if not capsules.ok:
                 return CompileResult.CodegenError(capsules.reason)
+            for capsule in capsules.capsules:
+                if capsule.module_witness_reason == "ok" and not driver_native_capsule_storage_digest_matches_v1(capsule, module_storage_digests, capsules.registry_identity):
+                    return CompileResult.CodegenError("native-capsule-module-storage-digest-mismatch")
             # How many of the scheduled units the compile phase actually
             # ATTEMPTED. The post-process loop below needs this to tell
             # "never started" apart from "started, produced an object, and
@@ -3320,6 +3347,8 @@ impl CompilerDriver:
                                 driver_capture_initializer_object_v1(
                                     ctx, name, capsule.cache_source, capsule.source_identity,
                                     obj_path, initializer_object_digest, initializer_object_size, capsule.capsule_identity)
+                            if capsule.module_witness_reason == "ok" and not driver_native_capsule_storage_digest_matches_v1(capsule, module_storage_digests, capsules.registry_identity):
+                                return CompileResult.CodegenError("native-capsule-module-storage-digest-mismatch")
                             if val src_fp = FileFingerprint.from_file(capsule.cache_source):
                                 build_cache.update_entry(capsule.cache_source, src_fp,
                                     [], [obj_path], capsule.module_witness)
