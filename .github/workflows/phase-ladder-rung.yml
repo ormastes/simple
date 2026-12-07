@@ -77,6 +77,28 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
+      # Workflow dispatch may check out an older source commit than this
+      # workflow. Check its helper contracts without executing old helpers.
+      - name: Detect pinned Windows rung capabilities
+        id: windows_tools
+        if: steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'windows-')
+        run: |
+          metrics=scripts/resource/measure-windows-phase-rung.shs
+          projection=scripts/check/retain-portable-runtime-cache.py
+          if [ -f "$metrics" ] && [ -f "$projection" ] &&
+             grep -Fq 'schema: windows-phase-ladder-metrics-v2' "$metrics" &&
+             grep -Fq -- '--before-diagnostics' "$projection"; then
+            echo 'supported=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'supported=false' >> "$GITHUB_OUTPUT"
+            mkdir -p build/ladder/evidence
+            {
+              echo 'schema: windows-phase-ladder-metrics-unavailable-v1'
+              echo 'status: unavailable'
+              echo 'reason: pinned-source-lacks-compatible-windows-rung-helpers'
+              echo "source_revision: $(git rev-parse HEAD)"
+            } > build/ladder/evidence/windows-rung-metrics.sdn
+          fi
       # Restore incremental per-platform HIR/frontend/object cache across rungs
       # and commits so limited 4-vCPU runners converge across rungs instead of
       # recompiling all 1,751+ modules cold on every attempt. Each phase uses
@@ -105,6 +127,11 @@ jobs:
         with:
           path: build/ladder/cache
           key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung == 2 && '1' || inputs.rung == 3 && '2' || '3' }}-${{ github.run_attempt }}
+      # Restore only content-addressed objects, indexes and SHA-validated
+      # direct dependency manifests. Stat-based fast paths are runner-local.
+      - name: Rebind restored Windows runtime cache
+        if: steps.windows_tools.outputs.supported == 'true'
+        run: python -I scripts/check/retain-portable-runtime-cache.py
       - name: Select build jobs
         if: steps.sel.outputs.on == 'true'
         id: build_jobs
@@ -434,7 +461,24 @@ jobs:
             ;;
           *)
             set -o pipefail
-            sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
+            measure=()
+            case "${{ matrix.platform }}" in
+              windows-*)
+                if [ "${{ steps.windows_tools.outputs.supported }}" != true ]; then
+                  unset SIMPLE_RT_OBJ_CACHE_DIR
+                else
+                  # Retain the identity-checked runtime C object cache with the rung.
+                  # The runtime compiler bounds objects and the workflow bounds the
+                  # aggregate cache; an explicit caller cache root takes precedence.
+                  export SIMPLE_RT_OBJ_CACHE_DIR="${SIMPLE_RT_OBJ_CACHE_DIR:-$(pwd)/build/ladder/cache/runtime-objects-v1}"
+                  if [ "$SIMPLE_RT_OBJ_CACHE_DIR" = "$(pwd)/build/ladder/cache/runtime-objects-v1" ]; then
+                    echo 'runtime_metrics_owned=true' >> "$GITHUB_OUTPUT"
+                  fi
+                  measure=(bash scripts/resource/measure-windows-phase-rung.shs build/ladder)
+                fi
+                ;;
+            esac
+            "${measure[@]}" sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
             if [ "$rc" -eq 0 ]; then
               echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
             else
@@ -443,6 +487,14 @@ jobs:
             ;;
           esac
           exit "$rc"
+      - name: Project complete Windows rung cache before diagnostic upload
+        id: early_projection
+        if: success() && steps.windows_tools.outputs.supported == 'true' && steps.climb.outputs.cache_save_safe == 'true'
+        env:
+          METRICS_FROM_OWNED_RUNTIME_ROOT: ${{ steps.climb.outputs.runtime_metrics_owned }}
+        run: |
+          state=$(python -I scripts/check/retain-portable-runtime-cache.py --before-diagnostics "${{ matrix.platform }}") || exit 1
+          case "$state" in projected|deferred) echo "state=$state" >> "$GITHUB_OUTPUT" ;; *) exit 1 ;; esac
       - name: Retain tiny attempt receipts (no compiler or cache)
         if: always() && steps.sel.outputs.on == 'true'
         uses: actions/upload-artifact@v6
@@ -451,6 +503,9 @@ jobs:
           path: |
             build/ladder/evidence/attempt.sdn
             build/ladder/evidence/seed-native-failure.sdn
+            build/ladder/evidence/windows-rung-metrics.sdn
+            build/ladder/evidence/windows-rung-rss.env
+            build/ladder/evidence/windows-runtime-cache-projection.sdn
           retention-days: 14
           if-no-files-found: warn
       # Diagnostics only: turn every core left by a crashed process into a
@@ -489,6 +544,7 @@ jobs:
             ${{ steps.climb.outputs.cache_safe != 'false' && 'build/ladder/cache' || '' }}
             build/ladder/in/.resume-evidence
             !build/ladder/cache/**/owner_picks/**
+            ${{ startsWith(matrix.platform, 'windows-') && steps.windows_tools.outputs.supported != 'true' && '!build/ladder/cache/runtime-objects-v1/**' || '' }}
           include-hidden-files: true
           retention-days: 14
           if-no-files-found: warn
@@ -501,12 +557,31 @@ jobs:
       # exit, memory-floor kill, or failed non-Linux climb).
       - name: Prepare incremental build cache for save
         id: cache_prep
-        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && (!startsWith(matrix.platform, 'windows-') || steps.windows_tools.outputs.supported == 'false' || steps.early_projection.outcome == 'success') && github.event_name != 'pull_request' }}
         run: |
           if [ -f build/ladder/evidence/mem-kill.txt ] || [ ! -d build/ladder/cache ]; then
             echo 'ready=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          case "${{ matrix.platform }}" in
+            windows-*)
+              if [ "${{ steps.windows_tools.outputs.supported }}" = false ]; then
+                # A prefix restore may contain modern portable rows. An old
+                # checkout cannot project them, so do not publish this cache.
+                rt=build/ladder/cache/runtime-objects-v1
+                if [ -e "$rt" ] || [ -L "$rt" ]; then
+                  echo 'ready=false' >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              else
+                case "${{ steps.early_projection.outputs.state }}" in
+                  projected) ;;
+                  deferred) python -I scripts/check/retain-portable-runtime-cache.py || exit 1 ;;
+                  *) exit 1 ;;
+                esac
+              fi
+              ;;
+          esac
           find build/ladder/cache -type d -name owner_picks -prune -exec rm -rf {} + 2>/dev/null || true
           find build/ladder/cache -type d \( -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \) -prune -exec rm -rf {} + 2>/dev/null || true
           find build/ladder/cache -type f \( -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) -delete 2>/dev/null || true

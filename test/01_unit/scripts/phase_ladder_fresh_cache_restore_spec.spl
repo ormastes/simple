@@ -6,7 +6,9 @@ and safe publication contract. GitHub Actions cache service execution remains
 a separate hosted qualification."""
 
 use std.spec.{describe, it, step, expect}
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, process_run}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv}
 
 fn phase_ladder_workflow_step_v1(source: text, name: text) -> text:
     var collecting = false
@@ -74,3 +76,52 @@ describe("Fresh bootstrap ladder cache continuation"):
         expect(prep).to_contain("owner_picks")
         expect(prep).to_contain("mir-queue-*")
         expect(prep).to_contain("candidate-*.receipt")
+
+    it("[REQ-PHASE-LADDER-FRESH-CACHE-001] retains Windows runtime objects with the bounded rung cache"):
+        step("Route only the Windows default runtime cache through the retained cache root")
+        val source = file_read(".github/workflows/phase-ladder-rung.yml")
+        val climb = phase_ladder_workflow_step_v1(source, "Climb one phase")
+        expect(climb).to_contain("windows-*)")
+        expect(climb).to_contain("export SIMPLE_RT_OBJ_CACHE_DIR=")
+        expect(climb).to_contain("SIMPLE_RT_OBJ_CACHE_DIR:-")
+        expect(climb).to_contain("/build/ladder/cache/runtime-objects-v1")
+        val prep = phase_ladder_workflow_step_v1(source, "Prepare incremental build cache for save")
+        expect(prep).to_contain("du -sk build/ladder/cache")
+        expect(prep).to_contain("12582912")
+        val save = phase_ladder_workflow_step_v1(source, "Save incremental build cache")
+        expect(save).to_contain("path: build/ladder/cache")
+
+    it("[REQ-PHASE-LADDER-FRESH-CACHE-001] drops runner-local shortcuts before using restored runtime objects"):
+        step("Check both workflow boundaries use the portable cache projection")
+        val source = file_read(".github/workflows/phase-ladder-rung.yml")
+        val restore = phase_ladder_workflow_step_v1(source, "Rebind restored Windows runtime cache")
+        val prepare = phase_ladder_workflow_step_v1(source, "Prepare incremental build cache for save")
+        val early = phase_ladder_workflow_step_v1(source, "Project complete Windows rung cache before diagnostic upload")
+        val diagnostics = phase_ladder_workflow_step_v1(source, "Retain diagnostic logs, exact producer and native cache")
+        expect(source.index_of(early)).to_be_less_than(source.index_of(diagnostics))
+        expect(early).to_contain("steps.climb.outputs.cache_save_safe == 'true'")
+        expect(early).to_contain("--before-diagnostics")
+        expect(prepare).to_contain("steps.early_projection.outcome == 'success'")
+        expect(prepare).to_contain("deferred) python")
+        expect(prepare).to_contain("*) exit 1")
+        expect(restore).to_contain("scripts/check/retain-portable-runtime-cache.py")
+        expect(prepare).to_contain("scripts/check/retain-portable-runtime-cache.py")
+        step("Change a header without changing its size or mtime and project the restored cache")
+        val python = if host_is_windows_host(): "python" else: "python3"
+        val (output, diagnostic, status) = process_run(python,
+            ["-I", "scripts/check/tests/test_retain_portable_runtime_cache.py"])
+        expect(status).to_equal(0)
+        expect(output).to_contain("portable runtime cache projection passed")
+
+    it("[REQ-PHASE-LADDER-FRESH-CACHE-001] builds historical Windows pins with unavailable telemetry"):
+        step("Verify unavailable and obsolete helpers retain the original source and build entry")
+        val source = file_read(".github/workflows/phase-ladder-rung.yml")
+        val restore = phase_ladder_workflow_step_v1(source, "Rebind restored Windows runtime cache")
+        val early = phase_ladder_workflow_step_v1(source, "Project complete Windows rung cache before diagnostic upload")
+        expect(restore).to_contain("steps.windows_tools.outputs.supported == 'true'")
+        expect(early).to_contain("steps.windows_tools.outputs.supported == 'true'")
+        expect(source).to_contain("inputs.commit || github.sha")
+        val (shell, args) = resolve_shell_argv("bash test/01_unit/scripts/windows_phase_ladder_pin_fixture.shs")
+        val (output, diagnostic, status) = process_run(shell, args)
+        expect(status).to_equal(0)
+        expect(output).to_contain("Pinned Windows ladder compatibility fixture passed")
