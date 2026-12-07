@@ -1,7 +1,7 @@
 # MIR shard worker HIR residency: bodies only for claimed modules
 
 Status: **default ON in MIR shard workers since 2026-12-07** (`SIMPLE_MIR_SHARD_INTERFACE_HIR=0`
-opts out; the per-file unit arm stays opt-in). Objects were byte-identical with the
+opts out; refused when the HIR cache is off or the queue is unset; the per-file `SIMPLE_FILE_WORKER_INTERFACE_HIR` arm is opt-in). Objects were byte-identical with the
 arm on and off, and the HIR slope halved: see
 `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md`.
 

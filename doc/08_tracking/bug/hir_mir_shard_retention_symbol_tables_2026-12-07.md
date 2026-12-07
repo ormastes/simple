@@ -47,6 +47,9 @@ Binaries:
 | HIR modules 500..end, slope | ~4 MB/module (R10 run 6, other binary; same-binary run not completed) | 2023 KiB/module |
 | arm decision | n/a | `hir-residency armed` (no nogc-strict / aspect refusal on this closure) |
 
+The full-CLI arm-on slope (2023 KiB/module) FAILs the 1600 KiB/module
+`--phase-log` budget. The gate passes only on the 260-module closure.
+
 Floor of the same child before HIR (arm on, base binary):
 - `bulk:done` 1723 MiB;
 - `owner_copy:done` 2747 MiB;
@@ -85,7 +88,15 @@ On the 260-module closure:
 `mir_shard_interface_hir_flag_v1`: in a MIR shard worker, an unset
 `SIMPLE_MIR_SHARD_INTERFACE_HIR` now means on, and `=0` opts out.
 - Non-shard processes decide only when the flag is set explicitly.
-- The per-file unit arm still reads the raw value, so it stays opt-in.
+- The per-file `SIMPLE_FILE_WORKER_INTERFACE_HIR` arm is opt-in, but
+  TLDR-import units already default on (`unit_tldr_imports_enabled_v1(true)`).
+- Set-but-empty counts as unset, so it arms:
+  `scripts/bootstrap/resume-stage3-from-admitted.sh` forwards
+  `SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}"`, and its
+  shard children arm unless the caller sets `=0`.
+- Follow-up (Fable review): the arm also refuses `hir-cache-off` and
+  `shard-queue-missing`, and the cold path drops bodies only after its cache
+  store succeeded (else it keeps the full module and notes kind `full`).
 - The weave-violation message now says `=0` instead of "unset".
 
 Why it is safe to default:
@@ -94,7 +105,9 @@ Why it is safe to default:
   the same 4 shared libraries. This closes the object-identity question that
   `doc/05_design/compiler/perf/mir_shard_hir_residency_v1.md` left open.
 - **Arms on the full CLI closure.** No `nogc-strict-module` or
-  `aspect-advice` refusal.
+  `aspect-advice` refusal. This covers the HIR load only: the run stopped
+  at ~1,100 of 4,275 HIR modules, so no claim-time body reload, post-HIR weave
+  guard or object on the full CLI was exercised.
 
 Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
 (budget 1600 KiB/module, 8 selftest fixtures added).

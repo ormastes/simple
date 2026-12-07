@@ -74,14 +74,21 @@ fixture() {
 
 fit_phase_log() {
   # stdin: build log; stdout: one "<modules> <later_half_slope_kib>" per process
-  # with >= 40 HIR modules. Phase lines are printed twice (stdout + stderr twin):
-  # an identical line (ignoring the elapsed stamp) right after itself is dropped.
+  # with >= 40 HIR modules, then one "skip <seg> <modules>" per shorter process.
+  # Phase lines are printed twice (stderr + stdout twin) and a buffered stdout
+  # need not keep the twin adjacent, so a HIR line whose text (elapsed stamp
+  # removed) was already seen in this process is dropped, and a seeded line
+  # opens a new process only once the current one has a HIR line. A seeded twin
+  # that lags behind HIR lines can at worst repeat a process's own lines as a
+  # second, identical-slope process; it never halves a slope.
   tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk '
-    { line = $0; sub(/\+[0-9]+ms /, "", line); if (line == prev) next; prev = line }
-    /phase1:load_sources:seeded/ { seg++; next }
+    { line = $0; sub(/\+[0-9]+ms /, "", line) }
+    /phase1:load_sources:seeded/ { if (seg == 0 || n[seg] > 0) seg++; next }
     /phase3:hir:file:start / && seg > 0 {
-      if (match($0, / rss_kib=[0-9]+/)) { n[seg]++; r[seg, n[seg]] = substr($0, RSTART + 9, RLENGTH - 9) } }
-    END { for (s = 1; s <= seg; s++) { c = n[s]; if (c < 40) continue
+      if ((seg, line) in seen) next
+      seen[seg, line] = 1
+      if (match(line, / rss_kib=[0-9]+/)) { n[seg]++; r[seg, n[seg]] = substr(line, RSTART + 9, RLENGTH - 9) } }
+    END { for (s = 1; s <= seg; s++) { c = n[s]; if (c < 40) { printf "skip %d %d\n", s, c; continue }
             k = 0; sx = sy = sxx = sxy = 0
             for (i = int(c / 2) + 1; i <= c; i++) { k++; sx += i; sy += r[s, i]; sxx += i * i; sxy += i * r[s, i] }
             printf "%d %.0f\n", c, (k * sxy - sx * sy) / (k * sxx - sx * sx) } }'
@@ -89,9 +96,13 @@ fit_phase_log() {
 
 verdict_phase_log() {
   # $1 log, $2 budget -> prints verdict, returns 0/1/2
-  case "$2" in ''|*[!0-9]*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
+  case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
   [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
-  set -- "$1" "$2" $(fit_phase_log < "$1" | sort -k2 -n | tail -1) $(fit_phase_log < "$1" | wc -l)
+  fits=$(fit_phase_log < "$1")
+  skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s lines) ", $2, $3 }')
+  [ -z "$skipped" ] || echo "NOTE — process(es) with < 40 HIR lines not fitted: $skipped"
+  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 2' | sort -k2 -n | tail -1) \
+    $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 2' | wc -l)
   if [ $# -lt 5 ]; then
     echo "ERROR — nothing was checked (no process with >= 40 phase3:hir:file:start lines carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
     return 2
@@ -123,6 +134,13 @@ selftest_phase_log() {
   # Per-process reset: one flat process after a steep one still FAILs.
   { log_fixture 2080 60 1; log_fixture 0 60 1; } > "$d/mixed"
   log_fixture 2080 60 1 | tr '\n' '\000' > "$d/nul"
+  # Twins NOT adjacent (stdout buffered behind stderr): a true 2104 slope must
+  # still FAIL, never be halved by counting every module twice.
+  # Every group of 4 lines (x, x', y, y') is reordered to x, y, x', y'; the
+  # first group also moves the seeded twin behind the first HIR line.
+  log_fixture 2104 120 2 | awk '{ q[NR % 4] = $0 } NR % 4 == 0 { print q[1]; print q[3]; print q[2]; print q[0] }' > "$d/lag"
+  verdict_phase_log "$d/lag" 1600 >/dev/null; g=$?
+  verdict_phase_log "$d/pass" 0 >/dev/null; zb=$?
   verdict_phase_log "$d/fail" 1600 >/dev/null; f=$?
   verdict_phase_log "$d/pass" 1600 >/dev/null; p=$?
   verdict_phase_log "$d/short" 1600 >/dev/null; s=$?
@@ -132,8 +150,8 @@ selftest_phase_log() {
   verdict_phase_log "$d/missing" 1600 >/dev/null; m=$?
   verdict_phase_log "$d/pass" 1.6k >/dev/null; b=$?
   rm -rf "$d"
-  [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $k -eq 0 ] && [ $x -eq 1 ] && [ $z -eq 1 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && return 0
-  echo "selftest FAIL (phase-log) — fail=$f pass=$p short=$s spike=$k mixed=$x nul=$z missing=$m badbudget=$b"; return 2
+  [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $k -eq 0 ] && [ $x -eq 1 ] && [ $z -eq 1 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $g -eq 1 ] && [ $zb -eq 2 ] && return 0
+  echo "selftest FAIL (phase-log) — fail=$f pass=$p short=$s spike=$k mixed=$x nul=$z missing=$m badbudget=$b lag=$g zerobudget=$zb"; return 2
 }
 
 selftest() {
@@ -153,7 +171,7 @@ selftest() {
   verdict "$d/pass" 2.2k >/dev/null; b=$?
   rm -rf "$d"
   if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $m -eq 2 ] && [ $z -eq 1 ] && [ $o -eq 2 ] && [ $b -eq 2 ]; then
-    echo "selftest PASS — 15 fixture(s)"; return 0
+    echo "selftest PASS — 17 fixture(s)"; return 0
   fi
   echo "selftest FAIL — fail=$f pass=$p short=$s missing=$m nul=$z order=$o badbudget=$b"; return 2
 }

@@ -161,42 +161,61 @@ fn lower_consumer_text(consumer: HirModule, provider: HirModule) -> text:
 
 describe "MIR shard HIR residency arming predicate":
     it "arms only a spawned MIR shard worker that opted in":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("")
-        expect(mir_shard_hir_residency_refusal_v1("1", "1/2", "", "", "0", "", false, false, false, true, false, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "1/2", "", "", "0", "", false, false, false, true, false, false, true, "/q")).to_equal("")
 
     it "refuses when the resolved flag is not 1":
-        expect(mir_shard_hir_residency_refusal_v1("", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("flag-off")
-        expect(mir_shard_hir_residency_refusal_v1("0", "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("flag-off")
+        expect(mir_shard_hir_residency_refusal_v1("", "0/2", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("flag-off")
+        expect(mir_shard_hir_residency_refusal_v1("0", "0/2", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("flag-off")
 
     it "defaults the shard flag on when unset; an explicit value wins":
         expect(mir_shard_interface_hir_flag_v1("")).to_equal("1")
         expect(mir_shard_interface_hir_flag_v1("1")).to_equal("1")
         expect(mir_shard_interface_hir_flag_v1("0")).to_equal("0")
-        expect(mir_shard_hir_residency_refusal_v1(mir_shard_interface_hir_flag_v1(""), "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("")
-        expect(mir_shard_hir_residency_refusal_v1(mir_shard_interface_hir_flag_v1("0"), "0/2", "", "", "", "", false, false, false, true, false, false)).to_equal("flag-off")
+        expect(mir_shard_hir_residency_refusal_v1(mir_shard_interface_hir_flag_v1(""), "0/2", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1(mir_shard_interface_hir_flag_v1("0"), "0/2", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("flag-off")
         # The per-file unit arm keeps reading the RAW shard flag: unset stays off.
         expect(file_worker_unit_interface_hir_flag_v1("", "")).to_equal("")
 
+    it "refuses when the HIR cache is off or the worker has no shard queue":
+        # The claim loop reloads a claimed body from the HIR cache, and only
+        # inside `if mir_shard_queue != ""`: without either, a held placeholder
+        # body would reach MIR lowering (or the module would go missing).
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false, false, "/q")).to_equal("hir-cache-off")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/2", "", "", "", "", false, false, false, true, false, false, true, "")).to_equal("shard-queue-missing")
+        # a non-shard process is refused before either is read
+        expect(mir_shard_hir_residency_refusal_v1("1", "", "", "", "", "", false, false, false, true, false, false, false, "")).to_equal("not-mir-shard-worker")
+
+    it "wires the call-site gate, the cache and queue inputs, and the cold-path store guard":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        # non-shard processes never evaluate the predicate unless the flag is set
+        expect(src).to_contain("if hir_residency_raw_flag != \"\" or native_mir_shard_spec_v1() != \"\":")
+        expect(src).to_contain("hir_cache_enabled(), native_mir_shard_queue_v1())")
+        # cold path: bodies are dropped only after the store succeeded, and the
+        # held kind is "interface" only when they were dropped
+        expect(src).to_contain("                if miss_cache_stored:\n                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(")
+        expect(src).to_contain("if hir_stream_body_dropped: \"interface\" else: \"full\"")
+
     it "refuses outside a MIR shard worker":
-        expect(mir_shard_hir_residency_refusal_v1("1", "", "", "", "", "", false, false, false, true, false, false)).to_equal("not-mir-shard-worker")
+        expect(mir_shard_hir_residency_refusal_v1("1", "", "", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("not-mir-shard-worker")
 
     it "refuses the link child, the export writer and the fork root":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "/tmp/ledger", "", "", "", false, false, false, true, false, false)).to_equal("link-worker")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "/tmp/export", "", "", false, false, false, true, false, false)).to_equal("export-writer")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "3", "", false, false, false, true, false, false)).to_equal("fork-workers")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "auto", "", false, false, false, true, false, false)).to_equal("fork-workers")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "/tmp/ledger", "", "", "", false, false, false, true, false, false, true, "/q")).to_equal("link-worker")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "/tmp/export", "", "", false, false, false, true, false, false, true, "/q")).to_equal("export-writer")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "3", "", false, false, false, true, false, false, true, "/q")).to_equal("fork-workers")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "auto", "", false, false, false, true, false, false, true, "/q")).to_equal("fork-workers")
 
     it "refuses a per-file unit child and a module-scoped child":
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "/tmp/hir-queue", false, false, false, true, false, false)).to_equal("file-worker-unit")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", true, false, false, true, false, false)).to_equal("module-scoped-unit")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "/tmp/hir-queue", false, false, false, true, false, false, true, "/q")).to_equal("file-worker-unit")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", true, false, false, true, false, false, true, "/q")).to_equal("module-scoped-unit")
 
     it "refuses the bootstrap flat-row store only when its rows would be lowered":
         # SIMPLE_BOOTSTRAP=1 && STAGE4!=1 adopts _bootstrap_hir_store rows at load; a
         # claim reload does not refresh them, and ENTRY_CLOSURE=1 lowers from them.
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, true, true, false, false)).to_equal("bootstrap-flat-rows")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, true, true, false, false, true, "/q")).to_equal("bootstrap-flat-rows")
         # rows adopted but never lowered (managed stages set ENTRY_CLOSURE=0): armed
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, false, true, false, false)).to_equal("")
-        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, false, true, true, false, false)).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, true, false, true, false, false, true, "/q")).to_equal("")
+        expect(mir_shard_hir_residency_refusal_v1("1", "0/1", "", "", "", "", false, false, true, true, false, false, true, "/q")).to_equal("")
 
 describe "per-file unit HIR residency selection":
     it "resolves unit flag over shared shard flag and refuses unsafe contexts":
