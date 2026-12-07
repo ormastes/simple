@@ -407,6 +407,16 @@ Open pure-Simple work carried forward:
    IS FULLY WORKED. Batch 29 (2026-12-07, #15082) took the
    entire `torch` cluster (138 in one file — the largest single batch;
    opaque-handle 0-failed idiom per the file header + the in-tree
-   value/torch twins; no baseline rows). Frontier remaining: sffi 121,
-   nogc_async_mut io 62, simple_core 46, engine2d 38, app-interpreter-ffi
-   17 and the rest of the 1361; 1614 untouched after.
+   value/torch twins; no baseline rows). Batch 30 (2026-12-07, #15093) took the
+   entire `sffi` cluster (121 across 22 files; baseline -55; 22x check A/B
+   IDENTICAL). OFFICIAL RE-MEASUREMENT after batch 30: the full-tree
+   source-only inventory EXITS rc=0 — THE FAIL-CLOSED GATE CHECK NOW
+   PASSES BOTH COUNTERS (the same check that reported
+   `source_variants=356/399 migration=3968/3546` rc=1 at the first
+   re-measurement now reports no failure: variants within 399, migration
+   within 3546 by the gate's own per-declaration counter). Symbols in
+   migration_required state: 4163-class (12-03) -> 2354 (first full-tree)
+   -> 1819 (now). The sffi-v2-authority item's measurable ratchet goals
+   are MET; the remaining migration_required symbols (nogc_async_mut io,
+   simple_core, engine2d, ffi, + rest) and the 1614 untouched are
+   continued burn-down below the limit, no longer gate-blocking.
