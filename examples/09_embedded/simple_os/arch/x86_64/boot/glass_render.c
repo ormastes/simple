@@ -277,6 +277,25 @@ RuntimeValue rt_gui_begin_frame(RuntimeValue w_rv, RuntimeValue h_rv,
  * Simple-side driver (src/os/drivers/virtio/virtio_gpu.spl) issues
  * TRANSFER_TO_HOST_2D + RESOURCE_FLUSH through the controlq. The
  * CPU MMIO memcpy is suppressed on that path. */
+static inline void mmio_copy_row_u32(uint64_t mmio_row, const uint32_t *src_row, uint32_t cols)
+{
+    if (cols > 0 && (mmio_row & 7ULL) != 0) {
+        *(volatile uint32_t *)(uintptr_t)mmio_row = *src_row++;
+        mmio_row += 4;
+        cols--;
+    }
+    while (cols >= 2) {
+        uint64_t pair = (uint64_t)src_row[0] | ((uint64_t)src_row[1] << 32);
+        *(volatile uint64_t *)(uintptr_t)mmio_row = pair;
+        mmio_row += 8;
+        src_row += 2;
+        cols -= 2;
+    }
+    if (cols > 0) {
+        *(volatile uint32_t *)(uintptr_t)mmio_row = *src_row;
+    }
+}
+
 RuntimeValue rt_gui_present(RuntimeValue unused1, RuntimeValue unused2,
                              RuntimeValue unused3, RuntimeValue unused4)
 {
@@ -308,14 +327,12 @@ RuntimeValue rt_gui_present(RuntimeValue unused1, RuntimeValue unused2,
         }
     }
 
-    /* Bulk copy dirty region to MMIO framebuffer (row by row) */
+    /* Bulk copy dirty region to MMIO framebuffer (row by row, 64-bit aligned pairs) */
+    uint32_t cols = x2 - x1;
     for (uint32_t row = y1; row < y2; row++) {
         uint64_t mmio_row = g_fb_addr + ((uint64_t)row * g_fb_w + x1) * 4;
-        uint32_t *src_row = &g_shadow_buf[row * g_shadow_w + x1];
-        uint32_t cols = x2 - x1;
-        for (uint32_t col = 0; col < cols; col++) {
-            *(volatile uint32_t *)(uintptr_t)(mmio_row + col * 4) = src_row[col];
-        }
+        const uint32_t *src_row = &g_shadow_buf[row * g_shadow_w + x1];
+        mmio_copy_row_u32(mmio_row, src_row, cols);
     }
 
     dirty_reset();
@@ -386,11 +403,43 @@ RuntimeValue rt_gui_blend_fill(RuntimeValue xy, RuntimeValue wh,
     uint8_t  alpha = (uint8_t)(uint64_t)alpha_rv;
 
     /* Clamp to screen */
+    if (w == 0 || h == 0 || alpha == 0) return 0;
     if (x >= g_fb_w || y >= SCREEN_H) return 0;
     if (x + w > g_fb_w) w = (uint32_t)g_fb_w - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
 
     dirty_mark(x, y, w, h);
+
+    if (g_shadow_ready && g_shadow_buf && x + w <= g_shadow_w && y + h <= g_shadow_h) {
+        if (alpha == 255) {
+            for (uint32_t row = 0; row < h; row++) {
+                uint32_t *dst_row = &g_shadow_buf[(y + row) * g_shadow_w + x];
+                for (uint32_t col = 0; col < w; col++) {
+                    dst_row[col] = src;
+                }
+            }
+            return 0;
+        }
+        uint32_t a = (uint32_t)alpha;
+        uint32_t inv = 255u - a;
+        uint32_t sr_a = ((src >> 16) & 0xFFu) * a + 128u;
+        uint32_t sg_a = ((src >> 8) & 0xFFu) * a + 128u;
+        uint32_t sb_a = (src & 0xFFu) * a + 128u;
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t *dst_row = &g_shadow_buf[(y + row) * g_shadow_w + x];
+            for (uint32_t col = 0; col < w; col++) {
+                uint32_t dst = dst_row[col];
+                uint32_t dr = (dst >> 16) & 0xFFu;
+                uint32_t dg = (dst >> 8) & 0xFFu;
+                uint32_t db = dst & 0xFFu;
+                uint32_t rr = (sr_a + dr * inv) >> 8;
+                uint32_t rg = (sg_a + dg * inv) >> 8;
+                uint32_t rb = (sb_a + db * inv) >> 8;
+                dst_row[col] = 0xFF000000u | (rr << 16) | (rg << 8) | rb;
+            }
+        }
+        return 0;
+    }
 
     for (uint32_t row = 0; row < h; row++) {
         for (uint32_t col = 0; col < w; col++) {
@@ -484,10 +533,54 @@ static uint32_t blur_row_r[2048];
 static uint32_t blur_row_g[2048];
 static uint32_t blur_row_b[2048];
 
+#define BLUR_V_STRIP 64u
+static uint32_t blur_v_acc_r[BLUR_V_STRIP];
+static uint32_t blur_v_acc_g[BLUR_V_STRIP];
+static uint32_t blur_v_acc_b[BLUR_V_STRIP];
+static uint32_t blur_v_ring[64][BLUR_V_STRIP];
+
 static void box_blur_h(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t r)
 {
-    if (r == 0 || w == 0) return;
+    if (r == 0 || w == 0 || h == 0) return;
     uint32_t d = 2 * r + 1;
+    uint64_t recip = ((1ULL << 32) + (uint64_t)d - 1ULL) / (uint64_t)d;
+
+    if (g_shadow_ready && g_shadow_buf && x0 + w <= g_shadow_w && x0 + w <= (uint32_t)g_fb_w && w <= 2048u) {
+        uint32_t max_h = (y0 + h <= g_shadow_h) ? h : (g_shadow_h > y0 ? g_shadow_h - y0 : 0);
+        if (y0 + max_h > SCREEN_H) max_h = (SCREEN_H > y0) ? (SCREEN_H - y0) : 0;
+        for (uint32_t row = 0; row < max_h; row++) {
+            uint32_t *line = &g_shadow_buf[(y0 + row) * g_shadow_w + x0];
+
+            uint32_t acc_r = 0, acc_g = 0, acc_b = 0;
+            uint32_t init_n = d < w ? d : w;
+            for (uint32_t i = 0; i < init_n; i++) {
+                uint32_t idx = (i < r) ? 0 : (i - r);
+                uint32_t c = line[idx];
+                acc_r += (c >> 16) & 0xFFu;
+                acc_g += (c >> 8) & 0xFFu;
+                acc_b += c & 0xFFu;
+            }
+
+            for (uint32_t col = 0; col < w; col++) {
+                blur_row_r[col] = (uint32_t)(((uint64_t)acc_r * recip) >> 32);
+                blur_row_g[col] = (uint32_t)(((uint64_t)acc_g * recip) >> 32);
+                blur_row_b[col] = (uint32_t)(((uint64_t)acc_b * recip) >> 32);
+
+                uint32_t l_idx = (col > r) ? (col - r) : 0;
+                uint32_t r_idx = (col + r + 1u < w) ? (col + r + 1u) : (w - 1u);
+                uint32_t cl = line[l_idx];
+                uint32_t cr = line[r_idx];
+                acc_r += ((cr >> 16) & 0xFFu) - ((cl >> 16) & 0xFFu);
+                acc_g += ((cr >> 8) & 0xFFu) - ((cl >> 8) & 0xFFu);
+                acc_b += (cr & 0xFFu) - (cl & 0xFFu);
+            }
+
+            for (uint32_t col = 0; col < w; col++) {
+                line[col] = 0xFF000000u | (blur_row_r[col] << 16) | (blur_row_g[col] << 8) | blur_row_b[col];
+            }
+        }
+        return;
+    }
 
     for (uint32_t row = 0; row < h; row++) {
         uint32_t py = y0 + row;
@@ -506,9 +599,9 @@ static void box_blur_h(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_
 
         /* Slide window across row */
         for (uint32_t col = 0; col < w; col++) {
-            blur_row_r[col] = acc_r / d;
-            blur_row_g[col] = acc_g / d;
-            blur_row_b[col] = acc_b / d;
+            blur_row_r[col] = (uint32_t)(((uint64_t)acc_r * recip) >> 32);
+            blur_row_g[col] = (uint32_t)(((uint64_t)acc_g * recip) >> 32);
+            blur_row_b[col] = (uint32_t)(((uint64_t)acc_b * recip) >> 32);
 
             /* Remove left pixel, add right pixel */
             int32_t left = (int32_t)(x0 + col) - (int32_t)r;
@@ -536,8 +629,74 @@ static void box_blur_h(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_
 
 static void box_blur_v(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t r)
 {
-    if (r == 0 || h == 0) return;
+    if (r == 0 || w == 0 || h == 0) return;
     uint32_t d = 2 * r + 1;
+    uint64_t recip = ((1ULL << 32) + (uint64_t)d - 1ULL) / (uint64_t)d;
+
+    if (g_shadow_ready && g_shadow_buf && r < 64u &&
+        x0 + w <= g_shadow_w && x0 + w <= (uint32_t)g_fb_w &&
+        y0 + h <= g_shadow_h && y0 + h <= SCREEN_H) {
+        uint32_t init_n = d < h ? d : h;
+        for (uint32_t c0 = 0; c0 < w; c0 += BLUR_V_STRIP) {
+            uint32_t cw = (w - c0 < BLUR_V_STRIP) ? (w - c0) : BLUR_V_STRIP;
+            for (uint32_t k = 0; k < cw; k++) {
+                blur_v_acc_r[k] = 0;
+                blur_v_acc_g[k] = 0;
+                blur_v_acc_b[k] = 0;
+            }
+            for (uint32_t i = 0; i < init_n; i++) {
+                uint32_t sy = y0 + (i < r ? 0 : i - r);
+                const uint32_t *src_row = &g_shadow_buf[sy * g_shadow_w + x0 + c0];
+                for (uint32_t k = 0; k < cw; k++) {
+                    uint32_t c = src_row[k];
+                    blur_v_acc_r[k] += (c >> 16) & 0xFFu;
+                    blur_v_acc_g[k] += (c >> 8) & 0xFFu;
+                    blur_v_acc_b[k] += c & 0xFFu;
+                }
+            }
+
+            for (uint32_t row = 0; row < h; row++) {
+                uint32_t ring_idx = row & 63u;
+                uint32_t *ring_out = blur_v_ring[ring_idx];
+                uint32_t t_row = (row > r) ? (row - r) : 0;
+                uint32_t b_row = (row + r + 1u < h) ? (row + r + 1u) : (h - 1u);
+                const uint32_t *top_ptr = &g_shadow_buf[(y0 + t_row) * g_shadow_w + x0 + c0];
+                const uint32_t *bot_ptr = &g_shadow_buf[(y0 + b_row) * g_shadow_w + x0 + c0];
+
+                for (uint32_t k = 0; k < cw; k++) {
+                    uint32_t or_ = (uint32_t)(((uint64_t)blur_v_acc_r[k] * recip) >> 32);
+                    uint32_t og  = (uint32_t)(((uint64_t)blur_v_acc_g[k] * recip) >> 32);
+                    uint32_t ob  = (uint32_t)(((uint64_t)blur_v_acc_b[k] * recip) >> 32);
+                    ring_out[k] = 0xFF000000u | (or_ << 16) | (og << 8) | ob;
+
+                    uint32_t ct = top_ptr[k];
+                    uint32_t cb = bot_ptr[k];
+                    blur_v_acc_r[k] += ((cb >> 16) & 0xFFu) - ((ct >> 16) & 0xFFu);
+                    blur_v_acc_g[k] += ((cb >> 8) & 0xFFu) - ((ct >> 8) & 0xFFu);
+                    blur_v_acc_b[k] += (cb & 0xFFu) - (ct & 0xFFu);
+                }
+
+                if (row >= r) {
+                    uint32_t flush_row = row - r;
+                    const uint32_t *in_ring = blur_v_ring[flush_row & 63u];
+                    uint32_t *dst_row = &g_shadow_buf[(y0 + flush_row) * g_shadow_w + x0 + c0];
+                    for (uint32_t k = 0; k < cw; k++) {
+                        dst_row[k] = in_ring[k];
+                    }
+                }
+            }
+
+            uint32_t start_flush = (h > r) ? (h - r) : 0;
+            for (uint32_t r_flush = start_flush; r_flush < h; r_flush++) {
+                const uint32_t *in_ring = blur_v_ring[r_flush & 63u];
+                uint32_t *dst_row = &g_shadow_buf[(y0 + r_flush) * g_shadow_w + x0 + c0];
+                for (uint32_t k = 0; k < cw; k++) {
+                    dst_row[k] = in_ring[k];
+                }
+            }
+        }
+        return;
+    }
 
     for (uint32_t col = 0; col < w; col++) {
         uint32_t px = x0 + col;
@@ -555,9 +714,9 @@ static void box_blur_v(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_
 
         /* Use blur_row arrays as column buffer (max 768 < 1024) */
         for (uint32_t row = 0; row < h; row++) {
-            blur_row_r[row] = acc_r / d;
-            blur_row_g[row] = acc_g / d;
-            blur_row_b[row] = acc_b / d;
+            blur_row_r[row] = (uint32_t)(((uint64_t)acc_r * recip) >> 32);
+            blur_row_g[row] = (uint32_t)(((uint64_t)acc_g * recip) >> 32);
+            blur_row_b[row] = (uint32_t)(((uint64_t)acc_b * recip) >> 32);
 
             int32_t top = (int32_t)(y0 + row) - (int32_t)r;
             int32_t bot = (int32_t)(y0 + row) + (int32_t)r + 1;
@@ -618,6 +777,8 @@ RuntimeValue rt_gui_box_blur(RuntimeValue xy, RuntimeValue wh,
  *      Expected speedup: ~20x for full-width gradients.
  * =================================================================== */
 
+static uint32_t grad_h_row[2048];
+
 RuntimeValue rt_gui_gradient_h(RuntimeValue xy, RuntimeValue wh,
                                 RuntimeValue c1_rv, RuntimeValue c2_rv)
 {
@@ -628,14 +789,30 @@ RuntimeValue rt_gui_gradient_h(RuntimeValue xy, RuntimeValue wh,
     uint32_t c1 = (uint32_t)(uint64_t)c1_rv;
     uint32_t c2 = (uint32_t)(uint64_t)c2_rv;
 
+    if (w == 0 || h == 0) return 0;
     if (x >= g_fb_w || y >= SCREEN_H) return 0;
     if (x + w > g_fb_w) w = (uint32_t)g_fb_w - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
 
     dirty_mark(x, y, w, h);
 
+    uint32_t max_col = w > 1 ? w - 1 : 1;
+    if (g_shadow_ready && g_shadow_buf && w <= 2048u &&
+        x + w <= g_shadow_w && y + h <= g_shadow_h) {
+        for (uint32_t col = 0; col < w; col++) {
+            grad_h_row[col] = lerp_color(c1, c2, col, max_col);
+        }
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t *dst_row = &g_shadow_buf[(y + row) * g_shadow_w + x];
+            for (uint32_t col = 0; col < w; col++) {
+                dst_row[col] = grad_h_row[col];
+            }
+        }
+        return 0;
+    }
+
     for (uint32_t col = 0; col < w; col++) {
-        uint32_t color = lerp_color(c1, c2, col, w > 1 ? w - 1 : 1);
+        uint32_t color = lerp_color(c1, c2, col, max_col);
         for (uint32_t row = 0; row < h; row++) {
             fb_write(x + col, y + row, color);
         }
@@ -663,14 +840,27 @@ RuntimeValue rt_gui_gradient_v(RuntimeValue xy, RuntimeValue wh,
     uint32_t c1 = (uint32_t)(uint64_t)c1_rv;
     uint32_t c2 = (uint32_t)(uint64_t)c2_rv;
 
+    if (w == 0 || h == 0) return 0;
     if (x >= g_fb_w || y >= SCREEN_H) return 0;
     if (x + w > g_fb_w) w = (uint32_t)g_fb_w - x;
     if (y + h > SCREEN_H) h = SCREEN_H - y;
 
     dirty_mark(x, y, w, h);
 
+    uint32_t max_row = h > 1 ? h - 1 : 1;
+    if (g_shadow_ready && g_shadow_buf && x + w <= g_shadow_w && y + h <= g_shadow_h) {
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t color = lerp_color(c1, c2, row, max_row);
+            uint32_t *dst_row = &g_shadow_buf[(y + row) * g_shadow_w + x];
+            for (uint32_t col = 0; col < w; col++) {
+                dst_row[col] = color;
+            }
+        }
+        return 0;
+    }
+
     for (uint32_t row = 0; row < h; row++) {
-        uint32_t color = lerp_color(c1, c2, row, h > 1 ? h - 1 : 1);
+        uint32_t color = lerp_color(c1, c2, row, max_row);
         for (uint32_t col = 0; col < w; col++) {
             fb_write(x + col, y + row, color);
         }
@@ -718,10 +908,34 @@ RuntimeValue rt_gui_shadow(RuntimeValue xy, RuntimeValue wh,
     if (sy + sh > SCREEN_H) sh = SCREEN_H - sy;
 
     /* Draw dark rectangle */
-    for (uint32_t row = 0; row < sh; row++) {
-        for (uint32_t col = 0; col < sw; col++) {
-            uint32_t dst = fb_read(sx + col, sy + row);
-            fb_write(sx + col, sy + row, alpha_blend(dst, 0x00000000, (uint8_t)alpha));
+    if (g_shadow_ready && g_shadow_buf && sx + sw <= g_shadow_w && sy + sh <= g_shadow_h) {
+        uint32_t a = (uint32_t)(uint8_t)alpha;
+        if (a == 255u) {
+            for (uint32_t row = 0; row < sh; row++) {
+                uint32_t *dst_row = &g_shadow_buf[(sy + row) * g_shadow_w + sx];
+                for (uint32_t col = 0; col < sw; col++) {
+                    dst_row[col] = 0x00000000u;
+                }
+            }
+        } else if (a > 0u) {
+            uint32_t inv = 255u - a;
+            for (uint32_t row = 0; row < sh; row++) {
+                uint32_t *dst_row = &g_shadow_buf[(sy + row) * g_shadow_w + sx];
+                for (uint32_t col = 0; col < sw; col++) {
+                    uint32_t dst = dst_row[col];
+                    uint32_t rr = (((dst >> 16) & 0xFFu) * inv + 128u) >> 8;
+                    uint32_t rg = (((dst >> 8) & 0xFFu) * inv + 128u) >> 8;
+                    uint32_t rb = ((dst & 0xFFu) * inv + 128u) >> 8;
+                    dst_row[col] = 0xFF000000u | (rr << 16) | (rg << 8) | rb;
+                }
+            }
+        }
+    } else {
+        for (uint32_t row = 0; row < sh; row++) {
+            for (uint32_t col = 0; col < sw; col++) {
+                uint32_t dst = fb_read(sx + col, sy + row);
+                fb_write(sx + col, sy + row, alpha_blend(dst, 0x00000000, (uint8_t)alpha));
+            }
         }
     }
 
@@ -899,6 +1113,16 @@ RuntimeValue rt_gui_shadow_fill(RuntimeValue xy, RuntimeValue wh,
 
     dirty_mark(x, y, w, h);
 
+    if (g_shadow_ready && g_shadow_buf && x + w <= g_shadow_w && y + h <= g_shadow_h) {
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t *dst_row = &g_shadow_buf[(y + row) * g_shadow_w + x];
+            for (uint32_t col = 0; col < w; col++) {
+                dst_row[col] = c;
+            }
+        }
+        return 0;
+    }
+
     for (uint32_t row = 0; row < h; row++) {
         for (uint32_t col = 0; col < w; col++) {
             fb_write(x + col, y + row, c);
@@ -923,15 +1147,14 @@ RuntimeValue rt_gui_present_rect(RuntimeValue x_rv, RuntimeValue y_rv,
     uint32_t h = (uint32_t)(uint64_t)h_rv;
 
     if (!g_shadow_ready || !g_shadow_buf) return 0;
+    if (x >= g_shadow_w || y >= g_shadow_h) return 0;
     if (x + w > g_shadow_w) w = g_shadow_w - x;
     if (y + h > g_shadow_h) h = g_shadow_h - y;
 
     for (uint32_t row = y; row < y + h; row++) {
         uint64_t mmio_row = g_fb_addr + ((uint64_t)row * g_fb_w + x) * 4;
-        uint32_t *src = &g_shadow_buf[row * g_shadow_w + x];
-        for (uint32_t col = 0; col < w; col++) {
-            *(volatile uint32_t *)(uintptr_t)(mmio_row + col * 4) = src[col];
-        }
+        const uint32_t *src = &g_shadow_buf[row * g_shadow_w + x];
+        mmio_copy_row_u32(mmio_row, src, w);
     }
     return 0;
 }

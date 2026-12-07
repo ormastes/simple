@@ -36,8 +36,24 @@ static int riscv_load_elf_process(const unsigned char *elf, uint32_t elf_size,
 
 static void rv_memzero(void *ptr, uintptr_t len)
 {
-    unsigned char *p = (unsigned char *)ptr;
-    for (uintptr_t i = 0; i < len; i++) p[i] = 0;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    uintptr_t wsize = sizeof(uintptr_t);
+    uintptr_t wmask = wsize - 1U;
+    if (len >= wsize) {
+        while (((uintptr_t)p & wmask) != 0U) {
+            *p++ = 0;
+            len--;
+        }
+        while (len >= wsize) {
+            *(volatile uintptr_t *)p = 0;
+            p += wsize;
+            len -= wsize;
+        }
+    }
+    while (len > 0U) {
+        *p++ = 0;
+        len--;
+    }
 }
 
 static void rv_fence(void)

@@ -477,16 +477,67 @@ RuntimeValue rt_dealloc(RuntimeValue ptr)
 
 void *memcpy(void *dst, const void *src, size_t n)
 {
-    uint8_t       *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const uint8_t    *s = (const uint8_t *)src;
+    if (n >= 8U && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        while (n >= 32U) {
+            const uint64_t *ws = (const uint64_t *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[0] = ws[0];
+            wd[1] = ws[1];
+            wd[2] = ws[2];
+            wd[3] = ws[3];
+            d += 32;
+            s += 32;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            d += 8;
+            s += 8;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
+    }
     return dst;
 }
 
 void *memset(void *dst, int c, size_t n)
 {
-    uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    uint8_t b = (uint8_t)c;
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    if (n >= 8U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = b;
+            n--;
+        }
+        uint64_t pat = (uint64_t)b * 0x0101010101010101ULL;
+        while (n >= 32U) {
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[0] = pat;
+            wd[1] = pat;
+            wd[2] = pat;
+            wd[3] = pat;
+            d += 32;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *(volatile uint64_t *)d = pat;
+            d += 8;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = b;
+        n--;
+    }
     return dst;
 }
 
@@ -3758,8 +3809,21 @@ RuntimeValue rt_gui_hline(RuntimeValue y_val, RuntimeValue x_val, RuntimeValue c
     if (n <= 0 || (uint64_t)x >= g_fb_w) return 0;
     if ((uint64_t)x + (uint64_t)n > g_fb_w) n = (int64_t)(g_fb_w - (uint64_t)x);
     volatile uint32_t *dst = (volatile uint32_t *)(uintptr_t)g_fb_addr + (uint64_t)y * g_fb_w + (uint64_t)x;
-    for (int64_t i = 0; i < n; i++) {
-        dst[i] = c;
+    if (n > 0 && (((uintptr_t)dst) & 7ULL) != 0ULL) {
+        *dst++ = c;
+        n--;
+    }
+    if (n >= 2) {
+        uint64_t pair = (uint64_t)c | ((uint64_t)c << 32);
+        volatile uint64_t *dst64 = (volatile uint64_t *)dst;
+        while (n >= 2) {
+            *dst64++ = pair;
+            n -= 2;
+        }
+        dst = (volatile uint32_t *)dst64;
+    }
+    if (n > 0) {
+        *dst = c;
     }
     return 1;
 }

@@ -84,19 +84,23 @@ fn _bitmap_test(manager: PhysMemManager, page_index: u64) -> bool:
 
 fn _bitmap_clear_all(bitmap_addr: u64, size_bytes: u64):
     """Clear entire bitmap (mark all pages as allocated initially)."""
+    val all_ones: u64 = (0xFFFFFFFFu64 << 32) | 0xFFFFFFFFu64
     var i: u64 = 0
+    while i < size_bytes and ((bitmap_addr + i) & 7u64) != 0u64:
+        mmio_write8(bitmap_addr + i, 0xFF)
+        i = i + 1
+    while i + 8u64 <= size_bytes:
+        mmio_write64(bitmap_addr + i, all_ones)
+        i = i + 8u64
     while i < size_bytes:
-        mmio_write8(bitmap_addr + i, 0xFF)  # All allocated
+        mmio_write8(bitmap_addr + i, 0xFF)
         i = i + 1
 
 fn _bitmap_clear_run(manager: PhysMemManager, start_page: u64, page_count: u64):
     """Clear a whole run of page bits [start_page, start_page + page_count).
 
     Semantically identical to calling `_bitmap_clear` per page, but the full
-    interior bytes are written directly as 0x00 — no per-bit read-modify-write.
-    The identity-init free loop clears over 16K pages per call, and the seed
-    interpreter charges ~milliseconds per MMIO op, so per-bit clearing alone
-    blew the 300s child budget (2026-11-12, work/fix-pmm-crash-20261112).
+    interior bytes/qwords are written directly as 0x00 — no per-bit read-modify-write.
     """
     if page_count == 0:
         return
@@ -106,6 +110,12 @@ fn _bitmap_clear_run(manager: PhysMemManager, start_page: u64, page_count: u64):
         while bit % BITS_PER_BYTE != 0 and bit < last_bit:
             _bitmap_clear(manager, bit)
             bit = bit + 1
+    while bit + 64u64 <= last_bit and ((manager.bitmap_addr + bit / BITS_PER_BYTE) & 7u64) != 0u64:
+        mmio_write8(manager.bitmap_addr + bit / BITS_PER_BYTE, 0)
+        bit = bit + BITS_PER_BYTE
+    while bit + 64u64 <= last_bit:
+        mmio_write64(manager.bitmap_addr + bit / BITS_PER_BYTE, 0u64)
+        bit = bit + 64u64
     while bit + BITS_PER_BYTE <= last_bit:
         mmio_write8(manager.bitmap_addr + bit / BITS_PER_BYTE, 0)
         bit = bit + BITS_PER_BYTE
@@ -241,11 +251,8 @@ fn pmm_init(boot_info: BootOutputPort):
         if is_usable:
             val start_page = region.base.addr / PAGE_SIZE
             val page_count = region.size / PAGE_SIZE
-            var p: u64 = 0
-            while p < page_count:
-                _bitmap_clear(g_pmm, start_page + p)
-                g_pmm.free_pages = g_pmm.free_pages + 1
-                p = p + 1
+            _bitmap_clear_run(g_pmm, start_page, page_count)
+            g_pmm.free_pages = g_pmm.free_pages + page_count
 
     # Step 5: Re-mark the bitmap region itself as allocated
     val bitmap_start_page = bitmap_addr / PAGE_SIZE
@@ -378,11 +385,26 @@ fn _pmm_alloc_page_address() -> u64:
     if g_pmm.free_pages == 0:
         return 0
 
-    # Next-fit search: start from last allocation hint
+    # Next-fit search: start from last allocation hint, skipping full words/bytes
+    val all_ones: u64 = (0xFFFFFFFFu64 << 32) | 0xFFFFFFFFu64
     var index = g_pmm.last_alloc_index
     var checked: u64 = 0
 
     while checked < g_pmm.total_pages:
+        if (index % 64u64) == 0u64 and index + 64u64 <= g_pmm.total_pages and ((g_pmm.bitmap_addr + index / 8u64) & 7u64) == 0u64:
+            if mmio_read64(g_pmm.bitmap_addr + index / 8u64) == all_ones:
+                index = index + 64u64
+                if index >= g_pmm.total_pages:
+                    index = 0
+                checked = checked + 64u64
+                continue
+        if (index % 8u64) == 0u64 and index + 8u64 <= g_pmm.total_pages:
+            if mmio_read8(g_pmm.bitmap_addr + index / 8u64) == 0xFFu8:
+                index = index + 8u64
+                if index >= g_pmm.total_pages:
+                    index = 0
+                checked = checked + 8u64
+                continue
         if not _bitmap_test(g_pmm, index):
             # Found free page
             _bitmap_set(g_pmm, index)
@@ -447,9 +469,15 @@ fn pmm_alloc_pages(count: u64) -> PhysAddr?:
         var found = true
         var offset: u64 = 0
         while offset < count:
-            if _bitmap_test(g_pmm, start + offset):
+            val page_idx = start + offset
+            if (page_idx % 8u64) == 0u64 and page_idx + 8u64 <= g_pmm.total_pages:
+                if mmio_read8(g_pmm.bitmap_addr + page_idx / 8u64) == 0xFFu8:
+                    start = page_idx + 8u64
+                    found = false
+                    break
+            if _bitmap_test(g_pmm, page_idx):
                 # Page is allocated, skip past it
-                start = start + offset + 1
+                start = page_idx + 1
                 found = false
                 break
             offset = offset + 1

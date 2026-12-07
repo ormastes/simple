@@ -193,22 +193,45 @@ void *calloc(size_t n, size_t size)
     return ptr;
 }
 
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (n >= 8U && (((uintptr_t)d ^ (uintptr_t)s) & 7U) == 0U) {
+        while (((uintptr_t)d & 7U) != 0U) {
+            *d++ = *s++;
+            n--;
+        }
+        while (n >= 32U) {
+            const uint64_t *ws = (const uint64_t *)s;
+            volatile uint64_t *wd = (volatile uint64_t *)d;
+            wd[0] = ws[0];
+            wd[1] = ws[1];
+            wd[2] = ws[2];
+            wd[3] = ws[3];
+            d += 32;
+            s += 32;
+            n -= 32U;
+        }
+        while (n >= 8U) {
+            *(volatile uint64_t *)d = *(const uint64_t *)s;
+            d += 8;
+            s += 8;
+            n -= 8U;
+        }
+    }
+    while (n > 0U) {
+        *d++ = *s++;
+        n--;
+    }
+    return dst;
+}
+
 void *realloc(void *ptr, size_t size)
 {
     void *next = rv_alloc(size);
     if (!next || !ptr) return next;
-    unsigned char *dst = (unsigned char *)next;
-    const unsigned char *src = (const unsigned char *)ptr;
-    for (size_t i = 0; i < size; i++) dst[i] = src[i];
-    return next;
-}
-
-void *memcpy(void *dst, const void *src, size_t n)
-{
-    unsigned char *d = (unsigned char *)dst;
-    const unsigned char *s = (const unsigned char *)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
-    return dst;
+    return memcpy(next, ptr, size);
 }
 
 int memcmp(const void *a, const void *b, size_t n)
@@ -3351,8 +3374,33 @@ int64_t rt_file_read_regular_no_follow_last_failure(void)
  * through a volatile pointer to keep this loop from becoming memset(). */
 void *memset(void *destination, int value, size_t count)
 {
+    unsigned char b = (unsigned char)value;
     volatile unsigned char *out = (volatile unsigned char *)destination;
-    for (size_t index = 0u; index < count; ++index) out[index] = (unsigned char)value;
+    if (count >= 8U) {
+        while (((uintptr_t)out & 7U) != 0U) {
+            *out++ = b;
+            count--;
+        }
+        uint64_t pat = (uint64_t)b * 0x0101010101010101ULL;
+        while (count >= 32U) {
+            volatile uint64_t *wd = (volatile uint64_t *)out;
+            wd[0] = pat;
+            wd[1] = pat;
+            wd[2] = pat;
+            wd[3] = pat;
+            out += 32;
+            count -= 32U;
+        }
+        while (count >= 8U) {
+            *(volatile uint64_t *)out = pat;
+            out += 8;
+            count -= 8U;
+        }
+    }
+    while (count > 0U) {
+        *out++ = b;
+        count--;
+    }
     return destination;
 }
 

@@ -83,10 +83,27 @@ static void *rv_alloc(size_t size){
 static inline void *rv_calloc(size_t count, size_t size){
     size_t total = 0;
     if (!rv_size_mul(count, size, &total)) return 0;
-    unsigned char *p = (unsigned char *)rv_alloc(total);
+    volatile unsigned char *p = (volatile unsigned char *)rv_alloc(total);
     if (!p) return 0;
-    for (size_t i = 0; i < total; ++i) p[i] = 0;
-    return p;
+    volatile unsigned char *out = p;
+    size_t rem = total;
+    size_t wmask = sizeof(unsigned long) - 1U;
+    if (rem >= sizeof(unsigned long)) {
+        while (((size_t)(unsigned long)out & wmask) != 0U) {
+            *out++ = 0;
+            rem--;
+        }
+        while (rem >= sizeof(unsigned long)) {
+            *(volatile unsigned long *)out = 0UL;
+            out += sizeof(unsigned long);
+            rem -= sizeof(unsigned long);
+        }
+    }
+    while (rem > 0U) {
+        *out++ = 0;
+        rem--;
+    }
+    return (void *)p;
 }
 
 /* This bump allocator records no allocation extent, so copying an arbitrary

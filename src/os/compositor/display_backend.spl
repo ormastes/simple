@@ -125,6 +125,11 @@ impl CompositorBackend for GpuCompositorBackend:
             self.driver.put_pixel(x.to_u32(), y.to_u32(), color)
 
     me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if w <= 0 or h <= 0:
+            return
+        if x >= 0 and y >= 0 and x + w <= self.width and y + h <= self.height and pixels.len() >= (w * h).to_i64():
+            self.driver.blit_rect(x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), pixels)
+            return
         var row: i32 = 0
         while row < h:
             var col: i32 = 0
@@ -133,7 +138,7 @@ impl CompositorBackend for GpuCompositorBackend:
                 val dst_x = x + col
                 val dst_y = y + row
                 if dst_x >= 0 and dst_y >= 0 and dst_x < self.width and dst_y < self.height and src_idx >= 0 and src_idx < pixels.len():
-                    self.driver.fill_rect(dst_x.to_u32(), dst_y.to_u32(), 1u32, 1u32, pixels[src_idx])
+                    self.driver.put_pixel(dst_x.to_u32(), dst_y.to_u32(), pixels[src_idx])
                 col = col + 1
             row = row + 1
 
@@ -186,18 +191,23 @@ class FbCompositorBackend:
             passes = 2
         if radius >= 4u32:
             passes = 3
+        val count = rw * rh
+        var cur: [u32] = [0u32; count]
+        var nxt: [u32] = [0u32; count]
+        var r_in: i32 = 0
+        while r_in < rh:
+            val r_base = r_in * rw
+            val fb_y = (y0 + r_in).to_u32()
+            var c_in: i32 = 0
+            while c_in < rw:
+                cur[r_base + c_in] = self.fb.read_pixel((x0 + c_in).to_u32(), fb_y)
+                c_in = c_in + 1
+            r_in = r_in + 1
         var pass_i: i32 = 0
         while pass_i < passes:
-            var src: [u32] = [0u32; rw * rh]
-            var row: i32 = 0
-            while row < rh:
-                var col: i32 = 0
-                while col < rw:
-                    src[row * rw + col] = self.fb.read_pixel((x0 + col).to_u32(), (y0 + row).to_u32())
-                    col = col + 1
-                row = row + 1
             var row2: i32 = 0
             while row2 < rh:
+                val out_base = row2 * rw
                 var col2: i32 = 0
                 while col2 < rw:
                     var sum_r: i32 = 0
@@ -206,24 +216,29 @@ class FbCompositorBackend:
                     var n: i32 = 0
                     var dy: i32 = -1
                     while dy <= 1:
-                        var dx: i32 = -1
-                        while dx <= 1:
-                            val nx = col2 + dx
-                            val ny = row2 + dy
-                            if nx >= 0 and nx < rw and ny >= 0 and ny < rh:
-                                val p = src[ny * rw + nx]
-                                sum_r = sum_r + ((p >> 16) & 0xFF).to_i32()
-                                sum_g = sum_g + ((p >> 8) & 0xFF).to_i32()
-                                sum_b = sum_b + (p & 0xFF).to_i32()
-                                n = n + 1
-                            dx = dx + 1
+                        val ny = row2 + dy
+                        if ny >= 0 and ny < rh:
+                            val ny_base = ny * rw
+                            var dx: i32 = -1
+                            while dx <= 1:
+                                val nx = col2 + dx
+                                if nx >= 0 and nx < rw:
+                                    val p = cur[ny_base + nx]
+                                    sum_r = sum_r + ((p >> 16) & 0xFF).to_i32()
+                                    sum_g = sum_g + ((p >> 8) & 0xFF).to_i32()
+                                    sum_b = sum_b + (p & 0xFF).to_i32()
+                                    n = n + 1
+                                dx = dx + 1
                         dy = dy + 1
                     if n > 0:
-                        val out = 0xFF000000u32 | (((sum_r / n).to_u32() & 0xFFu32) << 16) | (((sum_g / n).to_u32() & 0xFFu32) << 8) | ((sum_b / n).to_u32() & 0xFFu32)
-                        self.fb.framebuffer_put_pixel_argb((x0 + col2).to_u32(), (y0 + row2).to_u32(), out)
+                        nxt[out_base + col2] = 0xFF000000u32 | (((sum_r / n).to_u32() & 0xFFu32) << 16) | (((sum_g / n).to_u32() & 0xFFu32) << 8) | ((sum_b / n).to_u32() & 0xFFu32)
                     col2 = col2 + 1
                 row2 = row2 + 1
+            val tmp = cur
+            cur = nxt
+            nxt = tmp
             pass_i = pass_i + 1
+        self.fb.blit_argb32(x0.to_u32(), y0.to_u32(), rw.to_u32(), rh.to_u32(), cur)
 
     me gradient_v(x: i32, y: i32, w: i32, h: i32, color_top: u32, color_bottom: u32):
         if w <= 0 or h <= 0:
@@ -311,9 +326,14 @@ impl CompositorBackend for FbCompositorBackend:
 
     me put_pixel(x: i32, y: i32, color: u32):
         if x >= 0 and y >= 0 and x < self.width() and y < self.height():
-            self.fb.framebuffer_put_pixel_argb(x.to_u32(), y.to_u32(), color)
+            self.fb.put_pixel_u32(x.to_u32(), y.to_u32(), color)
 
     me blit_pixels(x: i32, y: i32, w: i32, h: i32, pixels: [u32]):
+        if w <= 0 or h <= 0:
+            return
+        if x >= 0 and y >= 0:
+            self.fb.blit_argb32(x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), pixels)
+            return
         var row: i32 = 0
         while row < h:
             var col: i32 = 0
