@@ -58,6 +58,7 @@ Options:
   --no-library-units         Use flat src -> .o per-file linking (default)
   --stream-log               Tee compiler output live to stdout while writing logs
   --cache-dir <dir>          Incremental build cache directory (shared frontend/HIR)
+  --runtime-bundle <name>    Runtime bundle: core-c-bootstrap (default) | full | host
   --runtime-path <dir>       Prebuilt runtime library directory passed to native-build
   --llvm-bin <dir>           Directory containing clang, ld.lld (Linux host)
   --llvm-mingw <dir>         Root directory of llvm-mingw UCRT toolchain (Linux -> MinGW)
@@ -206,16 +207,29 @@ resolve_platform() {
 }
 
 resolve_tools_csv() {
-  case "$1" in
-    all) echo "$ALL_TOOLS" ;;
-    core) echo "$CORE_TOOLS" ;;
-    mcp) echo "$MCP_TOOLS" ;;
-    caret) echo "$CARET_TOOLS" ;;
-    devhub) echo "$DEVHUB_TOOLS" ;;
-    caret_devhub) echo "$CARET_DEVHUB_TOOLS" ;;
-    macos_sandbox) echo "$MACOS_SANDBOX_TOOLS" ;;
-    *) echo "$1" ;;
-  esac
+  _out_csv=""
+  _old_ifs=$IFS
+  IFS=','
+  for _tok in $1; do
+    [ -n "$_tok" ] || continue
+    case "$_tok" in
+      all) _exp="$ALL_TOOLS" ;;
+      core) _exp="$CORE_TOOLS" ;;
+      mcp) _exp="$MCP_TOOLS" ;;
+      caret) _exp="$CARET_TOOLS" ;;
+      devhub) _exp="$DEVHUB_TOOLS" ;;
+      caret_devhub) _exp="$CARET_DEVHUB_TOOLS" ;;
+      macos_sandbox) _exp="$MACOS_SANDBOX_TOOLS" ;;
+      *) _exp="$_tok" ;;
+    esac
+    if [ -z "$_out_csv" ]; then
+      _out_csv="$_exp"
+    else
+      _out_csv="${_out_csv},${_exp}"
+    fi
+  done
+  IFS=$_old_ifs
+  echo "$_out_csv"
 }
 
 # Resolve tool metadata into TOOL_ENTRY, TOOL_KIND, TOOL_EXTRA_SOURCES
@@ -611,6 +625,12 @@ run_selftest() {
   printf '%s\n' "$_dry_cdev" | grep -Fqx 'TOOL_EXTRA_SOURCES=devhub:src/compositions/cuda_disabled src/compositions/core_host_slim' || { echo "SELFTEST FAIL: missing core_host_slim for devhub" >&2; exit 1; }
   _dry_devhub_def=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/devhub-def" --tools devhub --composition=default --dry-run)
   printf '%s\n' "$_dry_devhub_def" | grep -Fqx 'TOOL_EXTRA_SOURCES=devhub:src/compositions/cuda_disabled src/compositions/backends_host_only' || { echo "SELFTEST FAIL: unexpected extra sources for devhub --composition=default" >&2; exit 1; }
+  _dry_combo=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/combo" --tools caret,macos_sandbox --runtime-bundle=full --dry-run)
+  printf '%s\n' "$_dry_combo" | grep -Fqx 'RUNTIME_BUNDLE=full' || { echo "SELFTEST FAIL: missing RUNTIME_BUNDLE=full" >&2; exit 1; }
+  printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=caret' || { echo "SELFTEST FAIL: missing caret in combo" >&2; exit 1; }
+  printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=cs' || { echo "SELFTEST FAIL: missing cs in combo" >&2; exit 1; }
+  printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_worker' || { echo "SELFTEST FAIL: missing macos_sandbox_worker in combo" >&2; exit 1; }
+  printf '%s\n' "$_dry_combo" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_host' || { echo "SELFTEST FAIL: missing macos_sandbox_host in combo" >&2; exit 1; }
   echo "PASS — cross-compile-platform-tools selftest (11 platforms, 16 tools + dry-run verified)"
   exit 0
 }
@@ -629,6 +649,7 @@ FILE_WORKERS="${SIMPLE_FILE_WORKERS:-}"
 LIBRARY_UNITS="${SIMPLE_RC_LIBRARY_UNITS:-0}"
 STREAM_LOG="${SIMPLE_CROSS_RC_STREAM_LOG:-0}"
 CACHE_DIR=""
+RUNTIME_BUNDLE="${SIMPLE_TOOLS_RUNTIME_BUNDLE:-core-c-bootstrap}"
 RUNTIME_PATH=""
 LLVM_BIN=""
 LLVM_MINGW_DIR=""
@@ -670,6 +691,8 @@ while [ "$#" -gt 0 ]; do
     --stream-log) STREAM_LOG=1; shift ;;
     --cache-dir) CACHE_DIR=${2:?}; shift 2 ;;
     --cache-dir=*) CACHE_DIR=${1#*=}; shift ;;
+    --runtime-bundle) RUNTIME_BUNDLE=${2:?}; shift 2 ;;
+    --runtime-bundle=*) RUNTIME_BUNDLE=${1#*=}; shift ;;
     --runtime-path) RUNTIME_PATH=${2:?}; shift 2 ;;
     --runtime-path=*) RUNTIME_PATH=${1#*=}; shift ;;
     --llvm-bin) LLVM_BIN=${2:?}; shift 2 ;;
@@ -753,6 +776,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "FAMILY=$T_FAMILY"
   echo "VARIANT=$VARIANT"
   echo "COMPOSITION=$COMPOSITION"
+  echo "RUNTIME_BUNDLE=$RUNTIME_BUNDLE"
   echo "LINK_MODE=$LINK_MODE"
   echo "FILE_WORKERS=$FILE_WORKERS"
   echo "LIBRARY_UNITS=$LIBRARY_UNITS"
@@ -1017,7 +1041,7 @@ for _t in $(printf '%s' "$TOOLS_CSV" | tr ',' ' '); do
   set -- \
     --target "$T_TRIPLE" \
     --backend llvm \
-    --runtime-bundle core-c-bootstrap \
+    --runtime-bundle "$RUNTIME_BUNDLE" \
     --source src/compositions/kernel_llvm_cranelift
   for _extra_src in $TOOL_EXTRA_SOURCES; do
     case "$_extra_src" in
@@ -1141,7 +1165,7 @@ fi
 } > "$OUT_DIR/receipt.sdn"
 
 cat "$OUT_DIR/receipt.sdn"
-if [ "$OVERALL_STATUS" = "failed" ]; then
+if [ "$OVERALL_STATUS" != "ok" ]; then
   exit 1
 fi
 exit 0

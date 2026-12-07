@@ -2,6 +2,7 @@
 # Extracted from mod.spl for modularity
 
 use std.nogc_sync_mut.io.process_governor (proc_slot_acquire, proc_slot_release, proc_slot_acquire_until)
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_free}
 use std.nogc_sync_mut.io.time_ops.{time_now_micros}
 use std.nogc_sync_mut.fs.host_path.{host_path_native, host_is_windows_host, host_path_is_absolute}
 use std.nogc_sync_mut.sffi.process_capture.{process_capture_bounded_native}
@@ -957,9 +958,23 @@ pub(package) fn process_observation_owner_capture_cancel_v1(initial: ProcessObse
     (lease, Ok(OwnedProcessCancelReceipt(version: words[0], accepted: words[1] != 0,
         term_sent: words[2] != 0, runtime_error: words[3])))
 
+# Pure-Simple HIR interpreter (`interpreter_run_abi.spl`) allocates synthetic
+# atomic handles in [2097152, 3145728), whereas Rust runtime counters start at
+# 1, SimpleOS slots start at 4096, and C heap pointers lie outside that band.
+# Detecting it first avoids calling rt_is_interpreter_runtime on older
+# self-hosted compiler binaries built before that ABI arm existed.
+fn _process_is_pure_hir_interpreter_v1() -> bool:
+    val probe = atomic_int_new(0)
+    val is_pure_hir = probe >= 2097152 and probe < 3145728
+    if probe != 0:
+        atomic_int_free(probe)
+    is_pure_hir
+
 # Existing mode gates, no new runtime export. Called before facade registry
 # access, then the actual platform process/canonical-thread origin check runs.
 pub(package) fn process_capture_native_mode_check_v1() -> Result<(), text>:
+    if _process_is_pure_hir_interpreter_v1():
+        return Err("process-capture-native-provider-required")
     val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     if interpreted or jit: return Err("process-capture-native-provider-required")
@@ -972,6 +987,8 @@ pub(package) fn process_capture_native_mode_check_v1() -> Result<(), text>:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_runtime_is_aot_native_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @allow(primitive_api)
 pub fn process_runtime_is_aot_native_v1() -> bool:
+    if _process_is_pure_hir_interpreter_v1():
+        return false
     val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     not interpreted and not jit
@@ -2271,6 +2288,8 @@ pub fn process_environment_key_valid_v1(key: text) -> bool:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_run_bounded_environment_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn process_run_bounded_environment_v1(command: text, args: [text], environment: [(text, text)], timeout_ms: i64, max_output_bytes: i64) -> Result<ProcessResult, text>:
     if not host_is_windows_host(): return Err("explicit child environment capture is not implemented for this host")
+    if _process_is_pure_hir_interpreter_v1():
+        return Err("child environment capture requires the matching native C provider")
     val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     if interpreted or jit: return Err("child environment capture requires the matching native C provider")
@@ -2313,6 +2332,8 @@ pub fn process_spawn_environment_overlay_native_v1(command: text, args: [text], 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_admitted_capture_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn process_admitted_capture_v1(command: text, args: [text], environment: [text], mode: i64,
         timeout_ms: i64, max_output_bytes: i64, expires_at_unix_ms: i64) -> Result<ProcessResult, text>:
+    if _process_is_pure_hir_interpreter_v1():
+        return Err("launch-admission-requires-native-core-c-provider-before-effect")
     val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     if interpreted or jit: return Err("launch-admission-requires-native-core-c-provider-before-effect")
@@ -2357,6 +2378,8 @@ pub fn process_run_bounded_admitted_v1(command: text, args: [text], timeout_ms: 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in process_run_bounded_observed_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn process_run_bounded_observed_v1(command: text, args: [text], timeout_ms: i64,
         max_output_bytes: i64) -> Result<ProcessResult, text>:
+    if _process_is_pure_hir_interpreter_v1():
+        return Err("observed-capture-requires-native-core-c-provider-before-effect")
     val interpreted = unsafe(capabilities: [ffi]): rt_is_interpreter_runtime()
     val jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
     if interpreted or jit: return Err("observed-capture-requires-native-core-c-provider-before-effect")
