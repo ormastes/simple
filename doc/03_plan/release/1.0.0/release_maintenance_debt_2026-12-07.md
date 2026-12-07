@@ -13,7 +13,7 @@ Baseline: `810bba72e18e45cb9b8970583db04f650d3a59cd` (`release/1.0.0`, 2026-12-0
 
 | Phase | TODO | Scope | Exit evidence | State |
 |---|---:|---|---|---|
-| 1 | 952 | DB integrity and ownership: audit shards, duplicates, orphan records, lifecycle conflicts; distinguish historical and active records | Registration selftest and full audit; per-ID reconciled inventory, with unresolved records retained | Open |
+| 1 | 952 | DB integrity and ownership: audit shards, duplicates, orphan records, lifecycle conflicts; distinguish historical and active records | Registration selftest and full audit; per-ID reconciled inventory, with unresolved records retained | In progress: [batch 1](release_maintenance_phase1_batch1_2026-12-07.md) |
 | 2 | 953 | P0/P1 bugs, including verification-pending, prioritized by impact and reproducibility | Claimed IDs, focused regression, exact fix/verification receipts and owner lifecycle decisions | Open |
 | 3 | 954 | Remaining bug and TODO debt in bounded area batches | Every active ID assigned to fixed, verified, duplicate/superseded with evidence, or blocked with concrete prerequisite; no silent deletion | Open |
 | 4 | 955 | Warnings, lint, deprecation and allow-list root causes | Strict lint/compile results and intentional exceptions with reasons; no warning suppression as repair | Open |
@@ -40,4 +40,4 @@ Use `doc/07_guide/infra/tracking/sync_tracking_db_status.md` and canonical bug/T
 
 ## Fixed/handled log
 
-No bug or test is claimed fixed by this initial plan. Update with exact IDs, dispositions, evidence paths and merged PRs as phases run; blocked entries must record prerequisite and next owner action. Research and baseline counts are complete for intake, not phase 1 reconciliation.
+Batch 1 records 42 tracking repairs (not implementation fixes) and two new maintenance prerequisites, TODO 985–986. See [phase 1 dispositions](inputs_2026-12-07/phase1_batch1_dispositions.sdn). No bug or test is claimed fixed by these tracking-only changes. Update with exact IDs, dispositions, evidence paths and merged PRs as phases run; blocked entries must record prerequisite and next owner action. Research and baseline counts are complete for intake, not phase 1 reconciliation.
