@@ -1,0 +1,1247 @@
+# Lockless incremental SCV admission with dirty-path, dependency-witness,
+# negative-lookup journal, symlink-retarget tracking, and commit-only isolation.
+#
+# All journal records are content-addressed or swapped atomically via
+# `file_atomic_write` / `compile_source_inventory_publish_blob_v1`.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.io_runtime.{dir_list_or_empty}
+use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write, file_exists, file_is_regular_no_follow,
+    file_read_regular_no_follow_bounded
+}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_session_heap_live_v1}
+use std.scv.compile_cost_v1.{
+    ScvAdmissionTelemetryV1,
+    scv_admission_telemetry_snapshot_v1, scv_admission_telemetry_delta_v1,
+    scv_admission_telemetry_record_git_exec_v1, scv_admission_telemetry_record_stat_v1,
+    scv_admission_telemetry_record_open_v1, scv_admission_telemetry_record_read_v1,
+    scv_admission_telemetry_record_hash_v1, scv_admission_telemetry_record_decode_v1,
+    scv_admission_telemetry_record_dir_visit_v1, scv_admission_telemetry_record_generation_reuse_hit_v1,
+    scv_admission_telemetry_record_retry_v1
+}
+use std.scv.compile_source_inventory.{
+    COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1, COMPILE_SOURCE_INVENTORY_SCHEMA_V1,
+    CompileSourceAdmittedHandleV1, CompileSourceEventV1, CompileSourceInventoryEntryV1,
+    CompileSourceInventoryReadV1, CompileSourceInventoryV1,
+    compile_source_inventory_admitted_handle_build_v1,
+    compile_source_inventory_admitted_handle_get_v1,
+    compile_source_inventory_apply_and_publish_v1,
+    compile_source_inventory_cache_root_valid_v1,
+    compile_source_inventory_digest_valid_v1,
+    compile_source_inventory_filesystem_event_v1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_handle_lookup_v1,
+    compile_source_inventory_handle_normalize_path_v1,
+    compile_source_inventory_path_valid_v1,
+    compile_source_inventory_publish_blob_v1,
+    compile_source_inventory_read_pointer_content_v1
+}
+
+val SCV_INCREMENTAL_JOURNAL_SCHEMA_V1: text = "simple-scv-incremental-journal-v1"
+val SCV_INCREMENTAL_ADMISSION_ATTEMPTS_V1: i64 = 4
+val SCV_INCREMENTAL_GIT_TIMEOUT_MS_V1: i64 = 120000
+val SCV_INCREMENTAL_GIT_MAX_BYTES_V1: i64 = 16 * 1024 * 1024
+
+pub struct ScvIncrementalChangeEventV1:
+    kind: text
+    path: text
+    related: text = ""
+
+@allow(primitive_api) # reason: carries commit_only flag and integer generation for incremental admission journal
+pub struct ScvIncrementalJournalV1:
+    valid: bool
+    reason: text
+    checkout_root: text
+    cache_root: text
+    generation: i64
+    inventory_digest: text
+    git_head: text
+    commit_only: bool
+    watcher_state: text
+    dirty_digests: Dict<text, text>
+    untracked_paths: [text]
+    dir_membership: Dict<text, text>
+    symlink_targets: Dict<text, text>
+    dependency_witnesses: Dict<text, [text]>
+    negative_lookups: Dict<text, [text]>
+
+@allow(primitive_api) # reason: reports reconciled/changed booleans alongside typed handle, journal, and telemetry
+pub struct ScvIncrementalAdmissionResultV1:
+    valid: bool
+    reason: text
+    reconciled: bool
+    changed: bool
+    invalidated_paths: [text]
+    invalidated_dependents: [text]
+    handle: CompileSourceAdmittedHandleV1
+    journal: ScvIncrementalJournalV1
+    telemetry: ScvAdmissionTelemetryV1
+
+@allow(primitive_api) # reason: reports concurrent generation capture outcome and retry count
+pub struct ScvIncrementalConcurrentCaptureV1:
+    winner_valid: bool
+    follower_valid: bool
+    pinned_before_valid: bool
+    retries_observed: i64
+    pinned_digest: text
+    winner_digest: text
+    follower_digest: text
+    pinned_handle: CompileSourceAdmittedHandleV1
+    winner_handle: CompileSourceAdmittedHandleV1
+    follower_handle: CompileSourceAdmittedHandleV1
+
+fn _scv_inc_empty_handle(reason: text = "") -> CompileSourceAdmittedHandleV1:
+    CompileSourceAdmittedHandleV1(
+        valid: false,
+        reason: reason,
+        cache_root: "",
+        checkout_root: "",
+        digest: "",
+        generation: -1,
+        pointer_content: "",
+        inventory: CompileSourceInventoryV1(COMPILE_SOURCE_INVENTORY_SCHEMA_V1, 0, []),
+        normalized_path_index: {},
+        logical_file_index: {},
+        known_dirs: {},
+        tool_manifest_id: "")
+
+fn _scv_inc_empty_journal(reason: text = "") -> ScvIncrementalJournalV1:
+    ScvIncrementalJournalV1(
+        valid: false,
+        reason: reason,
+        checkout_root: "",
+        cache_root: "",
+        generation: -1,
+        inventory_digest: "",
+        git_head: "",
+        commit_only: false,
+        watcher_state: "unknown",
+        dirty_digests: {},
+        untracked_paths: [],
+        dir_membership: {},
+        symlink_targets: {},
+        dependency_witnesses: {},
+        negative_lookups: {})
+
+fn _scv_inc_invalid_result(
+    reason: text, before_telem: ScvAdmissionTelemetryV1, reconciled: bool = false
+) -> ScvIncrementalAdmissionResultV1:
+    val after_telem = scv_admission_telemetry_snapshot_v1()
+    ScvIncrementalAdmissionResultV1(
+        valid: false,
+        reason: reason,
+        reconciled: reconciled,
+        changed: false,
+        invalidated_paths: [],
+        invalidated_dependents: [],
+        handle: _scv_inc_empty_handle(reason),
+        journal: _scv_inc_empty_journal(reason),
+        telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+
+fn _scv_inc_sort_unique(values: [text]) -> [text]:
+    var copy = values
+    copy.sort()
+    var out: [text] = []
+    var prev = ""
+    for item in copy:
+        if item != "" and item != prev:
+            out.push(item)
+            prev = item
+    out
+
+fn _scv_inc_safe_field(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r") and not value.contains("\t") and not value.contains("|")
+
+fn _scv_inc_escape(value: text) -> text:
+    value.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D").replace("\t", "%09").replace("|", "%7C").replace(",", "%2C")
+
+fn _scv_inc_unescape(value: text) -> text:
+    value.replace("%2C", ",").replace("%7C", "|").replace("%09", "\t").replace("%0D", "\r").replace("%0A", "\n").replace("%25", "%")
+
+fn _scv_inc_norm_root(root: text) -> text:
+    var out = root.replace("\\", "/")
+    while out.byte_len() > 1 and out.ends_with("/"):
+        out = out.substring(0, out.byte_len() - 1)
+    out
+
+fn _scv_inc_join_abs(root: text, rel: text) -> text:
+    val nr = _scv_inc_norm_root(root)
+    if nr == "/": "/" + rel else: nr + "/" + rel
+
+fn _scv_inc_parent_rel(rel_path: text) -> text:
+    val slash = rel_path.last_index_of("/")
+    if slash <= 0: "" else: rel_path.substring(0, slash)
+
+fn _scv_inc_storage(cache_root: text) -> text:
+    "{cache_root}/incremental-admission"
+
+fn _scv_inc_current_path(cache_root: text) -> text:
+    "{_scv_inc_storage(cache_root)}/CURRENT"
+
+fn _scv_inc_journal_blob_path(cache_root: text, journal_digest: text) -> text:
+    "{_scv_inc_storage(cache_root)}/generations/{journal_digest}.journal"
+
+fn _scv_inc_git_oid_valid(head: text) -> bool:
+    if head.len() != 40 and head.len() != 64:
+        return false
+    for ch in head:
+        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
+            return false
+    true
+
+fn _scv_inc_git_run(root: text, args: [text]) -> text?:
+    scv_admission_telemetry_record_git_exec_v1(1)
+    val (stdout, _stderr, status) = process_run_bounded(
+        "git", ["-C", root, "--no-optional-locks"] + args,
+        SCV_INCREMENTAL_GIT_TIMEOUT_MS_V1, SCV_INCREMENTAL_GIT_MAX_BYTES_V1)
+    if status != 0:
+        return None
+    Some(stdout)
+
+fn _scv_inc_scope_matches(rel_path: text, source_roots: [text], norm_root: text) -> bool:
+    if source_roots.len() == 0:
+        return true
+    for raw_scope in source_roots:
+        val scope = compile_source_inventory_handle_normalize_path_v1(norm_root, raw_scope)
+        if scope == "" or scope == ".":
+            return true
+        if rel_path == scope or rel_path.starts_with(scope + "/"):
+            return true
+    false
+
+fn _scv_inc_probe_symlink_or_regular(abs_path: text) -> (bool, bool, text):
+    # Returns (exists_any, is_regular_no_follow, symlink_descriptor).
+    # Note: file_is_regular_no_follow is false for symlinks/reparse points.
+    scv_admission_telemetry_record_stat_v1(2)
+    val is_reg = file_is_regular_no_follow(abs_path)
+    if is_reg:
+        return (true, true, "regular")
+    val is_dir = dir_is_real_no_follow(abs_path)
+    if is_dir:
+        return (true, false, "dir")
+    scv_admission_telemetry_record_stat_v1(1)
+    val ex = file_exists(abs_path)
+    val canon = file_canonicalize(abs_path)
+    if ex or canon.is_some():
+        val target = canon ?? ""
+        return (true, false, "symlink:" + target)
+    (false, false, "")
+
+fn _scv_inc_read_regular_text(abs_path: text) -> text?:
+    scv_admission_telemetry_record_stat_v1(1)
+    if not file_is_regular_no_follow(abs_path):
+        return None
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
+    match file_read_regular_no_follow_bounded(abs_path, COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1):
+        case Ok(content): Some(content)
+        case Err(_): None
+
+fn _scv_inc_dir_membership_digest(abs_dir: text) -> text:
+    scv_admission_telemetry_record_dir_visit_v1(1)
+    scv_admission_telemetry_record_stat_v1(1)
+    if not dir_is_real_no_follow(abs_dir):
+        return ""
+    var entries = dir_list_or_empty(abs_dir)
+    entries = _scv_inc_sort_unique(entries)
+    scv_admission_telemetry_record_hash_v1(1)
+    sha256_text(entries.join("\n"))
+
+pub fn scv_incremental_journal_encode_v1(journal: ScvIncrementalJournalV1) -> text:
+    if not journal.valid or journal.generation < 0:
+        return ""
+    if not compile_source_inventory_digest_valid_v1(journal.inventory_digest):
+        return ""
+    if journal.git_head != "" and not _scv_inc_git_oid_valid(journal.git_head):
+        return ""
+    var lines: [text] = [
+        SCV_INCREMENTAL_JOURNAL_SCHEMA_V1,
+        "checkout_root=" + _scv_inc_escape(journal.checkout_root),
+        "generation=" + journal.generation.to_text(),
+        "inventory_digest=" + journal.inventory_digest,
+        "git_head=" + journal.git_head,
+        "commit_only=" + (if journal.commit_only: "1" else: "0"),
+        "watcher_state=" + journal.watcher_state
+    ]
+    var dirty_keys = _scv_inc_sort_unique(journal.dirty_digests.keys())
+    lines.push("dirty_count=" + dirty_keys.len().to_text())
+    for k in dirty_keys:
+        lines.push("D\t" + _scv_inc_escape(k) + "\t" + journal.dirty_digests[k])
+    val untracked = _scv_inc_sort_unique(journal.untracked_paths)
+    lines.push("untracked_count=" + untracked.len().to_text())
+    for p in untracked:
+        lines.push("U\t" + _scv_inc_escape(p))
+    var dir_keys = _scv_inc_sort_unique(journal.dir_membership.keys())
+    lines.push("dir_count=" + dir_keys.len().to_text())
+    for k in dir_keys:
+        lines.push("M\t" + _scv_inc_escape(k) + "\t" + journal.dir_membership[k])
+    var sym_keys = _scv_inc_sort_unique(journal.symlink_targets.keys())
+    lines.push("symlink_count=" + sym_keys.len().to_text())
+    for k in sym_keys:
+        lines.push("S\t" + _scv_inc_escape(k) + "\t" + _scv_inc_escape(journal.symlink_targets[k]))
+    var dep_keys = _scv_inc_sort_unique(journal.dependency_witnesses.keys())
+    lines.push("witness_count=" + dep_keys.len().to_text())
+    for k in dep_keys:
+        val deps = _scv_inc_sort_unique(journal.dependency_witnesses[k])
+        var enc_deps: [text] = []
+        for d in deps:
+            enc_deps.push(_scv_inc_escape(d))
+        lines.push("W\t" + _scv_inc_escape(k) + "\t" + enc_deps.join(","))
+    var neg_keys = _scv_inc_sort_unique(journal.negative_lookups.keys())
+    lines.push("neg_count=" + neg_keys.len().to_text())
+    for k in neg_keys:
+        val deps = _scv_inc_sort_unique(journal.negative_lookups[k])
+        var enc_deps: [text] = []
+        for d in deps:
+            enc_deps.push(_scv_inc_escape(d))
+        lines.push("N\t" + _scv_inc_escape(k) + "\t" + enc_deps.join(","))
+    lines.join("\n")
+
+pub fn scv_incremental_journal_decode_v1(
+    cache_root: text, content: text, expected_digest: text = ""
+) -> ScvIncrementalJournalV1:
+    scv_admission_telemetry_record_decode_v1(1)
+    if expected_digest != "":
+        scv_admission_telemetry_record_hash_v1(1)
+        if not compile_source_inventory_digest_valid_v1(expected_digest) or sha256_text(content) != expected_digest:
+            return _scv_inc_empty_journal("journal-digest-mismatch")
+    val lines = content.split("\n")
+    if lines.len() < 13 or lines[0] != SCV_INCREMENTAL_JOURNAL_SCHEMA_V1:
+        return _scv_inc_empty_journal("journal-header-invalid")
+    if (not lines[1].starts_with("checkout_root=") or
+            not lines[2].starts_with("generation=") or
+            not lines[3].starts_with("inventory_digest=") or
+            not lines[4].starts_with("git_head=") or
+            not lines[5].starts_with("commit_only=") or
+            not lines[6].starts_with("watcher_state=")):
+        return _scv_inc_empty_journal("journal-metadata-invalid")
+    val checkout_root = _scv_inc_unescape(lines[1].substring(14))
+    val generation = lines[2].substring(11).to_i64() ?? -1
+    val inventory_digest = lines[3].substring(17)
+    val git_head = lines[4].substring(9)
+    val commit_only_raw = lines[5].substring(12)
+    val watcher_state = lines[6].substring(14)
+    if generation < 0 or not compile_source_inventory_digest_valid_v1(inventory_digest):
+        return _scv_inc_empty_journal("journal-generation-invalid")
+    if git_head != "" and not _scv_inc_git_oid_valid(git_head):
+        return _scv_inc_empty_journal("journal-head-invalid")
+    if commit_only_raw != "0" and commit_only_raw != "1":
+        return _scv_inc_empty_journal("journal-commit-only-invalid")
+    val commit_only = commit_only_raw == "1"
+    var idx = 7
+    if idx >= lines.len() or not lines[idx].starts_with("dirty_count="):
+        return _scv_inc_empty_journal("journal-dirty-count-invalid")
+    val dirty_count = lines[idx].substring(12).to_i64() ?? -1
+    idx = idx + 1
+    if dirty_count < 0 or idx + dirty_count >= lines.len():
+        return _scv_inc_empty_journal("journal-dirty-bounds-invalid")
+    var dirty_digests: Dict<text, text> = {}
+    var d_i = 0
+    while d_i < dirty_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 3 or parts[0] != "D" or not compile_source_inventory_digest_valid_v1(parts[2]):
+            return _scv_inc_empty_journal("journal-dirty-row-invalid")
+        dirty_digests[_scv_inc_unescape(parts[1])] = parts[2]
+        idx = idx + 1
+        d_i = d_i + 1
+    if idx >= lines.len() or not lines[idx].starts_with("untracked_count="):
+        return _scv_inc_empty_journal("journal-untracked-count-invalid")
+    val untracked_count = lines[idx].substring(16).to_i64() ?? -1
+    idx = idx + 1
+    if untracked_count < 0 or idx + untracked_count >= lines.len():
+        return _scv_inc_empty_journal("journal-untracked-bounds-invalid")
+    var untracked_paths: [text] = []
+    var u_i = 0
+    while u_i < untracked_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 2 or parts[0] != "U":
+            return _scv_inc_empty_journal("journal-untracked-row-invalid")
+        untracked_paths.push(_scv_inc_unescape(parts[1]))
+        idx = idx + 1
+        u_i = u_i + 1
+    if idx >= lines.len() or not lines[idx].starts_with("dir_count="):
+        return _scv_inc_empty_journal("journal-dir-count-invalid")
+    val dir_count = lines[idx].substring(10).to_i64() ?? -1
+    idx = idx + 1
+    if dir_count < 0 or idx + dir_count >= lines.len():
+        return _scv_inc_empty_journal("journal-dir-bounds-invalid")
+    var dir_membership: Dict<text, text> = {}
+    var m_i = 0
+    while m_i < dir_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 3 or parts[0] != "M":
+            return _scv_inc_empty_journal("journal-dir-row-invalid")
+        dir_membership[_scv_inc_unescape(parts[1])] = parts[2]
+        idx = idx + 1
+        m_i = m_i + 1
+    if idx >= lines.len() or not lines[idx].starts_with("symlink_count="):
+        return _scv_inc_empty_journal("journal-symlink-count-invalid")
+    val sym_count = lines[idx].substring(14).to_i64() ?? -1
+    idx = idx + 1
+    if sym_count < 0 or idx + sym_count >= lines.len():
+        return _scv_inc_empty_journal("journal-symlink-bounds-invalid")
+    var symlink_targets: Dict<text, text> = {}
+    var s_i = 0
+    while s_i < sym_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 3 or parts[0] != "S":
+            return _scv_inc_empty_journal("journal-symlink-row-invalid")
+        symlink_targets[_scv_inc_unescape(parts[1])] = _scv_inc_unescape(parts[2])
+        idx = idx + 1
+        s_i = s_i + 1
+    if idx >= lines.len() or not lines[idx].starts_with("witness_count="):
+        return _scv_inc_empty_journal("journal-witness-count-invalid")
+    val witness_count = lines[idx].substring(14).to_i64() ?? -1
+    idx = idx + 1
+    if witness_count < 0 or idx + witness_count >= lines.len():
+        return _scv_inc_empty_journal("journal-witness-bounds-invalid")
+    var dependency_witnesses: Dict<text, [text]> = {}
+    var w_i = 0
+    while w_i < witness_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 3 or parts[0] != "W":
+            return _scv_inc_empty_journal("journal-witness-row-invalid")
+        var deps: [text] = []
+        if parts[2] != "":
+            for item in parts[2].split(","):
+                deps.push(_scv_inc_unescape(item))
+        dependency_witnesses[_scv_inc_unescape(parts[1])] = deps
+        idx = idx + 1
+        w_i = w_i + 1
+    if idx >= lines.len() or not lines[idx].starts_with("neg_count="):
+        return _scv_inc_empty_journal("journal-neg-count-invalid")
+    val neg_count = lines[idx].substring(10).to_i64() ?? -1
+    idx = idx + 1
+    if neg_count < 0 or idx + neg_count != lines.len():
+        return _scv_inc_empty_journal("journal-neg-bounds-invalid")
+    var negative_lookups: Dict<text, [text]> = {}
+    var n_i = 0
+    while n_i < neg_count:
+        val parts = lines[idx].split("\t")
+        if parts.len() != 3 or parts[0] != "N":
+            return _scv_inc_empty_journal("journal-neg-row-invalid")
+        var deps: [text] = []
+        if parts[2] != "":
+            for item in parts[2].split(","):
+                deps.push(_scv_inc_unescape(item))
+        negative_lookups[_scv_inc_unescape(parts[1])] = deps
+        idx = idx + 1
+        n_i = n_i + 1
+    ScvIncrementalJournalV1(
+        valid: true,
+        reason: "ok",
+        checkout_root: checkout_root,
+        cache_root: cache_root,
+        generation: generation,
+        inventory_digest: inventory_digest,
+        git_head: git_head,
+        commit_only: commit_only,
+        watcher_state: watcher_state,
+        dirty_digests: dirty_digests,
+        untracked_paths: untracked_paths,
+        dir_membership: dir_membership,
+        symlink_targets: symlink_targets,
+        dependency_witnesses: dependency_witnesses,
+        negative_lookups: negative_lookups)
+
+fn _scv_inc_journal_write(cache_root: text, journal: ScvIncrementalJournalV1) -> bool:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root) or not journal.valid:
+        return false
+    val encoded = scv_incremental_journal_encode_v1(journal)
+    if encoded == "":
+        return false
+    scv_admission_telemetry_record_hash_v1(1)
+    val digest = sha256_text(encoded)
+    val storage = _scv_inc_storage(cache_root)
+    if not dir_create("{storage}/generations", true):
+        return false
+    val blob_path = _scv_inc_journal_blob_path(cache_root, digest)
+    if not compile_source_inventory_publish_blob_v1(blob_path, encoded):
+        return false
+    val pointer = [
+        journal.inventory_digest,
+        digest,
+        if journal.commit_only: "1" else: "0"
+    ].join("\n")
+    file_atomic_write(_scv_inc_current_path(cache_root), pointer)
+
+fn _scv_inc_journal_read(cache_root: text) -> ScvIncrementalJournalV1:
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return _scv_inc_empty_journal("journal-cache-root-invalid")
+    val cur_path = _scv_inc_current_path(cache_root)
+    scv_admission_telemetry_record_stat_v1(1)
+    if not file_is_regular_no_follow(cur_path):
+        return _scv_inc_empty_journal("journal-current-missing")
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
+    val cur_raw = match file_read_regular_no_follow_bounded(cur_path, 1024):
+        case Ok(value): value
+        case Err(_): return _scv_inc_empty_journal("journal-current-unreadable")
+    val cur_lines = cur_raw.split("\n")
+    if cur_lines.len() < 2 or not compile_source_inventory_digest_valid_v1(cur_lines[1]):
+        return _scv_inc_empty_journal("journal-current-invalid")
+    val blob_path = _scv_inc_journal_blob_path(cache_root, cur_lines[1])
+    val blob_raw = _scv_inc_read_regular_text(blob_path)
+    if blob_raw.is_none():
+        return _scv_inc_empty_journal("journal-blob-missing")
+    scv_incremental_journal_decode_v1(cache_root, blob_raw!, cur_lines[1])
+
+var _inc_journal_memo_cache_root_v1: text = ""
+var _inc_journal_memo_v1: ScvIncrementalJournalV1 = _scv_inc_empty_journal("")
+
+pub fn scv_incremental_journal_memo_reset_v1():
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _inc_journal_memo_cache_root_v1 = ""
+        _inc_journal_memo_v1 = _scv_inc_empty_journal("")
+
+fn _scv_inc_journal_load_cached(cache_root: text, expected_inventory_digest: text) -> ScvIncrementalJournalV1:
+    if (_inc_journal_memo_v1.valid and
+            _inc_journal_memo_cache_root_v1 == cache_root and
+            _inc_journal_memo_v1.inventory_digest == expected_inventory_digest):
+        scv_admission_telemetry_record_stat_v1(1)
+        if file_is_regular_no_follow(_scv_inc_current_path(cache_root)):
+            return _inc_journal_memo_v1
+    val loaded = _scv_inc_journal_read(cache_root)
+    if loaded.valid and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _inc_journal_memo_cache_root_v1 = cache_root
+        _inc_journal_memo_v1 = loaded
+    loaded
+
+fn _scv_inc_journal_save(cache_root: text, journal: ScvIncrementalJournalV1) -> bool:
+    val ok = _scv_inc_journal_write(cache_root, journal)
+    if ok and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _inc_journal_memo_cache_root_v1 = cache_root
+        _inc_journal_memo_v1 = journal
+    ok
+
+fn _scv_inc_parse_cursor_fields(pointer_content: text) -> (text, i64, text, text, text, text, text):
+    val lines = pointer_content.split("\n")
+    if lines.len() < 7 or not lines[1].starts_with("simple-compile-event-cursor-v"):
+        return ("", -1, "", "", "", "", "")
+    var head = ""
+    var rows: i64 = -1
+    var fs_dig = ""
+    var src_dig = ""
+    var test_dig = ""
+    var mem_dig = ""
+    var ex_dig = ""
+    for line in lines:
+        if line.starts_with("git_head="): head = line.substring(9)
+        elif line.starts_with("filesystem_rows="): rows = line.substring(16).to_i64() ?? -1
+        elif line.starts_with("filesystem_digest="): fs_dig = line.substring(18)
+        elif line.starts_with("untracked_src_digest="): src_dig = line.substring(21)
+        elif line.starts_with("untracked_test_digest="): test_dig = line.substring(22)
+        elif line.starts_with("untracked_membership_digest="): mem_dig = line.substring(28)
+        elif line.starts_with("untracked_examples_tooling_digest="): ex_dig = line.substring(34)
+    (head, rows, fs_dig, src_dig, test_dig, mem_dig, ex_dig)
+
+fn _scv_inc_publish_events_cas(
+    checkout_root: text, cache_root: text, events: [CompileSourceEventV1],
+    cold_rebuild: bool, expected_pointer_digest: text
+) -> CompileSourceInventoryReadV1:
+    var attempt = 0
+    var cur_expected = expected_pointer_digest
+    while attempt < SCV_INCREMENTAL_ADMISSION_ATTEMPTS_V1:
+        val latest_ptr = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        val (c_head, c_rows, c_fs, c_src, c_test, c_mem, c_ex) = _scv_inc_parse_cursor_fields(latest_ptr)
+        val read = compile_source_inventory_apply_and_publish_v1(
+            cache_root, events, c_head, c_rows, c_fs, cur_expected, cold_rebuild,
+            c_src, c_test, c_mem, c_ex)
+        if read.valid:
+            return read
+        if (read.reason.contains("publish-cursor-superseded") or
+                read.reason.contains("publish-superseded-by-newer-generation")):
+            scv_admission_telemetry_record_retry_v1(1)
+            val refreshed_ptr = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+            cur_expected = sha256_text(refreshed_ptr)
+            attempt = attempt + 1
+            continue
+        return read
+    CompileSourceInventoryReadV1(false, "incremental-publish-superseded-exhausted", "", None)
+
+fn _scv_inc_entries_match_events(
+    entries: [CompileSourceInventoryEntryV1], events: [CompileSourceEventV1]
+) -> bool:
+    if entries.len() != events.len():
+        return false
+    var by_id: Dict<text, CompileSourceEventV1> = {}
+    for ev in events:
+        if ev.operation == "delete" or by_id.has(ev.source_identity):
+            return false
+        by_id[ev.source_identity] = ev
+    if by_id.len() != entries.len():
+        return false
+    for entry in entries:
+        if not by_id.has(entry.source_identity):
+            return false
+        val ev = by_id[entry.source_identity]
+        if entry.content_digest != ev.content_digest or entry.byte_count != ev.byte_count:
+            return false
+    true
+
+fn _scv_inc_reconcile_v1(
+    checkout_root: text, cache_root: text, source_roots: [text], commit_only: bool,
+    prev_witnesses: Dict<text, [text]>, prev_negatives: Dict<text, [text]>,
+    installation_id: text
+) -> Result<(CompileSourceAdmittedHandleV1, ScvIncrementalJournalV1, [text], [text]), text>:
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    val head_out = _scv_inc_git_run(norm_root, ["rev-parse", "HEAD"])
+    if head_out.is_none():
+        return Err("git-head-unavailable")
+    val head = head_out!.trim()
+    if not _scv_inc_git_oid_valid(head):
+        return Err("git-head-invalid")
+    var events: [CompileSourceEventV1] = []
+    var untracked_paths: [text] = []
+    var dirty_digests: Dict<text, text> = {}
+    var dir_membership: Dict<text, text> = {}
+    var symlink_targets: Dict<text, text> = {}
+    var present_map: Dict<text, bool> = {}
+    var scope_args: [text] = []
+    for s in source_roots:
+        val norm_s = compile_source_inventory_handle_normalize_path_v1(norm_root, s)
+        if norm_s != "" and norm_s != ".":
+            scope_args.push(norm_s)
+    if commit_only:
+        var ls_args = ["-c", "core.quotePath=false", "ls-tree", "-r", "--full-tree", "--name-only", head]
+        if scope_args.len() > 0:
+            ls_args = ls_args + ["--"] + scope_args
+        val tree_out = _scv_inc_git_run(norm_root, ls_args)
+        if tree_out.is_none():
+            return Err("git-ls-tree-failed")
+        for raw_line in tree_out!.split("\n"):
+            val rel = raw_line.trim()
+            if rel == "" or not compile_source_inventory_path_valid_v1(rel):
+                continue
+            if not _scv_inc_scope_matches(rel, source_roots, norm_root):
+                continue
+            val blob = _scv_inc_git_run(norm_root, ["cat-file", "blob", "{head}:{rel}"])
+            if blob.is_none():
+                return Err("git-cat-file-failed:" + rel)
+            val ev = compile_source_inventory_git_event_v1("create", rel, blob!)
+            events.push(ev)
+            present_map[rel] = true
+            val parent_rel = _scv_inc_parent_rel(rel)
+            if parent_rel != "" and not dir_membership.has(parent_rel):
+                dir_membership[parent_rel] = sha256_text("committed:" + parent_rel)
+    else:
+        var ls_args = ["-c", "core.quotePath=false", "ls-files", "-t", "--cached", "--others", "--modified", "--exclude-standard"]
+        if scope_args.len() > 0:
+            ls_args = ls_args + ["--"] + scope_args
+        val listed_out = _scv_inc_git_run(norm_root, ls_args)
+        if listed_out.is_none():
+            return Err("git-ls-files-failed")
+        var seen_paths: Dict<text, bool> = {}
+        for raw_line in listed_out!.split("\n"):
+            if raw_line.byte_len() <= 2 or raw_line.substring(1, 2) != " ":
+                continue
+            val tag = raw_line.substring(0, 1)
+            val rel = compile_source_inventory_handle_normalize_path_v1(norm_root, raw_line.substring(2))
+            if not compile_source_inventory_path_valid_v1(rel):
+                continue
+            if not _scv_inc_scope_matches(rel, source_roots, norm_root):
+                continue
+            if tag == "?":
+                if not untracked_paths.contains(rel):
+                    untracked_paths.push(rel)
+            if seen_paths.has(rel):
+                if tag == "C":
+                    val abs_c = _scv_inc_join_abs(norm_root, rel)
+                    val c_text = _scv_inc_read_regular_text(abs_c)
+                    if c_text.is_some():
+                        scv_admission_telemetry_record_hash_v1(1)
+                        dirty_digests[rel] = sha256_text(c_text!)
+                continue
+            seen_paths[rel] = true
+            val abs_path = _scv_inc_join_abs(norm_root, rel)
+            val (exists_any, is_reg, sym_desc) = _scv_inc_probe_symlink_or_regular(abs_path)
+            if not exists_any:
+                continue
+            symlink_targets[rel] = sym_desc
+            val parent_rel = _scv_inc_parent_rel(rel)
+            if parent_rel != "" and not dir_membership.has(parent_rel):
+                dir_membership[parent_rel] = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, parent_rel))
+            if is_reg:
+                val text_opt = _scv_inc_read_regular_text(abs_path)
+                if text_opt.is_none():
+                    return Err("reconcile-read-failed:" + rel)
+                val ev = if tag == "?":
+                    compile_source_inventory_filesystem_event_v1("create", rel, text_opt!)
+                else:
+                    compile_source_inventory_git_event_v1("create", rel, text_opt!)
+                events.push(ev)
+                present_map[rel] = true
+                if tag == "C" or tag == "M":
+                    dirty_digests[rel] = ev.content_digest
+            else:
+                # Symlink to a regular file: resolve target bytes for content tracking while keeping symlink descriptor
+                val target_path = file_canonicalize(abs_path) ?? ""
+                if target_path != "":
+                    val sym_text = _scv_inc_read_regular_text(target_path)
+                    if sym_text.is_some():
+                        val ev = compile_source_inventory_filesystem_event_v1("create", rel, sym_text!)
+                        events.push(ev)
+                        present_map[rel] = true
+                        dirty_digests[rel] = ev.content_digest
+    val ptr_before = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val sep_before = ptr_before.index_of("\n")
+    val dig_before = if sep_before < 0: ptr_before else: ptr_before.substring(0, sep_before)
+    var handle = _scv_inc_empty_handle("")
+    if compile_source_inventory_digest_valid_v1(dig_before):
+        val existing_handle = compile_source_inventory_admitted_handle_get_v1(
+            norm_root, cache_root, dig_before, false, installation_id)
+        if existing_handle.valid and _scv_inc_entries_match_events(existing_handle.inventory.entries, events):
+            handle = existing_handle
+    if not handle.valid:
+        val read = _scv_inc_publish_events_cas(
+            norm_root, cache_root, events, true, sha256_text(ptr_before))
+        if not read.valid or read.inventory.is_none():
+            return Err("reconcile-publish-failed:" + read.reason)
+        val ptr_after = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        handle = compile_source_inventory_admitted_handle_build_v1(
+            norm_root, cache_root, ptr_after, read, installation_id)
+        if not handle.valid:
+            return Err("reconcile-handle-failed:" + handle.reason)
+        if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+            val _cached = compile_source_inventory_admitted_handle_get_v1(
+                norm_root, cache_root, read.digest, false, installation_id)
+    var invalidated_paths: [text] = []
+    var invalidated_dependents: [text] = []
+    var next_negatives: Dict<text, [text]> = {}
+    for neg_path in prev_negatives.keys():
+        if present_map.has(neg_path):
+            invalidated_paths.push(neg_path)
+            for dep_owner in prev_negatives[neg_path]:
+                invalidated_dependents.push(dep_owner)
+        else:
+            next_negatives[neg_path] = prev_negatives[neg_path]
+    for ev in events:
+        if prev_witnesses.has(ev.source_identity):
+            for owner in prev_witnesses[ev.source_identity]:
+                invalidated_dependents.push(owner)
+    val journal = ScvIncrementalJournalV1(
+        valid: true,
+        reason: "ok",
+        checkout_root: norm_root,
+        cache_root: cache_root,
+        generation: handle.generation,
+        inventory_digest: handle.digest,
+        git_head: head,
+        commit_only: commit_only,
+        watcher_state: "ok",
+        dirty_digests: dirty_digests,
+        untracked_paths: _scv_inc_sort_unique(untracked_paths),
+        dir_membership: dir_membership,
+        symlink_targets: symlink_targets,
+        dependency_witnesses: prev_witnesses,
+        negative_lookups: next_negatives)
+    val _saved = _scv_inc_journal_save(cache_root, journal)
+    Ok((handle, journal, _scv_inc_sort_unique(invalidated_paths), _scv_inc_sort_unique(invalidated_dependents)))
+
+fn _scv_inc_copy_dict_text(src: Dict<text, text>) -> Dict<text, text>:
+    var out: Dict<text, text> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _scv_inc_copy_dict_list(src: Dict<text, [text]>) -> Dict<text, [text]>:
+    var out: Dict<text, [text]> = {}
+    for k in src.keys():
+        var items: [text] = []
+        for v in src[k]:
+            items.push(v)
+        out[k] = items
+    out
+
+fn _scv_inc_collect_dependents_for_path(
+    rel_path: text,
+    dependency_witnesses: Dict<text, [text]>,
+    negative_lookups: Dict<text, [text]>
+) -> ([text], bool):
+    var deps: [text] = []
+    var cleared_negative = false
+    if negative_lookups.has(rel_path):
+        for owner in negative_lookups[rel_path]:
+            deps.push(owner)
+        cleared_negative = true
+    for owner in dependency_witnesses.keys():
+        if dependency_witnesses[owner].contains(rel_path):
+            deps.push(owner)
+    (deps, cleared_negative)
+
+@allow(primitive_api) # reason: lockless incremental admission entry point with commit_only isolation toggle
+pub fn scv_incremental_admission_open_v1(
+    checkout_root: text, cache_root: text, source_roots: [text] = [],
+    commit_only: bool = false, events: [ScvIncrementalChangeEventV1] = [],
+    installation_id: text = ""
+) -> ScvIncrementalAdmissionResultV1:
+    val before_telem = scv_admission_telemetry_snapshot_v1()
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return _scv_inc_invalid_result("inventory-cache-root-invalid", before_telem)
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    if norm_root == "":
+        return _scv_inc_invalid_result("checkout-root-invalid", before_telem)
+    var needs_reconcile = false
+    for ev in events:
+        if ev.kind == "overflow" or ev.kind == "unknown" or ev.kind == "checkout_reset":
+            needs_reconcile = true
+            break
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    var sep = pointer_content.index_of("\n")
+    val pointer_digest = if sep < 0: pointer_content else: pointer_content.substring(0, sep)
+    var journal = if compile_source_inventory_digest_valid_v1(pointer_digest):
+        _scv_inc_journal_load_cached(cache_root, pointer_digest)
+    else:
+        _scv_inc_empty_journal("inventory-pointer-invalid")
+    if (not journal.valid or journal.watcher_state != "ok" or
+            journal.inventory_digest != pointer_digest or
+            journal.commit_only != commit_only or
+            journal.checkout_root != norm_root):
+        needs_reconcile = true
+    if needs_reconcile:
+        val prev_w = if journal.valid: journal.dependency_witnesses else: {}
+        val prev_n = if journal.valid: journal.negative_lookups else: {}
+        match _scv_inc_reconcile_v1(
+                norm_root, cache_root, source_roots, commit_only, prev_w, prev_n, installation_id):
+            case Err(reason):
+                return _scv_inc_invalid_result(reason, before_telem, true)
+            case Ok(reconciled_tuple):
+                val (handle, next_journal, inv_paths, inv_deps) = reconciled_tuple
+                val changed = handle.digest != pointer_digest
+                val after_telem = scv_admission_telemetry_snapshot_v1()
+                return ScvIncrementalAdmissionResultV1(
+                    valid: true,
+                    reason: "ok-reconciled",
+                    reconciled: true,
+                    changed: changed,
+                    invalidated_paths: inv_paths,
+                    invalidated_dependents: inv_deps,
+                    handle: handle,
+                    journal: next_journal,
+                    telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+    # Warm incremental path: admitted generation matches CURRENT and watcher is healthy.
+    val handle = compile_source_inventory_admitted_handle_get_v1(
+        norm_root, cache_root, pointer_digest, false, installation_id)
+    if not handle.valid:
+        return _scv_inc_invalid_result(handle.reason, before_telem)
+    if events.len() == 0 or commit_only:
+        # Unchanged exact hit or commit-only ignoring uncommitted worktree events:
+        # zero Git execs and zero inventory re-decodes.
+        val after_telem = scv_admission_telemetry_snapshot_v1()
+        return ScvIncrementalAdmissionResultV1(
+            valid: true,
+            reason: if commit_only and events.len() > 0: "ok-commit-only-isolated" else: "ok-generation-reused",
+            reconciled: false,
+            changed: false,
+            invalidated_paths: [],
+            invalidated_dependents: [],
+            handle: handle,
+            journal: journal,
+            telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+    # Incremental event processing (no Git execs needed).
+    var dirty_digests = _scv_inc_copy_dict_text(journal.dirty_digests)
+    var dir_membership = _scv_inc_copy_dict_text(journal.dir_membership)
+    var symlink_targets = _scv_inc_copy_dict_text(journal.symlink_targets)
+    var negative_lookups = _scv_inc_copy_dict_list(journal.negative_lookups)
+    var untracked_set: Dict<text, bool> = {}
+    for u in journal.untracked_paths:
+        untracked_set[u] = true
+    var inv_events: [CompileSourceEventV1] = []
+    var invalidated_paths: [text] = []
+    var invalidated_dependents: [text] = []
+    var journal_changed = false
+    for ev in events:
+        if ev.kind == "renamed":
+            if ev.related != "":
+                val old_rel = compile_source_inventory_handle_normalize_path_v1(norm_root, ev.related)
+                if compile_source_inventory_path_valid_v1(old_rel):
+                    invalidated_paths.push(old_rel)
+                    inv_events.push(compile_source_inventory_filesystem_event_v1("delete", old_rel, ""))
+                    untracked_set.remove(old_rel)
+                    dirty_digests.remove(old_rel)
+                    symlink_targets.remove(old_rel)
+                    val (old_deps, _c1) = _scv_inc_collect_dependents_for_path(
+                        old_rel, journal.dependency_witnesses, negative_lookups)
+                    for d in old_deps: invalidated_dependents.push(d)
+                    val pdir = _scv_inc_parent_rel(old_rel)
+                    if pdir != "":
+                        dir_membership[pdir] = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, pdir))
+                        journal_changed = true
+            val new_rel = compile_source_inventory_handle_normalize_path_v1(norm_root, ev.path)
+            if compile_source_inventory_path_valid_v1(new_rel):
+                val abs_new = _scv_inc_join_abs(norm_root, new_rel)
+                val (ex, is_reg, sym_desc) = _scv_inc_probe_symlink_or_regular(abs_new)
+                if ex:
+                    val read_target = if is_reg: abs_new else: (file_canonicalize(abs_new) ?? "")
+                    val body_opt = if read_target != "": _scv_inc_read_regular_text(read_target) else: None
+                    if body_opt.is_some():
+                        val fev = compile_source_inventory_filesystem_event_v1("create", new_rel, body_opt!)
+                        inv_events.push(fev)
+                        dirty_digests[new_rel] = fev.content_digest
+                        symlink_targets[new_rel] = sym_desc
+                        untracked_set[new_rel] = true
+                        invalidated_paths.push(new_rel)
+                        val (new_deps, clr) = _scv_inc_collect_dependents_for_path(
+                            new_rel, journal.dependency_witnesses, negative_lookups)
+                        for d in new_deps: invalidated_dependents.push(d)
+                        if clr:
+                            negative_lookups.remove(new_rel)
+                            journal_changed = true
+                        val pdir2 = _scv_inc_parent_rel(new_rel)
+                        if pdir2 != "":
+                            dir_membership[pdir2] = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, pdir2))
+                            journal_changed = true
+            continue
+        if ev.kind == "dir_changed":
+            val rel_dir = compile_source_inventory_handle_normalize_path_v1(norm_root, ev.path)
+            val new_dir_dig = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, rel_dir))
+            if not dir_membership.has(rel_dir) or dir_membership[rel_dir] != new_dir_dig:
+                dir_membership[rel_dir] = new_dir_dig
+                invalidated_paths.push(rel_dir)
+                journal_changed = true
+                # Check if any negative lookup inside this directory appeared
+                var neg_keys = negative_lookups.keys()
+                for nk in neg_keys:
+                    if nk.starts_with(rel_dir + "/"):
+                        val abs_nk = _scv_inc_join_abs(norm_root, nk)
+                        val (ex_nk, is_reg_nk, sym_nk) = _scv_inc_probe_symlink_or_regular(abs_nk)
+                        if ex_nk:
+                            val rt = if is_reg_nk: abs_nk else: (file_canonicalize(abs_nk) ?? "")
+                            val b_opt = if rt != "": _scv_inc_read_regular_text(rt) else: None
+                            if b_opt.is_some():
+                                val fev = compile_source_inventory_filesystem_event_v1("create", nk, b_opt!)
+                                inv_events.push(fev)
+                                dirty_digests[nk] = fev.content_digest
+                                symlink_targets[nk] = sym_nk
+                                untracked_set[nk] = true
+                                invalidated_paths.push(nk)
+                                for d in negative_lookups[nk]: invalidated_dependents.push(d)
+                                negative_lookups.remove(nk)
+            continue
+        val rel = compile_source_inventory_handle_normalize_path_v1(norm_root, ev.path)
+        if not compile_source_inventory_path_valid_v1(rel):
+            continue
+        if ev.kind == "deleted":
+            if compile_source_inventory_handle_lookup_v1(handle, rel).is_some() or dirty_digests.has(rel):
+                inv_events.push(compile_source_inventory_filesystem_event_v1("delete", rel, ""))
+                invalidated_paths.push(rel)
+                untracked_set.remove(rel)
+                dirty_digests.remove(rel)
+                symlink_targets.remove(rel)
+                val (deps, _clr) = _scv_inc_collect_dependents_for_path(
+                    rel, journal.dependency_witnesses, negative_lookups)
+                for d in deps: invalidated_dependents.push(d)
+                val pdir = _scv_inc_parent_rel(rel)
+                if pdir != "":
+                    dir_membership[pdir] = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, pdir))
+                journal_changed = true
+            continue
+        if ev.kind == "created" or ev.kind == "modified" or ev.kind == "symlink_retargeted":
+            val abs_path = _scv_inc_join_abs(norm_root, rel)
+            val (ex, is_reg, probed_sym) = _scv_inc_probe_symlink_or_regular(abs_path)
+            val sym_desc = if ev.kind == "symlink_retargeted" and ev.related != "":
+                "symlink:" + ev.related
+            else:
+                probed_sym
+            if not ex and ev.kind != "symlink_retargeted":
+                continue
+            val read_target = if is_reg: abs_path else: (file_canonicalize(abs_path) ?? abs_path)
+            val body_opt = _scv_inc_read_regular_text(read_target)
+            val prev_entry = compile_source_inventory_handle_lookup_v1(handle, rel)
+            val prev_sym = if symlink_targets.has(rel): symlink_targets[rel] else: ""
+            val sym_changed = sym_desc != "" and prev_sym != "" and sym_desc != prev_sym
+            if sym_changed or ev.kind == "symlink_retargeted":
+                symlink_targets[rel] = sym_desc
+                invalidated_paths.push(rel)
+                journal_changed = true
+            if body_opt.is_some():
+                val op = if prev_entry.is_none(): "create" else: "modify"
+                val fev = compile_source_inventory_filesystem_event_v1(op, rel, body_opt!)
+                val content_changed = if val existing = prev_entry:
+                    existing.content_digest != fev.content_digest or existing.byte_count != fev.byte_count
+                else:
+                    true
+                if content_changed or sym_changed or ev.kind == "symlink_retargeted":
+                    if content_changed:
+                        inv_events.push(fev)
+                    dirty_digests[rel] = fev.content_digest
+                    symlink_targets[rel] = sym_desc
+                    if prev_entry.is_none():
+                        untracked_set[rel] = true
+                    invalidated_paths.push(rel)
+                    val (deps, clr) = _scv_inc_collect_dependents_for_path(
+                        rel, journal.dependency_witnesses, negative_lookups)
+                    for d in deps: invalidated_dependents.push(d)
+                    if clr:
+                        negative_lookups.remove(rel)
+                    val pdir = _scv_inc_parent_rel(rel)
+                    if pdir != "":
+                        dir_membership[pdir] = _scv_inc_dir_membership_digest(_scv_inc_join_abs(norm_root, pdir))
+                    journal_changed = true
+    if inv_events.len() == 0 and not journal_changed:
+        val after_telem = scv_admission_telemetry_snapshot_v1()
+        return ScvIncrementalAdmissionResultV1(
+            valid: true,
+            reason: "ok-no-change",
+            reconciled: false,
+            changed: false,
+            invalidated_paths: [],
+            invalidated_dependents: [],
+            handle: handle,
+            journal: journal,
+            telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+    var next_handle = handle
+    var changed = false
+    if inv_events.len() > 0:
+        val pub_read = _scv_inc_publish_events_cas(
+            norm_root, cache_root, inv_events, false, sha256_text(pointer_content))
+        if not pub_read.valid or pub_read.inventory.is_none():
+            return _scv_inc_invalid_result("incremental-publish-failed:" + pub_read.reason, before_telem)
+        changed = pub_read.digest != handle.digest
+        val ptr_after = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        next_handle = compile_source_inventory_admitted_handle_build_v1(
+            norm_root, cache_root, ptr_after, pub_read, installation_id)
+        if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+            val _cached = compile_source_inventory_admitted_handle_get_v1(
+                norm_root, cache_root, pub_read.digest, false, installation_id)
+    val next_journal = ScvIncrementalJournalV1(
+        valid: true,
+        reason: "ok",
+        checkout_root: norm_root,
+        cache_root: cache_root,
+        generation: next_handle.generation,
+        inventory_digest: next_handle.digest,
+        git_head: journal.git_head,
+        commit_only: commit_only,
+        watcher_state: "ok",
+        dirty_digests: dirty_digests,
+        untracked_paths: _scv_inc_sort_unique(untracked_set.keys()),
+        dir_membership: dir_membership,
+        symlink_targets: symlink_targets,
+        dependency_witnesses: journal.dependency_witnesses,
+        negative_lookups: negative_lookups)
+    val _saved = _scv_inc_journal_save(cache_root, next_journal)
+    val after_telem = scv_admission_telemetry_snapshot_v1()
+    ScvIncrementalAdmissionResultV1(
+        valid: true,
+        reason: if changed: "ok-incremental-updated" else: "ok-journal-updated",
+        reconciled: false,
+        changed: changed,
+        invalidated_paths: _scv_inc_sort_unique(invalidated_paths),
+        invalidated_dependents: _scv_inc_sort_unique(invalidated_dependents),
+        handle: next_handle,
+        journal: next_journal,
+        telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+
+@allow(primitive_api) # reason: probes explicit paths against admitted generation with commit_only isolation toggle
+pub fn scv_incremental_probe_paths_v1(
+    checkout_root: text, cache_root: text, probe_paths: [text],
+    commit_only: bool = false, installation_id: text = ""
+) -> ScvIncrementalAdmissionResultV1:
+    val before_telem = scv_admission_telemetry_snapshot_v1()
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    val base = scv_incremental_admission_open_v1(
+        norm_root, cache_root, [], commit_only, [], installation_id)
+    if not base.valid:
+        return base
+    if commit_only:
+        # Commit-only isolation ignores uncommitted working-tree probes.
+        val after_telem = scv_admission_telemetry_snapshot_v1()
+        return ScvIncrementalAdmissionResultV1(
+            valid: true,
+            reason: "ok-commit-only-isolated",
+            reconciled: base.reconciled,
+            changed: false,
+            invalidated_paths: [],
+            invalidated_dependents: [],
+            handle: base.handle,
+            journal: base.journal,
+            telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+    var events: [ScvIncrementalChangeEventV1] = []
+    for raw in probe_paths:
+        val rel = compile_source_inventory_handle_normalize_path_v1(norm_root, raw)
+        if not compile_source_inventory_path_valid_v1(rel):
+            continue
+        val abs_path = _scv_inc_join_abs(norm_root, rel)
+        val (ex, is_reg, sym_desc) = _scv_inc_probe_symlink_or_regular(abs_path)
+        val prev_entry = compile_source_inventory_handle_lookup_v1(base.handle, rel)
+        if not ex:
+            if prev_entry.is_some():
+                events.push(ScvIncrementalChangeEventV1(kind: "deleted", path: rel, related: ""))
+            continue
+        val prev_sym = if base.journal.symlink_targets.has(rel): base.journal.symlink_targets[rel] else: ""
+        if prev_sym != "" and sym_desc != prev_sym:
+            events.push(ScvIncrementalChangeEventV1(kind: "symlink_retargeted", path: rel, related: sym_desc))
+            continue
+        if prev_entry.is_none():
+            events.push(ScvIncrementalChangeEventV1(kind: "created", path: rel, related: ""))
+            continue
+        val read_target = if is_reg: abs_path else: (file_canonicalize(abs_path) ?? abs_path)
+        val body_opt = _scv_inc_read_regular_text(read_target)
+        if body_opt.is_some():
+            scv_admission_telemetry_record_hash_v1(1)
+            val actual_digest = sha256_text(body_opt!)
+            if actual_digest != prev_entry!.content_digest or body_opt!.byte_len() != prev_entry!.byte_count:
+                events.push(ScvIncrementalChangeEventV1(kind: "modified", path: rel, related: ""))
+    if events.len() == 0:
+        val after_telem = scv_admission_telemetry_snapshot_v1()
+        return ScvIncrementalAdmissionResultV1(
+            valid: true,
+            reason: base.reason,
+            reconciled: base.reconciled,
+            changed: false,
+            invalidated_paths: [],
+            invalidated_dependents: [],
+            handle: base.handle,
+            journal: base.journal,
+            telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+    val applied = scv_incremental_admission_open_v1(
+        norm_root, cache_root, [], commit_only, events, installation_id)
+    val after_telem = scv_admission_telemetry_snapshot_v1()
+    ScvIncrementalAdmissionResultV1(
+        valid: applied.valid,
+        reason: applied.reason,
+        reconciled: base.reconciled or applied.reconciled,
+        changed: applied.changed,
+        invalidated_paths: applied.invalidated_paths,
+        invalidated_dependents: applied.invalidated_dependents,
+        handle: applied.handle,
+        journal: applied.journal,
+        telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
+
+@allow(primitive_api) # reason: records dependency witness into incremental admission journal and returns save status
+pub fn scv_incremental_record_dependency_witness_v1(
+    checkout_root: text, cache_root: text, owner_path: text, dep_paths: [text]
+) -> bool:
+    val ptr = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val sep = ptr.index_of("\n")
+    val ptr_dig = if sep < 0: ptr else: ptr.substring(0, sep)
+    if not compile_source_inventory_digest_valid_v1(ptr_dig):
+        return false
+    val journal = _scv_inc_journal_load_cached(cache_root, ptr_dig)
+    if not journal.valid:
+        return false
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    val owner_rel = compile_source_inventory_handle_normalize_path_v1(norm_root, owner_path)
+    var deps = _scv_inc_copy_dict_list(journal.dependency_witnesses)
+    var norm_deps: [text] = []
+    for d in dep_paths:
+        norm_deps.push(compile_source_inventory_handle_normalize_path_v1(norm_root, d))
+    deps[owner_rel] = _scv_inc_sort_unique(norm_deps)
+    val next = ScvIncrementalJournalV1(
+        valid: journal.valid,
+        reason: journal.reason,
+        checkout_root: journal.checkout_root,
+        cache_root: journal.cache_root,
+        generation: journal.generation,
+        inventory_digest: journal.inventory_digest,
+        git_head: journal.git_head,
+        commit_only: journal.commit_only,
+        watcher_state: journal.watcher_state,
+        dirty_digests: journal.dirty_digests,
+        untracked_paths: journal.untracked_paths,
+        dir_membership: journal.dir_membership,
+        symlink_targets: journal.symlink_targets,
+        dependency_witnesses: deps,
+        negative_lookups: journal.negative_lookups)
+    _scv_inc_journal_save(cache_root, next)
+
+@allow(primitive_api) # reason: records negative lookup entry into incremental admission journal and returns save status
+pub fn scv_incremental_record_negative_lookup_v1(
+    checkout_root: text, cache_root: text, absent_path: text, dependent_key: text
+) -> bool:
+    val ptr = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val sep = ptr.index_of("\n")
+    val ptr_dig = if sep < 0: ptr else: ptr.substring(0, sep)
+    if not compile_source_inventory_digest_valid_v1(ptr_dig):
+        return false
+    val journal = _scv_inc_journal_load_cached(cache_root, ptr_dig)
+    if not journal.valid:
+        return false
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    val absent_rel = compile_source_inventory_handle_normalize_path_v1(norm_root, absent_path)
+    var negs = _scv_inc_copy_dict_list(journal.negative_lookups)
+    var cur = if negs.has(absent_rel): negs[absent_rel] else: []
+    cur.push(dependent_key)
+    negs[absent_rel] = _scv_inc_sort_unique(cur)
+    val next = ScvIncrementalJournalV1(
+        valid: journal.valid,
+        reason: journal.reason,
+        checkout_root: journal.checkout_root,
+        cache_root: journal.cache_root,
+        generation: journal.generation,
+        inventory_digest: journal.inventory_digest,
+        git_head: journal.git_head,
+        commit_only: journal.commit_only,
+        watcher_state: journal.watcher_state,
+        dirty_digests: journal.dirty_digests,
+        untracked_paths: journal.untracked_paths,
+        dir_membership: journal.dir_membership,
+        symlink_targets: journal.symlink_targets,
+        dependency_witnesses: journal.dependency_witnesses,
+        negative_lookups: negs)
+    _scv_inc_journal_save(cache_root, next)
+
+pub fn scv_incremental_concurrent_capture_v1(
+    checkout_root: text, cache_root: text,
+    winner_event: CompileSourceEventV1,
+    follower_event: CompileSourceEventV1
+) -> ScvIncrementalConcurrentCaptureV1:
+    # Demonstrates and validates lockless CAS concurrent generation capture:
+    # 1. Both winner and follower capture the same base pointer P0.
+    # 2. Winner publishes first (G0 -> G1).
+    # 3. Follower attempts publish against P0, receives supersede, retries on P1,
+    #    and publishes G2 containing both updates without mixing generations.
+    # 4. A reader pinned to the pre-capture handle still reads G0 intact.
+    val before_telem = scv_admission_telemetry_snapshot_v1()
+    val norm_root = _scv_inc_norm_root(checkout_root)
+    val ptr0 = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val sep0 = ptr0.index_of("\n")
+    val dig0 = if sep0 < 0: ptr0 else: ptr0.substring(0, sep0)
+    val pinned_handle = compile_source_inventory_admitted_handle_get_v1(norm_root, cache_root, dig0, true)
+    val expected0 = sha256_text(ptr0)
+    val (c_head, c_rows, c_fs, c_src, c_test, c_mem, c_ex) = _scv_inc_parse_cursor_fields(ptr0)
+    val winner_read = compile_source_inventory_apply_and_publish_v1(
+        cache_root, [winner_event], c_head, c_rows, c_fs, expected0, false,
+        c_src, c_test, c_mem, c_ex)
+    val follower_read = _scv_inc_publish_events_cas(
+        norm_root, cache_root, [follower_event], false, expected0)
+    val pinned_after = compile_source_inventory_admitted_handle_get_v1(norm_root, cache_root, dig0, true)
+    val winner_handle = if winner_read.valid:
+        compile_source_inventory_admitted_handle_get_v1(norm_root, cache_root, winner_read.digest, true)
+    else:
+        _scv_inc_empty_handle(winner_read.reason)
+    val follower_handle = if follower_read.valid:
+        compile_source_inventory_admitted_handle_get_v1(norm_root, cache_root, follower_read.digest, true)
+    else:
+        _scv_inc_empty_handle(follower_read.reason)
+    val after_telem = scv_admission_telemetry_snapshot_v1()
+    val delta = scv_admission_telemetry_delta_v1(before_telem, after_telem)
+    ScvIncrementalConcurrentCaptureV1(
+        winner_valid: winner_handle.valid,
+        follower_valid: follower_handle.valid,
+        pinned_before_valid: pinned_handle.valid and pinned_after.valid and pinned_after.digest == dig0,
+        retries_observed: delta.retries,
+        pinned_digest: dig0,
+        winner_digest: winner_read.digest,
+        follower_digest: follower_read.digest,
+        pinned_handle: pinned_handle,
+        winner_handle: winner_handle,
+        follower_handle: follower_handle)
+
+export SCV_INCREMENTAL_JOURNAL_SCHEMA_V1
+export ScvIncrementalChangeEventV1, ScvIncrementalJournalV1
+export ScvIncrementalAdmissionResultV1, ScvIncrementalConcurrentCaptureV1
+export scv_incremental_journal_encode_v1, scv_incremental_journal_decode_v1
+export scv_incremental_journal_memo_reset_v1
+export scv_incremental_admission_open_v1
+export scv_incremental_probe_paths_v1
+export scv_incremental_record_dependency_witness_v1
+export scv_incremental_record_negative_lookup_v1
+export scv_incremental_concurrent_capture_v1

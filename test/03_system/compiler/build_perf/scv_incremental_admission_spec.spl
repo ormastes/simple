@@ -1,0 +1,680 @@
+# @req REQ-SCV-INC-01 REQ-SCV-INC-02 REQ-SCV-INC-03 REQ-SCV-INC-04 REQ-SCV-INC-05 REQ-SCV-INC-06
+# @cover src/lib/scv/compile_incremental_admission.spl 80%
+# @cover src/lib/scv/compile_source_inventory.spl 80%
+# @cover src/app/compiler_entrypoint/source_authority.spl 80%
+# @cover src/app/cli/native_build_warm_receipt.spl 80%
+# @manual_section SCV Incremental Admission and Near-Zero Warm Reuse
+
+"""
+# SCV Incremental Admission Specification
+
+**Design:** doc/05_design/compiler/scv/lockless_refresh.md
+
+## Overview
+
+Validates lockless, near-zero-cost warm SCV admission across
+`compile_source_inventory`, `compile_incremental_admission`,
+`source_authority`, and `native_build_warm_receipt`:
+
+- Reuses one admitted-generation handle with normalized path index, logical-file
+  index, and memoized tool manifest identity so unchanged warm hits perform
+  zero compile/link actions and zero Git subprocess executions.
+- Restores missing output executables atomically from the verified warm artifact
+  store after revalidating publication on the admitted generation.
+- Detects same-length source edits even when OS mtime is preserved, producing a
+  new inventory generation and receipt checksum.
+- Tracks dirty paths, dependency witnesses, negative lookups, directory
+  membership, and symlink retargets; reconciles automatically on watcher
+  overflow, unknown state, or checkout reset.
+- Preserves consistency under lockless concurrent generation capture and enforces
+  commit-only isolation from uncommitted worktree edits.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.crypto.sha256.{sha256_text}
+use app.io.env_ops.{env_get, env_set, cwd, host_os}
+use app.io.file_ops.{path_absolute, file_atomic_write, file_exists, file_read, file_remove, file_hash_sha256, secure_temp_dir_raw}
+use app.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_modified_time}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.io_runtime.{dir_list_or_empty, file_size_raw, file_write}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use app.startup.launch_metadata.{launch_metadata_for_native_build,
+    launch_metadata_sidecar_path, render_launch_metadata_sidecar}
+use app.compiler_entrypoint.source_authority.{
+    CompilerSourceAuthorityV1,
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_admitted_handle_v1,
+    compiler_source_authority_cache_reset_v1,
+    compiler_source_authority_clear_v1,
+    compiler_source_authority_open_published_v1,
+    compiler_source_authority_publish_v1
+}
+use app.cli.native_build_warm_receipt.{
+    NATIVE_BUILD_WARM_CANDIDATE_ENV,
+    NativeBuildWarmEarlyReturnV1,
+    NativeBuildWarmReceiptState,
+    native_build_warm_candidate_publish_with_snapshot_v1,
+    native_build_warm_receipt_cache_reset_v1,
+    native_build_warm_receipt_finish_with_counters_v1,
+    native_build_warm_receipt_prepare_with_snapshot_v1,
+    native_build_warm_snapshot_open_v1,
+    native_build_warm_try_early_restore_v1
+}
+use std.scv.compile_cost_v1.{
+    ScvAdmissionTelemetryV1,
+    scv_admission_telemetry_delta_v1,
+    scv_admission_telemetry_reset_v1,
+    scv_admission_telemetry_snapshot_v1
+}
+use std.scv.compile_source_inventory.{
+    COMPILE_SOURCE_INVENTORY_SCHEMA_V1,
+    CompileSourceAdmittedHandleV1,
+    CompileSourceEventV1,
+    CompileSourceInventoryEntryV1,
+    CompileSourceInventoryV1,
+    compile_source_inventory_admitted_handle_get_v1,
+    compile_source_inventory_admitted_handle_reset_v1,
+    compile_source_inventory_event_from_content_v1,
+    compile_source_inventory_full_read_count_v1,
+    compile_source_inventory_git_event_v1,
+    compile_source_inventory_handle_contains_dir_v1,
+    compile_source_inventory_handle_lookup_v1,
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_publish_v1,
+    compile_source_inventory_read_pointer_content_v1,
+    compile_source_inventory_read_projected_v1,
+    compile_source_inventory_tool_manifest_memo_get_v1,
+    compile_source_inventory_tool_manifest_memo_put_v1,
+    compile_source_inventory_tool_manifest_memo_reset_v1
+}
+use std.scv.compile_incremental_admission.{
+    ScvIncrementalAdmissionResultV1,
+    ScvIncrementalChangeEventV1,
+    ScvIncrementalConcurrentCaptureV1,
+    scv_incremental_admission_open_v1,
+    scv_incremental_concurrent_capture_v1,
+    scv_incremental_journal_memo_reset_v1,
+    scv_incremental_probe_paths_v1,
+    scv_incremental_record_dependency_witness_v1,
+    scv_incremental_record_negative_lookup_v1
+}
+
+fn _spec_git(root: text, args: [text]) -> bool:
+    sosix_run("git", ["-C", root] + args).exit_code == 0
+
+fn _spec_preserve_mtime(path: text, mtime_s: i64) -> bool:
+    if host_os() == "windows":
+        val win_path = path.replace("/", "\\").replace("'", "''")
+        val cmd = "(Get-Item -LiteralPath '" + win_path + "').LastWriteTimeUtc = [DateTimeOffset]::FromUnixTimeSeconds(" + mtime_s.to_text() + ").UtcDateTime"
+        return sosix_run("powershell", ["-NoProfile", "-Command", cmd]).exit_code == 0
+    sosix_run("touch", ["-d", "@" + mtime_s.to_text(), path]).exit_code == 0
+
+fn _spec_receipt_checksum(receipt_path: text) -> text:
+    val raw = file_read(receipt_path)
+    val marker = "\nchecksum="
+    val at = raw.last_index_of(marker)
+    if at <= 0: "" else: raw.substring(at + marker.len()).trim()
+
+fn _spec_reset_all_caches():
+    compiler_source_authority_cache_reset_v1()
+    compile_source_inventory_admitted_handle_reset_v1()
+    compile_source_inventory_tool_manifest_memo_reset_v1()
+    native_build_warm_receipt_cache_reset_v1()
+    scv_incremental_journal_memo_reset_v1()
+    scv_admission_telemetry_reset_v1()
+
+fn _spec_save_env() -> Dict<text, text>:
+    var saved: Dict<text, text> = {}
+    for key in [
+        "SIMPLE_FRONTEND_CACHE", "SIMPLE_HIR_CACHE", "SIMPLE_PARSE_SHARD",
+        "SIMPLE_HIR_SHARD", "SIMPLE_PACKAGE_INDEX_DIGEST",
+        "SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST",
+        "SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "SIMPLE_PACKAGE_INDEX_REBUILD_PENDING",
+        "SIMPLE_PACKAGE_INDEX_COLD_INIT", "SIMPLE_CACHE", "SIMPLE_PROJECT_ROOT",
+        "SIMPLE_TOOL_INSTALLATION_ID", NATIVE_BUILD_WARM_CANDIDATE_ENV,
+        "SIMPLE_SCV_SNAPSHOT_ROOT", "SIMPLE_SCV_REVISION_ID", "SIMPLE_SCV_COMMIT_ID",
+        "SIMPLE_SCV_TREE_ID", "SIMPLE_SCV_INVENTORY_DIGEST",
+        "SIMPLE_SCV_SOURCE_INVENTORY_DIGEST", "SIMPLE_SCV_INVENTORY_GENERATION",
+        "SIMPLE_SCV_SOURCE_DRIFTED"
+    ]:
+        saved[key] = env_get(key) ?? ""
+    saved
+
+fn _spec_restore_env(saved: Dict<text, text>):
+    for key in saved.keys():
+        env_set(key, saved[key])
+
+fn _spec_setup_checkout(prefix: text) -> (text, text, text, text, text, text, [text]):
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = compile_source_inventory_plain_checkout_v1(secure_temp_dir_raw(base_tmp, prefix))
+    expect(root.len()).to_be_greater_than(0)
+    val cache = root + "/build/scv"
+    expect(dir_create_all(root + "/src/runtime")).to_equal(true)
+    expect(dir_create_all(root + "/cache")).to_equal(true)
+    expect(file_atomic_write(root + "/src/main.spl", "pub fn main_val() -> i64: 10\n")).to_equal(true)
+    expect(file_atomic_write(root + "/src/util.spl", "pub fn util_val() -> i64: 20\n")).to_equal(true)
+    expect(file_atomic_write(root + "/src/runtime/runtime.c", "#define RT_VER 1\n")).to_equal(true)
+    expect(_spec_git(root, ["init", "-q"])).to_equal(true)
+    expect(_spec_git(root, ["add", "src"])).to_equal(true)
+    expect(_spec_git(root, ["-c", "user.name=SCV Spec", "-c", "user.email=scv-spec@example.invalid", "commit", "-qm", "initial"])).to_equal(true)
+    val bin_path = root + "/simple_tool"
+    val plugin_path = root + "/backend.so"
+    val out_path = root + "/app_out"
+    expect(file_atomic_write(bin_path, "compiler-image-v1\n")).to_equal(true)
+    expect(file_atomic_write(plugin_path, "backend-plugin-v1\n")).to_equal(true)
+    expect(file_atomic_write(out_path, "linked-executable-v1\n")).to_equal(true)
+    val args = [
+        "--entry-closure", "--source", root + "/src", "--entry", root + "/src/main.spl",
+        "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+        "--output", out_path
+    ]
+    (root, cache, bin_path, plugin_path, out_path, root + "/cache", args)
+
+fn _spec_write_build_cache(build_cache_dir: text, source_paths: [text]):
+    var rows: [text] = []
+    var i = 0
+    for sp in source_paths:
+        val obj = build_cache_dir + "/obj_" + i.to_text() + ".o"
+        expect(file_atomic_write(obj, "obj-bytes-" + i.to_text() + "\n")).to_equal(true)
+        expect(file_atomic_write(obj + ".capsule-receipt", "native-capsule-result-v1\nok\n")).to_equal(true)
+        rows.push("  {{ source: \"" + sp + "\", fingerprint: {{ hash: \"f\", size: 1, modified_time: 0 }}, dependencies: [], outputs: [\"" + obj + "\"], deps_iface: \"\" }}")
+        i = i + 1
+    expect(file_atomic_write(build_cache_dir + "/build_cache.sdn",
+        "version: 1\nentries: [\n" + rows.join("\n") + "\n]\n")).to_equal(true)
+
+describe "SCV incremental admission and near-zero warm reuse":
+    it "REQ-SCV-INC-01 unchanged exact hit runs 0 compile/link actions and 0 Git execs with handle reuse":
+        # @req REQ-SCV-INC-01
+        # @manual_section Unchanged Exact Hit with Handle Reuse
+        # @manual: show
+        step("Create an isolated git checkout and warm artifact receipt")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, bin_path, _plugin, out_path, build_cache_dir, args) = _spec_setup_checkout("scv-inc-hit-")
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PARSE_SHARD", "")
+        env_set("SIMPLE_HIR_SHARD", "")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+        env_set("SIMPLE_TOOL_INSTALLATION_ID", "install-immutable-v1")
+
+        val auth = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(auth.valid).to_equal(true)
+        expect(compiler_source_authority_publish_v1(auth)).to_equal(true)
+        val inc0 = scv_incremental_admission_open_v1(root, cache, ["src"], false, [], "install-immutable-v1")
+        expect(inc0.valid).to_equal(true)
+        expect(inc0.reconciled).to_equal(true)
+        expect(compile_source_inventory_handle_lookup_v1(inc0.handle, root + "\\src\\main.spl").is_some()).to_equal(true)
+        expect(compile_source_inventory_handle_contains_dir_v1(inc0.handle, "src")).to_equal(true)
+        expect(compile_source_inventory_handle_contains_dir_v1(inc0.handle, "src/absent_dir")).to_equal(false)
+        val snap_main = auth.snapshot.snapshot_root + "/src/main.spl"
+        val snap_util = auth.snapshot.snapshot_root + "/src/util.spl"
+        _spec_write_build_cache(build_cache_dir, [snap_main, snap_util])
+        val snap_args = [
+            "--entry-closure", "--source", auth.snapshot.snapshot_root + "/src", "--entry", snap_main,
+            "--cache-dir", build_cache_dir, "--backend-plugin", _plugin,
+            "--output", out_path
+        ]
+        val reader = native_build_warm_snapshot_open_v1(auth)
+        expect(reader.valid).to_equal(true)
+        val cold = native_build_warm_receipt_prepare_with_snapshot_v1(
+            snap_args, bin_path, "", Some(auth), Some(reader))
+        expect(cold.eligible).to_equal(true)
+        expect(cold.hit).to_equal(false)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
+        val (pub_ok, _pub_c) = native_build_warm_candidate_publish_with_snapshot_v1(
+            [snap_main, snap_util], reader.witnessed_digests)
+        expect(pub_ok).to_equal(true)
+        val complete = "[frontend-cache] hits=2 misses=0 parses=0\n[hir-cache] hits=2 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (fin_ok, _fin_c) = native_build_warm_receipt_finish_with_counters_v1(cold, complete, true, true)
+        expect(fin_ok).to_equal(true)
+
+        step("Verify warm unchanged hit reuses admitted handle with 0 compile/link actions and 0 Git execs")
+        val full_reads_before = compile_source_inventory_full_read_count_v1()
+        val before_telem = scv_admission_telemetry_snapshot_v1()
+        val inc_warm = scv_incremental_admission_open_v1(root, cache, ["src"], false, [], "install-immutable-v1")
+        val shared_handle = compiler_source_authority_admitted_handle_v1(root, auth, "install-immutable-v1")
+        val early = native_build_warm_try_early_restore_v1(snap_args, bin_path, "", None, None, true)
+        val after_telem = scv_admission_telemetry_snapshot_v1()
+        val delta = scv_admission_telemetry_delta_v1(before_telem, after_telem)
+        val full_reads_delta = compile_source_inventory_full_read_count_v1() - full_reads_before
+
+        expect(inc_warm.valid).to_equal(true)
+        expect(inc_warm.reconciled).to_equal(false)
+        expect(inc_warm.changed).to_equal(false)
+        expect(shared_handle.valid).to_equal(true)
+        expect(shared_handle.digest).to_equal(inc_warm.handle.digest)
+        expect(early.eligible).to_equal(true)
+        expect(early.hit).to_equal(true)
+        expect(early.restored).to_equal(true)
+        expect(early.revalidated).to_equal(true)
+        expect(early.compile_actions).to_equal(0)
+        expect(early.link_actions).to_equal(0)
+        expect(early.state.counters.snapshot_manifest_reads).to_equal(0)
+        expect(early.state.counters.disk_source_hashes).to_equal(0)
+        expect(early.state.counters.witnessed_source_hits).to_be_greater_than(1)
+        expect(delta.git_execs).to_equal(0)
+        expect(delta.lock_attempts).to_equal(0)
+        expect(delta.lock_waits).to_equal(0)
+        expect(delta.generation_reuse_hits).to_be_greater_than(0)
+        expect(full_reads_delta).to_equal(0)
+        expect(compile_source_inventory_tool_manifest_memo_get_v1("install-immutable-v1", bin_path, -1, -1).is_some()).to_equal(true)
+
+        val _c1 = compiler_source_authority_clear_v1()
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)
+
+    it "REQ-SCV-INC-02 missing output restores exact cached executable without recompilation":
+        # @req REQ-SCV-INC-02
+        # @manual_section Missing Output Restoration on Admitted Generation
+        # @manual: show
+        step("Prepare and promote a warm executable artifact, then delete the output binary")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, bin_path, plugin_path, out_path, build_cache_dir, _args) = _spec_setup_checkout("scv-inc-restore-")
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+        env_set("SIMPLE_TOOL_INSTALLATION_ID", "install-restore-v1")
+
+        val auth = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(auth.valid).to_equal(true)
+        expect(compiler_source_authority_publish_v1(auth)).to_equal(true)
+        val snap_main = auth.snapshot.snapshot_root + "/src/main.spl"
+        _spec_write_build_cache(build_cache_dir, [snap_main])
+        val snap_args = [
+            "--entry-closure", "--source", auth.snapshot.snapshot_root + "/src", "--entry", snap_main,
+            "--cache-dir", build_cache_dir, "--backend-plugin", plugin_path,
+            "--output", out_path
+        ]
+        val reader = native_build_warm_snapshot_open_v1(auth)
+        val cold = native_build_warm_receipt_prepare_with_snapshot_v1(
+            snap_args, bin_path, "", Some(auth), Some(reader))
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold.candidate_path)
+        val (pub_ok, _pc) = native_build_warm_candidate_publish_with_snapshot_v1([snap_main], reader.witnessed_digests)
+        expect(pub_ok).to_equal(true)
+        val complete = "[frontend-cache] hits=1 misses=0 parses=0\n[hir-cache] hits=1 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (fin_ok, _fc) = native_build_warm_receipt_finish_with_counters_v1(cold, complete, true, true)
+        expect(fin_ok).to_equal(true)
+
+        val expected_digest = file_hash_sha256(out_path).unwrap()
+        val sidecar = launch_metadata_sidecar_path(out_path)
+        expect(file_remove(out_path)).to_equal(true)
+        if file_exists(sidecar):
+            val _d = file_remove(sidecar)
+        expect(file_exists(out_path)).to_equal(false)
+
+        step("Verify early restore recovers the exact cached executable and launch sidecar with 0 compile/link actions")
+        val before_telem = scv_admission_telemetry_snapshot_v1()
+        val early = native_build_warm_try_early_restore_v1(snap_args, bin_path, "", Some(auth), Some(reader), true)
+        val delta = scv_admission_telemetry_delta_v1(before_telem, scv_admission_telemetry_snapshot_v1())
+        expect(early.hit).to_equal(true)
+        expect(early.restored).to_equal(true)
+        expect(early.missing_output_restored).to_equal(true)
+        expect(early.revalidated).to_equal(true)
+        expect(early.compile_actions).to_equal(0)
+        expect(early.link_actions).to_equal(0)
+        expect(delta.git_execs).to_equal(0)
+        expect(file_exists(out_path)).to_equal(true)
+        expect(file_read(out_path)).to_equal("linked-executable-v1\n")
+        expect(file_hash_sha256(out_path).unwrap()).to_equal(expected_digest)
+        expect(file_read(sidecar)).to_equal(render_launch_metadata_sidecar(
+            launch_metadata_for_native_build("host", "", "native")))
+
+        val _c1 = compiler_source_authority_clear_v1()
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)
+
+    it "REQ-SCV-INC-03 same-length source edit with preserved mtime invalidates and yields new checksum":
+        # @req REQ-SCV-INC-03
+        # @manual_section Same-Length Preserved-Mtime Content Invalidation
+        # @manual: show
+        step("Admit initial source and record its size, mtime, digest, and receipt checksum")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, bin_path, plugin_path, out_path, build_cache_dir, args) = _spec_setup_checkout("scv-inc-samelen-")
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+
+        val auth1 = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(auth1.valid).to_equal(true)
+        expect(compiler_source_authority_publish_v1(auth1)).to_equal(true)
+        val inc0 = scv_incremental_admission_open_v1(root, cache, ["src"], false, [])
+        expect(inc0.valid).to_equal(true)
+        val main_path = root + "/src/main.spl"
+        val body1 = "pub fn main_val() -> i64: 10\n"
+        val body2 = "pub fn main_val() -> i64: 99\n"
+        expect(body1.len()).to_equal(body2.len())
+        val orig_size = file_size_raw(main_path)
+        val orig_mtime = file_modified_time(main_path)
+        expect(orig_mtime).to_be_greater_than(0)
+        _spec_write_build_cache(build_cache_dir, [main_path])
+        val cold1 = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth1), None)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold1.candidate_path)
+        val (p1_ok, _p1_c) = native_build_warm_candidate_publish_with_snapshot_v1([main_path], {})
+        expect(p1_ok).to_equal(true)
+        val complete = "[frontend-cache] hits=1 misses=0 parses=0\n[hir-cache] hits=1 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (f1_ok, _f1_c) = native_build_warm_receipt_finish_with_counters_v1(cold1, complete, true, true)
+        expect(f1_ok).to_equal(true)
+        val old_checksum = _spec_receipt_checksum(cold1.receipt_path)
+        expect(old_checksum.len()).to_equal(64)
+
+        step("Overwrite source with identical byte length and restore original mtime")
+        expect(file_write(main_path, body2)).to_equal(true)
+        expect(_spec_preserve_mtime(main_path, orig_mtime)).to_equal(true)
+        expect(file_size_raw(main_path)).to_equal(orig_size)
+        expect(file_modified_time(main_path)).to_equal(orig_mtime)
+
+        val probed = scv_incremental_probe_paths_v1(root, cache, [main_path], false)
+        expect(probed.valid).to_equal(true)
+        expect(probed.changed).to_equal(true)
+        expect(probed.invalidated_paths).to_contain("src/main.spl")
+        expect(probed.handle.digest == inc0.handle.digest).to_equal(false)
+        expect(probed.handle.generation).to_be_greater_than(inc0.handle.generation)
+
+        val auth2 = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(auth2.valid).to_equal(true)
+        expect(compiler_source_authority_publish_v1(auth2)).to_equal(true)
+        val invalidated = native_build_warm_receipt_prepare_with_snapshot_v1(
+            args, bin_path, "", Some(auth2), None)
+        expect(invalidated.hit).to_equal(false)
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, invalidated.candidate_path)
+        val (p2_ok, _p2_c) = native_build_warm_candidate_publish_with_snapshot_v1([main_path], {})
+        expect(p2_ok).to_equal(true)
+        val (f2_ok, _f2_c) = native_build_warm_receipt_finish_with_counters_v1(invalidated, complete, true, true)
+        expect(f2_ok).to_equal(true)
+        val new_checksum = _spec_receipt_checksum(invalidated.receipt_path)
+        expect(new_checksum.len()).to_equal(64)
+        expect(new_checksum == old_checksum).to_equal(false)
+
+        val _c1 = compiler_source_authority_clear_v1()
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)
+
+    it "REQ-SCV-INC-04 newly added import invalidates negative lookup and overflow triggers full reconciliation":
+        # @req REQ-SCV-INC-04
+        # @manual_section Negative Lookup Invalidation and Overflow Reconciliation
+        # @manual: show
+        step("Record negative lookup and dependency witness on initial admitted generation")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, _bin, _plugin, _out, _bc, _args) = _spec_setup_checkout("scv-inc-neglookup-")
+        val inc0 = scv_incremental_admission_open_v1(root, cache, ["src"], false, [])
+        expect(inc0.valid).to_equal(true)
+        expect(compile_source_inventory_handle_lookup_v1(inc0.handle, "src/new_import.spl").is_none()).to_equal(true)
+        expect(scv_incremental_record_negative_lookup_v1(root, cache, "src/new_import.spl", "src/main.spl")).to_equal(true)
+        expect(scv_incremental_record_dependency_witness_v1(root, cache, "src/main.spl", ["src/util.spl"])).to_equal(true)
+
+        step("Create newly added import and feed incremental create event without running Git")
+        expect(file_atomic_write(root + "/src/new_import.spl", "pub fn imported_fn() -> i64: 42\n")).to_equal(true)
+        val before_inc = scv_admission_telemetry_snapshot_v1()
+        val inc1 = scv_incremental_admission_open_v1(
+            root, cache, ["src"], false,
+            [ScvIncrementalChangeEventV1(kind: "created", path: "src/new_import.spl", related: "")])
+        val inc_delta = scv_admission_telemetry_delta_v1(before_inc, scv_admission_telemetry_snapshot_v1())
+        expect(inc1.valid).to_equal(true)
+        expect(inc1.reconciled).to_equal(false)
+        expect(inc1.changed).to_equal(true)
+        expect(inc1.invalidated_paths).to_contain("src/new_import.spl")
+        expect(inc1.invalidated_dependents).to_contain("src/main.spl")
+        expect(inc_delta.git_execs).to_equal(0)
+        expect(compile_source_inventory_handle_lookup_v1(inc1.handle, "src/new_import.spl").is_some()).to_equal(true)
+
+        step("Verify symlink retarget event invalidates and watcher overflow reconciles automatically")
+        val inc_sym = scv_incremental_admission_open_v1(
+            root, cache, ["src"], false,
+            [ScvIncrementalChangeEventV1(kind: "symlink_retargeted", path: "src/util.spl", related: root + "/src/new_import.spl")])
+        expect(inc_sym.valid).to_equal(true)
+        expect(inc_sym.invalidated_paths).to_contain("src/util.spl")
+        expect(inc_sym.invalidated_dependents).to_contain("src/main.spl")
+
+        val before_ov = scv_admission_telemetry_snapshot_v1()
+        val inc_ov = scv_incremental_admission_open_v1(
+            root, cache, ["src"], false,
+            [ScvIncrementalChangeEventV1(kind: "overflow", path: "", related: "")])
+        val ov_delta = scv_admission_telemetry_delta_v1(before_ov, scv_admission_telemetry_snapshot_v1())
+        expect(inc_ov.valid).to_equal(true)
+        expect(inc_ov.reconciled).to_equal(true)
+        expect(inc_ov.journal.watcher_state).to_equal("ok")
+        expect(ov_delta.git_execs).to_be_greater_than(0)
+
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)
+
+    it "REQ-SCV-INC-05 concurrent generation capture preserves consistency and commit-only ignores uncommitted edits":
+        # @req REQ-SCV-INC-05
+        # @manual_section Concurrent Capture Consistency and Commit-Only Isolation
+        # @manual: show
+        step("Run lockless concurrent generation capture and verify zero lock files and pinned reader consistency")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, _bin, _plugin, _out, _bc, _args) = _spec_setup_checkout("scv-inc-concurrent-")
+        val inc0 = scv_incremental_admission_open_v1(root, cache, ["src"], false, [])
+        expect(inc0.valid).to_equal(true)
+
+        val ev_a = compile_source_inventory_git_event_v1("create", "src/concurrent_a.spl", "pub fn ca() -> i64: 1\n")
+        val ev_b = compile_source_inventory_git_event_v1("create", "src/concurrent_b.spl", "pub fn cb() -> i64: 2\n")
+        val capture = scv_incremental_concurrent_capture_v1(root, cache, ev_a, ev_b)
+        expect(capture.pinned_before_valid).to_equal(true)
+        expect(capture.winner_valid).to_equal(true)
+        expect(capture.follower_valid).to_equal(true)
+        expect(capture.retries_observed).to_be_greater_than(0)
+        expect(capture.winner_digest == capture.pinned_digest).to_equal(false)
+        expect(capture.follower_digest == capture.winner_digest).to_equal(false)
+        expect(compile_source_inventory_handle_lookup_v1(capture.pinned_handle, "src/concurrent_a.spl").is_none()).to_equal(true)
+        expect(compile_source_inventory_handle_lookup_v1(capture.follower_handle, "src/concurrent_a.spl").is_some()).to_equal(true)
+        expect(compile_source_inventory_handle_lookup_v1(capture.follower_handle, "src/concurrent_b.spl").is_some()).to_equal(true)
+        for name in dir_list_or_empty(cache + "/source-inventory"):
+            expect(name.contains("lock")).to_equal(false)
+        for name in dir_list_or_empty(cache + "/incremental-admission"):
+            expect(name.contains("lock")).to_equal(false)
+
+        step("Verify commit-only mode ignores uncommitted edits and untracked files until committed")
+        val committed = scv_incremental_admission_open_v1(root, cache, ["src"], true, [])
+        expect(committed.valid).to_equal(true)
+        expect(committed.reconciled).to_equal(true)
+        val committed_digest = committed.handle.digest
+
+        expect(file_atomic_write(root + "/src/main.spl", "pub fn main_val() -> i64: 999\n")).to_equal(true)
+        expect(file_atomic_write(root + "/src/uncommitted.spl", "pub fn temp() -> i64: 1\n")).to_equal(true)
+
+        val iso_events = scv_incremental_admission_open_v1(
+            root, cache, ["src"], true,
+            [
+                ScvIncrementalChangeEventV1(kind: "modified", path: "src/main.spl", related: ""),
+                ScvIncrementalChangeEventV1(kind: "created", path: "src/uncommitted.spl", related: "")
+            ])
+        expect(iso_events.valid).to_equal(true)
+        expect(iso_events.changed).to_equal(false)
+        expect(iso_events.handle.digest).to_equal(committed_digest)
+
+        val iso_probe = scv_incremental_probe_paths_v1(
+            root, cache, [root + "/src/main.spl", root + "/src/uncommitted.spl"], true)
+        expect(iso_probe.valid).to_equal(true)
+        expect(iso_probe.changed).to_equal(false)
+        expect(iso_probe.handle.digest).to_equal(committed_digest)
+
+        val iso_reset = scv_incremental_admission_open_v1(
+            root, cache, ["src"], true,
+            [ScvIncrementalChangeEventV1(kind: "checkout_reset", path: "", related: "")])
+        expect(iso_reset.valid).to_equal(true)
+        expect(iso_reset.reconciled).to_equal(true)
+        expect(iso_reset.changed).to_equal(false)
+        expect(iso_reset.handle.digest).to_equal(committed_digest)
+        expect(compile_source_inventory_handle_lookup_v1(iso_reset.handle, "src/uncommitted.spl").is_none()).to_equal(true)
+
+        expect(_spec_git(root, ["add", "src/main.spl", "src/uncommitted.spl"])).to_equal(true)
+        expect(_spec_git(root, ["-c", "user.name=SCV Spec", "-c", "user.email=scv-spec@example.invalid", "commit", "-qm", "commit-only-advance"])).to_equal(true)
+        val committed_next = scv_incremental_admission_open_v1(
+            root, cache, ["src"], true,
+            [ScvIncrementalChangeEventV1(kind: "checkout_reset", path: "", related: "")])
+        expect(committed_next.valid).to_equal(true)
+        expect(committed_next.reconciled).to_equal(true)
+        expect(committed_next.changed).to_equal(true)
+        expect(committed_next.handle.digest == committed_digest).to_equal(false)
+        expect(compile_source_inventory_handle_lookup_v1(committed_next.handle, "src/uncommitted.spl").is_some()).to_equal(true)
+
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)
+
+    it "REQ-SCV-INC-06 projected decode and cross-process early warm-receipt skip full-repo decode on narrow --source builds":
+        # @req REQ-SCV-INC-06
+        # @manual_section Projected Decode and Cross-Process Early Warm Hit
+        # @manual: show
+        step("Publish a 62-row repository inventory alongside a 2-file narrow tmp/hello_seed target")
+        val saved = _spec_save_env()
+        _spec_reset_all_caches()
+        val (root, cache, bin_path, plugin_path, out_path, build_cache_dir, _base_args) = _spec_setup_checkout("scv-inc-proj-")
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        expect(dir_create_all(root + "/tmp/hello_seed")).to_equal(true)
+        val seed_main_body = "pub fn hello_seed_main() -> i64: 42\n"
+        val seed_util_body = "pub fn hello_seed_util() -> i64: 7\n"
+        expect(file_atomic_write(root + "/tmp/hello_seed/main.spl", seed_main_body)).to_equal(true)
+        expect(file_atomic_write(root + "/tmp/hello_seed/util.spl", seed_util_body)).to_equal(true)
+
+        var large_entries: [CompileSourceInventoryEntryV1] = []
+        val bulk_dig = sha256_text("scv-bulk-fixture-seed")
+        var bulk_idx = 0
+        while bulk_idx < 60:
+            val bulk_num = 1000 + bulk_idx
+            val bulk_path = "src/bulk_" + bulk_num.to_text() + "/mod.spl"
+            large_entries.push(CompileSourceInventoryEntryV1(
+                source_identity: bulk_path,
+                content_digest: bulk_dig,
+                semantic_digest: bulk_dig,
+                export_digest: bulk_dig,
+                initializer_digest: bulk_dig,
+                provider_digest: bulk_dig,
+                byte_count: 32))
+            bulk_idx = bulk_idx + 1
+        val ev_main = compile_source_inventory_event_from_content_v1("spec", "seed", "tmp/hello_seed/main.spl", seed_main_body)
+        val ev_util = compile_source_inventory_event_from_content_v1("spec", "seed", "tmp/hello_seed/util.spl", seed_util_body)
+        large_entries.push(CompileSourceInventoryEntryV1(
+            source_identity: ev_main.source_identity,
+            content_digest: ev_main.content_digest,
+            semantic_digest: ev_main.semantic_digest,
+            export_digest: ev_main.export_digest,
+            initializer_digest: ev_main.initializer_digest,
+            provider_digest: ev_main.provider_digest,
+            byte_count: ev_main.byte_count))
+        large_entries.push(CompileSourceInventoryEntryV1(
+            source_identity: ev_util.source_identity,
+            content_digest: ev_util.content_digest,
+            semantic_digest: ev_util.semantic_digest,
+            export_digest: ev_util.export_digest,
+            initializer_digest: ev_util.initializer_digest,
+            provider_digest: ev_util.provider_digest,
+            byte_count: ev_util.byte_count))
+        val pub_digest = compile_source_inventory_publish_v1(
+            cache, CompileSourceInventoryV1(COMPILE_SOURCE_INVENTORY_SCHEMA_V1, 7, large_entries))
+        expect(pub_digest.len()).to_equal(64)
+
+        step("Verify prefix-projected decode inspects only O(selected) rows instead of all 62 rows")
+        _spec_reset_all_caches()
+        val ptr_content = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+        expect(ptr_content.len()).to_be_greater_than(0)
+        val t_proj_0 = scv_admission_telemetry_snapshot_v1()
+        val proj_read = compile_source_inventory_read_projected_v1(cache, ptr_content, ["tmp/hello_seed"])
+        val t_proj_1 = scv_admission_telemetry_snapshot_v1()
+        val d_proj = scv_admission_telemetry_delta_v1(t_proj_0, t_proj_1)
+        expect(proj_read.valid).to_equal(true)
+        expect(proj_read.inventory.is_some()).to_equal(true)
+        expect(proj_read.inventory!.entries.len()).to_equal(2)
+        expect(d_proj.decoded_rows).to_equal(2)
+        expect(d_proj.git_execs).to_equal(0)
+
+        step("Warm a narrow --source build, then simulate cross-process early warm-receipt hit with empty SCV env")
+        env_set("SIMPLE_FRONTEND_CACHE", "1")
+        env_set("SIMPLE_HIR_CACHE", "1")
+        env_set("SIMPLE_PARSE_SHARD", "")
+        env_set("SIMPLE_HIR_SHARD", "")
+        env_set("SIMPLE_PACKAGE_INDEX_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_PRODUCER_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_VARIANT_DIGEST", "")
+        env_set("SIMPLE_PACKAGE_INDEX_ROOT_GENERATION", "")
+        env_set("SIMPLE_PACKAGE_INDEX_REBUILD_PENDING", "0")
+        env_set("SIMPLE_PACKAGE_INDEX_COLD_INIT", "0")
+        env_set("SIMPLE_CACHE", root + "/machine-cache")
+        env_set("SIMPLE_PROJECT_ROOT", root)
+        env_set("SIMPLE_TOOL_INSTALLATION_ID", "install-proj-v1")
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+
+        val narrow_args = [
+            "--entry-closure", "--source", root + "/tmp/hello_seed",
+            "--entry", root + "/tmp/hello_seed/main.spl",
+            "--cache-dir", root + "/cache", "--backend-plugin", plugin_path,
+            "--output", out_path
+        ]
+        val cold_state = native_build_warm_receipt_prepare_with_snapshot_v1(
+            narrow_args, bin_path, "", None, None)
+        expect(cold_state.eligible).to_equal(true)
+        expect(cold_state.hit).to_equal(false)
+        _spec_write_build_cache(build_cache_dir, [
+            root + "/tmp/hello_seed/main.spl",
+            root + "/tmp/hello_seed/util.spl"
+        ])
+        env_set(NATIVE_BUILD_WARM_CANDIDATE_ENV, cold_state.candidate_path)
+        val (pub_ok, _pub_c) = native_build_warm_candidate_publish_with_snapshot_v1([
+            root + "/tmp/hello_seed/main.spl",
+            root + "/tmp/hello_seed/util.spl"
+        ], {})
+        expect(pub_ok).to_equal(true)
+        val finish_out = "[frontend-cache] hits=2 misses=0 parses=0\n[hir-cache] hits=2 misses=0 stores=0 refused=0 io_failed=0 reason=- dir=/tmp/hir\n"
+        val (promoted, _fc) = native_build_warm_receipt_finish_with_counters_v1(
+            cold_state, finish_out, true, true)
+        expect(promoted).to_equal(true)
+
+        _spec_reset_all_caches()
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        expect(file_remove(out_path)).to_equal(true)
+        expect(file_exists(out_path)).to_equal(false)
+
+        val t_cross_0 = scv_admission_telemetry_snapshot_v1()
+        val cross_early = native_build_warm_try_early_restore_v1(
+            narrow_args, bin_path, "", None, None, false)
+        val t_cross_1 = scv_admission_telemetry_snapshot_v1()
+        val d_cross = scv_admission_telemetry_delta_v1(t_cross_0, t_cross_1)
+        expect(cross_early.eligible).to_equal(true)
+        expect(cross_early.hit).to_equal(true)
+        expect(cross_early.restored).to_equal(true)
+        expect(cross_early.missing_output_restored).to_equal(true)
+        expect(cross_early.compile_actions).to_equal(0)
+        expect(cross_early.link_actions).to_equal(0)
+        expect(d_cross.git_execs).to_equal(0)
+        expect(d_cross.decoded_rows).to_be_less_than(20)
+        expect(file_read(out_path)).to_equal("linked-executable-v1\n")
+
+        step("Verify live disk edit to the narrow closure immediately invalidates the cross-process hit")
+        _spec_reset_all_caches()
+        expect(compiler_source_authority_clear_v1()).to_equal(true)
+        expect(file_atomic_write(root + "/tmp/hello_seed/main.spl", "pub fn hello_seed_main() -> i64: 99\n")).to_equal(true)
+        val cross_after_edit = native_build_warm_try_early_restore_v1(
+            narrow_args, bin_path, "", None, None, false)
+        expect(cross_after_edit.hit).to_equal(false)
+        expect(cross_after_edit.restored).to_equal(false)
+
+        _spec_restore_env(saved)
+        val _rm = dir_remove_all(root)

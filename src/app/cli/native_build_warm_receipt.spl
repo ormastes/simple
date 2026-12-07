@@ -14,8 +14,23 @@ use compiler.common.build_mode_resolver.{build_mode_resolve_with_cap_from_args_v
 use compiler.backend.linker.mold.{probe_build_mode_capability_v1}
 use app.cli.bootstrap_focused_native_build_args.{focused_native_build_target}
 use app.compiler_entrypoint.source_authority.{CompilerSourceAuthorityV1,
-    compiler_source_authority_open_published_v1}
-use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
+    compiler_source_authority_open_published_v1, compiler_source_authority_admitted_handle_v1}
+use std.scv.compile_cost_v1.{
+    ScvAdmissionTelemetryV1,
+    scv_admission_telemetry_snapshot_v1, scv_admission_telemetry_delta_v1,
+    scv_admission_telemetry_record_stat_v1, scv_admission_telemetry_record_open_v1,
+    scv_admission_telemetry_record_read_v1, scv_admission_telemetry_record_hash_v1,
+    scv_admission_telemetry_record_decode_v1, scv_admission_telemetry_record_dir_visit_v1,
+    scv_admission_telemetry_record_generation_reuse_hit_v1
+}
+use std.scv.compile_source_inventory.{
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_tool_manifest_memo_get_v1,
+    compile_source_inventory_tool_manifest_memo_put_v1,
+    compile_source_inventory_admitted_bytes_match_v1,
+    compile_source_inventory_snapshot_cache_root_v1,
+    compile_source_inventory_read_pointer_content_v1
+}
 use app.cli.native_build_collection_profile_digest.{native_build_warm_collection_profile_digest}
 use app.cli.collection_planner_options.{collection_planner_options, collection_planner_fingerprint}
 use app.startup.launch_metadata.{launch_metadata_for_native_build,
@@ -77,6 +92,21 @@ fn _warm_empty_counters() -> NativeBuildWarmReadCountersV1:
 fn _warm_empty_snapshot_reader() -> WarmGenerationSnapshotReaderV1:
     WarmGenerationSnapshotReaderV1()
 
+fn _warm_empty_telemetry() -> ScvAdmissionTelemetryV1:
+    ScvAdmissionTelemetryV1()
+
+@allow(primitive_api) # reason: structured early artifact restoration verdict with action counts and telemetry
+pub struct NativeBuildWarmEarlyReturnV1:
+    eligible: bool
+    hit: bool
+    restored: bool
+    missing_output_restored: bool
+    revalidated: bool
+    compile_actions: i64 = 0
+    link_actions: i64 = 0
+    state: NativeBuildWarmReceiptState
+    telemetry: ScvAdmissionTelemetryV1
+
 pub class NativeBuildWarmReceiptState:
     eligible: bool
     # Receipt and inputs match. Restore verifies the copied artifact bytes.
@@ -95,6 +125,10 @@ pub class NativeBuildWarmReceiptState:
     counters: NativeBuildWarmReadCountersV1 = _warm_empty_counters()
     witnessed_sources: Dict<text, text> = {}
     snapshot_root: text = ""
+    scv_binding: text = ""
+    source_inventory_digest: text = ""
+    scv_cache_root: text = ""
+    telemetry: ScvAdmissionTelemetryV1 = _warm_empty_telemetry()
 
 fn _warm_empty_state() -> NativeBuildWarmReceiptState:
     NativeBuildWarmReceiptState(
@@ -413,6 +447,37 @@ fn _warm_scv_binding() -> text:
             return ""
     revision + "|" + commit + "|" + tree + "|" + inventory
 
+fn _warm_checkout_for_snapshot_root(default_checkout: text, snapshot_root: text) -> text:
+    if default_checkout != "." and default_checkout != "":
+        return compile_source_inventory_plain_checkout_v1(path_absolute(default_checkout))
+    val norm_snap = compile_source_inventory_plain_checkout_v1(snapshot_root)
+    val build_marker = "/build/scv/snapshots/"
+    val build_at = norm_snap.index_of(build_marker)
+    if build_at > 0:
+        return norm_snap.substring(0, build_at)
+    val legacy_marker = "/.simple/scv/snapshots/"
+    val legacy_at = norm_snap.index_of(legacy_marker)
+    if legacy_at > 0:
+        return norm_snap.substring(0, legacy_at)
+    val proj_root = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+    if proj_root != "":
+        val plain_proj = compile_source_inventory_plain_checkout_v1(path_absolute(proj_root))
+        if plain_proj != "":
+            return plain_proj
+    compile_source_inventory_plain_checkout_v1(path_absolute(default_checkout))
+
+fn _warm_prepare_checkout_and_cache(checkout: text) -> (text, text):
+    if checkout != "." and checkout != "":
+        val plain = compile_source_inventory_plain_checkout_v1(path_absolute(checkout))
+        if plain != "":
+            return (plain, plain + "/build/scv")
+    val proj_root = env_get("SIMPLE_PROJECT_ROOT") ?? ""
+    if proj_root != "":
+        val plain_proj = compile_source_inventory_plain_checkout_v1(path_absolute(proj_root))
+        if plain_proj != "" and dir_exists(plain_proj + "/build/scv"):
+            return (plain_proj, plain_proj + "/build/scv")
+    (".", "build/scv")
+
 fn _warm_scv_prepare(args: [text], checkout: text = ".",
         coordinator_authority: CompilerSourceAuthorityV1? = None) -> bool:
     if val authority = coordinator_authority:
@@ -433,15 +498,16 @@ fn _warm_scv_prepare(args: [text], checkout: text = ".",
     if inherited_root != "":
         # Explicit entry/source flags do not authorize rebinding the parent's
         # immutable generation to a newer CURRENT during cache preparation.
-        val root = compile_source_inventory_plain_checkout_v1(path_absolute(checkout))
+        val root = _warm_checkout_for_snapshot_root(checkout, inherited_root)
         return compiler_source_authority_open_published_v1(root).valid
     if inputs.0 == "" or inputs.1.len() == 0:
         return false
     var inventory_roots = inputs.1
     if not inventory_roots.contains(inputs.0):
         inventory_roots = inventory_roots.push(inputs.0)
+    val (target_root, target_cache) = _warm_prepare_checkout_and_cache(checkout)
     val snapshot = scv_compile_snapshot_acquire_v1(
-        ".", "build/scv", inventory_roots)
+        target_root, target_cache, inventory_roots)
     if not snapshot.valid:
         return false
     val bound = (
@@ -558,6 +624,20 @@ fn _warm_witnessed_digest_lookup(witnessed: Dict<text, text>, path: text) -> tex
             return witnessed[slash_path]
     ""
 
+var _warm_snapshot_reader_memo_v1: WarmGenerationSnapshotReaderV1 = _warm_empty_snapshot_reader()
+var _warm_snapshot_reader_memo_size_v1: i64 = -1
+var _warm_snapshot_reader_memo_mtime_v1: i64 = -1
+var _warm_runtime_identity_memo_key_v1: text = ""
+var _warm_runtime_identity_memo_val_v1: text = ""
+
+pub fn native_build_warm_receipt_cache_reset_v1():
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _warm_snapshot_reader_memo_v1 = _warm_empty_snapshot_reader()
+        _warm_snapshot_reader_memo_size_v1 = -1
+        _warm_snapshot_reader_memo_mtime_v1 = -1
+        _warm_runtime_identity_memo_key_v1 = ""
+        _warm_runtime_identity_memo_val_v1 = ""
+
 fn _warm_open_snapshot_reader_raw(
     snapshot_root: text, generation_key: text, expected_inventory_digest: text
 ) -> WarmGenerationSnapshotReaderV1:
@@ -565,13 +645,28 @@ fn _warm_open_snapshot_reader_raw(
         return _warm_empty_snapshot_reader()
     val abs_root = _warm_lexical_abs(snapshot_root)
     val base_root = if abs_root != "": abs_root else: snapshot_root
+    val manifest_path = snapshot_root + "/SCV_COMPILE_INVENTORY"
+    if (_warm_snapshot_reader_memo_v1.valid and
+            _warm_snapshot_reader_memo_v1.generation_key == generation_key and
+            _warm_snapshot_reader_memo_v1.snapshot_root == base_root and
+            _warm_snapshot_reader_memo_v1.inventory_digest == expected_inventory_digest):
+        scv_admission_telemetry_record_stat_v1(3)
+        if (file_is_regular_no_follow(manifest_path) and
+                file_size_raw(manifest_path) == _warm_snapshot_reader_memo_size_v1 and
+                file_modified_time(manifest_path) == _warm_snapshot_reader_memo_mtime_v1):
+            scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+            return _warm_snapshot_reader_memo_v1
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
     val manifest_read = file_read_regular_no_follow_bounded(
-        snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
+        manifest_path, 256 * 1024 * 1024)
     if manifest_read.is_err():
         return _warm_empty_snapshot_reader()
     val manifest = manifest_read.unwrap()
+    scv_admission_telemetry_record_hash_v1(1)
     if _warm_digest_text(manifest) != expected_inventory_digest:
         return _warm_empty_snapshot_reader()
+    scv_admission_telemetry_record_decode_v1(1)
     var witnessed: Dict<text, text> = {}
     if manifest != "":
         for row in manifest.split("\n"):
@@ -586,12 +681,17 @@ fn _warm_open_snapshot_reader_raw(
             val full_path = base_root + "/" + fields[0]
             val key_path = if host_os() == "windows": full_path.replace("\\", "/") else: full_path
             witnessed[key_path] = digest
-    WarmGenerationSnapshotReaderV1(
+    val reader = WarmGenerationSnapshotReaderV1(
         generation_key: generation_key,
         snapshot_root: base_root,
         inventory_digest: expected_inventory_digest,
         witnessed_digests: witnessed,
         valid: true)
+    if transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+        _warm_snapshot_reader_memo_v1 = reader
+        _warm_snapshot_reader_memo_size_v1 = file_size_raw(manifest_path)
+        _warm_snapshot_reader_memo_mtime_v1 = file_modified_time(manifest_path)
+    reader
 
 pub fn native_build_warm_snapshot_open_v1(
     authority: CompilerSourceAuthorityV1
@@ -631,6 +731,8 @@ fn _warm_rows_valid_with_witness(
                 next_counters.disk_source_hashes = next_counters.disk_source_hashes + 1
             else:
                 next_counters.disk_input_hashes = next_counters.disk_input_hashes + 1
+            scv_admission_telemetry_record_stat_v1(1)
+            scv_admission_telemetry_record_hash_v1(1)
             if not file_exists(path) or file_hash_sha256_or_shell(path) != digest:
                 return (false, next_counters)
         previous = path
@@ -972,6 +1074,10 @@ fn _warm_runtime_source_identity_with_counters(
         val norm_root = if host_os() == "windows": root.replace("\\", "/") else: root
         val norm_snap = if host_os() == "windows": reader.snapshot_root.replace("\\", "/") else: reader.snapshot_root
         if norm_root == norm_snap or norm_root.starts_with(norm_snap + "/"):
+            val memo_key = reader.generation_key + "|" + reader.inventory_digest + "|" + norm_root
+            if _warm_runtime_identity_memo_key_v1 == memo_key and _warm_runtime_identity_memo_val_v1 != "":
+                scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+                return (_warm_runtime_identity_memo_val_v1, next_counters)
             val runtime_prefix = norm_root + "/"
             var snap_rows: [text] = []
             for key_path in reader.witnessed_digests.keys():
@@ -979,11 +1085,17 @@ fn _warm_runtime_source_identity_with_counters(
                     snap_rows.push(key_path + "\t" + reader.witnessed_digests[key_path])
                     next_counters.witnessed_source_hits = next_counters.witnessed_source_hits + 1
             if snap_rows.len() > 0:
-                return (_warm_digest_text(_warm_sort_text(snap_rows).join("\n")), next_counters)
+                scv_admission_telemetry_record_hash_v1(1)
+                val rt_id = _warm_digest_text(_warm_sort_text(snap_rows).join("\n"))
+                if rt_id != "" and transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1():
+                    _warm_runtime_identity_memo_key_v1 = memo_key
+                    _warm_runtime_identity_memo_val_v1 = rt_id
+                return (rt_id, next_counters)
     # The hosted link builds from this source directory even when it also
     # reads a provider archive. Bind directory membership and bytes, including
     # headers and include fragments, rather than only the chosen .c names.
     next_counters.runtime_dir_scans = next_counters.runtime_dir_scans + 1
+    scv_admission_telemetry_record_dir_visit_v1(1)
     var pending = [root]
     var reg_paths: [text] = []
     var directory_index = 0
@@ -1169,6 +1281,9 @@ fn _warm_receipt_hit_with_witness(
     if not file_exists(path):
         return (0, "", next_counters)
     next_counters.receipt_reads = next_counters.receipt_reads + 1
+    scv_admission_telemetry_record_open_v1(1)
+    scv_admission_telemetry_record_read_v1(1)
+    scv_admission_telemetry_record_decode_v1(1)
     val payload = _warm_checked_payload(file_read(path), NATIVE_BUILD_WARM_RECEIPT_VERSION)
     if payload == "":
         return (0, "", next_counters)
@@ -1225,10 +1340,29 @@ pub fn native_build_warm_receipt_prepare_with_snapshot_v1(
         args, simple_bin, environment_variant_policy_identity, coordinator_authority, snapshot_reader)
     state
 
+fn _warm_measure_compiler_with_memo_v1(simple_bin: text) -> (text, NativeBuildSelectedCompilerV1?):
+    val installation_id = env_get("SIMPLE_TOOL_INSTALLATION_ID") ?? ""
+    if installation_id != "":
+        scv_admission_telemetry_record_stat_v1(2)
+        val sz = file_size_raw(simple_bin)
+        val mt = file_modified_time(simple_bin)
+        if val cached = compile_source_inventory_tool_manifest_memo_get_v1(
+                installation_id, simple_bin, sz, mt):
+            return (cached.manifest_digest, None)
+        scv_admission_telemetry_record_hash_v1(1)
+        val (digest, selected) = native_build_measure_selected_compiler_v1(simple_bin)
+        if _warm_valid_digest(digest):
+            val _stored = compile_source_inventory_tool_manifest_memo_put_v1(
+                installation_id, simple_bin, sz, mt, digest)
+        return (digest, selected)
+    scv_admission_telemetry_record_hash_v1(1)
+    native_build_measure_selected_compiler_v1(simple_bin)
+
 pub(package) fn native_build_warm_receipt_prepare_selected_v1(
     args: [text], simple_bin: text, environment_variant_policy_identity: text,
     coordinator_authority: CompilerSourceAuthorityV1?, snapshot_reader: WarmGenerationSnapshotReaderV1? = None
 ) -> (NativeBuildWarmReceiptState, NativeBuildSelectedCompilerV1?):
+    val before_telem = scv_admission_telemetry_snapshot_v1()
     if collection_planner_options(args).error != "":
         return (_warm_empty_state(), None)
     # The lightweight parent cannot resolve compile_targets' default output
@@ -1247,7 +1381,24 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
         return (_warm_empty_state(), None)
     var counters = _warm_empty_counters()
     var active_reader = _warm_empty_snapshot_reader()
-    if val authority = coordinator_authority:
+    var resolved_authority = coordinator_authority
+    var plain_root = ""
+    val env_snap_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+    if resolved_authority.is_none() and env_snap_root != "":
+        plain_root = _warm_checkout_for_snapshot_root(".", env_snap_root)
+        val opened = compiler_source_authority_open_published_v1(plain_root)
+        if opened.valid:
+            resolved_authority = Some(opened)
+    var source_inv_digest = env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+    var scv_cache_root = ""
+    if val authority = resolved_authority:
+        source_inv_digest = authority.source_inventory_digest
+        if plain_root == "":
+            plain_root = _warm_checkout_for_snapshot_root(".", authority.snapshot.snapshot_root)
+        scv_cache_root = compile_source_inventory_snapshot_cache_root_v1(
+            plain_root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
+        val _shared_handle = compiler_source_authority_admitted_handle_v1(
+            plain_root, authority, env_get("SIMPLE_TOOL_INSTALLATION_ID") ?? "")
         val snapshot = authority.snapshot
         val binding = snapshot.revision_id + "|" + snapshot.commit_id + "|" +
             snapshot.tree_id + "|" + snapshot.inventory_digest
@@ -1257,18 +1408,21 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
             if (pre_reader.valid and pre_reader.generation_key == binding and
                     norm_pre == norm_snap and
                     pre_reader.inventory_digest == snapshot.inventory_digest):
+                scv_admission_telemetry_record_generation_reuse_hit_v1(1)
                 active_reader = pre_reader
         if not active_reader.valid:
-            counters.snapshot_manifest_reads = counters.snapshot_manifest_reads + 1
+            val before_reuse = scv_admission_telemetry_snapshot_v1().generation_reuse_hits
             active_reader = native_build_warm_snapshot_open_v1(authority)
             if not active_reader.valid:
                 return (_warm_empty_state(), None)
+            if scv_admission_telemetry_snapshot_v1().generation_reuse_hits == before_reuse:
+                counters.snapshot_manifest_reads = counters.snapshot_manifest_reads + 1
     val (runtime_source_identity, counters_after_rt) = _warm_runtime_source_identity_with_counters(
         args, active_reader, counters)
     counters = counters_after_rt
     if runtime_source_identity == "" or (env_get("SIMPLE_SCV_SOURCE_DRIFTED") ?? "") == "1":
         return (_warm_empty_state(), None)
-    val (binary_digest, selected) = native_build_measure_selected_compiler_v1(simple_bin)
+    val (binary_digest, selected) = _warm_measure_compiler_with_memo_v1(simple_bin)
     val identity = _warm_frontend_identity(
         args, binary_digest, environment_variant_policy_identity, index_binding, runtime_source_identity)
     val key = identity[0]
@@ -1284,9 +1438,11 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
     val candidate_path = root + "/candidate-" + getpid().to_text() + ".receipt"
     val artifact_path = root + "/" + key + ".artifact"
     val _stale = file_delete(candidate_path)
+    val scv_binding = _warm_scv_binding()
     val (closure_count, artifact_digest, counters_after_hit) = _warm_receipt_hit_with_witness(
-        receipt_path, key, artifact_path, _warm_scv_binding(),
+        receipt_path, key, artifact_path, scv_binding,
         active_reader.witnessed_digests, counters)
+    val after_telem = scv_admission_telemetry_snapshot_v1()
     val state = NativeBuildWarmReceiptState(
         eligible: true, hit: closure_count > 0, key: key,
         receipt_path: receipt_path, candidate_path: candidate_path,
@@ -1297,7 +1453,11 @@ pub(package) fn native_build_warm_receipt_prepare_selected_v1(
         closure_count: closure_count, runtime_source_identity: runtime_source_identity,
         counters: counters_after_hit,
         witnessed_sources: active_reader.witnessed_digests,
-        snapshot_root: active_reader.snapshot_root)
+        snapshot_root: active_reader.snapshot_root,
+        scv_binding: scv_binding,
+        source_inventory_digest: source_inv_digest,
+        scv_cache_root: scv_cache_root,
+        telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
     (state, selected)
 
 pub fn native_build_warm_receipt_prepare(
@@ -1323,13 +1483,43 @@ fn _warm_restore_launch_metadata(args: [text], output: text) -> bool:
         return true
     file_atomic_write(sidecar, metadata)
 
-pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) -> bool:
+fn _warm_revalidate_admitted_generation_v1(
+    state: NativeBuildWarmReceiptState, require_current_match: bool
+) -> bool:
+    if state.scv_binding != "" and _warm_scv_binding() != state.scv_binding:
+        return false
+    if state.snapshot_root != "":
+        scv_admission_telemetry_record_stat_v1(1)
+        if not file_is_regular_no_follow(state.snapshot_root + "/SCV_COMPILE_INVENTORY"):
+            return false
+    if state.scv_cache_root != "" and _warm_valid_digest(state.source_inventory_digest):
+        val ptr_path = state.scv_cache_root + "/source-inventory/CURRENT"
+        scv_admission_telemetry_record_stat_v1(1)
+        if file_exists(ptr_path):
+            if require_current_match:
+                val ptr = compile_source_inventory_read_pointer_content_v1(state.scv_cache_root) ?? ""
+                val sep = ptr.index_of("\n")
+                val top = if sep < 0: ptr else: ptr.substring(0, sep)
+                if top != state.source_inventory_digest:
+                    return false
+            if not compile_source_inventory_admitted_bytes_match_v1(
+                    state.scv_cache_root, state.source_inventory_digest):
+                return false
+    true
+
+@allow(primitive_api) # reason: restores verified cached artifact after publication revalidation on the admitted generation
+pub fn native_build_warm_artifact_restore_revalidated_v1(
+    state: NativeBuildWarmReceiptState, require_current_match: bool = false
+) -> bool:
     if not state.eligible or not state.hit or
             _warm_index_binding() != state.index_binding:
         return false
     val profile_identity = native_build_warm_collection_profile_digest(state.args)
     if not profile_identity[0] or profile_identity[1] != state.collection_profile_digest:
         return false
+    if not _warm_revalidate_admitted_generation_v1(state, require_current_match):
+        return false
+    scv_admission_telemetry_record_stat_v1(2)
     val existing_sz = file_size_raw(state.output_path)
     val cached_sz = file_size_raw(state.artifact_path)
     val already_exact = (_warm_valid_digest(state.artifact_digest) and
@@ -1351,6 +1541,45 @@ pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) ->
     val _invalidated = file_delete(state.receipt_path)
     disk_bound_forget(_warm_parent_dir(state.receipt_path), state.receipt_path)
     false
+
+pub fn native_build_warm_artifact_restore(state: NativeBuildWarmReceiptState) -> bool:
+    native_build_warm_artifact_restore_revalidated_v1(state, false)
+
+@allow(primitive_api) # reason: early exact-artifact restore before worker/graph startup returning structured action/telemetry verdict
+pub fn native_build_warm_try_early_restore_v1(
+    args: [text], simple_bin: text, environment_variant_policy_identity: text = "",
+    coordinator_authority: CompilerSourceAuthorityV1? = None,
+    snapshot_reader: WarmGenerationSnapshotReaderV1? = None,
+    require_current_match: bool = false
+) -> NativeBuildWarmEarlyReturnV1:
+    val before_telem = scv_admission_telemetry_snapshot_v1()
+    val state = native_build_warm_receipt_prepare_with_snapshot_v1(
+        args, simple_bin, environment_variant_policy_identity, coordinator_authority, snapshot_reader)
+    if not state.eligible or not state.hit:
+        val after_miss = scv_admission_telemetry_snapshot_v1()
+        return NativeBuildWarmEarlyReturnV1(
+            eligible: state.eligible,
+            hit: false,
+            restored: false,
+            missing_output_restored: false,
+            revalidated: false,
+            compile_actions: 0,
+            link_actions: 0,
+            state: state,
+            telemetry: scv_admission_telemetry_delta_v1(before_telem, after_miss))
+    val output_existed_before = file_is_regular_no_follow(state.output_path)
+    val restored = native_build_warm_artifact_restore_revalidated_v1(state, require_current_match)
+    val after_telem = scv_admission_telemetry_snapshot_v1()
+    NativeBuildWarmEarlyReturnV1(
+        eligible: true,
+        hit: state.hit,
+        restored: restored,
+        missing_output_restored: restored and not output_existed_before,
+        revalidated: restored,
+        compile_actions: 0,
+        link_actions: 0,
+        state: state,
+        telemetry: scv_admission_telemetry_delta_v1(before_telem, after_telem))
 
 fn _warm_line_field_i64(line: text, field: text) -> i64:
     val prefix = field + "="
@@ -1467,4 +1696,7 @@ pub fn native_build_warm_receipt_finish(
 
 export NATIVE_BUILD_WARM_RECEIPT_VERSION, NATIVE_BUILD_WARM_CANDIDATE_VERSION
 export NATIVE_BUILD_WARM_CANDIDATE_ENV
-export NativeBuildWarmReadCountersV1, WarmGenerationSnapshotReaderV1
+export NativeBuildWarmReadCountersV1, WarmGenerationSnapshotReaderV1, NativeBuildWarmEarlyReturnV1
+export native_build_warm_receipt_cache_reset_v1
+export native_build_warm_artifact_restore_revalidated_v1
+export native_build_warm_try_early_restore_v1

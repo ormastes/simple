@@ -33,6 +33,9 @@ use std.scv.core.{scv_rel_path, scv_worktree_path_safe}
 use std.scv.compile_source_inventory.{
     CompileSourceInventoryEntryV1, CompileSourceInventoryV1, compile_source_inventory_read_current_v1,
     compile_source_inventory_read_admitted_digest_v1,
+    compile_source_inventory_read_projected_v1,
+    compile_source_inventory_read_admitted_projected_v1,
+    compile_source_inventory_read_pointer_content_v1,
     compile_source_inventory_plain_checkout_v1,
     compile_source_inventory_snapshot_cache_root_v1,
     compile_source_inventory_digest_valid_v1, compile_source_inventory_identity_cmp_v1
@@ -150,11 +153,28 @@ fn scv_compile_snapshot_inventory_entries_v1(
     admitted_generation: i64, manifest_candidates: [text], fresh_admitted: bool,
     cost: ScvCompileCostV1?
 ) -> [CompileSourceInventoryEntryV1]?:
+    val platform = if host_is_windows_host(): "windows" else: "posix"
+    val checkout_prefix = root + "/"
+    var projected_prefixes: [text] = []
+    for source_root in source_roots:
+        val candidate = scv_compile_snapshot_source_candidate_for_v1(root, source_root, platform)
+        if candidate == "": return None
+        val logical = scv_compile_snapshot_plain_path_v1(candidate)
+        if not scv_compile_snapshot_physical_source_owned_v1(root, logical):
+            return None
+        val relative = logical[checkout_prefix.len():]
+        if relative != "" and not projected_prefixes.contains(relative):
+            projected_prefixes.push(relative)
+    for manifest in manifest_candidates:
+        if manifest != "" and not projected_prefixes.contains(manifest):
+            projected_prefixes.push(manifest)
     val inventory_read_started = scv_cost_now_v1(cost)
     val admitted = if admitted_digest == "":
-        compile_source_inventory_read_current_v1(cache_root)
+        val ptr = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+        compile_source_inventory_read_projected_v1(cache_root, ptr, projected_prefixes)
     else:
-        compile_source_inventory_read_admitted_digest_v1(cache_root, admitted_digest, fresh_admitted)
+        compile_source_inventory_read_admitted_projected_v1(
+            cache_root, admitted_digest, projected_prefixes, fresh_admitted)
     if cost.is_some():
         cost!.snapshot_inventory_read_ns = scv_cost_interval_ns_v1(inventory_read_started)
     if not admitted.valid or not admitted.inventory.?:
@@ -170,8 +190,6 @@ fn scv_compile_snapshot_inventory_entries_v1(
     for manifest in manifest_candidates:
         if not roots.contains(manifest) and scv_compile_snapshot_inventory_contains_v1(inventory, manifest):
             roots.push(manifest)
-    val platform = if host_is_windows_host(): "windows" else: "posix"
-    val checkout_prefix = root + "/"
     var selectors: [(text, text)] = []
     for source_root in roots:
         val candidate = scv_compile_snapshot_source_candidate_for_v1(root, source_root, platform)

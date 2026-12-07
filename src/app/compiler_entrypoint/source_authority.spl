@@ -10,7 +10,11 @@ use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 use app.compiler_entrypoint.inventory_trace.{inventory_trace_cost_create_v1, inventory_trace_cost_emit_v1}
-use std.scv.compile_cost_v1.{scv_cost_now_v1, scv_cost_elapsed_v1}
+use std.scv.compile_cost_v1.{
+    scv_cost_now_v1, scv_cost_elapsed_v1,
+    scv_admission_telemetry_record_generation_reuse_hit_v1,
+    scv_admission_telemetry_record_stat_v1
+}
 use app.compiler_entrypoint.inventory_families.{compiler_inventory_family_v1}
 use app.compiler_entrypoint.source_manifest_membership.{compiler_source_manifest_membership_v1}
 use app.compiler_entrypoint.derived_composition.{compiler_source_authority_selectors_v1,
@@ -24,8 +28,11 @@ use std.scv.compile_snapshot.{ScvCompileSnapshotV1,
 use std.scv.compile_source_inventory_core.{CompileSourceInventoryV1,
     compile_source_inventory_identity_cmp_v1, compile_source_inventory_path_valid_v1}
 use std.scv.compile_source_inventory.{CompileSourceInventoryReadV1,
+    CompileSourceAdmittedHandleV1, compile_source_inventory_admitted_handle_get_v1,
+    compile_source_inventory_admitted_handle_reset_v1,
     CompileSourceInventoryBindingV1, compile_source_inventory_binding_reason_v1,
     compile_source_inventory_read_admitted_digest_v1,
+    compile_source_inventory_read_admitted_projected_v1,
     compile_source_inventory_seed_admitted_digest_v1, compile_source_inventory_admitted_bytes_match_v1,
     compile_source_inventory_plain_checkout_v1, compile_source_inventory_checkout_cache_root_v1,
     compile_source_inventory_snapshot_cache_root_v1}
@@ -53,6 +60,7 @@ struct _SourceAuthorityReadCacheEntryV1:
     source_inventory_digest: text
     inventory_generation: i64
     inventory_count: i64
+    full_inventory: bool
     inventory: CompileSourceInventoryV1
     rows: [text]
 
@@ -61,6 +69,17 @@ var _source_authority_cache_hits_v1: i64 = 0
 var _source_authority_cache_misses_v1: i64 = 0
 var _source_authority_cache_invalidations_v1: i64 = 0
 var _source_authority_cache_disk_reads_v1: i64 = 0
+var _published_authority_memo_root_v1: text = ""
+var _published_authority_memo_v1: CompilerSourceAuthorityV1 = CompilerSourceAuthorityV1(
+    false, "", ScvCompileSnapshotV1(
+        valid: false, reason: "", revision_id: "", commit_id: "", tree_id: "",
+        inventory_digest: "", inventory_count: 0, snapshot_root: "",
+        provenance_path: "", receipt_path: "", source_drifted: false), "", -1)
+
+fn _source_authority_published_memo_clear_v1():
+    if _source_authority_cache_mutable_v1():
+        _published_authority_memo_root_v1 = ""
+        _published_authority_memo_v1 = compiler_source_authority_invalid_v1("")
 
 pub fn compiler_source_authority_cache_reset_v1():
     _source_authority_read_cache_v1 = []
@@ -68,6 +87,8 @@ pub fn compiler_source_authority_cache_reset_v1():
     _source_authority_cache_misses_v1 = 0
     _source_authority_cache_invalidations_v1 = 0
     _source_authority_cache_disk_reads_v1 = 0
+    _source_authority_published_memo_clear_v1()
+    compile_source_inventory_admitted_handle_reset_v1()
 
 pub fn compiler_source_authority_cache_stats_v1() -> CompilerSourceAuthorityCacheStatsV1:
     CompilerSourceAuthorityCacheStatsV1(
@@ -113,13 +134,14 @@ fn _source_authority_cache_mutable_v1() -> bool:
     transient_array_scope_state_v1() == 0 and not transient_session_heap_live_v1()
 
 fn _source_authority_cache_lookup_v1(
-    root: text, authority: CompilerSourceAuthorityV1
+    root: text, authority: CompilerSourceAuthorityV1, full_inventory: bool = true
 ) -> _SourceAuthorityReadCacheEntryV1?:
     var match_idx: i64 = -1
     var idx = 0
     while idx < _source_authority_read_cache_v1.len():
-        if _source_authority_cache_entry_matches_v1(
-                _source_authority_read_cache_v1[idx], root, authority):
+        val entry = _source_authority_read_cache_v1[idx]
+        if (_source_authority_cache_entry_matches_v1(entry, root, authority) and
+                (not full_inventory or entry.full_inventory)):
             match_idx = idx
             break
         idx = idx + 1
@@ -164,7 +186,7 @@ fn _source_authority_cache_invalidate_stale_v1(
 
 fn _source_authority_cache_store_v1(
     root: text, authority: CompilerSourceAuthorityV1,
-    inventory: CompileSourceInventoryV1, rows: [text]
+    inventory: CompileSourceInventoryV1, rows: [text], full_inventory: bool = true
 ):
     if not _source_authority_cache_key_cacheable_v1(authority):
         return
@@ -186,36 +208,56 @@ fn _source_authority_cache_store_v1(
             source_inventory_digest: authority.source_inventory_digest,
             inventory_generation: authority.inventory_generation,
             inventory_count: authority.snapshot.inventory_count,
+            full_inventory: full_inventory,
             inventory: inventory,
             rows: rows))
 
+fn _source_authority_manifest_prefixes_v1(manifest: text) -> [text]:
+    if manifest == "":
+        return []
+    var prefixes: [text] = []
+    for row in manifest.split("\n"):
+        if row == "":
+            continue
+        val bar = row.index_of("|")
+        if bar > 0:
+            prefixes.push(row.substring(0, bar))
+    prefixes
+
 fn compiler_source_authority_inventory_rows_v1(root: text,
-        authority: CompilerSourceAuthorityV1) -> Result<(CompileSourceInventoryV1, [text]), text>:
+        authority: CompilerSourceAuthorityV1, full_inventory: bool = true) -> Result<(CompileSourceInventoryV1, [text]), text>:
     if not authority.valid: return Err(authority.reason)
     if not authority.snapshot.valid: return Err(authority.snapshot.reason)
     val cache_root = compile_source_inventory_snapshot_cache_root_v1(
         root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
     if cache_root == "": return Err("snapshot-source-owner-mismatch")
     if _source_authority_cache_key_cacheable_v1(authority):
-        val cached = _source_authority_cache_lookup_v1(root, authority)
+        val cached = _source_authority_cache_lookup_v1(root, authority, full_inventory)
         if cached.is_some():
             _source_authority_cache_hits_v1 = _source_authority_cache_hits_v1 + 1
+            scv_admission_telemetry_record_generation_reuse_hit_v1(1)
             return Ok((cached!.inventory, cached!.rows))
     _source_authority_cache_misses_v1 = _source_authority_cache_misses_v1 + 1
     _source_authority_cache_invalidate_stale_v1(root, authority)
-    val admitted = compile_source_inventory_read_admitted_digest_v1(
-        cache_root, authority.source_inventory_digest)
-    _source_authority_cache_disk_reads_v1 = _source_authority_cache_disk_reads_v1 + 1
     val manifest = file_read_regular_no_follow_bounded(
         authority.snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024)
     if manifest.is_err(): return Err("snapshot-source-manifest-unreadable")
+    val manifest_text = manifest.unwrap()
+    val prefixes = if full_inventory: [] else: _source_authority_manifest_prefixes_v1(manifest_text)
+    val admitted = if not full_inventory and prefixes.len() > 0:
+        compile_source_inventory_read_admitted_projected_v1(
+            cache_root, authority.source_inventory_digest, prefixes)
+    else:
+        compile_source_inventory_read_admitted_digest_v1(
+            cache_root, authority.source_inventory_digest)
+    _source_authority_cache_disk_reads_v1 = _source_authority_cache_disk_reads_v1 + 1
     val rows = compiler_source_authority_bound_rows_v1(
         authority.snapshot, authority.source_inventory_digest,
-        authority.inventory_generation, admitted, manifest.unwrap())
+        authority.inventory_generation, admitted, manifest_text)
     if rows.is_err(): return Err(rows.unwrap_err())
     val validated_rows = rows.unwrap()
     val validated_inventory = admitted.inventory!
-    _source_authority_cache_store_v1(root, authority, validated_inventory, validated_rows)
+    _source_authority_cache_store_v1(root, authority, validated_inventory, validated_rows, full_inventory)
     Ok((validated_inventory, validated_rows))
 
 # Return precisely the generation admitted by the inherited snapshot, not
@@ -231,7 +273,7 @@ pub fn compiler_source_authority_inventory_v1(root: text, authority: CompilerSou
 # this projection returns only rows named by SCV_COMPILE_INVENTORY.
 pub fn compiler_source_authority_selected_scope_v1(root: text,
         authority: CompilerSourceAuthorityV1) -> Result<([text], Dict<text, text>, text, text), text>:
-    val validated = compiler_source_authority_inventory_rows_v1(root, authority)
+    val validated = compiler_source_authority_inventory_rows_v1(root, authority, false)
     if validated.is_err(): return Err(validated.unwrap_err())
     val (_, rows) = validated.unwrap()
     var selected: [text] = []
@@ -277,6 +319,8 @@ fn compiler_source_authority_clear_v1() -> bool:
         # removal ABI and read back every key so either failure stays fail-closed.
         if not env_unset(name) or env_get(name) != "":
             cleared = false
+    if cleared:
+        _source_authority_published_memo_clear_v1()
     cleared
 
 fn compiler_source_authority_bound_rows_v1(
@@ -375,7 +419,11 @@ fn compiler_source_authority_validate_unscoped_v1(
         if sha256_text(manifest) != snapshot.inventory_digest:
             return compiler_source_authority_invalid_v1("snapshot-source-manifest-mismatch")
         return CompilerSourceAuthorityV1(true, "ok", snapshot, expected_digest, expected_generation)
-    val actual = compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
+    val prefixes = _source_authority_manifest_prefixes_v1(manifest)
+    val actual = if prefixes.len() > 0:
+        compile_source_inventory_read_admitted_projected_v1(cache_root, expected_digest, prefixes)
+    else:
+        compile_source_inventory_read_admitted_digest_v1(cache_root, expected_digest)
     val rows = compiler_source_authority_bound_rows_v1(
         snapshot, expected_digest, expected_generation, actual, manifest)
     if rows.is_err(): return compiler_source_authority_invalid_v1(rows.unwrap_err())
@@ -422,7 +470,7 @@ pub fn compiler_source_authority_acquire_v1(
     val cost = inventory_trace_cost_create_v1(trace_token)
     val inventory_started = scv_cost_now_v1(cost)
     var refresh = compiler_inventory_refresh_traced_cost_v1(
-        root, cache_root, inventory_roots, cold, trace_token, cost, extra_roots.len() == 0)
+        root, cache_root, inventory_roots, cold, trace_token, cost, true)
     if refresh.valid and extra_roots.len() > 0:
         refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
     if cost.is_some(): cost!.inventory_ns = scv_cost_elapsed_v1(cost, inventory_started)
@@ -454,6 +502,16 @@ pub fn compiler_source_authority_acquire_v1(
             "the latter delete build/scv/source-inventory and build/scv/snapshots and rerun)")
     val result = compiler_source_authority_validate_scoped_v1(root, cache_root, snapshot,
         refresh.inventory_digest, refresh.inventory_generation, true)
+    if result.valid and _source_authority_cache_mutable_v1():
+        _published_authority_memo_root_v1 = compile_source_inventory_plain_checkout_v1(root)
+        _published_authority_memo_v1 = result
+        var selector_prefixes: [text] = []
+        for selector in selectors:
+            val rel = compiler_source_selector_relative_v1(root, selector)
+            if rel != "" and not selector_prefixes.contains(rel):
+                selector_prefixes.push(rel)
+        val _handle = compile_source_inventory_admitted_handle_get_v1(
+            root, cache_root, result.source_inventory_digest, false, "", selector_prefixes)
     inventory_trace_cost_emit_v1(trace_token, cost)
     result
 
@@ -515,17 +573,58 @@ fn compiler_source_authority_open_published_v1(root: text) -> CompilerSourceAuth
     # Never refresh CURRENT here: workers and warm receipts must use exactly
     # the immutable generation admitted by the parent, even after a new one
     # is published by another invocation.
+    val norm_root = compile_source_inventory_plain_checkout_v1(root)
+    val snap_root = env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? ""
+    val rev_id = env_get("SIMPLE_SCV_REVISION_ID") ?? ""
+    val commit_id = env_get("SIMPLE_SCV_COMMIT_ID") ?? ""
+    val tree_id = env_get("SIMPLE_SCV_TREE_ID") ?? ""
+    val inv_digest = env_get("SIMPLE_SCV_INVENTORY_DIGEST") ?? ""
+    val src_inv_digest = env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? ""
+    val gen_id = (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1
+    if (_published_authority_memo_v1.valid and
+            _published_authority_memo_root_v1 != "" and
+            _published_authority_memo_root_v1 == norm_root and
+            _published_authority_memo_v1.snapshot.snapshot_root == snap_root and
+            _published_authority_memo_v1.snapshot.revision_id == rev_id and
+            _published_authority_memo_v1.snapshot.commit_id == commit_id and
+            _published_authority_memo_v1.snapshot.tree_id == tree_id and
+            _published_authority_memo_v1.snapshot.inventory_digest == inv_digest and
+            _published_authority_memo_v1.source_inventory_digest == src_inv_digest and
+            _published_authority_memo_v1.inventory_generation == gen_id):
+        scv_admission_telemetry_record_stat_v1(1)
+        if file_is_regular_no_follow(snap_root + "/SCV_COMPILE_INVENTORY"):
+            scv_admission_telemetry_record_generation_reuse_hit_v1(1)
+            return _published_authority_memo_v1
     val snapshot = scv_compile_snapshot_open_v1(root,
-        env_get("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "",
-        env_get("SIMPLE_SCV_REVISION_ID") ?? "",
-        env_get("SIMPLE_SCV_COMMIT_ID") ?? "",
-        env_get("SIMPLE_SCV_TREE_ID") ?? "",
-        env_get("SIMPLE_SCV_INVENTORY_DIGEST") ?? "")
+        snap_root, rev_id, commit_id, tree_id, inv_digest)
     if not snapshot.valid: return compiler_source_authority_invalid_v1(snapshot.reason)
-    compiler_source_authority_validate_v1(root,
-        compile_source_inventory_checkout_cache_root_v1(root), snapshot,
-        env_get("SIMPLE_SCV_SOURCE_INVENTORY_DIGEST") ?? "",
-        (env_get("SIMPLE_SCV_INVENTORY_GENERATION") ?? "").to_i64() ?? -1, true)
+    val cache_root = compile_source_inventory_checkout_cache_root_v1(root)
+    val validated = compiler_source_authority_validate_v1(root,
+        cache_root, snapshot, src_inv_digest, gen_id, true)
+    if validated.valid and _source_authority_cache_mutable_v1():
+        _published_authority_memo_root_v1 = norm_root
+        _published_authority_memo_v1 = validated
+        val snap_prefixes = _source_authority_snapshot_prefixes_v1(validated.snapshot)
+        val _handle = compile_source_inventory_admitted_handle_get_v1(
+            root, cache_root, validated.source_inventory_digest, false, "", snap_prefixes)
+    validated
+
+fn _source_authority_snapshot_prefixes_v1(snapshot: ScvCompileSnapshotV1) -> [text]:
+    if not snapshot.valid or snapshot.snapshot_root == "":
+        return []
+    match file_read_regular_no_follow_bounded(snapshot.snapshot_root + "/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
+        case Ok(content): _source_authority_manifest_prefixes_v1(content)
+        case Err(_): []
+
+pub fn compiler_source_authority_admitted_handle_v1(
+    root: text, authority: CompilerSourceAuthorityV1, tool_manifest_id: text = ""
+) -> CompileSourceAdmittedHandleV1:
+    val cache_root = compile_source_inventory_snapshot_cache_root_v1(
+        root, authority.snapshot.snapshot_root, authority.snapshot.revision_id)
+    val effective_cache = if cache_root != "": cache_root else: compile_source_inventory_checkout_cache_root_v1(root)
+    val snap_prefixes = _source_authority_snapshot_prefixes_v1(authority.snapshot)
+    compile_source_inventory_admitted_handle_get_v1(
+        root, effective_cache, authority.source_inventory_digest, false, tool_manifest_id, snap_prefixes)
 
 # Preseed only while allocations can have persistent process lifetime. The
 # existing published-authority validator pins the inherited immutable digest,
@@ -611,6 +710,7 @@ fn compiler_source_authority_manifest_candidates_v1(selectors: [text]) -> [text]
     candidates
 
 export compiler_source_authority_manifest_selectors_v1
+export compiler_source_authority_admitted_handle_v1
 export CompilerSourceAuthorityCacheStatsV1
 export compiler_source_authority_cache_reset_v1
 export compiler_source_authority_cache_stats_v1
