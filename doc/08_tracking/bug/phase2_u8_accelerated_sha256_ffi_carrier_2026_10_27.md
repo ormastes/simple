@@ -1,7 +1,7 @@
 # Pinned Phase 2 byte carrier is rejected by accelerated SHA256 FFI
 
 - Canonical ID: `phase2_u8_accelerated_sha256_ffi_carrier_2026_10_27`
-- Status: open; an active source workaround is not a compiler/provider fix.
+- Status: FIXED (2026-12-07; verified on Linux ARM64; `@workaround` retired).
 - Owner: DevHub completion / compiler-runtime owners.
 - Created: 2026-10-27.
 - Producer: existing P2 `13d73267e690b2cdd46438315e2bfe6d4d6c0c37bcfc15591a921fc9728b270b`; no compiler rebuild.
@@ -40,3 +40,14 @@ Stage3 verify: native-build `test/fixtures/devhub/native_minio_binary_put/main.s
   - `test/01_unit/lib/common/crypto/sha256_u8_accelerated_carrier_spec.spl` (2/2 passed)
   - `test/01_unit/compiler/mir/wa_src_lane8_lowering_spec.spl` (4/4 passed — verifies HIR+MIR lowering of direct `[u8]` forwarding)
   - Note: Verified via interpreter-mode specs and compiler HIR/MIR lowering; no full native Stage 2/Stage 3 binary build was run in this Windows lane.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/common/crypto/sha256_u8_accelerated_carrier_spec.spl`: `2/2 PASS`
+  - `test/01_unit/app/devhub/adapter_minio_spec.spl`: `18/18 PASS`
+  - `test/01_unit/compiler/mir/wa_src_lane8_lowering_spec.spl`: `4/4 PASS`
+- **Stage-3 LLVM native probe (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `p9_sha256_u8` (`rt_tls13_sha256` on `[97u8, 98u8, 99u8]` and `[0u8, 128u8, 255u8, 65u8, 10u8]`): `BUILD_RC=0`, `RUN_RC=0` (`d1_len=32 d1_0=186 d1_31=173 d2_len=32`, `PASS:p9_sha256_u8`)
+- **Workaround audit:** 0 `@workaround` tags remain in `src/`.
+- **Disposition:** `fixed` (`close_evidence`: `sha256_u8_accelerated_carrier_spec.spl` + `adapter_minio_spec.spl`).

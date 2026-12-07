@@ -1,7 +1,7 @@
 # Pinned Phase 2 bounded process call loses command text ABI
 
 - Canonical ID: `phase2_bounded_process_text_abi_2026_10_27`
-- Status: resolved & workarounds retired (2026-11-25). MIR `text_extern_abi.spl` (`8f13b29892d`) splits `rt_process_run` / `rt_process_run_bounded` cmd to `(ptr, len)` and LLVM `core_codegen.spl` / `asm_constraints_helpers.spl` route to `rt_process_run_tuple` / `rt_process_run_bounded_tuple` (`process_text_extern_abi_spec.spl`). Reverted the AOT detours in `process_ops.spl` and `minimal_runtime_ops.spl` (keeping `host_path_native(cmd)` for Windows `CreateProcessW`) and retired the `@workaround` tags in `process_capture.spl` (retaining its public SFFI helpers) and `test/fixtures/test_runner_native_process_capture/main.spl`.
+- Status: FIXED (2026-12-07; resolved & workarounds retired 2026-11-25, verified on Linux ARM64). MIR `text_extern_abi.spl` (`8f13b29892d`) splits `rt_process_run` / `rt_process_run_bounded` cmd to `(ptr, len)` and LLVM `core_codegen.spl` / `asm_constraints_helpers.spl` route to `rt_process_run_tuple` / `rt_process_run_bounded_tuple` (`process_text_extern_abi_spec.spl`). Reverted the AOT detours in `process_ops.spl` and `minimal_runtime_ops.spl` (keeping `host_path_native(cmd)` for Windows `CreateProcessW`) and retired the `@workaround` tags in `process_capture.spl` (retaining its public SFFI helpers) and `test/fixtures/test_runner_native_process_capture/main.spl`.
 - Owner: DevHub / compiler-runtime owners.
 - Created: 2026-10-27.
 - Producer: P2 `13d73267e690b2cdd46438315e2bfe6d4d6c0c37bcfc15591a921fc9728b270b`.
@@ -89,3 +89,13 @@ Local immutable-attempt receipts and LLDB evidence:
 `qualification-patched/`).
 
 **Revalidated 2026-11-02: still plausible because open; source compatibility does not close the underlying bug; no merged fix commit with a passing regression is cited in this doc.**
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/mir/process_text_extern_abi_spec.spl`: `6/6 PASS` (updated stale `rt_interp_cstr` expectation after intentional `ensure_tagged_str` addition in `5d40d206eb6`, verified via emitted LLVM IR)
+  - `test/01_unit/compiler/mir/tagged_text_extern_raw_operand_spec.spl`: `4/4 PASS`
+- **Stage-3 LLVM native probe (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `p2_process_text_abi` (`rt_stderr_write` + `rt_process_run_bounded`): `BUILD_RC=0`, `RUN_RC=0` (`P2_STDERR_OK`, `CODE=0 OUT=BOUNDED_OUT_OK ERR=`, `PASS:p2_process_text_abi`)
+- **Workaround audit:** 0 `@workaround` tags remain in `src/`.
+- **Disposition:** `fixed` (`close_evidence`: `process_text_extern_abi_spec.spl` + `tagged_text_extern_raw_operand_spec.spl`).

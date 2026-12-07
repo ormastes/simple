@@ -1,7 +1,7 @@
 # Pinned Phase 2 cannot initialize DevHub module static arrays by concatenation
 
 - Canonical ID: `phase2_module_static_array_concat_initialization_2026_10_27`
-- Status: open; source compatibility does not close the underlying bug.
+- Status: FIXED (2026-12-07; verified on Linux ARM64; `@workaround` retired).
 - Owner: DevHub / compiler-runtime owners.
 - Created: 2026-10-27.
 - Producer: P2 `13d73267e690b2cdd46438315e2bfe6d4d6c0c37bcfc15591a921fc9728b270b`.
@@ -40,3 +40,15 @@ Remaining (verification-pending): the literal flag tables in `src/app/devhub/gh_
   - `test/01_unit/compiler/mir/wa_src_lane8_lowering_spec.spl` (4/4 passed — verifies HIR+MIR lowering and cross-module `register_provider_global_bindings` on module-static `[text]` concatenation)
   - `test/01_unit/compiler/mir/unannotated_module_global_static_type_spec.spl` (14/14 passed)
   - Note: Verified via interpreter-mode specs and compiler HIR/MIR lowering; no full native Stage 2/Stage 3 binary build was run in this Windows lane.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/mir/unannotated_module_global_static_type_spec.spl`: `14/14 PASS`
+  - `test/01_unit/app/devhub/gh_compat_spec.spl`: `46/46 PASS`
+  - `test/01_unit/compiler/mir/wa_src_lane8_lowering_spec.spl`: `4/4 PASS`
+  - `test/01_unit/app/devhub/gh_json_roundtrip_spec.spl`: `3/3 PASS`
+- **Stage-3 LLVM native probe (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `p6_static_concat` (module-level `val KNOWN_FLAGS: [text] = BASE_ARGS + [...]`): `BUILD_RC=0`, `RUN_RC=0` (`LEN=6 FIRST=gh LAST=--title`, `PASS:p6_static_concat`)
+- **Workaround audit:** 0 `@workaround` tags remain in `src/`.
+- **Disposition:** `fixed` (`close_evidence`: `unannotated_module_global_static_type_spec.spl` + `gh_compat_spec.spl`).

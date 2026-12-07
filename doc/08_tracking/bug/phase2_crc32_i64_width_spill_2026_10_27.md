@@ -1,6 +1,8 @@
 # Pinned Phase 2 CRC32 i64 boundary retains unexpected high bits
 
-Canonical ID: `phase2_crc32_i64_width_spill_2026_10_27`. Status: fix-implemented-verification-pending. Owner: compiler/runtime CRC boundary. Created: 2026-10-27.
+Canonical ID: `phase2_crc32_i64_width_spill_2026_10_27`. Owner: compiler/runtime CRC boundary. Created: 2026-10-27.
+
+- Status: fix-implemented-verification-pending (waiting_verify: Cranelift AOT native KAT; Linux ARM64 seed spec + Stage-3 LLVM KAT verified 2026-12-07).
 
 A native append-only registry copy preserved all original payload bytes but wrote CRC header -2292158518 while independent unsigned zlib computed2002808778. The values differ by2^32. This proves a CRC width or ABI boundary discrepancy; the exact widening or complement cause is not isolated. Masking public i64 CRC outputs to their low32bits preserves the actual CRC register contract.
 
@@ -23,3 +25,13 @@ Static root cause: the Cranelift lane keeps every int SSA value as I64 and treat
 Spec: `test/01_unit/lib/nogc_sync_mut/compression/crc32_u32_width_spill_spec.spl` (passes in interpreter; the defect is native-only).
 
 Stage3 verify: build a native producer containing this commit, `native-build` the spec/KAT program, run; expect crc 3421780262 and 4294967295/3989547399 checks pass; then retire the workaround per the removal condition.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter spec (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/lib/nogc_sync_mut/compression/crc32_u32_width_spill_spec.spl`: `2/2 PASS`
+- **Stage-3 LLVM native probe (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `p4_crc32` (CRC32 IEEE KAT): `BUILD_RC=0`, `RUN_RC=0` (`c0=0 c1=3904355907 c9=3421780262`, `PASS:p4_crc32`)
+- **Workaround audit:** 0 `@workaround` tags remain in `src/`.
+- **Note:** Fix targets Cranelift `cl_canonicalize_unsigned_narrow` (`src/compiler/70.backend/backend/cranelift_codegen_adapter.spl`); ARM64 Stage-3 runtime traps on `--backend cranelift` (`spl_cranelift_new_aot_module_config_v2`).
+- **Disposition:** `waiting_verify` — remaining verification requires `"Native Cranelift (--backend cranelift) build+run of crc32_u32_width_spill_spec.spl KAT checking 3421780262/4294967295/3989547399 on host with Cranelift AOT support"`.

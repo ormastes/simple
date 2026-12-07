@@ -213,3 +213,14 @@ Closed the remaining per-file unit and coordinator gaps and enabled `stage3_file
   - `test/01_unit/app/cli/worker_hir_profile_v1_spec.spl`: `46/46` passed (`0` failed)
   - `test/01_unit/compiler/driver/per_file_bootstrap_default_spec.spl`: `5/6` passed (`1` pre-existing failure on `builds 1:1 summary surfaces for a 4-file closure with cross-file use and facade re-export` due to `.hirkey` `LeafZeroTag` fallback)
 - Status recorded as `fix-implemented-verification-pending` (`waiting-for: native Stage 3 per-file lane build verification`, since native bootstrap/Stage-3 builds do not run in this host interpreter lane).
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/mir/mir_physical_owners_spec.spl`: `32/32 PASS`
+  - `test/01_unit/compiler/driver/per_file_lane_layer2_surface_parity_spec.spl`: `6/6 PASS`
+  - `test/01_unit/compiler/driver/per_file_logical_identity_terminal_spec.spl`: `9/9 PASS`
+  - `test/01_unit/compiler/driver/worker_hir_profile_v1_spec.spl`: `53/53 PASS`
+  - `test/01_unit/compiler/driver/native_file_worker_v1_spec.spl`: `19/19 PASS`
+  - `test/01_unit/compiler/driver/per_file_bootstrap_default_spec.spl`: `5/6 PASS`, `1 FAIL` (pre-existing `.hirkey` `LeafZeroTag` fallback on `builds 1:1 summary surfaces...`)
+- **Disposition:** `waiting_verify` — remaining verification requires `"Stage-3 full bootstrap_main per-file lane rebuild (SIMPLE_FILE_WORKERS unset) + sh scripts/check/check-per-file-overlap-receipt.shs"`.

@@ -106,3 +106,10 @@ This local build is not shown to match CI: it used `-j2`, mold as linker and cla
 not the GitHub-hosted ubuntu x86_64 toolchain. **Remaining check (acceptance):** a release.yml run on
 `release/1.0.0` whose linux-x86_64 job passes the seed build step and reaches stage1
 (`Native-built Simple binary verified`), per "Verification needed" above.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **C runtime selfcheck:**
+  - `clang -std=c11 -I src/runtime src/runtime/test/bootstrap_process_bridge_unavailable_selfcheck.c src/runtime/runtime_bootstrap_process_bridge_unavailable.c -o /tmp/test_bridge_selfcheck && /tmp/test_bridge_selfcheck` -> `PASS bootstrap_process_bridge_unavailable: 5 seed bridges resolve and fail closed` (`RC=0`)
+- **CI check (`gh run list -w release.yml -b release/1.0.0 -L 5`):** Latest run `42459788913` (`2026-11-08T07:41:04Z`, `c4a6c6ac91f`) predates `0e33a39ed58`.
+- **Disposition:** `waiting_verify` — remaining verification requires `"CI release.yml linux-x86_64 bootstrap-seed link and stage1 build on post-0e33a39ed58 commit"`.

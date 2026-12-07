@@ -41,3 +41,9 @@ Build leaf 63 with the frozen stage2 (`fable_leaf63b.ps1`).
   impls rows really are released early (`live_len=0` while still imported), the importer now sees
   zero impls instead of an error. Confirm with the leaf-63 self-build (`fable_leaf63.ps1 -Exe
   <new s3>`) that no `unknown method` failures replace the 281 HIR failures.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter spec (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/hir/impl_index_staleness_guard_spec.spl`: `6/6 PASS`
+- **Disposition:** `waiting_verify` — remaining verification requires `"Stage-3 self-build closure check (leaf-63 / backend modules) confirming no unknown-method regressions replace stale-surface errors"`.
