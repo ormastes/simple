@@ -22,7 +22,11 @@ use std.spec.*
 use std.common.spec.evidence.format.peer_receipt.{
     PeerReceipt, PeerRatio, peer_receipt_parse, peer_receipt_header,
     peer_ratio_p50, peer_ratio_rss, peer_best_ratio, peer_table_rows,
-    peer_provenance_error
+    peer_provenance_error,
+    PeerQualificationRowV2, PeerQualificationReceiptV2, AxisVerdictV2,
+    FourAxisVerdictV2, QualificationPolicyV2, PairedBlockStatsV2,
+    default_qualification_policy_v2, parse_peer_qualification_v2,
+    adjudicate_four_axes_v2, compute_paired_block_stats_v2
 }
 
 val SUITE = "schema: cross-language-suite-v1\nruns: 2\ncc_path: \"/usr/bin/clang\"\ncc_kind: \"clang\"\nsimple_sha256: \"abc\"\nsimple_admission: \"bootstrap-seed\"\n\nmetrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|\n    fannkuch, simple_native, complete, 1, 3000, 1, 1500, 9, \"fannkuch=8629,30\", \"bootstrap-seed\"\n    fannkuch, c, complete, 1, 1000, 1, 1000, 9, \"fannkuch=8629,30\", \"measured\"\n    fannkuch, go, complete, 1, 1500, 1, 1600, 9, \"fannkuch=8629,30\", \"measured\"\n    fannkuch, rust, unavailable, 0, 0, 0, 0, 0, \"none\", \"rustc-not-found\"\n    fannkuch, python, complete, 1, 2000, 1, 1, 9, \"fannkuch=1,1\", \"measured\"\n    fannkuch, java, complete, 1, 0, 1, 1, 9, \"fannkuch=8629,30\", \"measured\"\n"
@@ -98,3 +102,63 @@ describe "Peer receipt reader":
         expect(ratio.permille).to_equal(500)
         val rss = peer_ratio_rss(r, "run_fib", "simple_interp_jit", "python", "run")
         expect(rss.permille).to_equal(4000)
+
+    it "parses peer-qualification-v2 and distinguishes null counters from zero":
+        val v2 = "schema: \"peer-qualification-v2\"\nproducer: \"simple-selfhost-native\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n    nbody, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"nbody=-169083\", true, true, 30, 900, 950, 1200, 800, 0, 24000, 24000, 1100, 1200, \"none\"\n    nbody, c-gcc-o3, self, fresh-process, complete, native, native, none, \"nbody=-169083\", true, true, 30, 1000, 1000, 1200, 800, 0, 24000, 24000, 1100, 1200, \"none\"\n    sieve, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"sieve=78498\", true, true, 30, 800, 850, 1200, null, 0, 24000, 24000, 1100, 1200, \"smaps-rollup-unreadable\"\n"
+        val r = parse_peer_qualification_v2(v2)
+        expect(r.error).to_equal("")
+        expect(r.rows.len()).to_equal(3)
+        expect(r.rows[0].post_drain_kib.is_some()).to_equal(true)
+        expect(r.rows[0].post_drain_kib!).to_equal(0)
+        expect(r.rows[2].private_kib.is_none()).to_equal(true)
+        expect(r.rows[2].unavailable_reason).to_equal("smaps-rollup-unreadable")
+
+    it "passes all four axes when mandatory workloads meet budgets with 30 samples":
+        val v2 = "schema: \"peer-qualification-v2\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n    a01, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"ok=1\", true, true, 30, 900, 920, 1000, 900, 0, 22000, 22000, 900, 940, \"none\"\n    a01, c-gcc-o3, self, fresh-process, complete, native, native, none, \"ok=1\", true, true, 30, 1000, 1000, 1000, 900, 0, 24000, 24000, 1000, 1000, \"none\"\n"
+        val r = parse_peer_qualification_v2(v2)
+        val verdict = adjudicate_four_axes_v2(r, "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(verdict.passed).to_equal(true)
+        expect(verdict.overall_status).to_equal("match")
+        expect(verdict.performance.status).to_equal("win")
+        expect(verdict.memory.status).to_equal("match")
+        expect(verdict.storage.status).to_equal("win")
+        expect(verdict.startup.status).to_equal("win")
+
+    it "never lets a winning aggregate hide a losing mandatory row":
+        val v2 = "schema: \"peer-qualification-v2\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n    win_w, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"c=1\", true, true, 30, 500, 500, 1000, 800, 0, 20000, 20000, 800, 900, \"none\"\n    win_w, c-gcc-o3, self, fresh-process, complete, native, native, none, \"c=1\", true, true, 30, 1000, 1000, 1000, 800, 0, 24000, 24000, 1000, 1000, \"none\"\n    lose_w, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"c=2\", true, true, 30, 2000, 2200, 1000, 800, 0, 20000, 20000, 800, 900, \"none\"\n    lose_w, c-gcc-o3, self, fresh-process, complete, native, native, none, \"c=2\", true, true, 30, 1000, 1000, 1000, 800, 0, 24000, 24000, 1000, 1000, \"none\"\n"
+        val r = parse_peer_qualification_v2(v2)
+        val verdict = adjudicate_four_axes_v2(r, "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(verdict.passed).to_equal(false)
+        expect(verdict.overall_status).to_equal("loss")
+        expect(verdict.performance.status).to_equal("loss")
+        expect(verdict.performance.worst_workload).to_equal("lose_w")
+        expect(verdict.performance.losing_rows.len()).to_equal(1)
+
+    it "invalidates on tier fallback, wrong checksum, or missing unavailable_reason":
+        val fallback_v2 = "schema: \"peer-qualification-v2\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n    a16, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, execir-interp, llvm-missing, \"ok=1\", true, true, 30, 500, 500, 1000, 800, 0, 20000, 20000, 800, 900, \"none\"\n    a16, c-gcc-o3, self, fresh-process, complete, native, native, none, \"ok=1\", true, true, 30, 1000, 1000, 1000, 800, 0, 24000, 24000, 1000, 1000, \"none\"\n"
+        val fb_verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(fallback_v2), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(fb_verdict.passed).to_equal(false)
+        expect(fb_verdict.overall_status).to_equal("invalid")
+        expect(fb_verdict.performance.reason).to_contain("tier-fallback")
+
+        val bad_chk_v2 = fallback_v2.replace("llvm-aot, execir-interp, llvm-missing, \"ok=1\", true", "llvm-aot, llvm-aot, none, \"ok=999\", false")
+        val chk_verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(bad_chk_v2), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(chk_verdict.passed).to_equal(false)
+        expect(chk_verdict.overall_status).to_equal("invalid")
+        expect(chk_verdict.performance.reason).to_contain("checksum-mismatch")
+
+        val null_no_reason_v2 = fallback_v2.replace("llvm-aot, execir-interp, llvm-missing, \"ok=1\", true, true, 30, 500, 500, 1000, 800", "llvm-aot, llvm-aot, none, \"ok=1\", true, true, 30, 500, 500, 1000, null")
+        val nr_verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(null_no_reason_v2), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(nr_verdict.passed).to_equal(false)
+        expect(nr_verdict.overall_status).to_equal("invalid")
+        expect(nr_verdict.memory.reason).to_contain("missing-unavailable-reason")
+
+    it "marks null counters with reason as missing and <30 samples as inconclusive":
+        val v2 = "schema: \"peer-qualification-v2\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n    a01, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"ok=1\", true, true, 10, 900, 920, 1000, null, 0, 22000, 22000, 900, 950, \"smaps-unsupported\"\n    a01, c-gcc-o3, self, fresh-process, complete, native, native, none, \"ok=1\", true, true, 10, 1000, 1000, 1000, 900, 0, 24000, 24000, 1000, 1000, \"none\"\n"
+        val verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(v2), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+        expect(verdict.passed).to_equal(false)
+        expect(verdict.performance.status).to_equal("inconclusive")
+        expect(verdict.startup.status).to_equal("inconclusive")
+        expect(verdict.memory.status).to_equal("missing")
+        expect(verdict.memory.reason).to_contain("smaps-unsupported")
+        expect(verdict.storage.status).to_equal("win")
