@@ -19,8 +19,335 @@ use std.gpu.engine2d.sffi_dispatch.{
     gpu_sffi_uses_interpreter_array_abi
 }
 use std.nogc_sync_mut.ptr.raw.{
-    raw_alloc, raw_free, raw_read_u32s, rt_write_u32s_to_raw, rt_ptr_write_i64
+    raw_alloc, raw_free, raw_read_u32s, rt_ptr_read_u8, rt_ptr_write_u8,
+    rt_write_u32s_to_raw, rt_ptr_write_i64
 }
+
+# ============================================================================
+# Dynamic Pure-C Provider Loader (libsimple_vulkan_runtime_provider_v1)
+# ============================================================================
+
+@unsafe(reason: "raw dynamic library admission ABI", capabilities: [ffi])
+extern fn spl_dlopen(path: text) -> i64
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_dlsym(handle: i64, name: text) -> i64
+@unsafe(reason: "raw dynamic library release ABI", capabilities: [ffi])
+extern fn spl_dlclose(handle: i64) -> i64
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64(fptr: i64, args: [i64], nargs: i64) -> i64
+@unsafe(reason: "bytes-in foreign call ABI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_call_i64_with_bytes(fptr: i64, prefix_args: [i64], bytes: [u8], offset: i64, length: i64, suffix_args: [i64]) -> i64
+extern fn rt_text_to_bytes(s: text) -> [u8]
+extern fn rt_bytes_to_text(bytes: [u8]) -> text
+@unsafe(reason: "constructs runtime-owned packed byte array from host slice", capabilities: [ffi, raw_ptr])
+extern fn rt_bytes_from_raw(ptr: i64, len: i64) -> [u8]
+
+var _vk_probe_attempted: bool = false
+var _vk_lib_handle: i64 = 0
+
+var _fp_vk_is_available: i64 = 0
+var _fp_vk_device_count: i64 = 0
+var _fp_vk_init: i64 = 0
+var _fp_vk_shutdown: i64 = 0
+var _fp_vk_select_device: i64 = 0
+var _fp_vk_get_device: i64 = 0
+var _fp_vk_selected_device_index: i64 = 0
+var _fp_vk_device_name: i64 = 0
+var _fp_vk_selected_device_name: i64 = 0
+var _fp_vk_device_type: i64 = 0
+var _fp_vk_selected_device_type: i64 = 0
+var _fp_vk_device_driver_identity: i64 = 0
+var _fp_vk_selected_device_driver_identity: i64 = 0
+var _fp_vk_selected_device_driver_identity_hash: i64 = 0
+var _fp_vk_device_memory: i64 = 0
+var _fp_vk_device_api_version_raw: i64 = 0
+var _fp_vk_selected_device_identity_v1: i64 = 0
+var _fp_vk_selected_device_core_api_versions_v1: i64 = 0
+var _fp_vk_selected_device_compute_queue_v1: i64 = 0
+var _fp_vk_selected_device_compute_limits_v1: i64 = 0
+var _fp_vk_selected_device_resource_bounds_v1: i64 = 0
+var _fp_vk_selected_device_fp32_controls_v1: i64 = 0
+var _fp_vk_get_last_error: i64 = 0
+var _fp_vk_alloc_buffer: i64 = 0
+var _fp_vk_free_buffer: i64 = 0
+var _fp_vk_copy_to_buffer_raw: i64 = 0
+var _fp_vk_copy_from_buffer_raw: i64 = 0
+var _fp_vk_copy_from_buffer_strided_raw: i64 = 0
+var _fp_vk_copy_from_buffer_regions_raw: i64 = 0
+var _fp_vk_copy_buffer: i64 = 0
+var _fp_vk_readback_u32_raw_checksum: i64 = 0
+var _fp_vk_readback_u32_checksum_only: i64 = 0
+var _fp_vk_compile_spirv_raw: i64 = 0
+var _fp_vk_compile_glsl: i64 = 0
+var _fp_vk_destroy_shader: i64 = 0
+var _fp_vk_create_compute_pipeline_raw: i64 = 0
+var _fp_vk_destroy_pipeline: i64 = 0
+var _fp_vk_create_descriptor_set: i64 = 0
+var _fp_vk_bind_buffer: i64 = 0
+var _fp_vk_destroy_descriptor_set: i64 = 0
+var _fp_vk_begin_compute: i64 = 0
+var _fp_vk_bind_pipeline: i64 = 0
+var _fp_vk_bind_descriptors: i64 = 0
+var _fp_vk_push_constants_raw: i64 = 0
+var _fp_vk_dispatch: i64 = 0
+var _fp_vk_dispatch_nobarrier: i64 = 0
+var _fp_vk_cmd_compute_barrier: i64 = 0
+var _fp_vk_end_compute: i64 = 0
+var _fp_vk_discard_command: i64 = 0
+var _fp_vk_fence_submission_supported: i64 = 0
+var _fp_vk_accepted_compute_submit_count: i64 = 0
+var _fp_vk_submit_and_wait: i64 = 0
+var _fp_vk_submit_and_wait_fence: i64 = 0
+var _fp_vk_submit_no_wait: i64 = 0
+var _fp_vk_wait_fence: i64 = 0
+var _fp_vk_destroy_fence: i64 = 0
+var _fp_vk_wait_idle: i64 = 0
+var _fp_vk_async_session_supported: i64 = 0
+var _fp_vk_async_session_create: i64 = 0
+var _fp_vk_async_session_create_with_wait: i64 = 0
+var _fp_vk_async_session_acquire: i64 = 0
+var _fp_vk_async_session_command: i64 = 0
+var _fp_vk_async_session_submit: i64 = 0
+var _fp_vk_async_session_poll: i64 = 0
+var _fp_vk_async_session_retire: i64 = 0
+var _fp_vk_async_session_receipt: i64 = 0
+var _fp_vk_async_session_cancel: i64 = 0
+var _fp_vk_async_session_close: i64 = 0
+var _fp_vk_async_session_capacity: i64 = 0
+var _fp_vk_async_session_in_flight: i64 = 0
+var _fp_vk_async_session_published_sequence: i64 = 0
+var _fp_vk_async_session_recover: i64 = 0
+var _fp_vk_async_session_abandon_device: i64 = 0
+var _fp_vk_async_session_snapshot: i64 = 0
+var _fp_vk_async_session_snapshot_word: i64 = 0
+var _fp_vk_async_session_static_origin_v1: i64 = 0
+var _fp_vk_init_headless_present: i64 = 0
+var _fp_vk_init_window_present: i64 = 0
+var _fp_vk_init_external_window_present: i64 = 0
+var _fp_vk_present_buffer: i64 = 0
+var _fp_vk_present_buffer_regions_raw: i64 = 0
+var _fp_vk_last_present_copy_bytes: i64 = 0
+var _fp_vk_last_present_copy_rects: i64 = 0
+var _fp_vk_destroy_swapchain: i64 = 0
+
+fn _vk_provider_candidates() -> [text]:
+    var candidates: [text] = []
+    val env_path = env_get("SIMPLE_VULKAN_PROVIDER_PATH")
+    if env_path != "":
+        candidates.push(env_path)
+    val simple_lib = env_get("SIMPLE_LIB")
+    if simple_lib.ends_with("/src"):
+        val root = simple_lib[0:simple_lib.len() - 4]
+        candidates.push(root + "/build/providers/libsimple_vulkan_runtime_provider_v1.dll")
+        candidates.push(root + "/build/providers/libsimple_vulkan_runtime_provider_v1.so")
+        candidates.push(root + "/build/providers/libsimple_vulkan_runtime_provider_v1.dylib")
+    elif simple_lib.ends_with("\\src"):
+        val root = simple_lib[0:simple_lib.len() - 4]
+        candidates.push(root + "\\build\\providers\\libsimple_vulkan_runtime_provider_v1.dll")
+    candidates.push("build/providers/libsimple_vulkan_runtime_provider_v1.dll")
+    candidates.push("build/providers/libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("build/providers/libsimple_vulkan_runtime_provider_v1.dylib")
+    candidates.push("lib/simple/x86_64-pc-windows-gnu/libsimple_vulkan_runtime_provider_v1.dll")
+    candidates.push("lib/simple/x86_64-pc-windows-msvc/libsimple_vulkan_runtime_provider_v1.dll")
+    candidates.push("libsimple_vulkan_runtime_provider_v1.dll")
+    candidates.push("libsimple_vulkan_runtime_provider_v1.so")
+    candidates.push("libsimple_vulkan_runtime_provider_v1.dylib")
+    candidates
+
+@unsafe(reason: "raw dynamic symbol resolution ABI", capabilities: [ffi, raw_ptr])
+fn _vk_resolve(handle: i64, name: text) -> i64:
+    if handle <= 0:
+        return 0
+    spl_dlsym(handle, name)
+
+@unsafe(reason: "lazy probe and admission of pure-C Vulkan runtime provider DSO", capabilities: [ffi, raw_ptr])
+fn _vk_provider_ensure() -> bool:
+    if _vk_lib_handle > 0:
+        return true
+    if _vk_probe_attempted:
+        return false
+    _vk_probe_attempted = true
+    val candidates = _vk_provider_candidates()
+    var handle: i64 = 0
+    for path in candidates:
+        val h = spl_dlopen(path)
+        if h <= 0:
+            continue
+        val fp_init = _vk_resolve(h, "rt_vulkan_init")
+        val fp_avail = _vk_resolve(h, "rt_vulkan_is_available")
+        val fp_alloc = _vk_resolve(h, "rt_vulkan_alloc_buffer")
+        val fp_id = _vk_resolve(h, "rt_vulkan_selected_device_identity_v1")
+        if fp_init == 0 or fp_avail == 0 or fp_alloc == 0 or fp_id == 0:
+            _ = spl_dlclose(h)
+            continue
+        _fp_vk_init = fp_init
+        _fp_vk_is_available = fp_avail
+        _fp_vk_alloc_buffer = fp_alloc
+        _fp_vk_selected_device_identity_v1 = fp_id
+        handle = h
+        break
+    if handle <= 0:
+        return false
+    _fp_vk_device_count = _vk_resolve(handle, "rt_vulkan_device_count")
+    _fp_vk_shutdown = _vk_resolve(handle, "rt_vulkan_shutdown")
+    _fp_vk_select_device = _vk_resolve(handle, "rt_vulkan_select_device")
+    _fp_vk_get_device = _vk_resolve(handle, "rt_vulkan_get_device")
+    _fp_vk_selected_device_index = _vk_resolve(handle, "rt_vulkan_selected_device_index")
+    _fp_vk_device_name = _vk_resolve(handle, "rt_vulkan_device_name")
+    _fp_vk_selected_device_name = _vk_resolve(handle, "rt_vulkan_selected_device_name")
+    _fp_vk_device_type = _vk_resolve(handle, "rt_vulkan_device_type")
+    _fp_vk_selected_device_type = _vk_resolve(handle, "rt_vulkan_selected_device_type")
+    _fp_vk_device_driver_identity = _vk_resolve(handle, "rt_vulkan_device_driver_identity")
+    _fp_vk_selected_device_driver_identity = _vk_resolve(handle, "rt_vulkan_selected_device_driver_identity")
+    _fp_vk_selected_device_driver_identity_hash = _vk_resolve(handle, "rt_vulkan_selected_device_driver_identity_hash")
+    _fp_vk_device_memory = _vk_resolve(handle, "rt_vulkan_device_memory")
+    _fp_vk_device_api_version_raw = _vk_resolve(handle, "rt_vulkan_device_api_version_raw")
+    _fp_vk_selected_device_core_api_versions_v1 = _vk_resolve(handle, "rt_vulkan_selected_device_core_api_versions_v1")
+    _fp_vk_selected_device_compute_queue_v1 = _vk_resolve(handle, "rt_vulkan_selected_device_compute_queue_v1")
+    _fp_vk_selected_device_compute_limits_v1 = _vk_resolve(handle, "rt_vulkan_selected_device_compute_limits_v1")
+    _fp_vk_selected_device_resource_bounds_v1 = _vk_resolve(handle, "rt_vulkan_selected_device_resource_bounds_v1")
+    _fp_vk_selected_device_fp32_controls_v1 = _vk_resolve(handle, "rt_vulkan_selected_device_fp32_controls_v1")
+    _fp_vk_get_last_error = _vk_resolve(handle, "rt_vulkan_get_last_error")
+    _fp_vk_free_buffer = _vk_resolve(handle, "rt_vulkan_free_buffer")
+    _fp_vk_copy_to_buffer_raw = _vk_resolve(handle, "rt_vulkan_copy_to_buffer_raw")
+    _fp_vk_copy_from_buffer_raw = _vk_resolve(handle, "rt_vulkan_copy_from_buffer_raw")
+    _fp_vk_copy_from_buffer_strided_raw = _vk_resolve(handle, "rt_vulkan_copy_from_buffer_strided_raw")
+    _fp_vk_copy_from_buffer_regions_raw = _vk_resolve(handle, "rt_vulkan_copy_from_buffer_regions_raw")
+    _fp_vk_copy_buffer = _vk_resolve(handle, "rt_vulkan_copy_buffer")
+    _fp_vk_readback_u32_raw_checksum = _vk_resolve(handle, "rt_vulkan_readback_u32_raw_checksum")
+    _fp_vk_readback_u32_checksum_only = _vk_resolve(handle, "rt_vulkan_readback_u32_checksum_only")
+    _fp_vk_compile_spirv_raw = _vk_resolve(handle, "rt_vulkan_compile_spirv_raw")
+    _fp_vk_compile_glsl = _vk_resolve(handle, "rt_vulkan_compile_glsl")
+    _fp_vk_destroy_shader = _vk_resolve(handle, "rt_vulkan_destroy_shader")
+    _fp_vk_create_compute_pipeline_raw = _vk_resolve(handle, "rt_vulkan_create_compute_pipeline_raw")
+    _fp_vk_destroy_pipeline = _vk_resolve(handle, "rt_vulkan_destroy_pipeline")
+    _fp_vk_create_descriptor_set = _vk_resolve(handle, "rt_vulkan_create_descriptor_set")
+    _fp_vk_bind_buffer = _vk_resolve(handle, "rt_vulkan_bind_buffer")
+    _fp_vk_destroy_descriptor_set = _vk_resolve(handle, "rt_vulkan_destroy_descriptor_set")
+    _fp_vk_begin_compute = _vk_resolve(handle, "rt_vulkan_begin_compute")
+    _fp_vk_bind_pipeline = _vk_resolve(handle, "rt_vulkan_bind_pipeline")
+    _fp_vk_bind_descriptors = _vk_resolve(handle, "rt_vulkan_bind_descriptors")
+    _fp_vk_push_constants_raw = _vk_resolve(handle, "rt_vulkan_push_constants_raw")
+    _fp_vk_dispatch = _vk_resolve(handle, "rt_vulkan_dispatch")
+    _fp_vk_dispatch_nobarrier = _vk_resolve(handle, "rt_vulkan_dispatch_nobarrier")
+    _fp_vk_cmd_compute_barrier = _vk_resolve(handle, "rt_vulkan_cmd_compute_barrier")
+    _fp_vk_end_compute = _vk_resolve(handle, "rt_vulkan_end_compute")
+    _fp_vk_discard_command = _vk_resolve(handle, "rt_vulkan_discard_command")
+    _fp_vk_fence_submission_supported = _vk_resolve(handle, "rt_vulkan_fence_submission_supported")
+    _fp_vk_accepted_compute_submit_count = _vk_resolve(handle, "rt_vulkan_accepted_compute_submit_count")
+    _fp_vk_submit_and_wait = _vk_resolve(handle, "rt_vulkan_submit_and_wait")
+    _fp_vk_submit_and_wait_fence = _vk_resolve(handle, "rt_vulkan_submit_and_wait_fence")
+    _fp_vk_submit_no_wait = _vk_resolve(handle, "rt_vulkan_submit_no_wait")
+    _fp_vk_wait_fence = _vk_resolve(handle, "rt_vulkan_wait_fence")
+    _fp_vk_destroy_fence = _vk_resolve(handle, "rt_vulkan_destroy_fence")
+    _fp_vk_wait_idle = _vk_resolve(handle, "rt_vulkan_wait_idle")
+    _fp_vk_async_session_supported = _vk_resolve(handle, "rt_vulkan_async_session_supported")
+    _fp_vk_async_session_create = _vk_resolve(handle, "rt_vulkan_async_session_create")
+    _fp_vk_async_session_create_with_wait = _vk_resolve(handle, "rt_vulkan_async_session_create_with_wait")
+    _fp_vk_async_session_acquire = _vk_resolve(handle, "rt_vulkan_async_session_acquire")
+    _fp_vk_async_session_command = _vk_resolve(handle, "rt_vulkan_async_session_command")
+    _fp_vk_async_session_submit = _vk_resolve(handle, "rt_vulkan_async_session_submit")
+    _fp_vk_async_session_poll = _vk_resolve(handle, "rt_vulkan_async_session_poll")
+    _fp_vk_async_session_retire = _vk_resolve(handle, "rt_vulkan_async_session_retire")
+    _fp_vk_async_session_receipt = _vk_resolve(handle, "rt_vulkan_async_session_receipt")
+    _fp_vk_async_session_cancel = _vk_resolve(handle, "rt_vulkan_async_session_cancel")
+    _fp_vk_async_session_close = _vk_resolve(handle, "rt_vulkan_async_session_close")
+    _fp_vk_async_session_capacity = _vk_resolve(handle, "rt_vulkan_async_session_capacity")
+    _fp_vk_async_session_in_flight = _vk_resolve(handle, "rt_vulkan_async_session_in_flight")
+    _fp_vk_async_session_published_sequence = _vk_resolve(handle, "rt_vulkan_async_session_published_sequence")
+    _fp_vk_async_session_recover = _vk_resolve(handle, "rt_vulkan_async_session_recover")
+    _fp_vk_async_session_abandon_device = _vk_resolve(handle, "rt_vulkan_async_session_abandon_device")
+    _fp_vk_async_session_snapshot = _vk_resolve(handle, "rt_vulkan_async_session_snapshot")
+    _fp_vk_async_session_snapshot_word = _vk_resolve(handle, "rt_vulkan_async_session_snapshot_word")
+    _fp_vk_async_session_static_origin_v1 = _vk_resolve(handle, "rt_vulkan_async_session_static_origin_v1")
+    _fp_vk_init_headless_present = _vk_resolve(handle, "rt_vulkan_init_headless_present")
+    _fp_vk_init_window_present = _vk_resolve(handle, "rt_vulkan_init_window_present")
+    _fp_vk_init_external_window_present = _vk_resolve(handle, "rt_vulkan_init_external_window_present")
+    _fp_vk_present_buffer = _vk_resolve(handle, "rt_vulkan_present_buffer")
+    _fp_vk_present_buffer_regions_raw = _vk_resolve(handle, "rt_vulkan_present_buffer_regions_raw")
+    _fp_vk_last_present_copy_bytes = _vk_resolve(handle, "rt_vulkan_last_present_copy_bytes")
+    _fp_vk_last_present_copy_rects = _vk_resolve(handle, "rt_vulkan_last_present_copy_rects")
+    _fp_vk_destroy_swapchain = _vk_resolve(handle, "rt_vulkan_destroy_swapchain")
+    _vk_lib_handle = handle
+    true
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call0(fptr: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [], 0)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call1(fptr: i64, a0: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0], 1)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call2(fptr: i64, a0: i64, a1: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1], 2)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call3(fptr: i64, a0: i64, a1: i64, a2: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1, a2], 3)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call4(fptr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1, a2, a3], 4)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call5(fptr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4], 5)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call6(fptr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4, a5], 6)
+
+@unsafe(reason: "untyped integer-only foreign call ABI", capabilities: [ffi, raw_ptr])
+fn _vk_call7(fptr: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64:
+    if fptr == 0:
+        return 0
+    spl_wffi_call_i64(fptr, [a0, a1, a2, a3, a4, a5, a6], 7)
+
+@unsafe(reason: "reads NUL-terminated C string from foreign provider pointer", capabilities: [ffi, raw_ptr])
+fn _vk_read_cstr(ptr: i64, max_len: i64) -> text:
+    if ptr <= 0 or max_len <= 0:
+        return ""
+    var n: i64 = 0
+    while n < max_len:
+        val b = rt_ptr_read_u8(ptr, n)
+        if b == 0:
+            break
+        n = n + 1
+    if n <= 0:
+        return ""
+    val bytes = rt_bytes_from_raw(ptr, n)
+    rt_bytes_to_text(bytes)
+
+@unsafe(reason: "allocates temporary NUL-terminated C string for foreign provider call", capabilities: [ffi, raw_ptr])
+fn _vk_alloc_cstr(s: text) -> (i64, i64):
+    val bytes = rt_text_to_bytes(s)
+    val n = bytes.len().to_i64()
+    val alloc_len = n + 1
+    val ptr = raw_alloc(alloc_len)
+    if ptr <= 0:
+        return (0, 0)
+    var i: i64 = 0
+    while i < n:
+        rt_ptr_write_u8(ptr, i, bytes[i].to_i64())
+        i = i + 1
+    rt_ptr_write_u8(ptr, n, 0)
+    (ptr, alloc_len)
 
 # ============================================================================
 # Static extern declarations (resolved at link time against Rust runtime)
@@ -263,6 +590,11 @@ fn _vulkan_pack_i64_raw(values: [i64]) -> i64:
 
 @unsafe(reason: "raw Vulkan buffer upload ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_copy_to_buffer_abi(handle: i64, data: [u8], offset: i64) -> bool:
+    if _vk_provider_ensure():
+        val byte_count = data.len().to_i64()
+        if byte_count == 0:
+            return _vk_call4(_fp_vk_copy_to_buffer_raw, handle, 0, 0, offset) == 1
+        return spl_wffi_call_i64_with_bytes(_fp_vk_copy_to_buffer_raw, [handle], data, 0, byte_count, [offset]) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_copy_to_buffer(handle, data, offset)
     val byte_count = data.len().to_i64()
@@ -276,6 +608,22 @@ fn _vulkan_copy_to_buffer_abi(handle: i64, data: [u8], offset: i64) -> bool:
 
 @unsafe(reason: "raw Vulkan typed word-upload ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_copy_to_buffer_u32_abi(handle: i64, words: [u32], offset: i64) -> bool:
+    if _vk_provider_ensure():
+        val count = words.len().to_i64()
+        if count == 0:
+            return _vk_call4(_fp_vk_copy_to_buffer_raw, handle, 0, 0, offset) == 1
+        if count < 0 or count > 67108864:
+            return false
+        val byte_count = count * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0:
+            return false
+        if rt_write_u32s_to_raw(addr, words) != count:
+            raw_free(addr, byte_count)
+            return false
+        val ok = _vk_call4(_fp_vk_copy_to_buffer_raw, handle, addr, byte_count, offset)
+        raw_free(addr, byte_count)
+        return ok == 1
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_copy_to_buffer_u32(handle, words, offset)
     val count = words.len().to_i64()
@@ -296,6 +644,11 @@ fn _vulkan_copy_to_buffer_u32_abi(handle: i64, words: [u32], offset: i64) -> boo
 
 @unsafe(reason: "raw Vulkan shader ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_compile_spirv_abi(spirv_bytes: [u8]) -> i64:
+    if _vk_provider_ensure():
+        val byte_count = spirv_bytes.len().to_i64()
+        if byte_count < 20:
+            return 0
+        return spl_wffi_call_i64_with_bytes(_fp_vk_compile_spirv_raw, [], spirv_bytes, 0, byte_count, [])
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_compile_spirv(spirv_bytes)
     val byte_count = spirv_bytes.len().to_i64()
@@ -309,6 +662,11 @@ fn _vulkan_compile_spirv_abi(spirv_bytes: [u8]) -> i64:
 
 @unsafe(reason: "raw Vulkan push-constant ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_push_constants_abi(cmd: i64, pipe: i64, data: [u8]) -> bool:
+    if _vk_provider_ensure():
+        val byte_count = data.len().to_i64()
+        if byte_count <= 0:
+            return false
+        return spl_wffi_call_i64_with_bytes(_fp_vk_push_constants_raw, [cmd, pipe], data, 0, byte_count, []) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_push_constants(cmd, pipe, data)
     val byte_count = data.len().to_i64()
@@ -324,6 +682,17 @@ fn _vulkan_push_constants_abi(cmd: i64, pipe: i64, data: [u8]) -> bool:
 fn _vulkan_read_buffer_bytes_abi(handle: i64, byte_count: i64, offset: i64) -> [u8]:
     if byte_count <= 0:
         return []
+    if _vk_provider_ensure():
+        val addr = raw_alloc(byte_count)
+        if addr <= 0:
+            return []
+        val ok = _vk_call4(_fp_vk_copy_from_buffer_raw, addr, byte_count, handle, offset)
+        if ok != 1:
+            raw_free(addr, byte_count)
+            return []
+        val out = rt_bytes_from_raw(addr, byte_count)
+        raw_free(addr, byte_count)
+        return out
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_read_buffer_bytes(handle, byte_count, offset)
     val bytes_opt = rt_byte_array_new_len(byte_count)
@@ -346,6 +715,17 @@ fn _vulkan_read_buffer_strided_bytes_abi(handle: i64, src_offset: i64, row_bytes
     val byte_count = row_bytes * row_count
     if byte_count <= 0:
         return []
+    if _vk_provider_ensure():
+        val addr = raw_alloc(byte_count)
+        if addr <= 0:
+            return []
+        val ok = _vk_call7(_fp_vk_copy_from_buffer_strided_raw, addr, byte_count, handle, src_offset, row_bytes, row_count, src_stride)
+        if ok != 1:
+            raw_free(addr, byte_count)
+            return []
+        val out = rt_bytes_from_raw(addr, byte_count)
+        raw_free(addr, byte_count)
+        return out
     if gpu_sffi_uses_interpreter_array_abi():
         var packed: [u8] = []
         var row = 0
@@ -395,6 +775,23 @@ fn _vulkan_read_buffer_regions_bytes_abi(handle: i64, regions: [i64]) -> [u8]:
         total_rows += row_count
         total_bytes += region_bytes
         i += 4
+    if _vk_provider_ensure():
+        val out_ptr = raw_alloc(total_bytes)
+        if out_ptr <= 0:
+            return []
+        val regions_bytes = regions.len().to_i64() * 8
+        val regions_ptr = _vulkan_pack_i64_raw(regions)
+        if regions_ptr <= 0:
+            raw_free(out_ptr, total_bytes)
+            return []
+        val ok = _vk_call5(_fp_vk_copy_from_buffer_regions_raw, out_ptr, total_bytes, handle, regions_ptr, regions_bytes)
+        raw_free(regions_ptr, regions_bytes)
+        if ok != 1:
+            raw_free(out_ptr, total_bytes)
+            return []
+        val out = rt_bytes_from_raw(out_ptr, total_bytes)
+        raw_free(out_ptr, total_bytes)
+        return out
     if gpu_sffi_uses_interpreter_array_abi():
         var packed: [u8] = []
         i = 0
@@ -513,7 +910,7 @@ impl FfiDispatchBase for VulkanFfi:
         `rejected_op_count()`/`last_rejection()` for the counted proof.
         """
         match self._mode:
-            case Static: rt_vulkan_is_available()
+            case Static: vulkan_sffi_is_available()
             case Dynamic: false
 
     fn loader_probe() -> bool:
@@ -535,37 +932,37 @@ impl FfiDispatchBase for VulkanFfi:
     @unsafe(reason: "raw Vulkan static initialization or dynamic rejection facade", capabilities: [ffi])
     me init() -> bool:
         match self._mode:
-            case Static: rt_vulkan_init()
+            case Static: vulkan_sffi_init()
             case Dynamic: self._dyn_reject_bool("init")
 
     @unsafe(reason: "raw Vulkan static shutdown or dynamic rejection facade", capabilities: [ffi])
     me shutdown() -> bool:
         match self._mode:
-            case Static: rt_vulkan_shutdown()
+            case Static: vulkan_sffi_shutdown()
             case Dynamic: self._dyn_reject_bool("shutdown")
 
     @unsafe(reason: "raw Vulkan device-count dispatch facade", capabilities: [ffi])
     me device_count() -> i64:
         match self._mode:
-            case Static: rt_vulkan_device_count()
+            case Static: vulkan_sffi_device_count()
             case Dynamic: self._dyn_reject_i64("device_count")
 
     @unsafe(reason: "raw Vulkan device-selection dispatch facade", capabilities: [ffi])
     me select_device(id: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_select_device(id)
+            case Static: vulkan_sffi_select_device(id)
             case Dynamic: self._dyn_reject_bool("select_device")
 
     @unsafe(reason: "raw Vulkan buffer-allocation dispatch facade", capabilities: [ffi])
     me alloc_buffer(size: i64, usage: i64) -> i64:
         match self._mode:
-            case Static: rt_vulkan_alloc_buffer(size, usage)
+            case Static: vulkan_sffi_alloc_buffer(size, usage)
             case Dynamic: self._dyn_reject_i64("alloc_buffer")
 
     @unsafe(reason: "raw Vulkan buffer-release dispatch facade", capabilities: [ffi])
     me free_buffer(handle: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_free_buffer(handle)
+            case Static: vulkan_sffi_free_buffer(handle)
             case Dynamic: self._dyn_reject_bool("free_buffer")
 
     @unsafe(reason: "raw Vulkan buffer-upload dispatch facade", capabilities: [ffi])
@@ -577,17 +974,13 @@ impl FfiDispatchBase for VulkanFfi:
     @unsafe(reason: "raw Vulkan buffer-download dispatch facade", capabilities: [ffi])
     fn copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
         match self._mode:
-            case Static:
-                if gpu_sffi_uses_interpreter_array_abi():
-                    return false
-                rt_vulkan_copy_from_buffer_array(
-                    data, data.len().to_i64(), handle, offset)
+            case Static: vulkan_sffi_copy_from_buffer(data, handle, offset)
             case Dynamic: false
 
     @unsafe(reason: "raw Vulkan GLSL dispatch facade", capabilities: [ffi])
     me compile_glsl(source: text) -> i64:
         match self._mode:
-            case Static: rt_vulkan_compile_glsl(source)
+            case Static: vulkan_sffi_compile_glsl(source)
             case Dynamic: self._dyn_reject_i64("compile_glsl")
 
     @unsafe(reason: "raw Vulkan SPIR-V dispatch facade", capabilities: [ffi])
@@ -601,43 +994,43 @@ impl FfiDispatchBase for VulkanFfi:
         if entry == "" or entry.contains("\0"):
             return 0
         match self._mode:
-            case Static: rt_vulkan_create_compute_pipeline(shader, entry, pc_size)
+            case Static: vulkan_sffi_create_compute_pipeline(shader, entry, pc_size)
             case Dynamic: self._dyn_reject_i64("create_compute_pipeline")
 
     @unsafe(reason: "raw Vulkan descriptor-set dispatch facade", capabilities: [ffi])
     me create_descriptor_set(pipe: i64) -> i64:
         match self._mode:
-            case Static: rt_vulkan_create_descriptor_set(pipe)
+            case Static: vulkan_sffi_create_descriptor_set(pipe)
             case Dynamic: self._dyn_reject_i64("create_descriptor_set")
 
     @unsafe(reason: "raw Vulkan descriptor binding dispatch facade", capabilities: [ffi])
     me bind_buffer(descriptor_set: i64, binding: i64, buf: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_bind_buffer(descriptor_set, binding, buf)
+            case Static: vulkan_sffi_bind_buffer(descriptor_set, binding, buf)
             case Dynamic: self._dyn_reject_bool("bind_buffer")
 
     @unsafe(reason: "raw Vulkan descriptor release dispatch facade", capabilities: [ffi])
     me destroy_descriptor_set(descriptor_set: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_destroy_descriptor_set(descriptor_set)
+            case Static: vulkan_sffi_destroy_descriptor_set(descriptor_set)
             case Dynamic: self._dyn_reject_bool("destroy_descriptor_set")
 
     @unsafe(reason: "raw Vulkan command creation dispatch facade", capabilities: [ffi])
     me begin_compute() -> i64:
         match self._mode:
-            case Static: rt_vulkan_begin_compute()
+            case Static: vulkan_sffi_begin_compute()
             case Dynamic: self._dyn_reject_i64("begin_compute")
 
     @unsafe(reason: "raw Vulkan pipeline binding dispatch facade", capabilities: [ffi])
     me bind_pipeline(cmd: i64, pipe: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_bind_pipeline(cmd, pipe)
+            case Static: vulkan_sffi_bind_pipeline(cmd, pipe)
             case Dynamic: self._dyn_reject_bool("bind_pipeline")
 
     @unsafe(reason: "raw Vulkan descriptor binding dispatch facade", capabilities: [ffi])
     me bind_descriptors(cmd: i64, ds: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_bind_descriptors(cmd, ds)
+            case Static: vulkan_sffi_bind_descriptors(cmd, ds)
             case Dynamic: self._dyn_reject_bool("bind_descriptors")
 
     @unsafe(reason: "raw Vulkan push-constant dispatch facade", capabilities: [ffi])
@@ -649,71 +1042,92 @@ impl FfiDispatchBase for VulkanFfi:
     @unsafe(reason: "raw Vulkan compute dispatch facade", capabilities: [ffi])
     me dispatch(cmd: i64, x: i64, y: i64, z: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_dispatch(cmd, x, y, z)
+            case Static: vulkan_sffi_dispatch(cmd, x, y, z)
             case Dynamic: self._dyn_reject_bool("dispatch")
 
     @unsafe(reason: "raw Vulkan command finalization dispatch facade", capabilities: [ffi])
     me end_compute(cmd: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_end_compute(cmd)
+            case Static: vulkan_sffi_end_compute(cmd)
             case Dynamic: self._dyn_reject_bool("end_compute")
 
     @unsafe(reason: "raw blocking Vulkan submission dispatch facade", capabilities: [ffi])
     me submit_and_wait(cmd: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_submit_and_wait(cmd)
+            case Static: vulkan_sffi_submit_and_wait(cmd)
             case Dynamic: self._dyn_reject_bool("submit_and_wait")
 
     @unsafe(reason: "raw blocking Vulkan idle dispatch facade", capabilities: [ffi])
     me wait_idle() -> bool:
         match self._mode:
-            case Static: rt_vulkan_wait_idle()
+            case Static: vulkan_sffi_wait_idle()
             case Dynamic: self._dyn_reject_bool("wait_idle")
 
     @unsafe(reason: "raw Vulkan shader release dispatch facade", capabilities: [ffi])
     me destroy_shader(module: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_destroy_shader(module)
+            case Static: vulkan_sffi_destroy_shader(module)
             case Dynamic: self._dyn_reject_bool("destroy_shader")
 
     @unsafe(reason: "raw Vulkan pipeline release dispatch facade", capabilities: [ffi])
     me destroy_pipeline(pipe: i64) -> bool:
         match self._mode:
-            case Static: rt_vulkan_destroy_pipeline(pipe)
+            case Static: vulkan_sffi_destroy_pipeline(pipe)
             case Dynamic: self._dyn_reject_bool("destroy_pipeline")
 
 @unsafe(reason: "raw Vulkan initialization facade", capabilities: [ffi])
 fn vulkan_sffi_init() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_init) != 0
     rt_vulkan_init()
 
 @unsafe(reason: "raw Vulkan shutdown facade", capabilities: [ffi])
 fn vulkan_sffi_shutdown() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_shutdown) != 0
     rt_vulkan_shutdown()
 
 @unsafe(reason: "raw Vulkan availability facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_is_available() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_is_available) != 0
     rt_vulkan_is_available()
 
 @unsafe(reason: "raw Vulkan device-count facade", capabilities: [ffi])
 fn vulkan_sffi_device_count() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_device_count)
     rt_vulkan_device_count()
 
 @unsafe(reason: "raw Vulkan device-selection facade", capabilities: [ffi])
 fn vulkan_sffi_select_device(id: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_select_device, id) != 0
     rt_vulkan_select_device(id)
 
 @unsafe(reason: "raw Vulkan buffer allocation facade", capabilities: [ffi])
 fn vulkan_sffi_alloc_buffer(size: i64, usage: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_alloc_buffer, size, usage)
     rt_vulkan_alloc_buffer(size, usage)
 
 @unsafe(reason: "raw Vulkan buffer release facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_free_buffer(handle: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_free_buffer, handle) != 0
     rt_vulkan_free_buffer(handle)
 
 @unsafe(reason: "raw Vulkan GLSL compilation facade", capabilities: [ffi])
 fn vulkan_sffi_compile_glsl(glsl_source: text) -> i64:
+    if _vk_provider_ensure():
+        val cstr = _vk_alloc_cstr(glsl_source)
+        if cstr.0 <= 0:
+            return 0
+        val res = _vk_call1(_fp_vk_compile_glsl, cstr.0)
+        raw_free(cstr.0, cstr.1)
+        return res
     rt_vulkan_compile_glsl(glsl_source)
 
 @unsafe(reason: "raw Vulkan SPIR-V compilation facade", capabilities: [ffi])
@@ -722,10 +1136,19 @@ fn vulkan_sffi_compile_spirv(spirv_bytes: [u8]) -> i64:
 
 @unsafe(reason: "raw Vulkan shader release facade", capabilities: [ffi])
 fn vulkan_sffi_destroy_shader(module: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_shader, module) != 0
     rt_vulkan_destroy_shader(module)
 
 @unsafe(reason: "raw Vulkan pipeline creation and call-scoped text pointer", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_create_compute_pipeline(shader_module: i64, entry_point: text, push_constant_size: i64) -> i64:
+    if _vk_provider_ensure():
+        val eb = rt_text_to_bytes(entry_point)
+        val elen = eb.len().to_i64()
+        if elen <= 0:
+            return 0
+        return spl_wffi_call_i64_with_bytes(
+            _fp_vk_create_compute_pipeline_raw, [shader_module], eb, 0, elen, [push_constant_size])
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_create_compute_pipeline(
             shader_module, entry_point, push_constant_size)
@@ -735,31 +1158,45 @@ fn vulkan_sffi_create_compute_pipeline(shader_module: i64, entry_point: text, pu
 
 @unsafe(reason: "raw Vulkan pipeline release facade", capabilities: [ffi])
 fn vulkan_sffi_destroy_pipeline(pipe: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_pipeline, pipe) != 0
     rt_vulkan_destroy_pipeline(pipe)
 
 @unsafe(reason: "raw Vulkan descriptor-set creation facade", capabilities: [ffi])
 fn vulkan_sffi_create_descriptor_set(pipe: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_create_descriptor_set, pipe)
     rt_vulkan_create_descriptor_set(pipe)
 
 @unsafe(reason: "raw Vulkan descriptor buffer binding facade", capabilities: [ffi])
 fn vulkan_sffi_bind_buffer(descriptor_set: i64, binding: i64, buf: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_bind_buffer, descriptor_set, binding, buf) != 0
     rt_vulkan_bind_buffer(descriptor_set, binding, buf)
 
 @unsafe(reason: "raw Vulkan descriptor-set release facade", capabilities: [ffi])
 fn vulkan_sffi_destroy_descriptor_set(descriptor_set: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_descriptor_set, descriptor_set) != 0
     rt_vulkan_destroy_descriptor_set(descriptor_set)
 
 @unsafe(reason: "raw Vulkan command creation facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_begin_compute() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_begin_compute)
     rt_vulkan_begin_compute()
 
 @unsafe(reason: "raw Vulkan command pipeline binding facade", capabilities: [ffi])
 fn vulkan_sffi_bind_pipeline(cmd: i64, pipe: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_bind_pipeline, cmd, pipe) != 0
     rt_vulkan_bind_pipeline(cmd, pipe)
 
 @unsafe(reason: "raw Vulkan command descriptor binding facade", capabilities: [ffi])
 fn vulkan_sffi_bind_descriptors(cmd: i64, descriptor_set: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_bind_descriptors, cmd, descriptor_set) != 0
     rt_vulkan_bind_descriptors(cmd, descriptor_set)
 
 @unsafe(reason: "raw Vulkan push-constant facade", capabilities: [ffi])
@@ -768,31 +1205,45 @@ fn vulkan_sffi_push_constants(cmd: i64, pipe: i64, data: [u8]) -> bool:
 
 @unsafe(reason: "raw Vulkan compute dispatch facade", capabilities: [ffi])
 fn vulkan_sffi_dispatch(cmd: i64, x: i64, y: i64, z: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call4(_fp_vk_dispatch, cmd, x, y, z) != 0
     rt_vulkan_dispatch(cmd, x, y, z)
 
 @unsafe(reason: "raw Vulkan command finalization facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_end_compute(cmd: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_end_compute, cmd) != 0
     rt_vulkan_end_compute(cmd)
 
 @unsafe(reason: "raw Vulkan unsubmitted-command release facade", capabilities: [ffi])
 fn vulkan_sffi_discard_command(cmd: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_discard_command, cmd) != 0
     rt_vulkan_discard_command(cmd)
 
 @unsafe(reason: "raw blocking Vulkan submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_and_wait(cmd: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_submit_and_wait, cmd) != 0
     rt_vulkan_submit_and_wait(cmd)
 
 @unsafe(reason: "raw Vulkan fence capability facade", capabilities: [ffi])
 fn vulkan_sffi_fence_submission_supported() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_fence_submission_supported) > 0
     rt_vulkan_fence_submission_supported() > 0
 
 @unsafe(reason: "raw Vulkan accepted-submit counter facade", capabilities: [ffi])
 fn vulkan_sffi_accepted_compute_submit_count() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_accepted_compute_submit_count)
     rt_vulkan_accepted_compute_submit_count()
 
 @unsafe(reason: "raw Vulkan fenced submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_and_wait_fence(cmd: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_submit_and_wait_fence, cmd)
     rt_vulkan_submit_and_wait_fence(cmd)
 
 # Non-blocking compute submit. Returns a PENDING fence handle as soon as
@@ -803,75 +1254,109 @@ fn vulkan_sffi_submit_and_wait_fence(cmd: i64) -> i64:
 # genuine timeout. Returns 0 on submit failure, -1 when completion is unknown.
 @unsafe(reason: "raw nonblocking Vulkan submission facade", capabilities: [ffi])
 fn vulkan_sffi_submit_no_wait(cmd: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_submit_no_wait, cmd)
     rt_vulkan_submit_no_wait(cmd)
 
 @unsafe(reason: "raw Vulkan fence wait facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_wait_fence(fence: i64, timeout_ns: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_wait_fence, fence, timeout_ns) != 0
     rt_vulkan_wait_fence(fence, timeout_ns)
 
 @unsafe(reason: "raw Vulkan fence release facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_destroy_fence(fence: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_fence, fence) != 0
     rt_vulkan_destroy_fence(fence)
 
 # Runtime-owned B/N2 bounded compute session. A slot token is opaque; command
 # and fence ownership remain in the runtime until exact retirement.
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_create(capacity: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_create, capacity)
     rt_vulkan_async_session_create(capacity)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_acquire(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_acquire, session)
     rt_vulkan_async_session_acquire(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_command(session: i64, token: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_command, session, token)
     rt_vulkan_async_session_command(session, token)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_submit(session: i64, token: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_submit, session, token)
     rt_vulkan_async_session_submit(session, token)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_poll(session: i64, token: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_poll, session, token)
     rt_vulkan_async_session_poll(session, token)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_retire(session: i64, token: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_retire, session, token)
     rt_vulkan_async_session_retire(session, token)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_receipt(session: i64, sequence: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_receipt, session, sequence)
     rt_vulkan_async_session_receipt(session, sequence)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_cancel(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_cancel, session)
     rt_vulkan_async_session_cancel(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_close(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_close, session)
     rt_vulkan_async_session_close(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_capacity(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_capacity, session)
     rt_vulkan_async_session_capacity(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_in_flight(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_in_flight, session)
     rt_vulkan_async_session_in_flight(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_published_sequence(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_published_sequence, session)
     rt_vulkan_async_session_published_sequence(session)
 
 # @allow(primitive_api) opaque native ring and device generation handles.
 @unsafe(reason: "reads static implementation origin for an exact idle Vulkan ring", capabilities: [ffi])
 fn vulkan_sffi_async_session_static_origin_v1(session: i64, expected_device_token: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_static_origin_v1, session, expected_device_token) == 1
     rt_vulkan_async_session_static_origin_v1(session, expected_device_token) == 1
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_supported() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_async_session_supported)
     rt_vulkan_async_session_supported()
 
 # Managed range binding is not admitted by the canonical provider yet. Keep
@@ -898,22 +1383,32 @@ fn vulkan_sffi_async_session_bind_buffer(session: i64, token: i64,
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_create_with_wait(capacity: i64, timeout_ns: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_async_session_create_with_wait, capacity, timeout_ns)
     rt_vulkan_async_session_create_with_wait(capacity, timeout_ns)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_recover(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_recover, session)
     rt_vulkan_async_session_recover(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_abandon_device(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_abandon_device, session)
     rt_vulkan_async_session_abandon_device(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_snapshot(session: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_async_session_snapshot, session)
     rt_vulkan_async_session_snapshot(session)
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_snapshot_word(session: i64, snapshot: i64, index: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_async_session_snapshot_word, session, snapshot, index)
     rt_vulkan_async_session_snapshot_word(session, snapshot, index)
 
 struct VulkanSffiDependencyQuarantine:
@@ -1099,7 +1594,7 @@ fn vulkan_sffi_reap_dependency_quarantine() -> bool:
     if _vulkan_sffi_dependency_quarantine.len() == 0 and _vulkan_sffi_orphan_commands.len() == 0:
         _vulkan_sffi_dependency_lock_release()
         return true
-    if not rt_vulkan_wait_idle():
+    if not vulkan_sffi_wait_idle():
         _vulkan_sffi_dependency_lock_release()
         return false
     val complete = _vulkan_sffi_reap_dependency_quarantine_locked_after_idle()
@@ -1110,7 +1605,7 @@ fn vulkan_sffi_reap_dependency_quarantine() -> bool:
 fn vulkan_sffi_recover_dependency_quarantine() -> bool:
     """Always prove device-idle before an unknown-completion owner shuts down."""
     _vulkan_sffi_dependency_lock_acquire()
-    if not rt_vulkan_wait_idle():
+    if not vulkan_sffi_wait_idle():
         _vulkan_sffi_dependency_lock_release()
         return false
     val complete = _vulkan_sffi_reap_dependency_quarantine_locked_after_idle()
@@ -1187,26 +1682,38 @@ fn vulkan_sffi_dispatch_buffer_compute_checked(buffer: i64, pipe: i64, push_data
 
 @unsafe(reason: "raw Vulkan device-name facade", capabilities: [ffi])
 fn vulkan_sffi_device_name(id: i64) -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call1(_fp_vk_device_name, id), 256)
     rt_vulkan_device_name(id)
 
 @unsafe(reason: "raw Vulkan device-type facade", capabilities: [ffi])
 fn vulkan_sffi_device_type(id: i64) -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call1(_fp_vk_device_type, id), 64)
     rt_vulkan_device_type(id)
 
 @unsafe(reason: "raw Vulkan selected-device-type facade", capabilities: [ffi])
 fn vulkan_sffi_selected_device_type() -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call0(_fp_vk_selected_device_type), 64)
     rt_vulkan_selected_device_type()
 
 @unsafe(reason: "raw Vulkan driver-identity facade", capabilities: [ffi])
 fn vulkan_sffi_device_driver_identity(id: i64) -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call1(_fp_vk_device_driver_identity, id), 512)
     rt_vulkan_device_driver_identity(id)
 
 @unsafe(reason: "raw Vulkan selected-driver-identity facade", capabilities: [ffi])
 fn vulkan_sffi_selected_device_driver_identity() -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call0(_fp_vk_selected_device_driver_identity), 512)
     rt_vulkan_selected_device_driver_identity()
 
 @unsafe(reason: "raw Vulkan selected-driver hash facade", capabilities: [ffi])
 fn vulkan_sffi_selected_device_driver_identity_hash() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_selected_device_driver_identity_hash)
     rt_vulkan_selected_device_driver_identity_hash()
 
 struct VulkanSelectedDeviceIdentityV1:
@@ -1229,7 +1736,11 @@ fn vulkan_sffi_selected_device_identity_v1(expected_token: i64) -> Result<Vulkan
     """Read UUIDs only for the selected native device generation token."""
     if expected_token <= 0:
         return Err("selected Vulkan physical device generation invalid")
-    val parts = rt_vulkan_selected_device_identity_v1(expected_token).split(":")
+    val raw_identity = if _vk_provider_ensure():
+        _vk_read_cstr(_vk_call1(_fp_vk_selected_device_identity_v1, expected_token), 256)
+    else:
+        rt_vulkan_selected_device_identity_v1(expected_token)
+    val parts = raw_identity.split(":")
     if (parts.len() != 3 or parts[0] != "v1" or
         not _vulkan_sffi_uuid_hex_v1(parts[1]) or
         not _vulkan_sffi_uuid_hex_v1(parts[2])):
@@ -1240,7 +1751,11 @@ fn vulkan_sffi_selected_device_identity_v1(expected_token: i64) -> Result<Vulkan
 @unsafe(reason: "raw Vulkan FP32 controls query for the selected physical device generation", capabilities: [ffi])
 fn vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_token: i64) -> bool:
     """Require round-to-nearest-even and preservation of signed zero, infinity and NaN."""
-    expected_token > 0 and rt_vulkan_selected_device_fp32_controls_v1(expected_token) == 3
+    if expected_token <= 0:
+        return false
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_selected_device_fp32_controls_v1, expected_token) == 3
+    rt_vulkan_selected_device_fp32_controls_v1(expected_token) == 3
 
 # @allow(primitive_api) each field is the corresponding Vulkan uint32_t device limit.
 struct VulkanSelectedComputeLimitsV1:
@@ -1262,11 +1777,12 @@ fn _vulkan_limit_high(pair: i64) -> u32:
     ((pair >> 32) & 0xffffffffi64).to_u32()
 
 fn _vulkan_selected_compute_limits_v1(expected_token: i64) -> Result<VulkanSelectedComputeLimitsV1, text>:
-    val invocation_and_push = rt_vulkan_selected_device_compute_limits_v1(expected_token, 0)
-    val local_xy = rt_vulkan_selected_device_compute_limits_v1(expected_token, 1)
-    val local_z_and_dispatch_x = rt_vulkan_selected_device_compute_limits_v1(expected_token, 2)
-    val dispatch_yz = rt_vulkan_selected_device_compute_limits_v1(expected_token, 3)
-    val shared_and_buffer = rt_vulkan_selected_device_compute_limits_v1(expected_token, 4)
+    val use_prov = _vk_provider_ensure()
+    val invocation_and_push = if use_prov: _vk_call2(_fp_vk_selected_device_compute_limits_v1, expected_token, 0) else: rt_vulkan_selected_device_compute_limits_v1(expected_token, 0)
+    val local_xy = if use_prov: _vk_call2(_fp_vk_selected_device_compute_limits_v1, expected_token, 1) else: rt_vulkan_selected_device_compute_limits_v1(expected_token, 1)
+    val local_z_and_dispatch_x = if use_prov: _vk_call2(_fp_vk_selected_device_compute_limits_v1, expected_token, 2) else: rt_vulkan_selected_device_compute_limits_v1(expected_token, 2)
+    val dispatch_yz = if use_prov: _vk_call2(_fp_vk_selected_device_compute_limits_v1, expected_token, 3) else: rt_vulkan_selected_device_compute_limits_v1(expected_token, 3)
+    val shared_and_buffer = if use_prov: _vk_call2(_fp_vk_selected_device_compute_limits_v1, expected_token, 4) else: rt_vulkan_selected_device_compute_limits_v1(expected_token, 4)
     _vulkan_compute_limits_from_pairs_v1(
         invocation_and_push, local_xy, local_z_and_dispatch_x, dispatch_yz, shared_and_buffer)
 
@@ -1310,7 +1826,8 @@ fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<Vulk
     val before = match vulkan_sffi_selected_device_identity_v1(expected_token):
         case Ok(identity): identity
         case Err(reason): return Err(reason)
-    val encoded_api = rt_vulkan_selected_device_core_api_versions_v1(expected_token)
+    val use_prov = _vk_provider_ensure()
+    val encoded_api = if use_prov: _vk_call1(_fp_vk_selected_device_core_api_versions_v1, expected_token) else: rt_vulkan_selected_device_core_api_versions_v1(expected_token)
     if encoded_api <= 0:
         return Err("selected-vulkan-device-api-versions-unavailable")
     val physical_api = (encoded_api >> 32).to_u32()
@@ -1318,21 +1835,21 @@ fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<Vulk
     if usable_core < 0x00400000u32 or usable_core > physical_api or
             (physical_api & 0xe0000000u32) != 0u32 or (usable_core & 0xfffu32) != 0u32:
         return Err("selected-vulkan-device-api-versions-invalid")
-    val encoded_queue_family = rt_vulkan_selected_device_compute_queue_v1(expected_token)
+    val encoded_queue_family = if use_prov: _vk_call1(_fp_vk_selected_device_compute_queue_v1, expected_token) else: rt_vulkan_selected_device_compute_queue_v1(expected_token)
     if encoded_queue_family <= 0 or encoded_queue_family > 0x100000000i64:
         return Err("selected-vulkan-compute-queue-unavailable")
     val compute_family = (encoded_queue_family - 1).to_u32()
     val compute_limits = match _vulkan_selected_compute_limits_v1(expected_token):
         case Ok(limits): limits
         case Err(reason): return Err(reason)
-    val encoded_queue_count = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 0)
+    val encoded_queue_count = if use_prov: _vk_call2(_fp_vk_selected_device_resource_bounds_v1, expected_token, 0) else: rt_vulkan_selected_device_resource_bounds_v1(expected_token, 0)
     if encoded_queue_count < 0 or encoded_queue_count > 0xffffffffi64 or
             (encoded_queue_count > 0 and compute_family.to_i64() >= encoded_queue_count):
         return Err("selected-vulkan-queue-family-count-invalid")
     val queue_count = if encoded_queue_count == 0: None else: Some(encoded_queue_count.to_u32())
-    val encoded_allocation = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 1)
+    val encoded_allocation = if use_prov: _vk_call2(_fp_vk_selected_device_resource_bounds_v1, expected_token, 1) else: rt_vulkan_selected_device_resource_bounds_v1(expected_token, 1)
     val allocation_limit = if encoded_allocation == 0: None else: Some(encoded_allocation as u64)
-    val encoded_buffer = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 2)
+    val encoded_buffer = if use_prov: _vk_call2(_fp_vk_selected_device_resource_bounds_v1, expected_token, 2) else: rt_vulkan_selected_device_resource_bounds_v1(expected_token, 2)
     val buffer_limit = if encoded_buffer == 0: None else: Some(encoded_buffer as u64)
     val ring_abi = vulkan_sffi_async_session_supported() == 1
     val tile_fp32 = vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_token)
@@ -1350,11 +1867,23 @@ fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<Vulk
 
 @unsafe(reason: "raw Vulkan buffer-download facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
-    if gpu_sffi_uses_interpreter_array_abi():
-        return false
     val n = data.len().to_i64()
     if n <= 0:
         return n == 0
+    if _vk_provider_ensure():
+        val addr = raw_alloc(n)
+        if addr <= 0:
+            return false
+        val ok = _vk_call4(_fp_vk_copy_from_buffer_raw, addr, n, handle, offset)
+        if ok != 1:
+            raw_free(addr, n)
+            return false
+        val packed = rt_bytes_from_raw(addr, n)
+        raw_free(addr, n)
+        data.write_span(packed, 0, 0, n)
+        return true
+    if gpu_sffi_uses_interpreter_array_abi():
+        return false
     val packed_opt = rt_byte_array_new_len(n)
     if not packed_opt.?:
         return false
@@ -1422,6 +1951,26 @@ fn vulkan_sffi_readback_u32_alloc(handle: i64, pixel_count: i32, offset: i64) ->
     this facade exists to remove."""
     if pixel_count <= 0:
         return []
+    if _vk_provider_ensure():
+        if not vulkan_sffi_native_readback_opt_in():
+            return []
+        val count = pixel_count.to_i64()
+        if count > 67108864:
+            return []
+        val byte_count = count * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0:
+            return []
+        _vulkan_readback_calls = _vulkan_readback_calls + 1
+        val chk = _vk_call4(_fp_vk_readback_u32_raw_checksum, addr, count, handle, offset)
+        if chk < 0:
+            raw_free(addr, byte_count)
+            return []
+        val words = raw_read_u32s(addr, count)
+        raw_free(addr, byte_count)
+        if words.len().to_i64() != count:
+            return []
+        return words
     if not gpu_sffi_uses_interpreter_array_abi():
         return []
     if not vulkan_sffi_native_readback_opt_in():
@@ -1440,6 +1989,8 @@ fn vulkan_sffi_readback_u32_alloc_checksum(handle: i64, pixel_count: i32, offset
     failure (a valid checksum is >= 0)."""
     if pixel_count <= 0:
         return -1
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_readback_u32_checksum_only, handle, pixel_count.to_i64(), offset)
     rt_vulkan_readback_u32_array_checksum(handle, pixel_count.to_i64(), offset)
 
 @unsafe(reason: "raw Vulkan one-call pixel readback facade", capabilities: [ffi, raw_ptr])
@@ -1460,6 +2011,24 @@ fn vulkan_sffi_readback_u32_into(dest: [u32], handle: i64, pixel_count: i32, off
     if dest.len().to_i64() < pixel_count.to_i64():
         return -1
     _vulkan_readback_calls = _vulkan_readback_calls + 1
+    if _vk_provider_ensure() and vulkan_sffi_native_readback_opt_in():
+        val count = pixel_count.to_i64()
+        if count > 67108864:
+            return -1
+        val byte_count = count * 4
+        val addr = raw_alloc(byte_count)
+        if addr <= 0:
+            return -1
+        val chk = _vk_call4(_fp_vk_readback_u32_raw_checksum, addr, count, handle, offset)
+        if chk < 0:
+            raw_free(addr, byte_count)
+            return -1
+        val words = raw_read_u32s(addr, count)
+        raw_free(addr, byte_count)
+        if words.len().to_i64() != count:
+            return -1
+        dest.write_span(words, 0, 0, count)
+        return chk
     if gpu_sffi_uses_interpreter_array_abi():
         val bytes = _vulkan_read_buffer_bytes_abi(handle, pixel_count.to_i64() * 4, offset)
         if bytes.len().to_i64() != pixel_count.to_i64() * 4:
@@ -1573,6 +2142,8 @@ fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, o
         byte_count > data.len().to_i64() or
         offset > 9223372036854775807 - byte_count):
         return false
+    if _vk_provider_ensure():
+        return spl_wffi_call_i64_with_bytes(_fp_vk_copy_to_buffer_raw, [handle], data, 0, byte_count, [offset]) == 1
     if gpu_sffi_uses_interpreter_array_abi():
         if byte_count != data.len().to_i64():
             return false
@@ -1586,34 +2157,59 @@ fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, o
 @unsafe(reason: "raw blocking Vulkan idle facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_wait_idle() -> bool:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_wait_idle) != 0
     rt_vulkan_wait_idle()
 
 @unsafe(reason: "raw Vulkan error-text facade", capabilities: [ffi])
 # @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
 pub fn vulkan_sffi_last_error() -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call0(_fp_vk_get_last_error), 512)
     rt_vulkan_get_last_error()
 
 @unsafe(reason: "raw Vulkan headless presentation facade", capabilities: [ffi])
 fn vulkan_sffi_init_headless_present(width: i64, height: i64, vsync: bool) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_init_headless_present, width, height, if vsync: 1 else: 0)
     rt_vulkan_init_headless_present(width, height, if vsync: 1 else: 0)
 
 @unsafe(reason: "raw Vulkan hosted presentation facade", capabilities: [ffi])
 fn vulkan_sffi_init_window_present(width: i64, height: i64, vsync: bool) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_init_window_present, width, height, if vsync: 1 else: 0)
     rt_vulkan_init_window_present(width, height, if vsync: 1 else: 0)
 
 @unsafe(reason: "raw Vulkan external-window presentation facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_init_external_window_present(kind: i64, display: i64, window: i64, width: i64, height: i64, vsync: bool) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call6(_fp_vk_init_external_window_present, kind, display, window, width, height, if vsync: 1 else: 0)
     rt_vulkan_init_external_window_present(
         kind, display, window, width, height, if vsync: 1 else: 0)
 
 @unsafe(reason: "raw Vulkan full-buffer presentation facade", capabilities: [ffi])
 fn vulkan_sffi_present_buffer(swapchain: i64, buffer: i64, width: i64, height: i64, content_revision: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call5(_fp_vk_present_buffer, swapchain, buffer, width, height, content_revision)
     rt_vulkan_present_buffer(swapchain, buffer, width, height, content_revision)
 
 @unsafe(reason: "raw Vulkan region presentation facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_present_buffer_regions(swapchain: i64, buffer: i64, width: i64, height: i64, content_revision: i64, rects: [i64]) -> i64:
     if rects.len() == 0 or rects.len() % 4 != 0 or rects.len() > 4096:
         return 0
+    if _vk_provider_ensure():
+        var i = 0
+        while i < rects.len():
+            if rects[i] < 0 or rects[i + 1] < 0 or rects[i + 2] < 0 or rects[i + 3] < 0:
+                return 0
+            i += 4
+        val rects_bytes = rects.len().to_i64() * 8
+        val rects_ptr = _vulkan_pack_i64_raw(rects)
+        if rects_ptr <= 0:
+            return 0
+        val presented = _vk_call7(_fp_vk_present_buffer_regions_raw, swapchain, buffer, width, height, content_revision, rects_ptr, rects_bytes)
+        raw_free(rects_ptr, rects_bytes)
+        return presented
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_present_buffer(
             swapchain, buffer, width, height, content_revision)
@@ -1633,14 +2229,20 @@ fn vulkan_sffi_present_buffer_regions(swapchain: i64, buffer: i64, width: i64, h
 
 @unsafe(reason: "raw Vulkan presentation statistic facade", capabilities: [ffi])
 fn vulkan_sffi_last_present_copy_bytes(swapchain: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_last_present_copy_bytes, swapchain)
     rt_vulkan_last_present_copy_bytes(swapchain)
 
 @unsafe(reason: "raw Vulkan presentation statistic facade", capabilities: [ffi])
 fn vulkan_sffi_last_present_copy_rects(swapchain: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_last_present_copy_rects, swapchain)
     rt_vulkan_last_present_copy_rects(swapchain)
 
 @unsafe(reason: "raw Vulkan swapchain release facade", capabilities: [ffi])
 fn vulkan_sffi_destroy_swapchain(swapchain: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_destroy_swapchain, swapchain) != 0
     rt_vulkan_destroy_swapchain(swapchain)
 
 # ============================================================================
@@ -1657,11 +2259,11 @@ fn vulkan_sffi_destroy_swapchain(swapchain: i64) -> bool:
 
 @unsafe(reason: "raw Vulkan headless-device enumeration facade", capabilities: [ffi])
 fn vulkan_sffi_find_headless_device() -> i64:
-    val count = rt_vulkan_device_count()
+    val count = vulkan_sffi_device_count()
     var i: i64 = 0
     var found: i64 = -1
     while i < count:
-        val dt = rt_vulkan_device_type(i)
+        val dt = vulkan_sffi_device_type(i)
         if dt == "cpu" or dt == "CpuOnly":
             found = i
         i = i + 1
@@ -1674,7 +2276,79 @@ fn vulkan_sffi_select_headless() -> bool:
     if dev < 0:
         false
     else:
-        rt_vulkan_select_device(dev)
+        vulkan_sffi_select_device(dev)
+
+# ============================================================================
+# Provider Facade Helpers (for io/vulkan_sffi.spl & vulkan_word_io.spl)
+# ============================================================================
+
+@unsafe(reason: "pure-C Vulkan provider admission predicate", capabilities: [ffi])
+fn vulkan_sffi_provider_loaded() -> bool:
+    _vk_provider_ensure()
+
+@unsafe(reason: "raw Vulkan active device token facade", capabilities: [ffi])
+fn vulkan_sffi_get_device() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_get_device)
+    0
+
+@unsafe(reason: "raw Vulkan selected device index facade via provider", capabilities: [ffi])
+fn vulkan_sffi_selected_device_index_raw() -> i64:
+    if _vk_provider_ensure():
+        return _vk_call0(_fp_vk_selected_device_index)
+    -1
+
+@unsafe(reason: "raw Vulkan selected device name facade via provider", capabilities: [ffi])
+fn vulkan_sffi_selected_device_name_raw() -> text:
+    if _vk_provider_ensure():
+        return _vk_read_cstr(_vk_call0(_fp_vk_selected_device_name), 256)
+    ""
+
+@unsafe(reason: "raw Vulkan device memory facade", capabilities: [ffi])
+fn vulkan_sffi_device_memory(id: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call1(_fp_vk_device_memory, id)
+    0
+
+@unsafe(reason: "raw Vulkan device API version tuple facade", capabilities: [ffi])
+fn vulkan_sffi_api_version(id: i64) -> (i64, i64, i64):
+    if _vk_provider_ensure():
+        val raw = _vk_call1(_fp_vk_device_api_version_raw, id)
+        val major = (raw >> 22) & 0x7f
+        val minor = (raw >> 12) & 0x3ff
+        val patch = raw & 0xfff
+        return (major, minor, patch)
+    (0, 0, 0)
+
+@unsafe(reason: "raw Vulkan buffer-to-buffer copy facade", capabilities: [ffi])
+fn vulkan_sffi_copy_buffer(dst: i64, src: i64, size: i64) -> bool:
+    if _vk_provider_ensure():
+        return _vk_call3(_fp_vk_copy_buffer, dst, src, size) != 0
+    false
+
+@unsafe(reason: "raw pointer SPIR-V compilation facade", capabilities: [ffi, raw_ptr])
+fn vulkan_sffi_compile_spirv_raw(pointer: i64, byte_count: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call2(_fp_vk_compile_spirv_raw, pointer, byte_count)
+    rt_vulkan_compile_spirv_raw(pointer, byte_count)
+
+@unsafe(reason: "raw pointer buffer upload facade", capabilities: [ffi, raw_ptr])
+fn vulkan_sffi_copy_to_buffer_raw(buffer: i64, pointer: i64, byte_count: i64, offset: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call4(_fp_vk_copy_to_buffer_raw, buffer, pointer, byte_count, offset)
+    rt_vulkan_copy_to_buffer_raw(buffer, pointer, byte_count, offset)
+
+@unsafe(reason: "raw pointer buffer download facade", capabilities: [ffi, raw_ptr])
+fn vulkan_sffi_copy_from_buffer_raw(pointer: i64, byte_count: i64, buffer: i64, offset: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call4(_fp_vk_copy_from_buffer_raw, pointer, byte_count, buffer, offset)
+    rt_vulkan_copy_from_buffer_raw(pointer, byte_count, buffer, offset)
+
+@unsafe(reason: "raw pointer push-constant facade", capabilities: [ffi, raw_ptr])
+fn vulkan_sffi_push_constants_raw(cmd: i64, pipeline: i64, pointer: i64, byte_count: i64) -> i64:
+    if _vk_provider_ensure():
+        return _vk_call4(_fp_vk_push_constants_raw, cmd, pipeline, pointer, byte_count)
+    rt_vulkan_push_constants_raw(cmd, pipeline, pointer, byte_count)
 
 # ============================================================================
 # External Memory, External Semaphores & Non-Barrier Batching Facades
@@ -1760,4 +2434,9 @@ export VulkanFfi, vulkan_sffi_init, vulkan_sffi_shutdown, vulkan_sffi_is_availab
     vulkan_sffi_async_session_published_sequence, vulkan_sffi_async_session_supported,
     vulkan_sffi_async_session_create_with_wait, vulkan_sffi_async_session_recover,
     vulkan_sffi_async_session_abandon_device, vulkan_sffi_async_session_snapshot,
-    vulkan_sffi_async_session_snapshot_word, vulkan_sffi_dispatch_nobarrier
+    vulkan_sffi_async_session_snapshot_word, vulkan_sffi_dispatch_nobarrier,
+    vulkan_sffi_provider_loaded, vulkan_sffi_get_device,
+    vulkan_sffi_selected_device_index_raw, vulkan_sffi_selected_device_name_raw,
+    vulkan_sffi_device_memory, vulkan_sffi_api_version, vulkan_sffi_copy_buffer,
+    vulkan_sffi_compile_spirv_raw, vulkan_sffi_copy_to_buffer_raw,
+    vulkan_sffi_copy_from_buffer_raw, vulkan_sffi_push_constants_raw
