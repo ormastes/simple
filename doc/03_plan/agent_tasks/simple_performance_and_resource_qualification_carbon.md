@@ -85,10 +85,16 @@ flowchart LR
 ```
 
 **First Acceptance Milestone Checklist:**
-- [ ] `PERF-Q1-BOOT`: Admitted Linux compiler/runtime pair with SHA-256 digests and `36/36` `A16` controls via ordinary builds.
-- [ ] `PERF-Q2-HARNESS` + `PERF-Q3A/B`: All 16 native families (`A01`–`A16`) checksummed on the admitted producer; paired `A02` and `A13` published against C/Rust with startup, private peak, and installed bytes.
-- [ ] `PERF-Q5A-SIMD` (parallel): Both Appendix A corpora (`needle-at-end-xy` and `aaaaaaaaaaaaaaxa`) rerun through the public Simple search dispatcher.
-- [ ] `PERF-Q5D-HTTP-DB` (parallel): One real HTTP request served end-to-end and one durable DB write transaction profiled from API entry through `fsync`.
+- [ ] `PERF-Q1-BOOT`: Admitted Linux compiler/runtime pair with SHA-256 digests and `36/36` `A16` controls via ordinary builds (Wave 4 `Q3A` PR `#15152` enabled default ELF `A16`; ARM64 self-hosted release binary remains open).
+- [x] `PERF-Q2-HARNESS` (PR `#15143` + Wave 5 `W5-A` PR `#15165`): `peer-qualification-v2` receipts, 6-tier startup ladder vs C/Rust/Python/Node/Java (`hello-args`/`hello-file` `exit_0`, `DT_NEEDED` `libc.so.6` only, `exit` stripped `7,096 B` `lld`).
+- [x] `PERF-Q3A-MIR` (PR `#15152`): Shared MIR BCE/LICM dense symbol recognizer, LLVM `memory(read)` + `cold`, packed `f64` `ArrayRepeat`, default ELF `A16` ABI (`5/5` native-build `dense_and_strict_arithmetic_spec.spl`).
+- [x] `PERF-Q3C-JSON-STR` (PR `#15142`), `PERF-Q4-BUILD-LDR` (PR `#15145`), `PERF-Q5B-WEB-SEED` (PR `#15140`), `PERF-Q5C-GPU-GUI` (PR `#15148`): Core optimization passes & SPipe qualification specs landed on `release/1.0.0`.
+- [x] `PERF-Q5A-SIMD` (PR `#15138`): Both Appendix A corpora rerun via 3-byte selective interior filter (`0.479×` / `0.012×` vs glibc `memmem`).
+- [x] `PERF-Q5D` / `Q5E` / `W5-B` / `W5-C` / `W5-D` (PRs `#15141`, `#15149`, `#15161`, `#15166`, `#15162`): Persistent HTTP/1.1 keep-alive (`12,498 req/s` 4T), `1 KiB` vector parser crossover (`1` FFI/req, `18.08×` NEON at 1 MiB), `PureDatabase` in-place PK (`49.5×` SQL update, single-`fsync` checkpoint), and CUDA resident raw bitmask (`140 µs` at 4M rows, `981×` vs Wave 4).
+
+**Consolidated Wave 4 & Wave 5 Profile, Opponent-Gap & Architecture Ledger:**
+- [carbon_wave4_gap_and_architecture_ledger_2026-12-07.md](../../09_report/perf/carbon_wave4_gap_and_architecture_ledger_2026-12-07.md)
+- Supporting per-lane reports: [simd_text_search_selectivity_2026-12-07.md](../../09_report/perf/simd_text_search_selectivity_2026-12-07.md), [startup_ladder_opponents_2026-12-07.md](../../09_report/perf/startup_ladder_opponents_2026-12-07.md), [web_render_4tier_vs_chrome_2026-12-07.md](../../09_report/perf/web_render_4tier_vs_chrome_2026-12-07.md), [web_db_server_3tier_opponents_2026-12-07.md](../../09_report/perf/web_db_server_3tier_opponents_2026-12-07.md), [puredb_oltp_wal_profile_2026-12-07.md](../../09_report/perf/puredb_oltp_wal_profile_2026-12-07.md), [http_server_ka_vector_profile_2026-12-07.md](../../09_report/perf/http_server_ka_vector_profile_2026-12-07.md), [cuda_db_zerocopy_profile_2026-12-07.md](../../09_report/perf/cuda_db_zerocopy_profile_2026-12-07.md)
 
 ---
 
