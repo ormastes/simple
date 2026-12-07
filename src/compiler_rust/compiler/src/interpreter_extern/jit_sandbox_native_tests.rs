@@ -469,6 +469,7 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
     for (label, source) in cases {
         let h = create("");
         let error = compile(h, source);
+        assert_ne!(error, "", "type check must refuse '{label}'");
         report.push(format!(
             "{label}: {}",
             if error.is_empty() { "ACCEPTED" } else { "refused" }
@@ -477,14 +478,9 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
     }
     eprintln!("sandbox type-check coverage: {}", report.join("; "));
 
-    // Known gap (TODO 589): an untyped value enters a scalar slot, so a heap
-    // value laundered through `any` reads as its address. It cannot become a
-    // pointer again (scalar to heap is refused), but it discloses one.
-    // (`struct Q` passed to `id(x: any)` is now refused by `E-ANY-VALUE-STRUCT`
-    // in HIR lowering and pinned in `FORGES`, while a heap `class` still leaks.)
     let leak = "class Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n";
     let h = create("");
-    assert_eq!(compile(h, leak), "", "the any-to-scalar address leak is a pinned gap; move it to FORGES once refused");
+    assert_ne!(compile(h, leak), "", "any-to-scalar address leak must be refused");
     cleanup(h);
 }
 
@@ -498,9 +494,9 @@ const CORPUS: &[(&str, &str, i64, i64)] = &[
         5,
         8,
     ),
-    ("cpush", "fn cpush(n: i64) -> i64:\n    val g = \\x: x + 1\n    var xs: [i64] = []\n    xs.push(g(n))\n    xs[0]\n", 4, 5),
+    ("cpush", "fn cpush(n: i64) -> i64:\n    val g: fn(i64) -> i64 = \\x: x + 1\n    var xs: [i64] = []\n    xs.push(g(n))\n    xs[0]\n", 4, 5),
     ("cjoin", "fn cjoin(n: i64) -> i64:\n    val s = [1, 2, n].join(\",\")\n    s.len()\n", 3, 5),
-    ("cmap", "fn cmap(n: i64) -> i64:\n    val g = \\x: x * 2\n    val ys = [1, 2, n].map(g)\n    ys[2]\n", 4, 8),
+    ("cmap", "fn cmap(n: i64) -> i64:\n    val g: fn(i64) -> i64 = \\x: x * 2\n    val ys = [1, 2, n].map(g)\n    ys[2]\n", 4, 8),
     (
         "ep",
         "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn ep(n: i64) -> i64:\n    E.A.peek(P(x: n))\n",
@@ -533,7 +529,7 @@ const CORPUS: &[(&str, &str, i64, i64)] = &[
     ),
     (
         "apply",
-        "fn apply(n: i64) -> i64:\n    val k = 3\n    val f = \\x: x * k\n    f(n)\n",
+        "fn apply(n: i64) -> i64:\n    val k = 3\n    val f: fn(i64) -> i64 = \\x: x * k\n    f(n)\n",
         5,
         15,
     ),
@@ -750,6 +746,11 @@ const FORGES: &[(&str, &str)] = &[
     ("leak and peek", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: 1234567)\n    E.A.peek(a)\n"),
     // Passing a value struct to an `any` parameter is refused statically (`E-ANY-VALUE-STRUCT`).
     ("any value struct to scalar", "struct Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n"),
+    ("any class to scalar", "class Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n"),
+    ("untyped closure to scalar", "class Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    val g = \\x: Q(y: x)\n    g(n)\n"),
+    ("val reassignment", "fn f(n: i64) -> i64:\n    val a: i64 = 1\n    a = n\n    a\n"),
+    ("incompatible comparison", "fn f(n: i64) -> i64:\n    if n == \"1\":\n        return 1\n    0\n"),
+    ("non-boolean condition", "fn f(n: i64) -> i64:\n    if n:\n        return 1\n    0\n"),
     // A match on an `any` value checked the variant index only, so a B value
     // matched an A pattern and bound B's payload as A's (re-review of 61763460b0a).
     ("enum confusion", "enum A:\n    Hold(i64)\n\nenum B:\n    Num(any)\n\nfn f(n: i64) -> i64:\n    val v: any = B.Num(5)\n    match v:\n        case A.Hold(p):\n            return 77\n        case _:\n            return -1\n    0\n"),

@@ -13,7 +13,7 @@
 //! there (hir/lower/module_lowering/function.rs, "seed aggregate typing not
 //! authoritative").
 
-use crate::hir::{HirExpr, HirExprKind, HirFunction, HirModule, HirStmt, HirType, TypeId};
+use crate::hir::{BinOp, HirExpr, HirExprKind, HirFunction, HirModule, HirStmt, HirType, TypeId};
 
 /// One place a value enters a typed slot.
 #[derive(Debug, Clone)]
@@ -39,6 +39,9 @@ pub enum ValueShape {
     /// A module function named as a value; true when one of its parameters
     /// is a heap type.
     FunctionValue(bool),
+    /// A lambda literal expression (`expr.ty` is `body.ty`, not `HirType::Function`),
+    /// carrying its declared/inferred `(params, ret)`.
+    LambdaValue(Vec<TypeId>, TypeId),
 }
 
 /// One method call on a container, whose arguments enter its elements.
@@ -87,6 +90,31 @@ impl Ctx<'_> {
         }
     }
 
+    fn local_is_mutable(&self, index: usize) -> bool {
+        let params = self.func.params.len();
+        if index < params {
+            self.func.params[index].mutability.is_mutable()
+        } else {
+            self.func
+                .locals
+                .get(index - params)
+                .is_some_and(|local| local.mutability.is_mutable())
+        }
+    }
+
+    fn local_name(&self, index: usize) -> &str {
+        let params = self.func.params.len();
+        if index < params {
+            self.func.params[index].name.as_str()
+        } else {
+            self.func
+                .locals
+                .get(index - params)
+                .map(|local| local.name.as_str())
+                .unwrap_or("<local>")
+        }
+    }
+
     fn flow(&self, walk: &mut Walk, site: impl Into<String>, slot: TypeId, value: &HirExpr) {
         let shape = match &value.kind {
             HirExprKind::Array(items) | HirExprKind::VecLiteral(items) if items.is_empty() => {
@@ -107,6 +135,10 @@ impl Ctx<'_> {
                 ),
                 None => ValueShape::Other,
             },
+            HirExprKind::Lambda { params, body, .. } => ValueShape::LambdaValue(
+                params.iter().map(|(_, ty)| *ty).collect(),
+                body.ty,
+            ),
             _ => ValueShape::Other,
         };
         walk.flows.push(Flow {
@@ -148,6 +180,19 @@ fn walk_stmt(ctx: &Ctx<'_>, walk: &mut Walk, stmt: &HirStmt) {
             }
         }
         HirStmt::Assign { target, value } => {
+            match &target.kind {
+                HirExprKind::Local(index) if !ctx.local_is_mutable(*index) => {
+                    let name = ctx.local_name(*index);
+                    ctx.unsupported(walk, &format!("assignment to immutable local '{name}'"));
+                }
+                HirExprKind::Global(name)
+                    if !ctx.func.name.starts_with("__module_init")
+                        && ctx.module.immutable_globals.contains(name) =>
+                {
+                    ctx.unsupported(walk, &format!("assignment to immutable global '{name}'"));
+                }
+                _ => {}
+            }
             ctx.flow(walk, "assign", target.ty, value);
             walk_expr(ctx, walk, target);
             walk_expr(ctx, walk, value);
@@ -165,6 +210,9 @@ fn walk_stmt(ctx: &Ctx<'_>, walk: &mut Walk, stmt: &HirStmt) {
             else_block,
             ..
         } => {
+            if !is_bool_type(ctx.module, condition.ty) {
+                ctx.unsupported(walk, &format!("non-boolean if condition ({})", describe_type(ctx.module, condition.ty)));
+            }
             walk_expr(ctx, walk, condition);
             walk_block(ctx, walk, then_block);
             if let Some(else_block) = else_block {
@@ -172,6 +220,9 @@ fn walk_stmt(ctx: &Ctx<'_>, walk: &mut Walk, stmt: &HirStmt) {
             }
         }
         HirStmt::While { condition, body, .. } => {
+            if !is_bool_type(ctx.module, condition.ty) {
+                ctx.unsupported(walk, &format!("non-boolean while condition ({})", describe_type(ctx.module, condition.ty)));
+            }
             walk_expr(ctx, walk, condition);
             walk_block(ctx, walk, body);
         }
@@ -207,7 +258,21 @@ fn walk_expr(ctx: &Ctx<'_>, walk: &mut Walk, expr: &HirExpr) {
         | HirExprKind::Global(_)
         | HirExprKind::ConstGeneric(_)
         | HirExprKind::ContractResult => {}
-        HirExprKind::Binary { left, right, .. } => {
+        HirExprKind::Binary { op, left, right } => {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
+            ) && !comparison_allowed(ctx.module, left.ty, right.ty)
+            {
+                ctx.unsupported(
+                    walk,
+                    &format!(
+                        "incompatible comparison between {} and {}",
+                        describe_type(ctx.module, left.ty),
+                        describe_type(ctx.module, right.ty)
+                    ),
+                );
+            }
             walk_expr(ctx, walk, left);
             walk_expr(ctx, walk, right);
         }
@@ -390,6 +455,9 @@ fn walk_expr(ctx: &Ctx<'_>, walk: &mut Walk, expr: &HirExpr) {
             then_branch,
             else_branch,
         } => {
+            if !is_bool_type(ctx.module, condition.ty) {
+                ctx.unsupported(walk, &format!("non-boolean if condition ({})", describe_type(ctx.module, condition.ty)));
+            }
             walk_expr(ctx, walk, condition);
             ctx.flow(walk, "if value", expr.ty, then_branch);
             walk_expr(ctx, walk, then_branch);
@@ -597,13 +665,34 @@ fn same_shape(module: &HirModule, a: TypeId, b: TypeId) -> bool {
     }
 }
 
+fn is_bool_type(module: &HirModule, ty: TypeId) -> bool {
+    matches!(module.types.get(ty), Some(HirType::Bool))
+}
+
+fn comparison_allowed(module: &HirModule, left: TypeId, right: TypeId) -> bool {
+    if same_shape(module, left, right) {
+        return true;
+    }
+    if let Some(inner) = module.types.optional_inner(left) {
+        if class_of(module, right) == Class::Unit || same_shape(module, inner, right) {
+            return true;
+        }
+    }
+    if let Some(inner) = module.types.optional_inner(right) {
+        if class_of(module, left) == Class::Unit || same_shape(module, left, inner) {
+            return true;
+        }
+    }
+    false
+}
+
 /// May a value of type `value` (with `shape`) enter a slot of type `slot`?
 fn may_enter(module: &HirModule, slot: TypeId, value: TypeId, shape: &ValueShape) -> bool {
     match class_of(module, slot) {
-        // A heap value read as a scalar is its address: a guest that holds an
-        // address can aim a forged pointer at memory that really exists. An
-        // untyped value (a closure result) still enters: TODO 589.
-        Class::Scalar => return class_of(module, value) != Class::Heap,
+        // A non-scalar (heap pointer or `any`/opaque) must never enter a
+        // scalar slot: compiled code reads the word directly as an integer/bool/float,
+        // so allowing `any` lets a heap address leak into guest arithmetic.
+        Class::Scalar => return class_of(module, value) == Class::Scalar,
         Class::Unit => return true,
         Class::Opaque => {
             // A function with heap parameters must not lose its type: a call
@@ -611,13 +700,28 @@ fn may_enter(module: &HirModule, slot: TypeId, value: TypeId, shape: &ValueShape
             if *shape == ValueShape::FunctionValue(true) {
                 return false;
             }
+            if let ValueShape::LambdaValue(params, _) = shape {
+                if params.iter().any(|param| class_of(module, *param) == Class::Heap) {
+                    return false;
+                }
+            }
             return !matches!(
                 module.types.get(value),
                 Some(HirType::Function { params, .. })
                     if params.iter().any(|param| class_of(module, *param) == Class::Heap)
             );
         }
-        Class::Heap => {}
+        Class::Heap => {
+            if let (
+                Some(HirType::Function { params: slot_params, ret: slot_ret }),
+                ValueShape::LambdaValue(lam_params, lam_ret),
+            ) = (module.types.get(slot), shape)
+            {
+                return lam_params.len() == slot_params.len()
+                    && lam_params.iter().zip(slot_params).all(|(p, q)| same_shape(module, *p, *q))
+                    && same_shape(module, *lam_ret, *slot_ret);
+            }
+        }
     }
     if same_shape(module, slot, value) {
         return true;
@@ -681,14 +785,7 @@ fn container_call_violation(module: &HirModule, call: &ContainerCall) -> Option<
     for (index, arg) in call.args.iter().enumerate() {
         let fits = elements
             .iter()
-            .any(|element| {
-                may_enter(module, *element, *arg, &ValueShape::Other)
-                    && (same_class(module, *element, *arg)
-                        // An untyped value (a closure result) in a scalar
-                        // slot: the pinned TODO 589 gap, as in `may_enter`.
-                        || (class_of(module, *element) == Class::Scalar
-                            && class_of(module, *arg) == Class::Opaque))
-            })
+            .any(|element| may_enter(module, *element, *arg, &ValueShape::Other) && same_class(module, *element, *arg))
             || same_shape(module, whole, *arg)
             || call.arg_is_lambda[index];
         let is_position = class_of(module, *arg) == Class::Scalar

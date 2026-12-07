@@ -30,6 +30,37 @@ fn _tiny_tui_put(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, glyph: 
     if tiny_contains(clip, TinyPoint(x: x, y: y)):
         buffer.put(x, y, glyph, 7, 0, attributes)
 
+fn _tiny_tui_utf8_seq_len(value: text, byte_pos: i64, total_bytes: i64) -> i64:
+    """Return the UTF-8 byte width of the scalar at `byte_pos`, or 1 if invalid/truncated."""
+    val b0 = value.byte_at(byte_pos)
+    if b0 < 0x80:
+        return 1
+    if b0 >= 0xC2 and b0 <= 0xDF and byte_pos + 2 <= total_bytes:
+        val b1 = value.byte_at(byte_pos + 1)
+        if (b1 & 0xC0) == 0x80:
+            return 2
+        return 1
+    if b0 >= 0xE0 and b0 <= 0xEF and byte_pos + 3 <= total_bytes:
+        val b1 = value.byte_at(byte_pos + 1)
+        val b2 = value.byte_at(byte_pos + 2)
+        if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80:
+            return 3
+        return 1
+    if b0 >= 0xF0 and b0 <= 0xF4 and byte_pos + 4 <= total_bytes:
+        val b1 = value.byte_at(byte_pos + 1)
+        val b2 = value.byte_at(byte_pos + 2)
+        val b3 = value.byte_at(byte_pos + 3)
+        if (b1 & 0xC0) == 0x80 and (b2 & 0xC0) == 0x80 and (b3 & 0xC0) == 0x80:
+            return 4
+        return 1
+    1
+
+fn _tiny_tui_utf8_scalar_at_byte(value: text, byte_pos: i64, seq_len: i64) -> text:
+    """Extract one validated UTF-8 scalar at `byte_pos`, or U+FFFD for an invalid byte."""
+    if seq_len == 1 and value.byte_at(byte_pos) >= 0x80:
+        return "\u{FFFD}"
+    value.substring(byte_pos, byte_pos + seq_len)
+
 fn _tiny_tui_text(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, value: text, max_width: i32, attributes: i32):
     # Intersect the actual row before reading text. A logical width can be
     # much larger than the visible clip, including wholly hidden rows.
@@ -37,16 +68,24 @@ fn _tiny_tui_text(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, value:
     var column = tiny_max_i32(x, clip.x)
     val right = tiny_min_i32(tiny_add_i32_saturating(x, max_width), clip.right())
     if column >= right: return
-    # Preserve the existing char_at index and empty sentinel for left-clipped
-    # text. Cross-engine Unicode scalar conformance is tracked in #13567.
-    var index = column - x
+    # Advance by UTF-8 scalar count using byte_len/byte_at/substring so scalar
+    # indexing and out-of-bounds empty sentinel match across interpreter, JIT,
+    # and native C runtimes without materializing the full glyph array.
+    val total_bytes = value.byte_len()
+    val skip_scalars = (column - x) as i64
+    var byte_pos: i64 = 0
+    var skipped: i64 = 0
+    while skipped < skip_scalars and byte_pos < total_bytes:
+        byte_pos = byte_pos + _tiny_tui_utf8_seq_len(value, byte_pos, total_bytes)
+        skipped = skipped + 1
     while column < right:
         _tiny_tui_glyph_read_count = _tiny_tui_glyph_read_count + 1
-        val glyph = value.char_at(index)
-        if glyph == "": return
+        if byte_pos >= total_bytes: return
+        val seq_len = _tiny_tui_utf8_seq_len(value, byte_pos, total_bytes)
+        val glyph = _tiny_tui_utf8_scalar_at_byte(value, byte_pos, seq_len)
         buffer.put(column, y, glyph, 7, 0, attributes)
+        byte_pos = byte_pos + seq_len
         column = column + 1
-        index = index + 1
 
 fn _tiny_tui_border(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, width: i32, height: i32):
     if width <= 1 or height <= 1: return
