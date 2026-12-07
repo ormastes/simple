@@ -12,7 +12,7 @@
 # state; it depends only on layout text metrics and the renderer-neutral
 # paint/clip primitives.
 
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, attr_value, attr_key_index, attr_present, font_milli_of, spaced_extra_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{HNode, attr_value, attr_key_index, attr_present, font_milli_of, spaced_extra_milli, spaced_advances_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{layout_device_scale}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{style_text_advance, style_space_advance, style_text_line_advance_width, text_line_aligned_x, style_line_h}
@@ -222,6 +222,79 @@ fn _input_text_source_boundaries(value: text) -> [i64]:
         boundaries.push(cursor)
     boundaries
 
+fn _input_text_vector_advances(st: Style, txt: text) -> [i32]:
+    if txt == "" or st.font_size <= 8:
+        return []
+    val cp_len = text_codepoint_len(txt) as i32
+    if cp_len <= 0:
+        return []
+    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val size_milli = font_milli_of(st.font_size, st.font_size_milli)
+    val lo = (st.font_language_override ?? "").trim()
+    val lang = if lo != "" and lo.lower() != "normal": lo else: ""
+    val metrics = resolve_font_metrics_with_language_milli(family, txt, size_milli, lang)
+    if not metrics.valid or metrics.identity == "" or metrics.line_height <= 0:
+        return []
+    if metrics.advances.len() != cp_len:
+        return []
+    var cp_advances = metrics.advances
+    if st.letter_spacing_milli != 0 or st.word_spacing_milli != 0:
+        cp_advances = spaced_advances_milli(
+            cp_advances, text_codepoints(txt),
+            st.letter_spacing_milli, st.word_spacing_milli
+        )
+    var total: i64 = 0
+    # cpu-lane-loop-ok: validates per-codepoint advances of one input control's text
+    for av in cp_advances:
+        if av < 0:
+            return []
+        val a64 = av as i64
+        if total > 2147483647 - a64:
+            return []
+        total = total + a64
+    if total <= 0:
+        return []
+    cp_advances
+
+fn _input_text_sum_advances(advances: [i32]) -> i32:
+    var total = 0
+    # cpu-lane-loop-ok: sums per-codepoint advances of one input control's text
+    for av in advances:
+        total = total + av
+    total
+
+fn _input_text_measured_width(nd: HNode, st: Style, txt: text) -> i32:
+    if txt == "":
+        return 0
+    val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
+    if input_type != "password" and st.font_size > 8:
+        val vec_advs = _input_text_vector_advances(st, txt)
+        if vec_advs.len() > 0:
+            return _input_text_sum_advances(vec_advs)
+    val adv = input_text_glyph_advance(nd, st)
+    val space_adv = style_space_advance(st)
+    style_text_line_advance_width(txt, 0, txt.byte_len(), st, adv, space_adv)
+
+fn _input_text_baseline_x(
+    nd: HNode, st: Style, content_x: i32, content_w: i32, measured_width: i32
+) -> i32:
+    val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
+    val button_label = (
+        input_type == "button" or input_type == "submit" or
+        input_type == "reset"
+    )
+    if button_label and measured_width <= content_w:
+        return content_x + (content_w - measured_width) / 2
+    if measured_width > content_w and st.direction_rtl:
+        # An overflowing value is start-aligned whatever text-align says
+        # (CSS Text 3 §6.1). Chrome 159: a centered 56px value in a 36px
+        # content box paints ink columns 3..38, the same as start alignment;
+        # RTL center/start/left overflow paint identical columns too.
+        return content_x + content_w - measured_width
+    if measured_width > content_w:
+        return content_x
+    text_line_aligned_x(content_x, content_w, measured_width, st, 0, 1)
+
 pub fn input_text_visual_map(nd: HNode, st: Style) -> InputTextVisualMap:
     val k = layout_device_scale()
     if k > 1:
@@ -231,7 +304,70 @@ pub fn input_text_visual_map(nd: HNode, st: Style) -> InputTextVisualMap:
             source_boundary_bytes: scaled.source_boundary_bytes,
             boundary_x_px: scaled.boundary_x_dev_px
         )
-    _input_text_visual_map_1x_flat(nd, st)
+    _input_text_visual_map_1x_vector(nd, st)
+
+fn _input_text_visual_map_1x_vector(nd: HNode, st: Style) -> InputTextVisualMap:
+    val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
+    if st.font_size <= 8 or input_type == "password":
+        return _input_text_visual_map_1x_flat(nd, st)
+    val source = _input_text_declared_value(nd)
+    if not text_is_valid_utf8(source):
+        return InputTextVisualMap(
+            display_text: "",
+            source_boundary_bytes: [],
+            boundary_x_px: []
+        )
+    val source_boundaries = _input_text_source_boundaries(source)
+    val transformed = apply_text_transform_for_paint(source, st.text_transform)
+    val display_text = bidi_visual_text_for_style(transformed, st.direction_rtl, st.unicode_bidi)
+    if transformed == "":
+        return InputTextVisualMap(
+            display_text: display_text,
+            source_boundary_bytes: source_boundaries,
+            boundary_x_px: [0]
+        )
+    val vec_advs = _input_text_vector_advances(st, transformed)
+    if vec_advs.len() == 0:
+        return _input_text_visual_map_1x_flat(nd, st)
+    val total_width = _input_text_sum_advances(vec_advs)
+    val has_rtl_override = st.unicode_bidi == "bidi-override" or st.unicode_bidi == "isolate-override"
+    val mirrored = st.direction_rtl and (text_has_rtl_strong(transformed) or has_rtl_override)
+    var boundary_x_px: [i32] = []
+    if vec_advs.len() == source_boundaries.len() - 1:
+        var prefix_width = 0
+        var idx = 0
+        # cpu-lane-loop-ok: maps each UTF-8 boundary of one control value using its resolved glyph advances
+        while idx < source_boundaries.len():
+            boundary_x_px.push(
+                if mirrored:
+                    total_width - prefix_width
+                else:
+                    prefix_width
+            )
+            if idx < vec_advs.len():
+                prefix_width = prefix_width + vec_advs[idx]
+            idx = idx + 1
+    else:
+        var boundary_index = 0
+        # cpu-lane-loop-ok: measures each transformed prefix when text-transform changes codepoint count
+        while boundary_index < source_boundaries.len():
+            val source_end = source_boundaries[boundary_index]
+            val prefix = apply_text_transform_for_paint(
+                source.substring(0, source_end), st.text_transform
+            )
+            val prefix_width = _input_text_measured_width(nd, st, prefix)
+            boundary_x_px.push(
+                if mirrored:
+                    total_width - prefix_width
+                else:
+                    prefix_width
+            )
+            boundary_index = boundary_index + 1
+    InputTextVisualMap(
+        display_text: display_text,
+        source_boundary_bytes: source_boundaries,
+        boundary_x_px: boundary_x_px
+    )
 
 fn _input_text_visual_map_1x_flat(nd: HNode, st: Style) -> InputTextVisualMap:
     val source = _input_text_declared_value(nd)
@@ -453,6 +589,43 @@ fn _input_text_content_clip(ancestor_clip: ClipRect, x: i32, y: i32, w: i32, h: 
         y1 = raw_clip.y0
     ClipRect(x0: raw_clip.x0, y0: raw_clip.y0, x1: x1, y1: y1)
 
+fn _input_text_align_shift_px(
+    nd: HNode, st: Style, text_value: text, content_w: i32, real_w: i32, engine_dx: i32
+) -> i32:
+    if layout_device_scale() > 1:
+        return 0
+    val kind = attr_value(nd.attrs_raw, "type").trim().lower()
+    if kind == "submit" or kind == "button" or kind == "reset" or st.direction_rtl or text_value == "" or real_w > content_w:
+        return 0
+    if st.pad_l_milli != 0 or st.pad_r_milli != 0 or st.font_size <= 8:
+        return 0
+    val right = st.text_align == "right" and engine_dx == content_w - real_w
+    if not right and (st.text_align != "center" or engine_dx != (content_w - real_w) / 2):
+        return 0
+    val family = browser_font_family_for_style(st.font_family, st.bold, st.font_style_italic)
+    val lo = (st.font_language_override ?? "").trim()
+    val lang = if lo != "" and lo.lower() != "normal": lo else: ""
+    val m = resolve_font_metrics_with_language_milli(
+        family, text_value, font_milli_of(st.font_size, st.font_size_milli), lang
+    )
+    if not m.valid or m.width_milli <= 0:
+        return 0
+    val spaced_milli = (m.width_milli as i64) + (spaced_extra_milli(
+        text_codepoints(text_value), st.letter_spacing_milli, st.word_spacing_milli
+    ) as i64)
+    val w64 = (spaced_milli * 64 + 961) / 1000
+    val free64 = if st.width_milli > 0:
+        (content_w as i64) * 64 + (st.width_milli as i64) * 64 / 1000 - w64
+    else:
+        (content_w as i64) * 64 - w64
+    val slack64 = if right: free64 else: free64 / 2
+    val d = slack64 * 1000 / 64 - (engine_dx as i64) * 1000
+    if d <= -1000 or d >= 1000 or d == 0:
+        return 0
+    if d >= 0:
+        return (d / 1000) as i32
+    (0 - ((0 - d + 999) / 1000)) as i32
+
 pub fn input_text_paint_plan(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i32, ancestor_clip: ClipRect) -> InputTextPaintPlan:
     val raw_text = input_text_for_paint(nd)
     val transformed_text = apply_text_transform_for_paint(
@@ -468,30 +641,15 @@ pub fn input_text_paint_plan(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i3
         (content_h - 7 * scale) / 2
     else:
         0
-    val adv = input_text_glyph_advance(nd, st)
-    val space_adv = style_space_advance(st)
-    val measured_width = style_text_line_advance_width(
-        text_value, 0, text_value.byte_len(), st, adv, space_adv
-    )
+    val measured_width = _input_text_measured_width(nd, st, text_value)
     val input_type = attr_value(nd.attrs_raw, "type").trim().lower()
     val button_label = (
         input_type == "button" or input_type == "submit" or
         input_type == "reset"
     )
-    val baseline_x = if button_label and measured_width <= content_w:
-        content_x + (content_w - measured_width) / 2
-    elif measured_width > content_w and st.direction_rtl:
-        # An overflowing value is start-aligned whatever text-align says
-        # (CSS Text 3 §6.1). Chrome 159: a centered 56px value in a 36px
-        # content box paints ink columns 3..38, the same as start alignment;
-        # RTL center/start/left overflow paint identical columns too.
-        content_x + content_w - measured_width
-    elif measured_width > content_w:
-        content_x
-    else:
-        text_line_aligned_x(
-            content_x, content_w, measured_width, st, 0, 1
-        )
+    val baseline_x = _input_text_baseline_x(
+        nd, st, content_x, content_w, measured_width
+    )
     # A button label is clipped at the padding box, not the content box.
     # Chrome 159, 30px submit (1px border, 2px padding, 8px Arial,
     # `ABCDEFGHIJ`, 58px): ink columns 3..28 (start-aligned, into the right
@@ -507,10 +665,13 @@ pub fn input_text_paint_plan(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i3
             ancestor_clip, content_x, content_y, content_w, content_h
         )
     val visual_map = input_text_visual_map(nd, st)
+    val boundary_baseline_x = baseline_x + _input_text_align_shift_px(
+        nd, st, text_value, content_w, measured_width, baseline_x - content_x
+    )
     var absolute_boundaries: [i32] = []
     # cpu-lane-loop-ok: maps one input's glyph-boundary x offsets to absolute x; bound is the boundary count of that input's own value, a single linear map with no nesting
     for boundary_x in visual_map.boundary_x_px:
-        absolute_boundaries.push(baseline_x + boundary_x)
+        absolute_boundaries.push(boundary_baseline_x + boundary_x)
     # There is no computed ::placeholder color in Style yet. st.fg is the
     # canonical theme-derived fail-safe rather than a renderer-only gray.
     InputTextPaintPlan(
@@ -783,11 +944,11 @@ fn _input_text_paint_plan_with_overlay_1x_flat(
         visual_map.display_text, 0, visual_map.display_text.byte_len(),
         st, advance, space_advance
     )
-    val static_plan = input_text_paint_plan(
-        nd, st, x, y, w, h, ancestor_clip
+    val flat_baseline_x = _input_text_baseline_x(
+        nd, st, content_x, content_w, visual_width
     )
     val baseline_x = if view_index == 0:
-        static_plan.baseline_x
+        flat_baseline_x
     elif st.direction_rtl:
         content_x + content_w - visual_map.boundary_x_px[view_index]
     else:
