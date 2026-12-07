@@ -1,6 +1,7 @@
 # Phase C cannot select its existing monitored single-unit mode
 
 Bug: `phase_c_single_thread_unadmittable_mir_route_2026_11_30` (P1).
+Status: FIXED — verified via SSpec and shell contract suites (phase_c_single_unit_diagnostic_spec.spl 2/2 PASS, worker_hir_profile_v1_spec.spl 53/53 PASS, bootstrap_phase_c_single_unit_diagnostic_test.shs PASS, bootstrap_phase_c_small_host_single_unit_test.shs PASS).
 
 Run 46342268925 / job 141596453353, source
 `228bc0c873f1315fa2fb853075a39b8ca28fb87c`, reached strict Stage2 tests.

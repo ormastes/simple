@@ -1,0 +1,64 @@
+# @cover src/compiler/70.backend/backend/llvm_backend_tools.spl
+"""Regression spec for bug llvm_backend_tools_bootstrap_io_scope_2026_11_30.
+
+Verifies that compile_ir_to_object_path binds bootstrap_io locally inside its
+function scope and succeeds both with SIMPLE_BOOTSTRAP=1 and SIMPLE_BOOTSTRAP=0.
+"""
+use std.spec.*
+use std.spec.step
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.llvm_target.{LlvmTargetConfig}
+use compiler.backend.llvm_backend_tools.{compile_ir_to_object_path}
+use std.io_runtime.{dir_create_all, env_get, env_set, file_read, getpid}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists, file_size_raw, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+
+fn make_probe_dir() -> text:
+    val base = "build/tmp/llvm-bootstrap-io-scope-{getpid()}"
+    val _ok = dir_create_all(base)
+    val dir = secure_temp_dir_raw(base, "probe-")
+    expect(dir.len()).to_be_greater_than(0)
+    dir
+
+fn minimal_ir_for_host() -> text:
+    "define i64 @bootstrap_io_probe() {{\n  ret i64 42\n}}\n"
+
+describe "compile_ir_to_object_path bootstrap_io local binding":
+    it "binds bootstrap_io inside compile_ir_to_object_path":
+        step("Verify bootstrap_io local val binding exists inside compile_ir_to_object_path")
+        val full_source = file_read("src/compiler/70.backend/backend/llvm_backend_tools.spl")
+        val fn_start = full_source.index_of("pub fn compile_ir_to_object_path(")
+        val fn_end = full_source.index_of("fn llvm_target_flags(")
+        expect(fn_start).to_be_greater_than(-1)
+        expect(fn_end).to_be_greater_than(fn_start)
+        val body = full_source.substring(fn_start, fn_end)
+        expect(body).to_contain("val bootstrap_io =")
+        expect(body).to_contain("not bootstrap_io")
+
+    it "emits an object file with SIMPLE_BOOTSTRAP=1 and SIMPLE_BOOTSTRAP=0":
+        step("Run compile_ir_to_object_path under both bootstrap and normal env modes")
+        val prev = env_get("SIMPLE_BOOTSTRAP")
+        val dir = make_probe_dir()
+        val config = LlvmTargetConfig.for_target(CodegenTarget.AArch64, None)
+        val ir = minimal_ir_for_host()
+
+        val obj1 = dir + "/boot1.o"
+        val diag1 = dir + "/boot1.diag"
+        val _s1 = env_set("SIMPLE_BOOTSTRAP", "1")
+        val rc1 = compile_ir_to_object_path(ir, config, OptimizationLevel.Speed, obj1, diag1)
+        expect(rc1).to_equal(0)
+        expect(file_exists(obj1)).to_equal(true)
+        expect(file_size_raw(obj1)).to_be_greater_than(0)
+
+        val obj0 = dir + "/boot0.o"
+        val diag0 = dir + "/boot0.diag"
+        val _s0 = env_set("SIMPLE_BOOTSTRAP", "0")
+        val rc0 = compile_ir_to_object_path(ir, config, OptimizationLevel.Speed, obj0, diag0)
+        expect(rc0).to_equal(0)
+        expect(file_exists(obj0)).to_equal(true)
+        expect(file_size_raw(obj0)).to_be_greater_than(0)
+
+        val _restore = env_set("SIMPLE_BOOTSTRAP", prev)
+        val _d1 = file_delete(obj1)
+        val _d0 = file_delete(obj0)
+        val _r = dir_remove(dir, true)

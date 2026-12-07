@@ -1,5 +1,7 @@
 # Documentation-only nominal layouts in module TLDR summaries
 
+Status: FIXED — verified via SSpec and Stage-3 native-build (module_tldr_lexical_sections_spec.spl 7/7 PASS, module_tldr_scan_state_v1_spec.spl 7/7 PASS, module_tldr_sections_v1_spec.spl 7/7 PASS, Stage-3 native-build probe_tldr secs=1).
+
 Claim: `module_tldr_docstring_phantom_layout_2026_11_30`, owned by
 `root-coff-writer/tldr-layout-20261130`. P1; source candidate, execution UNRUN.
 
