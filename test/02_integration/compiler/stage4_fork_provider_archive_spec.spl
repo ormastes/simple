@@ -1,0 +1,49 @@
+# @req REQ-SSPEC-COMPILER
+# The Stage 4 fork-isolation provider archive must pass its own symbol contract.
+# Regression: the P4a dyn-spy sanity at release-tip builds failed with
+# "Stage4 fork provider has unexpected runtime dependency 'rt_child_set_pdeathsig'"
+# because runtime_fork.c references rt_child_set_pdeathsig (strong) and
+# spl_immortal_registry_freeze_for_fork_child_v1 (weak) without the validator
+# admitting either. First seen in the p4rel rel7e build (2026-12-08).
+use std.spec.{describe, it, expect, fail}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{process_run, file_delete, dir_remove_all}
+use std.io_runtime.{getpid}
+use compiler.backend.llvm_native_link_stage4_projection.{
+    llvm_stage4_candidate_archive_inventory
+}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_validate_fork_provider_symbol_contract
+}
+
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+describe "Stage4 fork-isolation provider admits its runtime dependencies":
+    it "validates the compiled runtime_fork provider archive":
+        match secure_temp_dir("{TMP_ROOT}", "stage4-fork-archive-"):
+            case Err(reason): fail("temporary object directory unavailable: {reason}")
+            case Ok(root):
+                val object_path = root + "/runtime_fork.o"
+                val archive_path = root + "/libsimple_stage4_fork.a"
+                val (_, compile_err, compile_code) = process_run("cc", [
+                    "-c", "-O2", "-fPIC", "-ffunction-sections",
+                    "-fdata-sections", "-std=gnu11", "-I", "src/runtime",
+                    "src/runtime/runtime_fork.c", "-o", object_path])
+                expect(compile_code).to_equal(0)
+                if compile_code == 0:
+                    val (_, ar_err, ar_code) = process_run("ar", [
+                        "rcs", archive_path, object_path])
+                    expect(ar_code).to_equal(0)
+                    if ar_code == 0:
+                        match llvm_stage4_candidate_archive_inventory(
+                                ["runtime_fork"], [archive_path]):
+                            case Err(reason): fail("fork provider inventory failed: {reason}")
+                            case Ok(outputs):
+                                expect(outputs.len()).to_equal(1)
+                                match stage4_validate_fork_provider_symbol_contract(
+                                        outputs[0], "elf"):
+                                    case Err(reason): fail("fork provider contract rejected: {reason}")
+                                    case Ok(_): expect(true).to_equal(true)
+                        expect(file_delete(archive_path)).to_equal(true)
+                expect(dir_remove_all(root)).to_equal(true)
