@@ -17,7 +17,8 @@ describe "Stage4 split native linker source contracts":
         # @req REQ-SSPEC-COMPILER
         step("discovers the canonical native-all archive name for each hosted OS")
         val source = compiler_native_link_source()
-        expect(source).to_contain("if hosted_os == \"windows\" and not _is_mingw(): \"simple_native_all.lib\" else: \"libsimple_native_all.a\"")
+        expect(source).to_contain("_llvm_bootstrap_native_all_path(\n        stage4_requested, runtime_path, runtime_bundle,\n        hosted_plan.requires_cross, hosted_os, _is_mingw())")
+        expect(source).to_contain("val name = if hosted_os == \"windows\" and not mingw:\n        \"simple_native_all.lib\"\n    else:\n        \"libsimple_native_all.a\"")
 
     it "builds a private deterministic compiler backfill capsule from the derived manifest":
         # @req REQ-SSPEC-COMPILER
@@ -90,7 +91,7 @@ describe "Stage4 split native linker source contracts":
         expect(provider_pos).to_be_greater_than(capsule_pos)
         expect(projection_pos).to_be_greater_than(provider_pos)
         expect(source).to_contain("simple_stage4_compiler_backfill_{{pid}}_{{output.hash()}}")
-        expect(source.split("return llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule,").len() - 1).to_be_greater_than(8)
+        expect(source.split("return native_link_without_startup_v2(llvm_stage4_compiler_backfill_failure(compiler_backfill_stage_dir, compiler_backfill_capsule,").len() - 1).to_be_greater_than(8)
         expect(source).to_not_contain("all_objects = all_objects.push(compiler_backfill_capsule)")        expect(source).to_not_contain("link_to_native(all_objects.push(compiler_backfill_capsule)")        val step3_pos = source.find("# Step 3: Combine all objects and link")
         expect(step3_pos).to_be_greater_than(projection_pos)
         val strict_source = if final_symbols_pos >= 0 and step3_pos > final_symbols_pos: source.substring(final_symbols_pos, step3_pos) else: ""
@@ -117,8 +118,15 @@ describe "Stage4 split native linker source contracts":
         expect(source).to_contain("var candidate_paths = [compiler_backfill_capsule, runtime_native_archive, contracts_provider_archive, runtime_legacy_compat_archive, process_provider_archive, dynload_provider_archive, font_provider_archive, memtrack_provider_archive, time_provider_archive]")
         expect(source.split("llvm_stage4_candidate_archive_inventory(candidate_labels, candidate_paths)").len() - 1).to_equal(1)
         val strict_source = if labels_pos >= 0 and step3_pos > labels_pos: source.substring(labels_pos, step3_pos) else: ""
-        expect(strict_source).to_contain("for path in candidate_paths:")
-        expect(strict_source).to_contain("remove_file_if_exists(path)")
+        expect(strict_source).to_contain("llvm_stage4_cleanup_candidate_inputs(candidate_paths, compiler_backfill_stage_dir, bootstrap_support_obj)")
+        expect(strict_source).to_contain("if not candidate_cleanup_ok:")
+        val cleanup_pos = source.find("fn llvm_stage4_cleanup_candidate_inputs")
+        val profile_fail_pos = source.find("fn llvm_stage4_profile_failure")
+        expect(cleanup_pos).to_be_greater_than(-1)
+        expect(profile_fail_pos).to_be_greater_than(cleanup_pos)
+        val cleanup_helper_source = source.substring(cleanup_pos, profile_fail_pos)
+        expect(cleanup_helper_source).to_contain("for path in paths:")
+        expect(cleanup_helper_source).to_contain("remove_file_if_exists(path)")
 
     it "builds and validates the dedicated dynload archive before strict projection":
         # @req REQ-SSPEC-COMPILER
@@ -169,9 +177,9 @@ describe "Stage4 split native linker source contracts":
         expect(contract_pos).to_be_greater_than(inventory_call_pos)
         expect(source).to_contain("find_archive_portable()")
         expect(source).to_contain("stage4_runtime_provider_object_matches(object, object_stem, object_ext, windows_paths)")
-        expect(source).to_not_contain("_obj_ext() == \".obj\"")        expect(source.split("stage4_msvc_objects, stage4_msvc_linker, pid").len() - 1).to_equal(8)
-        expect(source.split("archive_file, object_ext, target_os_name == \"windows\", pid").len() - 1).to_equal(6)
-        expect(source).to_contain("compile_entry_point_c(user_objects, pid, verbose, options.opt_level, hosted_cc)")
+        expect(source).to_not_contain("_obj_ext() == \".obj\"")        expect(source.split("stage4_msvc_objects, stage4_msvc_linker, pid").len() - 1).to_equal(9)
+        expect(source.split("archive_file, object_ext, target_os_name == \"windows\", pid").len() - 1).to_equal(7)
+        expect(source).to_contain("compile_entry_point_c_with_receipt_v2(user_objects, pid, verbose, options.opt_level, hosted_cc,")
         expect(source).to_not_contain("object.ends_with(object_stem + object_ext)")        expect(source).to_contain("provider_objects.len() != 1")
         expect(source).to_contain("file_copy(provider_objects[0], staged_object)")
         expect(source).to_contain("val expected_member = object_stem + object_ext")
@@ -189,21 +197,30 @@ describe "Stage4 split native linker source contracts":
         val source = compiler_native_link_source()
         val final_pos = source.find("fn llvm_stage4_final_requested_symbols")
         val inventory_pos = source.find("fn llvm_stage4_candidate_archive_inventory")
-        val config_pos = source.find("# Configuration")
+        val projection_failure_pos = source.find("fn llvm_stage4_projection_failure")
+        expect(inventory_pos).to_be_greater_than(final_pos)
+        expect(projection_failure_pos).to_be_greater_than(inventory_pos)
         val final_source = source.substring(final_pos, inventory_pos)
-        val inventory_source = source.substring(inventory_pos, config_pos)
+        val inventory_source = source.substring(inventory_pos, projection_failure_pos)
         val section_exit_pos = inventory_source.find("if section_code != 0")
         val section_diagnostic_pos = inventory_source.find("if section_err.trim() != \"\"")
         val forbidden_pos = inventory_source.find("stage4_forbidden_archive_sections(section_out)")
         expect(final_source).to_contain("find_nm_portable()")
-        expect(final_source).to_contain("process_run(nm, args)")
+        expect(final_source).to_contain("process_run_bounded(nm, args, 0, 67108864)")
         expect(inventory_source).to_contain("find_nm_portable()")
         expect(inventory_source).to_contain("process_run(nm, [\"-g\", path])")
         expect(section_diagnostic_pos).to_be_greater_than(section_exit_pos)
         expect(forbidden_pos).to_be_greater_than(section_diagnostic_pos)
         expect(inventory_source.split("section_err.trim() != \"\"").len() - 1).to_equal(1)
         expect(source).to_contain("diagnostics despite exit 0")
-        expect(source.split("process_run(\"nm\"").len() - 1).to_equal(0)
+        val hosted_stage4_source = [
+            rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_stage4_projection.spl") ?? "",
+            rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl") ?? "",
+            rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl") ?? "",
+            rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl") ?? ""
+        ].join("\n")
+        expect(hosted_stage4_source.len()).to_be_greater_than(0)
+        expect(hosted_stage4_source.split("process_run(\"nm\"").len() - 1).to_equal(0)
 
     it "keeps the portable nm override and LLVM-first fallback order":
         # @req REQ-SSPEC-COMPILER
@@ -219,7 +236,7 @@ describe "Stage4 split native linker source contracts":
         expect(newest_pos).to_be_greater_than(override_pos)
         expect(fallback_pos).to_be_greater_than(newest_pos)
         expect(source).to_contain("/opt/homebrew/opt/llvm/bin/llvm-nm")
-        expect(source).to_contain("for path in out.split(\"\\n\")")
+        expect(source).to_contain("backend_tool_on_path(candidates)")
 
     it "keeps the deterministic archiver override and ar-compatible fallbacks":
         # @req REQ-SSPEC-COMPILER
@@ -231,10 +248,32 @@ describe "Stage4 split native linker source contracts":
         val override_pos = resolver_source.find("env_get(\"SIMPLE_AR\")")
         val newest_pos = resolver_source.find("\"llvm-ar-22\"")
         val fallback_pos = resolver_source.last_index_of("\"ar\"")
+        val macos_pos = resolver_source.find("if os == \"macos\":")
+        val windows_pos = resolver_source.find("if os == \"windows\":")
+        val posix_pos = resolver_source.find("# Linux/FreeBSD: llvm-ar only.")
         expect(override_pos).to_be_greater_than(-1)
         expect(newest_pos).to_be_greater_than(override_pos)
         expect(fallback_pos).to_be_greater_than(newest_pos)
-        expect(resolver_source).to_not_contain("\"lib\"")
+        expect(macos_pos).to_be_greater_than(override_pos)
+        expect(windows_pos).to_be_greater_than(macos_pos)
+        expect(posix_pos).to_be_greater_than(windows_pos)
+        val macos_source = resolver_source.substring(macos_pos, windows_pos)
+        val windows_source = resolver_source.substring(windows_pos, posix_pos)
+        val posix_source = resolver_source.substring(posix_pos, resolver_source.len())
+        expect(macos_source).to_not_contain("\"lib\"")
+        expect(macos_source).to_not_contain("\"lib.exe\"")
+        val win_llvm_pos = windows_source.find("\"llvm-ar\"")
+        val win_ar_pos = windows_source.find("\"ar\"")
+        val win_lib_exe_pos = windows_source.find("\"lib.exe\"")
+        val win_lib_pos = windows_source.find("\"lib\"")
+        expect(win_llvm_pos).to_be_greater_than(-1)
+        expect(win_ar_pos).to_be_greater_than(win_llvm_pos)
+        expect(win_lib_exe_pos).to_be_greater_than(win_ar_pos)
+        expect(win_lib_pos).to_be_greater_than(win_lib_exe_pos)
+        expect(posix_source).to_contain("\"llvm-ar\"")
+        expect(posix_source).to_not_contain("\"ar\"")
+        expect(posix_source).to_not_contain("\"lib\"")
+        expect(posix_source).to_not_contain("\"lib.exe\"")
     it "keeps the portable section-reader override and platform-safe fallbacks":
         # @req REQ-SSPEC-COMPILER
         step("keeps the portable section-reader override and platform-safe fallbacks")
