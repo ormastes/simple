@@ -1,0 +1,335 @@
+# Cross-target unit spec for W8-LEX-SIMD: freestanding 32B lexical mask
+# kernels, baseline dispatcher, ELF/COFF/RVV/NEON ISA & TLS/ctor gates,
+# and Simple DSO bridge + fail-closed StructuralIndex integration.
+# @req REQ-PERF-W8-LEX-SIMD
+# @tag: unit, runtime, simd, lexical, x86_64, riscv, aarch64, windows
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use std.common.structural.identity.{Hash128, ArtifactId, SnapshotId}
+use std.common.structural.parse.contracts.{SourceSnapshot}
+use std.common.structural.parse.parse_types.{
+    parse_dialect_lexical,
+    parse_lex_program
+}
+use std.nogc_async_mut.structural.parse.lexical_block_summary_v1.{
+    lexical_block_initial_state_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_candidate_resolution_v1.{
+    lexical_candidate_masks_scalar_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_advisory_wrapper_v1.{
+    LexicalAdvisoryOutcomeV1,
+    lexical_advisory_scan_v1
+}
+use std.nogc_async_mut.structural.parse.lexical_routing_receipt_v1.{
+    LexicalRoutingProviderV1
+}
+use std.nogc_async_mut.structural.parse.lexical_simd_provider_v1.{
+    LEX_SIMD_PROVIDER_SCALAR,
+    LEX_SIMD_PROVIDER_NEON,
+    lexical_simd_provider_open_v1,
+    lexical_simd_provider_close_v1,
+    lexical_simd_classify_blocks_v1,
+    lexical_simd_block_offer_v1,
+    lexical_simd_dispatch_provider_for_len_v1,
+    lexical_simd_scan_and_verify_span_v1,
+    build_structural_index_simd_with_provider
+}
+
+val LEX_HDR = "src/runtime/providers/vector/lexical_mask_kernel_private.h"
+val LEX_KERNELS = "src/runtime/providers/vector/lexical_mask_kernels.c"
+val LEX_DISP_H = "src/runtime/runtime_simd_lexical.h"
+val LEX_DISP_C = "src/runtime/runtime_simd_lexical.c"
+val LEX_PROVIDER_SPL = "src/lib/nogc_async_mut/structural/parse/lexical_simd_provider_v1.spl"
+
+fn find_llvm_tool(name: text) -> text:
+    val local_bin = "/home/yoon/dev/llvm/install/bin/" + name
+    if file_exists(local_bin):
+        return local_bin
+    val (out, _err, rc) = process_run("which", [name])
+    if rc == 0:
+        val trimmed = out.trim()
+        if trimmed != "":
+            return trimmed
+    name
+
+fn find_rvv_clang() -> text:
+    for c in ["/home/yoon/dev/llvm/install-23.1.2/bin/clang", "/usr/bin/clang-18", "clang-18", "clang"]:
+        val (out, _err, rc) = process_run(c, ["-print-resource-dir"])
+        if rc == 0:
+            val res_dir = out.trim()
+            if file_exists("{res_dir}/include/riscv_vector.h"):
+                return c
+    ""
+
+fn find_rvv_llvm_tool(tool: text) -> text:
+    for p in [
+        "/home/yoon/dev/llvm/install-23.1.2/bin/{tool}",
+        "/usr/lib/llvm-18/bin/{tool}",
+        "/usr/bin/{tool}-18"
+    ]:
+        if file_exists(p):
+            return p
+    tool
+
+fn assert_no_init_or_tls(readobj: text, obj_path: text):
+    val (info, _err, rc) = process_run(readobj, ["--sections", "--symbols", obj_path])
+    expect(rc).to_equal(0)
+    expect(info).to_not_contain(".init_array")
+    expect(info).to_not_contain(".ctors")
+    expect(info).to_not_contain(".CRT$X")
+    expect(info).to_not_contain(".tdata")
+    expect(info).to_not_contain(".tbss")
+    expect(info).to_not_contain(".tls$")
+    expect(info).to_not_contain("Type: TLS")
+
+fn make_test_dialect():
+    val prog = parse_lex_program(
+        1u32, 1, 1, 0u32,
+        [0u8 for _ in 0..256], [0u32], [1u16], [0u16])
+    parse_dialect_lexical(1u32, prog)
+
+fn make_test_snapshot(bytes: [u8]) -> SourceSnapshot:
+    val h128 = Hash128(hi: 1u64, lo: 2u64)
+    val art = ArtifactId(content_hash: h128, schema_version: 1u32)
+    val sid = SnapshotId(root_artifact: art, epoch: 1u64)
+    SourceSnapshot(id: sid, parent_id: nil, bytes: bytes, newline_starts: [])
+
+describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts":
+    context "source contracts and zero-TLS/zero-ctor hygiene":
+        it "provides freestanding C11 kernels across SSE2, AVX2, AVX-512, NEON, RVV and Simple bridge":
+            step("Verify freestanding lexical C headers, kernels, dispatcher, and Simple provider bridge")
+            for p in [LEX_HDR, LEX_KERNELS, LEX_DISP_H, LEX_DISP_C, LEX_PROVIDER_SPL]:
+                expect(file_exists(p)).to_equal(true)
+
+            for cpath in [LEX_HDR, LEX_KERNELS, LEX_DISP_H, LEX_DISP_C]:
+                val src = file_read(cpath)
+                expect(src).to_not_contain("_Thread_local")
+                expect(src).to_not_contain("__thread")
+                expect(src).to_not_contain("__attribute__((constructor))")
+                expect(src).to_not_contain("<stdio.h>")
+                expect(src).to_not_contain("<stdlib.h>")
+                expect(src).to_not_contain("<string.h>")
+
+            val ksrc = file_read(LEX_KERNELS)
+            expect(ksrc).to_contain("SIMPLE_LEX_SMALL_INPUT_MIN")
+            expect(ksrc).to_contain("__AVX512BW__")
+            expect(ksrc).to_contain("__AVX2__")
+            expect(ksrc).to_contain("__SSE2__")
+            expect(ksrc).to_contain("__ARM_NEON")
+            expect(ksrc).to_contain("defined(__riscv) && defined(__riscv_vector)")
+
+            val dsrc = file_read(LEX_DISP_C)
+            expect(dsrc).to_contain("simple_lexical_classify_span")
+            expect(dsrc).to_contain("simple_lexical_provider_id")
+            expect(dsrc).to_contain("simple_lexical_provider_reason")
+            expect(dsrc).to_contain("simple_lexical_last_dispatch_provider")
+
+            val ssrc = file_read(LEX_PROVIDER_SPL)
+            expect(ssrc).to_contain("build_structural_index_simd")
+            expect(ssrc).to_contain("lexical_advisory_scan_v1")
+            expect(ssrc).to_contain("lexical_advisory_no_provider_v1")
+            expect(ssrc).to_contain("spl_dlopen")
+            expect(ssrc).to_contain("spl_wffi_call_i64_with_bytes")
+
+    context "cross-target ELF, Windows COFF/PE, RISC-V rv64gcv, and host ARM64 NEON gates":
+        it "compiles Linux x86-64 SSE2/AVX2 and Windows COFF/PE DLL with ISA checks and zero TLS/ctors":
+            step("Cross-compile x86-64 Linux ELF and Windows COFF/PE objects and inspect")
+            val clang = find_llvm_tool("clang")
+            val readobj = find_llvm_tool("llvm-readobj")
+            val objdump = find_llvm_tool("llvm-objdump")
+            val pid = getpid()
+            val work = "/tmp/w8_lex_x86_unit_{pid}"
+            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
+            expect(mrc).to_equal(0)
+
+            for triple in ["x86_64-linux-gnu", "x86_64-w64-windows-gnu"]:
+                val pfx = "{work}/{triple}"
+                val sse2_obj = "{pfx}-sse2.o"
+                val avx2_obj = "{pfx}-avx2.o"
+                val disp_obj = "{pfx}-disp.o"
+
+                val (_o1, _e1, r1) = process_run(clang, [
+                    "--target=" + triple, "-march=x86-64", "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-c", LEX_KERNELS, "-o", sse2_obj
+                ])
+                expect(r1).to_equal(0)
+                assert_no_init_or_tls(readobj, sse2_obj)
+                val (d1, _de1, dr1) = process_run(objdump, ["-d", sse2_obj])
+                expect(dr1).to_equal(0)
+                expect(d1).to_contain("pmovmskb")
+                expect(d1).to_not_contain("ymm")
+                expect(d1).to_not_contain("zmm")
+
+                val (_o2, _e2, r2) = process_run(clang, [
+                    "--target=" + triple, "-march=x86-64-v3", "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-c", LEX_KERNELS, "-o", avx2_obj
+                ])
+                expect(r2).to_equal(0)
+                assert_no_init_or_tls(readobj, avx2_obj)
+                val (d2, _de2, dr2) = process_run(objdump, ["-d", avx2_obj])
+                expect(dr2).to_equal(0)
+                expect(d2).to_contain("vpmovmskb")
+                expect(d2).to_not_contain("zmm")
+
+                val (_o3, _e3, r3) = process_run(clang, [
+                    "--target=" + triple, "-march=x86-64", "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-vectorize",
+                    "-c", LEX_DISP_C, "-o", disp_obj
+                ])
+                expect(r3).to_equal(0)
+                assert_no_init_or_tls(readobj, disp_obj)
+                val (d3, _de3, dr3) = process_run(objdump, ["-d", disp_obj])
+                expect(dr3).to_equal(0)
+                expect(d3).to_contain("pmovmskb")
+                expect(d3).to_contain("vpmovmskb")
+                expect(d3).to_not_contain("zmm")
+
+            # Link Windows PE DLL from freestanding COFF dispatcher object; wine is unavailable on ARM64 host.
+            val win_pfx = "{work}/x86_64-w64-windows-gnu"
+            val def_path = "{work}/lex.def"
+            val dll_path = "{work}/libspl_lexical_simd.dll"
+            val (_wo, _we, wrc) = process_run("sh", [
+                "-c",
+                "printf 'EXPORTS\\nsimple_lexical_classify_span\\nsimple_lexical_provider_id\\nsimple_lexical_provider_reason_bytes\\nsimple_lexical_last_dispatch_provider\\nsimple_lexical_abi_version\\n' > " + def_path
+            ])
+            expect(wrc).to_equal(0)
+            val (_lo, _le, lrc) = process_run(clang, [
+                "--target=x86_64-w64-windows-gnu", "-shared", "-nostdlib", "-fuse-ld=lld",
+                "-Wl,--no-insert-timestamp", "-Wl,--entry=simple_lexical_provider_id",
+                win_pfx + "-disp.o", def_path, "-o", dll_path
+            ])
+            expect(lrc).to_equal(0)
+            val (pe_info, _pe_err, pe_rc) = process_run(readobj, [
+                "--coff-exports", "--coff-tls-directory", "--sections", dll_path
+            ])
+            expect(pe_rc).to_equal(0)
+            expect(pe_info).to_contain("Name: simple_lexical_classify_span")
+            expect(pe_info).to_contain("Name: simple_lexical_provider_id")
+            expect(pe_info).to_contain("Name: simple_lexical_abi_version")
+            expect(pe_info).to_not_contain(".CRT$X")
+            expect(pe_info).to_not_contain(".tls$")
+            expect(pe_info).to_not_contain("StartAddressOfRawData:")
+
+            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+
+        it "compiles RISC-V rv64gcv kernel and rv64gc baseline dispatcher with RVV mnemonics and zero TLS/ctors":
+            step("Cross-compile RISC-V rv64gcv and rv64gc objects and inspect via llvm-objdump/readobj/nm")
+            val cc = find_rvv_clang()
+            expect(cc == "").to_equal(false)
+            val objdump = find_rvv_llvm_tool("llvm-objdump")
+            val readobj = find_rvv_llvm_tool("llvm-readobj")
+            val nm = find_rvv_llvm_tool("llvm-nm")
+            val pid = getpid()
+            val work = "/tmp/w8_lex_rvv_unit_{pid}"
+            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
+            expect(mrc).to_equal(0)
+
+            val k_obj = "{work}/rvv_kernel.o"
+            val d_obj = "{work}/rv64gc_disp.o"
+            val (_ko, _ke, krc) = process_run(cc, [
+                "--target=riscv64-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
+                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-c", LEX_KERNELS, "-o", k_obj
+            ])
+            expect(krc).to_equal(0)
+            val (_do, _de, drc) = process_run(cc, [
+                "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
+                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                "-DSIMPLE_LEXICAL_FREESTANDING", "-DSIMPLE_LEXICAL_LEVELLED",
+                "-c", LEX_DISP_C, "-o", d_obj
+            ])
+            expect(drc).to_equal(0)
+
+            assert_no_init_or_tls(readobj, k_obj)
+            assert_no_init_or_tls(readobj, d_obj)
+
+            val (dis_k, _dk_err, dk_rc) = process_run(objdump, ["-d", k_obj])
+            expect(dk_rc).to_equal(0)
+            expect(dis_k).to_contain("vsetvli")
+            expect(dis_k).to_contain("vmseq.vx")
+            expect(dis_k).to_contain("vsm.v")
+
+            val (undef_k, _uk_err, uk_rc) = process_run(nm, ["-u", k_obj])
+            expect(uk_rc).to_equal(0)
+            expect(undef_k.trim()).to_equal("")
+
+            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+
+        it "compiles host ARM64 NEON DSO and verifies Simple bridge, fail-closed fallback, and StructuralIndex":
+            step("Build host ARM64 NEON DSO, verify disassembly/sections, and exercise Simple bridge")
+            val clang = find_llvm_tool("clang")
+            val readobj = find_llvm_tool("llvm-readobj")
+            val objdump = find_llvm_tool("llvm-objdump")
+            val pid = getpid()
+            val work = "/tmp/w8_lex_arm64_unit_{pid}"
+            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
+            expect(mrc).to_equal(0)
+
+            val arm_obj = "{work}/arm64_disp.o"
+            val dso_path = "{work}/libspl_lexical_simd.so"
+            val (_co, _ce, crc) = process_run(clang, [
+                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-ffreestanding",
+                "-c", LEX_DISP_C, "-o", arm_obj
+            ])
+            expect(crc).to_equal(0)
+            assert_no_init_or_tls(readobj, arm_obj)
+            val (dis_a, _da_err, da_rc) = process_run(objdump, ["-d", arm_obj])
+            expect(da_rc).to_equal(0)
+            expect(dis_a).to_contain("cmeq")
+            expect(dis_a).to_contain("addp")
+
+            val (_so, _se, src) = process_run(clang, [
+                "-shared", "-fPIC", "-O2", arm_obj, "-o", dso_path
+            ])
+            expect(src).to_equal(0)
+
+            # Fail-closed check when DSO is absent.
+            val missing = lexical_simd_provider_open_v1("{work}/missing_lexical_simd.so")
+            expect(missing.available).to_equal(false)
+            val sample_block = "val x = \"a\\n\" # {{1, 2}}\n".bytes()
+            val no_offer = lexical_simd_block_offer_v1(missing, sample_block)
+            expect(no_offer.admitted).to_equal(false)
+            val fallback_adv = lexical_advisory_scan_v1(
+                sample_block, lexical_block_initial_state_v1(), no_offer, 1u64).unwrap()
+            expect(fallback_adv.outcome).to_equal(LexicalAdvisoryOutcomeV1.ScalarOnly)
+            expect(fallback_adv.receipt.provider).to_equal(LexicalRoutingProviderV1.ScalarReference)
+
+            # Live ARM64 NEON DSO verification.
+            val h = lexical_simd_provider_open_v1(dso_path)
+            expect(h.available).to_equal(true)
+            expect(h.provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
+            expect(h.provider_name).to_equal("neon")
+            expect(lexical_simd_dispatch_provider_for_len_v1(h, 32)).to_equal(LEX_SIMD_PROVIDER_SCALAR)
+            expect(lexical_simd_dispatch_provider_for_len_v1(h, 64)).to_equal(LEX_SIMD_PROVIDER_NEON)
+
+            # Include bit 31 set (0x80000000) to verify unsigned mask readback.
+            val bit31_input = "0123456789abcdefghijklmnopqrstu'".bytes() + "0123456789abcdefghijklmnopqrstu\"".bytes() + "{{a: [1, 2]}} # comment\n".bytes()
+            val verif = lexical_simd_scan_and_verify_span_v1(
+                h, bit31_input, lexical_block_initial_state_v1(), 7u64).unwrap()
+            expect(verif.provider_available).to_equal(true)
+            expect(verif.provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
+            expect(verif.dispatch_provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
+            expect(verif.total_divergence_bits).to_equal(0u64)
+            expect(verif.all_agreed).to_equal(true)
+            expect(verif.block_count).to_equal(3)
+
+            val raw_masks = lexical_simd_classify_blocks_v1(h, bit31_input).unwrap()
+            expect(raw_masks[0].single_quote).to_equal(0x80000000u32)
+            expect(raw_masks[1].double_quote).to_equal(0x80000000u32)
+            expect(raw_masks[2].byte_count).to_equal(bit31_input.len() as u32 - 64u32)
+
+            # Shared StructuralIndex signature integration.
+            val dialect = make_test_dialect()
+            val snap = make_test_snapshot(bit31_input)
+            val sidx = build_structural_index_simd_with_provider(h, dialect, snap).unwrap()
+            expect(sidx.blocks.len()).to_equal(3)
+            expect(sidx.positions.len() > 0).to_equal(true)
+            expect(sidx.positions.len()).to_equal(sidx.kinds.len())
+
+            lexical_simd_provider_close_v1(h)
+            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
