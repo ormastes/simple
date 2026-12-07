@@ -1,0 +1,242 @@
+# CLI dispatch bridge for live semantic browser service commands.
+# Handles `tabs`, `tab`, `find`, `node`, `act`, `history`, and `service-help`.
+
+use common.types.{Count, Millis}
+use common.ui.access_types.{UiAccessProp, UiAccessNode}
+use app.browser.service.types.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_RETENTION_USER_OWNED
+}
+use app.browser.service.ipc_auth.{
+    IPC_TRANSPORT_POSIX_SOCKET,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection
+}
+use app.browser.service.broker.{BrowserServiceBroker}
+use app.browser.service.cli_access.{browser_cli_descriptors, browser_cli_execute}
+
+fn _is_value_flag(arg: text) -> bool:
+    (
+        arg == "--snapshot" or
+        arg == "--web-engine" or
+        arg == "--backend" or
+        arg == "--tab" or
+        arg == "--ref" or
+        arg == "--action" or
+        arg == "--value" or
+        arg == "--request" or
+        arg == "--gen" or
+        arg == "--rev" or
+        arg == "--epoch" or
+        arg == "--role" or
+        arg == "--name" or
+        arg == "--frame" or
+        arg == "--state" or
+        arg == "--limit" or
+        arg == "--depth" or
+        arg == "--max-nodes" or
+        arg == "--format" or
+        arg == "--socket"
+    )
+
+fn _first_non_flag_token(args: [text]) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with("--"):
+            if not a.contains("=") and _is_value_flag(a) and i + 1 < args.len():
+                i = i + 2
+                continue
+            i = i + 1
+            continue
+        return a
+    ""
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _strip_demo_flag(args: [text]) -> [text]:
+    var out: [text] = []
+    for a in args:
+        if a != "--demo":
+            out.push(a)
+    out
+
+fn _demo_nodes(tab_id: text) -> [UiAccessNode]:
+    val surf = "browser:{tab_id}"
+    [
+        UiAccessNode(
+            canonical_id: "{surf}#submit-btn",
+            surface_id: surf,
+            widget_id: "submit-btn",
+            kind: "button",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "Submit",
+            props: [
+                UiAccessProp(key: "role", value: "button"),
+                UiAccessProp(key: "accessible_name", value: "Submit Demo"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "1"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["click", "press"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#note-input",
+            surface_id: surf,
+            widget_id: "note-input",
+            kind: "textfield",
+            visible: true,
+            focused: true,
+            enabled: true,
+            selected: false,
+            text_value: "demo note",
+            props: [
+                UiAccessProp(key: "role", value: "textbox"),
+                UiAccessProp(key: "accessible_name", value: "Demo Note"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "2"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["type", "set_value"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#pw-input",
+            surface_id: surf,
+            widget_id: "pw-input",
+            kind: "textfield",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "demo-secret",
+            props: [
+                UiAccessProp(key: "role", value: "textbox"),
+                UiAccessProp(key: "accessible_name", value: "Password"),
+                UiAccessProp(key: "input_type", value: "password"),
+                UiAccessProp(key: "sensitive", value: "true"),
+                UiAccessProp(key: "value", value: "demo-secret"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "3"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["type", "set_value"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#chart-canvas",
+            surface_id: surf,
+            widget_id: "chart-canvas",
+            kind: "canvas",
+            visible: true,
+            focused: false,
+            enabled: false,
+            selected: false,
+            text_value: "Demo Chart",
+            props: [
+                UiAccessProp(key: "role", value: "canvas"),
+                UiAccessProp(key: "unsupported_reason", value: "canvas_no_semantic_subtree"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "4"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: []
+        )
+    ]
+
+@allow(primitive_api)  # Predicate returning bool for CLI semantic command routing
+pub fn cli_browser_is_semantic_command(args: [text]) -> bool:
+    val cmd = _first_non_flag_token(args)
+    (
+        cmd == "tabs" or
+        cmd == "tab" or
+        cmd == "find" or
+        cmd == "node" or
+        cmd == "act" or
+        cmd == "history" or
+        cmd == "service-help"
+    )
+
+pub fn cli_browser_semantic_dispatch(args: [text]) -> Result<text, text>:
+    val cmd = _first_non_flag_token(args)
+    if cmd == "":
+        return Err("Missing browser semantic subcommand. Run `simple browser service-help` for usage.")
+    if cmd == "service-help":
+        var lines: [text] = [
+            "Browser semantic service commands (pass --demo for an in-process demo session):"
+        ]
+        for desc in browser_cli_descriptors():
+            lines.push("  {desc.usage}  - {desc.description}")
+        return Ok(lines.join("\n"))
+    if not _has_flag(args, "--demo"):
+        return Err("No live browser service socket connected for `{cmd}`. Pass --demo to run against an in-process demo broker, or connect to a running browser service socket.")
+
+    val demo_policy = BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: "/tmp/simple-browser-demo/demo.sock",
+        owner_uid_or_sid: "uid:1000",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    )
+    var broker = BrowserServiceBroker.create(demo_policy)
+    val prof_res = broker.create_profile("demo-profile", "Demo", "part-demo", false)
+    if prof_res.is_err():
+        val e = prof_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val tab_res = broker.create_tab(
+        "demo-profile",
+        BROWSER_ENGINE_PURE_SIMPLE,
+        BROWSER_ATTACH_PROFILE_TASK_TAB,
+        BROWSER_RETENTION_USER_OWNED,
+        "https://demo.simple.local/app",
+        "https://demo.simple.local",
+        "Simple Browser Demo",
+        Count(value: 1280),
+        Count(value: 800)
+    )
+    if tab_res.is_err():
+        val e = tab_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val tab = tab_res.unwrap()
+    val set_res = broker.set_tab_nodes(tab.tab_id, _demo_nodes(tab.tab_id), Millis(value: 1000))
+    if set_res.is_err():
+        val e = set_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val grant_res = broker.issue_grant(
+        "cli-demo",
+        "demo-profile",
+        tab.tab_id,
+        ["https://demo.simple.local"],
+        ["semantic"],
+        ["observe", "act", "attach"],
+        "local",
+        Millis(value: 90000)
+    )
+    if grant_res.is_err():
+        val e = grant_res.unwrap_err()
+        return Err("{e.code}: {e.message}")
+    val grant = grant_res.unwrap()
+    val conn = BrowserIpcConnection(
+        connection_id: "demo-conn",
+        principal_id: "cli-demo",
+        grant_id: grant.grant_id,
+        peer_uid_or_sid: "uid:1000",
+        peer_pid: Count(value: 1000),
+        authenticated: true
+    )
+    val clean_args = _strip_demo_flag(args)
+    match browser_cli_execute(broker, conn, clean_args, Millis(value: 1100)):
+        Ok(out): Ok(out)
+        Err(err): Err("{err.code}: {err.message}")
+
+export cli_browser_is_semantic_command, cli_browser_semantic_dispatch

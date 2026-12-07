@@ -1,0 +1,193 @@
+# Integration specification: real BrowserSession -> LiveBrowserSessionAdapter -> BrowserServiceBroker -> CLI access.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count, Millis}
+use common.ui.access_browser.{UiCompactRenderOptions, ui_access_find_semantic}
+use app.browser.service.mod.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_RETENTION_USER_OWNED,
+    RECEIPT_APPLIED,
+    RECEIPT_REJECTED,
+    IPC_TRANSPORT_POSIX_SOCKET,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection,
+    BrowserServiceBroker,
+    browser_cli_execute
+}
+use app.browser.service.session_adapter.{LiveBrowserSessionAdapter}
+
+fn _policy() -> BrowserIpcEndpointPolicy:
+    BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: "/run/user/1000/simple-browser/live.sock",
+        owner_uid_or_sid: "uid:1000",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    )
+
+fn _conn(principal: text, grant_id: text) -> BrowserIpcConnection:
+    BrowserIpcConnection(
+        connection_id: "conn-{principal}",
+        principal_id: principal,
+        grant_id: grant_id,
+        peer_uid_or_sid: "uid:1000",
+        peer_pid: Count(value: 5150),
+        authenticated: true
+    )
+
+fn _obs_opts(tab_id: text) -> UiCompactRenderOptions:
+    UiCompactRenderOptions(
+        surface_id: "browser:{tab_id}",
+        root_id: "",
+        frame_id: "",
+        max_depth: Count(value: -1),
+        max_nodes: Count(value: 0),
+        include_unsupported: true
+    )
+
+describe "Live BrowserSession Broker Integration":
+
+    it "bridges real BrowserSession HTML into broker with redaction, canvas rejection, and live action sync":
+        val policy = _policy()
+        var broker = BrowserServiceBroker.create(policy)
+        broker.create_profile("prof-live", "Live Profile", "part-live", false)
+
+        var adapter = LiveBrowserSessionAdapter.create()
+        val html = "<html><head><title>Live Form</title></head><body>" +
+            "<input id=\"note-box\" type=\"text\" value=\"initial-note\" />" +
+            "<input id=\"pw-box\" type=\"password\" value=\"secret123\" />" +
+            "<button id=\"save-btn\">Save Changes</button>" +
+            "<canvas aria-label=\"ChartCanvas\"></canvas>" +
+            "</body></html>"
+
+        val open_res = adapter.open_html_tab(
+            broker,
+            "prof-live",
+            BROWSER_ENGINE_PURE_SIMPLE,
+            BROWSER_ATTACH_PROFILE_TASK_TAB,
+            BROWSER_RETENTION_USER_OWNED,
+            "https://app.example.com/live",
+            "https://app.example.com",
+            "Live Form",
+            html,
+            Count(value: 1280),
+            Count(value: 800),
+            Millis(value: 1000)
+        )
+        expect(open_res.is_ok()).to_be(true)
+        val tab = open_res.unwrap()
+
+        val grant = broker.issue_grant(
+            "agent-live",
+            "prof-live",
+            tab.tab_id,
+            ["https://app.example.com"],
+            ["semantic"],
+            ["observe", "act"],
+            "local",
+            Millis(value: 90000)
+        ).unwrap()
+        val conn = _conn("agent-live", grant.grant_id)
+
+        val tree_res = browser_cli_execute(broker, conn, ["tab", "show", tab.tab_id, "--depth", "3"], Millis(value: 1100))
+        expect(tree_res.is_ok()).to_be(true)
+        val tree_txt = tree_res.unwrap()
+        expect(tree_txt).to_contain("Save Changes")
+        expect(tree_txt).to_contain("initial-note")
+        expect(tree_txt).to_contain("[unsupported:canvas] reason=canvas_no_semantic_subtree")
+        expect(tree_txt.contains("secret123")).to_be(false)
+
+        val obs1 = broker.observe_tab(conn, tab.tab_id, _obs_opts(tab.tab_id), Millis(value: 1120))
+        expect(obs1.ok).to_be(true)
+
+        val pw_found = ui_access_find_semantic(obs1.snapshot, "", "", "", "", "redacted", Count(value: 5))
+        expect(pw_found.match_count.value).to_equal(1)
+        val pw_ref = pw_found.nodes[0].canonical_id
+        val pw_desc = browser_cli_execute(broker, conn, ["node", "describe", tab.tab_id, pw_ref], Millis(value: 1150)).unwrap()
+        expect(pw_desc).to_contain("<redacted>")
+        expect(pw_desc).to_contain("redacted=true")
+        expect(pw_desc.contains("secret123")).to_be(false)
+
+        val canvas_found = ui_access_find_semantic(obs1.snapshot, "", "canvas", "", "", "unsupported", Count(value: 5))
+        expect(canvas_found.match_count.value).to_equal(1)
+        val canvas_ref = canvas_found.nodes[0].canonical_id
+        val canvas_out = adapter.apply_action_to_session(
+            broker,
+            conn,
+            "req-canvas-live",
+            tab.tab_id,
+            canvas_ref,
+            "click",
+            "",
+            tab.document_generation,
+            tab.observation_revision,
+            Count(value: 1),
+            Millis(value: 1200)
+        )
+        expect(canvas_out.ok).to_be(false)
+        expect(canvas_out.error.code).to_equal("unsupported_semantic_target")
+        expect(canvas_out.receipt.status).to_equal(RECEIPT_REJECTED)
+
+        val note_found = ui_access_find_semantic(obs1.snapshot, "", "textfield", "initial-note", "", "", Count(value: 5))
+        expect(note_found.match_count.value).to_equal(1)
+        val note_ref = note_found.nodes[0].canonical_id
+        val set_out = adapter.apply_action_to_session(
+            broker,
+            conn,
+            "req-set-note",
+            tab.tab_id,
+            note_ref,
+            "set_value",
+            "updated via live adapter",
+            tab.document_generation,
+            tab.observation_revision,
+            Count(value: 1),
+            Millis(value: 1300)
+        )
+        expect(set_out.ok).to_be(true)
+        expect(set_out.deduplicated).to_be(false)
+        expect(set_out.receipt.status).to_equal(RECEIPT_APPLIED)
+
+        val dup_out = adapter.apply_action_to_session(
+            broker,
+            conn,
+            "req-set-note",
+            tab.tab_id,
+            note_ref,
+            "set_value",
+            "should-not-overwrite",
+            tab.document_generation,
+            tab.observation_revision,
+            Count(value: 1),
+            Millis(value: 1320)
+        )
+        expect(dup_out.ok).to_be(true)
+        expect(dup_out.deduplicated).to_be(true)
+
+        val find_updated = browser_cli_execute(broker, conn, ["find", "--tab", tab.tab_id, "--role", "textfield", "--name", "updated via live adapter", "--json"], Millis(value: 1350)).unwrap()
+        expect(find_updated).to_contain("updated via live adapter")
+
+        val tab_after_input = broker.get_tab(tab.tab_id).unwrap()
+        val obs2 = broker.observe_tab(conn, tab.tab_id, _obs_opts(tab.tab_id), Millis(value: 1360))
+        expect(obs2.ok).to_be(true)
+        val btn_found = ui_access_find_semantic(obs2.snapshot, "", "button", "Save Changes", "", "", Count(value: 5))
+        expect(btn_found.match_count.value).to_equal(1)
+        val btn_ref = btn_found.nodes[0].canonical_id
+
+        val click_out = adapter.apply_action_to_session(
+            broker,
+            conn,
+            "req-save-click",
+            tab.tab_id,
+            btn_ref,
+            "click",
+            "",
+            tab_after_input.document_generation,
+            tab_after_input.observation_revision,
+            Count(value: 1),
+            Millis(value: 1400)
+        )
+        expect(click_out.ok).to_be(true)
+        expect(click_out.receipt.status).to_equal(RECEIPT_APPLIED)
+        expect(broker.get_tab(tab.tab_id).unwrap().js_counter.value).to_equal(1)
