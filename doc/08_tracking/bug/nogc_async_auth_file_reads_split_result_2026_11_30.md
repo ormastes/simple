@@ -1,7 +1,6 @@
 # Remaining no-GC async auth owners split fallible reads
 
-Status: fixing, owned by `codex-nogc-async-auth-20261130`; no merged or production
-qualification claim.
+Status: fixed (verified 2026-12-08 on ARM64 Linux); original claim by `codex-nogc-async-auth-20261130`.
 
 ## Original evidence and scope
 
