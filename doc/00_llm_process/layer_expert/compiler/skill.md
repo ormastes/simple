@@ -288,3 +288,19 @@ declared order on the JIT (field_order 1 2 vs interpreter 2 1); separate site.
 
 Spec: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl`. Bug:
 `doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md`.
+
+## 2026-12-07 - imported method `= CONST` defaults are call-site constants (seed HIR)
+An omitted argument whose default is a bare name of a scalar-literal `const`
+is filled by the seed only because the name is replaced by the callee's
+literal when the default is RECORDED. Imported methods were recorded verbatim
+(`record_imported_method_defaults` / `record_imported_method_names` in
+`hir/lower/import_loader.rs`, `extract_callable_defaults` in
+`pipeline/native_project/imports.rs`) and failed with "not a call-site
+constant" while the same default on an imported free function worked. All
+three, and the free-function arm, now go through `imported_call_site_defaults`
+(`module_lowering/flatten_global_owner.rs`). A const the callee merely imports
+is still rejected. Trap: `--entry-closure` hides such a call until some file in
+the closure imports its module (PR #15249 pulled four old `tracker.finish()`
+calls into stage2 that way). The pure-Simple compiler has no such rejection.
+Specs: `hir/lower/tests/imported_default_metadata_tests.rs`. Bug:
+`doc/08_tracking/bug/seed_imported_method_const_default_rejected_2026-12-07.md`.
