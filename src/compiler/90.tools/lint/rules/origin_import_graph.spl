@@ -65,6 +65,7 @@ class _OgFnWalk:
     field_sets_by: Dict<text, [HirExpr]>
     ctor_names: [text]
     calls: [HirExpr]
+    depth: i64
 
 fn _og_sym(e: HirExpr) -> i64:
     match e.kind:
@@ -387,7 +388,20 @@ fn _og_field_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirF
             return "extern_return"
     ""
 
+# Every recursive origin step (field reads, assigned values, call args) goes
+# through here, so cyclic assignments (`a.f = b.g; b.g = a.f`, `x.f = x.f`)
+# stop at a fixed depth instead of recursing without bound.
+val OG_ORIGIN_MAX_DEPTH = 16
+
 fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, e: HirExpr, known: [FnOriginSummary]) -> text:
+    if w.depth >= OG_ORIGIN_MAX_DEPTH:
+        return ""
+    w.depth = w.depth + 1
+    val r = _og_origin_of_value_step(hir, source, table, f, w, e, known)
+    w.depth = w.depth - 1
+    r
+
+fn _og_origin_of_value_step(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, e: HirExpr, known: [FnOriginSummary]) -> text:
     match e.kind:
         case HirExprKind.Cast(inner, _):
             _og_origin_of_value(hir, source, table, f, w, inner, known)
@@ -425,7 +439,7 @@ fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: H
             ""
 
 fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text], name_is_shared: bool) -> FnOriginSummary:
-    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, field_sets_by: {}, ctor_names: ctor_names, calls: [])
+    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, field_sets_by: {}, ctor_names: ctor_names, calls: [], depth: 0)
     _og_walk_block(w, f.body)
     var origin = ""
     if not f.unsafe_caps.contains("ffi"):
