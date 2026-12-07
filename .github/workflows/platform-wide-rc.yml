@@ -302,6 +302,7 @@ jobs:
           echo "rc_bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Build fresh host compiler from target commit
         if: (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        timeout-minutes: 300
         env:
           # Pre-26393ba3b19 rc.74 producer aborts the HIR shard pool on intermittent
           # io-write (~0.3%); disable HIR sharding only for bootstrapping the fresh
@@ -354,8 +355,19 @@ jobs:
           rm -rf build/platform-rc/hello-smoke
           sha256sum build/platform-rc/host-compiler > build/platform-rc/host-compiler.sha256
           printf '%s\n' "${{ needs.resolve.outputs.target_commit }}" > build/platform-rc/host-compiler.commit
+      - name: Prepare host compiler incremental cache for save
+        id: host_cache_prep
+        if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false)
+        continue-on-error: true
+        run: |
+          if [ -d build/platform-rc/host-cache ]; then
+            find build/platform-rc/host-cache \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find build/platform-rc/host-cache -type f -print -quit | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Save host compiler incremental cache
-        if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && hashFiles('build/platform-rc/host-cache/**') != ''
+        if: always() && (github.event_name == 'schedule' || inputs.build_host_from_commit != false) && steps.host_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -506,10 +518,12 @@ jobs:
             find "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
           fi
       - name: Cross-compile simple binary (${{ matrix.variant }}) and backend dynlibs
+        timeout-minutes: 300
         env:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
           BUILD_HOST_FROM_COMMIT: ${{ github.event_name == 'schedule' && 'true' || inputs.build_host_from_commit }}
+          SIMPLE_HIR_SHARDING: ${{ github.event_name != 'schedule' && inputs.build_host_from_commit == false && '0' || '' }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
           BUILD_THREADS: ${{ inputs.build_threads || '2' }}
           FILE_WORKERS: ${{ inputs.file_workers || 'auto' }}
@@ -551,8 +565,21 @@ jobs:
               ;;
           esac
           sh scripts/release/cross-compile-platform-rc.shs "$@"
+      - name: Prepare cross-build incremental cache for save
+        id: cross_cache_prep
+        if: always()
+        continue-on-error: true
+        env:
+          CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+        run: |
+          if [ -d "$CACHE_PATH" ]; then
+            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Save cross-build incremental cache
-        if: always() && hashFiles(format('build/platform-rc/cache-{0}-{1}/**', matrix.platform, matrix.variant)) != ''
+        if: always() && steps.cross_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -659,6 +686,7 @@ jobs:
             find "build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
           fi
       - name: Build macOS simple binary (${{ matrix.variant }}) and backend dynlibs
+        timeout-minutes: 300
         env:
           PLATFORM: ${{ matrix.platform }}
           VARIANT: ${{ matrix.variant }}
@@ -692,8 +720,21 @@ jobs:
             set -- "$@" --skip-dynlibs
           fi
           sh scripts/release/native-platform-rc.shs "$@"
+      - name: Prepare macOS incremental cache for save
+        id: macos_cache_prep
+        if: always()
+        continue-on-error: true
+        env:
+          CACHE_PATH: build/platform-rc/cache-${{ matrix.platform }}-${{ matrix.variant }}
+        run: |
+          if [ -d "$CACHE_PATH" ]; then
+            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find "$CACHE_PATH" -type f -print | head -n 1 | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Save macOS incremental cache
-        if: always() && hashFiles(format('build/platform-rc/cache-{0}-{1}/**', matrix.platform, matrix.variant)) != ''
+        if: always() && steps.macos_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -843,6 +884,7 @@ jobs:
             find "build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}" -type f -name '*.peak_kib' -print -delete || true
           fi
       - name: Build Windows MSVC simple binary (${{ matrix.variant }}) and backend dynlibs
+        timeout-minutes: 300
         env:
           VARIANT: ${{ matrix.variant }}
           INPUT_BACKENDS: ${{ inputs.backends || 'c,wasm' }}
@@ -874,8 +916,21 @@ jobs:
             set -- "$@" --skip-dynlibs
           fi
           sh scripts/release/native-platform-rc.shs "$@"
+      - name: Prepare Windows MSVC incremental cache for save
+        id: winmsvc_cache_prep
+        if: always()
+        continue-on-error: true
+        env:
+          CACHE_PATH: build/platform-rc/cache-windows-x86_64-msvc-${{ matrix.variant }}
+        run: |
+          if [ -d "$CACHE_PATH" ]; then
+            find "$CACHE_PATH" \( -name '*.tmp' -o -name '*.tmp.*' -o -name '*.peak_kib' -o -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' -o -name 'owner_picks' -o -name 'candidate-*.receipt' -o -name '.native-build-leases' -o -name 'build_cache.sdn.merge.lock' \) -exec rm -rf {} + 2>/dev/null || true
+            if find "$CACHE_PATH" -type f -print -quit | grep -q .; then
+              echo "has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Save Windows MSVC incremental cache
-        if: always() && hashFiles(format('build/platform-rc/cache-windows-x86_64-msvc-{0}/**', matrix.variant)) != ''
+        if: always() && steps.winmsvc_cache_prep.outputs.has_cache == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
