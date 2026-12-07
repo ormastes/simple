@@ -1,0 +1,130 @@
+# Phase 1 shared semantic diff & T32 diff parity specification.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count}
+use common.ui.access.{
+    UiAccessProp,
+    UiAccessNode,
+    UiAccessSurface,
+    UiAccessSnapshot,
+    ui_diff_structured_rows,
+    ui_diff_table,
+    ui_diff_text,
+    ui_access_diff_snapshots
+}
+
+fn _diff_node(id: text, parent_id: text, order: text, txt: text, enabled: bool, doc_gen: text) -> UiAccessNode:
+    var props = [
+        UiAccessProp(key: "parent_id", value: parent_id),
+        UiAccessProp(key: "order", value: order)
+    ]
+    if doc_gen != "":
+        props.push(UiAccessProp(key: "document_generation", value: doc_gen))
+    UiAccessNode(
+        canonical_id: "browser:t1#{id}",
+        surface_id: "browser:t1",
+        widget_id: id,
+        kind: "button",
+        visible: true,
+        focused: false,
+        enabled: enabled,
+        selected: false,
+        text_value: txt,
+        props: props,
+        child_ids: [],
+        action_names: ["click"]
+    )
+
+fn _diff_snap(rev: i64, doc_gen: text, nodes: [UiAccessNode]) -> UiAccessSnapshot:
+    val surface = UiAccessSurface(
+        surface_id: "browser:t1",
+        title: "Test Tab",
+        active: true,
+        window_id: "t1",
+        app_id: "simple_browser",
+        root_canonical_id: "browser:t1#root"
+    )
+    val root = _diff_node("root", "", "0", "Test Tab", true, doc_gen)
+    var all_nodes = [root]
+    for n in nodes:
+        all_nodes.push(n)
+    UiAccessSnapshot(
+        protocol_version: 1,
+        snapshot_revision: rev,
+        mode: "browser",
+        active_surface: "browser:t1",
+        surfaces: [surface],
+        nodes: all_nodes,
+        recent_events: []
+    )
+
+describe "common.ui.access_semantic_diff":
+    it "preserves T32 structured row, table, and text diff semantics":
+        val row_diffs = ui_diff_structured_rows("R0: 0x01\nR1 0x02\nOLD: 1", "R0: 0xFF\nR1 0x02\nNEW: 2")
+        expect(row_diffs.len()).to_equal(3)
+        expect(row_diffs[0].label).to_equal("R0")
+        expect(row_diffs[0].diff_type).to_equal("changed")
+        expect(row_diffs[1].label).to_equal("OLD")
+        expect(row_diffs[1].diff_type).to_equal("removed")
+        expect(row_diffs[2].label).to_equal("NEW")
+        expect(row_diffs[2].diff_type).to_equal("added")
+
+        val tbl_diffs = ui_diff_table("addr   val\n0x10   0xAA", "addr   val\n0x10   0xBB\n0x14   0xCC")
+        expect(tbl_diffs.len()).to_equal(2)
+        expect(tbl_diffs[0].label).to_equal("row1_col1")
+        expect(tbl_diffs[0].diff_type).to_equal("changed")
+        expect(tbl_diffs[1].label).to_equal("row2")
+        expect(tbl_diffs[1].diff_type).to_equal("added")
+
+        val txt_diffs = ui_diff_text("line one\nline two", "line one\nline edited\nline three")
+        expect(txt_diffs.len()).to_equal(2)
+        expect(txt_diffs[0].label).to_equal("line1")
+        expect(txt_diffs[0].diff_type).to_equal("changed")
+        expect(txt_diffs[1].label).to_equal("line2")
+        expect(txt_diffs[1].diff_type).to_equal("added")
+
+    it "emits insert, remove, update, and move semantic events across revisions":
+        val prev = _diff_snap(1, "1", [
+            _diff_node("b_keep_update", "browser:t1#root", "1", "Submit", true, ""),
+            _diff_node("b_move", "browser:t1#root", "2", "Reorder", true, ""),
+            _diff_node("b_remove", "browser:t1#root", "3", "OldBtn", true, "")
+        ])
+        val next = _diff_snap(2, "1", [
+            _diff_node("b_keep_update", "browser:t1#root", "1", "Submitted", false, ""),
+            _diff_node("b_move", "browser:t1#panel", "5", "Reorder", true, ""),
+            _diff_node("b_insert", "browser:t1#root", "4", "NewBtn", true, "")
+        ])
+        val diff = ui_access_diff_snapshots(prev, next, Count(value: 16))
+        expect(diff.full_refresh_required).to_be(false)
+        expect(diff.truncated).to_be(false)
+        expect(diff.total_changes.value).to_equal(4)
+        var ops: [text] = []
+        for ev in diff.events:
+            ops.push("{ev.op}:{ev.canonical_id}")
+        expect(ops).to_contain("update:browser:t1#b_keep_update")
+        expect(ops).to_contain("move:browser:t1#b_move")
+        expect(ops).to_contain("insert:browser:t1#b_insert")
+        expect(ops).to_contain("remove:browser:t1#b_remove")
+
+    it "falls back to full refresh on generation change or delta limit exceeded":
+        val prev = _diff_snap(1, "1", [
+            _diff_node("b1", "browser:t1#root", "1", "One", true, ""),
+            _diff_node("b2", "browser:t1#root", "2", "Two", true, "")
+        ])
+        val nav_next = _diff_snap(2, "2", [
+            _diff_node("b1", "browser:t1#root", "1", "Navigated", true, "")
+        ])
+        val nav_diff = ui_access_diff_snapshots(prev, nav_next, Count(value: 16))
+        expect(nav_diff.full_refresh_required).to_be(true)
+        expect(nav_diff.reason).to_equal("document_generation_changed")
+
+        val many_next = _diff_snap(3, "1", [
+            _diff_node("b1", "browser:t1#root", "1", "OneChanged", true, ""),
+            _diff_node("b2", "browser:t1#root", "2", "TwoChanged", true, ""),
+            _diff_node("b3", "browser:t1#root", "3", "ThreeAdded", true, "")
+        ])
+        val capped_diff = ui_access_diff_snapshots(prev, many_next, Count(value: 2))
+        expect(capped_diff.full_refresh_required).to_be(true)
+        expect(capped_diff.truncated).to_be(true)
+        expect(capped_diff.reason).to_equal("delta_limit_exceeded")
+        expect(capped_diff.events.len()).to_equal(2)
