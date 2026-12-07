@@ -6,7 +6,7 @@ pub fn inline_small_pure_functions(_mir: &MirModule, functions: Vec<MirFunction>
     let mut functions = inline_in_pool(functions);
     devirtualize_closure_calls(&mut functions);
     let mut functions = inline_in_pool(functions);
-    inline_outlined_lambda_calls(&mut functions);
+    let mut functions = inline_outlined_lambda_calls(functions);
     eliminate_dead_closures(&mut functions);
     functions
 }
@@ -931,17 +931,19 @@ fn block_dominates(idom: &HashMap<BlockId, BlockId>, a: BlockId, mut b: BlockId,
 
 /// Inline devirtualized direct calls to outlined lambdas when the closure argument
 /// traces cleanly back to a dominating `ClosureCreate`, substituting captured VRegs directly.
-fn inline_outlined_lambda_calls(functions: &mut [MirFunction]) {
+fn inline_outlined_lambda_calls(functions: Vec<MirFunction>) -> Vec<MirFunction> {
     let candidates: HashMap<String, (usize, Vec<usize>)> = functions
         .iter()
         .enumerate()
         .filter_map(|(idx, f)| is_inlineable_outlined_lambda(f).map(|caps| (f.name.clone(), (idx, caps))))
         .collect();
     if candidates.is_empty() {
-        return;
+        return functions;
     }
 
-    let mut pool: Vec<Option<MirFunction>> = functions.iter().cloned().map(Some).collect();
+    // Move functions into an Option pool so callers can be taken out for mutation
+    // while borrowing callees in place, avoiding whole-module MIR deep clones.
+    let mut pool: Vec<Option<MirFunction>> = functions.into_iter().map(Some).collect();
     for i in 0..pool.len() {
         let Some(caller_ref) = pool[i].as_ref() else { continue };
         let has_lambda_call = caller_ref.blocks.iter().any(|b| {
@@ -1014,7 +1016,7 @@ fn inline_outlined_lambda_calls(functions: &mut [MirFunction]) {
             let Some((block_index, call_pos, call_dest, call_args, callee_idx, captures, cap_locals)) = matched else {
                 break;
             };
-            let Some(callee) = pool[callee_idx].as_ref().cloned() else {
+            let Some(callee) = pool[callee_idx].as_ref() else {
                 break;
             };
             if callee.name == caller.name || callee.params.len() != call_args.len() {
@@ -1026,7 +1028,7 @@ fn inline_outlined_lambda_calls(functions: &mut [MirFunction]) {
                 call_pos,
                 call_dest,
                 call_args,
-                &callee,
+                callee,
                 &cap_locals,
                 &captures,
             );
@@ -1035,9 +1037,7 @@ fn inline_outlined_lambda_calls(functions: &mut [MirFunction]) {
         pool[i] = Some(caller);
     }
 
-    for (dst, src) in functions.iter_mut().zip(pool.into_iter()) {
-        *dst = src.unwrap();
-    }
+    pool.into_iter().map(|opt| opt.unwrap()).collect()
 }
 
 #[allow(clippy::too_many_arguments)]

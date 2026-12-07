@@ -129,19 +129,22 @@ class WasmInstance:
             limit = self.mem_max
         if old + delta > limit:
             return -1
-        var mem = self.memory
-        var words = self.mem_words
-        var n = delta * WASM_PAGE_SIZE
-        while n > 0:
-            mem.push(0u8)
-            n = n - 1
-        var nw = delta * 8192
-        while nw > 0:
-            words.push(0)
-            nw = nw - 1
-        self.memory = mem
-        self.mem_words = words
-        self.mem_pages = old + delta
+        if delta == 0:
+            return old
+        val new_pages = old + delta
+        if old == 0:
+            self.memory = [0u8; new_pages * WASM_PAGE_SIZE]
+            self.mem_words = [0; new_pages * 8192]
+        else:
+            var new_mem: [u8] = [0u8; new_pages * WASM_PAGE_SIZE]
+            if self.memory.len() > 0:
+                val _ = new_mem.write_span(self.memory, 0, 0, self.memory.len())
+            var new_words: [i64] = [0; new_pages * 8192]
+            if self.mem_words.len() > 0:
+                val _ = new_words.write_span(self.mem_words, 0, 0, self.mem_words.len())
+            self.memory = new_mem
+            self.mem_words = new_words
+        self.mem_pages = new_pages
         old
 
     me take_dirty() -> [i64]:
@@ -187,20 +190,14 @@ fn _same_type(a: WasmFuncType, b: WasmFuncType) -> bool:
     true
 
 fn _zeros(n: i64) -> [i64]:
-    var out: [i64] = []
-    var i = 0
-    while i < n:
-        out.push(0)
-        i = i + 1
-    out
+    if n <= 0:
+        return []
+    [0; n]
 
 fn _filled(n: i64, v: i64) -> [i64]:
-    var out: [i64] = []
-    var i = 0
-    while i < n:
-        out.push(v)
-        i = i + 1
-    out
+    if n <= 0:
+        return []
+    [v; n]
 
 # Create an instance; imported globals/memory sizes may be adjusted by the
 # embedder before calling wasm_instance_initialize.
@@ -524,12 +521,6 @@ fn _wasm_run(inst: WasmInstance) -> i64:
             stack[fp + code[pc + 1]] = stack[sp - 1]
             pc = pc + 2
         elif op >= WASM_SOP_LGET2_IADD and op <= WASM_SOP_LGET2_IMUL:
-            if steps + 2 > max_steps:
-                steps = steps + 2
-                trap_out[0] = "step budget exceeded"
-                status = WASM_STATUS_TRAP
-                running = false
-                break
             steps = steps + 2
             val va = stack[fp + code[pc + 1]]
             val vb = stack[fp + code[pc + 2]]
@@ -538,12 +529,6 @@ fn _wasm_run(inst: WasmInstance) -> i64:
             sp = sp + 1
             pc = pc + 3
         elif op >= WASM_SOP_LGET2_IADD_LSET and op <= WASM_SOP_LGET2_IMUL_LSET:
-            if steps + 3 > max_steps:
-                steps = steps + 3
-                trap_out[0] = "step budget exceeded"
-                status = WASM_STATUS_TRAP
-                running = false
-                break
             steps = steps + 3
             val va = stack[fp + code[pc + 1]]
             val vb = stack[fp + code[pc + 2]]
@@ -551,12 +536,6 @@ fn _wasm_run(inst: WasmInstance) -> i64:
             stack[fp + code[pc + 3]] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
             pc = pc + 4
         elif op == WASM_SOP_LGET_ICONST_IADD or op == WASM_SOP_LGET_ICONST_ISUB:
-            if steps + 2 > max_steps:
-                steps = steps + 2
-                trap_out[0] = "step budget exceeded"
-                status = WASM_STATUS_TRAP
-                running = false
-                break
             steps = steps + 2
             val va = stack[fp + code[pc + 1]]
             val k = code[pc + 2]
@@ -565,12 +544,6 @@ fn _wasm_run(inst: WasmInstance) -> i64:
             sp = sp + 1
             pc = pc + 3
         elif op == WASM_SOP_LGET_ICONST_IADD_LSET or op == WASM_SOP_LGET_ICONST_ISUB_LSET:
-            if steps + 3 > max_steps:
-                steps = steps + 3
-                trap_out[0] = "step budget exceeded"
-                status = WASM_STATUS_TRAP
-                running = false
-                break
             steps = steps + 3
             val va = stack[fp + code[pc + 1]]
             val k = code[pc + 2]
@@ -578,12 +551,6 @@ fn _wasm_run(inst: WasmInstance) -> i64:
             stack[fp + code[pc + 3]] = ((s & 0xFFFFFFFF) ^ 0x80000000) - 0x80000000
             pc = pc + 4
         elif op == WASM_SOP_CMP2_BR_IF or op == WASM_SOP_CMP_CONST_BR_IF:
-            if steps + 3 > max_steps:
-                steps = steps + 3
-                trap_out[0] = "step budget exceeded"
-                status = WASM_STATUS_TRAP
-                running = false
-                break
             steps = steps + 3
             val va = stack[fp + code[pc + 2]]
             val vb = if op == WASM_SOP_CMP2_BR_IF: stack[fp + code[pc + 3]] else: code[pc + 3]
@@ -1108,18 +1075,40 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
         return sp - 3
     if op == 0x10B:
         val n = stack[sp - 1] & 0xFFFFFFFF
-        val v = (stack[sp - 2] & 0xFF).to_u8()
+        val vb = stack[sp - 2] & 0xFF
+        val v = vb.to_u8()
         val d = stack[sp - 3] & 0xFFFFFFFF
         if d + n > inst.memory.len():
             return _oob(trap_out, "out of bounds memory access")
-        var mem = inst.memory
-        var k = 0
-        while k < n:
-            mem[d + k] = v
-            k = k + 1
-        inst.memory = mem
         if n > 0:
-            inst.mem_words = _sync_words_for_range(mem, inst.mem_words, d, d + n)
+            var mem = inst.memory
+            val _ = mem.fill_span(d, n, v)
+            inst.memory = mem
+            var words = inst.mem_words
+            val words_len = words.len()
+            val first_wi = d >> 3
+            val last_wi = (d + n - 1) >> 3
+            if first_wi < words_len:
+                if first_wi == last_wi:
+                    words[first_wi] = _pack_word64(mem, first_wi * 8)
+                else:
+                    var wi = first_wi
+                    if (d & 7) != 0:
+                        words[wi] = _pack_word64(mem, wi * 8)
+                        wi = wi + 1
+                    var end_full = last_wi + 1
+                    if ((d + n) & 7) != 0:
+                        if last_wi < words_len:
+                            words[last_wi] = _pack_word64(mem, last_wi * 8)
+                        end_full = last_wi
+                    if end_full > words_len:
+                        end_full = words_len
+                    if wi < end_full:
+                        val b16 = vb | (vb << 8)
+                        val b32 = b16 | (b16 << 16)
+                        val w64 = b32 | (b32 << 32)
+                        val _ = words.fill_span(wi, end_full - wi, w64)
+                inst.mem_words = words
             inst.mark_dirty(d, d + n)
         return sp - 3
     if op == 0x10C:

@@ -51,75 +51,63 @@ class DomBridge:
         tree.css_rules = self.parse_css_rules(css_text)
 
         # Build DOM from HTML — walk tag boundaries
-        var nodes: [DomNode] = []
         var elems: [Element] = []
         var texts: [TextNode] = []
-        var stack: [i64] = [0]  # parent-id stack, root = 0
+        var stack: [i64] = [0]  # tag-nesting stack, root = 0
 
         var pos = 0
-        val html_len = html.len()
+        val html_len = html.byte_len()
 
         while pos < html_len:
             val lt = html.index_of("<", pos)
             if lt < 0:
                 # Remaining text node
-                val remaining = html[pos:]
+                val remaining = html.substring(pos, html_len)
                 val trimmed = remaining.trim()
                 if trimmed.len() > 0:
-                    val parent_id = stack[stack.len() - 1]
                     val tid = self.next_id
                     self.next_id = self.next_id + 1
-                    val tnode = DomNode.create(tid, NodeKind.Text, parent_id, trimmed)
-                    nodes = nodes.push(tnode)
-                    texts = texts.push(TextNode.create(tid, trimmed))
+                    texts.push(TextNode.create(tid, trimmed))
                 break
 
             # Text before '<'
             if lt > pos:
-                val text_chunk = html[pos:lt]
+                val text_chunk = html.substring(pos, lt)
                 val trimmed_chunk = text_chunk.trim()
                 if trimmed_chunk.len() > 0:
-                    val parent_id = stack[stack.len() - 1]
                     val tid = self.next_id
                     self.next_id = self.next_id + 1
-                    val tnode = DomNode.create(tid, NodeKind.Text, parent_id, trimmed_chunk)
-                    nodes = nodes.push(tnode)
-                    texts = texts.push(TextNode.create(tid, trimmed_chunk))
+                    texts.push(TextNode.create(tid, trimmed_chunk))
 
             val gt = html.index_of(">", lt)
             if gt < 0:
                 break
 
-            val tag_content = html[lt + 1:gt]
+            val tag_content = html.substring(lt + 1, gt)
             pos = gt + 1
 
             if tag_content.starts_with("/"):
-                # Closing tag — pop stack
+                # Closing tag — pop stack in place (O(1))
                 if stack.len() > 1:
-                    stack = stack[0:stack.len() - 1]
+                    val _ = stack.pop()
             else:
                 # Opening tag (or self-closing)
                 val is_self_closing = tag_content.ends_with("/")
                 val clean_tag = if is_self_closing:
-                    tag_content[0:tag_content.len() - 1].trim()
+                    tag_content.substring(0, tag_content.byte_len() - 1).trim()
                 else:
                     tag_content.trim()
 
                 val tag_name = extract_tag_name(clean_tag)
-                val parent_id = stack[stack.len() - 1]
-
                 val nid = self.next_id
                 self.next_id = self.next_id + 1
 
-                val node = DomNode.create(nid, NodeKind.Element, parent_id, tag_name)
-                nodes = nodes.push(node)
-
                 val attrs = extract_attributes(clean_tag)
                 val elem = Element(node_id: nid, tag_name: tag_name, attributes: attrs, namespace: "")
-                elems = elems.push(elem)
+                elems.push(elem)
 
                 if not is_self_closing and not is_void_element(tag_name):
-                    stack = stack.push(nid)
+                    stack.push(nid)
 
         tree.elements = elems
         tree.text_nodes = texts
@@ -199,7 +187,7 @@ fn extract_tag_name(tag_content: text) -> text:
     val space_idx = tag_content.index_of(" ", 0)
     if space_idx < 0:
         return tag_content.lower()
-    return tag_content[0:space_idx].lower()
+    return tag_content.substring(0, space_idx).lower()
 
 fn extract_attributes(tag_content: text) -> Dict<text, text>:
     """Extract attributes from tag content, preserving spaces inside quoted values."""
@@ -208,38 +196,52 @@ fn extract_attributes(tag_content: text) -> Dict<text, text>:
     if space_idx < 0:
         return attrs
 
-    val attr_text = tag_content[space_idx + 1:]
-    val n = attr_text.len()
-    var i = 0
+    val n = tag_content.byte_len()
+    var i = space_idx + 1
     while i < n:
-        while i < n and (attr_text[i:i + 1] == " " or attr_text[i:i + 1] == "\t" or attr_text[i:i + 1] == "\n"):
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b != 32 and b != 9 and b != 10:
+                break
             i = i + 1
         if i >= n:
             break
         val name_start = i
-        while i < n and attr_text[i:i + 1] != "=" and attr_text[i:i + 1] != " " and attr_text[i:i + 1] != "\t":
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b == 61 or b == 32 or b == 9:
+                break
             i = i + 1
-        val name = attr_text[name_start:i].trim()
-        while i < n and (attr_text[i:i + 1] == " " or attr_text[i:i + 1] == "\t"):
+        val name = tag_content.substring(name_start, i).trim()
+        while i < n:
+            val b = tag_content.byte_at(i)
+            if b != 32 and b != 9:
+                break
             i = i + 1
-        if i < n and attr_text[i:i + 1] == "=":
+        if i < n and tag_content.byte_at(i) == 61:
             i = i + 1
-            while i < n and (attr_text[i:i + 1] == " " or attr_text[i:i + 1] == "\t"):
+            while i < n:
+                val b = tag_content.byte_at(i)
+                if b != 32 and b != 9:
+                    break
                 i = i + 1
-            if i < n and (attr_text[i:i + 1] == "\"" or attr_text[i:i + 1] == "'"):
-                val quote = attr_text[i:i + 1]
+            if i < n and (tag_content.byte_at(i) == 34 or tag_content.byte_at(i) == 39):
+                val quote = tag_content.byte_at(i)
                 i = i + 1
                 val val_start = i
-                while i < n and attr_text[i:i + 1] != quote:
+                while i < n and tag_content.byte_at(i) != quote:
                     i = i + 1
-                attrs[name] = attr_text[val_start:i]
+                attrs[name] = tag_content.substring(val_start, i)
                 if i < n:
                     i = i + 1
             else:
                 val val_start = i
-                while i < n and attr_text[i:i + 1] != " " and attr_text[i:i + 1] != "\t":
+                while i < n:
+                    val b = tag_content.byte_at(i)
+                    if b == 32 or b == 9:
+                        break
                     i = i + 1
-                attrs[name] = attr_text[val_start:i]
+                attrs[name] = tag_content.substring(val_start, i)
         elif name != "":
             attrs[name] = ""
     return attrs
