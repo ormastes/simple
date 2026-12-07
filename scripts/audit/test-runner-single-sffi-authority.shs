@@ -1,17 +1,67 @@
 #!/bin/sh
 # Static lexical-boundary guard for the minimal child test runner.
 # This checks source shape only; it does not admit, sign, or verify a provider.
-set -eu
+set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 module="$root/src/app/test_runner_new/test_runner_single.spl"
 
-test "$(grep -c '^@unsafe(reason: "raw test-source/coverage text ABI; helper return types cannot carry I/O errors", capabilities: \[ffi\])$' "$module")" -eq 1
-test "$(grep -c '^@unsafe(reason: "raw procfs path-resolution ABI", capabilities: \[ffi\])$' "$module")" -eq 1
-test "$(grep -c '^extern fn \(rt_file_read_text\|rt_path_absolute\)' "$module")" -eq 2
-test "$(grep -c 'unsafe(capabilities: \[ffi\]): rt_file_read_text' "$module")" -eq 12
-test "$(grep -c 'rt_file_read_text(' "$module")" -eq 13
-test "$(grep -c 'unsafe(capabilities: \[ffi\]): rt_path_absolute' "$module")" -eq 3
-test "$(grep -c 'rt_path_absolute(' "$module")" -eq 4
+# --- verdict discipline (.claude/rules/vcs.md): verdict LAST on stdout,
+# --- PASS/FAIL/ERROR, exits 0/1/2, non-vacuity absolute. Inlined rather than
+# --- sourced: scripts/audit/ is scanned by check-guard-wiring.shs, so a shared
+# --- non-guard file in this directory would be mistaken for an unwired guard.
+CHECKED=0
+FAILURES=""
 
-echo 'Child test-runner SFFI authority: PASS declarations=2 lexical_calls=15 direct_call_shape=preserved artifact_admission=absent'
+need_file() {
+    if [ ! -f "$1" ]; then
+        echo "ERROR — nothing was checked (missing audited file: $1)"
+        exit 2
+    fi
+}
+
+# count <label> <file> <pattern> <expected>
+count() {
+    _got=$(grep -c "$3" "$2" 2>/dev/null || true)
+    [ -n "$_got" ] || _got=0
+    CHECKED=$((CHECKED + 1))
+    if [ "$_got" -ne "$4" ]; then
+        FAILURES="${FAILURES}${FAILURES:+; }$1 in $2: expected $4, got $_got"
+    fi
+}
+
+absent() { count "$1" "$2" "$3" 0; }
+
+verdict() {
+    if [ "$CHECKED" -eq 0 ]; then
+        echo "ERROR — nothing was checked ($1: zero assertions evaluated)"
+        exit 2
+    fi
+    if [ -n "$FAILURES" ]; then
+        echo "FAIL — $1: $FAILURES"
+        exit 1
+    fi
+    echo "PASS — $CHECKED assertion(s) checked, $1"
+    exit 0
+}
+
+need_file "$module"
+
+absent 'local raw rt_file_* extern declarations' "$module" \
+    '^extern fn rt_file_'
+absent 'raw rt_file_read_text call sites' "$module" \
+    'rt_file_read_text('
+count 'blessed std.nogc_sync_mut.io_runtime.{file_read} import' "$module" \
+    '^use std\.nogc_sync_mut\.io_runtime\.{file_read}$' 1
+count 'file_read call sites' "$module" \
+    'file_read(' 12
+count 'unsafe-annotated rt_path_absolute extern declaration' "$module" \
+    '^@unsafe(reason: "raw procfs path-resolution ABI", capabilities: \[ffi\])$' 1
+count 'rt_path_absolute extern declaration' "$module" \
+    '^extern fn rt_path_absolute(path: text) -> text?$' 1
+count 'lexically capability-gated rt_path_absolute call sites' "$module" \
+    'unsafe(capabilities: \[ffi\]): rt_path_absolute' 3
+count 'total rt_path_absolute occurrences (1 extern + 3 gated calls)' "$module" \
+    'rt_path_absolute(' 4
+
+verdict 'child test-runner SFFI authority (declarations=1 io_runtime_file_read_calls=12 lexical_raw_calls=3 direct_call_shape=preserved artifact_admission=absent)'
