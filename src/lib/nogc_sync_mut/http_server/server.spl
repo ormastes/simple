@@ -165,6 +165,7 @@ class SimpleHttpServer:
     # the server then only closes the connection.
     stream_handler: fn(HttpRequest, TcpStream) -> bool
     has_stream_handler: bool
+    inline_accept: bool
 
     static fn new(host: text, port: i32, router: Router) -> SimpleHttpServer:
         SimpleHttpServer(
@@ -176,7 +177,8 @@ class SimpleHttpServer:
             admission: ConnectionAdmission.new(DEFAULT_MAX_CONNECTIONS),
             request_parser: None,
             stream_handler: _no_stream_handler,
-            has_stream_handler: false
+            has_stream_handler: false,
+            inline_accept: false
         )
 
     # Explicit opt-in. The default constructor leaves request_parser=nil and
@@ -193,6 +195,11 @@ class SimpleHttpServer:
     me with_policy(policy: SecureServerPolicy) -> SimpleHttpServer:
         self.policy = policy
         self.admission = ConnectionAdmission.new(policy.max_connections)
+        self
+
+    me with_inline_accept() -> SimpleHttpServer:
+        """Handle admitted connections inline on the accept loop without spawning a worker thread."""
+        self.inline_accept = true
         self
 
     me start() -> Result<(), text>:
@@ -247,6 +254,8 @@ class SimpleHttpServer:
                         # configured parses on that owner before accepting the
                         # next connection; the default scalar path remains detached.
                         val _ = self.handle_connection_on_owner_v1(stream)
+                    elif self.inline_accept:
+                        SimpleHttpServer.handle_connection_admitted(self, stream)
                     else:
                         val handler = thread_spawn_with_args(stream, self, \conn_stream, server:
                             val srv: SimpleHttpServer = server
