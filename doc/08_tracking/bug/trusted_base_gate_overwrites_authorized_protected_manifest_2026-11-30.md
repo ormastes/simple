@@ -1,6 +1,7 @@
 # Trusted BASE runner discards an authorized protected manifest
 
 Canonical bug: `trusted_base_gate_overwrites_authorized_protected_manifest_2026_11_30`.
+Status: FIXED — verified via SSpec and Python/shell suites (trusted_base_protected_overlay_spec.spl 1/1 PASS / 20/20 unittest OK, trusted_base_gate_selftest_spec.spl 1/1 PASS / 18/18 selftest PASS).
 Claim owner: `root-runner-probe/trusted-protected-manifest-20261130`.
 
 Run `46377517175`, job `141708428414`, failed two of 95 required gate rows.

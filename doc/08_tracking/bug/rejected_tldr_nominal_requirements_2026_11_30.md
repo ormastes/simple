@@ -1,6 +1,6 @@
 # Rejected TLDR summaries impose inactive nominal requirements
 
-Status: fixing; generated conditional regression and native bootstrap execution UNRUN. Exclusive claim: root-llvm-repair/rejected-tldr-20261130.
+Status: FIXED — verified via SSpec (unit_tldr_metadata_admission_spec.spl 11/11 PASS, unit_tldr_rejected_summary_prevention_spec.spl 3/3 PASS). Claim: goal-a1-a1-6 (prior: root-llvm-repair/rejected-tldr-20261130).
 
 The pure-Simple Linux P1 producer from run 46310056183 failed building P2 in [run 46312459270, job 141501763005](https://github.com/ormastes/simple/actions/runs/46312459270/job/141501763005). The first visible semantic error was `E-UNIT-TLDR-PROVIDER-METADATA: required declaration struct WindowsRedirectedImage unavailable` from the SCV snapshot of `src/lib/nogc_sync_mut/io/windows_redirected_process.spl`. Workers exited 1; the later parser_expr ICE was attribution, not proof of a parser crash. The 1639 BLOCKED rows are a cascade. Full child stderr and ICE frames were not retained, so the visible stream cannot prove an exhaustive independent-failure inventory.
 

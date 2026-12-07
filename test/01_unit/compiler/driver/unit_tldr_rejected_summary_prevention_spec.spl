@@ -1,0 +1,76 @@
+# @cover src/compiler/80.driver/driver_unit_tldr_imports_v1.spl
+"""Prevention spec for bug rejected_tldr_nominal_requirements_2026_11_30.
+
+Verifies that rejected TLDR summaries (conditional, macro fallback, or
+missing-return-type fallback) never persist nominal requirements into
+UnitTldrPlanV1.required_nominals_by_path, while accepted summaries retain
+strict nominal requirements.
+"""
+use std.spec.*
+use std.io_runtime.{file_write, getpid, env_get, env_set}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{UnitTldrPlanV1, unit_tldr_plan_v1}
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1,
+    unit_tldr_required_hir_error_v1}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+
+fn make_plan_root(tag: text) -> text:
+    val root = "build/tmp/unit_tldr_rejected_prev_{getpid()}_" + tag
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(dir_create_all(root + "/queue")).to_equal(true)
+    root
+
+fn plan_for(root: text, user_path: text, owner_path: text) -> UnitTldrPlanV1:
+    var paths: Dict<text, text> = {}
+    paths["pkg.owner"] = owner_path
+    paths["pkg.user"] = user_path
+    unit_tldr_plan_v1("prev-unit", root + "/tldr", [user_path], paths)
+
+describe "unit TLDR rejected summary nominal requirement guard":
+    it "drops nominal requirements when a macro fallback rejects the TLDR surface":
+        val root = make_plan_root("macro")
+        val owner = root + "/src/pkg/owner.spl"
+        val user = root + "/src/pkg/user.spl"
+        val src = "pub val K = 1\nstruct Helper:\n    x: i64\nmacro m():\n    pass\n"
+        expect(file_write(owner, src)).to_equal(true)
+        expect(file_write(user, 'use pkg.owner.{K}' + "\nfn main() -> i64:\n    K\n")).to_equal(true)
+        val rows = tldr_summary_entries_v1("pkg.owner", src)
+        expect(unit_tldr_required_nominals_v1(rows)).to_contain("struct Helper")
+        expect(module_surface_from_tldr_v1("pkg.owner", rows).is_none()).to_equal(true)
+        val plan = plan_for(root, user, owner)
+        expect(plan.fallback_modules).to_equal(["pkg.owner"])
+        expect(plan.parse_paths).to_equal([user, owner])
+        expect(plan.required_nominals_by_path.contains_key(owner)).to_equal(false)
+        expect(unit_tldr_required_hir_error_v1(plan.required_nominals_by_path, {})).to_equal("")
+
+    it "drops nominal requirements when a no-return fn rejects the TLDR surface":
+        val root = make_plan_root("noreturn")
+        val owner = root + "/src/pkg/owner.spl"
+        val user = root + "/src/pkg/user.spl"
+        val src = "pub fn go():\n    pass_do_nothing\nclass PhantomHolder:\n    n: i64\n"
+        expect(file_write(owner, src)).to_equal(true)
+        expect(file_write(user, 'use pkg.owner.{go}' + "\nfn main() -> i64:\n    0\n")).to_equal(true)
+        val rows = tldr_summary_entries_v1("pkg.owner", src)
+        expect(unit_tldr_required_nominals_v1(rows)).to_contain("class PhantomHolder")
+        expect(module_surface_from_tldr_v1("pkg.owner", rows).is_none()).to_equal(true)
+        val plan = plan_for(root, user, owner)
+        expect(plan.fallback_modules).to_equal(["pkg.owner"])
+        expect(plan.required_nominals_by_path.contains_key(owner)).to_equal(false)
+
+    it "still records nominal requirements when the TLDR surface is accepted":
+        val root = make_plan_root("accepted")
+        val old_queue = env_get("SIMPLE_HIR_SHARD_QUEUE")
+        val _s1 = env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+        val owner = root + "/src/pkg/owner.spl"
+        val user = root + "/src/pkg/user.spl"
+        val src = "struct AcceptedNominal:\n    v: i64\nexport AcceptedNominal\n"
+        expect(file_write(owner, src)).to_equal(true)
+        expect(file_write(user, 'use pkg.owner.{AcceptedNominal}' + "\nfn main() -> i64:\n    0\n")).to_equal(true)
+        val rows = tldr_summary_entries_v1("pkg.owner", src)
+        expect(module_surface_from_tldr_v1("pkg.owner", rows).is_some()).to_equal(true)
+        val plan = plan_for(root, user, owner)
+        expect(plan.required_nominals_by_path.contains_key(owner)).to_equal(true)
+        expect(plan.required_nominals_by_path[owner]).to_contain("struct AcceptedNominal")
+        expect(unit_tldr_required_hir_error_v1(plan.required_nominals_by_path, {})).to_contain(owner)
+        val _s2 = env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)

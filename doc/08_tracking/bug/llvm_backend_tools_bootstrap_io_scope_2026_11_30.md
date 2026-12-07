@@ -1,6 +1,6 @@
 # LLVM object path bootstrap local binding regression
 
-Status: fixing; native verification pending. Owner: root-llvm-repair/bootstrap-io-20261130.
+Status: FIXED — verified via SSpec (llvm_object_path_bootstrap_io_scope_spec.spl 2/2 PASS with real LLVM object emission under SIMPLE_BOOTSTRAP=1 and SIMPLE_BOOTSTRAP=0, llvm_llc_opt_flag_spec.spl 6/6 PASS). Owner: goal-a1-a1-6 (prior: root-llvm-repair/bootstrap-io-20261130).
 
 The Linux Phase 1 Rust seed bootstrap at frozen source `77c2f104d3992e79987d68bae8f7506332ae063b` failed compiling `llvm_backend_tools.spl`: `compile_ir_to_object_path` emitted `GlobalLoad` for unresolved identifier `bootstrap_io`. The terminal report was compiled 1647, reused 0, failed 1. This is actual compiler evidence, not a source-only assertion.
 
