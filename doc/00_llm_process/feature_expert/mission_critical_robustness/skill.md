@@ -338,3 +338,10 @@ not treat the provider gate as independent evidence until that lands.
 (`fn_ret`, single-file, cycle-safe, ffi adapter breaks the chain); `call` rows keep
 surface `origin: call` but `root_origin: extern_return`. Cross-module fn_ret via SIF
 and nested-return/cast wrappers remain (todo 902-904).
+
+2026-12-07 rb-originfield (todo 951): `origin_import_graph.spl` summaries now carry
+aggregate origin: a constructor (local class/struct, or capitalised imported name)
+with a foreign arg, or a `x.f = foreign` assignment, makes `x.f` reads foreign
+(nested fields and wrapper-of-wrapper included). `MethodCall` joins `calls`; its
+receiver is param 0 of the callee summary (`self`), so boundary flows through
+methods use args index + 1. Callees still match by bare name (todo 1004).
