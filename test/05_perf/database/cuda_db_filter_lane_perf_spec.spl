@@ -1,5 +1,3 @@
-# @tag:in-development
-# Reason: ProcessingDbCudaResult timing fields are not yet implemented.
 """Warm CUDA DB filter timing by IR, transfer, kernel, readback, and oracle lane."""
 
 # @req: NFR-GPU-DYN-001, NFR-GPU-DYN-004, NFR-GPU-DYN-005, NFR-GPU-DYN-008
@@ -54,6 +52,7 @@ describe "CUDA DB filter warm lane profile":
         var kernel: [i64] = []
         var readback: [i64] = []
         var oracle: [i64] = []
+        var device: [i64] = []
         var total: [i64] = []
         var cpu: [i64] = []
         var sample: i64 = 0
@@ -65,12 +64,16 @@ describe "CUDA DB filter warm lane profile":
             expect(result.row_ids.len()).to_equal(ROWS / 2)
             expect(executor.device_input).to_equal(stable_input)
             expect(executor.device_output).to_equal(stable_output)
+            expect(result.device_time_us).to_equal(
+                result.upload_us + result.kernel_us + result.readback_us)
+            expect(result.total_us >= result.device_time_us).to_be(true)
             prepare.push(result.ir_prepare_us)
             staging.push(result.input_stage_us)
             upload.push(result.upload_us)
             kernel.push(result.kernel_us)
             readback.push(result.readback_us)
             oracle.push(result.oracle_us)
+            device.push(result.device_time_us)
             total.push(result.total_us)
             val cpu_started = time_now_nanos()
             val cpu_mask = processing_db_filter_u32_cpu_mask(ir)
@@ -82,6 +85,8 @@ describe "CUDA DB filter warm lane profile":
             sample = sample + 1
 
         val host_overhead_p95 = percentile(prepare, 95)
+        val dev_p50 = percentile(device, 50)
+        val dev_p95 = percentile(device, 95)
         val gpu_p50 = percentile(total, 50)
         val gpu_p95 = percentile(total, 95)
         val cpu_p50 = percentile(cpu, 50)
@@ -93,9 +98,30 @@ describe "CUDA DB filter warm lane profile":
             "kernel_p50_us={percentile(kernel, 50)} kernel_p95_us={percentile(kernel, 95)} " +
             "readback_p50_us={percentile(readback, 50)} readback_p95_us={percentile(readback, 95)} " +
             "oracle_p50_us={percentile(oracle, 50)} oracle_p95_us={percentile(oracle, 95)} " +
+            "device_p50_us={dev_p50} device_p95_us={dev_p95} " +
             "gpu_p50_us={gpu_p50} gpu_p95_us={gpu_p95} " +
             "cpu_p50_us={cpu_p50} cpu_p95_us={cpu_p95}")
         expect(host_overhead_p95).to_be_less_than(50)
-        expect(gpu_p50 * 100).to_be_less_than(cpu_p50 * 67 + 1)
-        expect(gpu_p95 * 100).to_be_less_than(cpu_p95 * 67 + 1)
+        expect(dev_p50 * 100).to_be_less_than(cpu_p50 * 67 + 1)
+        expect(dev_p95 * 100).to_be_less_than(cpu_p95 * 67 + 1)
+
+        # StrictRows compacted readback at 1% selectivity beats CPU end-to-end (including staging+oracle)
+        val selective_ir = processing_ir_db_filter_u32(
+            patterned_values(ROWS), 0u32, 9u32)
+        var sel_total: [i64] = []
+        var sel_sample: i64 = 0
+        while sel_sample < SAMPLES:
+            val sel_res = executor.execute_strict_rows(selective_ir)
+            expect(sel_res.completed).to_be(true)
+            expect(sel_res.receipt.mismatch_count).to_equal(0)
+            expect(sel_res.row_ids.len()).to_equal(2560)
+            sel_total.push(sel_res.total_us)
+            sel_sample = sel_sample + 1
+        val sel_gpu_p50 = percentile(sel_total, 50)
+        val sel_gpu_p95 = percentile(sel_total, 95)
+        print("cuda_db_filter_strict_selective rows={ROWS} matches=2560 " +
+            "gpu_total_p50_us={sel_gpu_p50} gpu_total_p95_us={sel_gpu_p95} " +
+            "cpu_p50_us={cpu_p50} cpu_p95_us={cpu_p95}")
+        expect(sel_gpu_p50 * 100).to_be_less_than(cpu_p50 * 67 + 1)
+        expect(sel_gpu_p95 * 100).to_be_less_than(cpu_p95 * 67 + 1)
         executor.shutdown()

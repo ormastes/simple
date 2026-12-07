@@ -3,6 +3,8 @@
 
 use std.nogc_sync_mut.io.tcp.{TcpStream}
 use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_byte_buffer}
+use std.common.types.{Capacity}
 use std.nogc_sync_mut.io.tcp_read_span.{
     TcpReadChunkSpanV1, TCP_READ_CHUNK_SPAN_MAX_V1,
     tcp_read_chunk_span_v1
@@ -315,7 +317,23 @@ fn _http_vector_scan_owned_v1(reader: HttpVectorBufferedReaderV1) -> HttpVectorS
         crlf_index: -1)
 
 fn _http_vector_append_range(dest: [u8], src: [u8], start: i64, count: i64) -> [u8]:
+    if count <= 0:
+        return dest
+    if dest.len() == 0 and start == 0 and count == src.len():
+        return src
     var out = dest
+    if out.len() == 0:
+        match text_byte_buffer(Capacity(value: count)):
+            case Ok(buf): out = buf
+            case Err(_): pass
+    elif count > 16:
+        match text_byte_buffer(Capacity(value: out.len() + count)):
+            case Ok(buf):
+                var grown = buf
+                for existing in out:
+                    grown.push(existing)
+                out = grown
+            case Err(_): pass
     var i: i64 = 0
     while i < count:
         out.push(src[(start + i) as i32])
@@ -412,7 +430,12 @@ fn _http_vector_read_line_owned_v1(reader: HttpVectorBufferedReaderV1) -> HttpVe
 fn _http_vector_read_body_owned_v1(reader: HttpVectorBufferedReaderV1,
         count: i64) -> HttpVectorBodyReadOwnedV1:
     var out = reader
-    var body: [u8] = []
+    var body: [u8] = if count > 0:
+        match text_byte_buffer(Capacity(value: count)):
+            case Ok(buf): buf
+            case Err(_): []
+    else:
+        []
     while body.len() < count:
         if out.cursor >= out.current.bytes.len():
             if out.eof:
@@ -450,6 +473,138 @@ fn _http_vector_line_payload_v1(raw: text, line_ending_crlf: bool) -> text:
         return raw.slice(0, raw.byte_len() - 2)
     request_line_without_terminator(raw)
 
+class _HttpVectorLinePayloadReadOwnedV1:
+    reader: HttpVectorBufferedReaderV1
+    payload: text
+    complete: bool
+    error: text
+
+fn _http_vector_trim_ows(s: text) -> text:
+    val n = s.byte_len()
+    if n == 0:
+        return s
+    val first = s.byte_at(0)
+    val last = s.byte_at(n - 1)
+    if first != 32 and first != 9 and first != 13 and first != 10 and
+            last != 32 and last != 9 and last != 13 and last != 10:
+        return s
+    s.trim()
+
+fn _http_vector_read_line_payload_owned_v1(reader: HttpVectorBufferedReaderV1,
+        too_long_label: text, incomplete_error: text,
+        invalid_encoding_error: text) -> _HttpVectorLinePayloadReadOwnedV1:
+    var out = reader
+    if out.cursor >= out.current.bytes.len():
+        if out.eof:
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: false,
+                error: http_vector_line_eof_error_v1([]))
+        match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
+            Err(error):
+                out.eof = true
+                return _HttpVectorLinePayloadReadOwnedV1(
+                    reader: out, payload: "", complete: false,
+                    error: "Failed to read request line: {error}")
+            Ok(chunk):
+                if chunk.bytes.len() == 0:
+                    out.eof = true
+                    return _HttpVectorLinePayloadReadOwnedV1(
+                        reader: out, payload: "", complete: false,
+                        error: http_vector_line_eof_error_v1([]))
+                out.current = chunk
+                out.cursor = 0
+    val scanned = _http_vector_scan_owned_v1(out)
+    out = scanned.reader
+    if scanned.newline_index >= 0:
+        val count = scanned.newline_index + 1
+        if count > RUNTIME_READ_LINE_CAP - 1:
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: false,
+                error: "431 {too_long_label} too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
+        val provider_crlf = scanned.crlf_index >= 0 and scanned.crlf_index + 1 == scanned.newline_index
+        val is_crlf = provider_crlf or
+            (scanned.newline_index > 0 and out.current.bytes[(out.cursor + scanned.newline_index - 1) as i32] == 13u8)
+        val payload_len = if is_crlf: scanned.newline_index - 1 else: scanned.newline_index
+        val start = out.cursor
+        out.cursor = out.cursor + count
+        if payload_len <= 0:
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: true, error: "")
+        val payload_bytes = _http_vector_append_range([], out.current.bytes, start, payload_len)
+        val decoded: text = match bytes_to_text_checked(payload_bytes):
+            case Ok(v): v
+            case Err(_):
+                return _HttpVectorLinePayloadReadOwnedV1(
+                    reader: out, payload: "", complete: false,
+                    error: invalid_encoding_error)
+        return _HttpVectorLinePayloadReadOwnedV1(
+            reader: out, payload: decoded, complete: true, error: "")
+    # Multi-chunk fallback: carry partial bytes across TCP read boundaries without re-scanning this chunk.
+    val first_advance = http_vector_line_chunk_advance_v1(
+        [], out.current.bytes, out.cursor, -1, -1)
+    var line: [u8] = first_advance.bytes
+    out.cursor = first_advance.cursor
+    if first_advance.error != "":
+        return _HttpVectorLinePayloadReadOwnedV1(
+            reader: out, payload: "", complete: false,
+            error: "431 {too_long_label} too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
+    var complete_ok = false
+    var line_ending_crlf = false
+    loop:
+        if out.cursor >= out.current.bytes.len():
+            if out.eof:
+                return _HttpVectorLinePayloadReadOwnedV1(
+                    reader: out, payload: "", complete: false,
+                    error: http_vector_line_eof_error_v1(line))
+            match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
+                Err(error):
+                    out.eof = true
+                    return _HttpVectorLinePayloadReadOwnedV1(
+                        reader: out, payload: "", complete: false,
+                        error: "Failed to read request line: {error}")
+                Ok(chunk):
+                    if chunk.bytes.len() == 0:
+                        out.eof = true
+                        return _HttpVectorLinePayloadReadOwnedV1(
+                            reader: out, payload: "", complete: false,
+                            error: http_vector_line_eof_error_v1(line))
+                    out.current = chunk
+                    out.cursor = 0
+        val next_scan = _http_vector_scan_owned_v1(out)
+        out = next_scan.reader
+        val advance = http_vector_line_chunk_advance_v1(
+            line, out.current.bytes, out.cursor,
+            next_scan.newline_index, next_scan.crlf_index)
+        line = advance.bytes
+        out.cursor = advance.cursor
+        if advance.error != "":
+            val err_msg = if advance.error.starts_with("431 Request line too long"):
+                "431 {too_long_label} too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline"
+            else:
+                advance.error
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: false, error: err_msg)
+        if advance.complete:
+            complete_ok = true
+            line_ending_crlf = advance.line_ending_crlf
+            break
+    if not complete_ok:
+        return _HttpVectorLinePayloadReadOwnedV1(
+            reader: out, payload: "", complete: false, error: incomplete_error)
+    val raw_line: text = match bytes_to_text_checked(line):
+        case Ok(v): v
+        case Err(_):
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: false,
+                error: invalid_encoding_error)
+    if not raw_line.ends_with("\n"):
+        return _HttpVectorLinePayloadReadOwnedV1(
+            reader: out, payload: "", complete: false, error: incomplete_error)
+    _HttpVectorLinePayloadReadOwnedV1(
+        reader: out,
+        payload: _http_vector_line_payload_v1(raw_line, line_ending_crlf),
+        complete: true, error: "")
+
 fn _http_vector_failure(reader: HttpVectorBufferedReaderV1,
         error: text) -> HttpRequestParseOwnedV1:
     HttpRequestParseOwnedV1(
@@ -470,16 +625,14 @@ fn _http_vector_parse_request(reader: HttpVectorBufferedReaderV1,
         max_header_line: i32, max_body: i32,
         max_read_iters: i32) -> HttpRequestParseOwnedV1:
     var out = reader
-    val request_line = _http_vector_read_line_owned_v1(out)
+    val request_line = _http_vector_read_line_payload_owned_v1(
+        out, "Request line", "400 Incomplete request line",
+        "400 Invalid request line encoding")
     out = request_line.reader
     if request_line.error != "": return _http_vector_failure(out, request_line.error)
     if not request_line.complete:
         return _http_vector_failure(out, "400 Incomplete request line")
-    val raw_request_line: text = match bytes_to_text_checked(request_line.bytes):
-        case Ok(v): v
-        case Err(_): return _http_vector_failure(out, "400 Invalid request line encoding")
-    val line = _http_vector_line_payload_v1(
-        raw_request_line, request_line.line_ending_crlf)
+    val line = request_line.payload
     if line == "": return _http_vector_failure(out, "Empty request line")
     if line.len() > max_request_line:
         return _http_vector_failure(out, "431 Request line too long: {line.len()} bytes")
@@ -510,28 +663,23 @@ fn _http_vector_parse_request(reader: HttpVectorBufferedReaderV1,
         read_iters = read_iters + 1
         if read_iters > max_read_iters:
             return _http_vector_failure(out, "408 Request header read iteration limit exceeded")
-        val header_read = _http_vector_read_line_owned_v1(out)
+        val header_read = _http_vector_read_line_payload_owned_v1(
+            out, "Header line", "400 Incomplete request headers",
+            "400 Invalid request header encoding")
         out = header_read.reader
-        if header_read.error.starts_with("431 Request line too long"):
-            return _http_vector_failure(out,
-                "431 Header line too long: truncated at {RUNTIME_READ_LINE_CAP} bytes without a newline")
+        if header_read.error.starts_with("431 "):
+            return _http_vector_failure(out, header_read.error)
         if header_read.error != "":
             return _http_vector_failure(out, "400 Incomplete request headers")
         if not header_read.complete:
             return _http_vector_failure(out, "400 Incomplete request headers")
-        val raw_header: text = match bytes_to_text_checked(header_read.bytes):
-            case Ok(v): v
-            case Err(_): return _http_vector_failure(out, "400 Invalid request header encoding")
-        if not raw_header.ends_with("\n"):
-            return _http_vector_failure(out, "400 Incomplete request headers")
-        val payload = _http_vector_line_payload_v1(
-            raw_header, header_read.line_ending_crlf)
+        val payload = header_read.payload
         if payload.len() > max_header_line:
             return _http_vector_failure(out, "431 Header line too long: {payload.len()} bytes")
         if payload == "": break
         if payload.starts_with(" ") or payload.starts_with("\t"):
             return _http_vector_failure(out, "400 Obsolete folded header is not supported")
-        val header = payload.trim()
+        val header = _http_vector_trim_ows(payload)
         if header == "":
             return _http_vector_failure(out, "400 Malformed whitespace-only header line")
         header_count = header_count + 1
@@ -540,8 +688,8 @@ fn _http_vector_parse_request(reader: HttpVectorBufferedReaderV1,
         val colon = header.index_of(":")
         if colon <= 0:
             return _http_vector_failure(out, "400 Malformed header line")
-        val name = header.slice(0, colon).trim()
-        val value = header.slice(colon + 1, header.byte_len()).trim()
+        val name = _http_vector_trim_ows(header.slice(0, colon))
+        val value = _http_vector_trim_ows(header.slice(colon + 1, header.byte_len()))
         if name == "" or name.contains(" ") or name.contains("\t"):
             return _http_vector_failure(out, "400 Invalid header name")
         headers.push((name, value))
