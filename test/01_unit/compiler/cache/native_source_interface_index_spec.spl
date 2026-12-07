@@ -37,6 +37,8 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.driver.cache.native_source_interface_index.{
     native_source_interface_index_from_sources_with_digests_v1,
     native_source_interface_index_lookup_v1}
+use compiler.driver.cache.native_interface_slice.{native_interface_decls_v1,
+    native_interface_whole_digest_v1}
 
 fn idx_src(path: text, authored: text, content: text) -> SourceFile:
     SourceFile(path: path, authored_path: authored, content: content, module_name: "probe.mod")
@@ -93,3 +95,38 @@ describe "native source interface index duplicate resolution":
             sources, ["src/a.spl", "src/a.spl"], [sha256_text(content), sha256_text(content)])
         val fact = native_source_interface_index_lookup_v1(result.unwrap(), "src/a.spl")
         expect(fact.valid).to_equal(true)
+
+    # Each fact is sliced in its own scratch scope and only the fact is kept
+    # (bug hir_mir_shard_retention_symbol_tables_2026-12-07): every retained
+    # declaration must still read as the direct slice after later facts reuse
+    # the released scratch.
+    it "keeps every sliced declaration intact once later facts are built":
+        var sources: [SourceFile] = []
+        var paths: [text] = []
+        var digests: [text] = []
+        var bodies: [text] = []
+        var i = 0
+        while i < 24:
+            val body = "use std.spec\n@allow(primitive_api)\npub fn f{i}(x: i64) -> i64:\n    x + {i}\n\nstruct S{i}:\n    field_{i}: text\n\nval K{i}: i64 = {i}\n"
+            val path = "src/m{i}.spl"
+            sources.push(idx_src(path, path, body))
+            paths.push(path)
+            digests.push(sha256_text(body))
+            bodies.push(body)
+            i = i + 1
+        val index = native_source_interface_index_from_sources_with_digests_v1(sources, paths, digests).unwrap()
+        i = 0
+        while i < 24:
+            val fact = native_source_interface_index_lookup_v1(index, paths[i])
+            val direct = native_interface_decls_v1(bodies[i])
+            expect(fact.valid).to_equal(true)
+            expect(fact.source_digest).to_equal(digests[i])
+            expect(fact.interface_digest).to_equal(native_interface_whole_digest_v1(direct))
+            expect(fact.decls.len()).to_equal(direct.len())
+            var d = 0
+            while d < direct.len() and d < fact.decls.len():
+                expect(fact.decls[d].digest).to_equal(direct[d].digest)
+                expect(fact.decls[d].names.join(",")).to_equal(direct[d].names.join(","))
+                expect(fact.decls[d].tokens.join(",")).to_equal(direct[d].tokens.join(","))
+                d = d + 1
+            i = i + 1

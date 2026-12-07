@@ -11,11 +11,12 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1,
     driver_preclosed_alias_resolution_count_v1}
 use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_indexed_v1,
-    preclosed_alias_index_enabled_v1, preclosed_alias_index_path_v1,
+    preclosed_alias_index_enabled_v1, preclosed_alias_index_path_v1, preclosed_alias_index_queue_v1,
     preclosed_alias_index_stamp_v1, preclosed_alias_index_encode_v1,
     preclosed_alias_index_decode_v1, PreclosedAliasIndexRowsV1}
 use compiler.driver.driver_source_loading.{
-    _driver_entry_import_dirname, _driver_collect_frozen_compiler_source_v1}
+    _driver_entry_import_dirname, _driver_collect_frozen_compiler_source_v1,
+    driver_scratch_sha256_text_v1}
 
 extern fn rt_getpid() -> i64
 extern fn rt_time_now_unix_micros() -> i64
@@ -171,6 +172,23 @@ describe "preclosed alias index":
         expect(preclosed_alias_index_enabled_v1("false")).to_equal(false)
         expect(preclosed_alias_index_enabled_v1(" off ")).to_equal(false)
 
+    # A MIR shard child has no HIR queue; its siblings share the index through
+    # the MIR shard queue instead of each repeating the walk.
+    it "shares the index through the MIR shard queue when there is no HIR queue":
+        expect(preclosed_alias_index_queue_v1("/h", "/m")).to_equal("/h")
+        expect(preclosed_alias_index_queue_v1("", "/m")).to_equal("/m")
+        expect(preclosed_alias_index_queue_v1("", "")).to_equal("")
+        val root = fresh_root("mirq")
+        val sources = fixture(root)
+        val queue = preclosed_alias_index_queue_v1("", root + "/queue")
+        val first = with_snapshot_indexed(sources, roots_of(root), root, true, queue)
+        expect(first.is_ok()).to_equal(true)
+        val before = driver_preclosed_alias_resolution_count_v1()
+        val second = with_snapshot_indexed(sources, roots_of(root), root, true, queue)
+        expect(second.is_ok()).to_equal(true)
+        expect(driver_preclosed_alias_resolution_count_v1()).to_equal(before)
+        expect_same_rows(first.unwrap(), second.unwrap())
+
     it "decodes only an index bound to the same stamp, row count and row range":
         val rows = PreclosedAliasIndexRowsV1(rows: [2, 0], names: ["file_system.types", "app.entry"])
         val wire = preclosed_alias_index_encode_v1(3, "stamp-a", rows)
@@ -203,3 +221,13 @@ describe "preclosed alias index":
         expect(preclosed_alias_index_stamp_v1([a, authored], ["/s"], "/s", "", ["/cwd"]) != base).to_equal(true)
         val edited = SourceFile(path: "/s/b.spl", authored_path: "", content: "fn b():\n    1\n", module_name: "b")
         expect(preclosed_alias_index_stamp_v1([a, edited], ["/s"], "/s", "", ["/cwd"]) != base).to_equal(true)
+
+    # The stamp and the phase-1 owners digest whole bodies in scratch; the
+    # digest must be the plain one, also on repeated and empty input.
+    it "digests in scratch exactly as sha256_text does":
+        val body = "pub fn sentinel() -> i64:\n    41\n"
+        expect(driver_scratch_sha256_text_v1(body)).to_equal(sha256_text(body))
+        expect(driver_scratch_sha256_text_v1(body)).to_equal(sha256_text(body))
+        expect(driver_scratch_sha256_text_v1("")).to_equal(sha256_text(""))
+        expect(driver_scratch_sha256_text_v1("abc")).to_equal(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
