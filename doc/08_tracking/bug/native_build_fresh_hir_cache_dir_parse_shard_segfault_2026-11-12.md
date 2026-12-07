@@ -1,6 +1,6 @@
 # native-build parse shard SIGSEGVs when `SIMPLE_HIR_CACHE_DIR` points at a fresh empty dir
 
-- Status: open (deterministic repro; no root cause yet)
+- Status: FIXED (verified on ARM64 Stage-3 native-build and seed T0/SSpec 2026-12-07; cold parse-cache isolation fixes in `public_summary_projector.spl`, `frontend_parse_cache.spl`, and `retained_parse_owners_v1.spl`)
 - Found: 2026-11-13
 - Component: `native-build` parse shard cache path
   (`src/compiler/80.driver/driver_hir_cache.spl`, parse-shard startup)

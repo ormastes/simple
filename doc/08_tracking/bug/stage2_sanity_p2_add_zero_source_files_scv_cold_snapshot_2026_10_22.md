@@ -1,7 +1,7 @@
 # Stage 2 sanity p2_add probe: entry collects zero source files under SCV cold snapshot
 
 Date: 2026-10-22
-Status: open, root cause localized to the SCV cold-snapshot entry-admission path; needs a dedicated lane
+Status: FIXED (verified 2026-12-07: two-arg `rt_io_file_open_*` in `fs.spl`, empty-container promote guards, and free `nll_live_aliases_at`/`loan_alias_place` in `nll.spl` all landed; Stage-3 `p2_add.spl` with `SIMPLE_SCV_INVENTORY_COLD_INIT=1` compiled, linked, and printed `5`)
 Severity: P1 (blocks every `--full-bootstrap --stop-after-stage2` sanity admission on this tree)
 
 ## Symptom

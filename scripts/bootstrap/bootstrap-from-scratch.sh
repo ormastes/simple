@@ -5352,6 +5352,13 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
   stage3_evidence_run_id="stage3-${PLATFORM}-$$"
   bootstrap_prepare_phase_cache "${stage3_provenance_dir}" stage2 \
     "${stage2_provenance_cache}" "${stage2_seed_absolute}" bootstrap-main
+  # A prior admitted Stage 2 sealed stage2-native-cache read-only (chmod -R a-w).
+  # Once reuse lineage validation passes above, restore owner-write before the
+  # Stage 2 rebuild runs; admission re-seals the cache below.
+  if [ "${bootstrap_selected_action:-}" = reuse ] &&
+     [ -d "${stage2_cache_absolute}" ] && [ ! -w "${stage2_cache_absolute}" ]; then
+    chmod -R u+w "${stage2_cache_absolute}" || exit 1
+  fi
   stage3_memory_snapshot="${stage3_provenance_dir}/memory-snapshot-v1.events"
   stage3_phase_profile="${stage3_provenance_dir}/phase-profile-v1.events"
   # Narrowly-scoped diagnostic pass-through for Stage 3.  Computed ONCE here and

@@ -3,7 +3,7 @@
 - **Date:** 2026-11-14
 - **Severity:** P1 (two live `cs` sessions reached 17.7 GB and 13.0 GB RSS after 22 h,
   starved the host, and made a bootstrap Stage 2 fail its RSS cap)
-- **Status:** resolved (Cranelift JIT / MIR string reclamation gaps fixed and regression-tested 2026-11-26, BF-3).
+- **Status:** FIXED (Cranelift JIT / MIR string reclamation gaps fixed and regression-tested 2026-11-26, BF-3; re-verified 2026-12-07 via `jit_caret_string_rss_reclaim` 5/5 PASS, `jit_array_field_release` 8/8 PASS, and live seed JIT 200k-iteration RSS delta 0 kB).
 - **Owner layer:** Rust seed codegen. Measured on the Cranelift JIT lane; LLVM `emit_drop` (`llvm/emitter.rs`) is also a no-op, so ahead-of-time native builds probably leak the same way (not measured). Not `src/app/llm_caret`.
 - **Related:** `seed_jit_array_copy_never_freed_2026-10-19.md` (same mechanism, array-copy case),
   `doc/01_research/compiler/memory_model/engine_memory_model_study_2026-11-14.md` P14

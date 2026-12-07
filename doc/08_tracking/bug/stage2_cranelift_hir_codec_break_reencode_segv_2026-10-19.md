@@ -1,6 +1,6 @@
 # Stage 2 (cranelift, core-c-bootstrap) HIR codec re-encode SIGSEGV on unlabeled `break`
 
-- Status: open
+- Status: FIXED (verified 2026-12-07: `enum_wire.spl` carrier preservation + `rt_enum_new<T>` and `hir_codec.spl` round-trip verified via Stage-3 HIR cache selfcheck on `stage2_module_path_naming.spl`, `enum_wire_boundary_native.spl`, and seed SSpec `hir_codec_break_reencode_repro_spec.spl` / `hir_codec_roundtrip_spec.spl`)
 - Severity: P1 — blocks the `--backend=cranelift` stage-2 admission sanity gate on Linux hosts without LLVM 23
 - Found: 2026-10-19, release_phase3 @ 4ab52ecd1f0, host x86_64-unknown-linux-gnu
 

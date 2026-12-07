@@ -3,8 +3,7 @@
 - **ID:** stage2_transient_promote_text_param_copy_2026-11-03
 - **Priority:** P1 (phase 3: every text digest computed inside an owned transient scope is a use-after-free;
   first seen as `capsule-identity-mismatch` on the stage3 hello build)
-- **Status:** open. No source workaround landed yet (see below); link-level interim in
-  `C:/dev/p3new/s3new/fable_patched/aot-7344b2ef...o`.
+- **Status:** FIXED (verified 2026-12-07: `box_runtime_generic_argument_v1` / `box_text_identity_v1` in `src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl` preserves text identity across erased `T`/`Any` parameters; verified via Stage-3 `native_transient_scope_raw_text_escape/main.spl` and seed SSpec `generic_text_arg_identity_spec.spl` + `generic_text_argument_owner_identity_spec.spl`).
 
 ## Symptom
 Stage3 hello build (HIR cache off, MIR + env patches applied) fails codegen with
