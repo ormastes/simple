@@ -662,7 +662,7 @@ spl_i64 rt_array_len(spl_i64 array_value) {
 
 spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value) {
     RtArray *array = rt_as_array(collection);
-    spl_i64 index = rt_index_arg(index_value);
+    spl_i64 index = index_value;
     if (!array) {
         return rt_nil();
     }
@@ -673,6 +673,22 @@ spl_i64 rt_array_get(spl_i64 collection, spl_i64 index_value) {
         return rt_nil();
     }
     return array->data[index];
+}
+
+spl_i64 rt_array_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
+    RtArray *array = rt_as_array(collection);
+    spl_i64 index = index_value;
+    if (!array) {
+        return 0;
+    }
+    if (index < 0) {
+        index = (spl_i64)array->len + index;
+    }
+    if (index < 0 || (spl_u64)index >= array->len) {
+        return 0;
+    }
+    array->data[index] = value;
+    return 1;
 }
 
 spl_i64 rt_array_get_text(spl_i64 collection, spl_i64 index_value) {
@@ -795,7 +811,7 @@ spl_i64 rt_index_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
 }
 
 spl_i64 rt_typed_words_u64_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
-    return rt_index_set(collection, index_value, value);
+    return rt_array_set(collection, index_value, value);
 }
 
 spl_i64 rt_typed_bytes_u8_push(spl_i64 collection, spl_i64 value) {
@@ -811,7 +827,7 @@ spl_i64 rt_typed_words_u32_push(spl_i64 collection, spl_i64 value) {
 }
 
 spl_i64 rt_typed_words_u32_set(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
-    return rt_index_set(collection, index_value, value & 0xffffffffLL);
+    return rt_array_set(collection, index_value, value & 0xffffffffLL);
 }
 
 spl_i64 rt_typed_words_u64_push(spl_i64 collection, spl_i64 value) {
@@ -832,7 +848,7 @@ spl_i64 rt_array_data_ptr_text(spl_i64 collection) {
 
 spl_i64 rt_array_set_len_known_text(spl_i64 collection, spl_i64 len_value) {
     RtArray *array = rt_as_array(collection);
-    spl_i64 len = rt_index_arg(len_value);
+    spl_i64 len = len_value;
     if (!array || len < 0 || (spl_u64)len > array->capacity) {
         return 0;
     }
@@ -841,7 +857,7 @@ spl_i64 rt_array_set_len_known_text(spl_i64 collection, spl_i64 len_value) {
 }
 
 spl_i64 rt_array_set_text(spl_i64 collection, spl_i64 index_value, spl_i64 value) {
-    return rt_index_set(collection, index_value, value);
+    return rt_array_set(collection, index_value, value);
 }
 
 /* rt_slice takes its three index arguments RAW, NOT tagged.
@@ -901,7 +917,7 @@ spl_i64 rt_slice(spl_i64 value, spl_i64 start_value, spl_i64 end_value, spl_i64 
 }
 
 spl_i64 rt_array_repeat(spl_i64 value, spl_i64 count_value) {
-    spl_i64 count = rt_index_arg(count_value);
+    spl_i64 count = count_value;
     spl_i64 array;
     if (count <= 0) {
         return rt_array_new(0);
@@ -932,7 +948,7 @@ spl_i64 rt_tuple_new(spl_i64 len_value) {
 
 spl_i64 rt_tuple_get(spl_i64 tuple_value, spl_i64 index_value) {
     RtTuple *tuple = rt_as_tuple(tuple_value);
-    spl_i64 index = rt_index_arg(index_value);
+    spl_i64 index = index_value;
     if (!tuple || index < 0 || (spl_u64)index >= tuple->len) {
         return rt_nil();
     }
@@ -941,7 +957,7 @@ spl_i64 rt_tuple_get(spl_i64 tuple_value, spl_i64 index_value) {
 
 spl_i64 rt_tuple_set(spl_i64 tuple_value, spl_i64 index_value, spl_i64 value) {
     RtTuple *tuple = rt_as_tuple(tuple_value);
-    spl_i64 index = rt_index_arg(index_value);
+    spl_i64 index = index_value;
     if (!tuple || index < 0 || (spl_u64)index >= tuple->len) {
         return 0;
     }
@@ -1238,7 +1254,7 @@ spl_i64 rt_contains(spl_i64 collection, spl_i64 value) {
     if (array) {
         spl_i64 len = rt_array_len(collection);
         for (spl_i64 i = 0; i < len; i = i + 1) {
-            if (rt_native_eq(rt_array_get(collection, rt_int(i)), value) > 0) {
+            if (rt_native_eq(rt_array_get(collection, i), value) > 0) {
                 return 1;
             }
         }
@@ -1279,7 +1295,7 @@ spl_i64 rt_find(spl_i64 collection, spl_i64 value) {
     if (array) {
         spl_i64 len = rt_array_len(collection);
         for (spl_i64 i = 0; i < len; i = i + 1) {
-            if (rt_native_eq(rt_array_get(collection, rt_int(i)), value) > 0) {
+            if (rt_native_eq(rt_array_get(collection, i), value) > 0) {
                 return i;
             }
         }
@@ -1403,8 +1419,8 @@ spl_i64 rt_string_from_byte_array(spl_i64 array_value) {
 
 spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_value) {
     RtArray *array = rt_as_array(array_value);
-    spl_i64 start = rt_index_arg(start_value);
-    spl_i64 len = rt_index_arg(len_value);
+    spl_i64 start = start_value;
+    spl_i64 len = len_value;
     spl_i64 out;
     if (!array || len <= 0) {
         return rt_array_new(0);
@@ -1430,7 +1446,7 @@ spl_i64 rt_bytes_slice(spl_i64 array_value, spl_i64 start_value, spl_i64 len_val
 
 spl_i64 rt_bytes_u8_at(spl_i64 array_value, spl_i64 index_value) {
     RtArray *array = rt_as_array(array_value);
-    spl_i64 index = rt_index_arg(index_value);
+    spl_i64 index = index_value;
     if (!array) {
         return 0;
     }
@@ -1907,7 +1923,7 @@ spl_i64 rt_byte_array_new(spl_i64 capacity_value) {
 spl_i64 rt_byte_array_new_len(spl_i64 len_value) {
     spl_i64 array = rt_array_new(len_value);
     RtArray *arr = rt_as_array(array);
-    spl_i64 len = rt_index_arg(len_value);
+    spl_i64 len = len_value;
     if (!arr || len <= 0) {
         return array;
     }
@@ -2257,7 +2273,7 @@ spl_i64 rt_typed_words_u32_at(spl_i64 array_value, spl_i64 index_value) {
     if (!arr) {
         return rt_int(0);
     }
-    spl_i64 i = rt_index_arg(index_value);
+    spl_i64 i = index_value;
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }
@@ -2269,7 +2285,7 @@ spl_i64 rt_typed_words_u64_at(spl_i64 array_value, spl_i64 index_value) {
     if (!arr) {
         return rt_int(0);
     }
-    spl_i64 i = rt_index_arg(index_value);
+    spl_i64 i = index_value;
     if (i < 0 || (spl_u64)i >= arr->len) {
         return rt_int(0);
     }
@@ -3810,4 +3826,34 @@ spl_i64 rt_closure_func_ptr(spl_i64 closure_value) {
         return 0;
     }
     return (spl_i64)closure->func_ptr;
+}
+
+spl_i64 rt_char_from_code(spl_i64 code) {
+    spl_u64 cp;
+    spl_u8 buf[4];
+    spl_i64 len = 0;
+    if (code < 0 || code > 0x10FFFFLL || (code >= 0xD800LL && code <= 0xDFFFLL)) {
+        return rt_string_new(0, 0);
+    }
+    cp = (spl_u64)code;
+    if (cp < 0x80ULL) {
+        buf[len++] = (spl_u8)cp;
+    } else if (cp < 0x800ULL) {
+        buf[len++] = (spl_u8)(0xC0ULL | (cp >> 6));
+        buf[len++] = (spl_u8)(0x80ULL | (cp & 0x3FULL));
+    } else if (cp < 0x10000ULL) {
+        buf[len++] = (spl_u8)(0xE0ULL | (cp >> 12));
+        buf[len++] = (spl_u8)(0x80ULL | ((cp >> 6) & 0x3FULL));
+        buf[len++] = (spl_u8)(0x80ULL | (cp & 0x3FULL));
+    } else {
+        buf[len++] = (spl_u8)(0xF0ULL | (cp >> 18));
+        buf[len++] = (spl_u8)(0x80ULL | ((cp >> 12) & 0x3FULL));
+        buf[len++] = (spl_u8)(0x80ULL | ((cp >> 6) & 0x3FULL));
+        buf[len++] = (spl_u8)(0x80ULL | (cp & 0x3FULL));
+    }
+    return rt_string_new((spl_i64)(spl_u64)buf, len);
+}
+
+spl_i64 char_from_code(spl_i64 code) {
+    return rt_char_from_code(code);
 }

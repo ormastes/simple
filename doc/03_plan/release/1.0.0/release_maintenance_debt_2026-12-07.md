@@ -41,3 +41,17 @@ Use `doc/07_guide/infra/tracking/sync_tracking_db_status.md` and canonical bug/T
 ## Fixed/handled log
 
 Batches 1–7 and the distinct issue-note batch record 205 exact tracking finding removals (not implementation fixes); the newly pinned distinct-note audit retains 897 findings. See [distinct issue notes and remaining owner inventory](release_maintenance_associated_notes_and_nonurgent_2026-12-07.md). See [batch 5](release_maintenance_phase1_batch5_2026-12-07.md) and [batch 6](release_maintenance_phase1_batch6_2026-12-07.md) identity reconciliation and [batch 7 P1 registration](release_maintenance_phase1_batch7_2026-12-07.md). New maintenance prerequisites and review tasks use TODO 985–999. See [phase 1 dispositions](inputs_2026-12-07/phase1_batch1_dispositions.sdn). The [test database identity repair](release_maintenance_test_db_reindex_2026-12-07.md) restores 486 conflicting ordinal associations while preserving all 1,345 recorded test outcomes; raw identity-validation follow-up is TODO 1000. No bug implementation or test execution is claimed fixed by these data-only changes. Update with exact IDs, dispositions, evidence paths and merged PRs as phases run; blocked entries must record prerequisite and next owner action. Research and baseline counts are complete for intake, not phase 1 reconciliation.
+
+### SimpleOS QEMU Qualification (TODO #962, 2026-12-07 ARM64 Linux host)
+
+- Host QEMU availability verified (`PATH=/home/yoon/.local/simpleos-tools/bin:$PATH`): `qemu-system-{x86_64,arm,aarch64,riscv32,riscv64}` 8.2.2 all pass `accelerator_probe_status=pass` (`tcg`).
+- Harness & probe checks passed:
+  - `sh scripts/check/check-sosix-qemu-matrix.shs --self-test` -> PASS (`sosix_qemu_matrix_self_test=pass`).
+  - `sh scripts/check/check-simpleos-three-arch-qemu-bundle.shs --self-test` -> PASS (`7/7`).
+  - `sh scripts/os/build-simpleos-riscv64-hello-kernel.shs --selftest` -> PASS (`3/3`).
+  - `sh scripts/os/build_simpleos_fs_exec_probe.shs` (`x86_64`, `arm64`, `riscv64`) -> PASS (`clang-18` + `ld.lld`).
+- Exact live blockers observed:
+  1. `check-sosix-qemu-matrix.shs --all-guests --preflight` -> `ready_count=0`, `blocked_count=6`, `sosix_qemu_matrix_status=blocked`, `sosix_qemu_matrix_reason=unusable-spec-runtime` (neither Stage-3 `bin/simple` nor seed `bin/local/simple` is an admitted Stage-4 CLI, and all 6 `build/os/*.elf` guest kernels are absent).
+  2. `check-simpleos-server-fs-launch-qemu.shs` -> `FAIL simpleos_server_fs_launch missing_web_artifact` (`build-simpleos-server-artifacts.shs` requires an admitted Stage-4 CLI + x86_64 SimpleOS sysroot + `libsimple_runtime.a`).
+  3. `check-simpleos-arm64-servers-qemu.shs` -> `FAIL: missing required command: socat` (and requires Stage-4 compiler admission receipt + `build/os/sysroot-aarch64`).
+  4. `test/03_system/os/server/simpleos_server_execution_matrix_spec.spl` -> `0/6` on seed (no `socat`/Stage-4 artifacts for ARM64 QEMU, no physical UNO Q or Linux comparison target).

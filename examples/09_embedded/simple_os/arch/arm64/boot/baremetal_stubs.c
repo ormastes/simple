@@ -1270,7 +1270,7 @@ RuntimeValue rt_array_set_len_known_text(RuntimeValue arr, RuntimeValue len)
     if (!IS_HEAP(arr)) return FALSE_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return FALSE_VALUE;
-    int64_t n = DECODE_INT(len);
+    int64_t n = (int64_t)len;
     if (n < 0 || (uint32_t)n > a->cap) return FALSE_VALUE;
     a->len = (uint32_t)n;
     return TRUE_VALUE;

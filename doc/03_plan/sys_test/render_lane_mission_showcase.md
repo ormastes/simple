@@ -51,3 +51,18 @@ the guest and execute the capture wrappers without seed fallback. Retain
 with the command above after producing the four real artifacts.
 
 # TODO: [rendering][P0] BLOCKED: run the four-lane QEMU/container Vulkan mission showcase with an admitted self-hosted CLI, producer receipts, and an allocation-cap receipt; see TODO DB row 277 and this plan's resume command.
+
+## 2026-12-07 ARM64 Host Qualification Check (TODO #198)
+
+Checked on Linux aarch64 host (`NVIDIA Thor`):
+- Host Vulkan hardware present: `vulkaninfo --summary` reports `NVIDIA Thor`, Vulkan `1.4.329`, driver `595.78` (`/etc/vulkan/icd.d/nvidia_icd.json`).
+- Host virtualization/firmware assets present: `qemu-system-aarch64` `8.2.2`, `AAVMF_CODE.fd`, `AAVMF_VARS.fd`, `vendor/limine/BOOTAA64.EFI`, `docker`.
+- Contract & selftest checks run:
+  - `SIMPLE_RUST_SEED_WARNING=0 bin/local/simple test test/03_system/check/render_lane_mission_showcase_spec.spl --mode=interpreter` -> PASS (`5/5`, seed T0/SSpec).
+  - `sh scripts/check/check-virtio-gpu-capset-qemu.shs --self-test` -> PASS.
+  - `sh scripts/check/check-simpleos-qemu-host-gpu-2d.shs --self-test` -> PASS.
+  - `SIMPLE_BIN=bin/local/simple sh scripts/check/check-simpleos-arm64-wm-vulkan-pixel-evidence.shs --selftest` -> PASS (`25` fixtures, seed).
+  - `SIMPLE_2D_BACKEND=cpu_simd SIMPLE_RUST_SEED_WARNING=0 bin/local/simple run examples/06_io/ui/rendering/rendering_2d_core.spl` -> PASS (`showcase status=pass`, `230415` bytes PPM).
+- Observed blockers preventing live 4-lane execution on this host:
+  1. No admitted Stage-4 self-hosted full CLI (`bin/simple` is Stage-3 `simple-bootstrap 1.0.0-rc.1` supporting `compile` and `native-build` only; `check-simpleos-arm64-wm-vulkan-pixel-evidence.shs --selftest` fails with `error: unknown command 'run'`).
+  2. Missing `build/os/simpleos_arm64_desktop_engine2d.elf`; `scripts/check/build-simpleos-arm64-desktop-engine2d-attested.shs` requires a signed LLVM `23.1` provider (`LLVM_23_1_PREFIX`) and an admitted Stage-4 compiler.
