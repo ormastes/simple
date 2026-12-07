@@ -4,8 +4,15 @@ use app.scv.gateway_publish_client_v2.{
     scv_gateway_publish_client_normalize_url_v2,
     scv_gateway_publish_client_target_v2,
     scv_gateway_publish_client_call_v2,
+    scv_gateway_publish_build_candidate_v2,
     scv_gateway_publish_client_command_v2
 }
+use app.io.mod.{process_run_bounded}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishRequestV2}
 use app.scv.db.git_candidate.{DbGitCandidateFile}
 use app.scv.gateway_commands_v1.{scv_gateway_command_v1}
@@ -103,7 +110,62 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
 
         val routed = scv_gateway_command_v1(["publish", "--help"])
         expect(routed.exit_code).to_equal(0)
-        expect(routed.output).to_contain("prepare|reconcile|topic|landing-reconcile")
+        expect(routed.output).to_contain("prepare|reconcile|topic|landing-reconcile|commit")
+
+        val commit_missing_head = scv_gateway_publish_client_command_v2([
+            "commit", "--url", "http://127.0.0.1:24321", "--repository", "repo-42",
+            "--request-id", "req-1", "--token-env", "SCV_TOKEN",
+            "--inline-file", "a.spl=fn a(): 1\n"
+        ])
+        expect(commit_missing_head.exit_code).to_equal(1)
+        expect(commit_missing_head.output).to_contain("invalid_request")
+
+        val commit_with_oid = scv_gateway_publish_client_command_v2([
+            "commit", "--url", "http://127.0.0.1:24321", "--repository", "repo-42",
+            "--request-id", "req-1", "--token-env", "SCV_TOKEN",
+            "--expected-base-head", "1111111111111111111111111111111111111111",
+            "--candidate-oid", "2222222222222222222222222222222222222222",
+            "--inline-file", "a.spl=fn a(): 1\n"
+        ])
+        expect(commit_with_oid.exit_code).to_equal(1)
+        expect(commit_with_oid.output).to_contain("invalid_request")
+
+    it "builds Git SHA-1 commit bytes and OID matching git write-tree and hash-object":
+        val files = [
+            DbGitCandidateFile(path: "foo/a.txt", content: "nested a\n"),
+            DbGitCandidateFile(path: "foo-bar.txt", content: "sibling\n"),
+            DbGitCandidateFile(path: "root.sdn", content: "version: 1\n")
+        ]
+        val base_head = "1111111111111111111111111111111111111111"
+        val (built_oid, built_bytes) = scv_gateway_publish_build_candidate_v2(
+            base_head, files, "scv candidate msg", "SCV Settlement", "scv-settlement@invalid", 1700000000
+        ).unwrap()
+
+        val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val scratch = secure_temp_dir_raw(base_tmp, "scv-client-commit-hash-")
+        val (_init_out, _init_err, init_code) = process_run_bounded("git",
+            ["--no-replace-objects", "-C", scratch, "init", "--bare", "--template=", "--object-format=sha1", "."], 30000, 65536)
+        expect(init_code).to_equal(0)
+        for f in files:
+            val payload_path = scratch + "/.payload"
+            expect(file_write_bytes(payload_path, text_to_utf8_bytes(f.content))).to_equal(true)
+            val (blob_oid, _b_err, b_code) = process_run_bounded("git",
+                ["--no-replace-objects", "-C", scratch, "hash-object", "-w", "--no-filters", "--", payload_path], 30000, 65536)
+            expect(b_code).to_equal(0)
+            val (_idx_out, _idx_err, idx_code) = process_run_bounded("git",
+                ["--no-replace-objects", "-C", scratch, "update-index", "--add", "--cacheinfo", "100644,{blob_oid.trim()},{f.path}"], 30000, 65536)
+            expect(idx_code).to_equal(0)
+        val (tree_oid, _t_err, t_code) = process_run_bounded("git",
+            ["--no-replace-objects", "-C", scratch, "write-tree"], 30000, 65536)
+        expect(t_code).to_equal(0)
+        val commit_file = scratch + "/.commit"
+        expect(file_write_bytes(commit_file, text_to_utf8_bytes(built_bytes))).to_equal(true)
+        val (git_oid, _c_err, c_code) = process_run_bounded("git",
+            ["--no-replace-objects", "-C", scratch, "hash-object", "-t", "commit", "-w", "--no-filters", "--", commit_file], 30000, 65536)
+        expect(c_code).to_equal(0)
+        expect(built_oid).to_equal(git_oid.trim())
+        expect(built_bytes).to_contain("tree " + tree_oid.trim() + "\n")
+        expect(dir_remove_all(scratch)).to_equal(true)
 
     it "fails closed on production TLS and validates loopback TLS-terminated proxy requirements":
         expect(scv_gateway_tls_server_supported_v1()).to_equal(false)
