@@ -1,6 +1,6 @@
 # Bootstrap intensive acceptance harness fabricates evidence
 
-Status: **fixing; acceptance harness in development; functionality UNVERIFIED**.
+Status: **fix-implemented-verification-pending; acceptance harness in development; functionality UNVERIFIED**.
 Severity: P1. This issue concerns the acceptance harness only. It does not label
 compiler/bootstrap production behavior unfinished. Original run on frozen8c/P1
 reported35passed1failed; none of those36 criteria called a compiler/bootstrap
@@ -94,3 +94,7 @@ SSDOC-ORA-001 (no real executed assertion/compiler oracle). Its authored Active
 count is scenario inventory, notPASS. Prior qualified lifecycle-policy evidence
 is reused; no runtime scenario replay occurred. This current manual documents
 unfinished acceptance debt and must not be presented as conformance proof.
+
+## 2026-12-07 Verification Addendum (`goal-a3-a1-5`)
+
+- Re-ran `SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/02_integration/compiler/bootstrap_intensive_spec.spl --mode=interpreter`: `36 total, 0 passed, 36 failed` (explicit tracked in-development failures, 0 fabricated passes). Status transitioned to `fix-implemented-verification-pending` (`wait-verify`) until real compiler/bootstrap owner checks replace the 36 explicit failures.

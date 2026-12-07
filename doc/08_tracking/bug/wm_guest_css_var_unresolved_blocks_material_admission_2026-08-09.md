@@ -438,3 +438,8 @@ window material.
   - `SIMPLE_LIB=.../src simple.exe test test/01_unit/os/wm_bf10/bf10_theme_css_provenance_spec.spl --mode=interpreter` (`5 passed, 0 failed`)
 - **QEMU Verification Needed:**
   - Boot the built SimpleOS WM diskless desktop image under QEMU and verify window material admission and rendered DOM CSS variables resolve with zero missing-theme rejections.
+
+## 2026-12-07 Verification Addendum (`goal-a3-a1-5`)
+
+- **Disposition:** remains `fix-implemented-verification-pending` (`wait-verify`).
+- **Remaining guest gate:** `scripts/check/check-simpleos-wm-fullscreen-evidence.shs` rung (d) requires `mcopy` (`mtools`, absent on host) and a Stage-3/LLVM x86_64 freestanding build of `gui_entry_desktop.spl` (blocked on `simpleos_native_linkers.spl` Stage-3 redeploy; seed Cranelift rejects `baremetal/x86/io.spl` inline asm). Standalone `css_var_transport_probe_entry.spl` linked without `--source src/os` hit `[PANIC] 0x8395090` before `spl_start` with 403 fabricated stubs.

@@ -1,6 +1,6 @@
 # Cache authority fixtures use nonportable roots
 
-Status: **fixing; test portability patch UNVERIFIED**. This is fixture debt,
+Status: **fix-implemented-verification-pending; test portability patch partially verified**. This is fixture debt,
 not a declaration that the compiler/cache product is in development.
 
 Frozen source8c/P1 diagnostic receipts22,28,42,44 reach unavailable cache root
@@ -53,4 +53,15 @@ before real positive/negative storage checks. Original cap closures remain.
 Current patch and manuals are not release qualification or verifyPASS.
 
 Metadata review: all four manuals are current. Every scan retains one SSDOC-TRC-003 blocker for declared requirements without scenario bindings (effective score 49). Their process exits were zero, but this is not verification PASS. Functional qualification remains pending on a supported native provider; no P1 unsupported-authority cases were retried.
+
+## 2026-12-07 Update (`goal-a3-a1-5`) — Host Authority Buffer & Quarantine Binding Fixes (`fix-implemented-verification-pending`)
+
+- **Fixes:**
+  - `src/lib/common/cache_host_authority_v1.spl`: marked `rt_cache_host_pread_receipt_v1` `out` parameter as `out: &mut [u8]`, passed `&mut out` in `cache_host_pread_receipt_v1` / `cache_host_pread_sealed_v2`, and added `cache_host_quarantine_child_v1(quarantine: CacheChildAuthorityV1, ...)`.
+  - `src/compiler/80.driver/cache/cas/verified_cas_store.spl`: switched `cache_host_quarantine_v1` on `CacheChildAuthorityV1` to `cache_host_quarantine_child_v1`.
+- **Verified (`--mode=interpreter`):**
+  - `test/02_integration/compiler/cache/reader_pin_gc_guard_spec.spl`: `4 total, 4 passed, 0 failed`.
+  - `test/02_integration/compiler/cache/gateway_reader_pin_spec.spl`: `3 total, 2 passed, 1 failed` (`serves only a canonical object...` now passes; remaining failure writes `"00"` to a `0o444` CAS file where `file_write` returns `false`).
+  - `test/02_integration/compiler/cache/coherent_snapshot_cas_spec.spl`: `9 total, 7 passed, 2 failed` (`shares identical envelopes...` now passes; remaining failures hit `file_write` on `0o444` + `rt_cache_host_quarantine_v1` hardlink preservation and `Ok(present: false)` vs `Err` on symlink `O_NOFOLLOW`).
+  - `reverse_reference_coordinator_p5_spec.spl`: timed out >4m under interpreted SHA256; requires compiled-mode execution.
 

@@ -1,4 +1,7 @@
 # Entry-closure freestanding cranelift codegen defects found chasing first desktop frame (2026-07-16/17)
+
+Status: fix-implemented-verification-pending
+
 ## Status: fix-implemented-verification-pending (2026-11-27 W2-4; prior 2026-11-11 p3-seedA note: seed-side codegen defects C1–C8 are
   resolved or non-reproducing on the current seed (see the dated addendum:
   C1/C8 landed root fixes are ancestors of the lane base; C2–C6 confirmed
@@ -1720,3 +1723,12 @@ Disposition: BLOCKED. Header flipped Open → BLOCKED 2026-11-11 (lane p3-seedA)
 - **OS/entry-closure fix:** Replaced remaining scalar `.to_u32()` alias-bridge calls with explicit `as u32` casts across `examples/09_embedded/simple_os/arch/x86_64/gui_entry_desktop.spl`, `gui_entry_browser.spl`, `gui_entry_engine2d.spl`, `gui_entry_engine2d_virtio.spl`, and `gui_entry_engine2d_virtio_factory.spl`.
 - **Host specs:** Added `test/01_unit/os/gui/x86_64_entry_u32_cast_contract_spec.spl` (`1 total, 1 passed, 0 failed`) and re-verified `test/01_unit/os/kernel_bf9/bf9_freestanding_init_and_u32_contract_spec.spl` (`2 total, 2 passed, 0 failed`).
 - **Waiting-for:** x86_64 freestanding native-build + QEMU desktop boot verification (`build-simpleos-x86-64-desktop-engine2d-kernel.shs`, `run_simpleos_q35_smoke.shs`, `simpleos_native_build_entry_closure_spec.spl`) including the `vfs_boot_init.spl` C8 check.
+
+## 2026-12-07 Update (`goal-a3-a1-5`) — OS closure compile fixes & cross-clang linker fix (`fix-implemented-verification-pending`)
+
+- **OS closure fixes** unblocked during `build-simpleos-x86-64-desktop-engine2d-kernel.shs`:
+  - `src/os/compositor/compositor_engine2d.spl`: unwrap `env_get(...) ?? ""`.
+  - `src/os/kernel/acpi/madt.spl`: unwrap `if val phys = madt_phys:` before `phys_to_virt(phys)`.
+  - `src/os/kernel/boot/mmio_hardware.spl`, `src/os/kernel/arch/x86_64/boot.spl`, `src/os/kernel/boot/limine_boot.spl`: centralized `extern fn _get_kernel_end() -> u64` behind `pub fn boot_kernel_end() -> u64` to resolve `ambiguous private call _get_kernel_end`.
+- **Cross-host linker fix**: updated `compile_simpleos_x86_64_asm` in `src/compiler/70.backend/backend/simpleos_native_linkers.spl` to invoke `simpleos_x86_64_clang()?` with `--target=x86_64-unknown-none-elf` instead of bare `"cc"` (which rejected `-m64` on aarch64 hosts).
+- **Remaining gate (`wait-verify`):** seed Cranelift (`bin/local/simple`) still stops on inline assembly in `src/lib/nogc_async_mut_noalloc/baremetal/x86/io.spl` (`E-ASM-OPERANDS-UNSUPPORTED`; `compiled=7 reused=1196 failed=1`), while prebuilt Stage-3 `bin/simple` requires redeploy to pick up `simpleos_native_linkers.spl` before running `build-simpleos-x86-64-desktop-engine2d-kernel.shs --backend llvm` and `run_simpleos_q35_smoke.shs`.
