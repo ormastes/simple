@@ -391,7 +391,12 @@ Open pure-Simple work carried forward:
    18 (the SDL3 family mirrors batch-9 glfw exactly, verified against
    runtime_sdl3.c: available 1/0, create 0-failed, destroy WINDOW_STATUS,
    pop returns event KIND 0-when-none, event-record getters; baseline
-   -18). Frontier remaining: audio_sffi 36, vulkan_sffi 34,
-   graphics2d_sffi 48, rapier2d_sffi 48, process_ops 59, then torch 138 /
-   sffi 121 / nogc_async_mut io 62 / simple_core 46 / engine2d 38 /
+   -18). Batches 24-26 (2026-12-07,
+   #15059, #15063, #15071) took `audio_sffi` 36 (miniaudio wrappers,
+   twin-verified; baseline -35), `io/vulkan_sffi` 34 (the
+   graphics-pipeline vulkan family, twin-verified; no baseline rows), and
+   `graphics2d_sffi` 48 (the Lyon tessellation family, conventions from
+   the file's own hints + docs.rs/lyon; baseline -48). Frontier remaining:
+   rapier2d_sffi 48, process_ops 59, then torch 138 / sffi 121 /
+   nogc_async_mut io 62 / simple_core 46 / engine2d 38 /
    app-interpreter-ffi 17 and the rest.
