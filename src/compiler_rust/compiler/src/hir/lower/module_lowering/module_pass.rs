@@ -2603,7 +2603,15 @@ impl Lowerer {
                                 &impl_method_names,
                                 &impl_block.methods,
                             );
-                            if let Some((trait_def, _)) = imported_trait_def {
+                            if let Some((selected_trait, _)) = imported_trait_def {
+                                let trait_def = super::trait_impl_conformance::resolve_conforming_trait(
+                                    &ast_module.items,
+                                    &selected_trait,
+                                    trait_name,
+                                    &type_name,
+                                    &impl_method_names,
+                                )
+                                .unwrap_or(&selected_trait);
                                 for default_method in &trait_def.methods {
                                     if default_method.is_abstract
                                         || impl_method_names.contains(default_method.name.as_str())
@@ -3465,11 +3473,19 @@ impl Lowerer {
                     methods_map.insert(method.name.clone(), fn_name);
                 }
 
-                if let Some((trait_def, imported_source)) =
+                if let Some((selected_trait, imported_source)) =
                     self.select_impl_trait_or_imported(items, trait_name, &impl_method_names, &impl_block.methods)
                 {
-                    super::trait_impl_conformance::check_trait_impl_conformance(
-                        items, &trait_def, trait_name, type_name, &impl_method_names)?;
+                    let conforming_trait = super::trait_impl_conformance::resolve_conforming_trait(
+                        items,
+                        &selected_trait,
+                        trait_name,
+                        type_name,
+                        &impl_method_names,
+                    )?;
+                    let switched_to_local = !std::ptr::eq(conforming_trait, &selected_trait);
+                    let trait_def = conforming_trait.clone();
+                    let imported_source = if switched_to_local { None } else { imported_source };
                     for default_method in &trait_def.methods {
                         if default_method.is_abstract || impl_method_names.contains(default_method.name.as_str()) {
                             continue;
@@ -3518,7 +3534,7 @@ fn methods_owner(methods: &[simple_parser::ast::FunctionDef]) -> Option<String> 
     Lowerer::flatten_owner_of(methods.iter().flat_map(|m| m.attributes.iter().map(|a| a.name.as_str())))
 }
 
-fn select_impl_trait_by_overlap<'a>(
+pub(super) fn select_impl_trait_by_overlap<'a>(
     candidates: &[&'a simple_parser::ast::TraitDef],
     impl_method_names: &std::collections::HashSet<&str>,
 ) -> Option<&'a simple_parser::ast::TraitDef> {

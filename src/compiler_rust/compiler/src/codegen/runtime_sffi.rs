@@ -1794,6 +1794,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_observe_value", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_ack_value", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_reserved_confirm_release_value", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_process_observation_v4_reserved_abandon_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_start_value", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_start_pinned_value", &[I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_process_observation_v4_poll_value", &[I64, I64], &[I64]),

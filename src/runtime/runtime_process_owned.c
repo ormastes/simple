@@ -3727,6 +3727,7 @@ static pthread_mutex_t pov4_reservations_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pov4_reservation_test_retry_collect;
 static int pov4_reservation_test_drop_start;
 static int pov4_reservation_test_corrupt_observe;
+static int pov4_reservation_test_corrupt_observe_ticket;
 static int pov4_reservation_test_corrupt_ack;
 #endif
 
@@ -4232,8 +4233,8 @@ static SplArray* pov4_freeze_terminal(Pov4Slot* owner) {
     return tuple;
 }
 
-static void pov4_abandon_unpublished(uint32_t index) {
-    if (index >= POV4_SLOTS || pov4_slots[index].reservation_token) return;
+static int pov4_abandon_slot_reaped(uint32_t index) {
+    if (index >= POV4_SLOTS) return 0;
     Pov4Slot* owner = &pov4_slots[index];
     RtOwnedSlot* core = owned_token_acquire(owner->core, NULL);
     if (core) {
@@ -4271,12 +4272,18 @@ static void pov4_abandon_unpublished(uint32_t index) {
         pthread_mutex_lock(&pov4_slots_lock);
         owner->busy = 0;
         pthread_mutex_unlock(&pov4_slots_lock);
-        return;
+        return 0;
     }
     pthread_mutex_lock(&pov4_slots_lock);
     RT_OWNED_HOST_FREE(owner->stdout_bytes); RT_OWNED_HOST_FREE(owner->stderr_bytes);
     memset(owner, 0, sizeof(*owner));
     pthread_mutex_unlock(&pov4_slots_lock);
+    return 1;
+}
+
+static void pov4_abandon_unpublished(uint32_t index) {
+    if (index >= POV4_SLOTS || pov4_slots[index].reservation_token) return;
+    (void)pov4_abandon_slot_reaped(index);
 }
 
 SplArray* rt_process_observation_v4_poll_value(SplArray* ticket,
@@ -7812,6 +7819,9 @@ SplArray* rt_process_observation_v4_reserved_ack_value(int64_t token, SplArray* 
     (void)token; (void)digest; return NULL;
 }
 int64_t rt_process_observation_v4_reserved_confirm_release_value(int64_t token) {
+    (void)token; return -ENOTSUP;
+}
+int64_t rt_process_observation_v4_reserved_abandon_value(int64_t token) {
     (void)token; return -ENOTSUP;
 }
 int64_t rt_process_observation_v6_reserved_start_deferred_admitted_value(

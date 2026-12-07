@@ -2247,6 +2247,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_process_observation_v4_reserved_observe_value", pov4::reservation_unavailable);
         insert_simple!("rt_process_observation_v4_reserved_ack_value", pov4::reservation_unavailable);
         insert_simple!("rt_process_observation_v4_reserved_confirm_release_value", pov4::reservation_unavailable);
+        insert_simple!("rt_process_observation_v4_reserved_abandon_value", pov4::reservation_unavailable);
         insert_simple!("rt_process_observation_v4_start_value", system::rt_process_observation_v4_provider_unavailable);
         insert_simple!("rt_process_observation_v4_start_pinned_value", pov4::start_pinned);
         insert_simple!("rt_process_observation_v4_poll_value", pov4::poll);
@@ -2280,6 +2281,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_observation_v4_reserved_observe_value", system::rt_process_observation_v4_provider_unavailable);
     insert_simple!("rt_process_observation_v4_reserved_ack_value", system::rt_process_observation_v4_provider_unavailable);
     insert_simple!("rt_process_observation_v4_reserved_confirm_release_value", system::rt_process_observation_v4_provider_unavailable);
+    insert_simple!("rt_process_observation_v4_reserved_abandon_value", system::rt_process_observation_v4_provider_unavailable);
     }
     insert_simple!("rt_process_observation_v5_reserved_start_admitted_value", system::rt_process_observation_v4_provider_unavailable);
     insert_simple!("rt_process_observation_v6_reserved_start_deferred_admitted_value", system::rt_process_observation_v4_provider_unavailable);

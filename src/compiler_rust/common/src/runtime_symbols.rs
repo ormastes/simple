@@ -995,6 +995,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_observation_v4_reserved_observe_value",
     "rt_process_observation_v4_reserved_ack_value",
     "rt_process_observation_v4_reserved_confirm_release_value",
+    "rt_process_observation_v4_reserved_abandon_value",
     "rt_process_observation_v4_start_value",
     "rt_process_observation_v4_start_pinned_value",
     "rt_process_observation_v4_poll_value",

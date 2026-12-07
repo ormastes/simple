@@ -1,13 +1,109 @@
-# @tag:in-development
-# TODO #438 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
-# Plan/bug doc: doc/08_tracking/bug/native_object_cache_keyed_on_tree_scv_revision_2026-11-02.md
+# @req BUG-5797
+"""
+# Native object source key is per-module, not per SCV tree revision (#5797)
+
+**Bug:** doc/08_tracking/bug/native_object_cache_keyed_on_tree_scv_revision_2026-11-02.md
+**Covers:**
+- `native_object_source_key_v1` strips SCV snapshot revision roots
+- `FrozenNativeModuleCapsuleV1.expected_identity` ignores SCV revision changes while invalidating on own source/MIR changes
+- `build_cache_rebind_scv_snapshot_all_v1` rebinds prior-revision cache entries onto the new snapshot path
+"""
+
+# @tag:system
+# @tag:compiler
+# @tag:cache
+# @cover src/compiler/80.driver/cache/native_object_source_key_v1.spl
+# @cover src/compiler/80.driver/driver_types.spl
+# @cover src/compiler/80.driver/driver_build/incremental.spl
+
 use std.spec.*
+use std.spec.step
+use std.io_runtime.{cwd, dir_create_all, dir_remove_all, file_atomic_write, getpid, time_now_unix_micros}
+use compiler.driver.cache.native_object_source_key_v1.*
+use compiler.driver.driver_types.{FrozenNativeModuleCapsuleV1, FrozenStorageModuleSnapshotV1}
+use compiler.driver.driver_build.incremental.{BuildCache, FileFingerprint, build_cache_record_entry_with_fp, build_cache_rebind_scv_snapshot_all_v1}
+use compiler.mir.mir_data.{MirModule}
+
+val REV_A_ROOT: text = "build/scv/snapshots/scv-revision-v1-89766ed566d1220ecdd3320d0fa2b213e88b8b7ab002fc2349ca41cb482850d4/"
+val REV_B_ROOT: text = "build/scv/snapshots/scv-revision-v1-23016a5f00000000000000000000000000000000000000000000000000000000/"
+val MOD_A_REL: text = "src/compiler/20.hir/hir_lowering/types.spl"
+
+fn _make_capsule(cache_source: text, source_identity: text, mir_identity: text) -> FrozenNativeModuleCapsuleV1:
+    FrozenNativeModuleCapsuleV1(
+        ok: true,
+        module_name: "compiler.hir.hir_lowering.types",
+        capsule_identity: "",
+        mir_identity: mir_identity,
+        mir_module: MirModule(name: "", functions: {}, statics: {}, constants: {}, types: {}),
+        storage_snapshot: FrozenStorageModuleSnapshotV1(
+            ok: true,
+            module_name: "compiler.hir.hir_lowering.types",
+            registry_identity: "r",
+            module_identity: "m",
+            sites: [],
+            evidence: [],
+            reason: "ok"),
+        cache_source: cache_source,
+        source_identity: source_identity,
+        module_witness: "w",
+        module_witness_reason: "ok",
+        output_base: "/tmp/out",
+        object_path: "/tmp/aot-x.o",
+        backend_name: "llvm",
+        provider_receipt_hash: "",
+        target: "aarch64-unknown-linux-gnu",
+        target_cpu: "",
+        opt_level: 2,
+        is_release: true,
+        reason: "ok")
 
 describe "native object cache key":
     context "key scope":
         it "keeps a cached object valid after an unrelated file in the tree changes":
-            fail("TODO #438: keeps a cached object valid after an unrelated file in the tree changes is not implemented")
+            step("rebind BuildCache entry from prior SCV revision to new SCV revision")
+            val tmp = cwd() + "/build/test/native-obj-key-" + getpid().to_text() + "-" + time_now_unix_micros().to_text()
+            val src_a_rev_a = tmp + "/" + REV_A_ROOT + MOD_A_REL
+            val src_a_rev_b = tmp + "/" + REV_B_ROOT + MOD_A_REL
+            expect(dir_create_all(tmp + "/" + REV_A_ROOT + "src/compiler/20.hir/hir_lowering")).to_equal(true)
+            expect(dir_create_all(tmp + "/" + REV_B_ROOT + "src/compiler/20.hir/hir_lowering")).to_equal(true)
+            expect(file_atomic_write(src_a_rev_a, "fn keep() -> i64: 1\n")).to_equal(true)
+            expect(file_atomic_write(src_a_rev_b, "fn keep() -> i64: 1\n")).to_equal(true)
+
+            var cache = BuildCache.load(tmp + "/cache.sdn")
+            val fp_a = FileFingerprint(path: src_a_rev_a, content_hash: "hash-a", modified_time: 1, size: 20)
+            build_cache_record_entry_with_fp(cache, src_a_rev_a, fp_a, [], ["/tmp/aot-keep.o"], "witness-a")
+            expect(cache.entries.contains_key(src_a_rev_a)).to_equal(true)
+            expect(cache.entries.contains_key(src_a_rev_b)).to_equal(false)
+
+            val rebound = build_cache_rebind_scv_snapshot_all_v1(cache, [src_a_rev_b])
+            expect(rebound).to_equal(1)
+            expect(cache.entries.contains_key(src_a_rev_b)).to_equal(true)
+            expect(cache.entries.contains_key(src_a_rev_a)).to_equal(false)
+            expect(cache.entries[src_a_rev_b].outputs).to_equal(["/tmp/aot-keep.o"])
+            expect(dir_remove_all(tmp)).to_equal(true)
+
         it "invalidates a cached object when its own closure changes":
-            fail("TODO #438: invalidates a cached object when its own closure changes is not implemented")
+            step("compare expected_identity across source and MIR changes")
+            val sid1 = "b8346ae38dd2e98d5a1da3fab4632a2089a4cae089370e3673cda873a3979b72"
+            val sid2 = "0000000000000000000000000000000000000000000000000000000000000001"
+            val mir1 = "c6dfb619fab9bc30f9b8b514b3fbcbca31ba742348609dd3d890dfabb1681c09"
+            val mir2 = "d6dfb619fab9bc30f9b8b514b3fbcbca31ba742348609dd3d890dfabb1681c09"
+            val base_id = _make_capsule("/wt/" + REV_A_ROOT + MOD_A_REL, sid1, mir1).expected_identity()
+            val changed_src_id = _make_capsule("/wt/" + REV_B_ROOT + MOD_A_REL, sid2, mir1).expected_identity()
+            val changed_mir_id = _make_capsule("/wt/" + REV_B_ROOT + MOD_A_REL, sid1, mir2).expected_identity()
+            expect(changed_src_id == base_id).to_equal(false)
+            expect(changed_mir_id == base_id).to_equal(false)
+
         it "does not key the cache on the whole-tree SCV revision":
-            fail("TODO #438: does not key the cache on the whole-tree SCV revision is not implemented")
+            step("verify revision-neutral key and capsule identity")
+            val sid = "b8346ae38dd2e98d5a1da3fab4632a2089a4cae089370e3673cda873a3979b72"
+            val mir = "c6dfb619fab9bc30f9b8b514b3fbcbca31ba742348609dd3d890dfabb1681c09"
+            val key_a = native_object_source_key_v1("/wt/" + REV_A_ROOT + MOD_A_REL)
+            val key_b = native_object_source_key_v1("/wt/" + REV_B_ROOT + MOD_A_REL)
+            expect(key_a).to_equal("scv-snapshot:" + MOD_A_REL)
+            expect(key_b).to_equal(key_a)
+            expect(key_a.contains("scv-revision-v1-")).to_equal(false)
+            val id_a = _make_capsule("/wt/" + REV_A_ROOT + MOD_A_REL, sid, mir).expected_identity()
+            val id_b = _make_capsule("/wt/" + REV_B_ROOT + MOD_A_REL, sid, mir).expected_identity()
+            expect(id_b).to_equal(id_a)
+            expect(id_a.contains("scv-revision-v1-")).to_equal(false)

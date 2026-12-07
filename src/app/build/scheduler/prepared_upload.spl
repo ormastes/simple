@@ -17,9 +17,9 @@ use app.build.scheduler.worker_ready.{BUILD_WORKER_CONTROL_DIRECTORY_V1,
 use compiler.driver.cache.binary_object_cas.{binary_object_cas_blob_path}
 use app.build.scheduler.planner.{scheduler_action_digest_valid_v1}
 use std.nogc_sync_mut.io.read_only_file_view.{read_only_file_view_open_v1,
-    read_only_file_view_read_v1, read_only_file_view_close_v1}
+    read_only_file_view_read_buffered_uncancellable_v1,
+    read_only_file_view_close_v1}
 use std.common.io.file_read_policy.{FileReadPolicyV1}
-use std.nogc_async_mut.async_core.{CancellationToken}
 use std.nogc_sync_mut.io.file.{FileHandle}
 use std.common.crypto.sha256.{sha256_text, sha256_stream_v1_new}
 use app.build.host_path_policy.{build_host_abs_path_valid_v1}
@@ -73,18 +73,18 @@ fn _snapshot_path_v1(path: text, absolute: bool) -> bool:
         i = i + 1
     true
 
-fn _snapshot_put_v1(source_root: text, source: text,
+fn _snapshot_put_v1(source_root: text, source_rel: text,
         snapshot_root: text,
         logical: text, digest: text, total: i64) -> (i64, text):
     if not _snapshot_path_v1(logical, false) or
        worker_ready_control_collision_v1(logical):
         return (total, "snapshot-logical-path-invalid")
     if not _snapshot_path_v1(source_root, true) or
-       not _snapshot_path_v1(source, true) or
+       not _snapshot_path_v1(source_rel, false) or
        not scheduler_action_digest_valid_v1(digest) or
        total < 0 or total > BUILD_SFTP_MAX_TOTAL_BYTES_V1:
         return (total, "snapshot-source-unavailable")
-    val opened = read_only_file_view_open_v1(source_root, source,
+    val opened = read_only_file_view_open_v1(source_root, source_rel,
         digest, FileReadPolicyV1.buffered)
     if opened.is_err(): return (total, "snapshot-source-unavailable")
     var view = opened.unwrap()
@@ -109,7 +109,6 @@ fn _snapshot_put_v1(source_root: text, source: text,
         return (total, "snapshot-write-mismatch")
     var destination_handle = created.unwrap()
     var stream = sha256_stream_v1_new()
-    val cancellation = CancellationToken.new()
     var offset: u64 = 0u64
     var error = ""
     while offset < size:
@@ -117,8 +116,7 @@ fn _snapshot_put_v1(source_root: text, source: text,
         val length = if remaining > PREPARED_SNAPSHOT_COPY_CHUNK_BYTES_V1:
             PREPARED_SNAPSHOT_COPY_CHUNK_BYTES_V1
         else: remaining
-        val read = read_only_file_view_read_v1(&view, offset, length,
-            cancellation)
+        val read = read_only_file_view_read_buffered_uncancellable_v1(&view, offset, length)
         if read.is_err():
             error = "snapshot-source-unavailable"
             break
@@ -177,7 +175,7 @@ fn prepare_build_request_upload_v1(config: TrustedSftpConfigV1,
         seen.push(item.logical_path)
         val (next_total, problem) = _snapshot_put_v1(
             source_root,
-            source_root + "/" + item.logical_path, snapshot_root,
+            item.logical_path, snapshot_root,
             item.logical_path, item.content_digest, total)
         if problem != "": return _prepared_reject_v1(problem, root)
         total = next_total
@@ -187,7 +185,7 @@ fn prepare_build_request_upload_v1(config: TrustedSftpConfigV1,
         seen.push(item.logical_path)
         val (next_total, problem) = _snapshot_put_v1(
             source_root,
-            source_root + "/" + item.logical_path, snapshot_root,
+            item.logical_path, snapshot_root,
             item.logical_path, item.content_digest, total)
         if problem != "": return _prepared_reject_v1(problem, root)
         total = next_total
@@ -197,10 +195,12 @@ fn prepare_build_request_upload_v1(config: TrustedSftpConfigV1,
         seen.push(item.output_path)
         val cas_path = binary_object_cas_blob_path(retained_cas_root,
             item.content_digest)
-        if cas_path == "":
+        val cas_prefix = retained_cas_root + "/"
+        if cas_path == "" or not cas_path.starts_with(cas_prefix):
             return _prepared_reject_v1("dependency-object-unavailable", root)
+        val cas_rel = cas_path[cas_prefix.len():]
         val (next_total, problem) = _snapshot_put_v1(retained_cas_root,
-            cas_path,
+            cas_rel,
             snapshot_root, item.output_path, item.content_digest, total)
         if problem != "": return _prepared_reject_v1(problem, root)
         total = next_total
