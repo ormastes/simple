@@ -1367,15 +1367,553 @@ fn carbon_pool_receipt_sdn(pool: CarbonProcessPoolV1) -> text:
     out = out + "crashed_exhausted: {pool.crashed_exhausted}\n"
     out
 
+# ============================================================================
+# Wave 4: Bounded Byte-Token Async Pipeline, Adaptive Stage Concurrency,
+# SCC/Macro/AOP Barriers & Guaranteed Cancellation Resource Cleanup
+# ============================================================================
+
+pub val PIPELINE_STAGE_READ: i64 = 0
+pub val PIPELINE_STAGE_PARSE_IFACE: i64 = 1
+pub val PIPELINE_STAGE_SEMANTIC_SCC: i64 = 2
+pub val PIPELINE_STAGE_LOWER_CODEGEN: i64 = 3
+pub val PIPELINE_STAGE_ASYNC_WRITE: i64 = 4
+pub val PIPELINE_STAGE_DONE: i64 = 5
+pub val PIPELINE_STAGE_CANCELLED: i64 = 6
+pub val PIPELINE_STAGE_COUNT: i64 = 5
+
+@allow(primitive_api) # reason: byte-token admission outcome pairing updated scheduler with boolean grant flag
+pub struct FiberTokenAcquireV1:
+    sched: FiberSchedV1
+    acquired: bool
+
+@allow(primitive_api) # reason: acquires raw byte tokens against scheduler backpressure ceiling
+pub fn fiber_sched_acquire_byte_tokens(sched: FiberSchedV1, tokens: i64) -> FiberTokenAcquireV1:
+    """Acquire `tokens` from `max_queued_bytes` backpressure ceiling without exceeding cap."""
+    val need = if tokens > 0: tokens else: 0
+    if need == 0:
+        return FiberTokenAcquireV1(sched: sched, acquired: true)
+    if sched.max_queued_bytes > 0 and sched.queued_bytes + need > sched.max_queued_bytes:
+        val paused = _fs_add_backpressure_pauses(sched, 1)
+        return FiberTokenAcquireV1(sched: paused, acquired: false)
+    FiberTokenAcquireV1(sched: fiber_sched_queue_bytes_add(sched, need), acquired: true)
+
+@allow(primitive_api) # reason: releases raw byte tokens back to scheduler backpressure ceiling
+pub fn fiber_sched_release_byte_tokens(sched: FiberSchedV1, tokens: i64) -> FiberSchedV1:
+    """Release byte tokens back to the bounded queue ceiling."""
+    fiber_sched_queue_bytes_release(sched, tokens)
+
+@allow(primitive_api) # reason: computes adaptive lane concurrency caps from base worker and IO slot counts
+pub fn fiber_sched_adapt_lane_caps(sched: FiberSchedV1, base_workers: i64, base_io: i64) -> FiberLaneCapsV1:
+    """Adapt stage concurrency caps from memory pressure and byte-token utilization.
+    High pressure throttles upstream prefetch/parse while keeping lower/write draining."""
+    val w = if base_workers > 0: base_workers else: 1
+    val io = if base_io > 0: base_io else: 1
+    val mem_high = sched.budget > 0 and (sched.reserved * 4 >= sched.budget * 3)
+    val tok_high = sched.max_queued_bytes > 0 and (sched.queued_bytes * 4 >= sched.max_queued_bytes * 3)
+    val heavy_cap = if w >= 4: w / 2 else: 1
+    if mem_high or tok_high:
+        return FiberLaneCapsV1(
+            io_file: 1,
+            io_cache: if io > 1: io / 2 else: 1,
+            cpu_parse: 1,
+            cpu_lower: w,
+            heavy: 1,
+            net: 1,
+            heavy_threshold_bytes: sched.heavy_threshold_bytes,
+            io_write: io)
+    FiberLaneCapsV1(
+        io_file: io,
+        io_cache: if io > 2: io else: 2,
+        cpu_parse: w,
+        cpu_lower: w,
+        heavy: heavy_cap,
+        net: if io > 2: io / 2 else: 1,
+        heavy_threshold_bytes: sched.heavy_threshold_bytes,
+        io_write: io)
+
+pub fn fiber_sched_cancel_cleanup(sched: FiberSchedV1, reason: text = "cancelled") -> FiberSchedV1:
+    """Abort scheduler, zero reserved/queued_bytes/inflight, and record cancellation."""
+    val aborted = fiber_sched_abort(sched)
+    val msg = if aborted.error != "": aborted.error elif reason != "": reason else: "cancelled"
+    _fs_with_error(aborted, msg)
+
+@allow(primitive_api) # reason: dense pipeline unit descriptor carrying byte estimates, IO tokens, and barrier flags
+pub struct PipelineUnitV1:
+    unit_id: text
+    scc_id: text
+    est_bytes: i64
+    io_tokens: i64
+    has_macro_barrier: bool
+    has_aop_barrier: bool
+    dependencies: [text]
+
+@allow(primitive_api) # reason: bounded byte-token pipeline configuration carrying worker, IO, memory, and token ceilings
+pub struct ByteTokenPipelineConfigV1:
+    workers: i64
+    io_concurrency: i64
+    mem_budget: i64
+    max_total_byte_tokens: i64
+    stage_token_caps: [i64]
+    heavy_threshold_bytes: i64
+
+@allow(primitive_api) # reason: SoA pipeline state tracking byte-token watermarks, stalls, barriers, and cleanup totals
+pub struct ByteTokenPipelineV1:
+    cfg: ByteTokenPipelineConfigV1
+    sched: FiberSchedV1
+    units: [PipelineUnitV1]
+    unit_index: Dict<text, i64>
+    unit_dep_indices: [[i64]]
+    unit_stage: [i64]
+    unit_inflight: [bool]
+    unit_held_tokens: [i64]
+    unit_held_mem: [i64]
+    unit_handles: [text]
+    stage_inflight: [i64]
+    stage_caps: [i64]
+    stage_used_tokens: [i64]
+    stage_peak_tokens: [i64]
+    stage_completed: [i64]
+    used_total_tokens: i64
+    peak_total_tokens: i64
+    backpressure_stalls: i64
+    barrier_waits: i64
+    adaptive_throttles: i64
+    cancelled: bool
+    cleaned_handles: [text]
+    cleaned_tokens: i64
+    cleaned_mem_bytes: i64
+    error: text
+
+@allow(primitive_api) # reason: pipeline admission decision returning boolean grant, dense unit index, and stage ID
+pub struct ByteTokenPipelineDispatchV1:
+    pipeline: ByteTokenPipelineV1
+    admitted: bool
+    unit_index: i64
+    stage: i64
+
+@allow(primitive_api) # reason: constructs bounded byte-token pipeline config from worker, IO, memory, and token limits
+pub fn pipeline_config_default_v1(
+    workers: i64,
+    io_concurrency: i64,
+    mem_budget: i64,
+    max_total_byte_tokens: i64
+) -> ByteTokenPipelineConfigV1:
+    val w = if workers > 0: workers else: 1
+    val io = if io_concurrency > 0: io_concurrency else: 1
+    val mem = if mem_budget > 0: mem_budget else: 1048576
+    val max_tok = if max_total_byte_tokens > 0: max_total_byte_tokens else: 65536
+    val per_stage = if max_tok / 2 > 0: max_tok / 2 else: max_tok
+    ByteTokenPipelineConfigV1(
+        workers: w,
+        io_concurrency: io,
+        mem_budget: mem,
+        max_total_byte_tokens: max_tok,
+        stage_token_caps: [per_stage, per_stage, per_stage, per_stage, max_tok],
+        heavy_threshold_bytes: 65536 * 64)
+
+fn _pl_zero_stages() -> [i64]:
+    [0, 0, 0, 0, 0]
+
+fn _pl_clone_i64(src: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_clone_bool(src: [bool]) -> [bool]:
+    var out: [bool] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_clone_text(src: [text]) -> [text]:
+    var out: [text] = []
+    for v in src: out = out.push(v)
+    out
+
+fn _pl_make(
+    cfg: ByteTokenPipelineConfigV1,
+    sched: FiberSchedV1,
+    units: [PipelineUnitV1],
+    unit_index: Dict<text, i64>,
+    unit_dep_indices: [[i64]],
+    unit_stage: [i64],
+    unit_inflight: [bool],
+    unit_held_tokens: [i64],
+    unit_held_mem: [i64],
+    unit_handles: [text],
+    stage_inflight: [i64],
+    stage_caps: [i64],
+    stage_used_tokens: [i64],
+    stage_peak_tokens: [i64],
+    stage_completed: [i64],
+    used_total_tokens: i64,
+    peak_total_tokens: i64,
+    backpressure_stalls: i64,
+    barrier_waits: i64,
+    adaptive_throttles: i64,
+    cancelled: bool,
+    cleaned_handles: [text],
+    cleaned_tokens: i64,
+    cleaned_mem_bytes: i64,
+    error: text
+) -> ByteTokenPipelineV1:
+    ByteTokenPipelineV1(
+        cfg: cfg, sched: sched, units: units, unit_index: unit_index,
+        unit_dep_indices: unit_dep_indices, unit_stage: unit_stage,
+        unit_inflight: unit_inflight, unit_held_tokens: unit_held_tokens,
+        unit_held_mem: unit_held_mem, unit_handles: unit_handles,
+        stage_inflight: stage_inflight, stage_caps: stage_caps,
+        stage_used_tokens: stage_used_tokens, stage_peak_tokens: stage_peak_tokens,
+        stage_completed: stage_completed, used_total_tokens: used_total_tokens,
+        peak_total_tokens: peak_total_tokens, backpressure_stalls: backpressure_stalls,
+        barrier_waits: barrier_waits, adaptive_throttles: adaptive_throttles,
+        cancelled: cancelled, cleaned_handles: cleaned_handles,
+        cleaned_tokens: cleaned_tokens, cleaned_mem_bytes: cleaned_mem_bytes,
+        error: error)
+
+pub fn pipeline_new_v1(cfg: ByteTokenPipelineConfigV1, units: [PipelineUnitV1]) -> ByteTokenPipelineV1:
+    var err = ""
+    if cfg.workers <= 0 or cfg.io_concurrency <= 0 or cfg.mem_budget <= 0 or cfg.max_total_byte_tokens <= 0:
+        err = "pipeline config limits must be positive"
+    if cfg.stage_token_caps.len() != PIPELINE_STAGE_COUNT:
+        err = "pipeline requires 5 stage token caps"
+    var worker_sockets: [i64] = []
+    var w_idx: i64 = 0
+    while w_idx < (if cfg.workers > 0: cfg.workers else: 1):
+        worker_sockets = worker_sockets.push(0)
+        w_idx = w_idx + 1
+    var sched = fiber_sched_with_lanes(
+        fiber_sched_new(worker_sockets, if cfg.mem_budget > 0: cfg.mem_budget else: 1),
+        fiber_lane_caps_carbon_default(cfg.workers))
+    sched = fiber_sched_set_max_queued_bytes(sched, cfg.max_total_byte_tokens)
+    var unit_index: Dict<text, i64> = {}
+    for i in 0..units.len():
+        val uid = units[i].unit_id
+        if uid == "" or unit_index.contains_key(uid):
+            err = "invalid or duplicate pipeline unit_id"
+        else:
+            unit_index[uid] = i
+    var dep_indices: [[i64]] = []
+    var stages: [i64] = []
+    var inflight: [bool] = []
+    var held_tok: [i64] = []
+    var held_mem: [i64] = []
+    var handles: [text] = []
+    for i in 0..units.len():
+        var deps: [i64] = []
+        for dep_id in units[i].dependencies:
+            if not unit_index.contains_key(dep_id):
+                err = "unknown pipeline dependency: " + dep_id
+            else:
+                deps = deps.push(unit_index[dep_id])
+        dep_indices = dep_indices.push(deps)
+        stages = stages.push(PIPELINE_STAGE_READ)
+        inflight = inflight.push(false)
+        held_tok = held_tok.push(0)
+        held_mem = held_mem.push(0)
+        handles = handles.push("")
+    val init_caps = [cfg.io_concurrency, cfg.workers, cfg.workers, cfg.workers, cfg.io_concurrency]
+    _pl_make(
+        cfg, sched, units, unit_index, dep_indices, stages, inflight,
+        held_tok, held_mem, handles,
+        _pl_zero_stages(), init_caps, _pl_zero_stages(), _pl_zero_stages(), _pl_zero_stages(),
+        0, 0, 0, 0, 0, false, [], 0, 0, err)
+
+fn _pipeline_stage_barrier_ready_v1(p: ByteTokenPipelineV1, u_idx: i64, stage: i64) -> bool:
+    if stage == PIPELINE_STAGE_READ or stage == PIPELINE_STAGE_PARSE_IFACE:
+        return true
+    val u = p.units[u_idx]
+    val deps = p.unit_dep_indices[u_idx]
+    if stage == PIPELINE_STAGE_SEMANTIC_SCC:
+        for d in deps:
+            if p.unit_stage[d] < PIPELINE_STAGE_SEMANTIC_SCC:
+                return false
+            val dep_u = p.units[d]
+            val cross_scc = dep_u.scc_id != u.scc_id or u.scc_id == "" or dep_u.scc_id == ""
+            val barrier = cross_scc or dep_u.has_macro_barrier or dep_u.has_aop_barrier or u.has_macro_barrier or u.has_aop_barrier
+            if barrier and p.unit_stage[d] < PIPELINE_STAGE_LOWER_CODEGEN:
+                return false
+        return true
+    if stage == PIPELINE_STAGE_LOWER_CODEGEN:
+        for d in deps:
+            if p.unit_stage[d] < PIPELINE_STAGE_LOWER_CODEGEN:
+                return false
+        return true
+    true
+
+pub fn pipeline_adapt_concurrency_v1(p: ByteTokenPipelineV1) -> ByteTokenPipelineV1:
+    """Adapt upstream vs downstream stage concurrency based on memory and token pressure."""
+    if p.cancelled or p.error != "":
+        return p
+    val mem_high = p.cfg.mem_budget > 0 and (p.sched.reserved * 4 >= p.cfg.mem_budget * 3)
+    val tok_high = p.cfg.max_total_byte_tokens > 0 and (p.used_total_tokens * 4 >= p.cfg.max_total_byte_tokens * 3)
+    val mem_low = p.sched.reserved * 2 <= p.cfg.mem_budget
+    val tok_low = p.used_total_tokens * 2 <= p.cfg.max_total_byte_tokens
+    var next_caps = _pl_clone_i64(p.stage_caps)
+    var next_throttles = p.adaptive_throttles
+    if mem_high or tok_high:
+        if next_caps[PIPELINE_STAGE_READ] > 1 or next_caps[PIPELINE_STAGE_PARSE_IFACE] > 1:
+            next_throttles = next_throttles + 1
+        next_caps[PIPELINE_STAGE_READ] = 1
+        next_caps[PIPELINE_STAGE_PARSE_IFACE] = 1
+        next_caps[PIPELINE_STAGE_LOWER_CODEGEN] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_ASYNC_WRITE] = p.cfg.io_concurrency
+    elif mem_low and tok_low:
+        next_caps[PIPELINE_STAGE_READ] = p.cfg.io_concurrency
+        next_caps[PIPELINE_STAGE_PARSE_IFACE] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_SEMANTIC_SCC] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_LOWER_CODEGEN] = p.cfg.workers
+        next_caps[PIPELINE_STAGE_ASYNC_WRITE] = p.cfg.io_concurrency
+    _pl_make(
+        p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+        p.stage_inflight, next_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+        p.used_total_tokens, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, next_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+
+pub fn pipeline_poll_ready_v1(p0: ByteTokenPipelineV1) -> ByteTokenPipelineDispatchV1:
+    """Admit next overlapped pipeline step in drain-first stage order while honoring
+    bounded byte-token queues, memory budget, and SCC/macro/AOP barriers."""
+    if p0.cancelled or p0.error != "":
+        return ByteTokenPipelineDispatchV1(pipeline: p0, admitted: false, unit_index: -1, stage: -1)
+    var p = pipeline_adapt_concurrency_v1(p0)
+    var total_inflight: i64 = 0
+    for c in p.stage_inflight: total_inflight = total_inflight + c
+    var next_stalls = p.backpressure_stalls
+    var next_waits = p.barrier_waits
+    var first_barrier_ready_idx: i64 = -1
+    var first_barrier_ready_stage: i64 = -1
+    val drain_order = [
+        PIPELINE_STAGE_ASYNC_WRITE,
+        PIPELINE_STAGE_LOWER_CODEGEN,
+        PIPELINE_STAGE_SEMANTIC_SCC,
+        PIPELINE_STAGE_PARSE_IFACE,
+        PIPELINE_STAGE_READ
+    ]
+    for stage in drain_order:
+        if p.stage_inflight[stage] >= p.stage_caps[stage]:
+            continue
+        for u_idx in 0..p.units.len():
+            if p.unit_inflight[u_idx] or p.unit_stage[u_idx] != stage:
+                continue
+            if not _pipeline_stage_barrier_ready_v1(p, u_idx, stage):
+                next_waits = next_waits + 1
+                continue
+            if first_barrier_ready_idx < 0:
+                first_barrier_ready_idx = u_idx
+                first_barrier_ready_stage = stage
+            val u = p.units[u_idx]
+            val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+            val delta_global = if stage == PIPELINE_STAGE_READ: tok_req else: 0
+            val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+            val delta_mem = if stage == PIPELINE_STAGE_READ: (if u.est_bytes > 0: u.est_bytes else: 0) else: 0
+            val fits_global = p.used_total_tokens + delta_global <= p.cfg.max_total_byte_tokens
+            val fits_stage = p.stage_used_tokens[stage] + delta_stage <= p.cfg.stage_token_caps[stage]
+            val fits_mem = p.sched.reserved + delta_mem <= p.cfg.mem_budget
+            if fits_global and fits_stage and fits_mem:
+                return _pl_admit_unit(p, u_idx, stage, delta_global, delta_stage, delta_mem,
+                    next_stalls, next_waits, false)
+            else:
+                next_stalls = next_stalls + 1
+    # Progress rule: if nothing is currently inflight anywhere in the pipeline
+    # and a barrier-ready unit exists, admit it as an overcommit so we never deadlock.
+    if total_inflight == 0 and first_barrier_ready_idx >= 0:
+        val u_idx = first_barrier_ready_idx
+        val stage = first_barrier_ready_stage
+        val u = p.units[u_idx]
+        val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+        val delta_global = if stage == PIPELINE_STAGE_READ: tok_req else: 0
+        val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+        val delta_mem = if stage == PIPELINE_STAGE_READ: (if u.est_bytes > 0: u.est_bytes else: 0) else: 0
+        return _pl_admit_unit(p, u_idx, stage, delta_global, delta_stage, delta_mem,
+            next_stalls, next_waits, true)
+    val updated = _pl_make(
+        p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+        p.stage_inflight, p.stage_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+        p.used_total_tokens, p.peak_total_tokens, next_stalls,
+        next_waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+    ByteTokenPipelineDispatchV1(pipeline: updated, admitted: false, unit_index: -1, stage: -1)
+
+fn _pl_admit_unit(
+    p: ByteTokenPipelineV1,
+    u_idx: i64,
+    stage: i64,
+    delta_global: i64,
+    delta_stage: i64,
+    delta_mem: i64,
+    stalls: i64,
+    waits: i64,
+    overcommit: bool
+) -> ByteTokenPipelineDispatchV1:
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_st_inf = _pl_clone_i64(p.stage_inflight)
+    var next_st_tok = _pl_clone_i64(p.stage_used_tokens)
+    var next_st_peak = _pl_clone_i64(p.stage_peak_tokens)
+    next_inflight[u_idx] = true
+    next_held_tok[u_idx] = next_held_tok[u_idx] + delta_global
+    next_held_mem[u_idx] = next_held_mem[u_idx] + delta_mem
+    next_handles[u_idx] = "handle:" + p.units[u_idx].unit_id + ":stage" + str(stage)
+    next_st_inf[stage] = next_st_inf[stage] + 1
+    next_st_tok[stage] = next_st_tok[stage] + delta_stage
+    if next_st_tok[stage] > next_st_peak[stage]:
+        next_st_peak[stage] = next_st_tok[stage]
+    val next_global_tok = p.used_total_tokens + delta_global
+    val next_global_peak = if next_global_tok > p.peak_total_tokens: next_global_tok else: p.peak_total_tokens
+    val next_sched = FiberSchedV1(
+        budget: p.sched.budget,
+        reserved: p.sched.reserved + delta_mem,
+        overcommits: if overcommit: p.sched.overcommits + 1 else: p.sched.overcommits,
+        worker_socket: p.sched.worker_socket, queues: p.sched.queues,
+        fiber_state: p.sched.fiber_state, fiber_est: p.sched.fiber_est,
+        fiber_worker: p.sched.fiber_worker, fiber_token: p.sched.fiber_token,
+        fiber_class: p.sched.fiber_class, pending: p.sched.pending,
+        lane_caps: p.sched.lane_caps, lane_inflight: p.sched.lane_inflight,
+        lane_peaks: p.sched.lane_peaks, lane_completed: p.sched.lane_completed,
+        heavy_threshold_bytes: p.sched.heavy_threshold_bytes,
+        steals_local: p.sched.steals_local, steals_remote: p.sched.steals_remote,
+        external_inflight: p.sched.external_inflight, error: p.sched.error,
+        queued_bytes: next_global_tok,
+        max_queued_bytes: p.sched.max_queued_bytes,
+        peak_queued_bytes: next_global_peak,
+        backpressure_pauses: stalls)
+    val updated = _pl_make(
+        p.cfg, next_sched, p.units, p.unit_index, p.unit_dep_indices,
+        p.unit_stage, next_inflight, next_held_tok, next_held_mem, next_handles,
+        next_st_inf, p.stage_caps, next_st_tok, next_st_peak, p.stage_completed,
+        next_global_tok, next_global_peak, stalls,
+        waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+        p.cleaned_tokens, p.cleaned_mem_bytes, p.error)
+    ByteTokenPipelineDispatchV1(pipeline: updated, admitted: true, unit_index: u_idx, stage: stage)
+
+@allow(primitive_api) # reason: transitions dense unit index and pipeline stage ID upon stage completion
+pub fn pipeline_complete_stage_v1(p: ByteTokenPipelineV1, u_idx: i64, stage: i64) -> ByteTokenPipelineV1:
+    """Complete one inflight stage for `u_idx`, clean its stage handle, and release
+    held byte tokens & memory admission when `PIPELINE_STAGE_ASYNC_WRITE` finishes."""
+    if p.cancelled or p.error != "":
+        return p
+    if u_idx < 0 or u_idx >= p.units.len() or stage < 0 or stage >= PIPELINE_STAGE_COUNT:
+        return _pl_make(
+            p.cfg, p.sched, p.units, p.unit_index, p.unit_dep_indices,
+            p.unit_stage, p.unit_inflight, p.unit_held_tokens, p.unit_held_mem, p.unit_handles,
+            p.stage_inflight, p.stage_caps, p.stage_used_tokens, p.stage_peak_tokens, p.stage_completed,
+            p.used_total_tokens, p.peak_total_tokens, p.backpressure_stalls,
+            p.barrier_waits, p.adaptive_throttles, p.cancelled, p.cleaned_handles,
+            p.cleaned_tokens, p.cleaned_mem_bytes, "invalid pipeline stage completion")
+    if not p.unit_inflight[u_idx] or p.unit_stage[u_idx] != stage:
+        return p
+    val u = p.units[u_idx]
+    val tok_req = if u.io_tokens > 0: u.io_tokens else: 1
+    val delta_stage = if stage == PIPELINE_STAGE_ASYNC_WRITE: 0 else: tok_req
+    var next_stages = _pl_clone_i64(p.unit_stage)
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_cleaned = _pl_clone_text(p.cleaned_handles)
+    var next_st_inf = _pl_clone_i64(p.stage_inflight)
+    var next_st_tok = _pl_clone_i64(p.stage_used_tokens)
+    var next_st_comp = _pl_clone_i64(p.stage_completed)
+    if next_handles[u_idx] != "":
+        next_cleaned = next_cleaned.push(next_handles[u_idx])
+        next_handles[u_idx] = ""
+    next_inflight[u_idx] = false
+    next_stages[u_idx] = stage + 1
+    if next_st_inf[stage] > 0: next_st_inf[stage] = next_st_inf[stage] - 1
+    next_st_tok[stage] = if next_st_tok[stage] > delta_stage: next_st_tok[stage] - delta_stage else: 0
+    next_st_comp[stage] = next_st_comp[stage] + 1
+    var next_global_tok = p.used_total_tokens
+    var next_reserved = p.sched.reserved
+    var next_cleaned_tok = p.cleaned_tokens
+    var next_cleaned_mem = p.cleaned_mem_bytes
+    if stage == PIPELINE_STAGE_ASYNC_WRITE:
+        val rel_tok = next_held_tok[u_idx]
+        val rel_mem = next_held_mem[u_idx]
+        next_global_tok = if next_global_tok > rel_tok: next_global_tok - rel_tok else: 0
+        next_reserved = if next_reserved > rel_mem: next_reserved - rel_mem else: 0
+        next_cleaned_tok = next_cleaned_tok + rel_tok
+        next_cleaned_mem = next_cleaned_mem + rel_mem
+        next_held_tok[u_idx] = 0
+        next_held_mem[u_idx] = 0
+    val next_sched = FiberSchedV1(
+        budget: p.sched.budget,
+        reserved: next_reserved,
+        overcommits: p.sched.overcommits,
+        worker_socket: p.sched.worker_socket, queues: p.sched.queues,
+        fiber_state: p.sched.fiber_state, fiber_est: p.sched.fiber_est,
+        fiber_worker: p.sched.fiber_worker, fiber_token: p.sched.fiber_token,
+        fiber_class: p.sched.fiber_class, pending: p.sched.pending,
+        lane_caps: p.sched.lane_caps, lane_inflight: p.sched.lane_inflight,
+        lane_peaks: p.sched.lane_peaks, lane_completed: p.sched.lane_completed,
+        heavy_threshold_bytes: p.sched.heavy_threshold_bytes,
+        steals_local: p.sched.steals_local, steals_remote: p.sched.steals_remote,
+        external_inflight: p.sched.external_inflight, error: p.sched.error,
+        queued_bytes: next_global_tok,
+        max_queued_bytes: p.sched.max_queued_bytes,
+        peak_queued_bytes: p.sched.peak_queued_bytes,
+        backpressure_pauses: p.backpressure_stalls)
+    _pl_make(
+        p.cfg, next_sched, p.units, p.unit_index, p.unit_dep_indices,
+        next_stages, next_inflight, next_held_tok, next_held_mem, next_handles,
+        next_st_inf, p.stage_caps, next_st_tok, p.stage_peak_tokens, next_st_comp,
+        next_global_tok, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, p.adaptive_throttles, p.cancelled, next_cleaned,
+        next_cleaned_tok, next_cleaned_mem, p.error)
+
+pub fn pipeline_cancel_cleanup_v1(p: ByteTokenPipelineV1, reason: text = "cancelled") -> ByteTokenPipelineV1:
+    """Cancel the pipeline and guarantee full resource cleanup: release 100% of
+    held byte tokens, memory reservations, and open stage handles."""
+    var next_stages = _pl_clone_i64(p.unit_stage)
+    var next_inflight = _pl_clone_bool(p.unit_inflight)
+    var next_held_tok = _pl_clone_i64(p.unit_held_tokens)
+    var next_held_mem = _pl_clone_i64(p.unit_held_mem)
+    var next_handles = _pl_clone_text(p.unit_handles)
+    var next_cleaned = _pl_clone_text(p.cleaned_handles)
+    var next_cleaned_tok = p.cleaned_tokens
+    var next_cleaned_mem = p.cleaned_mem_bytes
+    for i in 0..p.units.len():
+        if next_handles[i] != "":
+            next_cleaned = next_cleaned.push(next_handles[i])
+            next_handles[i] = ""
+        next_cleaned_tok = next_cleaned_tok + next_held_tok[i]
+        next_cleaned_mem = next_cleaned_mem + next_held_mem[i]
+        next_held_tok[i] = 0
+        next_held_mem[i] = 0
+        next_inflight[i] = false
+        if next_stages[i] < PIPELINE_STAGE_DONE:
+            next_stages[i] = PIPELINE_STAGE_CANCELLED
+    val cleaned_sched = fiber_sched_cancel_cleanup(p.sched, reason)
+    val msg = if reason != "": reason else: "cancelled"
+    _pl_make(
+        p.cfg, cleaned_sched, p.units, p.unit_index, p.unit_dep_indices,
+        next_stages, next_inflight, next_held_tok, next_held_mem, next_handles,
+        _pl_zero_stages(), p.stage_caps, _pl_zero_stages(), p.stage_peak_tokens, p.stage_completed,
+        0, p.peak_total_tokens, p.backpressure_stalls,
+        p.barrier_waits, p.adaptive_throttles, true, next_cleaned,
+        next_cleaned_tok, next_cleaned_mem, msg)
+
+@allow(primitive_api) # reason: boolean terminal completion check across all dense pipeline units
+pub fn pipeline_all_done_v1(p: ByteTokenPipelineV1) -> bool:
+    for st in p.unit_stage:
+        if st != PIPELINE_STAGE_DONE:
+            return false
+    true
+
 export FIBER_STEP_DONE, FIBER_STEP_YIELD, FIBER_STEP_PARK
 export FIBER_STATE_PENDING, FIBER_STATE_READY, FIBER_STATE_PARKED, FIBER_STATE_DONE
 export FIBER_WORK_IO_FILE, FIBER_WORK_IO_CACHE, FIBER_WORK_CPU_PARSE
 export FIBER_WORK_CPU_LOWER, FIBER_WORK_HEAVY, FIBER_WORK_NET, FIBER_WORK_IO_WRITE, FIBER_WORK_CLASS_COUNT
 export FiberStepV1, fiber_step_done, fiber_step_yield, fiber_step_park
 export FiberLaneCapsV1, fiber_lane_caps_unlimited, fiber_lane_caps_carbon_default
-export FiberSchedV1, FiberPickV1, fiber_sched_new, fiber_sched_with_lanes
+export FiberSchedV1, FiberPickV1, FiberTokenAcquireV1, fiber_sched_new, fiber_sched_with_lanes
 export fiber_sched_set_max_queued_bytes, fiber_sched_queue_bytes_add
 export fiber_sched_queue_bytes_release, fiber_sched_is_backpressured
+export fiber_sched_acquire_byte_tokens, fiber_sched_release_byte_tokens
+export fiber_sched_adapt_lane_caps, fiber_sched_cancel_cleanup
 export fiber_sched_submit, fiber_sched_submit_in_lane, fiber_sched_prioritize
 export fiber_sched_sort_pending_lpt, fiber_sched_reclassify
 export fiber_sched_admit, fiber_sched_pick, fiber_sched_complete, fiber_sched_wake, fiber_sched_abort
@@ -1391,3 +1929,10 @@ export CarbonProcessPoolConfigV1, CarbonProcessPoolV1, CarbonPoolDispatchV1
 export carbon_pool_config_default, carbon_pool_new, carbon_pool_poll_dispatch
 export carbon_pool_item_done, carbon_pool_process_crashed, carbon_pool_dedicated_crashed
 export carbon_pool_all_done, carbon_pool_receipt_sdn
+export PIPELINE_STAGE_READ, PIPELINE_STAGE_PARSE_IFACE, PIPELINE_STAGE_SEMANTIC_SCC
+export PIPELINE_STAGE_LOWER_CODEGEN, PIPELINE_STAGE_ASYNC_WRITE, PIPELINE_STAGE_DONE
+export PIPELINE_STAGE_CANCELLED, PIPELINE_STAGE_COUNT
+export PipelineUnitV1, ByteTokenPipelineConfigV1, ByteTokenPipelineV1, ByteTokenPipelineDispatchV1
+export pipeline_config_default_v1, pipeline_new_v1, pipeline_adapt_concurrency_v1
+export pipeline_poll_ready_v1, pipeline_complete_stage_v1, pipeline_cancel_cleanup_v1
+export pipeline_all_done_v1
