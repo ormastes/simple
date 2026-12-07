@@ -658,6 +658,10 @@ int64_t rt_tls_client_read_timeout_checked(
     return result;
 }
 
+int64_t rt_tls_client_read_checked(int64_t handle, int64_t max_bytes) {
+    return rt_tls_client_read_timeout_checked(handle, max_bytes, SIMPLE_TLS_TIMEOUT_MS);
+}
+
 int64_t rt_tls_client_read(int64_t handle, int64_t max_bytes) {
     return simple_tls_read(handle, max_bytes, SIMPLE_TLS_TIMEOUT_MS);
 }
@@ -679,6 +683,46 @@ int64_t rt_tls_get_protocol_version(int64_t handle) {
     } else {
         result = rt_string_new(NULL, 0);
     }
+    simple_tls_release(connection);
+    return result;
+}
+
+int64_t rt_tls_get_cipher_suite(int64_t handle) {
+    SimpleTlsConnection *connection = simple_tls_acquire(handle);
+    const char *cipher;
+    int64_t result;
+    if (!connection) return rt_value_nil();
+    cipher = SSL_get_cipher_name(connection->ssl);
+    if (cipher && cipher[0] != '\0' && strcmp(cipher, "(NONE)") != 0) {
+        result = rt_string_new((const uint8_t *)cipher, (uint64_t)strlen(cipher));
+    } else {
+        result = rt_value_nil();
+    }
+    simple_tls_release(connection);
+    return result;
+}
+
+int64_t rt_tls_get_negotiated_alpn(int64_t handle) {
+    SimpleTlsConnection *connection = simple_tls_acquire(handle);
+    const unsigned char *alpn = NULL;
+    unsigned int alpn_len = 0;
+    int64_t result;
+    if (!connection) return rt_value_nil();
+    SSL_get0_alpn_selected(connection->ssl, &alpn, &alpn_len);
+    if (alpn && alpn_len > 0) {
+        result = rt_string_new((const uint8_t *)alpn, (uint64_t)alpn_len);
+    } else {
+        result = rt_string_new(NULL, 0);
+    }
+    simple_tls_release(connection);
+    return result;
+}
+
+int64_t rt_tls_is_handshake_complete(int64_t handle) {
+    SimpleTlsConnection *connection = simple_tls_acquire(handle);
+    int64_t result;
+    if (!connection) return rt_value_nil();
+    result = rt_value_bool(SSL_is_init_finished(connection->ssl) ? 1 : 0);
     simple_tls_release(connection);
     return result;
 }
@@ -741,6 +785,9 @@ int64_t rt_tls_client_read(int64_t handle, int64_t max_bytes) {
 int64_t rt_tls_client_read_timeout(int64_t handle, int64_t max_bytes, int64_t timeout_ms) {
     (void)handle; (void)max_bytes; (void)timeout_ms; return rt_string_new(NULL, 0);
 }
+int64_t rt_tls_client_read_checked(int64_t handle, int64_t max_bytes) {
+    (void)handle; (void)max_bytes; return rt_value_nil();
+}
 int64_t rt_tls_client_read_timeout_checked(int64_t handle, int64_t max_bytes, int64_t timeout_ms) {
     (void)handle; (void)max_bytes; (void)timeout_ms; return rt_value_nil();
 }
@@ -750,9 +797,51 @@ int64_t rt_tls_client_read_bytes_timeout_checked(int64_t handle, int64_t max_byt
 int64_t rt_tls_get_protocol_version(int64_t handle) {
     (void)handle; return rt_string_new(NULL, 0);
 }
+int64_t rt_tls_get_cipher_suite(int64_t handle) {
+    (void)handle; return rt_value_nil();
+}
+int64_t rt_tls_get_negotiated_alpn(int64_t handle) {
+    (void)handle; return rt_value_nil();
+}
+int64_t rt_tls_is_handshake_complete(int64_t handle) {
+    (void)handle; return rt_value_nil();
+}
 int8_t rt_tls_client_close(int64_t handle) {
     (void)handle; return 0;
 }
 int64_t rt_net_https_openssl_local_probe(void) { return -1; }
 
 #endif
+
+/* Core bootstrap OpenSSL TLS supplement supports client connections only;
+ * fail-closed server ABI stubs preserve link compatibility on native targets. */
+int64_t rt_tls_server_create(int64_t port, int64_t cert_path, int64_t key_path) {
+    (void)port; (void)cert_path; (void)key_path; return -1;
+}
+int64_t rt_tls_server_create_on(int64_t bind_host, int64_t port, int64_t cert_path, int64_t key_path) {
+    (void)bind_host; (void)port; (void)cert_path; (void)key_path; return -1;
+}
+int64_t rt_tls_server_create_from_der(int64_t bind_host, int64_t port, int64_t cert_der, int64_t key_der) {
+    (void)bind_host; (void)port; (void)cert_der; (void)key_der; return -1;
+}
+int64_t rt_tls_server_accept(int64_t server) {
+    (void)server; return -1;
+}
+int64_t rt_tls_server_upgrade_tcp(int64_t server, int64_t tcp_fd) {
+    (void)server; (void)tcp_fd; return -1;
+}
+int64_t rt_tls_server_write(int64_t conn, int64_t data) {
+    (void)conn; (void)data; return -1;
+}
+int64_t rt_tls_server_write_bytes(int64_t conn, int64_t data) {
+    (void)conn; (void)data; return -1;
+}
+int64_t rt_tls_server_read_checked(int64_t conn, int64_t max_bytes) {
+    (void)conn; (void)max_bytes; return rt_value_nil();
+}
+int8_t rt_tls_server_close_connection(int64_t conn) {
+    (void)conn; return 0;
+}
+int8_t rt_tls_server_shutdown(int64_t server) {
+    (void)server; return 0;
+}

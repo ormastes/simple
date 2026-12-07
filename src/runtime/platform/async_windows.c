@@ -22,6 +22,9 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <windows.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "secur32.lib")
+#endif
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
