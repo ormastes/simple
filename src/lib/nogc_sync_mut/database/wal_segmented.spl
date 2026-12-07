@@ -61,8 +61,12 @@ fn database_wal_publish_stored_v3(root: text, payload: text, backend: JournalSto
     file_delete(staged)
     dir_remove(private_dir, false)
     if publication.is_err(): return Err("WAL publication failed")
-    val winner = database_wal_object_stored_v3(root, digest, backend)?
-    if winner != payload: return Err("WAL immutable winner differs")
+    # When file_publish_noreplace moved our verified staging file atomically as
+    # the sole winner (Ok(true)), its SHA-256 was already verified before move;
+    # re-read & verify only when an existing object won the race (Ok(false)).
+    if not publication.unwrap():
+        val winner = database_wal_object_stored_v3(root, digest, backend)?
+        if winner != payload: return Err("WAL immutable winner differs")
     Ok(digest)
 
 fn database_wal_revision_open_stored_v3(root: text, digest: text, backend: JournalStorageBackendV3) -> Result<DatabaseWalRevisionV1, text>:
@@ -110,7 +114,7 @@ fn database_wal_segment_read_strict_stored_v3(root: text,
         if entry.sequence != expected or entry.entry_type == WalEntryType.Checkpoint or
                 wal_entry_to_line(entry) != rows[index] + "\n":
             return Err("committed WAL entry noncanonical or out of order")
-        result = result.push(entry)
+        result.push(entry)
         expected = expected + 1
     Ok(result)
 
@@ -153,7 +157,7 @@ fn database_wal_commit_stored_v3(root: text, identity: text, expected_parent: te
         val numbered = WalEntry(sequence, entry.entry_type, entry.table_name,
             entry.row_key, entry.data, entry.timestamp)
         val line = wal_entry_to_line(numbered)
-        lines = lines.push(line[0:line.len() - 1])
+        lines.push(line[0:line.len() - 1])
         sequence = sequence + 1
     val segment = database_wal_publish_stored_v3(root, lines.join("\n") + "\n", backend)?
     val last = sequence - 1

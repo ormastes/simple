@@ -20,18 +20,9 @@ if parser.is_complete():
 
 use std.http_server.types.{HttpRequestData}
 use std.http_server.error.{HttpServerError}
-use std.common.string_core.{string_bytes}
-# Shared protocol core — same limits and header policy as the sync server
-# (src/lib/common/net/http_core.spl). Enforced DURING parsing, before buffer
-# growth, so an oversized request line/header/body cannot exhaust memory.
-# Chunked framing detection and decoding also come from the core so the
-# decoded size stays bounded and a "0\r\n\r\n" inside chunk DATA is never
-# taken as the terminal chunk (the std.http.headers helpers are not used:
-# their `index_of as common_index_of` aliased import is unresolvable on the
-# deployed interpreter).
 use std.common.net.http_core.{
     MAX_REQUEST_LINE, MAX_HEADER_COUNT, MAX_HEADER_LINE, MAX_BODY_SIZE,
-    body_decision, decode_chunked_bounded, chunked_body_end_scan
+    content_length_from_text, body_decision, decode_chunked_bounded, chunked_body_end_scan
 }
 
 # ============================================================================
@@ -577,11 +568,15 @@ class HttpRequestParser:
             self.error_message = "400 Invalid header name"
             return false
         val raw_value = line.slice(colon + 1, line.byte_len())
-        for code in string_bytes(raw_value):
+        val raw_len = raw_value.byte_len()
+        var vi = 0
+        while vi < raw_len:
+            val code = raw_value.byte_at(vi)
             # RFC field values allow HTAB, SP, visible ASCII and obs-text.
-            if (code < 32 and code != 9) or code == 127:
+            if (code < 32u8 and code != 9u8) or code == 127u8:
                 self.error_message = "400 Invalid header value"
                 return false
+            vi = vi + 1
         val value = raw_value.trim()
         self.headers.push((name, value))
         true
@@ -589,26 +584,86 @@ class HttpRequestParser:
     me finalize_headers() -> bool:
         """Apply the shared header/body policy after all headers are parsed.
 
-        Delegates to http_core body_decision (chunked allowed on this
-        transport): rejects duplicate/invalid Content-Length (400), oversized
-        bodies (413), and Content-Length combined with chunked (400 smuggling
-        ambiguity), then the Host policy (400 missing/duplicate/invalid Host,
-        or Host disagreeing with an absolute-form target). Body framing is
-        checked first so an oversized body still maps to 413. Returns false
+        Delegates framing rules (duplicate/invalid Content-Length -> 400,
+        oversized body -> 413, Content-Length + chunked -> 400, duplicate
+        singleton security headers -> 400) and Host policy in a single pass
+        over `self.headers` without duplicate `.lower()` scans. Returns false
         and enters Error state on rejection.
         """
-        val d = body_decision(self.headers, self.max_body, true)
-        if d.0 != "":
-            self.error_message = d.0
+        var content_length: i32 = 0
+        var seen_content_length = false
+        var seen_transfer_encoding = false
+        var chunked = false
+        var security_names: [text] = []
+        var security_values: [text] = []
+        var host_count: i32 = 0
+        var host_value = ""
+
+        for h in self.headers:
+            val lname = h.0.lower()
+            if (lname == "host" or lname == "authorization" or lname == "origin" or
+                lname == "x-forwarded-host" or lname == "x-forwarded-proto"):
+                var sidx = 0
+                while sidx < security_names.len():
+                    if security_names[sidx] == lname:
+                        val dup_err = if security_values[sidx] != h.1:
+                            "400 Conflicting duplicate security header: {lname}"
+                        else:
+                            "400 Duplicate security header: {lname}"
+                        self.error_message = dup_err
+                        self.state = ParseState.Error
+                        return false
+                    sidx = sidx + 1
+                security_names.push(lname)
+                security_values.push(h.1)
+                if lname == "host":
+                    host_count = host_count + 1
+                    host_value = h.1
+            if lname == "content-length":
+                if seen_content_length:
+                    self.error_message = "400 Duplicate Content-Length header"
+                    self.state = ParseState.Error
+                    return false
+                seen_content_length = true
+                val parsed_len = content_length_from_text(h.1)
+                if parsed_len < 0:
+                    self.error_message = "400 Invalid Content-Length: {h.1}"
+                    self.state = ParseState.Error
+                    return false
+                if parsed_len > self.max_body:
+                    self.error_message = "413 Content-Length too large: {parsed_len}"
+                    self.state = ParseState.Error
+                    return false
+                content_length = parsed_len
+            elif lname == "transfer-encoding":
+                if seen_transfer_encoding:
+                    self.error_message = "400 Duplicate Transfer-Encoding header"
+                    self.state = ParseState.Error
+                    return false
+                seen_transfer_encoding = true
+                val coding = h.1.trim().lower()
+                if coding == "":
+                    self.error_message = "400 Empty Transfer-Encoding header"
+                    self.state = ParseState.Error
+                    return false
+                if coding != "chunked":
+                    self.error_message = "501 Unsupported Transfer-Encoding: {h.1}"
+                    self.state = ParseState.Error
+                    return false
+                chunked = true
+
+        if chunked and seen_content_length:
+            self.error_message = "400 Content-Length conflicts with Transfer-Encoding: chunked"
             self.state = ParseState.Error
             return false
-        val host_err = _async_request_host_error(self.headers, self.version, self.path)
+
+        val host_err = _async_validate_host_value(host_count, host_value, self.version, self.path)
         if host_err != "":
             self.error_message = host_err
             self.state = ParseState.Error
             return false
-        self.content_length = d.1.to_i64()
-        self.is_chunked_encoding = d.2
+        self.content_length = content_length.to_i64()
+        self.is_chunked_encoding = chunked
         true
 
     me fail(msg: text) -> HttpServerError:
@@ -639,22 +694,32 @@ class HttpRequestParser:
 # is the path component (the query was already split off by parse_request_line).
 fn http1_header_name_is_token(name: text) -> bool:
     """True when `name` is a non-empty RFC 9110 token (ASCII tchar only)."""
-    if name.byte_len() == 0:
+    val nlen = name.byte_len()
+    if nlen == 0:
         return false
-    for code in string_bytes(name):
-        val alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
-        val digit = code >= 48 and code <= 57
+    var i = 0
+    while i < nlen:
+        val code = name.byte_at(i)
+        val alpha = (code >= 65u8 and code <= 90u8) or (code >= 97u8 and code <= 122u8)
+        val digit = code >= 48u8 and code <= 57u8
         val symbol = (
-            code == 33 or code == 35 or code == 36 or code == 37 or
-            code == 38 or code == 39 or code == 42 or code == 43 or
-            code == 45 or code == 46 or code == 94 or code == 95 or
-            code == 96 or code == 124 or code == 126
+            code == 33u8 or code == 35u8 or code == 36u8 or code == 37u8 or
+            code == 38u8 or code == 39u8 or code == 42u8 or code == 43u8 or
+            code == 45u8 or code == 46u8 or code == 94u8 or code == 95u8 or
+            code == 96u8 or code == 124u8 or code == 126u8
         )
         if not alpha and not digit and not symbol:
             return false
+        i = i + 1
     true
 
 fn _async_absolute_form_authority(target: text) -> (bool, text):
+    val tlen = target.byte_len()
+    if tlen < 7:
+        return (false, "")
+    val b0 = target.byte_at(0)
+    if b0 != 104u8 and b0 != 72u8:
+        return (false, "")
     val lower = target.lower()
     var rest = ""
     if lower.starts_with("http://"):
@@ -671,35 +736,38 @@ fn _async_absolute_form_authority(target: text) -> (bool, text):
     (true, rest.slice(0, end))
 
 fn _async_is_port(s: text) -> bool:
-    if s.byte_len() == 0 or s.byte_len() > 5:
+    val slen = s.byte_len()
+    if slen == 0 or slen > 5:
         return false
-    for code in string_bytes(s):
-        if code < 48 or code > 57:
+    var i = 0
+    while i < slen:
+        val code = s.byte_at(i)
+        if code < 48u8 or code > 57u8:
             return false
+        i = i + 1
     true
 
 # reg-name / IPv4 bytes: unreserved, sub-delims and pct-encoding (RFC 3986).
 fn _async_is_reg_name(s: text) -> bool:
-    if s.byte_len() == 0:
+    val total = s.byte_len()
+    if total == 0:
         return false
-    val bytes = string_bytes(s)
-    val total = bytes.len()
     var i = 0
     while i < total:
-        val code = bytes[i]
-        val alpha = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
-        val digit = code >= 48 and code <= 57
+        val code = s.byte_at(i)
+        val alpha = (code >= 65u8 and code <= 90u8) or (code >= 97u8 and code <= 122u8)
+        val digit = code >= 48u8 and code <= 57u8
         # - . _ ~ ! $ & ' ( ) * + , ; =
         val other = (
-            code == 45 or code == 46 or code == 95 or code == 126 or
-            code == 33 or code == 36 or code == 38 or code == 39 or
-            code == 40 or code == 41 or code == 42 or code == 43 or
-            code == 44 or code == 59 or code == 61
+            code == 45u8 or code == 46u8 or code == 95u8 or code == 126u8 or
+            code == 33u8 or code == 36u8 or code == 38u8 or code == 39u8 or
+            code == 40u8 or code == 41u8 or code == 42u8 or code == 43u8 or
+            code == 44u8 or code == 59u8 or code == 61u8
         )
-        if code == 37:
+        if code == 37u8:
             if i + 2 >= total:
                 return false
-            if not _async_is_hex(bytes[i + 1]) or not _async_is_hex(bytes[i + 2]):
+            if not _async_is_hex(s.byte_at(i + 1)) or not _async_is_hex(s.byte_at(i + 2)):
                 return false
             i = i + 3
         elif alpha or digit or other:
@@ -708,17 +776,21 @@ fn _async_is_reg_name(s: text) -> bool:
             return false
     true
 
-fn _async_is_hex(code: i64) -> bool:
-    (code >= 48 and code <= 57) or (code >= 65 and code <= 70) or (code >= 97 and code <= 102)
+fn _async_is_hex(code: u8) -> bool:
+    (code >= 48u8 and code <= 57u8) or (code >= 65u8 and code <= 70u8) or (code >= 97u8 and code <= 102u8)
 
 # IP-literal body between brackets: hex digits, ':' and '.' (IPv6, with an
 # optional trailing dotted IPv4).
 fn _async_is_ip_literal_body(s: text) -> bool:
-    if s.byte_len() == 0:
+    val slen = s.byte_len()
+    if slen == 0:
         return false
-    for code in string_bytes(s):
-        if not _async_is_hex(code) and code != 58 and code != 46:
+    var i = 0
+    while i < slen:
+        val code = s.byte_at(i)
+        if not _async_is_hex(code) and code != 58u8 and code != 46u8:
             return false
+        i = i + 1
     true
 
 # A Host value must be exactly uri-host [ ":" port ]. Userinfo ("@"),
@@ -749,13 +821,7 @@ fn _async_host_authority_valid(host: text) -> bool:
 # behavior, but a Host that is present must still be valid. An absolute-form
 # target must carry a non-empty authority identical (case-insensitively) to
 # Host — RFC 9112 §3.2 requires identity, so no default-port normalization.
-fn _async_request_host_error(headers: [(text, text)], version: text, target: text) -> text:
-    var host_count: i32 = 0
-    var host_value = ""
-    for header in headers:
-        if header.0.lower() == "host":
-            host_count = host_count + 1
-            host_value = header.1
+fn _async_validate_host_value(host_count: i32, host_value: text, version: text, target: text) -> text:
     if host_count == 0:
         if version != "HTTP/1.0":
             return "400 Missing Host header"
@@ -772,3 +838,12 @@ fn _async_request_host_error(headers: [(text, text)], version: text, target: tex
         if authority == "" or authority != host_value.lower():
             return "400 Host does not match request-target authority"
     ""
+
+fn _async_request_host_error(headers: [(text, text)], version: text, target: text) -> text:
+    var host_count: i32 = 0
+    var host_value = ""
+    for header in headers:
+        if header.0.lower() == "host":
+            host_count = host_count + 1
+            host_value = header.1
+    _async_validate_host_value(host_count, host_value, version, target)

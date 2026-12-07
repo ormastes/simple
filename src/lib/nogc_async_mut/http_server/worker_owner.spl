@@ -30,6 +30,7 @@ while not shutdown:
 ```
 """
 
+use std.common.types.{Timestamp}
 use std.io.driver.{IoDriver}
 use std.io.net_backend.{NetBackendCapabilities, net_backend_summary}
 use std.nogc_async_mut.io.tcp_backend.{
@@ -152,6 +153,7 @@ pub class Worker:
     async_response_by_job: Dict<i64, HttpResponseData>
     async_inbox: Channel
     async_job_seq: i64
+    last_reap_ms: Timestamp
 
     pub static fn create(worker_id: i64, config: ServerConfig,
                      router: AsyncRouter, pipeline: MiddlewarePipeline,
@@ -239,7 +241,8 @@ pub class Worker:
             async_fd_by_job: {},
             async_response_by_job: {},
             async_inbox: channel_new(),
-            async_job_seq: 0
+            async_job_seq: 0,
+            last_reap_ms: Timestamp(value: 0)
         ))
 
     pub(package) me run():
@@ -298,7 +301,10 @@ pub class Worker:
                     self.handle_completion(op_id, result, completion_index, now)
                 completion_index = completion_index + 1
 
-            self.reap_expired(now)
+            val total_conns = self.connections.len() + self.h2_connections.len()
+            if total_conns > 0 and now - self.last_reap_ms.value >= 1000:
+                self.reap_expired(now)
+                self.last_reap_ms = Timestamp(value: now)
 
             if self.draining and self.active_count == 0:
                 if val status = self.status:
@@ -683,27 +689,29 @@ pub class Worker:
 
     pub(package) me reap_expired(now: i64):
         """Close connections that have exceeded their timeout."""
-        var to_close: [i64] = []
+        if self.connections.len() > 0:
+            var to_close: [i64] = []
 
-        for fd in self.connections.keys():
-            val conn = self.connections[fd]
-            if conn.is_keepalive_expired(now, self.config.keepalive_timeout_ms):
-                to_close.push(fd)
-            elif conn.is_read_timeout(now, self.config.read_timeout_ms):
-                to_close.push(fd)
+            for fd in self.connections.keys():
+                val conn = self.connections[fd]
+                if conn.is_keepalive_expired(now, self.config.keepalive_timeout_ms):
+                    to_close.push(fd)
+                elif conn.is_read_timeout(now, self.config.read_timeout_ms):
+                    to_close.push(fd)
 
-        for fd in to_close:
-            self.close_connection(fd)
+            for fd in to_close:
+                self.close_connection(fd)
 
         # Reap idle H2 connections
-        var h2_to_close: [i64] = []
-        for fd in self.h2_connections.keys():
-            val h2conn = self.h2_connections[fd]
-            if h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
-                h2_to_close.push(fd)
+        if self.h2_connections.len() > 0:
+            var h2_to_close: [i64] = []
+            for fd in self.h2_connections.keys():
+                val h2conn = self.h2_connections[fd]
+                if h2conn.is_idle_timeout(now, self.config.idle_timeout_ms):
+                    h2_to_close.push(fd)
 
-        for fd in h2_to_close:
-            self.close_h2_connection(fd)
+            for fd in h2_to_close:
+                self.close_h2_connection(fd)
 
 # Strict cross-file surface. The facade re-exports only Worker and its
 # read-only snapshot; completion tags stay package-visible to the extension.

@@ -32,7 +32,7 @@ use std.io_runtime.{dir_exists}
 # Canonical text read: std.io_runtime's single blessed `pub fn file_read`; absent
 # or unreadable still yields "" for this module's callers. Not redefined here
 # (doc/08_tracking/bug/file_read_has_23_definitions_with_two_return_types_2026-08-16.md).
-use std.io_runtime.{file_read}
+use std.io_runtime.{file_read, file_append_text, file_size_signed, file_read_text_at_nullable, file_read_bytes_at}
 fn file_write(path: text, content: text) -> bool:
     file_write_text(path, content)
 
@@ -414,19 +414,45 @@ fn atomic_append_framed(path: text, content: text, header: text) -> bool:
     var lock = FileLock.for_file(path)
     if not lock.acquire():
         return false
-    var existing = header
-    if file_exists(path):
-        existing = file_read(path)
+    val sz = file_size_signed(path)
+    if sz < 0:
+        if file_exists(path):
+            lock.release()
+            return false
+        val temp_path = atomic_temp_path(path)
+        if not file_write(temp_path, header + content):
+            lock.release()
+            return false
+        if not file_sync(temp_path):
+            lock.release()
+            return false
+        val success = file_rename(temp_path, path)
+        lock.release()
+        return success
+    val hlen = header.byte_len()
+    if sz < hlen or sz < 1:
+        lock.release()
+        return false
+    if sz <= 4096:
+        val existing = file_read(path)
         if not existing.starts_with(header) or not existing.ends_with("\n"):
             lock.release()
             return false
-    val temp_path = atomic_temp_path(path)
-    if not file_write(temp_path, existing + content):
+    else:
+        val head_read = file_read_text_at_nullable(path, 0, hlen)
+        if head_read.is_none() or head_read.unwrap() != header:
+            lock.release()
+            return false
+        val tail_bytes = file_read_bytes_at(path, sz - 1, 1)
+        if tail_bytes.is_none() or tail_bytes.unwrap().len() != 1 or tail_bytes.unwrap()[0] != 10u8:
+            lock.release()
+            return false
+    if content == "":
+        lock.release()
+        return true
+    if not file_append_text(path, content):
         lock.release()
         return false
-    if not file_sync(temp_path):
-        lock.release()
-        return false
-    val success = file_rename(temp_path, path)
+    val ok = file_sync(path)
     lock.release()
-    success
+    ok

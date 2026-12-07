@@ -45,6 +45,7 @@ struct RecoveryCursor:
 
 struct SharedWal:
     entries:          [WalEntry]
+    base_lsn:         i64
     next_lsn:         i64
     durable_lsn:      i64
     intent_log_head:  i64
@@ -53,6 +54,7 @@ struct SharedWal:
     static fn new() -> SharedWal:
         SharedWal(
             entries:         [],
+            base_lsn:        1,
             next_lsn:        1,
             durable_lsn:     0,
             intent_log_head: 0,
@@ -66,12 +68,57 @@ struct SharedWal:
         Ok(lsn)
 
     me fn read_record(lsn: Lsn) -> Result<WalRecord, text>:
+        val n = self.entries.len() as i64
+        if n == 0 or lsn.value < self.base_lsn:
+            return Err("wal: record not found")
+        val idx = lsn.value - self.base_lsn
+        if idx >= 0 and idx < n:
+            val entry = self.entries[idx as i32]
+            if entry.lsn.value == lsn.value:
+                return Ok(entry.record)
         var i: i32 = 0
-        while i < self.entries.len() as i32:
+        while i < n as i32:
             if self.entries[i].lsn.value == lsn.value:
                 return Ok(self.entries[i].record)
             i = i + 1
         Err("wal: record not found")
+
+    me fn truncate_before(lsn: Lsn) -> i64:
+        val cutoff = lsn.value
+        val n = self.entries.len() as i64
+        if cutoff <= self.base_lsn or n == 0:
+            if cutoff > self.next_lsn:
+                self.base_lsn = self.next_lsn
+            elif cutoff > self.base_lsn:
+                self.base_lsn = cutoff
+            return 0
+        val drop_count = cutoff - self.base_lsn
+        if drop_count >= n and self.entries[(n - 1) as i32].lsn.value < cutoff:
+            self.entries = []
+            self.base_lsn = self.next_lsn
+            return n
+        if drop_count > 0 and drop_count < n and self.entries[drop_count as i32].lsn.value == self.base_lsn + drop_count:
+            var kept: [WalEntry] = []
+            var i = drop_count as i32
+            while i < n as i32:
+                kept.push(self.entries[i])
+                i = i + 1
+            self.entries = kept
+            self.base_lsn = self.entries[0].lsn.value
+            return drop_count
+        var kept: [WalEntry] = []
+        var removed: i64 = 0
+        for entry in self.entries:
+            if entry.lsn.value >= cutoff:
+                kept.push(entry)
+            else:
+                removed = removed + 1
+        self.entries = kept
+        if self.entries.len() > 0:
+            self.base_lsn = self.entries[0].lsn.value
+        else:
+            self.base_lsn = self.next_lsn
+        removed
 
     me fn flush_wal() -> Result<(), text>:
         if self.entries.len() > 0:
@@ -114,9 +161,20 @@ struct SharedWal:
         self.flush_count
 
     me fn scan_from(from_lsn: Lsn) -> [WalEntry]:
+        val n = self.entries.len() as i64
+        if n == 0:
+            return []
+        var start_idx: i64 = 0
+        if from_lsn.value > self.base_lsn:
+            val candidate = from_lsn.value - self.base_lsn
+            if candidate >= n:
+                if self.entries[(n - 1) as i32].lsn.value < from_lsn.value:
+                    return []
+            elif self.entries[candidate as i32].lsn.value == from_lsn.value:
+                start_idx = candidate
         var result: [WalEntry] = []
-        var i: i32 = 0
-        while i < self.entries.len() as i32:
+        var i = start_idx as i32
+        while i < n as i32:
             if self.entries[i].lsn.value >= from_lsn.value:
                 result.push(self.entries[i])
             i = i + 1
