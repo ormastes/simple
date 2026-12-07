@@ -1,0 +1,66 @@
+# Bootstrap does not fit a 6 GB host; library units do not split the compile
+
+**Status:** open. **Filed:** 2026-12-07. **Owner rule:** the whole build process
+tree must fit in 6 GB; more is a bug, never a cap to raise.
+
+## Question
+
+Can `scripts/bootstrap/bootstrap-from-scratch.sh` (release/1.0.0 `24d21170cef`;
+no change under `scripts/bootstrap/` or `80.driver/driver_build/` since the
+measured pin `1afb92436a7`) run on a 6 GB machine? If not, does building the
+static / dynamic library units separately bring each process under 6 GB?
+
+## Measured, per step (aarch64, LLVM 23)
+
+| Step | Peak RSS of the largest process | Fits 6 GB? |
+|---|---|---|
+| Stage 1 seed (`rustc --crate-name simple_compiler`) | 2.73 GB | yes |
+| Stage 2 native build of `src/compositions/kernel_llvm_cranelift` (seed `native-build` workers) | 2.24 GB each, one at a time >200 MB | yes, with `--jobs=1` |
+| Stage 2 matrix row `compiler_cli_build` (`native_build_worker.spl --entry-closure`, full CLI, `--low-memory`) | **35.7 GB VmHWM**, one process (stage3v run, pin `35861602ee8f`, which carries the #15112 alias fix) | **no** |
+| Stage 3 full CLI root process | >50 GB, OOM at HIR adopt 3667/4139 (`full_cli_phase3_root_process_exceeds_50g_during_hir_readoption_2026-11-22`) | **no** |
+
+Stage 1 + 2 cgroup `memory.current` peaked at 11.6 GB, which includes page
+cache; process RSS sampling (60 s) never saw two processes above 200 MB at
+once. The script sizes `--jobs` from host `/proc/meminfo` (10 workers on a
+121 GB host); on a 6 GB host pass `--jobs=1`.
+
+## The static / dynamic library-unit split does not help
+
+Probe: the Stage 2 self-hosted compiler building the full CLI with static
+library units, inside `MemoryMax=6G MemorySwapMax=0`:
+
+```sh
+SIMPLE_NATIVE_LIBRARY_UNITS=1 SIMPLE_PHASE_RSS=1 simple native-build \
+  --entry src/app/cli/_CliMain/main_and_help.spl --backend=llvm --low-memory \
+  --mode one-binary --library-units --entry-closure --jobs 1 --cache-dir <c> -o <o>
+```
+
+```
+[parse-closure] parent_walks=1 selected=4275 ...
+[hir-shard] admission worker estimate=6815744 kB ...
+[hir-shard] admission worker estimate=26424115 kB ...
+[mir-shard] memory budget cannot fit a MIR worker alongside the coordinator
+error: MIR shard admission refused; no serial fallback
+```
+
+`--library-units` / `StaticUnits` / `--library-units-dynlib` choose the LINK
+layout (one archive or dynlib per `simple.sdn` unit). The frontend still
+selects the whole entry closure (4,275 modules) and one MIR worker is
+estimated at 26.4 GB (about 6.2 MB per module). At that slope a 6 GB process
+holds about 870 modules beside the 0.56 GB coordinator, but the units are
+`simple-std` (`src/lib`, 10,362 files), `simple-compiler` (`src/compiler`,
+2,968 files) and `simple-app` (`src/app`, 4,062 files): even one unit's share
+of the closure exceeds it. Compiling units in separate processes would also
+need each unit to read its dependencies through interfaces (SIF) instead of
+their HIR, which no build path does today
+(`doc/05_design/compiler/incremental_build/library_unit_build_and_link.md`).
+
+## Verdict
+
+Not possible today by splitting static and dynamic libraries. The blocker is
+per-module retention in one process (retained HIR / MIR state is never freed
+after a module is lowered), not the link layout. The fix is to free each
+module's HIR/MIR once its object is written (open:
+`hir_phase_rss_slope_retained_bodies_2026-11-19.md`, the 2026-12-07 retained-HIR
+lane). Done when the `compiler_cli_build` row and the Stage 3 full-CLI build
+each finish inside `MemoryMax=6G` with `--jobs=1`.
