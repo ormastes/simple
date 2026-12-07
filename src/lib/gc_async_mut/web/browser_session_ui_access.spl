@@ -1,5 +1,6 @@
 # BrowserSession adapter for the common textual UI access protocol.
 
+use common.types.{Count, Millis}
 use common.ui.access.{
     UiAccessProp,
     UiAccessNode,
@@ -8,8 +9,11 @@ use common.ui.access.{
     UiAccessSnapshot,
     WinTextActionRequest,
     WinTextActionResult,
+    WinTextSnapshot,
+    UiBrowserTabMeta,
     ui_access_canonical_id,
-    ui_access_find_node
+    ui_access_find_node,
+    win_text_browser_snapshot
 }
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, browser_bookmark_title_or_url
@@ -644,3 +648,113 @@ impl BrowserSession:
                     e, request.target_id, request.action
                 )
         _browser_action_result(false, "unsupported_operation", "unsupported browser control", request.target_id, request.action)
+
+fn _browser_origin_from_url(url: text) -> text:
+    if url == "":
+        return ""
+    val scheme_sep = url.index_of("://")
+    if scheme_sep < 0:
+        return url
+    val after_scheme = url.substring(scheme_sep + 3, url.byte_len())
+    val slash = after_scheme.index_of("/")
+    if slash < 0:
+        return url
+    url.substring(0, scheme_sep + 3 + slash)
+
+fn _browser_password_dom_targets(dom: BeDomNode, generation: DomDocumentGeneration) -> [text]:
+    var targets: [text] = []
+    for input in be_dom_find_by_tag(dom, "input"):
+        if be_dom_get_attr(input, "type").lower() == "password":
+            targets.push(dom_node_route_text(DomNodeRoute(generation: generation, node_id: input.node_id)))
+    targets
+
+pub fn browser_session_win_text_snapshot(
+    session: BrowserSession,
+    tab_id: text,
+    profile_id: text,
+    attachment_count: Count,
+    captured_at_ms: Millis,
+    max_age_ms: Millis,
+    now_ms: Millis
+) -> WinTextSnapshot:
+    val v1_snap = session.ui_access_snapshot()
+    val effective_tab = if tab_id != "": tab_id else: "session"
+    val surface_id = "browser:{effective_tab}"
+    val root_id = ui_access_canonical_id(surface_id, "root")
+    val doc_gen = session.document_generation()
+    val password_targets = _browser_password_dom_targets(session.current_dom, doc_gen)
+    var adapted: [UiAccessNode] = []
+    var idx: i64 = 0
+    while idx < v1_snap.nodes.len():
+        val raw = v1_snap.nodes[idx]
+        var props = raw.props
+        props.push(UiAccessProp(key: "parent_id", value: root_id))
+        props.push(UiAccessProp(key: "order", value: "{idx}"))
+        props.push(UiAccessProp(key: "frame_id", value: "main"))
+        props.push(UiAccessProp(key: "document_generation", value: "{doc_gen.value}"))
+        val dom_target = _browser_node_prop(raw, "dom_target")
+        if dom_target != "" and password_targets.contains(dom_target):
+            props.push(UiAccessProp(key: "input_type", value: "password"))
+            props.push(UiAccessProp(key: "sensitive", value: "true"))
+        adapted.push(UiAccessNode(
+            canonical_id: ui_access_canonical_id(surface_id, raw.widget_id),
+            surface_id: surface_id,
+            widget_id: raw.widget_id,
+            kind: raw.kind,
+            visible: raw.visible,
+            focused: raw.focused,
+            enabled: raw.enabled,
+            selected: raw.selected,
+            text_value: raw.text_value,
+            props: props,
+            child_ids: [],
+            action_names: raw.action_names
+        ))
+        idx = idx + 1
+
+    val canvases = be_dom_find_by_tag(session.current_dom, "canvas")
+    for canvas in canvases:
+        val route = DomNodeRoute(generation: doc_gen, node_id: canvas.node_id)
+        val wid = _browser_dom_widget_id("page_canvas", session.ui_access_revision, route)
+        val label = be_dom_get_attr(canvas, "aria-label")
+        var canvas_props = _browser_dom_control_props("page_canvas", route)
+        canvas_props.push(UiAccessProp(key: "parent_id", value: root_id))
+        canvas_props.push(UiAccessProp(key: "order", value: "{idx}"))
+        canvas_props.push(UiAccessProp(key: "frame_id", value: "main"))
+        canvas_props.push(UiAccessProp(key: "document_generation", value: "{doc_gen.value}"))
+        canvas_props.push(UiAccessProp(key: "unsupported_reason", value: "canvas_no_semantic_subtree"))
+        if label != "":
+            canvas_props.push(UiAccessProp(key: "label", value: label))
+        adapted.push(UiAccessNode(
+            canonical_id: ui_access_canonical_id(surface_id, wid),
+            surface_id: surface_id,
+            widget_id: wid,
+            kind: "canvas",
+            visible: true,
+            focused: false,
+            enabled: false,
+            selected: false,
+            text_value: label,
+            props: canvas_props,
+            child_ids: [],
+            action_names: []
+        ))
+        idx = idx + 1
+
+    val vw: i64 = if session.css_animation_viewport_width > 0: session.css_animation_viewport_width.to_i64() else: 1280
+    val meta = UiBrowserTabMeta(
+        tab_id: effective_tab,
+        profile_id: if profile_id != "": profile_id else: "default",
+        title: session.current_title,
+        url: session.current_url,
+        origin: _browser_origin_from_url(session.current_url),
+        active: true,
+        document_generation: Count(value: doc_gen.value),
+        viewport_width: Count(value: vw),
+        viewport_height: Count(value: 720),
+        attachment_count: attachment_count,
+        capabilities: ["snapshot", "find", "describe", "act"]
+    )
+    win_text_browser_snapshot(meta, adapted, Count(value: session.ui_access_revision), captured_at_ms, max_age_ms, now_ms)
+
+export browser_session_win_text_snapshot

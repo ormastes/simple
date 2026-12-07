@@ -1,0 +1,296 @@
+# Shared diff & semantic delta routines for common.ui.access.
+# Extracts pure text/table/structured row diffs (T32 compatibility) and
+# revisioned semantic node deltas (insert/remove/update/move with full-refresh fallback).
+
+use common.types.{Count}
+use common.ui.access_types.{UiAccessNode, UiAccessProp, UiAccessSnapshot}
+
+pub struct UiTextDiffEntry:
+    label: text
+    old_value: text
+    new_value: text
+    diff_type: text
+
+pub struct UiSemanticDeltaEvent:
+    op: text
+    canonical_id: text
+    parent_id: text
+    order: Count
+    old_text: text
+    new_text: text
+    old_parent_id: text
+    frame_id: text
+
+@allow(primitive_api)  # Shared semantic diff summary flags matching UiAccessQueryResult ABI
+pub struct UiSemanticDiffResult:
+    from_revision: Count
+    to_revision: Count
+    full_refresh_required: bool
+    reason: text
+    events: [UiSemanticDeltaEvent]
+    total_changes: Count
+    truncated: bool
+
+fn _diff_parse_label_value(line: text) -> (text, text):
+    val line_bytes = line.byte_len()
+    var colon_idx: i64 = -1
+    var ci = 0
+    while ci < line_bytes:
+        if line.substring(ci, ci + 1) == ":":
+            colon_idx = ci
+            break
+        ci = ci + 1
+    if colon_idx > 0:
+        val label = line.substring(0, colon_idx).trim()
+        var value = ""
+        if colon_idx + 1 < line_bytes:
+            value = line.substring(colon_idx + 1, line_bytes).trim()
+        return (label, value)
+    var sp_idx: i64 = -1
+    var si = 0
+    while si < line_bytes:
+        if line.substring(si, si + 1) == " ":
+            sp_idx = si
+            break
+        si = si + 1
+    if sp_idx > 0:
+        val label = line.substring(0, sp_idx).trim()
+        val value = line.substring(sp_idx + 1, line_bytes).trim()
+        return (label, value)
+    (line.trim(), "")
+
+pub fn ui_diff_structured_rows(old_content: text, new_content: text) -> [UiTextDiffEntry]:
+    var diffs: [UiTextDiffEntry] = []
+    var old_labels: [text] = []
+    var old_values: [text] = []
+    for line in old_content.split("\n"):
+        if line.trim().len() == 0:
+            continue
+        var lbl = ""
+        var val_str = ""
+        (lbl, val_str) = _diff_parse_label_value(line)
+        if lbl != "":
+            old_labels.push(lbl)
+            old_values.push(val_str)
+
+    var new_labels: [text] = []
+    var new_values: [text] = []
+    for line in new_content.split("\n"):
+        if line.trim().len() == 0:
+            continue
+        var lbl = ""
+        var val_str = ""
+        (lbl, val_str) = _diff_parse_label_value(line)
+        if lbl != "":
+            new_labels.push(lbl)
+            new_values.push(val_str)
+
+    var oi = 0
+    while oi < old_labels.len():
+        val old_lbl = old_labels[oi]
+        val old_val = old_values[oi]
+        var found = false
+        var ni = 0
+        while ni < new_labels.len():
+            if new_labels[ni] == old_lbl:
+                found = true
+                if new_values[ni] != old_val:
+                    diffs.push(UiTextDiffEntry(label: old_lbl, old_value: old_val, new_value: new_values[ni], diff_type: "changed"))
+                break
+            ni = ni + 1
+        if not found:
+            diffs.push(UiTextDiffEntry(label: old_lbl, old_value: old_val, new_value: "", diff_type: "removed"))
+        oi = oi + 1
+
+    var ni2 = 0
+    while ni2 < new_labels.len():
+        val new_lbl = new_labels[ni2]
+        var found = false
+        var oi2 = 0
+        while oi2 < old_labels.len():
+            if old_labels[oi2] == new_lbl:
+                found = true
+                break
+            oi2 = oi2 + 1
+        if not found:
+            diffs.push(UiTextDiffEntry(label: new_lbl, old_value: "", new_value: new_values[ni2], diff_type: "added"))
+        ni2 = ni2 + 1
+    diffs
+
+fn _diff_split_table_row(line: text) -> [text]:
+    val line_bytes = line.byte_len()
+    var cols: [text] = []
+    var current = ""
+    var in_word = false
+    var i = 0
+    while i < line_bytes:
+        val ch = line.substring(i, i + 1)
+        if ch == " " or ch == "\t":
+            if in_word:
+                cols.push(current)
+                current = ""
+                in_word = false
+        else:
+            current = current + ch
+            in_word = true
+        i = i + 1
+    if in_word:
+        cols.push(current)
+    cols
+
+fn _diff_non_empty_lines(content: text) -> [text]:
+    var out: [text] = []
+    for line in content.split("\n"):
+        if line.trim().len() > 0:
+            out.push(line)
+    out
+
+pub fn ui_diff_table(old_content: text, new_content: text) -> [UiTextDiffEntry]:
+    var diffs: [UiTextDiffEntry] = []
+    val old_rows = _diff_non_empty_lines(old_content)
+    val new_rows = _diff_non_empty_lines(new_content)
+    val min_rows = if old_rows.len() < new_rows.len(): old_rows.len() else: new_rows.len()
+
+    var r = 0
+    while r < min_rows:
+        val old_cols = _diff_split_table_row(old_rows[r])
+        val new_cols = _diff_split_table_row(new_rows[r])
+        val min_cols = if old_cols.len() < new_cols.len(): old_cols.len() else: new_cols.len()
+        var c = 0
+        while c < min_cols:
+            if old_cols[c] != new_cols[c]:
+                diffs.push(UiTextDiffEntry(label: "row{r}_col{c}", old_value: old_cols[c], new_value: new_cols[c], diff_type: "changed"))
+            c = c + 1
+        while c < new_cols.len():
+            diffs.push(UiTextDiffEntry(label: "row{r}_col{c}", old_value: "", new_value: new_cols[c], diff_type: "added"))
+            c = c + 1
+        var oc = min_cols
+        while oc < old_cols.len():
+            diffs.push(UiTextDiffEntry(label: "row{r}_col{oc}", old_value: old_cols[oc], new_value: "", diff_type: "removed"))
+            oc = oc + 1
+        r = r + 1
+
+    var ar = min_rows
+    while ar < new_rows.len():
+        diffs.push(UiTextDiffEntry(label: "row{ar}", old_value: "", new_value: new_rows[ar], diff_type: "added"))
+        ar = ar + 1
+
+    var rr = min_rows
+    while rr < old_rows.len():
+        diffs.push(UiTextDiffEntry(label: "row{rr}", old_value: old_rows[rr], new_value: "", diff_type: "removed"))
+        rr = rr + 1
+    diffs
+
+pub fn ui_diff_text(old_content: text, new_content: text) -> [UiTextDiffEntry]:
+    var diffs: [UiTextDiffEntry] = []
+    if old_content == new_content:
+        return diffs
+    val old_lines = old_content.split("\n")
+    val new_lines = new_content.split("\n")
+    val max_lines = if old_lines.len() > new_lines.len(): old_lines.len() else: new_lines.len()
+    var i = 0
+    while i < max_lines:
+        val old_line = if i < old_lines.len(): old_lines[i] else: ""
+        val new_line = if i < new_lines.len(): new_lines[i] else: ""
+        if old_line != new_line:
+            var dtype = "changed"
+            if i >= old_lines.len():
+                dtype = "added"
+            elif i >= new_lines.len():
+                dtype = "removed"
+            diffs.push(UiTextDiffEntry(label: "line{i}", old_value: old_line, new_value: new_line, diff_type: dtype))
+        i = i + 1
+    diffs
+
+fn _semantic_prop(node: UiAccessNode, key: text) -> text:
+    for prop in node.props:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _semantic_find_node(nodes: [UiAccessNode], canonical_id: text) -> UiAccessNode?:
+    for node in nodes:
+        if node.canonical_id == canonical_id:
+            return Some(node)
+    None
+
+fn _semantic_order(node: UiAccessNode, fallback: i64) -> i64:
+    val raw = _semantic_prop(node, "order")
+    if raw == "":
+        return fallback
+    raw.to_i64() ?? fallback
+
+fn _semantic_generation_changed(prev: UiAccessSnapshot, next: UiAccessSnapshot) -> bool:
+    for next_surface in next.surfaces:
+        val next_root_opt = _semantic_find_node(next.nodes, next_surface.root_canonical_id)
+        if next_root_opt.is_some():
+            val next_gen = _semantic_prop(next_root_opt!, "document_generation")
+            if next_gen != "":
+                for prev_surface in prev.surfaces:
+                    if prev_surface.surface_id == next_surface.surface_id:
+                        val prev_root_opt = _semantic_find_node(prev.nodes, prev_surface.root_canonical_id)
+                        if prev_root_opt.is_some():
+                            val prev_gen = _semantic_prop(prev_root_opt!, "document_generation")
+                            if prev_gen != "" and prev_gen != next_gen:
+                                return true
+    false
+
+fn _semantic_node_state_changed(prev_node: UiAccessNode, next_node: UiAccessNode) -> bool:
+    if prev_node.kind != next_node.kind or prev_node.text_value != next_node.text_value:
+        return true
+    if prev_node.visible != next_node.visible or prev_node.focused != next_node.focused or prev_node.enabled != next_node.enabled or prev_node.selected != next_node.selected:
+        return true
+    for key in ["role", "value", "unsupported_reason", "redacted", "frame_id"]:
+        if _semantic_prop(prev_node, key) != _semantic_prop(next_node, key):
+            return true
+    false
+
+pub fn ui_access_diff_snapshots(prev: UiAccessSnapshot, next: UiAccessSnapshot, max_events: Count) -> UiSemanticDiffResult:
+    val from_rev = Count(value: prev.snapshot_revision)
+    val to_rev = Count(value: next.snapshot_revision)
+    if max_events.value <= 0:
+        return UiSemanticDiffResult(from_revision: from_rev, to_revision: to_rev, full_refresh_required: true, reason: "invalid_event_limit", events: [], total_changes: Count(value: 0), truncated: false)
+    if _semantic_generation_changed(prev, next):
+        return UiSemanticDiffResult(from_revision: from_rev, to_revision: to_rev, full_refresh_required: true, reason: "document_generation_changed", events: [], total_changes: Count(value: 0), truncated: false)
+
+    var all_events: [UiSemanticDeltaEvent] = []
+    var idx: i64 = 0
+    while idx < next.nodes.len():
+        val next_node = next.nodes[idx]
+        val next_parent = _semantic_prop(next_node, "parent_id")
+        val next_frame = _semantic_prop(next_node, "frame_id")
+        val next_order = Count(value: _semantic_order(next_node, idx))
+        val prev_opt = _semantic_find_node(prev.nodes, next_node.canonical_id)
+        if not prev_opt.is_some():
+            all_events.push(UiSemanticDeltaEvent(op: "insert", canonical_id: next_node.canonical_id, parent_id: next_parent, order: next_order, old_text: "", new_text: next_node.text_value, old_parent_id: "", frame_id: next_frame))
+        else:
+            val prev_node = prev_opt!
+            val prev_parent = _semantic_prop(prev_node, "parent_id")
+            val prev_order = _semantic_prop(prev_node, "order")
+            val next_order_raw = _semantic_prop(next_node, "order")
+            if prev_parent != next_parent or prev_order != next_order_raw:
+                all_events.push(UiSemanticDeltaEvent(op: "move", canonical_id: next_node.canonical_id, parent_id: next_parent, order: next_order, old_text: prev_node.text_value, new_text: next_node.text_value, old_parent_id: prev_parent, frame_id: next_frame))
+            elif _semantic_node_state_changed(prev_node, next_node):
+                all_events.push(UiSemanticDeltaEvent(op: "update", canonical_id: next_node.canonical_id, parent_id: next_parent, order: next_order, old_text: prev_node.text_value, new_text: next_node.text_value, old_parent_id: prev_parent, frame_id: next_frame))
+        idx = idx + 1
+
+    var pidx: i64 = 0
+    while pidx < prev.nodes.len():
+        val prev_node = prev.nodes[pidx]
+        if not _semantic_find_node(next.nodes, prev_node.canonical_id).is_some():
+            all_events.push(UiSemanticDeltaEvent(op: "remove", canonical_id: prev_node.canonical_id, parent_id: _semantic_prop(prev_node, "parent_id"), order: Count(value: _semantic_order(prev_node, pidx)), old_text: prev_node.text_value, new_text: "", old_parent_id: _semantic_prop(prev_node, "parent_id"), frame_id: _semantic_prop(prev_node, "frame_id")))
+        pidx = pidx + 1
+
+    val total = all_events.len().to_i64()
+    if total > max_events.value:
+        var capped: [UiSemanticDeltaEvent] = []
+        var ci: i64 = 0
+        while ci < max_events.value:
+            capped.push(all_events[ci])
+            ci = ci + 1
+        return UiSemanticDiffResult(from_revision: from_rev, to_revision: to_rev, full_refresh_required: true, reason: "delta_limit_exceeded", events: capped, total_changes: Count(value: total), truncated: true)
+
+    UiSemanticDiffResult(from_revision: from_rev, to_revision: to_rev, full_refresh_required: false, reason: "ok", events: all_events, total_changes: Count(value: total), truncated: false)
+
+export UiTextDiffEntry, UiSemanticDeltaEvent, UiSemanticDiffResult
+export ui_diff_structured_rows, ui_diff_table, ui_diff_text, ui_access_diff_snapshots
