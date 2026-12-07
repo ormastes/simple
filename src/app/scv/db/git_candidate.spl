@@ -214,21 +214,51 @@ fn _db_candidate_cleanup_owned(scratch: text) -> Result<bool, text>:
     _db_candidate_prepared = candidates
     Ok(true)
 
-fn _db_candidate_build(request: DbGitCandidateRequest, scratch: text, parent: text, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+fn _db_candidate_build_with_mode(request: DbGitCandidateRequest, scratch: text, parent: text, overlay_base_tree: bool, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
     _db_candidate_run(scratch, ["init", "--bare", "--template=", "--object-format={request.object_format}", "."])?
-    if lease_held():
-        return Err("CandidateNetworkForbiddenUnderLease")
-    _db_candidate_network_config_safe(scratch)?
-    var fetch_args = ["fetch", "--no-auto-maintenance", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"]
-    if request.remote.starts_with("https://"):
-        fetch_args.push("--filter=tree:0")
-    fetch_args.push("--depth=1")
-    fetch_args.push(request.remote)
-    fetch_args.push(request.expected_head)
-    _db_candidate_run(scratch, fetch_args)?
-    if _db_candidate_run(scratch, ["cat-file", "-t", request.expected_head])? != "commit":
-        return Err("CandidateParentNotCommit")
-    _db_candidate_run(scratch, ["read-tree", "--empty"])?
+    if overlay_base_tree:
+        val raw_common_dir = _db_candidate_run(request.source_root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+        val common_dir = (path_final_existing(raw_common_dir)?).path
+        if not dir_is_real_no_follow(common_dir + "/objects"):
+            return Err("CandidateInvalidScope")
+        if not file_write_bytes(scratch + "/objects/info/alternates", text_to_utf8_bytes(common_dir + "/objects\n")):
+            return Err("CandidateScratchAlternatesFailed")
+        var loaded_base_tree = false
+        match _db_candidate_run(scratch, ["cat-file", "-t", request.expected_head]):
+            Ok(kind):
+                if kind == "commit":
+                    match _db_candidate_run(scratch, ["read-tree", request.expected_head]):
+                        Ok(_): loaded_base_tree = true
+                        Err(_): pass
+            Err(_): pass
+        if not loaded_base_tree:
+            if lease_held():
+                return Err("CandidateNetworkForbiddenUnderLease")
+            _db_candidate_network_config_safe(scratch)?
+            var fetch_args = ["fetch", "--no-auto-maintenance", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"]
+            if request.remote.starts_with("https://"):
+                fetch_args.push("--filter=blob:none")
+            fetch_args.push("--depth=1")
+            fetch_args.push(request.remote)
+            fetch_args.push(request.expected_head)
+            _db_candidate_run(scratch, fetch_args)?
+            if _db_candidate_run(scratch, ["cat-file", "-t", request.expected_head])? != "commit":
+                return Err("CandidateParentNotCommit")
+            _db_candidate_run(scratch, ["read-tree", request.expected_head])?
+    else:
+        if lease_held():
+            return Err("CandidateNetworkForbiddenUnderLease")
+        _db_candidate_network_config_safe(scratch)?
+        var fetch_args = ["fetch", "--no-auto-maintenance", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules"]
+        if request.remote.starts_with("https://"):
+            fetch_args.push("--filter=tree:0")
+        fetch_args.push("--depth=1")
+        fetch_args.push(request.remote)
+        fetch_args.push(request.expected_head)
+        _db_candidate_run(scratch, fetch_args)?
+        if _db_candidate_run(scratch, ["cat-file", "-t", request.expected_head])? != "commit":
+            return Err("CandidateParentNotCommit")
+        _db_candidate_run(scratch, ["read-tree", "--empty"])?
     for file in request.files:
         if not file_write_bytes(scratch + "/.scv-payload", text_to_utf8_bytes(file.content)):
             return Err("CandidateBlobWriteFailed")
@@ -244,7 +274,7 @@ fn _db_candidate_build(request: DbGitCandidateRequest, scratch: text, parent: te
         return Err("CandidateInvalidCommit")
     Ok(DbGitPreparedCandidate(source_root: (path_final_existing(request.source_root)?).path, scratch_parent: parent, scratch: scratch, remote: request.remote, expected_head: request.expected_head, candidate_oid: oid, tree_oid: tree, object_format: request.object_format))
 
-fn db_git_candidate_prepare(request: DbGitCandidateRequest, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+fn db_git_candidate_prepare_with_mode(request: DbGitCandidateRequest, overlay_base_tree: bool, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
     db_git_candidate_validate(request)?
     if lease_held():
         return Err("CandidateNetworkForbiddenUnderLease")
@@ -260,7 +290,7 @@ fn db_git_candidate_prepare(request: DbGitCandidateRequest, lease_held: fn() -> 
             val removed = dir_remove_all(scratch)
         return Err("CandidateOwnershipMarkerFailed")
     _db_candidate_owned_scratch.push(created)
-    match _db_candidate_build(request, scratch, parent.path, lease_held):
+    match _db_candidate_build_with_mode(request, scratch, parent.path, overlay_base_tree, lease_held):
         Ok(candidate):
             _db_candidate_prepared.push(candidate)
             match _db_candidate_verify(candidate):
@@ -271,6 +301,9 @@ fn db_git_candidate_prepare(request: DbGitCandidateRequest, lease_held: fn() -> 
         Err(reason):
             _db_candidate_cleanup_owned(scratch)?
             Err(reason)
+
+fn db_git_candidate_prepare(request: DbGitCandidateRequest, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+    db_git_candidate_prepare_with_mode(request, false, lease_held)
 
 fn _db_candidate_registered(candidate: DbGitPreparedCandidate) -> bool:
     for prepared in _db_candidate_prepared:
@@ -372,7 +405,7 @@ fn db_git_candidate_cleanup(candidate: DbGitPreparedCandidate) -> Result<bool, t
 
 export DbGitCandidateFile, DbGitCandidateRequest, DbGitPreparedCandidate, DbGitCandidatePublication
 export DbGitCandidateTopicAttempt, db_git_candidate_publish_topic_create
-export db_git_candidate_validate, db_git_candidate_prepare, db_git_candidate_publish, db_git_candidate_cleanup
+export db_git_candidate_validate, db_git_candidate_prepare, db_git_candidate_prepare_with_mode, db_git_candidate_publish, db_git_candidate_cleanup
 
 # Preserve exact commit bytes for restart: commit-tree timestamps cannot be
 # regenerated from a message/tree. This output is data, not publication proof.
@@ -394,19 +427,22 @@ fn _db_candidate_restore_commit(candidate: DbGitPreparedCandidate, raw_commit: t
     if db_git_candidate_commit_bytes(restored)? != raw_commit: return Err("CandidateCommitDigest")
     Ok(restored)
 
-fn db_git_candidate_restore(request: DbGitCandidateRequest, raw_commit: text, expected_oid: text, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+fn db_git_candidate_restore_with_mode(request: DbGitCandidateRequest, raw_commit: text, expected_oid: text, overlay_base_tree: bool, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
     if raw_commit.len() == 0 or raw_commit.len() >= 65536 or raw_commit.contains("\0") or not _db_candidate_oid(expected_oid, request.object_format): return Err("CandidateCommitEncoding")
     # Preparation reconstructs every blob/tree and safely fetches the exact old
     # parent. Its incidental new commit is never published; retained raw bytes
     # must hash to the old OID and pass the existing sole-parent/tree verifier.
-    val candidate = db_git_candidate_prepare(request, lease_held)?
+    val candidate = db_git_candidate_prepare_with_mode(request, overlay_base_tree, lease_held)?
     match _db_candidate_restore_commit(candidate, raw_commit, expected_oid):
         Ok(restored): Ok(restored)
         Err(reason):
             _db_candidate_cleanup_owned(candidate.scratch)?
             Err(reason)
 
-export db_git_candidate_commit_bytes, db_git_candidate_restore
+fn db_git_candidate_restore(request: DbGitCandidateRequest, raw_commit: text, expected_oid: text, lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+    db_git_candidate_restore_with_mode(request, raw_commit, expected_oid, false, lease_held)
+
+export db_git_candidate_commit_bytes, db_git_candidate_restore, db_git_candidate_restore_with_mode
 
 # Trusted backend infrastructure. The existing registered candidate owns the
 # fetched parent and scope; its current index may be replaced by a typed owner.
