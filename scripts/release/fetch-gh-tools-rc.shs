@@ -46,7 +46,19 @@ resolve_host_platform() {
         *) printf '%s\n' "darwin-${_rhp_arch}" ;;
       esac
       ;;
-    windows|linux|freebsd)
+    windows)
+      if [ "$_rhp_arch" = "x86_64" ]; then
+        _rhp_abi=$(printf '%s' "${SIMPLE_WINDOWS_ABI:-}" | tr 'A-Z' 'a-z')
+        if [ "$_rhp_abi" = "msvc" ]; then
+          printf '%s\n' "windows-x86_64-msvc"
+        else
+          printf '%s\n' "windows-x86_64"
+        fi
+      else
+        printf '%s\n' "windows-${_rhp_arch}"
+      fi
+      ;;
+    linux|freebsd)
       printf '%s\n' "${_rhp_os}-${_rhp_arch}"
       ;;
     *)
@@ -258,6 +270,14 @@ list_matching_tags() {
   ' | LC_ALL=C sort -r | awk -F '\t' '{ print $2 }'
 }
 
+platform_asset_candidates() {
+  case "$1" in
+    windows-x86_64) printf '%s\n' "windows-x86_64" "windows-x86_64-msvc" ;;
+    windows-x86_64-msvc) printf '%s\n' "windows-x86_64-msvc" "windows-x86_64" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 find_release_asset() {
   _fra_tag=$1
   _fra_prefix=$2
@@ -267,13 +287,19 @@ find_release_asset() {
   else
     _fra_assets=$(gh release view "$_fra_tag" --json assets --jq '.assets[].name')
   fi
-  _fra_rel=$(printf '%s\n' "$_fra_assets" | grep -E "^${_fra_prefix}-.*-${_fra_plat}\\.tar\\.gz\$" | head -n 1 || true)
-  if [ -n "$_fra_rel" ]; then
-    printf '%s\n' "$_fra_rel"
-    return 0
-  fi
-  _fra_dbg=$(printf '%s\n' "$_fra_assets" | grep -E "^${_fra_prefix}-.*-${_fra_plat}-debug\\.tar\\.gz\$" | head -n 1 || true)
-  printf '%s\n' "$_fra_dbg"
+  for _fra_cand in $(platform_asset_candidates "$_fra_plat"); do
+    _fra_rel=$(printf '%s\n' "$_fra_assets" | grep -E "^${_fra_prefix}-.*-${_fra_cand}\\.tar\\.gz\$" | head -n 1 || true)
+    if [ -n "$_fra_rel" ]; then
+      printf '%s\n' "$_fra_rel"
+      return 0
+    fi
+    _fra_dbg=$(printf '%s\n' "$_fra_assets" | grep -E "^${_fra_prefix}-.*-${_fra_cand}-debug\\.tar\\.gz\$" | head -n 1 || true)
+    if [ -n "$_fra_dbg" ]; then
+      printf '%s\n' "$_fra_dbg"
+      return 0
+    fi
+  done
+  printf '%s\n' ""
 }
 
 download_and_install_asset() {

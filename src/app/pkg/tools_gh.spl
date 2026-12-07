@@ -126,14 +126,16 @@ pub fn validate_gh_tools_tag(tag: text) -> Result<text, text>:
     Ok(clean)
 
 pub fn is_tools_release_tag(tag: text) -> bool:
-    if validate_gh_tools_tag(tag).is_err():
-        return false
+    match validate_gh_tools_tag(tag):
+        case Err(_): return false
+        case Ok(_): ()
     tag.starts_with("tools-") or tag.starts_with("tools-v")
 
 @allow(primitive_api) # reason: boolean tag classification predicate matching compiler/backends releases alongside is_tools_release_tag
 pub fn is_backends_release_tag(tag: text) -> bool:
-    if validate_gh_tools_tag(tag).is_err():
-        return false
+    match validate_gh_tools_tag(tag):
+        case Err(_): return false
+        case Ok(_): ()
     tag.starts_with("rc-") or tag.starts_with("compiler-v")
 
 pub fn tools_version_from_tag(tag: text) -> text:
@@ -220,10 +222,10 @@ pub fn platform_from_host_triple(triple: text) -> text:
         case "x86_64-unknown-linux-gnu": "linux-x86_64"
         case "aarch64-unknown-linux-gnu": "linux-aarch64"
         case "riscv64gc-unknown-linux-gnu" | "riscv64-unknown-linux-gnu": "linux-riscv64"
-        case "aarch64-apple-darwin": "darwin-arm64"
-        case "x86_64-apple-darwin": "darwin-x86_64"
+        case "aarch64-apple-darwin" | "arm64-apple-darwin" | "macos-arm64": "darwin-arm64"
+        case "x86_64-apple-darwin" | "macos-x86_64": "darwin-x86_64"
         case "x86_64-pc-windows-gnu" | "x86_64-w64-windows-gnu": "windows-x86_64"
-        case "x86_64-pc-windows-msvc": "windows-x86_64-msvc"
+        case "x86_64-pc-windows-msvc" | "windows-msvc": "windows-x86_64-msvc"
         case "aarch64-pc-windows-gnu" | "aarch64-w64-windows-gnu": "windows-aarch64"
         case "x86_64-unknown-freebsd": "freebsd-x86_64"
         case "aarch64-unknown-freebsd": "freebsd-aarch64"
@@ -446,14 +448,14 @@ pub fn compute_file_sha256(path: text) -> Result<text, text>:
     # interpreter byte-loop overhead; fall back to pure-Simple SHA-256.
     val (out1, _, code1) = process_run("sha256sum", [path])
     if code1 == 0:
-        val parsed = parse_sha256_sidecar(out1, "")
-        if parsed.is_ok():
-            return parsed
+        match parse_sha256_sidecar(out1, ""):
+            case Ok(d): return Ok(d)
+            case Err(_): ()
     val (out2, _, code2) = process_run("shasum", ["-a", "256", path])
     if code2 == 0:
-        val parsed = parse_sha256_sidecar(out2, "")
-        if parsed.is_ok():
-            return parsed
+        match parse_sha256_sidecar(out2, ""):
+            case Ok(d): return Ok(d)
+            case Err(_): ()
     val (out3, _, code3) = process_run("sha256", ["-q", path])
     if code3 == 0:
         val d = str_to_lower(out3.trim())
@@ -555,6 +557,12 @@ pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text, bund
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
     _parse_github_releases_json(curl_out, norm_bundle)
 
+fn _platform_fallback_candidates(platform: text) -> [text]:
+    match platform:
+        case "windows-x86_64": ["windows-x86_64", "windows-x86_64-msvc"]
+        case "windows-x86_64-msvc": ["windows-x86_64-msvc", "windows-x86_64"]
+        case _: [platform]
+
 pub fn select_tools_release_from_entries(
     entries: [GithubToolsReleaseEntry],
     requested_tag: text,
@@ -565,34 +573,44 @@ pub fn select_tools_release_from_entries(
 ) -> Result<(text, text, text), text>:
     val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val sorted = _sort_releases_newest_first(entries)
+    val candidates = _platform_fallback_candidates(platform)
     if requested_tag.trim() != "":
         val tag = validate_gh_tools_tag(requested_tag)?
         val ver = tools_version_from_tag(tag)
-        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
+        val primary_asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if entry.tag == tag:
-                if entry.assets.len() > 0 and not entry.assets.contains(asset):
-                    return Err("Release '{tag}' does not publish asset '{asset}'")
-                return Ok((tag, ver, asset))
-        return Ok((tag, ver, asset))
+                if entry.assets.len() == 0:
+                    return Ok((tag, ver, primary_asset))
+                for cand_plat in candidates:
+                    val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
+                    if entry.assets.contains(cand_asset):
+                        return Ok((tag, ver, cand_asset))
+                return Err("Release '{tag}' does not publish asset '{primary_asset}'")
+        return Ok((tag, ver, primary_asset))
     if requested_version.trim() != "":
         val ver = requested_version.trim()
-        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
+        val primary_asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if not _tag_matches_bundle(entry.tag, norm_bundle):
                 continue
             if tools_version_from_tag(entry.tag) == ver:
-                if entry.assets.len() > 0 and not entry.assets.contains(asset):
-                    return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{asset}'")
-                return Ok((entry.tag, ver, asset))
+                if entry.assets.len() == 0:
+                    return Ok((entry.tag, ver, primary_asset))
+                for cand_plat in candidates:
+                    val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
+                    if entry.assets.contains(cand_asset):
+                        return Ok((entry.tag, ver, cand_asset))
+                return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{primary_asset}'")
         return Err("No GitHub tools release found for version '{ver}'")
     for entry in sorted:
         if not _tag_matches_bundle(entry.tag, norm_bundle):
             continue
         val ver = tools_version_from_tag(entry.tag)
-        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
-        if entry.assets.contains(asset):
-            return Ok((entry.tag, ver, asset))
+        for cand_plat in candidates:
+            val cand_asset = tools_archive_name(norm_bundle, ver, cand_plat, variant)
+            if entry.assets.contains(cand_asset):
+                return Ok((entry.tag, ver, cand_asset))
     Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
 
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
@@ -782,13 +800,17 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         val cached_sha = dl_dir + "/" + asset_name + ".sha256"
         var reuse_cached = false
         if not req.force and file_exists(cached_archive) and file_exists(cached_sha):
-            val sha_txt = file_read_regular_no_follow_bounded(cached_sha, 4096)
-            if sha_txt.is_ok():
-                val exp = parse_sha256_sidecar(sha_txt.unwrap(), asset_name)
-                if exp.is_ok():
-                    val act = compute_file_sha256(cached_archive)
-                    if act.is_ok() and act.unwrap() == exp.unwrap():
-                        reuse_cached = true
+            match file_read_regular_no_follow_bounded(cached_sha, 4096):
+                case Ok(sha_txt):
+                    match parse_sha256_sidecar(sha_txt, asset_name):
+                        case Ok(exp):
+                            match compute_file_sha256(cached_archive):
+                                case Ok(act):
+                                    if act == exp:
+                                        reuse_cached = true
+                                case Err(_): ()
+                        case Err(_): ()
+                case Err(_): ()
         if not reuse_cached:
             sha_path = _download_github_asset(repo, resolved_tag, asset_name + ".sha256", dl_dir, req.github_cli)?
             archive_path = _download_github_asset(repo, resolved_tag, asset_name, dl_dir, req.github_cli)?
@@ -893,6 +915,8 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
                 file_delete(tmp_dst)
                 dir_remove_all(stage_dir)
                 return Err("Failed setting executable mode on '{entry_name}'")
+        if detect_os() == "windows" and file_exists(final_dst):
+            file_delete(final_dst)
         if not file_rename(tmp_dst, final_dst):
             file_delete(tmp_dst)
             dir_remove_all(stage_dir)
