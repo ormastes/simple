@@ -141,9 +141,15 @@ def read_worker_spans(trace_base, root_pid, started_ms, ended_ms):
                 workers += 1
                 if len(markers["worker:start"]) != 1:
                     return "invalid_worker_origin", [], 0
+                worker_start = markers["worker:start"][0]
+                completions = markers.get("worker:done", [])
+                if len(completions) > 1 or (completions and completions[0] < worker_start):
+                    return "invalid_worker_completion", [], 0
+                worker_end = completions[0] if completions else ended_ms
                 for phase, begin, finish in WORKER_PHASES:
                     starts, stops = markers.get(begin, []), markers.get(finish, [])
-                    if len(starts) == len(stops) == 1 and starts[0] <= stops[0]:
+                    if (len(starts) == len(stops) == 1
+                            and worker_start <= starts[0] <= stops[0] <= worker_end):
                         spans.append((pid, phase, starts[0], stops[0]))
     except (OSError, UnicodeError):
         return "unreadable", [], 0
