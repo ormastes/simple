@@ -2,7 +2,7 @@
 
 - id: `baremetal_riscv_target_contract_not_applied_2026_11_16`
 - severity: P2
-- status: open
+- status: FIXED (P2)
 
 ## Symptom
 
@@ -53,3 +53,10 @@ RED until codegen applies the contract.
 
 Map the `--target` triple's ISA string (`rv64gc` / `rv32imac`) to the llc
 `-mattr` and `-target-abi` for bare-metal emission, then remove the workaround.
+
+## Resolution (2026-12-07)
+
+- Stage-3 `/home/yoon/dev/simple/bin/simple` now emits `rv64gc` (`Flags: 0x5`, `lp64d`) for `riscv64gc-unknown-none-elf`.
+- Removed the `-mabi=lp64` workaround in `examples/09_embedded/simpleos_nvme_fw/fw_xc/build.shs` (restored `-march=rv64gc -mabi=lp64d`). Verified all 6 `fw_xc` targets (`i686`, `x86_64`, `thumbv7em`, `aarch64`, `riscv32`, `riscv64`) build and pass `scripts/check/check-nvme-fw-xc-elf.shs` and QEMU `examples/09_embedded/simpleos_nvme_fw/fw_xc/boot.shs` (`SimpleOS NVMe FW PASS`).
+- Fixed `src/compiler/70.backend/backend/llvm_target.spl` (`for_target_portable_numeric_with_mode` and `for_target_with_mode`) so `cpu_override` of `""` or `"generic"` preserves `base.cpu` (`generic-rv32` / `generic-rv64`) for RISC-V targets instead of overwriting `cpu` with `"generic"`.
+- Verified with `test/01_unit/bugs/baremetal_riscv_target_contract_repro_spec.spl` (3/3 passed) and `test/01_unit/bugs/baremetal_riscv_fw_xc_abi_prevention_spec.spl` (2/2 passed).

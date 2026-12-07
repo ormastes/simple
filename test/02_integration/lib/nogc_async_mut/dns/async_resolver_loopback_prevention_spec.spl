@@ -1,0 +1,78 @@
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_exists, file_read, file_delete, getpid, time_now_unix_micros}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
+use std.nogc_async_mut.dns.resolver.{AsyncResolver}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+use std.nogc_sync_mut.io.self_exe_ops.{self_exe_path}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_wait, process_kill}
+
+describe "AsyncResolver wire & UDP integration prevention":
+    it "rejects invalid hostnames and empty nameserver lists without network I/O":
+        var driver = IoDriver.new()
+        var resolver = AsyncResolver.with_nameservers(driver, [])
+        expect(resolver.resolve("example.com").is_err()).to_equal(true)
+
+        var bad_resolver = AsyncResolver.with_nameservers(driver, ["127.0.0.1:53"])
+        expect(bad_resolver.resolve("bad..domain").is_err()).to_equal(true)
+        driver.close()
+
+    it "fails cleanly within timeout against an unbound loopback UDP port":
+        var probe = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val dead_addr = probe.local_addr().unwrap()
+        probe.close()
+
+        var driver = IoDriver.new()
+        var resolver = AsyncResolver.with_nameservers(driver, [dead_addr])
+        resolver.timeout_ms = 60
+        val res = resolver.resolve("timeout.local")
+        expect(res.is_err()).to_equal(true)
+        driver.close()
+
+    it "resolves A records, caches hits, and surfaces NXDOMAIN via AsyncResolver over loopback UDP":
+        val exe = self_exe_path() ?? ""
+        if exe != "" and exe.ends_with("/simple"):
+            val port_file = "/tmp/simple_dns_loopback_{getpid()}.addr"
+            if file_exists(port_file):
+                file_delete(port_file)
+            val pid = process_spawn_async(exe, ["run", "test/02_integration/lib/nogc_async_mut/dns/_loopback_dns_responder.spl", port_file])
+            expect(pid > 0).to_equal(true)
+
+            val wait_start = time_now_unix_micros()
+            var addr = ""
+            while (time_now_unix_micros() - wait_start) / 1000 < 5000:
+                if file_exists(port_file):
+                    val candidate = file_read(port_file).trim()
+                    if candidate.len() > 0:
+                        addr = candidate
+                        break
+                sleep_ms(10)
+            expect(addr.len() > 0).to_equal(true)
+
+            var driver = IoDriver.new()
+            var resolver = AsyncResolver.with_nameservers(driver, [addr])
+            resolver.timeout_ms = 2000
+
+            val r1 = resolver.resolve("service.local")
+            expect(r1.is_ok()).to_equal(true)
+            val ips = r1.unwrap()
+            expect(ips.len()).to_equal(1)
+            expect(ips[0]).to_equal("198.51.100.77")
+
+            # Second lookup hits DnsCache (server handles only 2 total queries; third would fail)
+            val r2 = resolver.resolve("service.local")
+            expect(r2.is_ok()).to_equal(true)
+            expect(r2.unwrap()[0]).to_equal("198.51.100.77")
+
+            # NXDOMAIN query reaches server as query #2 and maps to Err
+            val r3 = resolver.resolve("missing.local")
+            expect(r3.is_err()).to_equal(true)
+
+            resolver.clear_cache()
+            driver.close()
+            val _wc = process_wait(pid, 2000)
+            if _wc < 0:
+                val _k = process_kill(pid)
+                val _w2 = process_wait(pid, 500)
+            if file_exists(port_file):
+                file_delete(port_file)
