@@ -49,6 +49,8 @@ fn xray_msvc_export_directives(ring_wrap: bool) -> [text]:
 # facade also exports them; its separate native-resolution regression remains
 # covered by mir_opt_facade_ssa_owner_spec.spl.
 use compiler.mir_opt.var_reassign_ssa.{ssa_var_transform_blocks, ssa_alloca_transform_blocks}
+use compiler.mir_opt.auto_vectorize_target.{auto_vectorize_target_level, AUTO_VECTORIZE_BASELINE_LEVEL}
+use std.io_runtime.{host_arch, host_os}
 use compiler.backend.backend_api.*
 use compiler.backend.llvm_target.{LlvmTargetTriple, LlvmTargetConfig}
 use compiler.backend.llvm_type_mapper.LlvmTypeMapper
@@ -665,6 +667,11 @@ impl MirTextCodegen for MirToLlvm:
         self.xray_flag_guard = false
         self.xray_site = {}
         self.xray_guard_seq = 0
+        self.has_simd_tag_funcs = false
+        self.fn_simd_enable = {}
+        self.fn_simd_prefer_scalable = {}
+        self.fn_simd_disabled = {}
+        self.simd_loop_metadata_lines = []
         for fn_owner in sorted_funcs:
             # Source-facing runtime aliases can also have ordinary local bodies.
             # Remember their identity before emission: callers may sort before
@@ -718,6 +725,18 @@ impl MirTextCodegen for MirToLlvm:
                 if fn_owner.align > 0:
                     self.fn_align[fn_owner.name] = fn_owner.align
                     self.fn_align[placement_symbol] = fn_owner.align
+            if fn_owner.simd_enable or fn_owner.simd_prefer_scalable or fn_owner.simd_disabled:
+                val simd_sym = self.llvm_function_symbol_name(fn_owner.name)
+                self.has_simd_tag_funcs = true
+                if fn_owner.simd_disabled:
+                    self.fn_simd_disabled[fn_owner.name] = true
+                    self.fn_simd_disabled[simd_sym] = true
+                if fn_owner.simd_enable:
+                    self.fn_simd_enable[fn_owner.name] = true
+                    self.fn_simd_enable[simd_sym] = true
+                if fn_owner.simd_prefer_scalable:
+                    self.fn_simd_prefer_scalable[fn_owner.name] = true
+                    self.fn_simd_prefer_scalable[simd_sym] = true
         # XRay fail-closed admission (design A.5): LLVM sleds are admitted for
         # Linux, Darwin (aarch64/x86_64), and Windows triples; mode 1 (exit sleds
         # without tail-exit sleds) has no LLVM spelling; the debug-only bootstrap
@@ -916,6 +935,14 @@ impl MirTextCodegen for MirToLlvm:
 
         if not bootstrap_debug:
             self.builder.emit_tbaa_hierarchy()
+        if self.simd_loop_metadata_lines.len() > 0:
+            self.builder.emit("")
+            self.builder.emit("; SIMD loop vectorize metadata")
+            var md_i = 0
+            while md_i < self.simd_loop_metadata_lines.len():
+                self.builder.emit(self.simd_loop_metadata_lines[md_i])
+                md_i = md_i + 1
+            self.simd_loop_metadata_lines = []
         if self.codegen_errors.len() > 0:
             return llvm_codegen_error_module(self.codegen_errors)
         return llvm_assert_unique_ssa_defs(llvm_ir_builder_build(self.builder))
@@ -1285,6 +1312,7 @@ impl MirTextCodegen for MirToLlvm:
             attrs = attrs + " alwaysinline"
         if not self.xray_flag_guard:
             attrs = attrs + llvm_xray_function_attrs(xray_mode, self.xray_module_on)
+        attrs = attrs + self.llvm_apply_simd_function_hints(name, placement_naked)
         var semantic_suffix = ""
         if (xray_mode == 2 and self.target_os.starts_with("linux") and
                 self.native_int_type == "i64" and
@@ -1353,6 +1381,75 @@ impl MirTextCodegen for MirToLlvm:
             self.builder.end_function()
         if bootstrap_debug:
             print "[mir-to-llvm] function:done {name}"
+
+    me llvm_apply_simd_function_hints(name: text, placement_naked: bool) -> text:
+        """O(1) zero-overhead early return for non-@simd functions.
+
+        Emits LLVM function attributes (`\"target-features\"` or
+        `\"no-implicit-float\"`) and arms per-function loop-vectorize metadata
+        only when `@simd`, `@simd(enable)`, `@simd(enable, prefer_scalable)`,
+        or `@simd(disable)` is active on `name`.
+        """
+        if not self.has_simd_tag_funcs:
+            return ""
+        val is_disabled = self.fn_simd_disabled.has(name)
+        val is_enabled = self.fn_simd_enable.has(name)
+        val is_scalable = self.fn_simd_prefer_scalable.has(name)
+        if not is_enabled and not is_scalable and not is_disabled:
+            return ""
+        self.current_fn_simd_has_tag = true
+        if is_disabled:
+            self.current_fn_simd_disabled = true
+            if placement_naked:
+                return ""
+            return " \"no-implicit-float\""
+        self.current_fn_simd_enable = is_enabled
+        self.current_fn_simd_prefer_scalable = is_scalable
+        if placement_naked:
+            return ""
+        if self.target_arch == "riscv64" or self.target_arch == "riscv64gc":
+            return " \"target-features\"=\"+v\""
+        if self.target_arch == "x86_64" or self.target_arch == "amd64":
+            if self.simd_x86_feature_attr == "":
+                val same_os = (self.target_os == host_os()) or (self.target_os == "darwin" and host_os() == "macos")
+                val level = if self.allow_ambient_codegen_policy and (host_arch() == "x86_64" or host_arch() == "amd64") and same_os:
+                    auto_vectorize_target_level()
+                else:
+                    AUTO_VECTORIZE_BASELINE_LEVEL
+                if level == "x86_64-v4":
+                    self.simd_x86_feature_attr = " \"target-features\"=\"+avx512f,+avx512vl,+avx512bw,+avx2\""
+                else:
+                    self.simd_x86_feature_attr = " \"target-features\"=\"+avx2\""
+            return self.simd_x86_feature_attr
+        if is_scalable and (self.target_arch == "aarch64" or self.target_arch == "arm64") and self.target_os != "darwin" and self.target_os != "macos":
+            return " \"target-features\"=\"+sve\""
+        ""
+
+    me llvm_simd_loop_metadata_id() -> i64:
+        """Allocate a distinct `!llvm.loop` metadata ID for the active `@simd` function."""
+        val loop_id = self.builder.next_debug_id()
+        val lb = "{"
+        val rb = "}"
+        if self.current_fn_simd_disabled:
+            if self.current_fn_simd_en_md_id < 0:
+                val en_id = self.builder.next_debug_id()
+                self.current_fn_simd_en_md_id = en_id
+                self.simd_loop_metadata_lines.push("!{en_id} = !{lb}!\"llvm.loop.vectorize.enable\", i1 false{rb}")
+            self.simd_loop_metadata_lines.push("!{loop_id} = distinct !{lb}!{loop_id}, !{self.current_fn_simd_en_md_id}{rb}")
+            return loop_id
+        if self.current_fn_simd_en_md_id < 0:
+            val en_id = self.builder.next_debug_id()
+            self.current_fn_simd_en_md_id = en_id
+            self.simd_loop_metadata_lines.push("!{en_id} = !{lb}!\"llvm.loop.vectorize.enable\", i1 true{rb}")
+        if self.current_fn_simd_prefer_scalable:
+            if self.current_fn_simd_sc_md_id < 0:
+                val sc_id = self.builder.next_debug_id()
+                self.current_fn_simd_sc_md_id = sc_id
+                self.simd_loop_metadata_lines.push("!{sc_id} = !{lb}!\"llvm.loop.vectorize.scalable.enable\", i1 true{rb}")
+            self.simd_loop_metadata_lines.push("!{loop_id} = distinct !{lb}!{loop_id}, !{self.current_fn_simd_en_md_id}, !{self.current_fn_simd_sc_md_id}{rb}")
+        else:
+            self.simd_loop_metadata_lines.push("!{loop_id} = distinct !{lb}!{loop_id}, !{self.current_fn_simd_en_md_id}{rb}")
+        loop_id
 
     me emit_xray_section_slots_for_funcs(sorted_funcs: [MirFunction], edge_fn: text, name_prefix: text,
             slot_prefix: text, section_name: text, banner: text):
@@ -1517,6 +1614,8 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[mir-to-llvm] block:label-before"
         val bootstrap_block_id = block.bootstrap_block_id_value()
+        if self.current_fn_simd_has_tag:
+            self.current_fn_emitted_block_ids[bootstrap_block_id] = true
         self.builder.emit_label("bb{bootstrap_block_id}")
         if bootstrap_debug:
             print "[mir-to-llvm] block:label-after bb{bootstrap_block_id}"
@@ -2384,7 +2483,11 @@ impl MirTextCodegen for MirToLlvm:
                 val target_id = target.bootstrap_value()
                 if bootstrap_debug:
                     print "[mir-to-llvm] terminator:goto index={block_index} target={target_id}"
-                self.builder.emit_br("bb{target_id}")
+                if self.current_fn_simd_has_tag and self.current_fn_emitted_block_ids.has(target_id):
+                    val simd_md_id = self.llvm_simd_loop_metadata_id()
+                    self.builder.emit("  br label %bb{target_id}, !llvm.loop !{simd_md_id}")
+                else:
+                    self.builder.emit_br("bb{target_id}")
                 if bootstrap_debug:
                     print "[mir-to-llvm] terminator:emit index={block_index} variant=goto"
 
@@ -2404,17 +2507,23 @@ impl MirTextCodegen for MirToLlvm:
                 var cond_ty = self.valid_llvm_type(self.get_operand_type_at(cond_operands, 0))
                 if self.value_types.contains_key(cond_val):
                     cond_ty = self.valid_llvm_type(self.value_types[cond_val])
+                var branch_cond = cond_val
                 if cond_ty == "i1":
                     # Already boolean, use directly
-                    self.builder.emit_cond_br(cond_val, "bb{then_id}", "bb{else_id}")
+                    branch_cond = cond_val
                 elif cond_ty == "ptr":
                     val i1_cond = self.builder.fresh_local()
                     self.builder.emit("  {i1_cond} = icmp ne ptr {cond_val}, null")
-                    self.builder.emit_cond_br(i1_cond, "bb{then_id}", "bb{else_id}")
+                    branch_cond = i1_cond
                 else:
                     val i1_cond = self.builder.fresh_local()
                     self.builder.emit("  {i1_cond} = icmp ne {cond_ty} {cond_val}, 0")
-                    self.builder.emit_cond_br(i1_cond, "bb{then_id}", "bb{else_id}")
+                    branch_cond = i1_cond
+                if self.current_fn_simd_has_tag and (self.current_fn_emitted_block_ids.has(then_id) or self.current_fn_emitted_block_ids.has(else_id)):
+                    val simd_md_id = self.llvm_simd_loop_metadata_id()
+                    self.builder.emit("  br i1 {branch_cond}, label %bb{then_id}, label %bb{else_id}, !llvm.loop !{simd_md_id}")
+                else:
+                    self.builder.emit_cond_br(branch_cond, "bb{then_id}", "bb{else_id}")
                 if bootstrap_debug:
                     print "[mir-to-llvm] terminator:emit index={block_index} variant=if"
 

@@ -1,0 +1,204 @@
+# @req REQ-W7-SIMD-LLVM-METADATA
+# @tag: integration, compiler, backend, llvm
+"""
+Integration spec verifying end-to-end @simd tag lowering (source -> HIR -> MIR -> LLVM IR)
+with zero-overhead non-@simd emission and real LLVM opt/llc validation across RISC-V RVV
+and x86-64 Linux/Windows targets.
+"""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_write}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{process_run}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+val OPT_BIN: text = "/home/yoon/dev/llvm/install/bin/opt"
+val LLC_BIN: text = "/home/yoon/dev/llvm/install/bin/llc"
+val RV64_LLC_FALLBACK: text = "/usr/lib/llvm-18/bin/llc"
+
+fn lower_loop_module(src: text) -> MirModule:
+    val filename = "simd_tag_llvm_metadata_fixture.spl"
+    val ast = parse_full_frontend(src, filename, "simd_tag_llvm_metadata_fixture", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.lower_module(hir)
+
+fn emit_explicit_ir(src: text, target: CodegenTarget, arch: text, vendor: text, os: text, env: text, has_env: bool, datalayout: text) -> text:
+    val mir = lower_loop_module(src)
+    var translator = MirToLlvm.create_explicit_target(
+        "simd_tag_llvm_metadata_fixture",
+        target,
+        arch,
+        vendor,
+        os,
+        env,
+        has_env,
+        datalayout,
+        false
+    )
+    translator.translate_module(mir)
+
+fn define_line_for(ir: text, fn_substr: text) -> text:
+    for line in ir.split("\n"):
+        if line.starts_with("define") and line.contains(fn_substr + "("):
+            return line
+    ""
+
+fn find_riscv_llc() -> text:
+    if file_exists(LLC_BIN):
+        val (out, _, rc) = process_run(LLC_BIN, ["--version"])
+        if rc == 0 and out.contains("riscv64"):
+            return LLC_BIN
+    if file_exists(RV64_LLC_FALLBACK):
+        val (out, _, rc) = process_run(RV64_LLC_FALLBACK, ["--version"])
+        if rc == 0 and out.contains("riscv64"):
+            return RV64_LLC_FALLBACK
+    ""
+
+fn verify_with_opt_and_llc(ir: text, llc_path: text, triple: text, mattr: text):
+    val tmp_dir = get_temp_dir().replace("\\", "/")
+    val prefix = "{tmp_dir}/simd-tag-llvm-{getpid()}-{time_now_unix_micros()}"
+    val ll_path = prefix + ".ll"
+    val out_path = prefix + ".s"
+    expect(file_write(ll_path, ir)).to_equal(true)
+    expect(file_exists(OPT_BIN)).to_equal(true)
+    val (_, opt_err, opt_rc) = process_run(OPT_BIN, ["-S", "-passes=verify", ll_path, "-o", "/dev/null"])
+    expect(opt_rc).to_equal(0)
+    expect(opt_err.contains("error:")).to_equal(false)
+
+    expect(llc_path != "").to_equal(true)
+    val (_, llc_err, llc_rc) = process_run(llc_path, ["-mtriple=" + triple, "-mattr=" + mattr, ll_path, "-o", out_path])
+    expect(llc_err).to_equal("")
+    expect(llc_rc).to_equal(0)
+    expect(file_exists(out_path)).to_equal(true)
+    file_delete(ll_path)
+    file_delete(out_path)
+
+val PLAIN_LOOP_SRC: text = "fn plain_sum(n: i64) -> i64:\n    var i: i64 = 0\n    var acc: i64 = 0\n    while i < n:\n        acc = acc + i\n        i = i + 1\n    acc\n"
+
+val ENABLE_LOOP_SRC: text = "@simd(enable)\nfn simd_enable_sum(n: i64) -> i64:\n    var i: i64 = 0\n    var acc: i64 = 0\n    while i < n:\n        acc = acc + i\n        i = i + 1\n    acc\n"
+
+val SCALABLE_LOOP_SRC: text = "@simd(enable, prefer_scalable)\nfn simd_scalable_sum(n: i64) -> i64:\n    var i: i64 = 0\n    var acc: i64 = 0\n    while i < n:\n        acc = acc + i\n        i = i + 1\n    acc\n"
+
+val DISABLE_LOOP_SRC: text = "@simd(disable)\nfn simd_disable_sum(n: i64) -> i64:\n    var i: i64 = 0\n    var acc: i64 = 0\n    while i < n:\n        acc = acc + i\n        i = i + 1\n    acc\n"
+
+describe "LLVM @simd metadata and zero-overhead non-@simd emission":
+    it "emits zero SIMD metadata or target-feature attributes for ordinary functions":
+        step("Emit LLVM IR for plain loop function on x86_64 and riscv64")
+        val ir_x86 = emit_explicit_ir(
+            PLAIN_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "unknown", "linux", "gnu", true,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        )
+        val def_x86 = define_line_for(ir_x86, "plain_sum")
+        expect(def_x86).to_contain("define")
+        expect(def_x86.contains("target-features")).to_equal(false)
+        expect(def_x86.contains("no-implicit-float")).to_equal(false)
+        expect(ir_x86.contains("!llvm.loop")).to_equal(false)
+        expect(ir_x86.contains("llvm.loop.vectorize")).to_equal(false)
+
+    it "emits +v and scalable loop vectorize metadata on riscv64-linux-gnu and validates with opt + llc":
+        step("Emit @simd(enable) and @simd(enable, prefer_scalable) IR for riscv64-linux-gnu")
+        val rv64_dl = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+        val ir_enable = emit_explicit_ir(
+            ENABLE_LOOP_SRC,
+            CodegenTarget.Riscv64,
+            "riscv64", "unknown", "linux", "gnu", true,
+            rv64_dl
+        )
+        val def_enable = define_line_for(ir_enable, "simd_enable_sum")
+        expect(def_enable).to_contain("\"target-features\"=\"+v\"")
+        expect(ir_enable).to_contain("!llvm.loop")
+        expect(ir_enable).to_contain("!\"llvm.loop.vectorize.enable\", i1 true")
+        expect(ir_enable.contains("llvm.loop.vectorize.scalable.enable")).to_equal(false)
+
+        val ir_scalable = emit_explicit_ir(
+            SCALABLE_LOOP_SRC,
+            CodegenTarget.Riscv64,
+            "riscv64", "unknown", "linux", "gnu", true,
+            rv64_dl
+        )
+        val def_scalable = define_line_for(ir_scalable, "simd_scalable_sum")
+        expect(def_scalable).to_contain("\"target-features\"=\"+v\"")
+        expect(ir_scalable).to_contain("!llvm.loop")
+        expect(ir_scalable).to_contain("!\"llvm.loop.vectorize.enable\", i1 true")
+        expect(ir_scalable).to_contain("!\"llvm.loop.vectorize.scalable.enable\", i1 true")
+
+        step("Validate RISC-V IR with opt -passes=verify and llc -mtriple=riscv64-linux-gnu -mattr=+v")
+        val rv_llc = find_riscv_llc()
+        verify_with_opt_and_llc(ir_enable, rv_llc, "riscv64-linux-gnu", "+v")
+        verify_with_opt_and_llc(ir_scalable, rv_llc, "riscv64-linux-gnu", "+v")
+
+    it "emits +avx2 and loop vectorize metadata on x86_64 Linux and Windows MSVC and validates with opt + llc":
+        step("Emit @simd(enable) and @simd(enable, prefer_scalable) IR for x86_64-unknown-linux-gnu")
+        val linux_dl = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        val ir_linux_enable = emit_explicit_ir(
+            ENABLE_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "unknown", "linux", "gnu", true,
+            linux_dl
+        )
+        expect(define_line_for(ir_linux_enable, "simd_enable_sum")).to_contain("\"target-features\"=\"+avx2\"")
+        expect(ir_linux_enable).to_contain("!\"llvm.loop.vectorize.enable\", i1 true")
+
+        val ir_linux_scalable = emit_explicit_ir(
+            SCALABLE_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "unknown", "linux", "gnu", true,
+            linux_dl
+        )
+        expect(define_line_for(ir_linux_scalable, "simd_scalable_sum")).to_contain("\"target-features\"=\"+avx2\"")
+        expect(ir_linux_scalable).to_contain("!\"llvm.loop.vectorize.scalable.enable\", i1 true")
+
+        step("Emit @simd(enable) and @simd(enable, prefer_scalable) IR for x86_64-pc-windows-msvc")
+        val win_dl = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        val ir_win_enable = emit_explicit_ir(
+            ENABLE_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "pc", "windows", "msvc", true,
+            win_dl
+        )
+        expect(define_line_for(ir_win_enable, "simd_enable_sum")).to_contain("\"target-features\"=\"+avx2\"")
+        expect(ir_win_enable).to_contain("!\"llvm.loop.vectorize.enable\", i1 true")
+
+        val ir_win_scalable = emit_explicit_ir(
+            SCALABLE_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "pc", "windows", "msvc", true,
+            win_dl
+        )
+        expect(define_line_for(ir_win_scalable, "simd_scalable_sum")).to_contain("\"target-features\"=\"+avx2\"")
+        expect(ir_win_scalable).to_contain("!\"llvm.loop.vectorize.scalable.enable\", i1 true")
+
+        step("Validate x86_64 Linux and Windows MSVC IRs with opt -passes=verify and llc -mattr=+avx2")
+        verify_with_opt_and_llc(ir_linux_enable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
+        verify_with_opt_and_llc(ir_linux_scalable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
+        verify_with_opt_and_llc(ir_win_enable, LLC_BIN, "x86_64-pc-windows-msvc", "+avx2")
+        verify_with_opt_and_llc(ir_win_scalable, LLC_BIN, "x86_64-pc-windows-msvc", "+avx2")
+
+    it "emits no-implicit-float and vectorize.enable=false for @simd(disable) and validates with opt + llc":
+        step("Emit @simd(disable) IR and verify disabled metadata")
+        val ir_disable = emit_explicit_ir(
+            DISABLE_LOOP_SRC,
+            CodegenTarget.X86_64,
+            "x86_64", "unknown", "linux", "gnu", true,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        )
+        val def_disable = define_line_for(ir_disable, "simd_disable_sum")
+        expect(def_disable).to_contain("\"no-implicit-float\"")
+        expect(def_disable.contains("+avx2")).to_equal(false)
+        expect(ir_disable).to_contain("!llvm.loop")
+        expect(ir_disable).to_contain("!\"llvm.loop.vectorize.enable\", i1 false")
+        verify_with_opt_and_llc(ir_disable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
