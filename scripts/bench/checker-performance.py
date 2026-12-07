@@ -84,10 +84,15 @@ def proc_snapshot(root_pids: list[int]) -> tuple[int, int, int]:
         if not entry.name.isdigit():
             continue
         try:
-            fields = (entry / "stat").read_text(encoding="utf-8").split()
-            pid = int(fields[0])
-            parents[pid] = int(fields[3])
-            states[pid] = fields[2]
+            # Linux stat wraps comm in parentheses; comm may contain spaces or parentheses.
+            prefix, closing, rest = (entry / "stat").read_text(encoding="utf-8").rpartition(")")
+            pid_text, opening, _ = prefix.partition(" (")
+            fields = rest.split()
+            if not closing or not opening or len(fields) < 2:
+                continue
+            pid = int(pid_text)
+            parents[pid] = int(fields[1])
+            states[pid] = fields[0]
             for line in (entry / "status").read_text(encoding="utf-8").splitlines():
                 if line.startswith("VmRSS:"):
                     rss[pid] = int(line.split()[1])

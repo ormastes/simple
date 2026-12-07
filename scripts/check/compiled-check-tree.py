@@ -51,6 +51,8 @@ def sha256_text(text: str) -> str:
 
 
 def discover(roots: list[str], limit: int | None) -> list[dict[str, str]]:
+    if limit is not None and limit <= 0:
+        raise ValueError("--max-files must be positive")
     paths: set[Path] = set()
     for root_name in roots:
         root = Path(root_name)
