@@ -475,3 +475,62 @@ RssAnon/RssFile and the member list at the peak, which no sampler recorded.
 PSS is also expensive: one `smaps_rollup` read of an 8 GiB process costs
 ~56 ms (vs 0.007 ms for `stat`), ~200 ms for a 13 GB + 17 GB tree against the
 guard's <= 100 ms interval. Guard left unchanged.
+
+## 2026-12-07: the row no longer runs unit children; HIR warm-up was refused
+
+**Route.** `bootstrap_main.spl` was retired in `a6d7d7489b9` (2026-12-06), and
+it was the only caller of `native_build_focused_capsule_shards_v1`, the one
+entry to the per-file unit pool (`run_file_worker_pool_v1`). On release head
+nothing calls it (`/usr/bin/grep -rn` over `src` and `test`). The `--entry`
+row therefore runs the two-pass route in `run_native_build_worker_inner`:
+HIR warm-up pool, then `run_mir_shards`. The live R10 run 6 row log
+(pin `6c450209c1a`, which contains `a6d7d7489b9`) shows `[mir-shard] shards=8
+parallel=1` and no `[file-worker]` line. The 64-module unit batch and the
+per-child figures above no longer describe this row.
+
+**Gate mismatch.** The row environment still carries `SIMPLE_FILE_WORKERS=1`.
+`worker_hir_environment_value_error_v1` refused any value but `0` ("a HIR
+profile worker belongs to the two-pass route; the per-file unit lane never
+comes through this profile", `9014869320d`, 2026-11-12, re-pinned
+`87b653f559c`). That was right while `=1` meant the pool, which returned
+before the HIR pass. After `a6d7d7489b9` it refuses the route that actually
+runs: the log shows `[hir-shard] WARNING: HIR warm-up pool refused before any
+worker started (HIR profile requires SIMPLE_FILE_WORKERS=0)`, so MIR shard 0
+(`SIMPLE_MIR_SHARD_OWNER=0/8@0`) lowered all 4,275 modules from scratch
+(`cached=0`). Sampled RSS: 19.0 GB at 1,754 modules, 20.8 GB at 1,828
+(49 min).
+
+**Fix.**
+- The profile admits `SIMPLE_FILE_WORKERS` `0` or `1` (anything else is still
+  refused). The value is copied to the worker unchanged, so HIR workers and
+  the MIR shards that read their cache entries see the same value.
+- `native_build_unit_pool_selected_v1` (coordinator worker pricing and
+  peak-record labels) now follows `native_unit_pool_pricing_selected_v1`,
+  true only while `run_file_worker_pool_v1` runs. Before, `=1` alone priced a
+  whole-inventory HIR warm-up worker at the unit price (6.3 GB vs 9 GB) and
+  ignored its `hir-shard` peak history, which would over-admit as soon as the
+  gate opened.
+
+**Identity (argued, not measured).** The admitted path is the established
+`SIMPLE_FILE_WORKERS=0` two-pass route: warm-up workers fill the HIR cache and
+MIR shards load from it, as shards 1-7 of this row already did from shard 0's
+stores. No reachable reader of `SIMPLE_FILE_WORKERS` in a HIR worker selects
+behaviour from the value: `file_fiber_run_v1` has no product caller, and the
+pool entry is dead. The value is in `NATIVE_BUILD_MODULE_EXTRA_SEMANTIC_FIELDS_V1`,
+and it is identical between the warm-up worker and the MIR shard workers.
+
+**Expected effect (not measured).** A HIR worker keeps every lowered module
+resident (`lowered_by_surface`, `phase_hir_modules`). At `threads=1`, the
+row's admission under its explicit 30 GiB `SIMPLE_HIR_SHARD_WORKER_KB`, the
+cold whole-inventory peak moves from MIR shard 0 into the warm-up worker. It
+does not disappear, and shard 0 adds one cache-load pass. The row peak drops
+only by shard 0's MIR/codegen increment on top of cold HIR, and only 2+ HIR
+workers would split the cold work. Behaviour change: an admitted pool whose
+worker fails is fatal (`HIR aggregate failure`), where the refusal fell back
+to serial HIR. The admission runs in the compiled coordinator, so a row sees
+this only through a Stage 2 built from it.
+
+Specs: `worker_hir_profile_v1_spec` (pins flipped, new row-env-shape example)
+red 50/53 -> green 53/53; `native_file_worker_v1_spec` (new pricing predicate)
+red 16/17 -> green 17/17. `native_build_shard_admission_spec` fails 1/11 on
+the base too (`val requested_parse_shards = ...` text pin absent on base).
