@@ -1,0 +1,73 @@
+# Reproducer for bootstrap_shared_pin_origin_relative_submodule_2026_11_30
+#
+# Verifies that scripts/bootstrap/bootstrap-pin-archive.shs preserves the host
+# repository's origin URL on a shared pin so relative submodule entries such as
+# `../Spipe.git` resolve against the authoritative host origin rather than the
+# local checkout path.
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+
+extern fn rt_getpid() -> i64
+
+fn _run_sh(cmd: text) -> (text, text, i64):
+    process_run("sh", ["-c", cmd])
+
+describe "bootstrap shared pin host origin preservation (reproducer)":
+    it "preserves authoritative HTTPS origin so relative submodule ../Spipe.git resolves remotely":
+        step("Create isolated host repo with HTTPS origin and relative ../.spipe submodule")
+        val base = path_absolute(get_temp_dir() + "/simple-pin-repro-{rt_getpid()}").replace("\\", "/")
+        dir_remove_all(base)
+        expect(dir_create_all(base + "/host with spaces")).to_equal(true)
+        val host = base + "/host with spaces"
+        val pins = base + "/pins"
+        val setup = (
+            "set -eu\n" +
+            "cd '" + host + "'\n" +
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\n" +
+            "git init -q\n" +
+            "git config user.email fixture@example.invalid\n" +
+            "git config user.name Fixture\n" +
+            "git config core.symlinks true\n" +
+            "git remote add origin https://github.com/fixture/simple.git\n" +
+            "printf '[submodule \".spipe/spipe\"]\\n\\tpath = .spipe/spipe\\n\\turl = ../Spipe.git\\n' > .gitmodules\n" +
+            "git add .gitmodules\n" +
+            "git update-index --add --cacheinfo 160000,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,.spipe/spipe\n" +
+            "git commit -qm 'record relative gitlink'\n"
+        )
+        val setup_res = _run_sh(setup)
+        expect(setup_res.2).to_equal(0)
+
+        step("Materialize shared pin and inspect origin, HEAD, gitlink, alternates, and submodule URL")
+        val pin_res = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "sh scripts/bootstrap/bootstrap-pin-archive.shs '" + host + "' HEAD '" + pins + "'"
+        )
+        expect(pin_res.2).to_equal(0)
+        val pin = pin_res.0.trim()
+        expect(pin.len() > 0).to_equal(true)
+
+        val origin_res = _run_sh("git -C '" + pin + "' remote get-url origin")
+        expect(origin_res.2).to_equal(0)
+        expect(origin_res.0.trim()).to_equal("https://github.com/fixture/simple.git")
+
+        val init_res = _run_sh(
+            "GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null " +
+            "git -C '" + pin + "' submodule init -- .spipe/spipe && " +
+            "git -C '" + pin + "' config --get submodule..spipe/spipe.url"
+        )
+        expect(init_res.2).to_equal(0)
+        expect(init_res.0.trim()).to_equal("https://github.com/fixture/Spipe.git")
+
+        val alt_res = _run_sh("cat '" + pin + "/.git/objects/info/alternates'")
+        expect(alt_res.2).to_equal(0)
+        expect(alt_res.0.trim()).to_equal(host + "/.git/objects")
+
+        val head_host = _run_sh("git -C '" + host + "' rev-parse HEAD").0.trim()
+        val head_pin = _run_sh("git -C '" + pin + "' rev-parse HEAD").0.trim()
+        expect(head_pin).to_equal(head_host)
+
+        dir_remove_all(base)

@@ -6,7 +6,7 @@ evidence found in the body. This is bookkeeping, not verification.
 
 **Target:** `bin/release/x86_64-unknown-simpleos/simple` (the in-guest Simple
 interpreter, cross-built with the Rust seed for x86_64-unknown-simpleos).
-**Status:** OPEN — blocks the last step of the in-guest Simple compiler port.
+**Status:** fix-implemented-verification-pending — host/probe contracts pass; OVMF `hello.spl` guest gate remains pending host prereqs (`bin/release/x86_64-unknown-simpleos/simple`, `sshpass`).
 The binary BUILDS (3.8 MB static ELF, PT_LOAD 0x40000000, clear of the OVMF
 kernel `.bss` band) and RUNS on the OVMF board proxy (no `-kernel`): ring-3
 entry, streams its own ELF from NVMe, argv frame (argc=2), opens and reads
@@ -125,3 +125,9 @@ clang/ld.lld with the X86 target plus `qemu-x86_64`.
   ```sh
   sh scripts/os/ssh_simple_hello_uefi.shs
   ```
+
+## 2026-12-07 Verification Addendum (`goal-a3-a1-5`)
+
+- `sh scripts/check/check-simpleos-module-init-stub-weak.shs` -> `PASS — 2 target(s) checked, weak module-init stub yields to the strong aggregator`.
+- Built `examples/09_embedded/simple_os/arch/x86_64/modinit_probe_entry.spl` with `bin/local/simple native-build --backend cranelift --cpu x86-64-v1 --opt-level=aggressive --target x86_64-unknown-none`, wrapped via `llvm-objcopy -O elf32-i386`, and booted in `qemu-system-x86_64` -> `P1`, `M B=0 N=42 A=0x1000`, `PD`.
+- Full OVMF gate `sh scripts/os/ssh_simple_hello_uefi.shs` remains pending (`bin/release/x86_64-unknown-simpleos/simple` and `sshpass` are not provisioned on this aarch64 host; OVMF firmware sits under `~/.local/simpleos-tools/root/usr/share/OVMF`).
