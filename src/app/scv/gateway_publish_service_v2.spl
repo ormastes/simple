@@ -71,12 +71,26 @@ fn _scv_gateway_publish_wire_decode_v2(source: text) -> Result<_ScvGatewayPublis
     val limits = SdnStrictLimitsV1(max_source_bytes: SCV_GATEWAY_PUBLISH_BODY_LIMIT_V2,
         max_depth: 8, max_nodes: 8192, max_rows: 0, max_cells: 0, max_columns: 16)
     val document = sdn_parse_strict_bytes_v1(body, limits)?
-    val fields = scv_config_dict_v1(document.value, "request", ["version", "method",
-        "repository_id", "request_id", "base_ref", "expected_base_head", "candidate_oid",
-        "candidate_commit_bytes", "rebuild_message_hint", "files", "content_sha256"])?
+    val fields = match document.value:
+        case Dict(parsed_fields):
+            val required = ["version", "method",
+                "repository_id", "request_id", "base_ref", "expected_base_head", "candidate_oid",
+                "candidate_commit_bytes", "rebuild_message_hint", "files", "content_sha256"]
+            val allowed = required + ["tree_mode"]
+            for name in parsed_fields.keys():
+                if not allowed.contains(name): return Err("unknown_field: request." + name)
+            for name in required:
+                if not parsed_fields.contains_key(name): return Err("missing_field: request." + name)
+            parsed_fields
+        case _: return Err("wrong_type: request requires mapping")
     if scv_config_int_v1(fields["version"], "version", 2, 2)? != 2: return Err("GatewayPublishVersion")
     val method = scv_config_text_v1(fields["method"], "method")?
     if not ["prepare", "reconcile", "publish", "landing-reconcile"].contains(method): return Err("GatewayPublishMethod")
+    val tree_mode = if fields.contains_key("tree_mode"):
+        scv_config_text_v1(fields["tree_mode"], "tree_mode")?
+    else:
+        "complete"
+    if tree_mode != "complete" and tree_mode != "overlay": return Err("GatewayPublishTreeMode")
     val request = ScvGatewayGithubPublishRequestV2(
         repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
         request_id: scv_config_text_v1(fields["request_id"], "request_id")?,
@@ -85,7 +99,8 @@ fn _scv_gateway_publish_wire_decode_v2(source: text) -> Result<_ScvGatewayPublis
         candidate_oid: scv_config_text_v1(fields["candidate_oid"], "candidate_oid")?,
         candidate_commit_bytes: scv_config_text_v1(fields["candidate_commit_bytes"], "candidate_commit_bytes")?,
         files: _scv_gateway_publish_files_decode_v2(fields["files"])?,
-        rebuild_message_hint: scv_config_text_v1(fields["rebuild_message_hint"], "rebuild_message_hint")?)
+        rebuild_message_hint: scv_config_text_v1(fields["rebuild_message_hint"], "rebuild_message_hint")?,
+        tree_mode: tree_mode)
     val digest = _scv_gateway_publish_text_v2(fields["content_sha256"], "content_sha256")?
     if (method == "prepare" and digest != "") or
        (method != "prepare" and not _scv_gateway_publish_digest_valid_v2(digest)):
@@ -98,11 +113,13 @@ pub fn scv_gateway_publish_request_encode_v2(method: text,
     if (method == "prepare" and content_sha256 != "") or
        (method != "prepare" and not _scv_gateway_publish_digest_valid_v2(content_sha256)):
         return Err("GatewayPublishContentDigest")
+    val tree_mode = if request.tree_mode == "": "complete" else: request.tree_mode
+    if tree_mode != "complete" and tree_mode != "overlay": return Err("GatewayPublishTreeMode")
     var files: [SdnValue] = []
     for file in request.files:
         files.push(SdnValue.Dict({"path": SdnValue.String(file.path),
             "content": SdnValue.String(file.content)}))
-    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2),
+    var fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2),
         "method": SdnValue.String(method), "repository_id": SdnValue.String(request.repository_id),
         "request_id": SdnValue.String(request.request_id), "base_ref": SdnValue.String(request.base_ref),
         "expected_base_head": SdnValue.String(request.expected_base_head),
@@ -110,6 +127,8 @@ pub fn scv_gateway_publish_request_encode_v2(method: text,
         "candidate_commit_bytes": SdnValue.String(request.candidate_commit_bytes),
         "rebuild_message_hint": SdnValue.String(request.rebuild_message_hint), "files": SdnValue.Array(files),
         "content_sha256": SdnValue.String(content_sha256)}
+    if tree_mode == "overlay":
+        fields["tree_mode"] = SdnValue.String("overlay")
     Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
 
 fn _scv_gateway_publish_result_wire_v2(result: ScvGatewayGithubPublishResultV2) -> text:
@@ -191,6 +210,7 @@ fn _scv_gateway_publish_request_v2(config: ScvGatewayConfigV1,
 
 fn _scv_gateway_publish_status_v2(reason: text) -> HttpStatus:
     if reason == "SCV_GH_PUBLISH_WRITE_DENIED" or reason == "SCV_GH_PUBLISH_READ_DENIED" or reason == "SCV_GH_PUBLISH_SCOPE" or
+       reason == "SCV_GH_PUBLISH_OVERLAY_DENIED" or
        reason == "SCV_GH_TOPIC_WRITE_DENIED" or reason == "SCV_GH_TOPIC_SCOPE" or reason == "SCV_GH_TOPIC_REMOTE_DENIED":
         return HttpStatus.Forbidden
     if reason == "SCV_GH_LANDING_DENIED" or reason == "SCV_GH_LANDING_SCOPE" or

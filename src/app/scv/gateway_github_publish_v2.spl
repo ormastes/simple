@@ -2,8 +2,9 @@
 # V2 verifies a complete candidate against its frozen source files and exact
 # base before durably recording an export envelope. It never writes GitHub.
 use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest,
-    DbGitPreparedCandidate, db_git_candidate_restore, db_git_candidate_commit_bytes,
-    db_git_candidate_cleanup, db_git_candidate_validate}
+    DbGitPreparedCandidate, db_git_candidate_restore_with_mode,
+    db_git_candidate_commit_bytes, db_git_candidate_cleanup,
+    db_git_candidate_validate}
 use app.scv.db.settlement_journal_codec.{db_settlement_files_bytes}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1,
     ScvDraftBlobRequestV1, ScvDraftBlobReceiptV1, scv_draft_blob_put_v1,
@@ -19,6 +20,7 @@ use std.common.crypto.sha1.{sha1_u8_hex}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 
+@allow(primitive_api)  # SCV gateway v2 host policy capability flags
 pub struct ScvGatewayGithubPublishPolicyV2:
     repository: ScvGithubRepositoryV1
     github: ScvGithubReadPolicyV1
@@ -34,6 +36,7 @@ pub struct ScvGatewayGithubPublishPolicyV2:
     allow_landing_reconcile: bool
     allow_landing_observation_write: bool
     landing_request_budget: u64
+    allow_overlay_base_tree: bool
 
 pub struct ScvGatewayGithubPublishRequestV2:
     repository_id: text
@@ -44,6 +47,7 @@ pub struct ScvGatewayGithubPublishRequestV2:
     candidate_commit_bytes: text
     files: [DbGitCandidateFile]
     rebuild_message_hint: text
+    tree_mode: text
 
 pub struct ScvGatewayGithubPublishResultV2:
     state: text
@@ -132,8 +136,16 @@ fn _scv_gh_publish_scope_v2(policy: ScvGatewayGithubPublishPolicyV2,
     if request.repository_id != scope.repository_id: return Err("SCV_GH_PUBLISH_SCOPE")
     Ok(true)
 
+fn _scv_gh_publish_tree_mode_v2(value: text) -> Result<text, text>:
+    if value == "" or value == "complete": return Ok("complete")
+    if value == "overlay": return Ok("overlay")
+    Err("SCV_GH_PUBLISH_REQUEST")
+
 fn _scv_gh_publish_request_valid_v2(policy: ScvGatewayGithubPublishPolicyV2,
         request: ScvGatewayGithubPublishRequestV2) -> Result<bool, text>:
+    val tree_mode = _scv_gh_publish_tree_mode_v2(request.tree_mode)?
+    if tree_mode == "overlay" and not policy.allow_overlay_base_tree:
+        return Err("SCV_GH_PUBLISH_OVERLAY_DENIED")
     if not _scv_gh_publish_id_v2(request.request_id) or
        request.base_ref != policy.base_ref or not _scv_gh_publish_sha1_v2(request.expected_base_head) or
        not _scv_gh_publish_sha1_v2(request.candidate_oid) or request.rebuild_message_hint == "" or
@@ -152,12 +164,13 @@ fn _scv_gh_publish_request_valid_v2(policy: ScvGatewayGithubPublishPolicyV2,
 fn _scv_gh_publish_candidate_v2(policy: ScvGatewayGithubPublishPolicyV2,
         request: ScvGatewayGithubPublishRequestV2,
         lease_held: fn() -> bool) -> Result<DbGitPreparedCandidate, text>:
+    val overlay = _scv_gh_publish_tree_mode_v2(request.tree_mode)? == "overlay"
     val candidate_request = DbGitCandidateRequest(source_root: policy.source_root,
         remote: policy.remote, scratch_parent: policy.scratch_parent,
         expected_head: request.expected_base_head, object_format: "sha1",
         files: request.files, message: request.rebuild_message_hint)
-    val candidate = db_git_candidate_restore(candidate_request,
-        request.candidate_commit_bytes, request.candidate_oid, lease_held)?
+    val candidate = db_git_candidate_restore_with_mode(candidate_request,
+        request.candidate_commit_bytes, request.candidate_oid, overlay, lease_held)?
     val restored_bytes = match db_git_candidate_commit_bytes(candidate):
         case Ok(value): value
         case Err(reason):
@@ -185,7 +198,8 @@ fn _scv_gh_publish_envelope_v2(policy: ScvGatewayGithubPublishPolicyV2,
     for file in request.files:
         files.push(SdnValue.Dict({"path": SdnValue.String(file.path),
             "content": SdnValue.String(file.content)}))
-    val fields: Dict<text, SdnValue> = {
+    val mode = _scv_gh_publish_tree_mode_v2(request.tree_mode)?
+    var fields: Dict<text, SdnValue> = {
         "version": SdnValue.Int(2), "record_type": SdnValue.String("scv_github_publish_outbox"),
         "repository_id": SdnValue.String(policy.repository.repository_id),
         "github_host": SdnValue.String(policy.repository.host),
@@ -203,6 +217,8 @@ fn _scv_gh_publish_envelope_v2(policy: ScvGatewayGithubPublishPolicyV2,
         "rebuild_message_hint": SdnValue.String(request.rebuild_message_hint), "files": SdnValue.Array(files),
         "state": SdnValue.String("export_prepared"),
         "publication": SdnValue.String("not_acceptance")}
+    if mode == "overlay":
+        fields["tree_mode"] = SdnValue.String("overlay")
     val bytes = sdn_encode_canonical(SdnValue.Dict(fields)).bytes()
     if bytes.len() > 1048576: return Err("SCV_GH_PUBLISH_OUTBOX_QUOTA")
     Ok(bytes)
