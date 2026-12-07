@@ -15,7 +15,7 @@ use std.common.linker.link_policy_v1.{
     link_policy_resolve_mode_v1, link_policy_v1_validate}
 use std.common.linker.link_receipt_v1.{LinkAccountingClassV1, LinkOutcomeV1, LinkReceiptV1}
 
-use std.nogc_sync_mut.io_runtime.{host_os, host_arch, env_get}
+use std.nogc_sync_mut.io_runtime.{host_os, host_arch, env_get, time_now_unix_micros}
 use std.log.{debug}
 
 # All execution goes through the facade's typed result entrypoint.
@@ -26,8 +26,14 @@ use compiler.backend.linker.mold.{requested_linker_override}
 use compiler.backend.linker.link_recipe_cache.{
     LinkRecipeKeyInputV1, LinkRecipeV1, LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1,
     LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
-    link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1
+    link_recipe_build_v1, link_recipe_gc_flags_for_linker_v1,
+    link_resolve_strategy_v1, link_replay_manifest_write_if_requested_v1
 }
+
+var _g_external_link_recipe_cache_v1: LinkRecipeCacheStoreV1 = LinkRecipeCacheStoreV1.new()
+
+pub fn link_external_recipe_cache_v1() -> LinkRecipeCacheStoreV1:
+    _g_external_link_recipe_cache_v1
 
 # ============================================================================
 # A3-local target vocabulary
@@ -386,9 +392,25 @@ pub fn link_request_to_native_with_config(req: LinkRequestV1, policy: LinkExecut
         debug("link-engine-external", "external Unix cross-target dispatch is unsupported")
         return base_receipt(req, policy, "none", LinkOutcomeV1.UnsupportedFeature,
             LinkAccountingClassV1.NotCertified)
+    val resolved_strategy = link_resolve_strategy_v1(config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
+    val pre_kind = link_request_classify_linker_kind_v1(requested_linker_override(), "")
+    val _recipe_lookup = link_request_recipe_resolve_v1(
+        req, config, pre_kind, "", "", true, [], req.inputs_manifest_digest.w0.to_text(),
+        _g_external_link_recipe_cache_v1)
+    val t0_us = time_now_unix_micros()
     val link_result = link_to_native_with_engine(object_files, output, config)
+    val elapsed_us = time_now_unix_micros() - t0_us
     if link_result.is_ok():
-        return base_receipt(req, policy, link_result.unwrap().engine_id, LinkOutcomeV1.Success, LinkAccountingClassV1.NotCertified)
+        val ok_res = link_result.unwrap()
+        val ok_kind = link_request_classify_linker_kind_v1(requested_linker_override(), ok_res.engine_id)
+        val _recorded_recipe = link_request_recipe_record_v1(
+            req, config, ok_kind, ok_res.engine_id, ok_res.engine_id, true, [],
+            req.inputs_manifest_digest.w0.to_text(), object_files, _g_external_link_recipe_cache_v1)
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", ok_kind, ok_res.engine_id,
+            config.target_triple, config.linker_abi, resolved_strategy, output,
+            if elapsed_us >= 0: elapsed_us else: 0, object_files, config.libraries, config.extra_flags)
+        return base_receipt(req, policy, ok_res.engine_id, LinkOutcomeV1.Success, LinkAccountingClassV1.NotCertified)
 
     val message = link_result.unwrap_err()
     val outcome = classify_link_error(message)
@@ -484,4 +506,4 @@ export link_request_to_native_config, link_request_to_native, link_request_to_na
 export link_request_target_error_v1
 export classify_link_error
 export link_request_classify_linker_kind_v1, link_request_recipe_key_input_v1
-export link_request_recipe_resolve_v1, link_request_recipe_record_v1
+export link_request_recipe_resolve_v1, link_request_recipe_record_v1, link_external_recipe_cache_v1

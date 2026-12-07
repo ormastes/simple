@@ -180,9 +180,22 @@ use compiler.driver.driver_ice_boundary.{
     ice_crash_retry_allowed, IceBreadcrumb}
 use app.cli.native_build_selected_compiler_v1.{NativeBuildSelectedCompilerV1}
 use app.cli.native_build_warm_receipt.{
-    NATIVE_BUILD_WARM_CANDIDATE_ENV, NativeBuildWarmReceiptState,
+    NATIVE_BUILD_WARM_CANDIDATE_ENV, NativeBuildWarmReceiptState, NativeBuildWarmEarlyReturnV1,
     native_build_warm_receipt_prepare, native_build_warm_receipt_prepare_selected_v1,
-    native_build_warm_artifact_restore, native_build_warm_receipt_finish
+    native_build_warm_artifact_restore, native_build_warm_receipt_finish,
+    native_build_warm_try_early_restore_v1
+}
+use compiler.driver.driver_build.direct_fast_path_v1.{
+    DirectFastPathRequestV1, DirectFastPathPolicyV1,
+    DIRECT_FAST_PATH_ENV_V1, DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+    DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1,
+    direct_fast_path_decide_v1, direct_fast_path_policy_from_env_v1,
+    direct_fast_path_requested_threads_from_args_v1
+}
+use compiler.driver.driver_build.phase_span_profiler_v1.{
+    PhaseSpanTrackerV1, PHASE_STAGE_STARTUP_V1, PHASE_STAGE_RESOLUTION_V1,
+    PHASE_STAGE_CODEGEN_V1, PHASE_STAGE_LINK_V1, phase_span_summary_to_sdn_v1,
+    native_build_packaging_contract_v1, native_build_packaging_contract_to_sdn_v1
 }
 use app.cli.environment_variant_policy_handoff_owner_v1.{
     environment_variant_policy_handoff_prepare_v1,
@@ -687,6 +700,9 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     val old_simple_bin = native_build_env_saved_v1("SIMPLE_BINARY")
     val old_simple_bin_short = native_build_env_saved_v1("SIMPLE_BIN")
     val old_fe_dir = native_build_env_saved_v1("SIMPLE_FRONTEND_CACHE_DIR")
+    val old_scv_mode = native_build_env_saved_v1("SIMPLE_SCV_MODE")
+    if request.native_scv:
+        env_set("SIMPLE_SCV_MODE", "native")
     env_set("SIMPLE_BINARY", simple_bin)
     env_set("SIMPLE_BIN", simple_bin)
     val frontend_cache_dir = native_build_frontend_cache_dir_arg(args)
@@ -695,26 +711,26 @@ pub fn native_build_try_preclosure_warm_v1(raw_args: [text]) -> i64:
     val policy = match environment_variant_policy_handoff_prepare_v1(args):
         case Ok(value): value
         case Err(_):
+            native_build_env_restore_v1("SIMPLE_SCV_MODE", old_scv_mode)
             native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
             native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
             native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
             return -1
-    val warm_receipt = native_build_warm_receipt_prepare(
-        args, simple_bin, policy.handoff.cache_identity, None)
-    if warm_receipt.hit:
-        val restored = native_build_warm_artifact_restore(warm_receipt)
-        if restored:
-            print "[native-build-warm] exact final artifact restored; worker skipped"
-            native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
-            native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
-            native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
-            return 0
-    if not warm_receipt.hit:
-        _native_build_preclosure_warm_valid_v1 = true
-        _native_build_preclosure_warm_state_v1 = warm_receipt
-        _native_build_preclosure_warm_bin_v1 = simple_bin
-        _native_build_preclosure_warm_policy_id_v1 = policy.handoff.cache_identity
-        _native_build_preclosure_warm_args_key_v1 = _native_build_args_handoff_key_v1(args)
+    val early = native_build_warm_try_early_restore_v1(
+        args, simple_bin, policy.handoff.cache_identity, None, None, false)
+    if early.restored:
+        print "[native-build-warm] exact final artifact restored; worker skipped"
+        native_build_env_restore_v1("SIMPLE_SCV_MODE", old_scv_mode)
+        native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
+        native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
+        native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
+        return 0
+    _native_build_preclosure_warm_valid_v1 = true
+    _native_build_preclosure_warm_state_v1 = early.state
+    _native_build_preclosure_warm_bin_v1 = simple_bin
+    _native_build_preclosure_warm_policy_id_v1 = policy.handoff.cache_identity
+    _native_build_preclosure_warm_args_key_v1 = _native_build_args_handoff_key_v1(args)
+    native_build_env_restore_v1("SIMPLE_SCV_MODE", old_scv_mode)
     native_build_env_restore_v1("SIMPLE_FRONTEND_CACHE_DIR", old_fe_dir)
     native_build_env_restore_v1("SIMPLE_BIN", old_simple_bin_short)
     native_build_env_restore_v1("SIMPLE_BINARY", old_simple_bin)
@@ -2671,6 +2687,41 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
     val (reuse_path, reused) = file_worker_inc_prepare_v1(inc_dir, inc_producer,
         selected_scope_paths, selected_source_digests,
         selected_scope_digest, selected_inventory_digest, frontend_tldr_root)
+    val total_scope_modules = selected_scope_paths.len()
+    val dirty_scope_modules = if total_scope_modules > reused: total_scope_modules - reused else: 0
+    if total_scope_modules > 0 and dirty_scope_modules <= 1 and
+            (env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "").trim() != "1" and requested <= 1:
+        val fp_req = DirectFastPathRequestV1(
+            total_modules: total_scope_modules,
+            reused_modules: reused,
+            dirty_modules: dirty_scope_modules,
+            dirty_bytes: 0,
+            cached_output_present: inc_output != "" and file_exists(inc_output),
+            explicit_file_workers_env: env_get(NATIVE_FILE_WORKERS_ENV_V1) ?? "",
+            whole_program_env: env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
+            requested_threads: direct_fast_path_requested_threads_from_args_v1(args),
+            direct_fast_path_env: env_get(DIRECT_FAST_PATH_ENV_V1) ?? "",
+            base_args: args,
+            output_path: inc_output,
+            target: focused_native_build_target(args),
+            profile: build_mode_default_profile_from_args_v1(args, env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? ""),
+            was_direct_active: true
+        )
+        var fp_policy = direct_fast_path_policy_from_env_v1()
+        if (env_get("SIMPLE_DIRECT_FAST_PATH_MAX_MODULES") ?? "").trim() == "":
+            fp_policy.small_closure_max_modules = 1
+        val fp_decision = direct_fast_path_decide_v1(fp_req, fp_policy)
+        if not fp_decision.use_worker_pool and
+                (fp_decision.route == DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1 or
+                 fp_decision.route == DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1):
+            print "[file-worker] direct-fast-path route={fp_decision.route} dirty={dirty_scope_modules}/{total_scope_modules}; inline cutoff active"
+            native_build_env_restore_v1(NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, old_hir_queue)
+            if reuse_path != "":
+                val _drop_fp = file_delete(reuse_path)
+            if (env_get("SIMPLE_KEEP_SHARD_LEDGERS") ?? "") != "1":
+                val _rm_hir_fp = dir_remove_all(hir_queue)
+                val _rm_mir_fp = dir_remove_all(mir_queue)
+            return ""
     val old_reuse = native_build_env_saved_v1(FILE_WORKER_REUSE_ENV_V1)
     env_set(FILE_WORKER_REUSE_ENV_V1, reuse_path)
     val run = run_ledger_shards("file-worker", "--file-worker", NATIVE_FILE_WORKER_QUEUE_ENV_V1,
@@ -2918,10 +2969,12 @@ fn run_mir_shard_export_summaries(base: [text], queue_dir: text, simple_bin: tex
 struct NativeBuildAuthorityRequestV1:
     args: [text]
     refresh: bool
+    native_scv: bool = false
 
 pub fn native_build_authority_request_v1(args: [text], internal_worker: bool) -> Result<NativeBuildAuthorityRequestV1, text>:
     var forwarded: [text] = []
     var refresh = false
+    var native_scv = false
     var index = 0
     while index < args.len():
         val arg = args[index]
@@ -2929,6 +2982,9 @@ pub fn native_build_authority_request_v1(args: [text], internal_worker: bool) ->
             if internal_worker: return Err("internal worker cannot refresh source authority")
             if refresh: return Err("duplicate source authority refresh request")
             refresh = true
+        elif arg == "--scv-native":
+            if internal_worker: return Err("internal worker cannot override SCV mode")
+            native_scv = true
         else:
             forwarded.push(arg)
             # Values belong to their preceding option, even when their bytes
@@ -2938,7 +2994,7 @@ pub fn native_build_authority_request_v1(args: [text], internal_worker: bool) ->
                 index = index + 1
                 forwarded.push(args[index])
         index = index + 1
-    Ok(NativeBuildAuthorityRequestV1(args: forwarded, refresh: refresh))
+    Ok(NativeBuildAuthorityRequestV1(args: forwarded, refresh: refresh, native_scv: native_scv))
 
 # ICE boundary, parent side, OPT-IN (SIMPLE_ICE_CRASH_RETRIES; the default
 # budget is 0 and this returns the first launch untouched). The worker appends
@@ -3129,6 +3185,21 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         case Err(reason):
             eprint "SCV-E-ADMISSION: " + reason
             return 1
+    val old_inner_scv_mode = native_build_env_saved_v1("SIMPLE_SCV_MODE")
+    if request.native_scv:
+        env_set("SIMPLE_SCV_MODE", "native")
+    val inner_exit = _run_native_build_worker_request_v1(raw_args, lease, request, route_config_start_ms)
+    native_build_env_restore_v1("SIMPLE_SCV_MODE", old_inner_scv_mode)
+    inner_exit
+
+fn _run_native_build_worker_request_v1(
+    raw_args: [text],
+    lease: NativeCacheLease,
+    request: NativeBuildAuthorityRequestV1,
+    route_config_start_ms: i64
+) -> i64:
+    val phase_spans_enabled = (env_get("SIMPLE_PHASE_PROFILE") ?? "") == "1"
+    var phase_tracker = if phase_spans_enabled: Some(PhaseSpanTrackerV1.start("native-build")) else: None
     val args = request.args
     val library_policy = match library_mode_parse_args_v1(args):
         case Ok(value): value
@@ -3183,6 +3254,9 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         env_set("SIMPLE_BINARY", simple_bin)
         env_set("SIMPLE_BIN", simple_bin)
     native_build_coordinator_span_end_v1("worker_discovery", discovery_start_ms)
+    var res_span_id: i64 = -1
+    if phase_tracker.is_some():
+        res_span_id = phase_tracker!.begin_span(PHASE_STAGE_RESOLUTION_V1, "source_authority", "coordinator")
     val policy_start_ms = native_build_coordinator_span_start_v1()
     val policy = match environment_variant_policy_handoff_prepare_v1(args):
         case Ok(value): value
@@ -3233,6 +3307,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             return 1
         coordinator_authority = Some(authority)
     native_build_coordinator_span_end_v1("source_admission", source_admission_start_ms)
+    if phase_tracker.is_some() and res_span_id >= 0:
+        val _closed_res = phase_tracker!.end_span(res_span_id, if coordinator_authority.is_some(): "admitted" else: "inherited")
     var worker_args = ["run", "src/app/cli/native_build_worker.spl"]
     if build_trace_enabled():
         log_build_trace("coordinator:worker:select bin={simple_bin} compiled_route={compiled_bootstrap_route} output={output_path_arg(args)} timeout_ms={native_build_timeout_ms(args)}")
@@ -3560,6 +3636,9 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     var code: i64 = 0
     var output_ok = false
     native_build_coordinator_span_end_v1("worker_launch_prepare", worker_launch_prepare_start_ms)
+    var exec_span_id: i64 = -1
+    if phase_tracker.is_some():
+        exec_span_id = phase_tracker!.begin_span(PHASE_STAGE_CODEGEN_V1, requested_output, "worker")
     if skip_link_worker:
         val _inc_committed = file_worker_inc_commit_v1(
             file_worker_inc_dir, file_worker_inc_producer, effective_output, false)
@@ -3653,6 +3732,18 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         warm_receipt, stdout, code == 0, output_ok)
     native_build_coordinator_span_end_v1("warm_receipt_finish", receipt_finish_start_ms)
     native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
+    if phase_tracker.is_some():
+        if exec_span_id >= 0:
+            val _closed_exec = phase_tracker!.end_span(exec_span_id, if code == 0: "ok" else: "failed")
+        val sp_done = phase_tracker!.finish()
+        val pkg_contract = native_build_packaging_contract_v1(
+            if compiled_bootstrap_route: "bootstrap" else: "standalone",
+            env_get("SIMPLE_LINKER") ?? "external",
+            if (env_get("SIMPLE_RUNTIME_SHARED") ?? "") == "1": "shared" else: "static",
+            env_get("SIMPLE_LINK_STRATEGY") ?? "auto",
+            env_get("SIMPLE_RUNTIME_C_PROFILE") ?? "auto")
+        print phase_span_summary_to_sdn_v1(sp_done)
+        print native_build_packaging_contract_to_sdn_v1(pkg_contract)
     native_build_record_postbuild_v1(code == 0 and output_ok, effective_output)
     if not skip_link_worker and code == 0 and output_ok and not shard_child_run and
             file_worker_inc_dir != "" and file_worker_inc_producer != "":
@@ -4211,6 +4302,8 @@ fn _run_native_build_entry_inner_v1(raw_args: [text]) -> i64:
             eprint "Error: " + msg
             return 2
         case Ok(_): pass
+    if native_build_try_preclosure_warm_v1(args) == 0:
+        return 0
     run_native_build_worker(args)
 
 

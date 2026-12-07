@@ -21,9 +21,12 @@ use compiler.backend.linker.linker_wrapper.*
 # Split into modules:
 #   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
 
-use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, process_run, process_run_bounded, cwd}
+use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read_bytes, file_write, env_get, host_os, host_arch, process_run, process_run_bounded, cwd, time_now_unix_micros}
 use std.log.{debug, info}
 use compiler.backend.linker._LinkerWrapper.link_command_record.{record_link_command}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_NATIVE_V1, link_resolve_strategy_v1, link_replay_manifest_write_if_requested_v1
+}
 use compiler.backend.linker.msvc_response_file.{msvc_response_body}
 use std.string_builder.{StringBuilder}
 use compiler.backend.linker.managed_native_args_v1.{managed_native_extra_args_error_v1, managed_native_input_args_error_v1}
@@ -248,10 +251,18 @@ fn _link_native_mingw(object_files: [text], output: text, config: NativeLinkConf
     args = args.push("-o")
     args = args.push(mingw_driver_path(output))
 
+    val mingw_strategy = link_resolve_strategy_v1(
+        config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
     val cmd_text = record_link_command(output, cc, args, config.verbose)
 
+    val link_t0_us = time_now_unix_micros()
     val (link_out, link_err, link_code) = _mingw_run_response_v1(cc, args, output)
+    val link_elapsed_us = time_now_unix_micros() - link_t0_us
     if link_code == 0:
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", LINKER_KIND_NATIVE_V1, cc,
+            config.target_triple, config.linker_abi, mingw_strategy, output,
+            if link_elapsed_us >= 0: link_elapsed_us else: 0, object_files, config.libraries, args)
         Ok(output)
     else:
         # Always name the exit code and command on failure: a silent nonzero

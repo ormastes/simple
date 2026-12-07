@@ -1769,7 +1769,80 @@ fn _compiler_inventory_admit_extra_roots_unlocked_v1(
     CompilerInventoryRefreshV1(
         true, "ok", inventory.digest, inventory.inventory!.generation)
 
+fn compiler_inventory_refresh_native_filesystem_v1(
+    root: text, cache_root: text, selectors: [text]
+) -> CompilerInventoryRefreshV1:
+    """Clean no-Git SCV admission mode (`SIMPLE_SCV_MODE=native` / `--scv-native`): 0 git spawns."""
+    if not compile_source_inventory_cache_root_valid_v1(cache_root):
+        return compiler_inventory_invalid_v1("inventory-cache-root-invalid")
+    val event_root = compiler_inventory_event_root_v1(cache_root)
+    if not dir_create(event_root, true):
+        return compiler_inventory_invalid_v1("compile-event-root-create-failed")
+    val pointer_content = compile_source_inventory_read_pointer_content_v1(cache_root) ?? ""
+    val cold_rebuild = pointer_content == ""
+    var admitted: Dict<text, CompileSourceInventoryEntryV1> = {}
+    var existing_dig = ""
+    var existing_gen: i64 = -1
+    var cursor_head = "0000000000000000000000000000000000000000"
+    val empty_digest = sha256_text("")
+    var cursor_fs_digest = sha256_text("native-fs:" + root)
+    var expected_ptr_digest = empty_digest
+    if not cold_rebuild:
+        val cursor = compiler_inventory_cursor_read_v1(cache_root, pointer_content)
+        val current = compile_source_inventory_read_projected_v1(cache_root, pointer_content, selectors)
+        if cursor.valid and current.valid and current.inventory.is_some():
+            existing_dig = cursor.inventory_digest
+            existing_gen = cursor.inventory_generation
+            cursor_head = cursor.git_head
+            cursor_fs_digest = cursor.filesystem_digest
+            expected_ptr_digest = sha256_text(pointer_content)
+            for entry in current.inventory!.entries:
+                if _compiler_inventory_extra_root_owns_v1(selectors, entry.source_identity):
+                    admitted[entry.source_identity] = entry
+    var events: [CompileSourceEventV1] = []
+    var seen: Dict<text, bool> = {}
+    var scanned_count: i64 = 0
+    for selector in selectors:
+        val base = if selector == "." or selector == "": root else: root + "/" + selector
+        val paths = if file_is_regular_no_follow(base): [base] elif dir_is_real_no_follow(base): dir_walk(base) else: []
+        var contributed = 0
+        for path in paths:
+            val identity = compile_source_inventory_event_path_v1(root, path)
+            if seen.has(identity) or not compile_source_inventory_path_valid_v1(identity):
+                continue
+            seen[identity] = true
+            contributed = contributed + 1
+            scanned_count = scanned_count + 1
+            val content = match file_read_regular_no_follow_bounded(
+                    path, COMPILE_SOURCE_INVENTORY_MAX_BYTES_V1):
+                case Ok(value): value
+                case Err(_): return compiler_inventory_invalid_v1("native-root-read-failed:{identity}")
+            val event = compile_source_inventory_filesystem_event_v1(
+                if admitted.has(identity): "modify" else: "create", identity, content)
+            if not cold_rebuild and admitted.has(identity):
+                val old = admitted[identity]
+                if old.content_digest == event.content_digest and old.byte_count == event.byte_count:
+                    continue
+            events.push(event)
+        if contributed == 0 and not _compiler_inventory_extra_root_any_seen_v1(seen, selector):
+            return compiler_inventory_invalid_v1("native-root-admitted-nothing:{selector}")
+    if not cold_rebuild:
+        for identity in admitted.keys():
+            if not seen.has(identity):
+                events.push(compile_source_inventory_filesystem_event_v1("delete", identity, ""))
+        if events.len() == 0 and existing_dig != "" and existing_gen >= 0:
+            return CompilerInventoryRefreshV1(true, "ok", existing_dig, existing_gen)
+    val inventory = compile_source_inventory_apply_observed_events_v1(
+        root, cache_root, events, [], cursor_head, scanned_count,
+        cursor_fs_digest, expected_ptr_digest, cold_rebuild,
+        empty_digest, empty_digest, empty_digest, empty_digest)
+    if not inventory.valid or inventory.inventory.is_none():
+        return compiler_inventory_invalid_v1("native-inventory-apply:" + inventory.reason)
+    CompilerInventoryRefreshV1(
+        true, "ok", inventory.digest, inventory.inventory!.generation)
+
 export compiler_inventory_git_lines_v1, compiler_inventory_git_bound_ms_v1
+export compiler_inventory_refresh_native_filesystem_v1
 export compiler_inventory_gc_v1, COMPILER_INVENTORY_GC_MIN_AGE_S
 export compiler_inventory_cursor_present_v1, compiler_inventory_admit_extra_roots_v1
 export compiler_inventory_refresh_traced_v1
