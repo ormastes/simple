@@ -1,7 +1,7 @@
 # case_none_on_scalar_subject_silent_2026-11-03
 
 - Bug ID: `case_none_on_scalar_subject_silent_2026-11-03`
-- Status: fixing
+- Status: FIXED (2026-12-07; default mode flipped to ERROR E-MATCH-NONE-SCALAR in value_match_coverage.spl; case_none_scalar_spec 8/8 and case_none_scalar_error_prevention_spec 3/3 PASS)
 - Priority: P2
 - Canonical record: [doc/08_tracking/bug/bug_db.sdn](bug_db.sdn) (exact ID `case_none_on_scalar_subject_silent_2026-11-03`).
 - Source: [src/compiler/50.mir/_MirLowering/function_lowering.spl](../../../src/compiler/50.mir/_MirLowering/function_lowering.spl); historical source line `0`.

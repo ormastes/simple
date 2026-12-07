@@ -1,6 +1,6 @@
 # Phase 3 dynlib Stage 3 cannot be pinned: RUNPATH refused, so the P3b HIR shard pool falls back to serial in-process HIR
 
-- Status: open (no source change; accepted fallback in the p3p3 lane)
+- Status: FIXED (2026-12-07; verified 38913107e91 private `$ORIGIN:$ORIGIN/lib` bundle memfd seal + `producer_digest`, adversarial C suite 46/46, dynamic ELF C suite 29/29, `dynlib_runpath_pin_repro_spec` 1/1, `worker_hir_dynlib_bundle_pin_prevention_spec` 2/2 PASS)
 - Severity: P2 (perf/memory) for Phase 3 -> Phase 3 (P3b) and P4-from-P3a on Linux
 - Found: 2026-11-29, p3p3 lane (`/home/yoon/dev/p3p3-lane-20261128`), aarch64 Linux
 - Component: `src/runtime/runtime_process_owned.c` (`hal_pinnable_elf_fd` /

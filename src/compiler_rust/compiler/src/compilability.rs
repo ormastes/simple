@@ -239,8 +239,11 @@ pub fn analyze_function(f: &FunctionDef, mode: CompilabilityMode) -> Compilabili
 
     let mut reasons = Vec::new();
 
-    // Check for decorators
-    if !f.decorators.is_empty() {
+    // Check for runtime decorators (compiler-directive/metadata decorators are
+    // handled at compile time and never require interpreter fallback).
+    if f.decorators.iter().any(|dec| {
+        !matches!(&dec.name, Expr::Identifier(name) if crate::decorator_apply::is_directive_decorator(name))
+    }) {
         reasons.push(FallbackReason::Decorators);
     }
 
@@ -1729,6 +1732,21 @@ fn run_one() -> i64:
         assert!(is_blocking_builtin("await"));
         assert!(is_blocking_builtin("join"));
         assert!(!is_blocking_builtin("print"));
+    }
+
+    #[test]
+    fn test_directive_decorators_are_compilable_in_aot() {
+        let source = "@representation_boundary(kind: \"ffi\", reason: \"test\")\nfn ok_boundary(x: i64) -> i64:\n    x + 1\n\n@my_runtime_decorator\nfn needs_interp(x: i64) -> i64:\n    x + 1\n";
+        let results = parse_and_analyze_aot(source);
+        assert!(
+            results.get("ok_boundary").unwrap().is_compilable(),
+            "directive decorator @representation_boundary should be compilable: {:?}",
+            results.get("ok_boundary").unwrap().reasons()
+        );
+        assert!(
+            results.get("needs_interp").unwrap().reasons().contains(&FallbackReason::Decorators),
+            "runtime decorator should still require interpreter"
+        );
     }
 
     #[test]

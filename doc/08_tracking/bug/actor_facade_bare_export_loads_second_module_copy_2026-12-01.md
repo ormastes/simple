@@ -3,7 +3,7 @@
 - **Id:** actor_facade_bare_export_loads_second_module_copy_2026-12-01
 - **Severity:** P2. Two actors registered on one scheduler can share an id; a
   send to one then reaches the other, and `stop()` removes the wrong actor.
-- **Status:** open (seed/module loader). Product workaround landed with async
+- **Status:** fix-implemented-verification-pending (seed/module loader fix in module_loader.rs; awaiting deployed Rust seed rebuild). Product workaround landed with async
   unify R4: `process_set/manager.spl` imports the `actor/` submodules directly.
 - **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple test`
   (interpreter), branch `work/async-unify-r4-20261201`. Related:

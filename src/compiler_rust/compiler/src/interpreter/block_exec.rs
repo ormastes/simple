@@ -217,6 +217,44 @@ pub(crate) fn exec_block(
     result
 }
 
+fn run_tail_injections(
+    tail_blocks: Vec<Block>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<(), CompileError> {
+    for tail_block in tail_blocks {
+        exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
+    }
+    Ok(())
+}
+
+fn finish_block_scope_with_defers<T>(
+    body_res: Result<T, CompileError>,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<T, CompileError> {
+    // Always exit the block scope so BLOCK_DEPTH and pending tail injections
+    // never leak into the caller on `?` / early-return / error unwinds.
+    let tail_blocks = exit_block_scope();
+    match body_res {
+        Ok(value) => {
+            run_tail_injections(tail_blocks, env, functions, classes, enums, impl_methods)?;
+            Ok(value)
+        }
+        Err(err @ (CompileError::TryError(_) | CompileError::ArmReturn(_))) => {
+            run_tail_injections(tail_blocks, env, functions, classes, enums, impl_methods)?;
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn exec_block_statements(
     block: &Block,
     env: &mut Env,
@@ -234,25 +272,26 @@ fn exec_block_statements(
     // Enter block scope for tail injection tracking
     let _scope_depth = enter_block_scope();
 
+    let body_res = exec_block_statements_body(block, env, functions, classes, enums, impl_methods);
+    finish_block_scope_with_defers(body_res, env, functions, classes, enums, impl_methods)
+}
+
+fn exec_block_statements_body(
+    block: &Block,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+) -> Result<Control, CompileError> {
     for stmt in &block.statements {
         super::interpreter_state::set_current_node_span(stmt.span().map(Into::into));
         match exec_node(stmt, env, functions, classes, enums, impl_methods)? {
             Control::Next => {}
             flow @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
-                // Execute pending tail injections before exiting the block
-                let tail_blocks = exit_block_scope();
-                for tail_block in tail_blocks {
-                    exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
-                }
                 return Ok(flow);
             }
         }
-    }
-
-    // Execute pending tail injections at normal block exit
-    let tail_blocks = exit_block_scope();
-    for tail_block in tail_blocks {
-        exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
     }
 
     Ok(Control::Next)
@@ -398,6 +437,27 @@ fn exec_block_fn_statements(
     // Enter block scope for tail injection tracking
     let _scope_depth = enter_block_scope();
 
+    let body_res = exec_block_fn_statements_body(
+        block,
+        env,
+        functions,
+        classes,
+        enums,
+        impl_methods,
+        tail_expected_target,
+    );
+    finish_block_scope_with_defers(body_res, env, functions, classes, enums, impl_methods)
+}
+
+fn exec_block_fn_statements_body(
+    block: &Block,
+    env: &mut Env,
+    functions: &mut HashMap<String, Arc<FunctionDef>>,
+    classes: &mut HashMap<String, Arc<ClassDef>>,
+    enums: &Enums,
+    impl_methods: &ImplMethods,
+    tail_expected_target: Option<Type>,
+) -> Result<(Control, Option<Value>), CompileError> {
     let len = block.statements.len();
     let mut last_expr_value: Option<Value> = None;
 
@@ -420,10 +480,6 @@ fn exec_block_fn_statements(
                 match flow {
                     Control::Next => last_expr_value = value,
                     other @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
-                        let tail_blocks = exit_block_scope();
-                        for tail_block in tail_blocks {
-                            exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
-                        }
                         return Ok((other, None));
                     }
                 }
@@ -455,10 +511,6 @@ fn exec_block_fn_statements(
                         last_expr_value = last_val;
                     }
                     other @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
-                        let tail_blocks = exit_block_scope();
-                        for tail_block in tail_blocks {
-                            exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
-                        }
                         return Ok((other, None));
                     }
                 }
@@ -477,10 +529,6 @@ fn exec_block_fn_statements(
                         last_expr_value = Some(val);
                     }
                     other @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
-                        let tail_blocks = exit_block_scope();
-                        for tail_block in tail_blocks {
-                            exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
-                        }
                         return Ok((other, None));
                     }
                 }
@@ -495,20 +543,9 @@ fn exec_block_fn_statements(
         match node_ctrl {
             Control::Next => {}
             flow @ (Control::Return(_) | Control::Break(..) | Control::Continue(_)) => {
-                // Execute pending tail injections before exiting the block
-                let tail_blocks = exit_block_scope();
-                for tail_block in tail_blocks {
-                    exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
-                }
                 return Ok((flow, None));
             }
         }
-    }
-
-    // Execute pending tail injections at normal block exit
-    let tail_blocks = exit_block_scope();
-    for tail_block in tail_blocks {
-        exec_block(&tail_block, env, functions, classes, enums, impl_methods)?;
     }
 
     Ok((Control::Next, last_expr_value))

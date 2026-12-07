@@ -46,10 +46,10 @@ use crate::error::CompileError;
 use crate::value::{Env, ModuleTable, Value};
 
 use super::module_cache::{
-    cache_module_definitions, cache_module_export_table, clear_partial_module_exports, module_dict_get, decrement_load_depth,
-    get_cached_module_exports, get_partial_module_exports, increment_load_depth, reserve_module_load,
-    is_module_loading, mark_module_loading, merge_cached_module_definitions, unmark_module_loading,
-    record_module_visit, record_module_eval_time, record_sibling_preload, MAX_MODULE_DEPTH,
+    cache_module_definitions, cache_module_export_table, clear_partial_module_exports, module_dict_for_each_visible,
+    module_dict_get, decrement_load_depth, get_cached_module_exports, get_partial_module_exports, increment_load_depth,
+    reserve_module_load, is_module_loading, mark_module_loading, merge_cached_module_definitions,
+    unmark_module_loading, record_module_visit, record_module_eval_time, record_sibling_preload, MAX_MODULE_DEPTH,
 };
 use super::module_cache::{cached_module_classes, cached_module_enums, unimported_def_collisions};
 use super::module_evaluator::{evaluate_module_exports, evaluate_module_exports_with_preloaded};
@@ -1987,6 +1987,25 @@ pub fn load_and_merge_module(
                                 break;
                             }
                         }
+                        // Reuse an already-loaded or in-flight sibling instead of
+                        // re-evaluating it (which would mint a second module copy
+                        // and reset its module-level `var` counters).
+                        if let Some(cached_exports) = get_cached_module_exports(sibling_path) {
+                            if let Value::Dict(exports_dict) = &cached_exports {
+                                module_dict_for_each_visible(exports_dict, |k, v| {
+                                    merged_exports.entry(k.clone()).or_insert_with(|| v.clone());
+                                });
+                            }
+                            continue;
+                        }
+                        if is_module_loading(sibling_path) {
+                            if let Some(Value::Dict(partial_dict)) = get_partial_module_exports(sibling_path) {
+                                module_dict_for_each_visible(&partial_dict, |k, v| {
+                                    merged_exports.entry(k.clone()).or_insert_with(|| v.clone());
+                                });
+                            }
+                            continue;
+                        }
                         record_sibling_preload();
                         loader_trace!(
                             "sibling-preload",
@@ -2001,6 +2020,7 @@ pub fn load_and_merge_module(
                             None => crate::read_trace::rts(file!(), line!(), sibling_path),
                         };
                         if let Ok(sib_source) = sib_source_result {
+                            let sib_host_gated = source_is_host_gated(&sib_source);
                             let mut sib_source = if sib_source.contains('\r') {
                                 sib_source.replace('\r', "")
                             } else {
@@ -2022,13 +2042,16 @@ pub fn load_and_merge_module(
                                     let mut preload_classes = HashMap::new();
                                     let mut preload_enums = HashMap::new();
                                     let _not_lazy_init = crate::interpreter::interpreter_module::LazyInitSuspend::enter();
-                                    if let Ok((_env, sib_exports, _funcs, _classes, _enums)) = evaluate_module_exports(
-                                        &sib_module.items,
-                                        Some(sibling_path),
-                                        &mut preload_functions,
-                                        &mut preload_classes,
-                                        &mut preload_enums,
-                                    ) {
+                                    mark_module_loading(sibling_path);
+                                    if let Ok((_env, sib_exports, sib_funcs, sib_classes, sib_enums)) =
+                                        evaluate_module_exports(
+                                            &sib_module.items,
+                                            Some(sibling_path),
+                                            &mut preload_functions,
+                                            &mut preload_classes,
+                                            &mut preload_enums,
+                                        )
+                                    {
                                         sib_exports.for_each_visible(|k, v| {
                                             // Preserve the first provider for a symbol.
                                             // This matters for packages like std.nogc_sync_mut.io
@@ -2037,6 +2060,40 @@ pub fn load_and_merge_module(
                                             // not silently replace them during __init__ preloading.
                                             merged_exports.entry(k.clone()).or_insert_with(|| v.clone());
                                         });
+                                        let sib_table: Arc<ModuleTable> = Arc::new(sib_exports.into_table());
+                                        register_module_private_fns(sibling_path, &sib_module.items);
+                                        let provided_names = collect_provided_names(
+                                            &sib_module.items,
+                                            &sib_table,
+                                            &sib_funcs,
+                                            &sib_classes,
+                                            &sib_enums,
+                                            sib_host_gated,
+                                        );
+                                        record_provided_names(sibling_path, provided_names);
+                                        cache_module_export_table(sibling_path, Arc::clone(&sib_table));
+                                        let declared_classes: std::collections::HashSet<&str> = sib_module
+                                            .items
+                                            .iter()
+                                            .filter_map(|item| match item {
+                                                Node::Class(c) => Some(c.name.as_str()),
+                                                Node::Struct(s) => Some(s.name.as_str()),
+                                                Node::Unit(u) if u.base_types.len() == 1 => Some(u.name.as_str()),
+                                                _ => None,
+                                            })
+                                            .collect();
+                                        cache_module_definitions(
+                                            sibling_path,
+                                            &sib_classes,
+                                            &sib_funcs,
+                                            &sib_enums,
+                                            |name| declared_classes.contains(name),
+                                        );
+                                        clear_partial_module_exports(sibling_path);
+                                        unmark_module_loading(sibling_path);
+                                    } else {
+                                        clear_partial_module_exports(sibling_path);
+                                        unmark_module_loading(sibling_path);
                                     }
                                 }
                                 Err(e) => {
@@ -4081,5 +4138,89 @@ mod private_call_visibility_tests {
         assert!(super::source_is_host_gated("# c\n@when(os=\"linux\"):\npub fn f():\n    pass\n"));
         assert!(super::source_is_host_gated("@cfg(arch=\"x86_64\")\nfn g():\n    pass\n"));
         assert!(!super::source_is_host_gated("fn h():\n    @when(x)\n"));
+    }
+
+    #[test]
+    fn bare_export_facade_shares_single_sibling_module_instance() {
+        use std::fs;
+        use simple_parser::Parser;
+
+        crate::interpreter::clear_interpreter_state();
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("counter.spl"),
+            "var _next_id: i64 = 1\nfn alloc_id() -> i64:\n    val id = _next_id\n    _next_id = _next_id + 1\n    id\nexport alloc_id\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("__init__.spl"), "export alloc_id\n").unwrap();
+
+        let caller_a = tmp.path().join("caller_a.spl");
+        fs::write(
+            &caller_a,
+            "use pkg.counter.{alloc_id}\nfn from_direct() -> i64:\n    alloc_id()\nexport from_direct\n",
+        )
+        .unwrap();
+        let caller_b = tmp.path().join("caller_b.spl");
+        fs::write(
+            &caller_b,
+            "use pkg.{alloc_id}\nfn from_facade() -> i64:\n    alloc_id()\nexport from_facade\n",
+        )
+        .unwrap();
+        let main_path = tmp.path().join("main.spl");
+        let main_src = "use caller_a.{from_direct}\nuse caller_b.{from_facade}\nval a = from_direct()\nval b = from_facade()\n";
+        fs::write(&main_path, main_src).unwrap();
+
+        let items = Parser::new(main_src).parse().unwrap().items;
+        let (env, _, _, _, _) = super::evaluate_module_exports(
+            &items,
+            Some(&main_path),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(env.get("a"), Some(&crate::value::Value::Int(1)));
+        assert_eq!(env.get("b"), Some(&crate::value::Value::Int(2)));
+
+        // Also test reverse import order (facade first, then direct).
+        crate::interpreter::clear_interpreter_state();
+        crate::interpreter::module_cache::clear_module_cache();
+        let tmp_rev = tempfile::tempdir().unwrap();
+        let pkg_rev = tmp_rev.path().join("pkg");
+        fs::create_dir_all(&pkg_rev).unwrap();
+        fs::write(
+            pkg_rev.join("counter.spl"),
+            "var _next_id: i64 = 1\nfn alloc_id() -> i64:\n    val id = _next_id\n    _next_id = _next_id + 1\n    id\nexport alloc_id\n",
+        )
+        .unwrap();
+        fs::write(pkg_rev.join("__init__.spl"), "export alloc_id\n").unwrap();
+        let caller_a_rev = tmp_rev.path().join("caller_a.spl");
+        fs::write(
+            &caller_a_rev,
+            "use pkg.counter.{alloc_id}\nfn from_direct() -> i64:\n    alloc_id()\nexport from_direct\n",
+        )
+        .unwrap();
+        let caller_b_rev = tmp_rev.path().join("caller_b.spl");
+        fs::write(
+            &caller_b_rev,
+            "use pkg.{alloc_id}\nfn from_facade() -> i64:\n    alloc_id()\nexport from_facade\n",
+        )
+        .unwrap();
+        let rev_main_path = tmp_rev.path().join("main_rev.spl");
+        let rev_src = "use caller_b.{from_facade}\nuse caller_a.{from_direct}\nval a = from_facade()\nval b = from_direct()\n";
+        fs::write(&rev_main_path, rev_src).unwrap();
+        let rev_items = Parser::new(rev_src).parse().unwrap().items;
+        let (rev_env, _, _, _, _) = super::evaluate_module_exports(
+            &rev_items,
+            Some(&rev_main_path),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(rev_env.get("a"), Some(&crate::value::Value::Int(1)));
+        assert_eq!(rev_env.get("b"), Some(&crate::value::Value::Int(2)));
     }
 }

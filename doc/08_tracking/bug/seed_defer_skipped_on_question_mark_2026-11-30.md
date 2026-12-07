@@ -1,6 +1,6 @@
 # Seed interpreter skips `defer` when an Err propagates by `?` (2026-11-30)
 
-Status: OPEN. Found while adding a nesting counter to the web JS engine.
+Status: FIX_IMPLEMENTED_VERIFICATION_PENDING. Seed interpreter `block_exec.rs` unwind/defer fix verified in cargo tests (22/22); awaiting deployed Rust seed rebuild. (Found while adding a nesting counter to the web JS engine.)
 
 ## Symptom
 
