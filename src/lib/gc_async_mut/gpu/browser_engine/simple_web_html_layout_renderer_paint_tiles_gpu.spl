@@ -21,8 +21,9 @@ use std.gc_async_mut.io.mod_stub.{env_get}
 use std.gc_async_mut.gpu.engine2d.auto_lane.{engine2d_auto_gpu_lane_for_platform}
 use std.gc_async_mut.gpu.engine2d_host_io.{platform_name}
 use std.common.ui.draw_ir.{
-    DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DrawIrCommand,
-    draw_ir_batch, draw_ir_composition, draw_ir_embedding_config
+    DRAW_IR_BACKEND_CPU, DRAW_IR_BACKEND_GPU, DRAW_IR_COMMAND_RECT,
+    DrawIrCommand, draw_ir_batch, draw_ir_command_has_unsupported_v4_state,
+    draw_ir_composition, draw_ir_embedding_config
 }
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
@@ -36,9 +37,9 @@ use common.ui.render_opt.damage_plan.{
     DamagePlan, DAMAGE_PLAN_NONE, DAMAGE_PLAN_LOCAL, DAMAGE_PLAN_FULL
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_tiles.{
-    TILE_FNV_OFFSET_BASIS, TILE_PX, TileGrid, TileOp, tile_bin_ops,
-    tile_count, tile_fnv_step, tile_grid_make, tile_live_set, tile_op,
-    tile_rect_x0, tile_rect_x1, tile_rect_y0, tile_rect_y1
+    TILE_FNV_OFFSET_BASIS, TILE_PX, TileBins, TileGrid, TileOp, tile_bin_ops,
+    tile_count, tile_fnv_step, tile_grid_make, tile_live_set,
+    tile_occluder_slot, tile_op
 }
 
 # GPU tile lane gate. Default OFF: flag-off keeps every existing render path
@@ -97,25 +98,45 @@ fn tile_lane_grid(doc_w: i32, doc_h: i32) -> TileGrid:
 # offset basis (empty). Same constants as the T1 op checksums.
 fn tile_lane_pixel_checksums(pixels: [u32], fb_w: i32, fb_h: i32, grid: TileGrid) -> [i64]:
     val tiles = tile_count(grid)
-    var out: [i64] = [0; tiles]
-    var t = 0
-    while t < tiles:
-        var h = TILE_FNV_OFFSET_BASIS
-        val x0 = tile_rect_x0(grid, t)
-        val y0 = tile_rect_y0(grid, t)
-        val x1 = tile_rect_x1(grid, t)
-        val y1 = tile_rect_y1(grid, t)
-        var y = y0
-        while y < y1:
-            if y >= 0 and y < fb_h:
-                var x = x0
-                while x < x1:
-                    if x >= 0 and x < fb_w:
-                        h = tile_fnv_step(h, pixels[y * fb_w + x] as i64)
-                    x = x + 1
-            y = y + 1
-        out[t] = h
-        t = t + 1
+    if tiles <= 0:
+        return []
+    val plen = pixels.len()
+    if fb_w <= 0 or fb_h <= 0 or plen == 0:
+        return [TILE_FNV_OFFSET_BASIS; tiles]
+    var out: [i64] = [TILE_FNV_OFFSET_BASIS; tiles]
+    var row = 0
+    while row < grid.tiles_y:
+        val raw_y0 = grid.origin_y + row * TILE_PX
+        val raw_y1 = raw_y0 + TILE_PX
+        val ty0 = if raw_y0 > grid.bound_y0: raw_y0 else: grid.bound_y0
+        val ty1 = if raw_y1 < grid.bound_y1: raw_y1 else: grid.bound_y1
+        val cy0 = if ty0 > 0: ty0 else: 0
+        val cy1 = if ty1 < fb_h: ty1 else: fb_h
+        if cy1 > cy0:
+            val tile_row_base = row * grid.tiles_x
+            var col = 0
+            while col < grid.tiles_x:
+                val raw_x0 = grid.origin_x + col * TILE_PX
+                val raw_x1 = raw_x0 + TILE_PX
+                val tx0 = if raw_x0 > grid.bound_x0: raw_x0 else: grid.bound_x0
+                val tx1 = if raw_x1 < grid.bound_x1: raw_x1 else: grid.bound_x1
+                val cx0 = if tx0 > 0: tx0 else: 0
+                val cx1 = if tx1 < fb_w: tx1 else: fb_w
+                if cx1 > cx0:
+                    var h = TILE_FNV_OFFSET_BASIS
+                    var y = cy0
+                    while y < cy1:
+                        val row_base = y * fb_w
+                        if row_base + cx1 <= plen:
+                            var idx = row_base + cx0
+                            val idx_end = row_base + cx1
+                            while idx < idx_end:
+                                h = tile_fnv_step(h, pixels[idx] as i64)
+                                idx = idx + 1
+                        y = y + 1
+                    out[tile_row_base + col] = h
+                col = col + 1
+        row = row + 1
     out
 
 # A parent-sampling command (window-surface glass / backdrop-filter material)
@@ -194,87 +215,175 @@ fn _tile_lane_render_ordered_effects(
     )
     TileLaneFrame(engine: engine, render: render)
 
-# Render one frame of DrawIR commands through the tile lane on an existing
-# engine. Commands are binned by their device rects via the T1 core; the live
-# set is the viewport at (0,0,view_w,view_h) plus `margin` px. No checksums —
-# see tile_lane_render_commands for the oracle entry.
-fn tile_lane_render_into(engine: Engine2D, commands: [DrawIrCommand], doc_w: i32, doc_h: i32, view_w: i32, view_h: i32, margin: i32, clear_color: u32, backend_requested: text) -> TileLaneFrame:
-    var eng = engine
-    val grid = tile_lane_grid(doc_w, doc_h)
-    var ops: [TileOp] = []
+class _TileRectArrays:
+    tx: [i32]
+    ty: [i32]
+    tw: [i32]
+    th: [i32]
+
+class _TileCulledBins:
+    starts: [i32]
+    items: [i32]
+    pre_occluded: i32
+
+class TileLanePlan:
+    doc_w: i32
+    doc_h: i32
+    view_w: i32
+    view_h: i32
+    margin: i32
+    grid: TileGrid
+    bins: TileBins
+    live: [bool]
+    tx: [i32]
+    ty: [i32]
+    tw: [i32]
+    th: [i32]
+    ordered_replay: bool
+    cmd_count: i64
+    cmd_kinds: [text]
+    cmd_xs: [i32]
+    cmd_ys: [i32]
+    cmd_ws: [i32]
+    cmd_hs: [i32]
+    cmd_has_transforms: [bool]
+    cmd_style_lens: [i64]
+    cmd_clip_presents: [bool]
+    cmd_clip_xs: [i32]
+    cmd_clip_ys: [i32]
+    cmd_clip_ws: [i32]
+    cmd_clip_hs: [i32]
+
+fn _tile_cmd_is_plain_fill(c: DrawIrCommand) -> bool:
+    if c.? == None:
+        return false
+    if not (c.kind == DRAW_IR_COMMAND_RECT and c.width > 0 and c.height > 0 and
+            c.computed_style.len() == 0 and not c.clip_rect.present and
+            ((c.color >> 24) & 0xFFu32) > 0u32):
+        return false
+    not (c.fractional_geometry.is_some() or draw_ir_command_has_unsupported_v4_state(c))
+
+fn _tile_cmd_is_plain_opaque_rect(c: DrawIrCommand) -> bool:
+    if not _tile_cmd_is_plain_fill(c):
+        return false
+    ((c.color >> 24) & 0xFFu32) == 0xFFu32
+
+fn _tile_lane_build_ops(commands: [DrawIrCommand]) -> [TileOp]:
     val n = commands.len()
+    if n == 0:
+        return []
+    var ops: [TileOp] = [tile_op(0, 0, 0, 0, 0, 0, true, false, 0, -1); n]
     var i = 0
     while i < n:
         val c = commands[i]
-        ops.push(tile_op(
-            0, i.to_i32(), c.x, c.y, c.width, c.height, false, false, 0, -1))
+        val opaque = _tile_cmd_is_plain_opaque_rect(c)
+        ops[i] = tile_op(0, i.to_i32(), c.x, c.y, c.width, c.height, false, opaque, 0, -1)
         i = i + 1
-    val bins = tile_bin_ops(ops, grid)
-    val live = tile_live_set(grid, 0, 0, view_w, view_h, margin)
+    ops
+
+fn _tile_lane_build_rects(grid: TileGrid) -> _TileRectArrays:
     val tiles = tile_count(grid)
+    if tiles <= 0:
+        return _TileRectArrays(tx: [], ty: [], tw: [], th: [])
     var tx: [i32] = [0; tiles]
     var ty: [i32] = [0; tiles]
     var tw: [i32] = [0; tiles]
     var th: [i32] = [0; tiles]
+    var row = 0
+    while row < grid.tiles_y:
+        val raw_y0 = grid.origin_y + row * TILE_PX
+        val raw_y1 = raw_y0 + TILE_PX
+        val y0 = if raw_y0 > grid.bound_y0: raw_y0 else: grid.bound_y0
+        val y1 = if raw_y1 < grid.bound_y1: raw_y1 else: grid.bound_y1
+        val h = y1 - y0
+        val row_base = row * grid.tiles_x
+        var col = 0
+        while col < grid.tiles_x:
+            val raw_x0 = grid.origin_x + col * TILE_PX
+            val raw_x1 = raw_x0 + TILE_PX
+            val x0 = if raw_x0 > grid.bound_x0: raw_x0 else: grid.bound_x0
+            val x1 = if raw_x1 < grid.bound_x1: raw_x1 else: grid.bound_x1
+            val t = row_base + col
+            tx[t] = x0
+            ty[t] = y0
+            tw[t] = x1 - x0
+            th[t] = h
+            col = col + 1
+        row = row + 1
+    _TileRectArrays(tx: tx, ty: ty, tw: tw, th: th)
+
+fn _tile_lane_cull_occluded_bins(
+    ops: [TileOp],
+    commands: [DrawIrCommand],
+    bins: TileBins,
+    grid: TileGrid,
+    live: [bool],
+    tx: [i32],
+    ty: [i32],
+    tw: [i32],
+    th: [i32],
+    fb_w: i32,
+    fb_h: i32
+) -> _TileCulledBins:
+    val tiles = tile_count(grid)
+    if tiles <= 0 or ops.len() == 0:
+        return _TileCulledBins(starts: bins.starts, items: bins.items, pre_occluded: 0)
+    var occ_slots: [i32] = [-1; tiles]
+    var any_cull = false
     var t = 0
     while t < tiles:
-        tx[t] = tile_rect_x0(grid, t)
-        ty[t] = tile_rect_y0(grid, t)
-        tw[t] = tile_rect_x1(grid, t) - tx[t]
-        th[t] = tile_rect_y1(grid, t) - ty[t]
+        if live[t] and bins.starts[t + 1] > bins.starts[t] + 1:
+            # Match draw_ir_adv barrier guard: tile must intersect the framebuffer.
+            val x0 = tx[t]
+            val y0 = ty[t]
+            if x0 < fb_w and y0 < fb_h and x0 + tw[t] > 0 and y0 + th[t] > 0:
+                val occ = tile_occluder_slot(ops, bins, grid, t)
+                if occ > bins.starts[t]:
+                    occ_slots[t] = occ
+                    any_cull = true
         t = t + 1
-    eng.clear(clear_color)
-    if _tile_lane_requires_ordered_replay(commands):
-        return _tile_lane_render_ordered_effects(
-            eng, commands, live, bins.starts, backend_requested)
-    val outcome = engine2d_draw_ir_render_tiled(
-        eng, commands, tx, ty, tw, th, live, bins.starts, bins.items)
-    eng = outcome.engine
-    val readback = outcome.readback
-    var empty_sums: [i64] = []
-    # CPU-lane readbacks carry no device provenance: the engine2d record
-    # leaves handle/identity nil there, but TileLaneRender's fields are i64
-    # and the honest cpu-lane contract is "no device claim" = 0.
-    var rb_handle: i64 = 0
-    var rb_identity: i64 = 0
-    if readback.backend_handle != nil:
-        rb_handle = readback.backend_handle
-    if readback.device_identity != nil:
-        rb_identity = readback.device_identity
-    val render = TileLaneRender(
-        backend_requested: backend_requested,
-        backend_selected: eng.backend_name(),
-        readback_source: readback.source,
-        readback_backend_handle: rb_handle,
-        readback_device_identity: rb_identity,
-        readback_pixel_count: readback.pixel_count,
-        cpu_fallback_reason: eng.vulkan_cpu_fallback_reason(),
-        tiles_total: outcome.tiles_total,
-        tiles_rendered: outcome.tiles_rendered,
-        tiles_skipped: outcome.tiles_skipped,
-        ops_rendered: outcome.ops_rendered,
-        ops_skipped: outcome.ops_skipped,
-        ops_occluded: outcome.ops_occluded,
-        unsupported_kinds: outcome.unsupported_kinds,
-        pixels: readback.pixels,
-        tile_pixel_checksums: empty_sums
-    )
-    TileLaneFrame(engine: eng, render: render)
+    if not any_cull:
+        return _TileCulledBins(starts: bins.starts, items: bins.items, pre_occluded: 0)
+    var new_starts: [i32] = [0; tiles + 1]
+    var new_items: [i32] = [0; bins.items.len()]
+    var out_len = 0
+    var pre_occluded = 0
+    t = 0
+    while t < tiles:
+        new_starts[t] = out_len
+        var s = bins.starts[t]
+        val e = bins.starts[t + 1]
+        val occ = occ_slots[t]
+        if occ > s:
+            while s < occ:
+                val item = bins.items[s]
+                if _tile_cmd_is_plain_fill(commands[item]):
+                    pre_occluded = pre_occluded + 1
+                else:
+                    new_items[out_len] = item
+                    out_len = out_len + 1
+                s = s + 1
+        while s < e:
+            new_items[out_len] = bins.items[s]
+            out_len = out_len + 1
+            s = s + 1
+        t = t + 1
+    new_starts[tiles] = out_len
+    if pre_occluded == 0:
+        return _TileCulledBins(starts: bins.starts, items: bins.items, pre_occluded: 0)
+    var trimmed_items: [i32] = [0; out_len]
+    var k = 0
+    while k < out_len:
+        trimmed_items[k] = new_items[k]
+        k = k + 1
+    _TileCulledBins(starts: new_starts, items: trimmed_items, pre_occluded: pre_occluded)
 
-fn tile_lane_render_retained_damage_into(
-    engine: Engine2D,
-    commands: [DrawIrCommand],
-    damage_rects: [i64],
+fn _tile_lane_render_from_outcome(
+    outcome: Engine2dDrawIrTileOutcome,
     backend_requested: text,
-    readback_frame: bool
+    pre_occluded: i32,
+    ordered_replay: bool
 ) -> TileLaneFrame:
-    """Render semantic/layout-owned damage into an already-seeded surface.
-
-    Production frames pass readback_frame=false. Correctness/evidence frames
-    request readback explicitly; neither mode clears the retained framebuffer.
-    """
-    val outcome = engine2d_draw_ir_render_damaged(
-        engine, commands, damage_rects, readback_frame)
     val eng = outcome.engine
     val readback = outcome.readback
     var rb_handle: i64 = 0
@@ -295,13 +404,194 @@ fn tile_lane_render_retained_damage_into(
         tiles_rendered: outcome.tiles_rendered,
         tiles_skipped: outcome.tiles_skipped,
         ops_rendered: outcome.ops_rendered,
-        ops_skipped: outcome.ops_skipped,
-        ops_occluded: outcome.ops_occluded,
+        ops_skipped: outcome.ops_skipped + pre_occluded,
+        ops_occluded: outcome.ops_occluded + pre_occluded,
         unsupported_kinds: outcome.unsupported_kinds,
         pixels: readback.pixels,
         tile_pixel_checksums: [],
-        ordered_replay: true)
+        ordered_replay: ordered_replay
+    )
     TileLaneFrame(engine: eng, render: render)
+
+fn _tile_lane_execute_tiled(
+    engine: Engine2D,
+    commands: [DrawIrCommand],
+    tx: [i32],
+    ty: [i32],
+    tw: [i32],
+    th: [i32],
+    live: [bool],
+    starts: [i32],
+    items: [i32],
+    pre_occluded: i32,
+    clear_color: u32,
+    backend_requested: text
+) -> TileLaneFrame:
+    var eng = engine
+    eng.clear(clear_color)
+    val outcome = engine2d_draw_ir_render_tiled(
+        eng, commands, tx, ty, tw, th, live, starts, items)
+    _tile_lane_render_from_outcome(outcome, backend_requested, pre_occluded, false)
+
+fn tile_lane_plan(
+    commands: [DrawIrCommand],
+    doc_w: i32,
+    doc_h: i32,
+    view_w: i32,
+    view_h: i32,
+    margin: i32
+) -> TileLanePlan:
+    val grid = tile_lane_grid(doc_w, doc_h)
+    val ops = _tile_lane_build_ops(commands)
+    val bins = tile_bin_ops(ops, grid)
+    val live = tile_live_set(grid, 0, 0, view_w, view_h, margin)
+    val ordered = _tile_lane_requires_ordered_replay(commands)
+    val rects = if ordered:
+        _TileRectArrays(tx: [], ty: [], tw: [], th: [])
+    else:
+        _tile_lane_build_rects(grid)
+    val n = commands.len()
+    var cmd_kinds: [text] = [""; n]
+    var cmd_xs: [i32] = [0; n]
+    var cmd_ys: [i32] = [0; n]
+    var cmd_ws: [i32] = [0; n]
+    var cmd_hs: [i32] = [0; n]
+    var cmd_has_transforms: [bool] = [false; n]
+    var cmd_style_lens: [i64] = [0; n]
+    var cmd_clip_presents: [bool] = [false; n]
+    var cmd_clip_xs: [i32] = [0; n]
+    var cmd_clip_ys: [i32] = [0; n]
+    var cmd_clip_ws: [i32] = [0; n]
+    var cmd_clip_hs: [i32] = [0; n]
+    var i = 0
+    while i < n:
+        val c = commands[i]
+        cmd_kinds[i] = c.kind
+        cmd_xs[i] = c.x
+        cmd_ys[i] = c.y
+        cmd_ws[i] = c.width
+        cmd_hs[i] = c.height
+        cmd_has_transforms[i] = c.has_transform
+        cmd_style_lens[i] = c.computed_style.len()
+        cmd_clip_presents[i] = c.clip_rect.present
+        cmd_clip_xs[i] = c.clip_rect.x
+        cmd_clip_ys[i] = c.clip_rect.y
+        cmd_clip_ws[i] = c.clip_rect.width
+        cmd_clip_hs[i] = c.clip_rect.height
+        i = i + 1
+    TileLanePlan(
+        doc_w: doc_w, doc_h: doc_h, view_w: view_w, view_h: view_h,
+        margin: margin, grid: grid, bins: bins, live: live,
+        tx: rects.tx, ty: rects.ty, tw: rects.tw, th: rects.th,
+        ordered_replay: ordered, cmd_count: n,
+        cmd_kinds: cmd_kinds, cmd_xs: cmd_xs, cmd_ys: cmd_ys,
+        cmd_ws: cmd_ws, cmd_hs: cmd_hs,
+        cmd_has_transforms: cmd_has_transforms, cmd_style_lens: cmd_style_lens,
+        cmd_clip_presents: cmd_clip_presents,
+        cmd_clip_xs: cmd_clip_xs, cmd_clip_ys: cmd_clip_ys,
+        cmd_clip_ws: cmd_clip_ws, cmd_clip_hs: cmd_clip_hs
+    )
+
+fn tile_lane_plan_matches_commands(plan: TileLanePlan, commands: [DrawIrCommand]) -> bool:
+    val n = commands.len()
+    if n != plan.cmd_count:
+        return false
+    var i = 0
+    while i < n:
+        val c = commands[i]
+        if (c.kind != plan.cmd_kinds[i] or
+            c.x != plan.cmd_xs[i] or
+            c.y != plan.cmd_ys[i] or
+            c.width != plan.cmd_ws[i] or
+            c.height != plan.cmd_hs[i] or
+            c.has_transform != plan.cmd_has_transforms[i] or
+            c.computed_style.len() != plan.cmd_style_lens[i] or
+            c.clip_rect.present != plan.cmd_clip_presents[i]):
+            return false
+        if c.clip_rect.present:
+            if (c.clip_rect.x != plan.cmd_clip_xs[i] or
+                c.clip_rect.y != plan.cmd_clip_ys[i] or
+                c.clip_rect.width != plan.cmd_clip_ws[i] or
+                c.clip_rect.height != plan.cmd_clip_hs[i]):
+                return false
+        i = i + 1
+    true
+
+fn tile_lane_render_plan_into(
+    engine: Engine2D,
+    commands: [DrawIrCommand],
+    plan: TileLanePlan,
+    clear_color: u32,
+    backend_requested: text
+) -> TileLaneFrame:
+    if not tile_lane_plan_matches_commands(plan, commands):
+        val stale = TileLaneRender(
+            backend_requested: backend_requested,
+            backend_selected: engine.backend_name(),
+            readback_source: "not_requested",
+            readback_backend_handle: 0,
+            readback_device_identity: 0,
+            readback_pixel_count: 0,
+            cpu_fallback_reason: engine.vulkan_cpu_fallback_reason(),
+            tiles_total: tile_count(plan.grid),
+            tiles_rendered: 0,
+            tiles_skipped: 0,
+            ops_rendered: 0,
+            ops_skipped: 0,
+            ops_occluded: 0,
+            unsupported_kinds: "stale-tile-lane-plan",
+            pixels: [],
+            tile_pixel_checksums: [],
+            ordered_replay: plan.ordered_replay
+        )
+        return TileLaneFrame(engine: engine, render: stale)
+    if plan.ordered_replay:
+        var eng = engine
+        eng.clear(clear_color)
+        return _tile_lane_render_ordered_effects(
+            eng, commands, plan.live, plan.bins.starts, backend_requested)
+    _tile_lane_execute_tiled(
+        engine, commands, plan.tx, plan.ty, plan.tw, plan.th, plan.live,
+        plan.bins.starts, plan.bins.items, 0, clear_color, backend_requested)
+
+# Render one frame of DrawIR commands through the tile lane on an existing
+# engine. Commands are binned by their device rects via the T1 core; the live
+# set is the viewport at (0,0,view_w,view_h) plus `margin` px. No checksums —
+# see tile_lane_render_commands for the oracle entry.
+fn tile_lane_render_into(engine: Engine2D, commands: [DrawIrCommand], doc_w: i32, doc_h: i32, view_w: i32, view_h: i32, margin: i32, clear_color: u32, backend_requested: text) -> TileLaneFrame:
+    val grid = tile_lane_grid(doc_w, doc_h)
+    val ops = _tile_lane_build_ops(commands)
+    val bins = tile_bin_ops(ops, grid)
+    val live = tile_live_set(grid, 0, 0, view_w, view_h, margin)
+    if _tile_lane_requires_ordered_replay(commands):
+        var eng = engine
+        eng.clear(clear_color)
+        return _tile_lane_render_ordered_effects(
+            eng, commands, live, bins.starts, backend_requested)
+    val rects = _tile_lane_build_rects(grid)
+    val culled = _tile_lane_cull_occluded_bins(
+        ops, commands, bins, grid, live, rects.tx, rects.ty, rects.tw, rects.th,
+        engine.width(), engine.height())
+    _tile_lane_execute_tiled(
+        engine, commands, rects.tx, rects.ty, rects.tw, rects.th, live,
+        culled.starts, culled.items, culled.pre_occluded,
+        clear_color, backend_requested)
+
+fn tile_lane_render_retained_damage_into(
+    engine: Engine2D,
+    commands: [DrawIrCommand],
+    damage_rects: [i64],
+    backend_requested: text,
+    readback_frame: bool
+) -> TileLaneFrame:
+    """Render semantic/layout-owned damage into an already-seeded surface.
+
+    Production frames pass readback_frame=false. Correctness/evidence frames
+    request readback explicitly; neither mode clears the retained framebuffer.
+    """
+    val outcome = engine2d_draw_ir_render_damaged(
+        engine, commands, damage_rects, readback_frame)
+    _tile_lane_render_from_outcome(outcome, backend_requested, 0, true)
 
 fn tile_lane_render_retained_pyramid_into(
     engine: Engine2D,

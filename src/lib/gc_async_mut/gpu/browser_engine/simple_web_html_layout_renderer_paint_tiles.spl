@@ -64,9 +64,11 @@ fn tile_op(kind: i32, node: i32, x: i32, y: i32, w: i32, h: i32, hidden: bool, o
 fn tile_op_buffer_finish(buffer: [TileOp], used: i32) -> [TileOp]:
     if used <= 0:
         return []
+    if used == buffer.len():
+        return buffer
     val first = buffer[0]
     var out: [TileOp] = [first; used]
-    var i = 0
+    var i = 1
     while i < used:
         out[i] = buffer[i]
         i = i + 1
@@ -133,10 +135,16 @@ fn tile_cover_range(grid: TileGrid, x: i32, y: i32, w: i32, h: i32) -> (i32, i32
     if rx1 <= grid.bound_x0.to_i64() or ry1 <= grid.bound_y0.to_i64() or
             rx0 >= grid.bound_x1.to_i64() or ry0 >= grid.bound_y1.to_i64():
         return (0, 0, -1, -1)
-    var tx0 = _tile_floor_div_i64(rx0 - grid.origin_x.to_i64(), TILE_PX.to_i64()).to_i32()
-    var ty0 = _tile_floor_div_i64(ry0 - grid.origin_y.to_i64(), TILE_PX.to_i64()).to_i32()
-    var tx1 = _tile_floor_div_i64(rx1 - 1 - grid.origin_x.to_i64(), TILE_PX.to_i64()).to_i32()
-    var ty1 = _tile_floor_div_i64(ry1 - 1 - grid.origin_y.to_i64(), TILE_PX.to_i64()).to_i32()
+    val ox = grid.origin_x.to_i64()
+    val oy = grid.origin_y.to_i64()
+    val dx0 = rx0 - ox
+    val dy0 = ry0 - oy
+    val dx1 = rx1 - 1 - ox
+    val dy1 = ry1 - 1 - oy
+    var tx0 = if dx0 >= 0: (dx0 >> 8).to_i32() else: _tile_floor_div_i64(dx0, 256).to_i32()
+    var ty0 = if dy0 >= 0: (dy0 >> 8).to_i32() else: _tile_floor_div_i64(dy0, 256).to_i32()
+    var tx1 = if dx1 >= 0: (dx1 >> 8).to_i32() else: _tile_floor_div_i64(dx1, 256).to_i32()
+    var ty1 = if dy1 >= 0: (dy1 >> 8).to_i32() else: _tile_floor_div_i64(dy1, 256).to_i32()
     if tx1 < 0 or ty1 < 0 or tx0 >= grid.tiles_x or ty0 >= grid.tiles_y:
         return (0, 0, -1, -1)
     if tx0 < 0:
@@ -154,44 +162,66 @@ fn tile_cover_range(grid: TileGrid, x: i32, y: i32, w: i32, h: i32) -> (i32, i32
 # (no nested array mutation) and preserves op order inside each tile.
 fn tile_bin_ops(ops: [TileOp], grid: TileGrid) -> TileBins:
     val tiles = tile_count(grid)
-    var counts: [i32] = [0; tiles + 1]
+    if tiles <= 0:
+        return TileBins(starts: [0], items: [])
     val op_count = ops.len()
+    if op_count == 0:
+        return TileBins(starts: [0; tiles + 1], items: [])
+    var counts: [i32] = [0; tiles + 1]
+    var cov_tx0: [i32] = [0; op_count]
+    var cov_ty0: [i32] = [0; op_count]
+    var cov_tx1: [i32] = [-1; op_count]
+    var cov_ty1: [i32] = [-1; op_count]
     var i = 0
     while i < op_count:
         val op = ops[i]
         if not op.hidden:
             val (tx0, ty0, tx1, ty1) = tile_cover_range(grid, op.x, op.y, op.w, op.h)
-            var ty = ty0
-            while ty <= ty1:
-                var tx = tx0
-                while tx <= tx1:
-                    val t = ty * grid.tiles_x + tx
-                    counts[t] = counts[t] + 1
-                    tx = tx + 1
-                ty = ty + 1
+            if tx1 >= tx0 and ty1 >= ty0:
+                cov_tx0[i] = tx0
+                cov_ty0[i] = ty0
+                cov_tx1[i] = tx1
+                cov_ty1[i] = ty1
+                var ty = ty0
+                while ty <= ty1:
+                    val row_base = ty * grid.tiles_x
+                    var tx = tx0
+                    while tx <= tx1:
+                        val t = row_base + tx
+                        counts[t] = counts[t] + 1
+                        tx = tx + 1
+                    ty = ty + 1
         i = i + 1
     var starts: [i32] = [0; tiles + 1]
     var total = 0
     var t = 0
     while t < tiles:
+        val c = counts[t]
         starts[t] = total
-        total = total + counts[t]
+        # Reuse counts[] as the per-tile write cursor in Pass 2 (eliminates fill[]).
+        counts[t] = total
+        total = total + c
         t = t + 1
     starts[tiles] = total
-    var fill: [i32] = [0; tiles]
+    if total == 0:
+        return TileBins(starts: starts, items: [])
     var items: [i32] = [0; total]
     i = 0
     while i < op_count:
-        val op = ops[i]
-        if not op.hidden:
-            val (tx0, ty0, tx1, ty1) = tile_cover_range(grid, op.x, op.y, op.w, op.h)
+        val tx1 = cov_tx1[i]
+        val tx0 = cov_tx0[i]
+        if tx1 >= tx0:
+            val ty0 = cov_ty0[i]
+            val ty1 = cov_ty1[i]
             var ty = ty0
             while ty <= ty1:
+                val row_base = ty * grid.tiles_x
                 var tx = tx0
                 while tx <= tx1:
-                    val tt = ty * grid.tiles_x + tx
-                    items[starts[tt] + fill[tt]] = i
-                    fill[tt] = fill[tt] + 1
+                    val tt = row_base + tx
+                    val pos = counts[tt]
+                    items[pos] = i
+                    counts[tt] = pos + 1
                     tx = tx + 1
                 ty = ty + 1
         i = i + 1
@@ -220,15 +250,14 @@ val TILE_FNV_OFFSET_BASIS: i64 = -3750763034362895579
 val TILE_FNV_PRIME: i64 = 1099511628211
 
 fn tile_fnv_step(hash: i64, value: i64) -> i64:
-    var h = hash
-    var v = value
-    var i = 0
-    while i < 8:
-        h = h ^ (v & 0xFF)
-        h = h * TILE_FNV_PRIME
-        v = v >> 8
-        i = i + 1
-    h
+    var h = (hash ^ (value & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 8) & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 16) & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 24) & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 32) & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 40) & 0xFF)) * TILE_FNV_PRIME
+    h = (h ^ ((value >> 48) & 0xFF)) * TILE_FNV_PRIME
+    (h ^ ((value >> 56) & 0xFF)) * TILE_FNV_PRIME
 
 # Checksum of one tile's binned ops (kind, rect, style hash, resource id, in
 # tile-local order). Drives damage reuse: an unchanged checksum means the
@@ -251,6 +280,8 @@ fn tile_checksum(ops: [TileOp], bins: TileBins, t: i32) -> i64:
 
 fn tile_checksums(ops: [TileOp], bins: TileBins, grid: TileGrid) -> [i64]:
     val tiles = tile_count(grid)
+    if tiles <= 0:
+        return []
     var out: [i64] = [0; tiles]
     var t = 0
     while t < tiles:
@@ -263,41 +294,56 @@ fn tile_checksums(ops: [TileOp], bins: TileBins, grid: TileGrid) -> [i64]:
 # op binned before that slot is invisible in this tile (back-to-front paint:
 # a later full-tile opaque fill hides all earlier content in the tile).
 fn tile_occluder_slot(ops: [TileOp], bins: TileBins, grid: TileGrid, t: i32) -> i32:
-    val tx0 = tile_rect_x0(grid, t)
-    val ty0 = tile_rect_y0(grid, t)
-    val tx1 = tile_rect_x1(grid, t)
-    val ty1 = tile_rect_y1(grid, t)
-    var slot = -1
-    var s = bins.starts[t]
-    val e = bins.starts[t + 1]
-    while s < e:
+    val start = bins.starts[t]
+    val end = bins.starts[t + 1]
+    if end <= start:
+        return -1
+    val col = t % grid.tiles_x
+    val row = t / grid.tiles_x
+    val edge_x0 = grid.origin_x + col * TILE_PX
+    val edge_y0 = grid.origin_y + row * TILE_PX
+    val edge_x1 = edge_x0 + TILE_PX
+    val edge_y1 = edge_y0 + TILE_PX
+    val tx0 = if edge_x0 > grid.bound_x0: edge_x0 else: grid.bound_x0
+    val ty0 = if edge_y0 > grid.bound_y0: edge_y0 else: grid.bound_y0
+    val tx1 = if edge_x1 < grid.bound_x1: edge_x1 else: grid.bound_x1
+    val ty1 = if edge_y1 < grid.bound_y1: edge_y1 else: grid.bound_y1
+    val tx1_64 = tx1.to_i64()
+    val ty1_64 = ty1.to_i64()
+    # Scan backwards so the latest full-tile opaque op exits immediately.
+    var s = end - 1
+    while s >= start:
         val op = ops[bins.items[s]]
         if (
             op.opaque and op.x <= tx0 and op.y <= ty0 and
-            op.x.to_i64() + op.w.to_i64() >= tx1.to_i64() and
-            op.y.to_i64() + op.h.to_i64() >= ty1.to_i64()
+            op.x.to_i64() + op.w.to_i64() >= tx1_64 and
+            op.y.to_i64() + op.h.to_i64() >= ty1_64
         ):
-            slot = s
-        s = s + 1
-    slot
+            return s
+        s = s - 1
+    -1
 
 # Per-op survivor mask: an op survives when at least one LIVE tile shows it
 # (binned in the tile at or after the tile's occluder slot). Ops binned only
 # in non-live tiles, or occluded in every live tile they touch, are culled.
 fn tile_survivors(ops: [TileOp], bins: TileBins, grid: TileGrid, live: [bool]) -> [bool]:
-    var out: [bool] = [false; ops.len()]
+    val op_count = ops.len()
+    if op_count == 0:
+        return []
+    var out: [bool] = [false; op_count]
     val tiles = tile_count(grid)
     var t = 0
     while t < tiles:
         if live[t]:
-            val occ = tile_occluder_slot(ops, bins, grid, t)
             var s = bins.starts[t]
             val e = bins.starts[t + 1]
-            if occ > s:
-                s = occ
-            while s < e:
-                out[bins.items[s]] = true
-                s = s + 1
+            if e > s:
+                val occ = tile_occluder_slot(ops, bins, grid, t)
+                if occ > s:
+                    s = occ
+                while s < e:
+                    out[bins.items[s]] = true
+                    s = s + 1
         t = t + 1
     out
 
