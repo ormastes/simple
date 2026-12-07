@@ -43,7 +43,7 @@ use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_set_nodelay
 }
 use std.nogc_async_mut.io.time_ops.{current_time_ms}
-use std.thread_sffi.{spl_thread_sleep}
+use std.io_runtime.{thread_sleep}
 use std.common.base_encoding.{bytes_to_text}
 use std.http_server.connection.{Connection, DEFAULT_MAX_KEEPALIVE_REQUESTS}
 use std.http_server.response.{build_error, status_reason}
@@ -59,6 +59,12 @@ extern fn rt_io_tcp_accept(fd: i64) -> i64
 extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
 extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?
 extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64
+extern fn rt_bytes_to_text(bytes: [u8]) -> text?
+
+fn _embedded_bytes_to_text(raw: [u8]) -> text:
+    if val decoded = rt_bytes_to_text(raw):
+        return decoded
+    bytes_to_text(raw)
 
 fn _embedded_write_all(fd: i64, wire: text) -> bool:
     val total = wire.byte_len()
@@ -72,8 +78,7 @@ fn _embedded_write_all(fd: i64, wire: text) -> bool:
             attempts = 0
         else:
             attempts = attempts + 1
-            unsafe(capabilities: [ffi]):
-                spl_thread_sleep(1)
+            thread_sleep(1)
     offset >= total
 
 # ============================================================================
@@ -127,6 +132,8 @@ class EmbeddedHttpServer:
     keepalive_timeout_ms: i64
     read_timeout_ms: i64
     idle_timeout_ms: i64
+    default_html_headers: [(text, text)] = [("Content-Type", "text/html"), ("Server", "SimpleEmbedded")]
+    default_plain_headers: [(text, text)] = [("Content-Type", "text/plain"), ("Server", "SimpleEmbedded")]
 
     static fn new(addr: text) -> EmbeddedHttpServer:
         """Create a new embedded server for the given address (\"host:port\" or \":port\")."""
@@ -139,7 +146,9 @@ class EmbeddedHttpServer:
             max_keepalive_requests: DEFAULT_MAX_KEEPALIVE_REQUESTS,
             keepalive_timeout_ms: 65000,
             read_timeout_ms: 60000,
-            idle_timeout_ms: 120000
+            idle_timeout_ms: 120000,
+            default_html_headers: [("Content-Type", "text/html"), ("Server", "SimpleEmbedded")],
+            default_plain_headers: [("Content-Type", "text/plain"), ("Server", "SimpleEmbedded")]
         )
 
     me set_max_keepalive_requests(limit: i64):
@@ -208,6 +217,8 @@ class EmbeddedHttpServer:
         print "EmbeddedHttpServer listening on {self.addr}"
 
         var connections: Dict<i64, Connection> = {}
+        var active_fds: [i64] = []
+        var conn_pool: [Connection] = []
         var last_reap_ms = current_time_ms()
         var idle_polls: i64 = 0
         val keepalive_s = self.keepalive_timeout_ms / 1000
@@ -216,7 +227,7 @@ class EmbeddedHttpServer:
             val now = current_time_ms()
             var did_work = false
 
-            if connections.len() == 0:
+            if active_fds.len() == 0:
                 val first_fd = rt_io_tcp_accept_timeout(listen_fd, 10)
                 tcp_backend_set_nonblocking(listen_fd, true)
                 if first_fd >= 0:
@@ -224,9 +235,15 @@ class EmbeddedHttpServer:
                     tcp_backend_set_nonblocking(first_fd, true)
                     tcp_backend_set_nodelay(first_fd, true)
                     val peer = tcp_backend_local_addr(first_fd) ?? "unknown"
-                    var conn = Connection.new(first_fd, peer, now)
+                    var conn = if conn_pool.len() > 0:
+                        var reused = conn_pool.pop().unwrap()
+                        reused.reset_for_reuse(first_fd, peer, now)
+                        reused
+                    else:
+                        Connection.new(first_fd, peer, now)
                     conn.set_max_requests(self.max_keepalive_requests)
                     connections[first_fd] = conn
+                    active_fds.push(first_fd)
             else:
                 var accepted = 0
                 while accepted < 64:
@@ -237,40 +254,69 @@ class EmbeddedHttpServer:
                     tcp_backend_set_nonblocking(client_fd, true)
                     tcp_backend_set_nodelay(client_fd, true)
                     val peer = tcp_backend_local_addr(client_fd) ?? "unknown"
-                    var conn = Connection.new(client_fd, peer, now)
+                    var conn = if conn_pool.len() > 0:
+                        var reused = conn_pool.pop().unwrap()
+                        reused.reset_for_reuse(client_fd, peer, now)
+                        reused
+                    else:
+                        Connection.new(client_fd, peer, now)
                     conn.set_max_requests(self.max_keepalive_requests)
                     connections[client_fd] = conn
+                    active_fds.push(client_fd)
                     accepted = accepted + 1
 
-            val fds = connections.keys()
-            for fd in fds:
+            var fd_idx: i64 = 0
+            while fd_idx < active_fds.len():
+                val fd = active_fds[fd_idx]
                 if not connections.contains_key(fd):
+                    val last_i = active_fds.len() - 1
+                    if fd_idx < last_i:
+                        active_fds[fd_idx] = active_fds[last_i]
+                    val _ = active_fds.pop()
                     continue
                 val probe = probe_tcp_peer(fd)
                 match probe:
                     TcpPeerProbe.Closed:
                         tcp_backend_close(fd)
+                        var closed_conn = connections[fd]
                         connections.remove(fd)
+                        if conn_pool.len() < 128:
+                            closed_conn.reset_for_reuse(-1, "", now)
+                            conn_pool.push(closed_conn)
+                        val last_i = active_fds.len() - 1
+                        if fd_idx < last_i:
+                            active_fds[fd_idx] = active_fds[last_i]
+                        val _ = active_fds.pop()
                         did_work = true
                         continue
                     TcpPeerProbe.Alive:
+                        fd_idx = fd_idx + 1
                         continue
                     _:
                         pass
 
                 val maybe_bytes = rt_io_tcp_read(fd, 8192)
                 if not maybe_bytes.?:
+                    fd_idx = fd_idx + 1
                     continue
                 val raw_bytes = maybe_bytes!
                 if raw_bytes.len() == 0:
                     tcp_backend_close(fd)
+                    var closed_conn = connections[fd]
                     connections.remove(fd)
+                    if conn_pool.len() < 128:
+                        closed_conn.reset_for_reuse(-1, "", now)
+                        conn_pool.push(closed_conn)
+                    val last_i = active_fds.len() - 1
+                    if fd_idx < last_i:
+                        active_fds[fd_idx] = active_fds[last_i]
+                    val _ = active_fds.pop()
                     did_work = true
                     continue
 
                 did_work = true
                 var conn = connections[fd]
-                val data = bytes_to_text(raw_bytes)
+                val data = _embedded_bytes_to_text(raw_bytes)
                 var action = conn.on_data_received(data, now)
                 var keep_conn = true
 
@@ -310,33 +356,49 @@ class EmbeddedHttpServer:
                 if not keep_conn:
                     tcp_backend_close(fd)
                     connections.remove(fd)
+                    if conn_pool.len() < 128:
+                        conn.reset_for_reuse(-1, "", now)
+                        conn_pool.push(conn)
+                    val last_i = active_fds.len() - 1
+                    if fd_idx < last_i:
+                        active_fds[fd_idx] = active_fds[last_i]
+                    val _ = active_fds.pop()
+                else:
+                    fd_idx = fd_idx + 1
 
-            if connections.len() > 0 and now - last_reap_ms >= 1000:
-                var expired: [i64] = []
-                for fd in connections.keys():
-                    val conn = connections[fd]
-                    if conn.is_keepalive_expired(now, self.keepalive_timeout_ms):
-                        expired.push(fd)
-                    elif conn.is_read_timeout(now, self.read_timeout_ms):
-                        expired.push(fd)
-                    elif conn.is_idle_timeout(now, self.idle_timeout_ms):
-                        expired.push(fd)
-                for fd in expired:
-                    tcp_backend_close(fd)
-                    connections.remove(fd)
+            if active_fds.len() > 0 and now - last_reap_ms >= 1000:
+                var reap_idx: i64 = 0
+                while reap_idx < active_fds.len():
+                    val fd = active_fds[reap_idx]
+                    var conn = connections[fd]
+                    if (conn.is_keepalive_expired(now, self.keepalive_timeout_ms) or
+                        conn.is_read_timeout(now, self.read_timeout_ms) or
+                        conn.is_idle_timeout(now, self.idle_timeout_ms)):
+                        tcp_backend_close(fd)
+                        connections.remove(fd)
+                        if conn_pool.len() < 128:
+                            conn.reset_for_reuse(-1, "", now)
+                            conn_pool.push(conn)
+                        val last_i = active_fds.len() - 1
+                        if reap_idx < last_i:
+                            active_fds[reap_idx] = active_fds[last_i]
+                        val _ = active_fds.pop()
+                    else:
+                        reap_idx = reap_idx + 1
                 last_reap_ms = now
 
-            if not did_work and connections.len() > 0:
+            if not did_work and active_fds.len() > 0:
                 idle_polls = idle_polls + 1
                 if idle_polls >= 16:
-                    unsafe(capabilities: [ffi]):
-                        spl_thread_sleep(1)
+                    thread_sleep(1)
             else:
                 idle_polls = 0
 
-        for fd in connections.keys():
+        for fd in active_fds:
             tcp_backend_close(fd)
         connections = {}
+        active_fds.clear()
+        conn_pool.clear()
         tcp_backend_close(listen_fd)
 
     me stop():
@@ -381,13 +443,16 @@ class EmbeddedHttpServer:
 
     fn _response_with_type(self, status: i64, body: text, content_type: text) -> HttpResponseData:
         """Build an HttpResponseData with Server and Content-Type headers."""
+        val hdrs = if content_type == "text/html":
+            self.default_html_headers
+        elif content_type == "text/plain":
+            self.default_plain_headers
+        else:
+            [("Content-Type", content_type), ("Server", "SimpleEmbedded")]
         HttpResponseData(
             status: status,
             reason: status_reason(status),
-            headers: [
-                ("Content-Type", content_type),
-                ("Server", "SimpleEmbedded")
-            ],
+            headers: hdrs,
             body: body,
             body_bytes: [],
             body_file: "",

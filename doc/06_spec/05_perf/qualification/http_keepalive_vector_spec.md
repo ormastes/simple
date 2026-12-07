@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -146,12 +146,13 @@ expect(DEFAULT_MAX_KEEPALIVE_REQUESTS).to_equal(1000)
 - Verify all 3 requests completed over the same persistent socket with clean EOF on close
    - Expected: connected is true
    - Expected: eof_wire equals ``
+- Connect a second client reusing the pooled Connection slot and verify clean isolation
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 58 lines folded for reproduction.
+Runnable source: 72 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -213,10 +214,77 @@ expect(r3).to_contain("HTTP/1.1 200 OK")
 expect(r3).to_contain("Connection: close")
 expect(r3).to_contain("\r\n\r\nok")
 expect(eof_wire).to_equal("")
+
+step("Connect a second client reusing the pooled Connection slot and verify clean isolation")
+var r4 = ""
+match TcpStream.connect(addr):
+    Ok(client2):
+        if client2.write_text_status("GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"):
+            match client2.read_text():
+                Ok(b4): r4 = b4
+                Err(_): pass
+        val _ = client2.close()
+    Err(_): pass
+expect(r4).to_contain("HTTP/1.1 200 OK")
+expect(r4).to_contain("Connection: close")
+expect(r4).to_contain("\r\n\r\nok")
 ```
 
 </details>
 
+
+</details>
+
+#### reuses per-connection response scratch and isolates pooled resets across sockets
+
+- Exercise Connection scratch reuse, cached Keep-Alive header, and case-insensitive Content-Length
+   - Expected: conn.on_data_received("GET /a HTTP/1.1\r\nHost: localhost\r\nCoNnEcTiOn: TE, Keep-Alive\r\n\r\n", 1001) equals `ConnectionAction.RequestReady`
+   - Expected: wire1 does not contain `Connection: close`
+   - Expected: conn.parts_scratch.len() equals `0`
+   - Expected: conn.cached_ka_header_line equals `Keep-Alive: timeout=65\r\n`
+- Feed partial/pipelined bytes then reset_for_reuse and verify zero cross-socket leakage
+   - Expected: conn.on_write_complete(1002) equals `ConnectionAction.ContinueReading`
+   - Expected: conn.on_data_received("POST /stale HTTP/1.1\r\nHost: stale\r\nContent-Length: 10\r\n\r\nabc", 1003) equals `ConnectionAction.ContinueReading`
+   - Expected: conn.fd equals `88`
+   - Expected: conn.requests_count equals `0`
+   - Expected: conn.on_data_received("GET /fresh HTTP/1.1\r\nHost: fresh\r\n\r\n", 2001) equals `ConnectionAction.RequestReady`
+   - Expected: conn.request.unwrap().path equals `/fresh`
+   - Expected: conn.request.unwrap().body equals ``
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 25 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PERF-W5C-001
+step("Exercise Connection scratch reuse, cached Keep-Alive header, and case-insensitive Content-Length")
+var conn = Connection.new(77, "127.0.0.1:777", 1000)
+expect(conn.on_data_received("GET /a HTTP/1.1\r\nHost: localhost\r\nCoNnEcTiOn: TE, Keep-Alive\r\n\r\n", 1001)).to_equal(ConnectionAction.RequestReady)
+var resp1 = default_response_data(200, "OK", "ab")
+resp1.headers = [("Content-Type", "text/plain"), ("cOnTeNt-LeNgTh", "2"), ("Connection", "close")]
+conn.set_response(resp1, 65)
+val wire1 = conn.get_response_bytes()
+expect(wire1).to_contain("HTTP/1.1 200 OK\r\n")
+expect(wire1).to_contain("cOnTeNt-LeNgTh: 2\r\n")
+expect(wire1).to_contain("Connection: keep-alive\r\n")
+expect(wire1).to_contain("Keep-Alive: timeout=65\r\n")
+expect(wire1.contains("Connection: close")).to_equal(false)
+expect(conn.parts_scratch.len()).to_equal(0)
+expect(conn.cached_ka_header_line).to_equal("Keep-Alive: timeout=65\r\n")
+
+step("Feed partial/pipelined bytes then reset_for_reuse and verify zero cross-socket leakage")
+expect(conn.on_write_complete(1002)).to_equal(ConnectionAction.ContinueReading)
+expect(conn.on_data_received("POST /stale HTTP/1.1\r\nHost: stale\r\nContent-Length: 10\r\n\r\nabc", 1003)).to_equal(ConnectionAction.ContinueReading)
+conn.reset_for_reuse(88, "127.0.0.1:888", 2000)
+expect(conn.fd).to_equal(88)
+expect(conn.requests_count).to_equal(0)
+expect(conn.on_data_received("GET /fresh HTTP/1.1\r\nHost: fresh\r\n\r\n", 2001)).to_equal(ConnectionAction.RequestReady)
+expect(conn.request.unwrap().path).to_equal("/fresh")
+expect(conn.request.unwrap().body).to_equal("")
+```
 
 </details>
 
@@ -352,8 +420,8 @@ else:
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -306,6 +306,181 @@ fn q3a_lower_source(source: text, target: text, backend: text, target_fn: text) 
                     case _: ()
     Q3ALowerAudit(errors: errors, callees: callees, block_labels: block_labels, has_fast_math_fn: has_fast_math_fn)
 
+fn q3a_build_checked_byte_block(mode: text) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val i8_ty = MirType(kind: MirTypeKind.I8)
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    val sig = MirSignature(
+        params: [u8_arr_ty, i64_ty, i64_ty],
+        return_type: i64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 903), "q3a_checked_byte_" + mode, sig, Span.empty())
+    var b_arr = LocalId(id: -1)
+    var idx = LocalId(id: -1)
+    var val_arg = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): b_arr = local.id
+            case LocalKind.Arg(1): idx = local.id
+            case LocalKind.Arg(2): val_arg = local.id
+            case _: ()
+
+    val len_sym = if mode == "non-canonical-len": "rt_string_len" else: "rt_array_len"
+    val len_fn = q3a_rt_callee(len_sym, [u8_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val u8_get = q3a_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val u8_set = q3a_rt_callee("rt_bytes_u8_set", [u8_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    val no_dest: LocalId? = None
+
+    if mode == "cross-block":
+        val body = b.new_block(Some("body"))
+        val len_l = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_l)]),
+            span: None
+        ))
+        b.terminate_goto(body)
+        b.switch_to_block(body)
+        val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+        b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(bv)], i8_ty)
+        b.terminate_return(Some(mir_operand_copy(bv)))
+        return b.end_function()
+
+    if mode != "standalone-unguarded":
+        val len_l = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+        b.emit(MirInst(
+            kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_l)]),
+            span: None
+        ))
+    if mode == "intervening-push":
+        val push_fn = q3a_rt_callee("rt_typed_bytes_u8_push", [u8_arr_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+        b.emit_call_value(push_fn, [mir_operand_copy(b_arr), mir_operand_copy(val_arg)], i8_ty)
+    elif mode == "intervening-callback":
+        val cb_fn = q3a_rt_callee("external_cb", [u8_arr_ty], i64_ty, MirCallOrigin.Foreign)
+        b.emit_call_value(cb_fn, [mir_operand_copy(b_arr)], i64_ty)
+    elif mode == "index-mutated":
+        val next_i = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+        b.emit_copy(idx, next_i)
+
+    val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(val_arg)], i8_ty)
+    b.terminate_return(Some(mir_operand_copy(bv)))
+    b.end_function()
+
+fn q3a_build_byte_loop(same_arr_header: bool) -> MirFunction:
+    val i64_ty = MirType.i64()
+    val i8_ty = MirType(kind: MirTypeKind.I8)
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    val sig = MirSignature(
+        params: [u8_arr_ty, i64_ty],
+        return_type: i64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 904), "q3a_byte_loop", sig, Span.empty())
+    var b_arr = LocalId(id: -1)
+    var limit = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): b_arr = local.id
+            case LocalKind.Arg(1): limit = local.id
+            case _: ()
+
+    val idx = b.emit_const_int(0)
+    val sum = b.emit_const_int(0)
+    val len_fn = q3a_rt_callee("rt_array_len", [u8_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    val bound_local = if same_arr_header:
+        b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+    else:
+        limit
+    val cond = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(bound_local), MirType.bool())
+    b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    val len_in_body = b.emit_call_value(len_fn, [mir_operand_copy(b_arr)], i64_ty)
+    val no_dest: LocalId? = None
+    b.emit(MirInst(
+        kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_in_body)]),
+        span: None
+    ))
+    val u8_get = q3a_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    val u8_set = q3a_rt_callee("rt_bytes_u8_set", [u8_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(bv)], i8_ty)
+    val next_sum = b.emit_binop(MirBinOp.Add, mir_operand_copy(sum), mir_operand_copy(bv), i64_ty)
+    b.emit_copy(sum, next_sum)
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+    b.emit_copy(idx, next_idx)
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    b.terminate_return(Some(mir_operand_copy(sum)))
+    b.end_function()
+
+fn q3a_count_func_calls(func: MirFunction, target: text) -> i64:
+    var total = 0
+    for block in func.blocks:
+        total = total + q3a_count_block_calls(block, target)
+    total
+
+fn q3a_make_llvm_bytes_abi_ir() -> text:
+    val l_arr = LocalId(id: 0)
+    val l_idx = LocalId(id: 1)
+    val l_val = LocalId(id: 2)
+    val l_unchecked = LocalId(id: 3)
+    val l_set = LocalId(id: 4)
+    val u8_arr_ty = MirType.ptr(MirType(kind: MirTypeKind.U8), false)
+    val func = MirFunction(
+        symbol: SymbolId(id: 905),
+        name: "q3a_bytes_abi_kernel",
+        signature: MirSignature(params: [u8_arr_ty, MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false),
+        locals: [
+            MirLocal(id: l_arr, name: Some("arr"), type_: u8_arr_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l_idx, name: Some("idx"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+            MirLocal(id: l_val, name: Some("v"), type_: MirType.i64(), kind: LocalKind.Arg(2), is_ghost: false),
+            MirLocal(id: l_unchecked, name: Some("u"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_set, name: Some("ok"), type_: MirType(kind: MirTypeKind.I8), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [
+            MirBlock(
+                id: BlockId.entry(),
+                label: Some("entry"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(l_unchecked), q3a_rt_callee("rt_typed_bytes_u8_unchecked", [u8_arr_ty, MirType.i64()], MirType.i64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_set), q3a_rt_callee("rt_bytes_u8_set", [u8_arr_ty, MirType.i64(), MirType.i64()], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx), mir_operand_copy(l_val)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(l_unchecked)))
+            )
+        ],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[func.symbol] = func
+    val module = MirModule(name: "q3a_bytes_abi", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("q3a_bytes_abi", CodegenTarget.X86_64, None)
+    translator.translate_module(module)
+
 fn q3a_count_name(items: [text], target: text) -> i64:
     var count = 0
     for item in items:
@@ -462,3 +637,44 @@ describe "PERF-Q3A dense MIR optimization, packed f64 repeat, strict FP64, and A
             expect(cl_audit.errors.join(" | ")).to_equal("")
             expect(q3a_count_name(cl_audit.callees, "rt_closure_new")).to_equal(1)
             expect(q3a_count_name(cl_audit.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+
+    it "eliminates dominated checked-byte guards on canonical length and preserves checked fallback loop":
+        step("Verify dominated rt_bytes_u8_at rewrites to rt_typed_bytes_u8_unchecked in same-block, cross-block, and loop-guarded paths")
+        for ok_mode in ["dominated", "cross-block"]:
+            val fn_ok = q3a_build_checked_byte_block(ok_mode)
+            var bce_ok = create_bounds_check_elim_pass()
+            val opt_ok = bce_ok.run_on_function(fn_ok)
+            expect(q3a_count_func_calls(opt_ok, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+            expect(q3a_count_func_calls(opt_ok, "rt_bytes_u8_at")).to_equal(0)
+            expect(q3a_count_func_calls(opt_ok, "rt_bytes_u8_set")).to_equal(1)
+
+        val loop_canon = q3a_build_byte_loop(true)
+        var bce_loop = create_bounds_check_elim_pass()
+        val opt_loop = bce_loop.run_on_function(loop_canon)
+        expect(q3a_count_bounds_checks(opt_loop)).to_equal(0)
+        expect(q3a_count_func_calls(opt_loop, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+        expect(q3a_count_func_calls(opt_loop, "rt_bytes_u8_at")).to_equal(0)
+        expect(q3a_count_func_calls(opt_loop, "rt_bytes_u8_set")).to_equal(1)
+
+        step("Verify fail-closed retention on non-canonical length, push, callback, index mutation, and standalone reads")
+        for unsafe_mode in ["non-canonical-len", "intervening-push", "intervening-callback", "index-mutated", "standalone-unguarded"]:
+            val fn_bad = q3a_build_checked_byte_block(unsafe_mode)
+            var bce_bad = create_bounds_check_elim_pass()
+            val opt_bad = bce_bad.run_on_function(fn_bad)
+            expect(q3a_count_func_calls(opt_bad, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+            expect(q3a_count_func_calls(opt_bad, "rt_bytes_u8_at")).to_equal(1)
+
+        step("Verify loop versioning keeps a checked fallback loop on guard failure preserving bounds_check before rt_bytes_u8_set")
+        val loop_ver = q3a_build_byte_loop(false)
+        var bce_ver = create_bounds_check_elim_pass()
+        val opt_ver = bce_ver.run_on_function(loop_ver)
+        expect(q3a_count_bounds_checks(opt_ver)).to_equal(1)
+        expect(q3a_count_func_calls(opt_ver, "rt_typed_bytes_u8_unchecked")).to_equal(2)
+        expect(q3a_count_func_calls(opt_ver, "rt_bytes_u8_at")).to_equal(0)
+        expect(q3a_count_func_calls(opt_ver, "rt_bytes_u8_set")).to_equal(2)
+
+        step("Verify LLVM IR declarations for rt_bytes_u8_set and rt_typed_bytes_u8_unchecked")
+        val bytes_ir = q3a_make_llvm_bytes_abi_ir()
+        expect(llvm_first_duplicate_ssa_def(bytes_ir)).to_equal("")
+        expect(bytes_ir).to_contain("declare i8 @rt_bytes_u8_set(ptr, i64, i64) nounwind willreturn")
+        expect(bytes_ir).to_contain("declare i64 @rt_typed_bytes_u8_unchecked(ptr, i64) nounwind willreturn memory(read)")

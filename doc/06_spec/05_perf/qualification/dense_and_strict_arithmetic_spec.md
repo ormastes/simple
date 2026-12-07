@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 5 | 5 | 0 | 0 |
+| 6 | 6 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -346,12 +346,90 @@ if env_policy != "1":
 
 </details>
 
+<details>
+<summary>Advanced: eliminates dominated checked-byte guards on canonical length and preserves checked fallback loop</summary>
+
+#### eliminates dominated checked-byte guards on canonical length and preserves checked fallback loop
+
+- Verify dominated rt_bytes_u8_at rewrites to rt_typed_bytes_u8_unchecked in same-block, cross-block, and loop-guarded paths
+   - Expected: q3a_count_func_calls(opt_ok, "rt_typed_bytes_u8_unchecked") equals `1`
+   - Expected: q3a_count_func_calls(opt_ok, "rt_bytes_u8_at") equals `0`
+   - Expected: q3a_count_func_calls(opt_ok, "rt_bytes_u8_set") equals `1`
+   - Expected: q3a_count_bounds_checks(opt_loop) equals `0`
+   - Expected: q3a_count_func_calls(opt_loop, "rt_typed_bytes_u8_unchecked") equals `1`
+   - Expected: q3a_count_func_calls(opt_loop, "rt_bytes_u8_at") equals `0`
+   - Expected: q3a_count_func_calls(opt_loop, "rt_bytes_u8_set") equals `1`
+- Verify fail-closed retention on non-canonical length, push, callback, index mutation, and standalone reads
+   - Expected: q3a_count_func_calls(opt_bad, "rt_typed_bytes_u8_unchecked") equals `0`
+   - Expected: q3a_count_func_calls(opt_bad, "rt_bytes_u8_at") equals `1`
+- Verify loop versioning keeps a checked fallback loop on guard failure preserving bounds_check before rt_bytes_u8_set
+   - Expected: q3a_count_bounds_checks(opt_ver) equals `1`
+   - Expected: q3a_count_func_calls(opt_ver, "rt_typed_bytes_u8_unchecked") equals `2`
+   - Expected: q3a_count_func_calls(opt_ver, "rt_bytes_u8_at") equals `0`
+   - Expected: q3a_count_func_calls(opt_ver, "rt_bytes_u8_set") equals `2`
+- Verify LLVM IR declarations for rt_bytes_u8_set and rt_typed_bytes_u8_unchecked
+   - Expected: llvm_first_duplicate_ssa_def(bytes_ir) equals ``
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 39 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify dominated rt_bytes_u8_at rewrites to rt_typed_bytes_u8_unchecked in same-block, cross-block, and loop-guarded paths")
+for ok_mode in ["dominated", "cross-block"]:
+    val fn_ok = q3a_build_checked_byte_block(ok_mode)
+    var bce_ok = create_bounds_check_elim_pass()
+    val opt_ok = bce_ok.run_on_function(fn_ok)
+    expect(q3a_count_func_calls(opt_ok, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+    expect(q3a_count_func_calls(opt_ok, "rt_bytes_u8_at")).to_equal(0)
+    expect(q3a_count_func_calls(opt_ok, "rt_bytes_u8_set")).to_equal(1)
+
+val loop_canon = q3a_build_byte_loop(true)
+var bce_loop = create_bounds_check_elim_pass()
+val opt_loop = bce_loop.run_on_function(loop_canon)
+expect(q3a_count_bounds_checks(opt_loop)).to_equal(0)
+expect(q3a_count_func_calls(opt_loop, "rt_typed_bytes_u8_unchecked")).to_equal(1)
+expect(q3a_count_func_calls(opt_loop, "rt_bytes_u8_at")).to_equal(0)
+expect(q3a_count_func_calls(opt_loop, "rt_bytes_u8_set")).to_equal(1)
+
+step("Verify fail-closed retention on non-canonical length, push, callback, index mutation, and standalone reads")
+for unsafe_mode in ["non-canonical-len", "intervening-push", "intervening-callback", "index-mutated", "standalone-unguarded"]:
+    val fn_bad = q3a_build_checked_byte_block(unsafe_mode)
+    var bce_bad = create_bounds_check_elim_pass()
+    val opt_bad = bce_bad.run_on_function(fn_bad)
+    expect(q3a_count_func_calls(opt_bad, "rt_typed_bytes_u8_unchecked")).to_equal(0)
+    expect(q3a_count_func_calls(opt_bad, "rt_bytes_u8_at")).to_equal(1)
+
+step("Verify loop versioning keeps a checked fallback loop on guard failure preserving bounds_check before rt_bytes_u8_set")
+val loop_ver = q3a_build_byte_loop(false)
+var bce_ver = create_bounds_check_elim_pass()
+val opt_ver = bce_ver.run_on_function(loop_ver)
+expect(q3a_count_bounds_checks(opt_ver)).to_equal(1)
+expect(q3a_count_func_calls(opt_ver, "rt_typed_bytes_u8_unchecked")).to_equal(2)
+expect(q3a_count_func_calls(opt_ver, "rt_bytes_u8_at")).to_equal(0)
+expect(q3a_count_func_calls(opt_ver, "rt_bytes_u8_set")).to_equal(2)
+
+step("Verify LLVM IR declarations for rt_bytes_u8_set and rt_typed_bytes_u8_unchecked")
+val bytes_ir = q3a_make_llvm_bytes_abi_ir()
+expect(llvm_first_duplicate_ssa_def(bytes_ir)).to_equal("")
+expect(bytes_ir).to_contain("declare i8 @rt_bytes_u8_set(ptr, i64, i64) nounwind willreturn")
+expect(bytes_ir).to_contain("declare i64 @rt_typed_bytes_u8_unchecked(ptr, i64) nounwind willreturn memory(read)")
+```
+
+</details>
+
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 5 |
-| Active scenarios | 5 |
+| Total scenarios | 6 |
+| Active scenarios | 6 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
