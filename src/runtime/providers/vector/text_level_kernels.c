@@ -91,9 +91,37 @@ static inline void block_case(const uint8_t *s, uint8_t *d, uint8_t first, int u
 static inline mask_t eq_mask(const uint8_t *p, uint8_t c) {
     /* Moved neon_movemask: bit k = lane k. */
     static const uint8_t bits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t m = vandq_u8(vceqq_u8(vld1q_u8(p), vdupq_n_u8(c)), vld1q_u8(bits));
-    return (mask_t)vaddv_u8(vget_low_u8(m)) | ((mask_t)vaddv_u8(vget_high_u8(m)) << 8);
+    uint8x16_t m = vandq_u8(vceqq_u8(vld1q_u8(p), vdupq_n_u8(c)), vld1q_u8(bits));
+    m = vpaddq_u8(m, m);
+    m = vpaddq_u8(m, m);
+    m = vpaddq_u8(m, m);
+    return (mask_t)vgetq_lane_u8(m, 0) | ((mask_t)vgetq_lane_u8(m, 1) << 8);
 }
+static inline mask_t eq3_mask(const uint8_t *p0, uint8_t c0,
+        const uint8_t *p1, uint8_t c1, const uint8_t *p2, uint8_t c2) {
+    const uint8x16_t eq = vandq_u8(
+        vandq_u8(vceqq_u8(vld1q_u8(p0), vdupq_n_u8(c0)),
+                 vceqq_u8(vld1q_u8(p1), vdupq_n_u8(c1))),
+        vceqq_u8(vld1q_u8(p2), vdupq_n_u8(c2)));
+    if (!vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0))
+        return 0;
+    static const uint8_t bits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t m = vandq_u8(eq, vld1q_u8(bits));
+    m = vpaddq_u8(m, m);
+    m = vpaddq_u8(m, m);
+    m = vpaddq_u8(m, m);
+    return (mask_t)vgetq_lane_u8(m, 0) | ((mask_t)vgetq_lane_u8(m, 1) << 8);
+}
+static inline int eq_any4(const uint8_t *p, uint8_t c) {
+    const uint8x16_t vc = vdupq_n_u8(c);
+    const uint8x16_t e0 = vceqq_u8(vld1q_u8(p), vc);
+    const uint8x16_t e1 = vceqq_u8(vld1q_u8(p + 16), vc);
+    const uint8x16_t e2 = vceqq_u8(vld1q_u8(p + 32), vc);
+    const uint8x16_t e3 = vceqq_u8(vld1q_u8(p + 48), vc);
+    const uint8x16_t any = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(any), 4)), 0) != 0;
+}
+#define TEXT_EQ3_CUSTOM 1
 static inline int block_ascii(const uint8_t *p) { return vmaxvq_u8(vld1q_u8(p)) < 0x80; }
 #if !defined(__ARM_FEATURE_SVE) /* SVE levels count with whole-vector predicates */
 static inline unsigned block_leads(const uint8_t *p) {
@@ -214,54 +242,325 @@ static void ascii_case(const uint8_t *s, uint8_t *d, size_t len, int upper) {
     }
 }
 
+#define FULL_MASK ((W == 64u) ? ~(mask_t)0 : (((mask_t)1 << W) - 1))
+
+#if !defined(TEXT_EQ3_CUSTOM)
+static inline mask_t eq3_mask(const uint8_t *p0, uint8_t c0,
+        const uint8_t *p1, uint8_t c1, const uint8_t *p2, uint8_t c2) {
+    return eq_mask(p0, c0) & eq_mask(p1, c1) & eq_mask(p2, c2);
+}
+static inline int eq_any4(const uint8_t *p, uint8_t c) {
+    return (eq_mask(p, c) | eq_mask(p + W, c) | eq_mask(p + 2u * W, c) | eq_mask(p + 3u * W, c)) != 0;
+}
+#endif
+
 static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t n) {
     for (size_t i = 0; i < n; i++) if (a[i] != b[i]) return 0;
     return 1;
 }
 
-/* Mula filter: a candidate start needs the first and the last needle byte to
- * match (for a 1-byte needle both masks are the same, AND is idempotent);
- * only candidates pay the middle compare. */
+/* Select a third interior discriminating index `mid` (0 < mid < span when nlen >= 3).
+ * Sets *has_diff = 0 when all bytes in the needle are identical. */
+static size_t pick_mid(const uint8_t *n, size_t nlen, int last, int *has_diff) {
+    if (nlen <= 1u) { *has_diff = 0; return 0; }
+    if (nlen == 2u) { *has_diff = (n[0] != n[1]); return 0; }
+    const size_t span = nlen - 1u;
+    const uint8_t a = n[0], b = n[span];
+    if (!last) {
+        for (size_t k = span - 1u; k >= 1u; k--) {
+            if (n[k] != a && n[k] != b) { *has_diff = 1; return k; }
+        }
+    } else {
+        for (size_t k = 1u; k < span; k++) {
+            if (n[k] != a && n[k] != b) { *has_diff = 1; return k; }
+        }
+    }
+    if (a == b) {
+        *has_diff = 0;
+        return 0;
+    }
+    *has_diff = 1;
+    if (!last) {
+        for (size_t k = span - 1u; k >= 1u; k--) {
+            if (n[k] != a) return k;
+        }
+        return span - 1u;
+    }
+    for (size_t k = 1u; k < span; k++) {
+        if (n[k] != b) return k;
+    }
+    return 1u;
+}
+
+/* O(N) consecutive-run scan when all needle bytes equal `c` (has_diff == 0). */
+static int64_t find_first_same(const uint8_t *h, size_t hlen, uint8_t c, size_t nlen) {
+    size_t run = 0;
+    size_t i = 0;
+    for (; hlen - i >= W; i += W) {
+        const mask_t eq = eq_mask(h + i, c);
+        if (eq == FULL_MASK) {
+            run += W;
+            if (run >= nlen) return (int64_t)(i + W - run);
+        } else if (eq == 0) {
+            run = 0;
+        } else {
+            const unsigned lead = ctzm((~eq) & FULL_MASK);
+            if (run + lead >= nlen) return (int64_t)(i - run);
+            run = 0;
+            unsigned pos = lead;
+            mask_t m = eq >> lead;
+            while (m) {
+                const unsigned z = ctzm(m);
+                pos += z;
+                m >>= z;
+                const unsigned ones = ctzm(~m);
+                if (ones >= nlen) return (int64_t)(i + pos);
+                if (pos + ones == W) { run = ones; break; }
+                pos += ones;
+                m >>= ones;
+            }
+        }
+    }
+    for (; i < hlen; i++) {
+        if (h[i] == c) {
+            run++;
+            if (run >= nlen) return (int64_t)(i + 1u - run);
+        } else {
+            run = 0;
+        }
+    }
+    return -1;
+}
+
+static int64_t find_last_same(const uint8_t *h, size_t hlen, uint8_t c, size_t nlen) {
+    size_t run = 0;
+    size_t e = hlen;
+    while (e >= W) {
+        const size_t b = e - W;
+        const mask_t eq = eq_mask(h + b, c);
+        if (eq == FULL_MASK) {
+            run += W;
+            if (run >= nlen) return (int64_t)(b + run - nlen);
+        } else if (eq == 0) {
+            run = 0;
+        } else {
+            const unsigned top_zero = topm((~eq) & FULL_MASK);
+            const unsigned tail_ones = (W - 1u) - top_zero;
+            if (run + tail_ones >= nlen) return (int64_t)(b + W + run - nlen);
+            run = 0;
+            mask_t m = eq & (((mask_t)1 << top_zero) - 1u);
+            while (m) {
+                const unsigned hi = topm(m);
+                const mask_t span_mask = ((mask_t)1 << (hi + 1u)) - 1u;
+                const mask_t inv = (~m) & span_mask;
+                if (inv == 0) {
+                    const unsigned ones = hi + 1u;
+                    if (ones >= nlen) return (int64_t)(b + ones - nlen);
+                    run = ones;
+                    break;
+                }
+                const unsigned z = topm(inv);
+                const unsigned ones = hi - z;
+                if (ones >= nlen) return (int64_t)(b + hi + 1u - nlen);
+                m &= ((mask_t)1 << z) - 1u;
+            }
+        }
+        e = b;
+    }
+    while (e-- > 0) {
+        if (h[e] == c) {
+            run++;
+            if (run >= nlen) return (int64_t)e;
+        } else {
+            run = 0;
+        }
+    }
+    return -1;
+}
+
+/* Libc-free Crochemore-Perrin Two-Way O(N) fallback for pathological high-density candidates. */
+static inline uint8_t tw_at(const uint8_t *p, size_t len, size_t i, int rev) {
+    return rev ? p[len - 1u - i] : p[i];
+}
+static size_t tw_max_suf(const uint8_t *x, size_t m, int rev, int gt, size_t *p_out) {
+    size_t ms1 = 0, j = 0, k = 1u, p = 1u;
+    while (j + k < m) {
+        const uint8_t a = tw_at(x, m, j + k, rev);
+        const uint8_t b = tw_at(x, m, ms1 + k - 1u, rev);
+        if (gt ? (a > b) : (a < b)) {
+            j += k;
+            k = 1u;
+            p = j + 1u - ms1;
+        } else if (a == b) {
+            if (k != p) k++;
+            else { j += p; k = 1u; }
+        } else {
+            ms1 = j + 1u;
+            j = ms1;
+            k = 1u;
+            p = 1u;
+        }
+    }
+    *p_out = p;
+    return ms1;
+}
+static int64_t twoway_find(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen, int rev) {
+    if (nlen > hlen) return -1;
+    size_t p1 = 0, p2 = 0;
+    const size_t l1 = tw_max_suf(n, nlen, rev, 0, &p1);
+    const size_t l2 = tw_max_suf(n, nlen, rev, 1, &p2);
+    size_t ell, p;
+    if (l1 > l2) { ell = l1; p = p1; } else { ell = l2; p = p2; }
+    int periodic = 1;
+    if (ell > nlen / 2u || p > nlen - ell) {
+        periodic = 0;
+    } else {
+        for (size_t i = 0; i < ell; i++) {
+            if (tw_at(n, nlen, i, rev) != tw_at(n, nlen, i + p, rev)) { periodic = 0; break; }
+        }
+    }
+    if (periodic) {
+        size_t pos = 0, mem = 0;
+        while (pos + nlen <= hlen) {
+            size_t i = ell > mem ? ell : mem;
+            while (i < nlen && tw_at(n, nlen, i, rev) == tw_at(h, hlen, pos + i, rev)) i++;
+            if (i < nlen) {
+                pos += i - ell + 1u;
+                mem = 0;
+            } else {
+                i = ell;
+                while (i > mem && tw_at(n, nlen, i - 1u, rev) == tw_at(h, hlen, pos + i - 1u, rev)) i--;
+                if (i <= mem) return (int64_t)(rev ? (hlen - nlen - pos) : pos);
+                pos += p;
+                mem = nlen - p;
+            }
+        }
+    } else {
+        const size_t q = (ell > nlen - ell ? ell : nlen - ell) + 1u;
+        size_t pos = 0;
+        while (pos + nlen <= hlen) {
+            size_t i = ell;
+            while (i < nlen && tw_at(n, nlen, i, rev) == tw_at(h, hlen, pos + i, rev)) i++;
+            if (i < nlen) {
+                pos += i - ell + 1u;
+            } else {
+                i = ell;
+                while (i > 0 && tw_at(n, nlen, i - 1u, rev) == tw_at(h, hlen, pos + i - 1u, rev)) i--;
+                if (i == 0) return (int64_t)(rev ? (hlen - nlen - pos) : pos);
+                pos += q;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Three-byte selective SIMD filter (first, last, discriminating interior byte),
+ * sparse-byte 4*W fast prefilter with density fallback, O(N) run-scan for
+ * uniform needles, and Two-Way fallback for pathological periodic misses. */
 static int64_t find_first(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen) {
     if (nlen == 0) return 0;
     if (nlen > hlen) return -1;
-    const size_t span = nlen - 1;
-    size_t i = 0;
+    int has_diff = 0;
+    const size_t mid = pick_mid(n, nlen, 0, &has_diff);
+    if (!has_diff) return find_first_same(h, hlen, n[0], nlen);
+    const size_t span = nlen - 1u;
+    const uint8_t c0 = n[0], c1 = n[span], cm = n[mid];
+    size_t i = 0, blocks = 0, mid_hits = 0, cmp_misses = 0;
+    for (; hlen - i >= span + 4u * W; i += 4u * W) {
+        blocks++;
+        if (eq_any4(h + i + mid, cm)) {
+            mid_hits++;
+            for (size_t k = 0; k < 4u; k++) {
+                const size_t base = i + k * W;
+                mask_t m = eq3_mask(h + base, c0, h + base + span, c1, h + base + mid, cm);
+                while (m) {
+                    const unsigned bit = ctzm(m);
+                    if (nlen <= 2u || bytes_equal(h + base + bit + 1u, n + 1, nlen - 2u))
+                        return (int64_t)(base + bit);
+                    cmp_misses++;
+                    if (nlen > 8u && cmp_misses >= 64u) {
+                        const size_t start = base + bit + 1u;
+                        const int64_t r = twoway_find(h + start, hlen - start, n, nlen, 0);
+                        return r >= 0 ? (int64_t)start + r : -1;
+                    }
+                    m &= m - 1u;
+                }
+            }
+            if (blocks >= 32u && mid_hits * 4u > blocks) { i += 4u * W; break; }
+        }
+    }
     for (; hlen - i >= span + W; i += W) {
-        mask_t m = eq_mask(h + i, n[0]) & eq_mask(h + i + span, n[span]);
+        mask_t m = eq3_mask(h + i, c0, h + i + span, c1, h + i + mid, cm);
         while (m) {
             const unsigned bit = ctzm(m);
-            if (nlen <= 2 || bytes_equal(h + i + bit + 1, n + 1, nlen - 2)) return (int64_t)(i + bit);
-            m &= m - 1;
+            if (nlen <= 2u || bytes_equal(h + i + bit + 1u, n + 1, nlen - 2u))
+                return (int64_t)(i + bit);
+            cmp_misses++;
+            if (nlen > 8u && cmp_misses >= 64u) {
+                const size_t start = i + bit + 1u;
+                const int64_t r = twoway_find(h + start, hlen - start, n, nlen, 0);
+                return r >= 0 ? (int64_t)start + r : -1;
+            }
+            m &= m - 1u;
         }
     }
     for (; hlen - i >= nlen; i++)
-        if (h[i] == n[0] && h[i + span] == n[span] &&
-                (nlen <= 2 || bytes_equal(h + i + 1, n + 1, nlen - 2)))
+        if (h[i] == c0 && h[i + span] == c1 && h[i + mid] == cm &&
+                (nlen <= 2u || bytes_equal(h + i + 1u, n + 1, nlen - 2u)))
             return (int64_t)i;
     return -1;
 }
 
-/* Same filter walking candidate blocks from the end, so the last match is
- * found without scanning the whole haystack. */
+/* Same three-byte filter and O(N) fallbacks walking candidate blocks from the end. */
 static int64_t find_last(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen) {
     if (nlen == 0) return (int64_t)hlen;
     if (nlen > hlen) return -1;
-    const size_t span = nlen - 1;
+    int has_diff = 0;
+    const size_t mid = pick_mid(n, nlen, 1, &has_diff);
+    if (!has_diff) return find_last_same(h, hlen, n[0], nlen);
+    const size_t span = nlen - 1u;
+    const uint8_t c0 = n[0], c1 = n[span], cm = n[mid];
     size_t e = hlen - span; /* candidate starts are [0, e) */
+    size_t blocks = 0, mid_hits = 0, cmp_misses = 0;
+    while (e >= 4u * W) {
+        const size_t b4 = e - 4u * W;
+        blocks++;
+        if (eq_any4(h + b4 + mid, cm)) {
+            mid_hits++;
+            for (size_t k = 4u; k-- > 0;) {
+                const size_t b = b4 + k * W;
+                mask_t m = eq3_mask(h + b, c0, h + b + span, c1, h + b + mid, cm);
+                while (m) {
+                    const unsigned bit = topm(m);
+                    if (nlen <= 2u || bytes_equal(h + b + bit + 1u, n + 1, nlen - 2u))
+                        return (int64_t)(b + bit);
+                    cmp_misses++;
+                    if (nlen > 8u && cmp_misses >= 64u)
+                        return twoway_find(h, b + bit + span, n, nlen, 1);
+                    m &= ~((mask_t)1 << bit);
+                }
+            }
+            if (blocks >= 32u && mid_hits * 4u > blocks) { e = b4; break; }
+        }
+        e = b4;
+    }
     while (e >= W) {
         const size_t b = e - W;
-        mask_t m = eq_mask(h + b, n[0]) & eq_mask(h + b + span, n[span]);
+        mask_t m = eq3_mask(h + b, c0, h + b + span, c1, h + b + mid, cm);
         while (m) {
             const unsigned bit = topm(m);
-            if (nlen <= 2 || bytes_equal(h + b + bit + 1, n + 1, nlen - 2)) return (int64_t)(b + bit);
+            if (nlen <= 2u || bytes_equal(h + b + bit + 1u, n + 1, nlen - 2u))
+                return (int64_t)(b + bit);
+            cmp_misses++;
+            if (nlen > 8u && cmp_misses >= 64u)
+                return twoway_find(h, b + bit + span, n, nlen, 1);
             m &= ~((mask_t)1 << bit);
         }
         e = b;
     }
     while (e-- > 0)
-        if (h[e] == n[0] && h[e + span] == n[span] &&
-                (nlen <= 2 || bytes_equal(h + e + 1, n + 1, nlen - 2)))
+        if (h[e] == c0 && h[e + span] == c1 && h[e + mid] == cm &&
+                (nlen <= 2u || bytes_equal(h + e + 1u, n + 1, nlen - 2u)))
             return (int64_t)e;
     return -1;
 }
