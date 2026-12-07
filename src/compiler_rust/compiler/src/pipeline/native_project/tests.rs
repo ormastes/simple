@@ -9663,6 +9663,41 @@ fn test_discover_files_full_scan_keeps_declaration_cfg_files() {
 // Safe-incremental object reuse (SIMPLE_NATIVE_INCREMENTAL=1) — INCR-BUILD lane
 // ---------------------------------------------------------------------------
 
+/// `build_import_map` feeds `global_method_param_defaults`: a method default
+/// naming a scalar-literal `const` of its own file must arrive as the literal
+/// (bug seed_imported_method_const_default_rejected_2026-12-07), and one
+/// naming a const the file merely imports must stay the bare name (rejected).
+#[test]
+fn native_import_map_method_const_default_is_callee_literal() {
+    use simple_parser::ast::Expr;
+    let dir = crate::test_helpers::create_test_project();
+    let root = dir.path().join("src");
+    let files = vec![
+        (root.join("consts.spl"), "const FAR_BPS: i64 = 900\n".to_string()),
+        (
+            root.join("owner.spl"),
+            "use consts.{FAR_BPS}\nconst DEFAULT_BPS: i64 = 500\n\nclass Tracker:\n    total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    static fn make(total: i64 = DEFAULT_BPS) -> i64:\n        total\n\n    fn far(x: i64 = FAR_BPS) -> i64:\n        x\n".to_string(),
+        ),
+    ];
+    for (path, source) in &files {
+        std::fs::write(path, source).unwrap();
+    }
+    let imports = super::imports::build_import_map(&files, std::slice::from_ref(&root), &root);
+    let finish = imports.method_param_defaults.get("Tracker.finish").expect("finish defaults");
+    assert_eq!(finish.len(), 2, "{finish:?}");
+    let minus_one = match &finish[0] {
+        Some(Expr::Integer(v)) => *v == -1,
+        Some(Expr::Unary { operand, .. }) => matches!(operand.as_ref(), Expr::Integer(1)),
+        _ => false,
+    };
+    assert!(minus_one, "{:?}", finish[0]);
+    assert_eq!(finish[1], Some(Expr::Integer(500)));
+    let make = imports.method_param_defaults.get("Tracker.make").expect("static defaults");
+    assert_eq!(make.as_slice(), [Some(Expr::Integer(500))]);
+    let far = imports.method_param_defaults.get("Tracker.far").expect("far defaults");
+    assert_eq!(far.as_slice(), [Some(Expr::Identifier("FAR_BPS".to_string()))]);
+}
+
 #[test]
 fn native_extension_method_defaults_reach_separate_caller() {
     use crate::hir::{HirExprKind, HirStmt, Lowerer};

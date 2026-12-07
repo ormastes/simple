@@ -160,6 +160,8 @@ pub(crate) fn const_literal_census(items: &[Node]) -> ConstLiteralCensus {
 /// or a function of that name shadows the const; a non-literal or duplicated
 /// const, and a const the file merely imports, are kept verbatim and stay
 /// subject to `is_fillable_default` (rejected).
+/// Local twin (callee in the unit being lowered, imports followed):
+/// `Lowerer::call_site_defaults` in `module_pass.rs`; keep the guards in step.
 pub(crate) fn imported_call_site_defaults(
     items: &[Node],
     own_consts: &ConstLiteralCensus,
