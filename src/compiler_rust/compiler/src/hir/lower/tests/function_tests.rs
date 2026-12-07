@@ -861,3 +861,61 @@ fn import_alias_beats_colliding_global_fn_return_type() {
         .lower_module(&ast)
         .expect("aliased function return type [i64] must win over colliding global [u8]");
 }
+
+#[test]
+fn qualified_method_return_type_not_skipped_by_use_map() {
+    use simple_parser::Parser;
+
+    let src = "class LlvmLibTypeMapper:\n    ctx: i64\n\nfn get_operand_type_ref(tm: LlvmLibTypeMapper) -> i64:\n    tm.map_type(1)\n";
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse");
+
+    let mut lowerer = Lowerer::new();
+    let global_fns = HashMap::from([
+        (
+            "LlvmLibTypeMapper.map_type".to_string(),
+            simple_parser::ast::Type::Simple("i64".to_string()),
+        ),
+        (
+            "TypeMapper.map_type".to_string(),
+            simple_parser::ast::Type::Simple("text".to_string()),
+        ),
+    ]);
+    let use_map = HashMap::from([(
+        "LlvmLibTypeMapper.map_type".to_string(),
+        "plugins__backend_llvm_lib__llvm_lib_type_mapper__LlvmLibTypeMapper_dot_map_type".to_string(),
+    )]);
+    lowerer.set_global_fn_return_types(Arc::new(global_fns));
+    lowerer.set_qualified_import_functions(Arc::new(use_map));
+
+    lowerer
+        .lower_module(&ast)
+        .expect("qualified Type.method return type must not be skipped when use_map holds its mangled symbol");
+}
+
+#[test]
+fn selective_import_without_mangled_return_entry_keeps_global_return_type() {
+    use simple_parser::Parser;
+
+    let src = "fn caller() -> i64:\n    val x = external_calc(1)\n    x\n";
+    let mut parser = Parser::new(src);
+    let ast = parser.parse().expect("parse");
+
+    let mut lowerer = Lowerer::new();
+    lowerer.set_strict_mode(false);
+    lowerer.set_lenient_types(true);
+    let global_fns = HashMap::from([(
+        "external_calc".to_string(),
+        simple_parser::ast::Type::Simple("i64".to_string()),
+    )]);
+    let use_map = HashMap::from([("external_calc".to_string(), "mod__external_calc".to_string())]);
+    lowerer.set_global_fn_return_types(Arc::new(global_fns));
+    lowerer.set_qualified_import_functions(Arc::new(use_map));
+
+    let module = lowerer
+        .lower_module(&ast)
+        .expect("selective import without mangled entry should keep global return type");
+    let func = module.functions.iter().find(|f| f.name == "caller").expect("caller");
+    let local = func.locals.iter().find(|l| l.name == "x").expect("local x");
+    assert_eq!(local.ty, TypeId::I64, "expected x to inherit I64 from global_fn_return_types");
+}
