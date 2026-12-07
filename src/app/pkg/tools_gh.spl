@@ -1,9 +1,10 @@
-# GitHub Releases downloader and installer for Simple tools & MCP binaries.
+# GitHub Releases downloader and installer for Simple tools, MCP, & backend plugin archives.
 #
 # Consumes immutable platform archives published by `platform-wide-tools-rc.yml`
-# (`tools-<version>` / `tools-v<version>`):
+# (`tools-<version>` / `tools-v<version>`) and compiler/backends releases (`rc-*` / `compiler-v*`):
 #   - simple-tools-<version>-<platform>[-debug].tar.gz (+ .sha256)
 #   - simple-mcp-<version>-<platform>[-debug].tar.gz (+ .sha256)
+#   - simple-backends-<version>-<platform>.tar.gz (+ .sha256)
 #
 # Uses sanctioned env/process/fs facades only (no local rt_* declarations).
 
@@ -129,6 +130,12 @@ pub fn is_tools_release_tag(tag: text) -> bool:
         return false
     tag.starts_with("tools-") or tag.starts_with("tools-v")
 
+@allow(primitive_api) # reason: boolean tag classification predicate matching compiler/backends releases alongside is_tools_release_tag
+pub fn is_backends_release_tag(tag: text) -> bool:
+    if validate_gh_tools_tag(tag).is_err():
+        return false
+    tag.starts_with("rc-") or tag.starts_with("compiler-v")
+
 pub fn tools_version_from_tag(tag: text) -> text:
     if tag.starts_with("tools-v"):
         return tag.substring(7)
@@ -150,9 +157,11 @@ pub fn validate_tools_platform(platform: text) -> Result<text, text>:
 
 pub fn validate_tools_bundle(bundle: text) -> Result<text, text>:
     val clean = str_to_lower(bundle.trim())
-    if clean == "tools" or clean == "mcp":
+    if clean == "tools" or clean == "mcp" or clean == "backends":
         return Ok(clean)
-    Err("Unsupported bundle '{bundle}'; expected 'tools' or 'mcp'")
+    if clean == "plugin" or clean == "plugins":
+        return Ok("backends")
+    Err("Unsupported bundle '{bundle}'; expected 'tools', 'mcp', 'backends', or 'plugin'")
 
 pub fn validate_tools_variant(variant: text) -> Result<text, text>:
     val clean = str_to_lower(variant.trim())
@@ -170,8 +179,32 @@ pub fn validate_tool_binary_name(name: text) -> Result<text, text>:
             return Err("Unsupported character in tool binary name '{clean}'")
     Ok(clean)
 
+pub fn expand_requested_tool_names(names: [text]) -> [text]:
+    var out: [text] = []
+    for raw in names:
+        val name = raw.trim()
+        if name == "":
+            continue
+        val key = str_to_lower(name)
+        var items: [text] = []
+        if key == "caret-suite" or key == "caret_suite":
+            items = ["caret", "cs"]
+        elif key == "caret-devhub" or key == "caret_devhub":
+            items = ["caret", "cs", "devhub"]
+        elif key == "mcp" or key == "mcp-suite":
+            items = ["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"]
+        else:
+            items = [name]
+        for item in items:
+            if not out.contains(item):
+                out.push(item)
+    out
+
 pub fn tools_archive_name(bundle: text, version: text, platform: text, variant: text) -> text:
-    val prefix = if bundle == "mcp": "simple-mcp" else: "simple-tools"
+    val clean_bundle = str_to_lower(bundle.trim())
+    if clean_bundle == "backends" or clean_bundle == "plugin" or clean_bundle == "plugins":
+        return "simple-backends-{version}-{platform}.tar.gz"
+    val prefix = if clean_bundle == "mcp": "simple-mcp" else: "simple-tools"
     val suffix = if variant == "debug": "-debug" else: ""
     "{prefix}-{version}-{platform}{suffix}.tar.gz"
 
@@ -296,6 +329,18 @@ pub fn default_tools_install_dir() -> text:
     if data_root != "":
         return data_root + "/simple/tools/bin"
     ".simple/tools/bin"
+
+pub fn default_plugins_install_dir() -> text:
+    val env_dir = (env_get("SIMPLE_PLUGIN_DIR") ?? "").trim()
+    if env_dir != "":
+        val sep = if detect_os() == "windows": ";" else: ":"
+        val parts = env_dir.split(sep)
+        if parts.len() > 0 and parts[0].trim() != "":
+            return parts[0].trim()
+    val data_root = _host_data_dir()
+    if data_root != "":
+        return data_root + "/simple/plugins"
+    ".simple/plugins"
 
 pub fn default_tools_cache_dir() -> text:
     val cache_root = _host_cache_dir()
@@ -445,7 +490,15 @@ fn _basename_of(path: text) -> text:
         return norm
     norm.substring(slash + 1)
 
-fn _parse_github_releases_json(raw: text) -> Result<[GithubToolsReleaseEntry], text>:
+fn _tag_matches_bundle(tag: text, bundle: text) -> bool:
+    if bundle == "backends":
+        return is_backends_release_tag(tag)
+    is_tools_release_tag(tag)
+
+fn _parse_github_releases_json(raw: text, bundle: text = "tools") -> Result<[GithubToolsReleaseEntry], text>:
+    val norm_bundle = match validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle):
+        case Ok(b): b
+        case Err(_): "tools"
     val root = json_parse_value_strict(raw)?
     val items = match json_value_as_array(root):
         case Some(arr): arr
@@ -456,7 +509,7 @@ fn _parse_github_releases_json(raw: text) -> Result<[GithubToolsReleaseEntry], t
         if is_draft:
             continue
         val tag = (json_value_as_text(json_value_field(item, "tag_name")) ?? "").trim()
-        if not is_tools_release_tag(tag):
+        if not _tag_matches_bundle(tag, norm_bundle):
             continue
         val title = json_value_as_text(json_value_field(item, "name")) ?? tag
         val prerelease = json_value_as_bool(json_value_field(item, "prerelease")) ?? false
@@ -480,15 +533,16 @@ fn _gh_binary(explicit: text) -> text:
     "gh"
 
 @allow(primitive_api) # reason: bounded release list page size (1..100) for GitHub API pagination
-pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text) -> Result<[GithubToolsReleaseEntry], text>:
+pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text, bundle: text = "tools") -> Result<[GithubToolsReleaseEntry], text>:
     val clean_repo = validate_gh_repo(repo)?
+    val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val bounded_limit = if limit < 1: 20 elif limit > 100: 100 else: limit
     val endpoint = "repos/{clean_repo}/releases?per_page={bounded_limit}"
     val gh_cmd = _gh_binary(github_cli)
     val (gh_out, gh_err, gh_code) = process_run_bounded(gh_cmd,
         ["api", "--hostname", "github.com", "--method", "GET", endpoint], 30000, 4194304)
     if gh_code == 0:
-        return _parse_github_releases_json(gh_out)
+        return _parse_github_releases_json(gh_out, norm_bundle)
     if github_cli.trim() != "":
         val detail = if gh_err.trim() != "": gh_err.trim() else: "exit {gh_code}"
         return Err("GitHub CLI '{gh_cmd}' failed querying {clean_repo} releases: {detail}")
@@ -499,7 +553,7 @@ pub fn list_github_tools_releases(repo: text, limit: i64, github_cli: text) -> R
     if curl_code != 0:
         val detail = if curl_err.trim() != "": curl_err.trim() else: "exit {curl_code}"
         return Err("Failed to query GitHub releases for {clean_repo} via gh and curl: {detail}")
-    _parse_github_releases_json(curl_out)
+    _parse_github_releases_json(curl_out, norm_bundle)
 
 pub fn select_tools_release_from_entries(
     entries: [GithubToolsReleaseEntry],
@@ -509,11 +563,12 @@ pub fn select_tools_release_from_entries(
     platform: text,
     variant: text
 ) -> Result<(text, text, text), text>:
+    val norm_bundle = validate_tools_bundle(if bundle.trim() == "": "tools" else: bundle)?
     val sorted = _sort_releases_newest_first(entries)
     if requested_tag.trim() != "":
         val tag = validate_gh_tools_tag(requested_tag)?
         val ver = tools_version_from_tag(tag)
-        val asset = tools_archive_name(bundle, ver, platform, variant)
+        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
             if entry.tag == tag:
                 if entry.assets.len() > 0 and not entry.assets.contains(asset):
@@ -522,19 +577,23 @@ pub fn select_tools_release_from_entries(
         return Ok((tag, ver, asset))
     if requested_version.trim() != "":
         val ver = requested_version.trim()
-        val asset = tools_archive_name(bundle, ver, platform, variant)
+        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
         for entry in sorted:
+            if not _tag_matches_bundle(entry.tag, norm_bundle):
+                continue
             if tools_version_from_tag(entry.tag) == ver:
                 if entry.assets.len() > 0 and not entry.assets.contains(asset):
                     return Err("Release '{entry.tag}' for version '{ver}' does not publish asset '{asset}'")
                 return Ok((entry.tag, ver, asset))
         return Err("No GitHub tools release found for version '{ver}'")
     for entry in sorted:
+        if not _tag_matches_bundle(entry.tag, norm_bundle):
+            continue
         val ver = tools_version_from_tag(entry.tag)
-        val asset = tools_archive_name(bundle, ver, platform, variant)
+        val asset = tools_archive_name(norm_bundle, ver, platform, variant)
         if entry.assets.contains(asset):
             return Ok((entry.tag, ver, asset))
-    Err("No published GitHub tools release contains '{bundle}' archive for platform '{platform}' ({variant})")
+    Err("No published GitHub tools release contains '{norm_bundle}' archive for platform '{platform}' ({variant})")
 
 fn _download_github_asset(repo: text, tag: text, asset_name: text, dest_dir: text, github_cli: text) -> Result<text, text>:
     val dest_path = dest_dir + "/" + asset_name
@@ -564,13 +623,51 @@ fn _find_extracted_bin_dir(stage_root: text) -> Result<text, text>:
             return Ok(candidate)
     Err("Extracted tools archive does not contain a top-level bin/ directory")
 
-fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool) -> bool:
+fn _is_shared_library_name(name: text) -> bool:
+    val lower = str_to_lower(name)
+    lower.ends_with(".so") or lower.ends_with(".dylib") or lower.ends_with(".dll")
+
+fn _dir_has_shared_library(dir_path: text) -> bool:
+    if not dir_is_real_no_follow(dir_path):
+        return false
+    for name in dir_list(dir_path):
+        if _is_shared_library_name(name):
+            return true
+    false
+
+fn _find_extracted_backends_dir(stage_root: text) -> Result<text, text>:
+    if _dir_has_shared_library(stage_root + "/lib"):
+        return Ok(stage_root + "/lib")
+    if _dir_has_shared_library(stage_root):
+        return Ok(stage_root)
+    val entries = dir_list(stage_root)
+    for name in entries:
+        val sub = stage_root + "/" + name
+        if _dir_has_shared_library(sub + "/lib"):
+            return Ok(sub + "/lib")
+        if _dir_has_shared_library(sub):
+            return Ok(sub)
+    Err("Extracted backends archive does not contain shared libraries (.so, .dylib, .dll) in root or lib/ directory")
+
+fn _tool_entry_stem(filename: text, bundle: text, is_win_target: bool) -> text:
+    if bundle == "backends":
+        val lower = str_to_lower(filename)
+        val total_bytes = filename.byte_len()
+        if lower.ends_with(".dylib") and total_bytes > 6:
+            return filename.substring(0, total_bytes - 6)
+        if lower.ends_with(".dll") and total_bytes > 4:
+            return filename.substring(0, total_bytes - 4)
+        if lower.ends_with(".so") and total_bytes > 3:
+            return filename.substring(0, total_bytes - 3)
+        return filename
+    if is_win_target and filename.ends_with(".exe") and filename.byte_len() > 4:
+        return filename.substring(0, filename.byte_len() - 4)
+    filename
+
+fn _matches_requested_tool(filename: text, requested: [text], is_windows: bool, bundle: text = "tools") -> bool:
     if requested.len() == 0:
         return true
-    val stem = if is_windows and filename.ends_with(".exe"):
-        filename.substring(0, filename.byte_len() - 4)
-    else:
-        filename
+    val stem = _tool_entry_stem(filename, bundle, is_windows)
     for req in requested:
         if req == filename or req == stem:
             return true
@@ -612,10 +709,16 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         detect_host_tools_platform()?
     else:
         validate_tools_platform(req.platform)?
-    var clean_tools: [text] = []
+    var raw_clean_tools: [text] = []
     for tname in req.tool_names:
-        clean_tools.push(validate_tool_binary_name(tname)?)
-    val install_dir = if req.install_dir.trim() == "": default_tools_install_dir() else: req.install_dir.trim()
+        raw_clean_tools.push(validate_tool_binary_name(tname)?)
+    val clean_tools = expand_requested_tool_names(raw_clean_tools)
+    val install_dir = if req.install_dir.trim() != "":
+        req.install_dir.trim()
+    elif bundle == "backends":
+        default_plugins_install_dir()
+    else:
+        default_tools_install_dir()
     val cache_dir = if req.cache_dir.trim() == "": default_tools_cache_dir() else: req.cache_dir.trim()
     val is_win_target = platform.starts_with("windows-")
 
@@ -646,7 +749,7 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
             val v = tools_version_from_tag(t)
             (t, v, tools_archive_name(bundle, v, platform, variant))
         else:
-            val releases = list_github_tools_releases(repo, 50, req.github_cli)?
+            val releases = list_github_tools_releases(repo, 50, req.github_cli, bundle)?
             select_tools_release_from_entries(releases, req.tag, req.version, bundle, platform, variant)?
         resolved_tag = tag
         resolved_ver = ver
@@ -734,7 +837,11 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
         val detail = if extract_err.trim() != "": extract_err.trim() else: "exit {extract_code}"
         return Err("Failed extracting tools archive '{asset_name}': {detail}")
 
-    val bin_dir = match _find_extracted_bin_dir(stage_dir):
+    val bin_dir_res = if bundle == "backends":
+        _find_extracted_backends_dir(stage_dir)
+    else:
+        _find_extracted_bin_dir(stage_dir)
+    val bin_dir = match bin_dir_res:
         case Ok(d): d
         case Err(reason):
             dir_remove_all(stage_dir)
@@ -746,7 +853,9 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
     for entry_name in bin_entries:
         if entry_name.ends_with(".sha256") or entry_name == "STATUS" or entry_name.starts_with("."):
             continue
-        if not _matches_requested_tool(entry_name, clean_tools, is_win_target):
+        if bundle == "backends" and not _is_shared_library_name(entry_name):
+            continue
+        if not _matches_requested_tool(entry_name, clean_tools, is_win_target, bundle):
             continue
         val src_path = bin_dir + "/" + entry_name
         if not file_is_regular_no_follow(src_path):
@@ -789,10 +898,7 @@ pub fn download_and_install_github_tools(req: ToolsInstallRequest) -> Result<Too
             dir_remove_all(stage_dir)
             return Err("Failed publishing tool binary '{final_dst}'")
         installed.push(InstalledToolEntry(name: entry_name, path: final_dst, sha256: tool_sha))
-        val stem = if is_win_target and entry_name.ends_with(".exe"):
-            entry_name.substring(0, entry_name.byte_len() - 4)
-        else:
-            entry_name
+        val stem = _tool_entry_stem(entry_name, bundle, is_win_target)
         matched_names.push(entry_name)
         matched_names.push(stem)
 

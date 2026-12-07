@@ -7,6 +7,7 @@ use app.pkg.tools_gh.{
     TOOLS_INSTALL_RECEIPT_FILE,
     ToolsInstallRequest,
     ToolsInstallResult,
+    default_plugins_install_dir,
     default_tools_cache_dir,
     default_tools_install_dir,
     default_tools_repo,
@@ -15,9 +16,11 @@ use app.pkg.tools_gh.{
     list_github_tools_releases,
     read_tools_install_receipt_text,
     tools_archive_name,
-    tools_version_from_tag
+    tools_version_from_tag,
+    validate_tools_bundle
 }
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize, json_value_str_array}
+use std.common.string_core.{str_to_lower}
 use std.log.{error}
 
 pub fn print_pkg_tools_help():
@@ -33,12 +36,12 @@ pub fn print_pkg_tools_help():
     print ""
     print "Options:"
     print "  --repo=OWNER/REPO            GitHub repository (default: {DEFAULT_TOOLS_GH_REPO} or SIMPLE_TOOLS_GITHUB_REPO)"
-    print "  --tag=TAG                    Exact GitHub tools release tag (e.g. tools-1.0.0-rc.77, tools-v1.0.0)"
-    print "  --version=VER                Tool release version (e.g. 1.0.0-rc.77)"
-    print "  --bundle=tools|mcp           Archive bundle to download (default: tools)"
+    print "  --tag=TAG                    Exact GitHub release tag (e.g. tools-1.0.0-rc.77, rc-1.0.0-rc.77)"
+    print "  --version=VER                Release version (e.g. 1.0.0-rc.77)"
+    print "  --bundle=tools|mcp|backends|plugin  Archive bundle to download (default: tools; plugin -> backends)"
     print "  --platform=PLATFORM          Target platform (default: auto-detected host platform)"
     print "  --variant=release|debug      Binary variant (default: release)"
-    print "  --install-dir=DIR            Destination bin dir (default: SIMPLE_TOOL_DIR or ~/.local/share/simple/tools/bin)"
+    print "  --install-dir=DIR            Destination dir (default: ~/.local/share/simple/tools/bin or .../plugins)"
     print "  --cache-dir=DIR              Download cache directory"
     print "  --archive=FILE               Install from a local .tar.gz archive (requires .sha256 sidecar)"
     print "  --sha256-file=FILE           Explicit .sha256 sidecar for --archive"
@@ -50,8 +53,10 @@ pub fn print_pkg_tools_help():
     print ""
     print "Examples:"
     print "  simple pkg tools list"
+    print "  simple pkg tools list --bundle=plugin"
     print "  simple pkg tools install"
-    print "  simple pkg tools install simple_test_runner simple_mcp_server"
+    print "  simple pkg tools install caret-suite devhub"
+    print "  simple pkg tools install plugin"
     print "  simple pkg tools install --bundle=mcp --tag=tools-1.0.0-rc.77"
     print "  simple pkg tools status"
 
@@ -134,25 +139,30 @@ fn _run_tools_list(args: [text], as_json: bool) -> i64:
             error("pkg", "pkg tools list: unsupported argument '{arg}'")
             return 1
         i = i + 1
+    val norm_bundle = match validate_tools_bundle(bundle):
+        case Ok(b): b
+        case Err(reason):
+            error("pkg", "pkg tools list: {reason}")
+            return 1
     if platform == "":
         platform = match detect_host_tools_platform():
             case Ok(p): p
             case Err(_): "unknown"
-    val entries = match list_github_tools_releases(repo, limit, github_cli):
+    val entries = match list_github_tools_releases(repo, limit, github_cli, norm_bundle):
         case Ok(xs): xs
         case Err(reason):
             error("pkg", "pkg tools list: {reason}")
             return 1
     if as_json:
-        print _render_list_json(repo, platform, bundle, entries)
+        print _render_list_json(repo, platform, norm_bundle, entries)
         return 0
     if entries.len() == 0:
-        print "No Simple tools releases found on github.com/{repo}"
+        print "No Simple {norm_bundle} releases found on github.com/{repo}"
         return 0
-    print "Simple tools releases on github.com/{repo} (host platform: {platform}, bundle: {bundle}):"
+    print "Simple {norm_bundle} releases on github.com/{repo} (host platform: {platform}, bundle: {norm_bundle}):"
     for e in entries:
         val ver = tools_version_from_tag(e.tag)
-        val expected = tools_archive_name(bundle, ver, platform, "release")
+        val expected = tools_archive_name(norm_bundle, ver, platform, "release")
         val avail = if e.assets.contains(expected): "available" else: "no-host-asset"
         val chan = if e.prerelease: "rc" else: "stable"
         print "  {e.tag}  [{chan}]  {avail}  assets={e.assets.len()}  {e.published_at}"
@@ -163,9 +173,10 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
     var tag = ""
     var version = ""
     var bundle = "tools"
+    var bundle_explicit = false
     var platform = ""
     var variant = "release"
-    var install_dir = default_tools_install_dir()
+    var install_dir = ""
     var cache_dir = default_tools_cache_dir()
     var github_cli = ""
     var local_archive = ""
@@ -191,6 +202,7 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
             version = arg.substring(10)
         elif arg.starts_with("--bundle="):
             bundle = arg.substring(9)
+            bundle_explicit = true
         elif arg.starts_with("--platform="):
             platform = arg.substring(11)
         elif arg.starts_with("--variant="):
@@ -206,7 +218,13 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
         elif arg.starts_with("--sha256-file="):
             local_sha256 = arg.substring(14)
         elif not arg.starts_with("-"):
-            tool_names.push(arg)
+            val lower = str_to_lower(arg.trim())
+            if lower == "plugin" or lower == "plugins" or lower == "backends":
+                if not bundle_explicit:
+                    bundle = "backends"
+                    bundle_explicit = true
+            else:
+                tool_names.push(arg)
         else:
             error("pkg", "pkg tools install: unsupported argument '{arg}'")
             return 1
@@ -253,7 +271,8 @@ fn _run_tools_install(args: [text], as_json: bool) -> i64:
     0
 
 fn _run_tools_status(args: [text], as_json: bool) -> i64:
-    var install_dir = default_tools_install_dir()
+    var install_dir = ""
+    var bundle = "tools"
     var i = 0
     while i < args.len():
         val arg = args[i]
@@ -262,10 +281,19 @@ fn _run_tools_status(args: [text], as_json: bool) -> i64:
             return 0
         elif arg.starts_with("--install-dir="):
             install_dir = arg.substring(14)
+        elif arg.starts_with("--bundle="):
+            bundle = arg.substring(9)
         else:
             error("pkg", "pkg tools status: unsupported argument '{arg}'")
             return 1
         i = i + 1
+    val norm_bundle = match validate_tools_bundle(bundle):
+        case Ok(b): b
+        case Err(reason):
+            error("pkg", "pkg tools status: {reason}")
+            return 1
+    if install_dir.trim() == "":
+        install_dir = if norm_bundle == "backends": default_plugins_install_dir() else: default_tools_install_dir()
     val receipt = match read_tools_install_receipt_text(install_dir):
         case Ok(txt): txt
         case Err(reason):

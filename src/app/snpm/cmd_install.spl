@@ -1,18 +1,54 @@
 # Compatibility entrypoint for the canonical package installer.
 use app.pkg.install.{PackageInstallLayout, install_package_layout}
 use app.pkg.registry_install_cli.{is_registry_install_request, run_registry_install_command}
+use app.pkg.tools_gh_cli.{run_pkg_install_tools_command}
 use app.snpm.config.{SnpmConfig, default_config}
 use app.snpm.cmd_pack.{cmd_pack}
 use app.snpm.cmd_publish.{cmd_publish}
 use std.cli.cli_util.{get_cli_args}
 use std.cli.log_modes.{parse_log_options, log_option_argument_width}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use std.common.string_core.{str_to_lower}
 use std.nogc_sync_mut.io.env_ops.{cwd}
 use std.log.{error}
+
+fn _is_known_gh_tool_selector(arg: text) -> bool:
+    val clean = str_to_lower(arg.trim())
+    if clean.starts_with("--bundle=") or clean.starts_with("--tag=") or clean.starts_with("--platform="):
+        return true
+    match clean:
+        case "devhub" | "caret" | "cs" | "caret-suite" | "caret_suite" | "caret-devhub" | "caret_devhub": true
+        case "mcp" | "mcp-suite" | "simple_mcp_server" | "simple_lsp_mcp_server": true
+        case "simple_test_runner" | "simple_build_runner" | "simple_interpreter": true
+        case "serial_mcp" | "sj" | "cmm_lsp" | "t32_mcp" | "t32_lsp_mcp" | "t32_cli": true
+        case "plugin" | "plugins" | "backends": true
+        case _: false
 
 fn cmd_install(config: SnpmConfig, args: [text], as_json: bool = false) -> i64:
     if is_registry_install_request(args):
         return run_registry_install_command(args, as_json)
+
+    var has_tool_selector = false
+    for arg in args:
+        if _is_known_gh_tool_selector(arg):
+            has_tool_selector = true
+            break
+    if has_tool_selector:
+        var forwarded_args: [text] = []
+        var has_bundle_flag = false
+        for arg in args:
+            if arg.starts_with("--bundle="):
+                has_bundle_flag = true
+                forwarded_args.push(arg)
+            else:
+                val lower = str_to_lower(arg.trim())
+                if lower == "plugin" or lower == "plugins" or lower == "backends":
+                    if not has_bundle_flag:
+                        forwarded_args.push("--bundle=backends")
+                        has_bundle_flag = true
+                else:
+                    forwarded_args.push(arg)
+        return run_pkg_install_tools_command(forwarded_args, as_json)
 
     var frozen = false
     var dry_run = false

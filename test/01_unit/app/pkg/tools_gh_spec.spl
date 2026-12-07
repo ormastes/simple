@@ -10,7 +10,10 @@ use app.pkg.tools_gh.{
     ToolsInstallRequest,
     compare_tools_tags,
     compute_file_sha256,
+    default_plugins_install_dir,
     download_and_install_github_tools,
+    expand_requested_tool_names,
+    is_backends_release_tag,
     is_tools_release_tag,
     list_github_tools_releases,
     parse_sha256_sidecar,
@@ -68,6 +71,10 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(is_tools_release_tag("tools-v1.0.0")).to_equal(true)
         expect(is_tools_release_tag("rc-1.0.0-rc.76")).to_equal(false)
 
+        expect(is_backends_release_tag("rc-1.0.0-rc.77")).to_equal(true)
+        expect(is_backends_release_tag("compiler-v1.0.0")).to_equal(true)
+        expect(is_backends_release_tag("tools-1.0.0-rc.77")).to_equal(false)
+
         expect(validate_tools_platform("linux-aarch64").is_ok()).to_equal(true)
         expect(validate_tools_platform("windows-x86_64-msvc").is_ok()).to_equal(true)
         expect(validate_tools_platform("darwin-arm64").is_ok()).to_equal(true)
@@ -75,6 +82,9 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
 
         expect(validate_tools_bundle("tools").is_ok()).to_equal(true)
         expect(validate_tools_bundle("mcp").is_ok()).to_equal(true)
+        expect(validate_tools_bundle("backends").unwrap()).to_equal("backends")
+        expect(validate_tools_bundle("plugin").unwrap()).to_equal("backends")
+        expect(validate_tools_bundle("plugins").unwrap()).to_equal("backends")
         expect(validate_tools_bundle("other").is_err()).to_equal(true)
 
         expect(validate_tools_variant("release").is_ok()).to_equal(true)
@@ -94,6 +104,15 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
             .to_equal("simple-tools-1.0.0-rc.77-linux-aarch64.tar.gz")
         expect(tools_archive_name("mcp", "1.0.0-rc.77", "darwin-arm64", "debug"))
             .to_equal("simple-mcp-1.0.0-rc.77-darwin-arm64-debug.tar.gz")
+        expect(tools_archive_name("backends", "1.0.0-rc.80", "linux-x86_64", "release"))
+            .to_equal("simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz")
+
+        expect(expand_requested_tool_names(["caret-suite", "devhub", "caret"]))
+            .to_equal(["caret", "cs", "devhub"])
+        expect(expand_requested_tool_names(["caret-devhub"]))
+            .to_equal(["caret", "cs", "devhub"])
+        expect(expand_requested_tool_names(["mcp"]))
+            .to_equal(["simple_mcp_server", "simple_lsp_mcp_server", "serial_mcp", "t32_mcp", "t32_lsp_mcp"])
 
         val url = tools_github_download_url("ormastes/simple", "tools-1.0.0-rc.77", "simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
         expect(url.unwrap()).to_equal("https://github.com/ormastes/simple/releases/download/tools-1.0.0-rc.77/simple-tools-1.0.0-rc.77-linux-x86_64.tar.gz")
@@ -256,3 +275,47 @@ describe "Package Manager GitHub Tools Downloader (app.pkg.tools_gh)":
         expect(managed).to_end_with("simple/tools/bin")
         val msg = optional_tool_refusal_message_v1("test")
         expect(msg).to_contain("simple pkg tools install")
+
+    it "selects and installs backend plugin shared libraries into plugins dir":
+        val backend_entries = [
+            GithubToolsReleaseEntry(tag: "tools-1.0.0-rc.80", name: "tools80", prerelease: true,
+                published_at: "2026-12-07T00:00:00Z",
+                assets: ["simple-tools-1.0.0-rc.80-linux-x86_64.tar.gz"]),
+            GithubToolsReleaseEntry(tag: "rc-1.0.0-rc.80", name: "rc80", prerelease: true,
+                published_at: "2026-12-07T01:00:00Z",
+                assets: ["simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"])
+        ]
+        val picked = select_tools_release_from_entries(backend_entries, "", "", "plugin", "linux-x86_64", "release").unwrap()
+        expect(picked.0).to_equal("rc-1.0.0-rc.80")
+        expect(picked.2).to_equal("simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz")
+        expect(default_plugins_install_dir()).to_end_with("simple/plugins")
+
+        dir_create_all("build/test-tmp")
+        val tmp = secure_temp_dir("build/test-tmp", "backends-gh-spec-").unwrap()
+        val src_dir = tmp + "/src/simple-backends-1.0.0-rc.80-linux-x86_64"
+        dir_create_all(src_dir + "/lib")
+        file_write(src_dir + "/LICENSE", "MIT\n")
+        file_write(src_dir + "/lib/libsimple_cranelift_backend.so", "ELF\n")
+        val archive_name = "simple-backends-1.0.0-rc.80-linux-x86_64.tar.gz"
+        val archive_path = tmp + "/" + archive_name
+        val (_, _, rc) = process_run("tar", ["-czf", archive_path, "-C", tmp + "/src", "simple-backends-1.0.0-rc.80-linux-x86_64"])
+        expect(rc).to_equal(0)
+        val archive_sha = compute_file_sha256(archive_path).unwrap()
+        val sha_path = archive_path + ".sha256"
+        file_write(sha_path, "{archive_sha}  {archive_name}\n")
+
+        val plugin_dir = tmp + "/plugins"
+        val res = download_and_install_github_tools(ToolsInstallRequest(
+            repo: "ormastes/simple", tag: "rc-1.0.0-rc.80", version: "", bundle: "plugin",
+            platform: "linux-x86_64", variant: "release", tool_names: [],
+            install_dir: plugin_dir, cache_dir: tmp + "/cache", github_cli: "",
+            local_archive: archive_path, local_sha256_file: sha_path,
+            dry_run: false, force: false
+        )).unwrap()
+        expect(res.bundle).to_equal("backends")
+        expect(res.installed.len()).to_equal(1)
+        expect(file_exists(plugin_dir + "/libsimple_cranelift_backend.so")).to_equal(true)
+        expect(file_exists(plugin_dir + "/LICENSE")).to_equal(false)
+        expect(file_exists(plugin_dir + "/" + TOOLS_INSTALL_RECEIPT_FILE)).to_equal(true)
+
+        dir_remove_all(tmp)
