@@ -20,6 +20,10 @@ on:
         description: "Skip handoffs proven by earlier runs"
         type: boolean
         default: false
+      windows_crash_capture:
+        description: "Opt in to bounded Windows producer crash diagnostics"
+        type: boolean
+        default: false
       commit:
         description: "Optional exact commit SHA to check out (empty = github.sha)"
         type: string
@@ -365,6 +369,7 @@ jobs:
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
           SIMPLE_CACHE_MAX_BYTES: 12884901888
           SIMPLE_NATIVE_FILE_TIMING: 1
+          WINDOWS_CRASH_CAPTURE_REQUESTED: ${{ inputs.windows_crash_capture }}
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
             . scripts/setup/windows-gitbash-bootstrap-env.shs
@@ -375,6 +380,20 @@ jobs:
             lld-link --version
           fi
           mkdir -p build/ladder/in build/ladder/out build/ladder/evidence
+          case "${{ matrix.platform }}" in
+            windows-*)
+              if [ "$WINDOWS_CRASH_CAPTURE_REQUESTED" = true ]; then
+                if grep -Fq 'PHASE_LADDER_CRASH_CAPTURE_DIR' scripts/bootstrap/build-next-phase-ci.shs &&
+                   [ -f scripts/check/phase-ladder-windows-crash-collect.ps1 ] &&
+                   grep -Fq "ValidateSet('setup','collect','restore')" scripts/check/windows-native-crash-capture.ps1; then
+                  PHASE_LADDER_CRASH_CAPTURE_DIR="$(cygpath -w "$RUNNER_TEMP/phase-ladder-crash-${{ inputs.rung }}-${{ matrix.platform }}")"
+                  export PHASE_LADDER_CRASH_CAPTURE_DIR
+                else
+                  printf 'schema: phase-ladder-windows-crash-capture/1\nstatus: unavailable\nreason: pinned-source-lacks-compatible-crash-hook\n' > build/ladder/evidence/windows-crash-capture.sdn
+                fi
+              fi
+              ;;
+          esac
           case "${{ matrix.platform }}" in linux-*) ulimit -c unlimited || true ;; esac
           rc=0
           case "${{ matrix.platform }}" in
@@ -520,6 +539,20 @@ jobs:
             ;;
           esac
           exit "$rc"
+      - name: Collect opt-in Windows producer crash diagnostics
+        if: always() && steps.sel.outputs.on == 'true' && startsWith(matrix.platform, 'windows-') && inputs.windows_crash_capture
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $out = 'build/ladder/evidence'
+          $private = Join-Path $env:RUNNER_TEMP 'phase-ladder-crash-${{ inputs.rung }}-${{ matrix.platform }}'
+          if (!(Test-Path -LiteralPath 'scripts/check/phase-ladder-windows-crash-collect.ps1')) {
+            New-Item -ItemType Directory -Path $out -Force | Out-Null
+            @('schema: phase-ladder-windows-crash-capture/1', 'status: unavailable', 'reason: pinned-source-lacks-compatible-crash-hook') | Set-Content "$out/windows-crash-capture.sdn"
+            exit 0
+          }
+          # No workspace writes or marker checks may precede an armed restore.
+          & scripts/check/phase-ladder-windows-crash-collect.ps1 -PrivateEvidence $private -OutputDirectory $out
       - name: Project complete Windows rung cache before diagnostic upload
         id: early_projection
         if: success() && steps.windows_tools.outputs.supported == 'true' && steps.climb.outputs.cache_save_safe == 'true'

@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('setup','collect')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('setup','collect','restore')][string]$Mode,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [string]$Producer,
     [string]$LlvmBin = ''
@@ -91,6 +91,19 @@ $private = (Get-Content -LiteralPath $privateRecord -Raw).Trim()
 $resolvedPrivate = [IO.Path]::GetFullPath($private)
 $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\') + '\'
 if (!$resolvedPrivate.StartsWith($runnerRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Crash state escaped runner-private root' }
+# Unknown/non-quiescent watchdog state: no live dump inspection, but restore
+# the per-executable WER state after the supervised tree was killed.
+if ($Mode -eq 'restore') {
+    try {
+        Restore-Wer $private
+        Write-Record 'restoration.sdn' @('schema: phase4-windows-crash-registry-restoration/1', 'registry_status: RESTORED')
+        Write-Record 'collection.sdn' @('schema: phase4-windows-crash-capture-collection/1', 'capture_status: NOT_COLLECTED', 'reason: process_tree_quiescence_unavailable', 'product_status: not_qualified_by_capture')
+    } catch {
+        Write-Record 'restoration.sdn' @('schema: phase4-windows-crash-registry-restoration/1', 'registry_status: FAIL', ('failure: ' + (Q $_.Exception.Message)))
+        throw
+    }
+    exit 0
+}
 $failures = @()
 try {
     $imageName = (Get-Content -LiteralPath (Join-Path $private 'producer-name.txt') -Raw).Trim()
