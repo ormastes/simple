@@ -5,7 +5,8 @@ use nogc_sync_mut.database.pure_sql._PureDatabase.row_value_helpers.*
 # Drop-in replacement for std.database.sql.Database, backed by
 # sql_parser + MVCC in-process storage.
 
-use std.io_runtime
+use std.io_runtime.{file_delete, file_append_text, file_size_signed}
+use std.nogc_sync_mut.sosix.fs_v1.{file_sync}
 use std.nogc_sync_mut.io.file_ops.{
     file_exists, file_read, file_atomic_write, file_lock, file_unlock
 }
@@ -180,6 +181,31 @@ fn _pure_database_bitmap_select_indices_v1(words: [u32], row_count: i32) -> [i64
         row = row + 1
     result
 
+val _PREP_PLAN_CAP: i32 = 256
+val _PREP_KIND_SELECT_PK: i32 = 1
+val _PREP_KIND_UPDATE_PK_1: i32 = 2
+val _PREP_KIND_DELETE_PK: i32 = 3
+val _PREP_KIND_PARSED_EXEC: i32 = 4
+val _PREP_KIND_PARSED_SELECT: i32 = 5
+
+val _WAL_OP_PUT: i32 = 1
+val _WAL_OP_UPD_COL: i32 = 2
+val _WAL_OP_UPD_ROW: i32 = 3
+val _WAL_OP_DEL_PK: i32 = 4
+
+fn _wal_file_size(wal_path: text) -> i64:
+    val sz = file_size_signed(wal_path)
+    if sz < 0: 0 else: sz
+
+fn _wal_encode_op_fields(kind: i32, table: text, pk_col: text, pk_val: DbValue, col_name: text, col_val: DbValue, row_vals: [DbValue]) -> text:
+    if kind == _WAL_OP_PUT:
+        return "P|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(_serialize_row_v2(row_vals))
+    if kind == _WAL_OP_UPD_COL:
+        return "U|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(pk_col) + "|" + _pdb_v2_escape(_serialize_row_v2([pk_val])) + "|" + _pdb_v2_escape(col_name) + "|" + _pdb_v2_escape(_serialize_row_v2([col_val]))
+    if kind == _WAL_OP_UPD_ROW:
+        return "R|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(pk_col) + "|" + _pdb_v2_escape(_serialize_row_v2([pk_val])) + "|" + _pdb_v2_escape(_serialize_row_v2(row_vals))
+    "D|" + _pdb_v2_escape(table) + "|" + _pdb_v2_escape(pk_col) + "|" + _pdb_v2_escape(_serialize_row_v2([pk_val]))
+
 class PureDatabase:
     _path: text
     _tbl_names: [text]
@@ -239,6 +265,35 @@ class PureDatabase:
     _tbl_mvcc_stale: [bool]
     _pk_flat: Dict<text, i32>
     _tbl_pk_name: [text]
+    _prep_idx_map: Dict<text, i32>
+    _prep_keys: [text]
+    _prep_kinds: [i32]
+    _prep_ti: [i32]
+    _prep_pk_ci: [i32]
+    _prep_set_ci: [i32]
+    _prep_key_pidx: [i32]
+    _prep_val_pidx: [i32]
+    _prep_is_replace: [bool]
+    _prep_stmts: [SqlStatement?]
+    _prep_cursor: i32
+    _last_prep_sql: text
+    _last_prep_slot: i32
+    _last_tbl_name: text
+    _last_tbl_idx: i32
+    _wal_loaded_len: i64
+    _wal_has_uncompacted: bool
+    _wal_op_kinds: [i32]
+    _wal_op_tables: [text]
+    _wal_op_pk_cols: [text]
+    _wal_op_pk_vals: [DbValue]
+    _wal_op_col_names: [text]
+    _wal_op_col_vals: [DbValue]
+    _wal_op_rows: [[DbValue]]
+    _wal_txn_start_idx: i32
+    _wal_force_full: bool
+    _wal_txn_force_base: bool
+    _txn_wal_base_len: i64
+    _loaded_disk_sha256: text
 
     static fn memory() -> Result<PureDatabase, DbError>:
         Ok(PureDatabase(
@@ -297,7 +352,36 @@ class PureDatabase:
             _tbl_pk_dirty: [],
             _tbl_mvcc_stale: [],
             _pk_flat: {},
-            _tbl_pk_name: []
+            _tbl_pk_name: [],
+            _prep_idx_map: {},
+            _prep_keys: [],
+            _prep_kinds: [],
+            _prep_ti: [],
+            _prep_pk_ci: [],
+            _prep_set_ci: [],
+            _prep_key_pidx: [],
+            _prep_val_pidx: [],
+            _prep_is_replace: [],
+            _prep_stmts: [],
+            _prep_cursor: 0,
+            _last_prep_sql: "",
+            _last_prep_slot: -1,
+            _last_tbl_name: "",
+            _last_tbl_idx: -1,
+            _wal_loaded_len: 0,
+            _wal_has_uncompacted: false,
+            _wal_op_kinds: [],
+            _wal_op_tables: [],
+            _wal_op_pk_cols: [],
+            _wal_op_pk_vals: [],
+            _wal_op_col_names: [],
+            _wal_op_col_vals: [],
+            _wal_op_rows: [],
+            _wal_txn_start_idx: 0,
+            _wal_force_full: false,
+            _wal_txn_force_base: false,
+            _txn_wal_base_len: 0,
+            _loaded_disk_sha256: ""
         ))
 
     static fn memory_deferred() -> Result<PureDatabase, DbError>:
@@ -332,6 +416,132 @@ class PureDatabase:
     me set_auto_checkpoint(enabled: bool):
         self._auto_checkpoint = enabled
 
+    me _refresh_visibility_flags():
+        var avi: i32 = 0
+        while avi < self._tbl_all_visible.len() as i32:
+            self._tbl_all_visible[avi] = self._table_all_tuples_visible(avi)
+            avi = avi + 1
+        var msi: i32 = 0
+        while msi < self._tbl_mvcc_stale.len() as i32:
+            self._tbl_mvcc_stale[msi] = false
+            msi = msi + 1
+
+    me _wal_push_op(kind: i32, table: text, pk_col: text, pk_val: DbValue, col_name: text, col_val: DbValue, row_vals: [DbValue]):
+        self._wal_op_kinds.push(kind)
+        self._wal_op_tables.push(table)
+        self._wal_op_pk_cols.push(pk_col)
+        self._wal_op_pk_vals.push(pk_val)
+        self._wal_op_col_names.push(col_name)
+        self._wal_op_col_vals.push(col_val)
+        self._wal_op_rows.push(row_vals)
+
+    me _wal_clear_ops():
+        if self._wal_op_kinds.len() > 0:
+            self._wal_op_kinds = []
+            self._wal_op_tables = []
+            self._wal_op_pk_cols = []
+            self._wal_op_pk_vals = []
+            self._wal_op_col_names = []
+            self._wal_op_col_vals = []
+            self._wal_op_rows = []
+
+    me _wal_pop_to(target_len: i32):
+        while (self._wal_op_kinds.len() as i32) > target_len:
+            self._wal_op_kinds.pop()
+            self._wal_op_tables.pop()
+            self._wal_op_pk_cols.pop()
+            self._wal_op_pk_vals.pop()
+            self._wal_op_col_names.pop()
+            self._wal_op_col_vals.pop()
+            self._wal_op_rows.pop()
+
+    me _invalidate_prep_cache():
+        self._last_prep_sql = ""
+        self._last_prep_slot = -1
+        self._last_tbl_name = ""
+        self._last_tbl_idx = -1
+        if self._prep_keys.len() > 0:
+            self._prep_idx_map = {}
+            self._prep_keys = []
+            self._prep_kinds = []
+            self._prep_ti = []
+            self._prep_pk_ci = []
+            self._prep_set_ci = []
+            self._prep_key_pidx = []
+            self._prep_val_pidx = []
+            self._prep_is_replace = []
+            self._prep_stmts = []
+            self._prep_cursor = 0
+
+    me _cache_prep_plan(sql: text, kind: i32, table_idx: i32, pk_col_idx: i32, set_col_idx: i32, key_param_idx: i32, val_param_idx: i32, is_replace: bool, stmt: SqlStatement?):
+        if self._prep_idx_map.has(sql):
+            val slot = self._prep_idx_map[sql]
+            self._prep_kinds[slot] = kind
+            self._prep_ti[slot] = table_idx
+            self._prep_pk_ci[slot] = pk_col_idx
+            self._prep_set_ci[slot] = set_col_idx
+            self._prep_key_pidx[slot] = key_param_idx
+            self._prep_val_pidx[slot] = val_param_idx
+            self._prep_is_replace[slot] = is_replace
+            self._prep_stmts[slot] = stmt
+            self._last_prep_sql = sql
+            self._last_prep_slot = slot
+            return
+        if (self._prep_keys.len() as i32) < _PREP_PLAN_CAP:
+            val new_slot = self._prep_keys.len() as i32
+            self._prep_keys.push(sql)
+            self._prep_kinds.push(kind)
+            self._prep_ti.push(table_idx)
+            self._prep_pk_ci.push(pk_col_idx)
+            self._prep_set_ci.push(set_col_idx)
+            self._prep_key_pidx.push(key_param_idx)
+            self._prep_val_pidx.push(val_param_idx)
+            self._prep_is_replace.push(is_replace)
+            self._prep_stmts.push(stmt)
+            self._prep_idx_map[sql] = new_slot
+            self._last_prep_sql = sql
+            self._last_prep_slot = new_slot
+            return
+        val slot = self._prep_cursor
+        val evict_key = self._prep_keys[slot]
+        self._prep_idx_map.remove(evict_key)
+        self._prep_keys[slot] = sql
+        self._prep_kinds[slot] = kind
+        self._prep_ti[slot] = table_idx
+        self._prep_pk_ci[slot] = pk_col_idx
+        self._prep_set_ci[slot] = set_col_idx
+        self._prep_key_pidx[slot] = key_param_idx
+        self._prep_val_pidx[slot] = val_param_idx
+        self._prep_is_replace[slot] = is_replace
+        self._prep_stmts[slot] = stmt
+        self._prep_idx_map[sql] = slot
+        self._last_prep_sql = sql
+        self._last_prep_slot = slot
+        self._prep_cursor = (slot + 1) % _PREP_PLAN_CAP
+
+    me commit_wal() -> Result<(), DbError>:
+        if not self.is_open:
+            return Err(DbError.Closed)
+        if self._in_transaction:
+            self._do_commit()?
+            return Ok(())
+        if self._path == "":
+            self._dirty = false
+            self._wal_clear_ops()
+            self._wal_force_full = false
+            return Ok(())
+        if not self._dirty:
+            return Ok(())
+        if self._wal_force_full or self._wal_op_kinds.len() == 0:
+            return self.checkpoint()
+        self._persist_wal_append_if_current(false)?
+        self._dirty = false
+        var ci: i32 = 0
+        while ci < self._tbl_dirty.len() as i32:
+            self._tbl_dirty[ci] = false
+            ci = ci + 1
+        Ok(())
+
     me checkpoint() -> Result<(), DbError>:
         # Publishing during a transaction would make uncommitted rows durable
         # and rebind the loaded-image identity away from the rollback snapshot.
@@ -340,7 +550,7 @@ class PureDatabase:
                 sql: "CHECKPOINT",
                 message: "cannot checkpoint while a transaction is active"
             ))
-        if self._dirty:
+        if self._dirty or self._wal_has_uncompacted:
             var si: i32 = 0
             while si < self._tbl_mvcc_stale.len() as i32:
                 self._ensure_mvcc_sync(si)
@@ -351,14 +561,7 @@ class PureDatabase:
             while ci < self._tbl_dirty.len() as i32:
                 self._tbl_dirty[ci] = false
                 ci = ci + 1
-        var avi: i32 = 0
-        while avi < self._tbl_all_visible.len() as i32:
-            self._tbl_all_visible[avi] = self._table_all_tuples_visible(avi)
-            avi = avi + 1
-        var msi: i32 = 0
-        while msi < self._tbl_mvcc_stale.len() as i32:
-            self._tbl_mvcc_stale[msi] = false
-            msi = msi + 1
+        self._refresh_visibility_flags()
         Ok(())
 
     me _table_all_tuples_visible(ti: i32) -> bool:
@@ -381,14 +584,26 @@ class PureDatabase:
 
     me _mark_dirty() -> Result<(), DbError>:
         self._dirty = true
-        if self._auto_checkpoint and not self._in_transaction:
-            self.checkpoint()?
+        if self._path != "" and self._auto_checkpoint and not self._in_transaction:
+            if not self._wal_force_full and self._wal_op_kinds.len() > 0:
+                self.commit_wal()?
+            else:
+                self.checkpoint()?
         Ok(())
 
     me _resolve_table_idx(table: text) -> i32:
+        if table == self._last_tbl_name and self._last_tbl_idx >= 0:
+            return self._last_tbl_idx
         if self._tbl_name_idx.has(table):
-            return self._tbl_name_idx[table]
-        _find_idx(self._tbl_names, table)
+            val ti = self._tbl_name_idx[table]
+            self._last_tbl_name = table
+            self._last_tbl_idx = ti
+            return ti
+        val ti2 = _find_idx(self._tbl_names, table)
+        if ti2 >= 0:
+            self._last_tbl_name = table
+            self._last_tbl_idx = ti2
+        ti2
 
     me _resolve_col_idx(ti: i32, col: text) -> i32:
         if ti < self._tbl_col_idx.len() as i32:
@@ -453,6 +668,10 @@ class PureDatabase:
                 ri = ri + 1
             self._txn.commit(tid)
             self._tbl_data[ti] = tbl
+        elif start > end and ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]:
+            while tbl.tuples.len() as i32 > end:
+                tbl.tuples.pop()
+            self._tbl_data[ti] = tbl
         self._tbl_mvcc_stale[ti] = false
 
     me _mark_table_dirty(ti: i32) -> Result<(), DbError>:
@@ -471,9 +690,20 @@ class PureDatabase:
     # ── Direct Typed API (Phase 3 — bypass SQL parse) ────────────────
 
     me _copy_values(row_vals: [DbValue]) -> [DbValue]:
+        val n = row_vals.len() as i32
+        if n == 0:
+            return []
+        if n == 1:
+            return [row_vals[0]]
+        if n == 2:
+            return [row_vals[0], row_vals[1]]
+        if n == 3:
+            return [row_vals[0], row_vals[1], row_vals[2]]
+        if n == 4:
+            return [row_vals[0], row_vals[1], row_vals[2], row_vals[3]]
         var vals_copy: [DbValue] = []
         var vi: i32 = 0
-        while vi < row_vals.len() as i32:
+        while vi < n:
             vals_copy.push(row_vals[vi])
             vi = vi + 1
         vals_copy
@@ -739,28 +969,31 @@ class PureDatabase:
                 sql: "PUT",
                 message: "row arity does not match table columns"
             ))
-        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
+        val all_vis = self._tbl_all_visible[ti]
+        val row_copy = self._copy_values(values)
         if all_vis:
-            var typed_put = self._tbl_typed[ti]
-            val new_ri = typed_put.len() as i32
-            typed_put.push(self._copy_values(values))
-            self._tbl_typed[ti] = typed_put
+            val new_ri = self._tbl_typed[ti].len() as i32
+            self._tbl_typed[ti].push(row_copy)
             val pk_ci = self._tbl_pk_col[ti]
-            if pk_ci >= 0 and pk_ci < values.len() as i32:
-                self._pk_set_entry(ti, values[pk_ci].to_text(), new_ri)
+            if pk_ci >= 0 and pk_ci < values.len() as i32 and not self._tbl_pk_dirty[ti]:
+                self._tbl_pk_map[ti][values[pk_ci].to_text()] = new_ri
             self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
             self._last_rowid = self._tbl_rowids[ti]
             self._last_changes = 1
-            if ti < self._tbl_mvcc_stale.len() as i32:
+            if not self._tbl_mvcc_stale[ti]:
                 self._tbl_mvcc_stale[ti] = true
-            if ti < self._scan_cache_key.len() as i32 and self._scan_cache_key[ti] != "":
+            if self._scan_cache_key[ti] != "":
                 self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32 and self._sel_cache_key[ti] != "":
+            if self._sel_cache_key[ti] != "":
                 self._sel_cache_key[ti] = ""
-            if not self._auto_checkpoint or self._in_transaction:
-                self._dirty = true
+            if self._path != "" and not self._wal_force_full:
+                self._wal_push_op(_WAL_OP_PUT, table, "", DbValue.Null, "", DbValue.Null, row_copy)
+                if not self._auto_checkpoint or self._in_transaction:
+                    self._dirty = true
+                else:
+                    self._mark_dirty()?
             else:
-                self._mark_dirty()?
+                self._dirty = true
             return Ok(1)
         val handle = self._txn.begin()
         val tid = handle.txn_id
@@ -769,7 +1002,7 @@ class PureDatabase:
         tbl.insert(tid, "{row_idx}")
         self._tbl_data[ti] = tbl
         var typed_put = self._tbl_typed[ti]
-        typed_put.push(self._copy_values(values))
+        typed_put.push(row_copy)
         self._tbl_typed[ti] = typed_put
         val pk_ci = self._tbl_pk_col[ti]
         if pk_ci >= 0 and pk_ci < values.len() as i32:
@@ -786,6 +1019,8 @@ class PureDatabase:
             self._tbl_vis_xmax[ti] = -1
         if ti < self._tbl_all_visible.len() as i32:
             self._tbl_all_visible[ti] = false
+        if self._path != "" and not self._wal_force_full:
+            self._wal_push_op(_WAL_OP_PUT, table, "", DbValue.Null, "", DbValue.Null, row_copy)
         if not self._auto_checkpoint or self._in_transaction:
             self._dirty = true
         else:
@@ -797,25 +1032,20 @@ class PureDatabase:
         if all_vis:
             var typed_fast = self._tbl_typed[ti]
             val last_idx_fast = typed_fast.len() as i32 - 1
-            var tbl_fast = self._tbl_data[ti]
-            if tbl_fast.tuples.len() > 0:
-                if ti < self._tbl_mvcc_stale.len() as i32 and self._tbl_mvcc_stale[ti]:
-                    self._ensure_mvcc_sync(ti)
-                    tbl_fast = self._tbl_data[ti]
-                if tidx < tbl_fast.tuples.len() as i32:
-                    val last_tbl_idx = tbl_fast.tuples.len() as i32 - 1
-                    if tidx != last_tbl_idx:
-                        tbl_fast.tuples[tidx] = tbl_fast.tuples[last_tbl_idx]
-                    tbl_fast.tuples.pop()
-                    self._tbl_data[ti] = tbl_fast
-            self._pk_remove_entry(ti, key_txt)
-            if tidx != last_idx_fast:
-                val moved_row = typed_fast[last_idx_fast]
-                typed_fast[tidx] = moved_row
-                if pk_ci >= 0 and pk_ci < moved_row.len() as i32:
-                    self._pk_set_entry(ti, moved_row[pk_ci].to_text(), tidx)
+            if not self._tbl_pk_dirty[ti]:
+                var pkm_mut = self._tbl_pk_map[ti]
+                pkm_mut.remove(key_txt)
+                if tidx != last_idx_fast:
+                    val moved_row = typed_fast[last_idx_fast]
+                    typed_fast[tidx] = moved_row
+                    if pk_ci >= 0 and pk_ci < moved_row.len() as i32:
+                        pkm_mut[moved_row[pk_ci].to_text()] = tidx
+                self._tbl_pk_map[ti] = pkm_mut
+            elif tidx != last_idx_fast:
+                typed_fast[tidx] = typed_fast[last_idx_fast]
             typed_fast.pop()
             self._tbl_typed[ti] = typed_fast
+            self._tbl_mvcc_stale[ti] = true
         else:
             val handle = self._txn.begin()
             val tid = handle.txn_id
@@ -827,6 +1057,153 @@ class PureDatabase:
             self._txn.commit(tid)
             self._pk_remove_entry(ti, key_txt)
         self._invalidate_fts(ti)
+
+    me _exec_delete_pk_idx(ti: i32, pk_ci: i32, key_val: DbValue) -> Result<i64, DbError>:
+        val all_vis_fast = self._tbl_all_visible[ti]
+        if all_vis_fast:
+            if self._tbl_pk_dirty[ti]:
+                self._ensure_pk_map(ti)
+            val key_txt = key_val.to_text()
+            if not self._tbl_pk_map[ti].has(key_txt):
+                self._last_changes = 0
+                return Ok(0)
+            val tidx = self._tbl_pk_map[ti][key_txt]
+            val last_idx_fast = self._tbl_typed[ti].len() as i32 - 1
+            if tidx >= 0 and tidx <= last_idx_fast:
+                if self._path != "" and not self._wal_force_full:
+                    val del_row = self._tbl_typed[ti][tidx]
+                    val deleted_pk_val = if pk_ci >= 0 and pk_ci < del_row.len() as i32: del_row[pk_ci] else: key_val
+                    self._wal_push_op(_WAL_OP_DEL_PK, self._tbl_names[ti], self._tbl_pk_name[ti], deleted_pk_val, "", DbValue.Null, [])
+                self._tbl_pk_map[ti].remove(key_txt)
+                if tidx != last_idx_fast:
+                    val moved_row = self._tbl_typed[ti][last_idx_fast]
+                    self._tbl_typed[ti][tidx] = moved_row
+                    if pk_ci >= 0 and pk_ci < moved_row.len() as i32:
+                        self._tbl_pk_map[ti][moved_row[pk_ci].to_text()] = tidx
+                self._tbl_typed[ti].pop()
+                if not self._tbl_mvcc_stale[ti]:
+                    self._tbl_mvcc_stale[ti] = true
+                if self._fts_valid[ti] or self._fts_search_key[ti] != "" or self._sel_cache_key[ti] != "" or self._scan_cache_key[ti] != "":
+                    self._invalidate_fts(ti)
+                self._last_changes = 1
+                if self._path == "" or not self._auto_checkpoint or self._in_transaction:
+                    self._dirty = true
+                else:
+                    self._mark_dirty()?
+                return Ok(1)
+            self._last_changes = 0
+            return Ok(0)
+        self._ensure_mvcc_sync(ti)
+        if self._tbl_pk_dirty[ti]:
+            self._ensure_pk_map(ti)
+        val key_txt = key_val.to_text()
+        val pkm = self._tbl_pk_map[ti]
+        if not pkm.has(key_txt):
+            self._last_changes = 0
+            return Ok(0)
+        val tidx = pkm[key_txt]
+        val tbl_d = self._tbl_data[ti]
+        val snap_d = self._txn.snapshot()
+        if tidx >= 0 and tidx < tbl_d.tuples.len() as i32 and mvcc_is_visible(tbl_d.tuples[tidx], snap_d):
+            val typed_d = self._tbl_typed[ti]
+            val deleted_pk_val = if pk_ci >= 0 and tidx < typed_d.len() as i32 and pk_ci < typed_d[tidx].len() as i32: typed_d[tidx][pk_ci] else: key_val
+            self._delete_pk_row_at(ti, tidx, key_txt, false)
+            if self._path != "" and not self._wal_force_full:
+                self._wal_push_op(_WAL_OP_DEL_PK, self._tbl_names[ti], self._tbl_pk_name[ti], deleted_pk_val, "", DbValue.Null, [])
+            self._last_changes = 1
+            if not self._auto_checkpoint or self._in_transaction:
+                self._dirty = true
+            else:
+                self._mark_dirty()?
+            return Ok(1)
+        self._last_changes = 0
+        Ok(0)
+
+    me _exec_update_pk_col_idx(ti: i32, pk_ci: i32, key_val: DbValue, ci: i32, value: DbValue) -> Result<i64, DbError>:
+        val all_vis = self._tbl_all_visible[ti]
+        if all_vis:
+            if self._tbl_pk_dirty[ti]:
+                self._ensure_pk_map(ti)
+            val key_txt = key_val.to_text()
+            if not self._tbl_pk_map[ti].has(key_txt):
+                self._last_changes = 0
+                return Ok(0)
+            val tidx = self._tbl_pk_map[ti][key_txt]
+            if tidx < 0 or tidx >= self._tbl_typed[ti].len() as i32:
+                self._last_changes = 0
+                return Ok(0)
+            val old_r = self._tbl_typed[ti][tidx]
+            if ci < old_r.len() as i32:
+                if self._path != "" and not self._wal_force_full:
+                    val pk_dbval = if pk_ci >= 0 and pk_ci < old_r.len() as i32: old_r[pk_ci] else: key_val
+                    self._wal_push_op(_WAL_OP_UPD_COL, self._tbl_names[ti], self._tbl_pk_name[ti], pk_dbval, self._tbl_cols[ti][ci], value, [])
+                var row = self._copy_values(old_r)
+                row[ci] = value
+                self._tbl_typed[ti][tidx] = row
+                if self._fts_valid[ti] or self._fts_search_key[ti] != "" or self._sel_cache_key[ti] != "" or self._scan_cache_key[ti] != "":
+                    self._invalidate_fts(ti)
+                self._last_changes = 1
+                if self._path == "" or not self._auto_checkpoint or self._in_transaction:
+                    self._dirty = true
+                else:
+                    self._mark_dirty()?
+                return Ok(1)
+            return Ok(0)
+        self._ensure_mvcc_sync(ti)
+        if self._tbl_pk_dirty[ti]:
+            self._ensure_pk_map(ti)
+        val key_txt = key_val.to_text()
+        val pkm = self._tbl_pk_map[ti]
+        if not pkm.has(key_txt):
+            self._last_changes = 0
+            return Ok(0)
+        val tidx = pkm[key_txt]
+        var typed = self._tbl_typed[ti]
+        if tidx < 0 or tidx >= typed.len() as i32:
+            self._last_changes = 0
+            return Ok(0)
+        val tbl_uv = self._tbl_data[ti]
+        if typed.len() != tbl_uv.tuples.len():
+            var updates_fb: Dict<text, DbValue> = {}
+            updates_fb[self._tbl_cols[ti][ci]] = value
+            return self.update_by_key(self._tbl_names[ti], self._tbl_pk_name[ti], key_val, updates_fb)
+        val snap_uv = self._txn.snapshot()
+        if not mvcc_is_visible(tbl_uv.tuples[tidx], snap_uv):
+            self._last_changes = 0
+            return Ok(0)
+        val old_row = typed[tidx]
+        var new_row = self._copy_values(old_row)
+        if ci < new_row.len() as i32:
+            new_row[ci] = value
+        self._apply_row_update_at(ti, tidx, old_row, new_row, false)
+        if self._path != "" and not self._wal_force_full:
+            val pk_dbval = if pk_ci >= 0 and pk_ci < old_row.len() as i32: old_row[pk_ci] else: key_val
+            self._wal_push_op(_WAL_OP_UPD_COL, self._tbl_names[ti], self._tbl_pk_name[ti], pk_dbval, self._tbl_cols[ti][ci], value, [])
+        self._last_changes = 1
+        if not self._auto_checkpoint or self._in_transaction:
+            self._dirty = true
+        else:
+            self._mark_dirty()?
+        Ok(1)
+
+    me _query_select_pk_idx(ti: i32, key_val: DbValue) -> Result<[DbRow], DbError>:
+        var rows: [DbRow] = []
+        if self._tbl_pk_dirty[ti]:
+            self._ensure_pk_map(ti)
+        val key_txt = key_val.to_text()
+        val pkm = self._tbl_pk_map[ti]
+        if pkm.has(key_txt):
+            val tidx = pkm[key_txt]
+            val typed = self._tbl_typed[ti]
+            val all_vis_q = self._tbl_all_visible[ti]
+            if tidx >= 0 and tidx < typed.len() as i32:
+                if all_vis_q:
+                    rows.push(DbRow(columns: self._tbl_cols[ti], values: typed[tidx]))
+                else:
+                    val tbl_q = self._tbl_data[ti]
+                    if tidx < tbl_q.tuples.len() as i32 and mvcc_is_visible(tbl_q.tuples[tidx], self._txn.snapshot()):
+                        rows.push(DbRow(columns: self._tbl_cols[ti], values: typed[tidx]))
+        Ok(rows)
 
     me _apply_row_update_at(ti: i32, tidx: i32, old_vals: [DbValue], new_vals: [DbValue], all_vis: bool):
         val pk_ci = self._tbl_pk_col[ti]
@@ -871,35 +1248,15 @@ class PureDatabase:
         val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "DELETE_BY_KEY", message: "no such table: {table}"))
+        val pk_ci = self._tbl_pk_col[ti]
+        if pk_ci >= 0 and ti < self._tbl_pk_name.len() as i32 and self._tbl_pk_name[ti] == key_col:
+            return self._exec_delete_pk_idx(ti, pk_ci, key_val)
         val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "DELETE_BY_KEY", message: "no such column: {key_col}"))
-        val all_vis_fast = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
-        val key_txt = key_val.to_text()
-        val pk_ci = self._tbl_pk_col[ti]
         if pk_ci >= 0 and kci == pk_ci:
-            if not all_vis_fast:
-                self._ensure_mvcc_sync(ti)
-            self._ensure_pk_map(ti)
-            val pkm = self._tbl_pk_map[ti]
-            if pkm.has(key_txt):
-                val tidx = pkm[key_txt]
-                if all_vis_fast:
-                    if tidx >= 0 and tidx < self._tbl_typed[ti].len() as i32:
-                        self._delete_pk_row_at(ti, tidx, key_txt, true)
-                        self._last_changes = 1
-                        self._mark_dirty()?
-                        return Ok(1)
-                else:
-                    val tbl_d = self._tbl_data[ti]
-                    val snap_d = self._txn.snapshot()
-                    if tidx >= 0 and tidx < tbl_d.tuples.len() as i32 and mvcc_is_visible(tbl_d.tuples[tidx], snap_d):
-                        self._delete_pk_row_at(ti, tidx, key_txt, false)
-                        self._last_changes = 1
-                        self._mark_dirty()?
-                        return Ok(1)
-            self._last_changes = 0
-            return Ok(0)
+            return self._exec_delete_pk_idx(ti, pk_ci, key_val)
+        val key_txt = key_val.to_text()
         self._ensure_mvcc_sync(ti)
         val handle = self._txn.begin()
         val tid = handle.txn_id
@@ -939,6 +1296,8 @@ class PureDatabase:
                 self._tbl_pk_dirty[ti] = true
             if ti < self._tbl_all_visible.len() as i32:
                 self._tbl_all_visible[ti] = false
+            if self._path != "":
+                self._wal_force_full = true
         self._last_changes = deleted
         self._mark_dirty()?
         Ok(deleted)
@@ -1006,6 +1365,12 @@ class PureDatabase:
                 new_vals.push(row_vals[ci])
             ci = ci + 1
         self._apply_row_update_at(ti, found_tidx, row_vals, new_vals, all_vis)
+        if self._path != "" and not self._wal_force_full:
+            if pk_ci >= 0 and kci == pk_ci:
+                val old_pk_dbval = if pk_ci < row_vals.len() as i32: row_vals[pk_ci] else: key_val
+                self._wal_push_op(_WAL_OP_UPD_ROW, table, self._tbl_pk_name[ti], old_pk_dbval, "", DbValue.Null, new_vals)
+            else:
+                self._wal_force_full = true
         self._last_changes = 1
         self._mark_dirty()?
         Ok(1)
@@ -1016,10 +1381,10 @@ class PureDatabase:
         val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_VALUE_BY_KEY", message: "no such table: {table}"))
-        val kci = self._resolve_col_idx(ti, key_col)
+        val pk_ci = self._tbl_pk_col[ti]
+        val kci = if pk_ci >= 0 and ti < self._tbl_pk_name.len() as i32 and self._tbl_pk_name[ti] == key_col: pk_ci else: self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_VALUE_BY_KEY", message: "no such column: {key_col}"))
-        val pk_ci = self._tbl_pk_col[ti]
         if pk_ci < 0 or kci != pk_ci:
             var updates2: Dict<text, DbValue> = {}
             updates2[col] = value
@@ -1031,55 +1396,7 @@ class PureDatabase:
             var updates_pk: Dict<text, DbValue> = {}
             updates_pk[col] = value
             return self.update_by_key(table, key_col, key_val, updates_pk)
-        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
-        if not all_vis:
-            self._ensure_mvcc_sync(ti)
-        if self._tbl_pk_dirty[ti]:
-            self._ensure_pk_map(ti)
-        val key_txt = key_val.to_text()
-        val pkm = self._tbl_pk_map[ti]
-        if not pkm.has(key_txt):
-            self._last_changes = 0
-            return Ok(0)
-        val tidx = pkm[key_txt]
-        var typed = self._tbl_typed[ti]
-        if tidx < 0 or tidx >= typed.len() as i32:
-            self._last_changes = 0
-            return Ok(0)
-        if all_vis:
-            var row = typed[tidx]
-            if ci < row.len() as i32:
-                row[ci] = value
-                typed[tidx] = row
-                self._tbl_typed[ti] = typed
-                self._invalidate_fts(ti)
-                self._last_changes = 1
-                if not self._auto_checkpoint or self._in_transaction:
-                    self._dirty = true
-                else:
-                    self._mark_dirty()?
-                return Ok(1)
-            return Ok(0)
-        val tbl_uv = self._tbl_data[ti]
-        if typed.len() != tbl_uv.tuples.len():
-            var updates_fb: Dict<text, DbValue> = {}
-            updates_fb[col] = value
-            return self.update_by_key(table, key_col, key_val, updates_fb)
-        val snap_uv = self._txn.snapshot()
-        if not mvcc_is_visible(tbl_uv.tuples[tidx], snap_uv):
-            self._last_changes = 0
-            return Ok(0)
-        val old_row = typed[tidx]
-        var new_row = self._copy_values(old_row)
-        if ci < new_row.len() as i32:
-            new_row[ci] = value
-        self._apply_row_update_at(ti, tidx, old_row, new_row, false)
-        self._last_changes = 1
-        if not self._auto_checkpoint or self._in_transaction:
-            self._dirty = true
-        else:
-            self._mark_dirty()?
-        Ok(1)
+        self._exec_update_pk_col_idx(ti, pk_ci, key_val, ci, value)
 
     me scan_all(table: text) -> Result<[DbRow], DbError>:
         if not self.is_open:
@@ -1320,18 +1637,86 @@ class PureDatabase:
                 path: self._path,
                 message: "failed to acquire pure database commit lock"
             ))
-        val current_image = if file_exists(self._path): file_read(self._path) else: ""
-        if current_image != self._loaded_disk_image:
+        val disk_exists = file_exists(self._path)
+        val current_image = if disk_exists: file_read(self._path) else: ""
+        val wal_path = self._path + ".wal"
+        val current_wal_len = if disk_exists: _wal_file_size(wal_path) else: 0
+        if current_image != self._loaded_disk_image or (disk_exists and current_wal_len != self._wal_loaded_len):
             file_unlock(lock_handle)
             return Err(DbError.QueryFailed(
                 sql: "CHECKPOINT",
                 message: "concurrent checkpoint conflict: durable database changed since load"
             ))
         val published = file_atomic_write(self._path, next_image)
+        if published and file_exists(wal_path):
+            file_delete(wal_path)
         file_unlock(lock_handle)
         if not published:
             return Err(DbError.ConnectionFailed(path: self._path, message: "failed to persist pure database"))
         self._loaded_disk_image = next_image
+        self._loaded_disk_sha256 = sha256_text(next_image)
+        self._wal_loaded_len = 0
+        self._wal_has_uncompacted = false
+        self._wal_clear_ops()
+        self._wal_force_full = false
+        Ok(())
+
+    me _persist_wal_append_if_current(is_txn: bool) -> Result<(), DbError>:
+        if self._path == "":
+            return Ok(())
+        var op_lines: [text] = []
+        var oi: i32 = 0
+        val n_ops = self._wal_op_kinds.len() as i32
+        while oi < n_ops:
+            op_lines.push(_wal_encode_op_fields(
+                self._wal_op_kinds[oi], self._wal_op_tables[oi],
+                self._wal_op_pk_cols[oi], self._wal_op_pk_vals[oi],
+                self._wal_op_col_names[oi], self._wal_op_col_vals[oi],
+                self._wal_op_rows[oi]
+            ))
+            oi = oi + 1
+        val payload = op_lines.join("\n")
+        val esc_payload = _pdb_v2_escape(payload)
+        val frame = "TX|" + esc_payload.byte_len().to_text() + "|" + sha256_text(esc_payload) + "|" + esc_payload + "\n"
+        val expected_base_disk = if is_txn: self._txn_disk_base else: self._loaded_disk_image
+        val expected_wal_len = if is_txn: self._txn_wal_base_len else: self._wal_loaded_len
+        val base_sha = if expected_base_disk == self._loaded_disk_image and self._loaded_disk_sha256 != "": self._loaded_disk_sha256 else: sha256_text(expected_base_disk)
+        val lock_handle = file_lock(self._path + ".commit.lock", 10)
+        if lock_handle < 0:
+            return Err(DbError.ConnectionFailed(
+                path: self._path,
+                message: "failed to acquire pure database commit lock"
+            ))
+        val current_image = if file_exists(self._path): file_read(self._path) else: ""
+        val wal_path = self._path + ".wal"
+        val current_wal_len = _wal_file_size(wal_path)
+        if current_image != expected_base_disk or current_wal_len != expected_wal_len:
+            file_unlock(lock_handle)
+            return Err(DbError.QueryFailed(
+                sql: "COMMIT",
+                message: "concurrent commit conflict: durable database changed since BEGIN"
+            ))
+        var ok = false
+        if current_wal_len == 0:
+            val header = "#puredb-wal-v1|" + base_sha + "\n"
+            if file_append_text(wal_path, header + frame):
+                ok = file_sync(wal_path)
+        elif not self._wal_has_uncompacted:
+            val header = "#puredb-wal-v1|" + base_sha + "\n"
+            ok = file_atomic_write(wal_path, header + frame)
+        else:
+            if file_append_text(wal_path, frame):
+                ok = file_sync(wal_path)
+        val new_wal_len = if ok: _wal_file_size(wal_path) else: current_wal_len
+        file_unlock(lock_handle)
+        if not ok:
+            return Err(DbError.ConnectionFailed(
+                path: self._path,
+                message: "failed to append pure database WAL transaction"
+            ))
+        self._wal_loaded_len = new_wal_len
+        self._wal_has_uncompacted = true
+        self._wal_clear_ops()
         Ok(())
 
     me _persist_transaction_if_current() -> Result<(), DbError>:
@@ -1354,7 +1739,9 @@ class PureDatabase:
             ))
 
         val current_image = if file_exists(self._path): file_read(self._path) else: ""
-        if current_image != self._txn_disk_base:
+        val wal_path = self._path + ".wal"
+        val current_wal_len = _wal_file_size(wal_path)
+        if current_image != self._txn_disk_base or current_wal_len != self._txn_wal_base_len:
             file_unlock(lock_handle)
             return Err(DbError.QueryFailed(
                 sql: "COMMIT",
@@ -1362,6 +1749,8 @@ class PureDatabase:
             ))
 
         val published = file_atomic_write(self._path, next_image)
+        if published and file_exists(wal_path):
+            file_delete(wal_path)
         # Publication is already durable once the atomic replacement succeeds.
         # A lock-release diagnostic must not report the commit as failed: that
         # would invite the caller to ROLLBACK state which is already visible.
@@ -1372,6 +1761,213 @@ class PureDatabase:
                 message: "failed to atomically publish pure database transaction"
             ))
         self._loaded_disk_image = next_image
+        self._loaded_disk_sha256 = sha256_text(next_image)
+        self._wal_loaded_len = 0
+        self._wal_has_uncompacted = false
+        self._wal_clear_ops()
+        self._wal_force_full = false
+        Ok(())
+
+    me _apply_wal_op_line(wal_path: text, op_line: text) -> Result<(), DbError>:
+        val parts = op_line.split("|")
+        if parts.len() < 3:
+            return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL operation"))
+        val op_kind = parts[0]
+        val dec_table = _pdb_v2_unescape(parts[1])
+        if dec_table.is_none():
+            return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL table escape"))
+        val table_name = dec_table.unwrap()
+        val ti = self._resolve_table_idx(table_name)
+        if ti < 0:
+            return Err(DbError.ConnectionFailed(path: wal_path, message: "WAL references unknown table: {table_name}"))
+        if op_kind == "P":
+            if parts.len() != 3:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL put"))
+            val dec_row = _pdb_v2_unescape(parts[2])
+            if dec_row.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL put escape"))
+            val row_opt = _deserialize_row_v2(dec_row.unwrap())
+            if row_opt.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL put row"))
+            val row_vals = row_opt.unwrap()
+            if row_vals.len() != self._tbl_cols[ti].len():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "WAL put row arity mismatch"))
+            var typed_p = self._tbl_typed[ti]
+            val new_ri = typed_p.len() as i32
+            typed_p.push(row_vals)
+            self._tbl_typed[ti] = typed_p
+            val pk_ci = self._tbl_pk_col[ti]
+            if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
+                self._pk_set_entry(ti, row_vals[pk_ci].to_text(), new_ri)
+            self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
+            self._last_rowid = self._tbl_rowids[ti]
+            self._tbl_mvcc_stale[ti] = true
+            return Ok(())
+        if op_kind == "U":
+            if parts.len() != 6:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL update-col"))
+            val dec_pk_col = _pdb_v2_unescape(parts[2])
+            val dec_pk_val = _pdb_v2_unescape(parts[3])
+            val dec_col = _pdb_v2_unescape(parts[4])
+            val dec_val = _pdb_v2_unescape(parts[5])
+            if dec_pk_col.is_none() or dec_pk_val.is_none() or dec_col.is_none() or dec_val.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-col escape"))
+            val pk_vals_opt = _deserialize_row_v2(dec_pk_val.unwrap())
+            val col_vals_opt = _deserialize_row_v2(dec_val.unwrap())
+            if pk_vals_opt.is_none() or col_vals_opt.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-col payload"))
+            val pk_vals = pk_vals_opt.unwrap()
+            val col_vals = col_vals_opt.unwrap()
+            if pk_vals.len() != 1 or col_vals.len() != 1:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "WAL update-col arity mismatch"))
+            val ci = self._resolve_col_idx(ti, dec_col.unwrap())
+            if ci < 0:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "WAL update-col unknown column"))
+            self._ensure_pk_map(ti)
+            val key_txt = pk_vals[0].to_text()
+            val pkm = self._tbl_pk_map[ti]
+            if pkm.has(key_txt):
+                val tidx = pkm[key_txt]
+                var typed_u = self._tbl_typed[ti]
+                if tidx >= 0 and tidx < typed_u.len() as i32:
+                    var row = typed_u[tidx]
+                    if ci < row.len() as i32:
+                        row[ci] = col_vals[0]
+                        typed_u[tidx] = row
+                        self._tbl_typed[ti] = typed_u
+            return Ok(())
+        if op_kind == "R":
+            if parts.len() != 5:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL update-row"))
+            val dec_pk_col = _pdb_v2_unescape(parts[2])
+            val dec_pk_val = _pdb_v2_unescape(parts[3])
+            val dec_row = _pdb_v2_unescape(parts[4])
+            if dec_pk_col.is_none() or dec_pk_val.is_none() or dec_row.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-row escape"))
+            val pk_vals_opt = _deserialize_row_v2(dec_pk_val.unwrap())
+            val new_vals_opt = _deserialize_row_v2(dec_row.unwrap())
+            if pk_vals_opt.is_none() or new_vals_opt.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL update-row payload"))
+            val pk_vals = pk_vals_opt.unwrap()
+            val new_vals = new_vals_opt.unwrap()
+            if pk_vals.len() != 1 or new_vals.len() != self._tbl_cols[ti].len():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "WAL update-row arity mismatch"))
+            self._ensure_pk_map(ti)
+            val old_key_txt = pk_vals[0].to_text()
+            val pkm = self._tbl_pk_map[ti]
+            if pkm.has(old_key_txt):
+                val tidx = pkm[old_key_txt]
+                var typed_r = self._tbl_typed[ti]
+                if tidx >= 0 and tidx < typed_r.len() as i32:
+                    typed_r[tidx] = new_vals
+                    self._tbl_typed[ti] = typed_r
+                    val pk_ci = self._tbl_pk_col[ti]
+                    if pk_ci >= 0 and pk_ci < new_vals.len() as i32:
+                        val new_key_txt = new_vals[pk_ci].to_text()
+                        if old_key_txt != new_key_txt:
+                            var pkm_mut = self._tbl_pk_map[ti]
+                            pkm_mut.remove(old_key_txt)
+                            pkm_mut[new_key_txt] = tidx
+                            self._tbl_pk_map[ti] = pkm_mut
+            return Ok(())
+        if op_kind == "D":
+            if parts.len() != 4:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "malformed WAL delete"))
+            val dec_pk_col = _pdb_v2_unescape(parts[2])
+            val dec_pk_val = _pdb_v2_unescape(parts[3])
+            if dec_pk_col.is_none() or dec_pk_val.is_none():
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL delete escape"))
+            val pk_vals_opt = _deserialize_row_v2(dec_pk_val.unwrap())
+            if pk_vals_opt.is_none() or pk_vals_opt.unwrap().len() != 1:
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid WAL delete payload"))
+            val key_txt = pk_vals_opt.unwrap()[0].to_text()
+            self._ensure_pk_map(ti)
+            val pkm = self._tbl_pk_map[ti]
+            if pkm.has(key_txt):
+                val tidx = pkm[key_txt]
+                var typed_d = self._tbl_typed[ti]
+                val last_idx = typed_d.len() as i32 - 1
+                if tidx >= 0 and tidx <= last_idx:
+                    var pkm_mut = self._tbl_pk_map[ti]
+                    pkm_mut.remove(key_txt)
+                    if tidx != last_idx:
+                        val moved_row = typed_d[last_idx]
+                        typed_d[tidx] = moved_row
+                        val pk_ci = self._tbl_pk_col[ti]
+                        if pk_ci >= 0 and pk_ci < moved_row.len() as i32:
+                            pkm_mut[moved_row[pk_ci].to_text()] = tidx
+                    self._tbl_pk_map[ti] = pkm_mut
+                    typed_d.pop()
+                    self._tbl_typed[ti] = typed_d
+                    self._tbl_mvcc_stale[ti] = true
+            return Ok(())
+        Err(DbError.ConnectionFailed(path: wal_path, message: "unknown WAL operation kind"))
+
+    me _replay_wal_file() -> Result<(), DbError>:
+        if self._path == "":
+            return Ok(())
+        val wal_path = self._path + ".wal"
+        if not file_exists(wal_path):
+            self._wal_loaded_len = 0
+            self._wal_has_uncompacted = false
+            return Ok(())
+        val wal_content = file_read(wal_path)
+        self._wal_loaded_len = _wal_file_size(wal_path)
+        if wal_content == "":
+            self._wal_has_uncompacted = false
+            return Ok(())
+        val lines = wal_content.split("\n")
+        if lines.len() == 1 and not wal_content.ends_with("\n"):
+            self._wal_has_uncompacted = false
+            self._wal_force_full = true
+            return Ok(())
+        if lines.len() == 0 or not lines[0].starts_with("#puredb-wal-v1|"):
+            return Err(DbError.ConnectionFailed(path: wal_path, message: "unsupported pure database WAL header"))
+        val expected_base = lines[0].slice(15, lines[0].byte_len())
+        if expected_base != self._loaded_disk_sha256:
+            self._wal_has_uncompacted = false
+            return Ok(())
+        val ended_with_nl = wal_content.ends_with("\n")
+        val n_lines = lines.len() as i32
+        var li: i32 = 1
+        while li < n_lines:
+            val line = lines[li]
+            if line == "":
+                li = li + 1
+                continue
+            if li == n_lines - 1 and not ended_with_nl:
+                self._wal_force_full = true
+                break
+            val fparts = line.split("|")
+            if fparts.len() != 4 or fparts[0] != "TX":
+                if li >= n_lines - 2:
+                    self._wal_force_full = true
+                    break
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "corrupt pure database WAL frame"))
+            val declared_len = _pdb_v2_decimal_length(fparts[1])
+            val esc_payload = fparts[3]
+            if declared_len.is_none() or esc_payload.byte_len() != declared_len.unwrap() or sha256_text(esc_payload) != fparts[2]:
+                if li >= n_lines - 2:
+                    self._wal_force_full = true
+                    break
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "corrupt pure database WAL frame checksum"))
+            val payload_opt = _pdb_v2_unescape(esc_payload)
+            if payload_opt.is_none():
+                if li >= n_lines - 2:
+                    self._wal_force_full = true
+                    break
+                return Err(DbError.ConnectionFailed(path: wal_path, message: "invalid pure database WAL frame escape"))
+            val op_lines = payload_opt.unwrap().split("\n")
+            var oi: i32 = 0
+            while oi < op_lines.len() as i32:
+                val op_line = op_lines[oi]
+                if op_line != "":
+                    val op_res = self._apply_wal_op_line(wal_path, op_line)
+                    if op_res.is_err():
+                        return op_res
+                oi = oi + 1
+            self._wal_has_uncompacted = true
+            li = li + 1
         Ok(())
 
     me _load_from_disk() -> Result<PureDatabase, DbError>:
@@ -1659,7 +2255,27 @@ class PureDatabase:
         # Assign only after the complete image has validated and loaded. A
         # failed parse must not make partially loaded rows authoritative.
         self._loaded_disk_image = content
+        self._loaded_disk_sha256 = sha256_text(content)
+        self._invalidate_prep_cache()
+        match self._replay_wal_file():
+            case Err(e): return Err(e)
+            case Ok(_): pass
         Ok(self)
+
+    me _exec_parsed_stmt(sql: text, stmt: SqlStatement, is_replace: bool, params: [DbValue]) -> Result<i64, DbError>:
+        if stmt.kind == SqlStmtKind.CreateTable:
+            return self._do_create(stmt.create_table)
+        if stmt.kind == SqlStmtKind.Insert:
+            if is_replace:
+                return self._do_insert_or_replace(stmt.insert, params)
+            return self._do_insert(stmt.insert, params)
+        if stmt.kind == SqlStmtKind.Update:
+            return self._do_update(stmt.update, params)
+        if stmt.kind == SqlStmtKind.Delete:
+            return self._do_delete(stmt.delete, params)
+        if stmt.kind == SqlStmtKind.Select:
+            return Ok(0)
+        Err(DbError.QueryFailed(sql: sql, message: "unsupported statement"))
 
     me exec(sql: text, params: [DbValue]) -> Result<i64, DbError>:
         if not self.is_open:
@@ -1672,6 +2288,20 @@ class PureDatabase:
                 return self._do_commit()
             if sql == "ROLLBACK":
                 return self._do_rollback()
+            var fast_slot0: i32 = -1
+            if sql == self._last_prep_sql:
+                fast_slot0 = self._last_prep_slot
+            elif self._prep_idx_map.has(sql):
+                fast_slot0 = self._prep_idx_map[sql]
+                self._last_prep_sql = sql
+                self._last_prep_slot = fast_slot0
+            if fast_slot0 >= 0:
+                val pkind0 = self._prep_kinds[fast_slot0]
+                if pkind0 == _PREP_KIND_PARSED_EXEC:
+                    _reset_param_idx()
+                    return self._exec_parsed_stmt(sql, self._prep_stmts[fast_slot0]!, self._prep_is_replace[fast_slot0], params)
+                elif pkind0 == _PREP_KIND_SELECT_PK or pkind0 == _PREP_KIND_PARSED_SELECT:
+                    return Ok(0)
             val txn_cmd = _parse_txn_command(sql)
             if txn_cmd == "BEGIN":
                 return self._do_begin()
@@ -1679,17 +2309,50 @@ class PureDatabase:
                 return self._do_commit()
             if txn_cmd == "ROLLBACK":
                 return self._do_rollback()
-        elif params.len() == 2 and sql.starts_with("UPDATE ") and sql.ends_with(" = ? WHERE id = ?"):
+        else:
+            var fast_slot: i32 = -1
+            if sql == self._last_prep_sql:
+                fast_slot = self._last_prep_slot
+            elif self._prep_idx_map.has(sql):
+                fast_slot = self._prep_idx_map[sql]
+                self._last_prep_sql = sql
+                self._last_prep_slot = fast_slot
+            if fast_slot >= 0:
+                val pkind = self._prep_kinds[fast_slot]
+                if pkind == _PREP_KIND_UPDATE_PK_1 and params.len() == 2:
+                    return self._exec_update_pk_col_idx(self._prep_ti[fast_slot], self._prep_pk_ci[fast_slot], params[self._prep_key_pidx[fast_slot]], self._prep_set_ci[fast_slot], params[self._prep_val_pidx[fast_slot]])
+                elif pkind == _PREP_KIND_DELETE_PK and params.len() == 1:
+                    return self._exec_delete_pk_idx(self._prep_ti[fast_slot], self._prep_pk_ci[fast_slot], params[self._prep_key_pidx[fast_slot]])
+                elif pkind == _PREP_KIND_PARSED_EXEC:
+                    _reset_param_idx()
+                    return self._exec_parsed_stmt(sql, self._prep_stmts[fast_slot]!, self._prep_is_replace[fast_slot], params)
+                elif pkind == _PREP_KIND_SELECT_PK or pkind == _PREP_KIND_PARSED_SELECT:
+                    return Ok(0)
+        if params.len() == 2 and sql.starts_with("UPDATE ") and sql.ends_with(" = ? WHERE id = ?"):
             val set_pos = sql.index_of(" SET ")
             if set_pos > 7:
                 val tbl_upd = sql.slice(7, set_pos)
                 val col_upd = sql.slice(set_pos + 5, sql.len() - 17)
                 if not tbl_upd.contains(" ") and not col_upd.contains(" "):
+                    val ti_u = self._resolve_table_idx(tbl_upd)
+                    if ti_u >= 0:
+                        val pk_ci_u = self._tbl_pk_col[ti_u]
+                        if pk_ci_u >= 0 and self._tbl_pk_name[ti_u] == "id":
+                            val set_ci_u = self._resolve_col_idx(ti_u, col_upd)
+                            if set_ci_u >= 0 and set_ci_u != pk_ci_u:
+                                self._cache_prep_plan(sql, _PREP_KIND_UPDATE_PK_1, ti_u, pk_ci_u, set_ci_u, 1, 0, false, None)
+                                return self._exec_update_pk_col_idx(ti_u, pk_ci_u, params[1], set_ci_u, params[0])
                     return self.update_value_by_key(tbl_upd, "id", params[1], col_upd, params[0])
         elif params.len() == 1:
             if sql.starts_with("DELETE FROM ") and sql.ends_with(" WHERE id = ?"):
                 val tbl_del = sql.slice(12, sql.len() - 13)
                 if not tbl_del.contains(" "):
+                    val ti_d = self._resolve_table_idx(tbl_del)
+                    if ti_d >= 0:
+                        val pk_ci_d = self._tbl_pk_col[ti_d]
+                        if pk_ci_d >= 0 and self._tbl_pk_name[ti_d] == "id":
+                            self._cache_prep_plan(sql, _PREP_KIND_DELETE_PK, ti_d, pk_ci_d, -1, 0, -1, false, None)
+                            return self._exec_delete_pk_idx(ti_d, pk_ci_d, params[0])
                     return self.delete_by_key(tbl_del, "id", params[0])
             elif sql.starts_with("UPDATE ") and sql.ends_with(" WHERE id = ?"):
                 val parts = sql.split(" ")
@@ -1742,21 +2405,22 @@ class PureDatabase:
         val stmt = match sql_parse(actual_sql):
             case Ok(parsed): parsed
             case Err(_): return Err(DbError.QueryFailed(sql: sql, message: "parse error"))
-        if stmt.kind == SqlStmtKind.CreateTable:
-            return self._do_create(stmt.create_table)
-        if stmt.kind == SqlStmtKind.Insert:
-            if is_replace:
-                return self._do_insert_or_replace(stmt.insert, params)
-            return self._do_insert(stmt.insert, params)
-        if stmt.kind == SqlStmtKind.Update:
-            return self._do_update(stmt.update, params)
-        if stmt.kind == SqlStmtKind.Delete:
-            return self._do_delete(stmt.delete, params)
-        if stmt.kind == SqlStmtKind.Select:
-            return Ok(0)
-        Err(DbError.QueryFailed(sql: sql, message: "unsupported statement"))
+        if stmt.kind == SqlStmtKind.Insert or stmt.kind == SqlStmtKind.Update or stmt.kind == SqlStmtKind.Delete:
+            self._cache_prep_plan(sql, _PREP_KIND_PARSED_EXEC, -1, -1, -1, -1, -1, is_replace, Some(stmt))
+        self._exec_parsed_stmt(sql, stmt, is_replace, params)
 
     me exec_sql(sql: text) -> Result<i64, DbError>:
+        if sql == "BEGIN":
+            return self._do_begin()
+        if sql == "COMMIT":
+            return self._do_commit()
+        if sql == "ROLLBACK":
+            return self._do_rollback()
+        if not sql.contains(";"):
+            val s = sql.trim()
+            if s == "":
+                return Ok(0)
+            return self.exec(s, [])
         val stmts = sql.split(";")
         var total: i64 = 0
         var si: i32 = 0
@@ -1773,11 +2437,34 @@ class PureDatabase:
     me query(sql: text, params: [DbValue]) -> Result<[DbRow], DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
+        var qslot: i32 = -1
+        if sql == self._last_prep_sql:
+            qslot = self._last_prep_slot
+        elif self._prep_idx_map.has(sql):
+            qslot = self._prep_idx_map[sql]
+            self._last_prep_sql = sql
+            self._last_prep_slot = qslot
+        if qslot >= 0:
+            val pkind = self._prep_kinds[qslot]
+            if pkind == _PREP_KIND_SELECT_PK and params.len() == 1:
+                return self._query_select_pk_idx(self._prep_ti[qslot], params[self._prep_key_pidx[qslot]])
+            elif pkind == _PREP_KIND_PARSED_SELECT:
+                val cti_cached = self._prep_ti[qslot]
+                if params.len() == 0:
+                    if self._select_cache_hit_v1(cti_cached, sql):
+                        return Ok(self._sel_cache_res[cti_cached])
+                    _reset_param_idx()
+                    val result_c = self._do_select(self._prep_stmts[qslot]!.select!, params)
+                    self._select_cache_store_v1(cti_cached, sql, result_c)
+                    return result_c
+                _reset_param_idx()
+                return self._do_select(self._prep_stmts[qslot]!.select!, params)
+            else:
+                return Err(DbError.QueryFailed(sql: sql, message: "query() requires SELECT"))
         if params.len() == 1 and sql.starts_with("SELECT * FROM ") and sql.ends_with(" WHERE id = ?"):
             val prefix_len = "SELECT * FROM ".len()
             val suffix_len = " WHERE id = ?".len()
             val table = sql.slice(prefix_len, sql.len() - suffix_len)
-            var rows: [DbRow] = []
             var ti: i32 = -1
             if self._tbl_name_idx.has(table):
                 ti = self._tbl_name_idx[table]
@@ -1796,40 +2483,24 @@ class PureDatabase:
                 if pk_ci0 >= 0 and pk_ci0 < self._tbl_cols[ti].len() as i32:
                     pk_is_id = self._tbl_cols[ti][pk_ci0].to_lower() == "id"
             if pk_is_id:
-                self._ensure_pk_map(ti)
-                val key_txt = params[0].to_text()
-                val pkm = self._tbl_pk_map[ti]
-                if pkm.has(key_txt):
-                    val tidx = pkm[key_txt]
-                    val typed = self._tbl_typed[ti]
-                    val all_vis_q = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
-                    val tbl_q = self._tbl_data[ti]
-                    if tidx >= 0 and tidx < typed.len() as i32:
-                        val row_vis_q = all_vis_q or (tidx < tbl_q.tuples.len() as i32 and mvcc_is_visible(tbl_q.tuples[tidx], self._txn.snapshot()))
-                        if row_vis_q:
-                            rows.push(DbRow(columns: self._tbl_cols[ti], values: typed[tidx]))
-                return Ok(rows)
-        # ── SELECT result cache: skip parse+scan for repeated queries ──
-        if params.len() == 0:
-            _reset_param_idx()
-            val cstmt = match sql_parse(sql):
-                case Ok(parsed): parsed
-                case Err(_): return Err(DbError.QueryFailed(sql: sql, message: "parse error"))
-            if cstmt.kind == SqlStmtKind.Select:
-                val ctable = cstmt.select.from_table
-                var cti: i32 = -1
-                if self._tbl_name_idx.has(ctable):
-                    cti = self._tbl_name_idx[ctable]
-                if self._select_cache_hit_v1(cti, sql):
-                    return Ok(self._sel_cache_res[cti])
-                val result = self._do_select(cstmt.select, params)
-                self._select_cache_store_v1(cti, sql, result)
-                return result
+                self._cache_prep_plan(sql, _PREP_KIND_SELECT_PK, ti, self._tbl_pk_col[ti], -1, 0, -1, false, None)
+                return self._query_select_pk_idx(ti, params[0])
         _reset_param_idx()
         val stmt = match sql_parse(sql):
             case Ok(parsed): parsed
             case Err(_): return Err(DbError.QueryFailed(sql: sql, message: "parse error"))
         if stmt.kind == SqlStmtKind.Select:
+            val ctable = stmt.select.from_table
+            var cti: i32 = -1
+            if self._tbl_name_idx.has(ctable):
+                cti = self._tbl_name_idx[ctable]
+            self._cache_prep_plan(sql, _PREP_KIND_PARSED_SELECT, cti, -1, -1, -1, -1, false, Some(stmt))
+            if params.len() == 0:
+                if self._select_cache_hit_v1(cti, sql):
+                    return Ok(self._sel_cache_res[cti])
+                val result = self._do_select(stmt.select, params)
+                self._select_cache_store_v1(cti, sql, result)
+                return result
             return self._do_select(stmt.select, params)
         Err(DbError.QueryFailed(sql: sql, message: "query() requires SELECT"))
 
@@ -2012,10 +2683,9 @@ class PureDatabase:
         self._fts_columns[ti] = selected_cols
         self._tbl_fts_doc_ids[ti] = doc_ids
         self._tbl_fts_next_doc_id[ti] = visible.len()
-        # See _ensure_fts_index_typed: FTS column metadata is persisted, so a
-        # rebuild must mark the db dirty for checkpoint()/close() to write it.
         if self._path != "":
             self._dirty = true
+            self._wal_force_full = true
 
     me _ensure_fts_index_typed(ti: i32, col_names: [text], selected_cols: [text], typed_rows: [[DbValue]], visible_indices: [i32]):
         if ti < 0 or ti >= self._fts_indexes.len() as i32:
@@ -2037,11 +2707,9 @@ class PureDatabase:
         self._fts_columns[ti] = selected_cols
         self._tbl_fts_doc_ids[ti] = doc_ids
         self._tbl_fts_next_doc_id[ti] = visible_indices.len()
-        # FTS column metadata is part of the on-disk format ("fts|<table>|<cols>");
-        # building the index changes persistable state, so mark the db dirty or
-        # checkpoint()/close() will skip the write and the metadata is lost.
         if self._path != "":
             self._dirty = true
+            self._wal_force_full = true
 
     me search(table: text, columns: [text], query: text, algorithm: PureSearchAlgorithm, limit: i64) -> Result<[PureSearchResult], DbError>:
         if not self.is_open:
@@ -2203,49 +2871,49 @@ class PureDatabase:
     # ── Internal: Transaction control ────────────────────────────────────
 
     me _snapshot_tables():
-        self._snap_tbl_names = []
-        self._snap_tbl_cols = []
-        self._snap_row_tidx = []
-        self._snap_rows = []
-        self._snap_tbl_rowids = []
-        self._snap_indexes = []
-        self._snap_index_unique = []
-        self._snap_tbl_pk_col = []
-        self._snap_tbl_pk_name = []
-        self._snap_tbl_schema_known = []
-        self._snap_tbl_col_types = []
+        if self._snap_tbl_names.len() > 0:
+            self._snap_tbl_names = []
+            self._snap_tbl_cols = []
+            self._snap_tbl_rowids = []
+            self._snap_indexes = []
+            self._snap_index_unique = []
+            self._snap_tbl_pk_col = []
+            self._snap_tbl_pk_name = []
+            self._snap_tbl_schema_known = []
+            self._snap_tbl_col_types = []
+            self._snap_tbl_dirty = []
+        if self._snap_rows.len() > 0:
+            self._snap_row_tidx = []
+            self._snap_rows = []
         self._snap_dirty = self._dirty
-        self._snap_tbl_dirty = []
         var ti: i32 = 0
         while ti < self._tbl_names.len() as i32:
             self._snap_tbl_names.push(self._tbl_names[ti])
             self._snap_tbl_pk_col.push(self._tbl_pk_col[ti])
             self._snap_tbl_pk_name.push(self._tbl_pk_name[ti])
             self._snap_tbl_schema_known.push(self._tbl_schema_known[ti])
-            var types_copy: [PureColumnTypeV1] = []
-            var tci: i32 = 0
-            while tci < self._tbl_col_types[ti].len() as i32:
-                types_copy.push(self._tbl_col_types[ti][tci])
-                tci = tci + 1
-            self._snap_tbl_col_types.push(types_copy)
-            # Deep copy columns
-            var cols_copy: [text] = []
-            var ci: i32 = 0
-            while ci < self._tbl_cols[ti].len() as i32:
-                cols_copy.push(self._tbl_cols[ti][ci])
-                ci = ci + 1
-            self._snap_tbl_cols.push(cols_copy)
+            self._snap_tbl_col_types.push(self._tbl_col_types[ti])
+            self._snap_tbl_cols.push(self._tbl_cols[ti])
             self._snap_tbl_rowids.push(self._tbl_rowids[ti])
             self._snap_indexes.push(self._indexes[ti])
             self._snap_index_unique.push(self._index_unique[ti])
             self._snap_tbl_dirty.push(self._tbl_dirty[ti])
+            val typed_now = self._tbl_typed[ti]
+            val all_vis_snap = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
+            if all_vis_snap:
+                var ri_av: i32 = 0
+                while ri_av < typed_now.len() as i32:
+                    self._snap_row_tidx.push(ti)
+                    self._snap_rows.push(self._copy_values(typed_now[ri_av]))
+                    ri_av = ri_av + 1
+                ti = ti + 1
+                continue
             # A deferred typed put has not reached MVCC yet. Synchronize only
             # the in-memory representation before selecting visible rows; no
             # durable publication occurs here.
             self._ensure_mvcc_sync(ti)
             val snap = self._txn.snapshot()
             var tbl = self._tbl_data[ti]
-            val typed_now = self._tbl_typed[ti]
             if typed_now.len() == tbl.tuples.len():
                 var ri: i32 = 0
                 while ri < tbl.tuples.len() as i32:
@@ -2380,6 +3048,7 @@ class PureDatabase:
         # must neither mark a clean snapshot dirty nor erase deferred edits
         # that existed before the transaction.
         self._dirty = self._snap_dirty
+        self._invalidate_prep_cache()
 
     me _do_begin() -> Result<i64, DbError>:
         if self._in_transaction:
@@ -2395,16 +3064,22 @@ class PureDatabase:
                     message: "failed to acquire pure database commit lock"
                 ))
             val current_image = if file_exists(self._path): file_read(self._path) else: ""
-            if current_image != self._loaded_disk_image:
+            val wal_path = self._path + ".wal"
+            val current_wal_len = _wal_file_size(wal_path)
+            if current_image != self._loaded_disk_image or current_wal_len != self._wal_loaded_len:
                 file_unlock(lock_handle)
                 return Err(DbError.QueryFailed(
                     sql: "BEGIN",
                     message: "stale database handle: durable database changed since open; reopen before BEGIN"
                 ))
             self._txn_disk_base = current_image
+            self._txn_wal_base_len = current_wal_len
             file_unlock(lock_handle)
         else:
             self._txn_disk_base = ""
+            self._txn_wal_base_len = 0
+        self._wal_txn_start_idx = self._wal_op_kinds.len() as i32
+        self._wal_txn_force_base = self._wal_force_full
         self._snapshot_tables()
         self._in_transaction = true
         self._last_changes = 0
@@ -2413,15 +3088,36 @@ class PureDatabase:
     me _do_commit() -> Result<i64, DbError>:
         if not self._in_transaction:
             return Err(DbError.QueryFailed(sql: "COMMIT", message: "no active transaction"))
+        if self._path == "":
+            if self._dirty:
+                self._dirty = false
+                var ci_m: i32 = 0
+                while ci_m < self._tbl_dirty.len() as i32:
+                    self._tbl_dirty[ci_m] = false
+                    ci_m = ci_m + 1
+            self._in_transaction = false
+            self._txn_disk_base = ""
+            self._txn_wal_base_len = 0
+            if self._snap_rows.len() > 0:
+                self._snap_rows = []
+                self._snap_row_tidx = []
+            self._snap_dirty = false
+            self._last_changes = 0
+            return Ok(0)
+        var used_wal_append = false
         if self._auto_checkpoint and self._dirty:
-            var si: i32 = 0
-            while si < self._tbl_mvcc_stale.len() as i32:
-                self._ensure_mvcc_sync(si)
-                si = si + 1
-            # On conflict this returns without changing transaction state or
-            # clearing its rollback snapshot, so the caller can still retry or
-            # ROLLBACK. No durable bytes have been published in that case.
-            self._persist_transaction_if_current()?
+            if not self._wal_force_full and self._wal_op_kinds.len() > 0:
+                self._persist_wal_append_if_current(true)?
+                used_wal_append = true
+            else:
+                var si: i32 = 0
+                while si < self._tbl_mvcc_stale.len() as i32:
+                    self._ensure_mvcc_sync(si)
+                    si = si + 1
+                # On conflict this returns without changing transaction state or
+                # clearing its rollback snapshot, so the caller can still retry or
+                # ROLLBACK. No durable bytes have been published in that case.
+                self._persist_transaction_if_current()?
             self._dirty = false
             var ci: i32 = 0
             while ci < self._tbl_dirty.len() as i32:
@@ -2429,30 +3125,25 @@ class PureDatabase:
                 ci = ci + 1
         self._in_transaction = false
         self._txn_disk_base = ""
-        self._snap_tbl_names = []
-        self._snap_tbl_cols = []
-        self._snap_row_tidx = []
-        self._snap_rows = []
-        self._snap_tbl_rowids = []
-        self._snap_indexes = []
-        self._snap_index_unique = []
-        self._snap_tbl_pk_col = []
-        self._snap_tbl_pk_name = []
-        self._snap_tbl_schema_known = []
-        self._snap_tbl_col_types = []
-        self._snap_tbl_dirty = []
+        self._txn_wal_base_len = 0
+        if self._snap_rows.len() > 0:
+            self._snap_rows = []
+            self._snap_row_tidx = []
         self._snap_dirty = false
         self._last_changes = 0
-        if self._auto_checkpoint:
-            self.checkpoint()?
+        if self._auto_checkpoint and not used_wal_append:
+            self._refresh_visibility_flags()
         Ok(0)
 
     me _do_rollback() -> Result<i64, DbError>:
         if not self._in_transaction:
             return Err(DbError.QueryFailed(sql: "ROLLBACK", message: "no active transaction"))
         self._restore_from_snapshot()
+        self._wal_pop_to(self._wal_txn_start_idx)
+        self._wal_force_full = self._wal_txn_force_base
         self._in_transaction = false
         self._txn_disk_base = ""
+        self._txn_wal_base_len = 0
         self._snap_tbl_names = []
         self._snap_tbl_cols = []
         self._snap_row_tidx = []
@@ -2501,13 +3192,21 @@ class PureDatabase:
                 sql: "ALTER TABLE",
                 message: "typed row authority is incomplete; refusing lossy ALTER"
             ))
-        # Add the new column name
-        var cols = self._tbl_cols[ti]
+        # Add the new column name (copy so snapshot column arrays stay immutable)
+        var cols: [text] = []
+        var aci: i32 = 0
+        while aci < self._tbl_cols[ti].len() as i32:
+            cols.push(self._tbl_cols[ti][aci])
+            aci = aci + 1
         val new_col_idx = cols.len() as i32
         cols.push(col_name)
         self._tbl_cols[ti] = cols
         if self._tbl_schema_known[ti]:
-            var types = self._tbl_col_types[ti]
+            var types: [PureColumnTypeV1] = []
+            var atci: i32 = 0
+            while atci < self._tbl_col_types[ti].len() as i32:
+                types.push(self._tbl_col_types[ti][atci])
+                atci = atci + 1
             types.push(declared_type.unwrap())
             self._tbl_col_types[ti] = types
         # Update column→index cache
@@ -2542,6 +3241,9 @@ class PureDatabase:
         self._tbl_pk_dirty[ti] = self._tbl_pk_col[ti] >= 0
         self._pk_flat = {}
         self._invalidate_fts(ti)
+        self._invalidate_prep_cache()
+        if self._path != "":
+            self._wal_force_full = true
         self._last_changes = 0
         self._mark_table_dirty(ti)?
         Ok(0)
@@ -2615,6 +3317,7 @@ class PureDatabase:
                 self._indexes[ti] = new_idxs
                 self._index_unique[ti] = new_uniq
                 return check
+        self._invalidate_prep_cache()
         self._last_changes = 0
         Ok(0)
 
@@ -2654,6 +3357,7 @@ class PureDatabase:
             ri = ri + 1
         self._indexes[found_ti] = new_idxs
         self._index_unique[found_ti] = new_uniq
+        self._invalidate_prep_cache()
         self._last_changes = 0
         Ok(0)
 
@@ -2837,6 +3541,9 @@ class PureDatabase:
         self._tbl_name_idx[ct.table] = new_ti
         # Build column→index cache for new table
         self._tbl_col_idx.push(_build_col_map(col_names))
+        self._invalidate_prep_cache()
+        if self._path != "":
+            self._wal_force_full = true
         self._last_changes = 0
         self._mark_dirty()?
         Ok(0)
@@ -2968,6 +3675,9 @@ class PureDatabase:
             dri = dri + 1
         self._tbl_name_idx = drop_ni
         self._tbl_col_idx = drop_ci
+        self._invalidate_prep_cache()
+        if self._path != "":
+            self._wal_force_full = true
         self._last_changes = 0
         self._mark_dirty()?
         Ok(0)
@@ -3053,6 +3763,8 @@ class PureDatabase:
                 self._pk_set_entry(ti, row_vals[pk_ci].to_text(), tuple_pos)
             self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
             self._last_rowid = self._tbl_rowids[ti]
+            if self._path != "" and not self._wal_force_full:
+                self._wal_push_op(_WAL_OP_PUT, ins.table, "", DbValue.Null, "", DbValue.Null, row_vals)
             # Incremental FTS: add document if FTS index is built
             if self._fts_valid[ti]:
                 val doc_id = self._tbl_fts_next_doc_id[ti]
@@ -3191,6 +3903,8 @@ class PureDatabase:
             if ti >= 0 and ti < self._tbl_all_visible.len() as i32:
                 self._tbl_all_visible[ti] = false
         self._last_changes = affected
+        if affected > 0 and self._path != "":
+            self._wal_force_full = true
         self._mark_dirty()?
         Ok(affected)
 
@@ -3767,6 +4481,8 @@ class PureDatabase:
                                 new_vals.push(row_vals[ci])
                             ci = ci + 1
                         self._apply_row_update_at(ti, tidx, row_vals, new_vals, all_vis)
+                        if self._path != "" and not self._wal_force_full:
+                            self._wal_push_op(_WAL_OP_UPD_ROW, upd.table, self._tbl_pk_name[ti], row_vals[pk_ci], "", DbValue.Null, new_vals)
                         self._last_changes = 1
                         self._mark_dirty()?
                         return Ok(1)
@@ -3847,6 +4563,8 @@ class PureDatabase:
             if not use_typed:
                 self._tbl_pk_map[ti] = {}
                 self._tbl_pk_dirty[ti] = true
+            if self._path != "":
+                self._wal_force_full = true
         self._last_changes = updated
         self._mark_dirty()?
         Ok(updated)
@@ -3874,7 +4592,10 @@ class PureDatabase:
                     val tidx = pkm[pk_eq]
                     if all_vis:
                         if tidx >= 0 and tidx < self._tbl_typed[ti].len() as i32:
+                            val del_pk_val1 = self._tbl_typed[ti][tidx][pk_ci]
                             self._delete_pk_row_at(ti, tidx, pk_eq, true)
+                            if self._path != "" and not self._wal_force_full:
+                                self._wal_push_op(_WAL_OP_DEL_PK, del.table, self._tbl_pk_name[ti], del_pk_val1, "", DbValue.Null, [])
                             self._last_changes = 1
                             self._mark_dirty()?
                             return Ok(1)
@@ -3882,7 +4603,10 @@ class PureDatabase:
                         val tbl_f = self._tbl_data[ti]
                         val snap_f = self._txn.snapshot()
                         if tidx >= 0 and tidx < tbl_f.tuples.len() as i32 and mvcc_is_visible(tbl_f.tuples[tidx], snap_f):
+                            val del_pk_val2 = self._tbl_typed[ti][tidx][pk_ci]
                             self._delete_pk_row_at(ti, tidx, pk_eq, false)
+                            if self._path != "" and not self._wal_force_full:
+                                self._wal_push_op(_WAL_OP_DEL_PK, del.table, self._tbl_pk_name[ti], del_pk_val2, "", DbValue.Null, [])
                             self._last_changes = 1
                             self._mark_dirty()?
                             return Ok(1)
@@ -3929,6 +4653,8 @@ class PureDatabase:
                 self._tbl_all_visible[ti] = false
             if not use_typed:
                 self._tbl_pk_dirty[ti] = true
+            if self._path != "":
+                self._wal_force_full = true
         self._last_changes = deleted
         self._mark_dirty()?
         Ok(deleted)
