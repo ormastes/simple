@@ -150,3 +150,9 @@ missing-module-surface family).
   predicted there is this bug.
 - `substring_units_differ_by_execution_lane_2026-11-12.md`: the probe did
   not disagree about the unit — it disagreed about the reference text.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `test/01_unit/compiler/driver/entry_scan_multibyte_cursor_spec.spl`: 2/2 PASS (seed interpreter).
+- Stage-3 ARM64 Linux LLVM `native-build` (`bin/simple` `f900ca27a8`, post-`8c4c44c4cc0`) on an entry file with multi-byte UTF-8 (`—`, `é`) before and between `use` imports: `BUILD_EXIT=0`, `SUM=42`, `RUN_EXIT=0`.
+- Remaining `wait-verify`: full Stage-2 compiler-test matrix rerun via `scripts/bootstrap/lib/verify-stage2-compiler-tests.shs` (`compiler_cli_build` and `test_runner_build` rows on darwin/linux).

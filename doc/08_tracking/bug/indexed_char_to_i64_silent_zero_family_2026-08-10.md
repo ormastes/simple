@@ -150,3 +150,17 @@ Options for the owner:
 2. Keep `text[i]` as `text`; make `.to_i64()` on text parse-only (JIT and interpreter both 0/None for non-numeric) and require `char_code_at` for code points. Interpreter change only; guard `check-string-index-char-to-i64.shs`.
 3. Lint/diagnose `text[i].to_i64()` at compile time (steer to `char_code_at`), no semantic change.
 Recommendation: option 3 now, option 1 after the Char plan lands.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- Seed T0/SSpec (`--mode=interpreter`):
+  - `test/01_unit/language/text_index_ruby_semantics_spec.spl`: 13/13 PASS
+  - `test/05_perf/collections/text_index_char_budget_spec.spl`: 2/2 PASS
+  - `test/01_unit/language/text_char_primitive_engine_contract_spec.spl`: 10/10 PASS
+  - `test/01_unit/language/jit_int_call_single_char_text_parse_spec.spl`: 3/3 PASS
+  - `test/01_unit/lib/io/string_helpers_char_code_spec.spl`: 3/3 PASS
+- Guard & Rust:
+  - `scripts/check/check-string-index-char-to-i64.shs`: PASS (912 sites scanned, 0 hits, control OK)
+  - `cargo test -p simple-runtime --lib string_to_digit_is_option_not_silent_zero`: 1/1 PASS
+- Strict Cranelift JIT parity probes (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT=1 SIMPLE_JIT_STRICT_ALL=1`): `"A"[0].to_i64() == 65`, `"72"[0].ord() == 55`, `'a'.to_i64() == 97` match interpreter; remaining unfixed `"".ord() == 0` and `char_code_at` OOB `0` confirmed on both engines.
+- Remaining `wait-verify`: ADR-005 HIR `char` type lowering (`text[i] -> char`) and Stage-2/3 native qualification of `text_index_ruby_semantics_spec.spl` plus `ord`/`char_code_at` OOB semantics.

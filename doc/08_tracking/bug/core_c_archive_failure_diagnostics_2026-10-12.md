@@ -77,3 +77,8 @@ and `linux-cranelift.log`; archive
 `/mnt/c/Temp/simple-linux-cranelift-failure-20261012.zip`.
 
 **Revalidated 2026-11-02: still plausible because OPEN — diagnostic repair candidate; original CI cause not conclusively identified; no merged fix commit with a passing regression is cited in this doc.**
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- `cargo test -p simple-compiler --lib -- core_c_command`: 3 passed, 0 failed (`core_c_command_accepts_successful_exit`, `core_c_command_reports_nonzero_exit_and_arguments`, `core_c_command_reports_spawn_error_and_command`).
+- Remaining `wait-verify`: full Stage-2 bootstrap core-C archive qualification under `bootstrap-from-scratch.sh`.

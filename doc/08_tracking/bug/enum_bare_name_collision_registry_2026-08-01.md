@@ -615,3 +615,14 @@ State on release/1.0.0 (1b671f862f3), by code inspection:
   declared ordinal) — all explicitly reserved for an owner decision / a
   dedicated sequenced lane. Not actionable from a bug-fix pass; no status
   change.
+
+
+## Verification Addendum (2026-12-07, `goal-a3-a1-v1`, linux-aarch64)
+- Seed T0/SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/mir/enum_bare_name_collision_loud_miss_spec.spl`: 14/14 PASS
+  - `test/01_unit/compiler/mir/enum_bare_name_collision_dual_key_spec.spl`: 16/16 PASS
+  - `test/01_unit/compiler/interpreter/enum_bare_name_module_preference_spec.spl`: 3/3 PASS
+- Rust `cargo test -p simple-compiler --lib`:
+  - `enum_bare_name_warning`: 2/2 PASS
+  - `enum_discriminant_abi_tests`: 3/3 PASS
+- Remaining `wait-verify`: owner decision & coordinated ABI lane for seed stage 2 module-keyed lookup, fatal match-fallthrough promotion, 332-name resolution, and ordinal ABI reconciliation.
