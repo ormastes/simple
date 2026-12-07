@@ -457,7 +457,7 @@ A MIR shard child grows with every staged batch it flushes; `evict_mir_modules` 
 - SMF half (`batch:native:done` -> `batch:smf_parts:done`): 16 %. FIXED: `smf_record_module_parts_v1` compiled each module through the in-memory lane, whose scope policy is opt-in outside Cranelift. `codegen_smf_part_scope_enabled_v1` makes it default-on for built-in llvm (off with `SIMPLE_CODEGEN_MODULE_SCOPE=0`), with or without `SIMPLE_BOOTSTRAP=1`.
 - The native half adds ~0: IR emission is scoped and the object tool is a child process.
 - Phase marks for this split (with `SIMPLE_PHASE_RSS=1`): `aot:native_compile:pool_prefetch:done`, `aot:native_compile:collect:done`, `aot:staged_codegen:batch:native:done`, `aot:staged_codegen:batch:smf_parts:done`.
-- Gate: `test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs` (1024 MiB + 93,000 KiB per released module; a ratchet). Result at `2f39e749db4`: growth 4,550 -> 3,714 MiB, largest process 5,971 -> 5,459 MiB.
+- Gate: `test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs` (256 MiB + 23,000 KiB per released module; a ratchet). It takes the highest phase line of each process and refuses (ERROR) interleaved children, a batch without `ok=true`, an RSS dip under the schedule value and a missing batch index; a child that dies over budget is a FAIL. At `622a42a3866`: growth 263-860 MiB per shard, largest process 2,836 MiB. The collect term is gone since #15285 (no `.tldr` companion root in a native-build BuildCache).
 - Record: `doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md`.
 
 ## Per-file unit order index (2026-11-15, default OFF)

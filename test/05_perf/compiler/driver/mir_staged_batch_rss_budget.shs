@@ -5,18 +5,32 @@
 # cache is what the next batch is stacked on.
 #
 # Reads a native-build log produced with SIMPLE_PHASE_RSS=1. A process opens at
-# its `aot:staged_codegen:schedule` line; the gate takes the rss_kib of that
-# line, the highest rss_kib among the process's
-# `aot:staged_codegen:batch:done index=<i> released=<r>` lines, and the sum of
-# their `released` counts (the modules this process lowered and emitted). Its
-# budget is
-#     1024 MiB + released x <budget_kib_per_module>
-# The fixed part is an allowance for whatever the first batch pays once; the
-# per-module part is what a module may leave
-# behind. The verdict is the process furthest over its budget, among those
-# that released at least 8 modules. A process with fewer, or one with no
-# batch:done line, is named in a NOTE and not judged; no judged process at all
-# is an ERROR.
+# its `aot:staged_codegen:schedule` line and ends at the next schedule line or
+# at the first line of another process. The gate takes the rss_kib of the
+# schedule line, the highest rss_kib of ANY phase line of the process (the
+# peak of a batch is inside it), and the sum of the `released` counts of its
+# `aot:staged_codegen:batch:done index=<i> released=<r> ok=true` lines (the
+# modules this process lowered and emitted). Its budget is
+#     256 MiB + released x <budget_kib_per_module>
+# The verdict is the process furthest over its budget, among those that
+# reached their end mark (`aot:mir_diagnostics:errors:start`) and released at
+# least 8 modules.
+#
+# Fail closed. Never a PASS:
+#   FAIL   a process that stopped before its end mark with its highest RSS
+#          already over the budget of what it had released;
+#   ERROR  two different batch:done lines for one index (interleaved
+#          children: phase lines carry no process id);
+#   ERROR  a batch:done line without ok=true, or a batch:failed line (a failed
+#          or withheld batch emits no objects; a compiler that predates ok=
+#          cannot be judged);
+#   ERROR  a phase line more than 64 MiB below the schedule value (swapped or
+#          otherwise undercounted RSS). This catches a swapped run only when a
+#          MARK dips: check swap before trusting a PASS;
+#   ERROR  batch indices that are not 1..n (lines missing);
+#   ERROR  no judged process at all.
+# A process that stopped early under its budget, or released fewer than 8
+# modules, is named in a NOTE and not judged.
 #
 #   sh test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs --selftest
 #   sh test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs <build.log> [budget_kib_per_module]
@@ -27,51 +41,82 @@
 #     --entry src/app/test_runner_new/main.spl --backend=llvm --low-memory \
 #     --mode dynload --entry-closure --cache-dir <fresh> -o /tmp/a.out > build.log
 #
-# Budget default 1024 MiB + 93,000 KiB per released module: a ratchet about 6 %
-# above what the fix measures, not a target. Measured 2026-12-08 on
+# Budget default 256 MiB + 23,000 KiB per released module: a ratchet about
+# 6 % above the worst process measured, not a target. Measured 2026-12-08 on
 # src/app/test_runner_new/main.spl (260 modules, 8 MIR shard children, batches
-# of 8), largest child (shard 3, 32 modules), budget 3930 MiB:
-#   release/1.0.0 2f39e749db4: base stage2 bee9d40f001e8bc7 4550 MiB (FAIL),
-#                              fix  stage2 45a987bceb449764 3714 MiB (PASS)
-#   release/1.0.0 09b6f3a9a50: base 4218 MiB (FAIL), fix 3383 MiB (PASS)
-# What is left is the record-time .tldr companion parse (~59 % of the base
-# growth) and the lowering high-water mark; tighten the per-module budget when
-# either is fixed. See
-# doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md.
-# The incident grew by about 132-142 MiB per released module.
+# of 8), release/1.0.0 622a42a3866, stage2 57d57c5cd6fd4e9f: 8 processes,
+# growth 263-860 MiB, worst 860 MiB (32 modules, budget 974 MiB); with
+# SIMPLE_BOOTSTRAP=1 the worst is 920 MiB.
+# History of the worst process (growth to its last batch:done, which is what
+# this gate read before it took the highest line): 4550 MiB before the SMF
+# half was scoped, 3714 MiB after it (2f39e749db4), then the native-build
+# BuildCache stopped re-emitting .tldr companions at record time (#15285).
+# See doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md.
 # Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 
-FIXED_KIB=1048576
-DEFAULT_PER_MODULE_KIB=93000
+FIXED_KIB=262144
+DEFAULT_PER_MODULE_KIB=23000
+# A process may read a little under its schedule value right after it (the
+# first scope end trims the allocator: 4 MiB measured). Further below is a
+# swapped or otherwise undercounted run.
+DIP_KIB=65536
 
 growths() {
-  # stdin: build log; $1 budget KiB per module. stdout: one
-  # "<over_kib> <released> <growth_kib> <allowed_kib>" per judged process, then
-  # "skip <process> <reason>" per process that is not judged.
+  # stdin: build log; $1 budget KiB per module. stdout, one line per process:
+  #   "<over_kib> <released> <growth_kib> <allowed_kib>"   judged (reached its end mark)
+  #   "dead <over_kib> <released> <growth_kib> <allowed_kib>"  never reached its end
+  #       mark, yet its highest RSS is already over the budget of what it released
+  #   "skip <process> <reason>"                            not judged
+  #   "conflict <process> <index>"   two different batch:done lines for one index
+  #   "swapped <process>"            a phase line more than DIP_KIB below the schedule RSS
+  #   "failed <process> <index>"     a batch that did not report ok=true
+  #   "gap <process>"                batch indices are not 1..n
+  # A process opens at its schedule line and ends at the next schedule line or
+  # at the first line of another process (compile:start, build-session:). Its
+  # end mark is aot:mir_diagnostics:errors:start, printed after the last flush.
+  # EVERY phase line of the process counts toward its highest RSS, not only
+  # batch:done: the peak of a batch is inside it.
+  # Phase lines carry no process id, so the log must come from children that
+  # run one at a time. Two children that interleave put two different
+  # batch:done lines of one index into one process: a conflict, never a verdict.
   # Phase lines are printed twice (stderr + stdout twin) and the twin need not
-  # be adjacent: while the open process has no batch:done line yet, a schedule
-  # line with the text of its own
-  # schedule line is its twin, and within a process only the FIRST batch:done
-  # line of each index counts. A twin stream that lags a whole process behind
-  # repeats that process as a second one with the same growth: the count is
-  # inflated, the verdict value is not.
-  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" '
+  # be adjacent: a second batch:done line of an index with the SAME text is the
+  # twin, and a schedule line with the text of the open process's own schedule
+  # line is its twin while that process has no batch:done line. A twin stream
+  # that lags a whole process behind repeats that process as a second one with
+  # the same growth: the count is inflated, the verdict value is not.
+  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" -v dip="$DIP_KIB" '
     function rss(line) { return match(line, / rss_kib=[0-9]+/) ? substr(line, RSTART + 9, RLENGTH - 9) : "" }
     function num(line, key) { return match(line, key "[0-9]+") ? substr(line, RSTART + length(key), RLENGTH - length(key)) : "" }
     { line = $0; sub(/\+[0-9]+ms /, "", line) }
     / aot:staged_codegen:schedule / {
-      if (seg > 0 && batches[seg] == 0 && line == open) next
-      seg++; open = line; start[seg] = rss(line); next }
-    seg == 0 { next }
-    / aot:staged_codegen:batch:done index=[0-9]+ released=[0-9]+/ {
-      i = num(line, " index="); r = num(line, " released="); m = rss(line)
-      if (i == "" || r == "" || m == "" || ((seg, i) in seen)) next
-      seen[seg, i] = 1; released[seg] += r; batches[seg]++
-      if (m + 0 > top[seg] + 0) top[seg] = m }
+      if (open_seg && batches[seg] == 0 && line == openline) next
+      seg++; open_seg = 1; openline = line; start[seg] = rss(line); top[seg] = start[seg]; next }
+    / (compile:start|build-session:) / { open_seg = 0; next }
+    !open_seg { next }
+    { r = rss(line)
+      if (r != "") { if (r + 0 > top[seg] + 0) top[seg] = r; if (start[seg] != "" && r + 0 < start[seg] - dip) low[seg] = 1 } }
+    / aot:staged_codegen:batch:failed / { if (bad[seg] == "") bad[seg] = "failed " num(line, " index="); next }
+    / aot:staged_codegen:batch:done / {
+      i = num(line, " index="); n = num(line, " released=")
+      if (i == "" || n == "" || r == "") { if (bad[seg] == "") bad[seg] = "failed unreadable"; next }
+      if ((seg, i) in seen) { if (seen[seg, i] != line && bad[seg] !~ /^conflict/) bad[seg] = "conflict " i; next }
+      seen[seg, i] = line; released[seg] += n; batches[seg]++
+      if (i + 0 > last[seg] + 0) last[seg] = i
+      if (line !~ / ok=true( |$)/ && bad[seg] == "") bad[seg] = "failed " i
+      next }
+    / aot:mir_diagnostics:errors:start / { ended[seg] = 1 }
     END { for (s = 1; s <= seg; s++) {
-            if (start[s] == "" || batches[s] == 0) { printf "skip %d incomplete\n", s; continue }
-            if (released[s] < 8) { printf "skip %d %d-modules\n", s, released[s]; continue }
+            if (bad[s] != "") { printf "%s%s\n", (bad[s] ~ /^conflict/) ? "conflict " s " " : "failed " s " ", substr(bad[s], index(bad[s], " ") + 1); continue }
+            if (start[s] == "") { printf "skip %d no-rss\n", s; continue }
+            if (low[s]) { printf "swapped %d\n", s; continue }
+            if (batches[s] > 0 && last[s] + 0 != batches[s]) { printf "gap %d\n", s; continue }
             growth = top[s] - start[s]; allowed = fixed + released[s] * per
+            if (!ended[s]) {
+              if (growth > allowed) printf "dead %d %d %d %d\n", growth - allowed, released[s], growth, allowed
+              else printf "skip %d incomplete\n", s
+              continue }
+            if (released[s] < 8) { printf "skip %d %d-modules\n", s, released[s]; continue }
             printf "%d %d %d %d\n", growth - allowed, released[s], growth, allowed } }'
 }
 
@@ -80,17 +125,42 @@ verdict() {
   case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
   [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
   fits=$(growths "$2" < "$1")
+  clash=$(printf '%s\n' "$fits" | awk '$1 == "conflict" { printf "#%s(index %s) ", $2, $3 }')
+  if [ -n "$clash" ]; then
+    echo "ERROR — nothing was checked (two different batch:done lines for one index in process ${clash}: the children interleaved; phase lines carry no process id, rerun them one at a time)"
+    return 2
+  fi
+  broken=$(printf '%s\n' "$fits" | awk '$1 == "failed" { printf "#%s(batch %s) ", $2, $3 }')
+  if [ -n "$broken" ]; then
+    echo "ERROR — nothing was checked (a staged batch did not report ok=true in process ${broken}: a failed or withheld batch emits no objects, so its RSS is not the cost of a build)"
+    return 2
+  fi
+  low=$(printf '%s\n' "$fits" | awk '$1 == "swapped" { printf "#%s ", $2 }')
+  if [ -n "$low" ]; then
+    echo "ERROR — nothing was checked (RSS more than $((DIP_KIB / 1024)) MiB below the schedule value in process ${low}: resident pages were swapped out or RSS is otherwise undercounted; rerun without swap pressure)"
+    return 2
+  fi
+  holes=$(printf '%s\n' "$fits" | awk '$1 == "gap" { printf "#%s ", $2 }')
+  if [ -n "$holes" ]; then
+    echo "ERROR — nothing was checked (batch indices are not 1..n in process ${holes}: lines are missing from the log)"
+    return 2
+  fi
   skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s) ", $2, $3 }')
   [ -z "$skipped" ] || echo "NOTE — process(es) not judged: $skipped"
-  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | sort -k1 -n | tail -1) \
-    $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | wc -l)
+  rule="$((FIXED_KIB / 1024)) MiB + $2 KiB/module"
+  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 == "dead" && NF == 5 { print $2, $3, $4, $5 }' | sort -k1 -n | tail -1)
+  if [ $# -eq 6 ]; then
+    echo "FAIL — a process that never reached its end mark has staged MIR+codegen RSS growth $(($5 / 1024)) MiB ($4 modules) > budget $(($6 / 1024)) MiB ($rule)"
+    return 1
+  fi
+  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk 'NF == 4 && $1 ~ /^-?[0-9]+$/' | sort -k1 -n | tail -1) \
+    $(printf '%s\n' "$fits" | awk 'NF == 4 && $1 ~ /^-?[0-9]+$/' | wc -l)
   if [ $# -lt 7 ]; then
-    echo "ERROR — nothing was checked (no process with aot:staged_codegen:schedule and batch:done lines releasing >= 8 modules and carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
+    echo "ERROR — nothing was checked (no process with aot:staged_codegen:schedule, batch:done lines releasing >= 8 modules with ok=true and aot:mir_diagnostics:errors:start, all carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
     return 2
   fi
   over=$3 released=$4 growth=$5 allowed=$6 procs=$7
   case "$over$growth$allowed" in ''|*[!0-9-]*) echo "ERROR — nothing was checked (unparsable growth '$over $growth $allowed')"; return 2;; esac
-  rule="$((FIXED_KIB / 1024)) MiB + $2 KiB/module"
   if [ "$over" -gt 0 ]; then
     echo "FAIL — $procs process(es) checked, staged MIR+codegen RSS growth $((growth / 1024)) MiB (${released} modules) > budget $((allowed / 1024)) MiB ($rule)"
     return 1
@@ -100,11 +170,18 @@ verdict() {
 }
 
 fixture() {
-  # $1 growth KiB at the last batch, $2 batches of 8 modules, $3 processes;
-  # RSS rises linearly over the batches and every line has its twin.
-  awk -v g="$1" -v b="$2" -v p="$3" 'BEGIN { for (s = 1; s <= p; s++) for (m = 0; m <= b; m++) for (d = 0; d < 2; d++) {
-    if (m == 0) printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:schedule modules=260 batch=8 rss_kib=%d peak_kib=0 retained_objs=0\n", 54000 + d, 1250000 + s
-    else printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:batch:done index=%d released=8 rss_kib=%d peak_kib=0 retained_objs=1\n", 54000 + m * 20000 + d, m, 1250000 + s + int(g * m / b) } }'
+  # $1 growth KiB at the last batch, $2 batches of 8 modules, $3 processes,
+  # $4 KiB a mid-batch line stands above its batch:done (default 0). RSS rises
+  # linearly over the batches and every line has its twin. A process is: its
+  # schedule line, per batch a mid-batch line and the batch:done line, then the
+  # end mark.
+  awk -v g="$1" -v b="$2" -v p="$3" -v mid="${4:-0}" 'BEGIN { for (s = 1; s <= p; s++) for (m = 0; m <= b + 1; m++) for (d = 0; d < 2; d++) {
+    base = 1250000 + s; at = base + int(g * (m > b ? b : m) / b)
+    if (m == 0) printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:schedule modules=260 batch=8 rss_kib=%d peak_kib=0 retained_objs=0\n", 54000 + d, base
+    else if (m > b) printf "[BOOTSTRAP-PHASE] +%dms aot:mir_diagnostics:errors:start rss_kib=%d peak_kib=0 retained_objs=1\n", 54000 + m * 20000 + d, at
+    else {
+      if (d == 0) printf "[BOOTSTRAP-PHASE] +%dms aot:native_compile:collect:done rss_kib=%d peak_kib=0 retained_objs=1\n", 54000 + m * 20000 - 5, at + mid
+      printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:batch:done index=%d released=8 ok=true rss_kib=%d peak_kib=0 retained_objs=1\n", 54000 + m * 20000 + d, m, at } } }'
 }
 
 selftest() {
@@ -119,40 +196,64 @@ selftest() {
   { fixture 1000 4 1; fixture 4396032 4 1; } > "$d/mixed"
   fixture 4396032 4 1 | tr '\n' '\000' > "$d/nul"
   # Fewer than 8 released modules: not judged -> ERROR, never PASS.
-  fixture 4396032 4 1 | sed 's/released=8/released=1/' > "$d/small"
-  # Killed before the first batch finished: nothing judged -> ERROR.
-  fixture 4396032 4 1 | grep -v 'batch:done' > "$d/cut"
-  # A judged process plus a cut one: the cut one is noted, the verdict stands.
-  { fixture 1000 4 1; fixture 1000 4 1 | grep -v 'batch:done'; } > "$d/tail"
+  fixture 1000 4 1 | sed 's/released=8/released=1/' > "$d/small"
+  # Killed before the first batch finished, under budget: nothing judged -> ERROR.
+  fixture 1000 4 1 | grep -v 'batch:done\|errors:start' > "$d/cut"
+  # A judged process plus one that stopped early UNDER its budget: the early
+  # one is noted, the verdict stands.
+  { fixture 1000 4 1; fixture 1000 4 1 | grep -v 'index=[34] \|errors:start'; } > "$d/tail"
+  # A process that stopped early OVER the budget of what it released FAILs,
+  # after a passing one (dead), alone (deadonly) and with no batch at all
+  # (deadzero: 16 modules worth of nothing, judged against the fixed part).
+  { fixture 1000 4 1; fixture $((2 * (FIXED_KIB + 16 * per) + 2048)) 4 1 | grep -v 'index=[34] \|errors:start'; } > "$d/dead"
+  fixture $((2 * (FIXED_KIB + 16 * per) + 2048)) 4 1 | grep -v 'index=[34] \|errors:start' > "$d/deadonly"
+  { fixture 1000 4 1; fixture 100 4 1 $((FIXED_KIB + 1)) | grep -v 'batch:done\|errors:start'; } > "$d/deadzero"
   # Twins NOT adjacent (stdout buffered behind stderr): all first copies, then
   # all twins. The true growth must still FAIL, and never double `released`.
   { fixture 4396032 4 1 | awk 'NR % 2 == 1'; fixture 4396032 4 1 | awk 'NR % 2 == 0'; } > "$d/lag"
-  # The peak is an earlier batch, not the last: the highest batch:done counts.
+  # The peak is an earlier batch, not the last: the highest line counts.
   # 3/4 of this growth is just over the budget, so only batch 3 can fail it.
-  fixture $((edge * 4 / 3 + 4096)) 4 1 | awk '/index=4 /{ sub(/rss_kib=[0-9]+/, "rss_kib=1250000") } { print }' > "$d/dip"
+  fixture $((edge * 4 / 3 + 4096)) 4 1 | awk '/index=4 |errors:start|collect:done rss_kib=[0-9]+/{ if ($0 ~ /index=4 |errors:start/ || ++c > 3) sub(/rss_kib=[0-9]+/, "rss_kib=1250001") } { print }' > "$d/dip"
+  # The peak is INSIDE a batch: every batch:done is under budget, a mid-batch
+  # line is over it (peak); the same line just under it passes (peakok).
+  fixture 1000 4 1 $((edge + 1)) > "$d/peak"; fixture 1000 4 1 $((edge - 1000)) > "$d/peakok"
+  # Two children interleaved: two different batch:done lines per index.
+  { fixture 1000 4 1 | grep schedule; fixture 7000000 4 1 | grep schedule
+    fixture 1000 4 1 | grep -v schedule | awk 'NR % 2 == 1' > "$d/a"; fixture 7000000 4 1 | grep -v schedule | awk 'NR % 2 == 1' > "$d/b"
+    paste -d '\n' "$d/a" "$d/b"; } > "$d/inter"
+  # A line below the schedule RSS: swapped out (or otherwise undercounted).
+  fixture 1000 4 1 | awk '/index=2 /{ sub(/rss_kib=[0-9]+/, "rss_kib=900000") } { print }' > "$d/swapped"
+  # A few MiB under the schedule value right after it is allocator trim, not swap.
+  fixture 1000 4 1 | awk '/index=1 /{ sub(/rss_kib=[0-9]+/, "rss_kib=1246000") } { print }' > "$d/trim"
+  # A failed or withheld batch (ok=false), a batch:failed line, and a
+  # batch:done line of a compiler that predates ok= are never a verdict.
+  fixture 1000 4 1 | sed '/index=3 /s/ok=true/ok=false/' > "$d/notok"
+  fixture 1000 4 1 | sed '/index=3 /s/batch:done index=3 released=8 ok=true/batch:failed index=3/' > "$d/failed"
+  fixture 1000 4 1 | sed 's/ ok=true//' > "$d/nook"
+  # A missing batch index: lines were lost.
+  fixture 1000 4 1 | grep -v 'index=2 ' > "$d/gap"
+  # Lines of a later process that is not a staged one (the link child) are
+  # not charged to the last staged process.
+  { fixture 1000 4 1; echo "[BOOTSTRAP-PHASE] +0ms compile:start rss_kib=350000 peak_kib=0 retained_objs=0"
+    echo "[BOOTSTRAP-PHASE] +9ms phase5:mode_dispatch:start rss_kib=99000000 peak_kib=0 retained_objs=0"; } > "$d/next"
   # No rss_kib= (SIMPLE_PHASE_RSS unset): ERROR.
   fixture 1000 4 1 | sed 's/ rss_kib=[0-9]*//' > "$d/norss"
-  verdict "$d/fail" "$per" >/dev/null; f=$?
-  verdict "$d/pass" "$per" >/dev/null; p=$?
-  verdict "$d/trn" "$per" >/dev/null; tn=$?
-  verdict "$d/mixed" "$per" >/dev/null; x=$?
-  verdict "$d/nul" "$per" >/dev/null; z=$?
-  verdict "$d/small" "$per" >/dev/null; s=$?
-  verdict "$d/cut" "$per" >/dev/null; c=$?
-  verdict "$d/tail" "$per" >/dev/null; t=$?
-  verdict "$d/lag" "$per" >/dev/null; g=$?
+  v() { verdict "$d/$1" "$per" >/dev/null; echo $?; }
+  got="fail=$(v fail) pass=$(v pass) trn=$(v trn) mixed=$(v mixed) nul=$(v nul) small=$(v small) cut=$(v cut) tail=$(v tail)"
+  got="$got dead=$(v dead) deadonly=$(v deadonly) deadzero=$(v deadzero) lag=$(v lag) dip=$(v dip) peak=$(v peak) peakok=$(v peakok)"
+  got="$got inter=$(v inter) swapped=$(v swapped) notok=$(v notok) failed=$(v failed) nook=$(v nook) gap=$(v gap) next=$(v next) trim=$(v trim) norss=$(v norss) missing=$(v missing)"
   lagn=$(verdict "$d/lag" "$per" | grep -c '^FAIL — [12] process(es) checked, staged MIR+codegen RSS growth 4293 MiB (32 modules) > budget ')
-  verdict "$d/dip" "$per" >/dev/null; dp=$?
-  verdict "$d/norss" "$per" >/dev/null; r=$?
-  verdict "$d/missing" "$per" >/dev/null; m=$?
+  deadm=$(verdict "$d/dead" "$per" | grep -c '^FAIL — a process that never reached its end mark .* (16 modules) > budget ')
+  interm=$(verdict "$d/inter" "$per" | grep -c '^ERROR — nothing was checked (two different batch:done lines for one index ')
+  peakm=$(verdict "$d/peak" "$per" | grep -c '^FAIL — 1 process(es) checked, ')
   verdict "$d/pass" 0.2k >/dev/null; b=$?
   verdict "$d/pass" 0 >/dev/null; zb=$?
   rm -rf "$d"
-  if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $tn -eq 1 ] && [ $x -eq 1 ] && [ $z -eq 1 ] && [ $s -eq 2 ] &&
-      [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $dp -eq 1 ] && [ $r -eq 2 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ]; then
-    echo "selftest PASS — 14 fixture(s)"; return 0
+  want="fail=1 pass=0 trn=1 mixed=1 nul=1 small=2 cut=2 tail=0 dead=1 deadonly=1 deadzero=1 lag=1 dip=1 peak=1 peakok=0 inter=2 swapped=2 notok=2 failed=2 nook=2 gap=2 next=0 trim=0 norss=2 missing=2"
+  if [ "$got" = "$want" ] && [ "$lagn" -eq 1 ] && [ "$deadm" -eq 1 ] && [ "$interm" -eq 1 ] && [ "$peakm" -eq 1 ] && [ $b -eq 2 ] && [ $zb -eq 2 ]; then
+    echo "selftest PASS — 27 fixture(s)"; return 0
   fi
-  echo "selftest FAIL — fail=$f pass=$p trn=$tn mixed=$x nul=$z small=$s cut=$c tail=$t lag=$g/$lagn dip=$dp norss=$r missing=$m badbudget=$b zerobudget=$zb"; return 2
+  echo "selftest FAIL — $got (want $want) lag=$lagn dead=$deadm inter=$interm peak=$peakm badbudget=$b zerobudget=$zb"; return 2
 }
 
 selftest || exit 2

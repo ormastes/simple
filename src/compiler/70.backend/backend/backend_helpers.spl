@@ -50,6 +50,7 @@ use compiler.mir_opt.typed_storage_view_declaration.{MirTypedStorageViewDeclarat
 use compiler.mir_opt.typed_storage_view_producer.{produce_mir_typed_storage_views_v1}
 use std.io_runtime.{env_get_opt}
 use std.nogc_sync_mut.io.process_ops.{eprint}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
     transient_scope_end, transient_promote}
@@ -470,6 +471,19 @@ pub fn compile_module_for_smf_part_scoped_v1(
         retained_cranelift_triple, retained_cranelift_cpu_v2,
         retained_cranelift_features_v2)
 
+# Whether `backend_name` resolves to the built-in llvm lane, by the same rule
+# as compile_module_with_backend_target_cpu_storage_bindings: the literal
+# name, or "auto"/"" outside a release build (a release build resolves those
+# to llvm-lib).
+# reason: raw backend name from compile options and the release flag
+@allow(primitive_api)
+pub fn backend_helper_resolves_to_llvm_v1(backend_name: text, is_release: bool) -> bool:
+    if backend_name == "llvm":
+        return true
+    (backend_name == "auto" or backend_name == "") and not is_release
+
+var _g_codegen_scope_sha256_warm: bool = false
+
 fn compile_module_with_backend_scope_decided_v1(
     scope_wanted: bool,
     backend_name: text, module: MirModule, is_release: bool,
@@ -481,12 +495,22 @@ fn compile_module_with_backend_scope_decided_v1(
     retained_cranelift_features_v2: [text]
 ) -> Result<CompiledModule, CompileError>:
     var scoped = scope_wanted
-    val llvm_lane = backend_name == "llvm"
+    # The lane the name RESOLVES to, as
+    # compile_module_with_backend_target_cpu_storage_bindings resolves it:
+    # "auto" and "" are the llvm lane outside a release build.
+    val llvm_lane = backend_helper_resolves_to_llvm_v1(backend_name, is_release)
     if scoped:
         # Warm the module-global bootstrap LLVM name index before the scope;
         # built inside it, scope end frees the tables that later modules still
         # trust (see llvm_codegen_adapter.spl, same warm-up).
         bootstrap_llvm_name_index_ensure()
+        # sha256's pure-Simple fallback fills a process-wide round-constant
+        # table on first use. The opt-in DCE validation and result-ABI capture
+        # digest inside the scope; filled there, scope end would free the
+        # table while its ready flag stays set.
+        if not _g_codegen_scope_sha256_warm and transient_array_scope_state_v1() == 0:
+            val _warm_sha = sha256_text("")
+            _g_codegen_scope_sha256_warm = true
     if scoped and llvm_lane:
         # Tool discovery fills process-lifetime caches; a cold first module
         # must not publish scope-owned text into them (same warm-up as
@@ -510,6 +534,11 @@ fn compile_module_with_backend_scope_decided_v1(
     val strings_kept = paused and (not llvm_lane or llvm_bootstrap_string_globals_retain_for_scope())
     val kept = strings_kept and transient_promote<Result<CompiledModule, CompileError>>(compiled)
     val ended = transient_scope_end()
+    if llvm_lane and (not paused or not strings_kept or not ended):
+        # The cache still points into the scope that just ended. An Err here
+        # would let a staged driver go on to the next module over that
+        # dangling text; both native llvm lanes panic at this point too.
+        panic("LLVM codegen scope ownership failed")
     if paused and kept and ended:
         return compiled
     eprint("[codegen-scope] WARNING result promotion failed (paused={paused} kept={kept} ended={ended}): module={module.name}")

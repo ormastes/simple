@@ -1,7 +1,9 @@
 # MIR shard child grows ~1 GB per staged batch: what is resident (2026-12-07)
 
-Status: PARTLY FIXED. The SMF half is scoped; the record-time `.tldr` emit
-(the largest term) and the lowering high-water mark are open.
+Status: FIXED for the SMF half (#15288) and the record-time `.tldr` emit
+(#15285, a different change: the native-build BuildCache binds no companion
+root). The lowering high-water mark is open. Gate hardened 2026-12-08, see
+"Follow-up".
 
 ## Symptom
 
@@ -127,9 +129,10 @@ per-run cache scope):
 
 No run printed a `[codegen-scope] WARNING`.
 
-Gate: `test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs` judges
-the growth from `aot:staged_codegen:schedule` to the highest `batch:done`
-against `1024 MiB + 93,000 KiB per released module`.
+Gate: `test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs`. As landed
+it judged the growth from `aot:staged_codegen:schedule` to the highest
+`batch:done` against `1024 MiB + 93,000 KiB per released module`; see
+"Follow-up" for its current rules and budget.
 
 ## Not fixed
 
@@ -176,3 +179,61 @@ SCV projected inventory read was O(entries x prefixes) (fixed by
 `93a9ba1ae45`, #15258). Both binaries of that pair carry the same local,
 uncommitted bypass of that read (it falls through to the full admitted-digest
 read). The `2f39e749db4` pair has no local change.
+
+## Follow-up (2026-12-08): the gate was fail-open
+
+Review of #15288 after it merged found six ways the gate printed PASS for a
+log it had not judged. Each has a fixture in the selftest (27 fixtures) and is
+now a FAIL or an ERROR:
+
+| log | as landed | now |
+|---|---|---|
+| a child that dies before its end mark at 10 GB | PASS | FAIL (growth against the budget of what it released) |
+| two interleaved children | PASS | ERROR (two different `batch:done` lines for one index) |
+| RSS below the schedule value (swapped run) | PASS | ERROR (more than 64 MiB below; 4 MiB of allocator trim is real) |
+| peak inside a batch, every `batch:done` low | PASS | FAIL (the highest phase line of the process counts) |
+| a failed or withheld batch | PASS, modules credited | ERROR (`batch:done` now carries `ok=`; anything but `ok=true` is refused) |
+| a missing batch index | PASS | ERROR (indices must be 1..n) |
+
+A process now ends at the next schedule line or at the first line of another
+process, so a link child's lines are not charged to the last shard. Its end
+mark is `aot:mir_diagnostics:errors:start`. A log of a compiler that predates
+`ok=` is an ERROR.
+
+Budget re-centred on release/1.0.0 `622a42a3866` (after #15285): `256 MiB +
+23,000 KiB per released module`. test_runner_new, stage2 `57d57c5cd6fd4e9f`:
+8 processes, growth 263-860 MiB, worst 860 MiB against 974 MiB (920 MiB under
+`SIMPLE_BOOTSTRAP=1`); largest
+process 2,836 MiB by `time -v`.
+
+Compiler side, `compile_module_with_backend_scope_decided_v1`:
+
+- a failed string-global retention panics, as both native llvm lanes do; it
+  used to return Err, and a staged driver then went on over the dangling
+  cache;
+- the llvm lane is derived from the resolved backend
+  (`backend_helper_resolves_to_llvm_v1`: `auto` and `""` outside a release
+  build), not from the literal name;
+- sha256's round-constant table is filled once before the first scope (the
+  opt-in DCE validation and result-ABI capture digest inside it).
+
+Evidence for the follow-up, test_runner_new at `622a42a3866` (260 modules, 8
+shards, fresh caches, 12 GB cgroup, content-hash multisets):
+
+| run | stage2 | largest process | gate | output |
+|---|---|---|---|---|
+| base (release tip) | `5f2de5a62380a6cd` | 2,833 MiB | ERROR (no `ok=`) | reference |
+| follow-up | `57d57c5cd6fd4e9f` | 2,836 MiB | PASS, 860 MiB | 272 objects and 260 SMF parts identical to base |
+| follow-up, `SIMPLE_BOOTSTRAP=1` | same | 2,903 MiB | PASS, 920 MiB | reference for the next row |
+| follow-up, `SIMPLE_BOOTSTRAP=1 SIMPLE_CODEGEN_MODULE_SCOPE=0` | same | 4,136 MiB | FAIL, 2,695 MiB | 272 objects and 260 SMF parts identical |
+
+All 8 shard workers pass in every run. Every run then fails the final link on
+the same undefined `rt_font_load_bytes` (base included), so there is no linked
+app to compare at this commit. No run printed a `[codegen-scope] WARNING`.
+
+The `SIMPLE_BOOTSTRAP=1` pair is the whole 260-module closure with the SMF
+scope on and off, which replaces the 66-module A/B the default was first
+changed on. A Stage 2 build through `bootstrap-from-scratch.sh
+--stop-after-stage2` cannot test it: Stage 2 is compiled by the Rust seed,
+which never runs this driver code. The lane that does is Stage 3 (the
+self-hosted compiler over the full CLI), which was not run here.
