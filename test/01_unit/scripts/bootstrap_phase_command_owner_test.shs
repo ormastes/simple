@@ -16,17 +16,43 @@ export PHASE_LOADER_ORACLE
 trap 'chmod -R u+w "$tmp" 2>/dev/null || :; rm -rf "$tmp"' EXIT HUP INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-mkdir -p "$tmp/source/scripts/bootstrap" "$tmp/runtime/deps" \
-  "$tmp/source/test/01_unit/compiler" "$tmp/source/test/01_unit/compiler/interpreter" \
+mkdir -p "$tmp/source/scripts/bootstrap/lib" "$tmp/source/scripts/check/lib" \
+  "$tmp/runtime/deps" \
+  "$tmp/source/test/01_unit/compiler/bootstrap" \
+  "$tmp/source/test/01_unit/compiler/interpreter" \
   "$tmp/source/test/01_unit/compiler/loader" \
   "$tmp/source/test/02_integration/app" \
-  "$tmp/source/test/01_unit/lib" "$tmp/source/src/lib" "$tmp/source/tools" \
+  "$tmp/source/test/01_unit/lib" \
+  "$tmp/source/src/compositions/kernel_llvm_cranelift" \
+  "$tmp/source/src/compiler" "$tmp/source/src/app/simple_lsp_mcp" "$tmp/source/src/lib" \
+  "$tmp/source/tools" \
   "$tmp/work" "$tmp/stage2-admitted" "$tmp/bin"
 mkdir -p "$tmp/source/scripts/resource"
 cp "$root/scripts/resource/process-tree-rss-watchdog.pl" "$tmp/source/scripts/resource/"
 cp "$root/scripts/bootstrap/bootstrap-session-exec.c" "$tmp/source/scripts/bootstrap/"
-cp "$root/scripts/bootstrap/run-process-group-timeout.shs" \
-  "$tmp/source/scripts/bootstrap/run-process-group-timeout.shs"
+cat >"$tmp/source/scripts/bootstrap/run-process-group-timeout.shs" <<'EOF'
+#!/bin/sh
+# Keep measured tasks inside the outer campaign watchdog's session/process
+# group so nested short-lived fixture rows do not race with /proc sampling.
+set -eu
+shift 2
+rc=0
+"$@" || rc=$?
+if [ -n "${SIMPLE_PROCESS_TREE_RSS_RECEIPT:-}" ]; then
+  printf 'status=complete\nexit_status=%s\nquiescent=1\nobserver_errors=0\n' "$rc" \
+    >"$SIMPLE_PROCESS_TREE_RSS_RECEIPT"
+fi
+exit "$rc"
+EOF
+chmod +x "$tmp/source/scripts/bootstrap/run-process-group-timeout.shs"
+cp "$root/scripts/bootstrap/lib/tree-rss-policy.shs" \
+  "$tmp/source/scripts/bootstrap/lib/tree-rss-policy.shs"
+cp "$root/scripts/bootstrap/phase-c-fullcli-dispatch-probe.shs" \
+  "$tmp/source/scripts/bootstrap/phase-c-fullcli-dispatch-probe.shs"
+cp "$root/scripts/bootstrap/run-native-aot-suite.shs" \
+  "$tmp/source/scripts/bootstrap/run-native-aot-suite.shs"
+cp "$root/scripts/bootstrap/validate-native-aot-evidence.pl" \
+  "$tmp/source/scripts/bootstrap/validate-native-aot-evidence.pl"
 cp "$root/scripts/bootstrap/windows-process-group-rss.awk" \
   "$tmp/source/scripts/bootstrap/windows-process-group-rss.awk"
 cp "$root/scripts/bootstrap/validate-test-runner-json.pl" \
@@ -37,6 +63,12 @@ cp "$root/scripts/bootstrap/phase3-expanded-test-runner.shs" \
   "$root/scripts/bootstrap/phase3-nested-test-inventory.shs" \
   "$root/scripts/bootstrap/validate-jest-json.pl" \
   "$tmp/source/scripts/bootstrap/"
+cp "$root/scripts/check/check-stage2-publication-commit.shs" \
+  "$tmp/source/scripts/check/check-stage2-publication-commit.shs"
+cp "$root/scripts/check/lib/bootstrap-stage3-provenance.shs" \
+  "$tmp/source/scripts/check/lib/bootstrap-stage3-provenance.shs"
+cp -R "$root/scripts/check/lib/bootstrap-stage3" \
+  "$tmp/source/scripts/check/lib/bootstrap-stage3"
 printf 'category\tpath\treason\n' \
   >"$tmp/source/scripts/bootstrap/phase3-nested-test-policy.tsv"
 git -C "$tmp/source" init -q
@@ -54,9 +86,15 @@ chmod 500 "$tmp/runtime/deps" "$tmp/runtime"
 : >"$tmp/executions"
 : >"$tmp/source/test/01_unit/compiler/fixture_spec.spl"
 : >"$tmp/source/test/01_unit/compiler/fixture_test.spl"
+: >"$tmp/source/test/01_unit/compiler/bootstrap/fixture_spec.spl"
+: >"$tmp/source/test/01_unit/compiler/interpreter/fixture_spec.spl"
 : >"$tmp/source/$loader_oracle"
 : >"$tmp/source/test/02_integration/app/mcp_stdio_integration_spec.spl"
 : >"$tmp/source/test/01_unit/lib/expanded_fixture_spec.spl"
+cat >"$tmp/source/src/app/simple_lsp_mcp/main.spl" <<'EOF'
+val SERVER_NAME = "simple-lsp-mcp"
+val SERVER_VERSION = "0.1.0"
+EOF
 
 # Git-for-Windows reports NTFS paths as 755/644 even after chmod.  The
 # production verifier receives POSIX modes on supported bootstrap hosts; this
@@ -72,7 +110,79 @@ chmod +x "$tmp/bin/stat"
 
 cat >"$tmp/tool" <<'EOF'
 #!/bin/sh
-printf '%s\t%s\t%s\n' "$(basename "$0")" "${SIMPLE_BINARY:-}" "$*" >>"$PHASE_EXECUTIONS"
+if [ "${1:-}" = duplicate-check ] && [ "${2:-}" = --help ]; then
+  printf '%s\n' 'Usage: simple duplicate-check [options]'
+  exit 0
+fi
+if [ "$(basename "$0")" = simple_lsp_mcp_server ] && [ "${1:-}" = --version ]; then
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) printf 'simple-lsp-mcp 0.1.0\r\n' ;;
+    *) printf 'simple-lsp-mcp 0.1.0\n' ;;
+  esac
+  exit 0
+fi
+if [ "${1:-}" = check ] && [ "${2:-}" = --help ]; then
+  if [ "${SIMPLE_SCV_INVENTORY_COLD_INIT:-}" = 1 ]; then
+    head40=0123456789abcdef0123456789abcdef01234567
+    d64=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    mkdir -p build/scv/source-inventory
+    printf '%s\n' \
+      "$d64" \
+      'simple-compile-event-cursor-v3' \
+      "git_head=$head40" \
+      'filesystem_rows=0' \
+      "filesystem_digest=$d64" \
+      "inventory_digest=$d64" \
+      'inventory_generation=0' \
+      "untracked_src_digest=$d64" \
+      "untracked_test_digest=$d64" \
+      "untracked_membership_digest=$d64" >build/scv/source-inventory/CURRENT
+  fi
+  exit 0
+fi
+case " $* " in
+  *' --format text '*)
+    aot_suite=${1:-}
+    aot_backend=
+    for aot_arg in "$@"; do
+      case "$aot_arg" in
+        --native-backend=*) aot_backend=${aot_arg#*=} ;;
+      esac
+    done
+    [ -n "$aot_suite" ] && [ -n "$aot_backend" ] && [ -n "${SIMPLE_BINARY:-}" ] || exit 25
+    aot_producer_sha=$(sha256sum "$SIMPLE_BINARY" | awk '{print $1}')
+    aot_prefix=$(printf '%.16s' "$aot_producer_sha")
+    aot_tmp=$(CDPATH= cd -- "$TMPDIR" && pwd -P)
+    aot_idx=0
+    if [ -d "$aot_suite" ]; then
+      aot_specs=$(find "$aot_suite" -type f -name '*_spec.spl' | LC_ALL=C sort)
+    else
+      aot_specs=$aot_suite
+    fi
+    for aot_spec in $aot_specs; do
+      aot_idx=$((aot_idx + 1))
+      aot_out="$aot_tmp/aot-$aot_backend-$aot_prefix-$aot_idx.bin"
+      printf '\177ELF\002\001\001\000' >"$aot_out"
+      chmod +x "$aot_out"
+      printf '  PASS  %s (1 passed, 1ms)\n' "$aot_spec"
+      printf 'native-aot-invocation|{"spec":"%s","output":"%s","backend":"%s","producer_sha256":"%s","compiler":"%s","argv":["native-build","--backend","%s","--threads","%s","--output","%s","--entry","%s","--runtime-bundle","core-c-bootstrap","--cache-dir","%s.cache","--runtime-path","%s","--entry-closure","--refresh-source-authority"]}\n' \
+        "$aot_spec" "$aot_out" "$aot_backend" "$aot_producer_sha" "$SIMPLE_BINARY" \
+        "$aot_backend" "${SIMPLE_NATIVE_BUILD_THREADS:-1}" "$aot_out" "$aot_spec" \
+        "$aot_out" "${SIMPLE_RUNTIME_PATH:-}"
+      printf '[native] Running %s\n' "$aot_out"
+    done
+    printf 'Results: %d total, %d passed, 0 failed\n' "$aot_idx" "$aot_idx"
+    exit 0
+    ;;
+esac
+exec_tool_name=$(basename "$0")
+if [ "${PHASE_PARALLEL_TAG_REPO_ROW:-0}" = 1 ] && \
+   [ "$exec_tool_name" = simple_test_runner ]; then
+  case "${SIMPLE_NATIVE_BUILD_CACHE_DIR:-}" in
+    */repository_full_tests) exec_tool_name=repo_test_row ;;
+  esac
+fi
+printf '%s\t%s\t%s\n' "$exec_tool_name" "${SIMPLE_BINARY:-}" "$*" >>"$PHASE_EXECUTIONS"
 case "${1:-}" in
   test/01_unit/compiler/bootstrap|test/01_unit/compiler/interpreter|test/01_unit/compiler/loader/module_loader_relocation_spec.spl|test/01_unit/compiler/loader/module_load_intent_spec.spl)
     [ "${SIMPLE_BIN:-}" = "${SIMPLE_BINARY:-}" ] || exit 24
@@ -91,7 +201,7 @@ fi
 if [ "${PHASE_REPLACE_COMMAND_RECEIPT:-0}" = 1 ] && \
    [ "$(basename "$0")" = simple_test_runner ] && \
    [ "${1:-}" = test/01_unit/compiler/bootstrap ]; then
-  receipt=$(find "$(dirname "$SIMPLE_BINARY")" -name 'command-owners.*.env' -type f | head -n 1)
+  receipt=$(find "$(dirname "$(dirname "$SIMPLE_BINARY")")" -name 'command-owners.*.env' -type f | head -n 1)
   chmod u+w "$receipt"
   printf '\n# replaced by fixture\n' >>"$receipt"
 fi
@@ -172,14 +282,20 @@ printf '%s\n' "$*" >>"$PHASE_INVOCATIONS"
 if [ "${1:-}" = --version ]; then exit 0; fi
 if [ "${1:-}" = native-build ]; then
   output=""
+  emit_object=0
   while [ "$#" -gt 0 ]; do
+    if [ "$1" = --emit-object ]; then emit_object=1; fi
     if [ "$1" = --output ]; then shift; output=$1; fi
     shift
   done
   [ -n "$output" ] || exit 2
   mkdir -p "$(dirname "$output")"
-  cp "$PHASE_TOOL" "$output"
-  chmod +x "$output"
+  if [ "$emit_object" = 1 ]; then
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\076\000' >"$output"
+  else
+    cp "$PHASE_TOOL" "$output"
+    chmod +x "$output"
+  fi
   if [ "${PHASE_TAMPER_STAGE4_SNAPSHOT:-0}" = 1 ]; then
     printf '\n# tampered Stage4 compiler snapshot\n' >>"$0"
   fi
@@ -193,6 +309,10 @@ EOF
 chmod +x "$tmp/stage2-admitted/compiler"
 compiler="$tmp/stage2-admitted/compiler"
 compiler_sha=$(sha256sum "$compiler" | awk '{print $1}')
+cat >"$tmp/stage2-admitted/sanity.env" <<'EOF'
+schema=simple-bootstrap-sanity-evidence-v1
+EOF
+sanity_sha=$(sha256sum "$tmp/stage2-admitted/sanity.env" | awk '{print $1}')
 cat >"$tmp/stage2-admitted/admission.env" <<EOF
 schema=simple-bootstrap-stage2-admission-v2
 status=admitted
@@ -201,6 +321,8 @@ candidate_sha256=$compiler_sha
 runtime_authority_path=$tmp/runtime
 hosted_runtime_relative_path=deps/libspl_hosted_runtime-fixture.rlib
 hosted_runtime_sha256=$runtime_sha
+sanity_evidence_path=$tmp/stage2-admitted/sanity.env
+sanity_evidence_sha256=$sanity_sha
 EOF
 
 status=0
@@ -284,6 +406,7 @@ grep -F 'task=compiler_bootstrap_compile_tests|' "$tmp/work/summary.env" | \
 status=0
 PATH="$tmp/bin:$PATH" PHASE_INVOCATIONS="$tmp/invocations" \
 PHASE_EXECUTIONS="$tmp/parallel-executions" PHASE_TOOL="$tmp/tool" \
+PHASE_PARALLEL_TAG_REPO_ROW=1 \
 BOOTSTRAP_VERIFY_BUILD_THREADS=12 BOOTSTRAP_VERIFY_TEST_WORKERS=12 \
 BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=600 \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
@@ -300,6 +423,8 @@ if grep -F 'simple_test_runner' "$tmp/parallel-executions" | \
    grep -Ev -- '--parallel --max-workers=12( --json)?$' >/dev/null; then
   fail "a phase test runner invocation did not receive 12 workers"
 fi
+grep -Fq 'repo_test_row' "$tmp/parallel-executions" ||
+  fail "12-worker fixture did not execute repository full test rows"
 grep -Fq 'overall=PASS' "$tmp/parallel-work/summary.env" ||
   fail "12-worker fixture did not retain passing evidence"
 
@@ -338,7 +463,7 @@ grep -F 'task=mcp_behavior_compile|' "$tmp/work/summary.env" |
   fail "MCP compile behavior was not command-owner checked"
 grep -Fq 'task=repository_full_tests|result=PASS|status=0' "$tmp/work/summary.env" ||
   fail "Phase 4 repository inventory did not pass"
-grep -Fq 'spec_count=5|passed_count=5|skipped_spec_count=0|category_count=2|timeout_count=0|crash_count=0' \
+grep -Fq 'spec_count=7|passed_count=7|skipped_spec_count=0|category_count=2|timeout_count=0|crash_count=0' \
   "$tmp/work/summary.env" || fail "Phase 4 repository inventory counts are not exact"
 grep -Fq 'task=phase3_expanded_tests|result=PASS|status=0' "$tmp/work/summary.env" ||
   fail "expanded Phase 3 inventory did not pass"
@@ -374,7 +499,7 @@ PATH="$tmp/bin:$PATH" PHASE_NO_FOCUSED_JSON=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=600 \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/no-focused-json-work" \
     --timeout-seconds=30 || status=$?
@@ -391,7 +516,7 @@ PATH="$tmp/bin:$PATH" PHASE_INVOCATIONS="$tmp/invocations" \
 PHASE_EXECUTIONS="$tmp/executions" PHASE_TOOL="$tmp/tool" \
 BOOTSTRAP_VERIFY_NATIVE_INTERNAL_TIMEOUT=600 \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/work" --timeout-seconds=30 || status=$?
 [ "$status" -eq 0 ] || fail "same-lineage command-owner retry was rejected"
@@ -407,7 +532,7 @@ mv "$tmp/stage2-admitted/admission.v1" "$tmp/stage2-admitted/admission.env"
 status=0
 PATH="$tmp/bin:$PATH" PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-  --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+  --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
   --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
   --runtime-path="$tmp/runtime" --work-root="$tmp/work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "unbound v1 hosted runtime was admitted"
@@ -430,7 +555,7 @@ status=0
 PATH="$tmp/bin:$PATH" PHASE_FAIL_NATIVE_BUILD=1 PHASE_INVOCATIONS="$tmp/invocations" \
 PHASE_EXECUTIONS="$tmp/executions" PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "failed compiled-tool build was admitted"
@@ -444,7 +569,7 @@ PATH="$tmp/bin:$PATH" PHASE_FAIL_CLI_BUILD=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/cli-failed-work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "runner without a full CLI owner was admitted"
@@ -466,7 +591,7 @@ PATH="$tmp/bin:$PATH" PHASE_SKIPPED_FULL_INVENTORY=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/skipped-work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "skipped-only repository row was admitted"
@@ -485,7 +610,7 @@ PATH="$tmp/bin:$PATH" PHASE_VACUOUS_BOOTSTRAP=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/vacuous-bootstrap-work" \
     --timeout-seconds=30 || status=$?
@@ -508,7 +633,7 @@ for failed_mode in PHASE_FALSE_OUTER_SUCCESS PHASE_FALSE_SPEC_SUCCESS \
     PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
     PHASE_TOOL="$tmp/tool" \
     sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-      --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+      --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
       --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
       --runtime-path="$tmp/runtime" --work-root="$failed_work" --timeout-seconds=30 || status=$?
   [ "$status" -ne 0 ] || fail "zero-exit failed JSON mode $failed_mode was admitted"
@@ -535,7 +660,7 @@ PATH="$tmp/bin:$PATH" PHASE_AMBIGUOUS_REPOSITORY_JSON=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/ambiguous-repository-json-work" \
     --timeout-seconds=30 || status=$?
@@ -557,7 +682,7 @@ status=0
 PATH="$tmp/bin:$PATH" PHASE_TAMPER_COMMAND_OWNER=1 PHASE_INVOCATIONS="$tmp/invocations" \
 PHASE_EXECUTIONS="$tmp/executions" PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/tampered-work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "mutated command owner was admitted"
@@ -572,7 +697,7 @@ PATH="$tmp/bin:$PATH" PHASE_REPLACE_COMMAND_RECEIPT=1 \
 PHASE_INVOCATIONS="$tmp/invocations" PHASE_EXECUTIONS="$tmp/executions" \
 PHASE_TOOL="$tmp/tool" \
   sh "$root/scripts/bootstrap/bootstrap-phase-verification.shs" \
-    --phase=stage3 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
+    --phase=stage4 --compiler="$compiler" --compiler-sha256="$compiler_sha" \
     --strategy=full --hash-policy=canonical --source-root="$tmp/source" \
     --runtime-path="$tmp/runtime" --work-root="$tmp/receipt-tampered-work" --timeout-seconds=30 || status=$?
 [ "$status" -ne 0 ] || fail "replaced command-owner receipt was admitted"
