@@ -28,3 +28,10 @@ stat memos, bundle metadata, staged entry objects, and archives locally.
 
 The projection fixture changes a header while preserving file size and
 timestamp, then checks that only rows subject to content validation survive.
+
+A successful Windows rung with complete essentials evidence projects its
+runtime cache before diagnostic upload. Missing or failed essentials defer
+projection until after diagnostic retention. An early projection failure
+blocks cache publication. The projection receipt records retained regular
+file paths and logical bytes. Before and removed bytes use the supervised
+endpoint only when the climb selected the exact workflow-owned runtime root.
