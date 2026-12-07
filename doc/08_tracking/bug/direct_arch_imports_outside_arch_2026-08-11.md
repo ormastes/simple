@@ -1,7 +1,7 @@
 # 7 direct arch imports outside `arch/` (AC-3 violation)
 
 **Date:** 2026-08-11
-Status: RESOLVED — measured 0 on 2026-11-25 (see bottom section).
+Status: FIXED (P2) — resolved, measured 0 on 2026-11-25 and 2026-12-07.
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 **Severity:** Medium (portability contract)
 
@@ -121,3 +121,10 @@ at release/1.0.0 HEAD with `unknown decorator '@representation_boundary'`
 (pinned seed predates commit cfd89933699). The generator measurement above
 is the direct evidence the spec asserts against; it reads 0. Closing as
 RESOLVED on that measurement.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Ran `bin/local/simple run src/os/port/multiarch_audit_report.spl`: `"arch_import_files_scanned": 16454`, `"direct_arch_imports_outside_arch": 0`, `"direct_arch_import_samples": []`.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/os/multiarch/hal_trait_surface_spec.spl`: 32/32 PASS
+  - `test/01_unit/os/multiarch/hal_doc_spec.spl`: 25/25 PASS

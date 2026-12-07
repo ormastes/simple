@@ -1,6 +1,6 @@
 # Concurrent documentation contract drift
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 Observed on the frozen `release/1.0.0` source `edb548cd1500a2df847aafbea1ffa4b8c1c10e74` with the explicitly selected Windows P1 diagnostic producer, `simple-local-20261130-lazy5.exe`.
 
@@ -19,3 +19,9 @@ Original evidence: `build/verify/windows-whole-tests-20261130/campaign-local-p1/
 The accepted receipts therefore cover three executed, passing scenarios across two invocations. Four historical actor workflows are retired and not run. The original two unmodified passing concurrent-module examples retain their prior evidence. An earlier negative-only pass whose artifact location selected the original checkout is diagnostic only. See `build/verify/windows-whole-tests-20261130/concurrent-doc-contracts/validation.sdn` for this partition.
 
 Producer: Windows P1 `simple-local-20261130-lazy5.exe`, SHA-256 `6a34e043d409575d97018a1909764863936f291dba75a9c1ebcaf518b7024c5b`, canonical Simple runner, interpreter mode, no Rust runner override. This is functional diagnostic evidence with unavailable MC/DC, not native concurrency qualification.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/lib/concurrent/concurrent_doc_contracts_spec.spl`: 3/3 PASS
+  - `test/01_unit/lib/concurrent/concurrent_actor_retirement_contract_spec.spl`: 3/3 PASS

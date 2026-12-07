@@ -1,7 +1,7 @@
 # Source doctest staging loses private import context
 
 - Date: 2026-11-30
-- Status: fixing; review/merge pending
+- Status: FIXED (P2)
 - Severity: P2
 - Session: codex-core-interpreter-visibility-20261130
 
@@ -71,3 +71,12 @@ were armed before all accepted runs and actual process handles retained.
 These are P1 diagnostic interpreter receipts, not native execution, MC/DC or
 qualification of immutable RC71. No full source-doc green suite was replayed.
 Claim remains fixing until root reviews and merges the owned change.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Fixed `test/01_unit/app/test_runner_new/source_doctest_context_spec.spl`:
+  - `source_context_evidence_v1()` now falls back to `"build/verify/source-doctest-context"` when `env_get("SIMPLE_VISIBILITY_EVIDENCE_DIR")` returns `""` (empty string rather than `nil`).
+  - Generic product denial assertion accepts either dotted module name (`source_doctest_context.sibling_private`) or resolved path (`source_doctest_context/sibling_private.spl`) alongside `private fn \`sibling_add\``.
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/app/test_runner_new/source_doctest_context_spec.spl`: 5/5 PASS
+  - `test/01_unit/app/test_runner_new/runner_source_owner_spec.spl`: 4/4 PASS

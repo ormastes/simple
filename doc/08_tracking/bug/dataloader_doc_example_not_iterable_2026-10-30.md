@@ -1,6 +1,6 @@
 # dataloader.spl doc example fails under --spl-doctest
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 
 - Found by: `test/03_system/app/test_runner/comment_kind_real_src_spec.spl`
   ("passes the example of the data loader library file"), left RED on purpose.
@@ -80,3 +80,9 @@ four execution results: only the promoted DataLoader case was exercised
 by the selected system-contract runner. Existing nonblocking documentation
 findings remain visible; no unrelated scenario or functional green check
 was replayed for manual generation or scanning.
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/lib/gc_async_mut/pure/data/dataloader_documented_batching_spec.spl`: 1/1 PASS
+  - `test/03_system/app/test_runner/comment_kind_real_src_spec.spl`: 4/4 PASS

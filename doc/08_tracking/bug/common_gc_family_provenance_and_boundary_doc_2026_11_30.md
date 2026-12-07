@@ -1,7 +1,7 @@
 # Neutral common inherits GC pointer defaults but is misclassified as an allocating GC family
 
 - **ID:** `common_gc_family_provenance_and_boundary_doc_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2)
 - **Severity:** P2
 - **Filed:** 2026-11-30
 - **Updated:** 2026-11-30
@@ -17,3 +17,9 @@
 ## Difficulty
 
 - Level 2: Localized provenance correction and stale example alignment with existing symmetric enforcement, preserve default pointer semantics
+
+## Verification 2026-12-07 (ARM64 Linux, goal-a2-a2-6)
+
+- Seed T0/SSpec interpreter (`bin/local/simple test --mode=interpreter --no-db --no-session-daemon`):
+  - `test/01_unit/compiler/00.common/common_family_provenance_spec.spl`: 3/3 PASS
+  - `test/01_unit/compiler/semantics/gc_boundary_check_spec.spl`: 20/20 PASS
