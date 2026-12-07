@@ -63,6 +63,7 @@ class _OgFnWalk:
     init_of: Dict<i64, HirExpr>
     field_sets: Dict<i64, [HirExpr]>
     ctor_names: [text]
+    visiting: [i64]
     calls: [HirExpr]
 
 fn _og_sym(e: HirExpr) -> i64:
@@ -278,22 +279,28 @@ fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: H
             val pi = _og_param_index(f, root)
             if pi >= 0:
                 return "param:{pi}"
-            if val init = w.init_of.get(root):
-                val via = _og_origin_of_value(hir, source, table, f, w, init, known)
-                if via != "":
-                    return via
-            if val sets = w.field_sets.get(root):
-                for sv in sets:
-                    val fo = _og_origin_of_value(hir, source, table, f, w, sv, known)
-                    if fo != "":
-                        return fo
+            # `n.next = n` and `a.f = b; b.g = a` are cycles: each symbol is
+            # expanded once per path.
+            if not w.visiting.contains(root):
+                w.visiting.push(root)
+                var found = ""
+                if val init = w.init_of.get(root):
+                    found = _og_origin_of_value(hir, source, table, f, w, init, known)
+                if found == "":
+                    if val sets = w.field_sets.get(root):
+                        for sv in sets:
+                            if found == "":
+                                found = _og_origin_of_value(hir, source, table, f, w, sv, known)
+                w.visiting.pop()
+                if found != "":
+                    return found
             for row in hir_origin_table_facts(table):
                 if row.symbol_id == sym and row.root_origin == "extern_return":
                     return "extern_return"
             ""
 
 fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text]) -> FnOriginSummary:
-    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, ctor_names: ctor_names, calls: [])
+    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, ctor_names: ctor_names, visiting: [], calls: [])
     _og_walk_block(w, f.body)
     var origin = ""
     if not f.unsafe_caps.contains("ffi"):
