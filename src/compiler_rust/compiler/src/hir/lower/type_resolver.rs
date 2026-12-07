@@ -351,23 +351,21 @@ impl Lowerer {
                 // single top-level main.spl. Registering the struct locally
                 // turns ANY-typed receivers into proper struct types so
                 // `entry.name` lowers to a FieldGet instead of a method call.
-                if let Some(ref global_defs) = self.global_struct_defs.clone() {
-                    if let Some(field_specs) = global_defs.get(name) {
-                        let hir_fields: Vec<(String, TypeId)> = field_specs
-                            .iter()
-                            .map(|(fname, _ftype)| (fname.clone(), TypeId::ANY))
-                            .collect();
-                        let struct_ty = HirType::Struct {
-                            name: name.to_string(),
-                            fields: hir_fields,
-                            has_snapshot: false,
-                            generic_params: vec![],
-                            is_generic_template: false,
-                            type_bindings: std::collections::HashMap::new(),
-                        };
-                        let id = self.module.types.register_named(name.to_string(), struct_ty);
-                        return Ok(id);
-                    }
+                if let Some(field_specs) = self.global_struct_fields_for_name(name).cloned() {
+                    let hir_fields: Vec<(String, TypeId)> = field_specs
+                        .iter()
+                        .map(|(fname, _ftype)| (fname.clone(), TypeId::ANY))
+                        .collect();
+                    let struct_ty = HirType::Struct {
+                        name: name.to_string(),
+                        fields: hir_fields,
+                        has_snapshot: false,
+                        generic_params: vec![],
+                        is_generic_template: false,
+                        type_bindings: std::collections::HashMap::new(),
+                    };
+                    let id = self.module.types.register_named(name.to_string(), struct_ty);
+                    return Ok(id);
                 }
                 // A struct name that exists ONLY with conflicting layouts across the
                 // project (build_import_map moves it from struct_defs into the
@@ -1269,5 +1267,144 @@ mod nominal_field_slot_tests {
         ));
         assert_eq!(lowerer.get_field_info(template, "type_params").unwrap().0, 1);
         assert_eq!(lowerer.get_field_info(template, "body").unwrap().0, 3);
+    }
+
+    #[test]
+    fn resolve_type_resolves_unique_qualified_global_struct_owner() {
+        let mut lowerer = Lowerer::new();
+        lowerer.set_lenient_types(true);
+        let fields = vec![
+            ("hash".to_string(), Type::Simple("u64".to_string())),
+            ("backend_kind".to_string(), Type::Simple("u8".to_string())),
+            ("opt_level".to_string(), Type::Simple("u8".to_string())),
+        ];
+        lowerer.set_global_struct_defs(std::sync::Arc::new(
+            [(
+                "compiler__driver__cache__compile_options_hash__CompileOptionsHash".to_string(),
+                fields,
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        lowerer.set_unique_global_struct_owners(std::sync::Arc::new(
+            [(
+                "CompileOptionsHash".to_string(),
+                "compiler__driver__cache__compile_options_hash__CompileOptionsHash".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        lowerer.set_ambiguous_field_names(std::sync::Arc::new(
+            ["backend_kind".to_string()].into_iter().collect(),
+        ));
+
+        let ty = lowerer
+            .resolve_type(&Type::Simple("CompileOptionsHash".to_string()))
+            .expect("unique global struct should resolve");
+        assert_ne!(ty, TypeId::ANY);
+        assert_eq!(lowerer.get_field_info(ty, "backend_kind").unwrap(), (1, TypeId::U8));
+    }
+
+    #[test]
+    fn resolve_type_erases_duplicate_global_struct_to_any() {
+        let mut lowerer = Lowerer::new();
+        lowerer.set_lenient_types(true);
+        let fields_a = vec![("id".to_string(), Type::Simple("i64".to_string()))];
+        let fields_b = vec![
+            ("id".to_string(), Type::Simple("i64".to_string())),
+            ("name".to_string(), Type::Simple("text".to_string())),
+        ];
+        lowerer.set_global_struct_defs(std::sync::Arc::new(
+            [
+                ("mod_a__Dup".to_string(), fields_a.clone()),
+                ("mod_b__Dup".to_string(), fields_b.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        lowerer.set_duplicate_global_struct_defs(std::sync::Arc::new(
+            [("Dup".to_string(), vec![fields_a, fields_b])].into_iter().collect(),
+        ));
+
+        let ty = lowerer
+            .resolve_type(&Type::Simple("Dup".to_string()))
+            .expect("duplicate struct should erase cleanly");
+        assert_eq!(ty, TypeId::ANY);
+    }
+
+    #[test]
+    fn lower_module_resolves_ambiguous_field_on_globally_typed_return_and_try() {
+        let source = "\
+fn validated_smf_load(bytes: [u8]) -> Result<u8, text>:
+    val current_hash = smf_expected_compile_options_hash()?
+    val stored_hash = compile_options_hash_from_bytes(bytes)
+    Ok(current_hash.backend_kind + stored_hash.backend_kind)
+";
+        let ast = simple_parser::Parser::new(source).parse().expect("parse");
+        let mut lowerer = Lowerer::new();
+        lowerer.set_lenient_types(true);
+
+        let owner = "compiler__driver__cache__compile_options_hash__CompileOptionsHash".to_string();
+        let fields = vec![
+            ("hash".to_string(), Type::Simple("u64".to_string())),
+            ("backend_kind".to_string(), Type::Simple("u8".to_string())),
+            ("opt_level".to_string(), Type::Simple("u8".to_string())),
+        ];
+        lowerer.set_global_struct_defs(std::sync::Arc::new([(owner.clone(), fields)].into_iter().collect()));
+        lowerer.set_unique_global_struct_owners(std::sync::Arc::new(
+            [("CompileOptionsHash".to_string(), owner)].into_iter().collect(),
+        ));
+        lowerer.set_ambiguous_field_names(std::sync::Arc::new(
+            ["backend_kind".to_string()].into_iter().collect(),
+        ));
+
+        let result_ty = Type::Generic {
+            name: "Result".to_string(),
+            args: vec![
+                Type::Simple("CompileOptionsHash".to_string()),
+                Type::Simple("text".to_string()),
+            ],
+        };
+        let fn_from_bytes = "compiler__driver__cache__compile_options_hash__compile_options_hash_from_bytes";
+        let fn_expected = "compiler__driver__driver_api_compile_single__smf_expected_compile_options_hash";
+        lowerer.set_global_fn_return_types(std::sync::Arc::new(
+            [
+                (
+                    fn_from_bytes.to_string(),
+                    Type::Simple("CompileOptionsHash".to_string()),
+                ),
+                (fn_expected.to_string(), result_ty),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        lowerer.set_qualified_import_functions(std::sync::Arc::new(
+            [
+                (
+                    "compile_options_hash_from_bytes".to_string(),
+                    fn_from_bytes.to_string(),
+                ),
+                (
+                    "smf_expected_compile_options_hash".to_string(),
+                    fn_expected.to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+
+        let hir = lowerer
+            .lower_module(&ast)
+            .expect("ambiguous field on globally typed return/? value must lower");
+        let f = hir
+            .functions
+            .iter()
+            .find(|f| f.name == "validated_smf_load")
+            .expect("function present");
+        let debug_str = format!("{:?}", f.body);
+        assert!(
+            debug_str.contains("FieldAccess") && debug_str.contains("field_index: 1"),
+            "expected FieldAccess at slot 1 for backend_kind, got: {debug_str}"
+        );
     }
 }
