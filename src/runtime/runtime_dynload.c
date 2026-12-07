@@ -121,7 +121,15 @@ static atomic_flag simple_gpu_provider_lock = ATOMIC_FLAG_INIT;
 static uint64_t simple_dynload_snapshot_fd_floor_v1 = 64;
 #endif
 
+#ifndef _WIN32
+static pthread_once_t simple_gpu_atfork_once = PTHREAD_ONCE_INIT;
+static void simple_gpu_register_atfork_once(void);
+#endif
+
 static void simple_gpu_lock(void) {
+#ifndef _WIN32
+    (void)pthread_once(&simple_gpu_atfork_once, simple_gpu_register_atfork_once);
+#endif
     while (atomic_flag_test_and_set_explicit(
         &simple_gpu_provider_lock, memory_order_acquire)) { }
 }
@@ -162,7 +170,7 @@ static void simple_gpu_atfork_child(void) {
     }
 }
 
-__attribute__((constructor)) static void simple_gpu_register_atfork(void) {
+static void simple_gpu_register_atfork_once(void) {
     (void)pthread_atfork(NULL, NULL, simple_gpu_atfork_child);
 }
 #endif

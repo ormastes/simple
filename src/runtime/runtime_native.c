@@ -3361,7 +3361,7 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
     return core_immortal_table_has_ptr(ptr) || core_float_slab_live(ptr);
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(SIMPLE_CORE_C_STANDALONE)
 #if defined(__APPLE__)
 extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak_import));
 #else
