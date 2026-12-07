@@ -9,3 +9,9 @@ One exact move is admitted: test/file/suite ID 659, old mono/mold_pure_spec.spl 
 The Windows checkout test initially failed twice because native Python subprocess resolution selected System32/bash.exe (broken WSL) even when the calling shell was Git Bash. Pass the resolved Bash path from the caller explicitly to Python. Actual full fixture after change: exit 0, real symlink rejected as placeholder, regular exact blob accepted, tampered bytes rejected. This fixes the fixture execution portability, not all native bootstrap materialization failures. Bootstrap unified contract shell syntax preflight also passes but does not qualify HIR memory behavior.
 
 Retained fixture output SHA-256: 362b5c8d5c2e507d317f6d036489aefdd96f8a174dacfe8a462bc312d42af049. Test database final XXH3: 941b17705c79400f. Independent byte comparison verifies exact one string replacement and preservation of every other byte.
+
+## Platform per-item re-registration
+
+The pinned platform index contains 358 distinct lane/source intents, including 103 Linux-generic records. The deferred manifest expands each generic record into separate Linux x86 and ARM follow-ups, yielding 461 unique target/kind/source-identity tasks. At readiness, revalidate the canonical identity and current status, allocate a fresh TODO ID (never reuse or overwrite an existing ID), link parent TODO and immutable platform receipt, and retain the original tracker lifecycle. A historical fixed source gets a requalification task, not a reopened bug. For macOS choose the matching architecture from the source evidence; if both are required, qualify each explicitly before closing. No TODO allocation or platform unblocking before exact native/QEMU admission.
+
+Manifest: inputs_2026-12-07/platform_followup_manifest.sdn.
