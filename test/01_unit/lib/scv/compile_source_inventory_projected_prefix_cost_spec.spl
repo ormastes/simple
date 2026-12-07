@@ -1,0 +1,157 @@
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.scv.compile_source_inventory.*
+use std.nogc_sync_mut.io_runtime.{dir_remove}
+
+extern fn rt_getpid() -> i64
+
+# A native build projects the admitted generation onto one prefix per snapshot
+# manifest row (21,212 prefixes over 50,642 entries for the test runner
+# closure). Testing every entry against every prefix made the coordinator
+# allocate about 10^9 strings and pass 12 GB before it spawned a shard child.
+# These rows pin the number of prefix probes per projected read and the
+# selection itself, on both the blob-decode path and the admitted-memo path.
+
+fn projected_spec_root(name: text) -> text:
+    "build/test-artifacts/scv-projected-prefix-{name}-{rt_getpid()}/build/scv"
+
+fn projected_spec_pad(value: i64) -> text:
+    if value < 10: "00{value}" elif value < 100: "0{value}" else: "{value}"
+
+fn projected_spec_inventory(generation: i64, identities: [text]) -> CompileSourceInventoryV1:
+    val content = sha256_text("content")
+    val semantic = sha256_text("semantic")
+    val exports = sha256_text("exports")
+    val initializer = sha256_text("initializer")
+    val provider = sha256_text("provider")
+    var entries: [CompileSourceInventoryEntryV1] = []
+    for identity in identities:
+        entries.push(CompileSourceInventoryEntryV1(
+            identity, content, semantic, exports, initializer, provider, 7))
+    CompileSourceInventoryV1(1, generation, entries)
+
+# 20 directories of 20 files, in byte order.
+fn projected_spec_wide_identities() -> [text]:
+    var identities: [text] = []
+    var dir = 0
+    while dir < 20:
+        var file = 0
+        while file < 20:
+            identities.push("src/d{projected_spec_pad(dir)}/m{projected_spec_pad(file)}.spl")
+            file = file + 1
+        dir = dir + 1
+    identities
+
+# One prefix per file of the even directories: 200 of the 400 entries.
+fn projected_spec_wide_prefixes() -> [text]:
+    var prefixes: [text] = []
+    var dir = 0
+    while dir < 20:
+        var file = 0
+        while file < 20:
+            prefixes.push("src/d{projected_spec_pad(dir)}/m{projected_spec_pad(file)}.spl")
+            file = file + 1
+        dir = dir + 2
+    prefixes
+
+# The selection rule, stated independently of the implementation.
+fn projected_spec_expected(identities: [text], prefixes: [text]) -> [text]:
+    var expected: [text] = []
+    for identity in identities:
+        var hit = false
+        for prefix in prefixes:
+            if identity == prefix or identity.starts_with(prefix + "/"):
+                hit = true
+        if hit:
+            expected.push(identity)
+    expected
+
+fn projected_spec_identities(read: CompileSourceInventoryReadV1) -> [text]:
+    var identities: [text] = []
+    if val inventory = read.inventory:
+        for entry in inventory.entries:
+            identities.push(entry.source_identity)
+    identities
+
+describe "SCV projected reads probe prefixes in linear, not quadratic, work":
+    it "REQ-SCV-PROJ-COST-001 blob decode over 400 entries and 200 prefixes stays linear":
+        val root = projected_spec_root("decode")
+        dir_remove(root, true)
+        val identities = projected_spec_wide_identities()
+        val prefixes = projected_spec_wide_prefixes()
+        val digest = compile_source_inventory_publish_v1(root, projected_spec_inventory(3, identities))
+        val before = compile_source_inventory_prefix_probe_count_v1()
+        val decodes_before = scv_admission_telemetry_snapshot_v1().decode_calls
+        val read = compile_source_inventory_read_projected_v1(root, digest, prefixes)
+        val probes = compile_source_inventory_prefix_probe_count_v1() - before
+        val decodes = scv_admission_telemetry_snapshot_v1().decode_calls - decodes_before
+        dir_remove(root, true)
+        expect(read.valid).to_equal(true)
+        # No admitted memo here: this read decoded the blob.
+        expect(decodes).to_equal(1)
+        expect(read.digest).to_equal(digest)
+        expect(projected_spec_identities(read)).to_equal(projected_spec_expected(identities, prefixes))
+        expect(read.inventory!.entries.len()).to_equal(200)
+        expect(probes > 0).to_equal(true)
+        # Reports the probe count itself when the read is over budget.
+        val over_budget = if probes <= 8 * (identities.len() + prefixes.len()): 0 else: probes
+        expect(over_budget).to_equal(0)
+
+    it "REQ-SCV-PROJ-COST-002 admitted-memo projection over 400 entries and 200 prefixes stays linear":
+        val root = projected_spec_root("memo")
+        dir_remove(root, true)
+        val identities = projected_spec_wide_identities()
+        val prefixes = projected_spec_wide_prefixes()
+        val digest = compile_source_inventory_publish_v1(root, projected_spec_inventory(4, identities))
+        val full = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val before = compile_source_inventory_prefix_probe_count_v1()
+        val decodes_before = scv_admission_telemetry_snapshot_v1().decode_calls
+        val read = compile_source_inventory_read_admitted_projected_v1(root, digest, prefixes)
+        val probes = compile_source_inventory_prefix_probe_count_v1() - before
+        val decodes = scv_admission_telemetry_snapshot_v1().decode_calls - decodes_before
+        dir_remove(root, true)
+        expect(full.valid).to_equal(true)
+        expect(full.inventory!.entries.len()).to_equal(400)
+        expect(read.valid).to_equal(true)
+        expect(read.digest).to_equal(digest)
+        # The admitted memo answered: no blob was decoded for this read.
+        expect(decodes).to_equal(0)
+        expect(read.inventory!.generation).to_equal(4)
+        expect(projected_spec_identities(read)).to_equal(projected_spec_expected(identities, prefixes))
+        expect(read.inventory!.entries.len()).to_equal(200)
+        expect(probes > 0).to_equal(true)
+        # Reports the probe count itself when the read is over budget.
+        val over_budget = if probes <= 8 * (identities.len() + prefixes.len()): 0 else: probes
+        expect(over_budget).to_equal(0)
+
+    it "REQ-SCV-PROJ-COST-003 both paths keep the exact-file and directory selection rule":
+        val root = projected_spec_root("rule")
+        dir_remove(root, true)
+        val identities = [
+            "lib/a/b/c/deep.spl", "lib/a/b/other.spl", "lib/ab/near.spl",
+            "src/app.spl", "src/app/a.spl", "src/app/sub/b.spl", "src/app2/c.spl",
+            "src/lib/d.spl", "src/win/e.spl", "tool/x.spl", "tool/x.splx.spl", "top.spl"]
+        val prefixes = [
+            "src/app", "./src/lib/", "src\\win", "src/app", "tool/x.spl", "lib/a/b",
+            "lib/a/b/c", "missing/dir", "top.spl/"]
+        val expected = [
+            "lib/a/b/c/deep.spl", "lib/a/b/other.spl", "src/app/a.spl", "src/app/sub/b.spl",
+            "src/lib/d.spl", "src/win/e.spl", "tool/x.spl", "top.spl"]
+        val digest = compile_source_inventory_publish_v1(root, projected_spec_inventory(5, identities))
+        val decoded = compile_source_inventory_read_projected_v1(root, digest, prefixes)
+        val full = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val projected = compile_source_inventory_read_admitted_projected_v1(root, digest, prefixes)
+        val everything = compile_source_inventory_read_admitted_projected_v1(root, digest, ["src/app", "."])
+        val nothing = compile_source_inventory_read_admitted_projected_v1(root, digest, ["missing/dir"])
+        dir_remove(root, true)
+        expect(full.valid).to_equal(true)
+        expect(projected_spec_expected(identities, [
+            "src/app", "src/lib", "src/win", "tool/x.spl", "lib/a/b", "lib/a/b/c",
+            "missing/dir", "top.spl"])).to_equal(expected)
+        expect(decoded.valid).to_equal(true)
+        expect(projected_spec_identities(decoded)).to_equal(expected)
+        expect(projected.valid).to_equal(true)
+        expect(projected_spec_identities(projected)).to_equal(expected)
+        expect(projected_spec_identities(everything)).to_equal(identities)
+        expect(nothing.valid).to_equal(true)
+        expect(projected_spec_identities(nothing).len()).to_equal(0)

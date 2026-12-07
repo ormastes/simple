@@ -298,3 +298,22 @@ Trap: the Rust seed binds every text `x.byte_len()` in a closure to a lone free
 pinned candidate find this class in minutes; no rebuild needed.
 Bug: `doc/08_tracking/bug/seed_free_fn_byte_len_hijacks_text_byte_len_stage2_scv_cold_init_2026-11-28.md`.
 Spec: `test/01_unit/app/compiler_entrypoint/inventory_refusal_reason_spec.spl`.
+
+## Projected reads must stay linear in entries plus prefixes (2026-12-07)
+Callers of `compile_source_inventory_read_admitted_projected_v1` /
+`_read_projected_v1` pass one prefix per snapshot manifest row, not a handful
+of `--source` roots: 21,212 prefixes over a 50,642-entry inventory for the
+test runner closure. The first matcher tested every entry against every prefix
+and built a `substring` per pair on the admitted-memo path, so a native-build
+coordinator passed 12 GB right after `[scv] decode progress` and never spawned
+a shard child (a transient scope does not help: it bounds retention, not the
+peak). Selection now goes through `_compile_source_inventory_identity_selected_v1`:
+a prefix set plus a per-read directory verdict table, one lookup per identity.
+Any new projection path must use it and never loop prefixes per row.
+`compile_source_inventory_prefix_probe_count_v1()` counts the lookups; the
+budget and the selection rule are pinned by
+`test/01_unit/lib/scv/compile_source_inventory_projected_prefix_cost_spec.spl`
+(red on the old matcher: 60,100 probes for 400 entries x 200 prefixes).
+Measure with the row env in
+`doc/08_tracking/bug/scv_incremental_admission_coordinator_rss_12gb_2026-12-07.md`:
+coordinator RSS at `build-session: id=1` should be about 400 MiB.
