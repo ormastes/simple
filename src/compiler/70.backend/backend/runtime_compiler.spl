@@ -26,7 +26,7 @@ use compiler.backend.runtime_c_compile_pool_v1.{runtime_c_compile_workers_v1, ru
 use compiler.backend.runtime_object_cache_posix.{runtime_posix_cache_fingerprint_command_v1}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.crypto.sha256.{sha256_text}
-use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all}
+use std.io_runtime.{host_arch, host_os, env_get_nullable, file_copy, file_exists, file_delete, file_read, file_read_bytes, file_write, file_hash_sha256_or_empty, process_run, file_size_raw, time_now_unix_micros, dir_create_all}
 use std.nogc_sync_mut.io_runtime.{rename_path}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
@@ -1159,7 +1159,7 @@ pub fn _runtime_dir_not_found_message() -> text:
 # Runtime Object Cache
 # ============================================================================
 
-fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dynload: bool, include_stage4_legacy_compat: bool, target: text, ext: text, abi_policy: text, sources: [text], runtime_profile: text, legacy_owner: bool, runtime_owner: text, alloc_observer: bool = false, vector_pin: text = "", xray_thread_context_v1: bool = false) -> text:
+fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dynload: bool, include_stage4_legacy_compat: bool, target: text, ext: text, abi_policy: text, sources: [text], runtime_profile: text, legacy_owner: bool, runtime_owner: text, alloc_observer: bool = false, vector_pin: text = "", xray_thread_context_v1: bool = false, rt_c_profile: text = "rt_full") -> text:
     """Directory holding prebuilt C-runtime objects for this exact input set.
 
     The C runtime was recompiled from source on EVERY native build: 27
@@ -1193,7 +1193,7 @@ fn _runtime_object_cache_dir(rt_dir: text, cc: text, opt_level: i64, include_dyn
         source_sig = source_sig + ";" + name
     val timestamp_owner = runtime_profile == "core-c-bootstrap" or alloc_observer or include_stage4_legacy_compat
     val base_flag_sig = "v8;alloc_observer_v1={alloc_observer};profile={runtime_profile};sources={source_sig};timestamp_owner={timestamp_owner};legacy_owner={legacy_owner};cc={cc};opt={opt_level};dyn={include_dynload};legacy={include_stage4_legacy_compat};target={target};ext={ext};rt_dir={cache_rt_dir};riscv_vec={riscv_vec};host_arch={host_arch()};abi_policy={abi_policy};runtime_owner={runtime_owner};{runtime_vector_provider_pin_cache_sig_v1(vector_pin)}"
-    val flag_sig = base_flag_sig + runtime_xray_context_cache_suffix_v1(Enabled(value: xray_thread_context_v1))
+    val flag_sig = base_flag_sig + ";rt_split={rt_c_profile}" + runtime_xray_context_cache_suffix_v1(Enabled(value: xray_thread_context_v1))
     val cmd = runtime_posix_cache_fingerprint_command_v1(cache_rt_dir, cc, flag_sig, host_os())
     val (out, err, code) = backend_shell_tuple(cmd)
     if code != 0:
@@ -1313,6 +1313,95 @@ pub fn runtime_core_c_sources_v1() -> [text]:
     retain their C ABI; this profile never adds Rust archives or trap stubs.
     """
     ["runtime_native", "runtime_alloc_observer", "runtime_core_intrinsics", "runtime_file_view", "runtime_retained_private_credential_v1", "runtime_disk_headroom", "runtime_memory_headroom", "runtime_cache_host_authority_v1", "runtime_framebuffer", "runtime_directx_core", "runtime_legacy_core", "runtime_core_io_exports", "runtime_core_host_services", "runtime_fork", "runtime_memtrack", "runtime_process", "runtime_process_tree", "runtime_memory", "runtime_process_owned", "runtime_coverage_core", "runtime_contracts", "runtime_font", "runtime_thread", "runtime_simd_utf8", "runtime_simd_case", "runtime_simd_search", "runtime_simd_dispatch", "runtime_packed_span", "runtime_terminal", "runtime_prof_sample", "runtime_core_exports", "runtime_backend_plugin", "runtime_rocm", "runtime_renderdoc", "runtime_timestamp", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_image", "runtime_socket_nonblock", "counterpart_abi_runtime", "runtime_cranelift_bridge_stub"]
+
+pub fn runtime_ui_gpu_media_c_sources_v1() -> [text]:
+    """Optional UI, GPU, media, and hosted compositor C runtime owners excluded from minimal `rt_core`."""
+    ["runtime_framebuffer", "runtime_directx_core", "runtime_font", "runtime_rocm", "runtime_renderdoc", "runtime_glfw", "runtime_sdl2", "runtime_sdl3", "runtime_audio", "runtime_image", "hosted_cocoa", "hosted_win32"]
+
+pub fn runtime_minimal_console_c_sources_v1() -> [text]:
+    """Minimal console C runtime source list (`rt_core`), omitting GUI/media/GPU owners."""
+    val excluded = runtime_ui_gpu_media_c_sources_v1()
+    var out: [text] = []
+    for src in runtime_core_c_sources_v1():
+        if not excluded.contains(src):
+            out.push(src)
+    out
+
+fn _runtime_bytes_contains_ascii(data: [u8], needle: text) -> bool:
+    val nb = needle.bytes()
+    val nlen = nb.len()
+    val dlen = data.len()
+    if nlen == 0 or dlen < nlen:
+        return false
+    var i = 0
+    val limit = dlen - nlen
+    while i <= limit:
+        if data[i] == nb[0]:
+            var j = 1
+            while j < nlen and data[i + j] == nb[j]:
+                j = j + 1
+            if j == nlen:
+                return true
+        i = i + 1
+    false
+
+fn _runtime_ui_gpu_media_symbol_markers_v1() -> [text]:
+    [
+        "rt_glfw", "glfwInit", "glfwCreate",
+        "rt_sdl", "SDL_",
+        "rt_audio", "ma_engine", "miniaudio",
+        "rt_image", "stbi_",
+        "rt_font", "stbtt_",
+        "rt_fb_", "rt_framebuffer",
+        "rt_dx_", "D3D11", "ID3D12",
+        "rt_rocm", "hipInit",
+        "rt_renderdoc", "RENDERDOC"
+    ]
+
+fn _runtime_ui_gpu_media_lib_name(lib: text) -> bool:
+    val low = lib.trim().lower()
+    (low.contains("glfw") or low.contains("sdl") or low.contains("vulkan") or
+        low.contains("d3d") or low.contains("dxgi") or low.contains("opengl") or
+        low.contains("gl") or low.contains("rocm") or low.contains("hip") or
+        low.contains("audio") or low.contains("miniaudio"))
+
+pub fn runtime_select_c_profile_v1(explicit_profile: text, user_objects: [text], libraries: [text]) -> text:
+    """Select minimal `rt_core` vs `rt_full`, failing closed to `rt_full` on any uncertainty."""
+    val requested = explicit_profile.trim().lower()
+    if requested == "core" or requested == "rt_core" or requested == "minimal":
+        return "rt_core"
+    if requested == "full" or requested == "rt_full":
+        return "rt_full"
+    for lib in libraries:
+        if _runtime_ui_gpu_media_lib_name(lib):
+            return "rt_full"
+    if user_objects.len() == 0:
+        return "rt_full"
+    val markers = _runtime_ui_gpu_media_symbol_markers_v1()
+    for obj in user_objects:
+        if obj == "" or not file_exists(obj):
+            return "rt_full"
+        val sz = file_size_raw(obj)
+        if sz <= 0 or sz > 4194304:
+            return "rt_full"
+        val bytes = file_read_bytes(obj)
+        if bytes.len() == 0:
+            return "rt_full"
+        for marker in markers:
+            if _runtime_bytes_contains_ascii(bytes, marker):
+                return "rt_full"
+    "rt_core"
+
+pub fn runtime_apply_c_split_profile_v1(sources: [text], rt_split_profile: text) -> [text]:
+    """Filter UI/GPU/media C owners when `rt_core` is selected."""
+    if rt_split_profile != "rt_core":
+        return sources
+    val excluded = runtime_ui_gpu_media_c_sources_v1()
+    var out: [text] = []
+    for src in sources:
+        if not excluded.contains(src):
+            out.push(src)
+    out
 
 pub fn runtime_core_c_target_os_v1(target: text, host_windows: bool, host_os_name: text) -> text:
     """Which core-C platform owner set a native target takes: windows, linux, macos, freebsd or other.
@@ -1587,7 +1676,7 @@ fn _runtime_cache_warm_hit_v1(cache_dir: text, sources: [text], ext: text, can_u
     val _mark = runtime_posix_cache_prune_v1(cache_dir, false)
     Some(cached_objects)
 
-pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false, mingw_archive_application_objects: [text]? = None, target_triple: text = "") -> Result<[text], text>:
+pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: bool = true, compiler: text = "", include_stage4_legacy_compat: bool = false, runtime_bundle: text = "", runtime_owner: text = "c", xray_thread_context_v1: bool = false, mingw_archive_application_objects: [text]? = None, target_triple: text = "", rt_c_profile: text = "") -> Result<[text], text>:
     """Compile all C runtime source files to object files.
 
     The selected core-c-bootstrap profile excludes runtime.c and uses the
@@ -1715,6 +1804,14 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
         # owner. The provider library itself stays outside the executable and
         # is admitted on first SQLite use.
         sources = sources.push("runtime_sqlite_demand")
+    val env_rt_c_profile = env_get_nullable("SIMPLE_RUNTIME_C_PROFILE") ?? ""
+    val selected_rt_c_profile = if rt_c_profile != "":
+        runtime_select_c_profile_v1(rt_c_profile, [], [])
+    else:
+        runtime_select_c_profile_v1(env_rt_c_profile, mingw_archive_application_objects ?? [], [])
+    if not include_stage4_legacy_compat and not alloc_observer and not xray_thread_context_v1:
+        sources = runtime_apply_c_split_profile_v1(sources, selected_rt_c_profile)
+    val effective_rt_split_profile = if not include_stage4_legacy_compat and not alloc_observer and not xray_thread_context_v1: selected_rt_c_profile else: "rt_full"
     var legacy_owner = false
     var native_array_owner = false
     for name in sources:
@@ -1724,7 +1821,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
             native_array_owner = true
     val cache_dir = _runtime_object_cache_dir(
         rt_dir, cc, opt_level, include_dynload,
-        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1)
+        include_stage4_legacy_compat, target, ext, abi_policy, sources, runtime_profile, legacy_owner, runtime_owner, alloc_observer, vector_pin, xray_thread_context_v1, effective_rt_split_profile)
     val can_use_archive = (host_os() == "linux" and cache_dir != "" and
         not include_stage4_legacy_compat and not xray_thread_context_v1 and
         not alloc_observer and (target == "" or target == "host") and
@@ -1768,6 +1865,7 @@ pub fn compile_runtime_objects(verbose: bool, opt_level: i64, include_dynload: b
                     "host_os=" + host_os(), "host_arch=" + host_arch(),
                     "vector_pin=" + vector_pin, "xray={xray_thread_context_v1}",
                     "liburing={use_vendored_liburing}", "riscv_vec=" + riscv_vec_opt,
+                    "rt_split=" + effective_rt_split_profile,
                     "rust_thread_owner={rust_thread_owner}",
                     runtime_vector_provider_pin_cache_sig_v1(vector_pin)
                 ]

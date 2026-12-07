@@ -5,7 +5,8 @@ use app.io.env_ops.{env_get, env_set, env_unset}
 use app.io.file_ops.{path_absolute}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_traced_cost_v1,
-    compiler_inventory_admit_extra_roots_v1, compiler_inventory_cursor_present_v1}
+    compiler_inventory_admit_extra_roots_v1, compiler_inventory_cursor_present_v1,
+    compiler_inventory_refresh_native_filesystem_v1}
 use std.nogc_sync_mut.io.file_ops.{file_is_regular_no_follow}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
@@ -432,8 +433,10 @@ fn compiler_source_authority_validate_unscoped_v1(
 pub fn compiler_source_authority_acquire_v1(
     root: text, cache_root: text, source_roots: [text], cold_init: bool
 ) -> CompilerSourceAuthorityV1:
-    val git_reason = compiler_source_authority_root_git_reason_v1(root)
-    if git_reason != "": return compiler_source_authority_invalid_v1(git_reason)
+    val native_mode = (env_get("SIMPLE_SCV_MODE") ?? "").trim().lower() == "native"
+    if not native_mode:
+        val git_reason = compiler_source_authority_root_git_reason_v1(root)
+        if git_reason != "": return compiler_source_authority_invalid_v1(git_reason)
     val selectors = match compiler_source_authority_selectors_v1(root, source_roots):
         case Ok(value): value
         case Err(reason): return compiler_source_authority_invalid_v1(reason)
@@ -442,8 +445,11 @@ pub fn compiler_source_authority_acquire_v1(
     # snapshot can freeze them. They never become event scopes.
     var extra_roots: [text] = []
     var selected_families: [text] = []
+    var relative_selectors: [text] = []
     for selector in selectors:
         val relative = compiler_source_selector_relative_v1(root, selector)
+        if relative != "" and not relative_selectors.contains(relative):
+            relative_selectors.push(relative)
         val family = compiler_inventory_family_v1(relative)
         if family == "":
             if not compiler_source_authority_extra_root_valid_v1(root, relative):
@@ -461,7 +467,7 @@ pub fn compiler_source_authority_acquire_v1(
     var cold = cold_init
     if not cold and not compiler_inventory_cursor_present_v1(cache_root):
         cold = true
-    if cold:
+    if cold and not native_mode:
         if not inventory_roots.contains("src"): inventory_roots = inventory_roots.push("src")
         if not inventory_roots.contains("test"): inventory_roots = inventory_roots.push("test")
         if not inventory_roots.contains("examples/10_tooling"):
@@ -469,9 +475,12 @@ pub fn compiler_source_authority_acquire_v1(
     val trace_token = env_get("SIMPLE_INVENTORY_TRACE_ATTEMPT") ?? ""
     val cost = inventory_trace_cost_create_v1(trace_token)
     val inventory_started = scv_cost_now_v1(cost)
-    var refresh = compiler_inventory_refresh_traced_cost_v1(
-        root, cache_root, inventory_roots, cold, trace_token, cost, true)
-    if refresh.valid and extra_roots.len() > 0:
+    var refresh = if native_mode:
+        compiler_inventory_refresh_native_filesystem_v1(root, cache_root, relative_selectors)
+    else:
+        compiler_inventory_refresh_traced_cost_v1(
+            root, cache_root, inventory_roots, cold, trace_token, cost, true)
+    if not native_mode and refresh.valid and extra_roots.len() > 0:
         refresh = compiler_inventory_admit_extra_roots_v1(root, cache_root, extra_roots)
     if cost.is_some(): cost!.inventory_ns = scv_cost_elapsed_v1(cost, inventory_started)
     if not refresh.valid:

@@ -1,0 +1,192 @@
+# Purpose and audience: executable SPipe specification evidence for Wave 4B (BP-W4B-COMP-LINK-OPT).
+# @req REQ-BP-W4B-001
+# @req REQ-BP-W4B-002
+# @req REQ-BP-W4B-003
+# @req REQ-BP-W4B-004
+# @req REQ-BP-W4B-005
+# @cover src/app/build/std_archive/std_archive.spl 80%
+# @cover src/app/build/std_archive/sidecar_main.spl 80%
+# @cover src/app/compiler_entrypoint/source_authority.spl 80%
+# @cover src/app/cli/native_build_main.spl 80%
+# @cover src/compiler/70.backend/backend/runtime_compiler.spl 80%
+# @cover src/compiler/70.backend/linker/link_recipe_cache.spl 80%
+# @cover src/compiler/80.driver/driver_build/phase_span_profiler_v1.spl 80%
+"""
+# Build Performance Wave 4B: Compiler & Linker Profile Optimizations
+
+**Category:** Compiler / build performance
+**Doc:** [compiler_linker_profile_opt_spec.md](doc/06_spec/03_system/compiler/build_perf/compiler_linker_profile_opt_spec.md)
+
+## Purpose and Audience
+
+Verifies Wave 4B (`BP-W4B-COMP-LINK-OPT`) end-to-end across:
+1. Prebuilt stdlib archive strict sidecar admission (`iface_digest != "unknown"`).
+2. Clean no-Git native SCV filesystem admission mode (`SIMPLE_SCV_MODE=native` / `--scv-native`) preserving default non-Git refusal.
+3. Three-way packaging orthogonality contract + correlated `PhaseSpanTrackerV1` SDN emission.
+4. Minimal console `rt_core` vs `rt_full` C runtime archive split (fail-closed on GUI/media/GPU symbols or empty inputs).
+5. Linker strategy resolution (`latency` vs `throughput`), bounded LLD/mold flags, and SDN replay manifest serialization.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_create_all, file_write, file_read, file_exists, getpid, dir_remove_all}
+use std.nogc_sync_mut.io_runtime.{file_hash_sha256_or_empty}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.env_ops.{env_get, env_set, env_unset}
+
+use app.build.std_archive.std_archive.{
+    StdArchiveSidecar, std_archive_file_name, std_archive_sidecar_path,
+    std_archive_render_sidecar, std_archive_admit_strict_v1, std_archive_collect_unit_paths_v1
+}
+use compiler.driver.libver.prebuilt.{prebuilt_combine_source_layers_v1}
+use app.cli.native_build_main.{native_build_authority_request_v1}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_root_git_reason_v1, compiler_source_authority_acquire_v1
+}
+use std.scv.compile_source_inventory.{
+    compile_source_inventory_plain_checkout_v1,
+    compile_source_inventory_checkout_cache_root_v1
+}
+use compiler.backend.runtime_compiler.{
+    runtime_core_c_sources_v1, runtime_ui_gpu_media_c_sources_v1,
+    runtime_minimal_console_c_sources_v1, runtime_select_c_profile_v1,
+    runtime_apply_c_split_profile_v1
+}
+use compiler.backend.linker.native_config.{NativeLinkConfig}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_LLD_V1, LINKER_KIND_NATIVE_V1,
+    LINK_STRATEGY_AUTO_V1, LINK_STRATEGY_LATENCY_V1, LINK_STRATEGY_THROUGHPUT_V1,
+    link_resolve_strategy_v1, link_strategy_linker_flags_v1,
+    link_replay_manifest_sdn_v1, link_replay_manifest_write_if_requested_v1
+}
+use compiler.driver.driver_build.phase_span_profiler_v1.{
+    NativeBuildPackagingContractV1, native_build_packaging_contract_v1,
+    native_build_packaging_contract_to_sdn_v1
+}
+
+describe "BP-W4B-COMP-LINK-OPT: compiler and linker optimizations":
+    it "enforces canonical interface digest in strict prebuilt stdlib sidecars":
+        # @req REQ-BP-W4B-001
+        step("Given a temporary stdlib archive and real unit source files")
+        val tmp = get_temp_dir() + "/bp_w4b_std_" + getpid().to_text()
+        dir_create_all(tmp + "/src")
+        val unit_path = tmp + "/src/sample.spl"
+        val _wu = file_write(unit_path, "pub fn answer() -> i64:\n    42\n")
+        val triple = "x86_64-pc-windows-gnu"
+        val tier = "x86-64"
+        val archive_path = tmp + "/" + std_archive_file_name("1.0.0", triple, tier)
+        val _wa = file_write(archive_path, "!<arch>\nfake-std-archive\n")
+        val archive_sha = file_hash_sha256_or_empty(archive_path)
+        var empty_missing: [text] = []
+
+        step("When strict admission inspects a placeholder 'unknown' iface_digest")
+        val bad_sidecar = StdArchiveSidecar(
+            "libsimple_std", "1.0.0", "1", "0", "unknown",
+            "w4b-spec", triple, tier, archive_sha, empty_missing)
+        val _wb = file_write(std_archive_sidecar_path(archive_path), std_archive_render_sidecar(bad_sidecar))
+        val bad_res = std_archive_admit_strict_v1(archive_path, triple, tier)
+        expect(bad_res.ok).to_equal(false)
+        expect(bad_res.refusal.starts_with("std-archive-refused: placeholder-iface-digest:")).to_equal(true)
+
+        step("Then computing real canonical layers passes strict admission cleanly")
+        val collected = std_archive_collect_unit_paths_v1(tmp + "/src")
+        expect(collected.len()).to_equal(1)
+        val layers = prebuilt_combine_source_layers_v1([(collected[0], file_read(collected[0]))])
+        expect(layers.iface_digest.len()).to_be_greater_than(16)
+        val good_sidecar = StdArchiveSidecar(
+            "libsimple_std", "1.0.0", "1", "0", layers.iface_digest,
+            "w4b-spec", triple, tier, archive_sha, empty_missing)
+        val _wg = file_write(std_archive_sidecar_path(archive_path), std_archive_render_sidecar(good_sidecar))
+        val good_res = std_archive_admit_strict_v1(archive_path, triple, tier)
+        expect(good_res.ok).to_equal(true)
+        val _rm = dir_remove_all(tmp)
+
+    it "supports explicit clean no-Git SCV mode while preserving default non-Git refusal":
+        # @req REQ-BP-W4B-002
+        step("Given a clean non-Git source directory without .git metadata")
+        val tmp = get_temp_dir() + "/bp_w4b_scv_" + getpid().to_text()
+        dir_create_all(tmp + "/src")
+        val entry_file = tmp + "/src/hello.spl"
+        val _we = file_write(entry_file, "fn main():\n    print \"hello\"\n")
+        val saved_mode = env_get("SIMPLE_SCV_MODE")
+
+        step("When SCV runs in default mode, non-Git refusal remains enforced")
+        env_unset("SIMPLE_SCV_MODE")
+        expect(compiler_source_authority_root_git_reason_v1(tmp).contains("source-inventory-root-not-git")).to_equal(true)
+        val parsed_flag = native_build_authority_request_v1(
+            ["--scv-native", "--entry", "src/hello.spl", "-o", "hello"], false)
+        expect(parsed_flag.is_ok()).to_equal(true)
+        expect(parsed_flag.unwrap().native_scv).to_equal(true)
+        expect(parsed_flag.unwrap().args.contains("--scv-native")).to_equal(false)
+
+        step("Then enabling SIMPLE_SCV_MODE=native admits clean source snapshots with 0 git calls")
+        env_set("SIMPLE_SCV_MODE", "native")
+        val norm_root = compile_source_inventory_plain_checkout_v1(tmp)
+        val cache_root = compile_source_inventory_checkout_cache_root_v1(norm_root)
+        val auth = compiler_source_authority_acquire_v1(norm_root, cache_root, [norm_root + "/src/hello.spl"], false)
+        if saved_mode.is_some():
+            env_set("SIMPLE_SCV_MODE", saved_mode.unwrap())
+        else:
+            env_unset("SIMPLE_SCV_MODE")
+        expect(auth.valid).to_equal(true)
+        expect(auth.reason).to_equal("ok")
+        expect(file_exists(auth.snapshot.snapshot_root + "/src/hello.spl")).to_equal(true)
+        val _rm = dir_remove_all(tmp)
+
+    it "splits minimal rt_core vs full UI/GPU C runtime fail-closed":
+        # @req REQ-BP-W4B-004
+        step("Given the shipped runtime_core_c_sources_v1 and minimal console subsets")
+        val full = runtime_core_c_sources_v1()
+        val minimal = runtime_minimal_console_c_sources_v1()
+        expect(full.contains("runtime_glfw")).to_equal(true)
+        expect(minimal.contains("runtime_glfw")).to_equal(false)
+        expect(minimal.contains("runtime_sdl2")).to_equal(false)
+        expect(minimal.contains("runtime_native")).to_equal(true)
+        expect(minimal.len()).to_be_less_than(full.len())
+
+        step("When scanning console object vs GUI-referencing object")
+        val tmp = get_temp_dir() + "/bp_w4b_rt_" + getpid().to_text()
+        dir_create_all(tmp)
+        val console_obj = tmp + "/console.o"
+        val gui_obj = tmp + "/gui.o"
+        val _wc = file_write(console_obj, "ELF-mock sym: main rt_print_str")
+        val _wg = file_write(gui_obj, "ELF-mock sym: main rt_glfw_init")
+
+        expect(runtime_select_c_profile_v1("", [console_obj], [])).to_equal("rt_core")
+        expect(runtime_select_c_profile_v1("", [gui_obj], [])).to_equal("rt_full")
+        expect(runtime_select_c_profile_v1("", [], [])).to_equal("rt_full")
+        expect(runtime_select_c_profile_v1("core", [], [])).to_equal("rt_core")
+        expect(runtime_apply_c_split_profile_v1(full, "rt_core").contains("runtime_audio")).to_equal(false)
+        expect(runtime_apply_c_split_profile_v1(full, "rt_full").contains("runtime_audio")).to_equal(true)
+        val _rm = dir_remove_all(tmp)
+
+    it "resolves latency vs throughput linker strategy, SDN packaging, and replay manifests":
+        # @req REQ-BP-W4B-003
+        # @req REQ-BP-W4B-005
+        step("Given default NativeLinkConfig, strategy inputs, and a temporary replay manifest path")
+        val cfg = NativeLinkConfig.default()
+        expect(cfg.link_strategy).to_equal("auto")
+        expect(link_resolve_strategy_v1("auto", "", 2)).to_equal(LINK_STRATEGY_LATENCY_V1)
+        expect(link_resolve_strategy_v1("auto", "", 32)).to_equal(LINK_STRATEGY_THROUGHPUT_V1)
+        expect(link_resolve_strategy_v1("latency", "throughput", 2)).to_equal(LINK_STRATEGY_THROUGHPUT_V1)
+        expect(link_strategy_linker_flags_v1(LINK_STRATEGY_LATENCY_V1, LINKER_KIND_LLD_V1).contains("--threads=2")).to_equal(true)
+        expect(link_strategy_linker_flags_v1(LINK_STRATEGY_LATENCY_V1, LINKER_KIND_NATIVE_V1).len()).to_equal(0)
+
+        step("Then replay manifest and 3-way packaging SDN serialize deterministically")
+        val pkg = native_build_packaging_contract_v1("standalone", "lld", "static", "latency", "rt_core")
+        val pkg_sdn = native_build_packaging_contract_to_sdn_v1(pkg)
+        expect(pkg_sdn.contains("compiler_packaging: \"standalone\"")).to_equal(true)
+        expect(pkg_sdn.contains("runtime_c_profile: \"rt_core\"")).to_equal(true)
+
+        val tmp = get_temp_dir() + "/bp_w4b_replay_" + getpid().to_text()
+        dir_create_all(tmp)
+        val mf_path = tmp + "/link_replay.sdn"
+        val wrote = link_replay_manifest_write_if_requested_v1(
+            mf_path, LINKER_KIND_LLD_V1, "ld.lld", "x86_64-unknown-linux-gnu", "gnu-elf",
+            LINK_STRATEGY_LATENCY_V1, "hello", 12500, ["hello.o"], ["c"], ["--threads=2"])
+        expect(wrote).to_equal(true)
+        val mf_text = file_read(mf_path)
+        expect(mf_text.contains("link_strategy: \"latency\"")).to_equal(true)
+        expect(mf_text.contains("elapsed_us: 12500")).to_equal(true)
+        val _rm = dir_remove_all(tmp)

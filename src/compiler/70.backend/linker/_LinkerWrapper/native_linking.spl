@@ -62,6 +62,10 @@ use std.nogc_sync_mut.io.native_runtime_authority_v1.{native_runtime_strict_arch
 use compiler.backend.linker._LinkerWrapper.native_all_support.{native_all_msvc_llvm_link_inputs, native_all_input_present, native_all_input_dir, native_darwin_stack_reserve_cc_args, native_darwin_stack_reserve_ld_args}
 
 use compiler.backend.linker.lld_sffi.{LldResult, lld_elf_link}
+use compiler.backend.linker.link_recipe_cache.{
+    LINKER_KIND_LLD_V1, LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1,
+    link_resolve_strategy_v1, link_strategy_linker_flags_v1, link_replay_manifest_write_if_requested_v1
+}
 use compiler.backend.linker.mold.{MoldBackend, MoldConfig, find_linker_path, linker_type_for_path, LinkerType, execute_linker, create_temp_dir, cleanup_temp_dir, linker_file_size}
 use compiler.backend.linker.mold.{find_requested_linker, find_size_linker_path, requested_linker_override, linker_fuse_ld_name, simpleos_uses_internal_linker}
 use compiler.backend.linker.object_provider.{ObjectProvider, ObjectProviderConfig}
@@ -666,8 +670,25 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
         return Ok(NativeLinkSuccessV1(output: output, engine_id: "ld.lld"))
 
     # Execute linker
+    val direct_kind = if linker_type == LinkerType.Lld: LINKER_KIND_LLD_V1 elif linker_type == LinkerType.Mold: LINKER_KIND_MOLD_V1 else: LINKER_KIND_NATIVE_V1
+    val resolved_strategy = link_resolve_strategy_v1(
+        config.link_strategy, env_get("SIMPLE_LINK_STRATEGY") ?? "", object_files.len())
+    var has_threads_flag = false
+    for f in config.extra_flags:
+        if f.contains("--threads"):
+            has_threads_flag = true
+    if not has_threads_flag:
+        for sf in link_strategy_linker_flags_v1(resolved_strategy, direct_kind):
+            args.push(sf)
     record_link_command(output, execution_linker_path, args, config.verbose)
+    val link_t0_us = time_now_unix_micros()
     val exec_result = execute_linker(execution_linker_path, args)
+    val link_elapsed_us = time_now_unix_micros() - link_t0_us
+    if exec_result.is_ok():
+        val _manifest = link_replay_manifest_write_if_requested_v1(
+            env_get("SIMPLE_LINK_REPLAY_MANIFEST_OUT") ?? "", direct_kind, execution_linker_path,
+            config.target_triple, config.linker_abi, resolved_strategy, output,
+            if link_elapsed_us >= 0: link_elapsed_us else: 0, object_files, config.libraries, args)
     if exec_result.is_err():
         if reproduce_path != "":
             val _ = file_delete(output)
