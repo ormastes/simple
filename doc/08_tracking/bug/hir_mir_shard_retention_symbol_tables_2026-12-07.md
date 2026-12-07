@@ -227,10 +227,11 @@ On `test_runner_new` (8 children): 1 `index miss ... published=true`, then
 Both builds are cold (fresh cache directories). Warm-cache reuse was not run.
 
 Gates (`test/05_perf/compiler/driver/`):
-- `prehir_floor_rss_budget.shs` (new, 18 selftest fixtures). Budget per
+- `prehir_floor_rss_budget.shs` (new, 21 selftest fixtures). Budget per
   process: 96 MiB + 150 KiB per source row, between `load_sources:start` and
   `parse:start`. A process that never reaches `parse:start` FAILs when its
-  phase-1 RSS is already over budget. Phase lines carry no process id, so two
+  phase-1 RSS is already over budget, also when it stops before
+  `load_sources:done`. Phase lines carry no process id, so two
   different lines for one mark inside a process (interleaved children) are an
   ERROR.
   - full CLI: base `FAIL — 1 process(es) checked, pre-parse RSS growth 3582 MiB (7271 rows) > budget 1161 MiB`,

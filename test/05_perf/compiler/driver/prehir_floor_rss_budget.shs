@@ -13,7 +13,11 @@
 # is furthest over its budget, among those with at least 100 source rows.
 # A process with fewer rows is named in a NOTE and not judged. A process that
 # never reached parse:start FAILs when its highest phase-1 RSS is already over
-# its budget (an OOM kill must not pass), else it is a NOTE. Phase lines carry
+# its budget (an OOM kill must not pass), else it is a NOTE; without a
+# load_sources:done line its rows come from bulk:done logical= or
+# owner_copy:done n=, and with no row count at all it is held to the largest
+# budget among the judged processes. A judged process is measured at its
+# highest phase-1 RSS, not only at parse:start. Phase lines carry
 # no process id: children must run one at a time, and two different lines for
 # one mark inside a process (interleaved children) are an ERROR.
 # No judged process at all is an ERROR.
@@ -43,7 +47,7 @@ FIXED_KIB=98304
 floors() {
   # stdin: build log; $1 budget KiB per row. stdout, one line per process:
   #   "<over_kib> <rows> <growth_kib> <allowed_kib>"       judged (reached parse:start)
-  #   "dead <over_kib> <rows> <growth_kib> <allowed_kib>"  never reached parse:start,
+  #   "dead <over_kib> <rows|unknown> <growth_kib> <allowed_kib>"  never reached parse:start,
   #       yet its highest phase-1 RSS is already over budget
   #   "skip <process> <reason>"                            not judged
   #   "conflict <process> <mark>"                          two different lines for one mark
@@ -72,17 +76,30 @@ floors() {
     / phase2:parse:start / {
       if (parse[seg] == "") { pline[seg] = line; parse[seg] = rss(line) }
       else if (line != pline[seg]) bad[seg] = "parse:start" }
+    / phase1:load_sources:(bulk:done logical|owner_copy:done n)=[0-9]+/ && early[seg] == "" {
+      match(line, /(logical|n)=[0-9]+/); v = substr(line, RSTART, RLENGTH); sub(/^[a-z]+=/, "", v); early[seg] = v }
     END { for (s = 1; s <= seg; s++) {
+            if (bad[s] != "" || start[s] == "" || parse[s] == "" || rows[s] == "" || rows[s] + 0 < 100) continue
+            allowed = fixed + rows[s] * per; if (allowed > most) most = allowed }
+          for (s = 1; s <= seg; s++) {
             if (bad[s] != "") { printf "conflict %d %s\n", s, bad[s]; continue }
-            if (start[s] == "" || rows[s] == "") { printf "skip %d incomplete\n", s; continue }
-            if (rows[s] + 0 < 100) { printf "skip %d %s-rows\n", s, rows[s]; continue }
-            allowed = fixed + rows[s] * per
+            if (start[s] == "") { printf "skip %d incomplete\n", s; continue }
             if (parse[s] == "") {
+              # Never reached parse:start. Its own row count if any mark gave
+              # one, else the largest budget among the judged processes.
+              n = (rows[s] != "") ? rows[s] : early[s]
+              if (n != "" && n + 0 < 100) { printf "skip %d %s-rows\n", s, n; continue }
+              allowed = (n != "") ? fixed + n * per : most
               growth = top[s] - start[s]
-              if (growth > allowed) printf "dead %d %d %d %d\n", growth - allowed, rows[s], growth, allowed
+              if (allowed > 0 && growth > allowed) printf "dead %d %s %d %d\n", growth - allowed, (n != "") ? n : "unknown", growth, allowed
               else printf "skip %d incomplete\n", s
               continue }
-            growth = parse[s] - start[s]
+            if (rows[s] == "") { printf "skip %d incomplete\n", s; continue }
+            if (rows[s] + 0 < 100) { printf "skip %d %s-rows\n", s, rows[s]; continue }
+            # The highest phase-1 RSS counts, not only the last: a line of an
+            # interleaved child that stopped early lands in this process.
+            high = (top[s] + 0 > parse[s] + 0) ? top[s] : parse[s]
+            growth = high - start[s]; allowed = fixed + rows[s] * per
             printf "%d %d %d %d\n", growth - allowed, rows[s], growth, allowed } }'
 }
 
@@ -157,6 +174,21 @@ selftest() {
     line 2 'phase1:load_sources:done n_sources=7271' 900000; line 2 'phase1:load_sources:done n_sources=7271' 4000000
     line 3 phase2:parse:start 900000; line 3 phase2:parse:start 4000000; } > "$d/inter"
   sed 's/rss_kib=360100/rss_kib=360000/' "$d/inter" > "$d/intersame"
+  # Died before load_sources:done (it is printed after the alias walk, the
+  # owner copy and the interface index): no n_sources. With the row count of
+  # an earlier mark it is judged on its own budget; with none, on the largest
+  # budget among the judged processes. Both FAIL at 9 GB.
+  { fixture 100000 7271 1; line 1 phase1:load_sources:start 360100; line 2 phase1:load_sources:bulk:done 9000000; } > "$d/earlydead"
+  { fixture 100000 7271 1; line 1 phase1:load_sources:start 360100
+    line 2 'phase1:load_sources:bulk:done logical=7271' 9000000; } > "$d/earlyrows"
+  # Interleaved, the 4 GB child stops before its done line: its seeded line
+  # lands in the good child's process and must still FAIL.
+  { line 1 phase1:load_sources:start 360000; line 1 phase1:load_sources:start 360100
+    line 2 phase1:load_sources:seeded 4000000; line 2 'phase1:load_sources:done n_sources=7271' 900000
+    line 3 phase2:parse:start 900000; } > "$d/interdead"
+  verdict "$d/earlydead" 150 >/dev/null; ed=$?
+  verdict "$d/earlyrows" 150 >/dev/null; er=$?
+  verdict "$d/interdead" 150 >/dev/null; id=$?
   verdict "$d/dead" 150 >/dev/null; dd=$?
   verdict "$d/taildead" 150 >/dev/null; td=$?
   verdict "$d/inter" 150 >/dev/null; it=$?
@@ -179,10 +211,11 @@ selftest() {
   rm -rf "$d"
   if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $s -eq 2 ] && [ $ci -eq 1 ] && [ $tn -eq 1 ] && [ $x -eq 1 ] && [ $z -eq 1 ] &&
       [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $r -eq 2 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ] &&
-      [ $dd -eq 1 ] && [ $td -eq 1 ] && [ $it -eq 2 ] && [ $is -eq 2 ]; then
-    echo "selftest PASS — 18 fixture(s)"; return 0
+      [ $dd -eq 1 ] && [ $td -eq 1 ] && [ $it -eq 2 ] && [ $is -eq 2 ] &&
+      [ $ed -eq 1 ] && [ $er -eq 1 ] && [ $id -eq 1 ]; then
+    echo "selftest PASS — 21 fixture(s)"; return 0
   fi
-  echo "selftest FAIL — fail=$f pass=$p small=$s cli=$ci trn=$tn mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r missing=$m badbudget=$b zerobudget=$zb dead=$dd taildead=$td inter=$it intersame=$is"; return 2
+  echo "selftest FAIL — fail=$f pass=$p small=$s cli=$ci trn=$tn mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r missing=$m badbudget=$b zerobudget=$zb dead=$dd taildead=$td inter=$it intersame=$is earlydead=$ed earlyrows=$er interdead=$id"; return 2
 }
 
 selftest || exit 2
