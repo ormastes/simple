@@ -1,0 +1,84 @@
+#!/bin/sh
+# preclosed_alias_walk_rss_budget.shs — pins the RSS the preclosed alias walk
+# (driver_preclosed_source_aliases_v1) adds to a frontend child.
+#
+# Reads a native-build log produced with SIMPLE_PHASE_RSS=1 and takes the
+# rss_kib of the `phase1:load_sources:seeded` and `phase1:load_sources:bulk:done`
+# phase lines of the same process (the walk is the only step between them on
+# the preclosed route). FAILs when the growth is above the budget.
+#
+#   sh test/05_perf/compiler/driver/preclosed_alias_walk_rss_budget.shs --selftest
+#   sh test/05_perf/compiler/driver/preclosed_alias_walk_rss_budget.shs <build.log> [budget_mib]
+#
+# Producing a log (native stage2 compiler, row route, stop it after parse:start):
+#   SIMPLE_PHASE_RSS=1 SIMPLE_BOOTSTRAP_STAGE3=1 SIMPLE_MIR_SHARDING=1 \
+#     SIMPLE_FILE_WORKERS=1 <stage2> native-build \
+#     --entry src/app/cli/_CliMain/main_and_help.spl --backend=llvm --low-memory \
+#     --mode dynload --entry-closure --cache-dir <fresh> -o /tmp/a.out > build.log
+#
+# Budget default 1024 MiB. Measured 2026-12-07 on the full-CLI closure (4,275
+# selected sources -> 7,265 rows, 10,369 resolutions): 6,940 MiB on
+# release/1.0.0 75e9eec3053 (FAIL), 583 MiB with the scoped miss branch, see
+# doc/08_tracking/bug/preclosed_alias_walk_retains_7gb_2026-12-07.md.
+# Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+
+walk_growth() {
+  # stdin: build log; stdout: "<seeded_kib> <bulk_kib>" of the first process
+  # that printed both lines (phase lines are duplicated to stdout + stderr).
+  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' |
+    sed -n 's/.*phase1:load_sources:\(seeded\|bulk:done\) .*rss_kib=\([0-9][0-9]*\).*/\1 \2/p' |
+    awk '$1 == "seeded" && seeded == "" { seeded = $2; next }
+         $1 == "bulk:done" && seeded != "" { print seeded, $2; exit }'
+}
+
+verdict() {
+  # $1 log, $2 budget MiB -> prints verdict, returns 0/1/2
+  case "$2" in ''|*[!0-9]*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer MiB)"; return 2;; esac
+  [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
+  set -- "$1" "$2" $(walk_growth < "$1")
+  seeded=$3 bulk=$4
+  if [ -z "$seeded" ] || [ -z "$bulk" ]; then
+    echo "ERROR — nothing was checked (no seeded/bulk:done phase pair with rss_kib=; run with SIMPLE_PHASE_RSS=1)"
+    return 2
+  fi
+  growth=$(( (bulk - seeded) / 1024 ))
+  if [ "$growth" -gt "$2" ]; then
+    echo "FAIL — 1 alias walk checked, RSS growth ${growth} MiB > budget $2 MiB"
+    return 1
+  fi
+  echo "PASS — 1 alias walk checked, RSS growth ${growth} MiB <= budget $2 MiB"
+  return 0
+}
+
+fixture() {
+  # $1 seeded kib, $2 bulk kib
+  printf '[BOOTSTRAP-PHASE] +2258ms phase1:load_sources:seeded inputs=4275 total=4275 rss_kib=%s peak_kib=%s retained_objs=0\n' "$1" "$1"
+  printf '[BOOTSTRAP-PHASE] +2258ms phase1:load_sources:seeded inputs=4275 total=4275 rss_kib=%s peak_kib=%s retained_objs=0\n' "$1" "$1"
+  printf '[BOOTSTRAP-PHASE] +54733ms phase1:load_sources:bulk:done logical=7265 rss_kib=%s peak_kib=%s retained_objs=0\n' "$2" "$2"
+}
+
+selftest() {
+  dir=$(mktemp -d) || { echo "ERROR — nothing was checked (selftest mktemp failed)"; return 2; }
+  fail=0
+  fixture 594000 7781000 > "$dir/red.log"
+  verdict "$dir/red.log" 1024 > "$dir/out"; rc=$?
+  [ "$rc" = 1 ] || { echo "selftest: incident replay expected FAIL, got rc=$rc: $(cat "$dir/out")"; fail=1; }
+  fixture 594000 900000 > "$dir/green.log"
+  verdict "$dir/green.log" 1024 > "$dir/out"; rc=$?
+  [ "$rc" = 0 ] || { echo "selftest: bounded walk expected PASS, got rc=$rc: $(cat "$dir/out")"; fail=1; }
+  printf 'no phase lines here\n' > "$dir/empty.log"
+  verdict "$dir/empty.log" 1024 > "$dir/out"; rc=$?
+  [ "$rc" = 2 ] || { echo "selftest: empty log expected ERROR, got rc=$rc"; fail=1; }
+  verdict "$dir/green.log" abc > "$dir/out"; rc=$?
+  [ "$rc" = 2 ] || { echo "selftest: bad budget expected ERROR, got rc=$rc"; fail=1; }
+  rm -rf "$dir"
+  return $fail
+}
+
+if [ "${1:-}" = --selftest ]; then
+  if selftest; then echo "PASS — 4 selftest fixture(s) checked"; exit 0; fi
+  echo "FAIL — selftest"; exit 1
+fi
+selftest >/dev/null || { echo "ERROR — nothing was checked (selftest failed; rerun with --selftest)"; exit 2; }
+[ $# -ge 1 ] || { echo "ERROR — nothing was checked (usage: $0 <build.log> [budget_mib])"; exit 2; }
+verdict "$1" "${2:-1024}"
