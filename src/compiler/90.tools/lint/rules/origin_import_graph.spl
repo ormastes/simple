@@ -61,6 +61,8 @@ fn _og_find(known: [FnOriginSummary], name: text) -> i64:
 class _OgFnWalk:
     copy_of: Dict<i64, i64>
     init_of: Dict<i64, HirExpr>
+    field_sets: Dict<i64, [HirExpr]>
+    ctor_names: [text]
     calls: [HirExpr]
 
 fn _og_sym(e: HirExpr) -> i64:
@@ -98,6 +100,7 @@ fn _og_walk_expr(w: _OgFnWalk, e: HirExpr):
             for a in args:
                 _og_walk_expr(w, a.value)
         case HirExprKind.MethodCall(receiver, _, args, _):
+            w.calls.push(e)
             _og_walk_expr(w, receiver)
             for a in args:
                 _og_walk_expr(w, a.value)
@@ -157,6 +160,19 @@ fn _og_walk_block(w: _OgFnWalk, b: HirBlock):
                 _og_walk_expr(w, init)
             case HirStmtKind.Expr(e):
                 _og_walk_expr(w, e)
+            case HirStmtKind.Assign(target, _, value):
+                match target.kind:
+                    case HirExprKind.Field(fbase, _, _):
+                        val bs = _og_sym(fbase)
+                        if bs >= 0:
+                            var prior: [HirExpr] = []
+                            if val p = w.field_sets.get(bs):
+                                prior = p
+                            prior.push(value)
+                            w.field_sets[bs] = prior
+                    case _:
+                        ()
+                _og_walk_expr(w, value)
             case HirStmtKind.Block(inner):
                 _og_walk_block(w, inner)
             case _:
@@ -201,29 +217,59 @@ fn _og_tail(b: HirBlock) -> HirExpr?:
         case _:
             None
 
-fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, name: text, args: [HirCallArg], known: [FnOriginSummary]) -> text:
+# True when `name` constructs an aggregate: a class/struct declared in this
+# file, or (imported types are not lowered here) a capitalised callee name.
+fn _og_is_ctor(w: _OgFnWalk, name: text) -> bool:
+    if name == "":
+        return false
+    if w.ctor_names.contains(name):
+        return true
+    val c = name.substring(0, 1)
+    c >= "A" and c <= "Z"
+
+fn _og_vals(args: [HirCallArg]) -> [HirExpr]:
+    var out: [HirExpr] = []
+    for a in args:
+        out.push(a.value)
+    out
+
+# `vals` are the call's values in callee-parameter order; a method call puts
+# its receiver first because the callee's summary counts `self` as param 0.
+fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, name: text, vals: [HirExpr], known: [FnOriginSummary]) -> text:
     val ci = _og_find(known, name)
     if ci < 0:
+        if _og_is_ctor(w, name):
+            # An aggregate built from a foreign value keeps that origin, so a
+            # later field read of it is foreign too (struct-field origin).
+            for v in vals:
+                val o = _og_origin_of_value(hir, source, table, f, w, v, known)
+                if o != "":
+                    return o
         return ""
     val co = known[ci].return_origin
     if co == "extern_return":
         return co
     if co.starts_with("param:"):
         val k = co.substring(6, co.byte_len()).to_int() ?? 0
-        if k < args.len():
-            return _og_origin_of_value(hir, source, table, f, w, args[k].value, known)
+        if k < vals.len():
+            return _og_origin_of_value(hir, source, table, f, w, vals[k], known)
     ""
 
 fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, e: HirExpr, known: [FnOriginSummary]) -> text:
     match e.kind:
         case HirExprKind.Cast(inner, _):
             _og_origin_of_value(hir, source, table, f, w, inner, known)
+        case HirExprKind.Field(base, _, _):
+            _og_origin_of_value(hir, source, table, f, w, base, known)
         case HirExprKind.Call(callee, args, _):
-            _og_call_origin(hir, source, table, f, w, _og_callee_name(hir, source, callee), args, known)
-        case HirExprKind.MethodCall(_, method, args, _):
-            _og_call_origin(hir, source, table, f, w, method, args, known)
+            _og_call_origin(hir, source, table, f, w, _og_callee_name(hir, source, callee), _og_vals(args), known)
+        case HirExprKind.MethodCall(receiver, method, args, _):
+            var mvals: [HirExpr] = [receiver]
+            for a in args:
+                mvals.push(a.value)
+            _og_call_origin(hir, source, table, f, w, method, mvals, known)
         case HirExprKind.StaticCall(_, method, args, _):
-            _og_call_origin(hir, source, table, f, w, method, args, known)
+            _og_call_origin(hir, source, table, f, w, method, _og_vals(args), known)
         case _:
             val sym = _og_sym(e)
             if sym < 0:
@@ -236,13 +282,18 @@ fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: H
                 val via = _og_origin_of_value(hir, source, table, f, w, init, known)
                 if via != "":
                     return via
+            if val sets = w.field_sets.get(root):
+                for sv in sets:
+                    val fo = _og_origin_of_value(hir, source, table, f, w, sv, known)
+                    if fo != "":
+                        return fo
             for row in hir_origin_table_facts(table):
                 if row.symbol_id == sym and row.root_origin == "extern_return":
                     return "extern_return"
             ""
 
-fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary]) -> FnOriginSummary:
-    var w = _OgFnWalk(copy_of: {}, init_of: {}, calls: [])
+fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text]) -> FnOriginSummary:
+    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, ctor_names: ctor_names, calls: [])
     _og_walk_block(w, f.body)
     var origin = ""
     if not f.unsafe_caps.contains("ffi"):
@@ -258,22 +309,27 @@ fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_
         var hit = false
         for call in w.calls:
             var cname = ""
-            var cargs: [HirCallArg] = []
+            var cvals: [HirExpr] = []
             match call.kind:
                 case HirExprKind.Call(callee, args, _):
                     cname = _og_callee_name(hir, source, callee)
-                    cargs = args
+                    cvals = _og_vals(args)
                 case HirExprKind.StaticCall(_, method, args, _):
                     cname = method
-                    cargs = args
+                    cvals = _og_vals(args)
+                case HirExprKind.MethodCall(receiver, method, args, _):
+                    cname = method
+                    cvals = [receiver]
+                    for a in args:
+                        cvals.push(a.value)
                 case _:
                     ()
             if cname != "":
                 val ci = _og_find(known, cname)
                 if ci >= 0:
                     var ai = 0
-                    while ai < cargs.len():
-                        if known[ci].boundary_params.contains(ai) and _og_param_index(f, _og_root_sym(w, _og_sym(cargs[ai].value))) == pi:
+                    while ai < cvals.len():
+                        if known[ci].boundary_params.contains(ai) and _og_param_index(f, _og_root_sym(w, _og_sym(cvals[ai]))) == pi:
                             hit = true
                         ai = ai + 1
         if hit:
@@ -311,6 +367,11 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             fns[j] = tmp
             j = j - 1
         i = i + 1
+    var ctor_names: [text] = []
+    for c in hir.classes.values():
+        ctor_names.push(c.name)
+    for st in hir.structs.values():
+        ctor_names.push(st.name)
     var out: [FnOriginSummary] = []
     for f in fns:
         if f.is_extern:
@@ -323,7 +384,7 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             known.push(e)
             out.push(e)
         else:
-            val s = _og_summarise_fn(hir, source, table, hir_fn_rets, f, known)
+            val s = _og_summarise_fn(hir, source, table, hir_fn_rets, f, known, ctor_names)
             known.push(s)
             out.push(s)
     out

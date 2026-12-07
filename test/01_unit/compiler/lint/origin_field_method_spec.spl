@@ -1,0 +1,80 @@
+"""
+## Purpose and audience
+Purpose: Prove struct-field origin and method/static callee summaries survive
+the cross-module SIF origin summary (todo 951).
+Audience: compiler engineers maintaining robust-boundary origins.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.sif.sif_origin.{FnOriginSummary}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_field_method"
+
+fn _origin(fns: [FnOriginSummary], name: text) -> text:
+    for f in fns:
+        if f.fn_name == name:
+            return f.return_origin
+    "<absent>"
+
+fn _a_mod() -> OriginModuleSummary:
+    OriginModuleSummary(module: "fm_a", fns: origin_summary_of_source(file_read(FIX_DIR + "/fm_a.spl"), []))
+
+describe "origin summary of method and static callees":
+    it "lists class, static and impl methods in the module summary":
+        step("Summarise fm_a and look the methods up by name")
+        val a = _a_mod()
+        expect(_origin(a.fns, "raw_value")).to_equal("extern_return")
+        expect(_origin(a.fns, "from_raw")).to_equal("extern_return")
+        expect(_origin(a.fns, "raw_again")).to_equal("extern_return")
+        expect(_origin(a.fns, "make_holder")).to_equal("extern_return")
+
+    it "carries a struct field set from an extern across modules":
+        step("wrap_field returns holder.v where holder was built from an extern")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "wrap_field")).to_equal("extern_return")
+
+    it "carries a nested field across modules":
+        step("wrap_nested returns outer.inner.v")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "wrap_nested")).to_equal("extern_return")
+
+    it "carries a static-method result across modules":
+        step("wrap_static = RawHolder.from_raw().v")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "wrap_static")).to_equal("extern_return")
+
+    it "carries an instance-method result across modules":
+        step("wrap_method = holder.raw_value()")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "wrap_method")).to_equal("extern_return")
+
+    it "records a boundary flow through a method callee":
+        step("wrap_sink forwards x to RawHolder.sink which hits an extern")
+        val a = _a_mod()
+        var sink_flows: [i64] = []
+        for f in a.fns:
+            if f.fn_name == "sink":
+                sink_flows = f.boundary_params
+        expect(sink_flows.len()).to_be_greater_than(0)
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [a])
+        var flows: [i64] = []
+        for f in fns:
+            if f.fn_name == "wrap_sink":
+                flows = f.boundary_params
+        expect(flows.contains(0)).to_equal(true)
+
+    it "carries a field assigned from an extern after construction":
+        step("wrap_assigned does h.v = extern() then returns h.v")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "wrap_assigned")).to_equal("extern_return")
+
+    it "does not taint a field of a clean aggregate":
+        step("clean_field returns a holder built from a literal")
+        val fns = origin_summary_of_source(file_read(FIX_DIR + "/fm_b.spl"), [_a_mod()])
+        expect(_origin(fns, "clean_field")).to_equal("")
