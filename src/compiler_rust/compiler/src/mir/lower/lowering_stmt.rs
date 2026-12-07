@@ -399,6 +399,22 @@ impl<'a> MirLowerer<'a> {
                         }
                     }
 
+                    // Todo 898 (a): this `Let` binds a pushed place's result and
+                    // the block-end release proof owns the slot
+                    // (`push_copy_lets`), so it binds a private copy: the
+                    // push hands back the place's own buffer, and without
+                    // the copy `var s = r.push(1); s.push(2)` grew `r` on
+                    // this lane only. Lanes with no release never copy.
+                    let push_copy_let =
+                        self.block_array_release && self.array_move_sites.push_copy_lets.contains(local_index);
+                    let is_array_ty = |ty: TypeId| self.type_registry.is_some_and(|tr| tr.get_array_element(ty).is_some());
+                    let is_pushed_place =
+                        push_copy_let && super::array_move::pushed_array_place(val, &is_array_ty).is_some();
+                    let push_chain_head = push_copy_let
+                        .then(|| super::array_move::pushed_chain_head(val, &is_array_ty))
+                        .flatten()
+                        .map(|head| head as *const HirExpr as usize);
+                    self.push_chain_copy_head = push_chain_head;
                     let raw_vreg = if is_u8_array_declared {
                         match &val.kind {
                             HirExprKind::ArrayRepeat { value, count } => {
@@ -416,6 +432,9 @@ impl<'a> MirLowerer<'a> {
                     } else {
                         self.lower_expr_for_slot(effective_declared_ty, val)?
                     };
+                    // The chain's private copy was made iff `lower_push_receiver`
+                    // took the head.
+                    let push_chain_copied = push_chain_head.is_some() && self.push_chain_copy_head.take().is_none();
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
                     let local_idx = *local_index;
@@ -467,14 +486,15 @@ impl<'a> MirLowerer<'a> {
                     // interpret printed arg_orig0=1 u8_copy1=2, JIT printed
                     // arg_orig0=99 u8_copy1=99 -- the fixture's own definition of
                     // an engine with reference semantics.
-                    let is_array_place_alias = Self::hir_expr_is_place(&val.kind)
-                        && self
-                            .type_registry
-                            .and_then(|tr| {
-                                tr.get_array_element(effective_declared_ty)
-                                    .or_else(|| tr.get_array_element(value_ty))
-                            })
-                            .is_some();
+                    let is_array_place_alias = is_pushed_place
+                        || Self::hir_expr_is_place(&val.kind)
+                            && self
+                                .type_registry
+                                .and_then(|tr| {
+                                    tr.get_array_element(effective_declared_ty)
+                                        .or_else(|| tr.get_array_element(value_ty))
+                                })
+                                .is_some();
                     // A provably dead, uniquely owned source hands its buffer
                     // over instead (`array_move.rs`): the JIT lane never frees
                     // the copy, so `var o = st.output; ...; st = St(output: o)`
@@ -513,6 +533,7 @@ impl<'a> MirLowerer<'a> {
                         _ => false,
                     };
                     let fresh_array_vreg = (is_array_place_alias
+                        || push_chain_copied
                         || fresh_call_result
                         || matches!(val.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }))
                     .then_some(vreg);
