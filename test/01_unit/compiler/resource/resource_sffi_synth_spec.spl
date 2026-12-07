@@ -1,0 +1,224 @@
+# @req REQ-COMPILER-RESOURCE-001
+"""
+## Purpose and audience
+
+Purpose: prove the first slice of todo 923 -- `@sffi(...) resource Name`
+declarations synthesize their `.open()` / `.close()` / wrapper-method symbols
+from registry metadata, and MirInstKind.Drop is wired to the
+`@sffi(release: ...)` hook (a Call to the release extern follows each Drop).
+Audience: compiler engineers maintaining the resource lowering.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/resource/resource_sffi_synth_spec.spl`.
+2. Every scenario must pass.
+
+## Compatibility and limitations
+
+Out of scope (todo 923): `*R`/`@R` RC lowering, inv-3 borrow pinning,
+stage-3 self-host / seed parity, `Name.open(...)` call-site lowering.
+"""
+
+use std.spec
+use compiler.mir.mir_data.*
+use compiler.mir.mir_instruction_kinds.*
+use compiler.mir.mir_instructions.{MirFunction}
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.hir.hir_definitions.{HirFunction, HirParam, HirBlock, HirStmt, HirStmtKind, HirExpr, HirExprKind}
+use compiler.hir.hir_types.{HirModule, HirType, HirTypeKind, SymbolId, SymbolTable, SymbolKind, MethodResolution}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.attributes.{FunctionAttr}
+use compiler.frontend.resource_registry.*
+
+fn mk_span(line: i64) -> Span:
+    Span(start: 0, end: 0, line: line, col: 1, file: "synthetic", length: 0)
+
+fn i64_type() -> HirType:
+    HirType(kind: HirTypeKind.Int(64, true), span: mk_span(0))
+
+fn resource_type(sym: SymbolId) -> HirType:
+    val named = HirType(kind: HirTypeKind.Named(sym, []), span: mk_span(0))
+    HirType(kind: HirTypeKind.Isolated(named), span: mk_span(0))
+
+fn var_read(sym: SymbolId, line: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.Var(sym), has_type_: true, type_: i64_type(), span: mk_span(line))
+
+fn int_lit(value: i64, line: i64) -> HirExpr:
+    HirExpr(kind: HirExprKind.IntLit(value, nil), has_type_: true, type_: i64_type(), span: mk_span(line))
+
+fn nil_expr() -> HirExpr:
+    HirExpr(kind: HirExprKind.NilLit, has_type_: true, type_: i64_type(), span: mk_span(0))
+
+fn resource_param(sym: SymbolId, res_sym: SymbolId) -> HirParam:
+    HirParam(symbol: sym, name: "a", type_: resource_type(res_sym), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+
+fn plain_param(sym: SymbolId, name: text) -> HirParam:
+    HirParam(symbol: sym, name: name, type_: i64_type(), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+
+fn make_fn(params: [HirParam], body_stmts: [HirStmt], tail: HirExpr, fn_symbol_id: i64) -> HirFunction:
+    make_fn_body(params, HirBlock(stmts: body_stmts, has: true, value: tail, span: mk_span(1)), fn_symbol_id)
+
+fn make_fn_stmts_only(params: [HirParam], body_stmts: [HirStmt], fn_symbol_id: i64) -> HirFunction:
+    """No trailing tail expression -- the LAST statement (e.g. an explicit
+    `return`) is the function's only exit. Isolates the explicit-return
+    drop-edge case from any interaction with a separately-lowered tail
+    expression."""
+    make_fn_body(params, HirBlock(stmts: body_stmts, has: false, value: nil_expr(), span: mk_span(1)), fn_symbol_id)
+
+fn make_fn_body(params: [HirParam], body: HirBlock, fn_symbol_id: i64) -> HirFunction:
+    HirFunction(
+        symbol: SymbolId(id: fn_symbol_id),
+        name: "take",
+        type_params: [],
+        params: params,
+        return_type: i64_type(),
+        body: body,
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: mk_span(1)
+    )
+
+fn declare_res_symbol(symbols: SymbolTable) -> (SymbolTable, SymbolId):
+    var table = symbols
+    val sym = table.define("Res", SymbolKind.Struct, nil, mk_span(0), Visibility.Public, false, nil)
+    (table, sym)
+
+fn count_drops(fn_result: MirFunction) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Drop(_): n = n + 1
+                case _: ()
+    n
+
+fn count_drops_in_block(fn_result: MirFunction, label: text) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        val block_label = block.label ?? ""
+        if block_label == label:
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Drop(_): n = n + 1
+                    case _: ()
+    n
+
+fn count_calls_to(fn_result: MirFunction, callee: text) -> i64:
+    var n = 0
+    for block in fn_result.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Call(_, func_op, _):
+                    match func_op.kind:
+                        case MirOperandKind.Const(MirConstValue.Str(name), _):
+                            if name == callee: n = n + 1
+                        case _: ()
+                case _: ()
+    n
+
+fn setup_with(meta: text) -> (SymbolTable, SymbolId):
+    resource_registry_reset()
+    resource_registry_declare("Res", meta)
+    val (table, res_sym) = declare_res_symbol(SymbolTable.new())
+    (table, res_sym)
+
+describe "resource synthesized symbols (registry)":
+    it "synthesizes open from the family prefix":
+        step("Verify: open symbol is prefix + _open")
+        resource_registry_reset()
+        resource_registry_declare("File", "prefix=rt_io_file;invalid=-1")
+        expect(resource_open_symbol("File")).to_equal("rt_io_file_open")
+
+    it "synthesizes close from the family prefix when no release is declared":
+        step("Verify: release symbol defaults to prefix + _close")
+        resource_registry_reset()
+        resource_registry_declare("File", "prefix=rt_io_file")
+        expect(resource_release_symbol("File")).to_equal("rt_io_file_close")
+
+    it "an explicit release hook overrides the prefix convention":
+        step("Verify: explicit release wins")
+        resource_registry_reset()
+        resource_registry_declare("Ctx", "prefix=rt_cuda_primary_ctx;release=rt_cuda_primary_ctx_release")
+        expect(resource_release_symbol("Ctx")).to_equal("rt_cuda_primary_ctx_release")
+
+    it "maps a wrapper method name to prefix + _name and close to the release hook":
+        step("Verify: method symbol mapping")
+        resource_registry_reset()
+        resource_registry_declare("Image", "prefix=rt_image")
+        expect(resource_method_symbol("Image", "width")).to_equal("rt_image_width")
+        expect(resource_method_symbol("Image", "close")).to_equal("rt_image_close")
+        expect(resource_method_symbol("Image", "open")).to_equal("rt_image_open")
+
+    it "lists open and close as the synthesized methods":
+        step("Verify: synthesized method list")
+        resource_registry_reset()
+        resource_registry_declare("Image", "prefix=rt_image")
+        expect(resource_synth_methods("Image")).to_equal(["open", "close"])
+
+    it "synthesizes nothing for an undeclared name or a declaration with no prefix and no release":
+        step("Verify: fail closed, no guessing")
+        resource_registry_reset()
+        resource_registry_declare("Bare", "sharing=none")
+        expect(resource_release_symbol("Nope")).to_equal("")
+        expect(resource_open_symbol("Bare")).to_equal("")
+        expect(resource_release_symbol("Bare")).to_equal("")
+        expect(resource_synth_methods("Bare")).to_equal([])
+
+describe "resource Drop wired to the release hook (MIR)":
+    it "emits a call to the family release extern after the scope-exit Drop":
+        step("Verify: Drop + release call on fall-through")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(0, 10), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(count_drops(fn_result)).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_res_close")).to_equal(1)
+
+    it "uses the explicit @sffi release hook name":
+        step("Verify: explicit release hook is the callee")
+        val (table, res_sym) = setup_with("prefix=rt_res;release=rt_res_free")
+        val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(0, 10), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(count_calls_to(fn_result, "rt_res_free")).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_res_close")).to_equal(0)
+
+    it "an explicit .close() calls the release hook exactly once and the scope exit does not repeat it":
+        step("Verify: close consumes, no double release")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val a_sym = SymbolId(id: 1)
+        val close_stmt = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val fn_ = make_fn([resource_param(a_sym, res_sym)], [close_stmt], int_lit(0, 12), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(count_drops(fn_result)).to_equal(1)
+        expect(count_calls_to(fn_result, "rt_res_close")).to_equal(1)
+
+    it "emits no release call for a resource with no prefix and no release hook":
+        step("Verify: fail closed, Drop only")
+        val (table, res_sym) = setup_with("sharing=none")
+        val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(0, 10), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(count_drops(fn_result)).to_equal(1)
+        expect(count_calls_to(fn_result, "_close")).to_equal(0)
+
+    it "emits no release call for a plain non-resource param":
+        step("Verify: plain param untouched")
+        val (table, res_sym) = setup_with("prefix=rt_res")
+        val fn_ = make_fn([plain_param(SymbolId(id: 1), "a")], [], int_lit(0, 10), 5)
+        var lowering = MirLowering.new(table)
+        val fn_result = lowering.lower_function(fn_)
+        expect(count_calls_to(fn_result, "rt_res_close")).to_equal(0)

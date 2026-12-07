@@ -124,6 +124,33 @@ fn setup() -> (SymbolTable, SymbolId):
 fn drop_local_inst(id: i64) -> MirInst:
     MirInst(kind: MirInstKind.Drop(LocalId(id: id)), span: nil)
 
+fn make_release_model(table: SymbolTable) -> MirFunction:
+    val h_param = HirParam(symbol: SymbolId(id: 1), name: "h", type_: i64_type(), has_default: false, default: nil_expr(), span: mk_span(0), is_mutable: false)
+    val hir_fn = HirFunction(
+        symbol: SymbolId(id: 6),
+        name: "rt_res_close",
+        type_params: [],
+        params: [h_param],
+        return_type: i64_type(),
+        body: HirBlock(stmts: [], has: true, value: int_lit(0, 1), span: mk_span(1)),
+        effects: [],
+        visibility: Visibility.Public,
+        is_async: false,
+        is_static: false,
+        is_public: true,
+        is_method: false,
+        is_mutable: false,
+        is_const: false,
+        is_extern: false,
+        func_attr: FunctionAttr.default(),
+        has_suspension: false,
+        has_doc_comment: false,
+        doc_comment: "",
+        span: mk_span(1)
+    )
+    var lowering = MirLowering.new(table)
+    lowering.lower_function(hir_fn)
+
 describe "WP-I: MIR interpreter executes MirInstKind.Drop directly":
     # @manual scenario evidence
     it "treats a bare Drop instruction as a no-op, not an unsupported operation":
@@ -141,8 +168,10 @@ describe "WP-I: MIR interpreter executes a lowered resource-param function conta
         val fn_ = make_fn([resource_param(SymbolId(id: 1), res_sym)], [], int_lit(42, 10), 5)
         var lowering = MirLowering.new(table)
         val fn_result = lowering.lower_function(fn_)
+        val close_model = make_release_model(table)
 
         var interp = MirInterpreter.create()
+        interp.set_function_table({"rt_res_close": close_model})
         val (ret, err) = interp.execute_function(fn_result)
         expect(err).to_be_nil()
         expect(ret.unwrap()).to_equal(42)
@@ -152,12 +181,14 @@ describe "WP-I: MIR interpreter executes a lowered resource-param function conta
         step("runs a function whose `.close()` lowers to a consuming Drop to completion")
         val (table, res_sym) = setup()
         val a_sym = SymbolId(id: 1)
-        val close_stmt = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved, []), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
+        val close_stmt = HirStmt(kind: HirStmtKind.Expr(HirExpr(kind: HirExprKind.MethodCall(var_read(a_sym, 10), "close", [], MethodResolution.Unresolved), has_type_: false, type_: i64_type(), span: mk_span(10))), span: mk_span(10))
         val fn_ = make_fn([resource_param(a_sym, res_sym)], [close_stmt], int_lit(7, 12), 5)
         var lowering = MirLowering.new(table)
         val fn_result = lowering.lower_function(fn_)
+        val close_model = make_release_model(table)
 
         var interp = MirInterpreter.create()
+        interp.set_function_table({"rt_res_close": close_model})
         val (ret, err) = interp.execute_function(fn_result)
         expect(err).to_be_nil()
         expect(ret.unwrap()).to_equal(7)

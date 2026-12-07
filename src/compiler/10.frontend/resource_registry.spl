@@ -38,7 +38,7 @@ pub fn resource_registry_selective_mir_safe_v1() -> bool:
         resource_registry_name_index.keys().len() == 0 and
         resource_registry_meta.keys().len() == 0
 
-export resource_registry_selective_mir_safe_v1, resource_registry_reset
+export resource_registry_selective_mir_safe_v1, resource_registry_reset, resource_release_symbol
 
 extern fn rt_transient_heap_promote<T>(value: T) -> bool
 
@@ -158,3 +158,55 @@ fn resource_ownership_kind(name: text) -> text:
     if recorded != "":
         return recorded
     "unique"
+
+# ---- todo 923 slice 1: synthesized `.open()` / `.close()` / method symbols ----
+#
+# A declared `@sffi(prefix: "rt_x", ...) resource X` gets its extern names from
+# the family convention (design doc §4: `rt_file_open -> File.open`,
+# `rt_file_close -> drop hook + consuming close`). Fail closed: no declared
+# name, or neither a prefix nor an explicit `release:`, synthesizes "" -- never
+# a guessed symbol. Explicit `release:` always overrides the prefix convention.
+
+# Extern symbol of the family's acquire fn (`prefix + "_open"`), or "".
+fn resource_open_symbol(name: text) -> text:
+    if not resource_is_declared(name):
+        return ""
+    val prefix = resource_meta_prefix(name)
+    if prefix == "":
+        return ""
+    prefix + "_open"
+
+# Extern symbol run by MirInstKind.Drop and by `.close()`: the explicit
+# `release:` hook, else `prefix + "_close"`, else "".
+fn resource_release_symbol(name: text) -> text:
+    if not resource_is_declared(name):
+        return ""
+    val explicit = resource_meta_release(name)
+    if explicit != "":
+        return explicit
+    val prefix = resource_meta_prefix(name)
+    if prefix == "":
+        return ""
+    prefix + "_close"
+
+# Extern symbol backing wrapper method `method` on resource `name`.
+fn resource_method_symbol(name: text, method: text) -> text:
+    if method == "open":
+        return resource_open_symbol(name)
+    if method == "close":
+        return resource_release_symbol(name)
+    if not resource_is_declared(name):
+        return ""
+    val prefix = resource_meta_prefix(name)
+    if prefix == "" or method == "":
+        return ""
+    prefix + "_" + method
+
+# Wrapper methods synthesized for a declared resource (those with a symbol).
+fn resource_synth_methods(name: text) -> [text]:
+    var out: [text] = []
+    if resource_open_symbol(name) != "":
+        out.push("open")
+    if resource_release_symbol(name) != "":
+        out.push("close")
+    out
