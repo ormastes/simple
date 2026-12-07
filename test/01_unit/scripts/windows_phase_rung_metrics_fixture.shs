@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -eu -o pipefail
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/cache" "$work/out"
+printf 'seed' > "$work/cache/old"
+rc=0
+bash scripts/resource/measure-windows-phase-rung.shs "$work" \
+    bash -c 'printf hello > "$1/out/new"; perl -e '\''my $buffer = "x" x (20 * 1024 * 1024); sleep 1'\''; exit 17' sh "$work" || rc=$?
+metrics=$work/evidence/windows-rung-metrics.sdn
+cat "$metrics"
+test "$rc" = 17
+grep -Fxq 'supervised_exit_status: 17' "$metrics"
+grep -Fxq 'cache_regular_file_bytes_before: 4' "$metrics"
+grep -Fxq 'cache_regular_file_bytes_after: 4' "$metrics"
+grep -Fxq 'handoff_regular_file_bytes_before: 0' "$metrics"
+grep -Fxq 'handoff_regular_file_bytes_after: 5' "$metrics"
+awk '$1=="sampled_job_peak_rss_kib:" && $2+0 >= 20480 {ok=1} END {exit !ok}' "$metrics"
+awk '$1=="supervised_elapsed_ms:" && $2+0 >= 1000 {ok=1} END {exit !ok}' "$metrics"
+grep -Eq '^rss_samples: [1-9][0-9]*$' "$metrics"
+
+rc=0
+CC="$work/missing-compiler" bash scripts/resource/measure-windows-phase-rung.shs \
+    "$work/invalid" sh -c 'exit 0' || rc=$?
+test "$rc" != 0
+grep -Fxq 'sampled_job_peak_rss_kib: unavailable' "$work/invalid/evidence/windows-rung-metrics.sdn"
+echo 'Windows rung fixture passed'
