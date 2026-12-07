@@ -1847,9 +1847,15 @@ fn _build_cache_prune_missing_outputs_v1(cache: BuildCache) -> i64:
             stale = stale.push(source)
     for source in stale:
         _build_cache_mark_tombstone_v1(cache.cache_path, source)
+        cache.pruned_tombstones[source] = true
         cache.entries.remove(source)
         cache.fingerprints.remove(source)
     stale.len()
+
+fn _build_cache_clear_instance_tombstones_v1(cache: BuildCache):
+    val keys = cache.pruned_tombstones.keys()
+    for k in keys:
+        cache.pruned_tombstones.remove(k)
 
 class BuildCache:
     """Persistent build cache with integrity checking.
@@ -1859,6 +1865,7 @@ class BuildCache:
     """
     entries: {text: DependencyEntry}
     fingerprints: {text: FileFingerprint}
+    pruned_tombstones: {text: bool}
     cache_path: text
     version: i64
     # Macro RR: root of the module `.tldr` companions (the committed macro
@@ -1870,6 +1877,7 @@ struct _BuildCacheParsedRowsV1:
     ok: bool
     version: i64
     sources: [text]
+    pruned_sources: [text]
     fp_hashes: [text]
     fp_sizes: [i64]
     fp_mtimes: [i64]
@@ -1889,6 +1897,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
     var parse_ok = false
     var version: i64 = 0
     var sources: [text] = []
+    var pruned_sources: [text] = []
     var fp_hashes: [text] = []
     var fp_sizes: [i64] = []
     var fp_mtimes: [i64] = []
@@ -1944,6 +1953,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
                                     if val out_text = os:
                                         outs = outs.push(out_text)
                         if not _incremental_outputs_all_live_v1(outs):
+                            pruned_sources = pruned_sources.push(source)
                             continue
 
                         # Parse fingerprint
@@ -2050,6 +2060,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
         var promoted = false
         if paused and parse_ok:
             val p_sources = transient_promote(sources)
+            val p_pruned = transient_promote(pruned_sources)
             val p_hashes = transient_promote(fp_hashes)
             val p_sizes = transient_promote(fp_sizes)
             val p_mtimes = transient_promote(fp_mtimes)
@@ -2059,7 +2070,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
             val p_witnesses = transient_promote(module_witnesses)
             val p_idigests = transient_promote(interface_digests)
             val p_macros = transient_promote(macro_input_roots)
-            promoted = p_sources and p_hashes and p_sizes and p_mtimes and
+            promoted = p_sources and p_pruned and p_hashes and p_sizes and p_mtimes and
                 p_deps and p_outs and p_ifaces and p_witnesses and p_idigests and p_macros
         val ended = transient_scope_end()
         if not ended:
@@ -2067,6 +2078,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
         if not parse_ok or not paused or not promoted:
             parse_ok = false
             sources = []
+            pruned_sources = []
             fp_hashes = []
             fp_sizes = []
             fp_mtimes = []
@@ -2081,6 +2093,7 @@ fn _build_cache_parse_rows_raw_v1(cache_path: text) -> _BuildCacheParsedRowsV1:
         ok: parse_ok,
         version: version,
         sources: sources,
+        pruned_sources: pruned_sources,
         fp_hashes: fp_hashes,
         fp_sizes: fp_sizes,
         fp_mtimes: fp_mtimes,
@@ -2100,7 +2113,8 @@ fn _incremental_default_tldr_root_v1() -> text:
 
 impl BuildCache:
     static fn empty(cache_path: text) -> BuildCache:
-        BuildCache(entries: {}, fingerprints: {}, cache_path: cache_path, version: 0,
+        BuildCache(entries: {}, fingerprints: {}, pruned_tombstones: {},
+            cache_path: cache_path, version: 0,
             tldr_root: _incremental_default_tldr_root_v1())
 
     static fn load(cache_path: text) -> BuildCache:
@@ -2118,6 +2132,9 @@ impl BuildCache:
         # receiver-transport invariant).
         var entries: {text: DependencyEntry} = {}
         var fingerprints: {text: FileFingerprint} = {}
+        var pruned_tombstones: {text: bool} = {}
+        for pruned_src in parsed.pruned_sources:
+            pruned_tombstones[pruned_src] = true
         val row_count = parsed.sources.len()
         var i = 0
         while i < row_count:
@@ -2143,6 +2160,7 @@ impl BuildCache:
             i = i + 1
 
         BuildCache(entries: entries, fingerprints: fingerprints,
+                   pruned_tombstones: pruned_tombstones,
                    cache_path: cache_path, version: parsed.version,
                    tldr_root: _incremental_default_tldr_root_v1())
 
@@ -2175,6 +2193,7 @@ impl BuildCache:
 
     me remove_entry(source: text):
         _build_cache_mark_tombstone_v1(self.cache_path, source)
+        self.pruned_tombstones[source] = true
         self.entries.remove(source)
         self.fingerprints.remove(source)
 
@@ -2248,6 +2267,7 @@ impl BuildCache:
         _build_cache_mark_invalidated_v1(self.cache_path)
         self.entries = {}
         self.fingerprints = {}
+        self.pruned_tombstones = {}
         self.version = self.version + 1
 
     fn integrity_check() -> bool:
@@ -2683,6 +2703,9 @@ pub fn build_cache_record_entry_with_fp(cache: BuildCache, source: text,
         cached_interface_digest
     else:
         _incremental_interface_digest_scoped_v1(source)
+    _build_cache_clear_tombstone_v1(cache.cache_path, source)
+    if cache.pruned_tombstones.contains_key(source):
+        cache.pruned_tombstones.remove(source)
     cache.fingerprints[source] = fingerprint
     cache.entries[source] = DependencyEntry(
         source: source, fingerprint: fingerprint,
@@ -2740,12 +2763,17 @@ pub fn build_cache_persist(cache: BuildCache, publish_receipt: bool = true) -> b
     runs unscoped, because transient scopes do not nest."""
     val _pruned = _build_cache_prune_missing_outputs_v1(cache)
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
-        return build_cache_persist_unscoped_v1(cache, publish_receipt)
+        val persisted_unscoped = build_cache_persist_unscoped_v1(cache, publish_receipt)
+        if persisted_unscoped:
+            _build_cache_clear_instance_tombstones_v1(cache)
+        return persisted_unscoped
     val persisted = build_cache_persist_unscoped_v1(cache, publish_receipt)
     # The save is already on disk; a scope-end failure only means its scratch
     # was not released, so report it without failing the save.
     if not transient_scope_end():
         eprint("[build-cache] WARNING persist scratch scope end failed: {cache.cache_path}")
+    if persisted:
+        _build_cache_clear_instance_tombstones_v1(cache)
     persisted
 
 var _g_build_cache_tombstones: Dict<text, bool> = {}
@@ -2799,7 +2827,7 @@ fn build_cache_persist_unscoped_v1(cache: BuildCache, publish_receipt: bool) -> 
         if on_disk.version > base_version:
             base_version = on_disk.version
         for disk_src in on_disk.entries.keys():
-            if not merged_entries.contains_key(disk_src) and not _g_build_cache_tombstones.contains_key("{cache.cache_path}|{disk_src}"):
+            if not merged_entries.contains_key(disk_src) and not cache.pruned_tombstones.contains_key(disk_src) and not _g_build_cache_tombstones.contains_key("{cache.cache_path}|{disk_src}"):
                 merged_entries[disk_src] = on_disk.entries[disk_src]
                 if on_disk.fingerprints.contains_key(disk_src):
                     merged_fps[disk_src] = on_disk.fingerprints[disk_src]
@@ -2834,6 +2862,7 @@ fn build_cache_persist_unscoped_v1(cache: BuildCache, publish_receipt: bool) -> 
     var receipt_ok = true
     if publish_receipt:
         val merged_view = BuildCache(entries: merged_entries, fingerprints: merged_fps,
+            pruned_tombstones: {},
             cache_path: cache.cache_path, version: next_version, tldr_root: cache.tldr_root)
         val receipt = incremental_reverse_reference_generation_v1(merged_view)
         receipt_ok = reverse_reference_publish_generation_v1(cache.cache_path, receipt)
@@ -2976,6 +3005,9 @@ pub fn build_cache_rebind_scv_snapshot_all_v1(cache: BuildCache, sources: [text]
             size: entry.fingerprint.size)
         cache.entries.remove(found)
         cache.fingerprints.remove(found)
+        _build_cache_clear_tombstone_v1(cache.cache_path, source)
+        if cache.pruned_tombstones.contains_key(source):
+            cache.pruned_tombstones.remove(source)
         cache.fingerprints[source] = fingerprint
         cache.entries[source] = DependencyEntry(
             source: source, fingerprint: fingerprint,
