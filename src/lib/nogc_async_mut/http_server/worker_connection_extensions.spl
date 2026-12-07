@@ -3,6 +3,7 @@
 # This module extends the single mutable Worker owner. It declares no state;
 # all socket, TLS, queue, and sendfile ownership remains in Worker.
 
+use std.common.types.{Timestamp}
 use std.nogc_async_mut.io.tcp_backend.{
     tcp_backend_close,
     tcp_backend_local_addr,
@@ -96,7 +97,8 @@ impl Worker:
                 self.op_to_fd[open_op] = fd
                 self.op_type[open_op] = OP_OPEN_SENDFILE
             else:
-                if not is_h2:
+                if not is_h2 and self.h1_evidence_reported_at.value == 0:
+                    self.h1_evidence_reported_at = Timestamp(value: if now > 0: now else: 1)
                     if val status = self.status:
                         status.send(if self.tls_sessions.contains_key(fd): "protocol:https-h1" else: "protocol:http-h1")
                 self.handle_send_complete(fd, now)
@@ -131,7 +133,8 @@ impl Worker:
                 self.handle_send_complete(fd, now)
 
         elif typ == OP_CLOSE_SENDFILE:
-            if not is_h2:
+            if not is_h2 and not self.h1_evidence_reported:
+                self.h1_evidence_reported = true
                 if val status = self.status:
                     status.send("protocol:http-h1")
             self.handle_send_complete(fd, now)
@@ -340,9 +343,6 @@ impl Worker:
 
             ConnectionAction.Close:
                 self.close_connection(fd)
-
-            ConnectionAction.ContinueReading:
-                return
 
             ConnectionAction.RequestReady:
                 self.process_request(fd, now)

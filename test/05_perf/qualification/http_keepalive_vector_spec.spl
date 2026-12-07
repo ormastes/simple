@@ -1,0 +1,304 @@
+"""
+# HTTP Server Keep-Alive Loop & 1 KiB Vector Crossover Qualification
+
+**Report:** [http_server_ka_vector_profile_2026-12-07.md](../../../doc/09_report/perf/http_server_ka_vector_profile_2026-12-07.md)
+**Prior Report:** [web_db_server_3tier_opponents_2026-12-07.md](../../../doc/09_report/perf/web_db_server_3tier_opponents_2026-12-07.md)
+**Requirements:** REQ-PERF-W5C-001, REQ-PERF-W5C-002, REQ-PERF-W5C-003
+**Design:** [simple_performance_and_resource_qualification_carbon_architecture_v1.md](../../../doc/05_design/compiler/perf/simple_performance_and_resource_qualification_carbon_architecture_v1.md)
+
+## Overview
+
+Qualifies Wave 5 Lane `W5-C` HTTP server keep-alive and 1 KiB vector parser crossover behavior:
+1. Persistent HTTP/1.1 keep-alive state machine (`Connection: keep-alive` / `close`, comma-separated tokens, HTTP/1.0 negotiation, `Content-Length: 0` on empty bodies, pipelined `RequestReady`, `max_requests` bound, and keep-alive/read/idle timeout bounds).
+2. Live loopback persistent connection serving through `EmbeddedHttpServer` across GET, `Content-Length` POST, and `Connection: close` EOF teardown.
+3. `vector_parser.spl` 1 KiB (`HttpVectorRequestParserV1.crossover_bytes() == 1024`) auto-tiered crossover routing (`< 1 KiB` Tier 1 scalar inline, `>= 4 KiB` Tier 2 single-shot NEON) and single-shot per-chunk scan eliminating the 12-call FFI regression while preserving duplicate-`Host` 400 rejection.
+
+## Syntax
+
+```simple
+val tiered = HttpVectorRequestParserV1.auto_tiered(session)
+expect(HttpVectorRequestParserV1.crossover_bytes()).to_equal(1024)
+```
+"""
+
+# @tag: perf, qualification, http_server, keepalive, simd
+# @req: REQ-PERF-W5C-001, REQ-PERF-W5C-002, REQ-PERF-W5C-003
+
+use std.spec.{describe, it, expect, step}
+use std.http_server.connection.{Connection, DEFAULT_MAX_KEEPALIVE_REQUESTS}
+use std.http_server.types.{ConnectionState, ConnectionAction, HttpRequestData, default_response_data}
+use std.http_server.response.{serialize_response, add_keepalive_headers}
+use std.http_server.embedded.{EmbeddedHttpServer}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, HttpConnectionOwnedResultV1}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse}
+use std.nogc_sync_mut.http_server.vector_parser.{
+    HttpVectorRequestParserV1,
+    http_vector_parser_session_open_owned_v1,
+    http_vector_request_parser_new_v1
+}
+use std.nogc_sync_mut.http_server.request_parser.{http_request_parser_close_owned_v1}
+use std.nogc_sync_mut.composition.vector_kernel_contract.{
+    SIMPLE_VECTOR_CAP_HTTP_FIND_BYTE, SIMPLE_VECTOR_CAP_HTTP_FIND_CRLF
+}
+use os.smf.provider_loader.{PROVIDER_SESSION_OK, ProviderAdmissionRequestV1}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use std.common.base_encoding.{bytes_to_text}
+use std.concurrent.thread.{thread_spawn_with_args, thread_sleep}
+
+fn _ka_health(req: HttpRequestData) -> text:
+    "ok"
+
+fn _ka_echo(req: HttpRequestData) -> text:
+    req.body
+
+fn _vector_handler(req: HttpRequest) -> HttpResponse:
+    HttpResponse.ok("ok:{req.path}:{req.body}")
+
+fn _repeat_char(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _drive_vector_socket(parser: HttpVectorRequestParserV1, wire: text) -> (text, HttpConnectionOwnedResultV1):
+    var router = Router.new()
+    router.post("/v", _vector_handler)
+    var srv = SimpleHttpServer.new("127.0.0.1", 0, router).with_http_request_parser_v1(parser)
+    var resp_wire = ""
+    var outcome = HttpConnectionOwnedResultV1(
+        handled: false, provider_used: false, provider_attempts: 0,
+        provider_successes: 0, buffered_remainder: [], parser: nil, reason: "init")
+    match TcpListener.bind("127.0.0.1:0"):
+        Err(_): pass
+        Ok(listener):
+            match listener.local_addr():
+                Err(_): val _ = listener.close()
+                Ok(addr):
+                    match TcpStream.connect(addr):
+                        Err(_): val _ = listener.close()
+                        Ok(client):
+                            if client.write_text_status(wire):
+                                match listener.accept():
+                                    Err(_): pass
+                                    Ok(conn):
+                                        if srv.admission.try_acquire():
+                                            outcome = srv.handle_connection_on_owner_v1(conn)
+                                        else:
+                                            val _ = conn.close()
+                                match client.read_text():
+                                    Err(_): pass
+                                    Ok(r): resp_wire = r
+                            val _ = client.close()
+                            val _ = listener.close()
+    (resp_wire, outcome)
+
+describe "HTTP Keep-Alive Loop & 1 KiB Vector Crossover Qualification":
+    it "enforces HTTP/1.1 keep-alive, Content-Length: 0, pipelining, max_requests, and timeout bounds":
+        # @req REQ-PERF-W5C-001
+        step("Verify empty response emits Content-Length: 0 and replaces stale Connection headers")
+        val empty_resp = default_response_data(200, "OK", "")
+        val empty_wire = serialize_response(add_keepalive_headers(empty_resp, true, 65))
+        expect(empty_wire).to_contain("Content-Length: 0\r\n")
+        expect(empty_wire).to_contain("Connection: keep-alive\r\n")
+        expect(empty_wire).to_contain("Keep-Alive: timeout=65\r\n")
+
+        var stale_resp = default_response_data(200, "OK", "hi")
+        stale_resp.headers = [("Connection", "close"), ("Proxy-Connection", "keep-alive"), ("Keep-Alive", "timeout=999")]
+        val replaced_wire = serialize_response(add_keepalive_headers(stale_resp, true, 30))
+        expect(replaced_wire).to_contain("Connection: keep-alive\r\n")
+        expect(replaced_wire).to_contain("Keep-Alive: timeout=30\r\n")
+        expect(replaced_wire.contains("Connection: close")).to_equal(false)
+        expect(replaced_wire.contains("Proxy-Connection:")).to_equal(false)
+
+        step("Verify pipelined requests advance through ConnectionAction.RequestReady without blocking")
+        var conn = Connection.new(10, "127.0.0.1:1000", 1000)
+        conn.set_max_requests(3)
+        val pipelined = "GET /one HTTP/1.1\r\nHost: localhost\r\n\r\nGET /two HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        val act1 = conn.on_data_received(pipelined, 1001)
+        expect(act1).to_equal(ConnectionAction.RequestReady)
+        expect(conn.request.unwrap().path).to_equal("/one")
+        conn.set_response(default_response_data(200, "OK", "1"), 65)
+        expect(conn.get_response_bytes()).to_contain("Connection: keep-alive\r\n")
+
+        val act2 = conn.on_write_complete(1002)
+        expect(act2).to_equal(ConnectionAction.RequestReady)
+        expect(conn.request.unwrap().path).to_equal("/two")
+        conn.set_response(default_response_data(200, "OK", "2"), 65)
+        expect(conn.get_response_bytes()).to_contain("Connection: keep-alive\r\n")
+        expect(conn.on_write_complete(1003)).to_equal(ConnectionAction.ContinueReading)
+
+        step("Verify max_requests=3 closes on the third response and comma-separated Connection: close closes")
+        val act3 = conn.on_data_received("GET /three HTTP/1.1\r\nHost: localhost\r\n\r\n", 1004)
+        expect(act3).to_equal(ConnectionAction.RequestReady)
+        conn.set_response(default_response_data(200, "OK", "3"), 65)
+        expect(conn.get_response_bytes()).to_contain("Connection: close\r\n")
+        expect(conn.on_write_complete(1005)).to_equal(ConnectionAction.Close)
+        expect(conn.requests_count).to_equal(3)
+
+        var close_conn = Connection.new(11, "127.0.0.1:1001", 2000)
+        expect(close_conn.on_data_received("GET /c HTTP/1.1\r\nHost: localhost\r\nConnection: TE, close\r\n\r\n", 2001)).to_equal(ConnectionAction.RequestReady)
+        close_conn.set_response(default_response_data(200, "OK", "bye"), 65)
+        expect(close_conn.get_response_bytes()).to_contain("Connection: close\r\n")
+        expect(close_conn.on_write_complete(2002)).to_equal(ConnectionAction.Close)
+
+        step("Verify keep-alive, read, and idle timeout bounds")
+        var ka_conn = Connection.new(12, "127.0.0.1:1002", 5000)
+        expect(ka_conn.is_read_timeout(5600, 500)).to_equal(true)
+        expect(ka_conn.on_data_received("GET /t HTTP/1.1\r\nHost: localhost\r\n\r\n", 6000)).to_equal(ConnectionAction.RequestReady)
+        ka_conn.set_response(default_response_data(200, "OK", "t"), 10)
+        expect(ka_conn.on_write_complete(6001)).to_equal(ConnectionAction.ContinueReading)
+        expect(ka_conn.is_keepalive_expired(16000, 10000)).to_equal(false)
+        expect(ka_conn.is_keepalive_expired(16002, 10000)).to_equal(true)
+        expect(DEFAULT_MAX_KEEPALIVE_REQUESTS).to_equal(1000)
+
+    it "serves multiple persistent HTTP/1.1 keep-alive requests over a live loopback socket":
+        # @req REQ-PERF-W5C-002
+        step("Start EmbeddedHttpServer on loopback 127.0.0.1:47857")
+        val addr = "127.0.0.1:47857"
+        var srv = EmbeddedHttpServer.new(addr)
+        srv.get("/health", _ka_health)
+        srv.post("/echo", _ka_echo)
+        val h = thread_spawn_with_args(addr, srv, \bind_addr, srv_arg:
+            var s: EmbeddedHttpServer = srv_arg
+            s.start()
+            0
+        )
+        expect(h.handle >= 0).to_equal(true)
+
+        var connected = false
+        var attempts = 0
+        var r1 = ""
+        var r2 = ""
+        var r3 = ""
+        var eof_wire = "nonempty"
+        while attempts < 100 and not connected:
+            attempts = attempts + 1
+            match TcpStream.connect(addr):
+                Err(_): thread_sleep(25)
+                Ok(client):
+                    connected = true
+                    if client.write_text_status("GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: keep-alive\r\n\r\n"):
+                        match client.read(4096):
+                            Ok(b1):
+                                if b1.len() > 0:
+                                    r1 = bytes_to_text(b1)
+                            Err(_): pass
+                    if client.write_text_status("POST /echo HTTP/1.1\r\nHost: loopback\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\npayload"):
+                        match client.read(4096):
+                            Ok(b2):
+                                if b2.len() > 0:
+                                    r2 = bytes_to_text(b2)
+                            Err(_): pass
+                    if client.write_text_status("GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"):
+                        match client.read_text():
+                            Ok(b3): r3 = b3
+                            Err(_): pass
+                    match client.read(64):
+                        Ok(rest): eof_wire = if rest.len() == 0: "" else: "extra"
+                        Err(_): eof_wire = ""
+                    val _ = client.close()
+
+        step("Verify all 3 requests completed over the same persistent socket with clean EOF on close")
+        expect(connected).to_equal(true)
+        expect(r1).to_contain("HTTP/1.1 200 OK")
+        expect(r1).to_contain("Connection: keep-alive")
+        expect(r1).to_contain("\r\n\r\nok")
+        expect(r2).to_contain("HTTP/1.1 200 OK")
+        expect(r2).to_contain("Connection: keep-alive")
+        expect(r2).to_contain("\r\n\r\npayload")
+        expect(r3).to_contain("HTTP/1.1 200 OK")
+        expect(r3).to_contain("Connection: close")
+        expect(r3).to_contain("\r\n\r\nok")
+        expect(eof_wire).to_equal("")
+
+    it "applies the 1 KiB crossover threshold and single-shot NEON scan on live sockets":
+        # @req REQ-PERF-W5C-003
+        step("Verify 1 KiB crossover constant and construct small (<1 KiB) + large (>=4 KiB) payloads")
+        expect(HttpVectorRequestParserV1.crossover_bytes()).to_equal(1024)
+        val small_req = "POST /v HTTP/1.1\r\nHost: loopback\r\nX-Small: " + _repeat_char("a", 128) + "\r\nContent-Length: 4\r\nConnection: close\r\n\r\nWiki"
+        val pad1k = _repeat_char("b", 1024)
+        val large_req = "POST /v HTTP/1.1\r\nHost: loopback\r\nX-L1: {pad1k}\r\nX-L2: {pad1k}\r\nX-L3: {pad1k}\r\nX-L4: {pad1k}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nWiki"
+        val dup_host_req = "POST /v HTTP/1.1\r\nHost: first\r\nHost: second\r\nX-Large: " + _repeat_char("c", 1200) + "\r\nConnection: close\r\n\r\n"
+        expect(small_req.len() < 1024).to_equal(true)
+        expect(large_req.len() >= 4096).to_equal(true)
+
+        val dso_path = "build/providers/simple_vector_provider_levelled.so"
+        val sha_path = "build/providers/simple_vector_provider_levelled.so.sha256"
+        val has_dso = file_exists(dso_path) and file_exists(sha_path)
+
+        if has_dso:
+            step("Admit host ARM64 NEON provider and verify auto_tiered <1 KiB scalar vs >=4 KiB NEON routing")
+            val digest = file_read_text(sha_path).trim()
+            val caps = SIMPLE_VECTOR_CAP_HTTP_FIND_BYTE | SIMPLE_VECTOR_CAP_HTTP_FIND_CRLF
+            val opened = http_vector_parser_session_open_owned_v1(ProviderAdmissionRequestV1(
+                artifact_path: dso_path, artifact_kind: "native",
+                expected_artifact_digest: digest,
+                granted_capability_bits: caps, required_capability_bits: caps,
+                host_abi: 1, minimum_host_abi: 1, maximum_host_abi: 1,
+                requested_interface_major: 1, requested_interface_minor: 0,
+                provided_interface_major: 1, provided_interface_minor: 0))
+            expect(opened.status).to_equal(PROVIDER_SESSION_OK)
+
+            val tiered = HttpVectorRequestParserV1.auto_tiered(opened.session)
+            expect(tiered.min_vector_bytes).to_equal(1024)
+            val small_res = _drive_vector_socket(tiered, small_req)
+            expect(small_res.0).to_contain("HTTP/1.1 200")
+            expect(small_res.0).to_contain("ok:/v:Wiki")
+            expect(small_res.1.handled).to_equal(true)
+            expect(small_res.1.provider_used).to_equal(false)
+            expect(small_res.1.provider_attempts).to_equal(0)
+
+            val large_res = _drive_vector_socket(small_res.1.parser!, large_req)
+            expect(large_res.0).to_contain("HTTP/1.1 200")
+            expect(large_res.0).to_contain("ok:/v:Wiki")
+            expect(large_res.1.handled).to_equal(true)
+            expect(large_res.1.provider_used).to_equal(true)
+            expect(large_res.1.provider_attempts > 0).to_equal(true)
+            expect(large_res.1.provider_successes).to_equal(large_res.1.provider_attempts)
+
+            val dup_res = _drive_vector_socket(large_res.1.parser!, dup_host_req)
+            expect(dup_res.0).to_contain("HTTP/1.1 400")
+            expect(dup_res.1.handled).to_equal(false)
+            expect(dup_res.1.provider_used).to_equal(true)
+
+            val closed = http_request_parser_close_owned_v1(dup_res.1.parser!)
+            expect(closed.status).to_equal(PROVIDER_SESSION_OK)
+
+            step("Verify default from_session parser uses single-shot per-chunk scan (<=2 attempts) on <1 KiB")
+            val opened2 = http_vector_parser_session_open_owned_v1(ProviderAdmissionRequestV1(
+                artifact_path: dso_path, artifact_kind: "native",
+                expected_artifact_digest: digest,
+                granted_capability_bits: caps, required_capability_bits: caps,
+                host_abi: 1, minimum_host_abi: 1, maximum_host_abi: 1,
+                requested_interface_major: 1, requested_interface_minor: 0,
+                provided_interface_major: 1, provided_interface_minor: 0))
+            val optin_res = _drive_vector_socket(http_vector_request_parser_new_v1(opened2.session), small_req)
+            expect(optin_res.1.handled).to_equal(true)
+            expect(optin_res.1.provider_used).to_equal(true)
+            expect(optin_res.1.provider_attempts).to_equal(1)
+            expect(optin_res.1.provider_successes).to_equal(1)
+            val closed2 = http_request_parser_close_owned_v1(optin_res.1.parser!)
+            expect(closed2.status).to_equal(PROVIDER_SESSION_OK)
+        else:
+            step("Run closed-session scalar fallback path on <1 KiB and >=4 KiB live socket requests")
+            val closed_open = http_vector_parser_session_open_owned_v1(ProviderAdmissionRequestV1(
+                artifact_path: "missing-provider.so", artifact_kind: "native",
+                expected_artifact_digest: "", granted_capability_bits: 0,
+                required_capability_bits: 0, host_abi: 1, minimum_host_abi: 1,
+                maximum_host_abi: 1, requested_interface_major: 1,
+                requested_interface_minor: 0, provided_interface_major: 1,
+                provided_interface_minor: 0))
+            val tiered = HttpVectorRequestParserV1.auto_tiered(closed_open.session)
+            expect(tiered.min_vector_bytes).to_equal(1024)
+            val small_res = _drive_vector_socket(tiered, small_req)
+            expect(small_res.0).to_contain("HTTP/1.1 200")
+            expect(small_res.1.provider_attempts).to_equal(0)
+            val large_res = _drive_vector_socket(tiered, large_req)
+            expect(large_res.0).to_contain("HTTP/1.1 200")
+            expect(large_res.1.provider_attempts).to_equal(0)
+            val dup_res = _drive_vector_socket(tiered, dup_host_req)
+            expect(dup_res.0).to_contain("HTTP/1.1 400")

@@ -154,6 +154,7 @@ pub class Worker:
     async_inbox: Channel
     async_job_seq: i64
     last_reap_ms: Timestamp
+    h1_evidence_reported_at: Timestamp
 
     pub static fn create(worker_id: i64, config: ServerConfig,
                      router: AsyncRouter, pipeline: MiddlewarePipeline,
@@ -242,7 +243,8 @@ pub class Worker:
             async_response_by_job: {},
             async_inbox: channel_new(),
             async_job_seq: 0,
-            last_reap_ms: Timestamp(value: 0)
+            last_reap_ms: Timestamp(value: 0),
+            h1_evidence_reported_at: Timestamp(value: 0)
         ))
 
     pub(package) me run():
@@ -652,6 +654,10 @@ pub class Worker:
 
     pub(package) me send_error(fd: i64, status: i64, msg: text, now: i64):
         """Send an error response and close."""
+        if self.connections.contains_key(fd):
+            var c = self.connections[fd]
+            c.mark_force_close()
+            self.connections[fd] = c
         val resp = build_error(status, msg)
         self.send_response(fd, resp, now)
 
@@ -697,6 +703,8 @@ pub class Worker:
                 if conn.is_keepalive_expired(now, self.config.keepalive_timeout_ms):
                     to_close.push(fd)
                 elif conn.is_read_timeout(now, self.config.read_timeout_ms):
+                    to_close.push(fd)
+                elif conn.is_idle_timeout(now, self.config.idle_timeout_ms):
                     to_close.push(fd)
 
             for fd in to_close:
