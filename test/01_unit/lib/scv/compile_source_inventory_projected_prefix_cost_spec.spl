@@ -155,3 +155,100 @@ describe "SCV projected reads probe prefixes in linear, not quadratic, work":
         expect(projected_spec_identities(everything)).to_equal(identities)
         expect(nothing.valid).to_equal(true)
         expect(projected_spec_identities(nothing).len()).to_equal(0)
+
+# 20 leaf directories of 10 files below a common chain eight levels deep.
+fn projected_spec_deep_identities() -> [text]:
+    var identities: [text] = []
+    var dir = 0
+    while dir < 20:
+        var file = 0
+        while file < 10:
+            identities.push("a/b/c/d/e/f/g/h/leaf{projected_spec_pad(dir)}/m{projected_spec_pad(file)}.spl")
+            file = file + 1
+        dir = dir + 1
+    identities
+
+describe "SCV projected reads reuse directory verdicts and keep their edge rules":
+    it "REQ-SCV-PROJ-COST-004 a deep tree costs about one probe per entry on both paths":
+        val root = projected_spec_root("deep")
+        dir_remove(root, true)
+        val identities = projected_spec_deep_identities()
+        # No prefix selects anything: every identity needs a directory verdict.
+        val prefixes = ["a/b/c/other", "z/unrelated.spl"]
+        val digest = compile_source_inventory_publish_v1(root, projected_spec_inventory(6, identities))
+        val before_decode = compile_source_inventory_prefix_probe_count_v1()
+        val decoded = compile_source_inventory_read_projected_v1(root, digest, prefixes)
+        val decode_probes = compile_source_inventory_prefix_probe_count_v1() - before_decode
+        val full = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val before_memo = compile_source_inventory_prefix_probe_count_v1()
+        val projected = compile_source_inventory_read_admitted_projected_v1(root, digest, prefixes)
+        val memo_probes = compile_source_inventory_prefix_probe_count_v1() - before_memo
+        dir_remove(root, true)
+        expect(full.valid).to_equal(true)
+        expect(decoded.valid).to_equal(true)
+        expect(projected.valid).to_equal(true)
+        expect(projected_spec_identities(decoded).len()).to_equal(0)
+        expect(projected_spec_identities(projected).len()).to_equal(0)
+        # One probe per entry plus one walk of the chain and two per further
+        # leaf directory. Without the verdict table this is 10 per entry.
+        val decode_over = if decode_probes <= identities.len() + 64: 0 else: decode_probes
+        val memo_over = if memo_probes <= identities.len() + 64: 0 else: memo_probes
+        expect(decode_over).to_equal(0)
+        expect(memo_over).to_equal(0)
+
+    it "REQ-SCV-PROJ-COST-005 a prefix with a separator, another case or a leading slash selects nothing":
+        val root = projected_spec_root("edge")
+        dir_remove(root, true)
+        val identities = ["src/app.spl", "src/app/a.spl", "src/lib/d.spl"]
+        val inventory = projected_spec_inventory(7, identities)
+        val content_digest = inventory.entries[0].content_digest
+        val digest = compile_source_inventory_publish_v1(root, inventory)
+        val odd = ["src/app.spl|{content_digest}", "src/app.spl|", "SRC/App", "Src/lib/d.spl", "/src/app", "/src/lib/d.spl"]
+        val decoded = compile_source_inventory_read_projected_v1(root, digest, odd)
+        val full = compile_source_inventory_read_admitted_digest_v1(root, digest)
+        val projected = compile_source_inventory_read_admitted_projected_v1(root, digest, odd)
+        dir_remove(root, true)
+        expect(full.valid).to_equal(true)
+        expect(full.inventory!.entries.len()).to_equal(3)
+        expect(decoded.valid).to_equal(true)
+        expect(projected_spec_identities(decoded).len()).to_equal(0)
+        expect(projected.valid).to_equal(true)
+        expect(projected_spec_identities(projected).len()).to_equal(0)
+
+    it "REQ-SCV-PROJ-COST-006 a blob row without a separator fails the read only when a prefix selects it":
+        val encoded = compile_source_inventory_encode_v1(projected_spec_inventory(8, ["src/app.spl"]))
+        val content = encoded.replace("count=1", "count=2") + "\nsrc/zzz.spl"
+        val selected = compile_source_inventory_decode_projected_v1(content, "", ["src/zzz.spl"])
+        val below = compile_source_inventory_decode_projected_v1(content + "/x", "", ["src/zzz.spl"])
+        val unselected = compile_source_inventory_decode_projected_v1(content, "", ["src/app.spl"])
+        expect(encoded.contains("count=1")).to_equal(true)
+        expect(selected.valid).to_equal(false)
+        expect(selected.reason).to_equal("inventory-row-invalid")
+        expect(below.valid).to_equal(false)
+        expect(below.reason).to_equal("inventory-row-invalid")
+        expect(unselected.valid).to_equal(true)
+        expect(projected_spec_identities(unselected)).to_equal(["src/app.spl"])
+
+    it "REQ-SCV-PROJ-COST-007 a prefix containing a tab never shares a projected memo entry":
+        val root = projected_spec_root("tab")
+        val other = projected_spec_root("tab-other")
+        dir_remove(root, true)
+        dir_remove(other, true)
+        val identities = ["src/a.spl", "src/b.spl"]
+        val digest = compile_source_inventory_publish_v1(root, projected_spec_inventory(9, identities))
+        val other_digest = compile_source_inventory_publish_v1(other, projected_spec_inventory(10, ["src/c.spl"]))
+        # Move the one-entry admitted memo to another generation so the reads
+        # below take the projected-memo path, and start that memo empty.
+        val displaced = compile_source_inventory_read_admitted_digest_v1(other, other_digest)
+        compile_source_inventory_admitted_handle_reset_v1()
+        val joined = compile_source_inventory_read_admitted_projected_v1(root, digest, ["src/a.spl\tsrc/b.spl"])
+        val split = compile_source_inventory_read_admitted_projected_v1(root, digest, ["src/a.spl", "src/b.spl"])
+        val again = compile_source_inventory_read_admitted_projected_v1(root, digest, ["src/a.spl", "src/b.spl"])
+        dir_remove(root, true)
+        dir_remove(other, true)
+        expect(displaced.valid).to_equal(true)
+        expect(joined.valid).to_equal(true)
+        expect(projected_spec_identities(joined).len()).to_equal(0)
+        expect(split.valid).to_equal(true)
+        expect(projected_spec_identities(split)).to_equal(identities)
+        expect(projected_spec_identities(again)).to_equal(identities)
