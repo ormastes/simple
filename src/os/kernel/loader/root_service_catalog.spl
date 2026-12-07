@@ -19,6 +19,7 @@ use os.kernel.loader.executable_launch_arguments_v1.{
 use os.kernel.loader.executable_source.{resolve_executable_bytes}
 use os.kernel.security.execution_context.{KernelCallContext, kernel_call_context_from_task}
 use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
 use os.kernel.types.task_types.{TaskId, TaskPriority, TaskState, sched_exec_arch}
 use os.kernel.hal.arch_context.{Architecture}
 use os.kernel.loader.root_device_broker.{RootDeviceLease, root_device_broker_storage_lease, root_device_broker_network_lease}
@@ -202,6 +203,7 @@ fn _root_mint_context(task_id: TaskId, entry: RootServiceCatalogEntry, scheduler
     Some(context)
 
 fn _bind_catalog_limits(
+    parent: KernelCallContext,
     entry: RootServiceCatalogEntry,
     prepared: FsExecPrepareResult
 ) -> FsExecPrepareResult:
@@ -209,6 +211,13 @@ fn _bind_catalog_limits(
         return prepared
     var scheduler = prepared.scheduler
     val child = TaskId(id: prepared.pid as u64)
+    if not scheduler.bind_managed_child_security(
+        child,
+        task_security_binding_managed_child(
+            parent.task_id.id, parent.resource_domain_id.id, child)
+    ):
+        scheduler.exit_task_by_id(child, -125)
+        return FsExecPrepareResult(scheduler: scheduler, pid: -12, entry: 0)
     if not scheduler.bind_managed_child_resource_limits(
         child, entry.process_limit, entry.memory_pages
     ):
@@ -281,6 +290,7 @@ fn _root_service_catalog_launch_entry_from_bytes(
     if not adopted.receipt.execution_authorized or adopted.pid == 0u64:
         return FsExecPrepareResult(scheduler: live_scheduler, pid: -13, entry: 0)
     _bind_catalog_limits(
+        context.unwrap(),
         definition,
         FsExecPrepareResult(scheduler: live_scheduler,
             pid: adopted.pid as i64, entry: staged.entry_point as i64))
