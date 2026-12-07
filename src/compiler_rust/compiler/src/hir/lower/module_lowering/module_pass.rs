@@ -1489,14 +1489,22 @@ impl Lowerer {
         let debug = std::env::var("SIMPLE_DEBUG_ANYRET").is_ok();
         let mut upgraded = 0usize;
         for (fn_name, ret_type) in map.iter() {
-            if self.function_aliases.contains_key(fn_name)
-                || self.import_alias_bindings.contains_key(fn_name)
-                || self
+            if !fn_name.contains('.') {
+                let target_has_return_type = self
                     .qualified_import_functions
                     .as_ref()
-                    .is_some_and(|functions| functions.contains_key(fn_name))
-            {
-                continue;
+                    .and_then(|functions| functions.get(fn_name))
+                    .is_some_and(|target| {
+                        map.contains_key(target)
+                            || self.method_return_types.contains_key(target)
+                            || self.globals.contains_key(target)
+                    });
+                if self.function_aliases.contains_key(fn_name)
+                    || self.import_alias_bindings.contains_key(fn_name)
+                    || target_has_return_type
+                {
+                    continue;
+                }
             }
             match self.method_return_types.get(fn_name) {
                 Some(&existing) if existing != TypeId::ANY => continue,
