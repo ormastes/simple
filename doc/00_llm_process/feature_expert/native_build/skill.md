@@ -378,6 +378,35 @@ object headers only; the seed refuses `hc_enc_*` on decoded modules, so
 attribute by walking the cache with `hc_dec_*` and `FlatPoolReader.pos`.
 Design: `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`.
 
+## MIR shard interface-only HIR is default on (2026-12-07)
+
+Every MIR shard child re-runs the frontend and holds the HIR of every
+closure module. Interface-only residency is now on by default in a shard
+worker. `SIMPLE_MIR_SHARD_INTERFACE_HIR=0` opts out. Non-shard processes and
+the per-file unit arm still need the explicit flag.
+
+Measured on the sharded route, 260 modules (`test_runner_new`):
+- **Output:** the 229 objects and the linked binary are byte-identical, arm on
+  or off.
+- **HIR slope:** 2.1 MiB per module with the arm off, 1.0-1.2 with it on.
+- **Full CLI, arm on:** 2.0 MiB per module.
+
+The remainder is the symbol table, mostly import replicas; see above.
+
+Measure with `SIMPLE_PHASE_RSS=1` and
+`hir_rss_slope_budget.shs --phase-log`. Each child begins at a
+`phase1:load_sources:seeded` line; shard children never write
+`SIMPLE_MEM_SNAPSHOT_FILE`.
+
+Traps:
+- The row env's `SIMPLE_MIR_SHARD_WORKER_KB=11000000` cannot be admitted under
+  a 12 GB tree budget (`memory budget cannot fit a MIR worker`). Use 9000000
+  for local runs.
+- On the full CLI, the shard child is already at 6.5 GB when parse returns,
+  before HIR starts.
+
+Record: `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md`.
+
 ## Per-file unit child TLDR root (2026-11-15)
 
 A unit child (`SIMPLE_FILE_WORKER_UNIT=1`) parses only its pick and resolves imports through TLDR summaries. Its root comes from `SIMPLE_FRONTEND_CACHE_DIR`; when that is unset (no `--cache-dir`), it falls back to `SIMPLE_UNIT_TLDR_ROOT`, which `run_unit` sets to `<hir_queue>/frontend`. If the root is empty, the child fails closed with `FILE-UNIT-E-NO-TLDR-ROOT`; it never falls back to the whole closure. Spec: `test/01_unit/compiler/driver/native_file_unit_frontend_root_spec.spl`. Bug: `windows_phase3_baseline_zero_objects_two_pass_forced_2026-11-15`.

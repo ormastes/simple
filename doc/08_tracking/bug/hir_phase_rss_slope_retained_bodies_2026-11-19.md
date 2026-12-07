@@ -1,6 +1,6 @@
 # HIR phase RSS grows ~6 MiB per module at scale (compiler_cli_build exit 88)
 
-- **Status:** open (large-scale driver unidentified; see "Findings after diagnosis")
+- **Status:** open. The bodies part is fixed: MIR shard interface-only HIR is default on since 2026-12-07. The remaining symbol-table slope is tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`
 - **Found:** 2026-11-19, phase 2 bootstrap at `2cf8e62e41f`
 - **Severity:** P1. Blocks phase 2 admission (`stage2-compiler-tests` row `compiler_cli_build`)
 - **Budget check (failing spec):** `test/05_perf/compiler/hir/hir_rss_slope_budget.shs`
