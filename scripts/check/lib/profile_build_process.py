@@ -120,6 +120,8 @@ def read_worker_spans(trace_base, root_pid, started_ms, ended_ms):
                 pid, origin = map(int, header.groups())
                 if path.suffix != f".{pid}" or pid in processes:
                     return "invalid_clock_pid", [], 0
+                if not started_ms <= origin <= ended_ms:
+                    return "clock_outside_process_bounds", [], 0
                 processes.add(pid)
                 markers = {}
                 for line in trace:
