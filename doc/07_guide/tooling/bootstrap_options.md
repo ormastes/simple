@@ -72,6 +72,29 @@ for new invocations:
 | `--stage4-dual-mode` / `--no-stage4-dual-mode` | P4 default (debug+release) / `--release-only` |
 | `--produce-stage3-receipt=<r>` / `--produce-managed-receipt=<r>` | `--produce-receipt=<r>` |
 | `--invalidate-cache=<phase>` | `--invalidate=<N>` |
+| `--stop-after-stage2 --defer-stage2-compiler-tests` | none; call `bootstrap-from-scratch.sh` directly |
+
+### Deferring the Stage 2 compiler-test matrix
+
+`--defer-stage2-compiler-tests` is opt-in and valid only with
+`--stop-after-stage2` (refused with exit 64 otherwise, or when repeated). The
+run builds, sanity-admits and receipts Stage 2 as usual (planner receipts from
+`--produce-*-receipt` included) but skips the compiler-test matrix. It then:
+
+- writes `<output>/stage2-compiler-tests/<platform>/deferred.env`
+  (`status=deferred`, `matrix=not-run`, bound to the candidate sha) and clears
+  any stale PASS receipt or `rejection.env`;
+- prints `VERDICT — DEFERRED: stage=stage2 exit=0 ... matrix=not-run` and
+  exits 0. It never claims the matrix passed.
+
+Until `scripts/bootstrap/admit-built-stage2-compiler-tests.shs` has run the full
+matrix on that output and published the PASS receipt for the same candidate,
+the managed resume (`--resume-managed-from-admitted`) and the legacy
+`--resume-stage3-from-admitted` / `--resume-stage4-from-admitted` all refuse it.
+The marker stays in place as a record. A marker that names another candidate is
+refused by the admit script and by every gate. Use the flag when the matrix will
+run later anyway with explicit long budgets (`BOOTSTRAP_VERIFY_*`), so that it
+runs only once.
 
 ## Shared Cross-Platform Phase 3 & Phase 4 Script (`scripts/bootstrap/build-phase3-phase4.sh`)
 

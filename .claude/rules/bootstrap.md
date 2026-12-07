@@ -634,6 +634,35 @@ trust-root Stage-2 lane rather than silently ignored, and a producer failure
 fails the run leaving no receipt. Pinned by
 `scripts/check/check-bootstrap-stage3-receipt-autowire.shs`.
 
+## Deferring the Stage 2 compiler-test matrix (2026-12-07)
+
+`--defer-stage2-compiler-tests` (opt-in; only with `--stop-after-stage2`, any
+other combination or a repeat exits 64 before storage setup) builds,
+sanity-admits and receipts Stage 2 — including `--produce-stage3-receipt` /
+`--produce-managed-receipt` and the pinned source — but does NOT run the
+matrix. It writes `<output>/stage2-compiler-tests/<platform>/deferred.env`
+(`status=deferred`, bound to the candidate sha), prints
+`VERDICT — DEFERRED: stage=stage2 ... matrix=not-run` and exits 0. The matrix
+is not passed: managed resume (`verify-stage2-compiler-tests.shs` check) and
+the legacy Stage 3/4 resumes (`--if-deferred`) refuse that output until
+`admit-built-stage2-compiler-tests.shs` runs the full matrix there and
+publishes the PASS receipt for the same candidate. The marker is never
+deleted; a marker naming another candidate is refused. Use it when the matrix
+runs later anyway with longer budgets, so it runs once:
+
+```bash
+sh scripts/bootstrap/bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2 \
+  --defer-stage2-compiler-tests --mode=dynload --backend=llvm --jobs=half --output=OUT \
+  --produce-stage3-receipt=verify-landed-compiler-fix \
+  --produce-managed-receipt=release-trust-verification
+sh scripts/bootstrap/admit-built-stage2-compiler-tests.shs --source-root=PINNED \
+  --output=OUT --platform=<triple> --backend=llvm --strategy=normal
+```
+
+Pinned by `scripts/bootstrap/tests/managed-stage2-tests-resume-test.shs`,
+`receipt-reason-startup-test.shs` and
+`scripts/check/admit-stage2-compiler-tests-lane-test.shs`.
+
 ## State 2026-10-25 (release/1.0.0)
 
 Stage 3 runs from a frozen admitted Stage 2; source fixes need a Stage 2

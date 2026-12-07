@@ -13,6 +13,8 @@
 # usage: admit-built-stage2-compiler-tests.shs --source-root=DIR --output=DIR
 #        --platform=TRIPLE [--backend=llvm|cranelift] [--strategy=normal|full]
 #        [--timeout-seconds=N]
+# Also the sanctioned second step of a `bootstrap-from-scratch.sh
+# --stop-after-stage2 --defer-stage2-compiler-tests` run (deferred.env below).
 # Windows GNU: export MSYS2_ENV_CONV_EXCL="CL=;CC=" when the source root
 # predates the CC drive-letter fix, so the native watchdog keeps CC POSIX.
 set -eu
@@ -30,7 +32,7 @@ for a in "$@"; do
     *) echo "admit-stage2: unknown argument: $a" >&2; exit 64 ;;
   esac
 done
-[ -n "$src" ] && [ -n "$out" ] && [ -n "$plat" ] || { sed -n '13,17p' "$0" >&2; exit 64; }
+[ -n "$src" ] && [ -n "$out" ] && [ -n "$plat" ] || { sed -n '13,19p' "$0" >&2; exit 64; }
 src=$(CDPATH= cd -- "$src" && pwd -P)
 out=$(CDPATH= cd -- "$out" && pwd -P)
 # W13: a standalone run does not inherit bootstrap-windows.sh's toolchain env,
@@ -61,6 +63,16 @@ root="$out/stage2-compiler-tests/$plat"
 work="$root/verification"
 log="$out/logs/$plat/stage2-compiler-tests.log"
 mkdir -p "$root" "$(dirname "$log")"
+# A `--defer-stage2-compiler-tests` run left deferred.env (bound to the Stage 2
+# it admitted) instead of running the matrix. This lane is where that matrix
+# runs; the marker stays, and consumers accept it only next to a PASS receipt
+# for the same candidate. A marker naming another candidate is refused.
+if [ -e "$root/deferred.env" ] || [ -L "$root/deferred.env" ]; then
+  deferred_sha=$(sed -n 's/^candidate_sha256=//p' "$root/deferred.env" 2>/dev/null || :)
+  [ -n "$sha" ] && [ ! -L "$root/deferred.env" ] && [ "$deferred_sha" = "$sha" ] ||
+    { echo "admit-stage2: deferral marker names a different candidate (${deferred_sha:-none}) than $compiler (${sha:-unhashed}); refusing" >&2; exit 1; }
+  echo "admit-stage2: running the DEFERRED Stage 2 compiler-test matrix for $compiler (marker $root/deferred.env)"
+fi
 [ ! -e "$root/stage2-compiler-tests.env" ] ||
   { echo "admit-stage2: receipt already published: $root/stage2-compiler-tests.env" >&2; exit 0; }
 # W23 (2026-11-22): this lane and Stage 3 were admitted concurrently on a

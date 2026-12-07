@@ -48,6 +48,19 @@ resume_stage4_prepare() {
   [ "$(bootstrap_planner_v2_field target "$planner_receipt")" = "//bootstrap:stage4" ] || return 1
   [ "$(bootstrap_planner_v2_field platform "$planner_receipt")" = "$platform" ] || return 1
   [ "$output" = "$1" ] && [ -d "$output" ] && [ ! -L "$output" ] || return 1
+  # A deferred Stage 2 compiler-test matrix (--defer-stage2-compiler-tests)
+  # blocks Stage 4 too until admit-built-stage2-compiler-tests.shs passes it.
+  resume_stage4_stage2="$output/stage3/$platform/stage2-admitted/simple"
+  case "$platform" in *windows*) resume_stage4_stage2="${resume_stage4_stage2}.exe" ;; esac
+  if [ -e "$output/stage2-compiler-tests/$platform/deferred.env" ] ||
+     [ -L "$output/stage2-compiler-tests/$platform/deferred.env" ]; then
+    resume_stage4_stage2_sha=$(bootstrap_stage3_hash_file "$resume_stage4_stage2") || resume_stage4_stage2_sha=
+    sh "$root/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --if-deferred \
+      "$output" "$platform" "$resume_stage4_stage2" "$resume_stage4_stage2_sha" >/dev/null || {
+      echo "error: Stage 2 compiler-test matrix was DEFERRED and is not admitted; run scripts/bootstrap/admit-built-stage2-compiler-tests.shs first" >&2
+      return 1
+    }
+  fi
   manifest="$output/stage3/$platform/provenance.env"
   candidate="$output/stage3/$platform/simple"
   case "$platform" in *windows*) candidate="${candidate}.exe" ;; esac
