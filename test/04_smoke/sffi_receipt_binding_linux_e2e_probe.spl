@@ -1,0 +1,140 @@
+# Native Linux sealed-provider SFFI receipt-to-handle binding E2E probe (TODO #913).
+# Expects --so-path=<absolute_path_to_shared_library> exporting:
+#   int64_t rt_probe_add(int64_t a, int64_t b) { return a + b; }
+# Exercises real memfd spl_dynlib_snapshot_linux + rt_file_hash_sha256 +
+# ExactArtifactDynLib (E-SFFI-004 mismatch) + Ed25519 signed admission via
+# SignatureVerifiedExactArtifactDynLib.load_signed_linux + resolve_i64_checked +
+# call_checked([300, 42]) == Ok(342) + unbound/rebind rejection (E-SFFI-021).
+
+@unsafe(reason: "native fixture reads runtime argv array", capabilities: [ffi])
+extern fn sys_get_args() -> [text]
+
+@unsafe(reason: "hashes the test shared library for signed evidence fixture", capabilities: [ffi])
+extern fn rt_file_hash_sha256(path: text) -> text?
+
+use std.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SffiSignedNativeDeploymentV1
+}
+use std.nogc_sync_mut.sffi.dynamic.{ExactArtifactDynLib, SignatureVerifiedExactArtifactDynLib}
+use std.nogc_sync_mut.sffi.dynlib_lifetime_owner_v1.{
+    dynlib_lifetime_register_v1, dynlib_lifetime_bind_admission_v1,
+    dynlib_lifetime_admission_matches_v1
+}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_sign}
+use std.common.string_core.{text_to_bytes}
+
+fn _check(cond: bool, label: text) -> i64:
+    if cond:
+        return 0
+    print("FAIL: " + label)
+    1
+
+fn _wrong_digest(actual: text) -> text:
+    if actual.starts_with("0"):
+        return "1" + actual[1..]
+    "0" + actual[1..]
+
+fn main() -> i64:
+    var so_path = ""
+    val args = unsafe(capabilities: [ffi]):
+        sys_get_args()
+    for arg in args:
+        if arg.starts_with("--so-path="):
+            so_path = arg[10..]
+    if so_path == "":
+        print("FAIL: missing --so-path=<path>")
+        return 2
+
+    val digest_opt = unsafe(capabilities: [ffi]):
+        rt_file_hash_sha256(so_path)
+    if digest_opt == nil:
+        print("FAIL: cannot hash " + so_path)
+        return 2
+    val actual_sha256 = digest_opt.unwrap()
+    val bad_sha256 = _wrong_digest(actual_sha256)
+
+    var failures = 0
+
+    # 1. ExactArtifactDynLib refuses digest mismatch with E-SFFI-004
+    val mismatch = unsafe(capabilities: [ffi]):
+        ExactArtifactDynLib.load_exact_linux(so_path, bad_sha256)
+    match mismatch:
+        case Err(msg):
+            failures = failures + _check(msg.contains("E-SFFI-004"), "exact_mismatch_code")
+        case Ok(_):
+            failures = failures + _check(false, "exact_mismatch_rejected")
+
+    # 2. Build and Ed25519-sign a canonical simple.sffi-evidence.v2 receipt
+    val seed: [u8] = [7u8; 32]
+    val pair = pure_ed25519_keypair_from_seed(seed)
+    val evidence = "schema\tsimple.sffi-evidence.v2\n" +
+        "provider_id\ttest.probe\n" +
+        "target\taarch64-linux\n" +
+        "signer_key_id\ttest-key\n" +
+        "artifact_sha256\t{actual_sha256}\n" +
+        "canonical_source_tree_sha256\t{actual_sha256}\n" +
+        "exact_build_input_sha256\t{actual_sha256}\n" +
+        "compiler_artifact_sha256\t{actual_sha256}\n" +
+        "abi_registry_sha256\t{actual_sha256}\n" +
+        "verification_report_sha256\t{actual_sha256}\n" +
+        "symbol_count\t1\n" +
+        "symbol\trt_probe_add\t{actual_sha256}\n"
+    val sig = pure_ed25519_sign(seed, pair.1, text_to_bytes(evidence))
+    val root = SffiAdmissionTrustRootV1.create("test-key", pair.1).unwrap()
+
+    # 3. Signed sealed memfd load + symbol resolution + checked call == Ok(342)
+    val loaded = unsafe(capabilities: [ffi]):
+        SignatureVerifiedExactArtifactDynLib.load_signed_linux(so_path, evidence, sig, [root])
+    match loaded:
+        case Ok(lib):
+            failures = failures + _check(lib.artifact_digest() == actual_sha256, "signed_digest_match")
+            val slot_res = unsafe(capabilities: [ffi, raw_ptr]):
+                lib.resolve_i64_checked("rt_probe_add", 2)
+            match slot_res:
+                case Ok(slot):
+                    val call_res = unsafe(capabilities: [ffi, raw_ptr]):
+                        slot.call_checked([300, 42])
+                    match call_res:
+                        case Ok(v):
+                            failures = failures + _check(v == 342, "call_checked_342")
+                        case Err(e):
+                            print("FAIL call_checked: " + e)
+                            failures = failures + 1
+                case Err(e):
+                    print("FAIL resolve_i64_checked: " + e)
+                    failures = failures + 1
+        case Err(e):
+            print("FAIL load_signed_linux: " + e)
+            failures = failures + 1
+
+    # 4. Expected-deployment signed load rejects mismatched artifact digest before dlopen (E-SFFI-004)
+    val wrong_expected = SffiExpectedNativeImageV1(
+        provider_identity: "test.probe",
+        target_identity: "aarch64-linux",
+        artifact_sha256: bad_sha256,
+        abi_registry_sha256: actual_sha256,
+        signed_evidence_sha256: sha256_u8_hex(text_to_bytes(evidence)),
+        verification_report_sha256: actual_sha256
+    )
+    val bad_deploy = SffiSignedNativeDeploymentV1(
+        path: so_path, evidence: evidence, signature: sig, expected: wrong_expected
+    )
+    val deploy_res = unsafe(capabilities: [ffi]):
+        SignatureVerifiedExactArtifactDynLib.load_expected_signed_linux(bad_deploy, [root])
+    match deploy_res:
+        case Err(msg):
+            failures = failures + _check(msg.contains("E-SFFI-004"), "expected_mismatch_code")
+        case Ok(_):
+            failures = failures + _check(false, "expected_mismatch_rejected")
+
+    # 5. Unbound handle & rebind refusal in dynlib_lifetime_owner_v1 (E-SFFI-021 guard)
+    val unbound_id = dynlib_lifetime_register_v1(9901)
+    failures = failures + _check(unbound_id > 0u64, "register_unbound")
+    failures = failures + _check(not dynlib_lifetime_admission_matches_v1(unbound_id, actual_sha256), "unbound_rejected")
+    failures = failures + _check(dynlib_lifetime_bind_admission_v1(unbound_id, actual_sha256), "bind_once_ok")
+    failures = failures + _check(not dynlib_lifetime_bind_admission_v1(unbound_id, bad_sha256), "rebind_refused")
+    failures = failures + _check(not dynlib_lifetime_admission_matches_v1(unbound_id, bad_sha256), "other_digest_refused")
+
+    print("SFFI_RECEIPT_BINDING_LINUX_E2E: failures=" + str(failures))
+    if failures == 0: 0 else: 1
