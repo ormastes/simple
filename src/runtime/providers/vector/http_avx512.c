@@ -2,10 +2,10 @@
  * crosses the borrowed span: CRLF uses 64 candidate starts only with >=65
  * bytes remaining, so the shifted LF load is also entirely within bounds. */
 #include "bitmap_kernel_private.h"
-#if ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)) || \
-     (defined(_M_X64) && defined(_MSC_VER) && (!defined(__clang__) || defined(__AVX512BW__))))
+#if ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))) || \
+     (defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__))
 #include <immintrin.h>
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if defined(__GNUC__) || defined(__clang__)
 #  define SIMPLE_VECTOR_TARGET_AVX512BW __attribute__((target("avx512f,avx512bw")))
 #else
 #  define SIMPLE_VECTOR_TARGET_AVX512BW

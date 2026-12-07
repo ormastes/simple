@@ -2,11 +2,11 @@
  * without global -mavx512 flags; the baseline dispatcher checks CPU and OS
  * state before calling this target-attributed function. */
 #include "bitmap_kernel_private.h"
-#if ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)) || \
-     (defined(_M_X64) && defined(_MSC_VER) && (!defined(__clang__) || defined(__AVX512F__))))
+#if ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))) || \
+     (defined(_M_X64) && defined(_MSC_VER) && !defined(__clang__))
 #include <immintrin.h>
 
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if defined(__GNUC__) || defined(__clang__)
 #  define SIMPLE_VECTOR_TARGET_AVX512F __attribute__((target("avx512f")))
 #else
 #  define SIMPLE_VECTOR_TARGET_AVX512F
