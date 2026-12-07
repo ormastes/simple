@@ -47,6 +47,9 @@ Binaries:
 | HIR modules 500..end, slope | ~4 MB/module (R10 run 6, other binary; same-binary run not completed) | 2023 KiB/module |
 | arm decision | n/a | `hir-residency armed` (no nogc-strict / aspect refusal on this closure) |
 
+The full-CLI arm-on slope (2023 KiB/module) FAILs the 1600 KiB/module
+`--phase-log` budget. The gate passes only on the 260-module closure.
+
 Floor of the same child before HIR (arm on, base binary):
 - `bulk:done` 1723 MiB;
 - `owner_copy:done` 2747 MiB;
@@ -94,7 +97,9 @@ Why it is safe to default:
   the same 4 shared libraries. This closes the object-identity question that
   `doc/05_design/compiler/perf/mir_shard_hir_residency_v1.md` left open.
 - **Arms on the full CLI closure.** No `nogc-strict-module` or
-  `aspect-advice` refusal.
+  `aspect-advice` refusal. This covers the HIR load only: the run stopped
+  at ~1,100 of 4,275 HIR modules, so no claim-time body reload, post-HIR weave
+  guard or object on the full CLI was exercised.
 
 Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
 (budget 1600 KiB/module, 8 selftest fixtures added).
