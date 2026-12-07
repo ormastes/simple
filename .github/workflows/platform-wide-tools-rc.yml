@@ -88,6 +88,9 @@ jobs:
       darwin_platforms_json: ${{ steps.plan.outputs.darwin_platforms_json }}
       win_msvc_enabled: ${{ steps.plan.outputs.win_msvc_enabled }}
       linux_producer_tag: ${{ steps.plan.outputs.linux_producer_tag }}
+      linux_producer_platform: ${{ steps.plan.outputs.linux_producer_platform }}
+      linux_producer_arch: ${{ steps.plan.outputs.linux_producer_arch }}
+      linux_runner: ${{ steps.plan.outputs.linux_runner }}
       darwin_producer_tag: ${{ steps.plan.outputs.darwin_producer_tag }}
       win_msvc_producer_tag: ${{ steps.plan.outputs.win_msvc_producer_tag }}
     steps:
@@ -144,7 +147,31 @@ jobs:
             echo ""
           }
 
-          LINUX_TAG=$(find_producer_tag '^simple-bootstrap-.*-linux-aarch64\\.spk$')
+          LINUX_TAG=""
+          LINUX_PRODUCER_PLATFORM=""
+          LINUX_PRODUCER_ARCH=""
+          LINUX_RUNNER=""
+          _first_tags="$SIMPLE_RC_TAG"
+          for _t in $tags; do
+            [ "$_t" = "$SIMPLE_RC_TAG" ] && continue
+            _first_tags="$_first_tags $_t"
+          done
+          for _t in $_first_tags; do
+            _assets=$(gh release view "$_t" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            if printf '%s\n' "$_assets" | grep -Eq '^simple-bootstrap-.*-linux-x86_64\.spk$'; then
+              LINUX_TAG="$_t"
+              LINUX_PRODUCER_PLATFORM="linux-x86_64"
+              LINUX_PRODUCER_ARCH="x86_64"
+              LINUX_RUNNER="ubuntu-24.04"
+              break
+            elif printf '%s\n' "$_assets" | grep -Eq '^simple-bootstrap-.*-linux-aarch64\.spk$'; then
+              LINUX_TAG="$_t"
+              LINUX_PRODUCER_PLATFORM="linux-aarch64"
+              LINUX_PRODUCER_ARCH="aarch64"
+              LINUX_RUNNER="ubuntu-24.04-arm"
+              break
+            fi
+          done
           DARWIN_TAG=$(find_producer_tag '^simple-bootstrap-.*-(darwin-arm64|aarch64-apple-darwin)\\.spk$')
           WIN_MSVC_TAG=$(find_producer_tag '^simple-bootstrap-.*-(windows-x86_64-msvc|x86_64-pc-windows-msvc)\\.spk$')
 
@@ -186,16 +213,19 @@ jobs:
           echo "darwin_platforms_json=$DARWIN_JSON" >> "$GITHUB_OUTPUT"
           echo "win_msvc_enabled=$WIN_MSVC" >> "$GITHUB_OUTPUT"
           echo "linux_producer_tag=$LINUX_TAG" >> "$GITHUB_OUTPUT"
+          echo "linux_producer_platform=$LINUX_PRODUCER_PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "linux_producer_arch=$LINUX_PRODUCER_ARCH" >> "$GITHUB_OUTPUT"
+          echo "linux_runner=$LINUX_RUNNER" >> "$GITHUB_OUTPUT"
           echo "darwin_producer_tag=$DARWIN_TAG" >> "$GITHUB_OUTPUT"
           echo "win_msvc_producer_tag=$WIN_MSVC_TAG" >> "$GITHUB_OUTPUT"
           echo "Simple RC: $SIMPLE_RC_TAG | Commit: $TARGET_COMMIT"
-          echo "Producers: linux=$LINUX_TAG darwin=$DARWIN_TAG win_msvc=$WIN_MSVC_TAG"
+          echo "Producers: linux=$LINUX_TAG ($LINUX_PRODUCER_PLATFORM on $LINUX_RUNNER) darwin=$DARWIN_TAG win_msvc=$WIN_MSVC_TAG"
 
   tools-cross:
     name: Tools & MCP ${{ matrix.platform }}
     needs: resolve
     if: needs.resolve.outputs.cross_platforms_json != '[]' && needs.resolve.outputs.linux_producer_tag != ''
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ needs.resolve.outputs.linux_runner }}
     timeout-minutes: 340
     # Stable (blocking): linux-x86_64, linux-aarch64, windows-x86_64.
     # Experimental (continue-on-error): linux-riscv64, windows-aarch64, freebsd-*.
@@ -213,12 +243,22 @@ jobs:
         id: tc
         env:
           PLATFORM: ${{ matrix.platform }}
+          HOST_PLATFORM: ${{ needs.resolve.outputs.linux_producer_platform }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld llvm libunwind-dev file xz-utils
           case "$PLATFORM" in
-            linux-x86_64) sudo apt-get install -y -qq libc6-dev-amd64-cross libgcc-13-dev-amd64-cross ;;
+            linux-x86_64)
+              if [ "$HOST_PLATFORM" != "linux-x86_64" ]; then
+                sudo apt-get install -y -qq libc6-dev-amd64-cross libgcc-13-dev-amd64-cross
+              fi
+              ;;
+            linux-aarch64)
+              if [ "$HOST_PLATFORM" != "linux-aarch64" ]; then
+                sudo apt-get install -y -qq libc6-dev-arm64-cross libgcc-13-dev-arm64-cross
+              fi
+              ;;
             linux-riscv64) sudo apt-get install -y -qq libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross qemu-user-static ;;
             windows-x86_64|windows-aarch64) echo "need_mingw=true" >> "$GITHUB_OUTPUT" ;;
             freebsd-x86_64|freebsd-aarch64|freebsd-riscv64) echo "need_freebsd=true" >> "$GITHUB_OUTPUT" ;;
@@ -229,14 +269,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/toolchains/llvm-mingw
-          key: llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64-v1
+          key: llvm-mingw-20261202-ucrt-ubuntu-22.04-${{ needs.resolve.outputs.linux_producer_arch }}-v1
       - name: Install llvm-mingw UCRT
         if: steps.tc.outputs.need_mingw == 'true' && steps.mingw_cache.outputs.cache-hit != 'true'
+        env:
+          MINGW_HOST_ARCH: ${{ needs.resolve.outputs.linux_producer_arch }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/toolchains/llvm-mingw /tmp/dl
           curl -fL --retry 3 -o /tmp/dl/llvm-mingw.tar.xz \
-            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64.tar.xz"
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-${MINGW_HOST_ARCH}.tar.xz"
           tar -xf /tmp/dl/llvm-mingw.tar.xz -C /tmp/toolchains/llvm-mingw --strip-components=1
           rm -f /tmp/dl/llvm-mingw.tar.xz
       - name: Cache FreeBSD 14.4 sysroot
@@ -280,24 +322,30 @@ jobs:
           sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
           root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
           avail=$((root_avail_bytes / 1073741824))
-          size=$((avail - 20))
+          if [ "$avail" -lt 36 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+            root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+            avail=$((root_avail_bytes / 1073741824))
+          fi
+          size=$((avail - 16))
           [ "$size" -gt 32 ] && size=32
-          [ "$size" -ge 16 ] || exit 1
+          [ "$size" -ge 12 ] || exit 1
           sudo fallocate -l "${size}G" /ladder.swap
           sudo chmod 600 /ladder.swap
           sudo mkswap /ladder.swap
           sudo swapon /ladder.swap
-      - name: Download published linux-aarch64 Simple RC binary
+      - name: Download published Linux Simple RC binary
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve.outputs.linux_producer_tag }}
+          LINUX_PRODUCER_PLATFORM: ${{ needs.resolve.outputs.linux_producer_platform }}
         run: |
           set -euo pipefail
           rc_dir="$RUNNER_TEMP/simple-rc"
           mkdir -p "$rc_dir/dl" "$rc_dir/extract"
           asset=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '.assets[].name | select(test("^simple-bootstrap-.*-linux-aarch64\\.spk$"))' | head -n 1)
+            --jq '.assets[].name' | grep -E "^simple-bootstrap-.*-${LINUX_PRODUCER_PLATFORM}\.spk$" | head -n 1)
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256" -D "$rc_dir/dl"
           (cd "$rc_dir/dl" && sha256sum -c "$asset.sha256")
           tar -xzf "$rc_dir/dl/$asset" -C "$rc_dir/extract"
