@@ -156,3 +156,59 @@
    - **Seed Native (`simple-seed-native`):** On `exit`/`hello`/`tui-core`, launches in **`0.807–0.858 ms` p50** (`1,072–1,440 KiB` RSS, `16.7–35.5 KiB` stripped), beating Python 3 (**~20× faster**, **6.5–8.7× lower RSS**), Node.js (**~20–23× faster**, **30–37× lower RSS**), and Java 8 Cold (**~58–62× faster**, **22–29× lower RSS**). However, `simple-seed-native` fails `hello-args` and `hello-file` (`exit 2`, missing `spl_init_args` argv wiring) and cannot compile `tui-heavy` (`app.ui.tui.screen`).
    - **SMF vs Source Interpreter:** Precompiled `.smf` (`simple-seed-smf`) cuts startup from **`49.95–78.92 ms`** down to **`20.38–22.13 ms` p50** (and tightens p95 from `100–343 ms` down to `21.2–23.8 ms`), reducing RSS from `22.8–24.3 MiB` to `17.2–17.6 MiB`.
    - **Open Release Gap:** `simple-selfhost-native` (`bin/release/aarch64-unknown-linux-gnu/simple`) is absent on this ARM64 host, and `go` / `bun` are unavailable; closing the `spl_init_args` and pure-Simple ARM64 bootstrap artifacts remains owned by `PERF-Q1-BOOT` and `PERF-Q4-BUILD-LDR`.
+
+---
+
+## 4. Wave 5A Update — `spl_init_args` Native Entry, `--as-needed`, and `runtime_native.c` Section-Splitting (2026-12-07)
+
+**Branch / Base:** `work/perf-w5a-startup-native-size-20261207` on `origin/release/1.0.0` (`df3c02f05a6`)  
+**Changes Measured:**
+1. `src/compiler_rust/compiler/src/linker/native_binary/stubs.rs` (`build_main_shim`): removed the conflicting weak no-op `rt_set_args` stub that shadowed `runtime_native.o` and wired `spl_init_args(argc, argv)` + `__simple_runtime_init()` / `__simple_runtime_shutdown()` for Core-C runtime archives (keeping runtime-free minimal `main(void)` for zero-undefined objects and strong `rt_set_args` when linking the Rust runtime archive).
+2. `src/compiler_rust/compiler/src/linker/native.rs` (`link_with_target`) & `src/compiler/70.backend/backend/llvm_native_link_hosted_support.spl`: wrapped dynamic system libraries on ELF (`Linux` / `FreeBSD`) with `--as-needed` / `--no-as-needed` (`-Wl,--as-needed` for hosted minimal/core-C/stripped builds and widened core-C LLD size-linker preference).
+3. `src/runtime/runtime_native.c`: added `SPL_BSS_SECTION` / `SPL_DATA_SECTION` ELF attributes to isolate `rt_core_argc`/`rt_core_argv`/`rt_core_filtered_argv` (`.bss.spl_startup_args`) and subsystem static storage from Clang's `.bss..L_MergedGlobals` bundle (`exit` `.bss` reduced from `2,785 B` / `align 64` to `105 B` / `align 8`).
+
+### 4.1 Before -> After: `simple-seed-native` (`compile --native` on ARM64, `2` warmups / `30` runs)
+
+| Tier | Config | Status | Launch p50 (ms) | Launch p95 (ms) | Peak RSS (KiB) | Unstripped (B) | Stripped (B) | `DT_NEEDED` | Unstripped Binary SHA-256 |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `exit` (`M00`) | **Before** (`bin/local/simple`, `mold`) | complete | 0.836 | 0.996 | 1,072 | 16,864 | 16,600 | `libc.so.6, libm.so.6, libgcc_s.so.1` | `10c0d7046e9540465e52d090ed5e48067c972443679f03472bee86af4fcc2824` |
+| `exit` (`M00`) | **After** (`target/bootstrap/simple`, `mold`) | complete | 0.682 | 0.791 | 888 | 18,648 | 18,384 | `libc.so.6` | `b17e0d76b75ff73087c7444e8c8879aa8a2cfe0cc3c725446f7a014ec1f939a9` |
+| `exit` (`M00`) | **After** (`target/bootstrap/simple`, `SIMPLE_LINKER=lld`) | complete | 0.671 | 0.765 | 932 | 7,392 | 7,096 | `libc.so.6` | `925864f5978e9d351d7b544a0b48ca7fb6eaa76eeeedd4e230ce9163d30107ce` |
+| `hello` (`M01`) | **Before** (`bin/local/simple`, `mold`) | complete | 0.844 | 0.963 | 1,344 | 32,880 | 32,608 | `libc.so.6, libm.so.6, libgcc_s.so.1` | `534c4b832c4aa2d138d5a89a2b98f38c0fca1b08877b6f8fb72a62e2b02fe827` |
+| `hello` (`M01`) | **After** (`target/bootstrap/simple`, `mold`) | complete | 0.725 | 0.841 | 1,100 | 39,048 | 38,776 | `libc.so.6` | `ac83e5dfe5c55516bf42f60e91a7aa52d7b141ab34dee036d789a310f01c2cbb` |
+| `hello` (`M01`) | **After** (`target/bootstrap/simple`, `SIMPLE_LINKER=lld`) | complete | 0.712 | 0.841 | 1,092 | 28,088 | 27,800 | `libc.so.6` | `d3d5b6dbca0e9cb22de55eddad89474394d0a00b4dd67a336a8f21e1886f1285` |
+| `hello-args` (`M02`) | **Before** (`bin/local/simple`, `mold`) | failed (`exit_2`) | — | — | — | 35,864 | 35,592 | `libc.so.6, libm.so.6, libgcc_s.so.1` | `0b0832922eb91fa7a1c7193fe7eaedb60297a2c21a0409ba81baa370365bc8b2` |
+| `hello-args` (`M02`) | **After** (`target/bootstrap/simple`, `mold`) | **complete (`exit_0`)** | 0.689 | 0.868 | 1,104 | 42,816 | 42,544 | `libc.so.6` | `894bec3f7aa62cf384be957413dec7999e59822581714eb9280d4096712ebbbf` |
+| `hello-args` (`M02`) | **After** (`target/bootstrap/simple`, `SIMPLE_LINKER=lld`) | **complete (`exit_0`)** | 0.499 | 0.845 | 1,092 | 31,888 | 31,600 | `libc.so.6` | `a14ff0bda347854c749b62d89237a0ae6be4fd82b495fcd3e65536d992782277` |
+| `hello-file` (`M03`) | **Before** (`bin/local/simple`, `mold`) | failed (`exit_2`) | — | — | — | 39,296 | 39,024 | `libc.so.6, libm.so.6, libgcc_s.so.1` | `77e883e5613273fea271004e078ddab5a93886a9e734a959093dd17a0c1066f3` |
+| `hello-file` (`M03`) | **After** (`target/bootstrap/simple`, `mold`) | **complete (`exit_0`)** | 0.795 | 0.874 | 1,112 | 49,192 | 48,920 | `libc.so.6` | `5d250f73d554f36bd58fb08df6b22efb926ba7b920da8045477a0b535773c3d7` |
+| `hello-file` (`M03`) | **After** (`target/bootstrap/simple`, `SIMPLE_LINKER=lld`) | **complete (`exit_0`)** | 0.762 | 1.048 | 1,100 | 38,496 | 38,208 | `libc.so.6` | `f43b97b5bf1504d16911f2b754a54b2af3fb3efe225e48ad68ea226bfa7c50a0` |
+| `tui-core` | **Before** (`bin/local/simple`, `mold`) | complete | 0.884 | 0.969 | 1,440 | 35,744 | 35,472 | `libc.so.6, libm.so.6, libgcc_s.so.1` | `598ebc38529e3a7d681d3e126388f6db23b0d0162cac2149cb763e1cedf474c1` |
+| `tui-core` | **After** (`target/bootstrap/simple`, `mold`) | complete | 0.489 | 0.770 | 1,264 | 42,136 | 41,864 | `libc.so.6` | `68506ff37a87503b77946a6d713e44ac7a91808cbd096ff63775336f715cf4e2` |
+| `tui-core` | **After** (`target/bootstrap/simple`, `SIMPLE_LINKER=lld`) | complete | 0.457 | 0.814 | 1,256 | 33,168 | 32,880 | `libc.so.6` | `aa7e2fd10b205f952e56832045a5d4e5cb5543d6734537e290f50ce14d7c4016` |
+| `tui-heavy` | **After** (`target/bootstrap/simple`, `mold`) | unavailable (`seed-native-compile-failed`) | — | — | — | — | — | `app.ui.tui.screen` has no `main` / interpreter-only UI constructs | — |
+
+### 4.2 After: `simple-c-rt` with `runtime_native.c` Section-Splitting & `-Wl,--as-needed`
+
+| Tier | Producer | Status | Launch p50 (ms) | Launch p95 (ms) | Peak RSS (KiB) | Unstripped (B) | Stripped (B) | `DT_NEEDED` | Unstripped Binary SHA-256 |
+|---|---|---|---:|---:|---:|---:|---:|---|---|
+| `exit` (`M00`) | `simple-c-rt-clang-lld` | complete | 0.707 | 0.789 | 932 | 11,672 | 7,632 | `libc.so.6` (dropped `libm.so.6`) | `9c7883282c04bbec6119c9d109a2394a13485262bfeb3498ac056f82ebd1af21` |
+| `exit` (`M00`) | `simple-c-rt-clang-mold` | complete | 0.427 | 0.773 | 884 | 27,880 | 13,488 | `libc.so.6` (dropped `libm.so.6`) | `95dfe259717aaefe8347977754afd1843a2343487bc476f432f92a0394bb8d45` |
+| `exit` (`M00`) | `simple-c-rt-gcc` | complete | 0.687 | 0.754 | 932 | 29,560 | 14,576 | `libc.so.6, ld-linux-aarch64.so.1` | `ca81e205d7444efbdb58d309b0ff4f268798326e87972295042270a6cf2e0ba0` |
+| `hello` (`M01`) | `simple-c-rt-clang-lld` | complete | 0.371 | 0.810 | 1,072 | 12,168 | 7,968 | `libc.so.6` (dropped `libm.so.6`) | `47d5a1af98954cd8126ab6e06dfb24d1c4f8c8d3809b7ed7c573947a00875665` |
+| `hello` (`M01`) | `simple-c-rt-clang-mold` | complete | 0.732 | 0.804 | 1,076 | 28,352 | 13,728 | `libc.so.6` (dropped `libm.so.6`) | `635950384ba588bf35d3ae0107442e0b3299178f10f2afa4fb74c5ae8695eae9` |
+| `hello` (`M01`) | `simple-c-rt-gcc` | complete | 0.758 | 0.903 | 1,076 | 30,232 | 14,944 | `libc.so.6, ld-linux-aarch64.so.1` | `b7e94cbc6e2a679ab7d058814b472c08daec935c95af6e1b9cc9c98731e374a3` |
+| `hello-args` (`M02`) | `simple-c-rt-clang-lld` | complete | 0.428 | 0.754 | 1,120 | 12,144 | 7,912 | `libc.so.6` (dropped `libm.so.6`, `-1,896 B`) | `7cde54a8fb9887c4fee9a02a565bdf25c7a0a0bf081c1e2c15a6ba0f0b7d5b13` |
+| `hello-args` (`M02`) | `simple-c-rt-clang-mold` | complete | 0.688 | 0.803 | 1,076 | 28,376 | 13,752 | `libc.so.6` (dropped `libm.so.6`) | `35efbac12c694e46fbdbc709c80c50b1dde674d64f7093a7ef253e43fe8ea3e9` |
+| `hello-args` (`M02`) | `simple-c-rt-gcc` | complete | 0.438 | 0.764 | 1,268 | 30,112 | 14,856 | `libc.so.6, ld-linux-aarch64.so.1` | `68842c4e15702229913366e409c4dd46596edef3181833ff0459ded7720ff81f` |
+| `hello-file` (`M03`) | `simple-c-rt-clang-lld` | complete | 0.714 | 0.829 | 1,316 | 12,792 | 8,400 | `libc.so.6` (dropped `libm.so.6`, `-1,976 B`) | `e20061c9b52d9e77cd91127af52376f1d93d306ff23aa632557704daacdfc0b8` |
+| `hello-file` (`M03`) | `simple-c-rt-clang-mold` | complete | 0.681 | 0.800 | 1,268 | 29,032 | 14,128 | `libc.so.6` (dropped `libm.so.6`) | `cabb130463676c78c89f04572a3dbc56cfe6aff0d747a39c452a2814f68ea0d1` |
+| `hello-file` (`M03`) | `simple-c-rt-gcc` | complete | 0.680 | 0.705 | 1,272 | 30,832 | 15,296 | `libc.so.6, ld-linux-aarch64.so.1` | `a2d8c3d87e9f5b9259140cdc9479192fd8b1da6ec22ea29b0ed0e9c4b5fc99ab` |
+| `tui-heavy` | `simple-c-rt-clang-lld` | complete | 0.409 | 0.822 | 1,072 | 12,400 | 8,168 | `libc.so.6` (dropped `libm.so.6`, `-2,320 B`) | `dfd1bf84c9ea38c9f19e222cdc94e9ef402a1436e3e11e3c1aa1858595711666` |
+| `tui-heavy` | `simple-c-rt-clang-mold` | complete | 0.717 | 0.773 | 1,076 | 28,640 | 13,912 | `libc.so.6` (dropped `libm.so.6`) | `70e07b75b0065765e111cbdeeeb7073c7ad32b402230ba184ef448a994b4d6ca` |
+| `tui-heavy` | `simple-c-rt-gcc` | complete | 0.697 | 0.812 | 1,076 | 30,448 | 15,128 | `libc.so.6, ld-linux-aarch64.so.1` | `1d68fa4208ed1e612a60f2bae1149e624f7f4985248717d002e1cf6aeedf8cee` |
+
+**Wave 5A Summary:**
+- `simple compile --native` now passes **5/6 tiers** (fixing `hello-args` and `hello-file` from `exit 2` to `exit 0` via `spl_init_args` wiring in `stubs.rs`).
+- `--as-needed` eliminates `libm.so.6` and `libgcc_s.so.1` from `DT_NEEDED` across all 5 native-compiled tiers (`libc.so.6` only) and eliminates `libm.so.6` from all `simple-c-rt-clang-lld` / `simple-c-rt-clang-mold` tiers.
+- Using `SIMPLE_LINKER=lld` cuts `simple-seed-native` stripped size to **`7,096 B`** (`exit`, **2.34×** smaller than Before `16,600 B`), **`27,800 B`** (`hello`), **`31,600 B`** (`hello-args`), **`38,208 B`** (`hello-file`), and **`32,880 B`** (`tui-core`), with **`0.457–0.762 ms` p50** startup and **`932–1,256 KiB`** peak RSS.
