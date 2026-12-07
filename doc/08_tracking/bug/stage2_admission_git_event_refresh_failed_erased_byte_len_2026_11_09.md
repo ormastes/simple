@@ -1,6 +1,7 @@
 # stage2 `native-build` fails admission: `SCV-E-ADMISSION: git-event-refresh-failed` (erased-receiver `byte_len` in the inventory line walk)
 
-Severity: P0 (phase-3 bootstrap blocker, phase_blockers item 7). Status: fix-implemented-verification-pending.
+Severity: P0 (phase-3 bootstrap blocker, phase_blockers item 7).
+Status: fixed (verified 2026-12-07 on ARM64 Linux)
 
 ## Symptom
 

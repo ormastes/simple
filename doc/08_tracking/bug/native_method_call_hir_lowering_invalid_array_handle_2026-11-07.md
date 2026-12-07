@@ -2,7 +2,7 @@
 
 - Severity: P0 (phase-4 blocker; ~775 `unresolved method call` errors in batch
   q0023 alone, log `C:/dev/p3new/s4/out/s4e_q/q0023/native-build.log.err`)
-- Status: fix-implemented-verification-pending
+- Status: fixed (verified 2026-12-07 on ARM64 Linux)
 - Found on: stage3 `s3_fable54m`, `s3_fable56`, `s3_fable57s`, `s3_fable59`
 
 ## Repro

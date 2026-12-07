@@ -1,6 +1,6 @@
 # rt text slice/find cp-index conversion is O(n) per call: str_split quadratic on non-ASCII, Stage-2 scv_prime sanity hang
 
-**Status:** fix-implemented-verification-pending
+**Status:** fixed (verified 2026-12-07 on ARM64 Linux)
 **Date:** 2026-11-12
 **Severity:** P0 (blocks Stage-2 bootstrap sanity admission on macOS aarch64)
 **Host:** macOS aarch64, Stage-2 sanity probe `scv_prime` (p2_add.spl one-binary
