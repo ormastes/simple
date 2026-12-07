@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/parse-sweep-test.XXXXXX")
+trap 'rm -rf -- "$work_dir"' EXIT HUP INT TERM
+mkdir -p "$work_dir/scripts/tool" "$work_dir/my sources" "$work_dir/empty"
+cp "$repo_root/scripts/tool/sweep-os-parse-errors.shs" "$repo_root/scripts/tool/storage-roots.shs" "$work_dir/scripts/tool/"
+cat > "$work_dir/fake-compiler" <<'SH'
+#!/bin/sh
+printf '%s\n' "$2" >> "$INVOCATIONS"
+printf 'parse: in "%s": Unexpected token\n' "$2" >&2
+exit 1
+SH
+chmod +x "$work_dir/fake-compiler"
+printf 'test\n' > "$work_dir/my sources/one.spl"
+export SEED="$work_dir/fake-compiler" INVOCATIONS="$work_dir/invocations.log"
+export SIMPLE_USER_STORAGE_ROOT="$work_dir/user-storage"
+export SIMPLE_WORKTREE_STORAGE_ROOT="$work_dir/.simple/storage"
+sweep="$work_dir/scripts/tool/sweep-os-parse-errors.shs"
+sh "$sweep" 'my sources' > "$work_dir/spaced.log"
+grep -F 'swept 1 file(s)' "$work_dir/spaced.log" >/dev/null
+grep -F 'parse-class failures: 1' "$work_dir/spaced.log" >/dev/null
+[ "$(cat "$INVOCATIONS")" = 'my sources/one.spl' ]
+: > "$INVOCATIONS"
+sh "$sweep" empty > "$work_dir/empty.log"
+grep -F 'swept 0 file(s)' "$work_dir/empty.log" >/dev/null
+grep -F 'parse-class failures: 0' "$work_dir/empty.log" >/dev/null
+[ ! -s "$INVOCATIONS" ]
+if sh "$sweep" missing > "$work_dir/missing.log" 2>&1; then
+    echo 'expected discovery failure for a missing root' >&2
+    exit 1
+fi
+[ ! -s "$INVOCATIONS" ]
+printf '%s\n' 'parse sweep fixture: PASS'
