@@ -4943,12 +4943,13 @@ int64_t rt_stdout_write(int64_t value) {
         return (int64_t)s->len;
     }
     /* std.nogc_sync_mut.io.pipe Stdout.write passes a [u8]: write the bytes
-     * raw, never the display form. Same packing contract as
-     * rt_io_socket_send_nosigpipe: FLAG_BYTES arrays carry one byte per slot,
-     * plain arrays one raw byte value per 64-bit slot (text.bytes()). A
-     * stringified frame broke the orchestrator gateway-stdio-v1 SSH transport
-     * (peer wrote "[76, 71, ...]" and exited 2). */
-    RtCoreArray* ca = rt_core_as_array(value);
+     * raw, never the display form. FLAG_BYTES arrays carry one raw byte per
+     * slot; plain flags==0 arrays (e.g. text.bytes() via rt_string_bytes) carry
+     * one tagged RuntimeValue integer (n << 3) per 64-bit slot, so untag with
+     * rt_core_is_int/rt_core_as_int and verify 0..255. A stringified frame broke
+     * the orchestrator gateway-stdio-v1 SSH transport (peer wrote "[76, 71, ...]"
+     * and exited 2). */
+    RtCoreArray* ca = rt_core_as_registered_array(value);
     if (ca && ca->len >= 0 && (ca->flags == 0 || ca->flags == RT_CORE_ARRAY_FLAG_BYTES)) {
         if (ca->len == 0) return 0;
         if (ca->data) {
@@ -4957,17 +4958,21 @@ int64_t rt_stdout_write(int64_t value) {
                 return ca->len;
             }
             const int64_t* slots = (const int64_t*)ca->data;
-            int64_t i;
-            for (i = 0; i < ca->len; i++) {
-                if (slots[i] < 0 || slots[i] > 255) break;
+            int ok = 1;
+            for (int64_t i = 0; i < ca->len; i++) {
+                if (!rt_core_is_int(slots[i])) { ok = 0; break; }
+                int64_t b = rt_core_as_int(slots[i]);
+                if (b < 0 || b > 255) { ok = 0; break; }
             }
-            if (i == ca->len) {
+            if (ok) {
                 uint8_t packed[4096];
                 int64_t off = 0;
                 while (off < ca->len) {
                     int64_t n = ca->len - off;
                     if (n > (int64_t)sizeof(packed)) n = (int64_t)sizeof(packed);
-                    for (int64_t j = 0; j < n; j++) packed[j] = (uint8_t)slots[off + j];
+                    for (int64_t j = 0; j < n; j++) {
+                        packed[j] = (uint8_t)rt_core_as_int(slots[off + j]);
+                    }
                     rt_core_write_bytes(stdout, packed, (uint64_t)n);
                     off += n;
                 }
