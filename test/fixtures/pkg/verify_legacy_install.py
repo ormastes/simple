@@ -16,7 +16,7 @@ arguments.add_argument("--temp-parent", type=Path, help="Directory for retained 
 arguments.add_argument("--workspace-inspection", action="store_true", help="Check read-only workspace list and verify")
 entrypoints = arguments.add_mutually_exclusive_group()
 entrypoints.add_argument("--package-cli", action="store_true", help="Exercise the canonical pkg JSON entrypoint")
-entrypoints.add_argument("--snpm-cli", action="store_true", help="Exercise the snpm compatibility entrypoint")
+entrypoints.add_argument("--spm-cli", action="store_true", help="Exercise the spm compatibility entrypoint")
 options = arguments.parse_args()
 if options.workspace_inspection and not options.package_cli:
     arguments.error("--workspace-inspection requires --package-cli")
@@ -41,8 +41,8 @@ def invoke(project, *args, expected=0):
     env = dict(git_env, SIMPLE_USER_STORAGE_ROOT=str(project / "user-store"),
                SIMPLE_WORKTREE_STORAGE_ROOT=str(project / "worktree-store"))
     command = [client, "pkg"] if options.package_cli else [client]
-    if options.snpm_cli:
-        command.append("snpm")
+    if options.spm_cli:
+        command.append("spm")
     child = subprocess.run([*command, "install", *args], cwd=project, env=env, capture_output=True, text=True, timeout=60)
     print(f"{project.name}: {child.returncode}\n{child.stdout}{child.stderr}", flush=True)
     assert child.returncode == expected
@@ -52,13 +52,13 @@ git("init", "--initial-branch=main")
 old_head = commit("Original payload")
 origin = publisher.as_posix()
 manifest = f'project:\n    name: consumer\n    dependencies:\n        greeting:\n            git: "{origin}"\n    dev_dependencies:\n        greeting-dev:\n            git: "{origin}"\n'.encode()
-if options.package_cli or options.snpm_cli:
+if options.package_cli or options.spm_cli:
     project = root / "canonical"
     project.mkdir()
     path = project / "package.sdn"
     path.write_bytes(manifest)
-    cli = "snpm" if options.snpm_cli else "pkg"
-    view = "spl_modules" if options.snpm_cli else "packages"
+    cli = "spm" if options.spm_cli else "pkg"
+    view = "spl_modules" if options.spm_cli else "packages"
     dry_run = {"command": f"{cli} install", "status": "ok", "dry_run": True,
                "dependencies": 1, "dev_dependencies": 1, "total": 2}
     assert json.loads(invoke(project, "--json", "--dry-run", "--dev").stdout) == dry_run
@@ -102,8 +102,8 @@ if options.package_cli or options.snpm_cli:
             member.write_bytes(source)
         inspect("workspace-verify-unknown", "verify", "unknown", "--dev", expected=1)
         assert (lock_file.read_bytes(), lock_file.stat().st_mtime_ns) == original_lock
-    if options.snpm_cli:
-        legacy_lock = project / "snpm-lock.sdn"
+    if options.spm_cli:
+        legacy_lock = project / "spm-lock.sdn"
         sentinel = b"legacy lock fixture\n"
         legacy_lock.write_bytes(sentinel)
         unsupported = invoke(project, "unscoped-example", expected=1)
@@ -136,7 +136,7 @@ if options.package_cli or options.snpm_cli:
             encoding="utf-8",
         )
         output = scope / "packed.spk"
-        pack = subprocess.run([client, "snpm", "--json", "pack", f"--plan={plan}",
+        pack = subprocess.run([client, "spm", "--json", "pack", f"--plan={plan}",
                                f"--payload-root={payload_root}", f"--output={output}"],
                               cwd=scope, capture_output=True, text=True, timeout=60, check=True)
         assert json.loads(pack.stdout)["status"] == "packed"

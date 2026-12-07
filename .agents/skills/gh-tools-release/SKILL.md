@@ -73,14 +73,14 @@ gh run list --workflow platform-wide-tools-rc.yml --limit 5
 
 ## 4. Consuming & Installing Published Tools Locally
 
-### Via `simple pkg` and `simple snpm`
+### Via `simple pkg` and `simple spm`
 
 ```sh
 simple pkg tools list
 simple pkg tools install caret_devhub
 simple pkg tools status
 
-simple snpm install devhub caret-suite mcp plugin
+simple spm install devhub caret-suite mcp plugin
 ```
 
 ### Via `fetch-gh-tools-rc.shs`

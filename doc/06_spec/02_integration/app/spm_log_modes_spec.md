@@ -1,16 +1,16 @@
-# Snpm Log Modes Specification
+# Spm Log Modes Specification
 
 > <details>
 
-<!-- sdn-diagram:id=snpm-log_modes_spec.arch -->
+<!-- sdn-diagram:id=spm-log_modes_spec.arch -->
 <details class="sdn-source">
 <summary>SDN source</summary>
 
-```sdn id=snpm-log_modes_spec.arch hash=sha256:auto render=ascii
+```sdn id=spm-log_modes_spec.arch hash=sha256:auto render=ascii
 @layout dag
 @direction LR
 
-snpm-log_modes_spec -> std
+spm-log_modes_spec -> std
 ```
 
 </details>
@@ -18,7 +18,7 @@ snpm-log_modes_spec -> std
 <details class="sdn-ascii" open>
 <summary>Diagram</summary>
 
-```ascii generated-from=snpm-log_modes_spec.arch hash=sha256:auto
+```ascii generated-from=spm-log_modes_spec.arch hash=sha256:auto
 # run: simple md-diagram-update
 ```
 
@@ -32,11 +32,11 @@ snpm-log_modes_spec -> std
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Snpm Log Modes Specification
+# Spm Log Modes Specification
 
 ## Scenarios
 
-### snpm log mode CLI options
+### spm log mode CLI options
 
 #### shows shared log options in help
 
@@ -47,7 +47,7 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val (out, err, code) = _run_snpm(["--help"])
+val (out, err, code) = _run_spm(["--help"])
 expect(code).to_equal(0)
 expect(out).to_contain("--log-mode")
 expect(out).to_contain("--progress")
@@ -64,9 +64,9 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val (out, err, code) = _run_snpm(["--log-mode=json"])
+val (out, err, code) = _run_spm(["--log-mode=json"])
 expect(code).to_equal(0)
-expect(out).to_contain("\"command\":\"snpm\"")
+expect(out).to_contain("\"command\":\"spm\"")
 expect(out).to_contain("\"status\":\"usage\"")
 ```
 
@@ -81,10 +81,10 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val (out, err, code) = _run_snpm(["--progress=dot"])
+val (out, err, code) = _run_spm(["--progress=dot"])
 expect(code).to_equal(0)
 expect(out).to_start_with(".")
-expect(out).to_contain("Usage: simple snpm")
+expect(out).to_contain("Usage: simple spm")
 ```
 
 </details>
@@ -98,7 +98,7 @@ Runnable source: 2 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val (out, err, code) = _run_snpm(["--log-mode=noisy"])
+val (out, err, code) = _run_spm(["--log-mode=noisy"])
 expect(code).to_equal(1)
 ```
 
@@ -110,14 +110,14 @@ expect(code).to_equal(1)
 |-------|-------|
 | Category | Application |
 | Status | Active |
-| Source | `test/02_integration/app/snpm-log_modes_spec.spl` |
+| Source | `test/02_integration/app/spm-log_modes_spec.spl` |
 | Updated | 2026-06-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
 
 Tests covering:
-- snpm log mode CLI options
+- spm log mode CLI options
 
 ## Scenario Summary
 

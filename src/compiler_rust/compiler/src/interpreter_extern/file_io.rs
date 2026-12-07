@@ -3629,7 +3629,7 @@ pub fn rt_current_dir(_args: &[Value]) -> Result<Value, CompileError> {
     }
 }
 
-/// Get current directory (returns plain text, for snpm compatibility)
+/// Get current directory (returns plain text, for spm compatibility)
 pub fn rt_get_cwd(_args: &[Value]) -> Result<Value, CompileError> {
     match std::env::current_dir() {
         Ok(cwd) => Ok(Value::text(cwd.to_string_lossy().to_string())),

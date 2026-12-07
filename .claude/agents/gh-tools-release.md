@@ -54,7 +54,7 @@ simple pkg tools list
 simple pkg tools install caret_devhub
 simple pkg tools status
 
-simple snpm install devhub caret-suite mcp plugin
+simple spm install devhub caret-suite mcp plugin
 ```
 
 ### Direct GitHub RC Fetch (`fetch-gh-tools-rc.shs`)
