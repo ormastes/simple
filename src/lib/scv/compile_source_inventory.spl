@@ -575,12 +575,14 @@ var _compile_source_inventory_prefix_probes_v1: i64 = 0
 fn compile_source_inventory_prefix_probe_count_v1() -> i64:
     _compile_source_inventory_prefix_probes_v1
 
-fn _compile_source_inventory_normalize_prefixes_v1(prefixes: [text]) -> (bool, [text]):
+fn _compile_source_inventory_normalize_prefixes_v1(
+    prefixes: [text], members: Dict<text, bool>
+) -> (bool, [text]):
     # Returns (match_all, normalized prefixes: first-seen order, no duplicates)
+    # and records each normalized prefix in the caller-owned `members` set.
     if prefixes.len() == 0:
         return (true, [])
     var normalized: [text] = []
-    var seen: Dict<text, bool> = {}
     for raw in prefixes:
         var p = raw.replace("\\", "/")
         while p.starts_with("./"):
@@ -589,23 +591,18 @@ fn _compile_source_inventory_normalize_prefixes_v1(prefixes: [text]) -> (bool, [
             p = p.substring(0, p.byte_len() - 1)
         if p == "" or p == ".":
             return (true, [])
-        if not seen.has(p):
-            seen[p] = true
+        if not members.has(p):
+            members[p] = true
             normalized.push(p)
     (false, normalized)
-
-fn _compile_source_inventory_prefix_members_v1(normalized: [text]) -> Dict<text, bool>:
-    var members: Dict<text, bool> = {}
-    for p in normalized:
-        members[p] = true
-    members
 
 # A source identity is selected when it is a prefix itself or lies below a
 # prefix directory. The caller projects one prefix per snapshot manifest row
 # (21,212 over a 50,642-entry inventory), so each identity is answered from the
 # prefix set and a per-read directory verdict table: the work is linear in
-# entries plus prefixes, and the only scratch is one parent-directory string
-# for an identity that is not itself a prefix.
+# entries plus prefixes. Scratch per read: one parent-directory string for an
+# identity that is not itself a prefix, and on the blob-decode path one
+# identity string per row.
 fn _compile_source_inventory_identity_selected_v1(
     identity: text, members: Dict<text, bool>, dir_verdicts: Dict<text, bool>
 ) -> bool:
@@ -656,11 +653,11 @@ fn _compile_source_inventory_dir_selected_v1(
 pub fn compile_source_inventory_decode_projected_v1(
     content: text, verified_digest: text, prefixes: [text]
 ) -> CompileSourceInventoryReadV1:
-    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
+    var members: Dict<text, bool> = {}
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes, members)
     if match_all:
         return compile_source_inventory_decode_content_v1(content, verified_digest)
     scv_admission_telemetry_record_decode_v1(1)
-    val members = _compile_source_inventory_prefix_members_v1(normalized)
     var dir_verdicts: Dict<text, bool> = {}
     val lines = content.split("\n")
     if lines.len() < 3 or lines[0] != "simple-compile-source-inventory-v1" or
@@ -1214,7 +1211,8 @@ pub fn compile_source_inventory_read_projected_v1(
 pub fn compile_source_inventory_read_admitted_projected_v1(
     cache_root: text, digest: text, prefixes: [text], fresh: bool = false
 ) -> CompileSourceInventoryReadV1:
-    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes)
+    var members: Dict<text, bool> = {}
+    val (match_all, normalized) = _compile_source_inventory_normalize_prefixes_v1(prefixes, members)
     if match_all:
         return compile_source_inventory_read_admitted_digest_v1(cache_root, digest, fresh)
     if (_admitted_generation_memo_v1.valid and _admitted_generation_memo_root_v1 == cache_root and
@@ -1223,7 +1221,6 @@ pub fn compile_source_inventory_read_admitted_projected_v1(
             return CompileSourceInventoryReadV1(false, "inventory-generation-invalid", "", None)
         scv_admission_telemetry_record_generation_reuse_hit_v1(1)
         val full_inv = _admitted_generation_memo_v1.inventory!
-        val members = _compile_source_inventory_prefix_members_v1(normalized)
         var dir_verdicts: Dict<text, bool> = {}
         var matched: [CompileSourceInventoryEntryV1] = []
         for entry in full_inv.entries:
@@ -1233,6 +1230,14 @@ pub fn compile_source_inventory_read_admitted_projected_v1(
         return CompileSourceInventoryReadV1(
             true, "ok", digest, Some(CompileSourceInventoryV1(
                 full_inv.schema_version, full_inv.generation, matched)))
+    # The key joins prefixes with a tab, so a prefix that contains one could
+    # collide with a different list: such a read is answered without the memo.
+    var keyable = true
+    for p in normalized:
+        if p.contains("\t"):
+            keyable = false
+    if not keyable:
+        return compile_source_inventory_read_projected_v1(cache_root, digest, prefixes)
     val memo_key = cache_root + "|" + digest + "|" + normalized.join("\t")
     if _projected_generation_memo_key_v1 == memo_key and _projected_generation_memo_v1.valid:
         if fresh and not compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
