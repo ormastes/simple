@@ -53,7 +53,6 @@ use super::module_cache::{
 };
 use super::module_cache::{cached_module_classes, cached_module_enums, unimported_def_collisions};
 use super::module_evaluator::{evaluate_module_exports, evaluate_module_exports_with_preloaded};
-use super::path_resolution::resolve_module_path;
 
 type Enums = HashMap<String, Arc<EnumDef>>;
 
@@ -1372,7 +1371,11 @@ pub(crate) fn check_unprovided_use_in_resolved_module(
     // Memoized canonicalization: a raw `fs::canonicalize` opens a handle per
     // call on Windows, and this check runs once per braced import.
     let canon = |p: &Path| super::module_cache::normalize_path_key(p);
-    match super::path_resolution::resolve_module_path(&use_stmt.path.segments, importer.parent().unwrap_or(Path::new("."))) {
+    match super::path_resolution::resolve_module_path_for_importer(
+        &use_stmt.path.segments,
+        importer.parent().unwrap_or(Path::new(".")),
+        Some(importer),
+    ) {
         Ok(p) if canon(&p) == canon(resolved) => {}
         _ => return Ok(()),
     }
@@ -1558,7 +1561,7 @@ pub fn load_and_merge_module(
     // Try to resolve the module path
     let base_dir = current_file.and_then(|p| p.parent()).unwrap_or(Path::new("."));
 
-    let module_path = match resolve_module_path(&parts, base_dir) {
+    let module_path = match super::path_resolution::resolve_module_path_for_importer(&parts, base_dir, current_file) {
         Ok(p) => {
             // `unit.*` opaque sentinel: the unit registry is resolved by the
             // self-hosted compiler. The Rust seed accepts the import and
@@ -1586,7 +1589,9 @@ pub fn load_and_merge_module(
                 let item_name = parent_parts.pop().unwrap();
 
                 // Try to resolve the parent path
-                if let Ok(_parent_module_path) = resolve_module_path(&parent_parts, base_dir) {
+                if let Ok(_parent_module_path) =
+                    super::path_resolution::resolve_module_path_for_importer(&parent_parts, base_dir, current_file)
+                {
                     // Successfully resolved parent module - recursively load it and extract the item
                     decrement_load_depth();
 
@@ -3423,6 +3428,61 @@ mod cross_lane_parsed_source_tests {
         assert_eq!(env_retained(N - 1), env_retained(1));
         assert_eq!(bindings_retained(N - 1), bindings_retained(1));
         assert!(bindings_retained(N - 1) <= 1, "one layer, no per-name copies");
+        clear_module_cache();
+    }
+
+    /// Live shape: `std.nogc_sync_mut.sffi.system` does
+    /// `export use std.nogc_sync_mut.sffi.system_env_core.{env_get_nilable as sffi_env_get}`,
+    /// and that family facade is `export use std.sffi.system_env_core.{..}`.
+    /// From inside the facade the family-preferred candidate for
+    /// `std.sffi.system_env_core` was the facade itself: the load went
+    /// circular, the facade exported nothing, and the ALIASED re-export bound
+    /// nothing (`function sffi_env_get not found` on every MIR lowering spec).
+    #[test]
+    fn aliased_reexport_through_same_named_family_facade_binds() {
+        use crate::interpreter::clear_module_cache;
+        use crate::value::Value;
+        clear_module_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src/lib/zzaliasfam")).unwrap();
+        fs::create_dir_all(root.join("src/lib/nogc_sync_mut/zzaliasfam")).unwrap();
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        fs::write(
+            root.join("src/lib/zzaliasfam/leaf.spl"),
+            "fn f_leaf() -> i64:\n    42\nexport f_leaf\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib/nogc_sync_mut/zzaliasfam/leaf.spl"),
+            "export use std.zzaliasfam.leaf.{f_leaf}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib/nogc_sync_mut/zzaliasfam/aliaser.spl"),
+            "export use std.nogc_sync_mut.zzaliasfam.leaf.{f_leaf as g_alias}\n",
+        )
+        .unwrap();
+        let entry = root.join("src/app/entry.spl");
+        fs::write(&entry, "").unwrap();
+
+        let use_stmt = use_stmt_with_path(
+            &["std", "nogc_sync_mut", "zzaliasfam", "aliaser"],
+            ImportTarget::Group(vec![ImportTarget::Single("g_alias".to_string())]),
+        );
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let mut enums = HashMap::new();
+        let value = load_and_merge_module(&use_stmt, Some(&entry), &mut functions, &mut classes, &mut enums)
+            .expect("aliaser loads");
+        let Value::Dict(top) = &value else {
+            panic!("module value must be a dict");
+        };
+        match crate::interpreter::module_dict_get(top, "g_alias") {
+            Some(Value::Function { def, .. }) => assert_eq!(def.name, "f_leaf"),
+            other => panic!("g_alias must re-export the leaf function, got {other:?}"),
+        }
         clear_module_cache();
     }
 }
