@@ -1,4 +1,9 @@
-use compiler.backend.stage4_symbol_closure.{stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_resolve_requested_archive_owners}
+use compiler.backend.stage4_symbol_closure.{
+    stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format,
+    stage4_validate_contracts_provider_symbol_contract, stage4_resolve_requested_archive_owners,
+    stage4_validate_dynload_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract,
+    stage4_validate_fork_provider_symbol_contract
+}
 use std.spec.{describe, it, expect}
 
 extern fn rt_file_read_text(path: text) -> text?
@@ -65,3 +70,24 @@ describe "Stage4 contract provider":
         # Cleanup is the shared candidate_paths sweep (llvm_stage4_cleanup_candidate_inputs).
         expect(strict_source).to_contain("var candidate_paths = [compiler_backfill_capsule, runtime_native_archive, contracts_provider_archive,")
         expect(strict_source).to_contain("llvm_stage4_cleanup_candidate_inputs(candidate_paths")
+
+    it "validates Stage4 dynload memtrack fork and Core-C supplement contracts":
+        val dynload_full = "0001 T spl_dlopen\n0002 T spl_dlopen_checked\n0003 T spl_dlsym\n0004 T spl_dlsym_checked\n0005 T spl_dlsym_process_checked\n0006 T spl_dlclose\n0007 T spl_dynlib_snapshot_linux\n0008 T rt_gpu_provider_loaded\n0009 T rt_vk_available\n                 U rt_interp_cstr\n                 U rt_string_data\n                 U dlopen\n                 U dlsym\n                 U dlclose\n"
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "0010 T spl_hidden\n", "elf").is_err()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "                 U rt_forbidden_dep\n", "elf").is_err()).to_be(true)
+        expect(stage4_validate_dynload_provider_symbol_contract(dynload_full + "                 w rt_weak_dep\n", "elf").is_err()).to_be(true)
+
+        val memtrack_ok = "0000 B g_memtrack_enabled\n0010 T spl_memtrack_enable\n0020 T spl_memtrack_disable\n0030 T spl_memtrack_is_enabled\n0040 T spl_memtrack_record\n0050 T spl_memtrack_unrecord\n0060 T spl_memtrack_snapshot\n0070 T spl_memtrack_dump_since\n0080 T spl_memtrack_live_count\n0090 T spl_memtrack_live_bytes\n00a0 T spl_memtrack_reset\n00b0 T spl_memtrack_count_since\n00c0 T spl_memtrack_bytes_since\n00d0 T spl_memtrack_set_listener\n00e0 T spl_memtrack_clear_listener\n00f0 T rt_heap_live_bytes\n00f8 T rt_heap_peak_bytes\n"
+        expect(stage4_validate_memtrack_provider_symbol_contract(memtrack_ok, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_memtrack_provider_symbol_contract(memtrack_ok + "0100 T rt_extra_mem\n", "elf").is_err()).to_be(true)
+
+        val fork_ok = "0000 T rt_fork_child_setup\n0010 T rt_fork_parent_wait\n0020 T rt_fork_parent_wait_bounded\n0030 T rt_fork_parent_timed_out\n0040 T rt_fork_parent_signaled\n0050 T rt_fork_parent_stdout\n0060 T rt_fork_parent_stderr\n0070 T rt_fork_child_exit\n0080 T simple_fork_capture_pipe_v1\n                 U g_memtrack_enabled\n                 U spl_memtrack_record\n                 U spl_memtrack_unrecord\n"
+        expect(stage4_validate_fork_provider_symbol_contract(fork_ok, "elf").is_ok()).to_be(true)
+        expect(stage4_validate_fork_provider_symbol_contract(fork_ok + "0090 T rt_fork_extra\n", "elf").is_err()).to_be(true)
+
+        val archives = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_stage4_archives.spl") ?? ""
+        val orchestrator = rt_file_read_text("src/compiler/70.backend/backend/llvm_native_link_orchestrator.spl") ?? ""
+        expect(archives).to_contain("fn llvm_stage4_build_core_c_supplement_archive(")
+        expect(orchestrator).to_contain("candidate_labels.push(\"runtime_core_c_supplement\")")
+        expect(orchestrator).to_contain("candidate_paths.push(core_c_supplement_archive)")

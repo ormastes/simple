@@ -5,9 +5,11 @@
 /* These bounded runtime owners are part of every core-C bundle.  Keeping the
  * inclusion in an already-rostered translation unit prevents each compiler,
  * sysroot, and capsule builder from growing a parallel source roster. */
+#if !defined(SIMPLE_STAGE4_STRICT_CONTRACTS_PROVIDER)
 #include "runtime_any_ops.c"
 #include "runtime_string_ffi.c"
 #include "runtime_scv_wasm_ffi.c"
+#endif
 
 static const char* simple_contract_kind_name(int64_t kind) {
     switch (kind) {

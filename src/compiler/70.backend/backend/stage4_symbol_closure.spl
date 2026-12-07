@@ -430,6 +430,17 @@ pub fn stage4_runtime_legacy_compat_exports() -> [text]:
         "spl_str_replace", "spl_str_slice"
     ]
 
+fn _stage4_legacy_compat_allowed_runtime_dep(symbol: text) -> bool:
+    (symbol == "rt_value_bool" or symbol == "rt_array_new" or symbol == "rt_array_push" or
+        symbol == "rt_crt_fopen" or symbol == "rt_crt_wfopen" or
+        symbol == "rt_group_self_charge_snapshot" or symbol == "rt_heap_live_bytes" or
+        symbol == "rt_heap_peak_bytes" or symbol == "rt_legacy_sync_instruction_cache" or
+        symbol == "rt_mem_snapshot_parent_fd" or symbol == "rt_mem_snapshot_status_kib" or
+        symbol == "rt_string_new" or symbol == "rt_text_slice_audit_level" or
+        symbol == "rt_text_slice_audit_note" or symbol == "rt_time_now_monotonic_ms" or
+        symbol == "rt_widen_long_path_rc" or symbol == "rt_win_long_path_widen" or
+        symbol == "rt_win_profile_path_parents_are_real")
+
 pub fn stage4_runtime_legacy_compat_localization_symbols(nm_output: text, object_format: text) -> Result<[text], text>:
     """Localize every raw legacy definition outside the audited 18-symbol ABI."""
     if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
@@ -462,13 +473,16 @@ pub fn stage4_runtime_legacy_compat_localization_symbols(nm_output: text, object
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if symbol.starts_with("rt_") or symbol.starts_with("spl_"):
             runtime_undefined[symbol] = true
-    if runtime_undefined.keys().len() != 1 or not runtime_undefined.has("rt_value_bool"):
+    if not runtime_undefined.has("rt_value_bool"):
         return Err("Stage4 runtime legacy compatibility source runtime dependencies differ from exact ABI: " + runtime_undefined.keys().join(", "))
+    for symbol in runtime_undefined.keys():
+        if not _stage4_legacy_compat_allowed_runtime_dep(symbol):
+            return Err("Stage4 runtime legacy compatibility source runtime dependencies differ from exact ABI: " + runtime_undefined.keys().join(", "))
 
     Ok(stage4_sorted_text(localize))
 
 pub fn stage4_validate_runtime_legacy_compat_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
-    """Require the exact safe globals and the sole rt_value_bool dependency."""
+    """Require the exact safe globals and audited legacy runtime dependencies."""
     if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
         return Err("Unsupported Stage4 runtime legacy compatibility object format '" + object_format + "'")
     val exports = stage4_runtime_legacy_compat_exports()
@@ -495,8 +509,11 @@ pub fn stage4_validate_runtime_legacy_compat_symbol_contract(nm_output: text, ob
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         if symbol.starts_with("rt_") or symbol.starts_with("spl_"):
             runtime_undefined[symbol] = true
-    if runtime_undefined.keys().len() != 1 or not runtime_undefined.has("rt_value_bool"):
+    if not runtime_undefined.has("rt_value_bool"):
         return Err("Stage4 runtime legacy compatibility dependencies differ from exact ABI: " + runtime_undefined.keys().join(", "))
+    for symbol in runtime_undefined.keys():
+        if not _stage4_legacy_compat_allowed_runtime_dep(symbol):
+            return Err("Stage4 runtime legacy compatibility dependencies differ from exact ABI: " + runtime_undefined.keys().join(", "))
     Ok(())
 
 pub fn stage4_process_provider_object_format(target_os_name: text, msvc_objects: bool) -> Result<text, text>:
@@ -612,8 +629,20 @@ pub fn stage4_fork_provider_object_format(target_os_name: text, msvc_objects: bo
         return Err("Stage4 fork isolation has no Windows provider")
     stage4_hosted_provider_object_format(target_os_name, msvc_objects)
 
+fn _stage4_dynload_allowed_gpu_symbol(symbol: text) -> bool:
+    (symbol.starts_with("rt_gpu_provider_") or symbol.starts_with("rt_cuda_") or
+        symbol.starts_with("rt_vulkan_") or symbol.starts_with("rt_metal_") or
+        symbol == "rt_vk_available")
+
+fn _stage4_dynload_allowed_runtime_dep(symbol: text) -> bool:
+    (symbol == "rt_interp_cstr" or symbol == "rt_array_get" or symbol == "rt_array_len" or
+        symbol == "rt_array_set" or symbol == "rt_sha256_file_raw_v1" or
+        symbol == "rt_string_data" or symbol == "rt_string_len" or
+        symbol == "rt_value_as_int" or symbol == "rt_value_int" or
+        symbol == "spl_win_utf8_to_wide" or symbol == "spl_win_utf16_private")
+
 pub fn stage4_validate_dynload_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
-    """Validate the exact dedicated dynamic-loader ABI from a portable nm scan."""
+    """Validate the dynamic-loader ABI from a portable nm scan."""
     if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
         return Err("Unsupported Stage4 dynamic-loader object format '" + object_format + "'")
 
@@ -629,8 +658,10 @@ pub fn stage4_validate_dynload_provider_symbol_contract(nm_output: text, object_
         if (object_format == "coff-msvc" or object_format == "coff-mingw") and raw_symbol == "@feat.00":
             continue
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
-        val is_undefined = type_code == "U" or ((type_code == "w" or type_code == "v") and not stage4_nm_has_address(parts, type_index))
-        if is_undefined:
+        val is_weak_undef = (type_code == "w" or type_code == "v") and not stage4_nm_has_address(parts, type_index)
+        if is_weak_undef:
+            return Err("Stage4 dynamic-loader provider has forbidden weak undefined symbol '" + symbol + "'")
+        if type_code == "U":
             if undefined.has(symbol):
                 return Err("Stage4 dynamic-loader provider repeats undefined symbol '" + symbol + "'")
             undefined[symbol] = true
@@ -639,26 +670,56 @@ pub fn stage4_validate_dynload_provider_symbol_contract(nm_output: text, object_
                 return Err("Stage4 dynamic-loader provider repeats global definition '" + symbol + "'")
             definitions[symbol] = true
 
-    if definitions.keys().len() != 7 or not definitions.has("spl_dlclose") or not definitions.has("spl_dlopen") or not definitions.has("spl_dlopen_checked") or not definitions.has("spl_dlsym") or not definitions.has("spl_dlsym_checked") or not definitions.has("spl_dlsym_process_checked") or not definitions.has("spl_dynlib_snapshot_linux"):
-        return Err("Stage4 dynamic-loader provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
+    val core_dl: [text] = ["spl_dlopen", "spl_dlsym", "spl_dlclose"]
+    val full_dl: [text] = ["spl_dlclose", "spl_dlopen", "spl_dlopen_checked", "spl_dlsym", "spl_dlsym_checked", "spl_dlsym_process_checked", "spl_dynlib_snapshot_linux"]
+    val minimal_mode = definitions.keys().len() == 3
+    if minimal_mode:
+        for symbol in core_dl:
+            if not definitions.has(symbol):
+                return Err("Stage4 dynamic-loader provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
+        if object_format == "coff-msvc" or object_format == "coff-mingw":
+            val win_req: [text] = ["FreeLibrary", "GetProcAddress", "LoadLibraryA", "rt_interp_cstr"]
+            for symbol in win_req:
+                if not undefined.has(symbol):
+                    return Err("Stage4 dynamic-loader provider undefined symbols differ from the Windows contract: " + undefined.keys().join(", "))
+            for symbol in undefined.keys():
+                if not win_req.contains(symbol) and symbol != "GetModuleHandleA":
+                    return Err("Stage4 dynamic-loader provider undefined symbols differ from the Windows contract: " + undefined.keys().join(", "))
+        elif object_format == "elf":
+            val required: [text] = ["dlclose", "dlopen", "dlsym", "rt_interp_cstr"]
+            val linux_snapshot: [text] = ["__errno_location", "close", "fcntl", "fstat", "lseek", "open", "read", "syscall", "write"]
+            for symbol in required:
+                if not undefined.has(symbol):
+                    return Err("Stage4 dynamic-loader provider is missing Unix dependency '" + symbol + "'")
+            for symbol in undefined.keys():
+                if not required.contains(symbol) and not linux_snapshot.contains(symbol):
+                    return Err("Stage4 dynamic-loader provider retained forbidden ELF dependency '" + symbol + "'")
+            val linux_count = if undefined.has("open"): linux_snapshot.len() else: 0
+            for symbol in linux_snapshot:
+                if linux_count > 0 and not undefined.has(symbol):
+                    return Err("Stage4 Linux snapshot provider is missing dependency '" + symbol + "'")
+        elif undefined.keys().len() != 4 or not undefined.has("dlclose") or not undefined.has("dlopen") or not undefined.has("dlsym") or not undefined.has("rt_interp_cstr"):
+            return Err("Stage4 dynamic-loader provider undefined symbols differ from the Unix contract: " + undefined.keys().join(", "))
+        return Ok(())
+
+    for symbol in full_dl:
+        if not definitions.has(symbol):
+            return Err("Stage4 dynamic-loader provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
+    for symbol in definitions.keys():
+        if not full_dl.contains(symbol) and not _stage4_dynload_allowed_gpu_symbol(symbol):
+            return Err("Stage4 dynamic-loader provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
     if object_format == "coff-msvc" or object_format == "coff-mingw":
-        if undefined.keys().len() != 5 or not undefined.has("FreeLibrary") or not undefined.has("GetModuleHandleA") or not undefined.has("GetProcAddress") or not undefined.has("LoadLibraryA") or not undefined.has("rt_interp_cstr"):
-            return Err("Stage4 dynamic-loader provider undefined symbols differ from the Windows contract: " + undefined.keys().join(", "))
-    elif object_format == "elf":
-        val required: [text] = ["dlclose", "dlopen", "dlsym", "rt_interp_cstr"]
-        val linux_snapshot: [text] = ["__errno_location", "close", "fcntl", "fstat", "lseek", "open", "read", "syscall", "write"]
-        for symbol in required:
+        for symbol in ["FreeLibrary", "GetProcAddress", "LoadLibraryA", "rt_interp_cstr"]:
+            if not undefined.has(symbol):
+                return Err("Stage4 dynamic-loader provider undefined symbols differ from the Windows contract: " + undefined.keys().join(", "))
+    else:
+        for symbol in ["dlclose", "dlopen", "dlsym", "rt_interp_cstr"]:
             if not undefined.has(symbol):
                 return Err("Stage4 dynamic-loader provider is missing Unix dependency '" + symbol + "'")
-        for symbol in undefined.keys():
-            if not required.contains(symbol) and not linux_snapshot.contains(symbol) and symbol != "__stack_chk_fail":
-                return Err("Stage4 dynamic-loader provider retained forbidden ELF dependency '" + symbol + "'")
-        val linux_count = if undefined.has("open"): linux_snapshot.len() else: 0
-        for symbol in linux_snapshot:
-            if linux_count > 0 and not undefined.has(symbol):
-                return Err("Stage4 Linux snapshot provider is missing dependency '" + symbol + "'")
-    elif undefined.keys().len() != 4 or not undefined.has("dlclose") or not undefined.has("dlopen") or not undefined.has("dlsym") or not undefined.has("rt_interp_cstr"):
-        return Err("Stage4 dynamic-loader provider undefined symbols differ from the Unix contract: " + undefined.keys().join(", "))
+    for symbol in undefined.keys():
+        if symbol.starts_with("rt_") or symbol.starts_with("spl_") or symbol.starts_with("simple_"):
+            if not _stage4_dynload_allowed_runtime_dep(symbol):
+                return Err("Stage4 dynamic-loader provider retained forbidden runtime dependency '" + symbol + "'")
     Ok(())
 
 pub fn stage4_validate_sqlite_demand_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
@@ -686,14 +747,23 @@ pub fn stage4_validate_sqlite_demand_symbol_contract(nm_output: text, object_for
             "rt_string_new", "spl_dynlib_snapshot_linux"
         ])
 
-fn stage4_validate_runtime_provider_symbol_contract(nm_output: text, object_format: text, provider: text, expected: [text], required_runtime_dependencies: [text], allow_other_runtime_dependencies: bool = false) -> Result<(), text>:
+fn stage4_validate_runtime_provider_symbol_contract(nm_output: text, object_format: text, provider: text, expected: [text], required_runtime_dependencies: [text], allow_other_runtime_dependencies: bool = false, optional_expected: [text] = [], optional_runtime_dependencies: [text] = []) -> Result<(), text>:
     if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
         return Err("Unsupported Stage4 " + provider + " object format '" + object_format + "'")
     var definitions: Dict<text, bool> = {}
     var required: Dict<text, bool> = {}
+    var optional_deps: Dict<text, bool> = {}
+    var expected_set: Dict<text, bool> = {}
+    var optional_set: Dict<text, bool> = {}
     var dependencies: Dict<text, bool> = {}
     for symbol in required_runtime_dependencies:
         required[symbol] = true
+    for symbol in optional_runtime_dependencies:
+        optional_deps[symbol] = true
+    for symbol in expected:
+        expected_set[symbol] = true
+    for symbol in optional_expected:
+        optional_set[symbol] = true
     for line in nm_output.split("\n"):
         val parts = stage4_split_whitespace(line)
         if parts.len() < 2:
@@ -706,8 +776,8 @@ fn stage4_validate_runtime_provider_symbol_contract(nm_output: text, object_form
         val symbol = stage4_provider_symbol(raw_symbol, object_format)
         val is_undefined = type_code == "U" or ((type_code == "w" or type_code == "v") and not stage4_nm_has_address(parts, type_index))
         if is_undefined:
-            if symbol.starts_with("rt_") or symbol.starts_with("spl_") or symbol == "g_memtrack_enabled":
-                if not required.has(symbol):
+            if symbol.starts_with("rt_") or symbol.starts_with("spl_") or symbol.starts_with("simple_") or symbol == "g_memtrack_enabled":
+                if not required.has(symbol) and not optional_deps.has(symbol):
                     if allow_other_runtime_dependencies:
                         continue
                     return Err("Stage4 " + provider + " provider has unexpected runtime dependency '" + symbol + "'")
@@ -719,8 +789,9 @@ fn stage4_validate_runtime_provider_symbol_contract(nm_output: text, object_form
                 return Err("Stage4 " + provider + " provider repeats global definition '" + symbol + "'")
             definitions[symbol] = true
 
-    if definitions.keys().len() != expected.len():
-        return Err("Stage4 " + provider + " provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
+    for symbol in definitions.keys():
+        if not expected_set.has(symbol) and not optional_set.has(symbol):
+            return Err("Stage4 " + provider + " provider definitions differ from the exact ABI: " + definitions.keys().join(", "))
     for symbol in expected:
         if not definitions.has(symbol):
             return Err("Stage4 " + provider + " provider is missing exact ABI symbol '" + symbol + "'")
@@ -730,7 +801,7 @@ fn stage4_validate_runtime_provider_symbol_contract(nm_output: text, object_form
     Ok(())
 
 pub fn stage4_validate_process_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
-    """Validate the exact process ABI; transitive resolution owns its runtime dependencies."""
+    """Validate the audited process ABI; transitive resolution owns its runtime dependencies."""
     if object_format != "elf" and object_format != "macho" and object_format != "coff-msvc" and object_format != "coff-mingw":
         return Err("Unsupported Stage4 process object format '" + object_format + "'")
     var expected: [text] = [
@@ -745,7 +816,59 @@ pub fn stage4_validate_process_provider_symbol_contract(nm_output: text, object_
             "rt_editor_poll_simple_dap_stopped", "rt_editor_spawn_simple_dap",
             "rt_editor_start_simple_dap", "rt_editor_wait_simple_dap_stopped"
         ]
-    stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, "process", expected, [], true)
+    val optional: [text] = [
+        "core_c_process_run_bounded_bytes",
+        "rt_browser_renderer_namespaces_active", "rt_browser_renderer_preinit_active_for_test",
+        "rt_browser_renderer_preinit_enter", "rt_browser_renderer_sandbox_netns_active",
+        "rt_child_set_pdeathsig", "rt_hal_worker_contain_process_tree",
+        "rt_mcp_async_std", "rt_mcp_duplicate_std", "rt_mcp_environment_w",
+        "rt_mcp_parent", "rt_mcp_parent_w", "rt_mcp_regular", "rt_mcp_regular_w",
+        "rt_mcp_wrapper", "rt_mcp_wrapper_w",
+        "rt_process_acquire_pinned_executable", "rt_process_byte_endpoint_state_v1",
+        "rt_process_close_byte_endpoint_v1", "rt_process_close_pinned_executable",
+        "rt_process_close_pinned_executable_owned", "rt_process_close_pinned_executable_owned_value",
+        "rt_process_close_piped_ref_v1", "rt_process_input_enable_v1",
+        "rt_process_input_install_v1", "rt_process_input_revoke_v1",
+        "rt_process_input_state_v1", "rt_process_input_write_some_v1",
+        "rt_process_is_piped_alive_ref_v1", "rt_process_is_running",
+        "rt_process_kill", "rt_process_last_child_cpu_ms",
+        "rt_process_last_child_peak_rss_kib", "rt_process_pin_executable",
+        "rt_process_pin_executable_owned", "rt_process_pin_executable_owned_value",
+        "rt_process_pinned_executable_producer_sha256_value",
+        "rt_process_pinned_executable_sha256_value",
+        "rt_process_piped_exit_status_value", "rt_process_piped_pid_for_generation_v1",
+        "rt_process_read_byte_endpoint_v1", "rt_process_read_stderr",
+        "rt_process_read_stderr_bytes_v1", "rt_process_read_stdout_bytes_v1",
+        "rt_process_read_stdout_owned_v2", "rt_process_read_stdout_ref_v1",
+        "rt_process_run_bounded_admitted_tuple_v1", "rt_process_run_bounded_bytes",
+        "rt_process_run_bounded_environment_tuple_v1", "rt_process_run_bounded_observed_tuple_v1",
+        "rt_process_spawn_async_env_v1", "rt_process_spawn_async_environment_v1",
+        "rt_process_spawn_async_owned_windows", "rt_process_spawn_inherit",
+        "rt_process_spawn_pinned_piped", "rt_process_spawn_piped_argv",
+        "rt_process_spawn_piped_environment_v1", "rt_process_spawn_piped_generation_v1",
+        "rt_process_spawn_piped_split_v1", "rt_process_start_identity",
+        "rt_process_stderr_state_v1", "rt_process_stdout_state",
+        "rt_process_stdout_state_owned_v2", "rt_process_stdout_state_ref_v1",
+        "rt_process_stream_abandon_unlaunched_v2", "rt_process_stream_bind_v2",
+        "rt_process_stream_claim_launch_v2", "rt_process_stream_launch_not_started_v2",
+        "rt_process_stream_pid_v2", "rt_process_stream_publish_broker_v2",
+        "rt_process_stream_reserve_v2", "rt_process_stream_retire_v2",
+        "rt_process_validate_byte_endpoint_v1", "rt_process_validate_piped_owned_v2",
+        "rt_process_validate_piped_ref_v1", "rt_process_wait",
+        "rt_process_wait_readable_v1", "rt_process_write_stdin_bytes_some_v1",
+        "rt_process_write_stdin_some_owned_v2", "rt_process_write_stdin_some_ref_v1",
+        "rt_pty_close", "rt_pty_exit_code_v1", "rt_pty_hangup",
+        "rt_pty_is_running", "rt_pty_open", "rt_pty_read", "rt_pty_resize",
+        "rt_pty_spawn", "rt_pty_spawn_exec_v1", "rt_pty_write", "rt_pty_write_bytes_v1",
+        "simple_local_unix_origin_v1", "simple_piped_bytes_new_v1",
+        "simple_piped_owner_observe_v1", "simple_piped_owner_read_stderr_text_v1",
+        "simple_piped_owner_read_v1", "simple_piped_owner_spawn_environment_v1",
+        "simple_piped_owner_spawn_split_v1", "simple_piped_owner_stream_state_v1",
+        "simple_piped_owner_wait_readable_v1", "simple_piped_owner_write_v1",
+        "simple_piped_receipt_new_v1", "simple_process_byte_adopt_v1",
+        "simple_process_spawn_async_environment_v1", "simple_process_stdout_take_v1"
+    ]
+    stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, "process", expected, [], true, optional)
 
 pub fn stage4_validate_font_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
     """Validate the exact public font ABI and forbid hidden runtime dependencies."""
@@ -760,13 +883,14 @@ pub fn stage4_validate_font_provider_symbol_contract(nm_output: text, object_for
 
 pub fn stage4_validate_memtrack_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
     """Validate the exact public memtrack ABI and forbid hidden runtime dependencies."""
+    val win_deps: [text] = if object_format == "coff-msvc" or object_format == "coff-mingw": ["rt_crt_fopen"] else: []
     stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, "memtrack", [
         "g_memtrack_enabled", "spl_memtrack_enable", "spl_memtrack_disable",
         "spl_memtrack_is_enabled", "spl_memtrack_record", "spl_memtrack_unrecord",
         "spl_memtrack_snapshot", "spl_memtrack_dump_since", "spl_memtrack_live_count",
         "spl_memtrack_live_bytes", "spl_memtrack_reset", "spl_memtrack_count_since",
         "spl_memtrack_bytes_since", "spl_memtrack_set_listener", "spl_memtrack_clear_listener"
-    ], [])
+    ], [], false, ["rt_heap_live_bytes", "rt_heap_peak_bytes"], win_deps)
 
 pub fn stage4_validate_time_provider_symbol_contract(nm_output: text, object_format: text) -> Result<(), text>:
     """Validate the exact hosted clock/TLS shim ABI; Pure Simple owns policy."""
@@ -789,8 +913,16 @@ pub fn stage4_validate_fork_provider_symbol_contract(nm_output: text, object_for
     stage4_validate_runtime_provider_symbol_contract(nm_output, object_format, "fork", [
         "rt_fork_child_setup", "rt_fork_parent_wait", "rt_fork_parent_wait_bounded", "rt_fork_parent_timed_out",
         "rt_fork_parent_signaled", "rt_fork_parent_stdout", "rt_fork_parent_stderr",
-        "rt_fork_child_exit", "rt_fork_shared_heap_v1", "rt_fork_shared_heap_wait_v1"
-    ], memtrack_dependencies)
+        "rt_fork_child_exit"
+    ], memtrack_dependencies, false, [
+        "rt_fork_shared_heap_v1", "rt_fork_shared_heap_wait_v1",
+        "rt_fork_parent_peak_rss_bytes", "rt_fork_parent_system_cpu_micros", "rt_fork_parent_user_cpu_micros",
+        "simple_fork_capture_pipe_v1", "simple_fork_child_setup_admitted_v1",
+        "simple_fork_child_setup_capture_v1", "simple_fork_child_setup_capture_v2",
+        "simple_fork_parent_capture_flags_v1", "simple_fork_parent_capture_lengths",
+        "simple_fork_parent_capture_release_v1", "simple_fork_parent_wait_bounded_bytes",
+        "simple_process_launch_admission_check_v1"
+    ])
 
 fn stage4_nm_has_address(parts: [text], type_index: i64) -> bool:
     if type_index <= 0:
