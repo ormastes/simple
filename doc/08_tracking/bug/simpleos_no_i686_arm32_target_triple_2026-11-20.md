@@ -1,6 +1,6 @@
 # SimpleOS has no i686 or arm32 target triple (fail-closed, no userland)
 
-- Status: open
+- Status: fixed
 - Severity: P2
 - Found: 2026-11-20 (ubuntu-p2 cross lint/test-runner matrix: sos-i686 and sos-arm32 rows cannot run)
 - Component: compiler backend target triples (`src/compiler/70.backend/backend`), SimpleOS userland
