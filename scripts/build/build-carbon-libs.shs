@@ -26,6 +26,10 @@ OUT_DIR=""
 ONLY_LIB=""
 TRIPLE="${SIMPLE_HOST_TRIPLE:-x86_64-unknown-linux-gnu}"
 TIER="generic"
+BUILD_PROFILE="${SIMPLE_BUILD_PROFILE:-release}"
+SEMANTIC_MODE="${SIMPLE_SEMANTIC_MODE:-checked}"
+COMPILER_ID="${SIMPLE_COMPILER_IDENTITY:-carbon-compiler/v1}"
+RUNTIME_ID="${SIMPLE_RUNTIME_IDENTITY:-carbon-runtime/v1}"
 SIMPLE_BIN="${SIMPLE_BIN:-}"
 
 pass_verdict() {
@@ -56,7 +60,7 @@ sha256_of_file() {
 }
 
 mktempdir() {
-    mktemp -d 2>/dev/null || mktemp -d -t carbon-lib-packs
+    mktemp -d 2>/dev/null || mktemp -d -t carbon-lib-packs.XXXXXX
 }
 
 parse_packs_sdn() {
@@ -154,8 +158,152 @@ topo_order_packs() {
     ' "$1"
 }
 
+_extract_iface_and_spec_awk='
+    BEGIN {
+        in_ord_fn = 0; ord_indent = -1;
+        in_spec_blk = 0; spec_indent = -1;
+        in_layout_blk = 0; layout_indent = -1;
+        pending_spec = 0;
+    }
+    function lindent(s,    i, c) {
+        i = 0
+        while (i < length(s)) {
+            c = substr(s, i + 1, 1)
+            if (c != " " && c != "\t") break
+            i++
+        }
+        return i
+    }
+    function strip_mod(s,    changed) {
+        changed = 1
+        while (changed) {
+            changed = 0
+            if (s ~ /^pub\([^)]*\)/) { sub(/^pub\([^)]*\)[ \t]*/, "", s); changed = 1; continue }
+            if (s ~ /^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/) {
+                sub(/^(pub|export|async|static|unsafe|extern|inline|const)[ \t]+/, "", s)
+                changed = 1
+            }
+        }
+        return s
+    }
+    function is_generic_hdr(s,    b, head) {
+        b = strip_mod(s)
+        if (b ~ /^(impl|extend)</) return 1
+        if (b ~ /^(fn|me|struct|class|enum|trait|type|impl|extend|mixin|union|bitfield)[ \t]+/) {
+            head = b
+            sub(/[:(].*$/, "", head)
+            if (index(head, "<") > 0 && index(head, ">") > 0) return 1
+        }
+        if (b ~ /^(impl|extend)[ \t]+.*<.*>/) return 1
+        return 0
+    }
+    FNR == 1 {
+        in_ord_fn = 0; ord_indent = -1;
+        in_spec_blk = 0; spec_indent = -1;
+        in_layout_blk = 0; layout_indent = -1;
+        pending_spec = 0;
+        printf("IFACE\t=== %s ===\n", FILENAME)
+        printf("SPEC\t=== %s ===\n", FILENAME)
+    }
+    {
+        raw = $0
+        sub(/[ \t]*#.*$/, "", raw)
+        t = raw
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t == "") next
+        ind = lindent(raw)
+
+        if (in_spec_blk) {
+            if (ind > spec_indent) {
+                printf("SPEC\tspec-body:%s\n", t)
+                next
+            }
+            in_spec_blk = 0
+        }
+        if (in_ord_fn) {
+            if (ind > ord_indent) next
+            in_ord_fn = 0
+        }
+        if (in_layout_blk) {
+            if (ind > layout_indent) {
+                b = strip_mod(t)
+                if (b ~ /^(fn|me)[ \t]+/) {
+                    printf("IFACE\tmember-fn:%s\n", t)
+                    if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+                    if (pending_spec || is_generic_hdr(t)) {
+                        printf("SPEC\tspec-member-fn:%s\n", t)
+                        if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+                    } else if (t ~ /:$/) {
+                        in_ord_fn = 1; ord_indent = ind
+                    }
+                    pending_spec = 0
+                } else {
+                    printf("IFACE\tlayout:%s\n", t)
+                    printf("SPEC\tlayout:%s\n", t)
+                }
+                next
+            }
+            in_layout_blk = 0
+        }
+
+        if (t ~ /^@(inline|always_inline|aspect|before|after|around|pointcut|effect)/) {
+            printf("IFACE\tattr:%s\n", t)
+            printf("SPEC\tattr:%s\n", t)
+            if (t !~ /^@effect/) pending_spec = 1
+            next
+        }
+
+        b = strip_mod(t)
+        is_spec = pending_spec || is_generic_hdr(t) || (b ~ /^(macro|aspect|advice|pointcut|comptime)[ \t]/) || (t ~ /^(pub[ \t]+)?inline[ \t]+/)
+        if (b ~ /^(struct|class|enum|union|bitfield|trait|mixin)[ \t]+/) {
+            printf("IFACE\tiface:%s\n", t)
+            printf("SPEC\tlayout-hdr:%s\n", t)
+            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+            if (t ~ /:$/) {
+                in_layout_blk = 1; layout_indent = ind
+                if (is_spec) { in_spec_blk = 1; spec_indent = ind }
+            }
+            pending_spec = 0
+            next
+        }
+        if (b ~ /^(fn|me)[ \t]+/) {
+            if (t ~ /^(pub|export)[ \t]+/ || is_spec) printf("IFACE\tiface:%s\n", t)
+            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+            if (is_spec) printf("SPEC\tspec-fn:%s\n", t)
+            if (t ~ /:$/) {
+                if (is_spec) { in_spec_blk = 1; spec_indent = ind }
+                else { in_ord_fn = 1; ord_indent = ind }
+            }
+            pending_spec = 0
+            next
+        }
+        if (t ~ /^(pub[ \t]+)?(const|val)[ \t]+/) {
+            printf("SPEC\tconst:%s\n", t)
+            if (t ~ /^(pub|export|const)[ \t]+/) printf("IFACE\tiface:%s\n", t)
+            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+            if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+            pending_spec = 0
+            next
+        }
+        if (is_spec) {
+            printf("SPEC\tspec:%s\n", t)
+            if (t ~ /^(pub|export|use|impl|extend)[ \t]+/) printf("IFACE\tiface:%s\n", t)
+            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+            if (t ~ /:$/) { in_spec_blk = 1; spec_indent = ind }
+            pending_spec = 0
+            next
+        }
+        if (t ~ /^(pub|export|use|impl|extend)[ \t]+/ || b ~ /^type[ \t]+/) {
+            printf("IFACE\tiface:%s\n", t)
+            if (t ~ /^(pub|export)[ \t]+/) printf("EXP\t%s\n", t)
+            if (t ~ /:$/) { in_layout_blk = 1; layout_indent = ind }
+        }
+        pending_spec = 0
+    }
+'
+
 compute_pack_digests_fs() {
-    # Args: roots_plus sep_dir work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>"
+    # Args: roots_plus sep_dir work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>\t<spec_sha>"
     _roots="$1"
     _base_dir="$2"
     _tmp="$3"
@@ -173,33 +321,28 @@ compute_pack_digests_fs() {
     IFS=$_saved_ifs
     sort -u "$_tmp/files" > "$_tmp/files.sorted"
     _fcnt=$(awk 'END {print NR+0}' "$_tmp/files.sorted")
+    : > "$_tmp/exports.raw"
     if [ "$_fcnt" -eq 0 ]; then
         _empty_sha=$(printf '' | sha256_of_stdin)
-        printf '0\t%s\t%s\n' "$_empty_sha" "$_empty_sha"
+        printf '0\t%s\t%s\t%s\n' "$_empty_sha" "$_empty_sha" "$_empty_sha"
         return 0
     fi
     (cd "$_base_dir" && xargs awk '
         FNR == 1 { printf("=== %s ===\n", FILENAME) }
         { print }
     ' < "$_tmp/files.sorted") > "$_tmp/src_stream"
-    (cd "$_base_dir" && xargs awk '
-        FNR == 1 { printf("=== %s ===\n", FILENAME) }
-        /^[ \t]*#/ || /^[ \t]*$/ { next }
-        /^[ \t]*(pub[ \t]+(fn|struct|enum|trait|class|type|const)|export[ \t]+)/ {
-            line = $0
-            sub(/[ \t]*#.*$/, "", line)
-            gsub(/[ \t]+/, " ", line)
-            gsub(/^ | $/, "", line)
-            print line
-        }
-    ' < "$_tmp/files.sorted") > "$_tmp/iface_stream"
+    (cd "$_base_dir" && xargs awk "$_extract_iface_and_spec_awk" < "$_tmp/files.sorted") > "$_tmp/combined_stream"
+    sed -n 's/^IFACE\t//p' "$_tmp/combined_stream" > "$_tmp/iface_stream"
+    sed -n 's/^SPEC\t//p' "$_tmp/combined_stream" > "$_tmp/spec_stream"
+    sed -n 's/^EXP\t//p' "$_tmp/combined_stream" > "$_tmp/exports.raw"
     _ssha=$(sha256_of_file "$_tmp/src_stream") || _ssha=""
     _isha=$(sha256_of_file "$_tmp/iface_stream") || _isha=""
-    printf '%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha"
+    _spsha=$(sha256_of_file "$_tmp/spec_stream") || _spsha=""
+    printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
 }
 
 compute_pack_digests_git() {
-    # Args: repo_dir git_ref roots_plus work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>"
+    # Args: repo_dir git_ref roots_plus work_tmp -> prints "<file_count>\t<src_sha>\t<iface_sha>\t<spec_sha>"
     _repo="$1"
     _ref="$2"
     _roots="$3"
@@ -216,11 +359,12 @@ compute_pack_digests_git() {
     _fcnt=$(awk 'END {print NR+0}' "$_tmp/gfiles.sorted")
     if [ "$_fcnt" -eq 0 ]; then
         _empty_sha=$(printf '' | sha256_of_stdin)
-        printf '0\t%s\t%s\n' "$_empty_sha" "$_empty_sha"
+        printf '0\t%s\t%s\t%s\n' "$_empty_sha" "$_empty_sha" "$_empty_sha"
         return 0
     fi
     : > "$_tmp/gsrc_stream"
     : > "$_tmp/giface_stream"
+    : > "$_tmp/gspec_stream"
     while IFS= read -r _rel; do
         [ -n "$_rel" ] || continue
         git -C "$_repo" show "$_ref:$_rel" > "$_tmp/gblob" 2>/dev/null || continue
@@ -228,21 +372,14 @@ compute_pack_digests_git() {
             printf '=== %s ===\n' "$_rel" >> "$_tmp/gsrc_stream"
             awk '{ print }' "$_tmp/gblob" >> "$_tmp/gsrc_stream"
         fi
-        printf '=== %s ===\n' "$_rel" >> "$_tmp/giface_stream"
-        awk '
-            /^[ \t]*#/ || /^[ \t]*$/ { next }
-            /^[ \t]*(pub[ \t]+(fn|struct|enum|trait|class|type|const)|export[ \t]+)/ {
-                line = $0
-                sub(/[ \t]*#.*$/, "", line)
-                gsub(/[ \t]+/, " ", line)
-                gsub(/^ | $/, "", line)
-                print line
-            }
-        ' "$_tmp/gblob" >> "$_tmp/giface_stream"
+        awk "$_extract_iface_and_spec_awk" "$_tmp/gblob" > "$_tmp/g1_combined"
+        sed -n 's/^IFACE\t//p' "$_tmp/g1_combined" | sed "s|=== .* ===|=== $_rel ===|" >> "$_tmp/giface_stream"
+        sed -n 's/^SPEC\t//p' "$_tmp/g1_combined" | sed "s|=== .* ===|=== $_rel ===|" >> "$_tmp/gspec_stream"
     done < "$_tmp/gfiles.sorted"
     _ssha=$(sha256_of_file "$_tmp/gsrc_stream") || _ssha=""
     _isha=$(sha256_of_file "$_tmp/giface_stream") || _isha=""
-    printf '%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha"
+    _spsha=$(sha256_of_file "$_tmp/gspec_stream") || _spsha=""
+    printf '%s\t%s\t%s\t%s\n' "$_fcnt" "$_ssha" "$_isha" "$_spsha"
 }
 
 sidecar_field() {
@@ -321,7 +458,7 @@ run_explain() {
 
 compute_plan_table() {
     # Uses $_w/ordered.tsv; writes $_w/plan.tsv:
-    # wave<TAB>pack<TAB>domain<TAB>kind<TAB>semver<TAB>amaj<TAB>amin<TAB>fcnt<TAB>src_sha<TAB>iface_sha<TAB>action<TAB>reason<TAB>roots<TAB>deps
+    # wave<TAB>pack<TAB>domain<TAB>kind<TAB>semver<TAB>amaj<TAB>amin<TAB>fcnt<TAB>src_sha<TAB>iface_sha<TAB>action<TAB>reason<TAB>roots<TAB>deps<TAB>spec_sha<TAB>exports_sdn
     _base_cfg_ok=0
     if [ -n "$BASE_REF" ]; then
         if git -C "$ROOT" show "$BASE_REF:$CONFIG_REL" > "$_w/base_cfg.sdn" 2>/dev/null; then
@@ -332,24 +469,49 @@ compute_plan_table() {
 
     : > "$_w/plan.tsv"
     : > "$_w/state_flags"
+    _cur_compat="${TRIPLE}|${TIER}|${SEMANTIC_MODE}|${BUILD_PROFILE}|${COMPILER_ID}|${RUNTIME_ID}"
     while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _roots _deps; do
         _dig=$(compute_pack_digests_fs "$_roots" "$ROOT" "$_w")
         _fc=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $1}')
         _ssha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $2}')
         _isha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $3}')
+        _spsha=$(printf '%s\n' "$_dig" | awk -F'\t' '{print $4}')
+        _exp_sdn=$(LC_ALL=C sort -u "$_w/exports.raw" | awk '
+            BEGIN { out = "[" }
+            {
+                s = $0
+                gsub(/\\/, "\\\\", s)
+                gsub(/"/, "\\\"", s)
+                if (NR > 1) out = out ", "
+                out = out "\"" s "\""
+            }
+            END { printf "%s]", out }
+        ')
 
         _prev_src=""
         _prev_iface=""
+        _prev_spec=""
         _prev_sv=""
         _prev_amaj=""
+        _prev_compat=""
 
         # Prefer base-ref comparison when checking git history (--base), or sidecar in OUT_DIR
         _sc="$OUT_DIR/libsimple_${_p#simple_}-${_sv}-${TRIPLE}-${TIER}.a.lib.sdn"
         if [ -f "$_sc" ] && [ -z "$BASE_REF" ]; then
             _prev_src=$(sidecar_field "$_sc" "source_sha256")
             _prev_iface=$(sidecar_field "$_sc" "iface_digest")
+            _prev_spec=$(sidecar_field "$_sc" "spec_facts_digest")
             _prev_sv=$(sidecar_field "$_sc" "semver")
             _prev_amaj=$(sidecar_field "$_sc" "abi_major")
+            _psc_sem=$(sidecar_field "$_sc" "semantic_mode")
+            _psc_prof=$(sidecar_field "$_sc" "build_profile")
+            _psc_comp=$(sidecar_field "$_sc" "compiler_identity")
+            _psc_rt=$(sidecar_field "$_sc" "runtime_identity")
+            _psc_tr=$(sidecar_field "$_sc" "triple")
+            _psc_tier=$(sidecar_field "$_sc" "cpu_tier")
+            if [ -n "$_psc_sem" ] || [ -n "$_psc_prof" ]; then
+                _prev_compat="${_psc_tr}|${_psc_tier}|${_psc_sem}|${_psc_prof}|${_psc_comp}|${_psc_rt}"
+            fi
         elif [ "$_base_cfg_ok" -eq 1 ]; then
             _brow=$(awk -F'\t' -v p="$_p" '$1==p{print $0; exit}' "$_w/base_raw.tsv")
             if [ -n "$_brow" ]; then
@@ -359,10 +521,12 @@ compute_plan_table() {
                 _bdig=$(compute_pack_digests_git "$ROOT" "$BASE_REF" "$_broots" "$_w")
                 _prev_src=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $2}')
                 _prev_iface=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $3}')
+                _prev_spec=$(printf '%s\n' "$_bdig" | awk -F'\t' '{print $4}')
             fi
         elif [ -f "$_sc" ]; then
             _prev_src=$(sidecar_field "$_sc" "source_sha256")
             _prev_iface=$(sidecar_field "$_sc" "iface_digest")
+            _prev_spec=$(sidecar_field "$_sc" "spec_facts_digest")
             _prev_sv=$(sidecar_field "$_sc" "semver")
             _prev_amaj=$(sidecar_field "$_sc" "abi_major")
         fi
@@ -370,6 +534,8 @@ compute_plan_table() {
         # Inspect dependency actions propagated from earlier waves
         _dep_rebuilt=0
         _dep_iface_chg=0
+        _dep_spec_chg=0
+        _dep_compat_chg=0
         _dep_bump_err=0
         if [ "$_deps" != "" ] && [ "$_deps" != "none" ]; then
             _saved_ifs=$IFS
@@ -380,15 +546,21 @@ compute_plan_table() {
                     _da=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $2}')
                     _di=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $3}')
                     _dr=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $4}')
+                    _ds=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $5}')
+                    _dc=$(printf '%s\n' "$_dline" | awk -F'\t' '{print $6}')
                     [ "$_da" = "VERSION_BUMP_REQUIRED" ] && _dep_bump_err=1
                     [ "$_di" = "1" ] && _dep_iface_chg=1
                     [ "$_dr" = "1" ] && _dep_rebuilt=1
+                    [ "$_ds" = "1" ] && _dep_spec_chg=1
+                    [ "$_dc" = "1" ] && _dep_compat_chg=1
                 fi
             done
             IFS=$_saved_ifs
         fi
 
         _own_iface_chg=0
+        _own_spec_chg=0
+        _own_compat_chg=0
         _own_rebuilt=0
         if [ -z "$_prev_src" ] || [ -z "$_prev_iface" ]; then
             if [ "$_k" = "binary" ]; then
@@ -401,9 +573,15 @@ compute_plan_table() {
         else
             _src_diff=0
             _iface_diff=0
+            _spec_diff=0
+            _compat_diff=0
             [ "$_ssha" != "$_prev_src" ] && _src_diff=1
             [ "$_isha" != "$_prev_iface" ] && _iface_diff=1
+            [ -n "$_prev_spec" ] && [ "$_spsha" != "$_prev_spec" ] && _spec_diff=1
+            [ -n "$_prev_compat" ] && [ "$_cur_compat" != "$_prev_compat" ] && _compat_diff=1
             _own_iface_chg=$_iface_diff
+            _own_spec_chg=$_spec_diff
+            _own_compat_chg=$_compat_diff
 
             _unbumped=0
             if [ "$_iface_diff" -eq 1 ] && [ "$_sv" = "$_prev_sv" ] && [ "$_amaj" = "$_prev_amaj" ]; then
@@ -418,21 +596,45 @@ compute_plan_table() {
                 _action="REBUILD_AND_RELINK"
                 _reason="dep-version-bump-blocked"
                 _own_rebuilt=1
+            elif [ "$_compat_diff" -eq 1 ]; then
+                if [ "$_k" = "binary" ]; then
+                    _action="REBUILD_AND_RELINK"
+                else
+                    _action="REBUILD_LIB"
+                fi
+                _reason="compat-changed-rebuild"
+                _own_rebuilt=1
             elif [ "$_iface_diff" -eq 1 ]; then
                 _action="REBUILD_LIB"
                 _reason="iface-changed-rebuild-dependents"
                 _own_rebuilt=1
-            elif [ "$_src_diff" -eq 1 ] && [ "$_dep_iface_chg" -eq 0 ]; then
+            elif [ "$_spec_diff" -eq 1 ]; then
+                if [ "$_k" = "binary" ]; then
+                    _action="REBUILD_AND_RELINK"
+                else
+                    _action="REBUILD_LIB"
+                fi
+                _reason="spec-facts-changed-rebuild-dependents"
+                _own_rebuilt=1
+            elif [ "$_dep_compat_chg" -eq 1 ]; then
+                _action="REBUILD_AND_RELINK"
+                _reason="dep-compat-changed"
+                _own_rebuilt=1
+            elif [ "$_dep_iface_chg" -eq 1 ]; then
+                _action="REBUILD_AND_RELINK"
+                _reason="dep-iface-changed"
+                _own_rebuilt=1
+            elif [ "$_dep_spec_chg" -eq 1 ]; then
+                _action="REBUILD_AND_RELINK"
+                _reason="dep-spec-facts-changed"
+                _own_rebuilt=1
+            elif [ "$_src_diff" -eq 1 ]; then
                 if [ "$_k" = "binary" ]; then
                     _action="REBUILD_AND_RELINK"
                 else
                     _action="REBUILD_LIB"
                 fi
                 _reason="body-changed-relink-consumers"
-                _own_rebuilt=1
-            elif [ "$_dep_iface_chg" -eq 1 ]; then
-                _action="REBUILD_AND_RELINK"
-                _reason="dep-iface-changed"
                 _own_rebuilt=1
             elif [ "$_dep_rebuilt" -eq 1 ]; then
                 if [ "$_k" = "binary" ]; then
@@ -448,15 +650,19 @@ compute_plan_table() {
             fi
         fi
 
-        # Propagate transitive body-rebuilt / iface-changed flags
+        # Propagate transitive body-rebuilt / iface-changed / spec-changed / compat-changed flags
         _prop_rebuilt=$_own_rebuilt
         [ "$_dep_rebuilt" -eq 1 ] && _prop_rebuilt=1
         _prop_iface=$_own_iface_chg
         [ "$_dep_iface_chg" -eq 1 ] && _prop_iface=1
+        _prop_spec=$_own_spec_chg
+        [ "$_dep_spec_chg" -eq 1 ] && _prop_spec=1
+        _prop_compat=$_own_compat_chg
+        [ "$_dep_compat_chg" -eq 1 ] && _prop_compat=1
 
-        printf '%s\t%s\t%s\t%s\n' "$_p" "$_action" "$_prop_iface" "$_prop_rebuilt" >> "$_w/state_flags"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_ssha" "$_isha" "$_action" "$_reason" "$_roots" "$_deps" >> "$_w/plan.tsv"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$_p" "$_action" "$_prop_iface" "$_prop_rebuilt" "$_prop_spec" "$_prop_compat" >> "$_w/state_flags"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$_wave" "$_p" "$_d" "$_k" "$_sv" "$_amaj" "$_amin" "$_fc" "$_ssha" "$_isha" "$_action" "$_reason" "$_roots" "$_deps" "$_spsha" "$_exp_sdn" >> "$_w/plan.tsv"
     done < "$_w/ordered.tsv"
 }
 
@@ -503,21 +709,27 @@ run_check_versions() {
 }
 
 write_pack_sidecar() {
-    # Args: sidecar_path pack semver amaj amin triple tier sha256 src_sha iface_sha roots deps
+    # Args: sidecar_path pack semver amaj amin triple tier sha256 src_sha iface_sha spec_sha exports_sdn deps_sdn
     cat > "$1" <<SDN
 name: "$2"
 semver: "$3"
 abi_major: $4
 abi_minor: $5
-iface_digest: "$9"
-iface_parts: []
+iface_digest: "${10}"
+iface_parts: ${12}
 producer: "carbon-lib-builder/v1"
 triple: "$6"
 cpu_tier: "$7"
 sha256: "$8"
 source_sha256: "$9"
-roots: "${10}"
-deps: "${11}"
+spec_facts_digest: "${11}"
+semantic_mode: "$SEMANTIC_MODE"
+build_profile: "$BUILD_PROFILE"
+compiler_identity: "$COMPILER_ID"
+runtime_identity: "$RUNTIME_ID"
+cache_layer: "archive"
+exports_index: ${12}
+deps: ${13}
 SDN
 }
 
@@ -534,7 +746,7 @@ run_build() {
     _relinked=0
     _bump_err=""
     : > "$_w/result_rows"
-    while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _fc _ssha _isha _act _reason _roots _deps; do
+    while IFS="$(printf '\t')" read -r _wave _p _d _k _sv _amaj _amin _fc _ssha _isha _act _reason _roots _deps _spsha _exp_sdn; do
         if [ -n "$ONLY_LIB" ] && [ "$_p" != "$ONLY_LIB" ]; then
             continue
         fi
@@ -543,14 +755,14 @@ run_build() {
         _sc="$_art.lib.sdn"
         if [ "$_act" = "VERSION_BUMP_REQUIRED" ]; then
             _bump_err="$_p"
-            printf '    %s, %s, %s, FAILED, %s\n' "$_p" "$_sv" "$_act" "$_reason" >> "$_w/result_rows"
+            printf '    %s, %s, %s, FAILED, parsed=0, typed=0, lowered=0, emitted=0, %s\n' "$_p" "$_sv" "$_act" "$_reason" >> "$_w/result_rows"
             break
         elif [ "$_act" = "UP_TO_DATE" ] && [ -f "$_art" ] && [ -f "$_sc" ]; then
             _reused=$((_reused + 1))
-            printf '    %s, %s, %s, REUSED, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+            printf '    %s, %s, %s, REUSED, parsed=0, typed=0, lowered=0, emitted=0, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
         elif [ "$_act" = "RELINK_ONLY" ]; then
             _relinked=$((_relinked + 1))
-            printf '    %s, %s, %s, RELINK_ONLY, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+            printf '    %s, %s, %s, RELINK_ONLY, parsed=0, typed=0, lowered=0, emitted=0, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
         else
             # Build archive when an entry root or pack script compiles cleanly,
             # or emit archive metadata / stub-safe build when no native compiler
@@ -576,21 +788,22 @@ run_build() {
                 fail_verdict "native-build failed for pack $_p (set SIMPLE_BIN or SIMPLE_CARBON_ALLOW_SYNTHETIC_ARCHIVE=1 for fixture tests)"
             fi
             _asha=$(sha256_of_file "$_art") || fail_verdict "cannot hash $_art"
-            cat > "$_sc" <<SDN
-name: "$_p"
-semver: "$_sv"
-abi_major: $_amaj
-abi_minor: $_amin
-iface_digest: "$_isha"
-iface_parts: []
-producer: "carbon-lib-builder/v1"
-triple: "$TRIPLE"
-cpu_tier: "$TIER"
-sha256: "$_asha"
-source_sha256: "$_ssha"
-SDN
+            _deps_sdn=$(printf '%s\n' "$_deps" | awk '
+                {
+                    if ($0 == "" || $0 == "none") { print "[]"; exit }
+                    n = split($0, a, "+")
+                    out = "["
+                    for (i = 1; i <= n; i++) {
+                        if (i > 1) out = out ", "
+                        out = out "\"" a[i] "\""
+                    }
+                    out = out "]"
+                    print out
+                }
+            ')
+            write_pack_sidecar "$_sc" "$_p" "$_sv" "$_amaj" "$_amin" "$TRIPLE" "$TIER" "$_asha" "$_ssha" "$_isha" "$_spsha" "$_exp_sdn" "$_deps_sdn"
             _built=$((_built + 1))
-            printf '    %s, %s, %s, REBUILT, %s\n' "$_p" "$_sv" "$_act" "$_art" >> "$_w/result_rows"
+            printf '    %s, %s, %s, REBUILT, parsed=%s, typed=%s, lowered=%s, emitted=%s, %s\n' "$_p" "$_sv" "$_act" "$_fc" "$_fc" "$_fc" "$_fc" "$_art" >> "$_w/result_rows"
         fi
     done < "$_w/plan.tsv"
 
@@ -599,7 +812,7 @@ schema: simple-carbon-lib-build-result-v1
 rebuilt: $_built
 reused: $_reused
 relink_only: $_relinked
-results |pack, semver, planned_action, status, artifact|
+results |pack, semver, planned_action, status, work, artifact|
 $(cat "$_w/result_rows")
 SDN
     cat "$OUT_DIR/result.sdn"
@@ -705,6 +918,18 @@ while [ $# -gt 0 ]; do
         --tier)
             [ $# -ge 2 ] || error_verdict "--tier requires a value"
             TIER="$2"; shift 2 ;;
+        --profile)
+            [ $# -ge 2 ] || error_verdict "--profile requires a value"
+            BUILD_PROFILE="$2"; shift 2 ;;
+        --semantic-mode)
+            [ $# -ge 2 ] || error_verdict "--semantic-mode requires a value"
+            SEMANTIC_MODE="$2"; shift 2 ;;
+        --compiler-id)
+            [ $# -ge 2 ] || error_verdict "--compiler-id requires a value"
+            COMPILER_ID="$2"; shift 2 ;;
+        --runtime-id)
+            [ $# -ge 2 ] || error_verdict "--runtime-id requires a value"
+            RUNTIME_ID="$2"; shift 2 ;;
         --config)
             [ $# -ge 2 ] || error_verdict "--config requires a value"
             CONFIG_REL="$2"; shift 2 ;;

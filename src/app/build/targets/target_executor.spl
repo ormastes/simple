@@ -11,11 +11,18 @@ use app.build.targets.backend_contracts.{vector_length_tier_error}
 use std.common.cpu_tier.tier_id.{tier_spec_simd_class, simd_class_is_scalable}
 use app.build.targets.provider_gate.{provider_gate, provider_host_triple}
 use std.common.crypto.sha256.{sha256_text}
-use app.io.mod.{file_hash_sha256}
+use app.io.mod.{file_exists, file_read, file_hash_sha256}
 use app.build.targets.artifact_receipt.{
     DependencyArtifactInputV1, digest_is_sha256,
     publish_dependency_manifest_layer_v1,
     publish_ordered_dependency_manifest_layer_v2
+}
+use compiler.driver.libver.{
+    CACHE_LAYER_PARSE_CAS,
+    CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltPackAdmitV1,
+    libver_parse_sidecar, libver_parse_prebuilt_sidecar_v1,
+    prebuilt_parse_carbon_packs_sdn_v1, prebuilt_transitive_pack_closure_v1,
+    prebuilt_expected_archive_name_v1, prebuilt_admit_archive_v1
 }
 
 @allow(primitive_api)  # pre-existing app.build.targets public API
@@ -212,9 +219,42 @@ pub fn target_dependency_manifest_path(
             val digest = digest_opt.unwrap()
             if not digest_is_sha256(digest):
                 return "target-error: dependency-output-missing: " + dep_name
+            var link_digest = digest
+            var abi_digest = digest
+            val sidecar_path = output + ".lib.sdn"
+            if file_exists(sidecar_path):
+                val sc_text = file_read(sidecar_path)
+                val pre_opt = libver_parse_prebuilt_sidecar_v1(sc_text)
+                if pre_opt.is_some():
+                    val pre = pre_opt.unwrap()
+                    if pre.cache_layer == CACHE_LAYER_PARSE_CAS:
+                        return "target-error: layer-violation: parse-cas-cannot-substitute-archive: " + dep_name
+                    if pre.id.sha256 != digest:
+                        return "target-error: prebuilt-sidecar-sha256-mismatch: " + dep_name
+                    link_digest = sha256_text(
+                        "simple/prebuilt-link-export/v1|" + pre.id.iface_digest + "|" + pre.spec_facts_digest
+                    )
+                    abi_digest = sha256_text(
+                        "simple/prebuilt-abi/v1|" + "{pre.id.abi_major}.{pre.id.abi_minor}|" +
+                        pre.id.triple + "|" + pre.id.cpu_tier + "|" +
+                        pre.semantic_mode + "|" + pre.build_profile
+                    )
+                else:
+                    val base_opt = libver_parse_sidecar(sc_text)
+                    if base_opt.is_none():
+                        return "target-error: prebuilt-sidecar-malformed: " + dep_name
+                    val base = base_opt.unwrap()
+                    if base.sha256 != digest:
+                        return "target-error: prebuilt-sidecar-sha256-mismatch: " + dep_name
+                    if digest_is_sha256(base.iface_digest):
+                        link_digest = base.iface_digest
+                    abi_digest = sha256_text(
+                        "simple/prebuilt-abi/v1|" + "{base.abi_major}.{base.abi_minor}|" +
+                        base.triple + "|" + base.cpu_tier
+                    )
             inputs.push(DependencyArtifactInputV1(
                 dep_name, "link", output[prefix.len():], "archive",
-                digest, digest, digest
+                digest, link_digest, abi_digest
             ))
         k = k - 1
     val entry = if target.entry.starts_with(repo_root + "/"):
@@ -278,3 +318,172 @@ pub fn format_target_execution(name: text, plan: ResolvePlan, summary: TargetExe
         " reused=" + summary.reused_count.to_text() +
         " unknown-digests=" + summary.unknown_digest_count.to_text() +
         " closure-digest=unknown executor-reuse=disabled bootstrap=none"
+
+@allow(primitive_api)  # prebuilt resolution receipt reports stage work counters matching TargetExecutionSummary
+pub struct PrebuiltTargetDependencyResolutionV1:
+    ok: bool
+    error: text
+    failed_pack: text
+    manifest_path: text
+    reused_pack_count: i64
+    admitted_packs: [text]
+    archive_paths: [text]
+    exports_index: [text]
+    parsed_count: i64
+    typed_count: i64
+    lowered_count: i64
+    emitted_count: i64
+
+fn _prebuilt_lookup_pack_pin(names: [text], values: [text], pack_name: text) -> text:
+    var i = 0
+    while i < names.len() and i < values.len():
+        if names[i] == pack_name:
+            return values[i]
+        i = i + 1
+    ""
+
+pub fn target_resolve_prebuilt_carbon_libs_v1(
+    repo_root: text,
+    prebuilt_dir: text,
+    cache_dir: text,
+    consumer_entry: text,
+    pack_names: [text],
+    host: PrebuiltHostCompatV1,
+    expected_pack_names: [text] = [],
+    expected_iface_digests: [text] = [],
+    expected_spec_digests: [text] = []
+) -> PrebuiltTargetDependencyResolutionV1:
+    """Resolve prebuilt Carbon library packs and indexed exports read-only from
+    `config/build/carbon_lib_packs.sdn` and `<prebuilt_dir>/*.lib.sdn`.
+    Unchanged compatible packs reuse prebuilt archives directly with
+    `parsed=0, typed=0, lowered=0, emitted=0`."""
+    if pack_names.len() == 0:
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: true, error: "", failed_pack: "", manifest_path: "",
+            reused_pack_count: 0, admitted_packs: [], archive_paths: [],
+            exports_index: [], parsed_count: 0, typed_count: 0,
+            lowered_count: 0, emitted_count: 0
+        )
+    val cfg_path = repo_root + "/config/build/carbon_lib_packs.sdn"
+    if not file_exists(cfg_path):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: missing-carbon-lib-packs-config",
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val packs_res = prebuilt_parse_carbon_packs_sdn_v1(file_read(cfg_path))
+    if packs_res.is_err():
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: " + packs_res.unwrap_err(),
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val closure_res = prebuilt_transitive_pack_closure_v1(packs_res.unwrap(), pack_names)
+    if closure_res.is_err():
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: " + closure_res.unwrap_err(),
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    val ordered_packs = closure_res.unwrap()
+    val repo_prefix = repo_root + "/"
+    if not prebuilt_dir.starts_with(repo_prefix):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: "prebuilt-error: prebuilt-dir-outside-repo",
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+
+    var inputs: [DependencyArtifactInputV1] = []
+    var admitted_names: [text] = []
+    var archive_paths: [text] = []
+    var exports_index: [text] = []
+
+    for pack in ordered_packs:
+        if pack.kind != "library":
+            continue
+        val archive_name = prebuilt_expected_archive_name_v1(pack, host)
+        val archive_abs = prebuilt_dir + "/" + archive_name
+        val sidecar_abs = archive_abs + ".lib.sdn"
+        if not file_exists(archive_abs):
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: ArchiveMissing: " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val sha_opt = file_hash_sha256(archive_abs)
+        if sha_opt.is_none():
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: ArchiveUnhashable: " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val archive_sha = sha_opt.unwrap()
+        val sc_text = if file_exists(sidecar_abs): file_read(sidecar_abs) else: ""
+        val exp_iface = _prebuilt_lookup_pack_pin(expected_pack_names, expected_iface_digests, pack.name)
+        val exp_spec = _prebuilt_lookup_pack_pin(expected_pack_names, expected_spec_digests, pack.name)
+        val verdict = prebuilt_admit_archive_v1(
+            archive_name, archive_sha, sc_text, pack, host, exp_iface, exp_spec
+        )
+        if not verdict.ok:
+            return PrebuiltTargetDependencyResolutionV1(
+                ok: false, error: "prebuilt-error: " + verdict.refusal_code + ": " + pack.name,
+                failed_pack: pack.name, manifest_path: "", reused_pack_count: 0,
+                admitted_packs: [], archive_paths: [], exports_index: [],
+                parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+            )
+        val rel_archive = archive_abs[repo_prefix.len():]
+        inputs.push(DependencyArtifactInputV1(
+            pack.name, "link", rel_archive, "archive",
+            archive_sha, verdict.link_export_digest, verdict.abi_digest
+        ))
+        admitted_names.push(pack.name)
+        archive_paths.push(archive_abs)
+        for exp_sym in verdict.exports_index:
+            exports_index.push(pack.name + ":" + exp_sym)
+
+    val entry_rel = if consumer_entry.starts_with(repo_prefix):
+        consumer_entry[repo_prefix.len():]
+    else:
+        consumer_entry
+    val manifest_digest = if inputs.len() > 1:
+        publish_ordered_dependency_manifest_layer_v2(
+            repo_root, cache_dir, entry_rel, inputs)
+    else:
+        publish_dependency_manifest_layer_v1(
+            repo_root, cache_dir, entry_rel, inputs)
+    if not digest_is_sha256(manifest_digest):
+        return PrebuiltTargetDependencyResolutionV1(
+            ok: false, error: manifest_digest,
+            failed_pack: "", manifest_path: "", reused_pack_count: 0,
+            admitted_packs: [], archive_paths: [], exports_index: [],
+            parsed_count: 0, typed_count: 0, lowered_count: 0, emitted_count: 0
+        )
+    PrebuiltTargetDependencyResolutionV1(
+        ok: true,
+        error: "",
+        failed_pack: "",
+        manifest_path: cache_dir + "/manifests/" + manifest_digest + ".manifest",
+        reused_pack_count: admitted_names.len(),
+        admitted_packs: admitted_names,
+        archive_paths: archive_paths,
+        exports_index: exports_index,
+        parsed_count: 0,
+        typed_count: 0,
+        lowered_count: 0,
+        emitted_count: 0
+    )
+
+pub fn target_format_prebuilt_work_receipt_v1(res: PrebuiltTargetDependencyResolutionV1) -> text:
+    "prebuilt-libs: ok=" + (if res.ok: "true" else: "false") +
+        " reused=" + res.reused_pack_count.to_text() +
+        " parsed=" + res.parsed_count.to_text() +
+        " typed=" + res.typed_count.to_text() +
+        " lowered=" + res.lowered_count.to_text() +
+        " emitted=" + res.emitted_count.to_text()

@@ -13,6 +13,12 @@ val DEPENDENCY_MANIFEST_SCHEMA_V2 = "simple-target-dependency-manifest-v2"
 val IMPORTED_CLOSURE_SCHEMA_V1 = "simple-imported-closure-receipt-v1"
 val ACTION_RECEIPT_SCHEMA_V1 = "simple-target-action-receipt-v1"
 val TARGET_CAS_SCHEMA_V1 = "v1"
+val RECEIPT_LAYER_PARSE_CAS = "parse-cas"
+val RECEIPT_LAYER_SEMANTIC_IFACE = "semantic-iface"
+val RECEIPT_LAYER_BODY_SPEC = "body-spec"
+val RECEIPT_LAYER_ARCHIVE = "archive"
+val RECEIPT_LAYER_EXECUTABLE = "executable"
+val RECEIPT_LAYER_RUNTIME_PKG = "runtime-package"
 
 struct DependencyArtifactInputV1:
     producer_target: text
@@ -92,11 +98,57 @@ fn declared_path_valid(path: text) -> bool:
     path.len() > 0 and not path.starts_with("/") and not path.contains("..") and
         not path.contains("|") and not path.contains("\n") and
         (path.starts_with("build/") or path.starts_with("src/") or
+         path.starts_with("lib/") or
          path.starts_with("test/") or path.starts_with("bin/release/") or
          # Default worktree storage root (storage_roots resolver): bootstrap
          # stage compilers run from here and name themselves as tool-path.
          path.starts_with(".simple/storage/build/") or
          path == "targets.sdn")
+
+fn declared_cache_layer_valid(layer: text) -> bool:
+    layer == RECEIPT_LAYER_PARSE_CAS or layer == RECEIPT_LAYER_SEMANTIC_IFACE or
+        layer == RECEIPT_LAYER_BODY_SPEC or layer == RECEIPT_LAYER_ARCHIVE or
+        layer == RECEIPT_LAYER_EXECUTABLE or layer == RECEIPT_LAYER_RUNTIME_PKG
+
+fn artifact_kind_matches_cache_layer_v1(artifact_kind: text, layer: text) -> bool:
+    if layer == RECEIPT_LAYER_PARSE_CAS:
+        return false
+    if artifact_kind == "archive" or artifact_kind == "shared" or artifact_kind == "object":
+        return layer == RECEIPT_LAYER_ARCHIVE or layer == RECEIPT_LAYER_BODY_SPEC
+    if artifact_kind == "binary":
+        return layer == RECEIPT_LAYER_EXECUTABLE
+    if artifact_kind == "smf" or artifact_kind == "composition":
+        return layer == RECEIPT_LAYER_RUNTIME_PKG or layer == RECEIPT_LAYER_ARCHIVE
+    if artifact_kind == "aggregate-receipt":
+        return layer == RECEIPT_LAYER_ARCHIVE or layer == RECEIPT_LAYER_EXECUTABLE or layer == RECEIPT_LAYER_RUNTIME_PKG
+    false
+
+fn layered_cache_key_v1(
+    layer: text, namespace: text, primary_digest: text,
+    iface_digest: text, spec_facts_digest: text, compat_digest: text
+) -> text:
+    if not declared_cache_layer_valid(layer) or namespace.trim().len() == 0 or
+            not digest_is_sha256(primary_digest) or not digest_is_sha256(iface_digest) or
+            not digest_is_sha256(spec_facts_digest) or not digest_is_sha256(compat_digest):
+        return ""
+    sha256_text(
+        "simple-layered-cache-v1|" + layer.len().to_text() + ":" + layer +
+        "|" + namespace.len().to_text() + ":" + namespace +
+        "|64:" + primary_digest + "|64:" + iface_digest +
+        "|64:" + spec_facts_digest + "|64:" + compat_digest
+    )
+
+fn verify_parse_hit_never_substitutes_artifact_v1(
+    parse_hit: bool, parse_digest: text, receipt: ActionReceiptV1
+) -> text:
+    if receipt.action == "parse" or receipt.action == "parse-cas" or
+            receipt.cache_namespace.starts_with(RECEIPT_LAYER_PARSE_CAS):
+        return "target-receipt-error: parse-cas-cannot-substitute-artifact"
+    if parse_digest.len() > 0 and (receipt.artifact_digest == parse_digest or receipt.action_key == parse_digest):
+        return "target-receipt-error: parse-cas-digest-substituted-artifact"
+    if not declared_artifact_kind_valid(receipt.artifact_kind):
+        return "target-receipt-error: invalid-artifact-kind"
+    ""
 
 fn _contains_text(values: [text], value: text) -> bool:
     var i = 0
@@ -585,6 +637,12 @@ fn target_layered_reuse_evidence_from_files_v1(
     val action_receipt = parse_target_action_receipt_v1(file_read(current_receipt_path))
     if action_receipt.errors.len() > 0:
         return _reuse_failure("incompatible", action_receipt.errors[0], current_receipt_path)
+    if action_receipt.action == "parse" or action_receipt.action == "parse-cas" or
+            action_receipt.cache_namespace.starts_with(RECEIPT_LAYER_PARSE_CAS):
+        return _reuse_failure(
+            "incompatible", "parse-cas-cannot-substitute-artifact", current_receipt_path,
+            action_receipt.action_key, action_receipt.artifact_digest, action_receipt.cas_path
+        )
     if action_receipt.target != target or action_receipt.action != action or
             action_receipt.product != product or action_receipt.producer != producer or
             action_receipt.artifact_kind != artifact_kind:
@@ -623,9 +681,10 @@ fn target_layered_reuse_evidence_from_files_v1(
             "incompatible", reason, current_receipt_path, action_receipt.action_key,
             action_receipt.artifact_digest, action_receipt.cas_path
         )
-    val manifest_error = dependency_manifest_error_v1(
-        repo_root, target, manifest.inputs
-    )
+    val manifest_error = if manifest_text.starts_with(DEPENDENCY_MANIFEST_SCHEMA_V2 + "\n"):
+        dependency_manifest_ordered_error_v2(repo_root, target, manifest.inputs)
+    else:
+        dependency_manifest_error_v1(repo_root, target, manifest.inputs)
     if manifest_error.len() > 0:
         return _reuse_failure(
             "incompatible", manifest_error, current_receipt_path,
@@ -741,11 +800,15 @@ fn publish_target_action_evidence_layers_v1(
 
 export DEPENDENCY_MANIFEST_SCHEMA_V1, DEPENDENCY_MANIFEST_SCHEMA_V2, IMPORTED_CLOSURE_SCHEMA_V1
 export ACTION_RECEIPT_SCHEMA_V1, TARGET_CAS_SCHEMA_V1
+export RECEIPT_LAYER_PARSE_CAS, RECEIPT_LAYER_SEMANTIC_IFACE, RECEIPT_LAYER_BODY_SPEC
+export RECEIPT_LAYER_ARCHIVE, RECEIPT_LAYER_EXECUTABLE, RECEIPT_LAYER_RUNTIME_PKG
 export DependencyArtifactInputV1, DependencyManifestV1
 export ImportedClosureInputV1, ImportedClosureReceiptV1
 export ActionReceiptV1, TargetReuseEvidenceV1
 export digest_is_sha256, declared_artifact_kind_valid, declared_path_valid
-export declared_dependency_identity_valid
+export declared_dependency_identity_valid, declared_cache_layer_valid
+export artifact_kind_matches_cache_layer_v1, layered_cache_key_v1
+export verify_parse_hit_never_substitutes_artifact_v1
 export dependency_manifest_text_v1, dependency_manifest_digest_v1
 export dependency_manifest_ordered_text_v2, dependency_manifest_ordered_error_v2
 export parse_dependency_manifest_v1, dependency_manifest_error_v1

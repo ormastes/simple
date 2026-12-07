@@ -5,7 +5,7 @@
 
 use compiler.driver.libver.identity.{LibIdentity}
 use compiler.driver.libver.sidecar.{libver_parse_sidecar}
-use compiler.driver.libver.naming.{parse_stdlib_name}
+use compiler.driver.libver.naming.{parse_stdlib_name, parse_lib_pack_name}
 
 struct LibHostReq:
     """What the consumer accepts. Plain data; no session state."""
@@ -167,15 +167,22 @@ fn tier_rank(base: text) -> i64:
 
 
 # Link-time check for a static archive (AC-12a). The archive file name must
-# parse and agree with its sidecar BEFORE the normal admission runs.
+# parse as a versioned stdlib or Carbon lib pack archive and agree with its
+# sidecar BEFORE the normal admission runs.
 fn libver_link_check(archive_file_name: text, sidecar_text: text, host: LibHostReq) -> LibAdmit:
-    val parsed = parse_stdlib_name(archive_file_name)
+    val std_parsed = parse_stdlib_name(archive_file_name)
+    val parsed = if std_parsed.is_some(): std_parsed else: parse_lib_pack_name(archive_file_name)
     if parsed.is_none():
         return libver_refused(LibRefusal.NameMismatch)
     match libver_parse_sidecar(sidecar_text):
         case Some(id):
             val parts = parsed.unwrap()
-            if parts.name != id.name or parts.semver != id.semver or parts.triple != id.triple or parts.tier != id.cpu_tier:
+            val name_ok = parts.name == id.name or (not id.name.starts_with("simple_") and parts.name == "simple_" + id.name)
+            if not name_ok or parts.semver != id.semver or parts.triple != id.triple or parts.tier != id.cpu_tier:
                 return libver_refused(LibRefusal.NameMismatch)
         case None: ()
     libver_admit(sidecar_text, host)
+
+export LibHostReq, LibRefusal, LibAdmit
+export libver_admitted, libver_refused, libver_admit, libver_admit_identity
+export libver_tier_verdict, libver_link_check

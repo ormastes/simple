@@ -13,6 +13,13 @@ use app.io.mod.{
 }
 use app.io.time_ops.{time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.libver.{
+    CACHE_LAYER_PARSE_CAS,
+    CarbonLibPackDefV1, PrebuiltHostCompatV1,
+    libver_parse_sidecar, libver_parse_prebuilt_sidecar_v1,
+    prebuilt_parse_carbon_packs_sdn_v1, prebuilt_transitive_pack_closure_v1,
+    prebuilt_expected_archive_name_v1, prebuilt_admit_archive_v1
+}
 
 struct NativeDependencyInputsV1:
     manifest_digest: text
@@ -97,8 +104,33 @@ fn native_dependency_inputs_load_v1(
             result.error = "target-receipt-error: dependency-kind-not-linkable: " + item.producer_target
             return result
         val suffix = if item.artifact_kind == "archive": ".a" else: ".o"
+        val src_abs = repo_root + "/" + item.artifact_path
+        val sidecar_abs = src_abs + ".lib.sdn"
+        if item.artifact_kind == "archive" and file_exists(sidecar_abs):
+            val sc_text = file_read(sidecar_abs)
+            val pre_opt = libver_parse_prebuilt_sidecar_v1(sc_text)
+            if pre_opt.is_some():
+                val pre = pre_opt.unwrap()
+                if pre.cache_layer == CACHE_LAYER_PARSE_CAS:
+                    native_dependency_inputs_cleanup_v1(copies)
+                    result.error = "target-receipt-error: layer-violation: parse-cas-cannot-substitute-archive: " + item.producer_target
+                    return result
+                if pre.id.sha256 != item.artifact_digest:
+                    native_dependency_inputs_cleanup_v1(copies)
+                    result.error = "target-receipt-error: prebuilt-sidecar-sha256-mismatch: " + item.producer_target
+                    return result
+            else:
+                val base_opt = libver_parse_sidecar(sc_text)
+                if base_opt.is_none():
+                    native_dependency_inputs_cleanup_v1(copies)
+                    result.error = "target-receipt-error: prebuilt-sidecar-malformed: " + item.producer_target
+                    return result
+                if base_opt.unwrap().sha256 != item.artifact_digest:
+                    native_dependency_inputs_cleanup_v1(copies)
+                    result.error = "target-receipt-error: prebuilt-sidecar-sha256-mismatch: " + item.producer_target
+                    return result
         val copy_path = attempt_dir + "/" + i.to_text() + suffix
-        if file_exists(copy_path) or not file_copy(repo_root + "/" + item.artifact_path, copy_path) or
+        if file_exists(copy_path) or not file_copy(src_abs, copy_path) or
                 file_size_raw(copy_path) <= 0 or not _native_dep_sha_matches_v1(copy_path, item.artifact_digest):
             file_delete(copy_path)
             native_dependency_inputs_cleanup_v1(copies)
@@ -111,6 +143,158 @@ fn native_dependency_inputs_load_v1(
     result.provider_paths = copies
     result
 
+struct PrebuiltNativeDependencyInputsV1:
+    ok: bool
+    error: text
+    admitted_packs: [text]
+    provider_paths: [text]
+    exports_index: [text]
+    parsed_count: i64
+    typed_count: i64
+    lowered_count: i64
+    emitted_count: i64
+
+fn _prebuilt_native_err_v1(msg: text) -> PrebuiltNativeDependencyInputsV1:
+    PrebuiltNativeDependencyInputsV1(
+        ok: false, error: msg, admitted_packs: [], provider_paths: [],
+        exports_index: [], parsed_count: 0, typed_count: 0,
+        lowered_count: 0, emitted_count: 0
+    )
+
+fn native_dependency_inputs_load_with_compat_v1(
+    repo_root: text, cache_dir: text, manifest_path: text,
+    consumer: text, output: text, host: PrebuiltHostCompatV1
+) -> PrebuiltNativeDependencyInputsV1:
+    val loaded = native_dependency_inputs_load_v1(
+        repo_root, cache_dir, manifest_path, consumer, output
+    )
+    if loaded.error != "":
+        return _prebuilt_native_err_v1(loaded.error)
+    var admitted_packs: [text] = []
+    var exports_index: [text] = []
+    var i = 0
+    while i < loaded.inputs.len():
+        val item = loaded.inputs[i]
+        val src_abs = repo_root + "/" + item.artifact_path
+        val sidecar_abs = src_abs + ".lib.sdn"
+        if not file_exists(sidecar_abs):
+            native_dependency_inputs_cleanup_v1(loaded.provider_paths)
+            return _prebuilt_native_err_v1("prebuilt-error: SidecarMissing: " + item.producer_target)
+        val sc_text = file_read(sidecar_abs)
+        val pre_opt = libver_parse_prebuilt_sidecar_v1(sc_text)
+        if pre_opt.is_none():
+            native_dependency_inputs_cleanup_v1(loaded.provider_paths)
+            return _prebuilt_native_err_v1("prebuilt-error: SidecarMalformed: " + item.producer_target)
+        val pre = pre_opt.unwrap()
+        val slash = item.artifact_path.rfind("/")
+        val archive_name = if slash >= 0: item.artifact_path[slash + 1:] else: item.artifact_path
+        val pack_stub = CarbonLibPackDefV1(
+            name: pre.id.name, domain: "prebuilt", kind: "library",
+            semver: pre.id.semver, abi_major: pre.id.abi_major,
+            abi_minor: pre.id.abi_minor, roots: [], deps: pre.deps
+        )
+        val verdict = prebuilt_admit_archive_v1(
+            archive_name, item.artifact_digest, sc_text, pack_stub, host, "", ""
+        )
+        if not verdict.ok:
+            native_dependency_inputs_cleanup_v1(loaded.provider_paths)
+            return _prebuilt_native_err_v1("prebuilt-error: " + verdict.refusal_code + ": " + item.producer_target)
+        admitted_packs.push(pre.id.name)
+        for exp_sym in verdict.exports_index:
+            exports_index.push(pre.id.name + ":" + exp_sym)
+        i = i + 1
+    PrebuiltNativeDependencyInputsV1(
+        ok: true,
+        error: "",
+        admitted_packs: admitted_packs,
+        provider_paths: loaded.provider_paths,
+        exports_index: exports_index,
+        parsed_count: 0,
+        typed_count: 0,
+        lowered_count: 0,
+        emitted_count: 0
+    )
+
+fn native_dependency_inputs_resolve_prebuilt_v1(
+    repo_root: text, prebuilt_dir: text, cache_dir: text,
+    output: text, pack_names: [text], host: PrebuiltHostCompatV1
+) -> PrebuiltNativeDependencyInputsV1:
+    """Resolve prebuilt Carbon libraries and indexed exports read-only for an app
+    compile, staging verified archive copies without parsing/typing/lowering/emitting."""
+    if pack_names.len() == 0:
+        return PrebuiltNativeDependencyInputsV1(
+            ok: true, error: "", admitted_packs: [], provider_paths: [],
+            exports_index: [], parsed_count: 0, typed_count: 0,
+            lowered_count: 0, emitted_count: 0
+        )
+    val cfg_path = repo_root + "/config/build/carbon_lib_packs.sdn"
+    if not file_exists(cfg_path):
+        return _prebuilt_native_err_v1("prebuilt-error: missing-carbon-lib-packs-config")
+    val packs_res = prebuilt_parse_carbon_packs_sdn_v1(file_read(cfg_path))
+    if packs_res.is_err():
+        return _prebuilt_native_err_v1("prebuilt-error: " + packs_res.unwrap_err())
+    val closure_res = prebuilt_transitive_pack_closure_v1(packs_res.unwrap(), pack_names)
+    if closure_res.is_err():
+        return _prebuilt_native_err_v1("prebuilt-error: " + closure_res.unwrap_err())
+    val ordered = closure_res.unwrap()
+
+    val attempt = sha256_text(output + "|" + getpid().to_text() + "|" +
+        time_now_unix_micros().to_text())
+    val attempt_dir = cache_dir + "/prebuilt_inputs/" + attempt
+    if not dir_create_all(attempt_dir):
+        return _prebuilt_native_err_v1("prebuilt-error: dependency-input-directory-failed")
+
+    var admitted_packs: [text] = []
+    var copies: [text] = []
+    var exports_index: [text] = []
+    var idx = 0
+    for pack in ordered:
+        if pack.kind != "library":
+            continue
+        val archive_name = prebuilt_expected_archive_name_v1(pack, host)
+        val archive_abs = prebuilt_dir + "/" + archive_name
+        val sidecar_abs = archive_abs + ".lib.sdn"
+        if not file_exists(archive_abs):
+            native_dependency_inputs_cleanup_v1(copies)
+            return _prebuilt_native_err_v1("prebuilt-error: ArchiveMissing: " + pack.name)
+        val sha_opt = file_hash_sha256(archive_abs)
+        if sha_opt.is_none():
+            native_dependency_inputs_cleanup_v1(copies)
+            return _prebuilt_native_err_v1("prebuilt-error: ArchiveUnhashable: " + pack.name)
+        val archive_sha = sha_opt.unwrap()
+        val sc_text = if file_exists(sidecar_abs): file_read(sidecar_abs) else: ""
+        val verdict = prebuilt_admit_archive_v1(
+            archive_name, archive_sha, sc_text, pack, host, "", ""
+        )
+        if not verdict.ok:
+            native_dependency_inputs_cleanup_v1(copies)
+            return _prebuilt_native_err_v1("prebuilt-error: " + verdict.refusal_code + ": " + pack.name)
+        val copy_path = attempt_dir + "/" + idx.to_text() + ".a"
+        if file_exists(copy_path) or not file_copy(archive_abs, copy_path) or
+                file_size_raw(copy_path) <= 0 or not _native_dep_sha_matches_v1(copy_path, archive_sha):
+            file_delete(copy_path)
+            native_dependency_inputs_cleanup_v1(copies)
+            return _prebuilt_native_err_v1("prebuilt-error: dependency-input-copy-mismatch: " + pack.name)
+        copies.push(copy_path)
+        admitted_packs.push(pack.name)
+        for exp_sym in verdict.exports_index:
+            exports_index.push(pack.name + ":" + exp_sym)
+        idx = idx + 1
+    PrebuiltNativeDependencyInputsV1(
+        ok: true,
+        error: "",
+        admitted_packs: admitted_packs,
+        provider_paths: copies,
+        exports_index: exports_index,
+        parsed_count: 0,
+        typed_count: 0,
+        lowered_count: 0,
+        emitted_count: 0
+    )
+
 export NativeDependencyInputsV1, native_dependency_inputs_empty_v1
 export native_dependency_inputs_load_v1, native_dependency_inputs_cleanup_v1
 export native_dependency_inputs_copies_valid_v1
+export PrebuiltNativeDependencyInputsV1
+export native_dependency_inputs_load_with_compat_v1
+export native_dependency_inputs_resolve_prebuilt_v1

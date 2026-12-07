@@ -1,0 +1,890 @@
+# Prebuilt Carbon Library Packs: layered cache identities, source layer
+# extraction (public interface vs body-sensitive specialization facts),
+# read-only `carbon_lib_packs.sdn` + `.lib.sdn` sidecar parsing, and
+# fail-closed compatibility admission.
+#
+# Pure module: zero `Any`, zero blocking `nogc_sync_mut` / `io_runtime` imports.
+
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.libver.identity.{LibIdentity}
+use compiler.driver.libver.sidecar.{
+    sdn_quote, sidecar_rows, row_text, row_int, row_list,
+    libver_emit_sidecar, libver_parse_sidecar
+}
+use compiler.driver.libver.admit.{
+    LibHostReq, LibAdmit, libver_link_check
+}
+use compiler.driver.libver.naming.{name_lib_pack}
+
+val CACHE_LAYER_PARSE_CAS: text = "parse-cas"
+val CACHE_LAYER_SEMANTIC_IFACE: text = "semantic-iface"
+val CACHE_LAYER_BODY_SPEC: text = "body-spec"
+val CACHE_LAYER_ARCHIVE: text = "archive"
+val CACHE_LAYER_EXECUTABLE: text = "executable"
+val CACHE_LAYER_RUNTIME_PKG: text = "runtime-package"
+
+struct PrebuiltSourceLayersV1:
+    source_digest: text
+    iface_digest: text
+    spec_facts_digest: text
+    iface_parts: [text]
+    exports_index: [text]
+    spec_parts: [text]
+
+struct PrebuiltSidecarV1:
+    id: LibIdentity
+    source_sha256: text
+    spec_facts_digest: text
+    semantic_mode: text
+    build_profile: text
+    compiler_identity: text
+    runtime_identity: text
+    cache_layer: text
+    exports_index: [text]
+    deps: [text]
+
+struct LayeredCacheIdentitiesV1:
+    parse_cas_key: text
+    semantic_iface_key: text
+    body_spec_key: text
+    archive_key: text
+    executable_key: text
+    runtime_pkg_key: text
+
+struct CarbonLibPackDefV1:
+    name: text
+    domain: text
+    kind: text
+    semver: text
+    abi_major: i64
+    abi_minor: i64
+    roots: [text]
+    deps: [text]
+
+struct PrebuiltHostCompatV1:
+    triple: text
+    tier_base: text
+    tier_features: [text]
+    abi_major_supported: i64
+    abi_minor_supported: i64
+    abi_window: i64
+    deprecated_abi: [i64]
+    semantic_mode: text
+    build_profile: text
+    compiler_identity: text
+    runtime_identity: text
+    producer_required: Option<text>
+
+struct PrebuiltPackAdmitV1:
+    ok: bool
+    pack_name: text
+    refusal_code: text
+    archive_name: text
+    archive_sha256: text
+    iface_digest: text
+    spec_facts_digest: text
+    abi_digest: text
+    link_export_digest: text
+    exports_index: [text]
+    deps: [text]
+    parsed: i64
+    typed: i64
+    lowered: i64
+    emitted: i64
+
+fn _len_frame(value: text) -> text:
+    "{value.len()}:" + value
+
+fn _sort_texts_ascii(items: [text]) -> [text]:
+    var out: [text] = []
+    var i = 0
+    while i < items.len():
+        val item = items[i]
+        var pos = 0
+        while pos < out.len() and out[pos] < item:
+            pos = pos + 1
+        var next: [text] = []
+        var j = 0
+        while j < out.len():
+            if j == pos:
+                next.push(item)
+            next.push(out[j])
+            j = j + 1
+        if pos == out.len():
+            next.push(item)
+        out = next
+        i = i + 1
+    out
+
+fn _digest_valid_hex(value: text) -> bool:
+    if value.len() != 64:
+        return false
+    var i = 0
+    while i < 64:
+        val c = value[i:i + 1]
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+            return false
+        i = i + 1
+    true
+
+fn _line_indent(line: text) -> i64:
+    var i = 0
+    while i < line.len() and (line[i:i + 1] == " " or line[i:i + 1] == "\t"):
+        i = i + 1
+    i
+
+fn _strip_comment_text(line: text) -> text:
+    var i = 0
+    var in_q = false
+    while i < line.len():
+        val ch = line[i:i + 1]
+        if ch == "\"" and (i == 0 or line[i - 1:i] != "\\"):
+            in_q = not in_q
+        elif ch == "#" and not in_q:
+            return line[0:i]
+        i = i + 1
+    line
+
+fn _strip_modifiers(trimmed: text) -> text:
+    var t = trimmed
+    var changed = true
+    while changed:
+        changed = false
+        if t.starts_with("pub("):
+            val close = t.index_of(")")
+            if close > 0:
+                t = t[close + 1:].trim()
+                changed = true
+        for word in ["pub ", "export ", "async ", "static ", "unsafe ", "extern ", "inline ", "const "]:
+            if not changed and t.starts_with(word):
+                t = t[word.len():].trim()
+                changed = true
+    t
+
+fn _is_fn_decl_line(trimmed: text) -> bool:
+    val base = _strip_modifiers(trimmed)
+    base.starts_with("fn ") or base.starts_with("me ")
+
+fn _is_generic_decl_line(trimmed: text) -> bool:
+    val base = _strip_modifiers(trimmed)
+    if base.starts_with("impl<") or base.starts_with("extend<"):
+        return true
+    for kw in ["fn ", "me ", "struct ", "class ", "enum ", "trait ", "type ", "impl ", "extend ", "mixin ", "union ", "bitfield "]:
+        if base.starts_with(kw):
+            val colon = base.index_of(":")
+            val paren = base.index_of("(")
+            var cut = base.len()
+            if colon >= 0 and colon < cut:
+                cut = colon
+            if paren >= 0 and paren < cut:
+                cut = paren
+            val head = base[0:cut]
+            if head.contains("<") and head.contains(">"):
+                return true
+    (base.starts_with("impl ") or base.starts_with("extend ")) and base.contains("<")
+
+fn _is_inline_or_macro_or_aop_attr(trimmed: text) -> bool:
+    if trimmed.starts_with("@inline") or trimmed.starts_with("@always_inline") or
+            trimmed.starts_with("@aspect") or trimmed.starts_with("@before") or
+            trimmed.starts_with("@after") or trimmed.starts_with("@around") or
+            trimmed.starts_with("@pointcut") or trimmed.starts_with("@effect"):
+        return true
+    false
+
+fn _is_macro_or_aop_decl(trimmed: text) -> bool:
+    val base = _strip_modifiers(trimmed)
+    base.starts_with("macro ") or base.starts_with("aspect ") or
+        base.starts_with("advice ") or base.starts_with("pointcut ") or
+        base.starts_with("comptime") or trimmed.starts_with("inline ") or
+        trimmed.starts_with("pub inline ")
+
+fn _is_const_or_val_decl(trimmed: text) -> bool:
+    trimmed.starts_with("const ") or trimmed.starts_with("pub const ") or
+        trimmed.starts_with("val ") or trimmed.starts_with("pub val ")
+
+fn _is_layout_header(trimmed: text) -> bool:
+    val base = _strip_modifiers(trimmed)
+    base.starts_with("struct ") or base.starts_with("class ") or
+        base.starts_with("enum ") or base.starts_with("union ") or
+        base.starts_with("bitfield ") or base.starts_with("trait ") or
+        base.starts_with("mixin ")
+
+fn _is_export_header(trimmed: text) -> bool:
+    trimmed.starts_with("pub ") or trimmed.starts_with("export ")
+
+fn _is_interface_top_decl(trimmed: text) -> bool:
+    val base = _strip_modifiers(trimmed)
+    _is_export_header(trimmed) or trimmed.starts_with("use ") or
+        trimmed.starts_with("impl ") or trimmed.starts_with("impl<") or
+        trimmed.starts_with("extend ") or trimmed.starts_with("extend<") or
+        base.starts_with("struct ") or base.starts_with("class ") or
+        base.starts_with("enum ") or base.starts_with("trait ") or
+        base.starts_with("type ") or base.starts_with("union ") or
+        base.starts_with("bitfield ") or base.starts_with("macro ")
+
+fn prebuilt_extract_source_layers_v1(source: text) -> PrebuiltSourceLayersV1:
+    """Separate source bytes into:
+    - `source_digest`: exact raw source SHA-256
+    - `iface_digest` + `exports_index`: public API, types, fields, variants,
+      signatures (body-free for ordinary functions)
+    - `spec_facts_digest`: body-sensitive consumer-leaking facts (type/layout/
+      effect facts, generic bodies, @inline bodies, macro/AOP bodies, const/val)."""
+    val src_digest = sha256_text(source)
+    var iface_parts: [text] = []
+    var exports_index: [text] = []
+    var spec_parts: [text] = []
+
+    var skipping_ordinary_fn_indent: i64 = -1
+    var capture_spec_block_indent: i64 = -1
+    var capture_layout_block_indent: i64 = -1
+    var pending_spec_attr = false
+    var pending_effect_attr = false
+
+    for raw_line in source.split("\n"):
+        val clean = _strip_comment_text(raw_line)
+        val trimmed = clean.trim()
+        if trimmed == "":
+            continue
+        val indent = _line_indent(clean)
+
+        if capture_spec_block_indent >= 0:
+            if indent > capture_spec_block_indent:
+                spec_parts.push("spec-body:" + trimmed)
+                continue
+            capture_spec_block_indent = -1
+
+        if skipping_ordinary_fn_indent >= 0:
+            if indent > skipping_ordinary_fn_indent:
+                continue
+            skipping_ordinary_fn_indent = -1
+
+        if capture_layout_block_indent >= 0:
+            if indent > capture_layout_block_indent:
+                if _is_fn_decl_line(trimmed):
+                    val is_gen_or_inline = pending_spec_attr or _is_generic_decl_line(trimmed) or _is_macro_or_aop_decl(trimmed)
+                    pending_spec_attr = false
+                    iface_parts.push("member-fn:" + trimmed)
+                    if _is_export_header(trimmed):
+                        exports_index.push(trimmed)
+                    if is_gen_or_inline:
+                        spec_parts.push("spec-member-fn:" + trimmed)
+                        if trimmed.ends_with(":"):
+                            capture_spec_block_indent = indent
+                    elif trimmed.ends_with(":"):
+                        skipping_ordinary_fn_indent = indent
+                else:
+                    # Struct/class field or enum variant or nested layout line
+                    iface_parts.push("layout:" + trimmed)
+                    spec_parts.push("layout:" + trimmed)
+                continue
+            capture_layout_block_indent = -1
+
+        if _is_inline_or_macro_or_aop_attr(trimmed):
+            spec_parts.push("attr:" + trimmed)
+            iface_parts.push("attr:" + trimmed)
+            if trimmed.starts_with("@effect"):
+                pending_effect_attr = true
+            else:
+                pending_spec_attr = true
+            continue
+
+        val is_spec_decl = pending_spec_attr or _is_generic_decl_line(trimmed) or _is_macro_or_aop_decl(trimmed)
+        if _is_layout_header(trimmed):
+            iface_parts.push("iface:" + trimmed)
+            spec_parts.push("layout-hdr:" + trimmed)
+            if _is_export_header(trimmed):
+                exports_index.push(trimmed)
+            if trimmed.ends_with(":"):
+                capture_layout_block_indent = indent
+            if is_spec_decl and trimmed.ends_with(":"):
+                capture_spec_block_indent = indent
+            pending_spec_attr = false
+            pending_effect_attr = false
+            continue
+
+        if _is_fn_decl_line(trimmed):
+            val keep_iface = _is_export_header(trimmed) or is_spec_decl or pending_effect_attr
+            if keep_iface:
+                iface_parts.push("iface:" + trimmed)
+            if _is_export_header(trimmed):
+                exports_index.push(trimmed)
+            if is_spec_decl or pending_effect_attr:
+                spec_parts.push("spec-fn:" + trimmed)
+            if trimmed.ends_with(":"):
+                if is_spec_decl:
+                    capture_spec_block_indent = indent
+                else:
+                    skipping_ordinary_fn_indent = indent
+            pending_spec_attr = false
+            pending_effect_attr = false
+            continue
+
+        if _is_const_or_val_decl(trimmed):
+            spec_parts.push("const:" + trimmed)
+            if _is_export_header(trimmed) or trimmed.starts_with("const "):
+                iface_parts.push("iface:" + trimmed)
+                if _is_export_header(trimmed):
+                    exports_index.push(trimmed)
+            if trimmed.ends_with(":"):
+                capture_spec_block_indent = indent
+            pending_spec_attr = false
+            pending_effect_attr = false
+            continue
+
+        if is_spec_decl:
+            spec_parts.push("spec:" + trimmed)
+            if _is_interface_top_decl(trimmed):
+                iface_parts.push("iface:" + trimmed)
+            if _is_export_header(trimmed):
+                exports_index.push(trimmed)
+            if trimmed.ends_with(":"):
+                capture_spec_block_indent = indent
+            pending_spec_attr = false
+            pending_effect_attr = false
+            continue
+
+        if _is_interface_top_decl(trimmed):
+            iface_parts.push("iface:" + trimmed)
+            if _is_export_header(trimmed):
+                exports_index.push(trimmed)
+            if trimmed.ends_with(":"):
+                capture_layout_block_indent = indent
+
+        pending_spec_attr = false
+        pending_effect_attr = false
+
+    val sorted_exports = _sort_texts_ascii(exports_index)
+    var iface_serial = "simple/prebuilt-iface/v1"
+    for p in iface_parts:
+        iface_serial = iface_serial + "|" + _len_frame(p)
+    var spec_serial = "simple/prebuilt-spec-facts/v1"
+    for s in spec_parts:
+        spec_serial = spec_serial + "|" + _len_frame(s)
+
+    PrebuiltSourceLayersV1(
+        source_digest: src_digest,
+        iface_digest: sha256_text(iface_serial),
+        spec_facts_digest: sha256_text(spec_serial),
+        iface_parts: iface_parts,
+        exports_index: sorted_exports,
+        spec_parts: spec_parts
+    )
+
+fn prebuilt_combine_source_layers_v1(named_sources: [(text, text)]) -> PrebuiltSourceLayersV1:
+    """Deterministically combine `(rel_path, source_text)` pairs into pack-level digests."""
+    var paths: [text] = []
+    var i = 0
+    while i < named_sources.len():
+        paths.push(named_sources[i].0)
+        i = i + 1
+    val sorted_paths = _sort_texts_ascii(paths)
+    var raw_serial = "simple/prebuilt-pack-src/v1"
+    var iface_serial = "simple/prebuilt-pack-iface/v1"
+    var spec_serial = "simple/prebuilt-pack-spec/v1"
+    var all_iface_parts: [text] = []
+    var all_exports: [text] = []
+    var all_spec_parts: [text] = []
+    for p in sorted_paths:
+        var src = ""
+        var j = 0
+        while j < named_sources.len():
+            if named_sources[j].0 == p:
+                src = named_sources[j].1
+                break
+            j = j + 1
+        val one = prebuilt_extract_source_layers_v1(src)
+        raw_serial = raw_serial + "|" + _len_frame(p) + "|" + _len_frame(one.source_digest)
+        iface_serial = iface_serial + "|" + _len_frame(p) + "|" + _len_frame(one.iface_digest)
+        spec_serial = spec_serial + "|" + _len_frame(p) + "|" + _len_frame(one.spec_facts_digest)
+        for part in one.iface_parts:
+            all_iface_parts.push(p + ":" + part)
+        for exp in one.exports_index:
+            all_exports.push(exp)
+        for sp in one.spec_parts:
+            all_spec_parts.push(p + ":" + sp)
+    PrebuiltSourceLayersV1(
+        source_digest: sha256_text(raw_serial),
+        iface_digest: sha256_text(iface_serial),
+        spec_facts_digest: sha256_text(spec_serial),
+        iface_parts: all_iface_parts,
+        exports_index: _sort_texts_ascii(all_exports),
+        spec_parts: all_spec_parts
+    )
+
+fn libver_emit_prebuilt_sidecar_v1(s: PrebuiltSidecarV1) -> text:
+    val base = libver_emit_sidecar(s.id)
+    var exp_quoted: [text] = []
+    for e in s.exports_index:
+        exp_quoted.push(sdn_quote(e))
+    var dep_quoted: [text] = []
+    for d in s.deps:
+        dep_quoted.push(sdn_quote(d))
+    var extra: [text] = []
+    extra.push("source_sha256: " + sdn_quote(s.source_sha256))
+    extra.push("spec_facts_digest: " + sdn_quote(s.spec_facts_digest))
+    extra.push("semantic_mode: " + sdn_quote(s.semantic_mode))
+    extra.push("build_profile: " + sdn_quote(s.build_profile))
+    extra.push("compiler_identity: " + sdn_quote(s.compiler_identity))
+    extra.push("runtime_identity: " + sdn_quote(s.runtime_identity))
+    extra.push("cache_layer: " + sdn_quote(s.cache_layer))
+    extra.push("exports_index: [" + exp_quoted.join(", ") + "]")
+    extra.push("deps: [" + dep_quoted.join(", ") + "]")
+    base + extra.join("\n") + "\n"
+
+fn libver_parse_prebuilt_sidecar_v1(src: text) -> Option<PrebuiltSidecarV1>:
+    val base_opt = libver_parse_sidecar(src)
+    if base_opt.is_none():
+        return None
+    val rows_opt = sidecar_rows(src)
+    if rows_opt.is_none():
+        return None
+    val rows = rows_opt.unwrap()
+    val source_sha = row_text(rows, "source_sha256")
+    val spec_digest = row_text(rows, "spec_facts_digest")
+    val sem_mode = row_text(rows, "semantic_mode")
+    val profile = row_text(rows, "build_profile")
+    val comp_id = row_text(rows, "compiler_identity")
+    val rt_id = row_text(rows, "runtime_identity")
+    val layer = row_text(rows, "cache_layer")
+    val exports = row_list(rows, "exports_index")
+    val deps = row_list(rows, "deps")
+    if source_sha.is_none() or spec_digest.is_none() or sem_mode.is_none() or
+            profile.is_none() or comp_id.is_none() or rt_id.is_none() or
+            layer.is_none() or exports.is_none() or deps.is_none():
+        return None
+    Some(PrebuiltSidecarV1(
+        id: base_opt.unwrap(),
+        source_sha256: source_sha.unwrap(),
+        spec_facts_digest: spec_digest.unwrap(),
+        semantic_mode: sem_mode.unwrap(),
+        build_profile: profile.unwrap(),
+        compiler_identity: comp_id.unwrap(),
+        runtime_identity: rt_id.unwrap(),
+        cache_layer: layer.unwrap(),
+        exports_index: exports.unwrap(),
+        deps: deps.unwrap()
+    ))
+
+fn prebuilt_compat_digest_v1(host: PrebuiltHostCompatV1) -> text:
+    val serial = "simple/prebuilt-compat/v1|" +
+        _len_frame(host.triple) + "|" +
+        _len_frame(host.tier_base) + "|" +
+        _len_frame("{host.abi_major_supported}.{host.abi_minor_supported}") + "|" +
+        _len_frame(host.semantic_mode) + "|" +
+        _len_frame(host.build_profile) + "|" +
+        _len_frame(host.compiler_identity) + "|" +
+        _len_frame(host.runtime_identity)
+    sha256_text(serial)
+
+fn prebuilt_compute_layered_identities_v1(
+    source_sha256: text,
+    parser_identity: text,
+    target_cfg_digest: text,
+    parse_features: text,
+    iface_digest: text,
+    semantic_mode: text,
+    spec_facts_digest: text,
+    generic_args: text,
+    dep_iface_digests: [text],
+    dep_spec_digests: [text],
+    entry_source_digest: text,
+    archive_digests: [text],
+    link_flags: text,
+    host: PrebuiltHostCompatV1
+) -> LayeredCacheIdentitiesV1:
+    val compat = prebuilt_compat_digest_v1(host)
+    val parse_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_PARSE_CAS + "/v1|" +
+        _len_frame(source_sha256) + "|" +
+        _len_frame(parser_identity) + "|" +
+        _len_frame(target_cfg_digest) + "|" +
+        _len_frame(parse_features)
+    )
+    val sem_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_SEMANTIC_IFACE + "/v1|" +
+        _len_frame(iface_digest) + "|" +
+        _len_frame(semantic_mode)
+    )
+    val spec_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_BODY_SPEC + "/v1|" +
+        _len_frame(spec_facts_digest) + "|" +
+        _len_frame(generic_args) + "|" +
+        _len_frame(compat)
+    )
+    var dep_i_str = ""
+    for di in _sort_texts_ascii(dep_iface_digests):
+        dep_i_str = dep_i_str + _len_frame(di)
+    var dep_s_str = ""
+    for ds in _sort_texts_ascii(dep_spec_digests):
+        dep_s_str = dep_s_str + _len_frame(ds)
+    val arch_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_ARCHIVE + "/v1|" +
+        _len_frame(source_sha256) + "|" +
+        _len_frame(dep_i_str) + "|" +
+        _len_frame(dep_s_str) + "|" +
+        _len_frame(compat)
+    )
+    var arch_str = ""
+    for ad in archive_digests:
+        arch_str = arch_str + _len_frame(ad)
+    val exe_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_EXECUTABLE + "/v1|" +
+        _len_frame(entry_source_digest) + "|" +
+        _len_frame(arch_str) + "|" +
+        _len_frame(link_flags) + "|" +
+        _len_frame(compat)
+    )
+    val rt_key = sha256_text(
+        "simple/layer/" + CACHE_LAYER_RUNTIME_PKG + "/v1|" +
+        _len_frame(host.runtime_identity) + "|" +
+        _len_frame("{host.abi_major_supported}.{host.abi_minor_supported}") + "|" +
+        _len_frame(host.triple) + "|" +
+        _len_frame(host.tier_base)
+    )
+    LayeredCacheIdentitiesV1(
+        parse_cas_key: parse_key,
+        semantic_iface_key: sem_key,
+        body_spec_key: spec_key,
+        archive_key: arch_key,
+        executable_key: exe_key,
+        runtime_pkg_key: rt_key
+    )
+
+fn prebuilt_verify_layer_separation_v1(ids: LayeredCacheIdentitiesV1) -> Result<bool, text>:
+    val keys = [
+        ids.parse_cas_key,
+        ids.semantic_iface_key,
+        ids.body_spec_key,
+        ids.archive_key,
+        ids.executable_key,
+        ids.runtime_pkg_key
+    ]
+    var i = 0
+    while i < keys.len():
+        if not _digest_valid_hex(keys[i]):
+            return Err("invalid-layer-digest-at-{i}")
+        var j = i + 1
+        while j < keys.len():
+            if keys[i] == keys[j]:
+                return Err("layer-collision-between-{i}-and-{j}")
+            j = j + 1
+        i = i + 1
+    Ok(true)
+
+fn prebuilt_parse_hit_substitutes_archive_v1(parse_hit: bool, cache_layer: text) -> bool:
+    """Parse CAS HIT never implies or substitutes for semantic, body-spec, archive,
+    executable, or runtime package cache HITs."""
+    false
+
+fn prebuilt_parse_carbon_packs_sdn_v1(sdn_text: text) -> Result<[CarbonLibPackDefV1], text>:
+    var packs: [CarbonLibPackDefV1] = []
+    var in_table = false
+    for raw_line in sdn_text.split("\n"):
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed.starts_with("lib_packs") and trimmed.contains("|"):
+            in_table = true
+            continue
+        if in_table:
+            val is_indented = raw_line.starts_with(" ") or raw_line.starts_with("\t")
+            if not is_indented:
+                in_table = false
+                continue
+            val cols = trimmed.split(",")
+            if cols.len() != 8:
+                return Err("malformed-pack-row: " + trimmed)
+            val name = cols[0].trim()
+            val domain = cols[1].trim()
+            val kind = cols[2].trim()
+            val semver = cols[3].trim()
+            val abi_maj_s = cols[4].trim()
+            val abi_min_s = cols[5].trim()
+            val roots_raw = cols[6].trim()
+            val deps_raw = cols[7].trim()
+            if name == "" or semver == "" or abi_maj_s == "" or abi_min_s == "":
+                return Err("incomplete-pack-row: " + trimmed)
+            val abi_maj = abi_maj_s.to_int() ?? -1
+            val abi_min = abi_min_s.to_int() ?? -1
+            if abi_maj < 0 or abi_min < 0:
+                return Err("invalid-abi-version: " + trimmed)
+            var roots: [text] = []
+            for r in roots_raw.split("+"):
+                val rt = r.trim()
+                if rt != "":
+                    roots.push(rt)
+            var deps: [text] = []
+            if deps_raw != "" and deps_raw != "none":
+                for d in deps_raw.split("+"):
+                    val dt = d.trim()
+                    if dt != "" and dt != "none":
+                        deps.push(dt)
+            packs.push(CarbonLibPackDefV1(
+                name: name, domain: domain, kind: kind, semver: semver,
+                abi_major: abi_maj, abi_minor: abi_min,
+                roots: roots, deps: deps
+            ))
+    if packs.len() == 0:
+        return Err("empty-carbon-lib-packs")
+    Ok(packs)
+
+fn prebuilt_find_pack_for_path_v1(packs: [CarbonLibPackDefV1], rel_path: text) -> Option<CarbonLibPackDefV1>:
+    val norm = rel_path.replace("\\", "/")
+    var best_idx: i64 = -1
+    var best_len: i64 = -1
+    var i = 0
+    while i < packs.len():
+        val pack = packs[i]
+        for root in pack.roots:
+            val r = root.replace("\\", "/")
+            val matches = norm == r or norm.starts_with(r + "/")
+            if matches and r.len() > best_len:
+                best_len = r.len()
+                best_idx = i
+        i = i + 1
+    if best_idx >= 0:
+        return Some(packs[best_idx])
+    None
+
+fn _pack_def_index_of(packs: [CarbonLibPackDefV1], name: text) -> i64:
+    var i = 0
+    while i < packs.len():
+        if packs[i].name == name:
+            return i
+        i = i + 1
+    -1
+
+fn prebuilt_transitive_pack_closure_v1(
+    packs: [CarbonLibPackDefV1],
+    requested_names: [text]
+) -> Result<[CarbonLibPackDefV1], text>:
+    """Resolve requested packs and their transitive dependencies in
+    consumer-before-provider reverse topological order for static archive linking."""
+    var needed: [bool] = []
+    var visited: [bool] = []
+    var active: [bool] = []
+    var i = 0
+    while i < packs.len():
+        needed.push(false)
+        visited.push(false)
+        active.push(false)
+        i = i + 1
+
+    var queue: [i64] = []
+    for req in requested_names:
+        val idx = _pack_def_index_of(packs, req)
+        if idx < 0:
+            return Err("unknown-carbon-pack: " + req)
+        if not needed[idx]:
+            needed[idx] = true
+            queue.push(idx)
+    var qh = 0
+    while qh < queue.len():
+        val u = queue[qh]
+        qh = qh + 1
+        for dep in packs[u].deps:
+            val di = _pack_def_index_of(packs, dep)
+            if di < 0:
+                return Err("unknown-dep-carbon-pack: " + packs[u].name + " -> " + dep)
+            if not needed[di]:
+                needed[di] = true
+                queue.push(di)
+
+    # Topological post-order gives providers-first; reversing gives consumers-first.
+    var post_order: [i64] = []
+    var stack_node: [i64] = []
+    var stack_stage: [i64] = []
+    i = 0
+    while i < packs.len():
+        if needed[i] and not visited[i]:
+            stack_node.push(i)
+            stack_stage.push(0)
+            while stack_node.len() > 0:
+                val last_i = stack_node.len() - 1
+                val cur = stack_node[last_i]
+                val st = stack_stage[last_i]
+                stack_node.pop()
+                stack_stage.pop()
+                if st == 0:
+                    if visited[cur]:
+                        continue
+                    active[cur] = true
+                    stack_node.push(cur)
+                    stack_stage.push(1)
+                    for dep in packs[cur].deps:
+                        val di = _pack_def_index_of(packs, dep)
+                        if active[di]:
+                            return Err("cycle-in-carbon-packs: " + packs[cur].name + " -> " + dep)
+                        if not visited[di]:
+                            stack_node.push(di)
+                            stack_stage.push(0)
+                else:
+                    active[cur] = false
+                    if not visited[cur]:
+                        visited[cur] = true
+                        post_order.push(cur)
+        i = i + 1
+
+    var out: [CarbonLibPackDefV1] = []
+    var k = post_order.len() - 1
+    while k >= 0:
+        out.push(packs[post_order[k]])
+        k = k - 1
+    Ok(out)
+
+fn prebuilt_expected_archive_name_v1(pack: CarbonLibPackDefV1, host: PrebuiltHostCompatV1) -> text:
+    name_lib_pack(pack.name, pack.semver, host.triple, host.tier_base)
+
+fn prebuilt_admit_archive_v1(
+    archive_file_name: text,
+    archive_sha256: text,
+    sidecar_text: text,
+    pack: CarbonLibPackDefV1,
+    host: PrebuiltHostCompatV1,
+    expected_iface_digest: text,
+    expected_spec_facts_digest: text
+) -> PrebuiltPackAdmitV1:
+    if sidecar_text.trim() == "":
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SidecarMissing",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: "", spec_facts_digest: "", abi_digest: "",
+            link_export_digest: "", exports_index: [], deps: [],
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    val sc_opt = libver_parse_prebuilt_sidecar_v1(sidecar_text)
+    if sc_opt.is_none():
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SidecarMalformed",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: "", spec_facts_digest: "", abi_digest: "",
+            link_export_digest: "", exports_index: [], deps: [],
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    val sc = sc_opt.unwrap()
+    if sc.cache_layer == CACHE_LAYER_PARSE_CAS or
+            (sc.cache_layer != CACHE_LAYER_ARCHIVE and sc.cache_layer != "shared"):
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name,
+            refusal_code: "LayerViolation:ParseCasCannotSubstituteArchive",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+
+    val req_iface = if expected_iface_digest != "": expected_iface_digest else: sc.id.iface_digest
+    val lib_host = LibHostReq(
+        name_required: pack.name,
+        host_triple: host.triple,
+        host_tier_base: host.tier_base,
+        host_tier_features: host.tier_features,
+        abi_major_supported: host.abi_major_supported,
+        abi_minor_supported: host.abi_minor_supported,
+        abi_window: host.abi_window,
+        deprecated_abi: host.deprecated_abi,
+        iface_parts_required: [],
+        iface_digest_required: req_iface,
+        artifact_sha256: archive_sha256,
+        producer_required: host.producer_required
+    )
+    val link_verdict = libver_link_check(archive_file_name, sidecar_text, lib_host)
+    if not link_verdict.ok:
+        val reason = match link_verdict.refusal:
+            case Some(r): r.name()
+            case None: "AdmitRefused"
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: reason,
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+
+    if sc.id.semver != pack.semver:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SemverMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    if sc.semantic_mode != host.semantic_mode:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SemanticModeMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    if sc.build_profile != host.build_profile:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "BuildProfileMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    if host.compiler_identity != "" and sc.compiler_identity != host.compiler_identity:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "CompilerIdentityMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    if host.runtime_identity != "" and sc.runtime_identity != host.runtime_identity:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "RuntimeIdentityMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+    if expected_spec_facts_digest != "" and sc.spec_facts_digest != expected_spec_facts_digest:
+        return PrebuiltPackAdmitV1(
+            ok: false, pack_name: pack.name, refusal_code: "SpecFactsMismatch",
+            archive_name: archive_file_name, archive_sha256: archive_sha256,
+            iface_digest: sc.id.iface_digest, spec_facts_digest: sc.spec_facts_digest,
+            abi_digest: "", link_export_digest: "", exports_index: [], deps: sc.deps,
+            parsed: 0, typed: 0, lowered: 0, emitted: 0
+        )
+
+    val abi_digest = sha256_text(
+        "simple/prebuilt-abi/v1|" + _len_frame("{sc.id.abi_major}.{sc.id.abi_minor}") + "|" +
+        _len_frame(sc.id.triple) + "|" + _len_frame(sc.id.cpu_tier) + "|" +
+        _len_frame(sc.semantic_mode) + "|" + _len_frame(sc.build_profile)
+    )
+    val link_export_digest = sha256_text(
+        "simple/prebuilt-link-export/v1|" + _len_frame(sc.id.iface_digest) + "|" +
+        _len_frame(sc.spec_facts_digest)
+    )
+    PrebuiltPackAdmitV1(
+        ok: true,
+        pack_name: pack.name,
+        refusal_code: "",
+        archive_name: archive_file_name,
+        archive_sha256: archive_sha256,
+        iface_digest: sc.id.iface_digest,
+        spec_facts_digest: sc.spec_facts_digest,
+        abi_digest: abi_digest,
+        link_export_digest: link_export_digest,
+        exports_index: sc.exports_index,
+        deps: sc.deps,
+        parsed: 0,
+        typed: 0,
+        lowered: 0,
+        emitted: 0
+    )
+
+export CACHE_LAYER_PARSE_CAS, CACHE_LAYER_SEMANTIC_IFACE, CACHE_LAYER_BODY_SPEC
+export CACHE_LAYER_ARCHIVE, CACHE_LAYER_EXECUTABLE, CACHE_LAYER_RUNTIME_PKG
+export PrebuiltSourceLayersV1, PrebuiltSidecarV1, LayeredCacheIdentitiesV1
+export CarbonLibPackDefV1, PrebuiltHostCompatV1, PrebuiltPackAdmitV1
+export prebuilt_extract_source_layers_v1, prebuilt_combine_source_layers_v1
+export libver_emit_prebuilt_sidecar_v1, libver_parse_prebuilt_sidecar_v1
+export prebuilt_compat_digest_v1, prebuilt_compute_layered_identities_v1
+export prebuilt_verify_layer_separation_v1, prebuilt_parse_hit_substitutes_archive_v1
+export prebuilt_parse_carbon_packs_sdn_v1, prebuilt_find_pack_for_path_v1
+export prebuilt_transitive_pack_closure_v1, prebuilt_expected_archive_name_v1
+export prebuilt_admit_archive_v1
