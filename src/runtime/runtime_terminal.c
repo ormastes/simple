@@ -5,21 +5,27 @@
  * results are runtime tuple handles, not C aggregate returns: this is the
  * normal native ABI for an extern `-> (i64, i64)`.
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "runtime.h"
 
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+#include <limits.h>
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <io.h>
 #else
 #include <errno.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -294,4 +300,80 @@ int64_t spl_stdin_buffered_available(void) {
 void spl_stdin_reset_buffer(void) {
     rt_stdin_head = 0;
     rt_stdin_tail = 0;
+}
+
+bool rt_term_poll(int64_t timeout_ms) {
+    if (rt_stdin_head < rt_stdin_tail) return true;
+    if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms > 60000) timeout_ms = 60000;
+#if defined(_WIN32)
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    if (input == INVALID_HANDLE_VALUE || input == NULL) return false;
+    return WaitForSingleObject(input, (DWORD)timeout_ms) == WAIT_OBJECT_0;
+#else
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) return false;
+    int64_t seconds_to_add = timeout_ms / 1000;
+    long deadline_nsec = deadline.tv_nsec + (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline_nsec >= 1000000000L) {
+        ++seconds_to_add;
+        deadline_nsec -= 1000000000L;
+    }
+    int64_t deadline_sec_sum = (int64_t)deadline.tv_sec + seconds_to_add;
+    deadline.tv_sec = (time_t)deadline_sec_sum;
+    deadline.tv_nsec = deadline_nsec;
+
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int wait_ms = (int)timeout_ms;
+    for (;;) {
+        int ready = poll(&pfd, 1, wait_ms);
+        if (ready > 0) return (pfd.revents & (POLLIN | POLLHUP)) != 0;
+        if (ready == 0) return false;
+        if (errno != EINTR) return false;
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+        int64_t remaining_ns =
+            (int64_t)(deadline.tv_sec - now.tv_sec) * INT64_C(1000000000) +
+            (int64_t)(deadline.tv_nsec - now.tv_nsec);
+        if (remaining_ns <= 0) return false;
+        wait_ms = (int)((remaining_ns + 999999) / 1000000);
+    }
+#endif
+}
+
+int64_t rt_term_read_timeout(int64_t max_len, int64_t timeout_ms) {
+    if (max_len <= 0) return rt_string_new(NULL, 0);
+    if (rt_stdin_head >= rt_stdin_tail) {
+        if (!rt_term_poll(timeout_ms)) return rt_string_new(NULL, 0);
+#if defined(_WIN32)
+        HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+        if (input == INVALID_HANDLE_VALUE || input == NULL) return rt_string_new(NULL, 0);
+        DWORD read_count = 0;
+        if (!ReadFile(input, rt_stdin_buf, sizeof(rt_stdin_buf), &read_count, NULL) || read_count == 0) {
+            return rt_string_new(NULL, 0);
+        }
+        rt_stdin_head = 0;
+        rt_stdin_tail = (size_t)read_count;
+#else
+        ssize_t read_count;
+        do {
+            read_count = read(STDIN_FILENO, rt_stdin_buf, sizeof(rt_stdin_buf));
+        } while (read_count < 0 && errno == EINTR);
+        if (read_count <= 0) {
+            rt_stdin_head = 0;
+            rt_stdin_tail = 0;
+            return rt_string_new(NULL, 0);
+        }
+        rt_stdin_head = 0;
+        rt_stdin_tail = (size_t)read_count;
+#endif
+    }
+    size_t avail = rt_stdin_tail - rt_stdin_head;
+    size_t take = ((uint64_t)max_len < (uint64_t)avail) ? (size_t)max_len : avail;
+    int64_t out = rt_string_new((const uint8_t*)(rt_stdin_buf + rt_stdin_head), (uint64_t)take);
+    rt_stdin_head += take;
+    return out;
 }

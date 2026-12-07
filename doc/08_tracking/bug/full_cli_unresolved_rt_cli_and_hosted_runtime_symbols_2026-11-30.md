@@ -1,7 +1,7 @@
 # Full-CLI qualification blocker: `rt_cli_*` and hosted runtime symbols have no core-C definition
 
 - **Date:** 2026-11-30
-- **Status:** OPEN (P1). **Blocks full-CLI qualification** of a pure-Simple P4.
+- **Status:** fix-implemented-verification-pending — hosted core-C symbols (`rt_write_u32s_strided_to_raw`, `rt_cpu_arch_name`, `rt_font_load_array`, `rt_term_poll`, `rt_term_read_timeout`, plus `87edcfa20f3` mmap/`rt_cli_run_tests`) and narrow `cli_args` tool/parser migrations landed; P4 `--library-units-dynlib` hand-link & seed-only `sffi/cli.spl` (`32` `rt_cli_*`/`rt_compile_to_native*`) + `src/os` baremetal symbol triage pending.
 - **Area:** full CLI (`src/app/cli/main.spl`) against the core-C runtime
 
 ## Measured (P4 hand link, frozen tree `be698e8279c`)
@@ -71,3 +71,14 @@ That code is coherent only in a simple-core runtime build. Linking it here
 would either fail or mix two array ABIs. No C twin was added, because a second
 implementation of `rt_write_u32s_strided_to_raw` would have no owner. These
 three symbols stay unresolved, like the rest of this list.
+
+## Update (2026-12-07, Batch A1-7)
+
+- Confirmed commit `87edcfa20f3` already added `rt_madvise_raw`, `rt_msync_flags`, `rt_mlock`, `rt_munlock` in `src/runtime/runtime_legacy_core.c` and standalone `rt_cli_run_tests` / `rt_cli_run_file` in `src/runtime/runtime_native.c`.
+- Added core-C hosted definitions and `src/runtime/runtime.h` declarations for all 5 remaining hosted symbols:
+  - `rt_write_u32s_strided_to_raw` in `src/runtime/runtime_native.c`
+  - `rt_cpu_arch_name` and `rt_font_load_array` in `src/runtime/runtime_core_host_services.c`
+  - `rt_term_poll` and `rt_term_read_timeout` in `src/runtime/runtime_terminal.c`
+- Migrated narrow parser/tool entrypoints (`src/lib/nogc_sync_mut/cli/standalone_parser.spl`, `src/lib/nogc_async_mut/cli/standalone_parser.spl`, `src/compiler/90.tools/fix/accessor_fix_main.spl`, `src/compiler/90.tools/perf/main.spl`, `src/compiler/90.tools/perf/optimizer.spl`) from `std.sffi.cli` to `cli_args`.
+- Verified locally: `rt_write_u32s_to_raw_selfcheck` PASS, `check-runtime-no-duplicate-rt-symbols.shs` PASS (2167 symbols / 43 objects, 0 duplicated), `check-runtime-link-completeness.shs` on the 5 hosted `.spl` owners PASS (`missing=0`), plus `test/01_unit/runtime/hosted_runtime_c_abi_symbols_spec.spl` (5/5) and `test/01_unit/app/cli/narrow_cli_args_import_spec.spl` (1/1).
+- Pending verification: P4 `--library-units-dynlib` shared-library link (`libsimple-std.so`, which still compiles `src/lib/nogc_sync_mut/sffi/cli.spl`'s 32 seed-only `rt_cli_*`/`rt_compile_to_native*` decls and 6 `src/os` baremetal symbols).

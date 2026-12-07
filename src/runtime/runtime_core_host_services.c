@@ -1650,6 +1650,36 @@ int64_t rt_uuid_v4(void) {
     return rt_string_new((const uint8_t*)buf, 36u);
 }
 
+int64_t rt_cpu_arch_name(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char* arch = "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    const char* arch = "i686";
+#elif defined(__riscv) && __riscv_xlen == 64
+    const char* arch = "riscv64";
+#else
+    const char* arch = "unknown";
+#endif
+    return rt_string_new((const uint8_t*)arch, (uint64_t)strlen(arch));
+}
+
+int64_t rt_font_load_array(int64_t bytes) {
+    if (bytes == 0) return 0;
+    SplArray* arr = (SplArray*)(uintptr_t)bytes;
+    int64_t len = rt_array_len(arr);
+    if (len < 12 || len > (256LL * 1024LL * 1024LL) || len > 0x7fffffffLL) return 0;
+    uint8_t* buf = (uint8_t*)malloc((size_t)len);
+    if (!buf) return 0;
+    for (int64_t i = 0; i < len; i++) {
+        buf[i] = (uint8_t)(rt_bytes_u8_at(arr, i) & 0xff);
+    }
+    int64_t handle = rt_font_load_bytes((int64_t)(uintptr_t)buf, len);
+    free(buf);
+    return handle;
+}
+
 /* Hosted no-op stubs for x86 baremetal port I/O primitives.
  * Placed here (NOT in runtime_native.c) so hosted Windows COFF whole-archive
  * links resolve extern fn rt_port_* referenced from transitive os.kernel.arch.x86
