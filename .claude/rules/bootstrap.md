@@ -647,7 +647,8 @@ is not passed: managed resume (`verify-stage2-compiler-tests.shs` check) and
 the legacy Stage 3/4 resumes (`--if-deferred`) refuse that output until
 `admit-built-stage2-compiler-tests.shs` runs the full matrix there and
 publishes the PASS receipt for the same candidate. The marker is never
-deleted; a marker naming another candidate is refused. Use it when the matrix
+deleted; a marker naming another candidate is refused. A later non-deferred run
+into the same output removes it only after its own matrix PASS. Use it when the matrix
 runs later anyway with longer budgets, so it runs once:
 
 ```bash

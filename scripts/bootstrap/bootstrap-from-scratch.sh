@@ -6096,10 +6096,13 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     # A previous run may have left these 400; clear them so this run records
     # truthfully instead of inheriting a stale verdict (same failure mode the
     # stage2-rejected receipts already guard against above).
-    # deferred.env (--defer-stage2-compiler-tests) is a verdict too: this run
-    # either runs the matrix or writes a fresh marker for its own candidate.
-    rm -f "${stage2_tests_evidence}" "${stage2_tests_rejection}" \
-      "${stage2_tests_root}/deferred.env"
+    # A deferral (--defer-stage2-compiler-tests) clears them itself only AFTER
+    # its new marker is in place, so the output is never left without both a
+    # marker and a verdict. A prior deferred.env is kept here: it names an
+    # older candidate, so every gate refuses this output until the PASS below
+    # removes it.
+    [ "${defer_stage2_compiler_tests}" -eq 1 ] ||
+      rm -f "${stage2_tests_evidence}" "${stage2_tests_rejection}"
     # Absence of the artifact under test is an ERROR, never a silent pass.
     [ -f "${stage2_admitted_bin}" ] && [ -x "${stage2_admitted_bin}" ] || {
       echo "error: Stage 2 compiler tests have nothing to run: no executable admitted compiler at ${stage2_admitted_bin}" >&2
@@ -6553,6 +6556,9 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       fi
       exit 1
     fi
+    # This candidate's matrix passed: a deferral marker left by an earlier
+    # deferred run (it names an older candidate) is superseded.
+    rm -f "${stage2_tests_root}/deferred.env"
     echo "bootstrap-policy: stage2-compiler-tests=${stage2_tests_evidence}"
   fi
 

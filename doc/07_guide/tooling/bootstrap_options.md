@@ -72,7 +72,6 @@ for new invocations:
 | `--stage4-dual-mode` / `--no-stage4-dual-mode` | P4 default (debug+release) / `--release-only` |
 | `--produce-stage3-receipt=<r>` / `--produce-managed-receipt=<r>` | `--produce-receipt=<r>` |
 | `--invalidate-cache=<phase>` | `--invalidate=<N>` |
-| `--stop-after-stage2 --defer-stage2-compiler-tests` | none; call `bootstrap-from-scratch.sh` directly |
 
 ### Deferring the Stage 2 compiler-test matrix
 
@@ -95,6 +94,11 @@ The marker stays in place as a record. A marker that names another candidate is
 refused by the admit script and by every gate. Use the flag when the matrix will
 run later anyway with explicit long budgets (`BOOTSTRAP_VERIFY_*`), so that it
 runs only once.
+A later non-deferred run into the same output removes the marker only after its own
+matrix PASS. The legacy resumes key on the marker, so deleting it by hand removes
+the gate (as deleting `rejection.env` does today).
+
+`bootstrap.shs` has no equivalent; call `bootstrap-from-scratch.sh` directly.
 
 ## Shared Cross-Platform Phase 3 & Phase 4 Script (`scripts/bootstrap/build-phase3-phase4.sh`)
 

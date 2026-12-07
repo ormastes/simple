@@ -101,5 +101,22 @@ fi
 if gate >/dev/null 2>&1; then echo 'FAIL: deferred stop output passed the resume gate' >&2; exit 1; fi
 code=0; run_branch 0 >/dev/null 2>&1 || code=$?
 [ "$code" = 64 ] || { echo "FAIL: deferred branch without --stop-after-stage2 exited $code, want 64" >&2; exit 1; }
+# Execute the real Stage 4 resume gate (resume_stage4_prepare) on this output.
+stage4_probe() {
+  (
+    repo_root=$(CDPATH= cd -- "$script_root/../.." && pwd -P)
+    BOOTSTRAP_STAGE3_FACADE_PATH="$repo_root/scripts/check/lib/bootstrap-stage3-provenance.shs"
+    export BOOTSTRAP_STAGE3_FACADE_PATH
+    . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+    . "$script_root/resume-stage4-from-admitted.sh"
+    backend=llvm bootstrap_mode=dynload SIMPLE_BOOTSTRAP_PREFLIGHT_RECEIPT="$tmp/no-preflight.env"
+    resume_stage4_prepare "$(CDPATH= cd -- "$tmp" && pwd -P)" "$repo_root" "$platform" "$summary"
+  )
+}
+if stage4_probe >/dev/null 2>"$tmp/stage4.err"; then echo 'FAIL: Stage 4 resume admitted a deferred output' >&2; exit 1; fi
+grep -q 'DEFERRED and is not admitted' "$tmp/stage4.err" || { cat "$tmp/stage4.err" >&2; echo 'FAIL: Stage 4 refusal is not the deferral gate' >&2; exit 1; }
+chmod u+w "$tests_root/deferred.env" && rm -f "$tests_root/deferred.env"
+stage4_probe >/dev/null 2>"$tmp/stage4.err" || :
+! grep -q 'DEFERRED' "$tmp/stage4.err" || { echo 'FAIL: Stage 4 deferral gate fired without a marker' >&2; exit 1; }
 echo 'PASS: deferred Stage 2 matrix marker, consumer refusal and admission'
 echo 'PASS: Stage 2 compiler-test receipt, execution mode and rejection gate'
