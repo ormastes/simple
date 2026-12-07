@@ -1827,6 +1827,7 @@ bool        rt_lexer_source_set(const uint8_t* source, uint64_t source_len);
 int64_t     rt_lexer_source_slice(int64_t start, int64_t end);
 /* -> RuntimeValue (I64), per runtime_sffi.rs:1791. NOT a C string. */
 int64_t     rt_platform_name(void);
+int64_t     rt_cpu_arch_name(void);
 int64_t     rt_term_enable_ansi(void);
 int64_t     rt_path_join(const uint8_t* left, uint64_t left_len, const uint8_t* right, uint64_t right_len);
 
@@ -1859,6 +1860,8 @@ int64_t  rt_terminal_get_size(void); /* tagged `(i64, i64)` tuple handle */
 bool     rt_terminal_is_tty(void);
 bool     rt_terminal_stdout_is_tty(void);
 int64_t  rt_stdin_read_byte(void); /* 0..255, or -1 on EOF/error */
+bool     rt_term_poll(int64_t timeout_ms);
+int64_t  rt_term_read_timeout(int64_t max_len, int64_t timeout_ms);
 /* ===== Memory ===== */
 
 void*    spl_malloc(int64_t size);
@@ -2318,6 +2321,7 @@ int64_t  rt_image_get_pixel(int64_t handle, int64_t x, int64_t y);
 
 int64_t  rt_font_load(const char* path);
 int64_t  rt_font_load_bytes(int64_t data_ptr, int64_t size);
+int64_t  rt_font_load_array(int64_t bytes);
 void     rt_font_free(int64_t handle);
 int64_t  rt_font_glyph_bitmap(int64_t font_handle, int64_t codepoint, double size);
 int64_t  rt_font_glyph_index(int64_t font_handle, int64_t codepoint);
@@ -2750,6 +2754,20 @@ static inline void rt__shared_secure_temp_dir_diag(const char* stage, unsigned l
     fflush(stderr);
 }
 #endif
+
+/* Raw pixel transfer (runtime_native.c) */
+int64_t  rt_write_u32s_to_raw(int64_t ptr, int64_t values);
+int64_t  rt_write_u32s_strided_to_raw(int64_t ptr, int64_t capacity_bytes,
+                                      int64_t destination_row_bytes, int64_t values,
+                                      int64_t source_stride, int64_t source_x,
+                                      int64_t source_y, int64_t width, int64_t height);
+
+/* Raw pixel transfer (runtime_native.c) */
+int64_t  rt_write_u32s_to_raw(int64_t ptr, int64_t values);
+int64_t  rt_write_u32s_strided_to_raw(int64_t ptr, int64_t capacity_bytes,
+                                      int64_t destination_row_bytes, int64_t values,
+                                      int64_t source_stride, int64_t source_x,
+                                      int64_t source_y, int64_t width, int64_t height);
 
 #ifdef __cplusplus
 }

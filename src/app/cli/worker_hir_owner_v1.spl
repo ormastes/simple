@@ -40,6 +40,18 @@ pub fn worker_hir_cleanup_deadline_v1(existing: i64, now: i64) -> i64:
 pub fn worker_hir_should_emit_stderr_v1(already_emitted: bool, has_stderr: bool) -> bool:
     (not already_emitted) and has_stderr
 
+# Preserve -2 when a worker is retired for deadline expiry even if the V4
+# process observation receipt carries signal_number/CleanupFrozen from the
+# parent's forced retirement; otherwise treat cleanup/signal terminations as -1.
+# reason: pure exit-code classifier for unit verification across V4 receipt flags
+@allow(primitive_api)
+pub fn worker_hir_reaped_exit_code_v1(cancelled: bool, deadline_expired: bool,
+        cleanup: bool, has_failure_phase: bool, signal_number: i64, exit_code: i64) -> i64:
+    if deadline_expired: return -2
+    if cleanup or has_failure_phase or signal_number != 0: return -1
+    if cancelled: return -2
+    exit_code
+
 # Launch wall budget for one HIR worker. The ceiling is the named V4 bound
 # (runtime_process_owned.c rejects a larger wall_budget_ns with EINVAL); a
 # worker retired at the clamped budget is reaped and sealed like any other
@@ -116,6 +128,7 @@ pub class WorkerHirOwnerV1:
     deadline_ms: i64
     var cleanup_deadline_ms: i64
     var cancelled: bool
+    var deadline_expired: bool
     var uncertain_launch: bool
     var done: bool
     var stopped: bool
@@ -181,7 +194,9 @@ pub class WorkerHirOwnerV1:
             return
         if cancel_requested or now >= self.deadline_ms:
             self.cancelled = true
-            if self.code == 0: self.code = -2
+            if not cancel_requested and now >= self.deadline_ms:
+                self.deadline_expired = true
+            if self.code == 0 or self.deadline_expired: self.code = -2
             self.reason = worker_hir_cancel_reason_v1(self.reason, cancel_requested, now,
                 self.deadline_ms, self.budget_ms)
         if self.cancelled and self.cleanup_deadline_ms == 0:
@@ -257,9 +272,13 @@ pub class WorkerHirOwnerV1:
                                                 self.cancelled = true
                                             case Ok(released):
                                                 if released:
-                                                    self.code = if self.cancelled: -2 else: receipt.packet.exit_code
-                                                    if cleanup or receipt.packet.failure_phase != ProcessObservationFailurePhaseV4.Unknown or receipt.packet.signal_number != 0:
-                                                        self.code = -1
+                                                    self.code = worker_hir_reaped_exit_code_v1(
+                                                        self.cancelled,
+                                                        self.deadline_expired,
+                                                        cleanup,
+                                                        receipt.packet.failure_phase != ProcessObservationFailurePhaseV4.Unknown,
+                                                        receipt.packet.signal_number,
+                                                        receipt.packet.exit_code)
                                                     if not receipt.stdout.is_empty():
                                                         match bytes_to_text_checked(receipt.stdout):
                                                             case Ok(t): print(t)
@@ -290,8 +309,8 @@ fn _worker_hir_owner_start_with_pin_v1(profile: WorkerHirProfileV1, binary: text
         capability_bits: i64, owns_exec_pin: bool) -> WorkerHirOwnerV1:
     var owner = WorkerHirOwnerV1(executable: [executable], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
-        uncertain_launch: false, done: false, stopped: false, code: -1, reason: "",
-        budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: owns_exec_pin)
+        deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
+        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: owns_exec_pin)
     if executable.closed:
         owner.reason = "HIR worker shared launch pin is closed"
         owner.close_pins()
@@ -305,6 +324,8 @@ fn _worker_hir_owner_start_with_pin_v1(profile: WorkerHirProfileV1, binary: text
     owner.directory = [directory]
     val remaining_ms = worker_hir_remaining_budget_v1(profile.deadline_ms, time_now_monotonic_ms())
     if remaining_ms <= 0:
+        owner.deadline_expired = true
+        owner.code = -2
         owner.reason = "HIR worker deadline expired"
         owner.close_pins()
         return owner
@@ -408,8 +429,8 @@ pub fn worker_hir_owner_start_borrowed_v1(profile: WorkerHirProfileV1, binary: t
         shard: text, shared_pin: WorkerHirSharedExecPinV1) -> WorkerHirOwnerV1:
     var owner = WorkerHirOwnerV1(executable: [], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
-        uncertain_launch: false, done: false, stopped: false, code: -1, reason: "",
-        budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: false)
+        deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
+        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: false)
     if _worker_hir_has_unretired_authority_v1():
         owner.reason = if shared_pin._reason != "": shared_pin._reason else: "an earlier HIR owner still lacks retirement authority"
         owner.uncertain_launch = true
@@ -465,8 +486,8 @@ pub fn worker_hir_owner_start_v1(profile: WorkerHirProfileV1, binary: text,
         shard: text) -> WorkerHirOwnerV1:
     var owner = WorkerHirOwnerV1(executable: [], directory: [], reservations: [],
         deadline_ms: profile.deadline_ms, cleanup_deadline_ms: 0, cancelled: false,
-        uncertain_launch: false, done: false, stopped: false, code: -1, reason: "",
-        budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: true)
+        deadline_expired: false, uncertain_launch: false, done: false, stopped: false,
+        code: -1, reason: "", budget_ms: 0, _stderr_emitted: false, _owns_exec_pin: true)
     if _worker_hir_has_unretired_authority_v1():
         owner.reason = "an earlier HIR owner still lacks retirement authority"
         owner.uncertain_launch = true

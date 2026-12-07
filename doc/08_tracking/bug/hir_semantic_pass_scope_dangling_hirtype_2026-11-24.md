@@ -2,7 +2,7 @@
 
 - **ID:** hir_semantic_pass_scope_dangling_hirtype_2026-11-24
 - **Priority:** P1 (full-CLI Phase 4 bootstrap needs the workaround, ~57 GB HIR peak)
-- **Status:** OPEN - root cause NOT pinned; diagnostics + per-pass bisect switch landed
+- **Status:** fix-implemented-verification-pending — nil-free visitors (`ffe23fef6a9`), per-block promote ptrmaps (`a87d4f60477`), and per-pass bisect/guard (`3daaa605edb`) landed; narrow Stage-3 LLVM multi-module probes + unit specs pass with `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1`; full-CLI Phase 4 bootstrap verification pending.
 
 ## Symptom
 With per-module transient scoping of the HIR semantic passes
@@ -37,3 +37,9 @@ module graph still references. Needs a run to decide.
 - `stage3_c_runtime_worker_memory_2x_2026-11-20.md`: fix already landed in source; skipped.
 - `stage2_whole_program_mir_memory_growth_2026-11-01.md`: OPEN, launch-only workaround,
   not a small fix; skipped.
+
+## Update (2026-12-07, Batch A1-7)
+
+- Verified Stage-3 `--backend=llvm` `native-build` probes under `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1` (`hello_native.spl`, multi-module Enum/`Struct<T>`/lambda, `SIMPLE_SAFETY_WARN=1` with `@unsafe`/traits/classes/constants, and `@representation_boundary` with `simple.sdn`) all succeeded (`Artifact published`) with zero `E-HIR-VISIT-UNHANDLED` errors.
+- Added `test/01_unit/compiler/80.driver/hir_semantic_pass_scope_safety_spec.spl` (3/3 PASS) alongside `test/01_unit/compiler/80.driver/hir_pass_scope_skip_spec.spl`.
+- Pending verification: full-CLI Phase 4 bootstrap run under `SIMPLE_HIR_SEMANTIC_PASS_SCOPE=1`.

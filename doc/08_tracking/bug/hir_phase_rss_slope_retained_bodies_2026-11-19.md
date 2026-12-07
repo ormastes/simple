@@ -1,6 +1,6 @@
 # HIR phase RSS grows ~6 MiB per module at scale (compiler_cli_build exit 88)
 
-- **Status:** open. The bodies part is fixed: MIR shard interface-only HIR is default on since 2026-12-07. The remaining symbol-table slope is tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`
+- **Status:** fix-implemented-verification-pending — bodies part fixed in `51d4f0bf563` (MIR shard interface-only HIR default on, `hir_rss_slope_budget.shs --selftest` 17/17 PASS); remaining symbol-table slope tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`; full `compiler_cli_build` phase-log slope run pending.
 - **Found:** 2026-11-19, phase 2 bootstrap at `2cf8e62e41f`
 - **Severity:** P1. Blocks phase 2 admission (`stage2-compiler-tests` row `compiler_cli_build`)
 - **Budget check (failing spec):** `test/05_perf/compiler/hir/hir_rss_slope_budget.shs`
@@ -113,3 +113,8 @@ Nothing below explains that slope, and the budget gate is NOT re-based.
   (>1000 modules) to fit the slope after first-touch saturation, with
   per-phase owners (symbol table, phase memos, frontend registries) sized
   separately.
+
+## Update (2026-12-07, Batch A1-7)
+
+- Verified `sh test/05_perf/compiler/hir/hir_rss_slope_budget.shs --selftest` PASS (17 fixtures) after `51d4f0bf563` / `592bdfeb4b7`.
+- Pending verification: full `compiler_cli_build` `SIMPLE_PHASE_RSS` slope measurement `< 1600 KiB/module` (remaining symbol-table growth tracked in `hir_mir_shard_retention_symbol_tables_2026-12-07.md`).

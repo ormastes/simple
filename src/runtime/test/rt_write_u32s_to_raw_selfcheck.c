@@ -21,7 +21,16 @@ extern int8_t rt_array_push(SplArray* array, int64_t value);
 extern int8_t rt_array_set(SplArray* array, int64_t idx, int64_t value);
 extern int64_t rt_value_int(int64_t value);
 extern int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values);
+extern int64_t rt_write_u32s_strided_to_raw(int64_t ptr, int64_t capacity_bytes,
+                                            int64_t destination_row_bytes, int64_t values,
+                                            int64_t source_stride, int64_t source_x,
+                                            int64_t source_y, int64_t width, int64_t height);
 extern int64_t rt_write_fill_u32s_to_raw_checksum(int64_t ptr, int64_t values, int64_t count, int64_t expected);
+extern int64_t rt_cpu_arch_name(void);
+extern int64_t rt_string_len(int64_t value);
+extern int64_t rt_font_load_array(int64_t bytes);
+extern int8_t  rt_term_poll(int64_t timeout_ms);
+extern int64_t rt_term_read_timeout(int64_t max_len, int64_t timeout_ms);
 
 static int failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { printf("FAIL: %s\n", msg); failures++; } } while (0)
@@ -66,6 +75,26 @@ int main(void) {
     CHECK(rt_write_fill_u32s_to_raw_checksum(dst, (int64_t)(intptr_t)fill, 2, 5) == 0, "count != len -> 0");
     CHECK(rt_write_fill_u32s_to_raw_checksum(dst, (int64_t)(intptr_t)fill, 3, -1) == 0, "negative expected -> 0");
     CHECK(rt_write_fill_u32s_to_raw_checksum(0, (int64_t)(intptr_t)fill, 3, 5) == 0, "null ptr -> 0");
+
+    /* 6. strided rectangle blit + bounds rejection (file_ops.rs:3945 parity). */
+    uint32_t strided_out[10] = {0};
+    SplArray* grid = rt_array_new(9);
+    for (int i = 0; i < 9; i++) rt_array_push(grid, rt_value_int(100 + i));
+    int64_t sdst = (int64_t)(intptr_t)strided_out;
+    CHECK(rt_write_u32s_strided_to_raw(sdst, 10 * 4, 5 * 4, (int64_t)(intptr_t)grid, 3, 1, 1, 2, 2) == 4,
+          "strided 2x2 write returns 4");
+    CHECK(strided_out[0] == 104u && strided_out[1] == 105u &&
+          strided_out[5] == 107u && strided_out[6] == 108u, "strided 2x2 pixels copied");
+    CHECK(strided_out[2] == 0u && strided_out[7] == 0u, "strided padding untouched");
+    CHECK(rt_write_u32s_strided_to_raw(sdst, 6 * 4, 5 * 4, (int64_t)(intptr_t)grid, 3, 1, 1, 2, 2) == 0,
+          "strided capacity overflow -> 0");
+    CHECK(rt_write_u32s_strided_to_raw(sdst, 10 * 4, 5 * 4, (int64_t)(intptr_t)grid, 3, 2, 1, 2, 2) == 0,
+          "strided source_x overflow -> 0");
+    CHECK(rt_cpu_arch_name() != 0 && rt_string_len(rt_cpu_arch_name()) > 0, "cpu arch non-empty");
+    CHECK(rt_font_load_array(0) == 0 && rt_font_load_array((int64_t)(intptr_t)rt_byte_array_new_len(4)) == 0,
+          "font_load_array rejects short/null");
+    CHECK(rt_string_len(rt_term_read_timeout(0, 0)) == 0, "term_read_timeout(0) -> empty");
+    (void)rt_term_poll(0);
 
     if (failures) { printf("rt_write_u32s_to_raw_selfcheck: %d failure(s)\n", failures); return 1; }
     printf("rt_write_u32s_to_raw_selfcheck: PASS\n");

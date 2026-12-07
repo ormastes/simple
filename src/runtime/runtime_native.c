@@ -26206,6 +26206,49 @@ int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values) {
     return len;
 }
 
+/* file_ops.rs:2702 / core_array_ops.spl:677 -- copy a checked strided
+ * rectangle from a Simple [u32] array into packed raw u32 storage. Every bound
+ * is checked before the first byte write; returns width*height or 0 on error. */
+int64_t rt_write_u32s_strided_to_raw(int64_t ptr, int64_t capacity_bytes,
+                                     int64_t destination_row_bytes, int64_t values,
+                                     int64_t source_stride, int64_t source_x,
+                                     int64_t source_y, int64_t width, int64_t height) {
+    if (ptr <= 0 || capacity_bytes < 0 || destination_row_bytes <= 0 ||
+        source_stride <= 0 || source_x < 0 || source_y < 0 ||
+        width <= 0 || height <= 0 ||
+        width > destination_row_bytes / 4 || width > source_stride ||
+        source_x > source_stride - width) {
+        return 0;
+    }
+    if (width > INT64_MAX / 4) return 0;
+    int64_t row_bytes = width * 4;
+    if (row_bytes > capacity_bytes) return 0;
+    RtCoreArray* ca = rt_core_as_array(values);
+    if (!ca || (ca->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) return 0;
+    SplArray* a = (SplArray*)(uintptr_t)values;
+    int64_t src_len = rt_array_len(a);
+    if (source_y > INT64_MAX - height) return 0;
+    if (source_y + height > src_len / source_stride) return 0;
+    if (height > INT64_MAX / width) return 0;
+    int64_t copied = width * height;
+    if (height - 1 > (capacity_bytes - row_bytes) / destination_row_bytes) return 0;
+
+    uint8_t* dst = (uint8_t*)(uintptr_t)ptr;
+    for (int64_t row = 0; row < height; row++) {
+        int64_t source_base = (source_y + row) * source_stride + source_x;
+        int64_t destination_base = row * destination_row_bytes;
+        for (int64_t col = 0; col < width; col++) {
+            uint32_t word = (uint32_t)spl_core_array_elem_as_int(ca, rt_array_get(a, source_base + col));
+            uint8_t* p = dst + (size_t)(destination_base + col * 4);
+            p[0] = (uint8_t)(word & 0xffu);
+            p[1] = (uint8_t)((word >> 8) & 0xffu);
+            p[2] = (uint8_t)((word >> 16) & 0xffu);
+            p[3] = (uint8_t)((word >> 24) & 0xffu);
+        }
+    }
+    return copied;
+}
+
 /* file_ops.rs:2040 -- copy an exact FillU32 result (count == len, every word
  * equal to `expected`) and return its wire checksum: sum of (word & 0x7fffffff)
  * mod 2147483647, 1 standing in for 0, -1 when any word differs from expected,
