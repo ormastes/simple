@@ -3,7 +3,7 @@
 Design and implementation plan · 2026-12-07 KST · `ormastes/simple`, `release/1.0.0`  
 Source snapshot [`079dd545636e`](https://github.com/ormastes/simple/commit/079dd545636e61d067d1d46acea43a9a205f9095). Measurements quoted below come from repository reports. This review inspected source and specifications. No compiler, GPU, or peer benchmarks were run for this document.
 
-**Carbon Master Plan (incl. AMD Vulkan target):** [gpu_frontend_portable_simd_vulkan_carbon_plan_2026-12-07.md](../../../03_plan/compiler/frontend/gpu_frontend_portable_simd_vulkan_carbon_plan_2026-12-07.md)
+**Carbon Master Plan (incl. AMD Vulkan target):** [gpu_frontend_portable_simd_vulkan_carbon_plan_2026-12-07.md](../../../03_plan/compiler/frontend/gpu_frontend_portable_simd_vulkan_carbon_plan_2026-12-07.md) · **Shared CPU/GPU Parser Interface:** [gpu_parser_cpu_shared_interface_carbon_design_v1.md](gpu_parser_cpu_shared_interface_carbon_design_v1.md)
 
 ---
 
