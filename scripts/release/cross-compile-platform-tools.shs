@@ -15,6 +15,8 @@
 #   core          : simple_mcp_server, simple_lsp_mcp_server, simple_test_runner,
 #                   simple_build_runner, simple_interpreter
 #   caret         : caret, cs
+#   devhub        : devhub
+#   caret_devhub  : caret, cs, devhub
 #   macos_sandbox : macos_sandbox_worker, macos_sandbox_host
 #   all           : core + serial_mcp, sj, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli
 set -eu
@@ -28,6 +30,8 @@ ALL_PLATFORMS="linux-x86_64 linux-aarch64 linux-riscv64 windows-x86_64 windows-a
 MCP_TOOLS="simple_mcp_server,simple_lsp_mcp_server,serial_mcp,t32_mcp,t32_lsp_mcp"
 CORE_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter"
 CARET_TOOLS="caret,cs"
+DEVHUB_TOOLS="devhub"
+CARET_DEVHUB_TOOLS="caret,cs,devhub"
 MACOS_SANDBOX_TOOLS="macos_sandbox_worker,macos_sandbox_host"
 ALL_TOOLS="simple_mcp_server,simple_lsp_mcp_server,simple_test_runner,simple_build_runner,simple_interpreter,serial_mcp,sj,cmm_lsp,t32_mcp,t32_lsp_mcp,t32_cli"
 
@@ -44,7 +48,7 @@ Options:
   --simple-rc-tag <tag>      Simple RC tag that supplied --compiler (recorded in receipt)
   --out <dir>                Output directory for bin/, logs/, receipt.sdn
   --source-root <dir>        Repository root (default: script repo root)
-  --tools <spec>             all (default) | core | mcp | caret | macos_sandbox | comma-separated tool names
+  --tools <spec>             all (default) | core | mcp | caret | devhub | caret_devhub | macos_sandbox | comma-separated tool names
   --composition <spec>       auto (default -> core-host-slim if present) | core-host-slim | default
   --variant <mode>           release (default) | debug
   --link-mode <mode>         Link mode: one-binary (default) | dynlib | static
@@ -207,6 +211,8 @@ resolve_tools_csv() {
     core) echo "$CORE_TOOLS" ;;
     mcp) echo "$MCP_TOOLS" ;;
     caret) echo "$CARET_TOOLS" ;;
+    devhub) echo "$DEVHUB_TOOLS" ;;
+    caret_devhub) echo "$CARET_DEVHUB_TOOLS" ;;
     macos_sandbox) echo "$MACOS_SANDBOX_TOOLS" ;;
     *) echo "$1" ;;
   esac
@@ -293,6 +299,15 @@ resolve_tool() {
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim src/os"
       else
         TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only src/os"
+      fi
+      ;;
+    devhub)
+      TOOL_ENTRY="src/app/devhub/main.spl"
+      TOOL_KIND="cli"
+      if [ "$COMPOSITION" = "core-host-slim" ]; then
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/core_host_slim"
+      else
+        TOOL_EXTRA_SOURCES="src/compositions/cuda_disabled src/compositions/backends_host_only"
       fi
       ;;
     macos_sandbox_worker)
@@ -512,6 +527,15 @@ smoke_tool_on_host() {
       return 1
       ;;
     *)
+      if [ "$_tname" = "devhub" ]; then
+        _help_out=$($_timeout_cmd "$_art" --help 2>/dev/null || true)
+        if printf '%s' "$_help_out" | grep -Fq 'devhub'; then
+          echo "smoke PASS [cli] $_tname"
+          return 0
+        fi
+        echo "smoke FAIL [cli] $_tname (--help did not contain devhub)" >&2
+        return 1
+      fi
       if $_timeout_cmd "$_art" --help >/dev/null 2>&1 || $_timeout_cmd "$_art" --version >/dev/null 2>&1; then
         echo "smoke PASS [cli] $_tname"
         return 0
@@ -528,7 +552,7 @@ run_selftest() {
   for _p in $ALL_PLATFORMS; do
     resolve_platform "$_p" || { echo "SELFTEST FAIL: rejected platform $_p" >&2; exit 1; }
   done
-  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t" || { echo "SELFTEST FAIL: rejected tool $_t" >&2; exit 1; }
   done
   if resolve_tool "nonexistent_tool_xyz" >/dev/null 2>&1; then
@@ -580,7 +604,14 @@ run_selftest() {
   _dry_macsb=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/macsb" --tools macos_sandbox --dry-run)
   printf '%s\n' "$_dry_macsb" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_worker' || { echo "SELFTEST FAIL: missing macos_sandbox_worker" >&2; exit 1; }
   printf '%s\n' "$_dry_macsb" | grep -Fqx 'TOOL_ARTIFACT=macos_sandbox_host' || { echo "SELFTEST FAIL: missing macos_sandbox_host" >&2; exit 1; }
-  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 15 tools + dry-run verified)"
+  _dry_cdev=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/cdev" --tools caret_devhub --dry-run)
+  printf '%s\n' "$_dry_cdev" | grep -Fqx 'TOOL_ARTIFACT=caret' || { echo "SELFTEST FAIL: missing caret in caret_devhub" >&2; exit 1; }
+  printf '%s\n' "$_dry_cdev" | grep -Fqx 'TOOL_ARTIFACT=cs' || { echo "SELFTEST FAIL: missing cs in caret_devhub" >&2; exit 1; }
+  printf '%s\n' "$_dry_cdev" | grep -Fqx 'TOOL_ARTIFACT=devhub' || { echo "SELFTEST FAIL: missing devhub in caret_devhub" >&2; exit 1; }
+  printf '%s\n' "$_dry_cdev" | grep -Fqx 'TOOL_EXTRA_SOURCES=devhub:src/compositions/cuda_disabled src/compositions/core_host_slim' || { echo "SELFTEST FAIL: missing core_host_slim for devhub" >&2; exit 1; }
+  _dry_devhub_def=$(sh "$0" --platform darwin-arm64 --compiler /bin/true --out "$_st_tmp/devhub-def" --tools devhub --composition=default --dry-run)
+  printf '%s\n' "$_dry_devhub_def" | grep -Fqx 'TOOL_EXTRA_SOURCES=devhub:src/compositions/cuda_disabled src/compositions/backends_host_only' || { echo "SELFTEST FAIL: unexpected extra sources for devhub --composition=default" >&2; exit 1; }
+  echo "PASS — cross-compile-platform-tools selftest (11 platforms, 16 tools + dry-run verified)"
   exit 0
 }
 
@@ -669,7 +700,7 @@ if [ "$DO_LIST_PLATFORMS" -eq 1 ]; then
   exit 0
 fi
 if [ "$DO_LIST_TOOLS" -eq 1 ]; then
-  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
+  for _t in $(printf '%s' "$ALL_TOOLS,$CARET_TOOLS,$DEVHUB_TOOLS,$MACOS_SANDBOX_TOOLS" | tr ',' ' '); do
     resolve_tool "$_t"
     printf '%s\t%s\t%s\n' "$TOOL_NAME" "$TOOL_KIND" "$TOOL_ENTRY"
   done
