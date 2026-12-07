@@ -1,0 +1,287 @@
+"""
+# Build Go / Bun / 2x2x2 Packaging & Replay Matrix Specification (W5)
+
+**Feature IDs:** #BP-W5-BUN-WEB
+**Category:** Performance / Build Benchmark Matrix
+**Status:** Active
+**Plan:** doc/03_plan/compiler/perf/making_simple_competitive_with_go_native_builds_carbon_addendum_2026-12-07.md
+
+## Overview
+
+Verifies the W5 extensions to `scripts/check/profile-cross-language-full-matrix.shs`
+and `scripts/check/lib/cross_language_hello_build.py`:
+1. 2x2x2 static/shared packaging factorial sweep (`SIMPLE_LINKER`,
+   `SIMPLE_LINK_STRATEGY`, `SIMPLE_RUNTIME_C_PROFILE`, `SIMPLE_RUNTIME_SHARED`).
+2. Isolated compile-only and link-only replay lanes consuming
+   `SIMPLE_LINK_REPLAY_MANIFEST_OUT` SDN manifests alongside Go `1.27.4`
+   action replay (explicitly `unavailable` when Go is absent, never fabricated).
+3. Bun `1.4.5` (`bun run`, `bun build`, `bun build --compile`, and minimal
+   web app HTTP-200 probe) and Go `1.27.4` comparators.
+4. SDN-by-default receipt generation with explicit `--format json` export.
+5. SPipe layout hygiene (`0` executable `*_spec.spl` files under `doc/06_spec`).
+"""
+
+# @manual_section: Build Go, Bun, 2x2x2 packaging & replay matrix (BP-W5-BUN-WEB)
+# @tag: perf, benchmark, cross-language, bun, go, factorial, replay, sdn, json
+# @req BP-W5-01 BP-W5-02 BP-W5-03 BP-W5-04
+
+use std.spec.{describe, context, it, step, expect}
+use std.io_runtime.{
+    process_run, process_run_timeout, file_exists, file_read, file_write, file_delete,
+    dir_create_all, dir_walk, dir_remove_all
+}
+use std.common.json.parser.{json_parse}
+use std.common.json.serializer.{json_serialize}
+
+val MATRIX_SCRIPT = "scripts/check/profile-cross-language-full-matrix.shs"
+val HELLO_PY = "scripts/check/lib/cross_language_hello_build.py"
+val SPEC_ART_DIR = "build/test-artifacts/05_perf/build_go_bun_spec"
+
+fn find_python_cmd() -> text:
+    val (_, _, rc_py) = process_run("python", ["--version"])
+    if rc_py == 0:
+        return "python"
+    "python3"
+
+fn find_bun_path() -> text:
+    val (out_win, _, rc_win) = process_run("where.exe", ["bun"])
+    if rc_win == 0:
+        val lines = out_win.trim().split("\n")
+        if lines.len() > 0:
+            val first = lines[0].trim()
+            if first != "":
+                return first.replace("\\", "/")
+    val (out_sh, _, rc_sh) = process_run("sh", ["-c", "command -v bun 2>/dev/null || :"])
+    val trimmed = out_sh.trim()
+    if rc_sh == 0 and trimmed != "":
+        return trimmed
+    ""
+
+describe "BP-W5-BUN-WEB Cross-Language Matrix Extensions":
+    context "CLI contract and fail-closed option validation":
+        it "documents --format, --lane, factorial, replay, and Bun/Go options on --help":
+            step("Invoke profile-cross-language-full-matrix.shs --help")
+            val (stdout, stderr, code) = process_run("sh", [MATRIX_SCRIPT, "--help"])
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("--format sdn|json")
+            expect(stdout).to_contain("--lane all|core|factorial|replay|bun-web")
+            expect(stdout).to_contain("--simple-static-compiler PATH")
+            expect(stdout).to_contain("--simple-shared-compiler PATH")
+            expect(stdout).to_contain("--link-replay-manifest PATH")
+            expect(stdout).to_contain("factorial_matrix")
+            expect(stdout).to_contain("compile_only_replay")
+            expect(stdout).to_contain("link_only_replay")
+            expect(stdout).to_contain("bun_web_matrix")
+
+        it "rejects invalid --format and --lane values with exit code 2":
+            step("Reject unsupported output format")
+            val (_, fmt_err, fmt_code) = process_run("sh", [MATRIX_SCRIPT, "--format", "yaml"])
+            expect(fmt_code).to_equal(2)
+            expect(fmt_err).to_contain("error=invalid_format")
+
+            step("Reject unsupported matrix lane")
+            val (_, lane_err, lane_code) = process_run("sh", [MATRIX_SCRIPT, "--lane", "bogus"])
+            expect(lane_code).to_equal(2)
+            expect(lane_err).to_contain("error=invalid_lane")
+
+        it "wires required environment variables and target peer versions across the matrix harness":
+            step("Read matrix shell harness and Python controller and validate pinned contracts")
+            val body = file_read(MATRIX_SCRIPT)
+            val py_body = file_read(HELLO_PY)
+            expect(body).to_contain("SIMPLE_RUNTIME_C_PROFILE")
+            expect(body).to_contain("SIMPLE_LINK_REPLAY_MANIFEST_OUT")
+            expect(body).to_contain("bun_target_version:")
+            expect(body).to_contain("1.4.5")
+            expect(body).to_contain("go_target_version:")
+            expect(body).to_contain("1.27.4")
+            expect(py_body).to_contain("SIMPLE_LINKER")
+            expect(py_body).to_contain("SIMPLE_LINK_STRATEGY")
+            expect(py_body).to_contain("SIMPLE_RUNTIME_C_PROFILE")
+            expect(py_body).to_contain("SIMPLE_RUNTIME_SHARED")
+            expect(py_body).to_contain("SIMPLE_LINK_REPLAY_MANIFEST_OUT")
+
+    context "Python controller selftest and 2x2x2 packaging factorial sweep":
+        it "passes all 49 controller selftest assertions for factorial, replay, web HTTP-200, and SDN/JSON":
+            step("Run cross_language_hello_build.py --selftest")
+            val py = find_python_cmd()
+            val (stdout, stderr, code) = process_run_timeout(py, [HELLO_PY, "--selftest"], 120000)
+            expect(stderr).to_equal("")
+            expect(code).to_equal(0)
+            expect(stdout).to_contain("cross_language_hello_cache_contract=true controls=49")
+
+        it "emits all 8 cells (2x2x2) with fail-closed unavailable status when compiler binaries are absent":
+            step("Execute w5-matrix factorial lane without compiler binaries")
+            val py = find_python_cmd()
+            val fac_dir = SPEC_ART_DIR + "/factorial"
+            val fac_tsv = fac_dir + "/factorial_matrix.tsv"
+            val _ = dir_remove_all(fac_dir)
+            expect(dir_create_all(fac_dir)).to_equal(true)
+
+            val (_, stderr, code) = process_run(py, [
+                HELLO_PY, "--mode", "w5-matrix", "--w5-lane", "factorial",
+                "--root", ".", "--scratch", fac_dir + "/scratch", "--evidence", fac_dir + "/ev",
+                "--runs", "1", "--warmups", "0", "--factorial-tsv", fac_tsv
+            ])
+            expect(code).to_equal(0)
+            expect(file_exists(fac_tsv)).to_equal(true)
+
+            val raw = file_read(fac_tsv)
+            expect(raw).to_contain("F01\tstatic\tstatic\tstatic\tinternal\tlatency\tcore\t0")
+            expect(raw).to_contain("F02\tstatic\tstatic\tshared\tinternal\tlatency\tcore\t1")
+            expect(raw).to_contain("F03\tstatic\tshared\tstatic\tlld\tthroughput\tcore\t0")
+            expect(raw).to_contain("F04\tstatic\tshared\tshared\tlld\tthroughput\tcore\t1")
+            expect(raw).to_contain("F05\tshared\tstatic\tstatic\tinternal\tlatency\tcore\t0")
+            expect(raw).to_contain("F06\tshared\tstatic\tshared\tinternal\tlatency\tcore\t1")
+            expect(raw).to_contain("F07\tshared\tshared\tstatic\tlld\tthroughput\tcore\t0")
+            expect(raw).to_contain("F08\tshared\tshared\tshared\tlld\tthroughput\tcore\t1")
+            expect(raw).to_contain("compiler-packaging-static-unavailable")
+            expect(raw).to_contain("compiler-packaging-shared-unavailable")
+            val _ = dir_remove_all(fac_dir)
+
+    context "Isolated compile-only / link-only replay and SDN-default / JSON export":
+        it "replays raw linker argv from a SIMPLE_LINK_REPLAY_MANIFEST_OUT SDN manifest and reports honest Go unavailability":
+            step("Prepare a verified replay object, mock linker script, and SDN replay manifest")
+            val py = find_python_cmd()
+            val rep_dir = SPEC_ART_DIR + "/replay"
+            val _ = dir_remove_all(rep_dir)
+            expect(dir_create_all(rep_dir)).to_equal(true)
+
+            val obj_path = rep_dir + "/sample.o"
+            val linker_py = rep_dir + "/linker_shim.py"
+            val manifest_path = rep_dir + "/replay.sdn"
+            val comp_tsv = rep_dir + "/compile_only_replay.tsv"
+            val link_tsv = rep_dir + "/link_only_replay.tsv"
+
+            expect(file_write(obj_path, "SIMPLE_OBJ_FIXTURE")).to_equal(true)
+            expect(file_write(linker_py, "import pathlib, sys\nout = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\nout.write_bytes(b'LINKED_BINARY_PAYLOAD')\n")).to_equal(true)
+
+            val (py_exe_out, _, py_rc) = process_run(py, ["-c", "import sys; print(sys.executable)"])
+            expect(py_rc).to_equal(0)
+            val py_exe = py_exe_out.trim().replace("\\", "/")
+
+            val manifest_sdn =
+                "schema: simple-link-replay-manifest-v1\n" +
+                "linker_bin: \"" + py_exe + "\"\n" +
+                "linker_engine: \"internal\"\n" +
+                "link_strategy: \"latency\"\n" +
+                "cwd: \".\"\n\n" +
+                "arguments |index, value|\n" +
+                "    0, \"" + py_exe + "\"\n" +
+                "    1, \"" + linker_py + "\"\n" +
+                "    2, \"-o\"\n" +
+                "    3, \"placeholder.bin\"\n\n" +
+                "inputs |path, bytes|\n" +
+                "    \"" + obj_path + "\", 18\n"
+            expect(file_write(manifest_path, manifest_sdn)).to_equal(true)
+
+            step("Execute w5-matrix replay lane consuming the SDN manifest")
+            val (_, rep_err, rep_code) = process_run(py, [
+                HELLO_PY, "--mode", "w5-matrix", "--w5-lane", "replay",
+                "--root", ".", "--scratch", rep_dir + "/scratch", "--evidence", rep_dir + "/ev",
+                "--runs", "2", "--warmups", "1",
+                "--link-replay-manifest", manifest_path,
+                "--compile-replay-tsv", comp_tsv,
+                "--link-replay-tsv", link_tsv
+            ])
+            expect(rep_code).to_equal(0)
+            expect(file_exists(comp_tsv)).to_equal(true)
+            expect(file_exists(link_tsv)).to_equal(true)
+
+            val comp_body = file_read(comp_tsv)
+            val link_body = file_read(link_tsv)
+            expect(comp_body).to_contain("simple\temit-object\tunavailable\t0")
+            expect(link_body).to_contain("simple\tinternal\tlatency\tcomplete\t2\t")
+            expect(link_body).to_contain("\t1\t18\t")
+            expect(link_body).to_contain("\tmeasured-link-replay")
+            if comp_body.contains("go\tcompile\tunavailable"):
+                expect(comp_body).to_contain("toolchain-not-found")
+                expect(link_body).to_contain("go\tgo-link\tnative\tunavailable\t0\tunavailable\tunavailable\tunavailable")
+
+            step("Convert SDN receipt to explicit JSON export and validate schema + null unavailable fields")
+            val sdn_sample = rep_dir + "/receipt.sdn"
+            val json_sample = rep_dir + "/receipt.json"
+            val receipt_text =
+                "schema: cross-language-full-matrix-v1\n" +
+                "format: \"sdn\"\n" +
+                "bun_target_version: \"1.4.5\"\n" +
+                "go_target_version: \"1.27.4\"\n" +
+                "runs: 2\n\n" +
+                "factorial_matrix |cell_id, compiler_packaging, linker_invocation, target_runtime_linkage, status, samples, p50_us|\n" +
+                "    F01, static, static, static, unavailable, 0, unavailable\n\n" +
+                "link_only_replay |lang, linker_engine, link_strategy, status, samples, p50_us, artifact_bytes|\n" +
+                "    simple, internal, latency, complete, 2, 1250, 21\n"
+            expect(file_write(sdn_sample, receipt_text)).to_equal(true)
+
+            val (_, conv_err, conv_code) = process_run(py, [
+                HELLO_PY, "--mode", "sdn-to-json",
+                "--sdn-in", sdn_sample, "--json-out", json_sample
+            ])
+            expect(conv_code).to_equal(0)
+            expect(file_exists(json_sample)).to_equal(true)
+
+            val parsed = json_parse(file_read(json_sample))
+            val rt = json_serialize(parsed)
+            expect(rt).to_contain("\"schema\":\"cross-language-full-matrix-v1\"")
+            expect(rt).to_contain("\"format\":\"json\"")
+            expect(rt).to_contain("\"bun_target_version\":\"1.4.5\"")
+            expect(rt).to_contain("\"go_target_version\":\"1.27.4\"")
+            expect(rt).to_contain("\"p50_us\":null")
+            expect(rt).to_contain("\"p50_us\":1250")
+            val _ = dir_remove_all(rep_dir)
+
+    context "Bun 1.4.5 and Go 1.27.4 comparators + minimal web app fixture":
+        it "measures Bun run/build/compile/web-app first-200 and keeps absent Go unavailable":
+            step("Run w5-matrix bun-web lane")
+            val py = find_python_cmd()
+            val bw_dir = SPEC_ART_DIR + "/bun_web"
+            val bw_tsv = bw_dir + "/bun_web_matrix.tsv"
+            val _ = dir_remove_all(bw_dir)
+            expect(dir_create_all(bw_dir)).to_equal(true)
+
+            val bun_path = find_bun_path()
+            var args: [text] = [
+                HELLO_PY, "--mode", "w5-matrix", "--w5-lane", "bun-web",
+                "--root", ".", "--scratch", bw_dir + "/scratch", "--evidence", bw_dir + "/ev",
+                "--runs", "1", "--warmups", "0", "--bun-web-tsv", bw_tsv
+            ]
+            if bun_path != "":
+                args.push("--bun")
+                args.push(bun_path)
+
+            val (_, bw_err, bw_code) = process_run(py, args)
+            expect(bw_code).to_equal(0)
+            expect(file_exists(bw_tsv)).to_equal(true)
+
+            val bw_body = file_read(bw_tsv)
+            expect(bw_body).to_contain("bun_run_hello\tbun\trun\t")
+            expect(bw_body).to_contain("bun_build_bundle\tbun\tcompile\t")
+            expect(bw_body).to_contain("bun_build_compile\tbun\tcompile\t")
+            expect(bw_body).to_contain("web_app_build\tbun\tcompile\t")
+            expect(bw_body).to_contain("web_app_first_200\tbun\tstartup\t")
+            expect(bw_body).to_contain("web_app_build\tgo\tcompile\t")
+            expect(bw_body).to_contain("web_app_first_200\tgo\tstartup\t")
+            if bun_path != "":
+                expect(bw_body).to_contain("\tcomplete\t1\t")
+                expect(bw_body).to_contain("measured-http-200")
+            else:
+                expect(bw_body).to_contain("bun\trun\tunavailable\tunavailable")
+            if bw_body.contains("web_app_build\tgo\tcompile\tunavailable"):
+                expect(bw_body).to_contain("web_app_first_200\tgo\tstartup\tunavailable\tunavailable\t0\tunavailable\tunavailable\tunavailable\tunavailable\tunavailable\tnone\ttoolchain-not-found")
+            val _ = dir_remove_all(bw_dir)
+
+    context "SPipe documentation layout hygiene":
+        it "keeps doc/06_spec strictly free of executable *_spec.spl files and retains Markdown manual":
+            step("Walk doc/06_spec to verify zero *_spec.spl files")
+            val files = dir_walk("doc/06_spec")
+            var spl_count: i64 = 0
+            for f in files:
+                if f.ends_with("_spec.spl"):
+                    spl_count = spl_count + 1
+            expect(spl_count).to_equal(0)
+
+            step("Verify Markdown manual exists under doc/06_spec/05_perf/build_go_bun/")
+            val manual_path = "doc/06_spec/05_perf/build_go_bun/build_go_bun_matrix_spec.md"
+            expect(file_exists(manual_path)).to_equal(true)
+            val manual_text = file_read(manual_path)
+            expect(manual_text.len()).to_be_greater_than(200)
+            expect(manual_text).to_contain("BP-W5-BUN-WEB")
