@@ -27,7 +27,19 @@ use std.http_server.types.{
 use std.http_server.parser.{HttpRequestParser}
 use std.http_server.response.{serialize_response, serialize_response_bytes, add_keepalive_headers}
 use std.http_server.error.{HttpServerError}
-use std.http.headers.{get_header}
+
+val DEFAULT_MAX_KEEPALIVE_REQUESTS: i64 = 1000
+
+fn _connection_has_token(headers: [(text, text)], token: text) -> bool:
+    val target = token.lower()
+    for h in headers:
+        if h.0.lower() == "connection":
+            val parts = h.1.split(",")
+            for part in parts:
+                if part.trim().lower() == target:
+                    return true
+    false
+
 # ============================================================================
 # Connection
 # ============================================================================
@@ -48,7 +60,9 @@ class Connection:
     response_bytes_buf: [u8]
     write_offset: i64
     keepalive: bool
+    force_close: bool
     requests_count: i64
+    max_requests: i64
     created_at: i64
     last_activity: i64
 
@@ -70,10 +84,21 @@ class Connection:
             response_bytes_buf: [],
             write_offset: 0,
             keepalive: true,
+            force_close: false,
             requests_count: 0,
+            max_requests: DEFAULT_MAX_KEEPALIVE_REQUESTS,
             created_at: now,
             last_activity: now
         )
+
+    me set_max_requests(limit: i64):
+        """Bound how many keep-alive requests this connection may serve (<= 0 disables limit)."""
+        self.max_requests = limit
+
+    me mark_force_close():
+        """Force Connection: close after the current response."""
+        self.force_close = true
+        self.keepalive = false
 
     me on_data_received(data: text, now: i64) -> ConnectionAction:
         """Process data received from socket.
@@ -132,11 +157,12 @@ class Connection:
             resp: Response to send
             keepalive_timeout_s: Keep-alive timeout in seconds for header
         """
-        # Determine keepalive from request
+        # Determine keepalive from request and bounded max_requests
         self.keepalive = self.should_keepalive()
 
         val final_resp = add_keepalive_headers(resp, self.keepalive, keepalive_timeout_s)
         self.response_bytes = serialize_response(final_resp)
+        self.response_bytes_buf = []
         self.write_offset = 0
         self.state = ConnectionState.SendingResponse
 
@@ -181,17 +207,34 @@ class Connection:
             now: Current timestamp
 
         Returns:
-            KeepAlive or Close action
+            RequestReady (if pipelined), ContinueReading (keepalive), or Close
         """
         self.last_activity = now
         self.requests_count = self.requests_count + 1
 
-        if self.is_draining():
+        if self.is_draining() or self.force_close:
+            self.state = ConnectionState.Closing
+            return ConnectionAction.Close
+
+        if self.max_requests > 0 and self.requests_count >= self.max_requests:
             self.state = ConnectionState.Closing
             return ConnectionAction.Close
 
         if self.keepalive:
             self.reset_for_keepalive()
+            if self.parser.has_pending_data():
+                self.state = ConnectionState.ReadingRequest
+                val result = self.parser.feed("")
+                match result:
+                    Ok(_):
+                        if self.parser.is_complete():
+                            self.request = self.parser.to_request(self.peer_addr)
+                            self.state = ConnectionState.Routing
+                            return ConnectionAction.RequestReady
+                        else:
+                            return ConnectionAction.ContinueReading
+                    Err(_):
+                        return ConnectionAction.Error(400, "Bad Request")
             ConnectionAction.ContinueReading
         else:
             self.state = ConnectionState.Closing
@@ -219,6 +262,8 @@ class Connection:
         Returns:
             true if connection should be closed
         """
+        if timeout_ms <= 0:
+            return false
         match self.state:
             ConnectionState.KeepAlive:
                 (now - self.last_activity) > timeout_ms
@@ -227,6 +272,8 @@ class Connection:
 
     fn is_read_timeout(now: i64, timeout_ms: i64) -> bool:
         """Check if request read has timed out."""
+        if timeout_ms <= 0:
+            return false
         match self.state:
             ConnectionState.ReadingRequest:
                 (now - self.last_activity) > timeout_ms
@@ -235,6 +282,8 @@ class Connection:
 
     fn is_idle_timeout(now: i64, timeout_ms: i64) -> bool:
         """Check if connection has been idle too long (any state)."""
+        if timeout_ms <= 0:
+            return false
         (now - self.last_activity) > timeout_ms
 
     # ========================================================================
@@ -246,18 +295,25 @@ class Connection:
         self.parser.reset()
         self.request = nil
         self.response_bytes = ""
+        self.response_bytes_buf = []
         self.write_offset = 0
+        self.force_close = false
         self.state = ConnectionState.KeepAlive
 
     fn should_keepalive() -> bool:
         """Determine if connection should be kept alive."""
+        if self.force_close or self.is_draining():
+            return false
+        if self.max_requests > 0 and (self.requests_count + 1) >= self.max_requests:
+            return false
         match self.request:
             Some(req):
-                # HTTP/1.1 defaults to keep-alive
-                val conn_header = get_header(req.headers, "Connection")
-                if conn_header.?:
-                    conn_header.lower() != "close"
-                else:
-                    req.version == "HTTP/1.1"
+                if _connection_has_token(req.headers, "close"):
+                    return false
+                if req.version == "HTTP/1.1":
+                    return true
+                if req.version == "HTTP/1.0":
+                    return _connection_has_token(req.headers, "keep-alive")
+                false
             nil:
                 false

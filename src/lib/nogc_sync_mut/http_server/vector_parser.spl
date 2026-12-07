@@ -41,6 +41,8 @@ use os.smf.provider_loader.{
 
 val HTTP_VECTOR_ABI_DIGEST_V1: text = "f16901349e16de8bb16f0769f492488fff27d0d0bd3b5f15c20b20b25f060600"
 val HTTP_VECTOR_LF_BYTE_V1: u64 = 10
+val HTTP_VECTOR_CROSSOVER_BYTES_V1: i64 = 1024
+val HTTP_VECTOR_INLINE_SCAN_STEP_V1: i64 = 256
 
 class HttpVectorParserSessionV1:
     loader_session: ProviderLoaderSessionV1
@@ -91,11 +93,15 @@ class HttpVectorBufferedReaderV1:
     cursor: i64
     eof: bool
     session: HttpVectorParserSessionV1
+    min_vector_bytes: i64
+    span_admitted: bool
+    chunk_vector_scanned: bool
     provider_attempts: i64
     provider_successes: i64
 
 class HttpVectorRequestParserV1 with HttpRequestParserV1:
     session: HttpVectorParserSessionV1
+    min_vector_bytes: i64 = 0
 
 fn _http_vector_empty_query_v1() -> ProviderSessionQueryV1:
     ProviderSessionQueryV1(
@@ -237,15 +243,84 @@ fn http_vector_parser_session_close_owned_v1(
 
 fn http_vector_request_parser_new_v1(
         session: HttpVectorParserSessionV1) -> HttpVectorRequestParserV1:
-    HttpVectorRequestParserV1(session: session)
+    HttpVectorRequestParserV1(session: session, min_vector_bytes: 0)
+
+fn http_vector_request_parser_with_crossover_v1(
+        session: HttpVectorParserSessionV1,
+        min_vector_bytes: i64) -> HttpVectorRequestParserV1:
+    val threshold = if min_vector_bytes > 0: min_vector_bytes else: 0
+    HttpVectorRequestParserV1(session: session, min_vector_bytes: threshold)
+
+fn http_vector_request_parser_auto_tiered_v1(
+        session: HttpVectorParserSessionV1) -> HttpVectorRequestParserV1:
+    HttpVectorRequestParserV1(
+        session: session, min_vector_bytes: HTTP_VECTOR_CROSSOVER_BYTES_V1)
 
 fn _http_vector_reader_new_v1(stream: TcpStream,
-        session: HttpVectorParserSessionV1) -> HttpVectorBufferedReaderV1:
+        session: HttpVectorParserSessionV1,
+        min_vector_bytes: i64) -> HttpVectorBufferedReaderV1:
     HttpVectorBufferedReaderV1(
         stream: stream,
         current: TcpReadChunkSpanV1(bytes: []),
         cursor: 0, eof: false, session: session,
+        min_vector_bytes: min_vector_bytes,
+        span_admitted: false,
+        chunk_vector_scanned: false,
         provider_attempts: 0, provider_successes: 0)
+
+fn _http_vector_pack_span_v1(bytes: [u8]) -> Result<TcpReadChunkSpanV1, text>:
+    match text_byte_buffer(Capacity(value: bytes.len())):
+        Err(_): Err("tcp read span retention allocation failed")
+        Ok(retained):
+            var window = retained
+            for b in bytes:
+                window.push(b as u8)
+            Ok(TcpReadChunkSpanV1(bytes: window))
+
+class _HttpVectorChunkReadV1:
+    reader: HttpVectorBufferedReaderV1
+    ok: bool
+    eof: bool
+    error: text
+
+fn _http_vector_read_next_chunk_v1(reader: HttpVectorBufferedReaderV1) -> _HttpVectorChunkReadV1:
+    var out = reader
+    if out.min_vector_bytes <= 0 and out.session.open:
+        match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
+            Err(error):
+                out.eof = true
+                return _HttpVectorChunkReadV1(reader: out, ok: false, eof: false, error: "{error}")
+            Ok(chunk):
+                if chunk.bytes.len() == 0:
+                    out.eof = true
+                    return _HttpVectorChunkReadV1(reader: out, ok: false, eof: true, error: "")
+                out.current = chunk
+                out.cursor = 0
+                out.span_admitted = true
+                out.chunk_vector_scanned = false
+                return _HttpVectorChunkReadV1(reader: out, ok: true, eof: false, error: "")
+    match out.stream.read(TCP_READ_CHUNK_SPAN_MAX_V1):
+        Err(error):
+            out.eof = true
+            _HttpVectorChunkReadV1(reader: out, ok: false, eof: false, error: "{error}")
+        Ok(raw_bytes):
+            if raw_bytes.len() == 0:
+                out.eof = true
+                return _HttpVectorChunkReadV1(reader: out, ok: false, eof: true, error: "")
+            if out.session.open and raw_bytes.len() >= out.min_vector_bytes:
+                match _http_vector_pack_span_v1(raw_bytes):
+                    Ok(span):
+                        out.current = span
+                        out.span_admitted = true
+                    Err(_):
+                        out.current = TcpReadChunkSpanV1(bytes: raw_bytes)
+                        out.span_admitted = false
+            else:
+                out.current = TcpReadChunkSpanV1(bytes: raw_bytes)
+                out.span_admitted = false
+            out.cursor = 0
+            out.chunk_vector_scanned = false
+            _HttpVectorChunkReadV1(reader: out, ok: true, eof: false, error: "")
 
 fn _http_vector_request(opcode: u32, address: i64, length: i64,
         argument: u64) -> SimpleVectorKernelRequestV1:
@@ -254,66 +329,88 @@ fn _http_vector_request(opcode: u32, address: i64, length: i64,
         left_bytes: length as u64, right_address: 0, right_bytes: 0,
         output_address: 0, output_capacity_bytes: 0, argument: argument)
 
+fn _http_vector_find_byte_neon_v1(reader: HttpVectorBufferedReaderV1,
+        scan_cursor: i64, scan_len: i64) -> (HttpVectorBufferedReaderV1, bool, i64):
+    var out = reader
+    val base_address = unsafe(capabilities: [ffi, raw_ptr]):
+        out.current.retained_address_v1()
+    if base_address <= 0 or scan_cursor < 0 or
+            base_address > SIMPLE_VECTOR_MAX_ADDRESS as i64 - scan_cursor:
+        return (out, false, -1)
+    val address = base_address + scan_cursor
+    out.provider_attempts = out.provider_attempts + 1
+    val newline_call = provider_session_vector_call_owned_v1(
+        out.session.loader_session, out.session.find_byte_query,
+        _http_vector_request(
+            SIMPLE_VECTOR_OP_HTTP_FIND_BYTE, address, scan_len,
+            HTTP_VECTOR_LF_BYTE_V1))
+    out.session.loader_session = newline_call.session
+    val newline_ok = newline_call.vector_call.status == PROVIDER_SESSION_OK and
+        newline_call.vector_call.call.response.status == SIMPLE_VECTOR_STATUS_OK
+    if not newline_ok:
+        return (out, false, -1)
+    out.provider_successes = out.provider_successes + 1
+    (out, true, newline_call.vector_call.call.response.scalar_result)
+
+fn _http_vector_crlf_for_newline_v1(bytes: [u8], cursor: i64, newline_index: i64) -> i64:
+    if newline_index > 0 and bytes[(cursor + newline_index - 1) as i32] == 13u8:
+        newline_index - 1
+    else:
+        -1
+
 fn _http_vector_scan_owned_v1(reader: HttpVectorBufferedReaderV1) -> HttpVectorScanOwnedV1:
     var out = reader
-    val remaining = out.current.bytes.len() - out.cursor
+    val total_len = out.current.bytes.len()
+    val remaining = total_len - out.cursor
     if remaining <= 0:
         return HttpVectorScanOwnedV1(
             reader: out, newline_index: -1, crlf_index: -1)
-    if out.session.open:
-        val base_address = unsafe(capabilities: [ffi, raw_ptr]):
-            out.current.retained_address_v1()
-        if base_address > 0 and out.cursor >= 0 and
-                base_address <= SIMPLE_VECTOR_MAX_ADDRESS as i64 - out.cursor:
-            val address = base_address + out.cursor
-            out.provider_attempts = out.provider_attempts + 1
-            val newline_call = provider_session_vector_call_owned_v1(
-                out.session.loader_session, out.session.find_byte_query,
-                _http_vector_request(
-                    SIMPLE_VECTOR_OP_HTTP_FIND_BYTE, address, remaining,
-                HTTP_VECTOR_LF_BYTE_V1))
-            out.session.loader_session = newline_call.session
-            val newline_ok = newline_call.vector_call.status == PROVIDER_SESSION_OK and
-                newline_call.vector_call.call.response.status == SIMPLE_VECTOR_STATUS_OK
-            if newline_ok:
-                val newline_index = newline_call.vector_call.call.response.scalar_result
-                out.provider_successes = out.provider_successes + 1
-                if newline_index < 0:
-                    return HttpVectorScanOwnedV1(
-                        reader: out, newline_index: -1, crlf_index: -1)
-                out.provider_attempts = out.provider_attempts + 1
-                val crlf_call = provider_session_vector_call_owned_v1(
-                    out.session.loader_session, out.session.find_crlf_query,
-                    _http_vector_request(
-                        SIMPLE_VECTOR_OP_HTTP_FIND_CRLF, address, remaining, 0))
-                out.session.loader_session = crlf_call.session
-                val crlf_ok = crlf_call.vector_call.status == PROVIDER_SESSION_OK and
-                    crlf_call.vector_call.call.response.status == SIMPLE_VECTOR_STATUS_OK
-                if crlf_ok:
-                    out.provider_successes = out.provider_successes + 1
-                    val crlf_index = crlf_call.vector_call.call.response.scalar_result
-                    val newline_is_crlf = newline_index > 0 and
-                        out.current.bytes[(out.cursor + newline_index - 1) as i32] == 13u8
-                    var consistent = true
-                    if newline_is_crlf:
-                        if crlf_index != newline_index - 1:
-                            consistent = false
-                    else:
-                        if crlf_index >= 0 and crlf_index <= newline_index:
-                            consistent = false
-                    if consistent:
-                        return HttpVectorScanOwnedV1(
-                            reader: out, newline_index: newline_index,
-                            crlf_index: crlf_index)
-    var newline_index: i64 = -1
+    if out.session.open and out.span_admitted and
+            (not out.chunk_vector_scanned) and
+            remaining >= out.min_vector_bytes:
+        out.chunk_vector_scanned = true
+        val neon_res = _http_vector_find_byte_neon_v1(out, out.cursor, remaining)
+        out = neon_res.0
+        if neon_res.1:
+            val nl = neon_res.2
+            val crlf = if nl >= 0: _http_vector_crlf_for_newline_v1(out.current.bytes, out.cursor, nl) else: -1
+            return HttpVectorScanOwnedV1(
+                reader: out, newline_index: nl, crlf_index: crlf)
+    val inline_limit = if out.session.open and out.span_admitted and
+            remaining > HTTP_VECTOR_INLINE_SCAN_STEP_V1 + HTTP_VECTOR_CROSSOVER_BYTES_V1:
+        out.cursor + HTTP_VECTOR_INLINE_SCAN_STEP_V1
+    else:
+        total_len
     var i = out.cursor
-    while i < out.current.bytes.len():
+    while i < inline_limit:
         if out.current.bytes[i as i32] == 10u8:
-            newline_index = i - out.cursor
-            break
+            val nl = i - out.cursor
+            val crlf = _http_vector_crlf_for_newline_v1(out.current.bytes, out.cursor, nl)
+            return HttpVectorScanOwnedV1(
+                reader: out, newline_index: nl, crlf_index: crlf)
         i = i + 1
+    if inline_limit < total_len:
+        val tail_len = total_len - inline_limit
+        val neon_tail = _http_vector_find_byte_neon_v1(out, inline_limit, tail_len)
+        out = neon_tail.0
+        if neon_tail.1:
+            if neon_tail.2 < 0:
+                return HttpVectorScanOwnedV1(
+                    reader: out, newline_index: -1, crlf_index: -1)
+            val nl = HTTP_VECTOR_INLINE_SCAN_STEP_V1 + neon_tail.2
+            val crlf = _http_vector_crlf_for_newline_v1(out.current.bytes, out.cursor, nl)
+            return HttpVectorScanOwnedV1(
+                reader: out, newline_index: nl, crlf_index: crlf)
+        i = inline_limit
+        while i < total_len:
+            if out.current.bytes[i as i32] == 10u8:
+                val nl = i - out.cursor
+                val crlf = _http_vector_crlf_for_newline_v1(out.current.bytes, out.cursor, nl)
+                return HttpVectorScanOwnedV1(
+                    reader: out, newline_index: nl, crlf_index: crlf)
+            i = i + 1
     HttpVectorScanOwnedV1(
-        reader: out, newline_index: newline_index,
+        reader: out, newline_index: -1,
         crlf_index: -1)
 
 fn _http_vector_append_range(dest: [u8], src: [u8], start: i64, count: i64) -> [u8]:
@@ -393,22 +490,16 @@ fn _http_vector_read_line_owned_v1(reader: HttpVectorBufferedReaderV1) -> HttpVe
                     reader: out, bytes: line, complete: false,
                     line_ending_crlf: false,
                     error: http_vector_line_eof_error_v1(line))
-            match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
-                Err(error):
-                    out.eof = true
-                    return HttpVectorLineReadOwnedV1(
-                        reader: out, bytes: line, complete: false,
-                        line_ending_crlf: false,
-                        error: "Failed to read request line: {error}")
-                Ok(chunk):
-                    if chunk.bytes.len() == 0:
-                        out.eof = true
-                        return HttpVectorLineReadOwnedV1(
-                            reader: out, bytes: line, complete: false,
-                            line_ending_crlf: false,
-                            error: http_vector_line_eof_error_v1(line))
-                    out.current = chunk
-                    out.cursor = 0
+            val next_chunk = _http_vector_read_next_chunk_v1(out)
+            out = next_chunk.reader
+            if not next_chunk.ok:
+                val err_msg = if next_chunk.eof:
+                    http_vector_line_eof_error_v1(line)
+                else:
+                    "Failed to read request line: {next_chunk.error}"
+                return HttpVectorLineReadOwnedV1(
+                    reader: out, bytes: line, complete: false,
+                    line_ending_crlf: false, error: err_msg)
         val scanned = _http_vector_scan_owned_v1(out)
         out = scanned.reader
         val advance = http_vector_line_chunk_advance_v1(
@@ -440,20 +531,12 @@ fn _http_vector_read_body_owned_v1(reader: HttpVectorBufferedReaderV1,
                 return HttpVectorBodyReadOwnedV1(
                     reader: out, bytes: body, complete: false,
                     error: http_vector_body_eof_error_v1())
-            match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
-                Err(_):
-                    out.eof = true
-                    return HttpVectorBodyReadOwnedV1(
-                        reader: out, bytes: body, complete: false,
-                        error: http_vector_body_eof_error_v1())
-                Ok(chunk):
-                    if chunk.bytes.len() == 0:
-                        out.eof = true
-                        return HttpVectorBodyReadOwnedV1(
-                            reader: out, bytes: body, complete: false,
-                            error: http_vector_body_eof_error_v1())
-                    out.current = chunk
-                    out.cursor = 0
+            val next_chunk = _http_vector_read_next_chunk_v1(out)
+            out = next_chunk.reader
+            if not next_chunk.ok:
+                return HttpVectorBodyReadOwnedV1(
+                    reader: out, bytes: body, complete: false,
+                    error: http_vector_body_eof_error_v1())
         val available = out.current.bytes.len() - out.cursor
         val needed = count - body.len()
         val copied = if available < needed: available else: needed
@@ -497,20 +580,15 @@ fn _http_vector_read_line_payload_owned_v1(reader: HttpVectorBufferedReaderV1,
             return _HttpVectorLinePayloadReadOwnedV1(
                 reader: out, payload: "", complete: false,
                 error: http_vector_line_eof_error_v1([]))
-        match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
-            Err(error):
-                out.eof = true
-                return _HttpVectorLinePayloadReadOwnedV1(
-                    reader: out, payload: "", complete: false,
-                    error: "Failed to read request line: {error}")
-            Ok(chunk):
-                if chunk.bytes.len() == 0:
-                    out.eof = true
-                    return _HttpVectorLinePayloadReadOwnedV1(
-                        reader: out, payload: "", complete: false,
-                        error: http_vector_line_eof_error_v1([]))
-                out.current = chunk
-                out.cursor = 0
+        val next_chunk = _http_vector_read_next_chunk_v1(out)
+        out = next_chunk.reader
+        if not next_chunk.ok:
+            val err_msg = if next_chunk.eof:
+                http_vector_line_eof_error_v1([])
+            else:
+                "Failed to read request line: {next_chunk.error}"
+            return _HttpVectorLinePayloadReadOwnedV1(
+                reader: out, payload: "", complete: false, error: err_msg)
     val scanned = _http_vector_scan_owned_v1(out)
     out = scanned.reader
     if scanned.newline_index >= 0:
@@ -554,20 +632,15 @@ fn _http_vector_read_line_payload_owned_v1(reader: HttpVectorBufferedReaderV1,
                 return _HttpVectorLinePayloadReadOwnedV1(
                     reader: out, payload: "", complete: false,
                     error: http_vector_line_eof_error_v1(line))
-            match tcp_read_chunk_span_v1(out.stream, TCP_READ_CHUNK_SPAN_MAX_V1):
-                Err(error):
-                    out.eof = true
-                    return _HttpVectorLinePayloadReadOwnedV1(
-                        reader: out, payload: "", complete: false,
-                        error: "Failed to read request line: {error}")
-                Ok(chunk):
-                    if chunk.bytes.len() == 0:
-                        out.eof = true
-                        return _HttpVectorLinePayloadReadOwnedV1(
-                            reader: out, payload: "", complete: false,
-                            error: http_vector_line_eof_error_v1(line))
-                    out.current = chunk
-                    out.cursor = 0
+            val next_chunk = _http_vector_read_next_chunk_v1(out)
+            out = next_chunk.reader
+            if not next_chunk.ok:
+                val err_msg = if next_chunk.eof:
+                    http_vector_line_eof_error_v1(line)
+                else:
+                    "Failed to read request line: {next_chunk.error}"
+                return _HttpVectorLinePayloadReadOwnedV1(
+                    reader: out, payload: "", complete: false, error: err_msg)
         val next_scan = _http_vector_scan_owned_v1(out)
         out = next_scan.reader
         val advance = http_vector_line_chunk_advance_v1(
@@ -611,7 +684,8 @@ fn _http_vector_failure(reader: HttpVectorBufferedReaderV1,
         provider_attempts: reader.provider_attempts,
         provider_successes: reader.provider_successes,
         provider_used: reader.provider_successes > 0,
-        parser: http_vector_request_parser_new_v1(reader.session))
+        parser: http_vector_request_parser_with_crossover_v1(
+            reader.session, reader.min_vector_bytes))
 
 # Text view of a vector-parsed body: same decision as the scalar parser for
 # non-text types; text-ish types keep this lane's historical lossy decode.
@@ -715,11 +789,22 @@ fn _http_vector_parse_request(reader: HttpVectorBufferedReaderV1,
         provider_attempts: out.provider_attempts,
         provider_successes: out.provider_successes,
         provider_used: out.provider_successes > 0,
-        parser: http_vector_request_parser_new_v1(out.session))
+        parser: http_vector_request_parser_with_crossover_v1(
+            out.session, out.min_vector_bytes))
 
 impl HttpVectorRequestParserV1:
     static fn from_session(session: HttpVectorParserSessionV1) -> HttpVectorRequestParserV1:
-        HttpVectorRequestParserV1(session: session)
+        HttpVectorRequestParserV1(session: session, min_vector_bytes: 0)
+
+    static fn with_crossover(session: HttpVectorParserSessionV1,
+            min_vector_bytes: i64) -> HttpVectorRequestParserV1:
+        http_vector_request_parser_with_crossover_v1(session, min_vector_bytes)
+
+    static fn auto_tiered(session: HttpVectorParserSessionV1) -> HttpVectorRequestParserV1:
+        http_vector_request_parser_auto_tiered_v1(session)
+
+    static fn crossover_bytes() -> i64:
+        HTTP_VECTOR_CROSSOVER_BYTES_V1
 
 # Explicit conformance: native MIR lowering requires a declared trait impl to
 # store this parser in an `HttpRequestParserV1?` slot (implicit structural
@@ -729,7 +814,7 @@ impl HttpRequestParserV1 for HttpVectorRequestParserV1:
             max_header_count: i32, max_header_line: i32, max_body: i32,
             max_read_iters: i32) -> HttpRequestParseOwnedV1:
         _http_vector_parse_request(
-            _http_vector_reader_new_v1(stream, self.session),
+            _http_vector_reader_new_v1(stream, self.session, self.min_vector_bytes),
             max_request_line, max_header_count, max_header_line,
             max_body, max_read_iters)
 

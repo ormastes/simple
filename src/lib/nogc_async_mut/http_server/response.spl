@@ -61,7 +61,7 @@ fn serialize_response(resp: HttpResponseData) -> text:
         if name.lower() == "content-length":
             has_content_length = true
 
-    if not has_content_length and resp.body.len() > 0 and not resp.chunked:
+    if not has_content_length and not resp.chunked and resp.status != 204 and resp.status != 304 and (resp.status < 100 or resp.status >= 200):
         parts.push("Content-Length: {resp.body.byte_len()}\r\n")
 
     parts.push("\r\n")
@@ -265,13 +265,16 @@ fn build_not_modified() -> HttpResponseData:
 # ============================================================================
 
 fn add_keepalive_headers(resp: HttpResponseData, keepalive: bool, timeout_s: i64) -> HttpResponseData:
-    """Add Connection and Keep-Alive headers."""
+    """Replace connection lifecycle headers with keep-alive or close policy."""
     var headers: [(text, text)] = []
     for header in resp.headers:
-        headers.push(header)
+        val lname = header.0.lower()
+        if lname != "connection" and lname != "keep-alive" and lname != "proxy-connection":
+            headers.push(header)
     if keepalive:
         headers.push(("Connection", "keep-alive"))
-        headers.push(("Keep-Alive", "timeout={timeout_s}"))
+        if timeout_s > 0:
+            headers.push(("Keep-Alive", "timeout={timeout_s}"))
     else:
         headers.push(("Connection", "close"))
 
@@ -316,8 +319,8 @@ fn serialize_response_bytes(resp: HttpResponseData) -> [u8]:
             has_content_length = true
         lines.push("{name}: {value}\r\n")
 
-    # Emit Content-Length if body present and not chunked
-    if not has_content_length and body_len > 0 and not resp.chunked:
+    # Emit Content-Length if not chunked (including 0 for empty keep-alive bodies)
+    if not has_content_length and not resp.chunked and resp.status != 204 and resp.status != 304 and (resp.status < 100 or resp.status >= 200):
         lines.push("Content-Length: {body_len}\r\n")
 
     lines.push("\r\n")
