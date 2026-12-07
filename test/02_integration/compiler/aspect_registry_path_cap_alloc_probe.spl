@@ -1,0 +1,108 @@
+# Native probe: a parse begin past the aspect registry's 1,024-path cap must
+# not rebuild the path and row containers.
+#
+# Each iteration follows the streaming parse loop: open a transient scope,
+# reset the registry for the file's path, pause, promote the registry owners,
+# end the scope. Before the fix every begin past the cap copied all 1,024 path
+# states into a fresh dict that the promotion then made permanent, and the
+# dict it replaced was never freed.
+# Bug: doc/08_tracking/bug/parse_phase_rss_growth_2026-12-07.md
+#
+# Run natively: the counters are the native runtime's. Under the seed
+# interpreter they do not move and the example passes on any tree. Measured
+# with the seed's native build (2026-12-08, seed c688899df5f4d1b1):
+#   SIMPLE_BOOTSTRAP=1 SIMPLE_NATIVE_BUILD_RUST=1 <seed> native-build --backend llvm \
+#     --runtime-bundle core-c-bootstrap --source src/compiler --source src/lib --entry-closure \
+#     --entry test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl -o <out> && <out>
+#   release tip 099747a0c47: FAIL reason=aux-bytes-grew-22020096-over-256-begins
+#   with the fix:            PASS late_begins=256 aux_grown=1015808 objects_grown=2050
+# A stage2 native-build of this entry stopped with "closure request differs from
+# inherited source authority" (a src/ entry built from the same tree; not investigated).
+use std.spec.{describe, it, expect}
+use compiler.frontend.aspect_registry.{aspect_registry_reset, aspect_registry_reset_module,
+    aspect_registry_promote_transient_owner, aspect_registry_record_parser_declaration_v2,
+    aspect_registry_seal_parser_inventory_v2, aspect_registry_parser_inventory_v2}
+
+extern fn rt_transient_array_scope_begin() -> bool
+extern fn rt_transient_array_scope_pause() -> bool
+extern fn rt_transient_array_scope_end() -> bool
+extern fn rt_heap_aux_live_bytes() -> i64
+extern fn rt_heap_registry_count() -> i64
+
+# 256 begins past the cap. Old cost per begin: one 1,024-entry dict (40 B per
+# slot) and 1,024 boxed states. The claim containers of reset_module are still
+# rebuilt per begin (seven small containers); the bounds leave room for them.
+val PROBE_LATE_BEGINS: i64 = 256
+val PROBE_AUX_BOUND_BYTES: i64 = 2097152
+val PROBE_OBJECT_BOUND: i64 = 32768
+
+fn probe_fail(message: text) -> i32:
+    print("aspect_registry_path_cap_alloc_probe=FAIL reason=" + message)
+    1
+
+# One file's registry life in the streaming loop. Returns "" or the failed step.
+fn probe_scoped_begin(path: text, records: i64, seal: bool) -> text:
+    if not rt_transient_array_scope_begin():
+        return "scope-begin"
+    aspect_registry_reset_module(path)
+    var record = 0
+    while record < records:
+        aspect_registry_record_parser_declaration_v2("handler{record}", "forward", "target", "", true, true, true)
+        record = record + 1
+    val sealed = if seal: aspect_registry_seal_parser_inventory_v2(path, true) else: false
+    if not rt_transient_array_scope_pause():
+        val _ended = rt_transient_array_scope_end()
+        return "scope-pause"
+    val promoted = aspect_registry_promote_transient_owner()
+    if not rt_transient_array_scope_end():
+        return "scope-end"
+    if not promoted:
+        return "promote"
+    if seal and not sealed:
+        return "seal"
+    ""
+
+fn run_aspect_registry_path_cap_alloc_probe() -> i32:
+    aspect_registry_reset()
+    # Fill the registry to the cap. path0 carries two rows.
+    var index = 0
+    while index < 1024:
+        val step = probe_scoped_begin("probe/path{index}.spl", if index == 0: 2 else: 0, true)
+        if step != "":
+            return probe_fail("fill-{step}-{index}")
+        index = index + 1
+    # The first begin past the cap sets the sticky overflow.
+    val warm = probe_scoped_begin("probe/warm.spl", 0, false)
+    if warm != "":
+        return probe_fail("warm-{warm}")
+    val aux_before = rt_heap_aux_live_bytes()
+    val objects_before = rt_heap_registry_count()
+    var late = 0
+    while late < PROBE_LATE_BEGINS:
+        val step = probe_scoped_begin("probe/late{late}.spl", 0, false)
+        if step != "":
+            return probe_fail("late-{step}-{late}")
+        late = late + 1
+    val aux_grown = rt_heap_aux_live_bytes() - aux_before
+    val objects_grown = rt_heap_registry_count() - objects_before
+    # The registry still answers for the paths recorded before the cap.
+    val kept = aspect_registry_parser_inventory_v2("probe/path0.spl")
+    if kept.rows.len() != 2 or kept.rows[1].handler != "handler1":
+        return probe_fail("path0-rows-lost")
+    if kept.advice_family_complete:
+        return probe_fail("overflow-not-sticky")
+    if aspect_registry_parser_inventory_v2("probe/late0.spl").rows.len() != 0:
+        return probe_fail("late-path-has-rows")
+    if aux_grown > PROBE_AUX_BOUND_BYTES:
+        return probe_fail("aux-bytes-grew-{aux_grown}-over-{PROBE_LATE_BEGINS}-begins")
+    if objects_grown > PROBE_OBJECT_BOUND:
+        return probe_fail("objects-grew-{objects_grown}-over-{PROBE_LATE_BEGINS}-begins")
+    print("aspect_registry_path_cap_alloc_probe=PASS late_begins={PROBE_LATE_BEGINS} aux_grown={aux_grown} objects_grown={objects_grown}")
+    0
+
+fn main() -> i32:
+    run_aspect_registry_path_cap_alloc_probe()
+
+describe "aspect registry path cap allocation probe":
+    it "keeps the registry containers across begins past the path cap":
+        expect(run_aspect_registry_path_cap_alloc_probe()).to_equal(0)

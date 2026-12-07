@@ -148,3 +148,69 @@ describe "parser advice declaration inventory":
         aspect_registry_reset_module("extra")
         expect(aspect_registry_seal_parser_inventory_v2("extra", true)).to_equal(false)
         expect(aspect_registry_parser_inventory_v2("path0").advice_family_complete).to_equal(false)
+
+    it "keeps recorded rows and states when new paths begin at the path cap":
+        aspect_registry_reset()
+        var index = 0
+        while index < 1024:
+            val path = "path{index}"
+            aspect_registry_reset_module(path)
+            if index == 7:
+                inventory_record("kept", "first")
+                inventory_record("kept", "second")
+            expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+            index = index + 1
+        var late = 0
+        while late < 64:
+            val path = "late{late}"
+            aspect_registry_reset_module(path)
+            # A begin past the cap has no active path: nothing is recorded or sealed.
+            inventory_record("dropped")
+            expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(false)
+            expect(aspect_registry_parser_inventory_v2(path).rows.len()).to_equal(0)
+            late = late + 1
+        val kept = aspect_registry_parser_inventory_v2("path7")
+        expect(kept.rows.len()).to_equal(2)
+        expect(kept.rows[0].selector).to_equal("first")
+        expect(kept.rows[1].selector).to_equal("second")
+        expect(kept.rows[1].family_inventory_index).to_equal(1)
+        # Overflow is sticky: no path is certified complete any more.
+        expect(kept.advice_family_complete).to_equal(false)
+        expect(aspect_registry_parser_inventory_v2("path0").advice_family_complete).to_equal(false)
+
+    it "still drops the rows of a path that begins again at the path cap":
+        aspect_registry_reset()
+        var index = 0
+        while index < 1024:
+            val path = "path{index}"
+            aspect_registry_reset_module(path)
+            if index == 7:
+                inventory_record("stale")
+            expect(aspect_registry_seal_parser_inventory_v2(path, true)).to_equal(true)
+            index = index + 1
+        # path7 has state and rows: the begin replaces them, and with 1,023
+        # other paths it is admitted again.
+        aspect_registry_reset_module("path7")
+        expect(aspect_registry_parser_inventory_v2("path7").rows.len()).to_equal(0)
+        expect(aspect_registry_parser_inventory_v2("path7").advice_family_complete).to_equal(false)
+        inventory_record("fresh")
+        expect(aspect_registry_seal_parser_inventory_v2("path7", true)).to_equal(true)
+        val again = aspect_registry_parser_inventory_v2("path7")
+        expect(again.rows.len()).to_equal(1)
+        expect(again.rows[0].handler).to_equal("fresh")
+        expect(again.advice_family_complete).to_equal(true)
+        expect(aspect_registry_parser_inventory_v2("path8").advice_family_complete).to_equal(true)
+
+    it "admits a new path again once a begin past the cap is followed by a reset":
+        aspect_registry_reset()
+        var index = 0
+        while index < 1024:
+            aspect_registry_reset_module("path{index}")
+            index = index + 1
+        aspect_registry_reset_module("late")
+        expect(aspect_registry_seal_parser_inventory_v2("late", true)).to_equal(false)
+        aspect_registry_reset()
+        aspect_registry_reset_module("late")
+        inventory_record("after-reset")
+        expect(aspect_registry_seal_parser_inventory_v2("late", true)).to_equal(true)
+        expect(aspect_registry_parser_inventory_v2("late").rows.len()).to_equal(1)

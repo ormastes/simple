@@ -1,11 +1,14 @@
 # Parse phase adds 2.7 GB to a frontend child on the full CLI (2026-12-07)
 
 Status: OPEN, partly fixed. The input fact snapshots no longer keep their
-scratch (669 -> 37 MiB on the full CLI). The per-file loop and the registry
-freeze still add about 2.1 GB; most of that is not live heap. See "What
+scratch (669 -> 37 MiB on the full CLI) and the aspect registry no longer
+rebuilds its path table for every file past its 1,024-path cap (parse end
+growth 2133 -> 1704 MiB, see "Loop growth is allocation" below). The per-file
+loop still adds about 1.1 GB and the registry freeze about 0.6 GB. See "What
 remains". Target: parse end growth within 96 MiB + 220 KiB per source row
-(1660 MiB on the full CLI; measured 2140). The gate budgets (300 and 440
-KiB/row) are a ratchet above that target and may only go down.
+(1660 MiB on the full CLI; measured 1704). The gate budgets (240 and 390
+KiB/row since 2026-12-08, 300 and 440 before) are a ratchet above that
+target and may only go down.
 
 Parent record: `hir_mir_shard_retention_symbol_tables_2026-12-07.md`
 ("What remains above 6 GB", item 3).
@@ -95,8 +98,10 @@ Checks:
   process peak 5538 -> 5498 MiB, wall time 19:02 -> 21:00 (shared host).
 Gate: `test/05_perf/compiler/driver/parse_phase_rss_budget.shs` (25 selftest
 fixtures). Per process it judges two growths over `phase2:parse:start`: the
-end value at `phase2:parse:returned` (96 MiB + 300 KiB per source row) and
-the highest RSS of any phase-2 line up to it (96 MiB + 440 KiB per row; the
+end value at `phase2:parse:returned` (96 MiB + 300 KiB per source row, 240 since
+2026-12-08) and
+the highest RSS of any phase-2 line up to it (96 MiB + 440 KiB per row, 390 since
+2026-12-08; the
 freeze peaks inside its scope). A process cut inside phase 2 FAILs when its
 highest RSS is over budget. ERRORs: interleaved or overlapping children,
 `ok=false`, and any phase-2 mark below the `parse:start` value (a swapped
@@ -183,3 +188,126 @@ scope of its own leaks the status table, so at most 256 are made per
 process; `test_runner_new` shard 0 makes 1 through `parse:returned`. A failed
 or refused read prints `swap_kib=unknown`, and the gates ERROR on that and on
 a process where only some lines carry the field.
+
+## Loop growth is allocation, not fragmentation (2026-12-08)
+
+"What remains" item 1 inferred that the loop's RSS grows without live bytes
+because survivors sit between freed chunks. Measured, it is the other way
+round: the memory is allocated and in use. The runtime counters
+(`rt_heap_live_bytes`, `rt_heap_aux_live_bytes`) do not count boxed struct
+values, runtime tables or strings the scope does not track.
+
+Route, seed and pin tree as above; release/1.0.0 `099747a0c47`, base stage2
+`204ed24aef50a158`. Both probes are `LD_PRELOAD` shims, not committed.
+
+- glibc `mallinfo2` of MIR shard 0, sampled every 2 s: at 1,900 files RSS is
+  1968 MiB with 1760 MiB in use in the main arena and 163 MiB mapped. In-use
+  grew by 500 MiB over those files, RSS by 424. (This run was cut at 2,162
+  files by a kill meant for another run.)
+- Live bytes per allocating call site (malloc/free interposer, six frames).
+  Live malloc bytes: 1153 MiB at `parse:start`, 2559 at `loop:done` (+1406),
+  2667 at `registry:done` (+108). The traced process had 26 MiB in swap, so
+  its RSS marks are not measurements; the byte counts are exact.
+
+Loop growth by owner, MiB (a block is counted where it is allocated):
+
+| owner | MiB | blocks |
+|---|---|---|
+| runtime heap-pointer sets (`register_heap_ptr`, hashbrown resize) | 293 | |
+| `_aspect_declaration_begin_v2` (aspect registry) | 281 | 4.09 M |
+| runtime persistent raw-block table (one block, doubles) | 256 | 1 |
+| runtime transient tracking list (one block, high water) | 128 | 1 |
+| `convert_flat_type` (surface types) | 77 | 1.73 M |
+| `module_surface_from_owner` | 62 | 0.88 M |
+| `representation_declaration_begin_v1` / `_end_v1` | 62 | 0.98 M |
+| `CoreLexer.char_slice` (token interner) | 47 | 0.32 M |
+| `module_surface_callable_from_header` | 27 | 0.55 M |
+| `flat_ast_to_module_body` | 21 | 0.30 M |
+| everything else | 152 | |
+
+The freeze is different: live bytes grow by 108 MiB while RSS grows by about
+600. That part is freed memory glibc keeps.
+
+### The aspect registry rebuilt its path table for every file
+
+`aspect_registry_reset_module(path)` runs at every parser init.
+`_aspect_declaration_begin_v2` copied every recorded row and every path
+state into a fresh array and a fresh dict before looking at the path. The
+copies are born in the file's parse scope and promoted with the frontend
+owners, so they become permanent; the containers they replace are permanent
+too and nothing frees them. The path table is capped at 1,024 paths, so from
+file 1,025 on each begin copied 1,024 states (one boxed struct each), set the
+sticky overflow flag and returned: one 1,024-entry table and 1,024 blocks per file
+that no reader can reach.
+
+Fix (`src/compiler/10.frontend/aspect_registry.spl`): at the cap, a begin for
+a path that has no state and no rows sets the same three flags and returns
+without copying. The rebuild would have produced equal containers, and
+`aspect_declaration_bytes_v2` already equals the sum it recomputes. A path
+that has state or rows still takes the rebuild.
+
+Red first, `test/02_integration/compiler/aspect_registry_path_cap_alloc_probe.spl`
+(seed `c688899df5f4d1b1` native build; the seed interpreter's counters do not
+move, so the spec runner cannot show the difference):
+- release tip: `FAIL reason=aux-bytes-grew-22020096-over-256-begins`
+  (86,016 bytes of table capacity per begin; boxed states are not in that counter);
+- with the fix: `PASS late_begins=256 aux_grown=1015808 objects_grown=2050`.
+
+Value checks: three new examples in
+`test/01_unit/compiler/frontend/aspect_declaration_inventory_v2_spec.spl`
+(rows and states of earlier paths survive begins past the cap; a path that
+begins again at the cap still loses its rows and is admitted again; a reset
+clears the overflow). 14 of 14 pass on the release tip and with the fix
+(seed `c51f041049ac5486`; no self-hosted test runner is deployed on this
+host).
+
+Equivalence on the full CLI (probe stage2 `e0c4e45989e3b898`, not committed): on
+every begin that takes the new return, the old rebuild was replayed into
+locals and compared (rows kept, path count, byte sum):
+`[tmp-aspect-check] checked=3328 bad=0 rows=0 paths=1024 bytes=185121` at the
+last 256-step line, no line with `bad` above 0. This closure records no advice
+rows, so the row comparison was trivially equal there.
+
+Full CLI, MIR shard 0, both runs side by side on one host, `swap_kib=0` on
+every line. RSS in MiB:
+
+| mark | base `204ed24aef50a158` | fix `ba0214c81a120eeb` |
+|---|---|---|
+| `phase2:parse:start` | 1339 | 1339 |
+| `phase2:surface:loop:done` | 2827 (+1487) | 2437 (+1098) |
+| `phase2:surface:registry:freeze:done` (highest) | 4497 | 4098 |
+| `phase2:surface:registry:done` | 3435 (+609) | 3037 (+601) |
+| `phase2:parse:returned` | 3473 | 3043 |
+| parse growth, end / highest | 2133 / 3157 | 1704 / 2759 |
+
+Gate at the new budgets (240 and 390 KiB/row): base
+`FAIL — ... 2133 MiB (7286 rows) > budget 1803 MiB`; fix
+`PASS — ... 1704 MiB (7286 rows) <= budget 1803 MiB; highest 2759 MiB <= 2870 MiB`.
+The drop (429 MiB) is larger than the 281 MiB the function allocated: the
+4 M boxed states also filled the runtime's raw-block table. No profile was
+taken with the fix, so that split is not measured.
+
+### What remains after this (base profile, largest first)
+
+Frontend and driver code:
+1. `representation_frames_v1`: every file's declaration frames are promoted
+   with the parser owners and dropped by the next `representation_parser_reset_v1`.
+   62 MiB and about 1 M blocks.
+2. Token interner: `core_token_text_intern_reset` replaces the dict after each
+   scope; the dict it replaces was grown inside the scope and is never freed
+   (32 MiB), and 0.32 M interned strings stay (15 MiB).
+3. Other per-file "fresh container" resets, 4-10 MiB each: `reset_all_pools`,
+   the claim containers of `aspect_registry_reset_module` (4 KiB per begin in
+   the probe), `lexer_release_parse_source_globals`, `parser_reset_extend_enums`,
+   `rt_criticality_reset_module`, `expr_reset`.
+4. The first 1,024 files still rebuild the aspect path table (bounded by the
+   cap; not measured apart).
+
+Runtime (the stage2 links a prebuilt runtime; not reachable from this tree's
+`.spl`): the heap-pointer sets, the raw-block table and the transient tracking
+list are 677 MiB of the loop growth and are sized by block counts and by the
+largest single scope; the freeze leaves about 500 MiB of freed memory resident.
+
+Not looked at: with more than 1,024 parsed files the aspect declaration
+inventory is in sticky overflow and no path is certified complete. That is
+the registry's existing behaviour and is unchanged here.
