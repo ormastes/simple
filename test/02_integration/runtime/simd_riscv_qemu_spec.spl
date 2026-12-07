@@ -1,0 +1,101 @@
+# RISC-V Linux rv64gcv RVV 1.0 freestanding QEMU parity integration spec.
+# @req REQ-PERF-W7-RVV
+# @tag: perf, simd, riscv, rvv, qemu, integration
+"""Builds the freestanding static RISC-V Linux RVV 1.0 parity oracle ELF
+(`src/runtime/test/simd_rvv_qemu_freestanding_test.c`) against
+`text_level_kernels.c`, `http_rvv.c`, and `bitmap_rvv.c`, then executes it
+LIVE under `qemu-riscv64` at both `VLEN=128` (`vlmax_e8=16`) and `VLEN=256`
+(`vlmax_e8=32`).
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_exists, process_run, getpid}
+
+val QEMU_BIN = "/home/yoon/.local/bin/qemu-riscv64"
+val TEXT_KERNEL = "src/runtime/providers/vector/text_level_kernels.c"
+val HTTP_KERNEL = "src/runtime/providers/vector/http_rvv.c"
+val BITMAP_KERNEL = "src/runtime/providers/vector/bitmap_rvv.c"
+val ORACLE_TEST = "src/runtime/test/simd_rvv_qemu_freestanding_test.c"
+
+fn find_rvv_clang() -> text:
+    val candidates = [
+        "/home/yoon/dev/llvm/install-23.1.2/bin/clang",
+        "clang-18",
+        "clang"
+    ]
+    var i = 0
+    while i < candidates.len():
+        val c = candidates[i]
+        val (out, _err, code) = process_run(c, ["-print-resource-dir"])
+        if code == 0:
+            val res_dir = out.trim()
+            if file_exists("{res_dir}/include/riscv_vector.h"):
+                return c
+        i = i + 1
+    ""
+
+fn find_lld() -> text:
+    val preferred = "/home/yoon/dev/llvm/install-23.1.2/bin/ld.lld"
+    if file_exists(preferred):
+        return preferred
+    "ld.lld"
+
+fn build_freestanding_elf(dir: text, elf_path: text) -> i64:
+    val cc = find_rvv_clang()
+    if cc == "":
+        return 127
+    val lld = find_lld()
+    val cflags = [
+        "--target=riscv64-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
+        "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+        "-DSIMPLE_VECTOR_ENABLE_HTTP", "-DSIMPLE_VECTOR_LEVELLED", "-c"
+    ]
+    val o_text = "{dir}/text.o"
+    val o_http = "{dir}/http.o"
+    val o_bm = "{dir}/bitmap.o"
+    val o_test = "{dir}/oracle.o"
+    val (_t1, _e1, r1) = process_run(cc, cflags + [TEXT_KERNEL, "-o", o_text])
+    if r1 != 0:
+        return r1
+    val (_t2, _e2, r2) = process_run(cc, cflags + [HTTP_KERNEL, "-o", o_http])
+    if r2 != 0:
+        return r2
+    val (_t3, _e3, r3) = process_run(cc, cflags + [BITMAP_KERNEL, "-o", o_bm])
+    if r3 != 0:
+        return r3
+    val (_t4, _e4, r4) = process_run(cc, cflags + [ORACLE_TEST, "-o", o_test])
+    if r4 != 0:
+        return r4
+    val (_lo, _le, r_link) = process_run(lld, ["-static", "-e", "_start", o_text, o_http, o_bm, o_test, "-o", elf_path])
+    r_link
+
+describe "W7-RVV freestanding RISC-V QEMU live parity":
+    # @manual show
+    context "multi-VLEN execution under qemu-riscv64":
+        it "passes full text/HTTP/bitmap scalar-oracle parity at VLEN=128 and VLEN=256":
+            # @req REQ-PERF-W7-RVV
+            step("Build freestanding static rv64gcv ELF and run under qemu-riscv64 at VLEN=128 and VLEN=256")
+            expect(file_exists(QEMU_BIN)).to_equal(true)
+            val pid = getpid()
+            val dir = "/tmp/simd_rvv_qemu_spec_{pid}"
+            val elf = "{dir}/rvv_oracle.elf"
+            val (_mk_o, _mk_e, mk_rc) = process_run("mkdir", ["-p", dir])
+            expect(mk_rc).to_equal(0)
+
+            val build_rc = build_freestanding_elf(dir, elf)
+            expect(build_rc).to_equal(0)
+
+            val (out128, err128, rc128) = process_run(QEMU_BIN, ["-cpu", "rv64,v=true,vlen=128", elf])
+            val (out256, err256, rc256) = process_run(QEMU_BIN, ["-cpu", "rv64,v=true,vlen=256", elf])
+            val (_rm_o, _rm_e, _rm_rc) = process_run("rm", ["-rf", dir])
+
+            expect(rc128).to_equal(0)
+            expect(out128 + err128).to_contain("PASS")
+            expect(out128 + err128).to_contain("vlmax_e8=16")
+            expect(out128 + err128).to_contain("rvv_oracle_checks=")
+
+            expect(rc256).to_equal(0)
+            expect(out256 + err256).to_contain("PASS")
+            expect(out256 + err256).to_contain("vlmax_e8=32")
+            expect(out256 + err256).to_contain("rvv_oracle_checks=")

@@ -1,0 +1,150 @@
+# RISC-V RVV 1.0 vector kernel cross-compilation, ISA, and init/TLS hygiene spec.
+# @req REQ-PERF-W7-RVV
+# @tag: perf, simd, riscv, rvv, freestanding
+"""Verifies RVV 1.0 intrinsics in text/HTTP/bitmap kernels, cross-compilation to
+`riscv64-linux-gnu` (`rv64gcv`), `llvm-objdump` RVV mnemonic presence, and zero
+`.init_array`/TLS/libc dependencies via `llvm-readobj`.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, file_exists, process_run, getpid}
+
+val TEXT_KERNEL = "src/runtime/providers/vector/text_level_kernels.c"
+val HTTP_KERNEL = "src/runtime/providers/vector/http_rvv.c"
+val BITMAP_KERNEL = "src/runtime/providers/vector/bitmap_rvv.c"
+
+fn find_rvv_clang() -> text:
+    val candidates = [
+        "/home/yoon/dev/llvm/install-23.1.2/bin/clang",
+        "clang-18",
+        "clang"
+    ]
+    var i = 0
+    while i < candidates.len():
+        val c = candidates[i]
+        val (out, _err, code) = process_run(c, ["-print-resource-dir"])
+        if code == 0:
+            val res_dir = out.trim()
+            if file_exists("{res_dir}/include/riscv_vector.h"):
+                return c
+        i = i + 1
+    ""
+
+fn find_llvm_tool(tool: text) -> text:
+    val preferred = "/home/yoon/dev/llvm/install-23.1.2/bin/{tool}"
+    if file_exists(preferred):
+        return preferred
+    tool
+
+describe "W7-RVV RISC-V RVV 1.0 kernel unit contract":
+    # @manual show
+    context "source contract and ISA preservation":
+        it "adds VLEN-agnostic RVV 1.0 text kernels while preserving x86 and ARM64 kernels":
+            # @req REQ-PERF-W7-RVV
+            step("Verify text_level_kernels.c keeps x86/ARM64 kernels and implements RVV 1.0 intrinsics")
+            val src = file_read(TEXT_KERNEL)
+            expect(src).to_contain("__AVX512BW__")
+            expect(src).to_contain("__AVX2__")
+            expect(src).to_contain("__SSE2__")
+            expect(src).to_contain("__ARM_NEON")
+            expect(src).to_contain("__ARM_FEATURE_SVE")
+            expect(src).to_contain("defined(__riscv) && defined(__riscv_vector)")
+            expect(src).to_contain("<riscv_vector.h>")
+            expect(src).to_contain("__riscv_vsetvl_e8m1")
+            expect(src).to_contain("__riscv_vfirst_m_b8")
+            expect(src).to_contain("__riscv_vcpop_m_b8")
+            expect(src).to_contain("rvv_mask_to_words")
+
+        it "validates op bounds and null/empty spans in http_rvv.c and bitmap_rvv.c":
+            # @req REQ-PERF-W7-RVV
+            step("Verify HTTP and bitmap RVV kernels validate op bounds and null pointers")
+            val http_src = file_read(HTTP_KERNEL)
+            val bm_src = file_read(BITMAP_KERNEL)
+            expect(http_src).to_contain("SIMPLE_VECTOR_HTTP_FIND_BYTE")
+            expect(http_src).to_contain("SIMPLE_VECTOR_HTTP_FIND_CRLF")
+            expect(http_src).to_contain("UINT64_MAX")
+            expect(bm_src).to_contain("SIMPLE_VECTOR_BITMAP_AND_U32")
+            expect(bm_src).to_contain("SIMPLE_VECTOR_BITMAP_OR_U32")
+            expect(bm_src).to_contain("UINT64_MAX")
+
+    # @manual show
+    context "RVV cross-compilation, disassembly mnemonics, and zero init/TLS":
+        it "compiles freestanding rv64gcv objects with RVV mnemonics and zero init_array/TLS":
+            # @req REQ-PERF-W7-RVV
+            step("Cross-compile RVV objects and inspect llvm-objdump and llvm-readobj gates")
+            val cc = find_rvv_clang()
+            expect(cc == "").to_equal(false)
+            val objdump = find_llvm_tool("llvm-objdump")
+            val readobj = find_llvm_tool("llvm-readobj")
+            val nm = find_llvm_tool("llvm-nm")
+            val pid = getpid()
+            val dir = "/tmp/simd_rvv_unit_{pid}"
+            val (_mk_o, _mk_e, mk_code) = process_run("mkdir", ["-p", dir])
+            expect(mk_code).to_equal(0)
+
+            val base_args = [
+                "--target=riscv64-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
+                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-ffreestanding", "-fvisibility=hidden",
+                "-DSIMPLE_VECTOR_ENABLE_HTTP", "-DSIMPLE_VECTOR_LEVELLED", "-c"
+            ]
+
+            val text_obj = "{dir}/text.o"
+            val http_obj = "{dir}/http.o"
+            val bm_obj = "{dir}/bitmap.o"
+
+            val (_to, _te, t_rc) = process_run(cc, base_args + [TEXT_KERNEL, "-o", text_obj])
+            val (_ho, _he, h_rc) = process_run(cc, base_args + [HTTP_KERNEL, "-o", http_obj])
+            val (_bo, _be, b_rc) = process_run(cc, base_args + [BITMAP_KERNEL, "-o", bm_obj])
+
+            val (dis_t, _dte, dt_rc) = process_run(objdump, ["-d", text_obj])
+            val (dis_h, _dhe, dh_rc) = process_run(objdump, ["-d", http_obj])
+            val (dis_b, _dbe, db_rc) = process_run(objdump, ["-d", bm_obj])
+
+            val objs = [text_obj, http_obj, bm_obj]
+            var all_secs = ""
+            var all_syms = ""
+            var all_undef = ""
+            var idx = 0
+            while idx < objs.len():
+                val obj = objs[idx]
+                val (secs, _se, s_rc) = process_run(readobj, ["--sections", obj])
+                val (syms, _ye, y_rc) = process_run(readobj, ["--symbols", obj])
+                val (undef, _ue, u_rc) = process_run(nm, ["-u", obj])
+                expect(s_rc).to_equal(0)
+                expect(y_rc).to_equal(0)
+                expect(u_rc).to_equal(0)
+                all_secs = all_secs + secs
+                all_syms = all_syms + syms
+                all_undef = all_undef + undef.trim()
+                idx = idx + 1
+
+            val (_rm_o, _rm_e, _rm_rc) = process_run("rm", ["-rf", dir])
+
+            expect(t_rc).to_equal(0)
+            expect(h_rc).to_equal(0)
+            expect(b_rc).to_equal(0)
+            expect(dt_rc).to_equal(0)
+            expect(dh_rc).to_equal(0)
+            expect(db_rc).to_equal(0)
+
+            expect(dis_t).to_contain("vsetvli")
+            expect(dis_t).to_contain("vle8.v")
+            expect(dis_t).to_contain("vmseq.vx")
+            expect(dis_t).to_contain("vfirst.m")
+            expect(dis_t).to_contain("vcpop.m")
+            expect(dis_h).to_contain("vsetvli")
+            expect(dis_h).to_contain("vle8.v")
+            expect(dis_h).to_contain("vmseq.vx")
+            expect(dis_b).to_contain("vsetvli")
+            expect(dis_b).to_contain("vle32.v")
+            expect(dis_b).to_contain("vse32.v")
+
+            expect(all_secs).to_contain("Name: .text")
+            expect(all_secs.contains(".init_array")).to_equal(false)
+            expect(all_secs.contains(".ctors")).to_equal(false)
+            expect(all_secs.contains(".tdata")).to_equal(false)
+            expect(all_secs.contains(".tbss")).to_equal(false)
+            expect(all_syms.contains("Type: TLS")).to_equal(false)
+            expect(all_undef).to_equal("")
