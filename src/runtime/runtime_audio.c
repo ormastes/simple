@@ -17,6 +17,11 @@
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
+/* Materialize miniaudio's tentative global spinlock into a zero-initialized
+ * BSS definition even when the host C compiler defaults to -fcommon (Darwin
+ * Clang). Mach-O COMMON ('C') symbols cannot be localized by llvm-objcopy
+ * --localize-symbols during Stage4 selected-archive capsule projection. */
+ma_atomic_spinlock ma_atomic_global_lock = 0;
 #include "runtime.h"
 
 #include <math.h>
