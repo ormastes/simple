@@ -401,6 +401,24 @@ pub fn codegen_module_scope_enabled_for_v1(backend_name: text, knob: text) -> bo
         return knob != "0"
     knob == "1"
 
+# The SMF half of a both-output build (smf_record_module_parts_v1) compiles
+# every module a second time through the in-memory lane below. Under the
+# opt-in policy above a built-in llvm build ran that half unscoped, so a MIR
+# shard worker kept each module's storage lowering, optimization copy, IR text
+# and object read until exit (test_runner_new shard 1: +447 MiB and 2.25 M
+# heap objects over 28 modules; +44 MiB with the scope). The native half of
+# the same lane is scoped by default (compile_llvm_module_to_object_path,
+# llvm_module_ir_to_path_v1) and the SMF half now follows it: on unless
+# SIMPLE_CODEGEN_MODULE_SCOPE=0, with or without SIMPLE_BOOTSTRAP=1 (bootstrap
+# lane A/B over 66 modules: SMF segments 535 -> 147 MiB, parts byte-identical).
+# doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md
+# reason: backend name and raw SIMPLE_CODEGEN_MODULE_SCOPE value, as the shared policy takes them
+@allow(primitive_api)
+pub fn codegen_smf_part_scope_enabled_v1(backend_name: text, knob: text) -> bool:
+    if codegen_module_scope_enabled_for_v1(backend_name, knob):
+        return true
+    backend_name == "llvm" and knob != "0"
+
 # Bug native_codegen_unscoped_rss_growth_2026_10_24: one module's AOT compile
 # (storage-projection lowering, the backend MIR optimization copy, Cranelift
 # translation scratch, the object byte read) in its own transient scope.
@@ -423,13 +441,57 @@ pub fn compile_module_with_backend_scoped_v1(
     retained_cranelift_triple: text?, retained_cranelift_cpu_v2: text?,
     retained_cranelift_features_v2: [text]
 ) -> Result<CompiledModule, CompileError>:
-    var scoped = codegen_module_scope_enabled_for_v1(backend_name,
-        env_get_opt("SIMPLE_CODEGEN_MODULE_SCOPE") ?? "")
+    compile_module_with_backend_scope_decided_v1(
+        codegen_module_scope_enabled_for_v1(backend_name,
+            env_get_opt("SIMPLE_CODEGEN_MODULE_SCOPE") ?? ""),
+        backend_name, module, is_release, opt_level_i64, target_cpu,
+        storage_bindings, retained_options, retained_llvm_config,
+        retained_cranelift_triple, retained_cranelift_cpu_v2,
+        retained_cranelift_features_v2)
+
+# compile_module_with_backend_scoped_v1 under the SMF-part policy
+# (codegen_smf_part_scope_enabled_v1). Same arguments, same result.
+# reason: same explicit argument list as compile_module_with_backend_scoped_v1
+@allow(primitive_api)
+pub fn compile_module_for_smf_part_scoped_v1(
+    backend_name: text, module: MirModule, is_release: bool,
+    opt_level_i64: i64, target_cpu: text,
+    storage_bindings: [MirStorageViewSiteBindingV1],
+    retained_options: BackendCompileOptions?,
+    retained_llvm_config: LlvmTargetConfig?,
+    retained_cranelift_triple: text?, retained_cranelift_cpu_v2: text?,
+    retained_cranelift_features_v2: [text]
+) -> Result<CompiledModule, CompileError>:
+    compile_module_with_backend_scope_decided_v1(
+        codegen_smf_part_scope_enabled_v1(backend_name,
+            env_get_opt("SIMPLE_CODEGEN_MODULE_SCOPE") ?? ""),
+        backend_name, module, is_release, opt_level_i64, target_cpu,
+        storage_bindings, retained_options, retained_llvm_config,
+        retained_cranelift_triple, retained_cranelift_cpu_v2,
+        retained_cranelift_features_v2)
+
+fn compile_module_with_backend_scope_decided_v1(
+    scope_wanted: bool,
+    backend_name: text, module: MirModule, is_release: bool,
+    opt_level_i64: i64, target_cpu: text,
+    storage_bindings: [MirStorageViewSiteBindingV1],
+    retained_options: BackendCompileOptions?,
+    retained_llvm_config: LlvmTargetConfig?,
+    retained_cranelift_triple: text?, retained_cranelift_cpu_v2: text?,
+    retained_cranelift_features_v2: [text]
+) -> Result<CompiledModule, CompileError>:
+    var scoped = scope_wanted
+    val llvm_lane = backend_name == "llvm"
     if scoped:
         # Warm the module-global bootstrap LLVM name index before the scope;
         # built inside it, scope end frees the tables that later modules still
         # trust (see llvm_codegen_adapter.spl, same warm-up).
         bootstrap_llvm_name_index_ensure()
+    if scoped and llvm_lane:
+        # Tool discovery fills process-lifetime caches; a cold first module
+        # must not publish scope-owned text into them (same warm-up as
+        # compile_llvm_module_to_object_path).
+        val _warm_tool = llvm_object_tool_v1()
     if scoped and (transient_array_scope_state_v1() != 0 or not transient_scope_begin()):
         eprint("[codegen-scope] WARNING transient scope refused; compiling UNSCOPED, arena retained: module={module.name}")
         scoped = false
@@ -443,7 +505,10 @@ pub fn compile_module_with_backend_scoped_v1(
     val paused = transient_scope_pause()
     if paused:
         reset_provider_report()
-    val kept = paused and transient_promote<Result<CompiledModule, CompileError>>(compiled)
+    # The bootstrap translator publishes heap text into the exported
+    # string-global cache; retain it before scope end so it never dangles.
+    val strings_kept = paused and (not llvm_lane or llvm_bootstrap_string_globals_retain_for_scope())
+    val kept = strings_kept and transient_promote<Result<CompiledModule, CompileError>>(compiled)
     val ended = transient_scope_end()
     if paused and kept and ended:
         return compiled

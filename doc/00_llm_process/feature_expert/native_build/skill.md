@@ -449,6 +449,17 @@ The retained HIR loop computes a cache key and a parser binding per module and c
 - A stage2 of release `145b636bf83` never reaches a shard child on this row (`doc/08_tracking/bug/scv_incremental_admission_coordinator_rss_12gb_2026-12-07.md`); measure with PR #15228 reversed until that is fixed.
 - Record: `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md` ("HIR loop scratch").
 
+## MIR shard child: what a staged batch leaves resident (2026-12-07)
+
+A MIR shard child grows with every staged batch it flushes; `evict_mir_modules` frees nothing (no-GC runtime). On `test_runner_new` (260 modules, 8 shards) the largest child added 4,550 MiB over 32 modules. By segment:
+- collect (`pool_prefetch:done` -> `collect:done`): 59 %. `build_cache.update_entry` re-emits the module's `.tldr` companion through an unscoped `parse_full_frontend` (`incremental_macro_input_root_record_v1`). OPEN: do not wrap it in a plain scope; the parse and `resolve_module_path` leave values in process caches.
+- lowering: 23 %, mostly not tracked heap (the promoted MIR itself is small).
+- SMF half (`batch:native:done` -> `batch:smf_parts:done`): 16 %. FIXED: `smf_record_module_parts_v1` compiled each module through the in-memory lane, whose scope policy is opt-in outside Cranelift. `codegen_smf_part_scope_enabled_v1` makes it default-on for built-in llvm (off with `SIMPLE_CODEGEN_MODULE_SCOPE=0`), with or without `SIMPLE_BOOTSTRAP=1`.
+- The native half adds ~0: IR emission is scoped and the object tool is a child process.
+- Phase marks for this split (with `SIMPLE_PHASE_RSS=1`): `aot:native_compile:pool_prefetch:done`, `aot:native_compile:collect:done`, `aot:staged_codegen:batch:native:done`, `aot:staged_codegen:batch:smf_parts:done`.
+- Gate: `test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs` (1024 MiB + 93,000 KiB per released module; a ratchet). Result at `2f39e749db4`: growth 4,550 -> 3,714 MiB, largest process 5,971 -> 5,459 MiB.
+- Record: `doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md`.
+
 ## Per-file unit order index (2026-11-15, default OFF)
 
 Each unit child used to run `worker_admitted_edges_v1` over the whole inventory, one import resolution per source, just to get the deps-first pick order. That order is the same for every unit of a build. With `SIMPLE_UNIT_ORDER_INDEX=1`, the first unit publishes the graph to `<hir_queue>/unit_order.idx` (pid temp file, then atomic rename). Its header records the inventory count and the sha256 of the path list. Later units decode the index, so they do zero resolutions. A missing, stale or garbled index falls back to the full walk. When the switch is off, behaviour is the same as before. Code: `src/compiler/80.driver/driver_unit_order_index_v1.spl`. Cost probe: `worker_admitted_sources_scanned_v1`. Spec: `test/01_unit/compiler/driver/unit_order_index_spec.spl`. Still O(closure), and not addressed yet:

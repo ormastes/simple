@@ -1,0 +1,161 @@
+#!/bin/sh
+# mir_staged_batch_rss_budget.shs — pins the RSS a staged-codegen process (a
+# MIR shard child, or an unsharded staged build) adds across its MIR lowering
+# and codegen batches: what stays resident after a batch's objects are in the
+# cache is what the next batch is stacked on.
+#
+# Reads a native-build log produced with SIMPLE_PHASE_RSS=1. A process opens at
+# its `aot:staged_codegen:schedule` line; the gate takes the rss_kib of that
+# line, the highest rss_kib among the process's
+# `aot:staged_codegen:batch:done index=<i> released=<r>` lines, and the sum of
+# their `released` counts (the modules this process lowered and emitted). Its
+# budget is
+#     1024 MiB + released x <budget_kib_per_module>
+# The fixed part is an allowance for whatever the first batch pays once; the
+# per-module part is what a module may leave
+# behind. The verdict is the process furthest over its budget, among those
+# that released at least 8 modules. A process with fewer, or one with no
+# batch:done line, is named in a NOTE and not judged; no judged process at all
+# is an ERROR.
+#
+#   sh test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs --selftest
+#   sh test/05_perf/compiler/driver/mir_staged_batch_rss_budget.shs <build.log> [budget_kib_per_module]
+#
+# Producing a log (native stage2 compiler, MIR shard route):
+#   SIMPLE_PHASE_RSS=1 SIMPLE_BOOTSTRAP_STAGE3=1 SIMPLE_MIR_SHARDING=1 \
+#     SIMPLE_MIR_SHARD_COUNT=8 SIMPLE_FILE_WORKERS=1 <stage2> native-build \
+#     --entry src/app/test_runner_new/main.spl --backend=llvm --low-memory \
+#     --mode dynload --entry-closure --cache-dir <fresh> -o /tmp/a.out > build.log
+#
+# Budget default 1024 MiB + 93,000 KiB per released module: a ratchet about 6 %
+# above what the fix measures, not a target. Measured 2026-12-08 on
+# src/app/test_runner_new/main.spl (260 modules, 8 MIR shard children, batches
+# of 8), largest child (shard 3, 32 modules), budget 3930 MiB:
+#   release/1.0.0 2f39e749db4: base stage2 bee9d40f001e8bc7 4550 MiB (FAIL),
+#                              fix  stage2 45a987bceb449764 3714 MiB (PASS)
+#   release/1.0.0 09b6f3a9a50: base 4218 MiB (FAIL), fix 3383 MiB (PASS)
+# What is left is the record-time .tldr companion parse (~59 % of the base
+# growth) and the lowering high-water mark; tighten the per-module budget when
+# either is fixed. See
+# doc/08_tracking/bug/mir_shard_staged_batch_rss_growth_2026-12-07.md.
+# The incident grew by about 132-142 MiB per released module.
+# Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
+
+FIXED_KIB=1048576
+DEFAULT_PER_MODULE_KIB=93000
+
+growths() {
+  # stdin: build log; $1 budget KiB per module. stdout: one
+  # "<over_kib> <released> <growth_kib> <allowed_kib>" per judged process, then
+  # "skip <process> <reason>" per process that is not judged.
+  # Phase lines are printed twice (stderr + stdout twin) and the twin need not
+  # be adjacent: while the open process has no batch:done line yet, a schedule
+  # line with the text of its own
+  # schedule line is its twin, and within a process only the FIRST batch:done
+  # line of each index counts. A twin stream that lags a whole process behind
+  # repeats that process as a second one with the same growth: the count is
+  # inflated, the verdict value is not.
+  tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" '
+    function rss(line) { return match(line, / rss_kib=[0-9]+/) ? substr(line, RSTART + 9, RLENGTH - 9) : "" }
+    function num(line, key) { return match(line, key "[0-9]+") ? substr(line, RSTART + length(key), RLENGTH - length(key)) : "" }
+    { line = $0; sub(/\+[0-9]+ms /, "", line) }
+    / aot:staged_codegen:schedule / {
+      if (seg > 0 && batches[seg] == 0 && line == open) next
+      seg++; open = line; start[seg] = rss(line); next }
+    seg == 0 { next }
+    / aot:staged_codegen:batch:done index=[0-9]+ released=[0-9]+/ {
+      i = num(line, " index="); r = num(line, " released="); m = rss(line)
+      if (i == "" || r == "" || m == "" || ((seg, i) in seen)) next
+      seen[seg, i] = 1; released[seg] += r; batches[seg]++
+      if (m + 0 > top[seg] + 0) top[seg] = m }
+    END { for (s = 1; s <= seg; s++) {
+            if (start[s] == "" || batches[s] == 0) { printf "skip %d incomplete\n", s; continue }
+            if (released[s] < 8) { printf "skip %d %d-modules\n", s, released[s]; continue }
+            growth = top[s] - start[s]; allowed = fixed + released[s] * per
+            printf "%d %d %d %d\n", growth - allowed, released[s], growth, allowed } }'
+}
+
+verdict() {
+  # $1 log, $2 budget KiB per module -> prints verdict, returns 0/1/2
+  case "$2" in ''|*[!0-9]*|0*) echo "ERROR — nothing was checked (budget '$2' is not a positive integer KiB/module)"; return 2;; esac
+  [ -r "$1" ] || { echo "ERROR — nothing was checked (unreadable log $1)"; return 2; }
+  fits=$(growths "$2" < "$1")
+  skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s) ", $2, $3 }')
+  [ -z "$skipped" ] || echo "NOTE — process(es) not judged: $skipped"
+  set -- "$1" "$2" $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | sort -k1 -n | tail -1) \
+    $(printf '%s\n' "$fits" | awk '$1 != "skip" && NF == 4' | wc -l)
+  if [ $# -lt 7 ]; then
+    echo "ERROR — nothing was checked (no process with aot:staged_codegen:schedule and batch:done lines releasing >= 8 modules and carrying rss_kib=; run with SIMPLE_PHASE_RSS=1)"
+    return 2
+  fi
+  over=$3 released=$4 growth=$5 allowed=$6 procs=$7
+  case "$over$growth$allowed" in ''|*[!0-9-]*) echo "ERROR — nothing was checked (unparsable growth '$over $growth $allowed')"; return 2;; esac
+  rule="$((FIXED_KIB / 1024)) MiB + $2 KiB/module"
+  if [ "$over" -gt 0 ]; then
+    echo "FAIL — $procs process(es) checked, staged MIR+codegen RSS growth $((growth / 1024)) MiB (${released} modules) > budget $((allowed / 1024)) MiB ($rule)"
+    return 1
+  fi
+  echo "PASS — $procs process(es) checked, staged MIR+codegen RSS growth $((growth / 1024)) MiB (${released} modules) <= budget $((allowed / 1024)) MiB ($rule)"
+  return 0
+}
+
+fixture() {
+  # $1 growth KiB at the last batch, $2 batches of 8 modules, $3 processes;
+  # RSS rises linearly over the batches and every line has its twin.
+  awk -v g="$1" -v b="$2" -v p="$3" 'BEGIN { for (s = 1; s <= p; s++) for (m = 0; m <= b; m++) for (d = 0; d < 2; d++) {
+    if (m == 0) printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:schedule modules=260 batch=8 rss_kib=%d peak_kib=0 retained_objs=0\n", 54000 + d, 1250000 + s
+    else printf "[BOOTSTRAP-PHASE] +%dms aot:staged_codegen:batch:done index=%d released=8 rss_kib=%d peak_kib=0 retained_objs=1\n", 54000 + m * 20000 + d, m, 1250000 + s + int(g * m / b) } }'
+}
+
+selftest() {
+  d=$(mktemp -d) || return 2
+  per=$DEFAULT_PER_MODULE_KIB
+  # 4 batches of 8 = 32 modules: budget FIXED + 32 x per.
+  edge=$((FIXED_KIB + 32 * per))
+  fixture $((edge + 1)) 4 1 > "$d/fail"; fixture "$edge" 4 2 > "$d/pass"
+  # The incident: 4,293 MiB over 32 modules in shard 3 of test_runner_new.
+  fixture 4396032 4 1 > "$d/trn"
+  # One process over its budget after one under it still FAILs.
+  { fixture 1000 4 1; fixture 4396032 4 1; } > "$d/mixed"
+  fixture 4396032 4 1 | tr '\n' '\000' > "$d/nul"
+  # Fewer than 8 released modules: not judged -> ERROR, never PASS.
+  fixture 4396032 4 1 | sed 's/released=8/released=1/' > "$d/small"
+  # Killed before the first batch finished: nothing judged -> ERROR.
+  fixture 4396032 4 1 | grep -v 'batch:done' > "$d/cut"
+  # A judged process plus a cut one: the cut one is noted, the verdict stands.
+  { fixture 1000 4 1; fixture 1000 4 1 | grep -v 'batch:done'; } > "$d/tail"
+  # Twins NOT adjacent (stdout buffered behind stderr): all first copies, then
+  # all twins. The true growth must still FAIL, and never double `released`.
+  { fixture 4396032 4 1 | awk 'NR % 2 == 1'; fixture 4396032 4 1 | awk 'NR % 2 == 0'; } > "$d/lag"
+  # The peak is an earlier batch, not the last: the highest batch:done counts.
+  # 3/4 of this growth is just over the budget, so only batch 3 can fail it.
+  fixture $((edge * 4 / 3 + 4096)) 4 1 | awk '/index=4 /{ sub(/rss_kib=[0-9]+/, "rss_kib=1250000") } { print }' > "$d/dip"
+  # No rss_kib= (SIMPLE_PHASE_RSS unset): ERROR.
+  fixture 1000 4 1 | sed 's/ rss_kib=[0-9]*//' > "$d/norss"
+  verdict "$d/fail" "$per" >/dev/null; f=$?
+  verdict "$d/pass" "$per" >/dev/null; p=$?
+  verdict "$d/trn" "$per" >/dev/null; tn=$?
+  verdict "$d/mixed" "$per" >/dev/null; x=$?
+  verdict "$d/nul" "$per" >/dev/null; z=$?
+  verdict "$d/small" "$per" >/dev/null; s=$?
+  verdict "$d/cut" "$per" >/dev/null; c=$?
+  verdict "$d/tail" "$per" >/dev/null; t=$?
+  verdict "$d/lag" "$per" >/dev/null; g=$?
+  lagn=$(verdict "$d/lag" "$per" | grep -c '^FAIL — [12] process(es) checked, staged MIR+codegen RSS growth 4293 MiB (32 modules) > budget ')
+  verdict "$d/dip" "$per" >/dev/null; dp=$?
+  verdict "$d/norss" "$per" >/dev/null; r=$?
+  verdict "$d/missing" "$per" >/dev/null; m=$?
+  verdict "$d/pass" 0.2k >/dev/null; b=$?
+  verdict "$d/pass" 0 >/dev/null; zb=$?
+  rm -rf "$d"
+  if [ $f -eq 1 ] && [ $p -eq 0 ] && [ $tn -eq 1 ] && [ $x -eq 1 ] && [ $z -eq 1 ] && [ $s -eq 2 ] &&
+      [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $dp -eq 1 ] && [ $r -eq 2 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ]; then
+    echo "selftest PASS — 14 fixture(s)"; return 0
+  fi
+  echo "selftest FAIL — fail=$f pass=$p trn=$tn mixed=$x nul=$z small=$s cut=$c tail=$t lag=$g/$lagn dip=$dp norss=$r missing=$m badbudget=$b zerobudget=$zb"; return 2
+}
+
+selftest || exit 2
+[ "${1:-}" = --selftest ] && exit 0
+[ -n "${1:-}" ] || { echo "ERROR — nothing was checked (no build log given)"; exit 2; }
+verdict "$1" "${2:-$DEFAULT_PER_MODULE_KIB}"
