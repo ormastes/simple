@@ -19,14 +19,109 @@ class SpmManifest:
     workspaces: [text]
     engines_simple: text
     repository_url: text
+    profile: text
+    uses_args: bool
+    uses_file_mmap: bool
+    startup_extensions: bool
+    ui_tier: text
+    gc_mode: text
+    strip: bool
+    linker_policy: text
 
     static fn empty() -> SpmManifest:
         SpmManifest(
             name: "", version: "0.1.0", description: "", main: "src/main.spl",
             license: "MIT", author: "", dependencies: [],
             dev_dependencies: [], scripts: [],
-            workspaces: [], engines_simple: "", repository_url: ""
+            workspaces: [], engines_simple: "", repository_url: "",
+            profile: "", uses_args: false, uses_file_mmap: false,
+            startup_extensions: true, ui_tier: "none", gc_mode: "nogc",
+            strip: false, linker_policy: "auto"
         )
+
+fn _parse_bool(value: text) -> bool:
+    val v = value.trim().lower()
+    v == "true" or v == "1" or v == "yes"
+
+fn is_valid_app_profile(profile: text) -> bool:
+    match profile:
+        "exit" | "hello" | "hello-args" | "hello-file" | "tui-core" | "gui-core" | "tui-heavy" | "gui-heavy" | "server" | "lib": true
+        _: false
+
+fn apply_profile_hints(manifest: SpmManifest, profile: text) -> Result<SpmManifest, text>:
+    """Apply canonical startup/memory/linker hints for a named app profile."""
+    if not is_valid_app_profile(profile):
+        return Err("Unknown spm profile '{profile}' (expected exit|hello|hello-args|hello-file|tui-core|gui-core|tui-heavy|gui-heavy|server|lib)")
+    var updated = manifest
+    updated.profile = profile
+    match profile:
+        "exit":
+            updated.uses_args = false
+            updated.uses_file_mmap = false
+            updated.startup_extensions = false
+            updated.ui_tier = "none"
+            updated.gc_mode = "nogc"
+            updated.strip = true
+            updated.linker_policy = "size"
+        "hello":
+            updated.uses_args = false
+            updated.uses_file_mmap = false
+            updated.startup_extensions = false
+            updated.ui_tier = "none"
+            updated.gc_mode = "nogc"
+            updated.strip = true
+            updated.linker_policy = "size"
+        "hello-args":
+            updated.uses_args = true
+            updated.uses_file_mmap = false
+            updated.startup_extensions = false
+            updated.ui_tier = "none"
+            updated.gc_mode = "nogc"
+            updated.strip = true
+            updated.linker_policy = "size"
+        "hello-file":
+            updated.uses_args = true
+            updated.uses_file_mmap = true
+            updated.startup_extensions = false
+            updated.ui_tier = "none"
+            updated.gc_mode = "nogc"
+            updated.strip = true
+            updated.linker_policy = "size"
+        "tui-core" | "gui-core":
+            updated.uses_args = true
+            updated.uses_file_mmap = false
+            updated.startup_extensions = false
+            updated.ui_tier = "core"
+            updated.gc_mode = "nogc"
+            updated.strip = true
+            updated.linker_policy = "size"
+        "tui-heavy" | "gui-heavy":
+            updated.uses_args = true
+            updated.uses_file_mmap = true
+            updated.startup_extensions = true
+            updated.ui_tier = "heavy"
+            updated.gc_mode = "gc"
+            updated.strip = true
+            updated.linker_policy = "speed"
+        "server":
+            updated.uses_args = true
+            updated.uses_file_mmap = true
+            updated.startup_extensions = true
+            updated.ui_tier = "none"
+            updated.gc_mode = "gc"
+            updated.strip = true
+            updated.linker_policy = "speed"
+        "lib":
+            updated.uses_args = false
+            updated.uses_file_mmap = false
+            updated.startup_extensions = true
+            updated.ui_tier = "none"
+            updated.gc_mode = "nogc"
+            updated.strip = false
+            updated.linker_policy = "auto"
+        _:
+            pass_dn
+    Ok(updated)
 
 fn parse_manifest(path: text) -> Result<SpmManifest, text>:
     """Parse a package.sdn file into SpmManifest."""
@@ -97,6 +192,23 @@ fn parse_manifest(path: text) -> Result<SpmManifest, text>:
                 elif current_section == "repository":
                     if key == "url":
                         manifest.repository_url = value
+                elif current_section == "app_profile":
+                    match key:
+                        "profile": manifest.profile = value
+                        "ui_tier": manifest.ui_tier = value
+                        "gc_mode": manifest.gc_mode = value
+                        _: pass_dn
+                elif current_section == "build_hints":
+                    match key:
+                        "uses_args": manifest.uses_args = _parse_bool(value)
+                        "uses_file_mmap": manifest.uses_file_mmap = _parse_bool(value)
+                        "startup_extensions": manifest.startup_extensions = _parse_bool(value)
+                        "strip": manifest.strip = _parse_bool(value)
+                        "linker_policy": manifest.linker_policy = value
+                        "profile": manifest.profile = value
+                        "ui_tier": manifest.ui_tier = value
+                        "gc_mode": manifest.gc_mode = value
+                        _: pass_dn
         i = i + 1
     Ok(manifest)
 
@@ -130,6 +242,23 @@ fn _set_manifest_field(manifest: SpmManifest, section: text, key: text, value: t
     elif section == "repository":
         if key == "url":
             manifest.repository_url = value
+    elif section == "app_profile":
+        match key:
+            "profile": manifest.profile = value
+            "ui_tier": manifest.ui_tier = value
+            "gc_mode": manifest.gc_mode = value
+            _: pass_dn
+    elif section == "build_hints":
+        match key:
+            "uses_args": manifest.uses_args = _parse_bool(value)
+            "uses_file_mmap": manifest.uses_file_mmap = _parse_bool(value)
+            "startup_extensions": manifest.startup_extensions = _parse_bool(value)
+            "strip": manifest.strip = _parse_bool(value)
+            "linker_policy": manifest.linker_policy = value
+            "profile": manifest.profile = value
+            "ui_tier": manifest.ui_tier = value
+            "gc_mode": manifest.gc_mode = value
+            _: pass_dn
 
 fn write_manifest(manifest: SpmManifest, path: text):
     """Write manifest to package.sdn."""
@@ -168,5 +297,23 @@ fn write_manifest(manifest: SpmManifest, path: text):
             val script = manifest.scripts[i]
             content = content + "    {script.first}: \"{script.second}\"\n"
             i = i + 1
+
+    val emit_profile = manifest.profile != "" or manifest.ui_tier != "none" or manifest.gc_mode != "nogc"
+    if emit_profile:
+        content = content + "\napp_profile:\n"
+        if manifest.profile != "":
+            content = content + "    profile: \"{manifest.profile}\"\n"
+        content = content + "    ui_tier: {manifest.ui_tier}\n"
+        content = content + "    gc_mode: {manifest.gc_mode}\n"
+
+    val emit_hints = manifest.profile != "" or manifest.uses_args or manifest.uses_file_mmap or
+        not manifest.startup_extensions or manifest.strip or manifest.linker_policy != "auto"
+    if emit_hints:
+        content = content + "\nbuild_hints:\n"
+        content = content + "    uses_args: {manifest.uses_args}\n"
+        content = content + "    uses_file_mmap: {manifest.uses_file_mmap}\n"
+        content = content + "    startup_extensions: {manifest.startup_extensions}\n"
+        content = content + "    strip: {manifest.strip}\n"
+        content = content + "    linker_policy: {manifest.linker_policy}\n"
 
     file_write(path, content)

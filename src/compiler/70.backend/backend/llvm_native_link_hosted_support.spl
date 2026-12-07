@@ -95,12 +95,31 @@ impl NativeLinkOptions:
 
 fn llvm_native_prefers_size_linker_v1(options: NativeLinkOptions, user_object_count: i64) -> bool:
     if options.opt_level == 1: return true
-    # In a single-module Linux core build, LLD drops shared libraries whose
-    # only references are in discarded sections of the compiler runtime.
-    host_os() == "linux" and options.runtime_bundle == "core-c-bootstrap" and
-        user_object_count == 1 and not options.bare_metal and
-        requested_linker_override() == "" and
-        (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1"
+    if host_os() != "linux" or options.bare_metal:
+        return false
+    if requested_linker_override() != "" or (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") == "1":
+        return false
+    val effective_bundle = if options.runtime_bundle != "":
+        options.runtime_bundle
+    else:
+        env_get("SIMPLE_NATIVE_RUNTIME_BUNDLE") ?? ""
+    if effective_bundle != "core-c-bootstrap":
+        return false
+    val linux_target = options.target_triple == "" or
+        options.target_triple == "host" or
+        options.target_triple == "native" or
+        options.target_triple.contains("linux")
+    if not linux_target:
+        return false
+    # Single-module Linux core builds always prefer LLD (it prunes discarded
+    # runtime sections). Multi-object size/prod Linux core-c-bootstrap builds
+    # (stripped, no-startup-extensions, or non-debug optimized builds) also
+    # prefer LLD so dead runtime/object sections and symtab bloat are pruned.
+    if user_object_count == 1:
+        return true
+    user_object_count > 1 and (options.strip_output or
+        options.startup_extensions == HostedStartupExtensionPolicy.Disabled or
+        (not options.debug and options.opt_level >= 2))
 
 export llvm_native_prefers_size_linker_v1
 
