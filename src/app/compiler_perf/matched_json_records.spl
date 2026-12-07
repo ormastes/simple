@@ -4,139 +4,309 @@
 # booleans JSON true/false. JSON whitespace accepted between tokens; other
 # valid JSON forms (escape sequences, Unicode, reordered keys) are out of scope.
 # Result [row_count, id,val,ok,name_len,name_bytes..., ...]; [] means invalid.
-fn matched_json_ws(bytes: [u8], pos: i64) -> i64:
+fn matched_json_ws(bytes: [u8], n: i64, pos: i64) -> i64:
     var p = pos
-    while p < bytes.len():
-        val b = bytes[p].to_i64()
+    while p < n:
+        val b = bytes[p] as i64
         if b != 32 and b != 9 and b != 10 and b != 13:
-            break
+            return p
         p = p + 1
     p
 
-fn matched_json_token(bytes: [u8], pos: i64, token: text) -> i64:
-    if pos < 0:
-        return -1
-    val p = matched_json_ws(bytes, pos)
-    if token.byte_len() > bytes.len() - p:
-        return -1
-    var i: i64 = 0
-    while i < token.byte_len():
-        if bytes[p + i].to_i64() != token.byte_at(i):
+fn matched_json_char(bytes: [u8], n: i64, pos: i64, ch: i64) -> i64:
+    var p = pos
+    while p < n:
+        val b = bytes[p] as i64
+        if b == ch:
+            return p + 1
+        if b != 32 and b != 9 and b != 10 and b != 13:
             return -1
-        i = i + 1
-    p + token.byte_len()
+        p = p + 1
+    -1
 
-fn matched_json_number(bytes: [u8], pos: i64) -> (i64, i64):
-    if pos < 0:
-        return (-1, -1)
-    var p = matched_json_ws(bytes, pos)
-    if p >= bytes.len() or bytes[p].to_i64() < 48 or bytes[p].to_i64() > 57:
-        return (-1, -1)
-    val first = p
-    var num: i64 = 0
-    while p < bytes.len():
-        val b = bytes[p].to_i64()
+fn matched_json_number_into(bytes: [u8], n: i64, pos: i64, out_num: [i64]) -> i64:
+    val p0 = matched_json_ws(bytes, n, pos)
+    if p0 >= n:
+        return -1
+    val d0 = bytes[p0] as i64
+    if d0 < 48 or d0 > 57:
+        return -1
+    if d0 == 48:
+        if p0 + 1 < n:
+            val d1 = bytes[p0 + 1] as i64
+            if d1 >= 48 and d1 <= 57:
+                return -1
+        out_num[0] = 0
+        return p0 + 1
+    var num: i64 = d0 - 48
+    var p = p0 + 1
+    while p < n:
+        val b = bytes[p] as i64
         if b < 48 or b > 57:
             break
-        if p > first and bytes[first].to_i64() == 48:
-            return (-1, -1)
         num = num * 10 + b - 48
         if num > 2147483647:
-            return (-1, -1)
+            return -1
         p = p + 1
-    (p, num)
+    out_num[0] = num
+    p
 
 # Actual fixed-schema parse; bounded reads before all array indexing.
 @allow(primitive_api)
 pub fn matched_json_records_parse(bytes: [u8]) -> [i64]:
-    if bytes.len() > 16777216:
+    val n = bytes.len()
+    if n < 2 or n > 16777216:
         return []
-    var p = matched_json_token(bytes, 0, "[")
+    var p = matched_json_char(bytes, n, 0, 91)  # '['
     if p < 0:
         return []
-    var rows: [i64] = [0]
-    val empty_end = matched_json_token(bytes, p, "]")
+    val empty_end = matched_json_char(bytes, n, p, 93)  # ']'
     if empty_end >= 0:
-        if matched_json_ws(bytes, empty_end) == bytes.len():
-            return rows
+        if matched_json_ws(bytes, n, empty_end) == n:
+            return [0]
         return []
+    # Every valid record consumes >= 35 bytes and produces 4 + name_len i64s
+    # (name_len <= bytes in record), so total output length is strictly <= n.
+    var rows: [i64] = [0; n]
+    var row_count: i64 = 0
+    var out_len: i64 = 1
+    var num_box: [i64] = [0]
     while true:
-        if rows[0] >= 100000:
+        if row_count >= 100000:
             return []
-        p = matched_json_token(bytes, p, "{{")
-        p = matched_json_token(bytes, p, "\"id\"")
-        p = matched_json_token(bytes, p, ":")
-        val (after_id, id) = matched_json_number(bytes, p)
-        p = matched_json_token(bytes, after_id, ",")
-        p = matched_json_token(bytes, p, "\"name\"")
-        p = matched_json_token(bytes, p, ":")
-        p = matched_json_token(bytes, p, "\"")
+        p = matched_json_char(bytes, n, p, 123)  # '{'
         if p < 0:
             return []
-        val head = rows.len()
-        rows.push(id)
-        rows.push(0)
-        rows.push(0)
-        rows.push(0)
+        # "id"
+        p = matched_json_ws(bytes, n, p)
+        if p + 4 > n or (bytes[p] as i64) != 34 or (bytes[p + 1] as i64) != 105 or (bytes[p + 2] as i64) != 100 or (bytes[p + 3] as i64) != 34:
+            return []
+        p = matched_json_char(bytes, n, p + 4, 58)  # ':'
+        if p < 0:
+            return []
+        p = matched_json_number_into(bytes, n, p, num_box)
+        if p < 0:
+            return []
+        val id = num_box[0]
+        p = matched_json_char(bytes, n, p, 44)  # ','
+        if p < 0:
+            return []
+        # "name"
+        p = matched_json_ws(bytes, n, p)
+        if p + 6 > n or (bytes[p] as i64) != 34 or (bytes[p + 1] as i64) != 110 or (bytes[p + 2] as i64) != 97 or (bytes[p + 3] as i64) != 109 or (bytes[p + 4] as i64) != 101 or (bytes[p + 5] as i64) != 34:
+            return []
+        p = matched_json_char(bytes, n, p + 6, 58)  # ':'
+        if p < 0:
+            return []
+        p = matched_json_char(bytes, n, p, 34)  # '"'
+        if p < 0:
+            return []
+        val head = out_len
+        out_len = out_len + 4
         var name_len: i64 = 0
-        while p < bytes.len() and bytes[p].to_i64() != 34:
-            val b = bytes[p].to_i64()
+        while p < n:
+            val b = bytes[p] as i64
+            if b == 34:
+                break
             if not ((b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95):
                 return []
             if name_len >= 1024:
                 return []
-            rows.push(b)
+            rows[out_len] = b
+            out_len = out_len + 1
             p = p + 1
             name_len = name_len + 1
-        if p >= bytes.len():
+        if p >= n:
             return []
-        p = matched_json_token(bytes, p + 1, ",")
-        p = matched_json_token(bytes, p, "\"val\"")
-        p = matched_json_token(bytes, p, ":")
-        val (after_val, number) = matched_json_number(bytes, p)
-        p = matched_json_token(bytes, after_val, ",")
-        p = matched_json_token(bytes, p, "\"ok\"")
-        p = matched_json_token(bytes, p, ":")
-        val after_true = matched_json_token(bytes, p, "true")
-        var flag: i64 = 0
-        if after_true >= 0:
-            p = after_true
-            flag = 1
-        else:
-            p = matched_json_token(bytes, p, "false")
-        p = matched_json_token(bytes, p, "}}")
+        p = matched_json_char(bytes, n, p + 1, 44)  # ','
         if p < 0:
             return []
+        # "val"
+        p = matched_json_ws(bytes, n, p)
+        if p + 5 > n or (bytes[p] as i64) != 34 or (bytes[p + 1] as i64) != 118 or (bytes[p + 2] as i64) != 97 or (bytes[p + 3] as i64) != 108 or (bytes[p + 4] as i64) != 34:
+            return []
+        p = matched_json_char(bytes, n, p + 5, 58)  # ':'
+        if p < 0:
+            return []
+        p = matched_json_number_into(bytes, n, p, num_box)
+        if p < 0:
+            return []
+        val number = num_box[0]
+        p = matched_json_char(bytes, n, p, 44)  # ','
+        if p < 0:
+            return []
+        # "ok"
+        p = matched_json_ws(bytes, n, p)
+        if p + 4 > n or (bytes[p] as i64) != 34 or (bytes[p + 1] as i64) != 111 or (bytes[p + 2] as i64) != 107 or (bytes[p + 3] as i64) != 34:
+            return []
+        p = matched_json_char(bytes, n, p + 4, 58)  # ':'
+        if p < 0:
+            return []
+        p = matched_json_ws(bytes, n, p)
+        var flag: i64 = 0
+        if p + 4 <= n and (bytes[p] as i64) == 116 and (bytes[p + 1] as i64) == 114 and (bytes[p + 2] as i64) == 117 and (bytes[p + 3] as i64) == 101:
+            p = p + 4
+            flag = 1
+        elif p + 5 <= n and (bytes[p] as i64) == 102 and (bytes[p + 1] as i64) == 97 and (bytes[p + 2] as i64) == 108 and (bytes[p + 3] as i64) == 115 and (bytes[p + 4] as i64) == 101:
+            p = p + 5
+        else:
+            return []
+        p = matched_json_char(bytes, n, p, 125)  # '}'
+        if p < 0:
+            return []
+        rows[head] = id
         rows[head + 1] = number
         rows[head + 2] = flag
         rows[head + 3] = name_len
-        rows[0] = rows[0] + 1
-        val end = matched_json_token(bytes, p, "]")
+        row_count = row_count + 1
+        val end = matched_json_char(bytes, n, p, 93)  # ']'
         if end >= 0:
-            if matched_json_ws(bytes, end) == bytes.len():
-                return rows
+            if matched_json_ws(bytes, n, end) == n:
+                rows[0] = row_count
+                return rows.slice(0, out_len)
             return []
-        p = matched_json_token(bytes, p, ",")
+        p = matched_json_char(bytes, n, p, 44)  # ','
         if p < 0:
             return []
     []
 
+fn _sum_digits_0_to_n(count: i64) -> i64:
+    if count <= 0:
+        return 0
+    var total = count
+    var p: i64 = 10
+    while p < count:
+        total = total + (count - p)
+        p = p * 10
+    total
+
 @allow(primitive_api)
 pub fn matched_json_records_input(count: i64) -> [u8]:
-    var result: [u8] = [91u8]
+    if count <= 0:
+        return [91u8, 93u8]
+    # Exact output length: '[' + ']' + (count - 1) ',' + 35 fixed bytes/row
+    # + bool bytes (4 even, 5 odd) + 2 * sum(digits of i) + sum(digits of v).
+    var total_len = 2 + (count - 1) + count * 39 + (count / 2) + 2 * _sum_digits_0_to_n(count)
+    val full_blocks = count / 1000
+    total_len = total_len + full_blocks * 2890
+    var rem_i = full_blocks * 1000
+    while rem_i < count:
+        val rv = (rem_i * 37 + 13) % 1000
+        if rv >= 100:
+            total_len = total_len + 3
+        elif rv >= 10:
+            total_len = total_len + 2
+        else:
+            total_len = total_len + 1
+        rem_i = rem_i + 1
+
+    var result: [u8] = [0u8; total_len]
+    result[0] = 91u8  # '['
+    var pos: i64 = 1
     var i: i64 = 0
     while i < count:
         if i > 0:
-            result.push(44u8)
+            result[pos] = 44u8  # ','
+            pos = pos + 1
+        # {"id":
+        result[pos] = 123u8
+        result[pos + 1] = 34u8
+        result[pos + 2] = 105u8
+        result[pos + 3] = 100u8
+        result[pos + 4] = 34u8
+        result[pos + 5] = 58u8
+        pos = pos + 6
+        # decimal i
+        val id_start = pos
+        if i < 10:
+            result[pos] = (48 + i).to_u8()
+            pos = pos + 1
+        else:
+            var q = i
+            while q > 0:
+                result[pos] = (48 + (q % 10)).to_u8()
+                pos = pos + 1
+                q = q / 10
+            var l = id_start
+            var r = pos - 1
+            while l < r:
+                val tmp = result[l]
+                result[l] = result[r]
+                result[r] = tmp
+                l = l + 1
+                r = r - 1
+        val id_len = pos - id_start
+        # ,"name":"item_
+        result[pos] = 44u8
+        result[pos + 1] = 34u8
+        result[pos + 2] = 110u8
+        result[pos + 3] = 97u8
+        result[pos + 4] = 109u8
+        result[pos + 5] = 101u8
+        result[pos + 6] = 34u8
+        result[pos + 7] = 58u8
+        result[pos + 8] = 34u8
+        result[pos + 9] = 105u8
+        result[pos + 10] = 116u8
+        result[pos + 11] = 101u8
+        result[pos + 12] = 109u8
+        result[pos + 13] = 95u8
+        pos = pos + 14
+        # copy decimal i from id_start
+        var k: i64 = 0
+        while k < id_len:
+            result[pos + k] = result[id_start + k]
+            k = k + 1
+        pos = pos + id_len
+        # ","val":
+        result[pos] = 34u8
+        result[pos + 1] = 44u8
+        result[pos + 2] = 34u8
+        result[pos + 3] = 118u8
+        result[pos + 4] = 97u8
+        result[pos + 5] = 108u8
+        result[pos + 6] = 34u8
+        result[pos + 7] = 58u8
+        pos = pos + 8
+        # decimal v (0..999)
         val v = (i * 37 + 13) % 1000
-        val flag = if i % 2 == 0: "true" else: "false"
-        val row = "{{\"id\":{i},\"name\":\"item_{i}\",\"val\":{v},\"ok\":{flag}}}".bytes()
-        var j: i64 = 0
-        while j < row.len():
-            result.push(row[j])
-            j = j + 1
+        if v >= 100:
+            result[pos] = (48 + v / 100).to_u8()
+            result[pos + 1] = (48 + (v / 10) % 10).to_u8()
+            result[pos + 2] = (48 + v % 10).to_u8()
+            pos = pos + 3
+        elif v >= 10:
+            result[pos] = (48 + v / 10).to_u8()
+            result[pos + 1] = (48 + v % 10).to_u8()
+            pos = pos + 2
+        else:
+            result[pos] = (48 + v).to_u8()
+            pos = pos + 1
+        # ,"ok":
+        result[pos] = 44u8
+        result[pos + 1] = 34u8
+        result[pos + 2] = 111u8
+        result[pos + 3] = 107u8
+        result[pos + 4] = 34u8
+        result[pos + 5] = 58u8
+        pos = pos + 6
+        if i % 2 == 0:
+            result[pos] = 116u8
+            result[pos + 1] = 114u8
+            result[pos + 2] = 117u8
+            result[pos + 3] = 101u8
+            result[pos + 4] = 125u8
+            pos = pos + 5
+        else:
+            result[pos] = 102u8
+            result[pos + 1] = 97u8
+            result[pos + 2] = 108u8
+            result[pos + 3] = 115u8
+            result[pos + 4] = 101u8
+            result[pos + 5] = 125u8
+            pos = pos + 6
         i = i + 1
-    result.push(93u8)
+    result[pos] = 93u8  # ']'
     result
 
 @allow(primitive_api)
