@@ -420,3 +420,20 @@ Open pure-Simple work carried forward:
    are MET; the remaining migration_required symbols (nogc_async_mut io,
    simple_core, engine2d, ffi, + rest) and the 1614 untouched are
    continued burn-down below the limit, no longer gate-blocking.
+   Post-gate burn-down (all note-only, claim-free failure-status
+   contracts on single-declaration @unsafe externs; every batch verified
+   with scoped SFFI_SOURCE_ONLY inventory rc=0 all-targets-
+   evidence_required plus per-file seed check A/B IDENTICAL edited vs
+   stashed base): batch 31 (2026-12-07, #15105) took 62
+   `nogc_async_mut/io` externs (driver, platform_event, rdma; baseline
+   -15); batch 32 (2026-12-07, #15108) took 46 `simple_core` externs
+   (core_env, core_fs, core_memory, core_net, core_process; baseline
+   -26); batch 33 (2026-12-07, #15111) took 39 `engine2d` GPU-backend
+   externs (sffi_cuda, sffi_opencl, webgpu_sffi, sffi_vulkan; baseline
+   -30); batch 34 (2026-12-07, #15113) took 17 `app/interpreter/ffi`
+   externs (env_ffi 11, span_ffi 6; baseline -11). Post-gate total so
+   far: 164 symbols, baseline 10973 -> 10891. Remaining frontier:
+   the rest of the single-decl note-only tail (re-mine
+   `$4==1 $6==0 $7==1` from the newest full-tree TSVs), then the
+   `$6>0` tag+wrap classes (batch-4/13b recipe), then the 1614
+   untouched at scale.
