@@ -404,6 +404,9 @@ Open pure-Simple work carried forward:
    versioned result projection' value bridges, scalar families; 53
    evidence_required + 6 evidence_claim_unverified name-triggered) — THE
    nogc_sync_mut/io FRONTIER CLUSTER (588 symbols at the re-measurement)
-   IS FULLY WORKED. Frontier remaining: torch 138 / sffi 121 /
-   nogc_async_mut io 62 / simple_core 46 / engine2d 38 /
-   app-interpreter-ffi 17 and the rest of the 1361; 1614 untouched after.
+   IS FULLY WORKED. Batch 29 (2026-12-07, #15082) took the
+   entire `torch` cluster (138 in one file — the largest single batch;
+   opaque-handle 0-failed idiom per the file header + the in-tree
+   value/torch twins; no baseline rows). Frontier remaining: sffi 121,
+   nogc_async_mut io 62, simple_core 46, engine2d 38, app-interpreter-ffi
+   17 and the rest of the 1361; 1614 untouched after.
