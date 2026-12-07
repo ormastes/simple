@@ -23,16 +23,31 @@ struct ElfSymEntry:
     info: i64
     section_idx: i64
 
-# Indices of every code section extract_code_from_object() concatenates into
-# the merged Code blob: each SHT_PROGBITS section whose name starts with
-# ".text", in section-index order, but ONLY when the section's [offset, offset
-# + size) range actually fits inside object_code -- a truncated object file
-# (or a truncated section header table entry) is skipped rather than
-# accepted, exactly like extract_code_from_object()'s own bounds check.
-# extract_code_from_object() and extract_elf_relocations() both call this
-# single helper, so the set of sections they agree on can never diverge even
-# on truncated/malformed input.
-fn _find_text_section_indices(object_code: [u8], e_shoff: i64, e_shentsize: i64, e_shnum: i64, strtab_offset: i64) -> [i64]:
+# Return true for `.data.rel.ro` or `.data.rel.ro.*` ELF relro sections.
+# `object::read::elf` classifies them as `SectionKind::Data` because ELF sets
+# SHF_ALLOC | SHF_WRITE for dynamic RELRO relocation before read-only sealing.
+fn _is_relro_section_name(name: text) -> bool:
+    name == ".data.rel.ro" or name.starts_with(".data.rel.ro.")
+
+# Return true when at least one non-empty SHT_RELA / SHT_REL section targets `sec_idx`.
+fn _section_has_relocations(object_code: [u8], e_shoff: i64, e_shentsize: i64, e_shnum: i64, sec_idx: i64) -> bool:
+    var i = 0
+    while i < e_shnum:
+        val sh_off = e_shoff + (i * e_shentsize)
+        if sh_off + 64 <= object_code.len():
+            val sh_type = _read_u32_le(object_code, sh_off + 4)
+            val sh_info = _read_u32_le(object_code, sh_off + 44)
+            val sh_size = _read_u64_le(object_code, sh_off + 32)
+            if (sh_type == 4 or sh_type == 9) and sh_info == sec_idx and sh_size > 0:
+                return true
+        i = i + 1
+    false
+
+# Indices of every code section (and optionally relocated `.data.rel.ro*`
+# sections) extract_code_from_object() concatenates into the merged Code blob,
+# in section-index order, skipping sections whose [offset, offset + size)
+# range does not fit inside object_code.
+fn _find_matching_code_section_indices(object_code: [u8], e_shoff: i64, e_shentsize: i64, e_shnum: i64, strtab_offset: i64, include_relro: bool) -> [i64]:
     var indices: [i64] = []
     var i = 0
     while i < e_shnum:
@@ -42,21 +57,58 @@ fn _find_text_section_indices(object_code: [u8], e_shoff: i64, e_shentsize: i64,
             if sh_type == 1:
                 val sh_name_idx = _read_u32_le(object_code, sh_off)
                 val name_off = strtab_offset + sh_name_idx
-                if name_off + 5 <= object_code.len():
-                    # ".text" = 2E 74 65 78 74
-                    val is_text = (object_code[name_off] == 0x2E and
-                        object_code[name_off + 1] == 0x74 and
-                        object_code[name_off + 2] == 0x65 and
-                        object_code[name_off + 3] == 0x78 and
-                        object_code[name_off + 4] == 0x74)
-                    if is_text:
+                if name_off >= 0 and name_off < object_code.len():
+                    val name = _elf_cstring_at(object_code, name_off)
+                    val is_text = name.starts_with(".text")
+                    val is_relro = (include_relro and
+                        _is_relro_section_name(name) and
+                        _section_has_relocations(object_code, e_shoff, e_shentsize, e_shnum, i))
+                    if is_text or is_relro:
                         val sec_offset = _read_u64_le(object_code, sh_off + 24)
                         val sec_size = _read_u64_le(object_code, sh_off + 32)
                         val end_off = sec_offset + sec_size
-                        if end_off <= object_code.len():
+                        if sec_offset >= 0 and sec_size >= 0 and end_off <= object_code.len():
                             indices.push(i)
         i = i + 1
     indices
+
+fn _find_text_section_indices(object_code: [u8], e_shoff: i64, e_shentsize: i64, e_shnum: i64, strtab_offset: i64) -> [i64]:
+    _find_matching_code_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset, false)
+
+fn _find_code_section_indices(object_code: [u8], e_shoff: i64, e_shentsize: i64, e_shnum: i64, strtab_offset: i64) -> [i64]:
+    _find_matching_code_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset, true)
+
+struct _SmfCodeLayoutEntry:
+    sec_idx: i64
+    pad_before: i64
+    base_offset: i64
+    sec_offset: i64
+    sec_size: i64
+
+fn _compute_code_section_layout(object_code: [u8], e_shoff: i64, e_shentsize: i64, strtab_offset: i64, indices: [i64]) -> [_SmfCodeLayoutEntry]:
+    var layout: [_SmfCodeLayoutEntry] = []
+    var running = 0
+    for idx in indices:
+        val sh_off = e_shoff + (idx * e_shentsize)
+        val sh_name_idx = _read_u32_le(object_code, sh_off)
+        val name = _elf_cstring_at(object_code, strtab_offset + sh_name_idx)
+        val sec_offset = _read_u64_le(object_code, sh_off + 24)
+        val sec_size = _read_u64_le(object_code, sh_off + 32)
+        val sh_addralign = _read_u64_le(object_code, sh_off + 48)
+        val is_promoted = _is_relro_section_name(name)
+        val align = if is_promoted and sh_addralign > 1 and sh_addralign <= 4096: sh_addralign else: 1
+        val rem = running % align
+        val pad = if rem == 0: 0 else: align - rem
+        running = running + pad
+        layout.push(_SmfCodeLayoutEntry(
+            sec_idx: idx,
+            pad_before: pad,
+            base_offset: running,
+            sec_offset: sec_offset,
+            sec_size: sec_size
+        ))
+        running = running + sec_size
+    layout
 
 # Index of the FIRST code section extract_code_from_object() would place at
 # offset 0 of the merged Code blob. Returns -1 when the object has none.
@@ -119,20 +171,23 @@ fn extract_code_from_object(object_code: [u8]) -> [u8]:
     val strtab_offset = _read_u64_le(object_code, shstrtab_off + 24)
     val strtab_size = _read_u64_le(object_code, shstrtab_off + 32)
 
-    # Find every ".text"-prefixed section (bounds-checked) and concatenate
-    # their bytes, in section-index order, into one merged Code blob.
-    val text_indices = _find_text_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset)
-    if text_indices.len() == 0:
+    # Find every ".text"-prefixed section and promoted relocated `.data.rel.ro*`
+    # section (bounds-checked) and concatenate their bytes, in section-index
+    # order with alignment padding for promoted data, into one merged Code blob.
+    val code_indices = _find_code_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset)
+    if code_indices.len() == 0:
         # No .text section found, return raw bytes
         return object_code
 
+    val layout = _compute_code_section_layout(object_code, e_shoff, e_shentsize, strtab_offset, code_indices)
     var code: [u8] = []
-    for idx in text_indices:
-        val sh_off = e_shoff + (idx * e_shentsize)
-        val sec_offset = _read_u64_le(object_code, sh_off + 24)
-        val sec_size = _read_u64_le(object_code, sh_off + 32)
-        val end_off = sec_offset + sec_size
-        var j = sec_offset
+    for entry in layout:
+        var p = 0
+        while p < entry.pad_before:
+            code.push(0 as u8)
+            p = p + 1
+        val end_off = entry.sec_offset + entry.sec_size
+        var j = entry.sec_offset
         while j < end_off:
             code.push(object_code[j])
             j = j + 1
@@ -186,33 +241,25 @@ fn extract_elf_relocations(object_code: [u8]) -> [ElfRelocEntry]:
     # r_offset rebased by that section's start offset in the merged blob --
     # otherwise a relocation belonging to the second (or later) function would
     # be applied at the wrong byte offset in the merged Code blob.
-    val text_indices = _find_text_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset)
-    if text_indices.len() == 0:
+    val code_indices = _find_code_section_indices(object_code, e_shoff, e_shentsize, e_shnum, strtab_offset)
+    if code_indices.len() == 0:
         return []
 
-    # Base offset of each collected .text section inside the merged Code
-    # blob -- same running-sum order extract_code_from_object() concatenates
-    # in, so the two agree on every relocation's rebased offset.
-    var base_offsets: [i64] = []
-    var running = 0
-    for idx in text_indices:
-        base_offsets.push(running)
-        val sh_off = e_shoff + (idx * e_shentsize)
-        val sec_size = _read_u64_le(object_code, sh_off + 32)
-        running = running + sec_size
+    # Aligned base offset of each collected section inside the merged Code
+    # blob -- identical layout calculation to extract_code_from_object().
+    val layout = _compute_code_section_layout(object_code, e_shoff, e_shentsize, strtab_offset, code_indices)
 
     var relocs: [ElfRelocEntry] = []
-    var k = 0
-    while k < text_indices.len():
-        val text_idx = text_indices[k]
-        val base = base_offsets[k]
+    for entry in layout:
+        val code_idx = entry.sec_idx
+        val base = entry.base_offset
         var i = 0
         while i < e_shnum:
             val sh_off = e_shoff + (i * e_shentsize)
             if sh_off + 64 <= object_code.len():
                 val sh_type = _read_u32_le(object_code, sh_off + 4)
                 val sh_info = _read_u32_le(object_code, sh_off + 44)
-                if sh_type == 4 and sh_info == text_idx:
+                if sh_type == 4 and sh_info == code_idx:
                     val sec_offset = _read_u64_le(object_code, sh_off + 24)
                     val sec_size = _read_u64_le(object_code, sh_off + 32)
                     val entry_size = 24
@@ -234,7 +281,6 @@ fn extract_elf_relocations(object_code: [u8]) -> [ElfRelocEntry]:
                             ))
                         j = j + 1
             i = i + 1
-        k = k + 1
     relocs
 
 """Map ELF x86_64 relocation types to SMF wire values."""
@@ -269,7 +315,7 @@ object by name instead -- the same fail-closed verdict the seed's object
 parser gives ("relocation source section <name> is not executable code").
 `.eh_frame*` and `.note*` are dropped by design and never count.
 """
-fn elf_relocated_non_code_section(object_code: [u8]) -> text:
+fn _elf_relocated_non_code_section_impl(object_code: [u8], allow_relro_promotion: bool) -> text:
     if object_code.len() < 64:
         return ""
     if not (object_code[0] == 0x7F and object_code[1] == 0x45 and
@@ -298,13 +344,24 @@ fn elf_relocated_non_code_section(object_code: [u8]) -> text:
                 val t_off = e_shoff + (target * e_shentsize)
                 if target != 0 and target < e_shnum and
                         t_off + 64 <= object_code.len():
+                    val t_type = _read_u32_le(object_code, t_off + 4)
                     val t_flags = _read_u64_le(object_code, t_off + 8)
                     # SHF_ALLOC = 2, SHF_EXECINSTR = 4
                     if (t_flags & 2) != 0 and (t_flags & 4) == 0:
                         val name = _elf_cstring_at(object_code,
                             strtab_offset + _read_u32_le(object_code, t_off))
+                        val promoted_relro = (allow_relro_promotion and
+                            t_type == 1 and
+                            _is_relro_section_name(name))
                         if not name.starts_with(".eh_frame") and
-                                not name.starts_with(".note"):
+                                not name.starts_with(".note") and
+                                not promoted_relro:
                             return name
         i = i + 1
     ""
+
+fn elf_relocated_non_code_section(object_code: [u8]) -> text:
+    _elf_relocated_non_code_section_impl(object_code, false)
+
+fn elf_relocated_unpromotable_non_code_section(object_code: [u8]) -> text:
+    _elf_relocated_non_code_section_impl(object_code, true)

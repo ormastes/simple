@@ -1,0 +1,362 @@
+"""
+# `.data.rel.ro*` SMF Relocation Promotion & HTTP Keep-Alive Startup Qualification
+
+**Report:** [w6a_smf_relro_http_profile_2026-12-07.md](../../../doc/09_report/perf/w6a_smf_relro_http_profile_2026-12-07.md)
+**Prior Report:** [http_server_ka_vector_profile_2026-12-07.md](../../../doc/09_report/perf/http_server_ka_vector_profile_2026-12-07.md)
+**Requirements:** REQ-PERF-W6A-001, REQ-PERF-W6A-002, REQ-PERF-W6A-003
+
+## Overview
+
+Qualifies Wave 6 Lane `W6-A` (`.data.rel.ro*` SMF relocation promotion):
+1. Pure-Simple SMF ELF parser (`smf_elf_parser.spl`) promotes `.data.rel.ro` and `.data.rel.ro.*` (`SHT_PROGBITS`) sections carrying relocations into the flattened Code buffer with `sh_addralign` padding and rebased relocation offsets, while keeping genuinely writable `.data*`, `.rodata.*`, and `.init_array` relocations fail-closed via `elf_relocated_unpromotable_non_code_section`.
+2. End-to-end `--mode=smf` compilation and execution of a Simple module containing a trait-vtable dispatch table (which Cranelift/object-0.36.7 places in `.data.rel.ro.subsection` with `SHF_ALLOC | SHF_WRITE`), verifying relocation patching and live execution without `"relocation source section .data.rel.ro.subsection is not executable code"`.
+3. Live loopback HTTP/1.1 keep-alive `.smf` cold startup (`< 500 ms`) and persistent connection serving (`Connection: keep-alive` followed by `Connection: close`) through a `.data.rel.ro.subsection`-dispatched server.
+
+## Syntax
+
+```simple
+val unpromotable = elf_relocated_unpromotable_non_code_section(obj_bytes)
+expect(unpromotable).to_equal("")
+```
+"""
+
+# @tag: perf, qualification, smf, relro, http_server
+# @req: REQ-PERF-W6A-001, REQ-PERF-W6A-002, REQ-PERF-W6A-003
+
+use std.spec.{describe, it, expect, step}
+use compiler.driver.smf_elf_parser.{
+    extract_code_from_object,
+    extract_elf_relocations,
+    elf_relocated_non_code_section,
+    elf_relocated_unpromotable_non_code_section
+}
+use compiler.backend.linker.elf_writer.{
+    ElfWriterSection, ElfWriterSymbol, ElfWriterReloc,
+    elf_write_object, elf_writer_config_x86_64
+}
+use std.io_runtime.{file_exists, file_write, file_delete, process_run_timeout, getpid}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use std.common.base_encoding.{bytes_to_text}
+use std.nogc_async_mut.io.time_ops.{current_time_ms}
+use std.concurrent.thread.{thread_sleep}
+
+fn _to_u8(raw: [i64]) -> [u8]:
+    var bytes: [u8] = []
+    for byte in raw:
+        bytes.push(byte as u8)
+    bytes
+
+fn _u16b(v: i64) -> [u8]:
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8]
+
+fn _u32b(v: i64) -> [u8]:
+    [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8]
+
+fn _u64b(v: i64) -> [u8]:
+    _u32b(v) + _u32b((v >> 32) & 0xFFFFFFFF)
+
+fn _zeros(n: i64) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < n:
+        out.push(0 as u8)
+        i = i + 1
+    out
+
+fn _sec_hdr(name_idx: i64, sh_type: i64, sh_flags: i64, off: i64, size: i64, info: i64, align: i64) -> [u8]:
+    var h: [u8] = []
+    h = h + _u32b(name_idx)
+    h = h + _u32b(sh_type)
+    h = h + _u64b(sh_flags)
+    h = h + _u64b(0)
+    h = h + _u64b(off)
+    h = h + _u64b(size)
+    h = h + _u32b(0)
+    h = h + _u32b(info)
+    h = h + _u64b(align)
+    h = h + _u64b(24)
+    h
+
+fn _elf_hdr(shnum: i64) -> [u8]:
+    var b: [u8] = []
+    b = b + [0x7F as u8, 0x45 as u8, 0x4C as u8, 0x46 as u8, 2 as u8, 1 as u8, 1 as u8, 0 as u8]
+    b = b + _zeros(8)
+    b = b + _u16b(1)
+    b = b + _u16b(62)
+    b = b + _u32b(1)
+    b = b + _u64b(0)
+    b = b + _u64b(0)
+    b = b + _u64b(64)
+    b = b + _u32b(0)
+    b = b + _u16b(64)
+    b = b + _u16b(0)
+    b = b + _u16b(0)
+    b = b + _u16b(64)
+    b = b + _u16b(shnum)
+    b = b + _u16b(0)
+    b
+
+fn _rela(off: i64, info: i64, addend: i64) -> [u8]:
+    _u64b(off) + _u64b(info) + _u64b(addend)
+
+# Synthetic ELF64 layout with aligned .data.rel.ro.subsection:
+# - shstrtab @0 (sec 0)
+# - .text (sec 1, 3 bytes, align 1) -> merged offset 0..3
+# - .data.rel.ro.subsection (sec 2, SHF_ALLOC|SHF_WRITE=3, 8 bytes, align 8) -> pad 5 bytes, merged offset 8..16
+# - .text.tail (sec 3, 1 byte, align 1) -> merged offset 16..17
+# - .rela.data.rel.ro.subsection (sec 4, sh_info=2, 1 entry r_offset=0) -> rebased to 8
+# - .rela.text.tail (sec 5, sh_info=3, 1 entry r_offset=0) -> rebased to 16
+fn _build_aligned_relro_elf() -> [u8]:
+    # String table: \0 .text \0 .data.rel.ro.subsection \0 .text.tail \0 .rela.data.rel.ro.subsection \0 .rela.text.tail \0
+    var strtab: [u8] = [0 as u8]
+    val n_text = strtab.len()
+    strtab = strtab + ".text".bytes() + [0 as u8]
+    val n_relro = strtab.len()
+    strtab = strtab + ".data.rel.ro.subsection".bytes() + [0 as u8]
+    val n_tail = strtab.len()
+    strtab = strtab + ".text.tail".bytes() + [0 as u8]
+    val n_rela_relro = strtab.len()
+    strtab = strtab + ".rela.data.rel.ro.subsection".bytes() + [0 as u8]
+    val n_rela_tail = strtab.len()
+    strtab = strtab + ".rela.text.tail".bytes() + [0 as u8]
+
+    val shoff = 64
+    val shnum = 6
+    val strtab_off = shoff + shnum * 64          # 448
+    val text_off = strtab_off + strtab.len()
+    val relro_off = text_off + 3
+    val tail_off = relro_off + 8
+    val rela_relro_off = tail_off + 1
+    val rela_tail_off = rela_relro_off + 24
+
+    var b = _elf_hdr(shnum)
+    b = b + _sec_hdr(0, 3, 0, strtab_off, strtab.len(), 0, 1)
+    b = b + _sec_hdr(n_text, 1, 6, text_off, 3, 0, 1)
+    b = b + _sec_hdr(n_relro, 1, 3, relro_off, 8, 0, 8)
+    b = b + _sec_hdr(n_tail, 1, 6, tail_off, 1, 0, 1)
+    b = b + _sec_hdr(n_rela_relro, 4, 0, rela_relro_off, 24, 2, 8)
+    b = b + _sec_hdr(n_rela_tail, 4, 0, rela_tail_off, 24, 3, 8)
+
+    b = b + strtab
+    b = b + [0x90 as u8, 0x90 as u8, 0xC3 as u8]
+    b = b + [0x11 as u8, 0x22 as u8, 0x33 as u8, 0x44 as u8, 0x55 as u8, 0x66 as u8, 0x77 as u8, 0x88 as u8]
+    b = b + [0xC3 as u8]
+    b = b + _rela(0, (1 << 32) | 1, 13)
+    b = b + _rela(0, (2 << 32) | 2, -4)
+    b
+
+fn _relocated_object(section_name: text, sh_type: i64, sh_flags: i64) -> [u8]:
+    val sections: [ElfWriterSection] = [
+        ElfWriterSection(".text", 1, 6, [195], 0, 0),
+        ElfWriterSection(section_name, sh_type, sh_flags, [0, 0, 0, 0, 0, 0, 0, 0], 0, 0)
+    ]
+    val symbols: [ElfWriterSymbol] = [
+        ElfWriterSymbol("rel_fn", 0x12, 0, 1, 0, 1),
+        ElfWriterSymbol("rel_tbl", 0x11, 0, 2, 0, 8)
+    ]
+    val relocs: [ElfWriterReloc] = [
+        ElfWriterReloc(0, (0 << 32) | 1, 0, section_name)
+    ]
+    _to_u8(elf_write_object(elf_writer_config_x86_64(), sections, symbols, relocs))
+
+fn _resolve_simple_bin() -> text:
+    if file_exists("src/compiler_rust/target/bootstrap/simple"):
+        return "src/compiler_rust/target/bootstrap/simple"
+    if file_exists("bin/simple"):
+        return "bin/simple"
+    if file_exists("bin/local/simple"):
+        return "bin/local/simple"
+    "bin/simple"
+
+describe "W6-A .data.rel.ro* SMF Relocation Promotion & HTTP Startup Qualification":
+    it "promotes relocated .data.rel.ro* with alignment while keeping writable .data* fail-closed":
+        # @req REQ-PERF-W6A-001
+        step("Verify .data.rel.ro.subsection is promoted into aligned merged Code and rebased relocations")
+        val relro_obj = _build_aligned_relro_elf()
+        expect(elf_relocated_non_code_section(relro_obj)).to_equal(".data.rel.ro.subsection")
+        expect(elf_relocated_unpromotable_non_code_section(relro_obj)).to_equal("")
+
+        val code = extract_code_from_object(relro_obj)
+        # 3 bytes (.text) + 5 alignment pad bytes + 8 bytes (.data.rel.ro.subsection) + 1 byte (.text.tail)
+        expect(code.len()).to_equal(17)
+        expect(code[8] as i64).to_equal(0x11)
+        expect(code[15] as i64).to_equal(0x88)
+        expect(code[16] as i64).to_equal(0xC3)
+
+        val relocs = extract_elf_relocations(relro_obj)
+        expect(relocs.len()).to_equal(2)
+        expect(relocs[0].offset).to_equal(8)
+        expect(relocs[0].addend).to_equal(13)
+        expect(relocs[1].offset).to_equal(16)
+
+        step("Verify plain .data.rel.ro is also promotable while .data.mutable, .rodata.str, and .init_array remain fail-closed")
+        expect(elf_relocated_unpromotable_non_code_section(
+            _relocated_object(".data.rel.ro", 1, 3))).to_equal("")
+        expect(elf_relocated_unpromotable_non_code_section(
+            _relocated_object(".data.mutable", 1, 3))).to_equal(".data.mutable")
+        expect(elf_relocated_unpromotable_non_code_section(
+            _relocated_object(".rodata.str", 1, 2))).to_equal(".rodata.str")
+        expect(elf_relocated_unpromotable_non_code_section(
+            _relocated_object(".init_array", 14, 3))).to_equal(".init_array")
+
+    it "compiles and executes a trait-vtable .data.rel.ro.subsection module in --mode=smf":
+        # @req REQ-PERF-W6A-002
+        val pid = getpid()
+        val src_path = "/tmp/w6a_qual_vtable_{pid}.spl"
+        val smf_path = "/tmp/w6a_qual_vtable_{pid}.smf"
+        val simple_bin = _resolve_simple_bin()
+
+        val src = "trait RouteHandler:\n" +
+            "    fn handle(req: text) -> text\n" +
+            "class OkRoute:\n" +
+            "    tag: text\n" +
+            "impl RouteHandler for OkRoute:\n" +
+            "    fn handle(req: text) -> text:\n" +
+            "        \"OK:\" + self.tag + \":\" + req\n" +
+            "class ErrRoute:\n" +
+            "    code: text\n" +
+            "impl RouteHandler for ErrRoute:\n" +
+            "    fn handle(req: text) -> text:\n" +
+            "        \"ERR:\" + self.code + \":\" + req\n" +
+            "fn run_dispatch(h: RouteHandler, req: text) -> text:\n" +
+            "    h.handle(req)\n" +
+            "fn main():\n" +
+            "    val ok_h: RouteHandler = OkRoute(tag: \"health\")\n" +
+            "    val err_h: RouteHandler = ErrRoute(code: \"404\")\n" +
+            "    print run_dispatch(ok_h, \"ping\")\n" +
+            "    print run_dispatch(err_h, \"miss\")\n"
+        expect(file_write(src_path, src)).to_equal(true)
+
+        step("Compile trait-vtable program to .smf via --mode=smf")
+        val (comp_out, comp_err, comp_code) = process_run_timeout(
+            simple_bin, ["compile", src_path, "--mode=smf", "-o", smf_path], 60000)
+        expect(comp_code).to_equal(0)
+        expect(file_exists(smf_path)).to_equal(true)
+        expect(comp_err.contains("is not executable code")).to_equal(false)
+
+        step("Execute compiled .smf and verify vtable-dispatched output")
+        val (run_out, run_err, run_code) = process_run_timeout(simple_bin, [smf_path], 30000)
+        val _d1 = file_delete(src_path)
+        val _d2 = file_delete(smf_path)
+        expect(run_code).to_equal(0)
+        expect(run_out).to_contain("OK:health:ping")
+        expect(run_out).to_contain("ERR:404:miss")
+
+    it "serves persistent HTTP/1.1 keep-alive from a compiled .smf binary with fast cold startup":
+        # @req REQ-PERF-W6A-003
+        val pid = getpid()
+        val port = 47960 + (pid % 100)
+        val addr = "127.0.0.1:{port}"
+        val src_path = "/tmp/w6a_qual_http_{pid}.spl"
+        val smf_path = "/tmp/w6a_qual_http_{pid}.smf"
+        val log_path = "/tmp/w6a_qual_http_{pid}.log"
+        val simple_bin = _resolve_simple_bin()
+
+        val srv_src = "extern fn rt_io_tcp_bind(addr: text) -> i64\n" +
+            "extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64\n" +
+            "extern fn rt_io_tcp_set_nodelay(fd: i64, nodelay: bool) -> bool\n" +
+            "extern fn rt_io_tcp_read(fd: i64, size: i64) -> [u8]?\n" +
+            "extern fn rt_io_tcp_write_text(fd: i64, data: text) -> i64\n" +
+            "extern fn rt_io_tcp_close(fd: i64) -> bool\n" +
+            "extern fn rt_thread_sleep(ms: i64)\n" +
+            "trait HttpResponder:\n" +
+            "    fn render() -> text\n" +
+            "class KeepAliveResponder:\n" +
+            "    body: text\n" +
+            "impl HttpResponder for KeepAliveResponder:\n" +
+            "    fn render() -> text:\n" +
+            "        \"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: keep-alive\\r\\n\\r\\n\" + self.body\n" +
+            "class CloseResponder:\n" +
+            "    body: text\n" +
+            "impl HttpResponder for CloseResponder:\n" +
+            "    fn render() -> text:\n" +
+            "        \"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n\" + self.body\n" +
+            "fn _dispatch(r: HttpResponder) -> text:\n" +
+            "    r.render()\n" +
+            "fn _has_close(bytes: [u8]) -> bool:\n" +
+            "    val n = bytes.len()\n" +
+            "    var i: i64 = 0\n" +
+            "    while i + 4 < n:\n" +
+            "        if bytes[i] == 99 and bytes[i + 1] == 108 and bytes[i + 2] == 111 and bytes[i + 3] == 115 and bytes[i + 4] == 101:\n" +
+            "            return true\n" +
+            "        i = i + 1\n" +
+            "    false\n" +
+            "fn main():\n" +
+            "    val ka: HttpResponder = KeepAliveResponder(body: \"ok\")\n" +
+            "    val cl: HttpResponder = CloseResponder(body: \"ok\")\n" +
+            "    val lfd = rt_io_tcp_bind(\"{addr}\")\n" +
+            "    if lfd < 0:\n" +
+            "        return\n" +
+            "    var cfd: i64 = -1\n" +
+            "    var tries: i64 = 0\n" +
+            "    while cfd < 0 and tries < 200:\n" +
+            "        cfd = rt_io_tcp_accept_timeout(lfd, 25)\n" +
+            "        tries = tries + 1\n" +
+            "    if cfd >= 0:\n" +
+            "        rt_io_tcp_set_nodelay(cfd, true)\n" +
+            "        var reqs: i64 = 0\n" +
+            "        var idle: i64 = 0\n" +
+            "        while reqs < 8 and idle < 500:\n" +
+            "            match rt_io_tcp_read(cfd, 4096):\n" +
+            "                case Some(bytes):\n" +
+            "                    if bytes.len() == 0:\n" +
+            "                        break\n" +
+            "                    idle = 0\n" +
+            "                    reqs = reqs + 1\n" +
+            "                    val is_close = _has_close(bytes)\n" +
+            "                    val wire = if is_close: _dispatch(cl) else: _dispatch(ka)\n" +
+            "                    rt_io_tcp_write_text(cfd, wire)\n" +
+            "                    if is_close:\n" +
+            "                        break\n" +
+            "                case nil:\n" +
+            "                    idle = idle + 1\n" +
+            "                    rt_thread_sleep(2)\n" +
+            "        rt_io_tcp_close(cfd)\n" +
+            "    rt_io_tcp_close(lfd)\n"
+        expect(file_write(src_path, srv_src)).to_equal(true)
+
+        step("Compile .data.rel.ro.subsection HTTP server to .smf")
+        val (_co, _ce, comp_code) = process_run_timeout(
+            simple_bin, ["compile", src_path, "--mode=smf", "-o", smf_path], 60000)
+        expect(comp_code).to_equal(0)
+        expect(file_exists(smf_path)).to_equal(true)
+
+        step("Launch .smf server and measure cold startup to first HTTP 200 + keep-alive reuse")
+        val t0 = current_time_ms()
+        val (_so, _se, spawn_code) = process_run_timeout(
+            "sh", ["-c", "SIMPLE_LIB=src \"{simple_bin}\" \"{smf_path}\" >\"{log_path}\" 2>&1 &"], 5000)
+        expect(spawn_code).to_equal(0)
+
+        var r1 = ""
+        var r2 = ""
+        var startup_ms: i64 = 9999
+        var attempts: i64 = 0
+        while attempts < 200:
+            attempts = attempts + 1
+            match TcpStream.connect(addr):
+                Err(_): thread_sleep(5)
+                Ok(client):
+                    if client.write_text_status("GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: keep-alive\r\n\r\n"):
+                        match client.read(4096):
+                            Ok(b1):
+                                if b1.len() > 0:
+                                    r1 = bytes_to_text(b1)
+                                    startup_ms = current_time_ms() - t0
+                            Err(_): pass
+                    if client.write_text_status("GET /health HTTP/1.1\r\nHost: loopback\r\nConnection: close\r\n\r\n"):
+                        match client.read_text():
+                            Ok(resp2): r2 = resp2
+                            Err(_): pass
+                    val _cl = client.close()
+                    break
+
+        val _d1 = file_delete(src_path)
+        val _d2 = file_delete(smf_path)
+        val _d3 = file_delete(log_path)
+
+        expect(r1).to_contain("HTTP/1.1 200 OK")
+        expect(r1).to_contain("Connection: keep-alive")
+        expect(r1).to_contain("\r\n\r\nok")
+        expect(r2).to_contain("HTTP/1.1 200 OK")
+        expect(r2).to_contain("Connection: close")
+        expect(startup_ms < 500).to_equal(true)

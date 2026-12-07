@@ -111,11 +111,27 @@ impl ParsedObject {
 
             let (section_type, flags, data_kind) = match section.kind() {
                 SectionKind::Text => (SectionType::Code, SECTION_FLAG_READ | SECTION_FLAG_EXEC, None),
-                SectionKind::Data => (
-                    SectionType::Data,
-                    SECTION_FLAG_READ | SECTION_FLAG_WRITE,
-                    Some(DataSectionKind::Mutable),
-                ),
+                SectionKind::Data => {
+                    if (name == ".data.rel.ro" || name.starts_with(".data.rel.ro."))
+                        && section.relocations().next().is_some()
+                    {
+                        // ELF `.data.rel.ro` / `.data.rel.ro.<subsection>` carries
+                        // SHF_ALLOC | SHF_WRITE so the dynamic linker can relocate
+                        // it before RELRO sealing; `object::read::elf` classifies
+                        // it as `SectionKind::Data` instead of
+                        // `ReadOnlyDataWithRel`. Promote it into the flattened
+                        // code buffer identically to `ReadOnlyDataWithRel`, while
+                        // keeping genuinely writable `.data*` relocations
+                        // fail-closed.
+                        (SectionType::Code, SECTION_FLAG_READ, None)
+                    } else {
+                        (
+                            SectionType::Data,
+                            SECTION_FLAG_READ | SECTION_FLAG_WRITE,
+                            Some(DataSectionKind::Mutable),
+                        )
+                    }
+                }
                 SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel | SectionKind::ReadOnlyString => {
                     if section.relocations().next().is_some() {
                         // SMF relocations address the flattened code buffer
@@ -915,5 +931,128 @@ mod tests {
             later.value, 4,
             "later section symbol must use flattened code offset exactly once"
         );
+    }
+
+    #[test]
+    fn elf_data_rel_ro_subsection_with_relocation_is_laid_into_code_buffer() {
+        use object::write::{Object as WriteObject, Relocation, StandardSection, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolScope};
+
+        // Test both explicit `.data.rel.ro` / `.data.rel.ro.subsection` sections
+        // and `StandardSection::ReadOnlyDataWithRel` via `add_subsection` (which
+        // is what Cranelift / object-0.36.7 emits on ELF with SHF_ALLOC|SHF_WRITE).
+        for use_standard_subsection in [false, true] {
+            let mut object = WriteObject::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+            let text = object.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+            // 4 bytes (.text) followed by 8-byte aligned .data.rel.ro* -> 4-byte padding.
+            object.append_section_data(text, &0xd65f_03c0u32.to_le_bytes(), 4);
+            let func = object.add_symbol(Symbol {
+                name: b"target_fn".to_vec(),
+                value: 0,
+                size: 4,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Linkage,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+
+            let (relro, expected_name) = if use_standard_subsection {
+                (
+                    object.add_subsection(StandardSection::ReadOnlyDataWithRel, b"subsection"),
+                    ".data.rel.ro.subsection",
+                )
+            } else {
+                (
+                    object.add_section(Vec::new(), b".data.rel.ro".to_vec(), SectionKind::Data),
+                    ".data.rel.ro",
+                )
+            };
+            object.append_section_data(relro, &[0u8; 8], 8);
+            object.add_symbol(Symbol {
+                name: b"jt_table".to_vec(),
+                value: 0,
+                size: 8,
+                kind: SymbolKind::Data,
+                scope: SymbolScope::Compilation,
+                weak: false,
+                section: SymbolSection::Section(relro),
+                flags: SymbolFlags::None,
+            });
+            object
+                .add_relocation(
+                    relro,
+                    Relocation {
+                        offset: 0,
+                        symbol: func,
+                        addend: 0,
+                        flags: RelocationFlags::Elf {
+                            r_type: object::elf::R_AARCH64_ABS64,
+                        },
+                    },
+                )
+                .unwrap();
+
+            let bytes = object.write().unwrap();
+            let parsed = ParsedObject::parse(&bytes).expect(".data.rel.ro* with relocations must parse");
+            let relro_sec = parsed
+                .sections
+                .iter()
+                .find(|s| s.name == expected_name)
+                .expect("relro section kept");
+            assert_eq!(relro_sec.section_type, SectionType::Code);
+            assert_eq!(relro_sec.flags, SECTION_FLAG_READ);
+
+            let text_len = parsed.sections.iter().find(|s| s.name == ".text").unwrap().data.len();
+            assert_eq!(text_len % 8, 0, "previous code section padded to relro alignment");
+            assert_eq!(parsed.get_symbol("jt_table").unwrap().value, text_len as u64);
+
+            let reloc = parsed.relocations.first().expect("relro relocation kept");
+            assert_eq!(reloc.offset, text_len as u64);
+            assert_eq!(reloc.reloc_type, RelocationType::Abs64);
+            assert_eq!(parsed.symbols[reloc.symbol_index as usize].name, "target_fn");
+        }
+    }
+
+    #[test]
+    fn elf_writable_data_with_relocation_fails_closed() {
+        use object::write::{Object as WriteObject, Relocation, Symbol, SymbolSection};
+        use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SymbolFlags, SymbolScope};
+
+        for data_name in [b".data".as_slice(), b".data.mutable".as_slice()] {
+            let mut object = WriteObject::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little);
+            let text = object.add_section(Vec::new(), b".text".to_vec(), SectionKind::Text);
+            object.append_section_data(text, &0xd65f_03c0u32.to_le_bytes(), 4);
+            let func = object.add_symbol(Symbol {
+                name: b"target_fn".to_vec(),
+                value: 0,
+                size: 4,
+                kind: SymbolKind::Text,
+                scope: SymbolScope::Linkage,
+                weak: false,
+                section: SymbolSection::Section(text),
+                flags: SymbolFlags::None,
+            });
+            let data = object.add_section(Vec::new(), data_name.to_vec(), SectionKind::Data);
+            object.append_section_data(data, &[0u8; 8], 8);
+            object
+                .add_relocation(
+                    data,
+                    Relocation {
+                        offset: 0,
+                        symbol: func,
+                        addend: 0,
+                        flags: RelocationFlags::Elf {
+                            r_type: object::elf::R_AARCH64_ABS64,
+                        },
+                    },
+                )
+                .unwrap();
+
+            let err = ParsedObject::parse(&object.write().unwrap())
+                .expect_err("writable .data relocation must still fail closed");
+            let msg = format!("{err}");
+            assert!(msg.contains("is not executable code"), "unexpected error: {msg}");
+        }
     }
 }
