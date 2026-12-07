@@ -7,7 +7,7 @@
 @allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use app.io.mod.{env_get, file_exists, dir_exists, dir_create_all,
     process_spawn_async_env, process_is_running, sleep_ms, cwd, host_arch}
-use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os, sosix_which}
 use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_canonical_path_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_server_info_load_v1,
@@ -131,7 +131,8 @@ fn _cs_orch_find_main_spl_v1() -> text:
         return local_main
     ""
 
-pub fn cs_orchestrator_binary_candidates_for_v1(host_os: text, arch: text, base_dirs: [text]) -> [text]:
+fn _cs_orch_binary_candidates_for_name_v1(host_os: text, arch: text, base_dirs: [text],
+        bin_name: text, include_cmd_on_win: bool) -> [text]:
     val os_low = host_os.trim().lower()
     val arch_trimmed = arch.trim().lower()
     val arch_low = if arch_trimmed == "arm64": "aarch64" elif arch_trimmed == "amd64": "x86_64" else: arch_trimmed
@@ -155,9 +156,10 @@ pub fn cs_orchestrator_binary_candidates_for_v1(host_os: text, arch: text, base_
             triples = ["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu", "aarch64-pc-windows-msvc", "aarch64-pc-windows-gnu"]
         for b in bases:
             for t in triples:
-                out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/simple.exe", "windows"))
-            out.push(orchestrator_caret_join_path_for_v1(b, "bin/simple.exe", "windows"))
-            out.push(orchestrator_caret_join_path_for_v1(b, "bin/simple.cmd", "windows"))
+                out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/" + bin_name + ".exe", "windows"))
+            out.push(orchestrator_caret_join_path_for_v1(b, "bin/" + bin_name + ".exe", "windows"))
+            if include_cmd_on_win:
+                out.push(orchestrator_caret_join_path_for_v1(b, "bin/" + bin_name + ".cmd", "windows"))
         return out
     if os_low == "macos" or os_low == "darwin":
         if arch_low == "x86_64":
@@ -166,8 +168,8 @@ pub fn cs_orchestrator_binary_candidates_for_v1(host_os: text, arch: text, base_
             triples = ["aarch64-apple-darwin-macho", "aarch64-apple-darwin", "macos-arm64", "x86_64-apple-darwin-macho", "x86_64-apple-darwin"]
         for b in bases:
             for t in triples:
-                out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/simple", "macos"))
-            out.push(orchestrator_caret_join_path_for_v1(b, "bin/simple", "macos"))
+                out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/" + bin_name, "macos"))
+            out.push(orchestrator_caret_join_path_for_v1(b, "bin/" + bin_name, "macos"))
         return out
     if os_low == "freebsd":
         triples = if arch_low == "aarch64":
@@ -181,9 +183,15 @@ pub fn cs_orchestrator_binary_candidates_for_v1(host_os: text, arch: text, base_
             ["x86_64-unknown-linux-gnu", "linux-x86_64", "aarch64-unknown-linux-gnu"]
     for b in bases:
         for t in triples:
-            out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/simple", os_low))
-        out.push(orchestrator_caret_join_path_for_v1(b, "bin/simple", os_low))
+            out.push(orchestrator_caret_join_path_for_v1(b, "bin/release/" + t + "/" + bin_name, os_low))
+        out.push(orchestrator_caret_join_path_for_v1(b, "bin/" + bin_name, os_low))
     out
+
+pub fn cs_orchestrator_binary_candidates_for_v1(host_os: text, arch: text, base_dirs: [text]) -> [text]:
+    _cs_orch_binary_candidates_for_name_v1(host_os, arch, base_dirs, "simple", true)
+
+pub fn cs_orchestrator_standalone_candidates_for_v1(host_os: text, arch: text, base_dirs: [text]) -> [text]:
+    _cs_orch_binary_candidates_for_name_v1(host_os, arch, base_dirs, "simple-orchestrator", true)
 
 fn _cs_orch_match_bin_v1(raw: text, host_os: text, exists_fn: fn(text) -> bool) -> text:
     if raw == "":
@@ -210,44 +218,72 @@ fn _cs_orch_match_bin_v1(raw: text, host_os: text, exists_fn: fn(text) -> bool) 
 pub fn cs_orchestrator_match_file_for_v1(raw: text, host_os: text) -> text:
     _cs_orch_match_bin_v1(raw, host_os, \p: file_exists(p))
 
-pub fn cs_orchestrator_resolve_spawn_for_v1(host_os: text, orch_bin: text, simple_bin: text,
-        orch_main: text, candidates: [text], extra_args: [text],
-        existing_paths: [text]) -> Result<(text, [text]), text>:
-    val check_exists = \p: existing_paths.contains(p)
-    val resolved_orch = _cs_orch_match_bin_v1(orch_bin, host_os, check_exists)
+fn _cs_orch_match_bin_or_which_v1(raw: text, host_os: text, exists_fn: fn(text) -> bool, which_fn: fn(text) -> text) -> text:
+    if raw == "":
+        return ""
+    val direct = _cs_orch_match_bin_v1(raw, host_os, exists_fn)
+    if direct != "":
+        return direct
+    if not raw.contains("/") and not raw.contains("\\"):
+        val found = which_fn(raw)
+        if found != "":
+            return _cs_orch_match_bin_v1(found, host_os, exists_fn)
+    ""
+
+fn _cs_orch_resolve_spawn_impl_v1(host_os: text, orch_bin: text, simple_bin: text,
+        orch_main: text, standalone_candidates: [text], simple_candidates: [text],
+        extra_args: [text], exists_fn: fn(text) -> bool, which_fn: fn(text) -> text) -> Result<(text, [text]), text>:
+    val resolved_orch = _cs_orch_match_bin_or_which_v1(orch_bin, host_os, exists_fn, which_fn)
     if resolved_orch != "":
         return Ok((resolved_orch, ["caret-serve"] + extra_args))
-    val resolved_simple = _cs_orch_match_bin_v1(simple_bin, host_os, check_exists)
+    for candidate in standalone_candidates:
+        if exists_fn(candidate):
+            return Ok((candidate, ["caret-serve"] + extra_args))
+    val path_orch = which_fn("simple-orchestrator")
+    if path_orch != "" and exists_fn(path_orch):
+        return Ok((path_orch, ["caret-serve"] + extra_args))
+    if host_os.trim().lower() != "windows":
+        val path_orch_alt = which_fn("simple_orchestrator")
+        if path_orch_alt != "" and exists_fn(path_orch_alt):
+            return Ok((path_orch_alt, ["caret-serve"] + extra_args))
+    val resolved_simple = _cs_orch_match_bin_or_which_v1(simple_bin, host_os, exists_fn, which_fn)
     if resolved_simple != "":
         if orch_main != "":
             return Ok((resolved_simple, [orch_main, "caret-serve"] + extra_args))
         return Ok((resolved_simple, ["orchestrator", "caret-serve"] + extra_args))
-    for candidate in candidates:
-        if check_exists(candidate):
+    for candidate in simple_candidates:
+        if exists_fn(candidate):
             if orch_main != "":
                 return Ok((candidate, [orch_main, "caret-serve"] + extra_args))
             return Ok((candidate, ["orchestrator", "caret-serve"] + extra_args))
     Err("no Simple or Orchestrator binary found (set SIMPLE_BINARY or SIMPLE_ORCHESTRATOR_BINARY)")
 
+pub fn cs_orchestrator_resolve_spawn_for_v1(host_os: text, orch_bin: text, simple_bin: text,
+        orch_main: text, candidates: [text], extra_args: [text],
+        existing_paths: [text]) -> Result<(text, [text]), text>:
+    val check_exists = \p: existing_paths.contains(p)
+    _cs_orch_resolve_spawn_impl_v1(host_os, orch_bin, simple_bin, orch_main, [], candidates,
+        extra_args, check_exists, \name: "")
+
+pub fn cs_orchestrator_resolve_spawn_with_standalone_v1(host_os: text, orch_bin: text, simple_bin: text,
+        orch_main: text, standalone_candidates: [text], simple_candidates: [text],
+        extra_args: [text], existing_paths: [text], which_map: {text: text}) -> Result<(text, [text]), text>:
+    val check_exists = \p: existing_paths.contains(p)
+    val check_which = \name: which_map[name] ?? ""
+    _cs_orch_resolve_spawn_impl_v1(host_os, orch_bin, simple_bin, orch_main,
+        standalone_candidates, simple_candidates, extra_args, check_exists, check_which)
+
 fn _cs_orch_resolve_spawn_v1(extra_args: [text]) -> Result<(text, [text]), text>:
     val host_os_name = sosix_host_os()
-    val orch_bin = _cs_orch_match_bin_v1(env_get("SIMPLE_ORCHESTRATOR_BINARY") ?? "", host_os_name, file_exists)
-    if orch_bin != "":
-        return Ok((orch_bin, ["caret-serve"] + extra_args))
+    val arch_name = host_arch()
     val orch_main = _cs_orch_find_main_spl_v1()
-    val simple_bin = _cs_orch_match_bin_v1(env_get("SIMPLE_BINARY") ?? "", host_os_name, file_exists)
-    if simple_bin != "":
-        if orch_main != "":
-            return Ok((simple_bin, [orch_main, "caret-serve"] + extra_args))
-        return Ok((simple_bin, ["orchestrator", "caret-serve"] + extra_args))
     val repo_root = env_get("SIMPLE_CS_REPO_ROOT") ?? ""
-    val candidates = cs_orchestrator_binary_candidates_for_v1(host_os_name, host_arch(), [repo_root, cwd(), "."])
-    for candidate in candidates:
-        if file_exists(candidate):
-            if orch_main != "":
-                return Ok((candidate, [orch_main, "caret-serve"] + extra_args))
-            return Ok((candidate, ["orchestrator", "caret-serve"] + extra_args))
-    Err("no Simple or Orchestrator binary found (set SIMPLE_BINARY or SIMPLE_ORCHESTRATOR_BINARY)")
+    val base_dirs = [repo_root, cwd(), "."]
+    val standalone_cands = cs_orchestrator_standalone_candidates_for_v1(host_os_name, arch_name, base_dirs)
+    val simple_cands = cs_orchestrator_binary_candidates_for_v1(host_os_name, arch_name, base_dirs)
+    _cs_orch_resolve_spawn_impl_v1(host_os_name, env_get("SIMPLE_ORCHESTRATOR_BINARY") ?? "",
+        env_get("SIMPLE_BINARY") ?? "", orch_main, standalone_cands, simple_cands,
+        extra_args, file_exists, sosix_which)
 
 pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     var runtime_dir = cs_orchestrator_runtime_dir_v1(session)
@@ -286,8 +322,7 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     val resolved = match _cs_orch_resolve_spawn_v1(serve_args):
         case Ok(pair): pair
         case Err(reason): return "orchestrator start failed: " + reason
-    val orch_bin = _cs_orch_match_bin_v1(env_get("SIMPLE_ORCHESTRATOR_BINARY") ?? "", host_os_name, file_exists)
-    val use_source_entry = orch_bin == ""
+    val use_source_entry = resolved.1.len() > 0 and resolved.1[0].ends_with(".spl")
     val repo_root_env = env_get("SIMPLE_CS_REPO_ROOT") ?? ""
     var child_env: {text: text} = {
         "SIMPLE_RUST_SEED_WARNING": "0",
@@ -631,7 +666,8 @@ pub fn cs_orchestrator_spawn_command_for_v1(host_os: text, exe: text, extra_args
     ("/bin/sh", ["-c", "exec \"$@\" </dev/null >/dev/null 2>&1", "sh", exe] + extra_args)
 
 export cs_orchestrator_canonical_path_for_v1, cs_orchestrator_default_runtime_dir_for_v1
-export cs_orchestrator_binary_candidates_for_v1, cs_orchestrator_resolve_spawn_for_v1
+export cs_orchestrator_binary_candidates_for_v1, cs_orchestrator_standalone_candidates_for_v1
+export cs_orchestrator_resolve_spawn_for_v1, cs_orchestrator_resolve_spawn_with_standalone_v1
 export cs_orchestrator_match_file_for_v1, cs_orchestrator_spawn_command_for_v1
 export cs_orchestrator_default_runtime_dir_v1, cs_orchestrator_runtime_dir_v1
 export cs_orchestrator_start_v1, cs_orchestrator_dispatch_v1
