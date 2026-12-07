@@ -152,6 +152,11 @@ SplArray* rt_process_observation_v4_reserved_observe_value(
         SplArray* words = (SplArray*)(uintptr_t)rt_array_get(result, 3);
         rt_array_set(words, POV4_VERSION, rt_value_int(-1));
     }
+    if (result && pov4_reservation_test_corrupt_observe_ticket > 0) {
+        --pov4_reservation_test_corrupt_observe_ticket;
+        SplArray* words = (SplArray*)(uintptr_t)rt_array_get(result, 3);
+        rt_array_set(words, POV4_TICKET_HIGH, rt_value_int(0));
+    }
 #endif
     pov4_reservation_release_busy(r);
     return result;
@@ -413,4 +418,48 @@ static int64_t pov6_poll_launch_impl(int64_t token,int retire) {
     if(progress==2)pov4_snapshot(owner,NULL);
     pov4_reservation_release_busy(r);return progress;
 #endif
+}
+
+int64_t rt_process_observation_v4_reserved_abandon_value(int64_t token) {
+    Pov4Reservation* r = pov4_reservation_acquire(token);
+    if (!r) return -errno;
+    if (r->state == 1 || r->state == 3) {
+        pthread_mutex_lock(&pov4_reservations_lock);
+        memset(r, 0, sizeof(*r));
+        pthread_mutex_unlock(&pov4_reservations_lock);
+        return 1;
+    }
+#ifdef __linux__
+    if (r->state == 6) {
+        Pov4Slot* owner = pov4_reservation_owner(r);
+        RtOwnedSlot* core = owner ? owned_token_acquire(owner->core, NULL) : NULL;
+        if (!core) { pov4_reservation_release_busy(r); return -ESTALE; }
+        for (int turn = 0; turn < 1000; turn++) {
+            pthread_mutex_lock(core->state_lock);
+            int progress = pov6_step_locked(core, 1);
+            if (progress == 2) pov6_materialize(r, owner, core);
+            pthread_mutex_unlock(core->state_lock);
+            if (progress == 2 || progress <= 0) break;
+        }
+        owned_token_release(core);
+        if (r->state == 6) { pov4_reservation_release_busy(r); return -EBUSY; }
+    }
+#endif
+    if (r->state == 4 || r->state == 5) {
+        uint32_t index = r->owner_index;
+        Pov4Slot* owner = pov4_reservation_owner(r);
+        if (owner) {
+            pthread_mutex_lock(&pov4_slots_lock);
+            owner->busy = 1;
+            pthread_mutex_unlock(&pov4_slots_lock);
+            if (!pov4_abandon_slot_reaped(index)) {
+                pov4_reservation_release_busy(r);
+                return -EBUSY;
+            }
+        }
+    }
+    pthread_mutex_lock(&pov4_reservations_lock);
+    memset(r, 0, sizeof(*r));
+    pthread_mutex_unlock(&pov4_reservations_lock);
+    return 1;
 }

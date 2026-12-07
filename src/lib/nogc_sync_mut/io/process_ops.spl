@@ -113,6 +113,8 @@ extern fn rt_process_observation_v4_reserved_observe_value(token: i64, wait_ns: 
 extern fn rt_process_observation_v4_reserved_ack_value(token: i64, digest: [u8]) -> [[i64]]
 @unsafe(reason: "scalar explicit terminal reservation release", capabilities: [ffi])
 extern fn rt_process_observation_v4_reserved_confirm_release_value(token: i64) -> i64
+@unsafe(reason: "retire, reap, and release reservation on post-launch decode failure", capabilities: [ffi])
+extern fn rt_process_observation_v4_reserved_abandon_value(token: i64) -> i64
 @unsafe(reason: "native V4 unpinned start is an explicit unavailable receipt; contract: the runtime-owned versioned result projection", capabilities: [ffi])
 extern fn rt_process_observation_v4_start_value(binding: [u8]) -> [[i64]]
 @unsafe(reason: "native exact pinned V4 process start; contract: the runtime-owned versioned result projection", capabilities: [ffi])
@@ -1598,6 +1600,7 @@ pub class ProcessObservationLeaseV4:
     var active: bool
     var frozen_kind: ProcessObservationPacketKindV4
     var acknowledged: bool
+    reservation_token: i64 = 0
 
     fn receipt_matches_ticket(self, packet: ProcessObservationPacketV4) -> bool:
         self.ticket.len() == 5 and
@@ -1611,8 +1614,12 @@ pub class ProcessObservationLeaseV4:
     pub fn poll(self, caller_wait_ns: i64) -> Result<ProcessObservationReceiptV4, text>:
         if not self.active or self.acknowledged:
             return Err("process observation V4 lease is inactive")
-        val wire = unsafe(capabilities: [ffi]):
-            rt_process_observation_v4_poll_value(self.ticket, caller_wait_ns)
+        val wire = if self.reservation_token > 0:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_observe_value(self.reservation_token, caller_wait_ns, 0)
+        else:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_poll_value(self.ticket, caller_wait_ns)
         val receipt = _process_observation_array_wire_v4(wire, "process observation unavailable; lease retained")?
         if not self.receipt_matches_ticket(receipt.packet):
             return Err("process observation V4 poll returned different ticket authority")
@@ -1622,8 +1629,12 @@ pub class ProcessObservationLeaseV4:
     pub fn cancel(self, caller_wait_ns: i64) -> Result<ProcessObservationReceiptV4, text>:
         if not self.active or self.acknowledged:
             return Err("process observation V4 lease is inactive")
-        val wire = unsafe(capabilities: [ffi]):
-            rt_process_observation_v4_cancel_value(self.ticket, caller_wait_ns)
+        val wire = if self.reservation_token > 0:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_observe_value(self.reservation_token, caller_wait_ns, 1)
+        else:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_cancel_value(self.ticket, caller_wait_ns)
         val receipt = _process_observation_array_wire_v4(wire, "process observation unavailable; lease retained")?
         if not self.receipt_matches_ticket(receipt.packet):
             return Err("process observation V4 cancel returned different ticket authority")
@@ -1633,8 +1644,12 @@ pub class ProcessObservationLeaseV4:
     me fn collect(self, caller_wait_ns: i64) -> Result<ProcessObservationReceiptV4, text>:
         if not self.active or self.acknowledged:
             return Err("process observation V4 lease is inactive")
-        val wire = unsafe(capabilities: [ffi]):
-            rt_process_observation_v4_collect_value(self.ticket, caller_wait_ns)
+        val wire = if self.reservation_token > 0:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_observe_value(self.reservation_token, caller_wait_ns, 0)
+        else:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_collect_value(self.ticket, caller_wait_ns)
         val receipt = _process_observation_array_wire_v4(wire, "process observation unavailable; lease retained")?
         if not self.receipt_matches_ticket(receipt.packet):
             return Err("process observation V4 collect returned different ticket authority")
@@ -1653,14 +1668,24 @@ pub class ProcessObservationLeaseV4:
                 frozen_receipt.packet.packet_kind != ProcessObservationPacketKindV4.Frozen or
                 not self.receipt_matches_ticket(frozen_receipt.packet):
             return Err("process observation V4 lease has no unacknowledged frozen snapshot")
-        val wire = unsafe(capabilities: [ffi]):
-            rt_process_observation_v4_ack_collect_value(
-                self.ticket, frozen_receipt.binding_digest)
+        val wire = if self.reservation_token > 0:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_ack_value(
+                    self.reservation_token, frozen_receipt.binding_digest)
+        else:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_ack_collect_value(
+                    self.ticket, frozen_receipt.binding_digest)
         val receipt = _process_observation_array_wire_v4(wire, "process observation unavailable; lease retained")?
         if receipt.packet.packet_kind != ProcessObservationPacketKindV4.Ack or
                 not self.receipt_matches_ticket(receipt.packet) or
                 receipt.binding_digest != frozen_receipt.binding_digest:
             return Err("process observation V4 acknowledgement returned the wrong packet kind")
+        if self.reservation_token > 0:
+            val released = unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_confirm_release_value(self.reservation_token)
+            if released != 1:
+                return Err("process observation V4 reservation release failed; retain lease: {released}")
         val _packet = frozen_receipt.acknowledge(receipt.binding_digest)?
         self.acknowledged = true
         self.active = false
@@ -1677,14 +1702,24 @@ pub class ProcessObservationLeaseV4:
                 cleanup_receipt.binding_digest.len() != PROCESS_OBSERVATION_V4_DIGEST_BYTES or
                 not self.receipt_matches_ticket(cleanup_receipt.packet):
             return Err("process observation V4 lease has no cleanup snapshot to acknowledge")
-        val wire = unsafe(capabilities: [ffi]):
-            rt_process_observation_v4_ack_collect_value(
-                self.ticket, cleanup_receipt.binding_digest)
+        val wire = if self.reservation_token > 0:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_ack_value(
+                    self.reservation_token, cleanup_receipt.binding_digest)
+        else:
+            unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_ack_collect_value(
+                    self.ticket, cleanup_receipt.binding_digest)
         val receipt = _process_observation_array_wire_v4(wire, "process observation unavailable; lease retained")?
         if receipt.packet.packet_kind != ProcessObservationPacketKindV4.CleanupAck or
                 not self.receipt_matches_ticket(receipt.packet) or
                 receipt.binding_digest != cleanup_receipt.binding_digest:
             return Err("process observation V4 cleanup acknowledgement does not match its frozen snapshot")
+        if self.reservation_token > 0:
+            val released = unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_confirm_release_value(self.reservation_token)
+            if released != 1:
+                return Err("process observation V4 cleanup reservation release failed; retain lease: {released}")
         val _packet = cleanup_receipt.acknowledge(receipt.binding_digest)?
         self.acknowledged = true
         self.active = false
@@ -1919,26 +1954,58 @@ pub fn process_observation_owner_start_pinned_v4(
 ) -> Result<ProcessObservationStartV4, text>:
     val bound = _process_observation_bound_request_v4(executable, cwd, request)?
     val encoded = canonical_encode_process_observation_request_v4(bound)?
+    val token = unsafe(capabilities: [ffi]):
+        rt_process_observation_v4_reserve_value()
+    if token <= 0:
+        return Err("process observation V4 start unavailable before launch (no child): {token}")
+    val started = unsafe(capabilities: [ffi]):
+        rt_process_observation_v4_reserved_start_pinned_value(
+            token, executable.handle, cwd.handle, encoded)
+    if started <= 0:
+        val _released = unsafe(capabilities: [ffi]):
+            rt_process_observation_v4_reserved_confirm_release_value(token)
+        return Err("process observation V4 start rejected before launch (no child): {started}")
     val wire = unsafe(capabilities: [ffi]):
-        rt_process_observation_v4_start_pinned_value(
-            executable.handle, cwd.handle, encoded)
-    val receipt = _process_observation_array_wire_v4(wire, "process observation V4 start unavailable")?
+        rt_process_observation_v4_reserved_observe_value(token, 0, 0)
+    val receipt = match _process_observation_array_wire_v4(wire, "process observation V4 start unavailable"):
+        case Ok(value): value
+        case Err(reason):
+            val abandoned = unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_abandon_value(token)
+            if abandoned == 1:
+                return Err("{reason}; native cleanup verified (no orphan)")
+            return Err("{reason}; native cleanup incomplete ({abandoned})")
     var ticket: [i64] = []
     var active = false
+    var frozen_kind = ProcessObservationPacketKindV4.Unknown
+    var reserved_token = token
     if receipt.packet.status == ProcessObservationStatusV4.Running or
             receipt.packet.status == ProcessObservationStatusV4.CleanupPending or
-            receipt.packet.status == ProcessObservationStatusV4.ProviderFailed:
+            receipt.packet.status == ProcessObservationStatusV4.ProviderFailed or
+            receipt.packet.status == ProcessObservationStatusV4.Terminal:
         if receipt.packet.ticket_high <= 0 or receipt.packet.ticket_low <= 0 or
                 receipt.packet.request_id_high <= 0 or receipt.packet.request_id_low <= 0:
-            return Err("process observation V4 start returned invalid ticket authority")
+            val abandoned = unsafe(capabilities: [ffi]):
+                rt_process_observation_v4_reserved_abandon_value(token)
+            if abandoned == 1:
+                return Err("process observation V4 start returned invalid ticket authority; native cleanup verified (no orphan)")
+            return Err("process observation V4 start returned invalid ticket authority; native cleanup incomplete ({abandoned})")
         ticket = [PROCESS_OBSERVATION_V4_VERSION,
             receipt.packet.request_id_high, receipt.packet.request_id_low,
             receipt.packet.ticket_high, receipt.packet.ticket_low]
         active = true
+        if receipt.packet.packet_kind == ProcessObservationPacketKindV4.Frozen or
+                receipt.packet.packet_kind == ProcessObservationPacketKindV4.CleanupFrozen:
+            frozen_kind = receipt.packet.packet_kind
+    else:
+        val _released = unsafe(capabilities: [ffi]):
+            rt_process_observation_v4_reserved_confirm_release_value(token)
+        reserved_token = 0
     Ok(ProcessObservationStartV4(receipt: receipt,
         lease: ProcessObservationLeaseV4(ticket: ticket, active: active,
-            frozen_kind: ProcessObservationPacketKindV4.Unknown,
-            acknowledged: false)))
+            frozen_kind: frozen_kind,
+            acknowledged: false,
+            reservation_token: reserved_token)))
 
 # The inspector's process observation and stdin fact come from one native
 # ticket. Only methods on this retained lease may certify a terminal capture.

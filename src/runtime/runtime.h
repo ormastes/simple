@@ -1618,6 +1618,7 @@ SplArray* rt_process_observation_v4_reserved_observe_value(
     int64_t token, int64_t wait_ns, int64_t retire);
 SplArray* rt_process_observation_v4_reserved_ack_value(int64_t token, SplArray* digest);
 int64_t rt_process_observation_v4_reserved_confirm_release_value(int64_t token);
+int64_t rt_process_observation_v4_reserved_abandon_value(int64_t token);
 SplArray* rt_process_observation_v4_start_value(SplArray* binding);
 SplArray* rt_process_observation_v4_start_pinned_value(
               int64_t executable_handle, int64_t cwd_handle,

@@ -80,8 +80,9 @@ SplArray* rt_process_pinned_executable_sha256_value(int64_t handle) {
     return a;
 }
 
-/* Local-origin gate of the group stream owners (not exercised here). */
-int simple_local_unix_origin_v1(void) { return 0; }
+/* Local-origin gate of the group stream owners (toggled for reservation tests). */
+static int test_unix_origin = 0;
+int simple_local_unix_origin_v1(void) { return test_unix_origin; }
 #define RT_OWNED_EXTERNAL_PIN 1 /* This harness stubs the executable pin. */
 #include "../runtime_process_owned.c"
 
@@ -217,6 +218,85 @@ static void check_work_deadlines(const char* cwd, int64_t cwd_pin,
     assert(rt_array_get(words,POV4_CLEANUP_DEADLINE_NS)>=rt_array_get(words,POV4_LEADER_WAITED_NS));
     assert(rt_array_get(tuple_item(rt_process_observation_v4_ack_collect_value(ticket,tuple_item(frozen,2)),3),
         POV4_PACKET_KIND)==POV4_KIND_ACK);
+}
+
+static void check_reserved_post_launch_decode_recovery(
+        const char* cwd, int64_t cwd_pin, const uint8_t cwd_digest[32]) {
+    test_unix_origin = 1;
+    test_exec_path = "/proc/self/exe";
+    SplArray* wait_req = request_bytes(cwd, cwd_pin, cwd_digest, "--pov4-wait-child", 64);
+
+    /* Case 1: malformed start receipt payload (version == -1) after native launch. */
+    int64_t tok1 = rt_process_observation_v4_reserve_value();
+    assert(tok1 > 0);
+    assert(rt_process_observation_v4_reserved_start_pinned_value(tok1, 77, cwd_pin, wait_req) == 1);
+    pov4_reservation_test_corrupt_observe = 1;
+    SplArray* bad_obs = rt_process_observation_v4_reserved_observe_value(tok1, 0, 0);
+    assert(bad_obs != NULL);
+    SplArray* bad_words = tuple_item(bad_obs, 3);
+    assert(rt_array_get(bad_words, POV4_VERSION) == -1);
+    pid_t pid1 = (pid_t)rt_array_get(bad_words, POV4_PID);
+    assert(pid1 > 0);
+    pov4_tuple4_free(bad_obs);
+    assert(rt_process_observation_v4_reserved_abandon_value(tok1) == 1);
+    assert(kill(pid1, 0) == -1 && errno == ESRCH);
+    assert(rt_process_observation_v4_reserved_state_value(tok1) == -ESTALE);
+
+    /* Case 2: invalid ticket words (POV4_TICKET_HIGH == 0) after native launch. */
+    int64_t tok2 = rt_process_observation_v4_reserve_value();
+    assert(tok2 > 0);
+    assert(rt_process_observation_v4_reserved_start_pinned_value(tok2, 77, cwd_pin, wait_req) == 1);
+    pov4_reservation_test_corrupt_observe_ticket = 1;
+    SplArray* bad_tkt = rt_process_observation_v4_reserved_observe_value(tok2, 0, 0);
+    assert(bad_tkt != NULL);
+    SplArray* bad_tkt_words = tuple_item(bad_tkt, 3);
+    assert(rt_array_get(bad_tkt_words, POV4_TICKET_HIGH) == 0);
+    pid_t pid2 = (pid_t)rt_array_get(bad_tkt_words, POV4_PID);
+    assert(pid2 > 0);
+    pov4_tuple4_free(bad_tkt);
+    assert(rt_process_observation_v4_reserved_abandon_value(tok2) == 1);
+    assert(kill(pid2, 0) == -1 && errno == ESRCH);
+    assert(rt_process_observation_v4_reserved_state_value(tok2) == -ESTALE);
+
+    /* Case 3: concurrent starts with mixed abandon and normal completion. */
+    SplArray* fast_req = request_bytes(cwd, cwd_pin, cwd_digest, "--pov4-child", 1024);
+    int64_t toks[4];
+    for (int i = 0; i < 4; i++) {
+        toks[i] = rt_process_observation_v4_reserve_value();
+        assert(toks[i] > 0);
+        assert(rt_process_observation_v4_reserved_start_pinned_value(
+            toks[i], 77, cwd_pin, (i % 2 == 0) ? wait_req : fast_req) == 1);
+    }
+    for (int i = 0; i < 4; i++) {
+        if (i % 2 == 0) {
+            assert(rt_process_observation_v4_reserved_abandon_value(toks[i]) == 1);
+            assert(rt_process_observation_v4_reserved_state_value(toks[i]) == -ESTALE);
+        } else {
+            SplArray* frozen = NULL;
+            SplArray* words = NULL;
+            for (int turn = 0; turn < 100; turn++) {
+                frozen = rt_process_observation_v4_reserved_observe_value(toks[i], 50000000, 0);
+                words = tuple_item(frozen, 3);
+                if (rt_array_get(words, POV4_PACKET_KIND) == POV4_KIND_FROZEN) break;
+                pov4_tuple4_free(frozen);
+                frozen = NULL;
+            }
+            assert(frozen != NULL);
+            SplArray* ack = rt_process_observation_v4_reserved_ack_value(toks[i], tuple_item(frozen, 2));
+            assert(ack != NULL);
+            assert(rt_array_get(tuple_item(ack, 3), POV4_PACKET_KIND) == POV4_KIND_ACK);
+            pov4_tuple4_free(ack);
+            pov4_tuple4_free(frozen);
+            assert(rt_process_observation_v4_reserved_confirm_release_value(toks[i]) == 1);
+        }
+    }
+
+    /* Case 4: unstarted reservation abandon releases cleanly. */
+    int64_t tok4 = rt_process_observation_v4_reserve_value();
+    assert(tok4 > 0);
+    assert(rt_process_observation_v4_reserved_abandon_value(tok4) == 1);
+    assert(rt_process_observation_v4_reserved_state_value(tok4) == -ESTALE);
+    test_unix_origin = 0;
 }
 
 int main(int argc, char** argv) {
@@ -471,6 +551,7 @@ int main(int argc, char** argv) {
     SplArray* child_failed_ack=rt_process_observation_v4_ack_collect_value(
         child_failed_ticket,child_failed_digest);
     assert(rt_array_get(tuple_item(child_failed_ack,3),1)==POV4_KIND_CLEANUP_ACK);
+    check_reserved_post_launch_decode_recovery(cwd, cwd_pin, cwd_digest);
     assert(rt_process_observation_v4_close_cwd_value(cwd_pin)==1);
     puts("runtime_process_observation_v4_selfcheck: PASS");
     return 0;

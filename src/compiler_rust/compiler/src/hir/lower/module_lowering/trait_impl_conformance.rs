@@ -32,26 +32,35 @@ fn missing_abstract_methods<'a>(trait_def: &'a TraitDef, impl_method_names: &Has
         .collect()
 }
 
-/// Fail when `selected` (the trait lowering resolved for this impl) leaves an
-/// abstract method unimplemented and no other same-named trait in `items` is
-/// satisfied. The message is the interpreter's, byte for byte.
-pub(super) fn check_trait_impl_conformance(
-    items: &[Node],
-    selected: &TraitDef,
+/// Return the satisfied trait definition for `impl_method_names` (preferring
+/// `selected` when satisfied, otherwise the best-overlapping satisfied
+/// same-named candidate in `items`), or fail with the interpreter's exact
+/// message when no candidate is satisfied.
+pub(super) fn resolve_conforming_trait<'a>(
+    items: &'a [Node],
+    selected: &'a TraitDef,
     trait_name: &str,
     type_name: &str,
     impl_method_names: &HashSet<&str>,
-) -> LowerResult<()> {
+) -> LowerResult<&'a TraitDef> {
     let missing = missing_abstract_methods(selected, impl_method_names);
     if missing.is_empty() {
-        return Ok(());
+        return Ok(selected);
     }
-    let other_candidate_satisfied = items.iter().any(|item| {
-        matches!(item, Node::Trait(t) if t.name == trait_name
-            && missing_abstract_methods(t, impl_method_names).is_empty())
-    });
-    if other_candidate_satisfied {
-        return Ok(());
+    let satisfied: Vec<&'a TraitDef> = items
+        .iter()
+        .filter_map(|item| match item {
+            Node::Trait(t)
+                if t.name == trait_name
+                    && missing_abstract_methods(t, impl_method_names).is_empty() =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    if let Some(best) = super::module_pass::select_impl_trait_by_overlap(&satisfied, impl_method_names) {
+        return Ok(best);
     }
     let messages: Vec<String> = missing
         .iter()
@@ -63,6 +72,19 @@ pub(super) fn check_trait_impl_conformance(
         })
         .collect();
     Err(LowerError::TraitConformance(messages.join("; ")))
+}
+
+/// Fail when `selected` (the trait lowering resolved for this impl) leaves an
+/// abstract method unimplemented and no other same-named trait in `items` is
+/// satisfied. The message is the interpreter's, byte for byte.
+pub(super) fn check_trait_impl_conformance(
+    items: &[Node],
+    selected: &TraitDef,
+    trait_name: &str,
+    type_name: &str,
+    impl_method_names: &HashSet<&str>,
+) -> LowerResult<()> {
+    resolve_conforming_trait(items, selected, trait_name, type_name, impl_method_names).map(|_| ())
 }
 
 #[cfg(test)]
@@ -113,6 +135,17 @@ mod tests {
         );
         let names: HashSet<&str> = ["read"].into_iter().collect();
         assert!(check_trait_impl_conformance(&items, first_trait(&items), "Dev", "D", &names).is_ok());
+        let resolved = resolve_conforming_trait(&items, first_trait(&items), "Dev", "D", &names)
+            .expect("must resolve to satisfied candidate");
+        let sector = resolved
+            .methods
+            .iter()
+            .find(|m| m.name == "sector_count")
+            .expect("sector_count");
+        assert!(
+            !sector.is_abstract,
+            "resolved trait must be the satisfied candidate with default sector_count, not the abstract one"
+        );
     }
 
     #[test]

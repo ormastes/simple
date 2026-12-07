@@ -471,21 +471,30 @@ pub fn rt_close_fd(_args: &[Value]) -> Result<Value, CompileError> {
     Err(CompileError::runtime("rt_close_fd is unavailable on this host"))
 }
 
-/// Compute SHA256 hash of file (simplified - uses basic hash for MVP)
+/// Compute SHA256 hash of file by streaming in fixed-size chunks
 pub fn rt_file_hash_sha256(args: &[Value]) -> Result<Value, CompileError> {
+    use std::io::Read;
     let path = extract_path(args, 0)?;
-    match fs::read(&path) {
-        Ok(content) => {
-            let digest = ring::digest::digest(&ring::digest::SHA256, &content);
-            let hex = digest
-                .as_ref()
-                .iter()
-                .map(|byte| format!("{:02x}", byte))
-                .collect::<String>();
-            Ok(Value::text(hex))
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) => return Ok(Value::Nil),
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 65536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => ctx.update(&buf[..n]),
+            Err(_) => return Ok(Value::Nil),
         }
-        Err(_) => Ok(Value::Nil),
     }
+    let digest = ctx.finish();
+    let hex = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect::<String>();
+    Ok(Value::text(hex))
 }
 
 // ============================================================================
