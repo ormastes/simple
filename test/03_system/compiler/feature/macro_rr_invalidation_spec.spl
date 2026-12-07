@@ -45,7 +45,7 @@ use std.io_runtime.{file_write, file_read, file_exists}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_env_set, sosix_env_remove}
 use std.nogc_sync_mut.io_runtime.{dir_create_all}
 use app.io.time_ops.{time_now_unix_micros}
-use compiler.driver.cache.module_artifacts_v1.{module_artifacts_emit_v1}
+use compiler.driver.cache.module_artifacts_v1.{module_artifacts_emit_v1, module_tldr_companion_path_v1}
 use compiler.driver.cache.tldr_layout_v1.{tldr_dir_v1}
 # The legacy V1 families are published by their real owners during a compile;
 # this system fixture does not compile, so it declares them through the same
@@ -59,7 +59,7 @@ use compiler.traits.trait_solver.{trait_solver_publish_trait_candidate_v1}
 use compiler.backend.linker.symbol_analysis.{symbol_analysis_publish_relocation_v1}
 use compiler.driver.cache.reverse_reference_receipt.{reverse_reference_read_current_v1}
 use compiler.driver.driver_build.incremental.{build_cache_open,
-    build_cache_open_with_tldr_v1, build_cache_record_entry, build_cache_persist,
+    build_cache_open_with_tldr_v1, build_cache_open_native_v1, build_cache_record_entry, build_cache_persist,
     incremental_detect_changes_at, incremental_reverse_reference_fallback_reason_v1,
     ChangeKind, IncrChange}
 
@@ -238,6 +238,35 @@ describe "macro RR invalidation through BuildCache":
         expect(paths_of_kind_v1(result.changes.changes, "dependency-changed"))
             .to_equal([nested, site_a, site_b].sorted())
         expect(incremental_reverse_reference_fallback_reason_v1()).to_equal("")
+
+        if val prev = saved_frontend_dir:
+            expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", prev)).to_equal(true)
+        else:
+            expect(sosix_env_remove("SIMPLE_FRONTEND_CACHE_DIR")).to_equal(true)
+
+    # @req REQ-MACRO-RR-001
+    it "native-build opens its BuildCache without a companion root, so a record emits no .tldr":
+        step("Bind SIMPLE_FRONTEND_CACHE_DIR; the generic open binds the root, the native open does not")
+        val saved_frontend_dir = sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_DIR")
+        val root = "build/test_tmp/macro_rr_native_open_{time_now_unix_micros()}"
+        val src = root + "/src"
+        val frontend_dir = root + "/frontend"
+        val tldr = tldr_dir_v1(frontend_dir)
+        expect(dir_create_all(src)).to_equal(true)
+        expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", frontend_dir)).to_equal(true)
+        val cache_path = root + "/build_cache.sdn"
+        expect(build_cache_open(cache_path).tldr_root).to_equal(tldr)
+        val cache = build_cache_open_native_v1(cache_path)
+        expect(cache.tldr_root).to_equal("")
+
+        step("Record a macro-using module through the native cache: no companion parse, no .tldr")
+        val provider = src + "/provider.spl"
+        val site = src + "/site.spl"
+        expect(file_write(provider, provider_text_v1())).to_equal(true)
+        expect(file_write(site, "use provider.{{twice}}\n\nfn first() -> i64:\n    twice!(1)\n")).to_equal(true)
+        expect(build_cache_record_entry(cache, site, [provider], [])).to_equal(true)
+        expect(file_exists(module_tldr_companion_path_v1(tldr, site))).to_equal(false)
+        expect(file_exists(module_tldr_companion_path_v1(tldr, provider))).to_equal(false)
 
         if val prev = saved_frontend_dir:
             expect(sosix_env_set("SIMPLE_FRONTEND_CACHE_DIR", prev)).to_equal(true)

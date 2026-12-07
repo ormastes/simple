@@ -2,8 +2,66 @@
 
 - **Date:** 2026-12-07
 - **Severity:** high. The P4a Stage-4 build OOMs at 51 GB. The owner rule is that a build over 6 GB RSS is a bug.
-- **Status:** open. The regression reproduces in an A/B on a 180-module fixture. The root cause is **not yet at file:line**; what was ruled out is listed below.
+- **Status:** root cause found (2026-12-08, §0). Fix PR open: native-build opens its BuildCache with an empty `.tldr` companion root. **Owner decision pending**: this turns macro RR off for native-build again. The fix is emulated on the real builder; it is not verified on a rebuilt builder (that needs a P4a rebuild).
 - **Area:** in-process MIR lowering and staged codegen in the `native-build` process (`SIMPLE_NATIVE_GO_TO_END=1` lane). Runtime raw-block registries.
+
+## 0. Root cause (2026-12-08)
+
+7b98b135dd0 ("wire BuildCache tldr_root from SIMPLE_FRONTEND_CACHE_DIR") made every
+`BuildCache.load`/`.empty` bind `tldr_root` from `SIMPLE_FRONTEND_CACHE_DIR`
+(`src/compiler/80.driver/driver_build/incremental.spl` `_incremental_default_tldr_root_v1`).
+The P4 lane sets that variable. From then on every native `update_entry` runs:
+
+`build_cache_record_entry_with_fp` -> `incremental_macro_input_root_record_v1`
+-> `macro_rr_module_state_refresh_v1` (`cache/macro_rr_inventory_v1.spl`)
+-> `_module_artifacts_emit_impl_v1` (`cache/module_artifacts_v1.spl`).
+
+That is a second full `parse_full_frontend` of the module, plus macro projection
+and section rendering, to write a `.tldr` companion. It runs outside any transient
+scope, so none of it is reclaimed.
+
+Evidence, all from the new builder on the §2 fixture with the lane env:
+
+| run | change from lane env | RSS at module 64 / 96 / 120 |
+|---|---|---|
+| old builder | none | 3.31 / 3.32 / 3.62 GB |
+| new builder | none | 3.96 / 4.48 / 6.13 GB |
+| new, old runtime objcache hand-linked | runtime objects only | 3.26 (at codegen start) -> OOM at 8 GB (rc 137) |
+| k1 | drop STAGE4, STREAMING_SURFACES, GO_TO_END | 4.13 at 64; 4.64 at 96 (bad) |
+| k2 | drop frontend/HIR cache, arena decls, stub, cold-init | 3.31 / 3.33 / 3.63 (good) |
+| k4 | drop HIR cache only | 3.96 at 64 (bad) |
+| k5 | drop `SIMPLE_FRONTEND_CACHE(_DIR)` only | 3.31 / 3.33 (good, no `.tldr` written) |
+| k6 | `SIMPLE_FRONTEND_CACHE=0`, dir kept | 3.60 / 4.52 / 5.88 (bad, `.tldr` written) |
+| gdb: skip `_module_artifacts_emit_impl_v1` after the first call | none | **3.32 / 3.34 / 3.64** (good) |
+
+The runtime objcache is not the cause, and neither is the frontend artifact cache.
+The `.tldr` companion root is the trigger, and the emit is the mechanism.
+
+Live-heap retention, measured with `malloc_info` at entry and return of each call
+under gdb, over 71 records: the record path kept **845 MB**, which is 69% of all
+in-use growth over that span. That is about 12 MB per module. For 26 records broken
+down, the record path kept 375 MB: the emit 330 MB (88%) and `parse_full_frontend`
+alone 209 MB (56%). Over 800 modules, 12 MB each is about 10 GB, which matches
+rel7's +10 GB IR-phase excess (§1).
+
+**Fix (owner decision):** `driver_aot_native_output.spl` opens its cache with
+`build_cache_open_native_v1` = `build_cache_open_with_tldr_v1(path, "")`, which is
+what the old builder did. REQ-MACRO-RR-001 is unchanged, because the generic
+`build_cache_open` still binds from the env. The cost is no macro RR invalidation
+in native-build; `macro ` header edits are still caught by `source_interface_parts`.
+
+**Follow-up (not in this PR):** make the emit reclaimable, then re-enable it. The
+only in-repo discard-parse protocol
+(`driver_frozen_semantic_prerequisites_v1.spl`) needs an idle driver and ends in
+`ast_reset()` plus lexer and interner resets. The emit also reads macro facts from
+the global parser pools after the parse. So a transient-scope wrap in the middle of
+a build is not safe without a rebuilt builder to verify it. That needs a
+higher-model lane.
+
+**rel7c stop-gap (unmeasured, not applied):** relaunch without
+`SIMPLE_FRONTEND_CACHE_DIR`.
+- It is in `NATIVE_BUILD_MODULE_EXCLUDED_FIELDS_V1`, so the cached `.o` files should survive.
+- Zero-work admission and the frontend parse cache are lost (k5 wrote no artifacts).
 
 ## Builders compared
 
@@ -104,8 +162,8 @@ A stop-gap that does not raise caps is a smaller closure per process: `--compile
 
 ## Next steps
 
-1. Bisect axis 2 against axis 1+3. Hand-link the **new** builder's Simple objects against the **old** runtime objcache (`1763c6ff…`) and rerun the §2 lane A/B. Each run takes about 10 min and fits in an 8 GB scope.
-2. If the runtime is cleared, bisect the lane env knobs one at a time on the new builder (`SIMPLE_NATIVE_ARENA_DECLS`, `SIMPLE_STAGE4_STREAMING_SURFACES`, `SIMPLE_BOOTSTRAP_STAGE4`, `SIMPLE_FILE_WORKERS`). Only the lane env separates the builders.
+1. Done (2026-12-08): the runtime objcache is cleared (§0, hand-linked hybrid).
+2. Done (2026-12-08): knob bisection -> `SIMPLE_FRONTEND_CACHE_DIR` -> `.tldr` emit (§0).
 3. Catch sub-128 MiB growth: `break rt_persistent_raw_register` with a hit counter per caller, sampled during `phase=native_staged`. Walk the frame-pointer chain; gdb's unwinder stops at the first Simple frame.
 4. Separately, from the 6 GB rule: both builders grow about 15–18 MB per module in plain mode, and `process_ops.spl` lowering alone takes +829 MiB on both.
 
