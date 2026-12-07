@@ -103,6 +103,13 @@ int64_t rt_value_nil(void) {
     return (int64_t)(intptr_t)&test_nil_marker;
 }
 
+static int test_bool_true_marker;
+static int test_bool_false_marker;
+
+int64_t rt_value_bool(int64_t value) {
+    return (int64_t)(intptr_t)(value ? &test_bool_true_marker : &test_bool_false_marker);
+}
+
 int64_t rt_bytes_from_raw(int64_t ptr, int64_t len) {
     TestBytes *value;
     if (len < 0) len = 0;
