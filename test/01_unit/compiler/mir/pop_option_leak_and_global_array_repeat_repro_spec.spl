@@ -1,0 +1,85 @@
+# @req REQ-BUG-P3-V21-POP-ARRAY-REPEAT
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+#
+# Reproducer for p3_v21_pop_option_and_array_repeat_global_lowering_2026-11-30:
+# 1) Module-level `var X: [T] = [V; N]` must initialize once in the dynamic
+#    module initializer instead of re-invoking `rt_array_repeat` at every read.
+# 2) `.pop()` values (`Option<T>`) flowing into non-optional struct fields,
+#    array indices, `Array.push(...)`, and typed `var` re-assignments must
+#    unwrap via `rt_unwrap_or_trap` rather than storing raw Option handles.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_support.{MirOperandKind}
+use compiler.mir.mir_types.{MirConstValue}
+
+fn _lower_single_module(mod_name: text, mod_path: text, src: text) -> MirModule:
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, mod_path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: mod_path, content: src, module_name: mod_name)]
+    val surf_res = module_surfaces_from_modules(modules, sources)
+    expect(surf_res.is_ok()).to_equal(true)
+    val surfaces = surf_res.unwrap()
+    var hl = hirlowering_for_module(mod_path, surfaces)
+    val hm = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hm.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["target"] = hm
+    mir_lowering.prescan_module_struct_names(prescan, "target")
+    val mir = mir_lowering.lower_module(hm, [])
+    for e in mir_lowering.errors:
+        expect(e.fatal).to_equal(false)
+    mir
+
+fn _function_call_count(mir: MirModule, fn_name_part: text, callee_name: text) -> i64:
+    var count = 0
+    for func in mir.functions.values():
+        if func.name.contains(fn_name_part):
+            for block in func.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == callee_name:
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "p3_v21 pop Option unwrap and global ArrayRepeat lowering":
+    it "emits rt_array_repeat once in module init instead of re-evaluating on every read":
+        val src = "var TABLE: [i32] = [-1; 8]\npub fn read_a() -> i32: TABLE[0]\npub fn read_b() -> i32: TABLE[1]\n"
+        val mir = _lower_single_module("app.repeat_global", "app/repeat_global.spl", src)
+        var has_table_static = false
+        for st in mir.statics.values():
+            if st.name.contains("TABLE"):
+                has_table_static = true
+        expect(has_table_static).to_equal(true)
+        expect(_function_call_count(mir, "__simple_init", "rt_array_repeat")).to_equal(1)
+        expect(_function_call_count(mir, "read_a", "rt_array_repeat")).to_equal(0)
+        expect(_function_call_count(mir, "read_b", "rt_array_repeat")).to_equal(0)
+
+    it "unwraps .pop() Option before non-optional struct field, index, push, and typed var assign":
+        val src = "struct HtmlNode:\n    parent: i32\n    depth: i32\npub fn step_pop(stack: [i32], parents: [i32], depths: [i32], nodes: [HtmlNode], ch: [i32]) -> i32:\n    var arr = nodes\n    var children = ch\n    var cur: i32 = 0\n    val u = stack.pop()\n    val par = parents.pop()\n    val dep = depths.pop()\n    cur = stack.pop()\n    arr[u] = HtmlNode(parent: par, depth: dep)\n    children.push(u)\n    val got = arr[u]\n    got.parent + cur\n"
+        val mir = _lower_single_module("app.pop_sinks", "app/pop_sinks.spl", src)
+        # 6 non-optional sinks consuming Optional(i32) from .pop():
+        # cur = stack.pop(), arr[u] = ..., parent: par, depth: dep, children.push(u), arr[u]
+        val traps = _function_call_count(mir, "step_pop", "rt_unwrap_or_trap")
+        expect(traps).to_be_greater_than(5)

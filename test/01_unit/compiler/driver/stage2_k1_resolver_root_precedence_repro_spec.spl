@@ -1,0 +1,52 @@
+# @req REQ-BUG-STAGE2-K1-COMPOSITION-UNBOUND
+# @cover src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs
+# @cover src/compiler/80.driver/driver_source_loading.spl
+#
+# Reproducer for stage2_bootstrap_worker_k1_composition_unbound_2026-11-25:
+# Verifies that Rust seed HIR resolver root ordering places explicit
+# `--source` composition roots ahead of `project_root/src`, and that
+# `driver_source_loading` resolves `compiler.driver.bootstrap_k1_selected`
+# to the active K1 composition overlay instead of the `80.driver` stub.
+
+use std.spec.{describe, it, expect}
+use app.io.file_ops.{file_read}
+use compiler.driver.driver_source_loading.{_driver_resolve_source_root_entry_import_v1}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+
+fn _resolved_or_tag(res: SourceRootResolutionV1) -> text:
+    match res:
+        case SourceRootResolutionV1.Found(p): p
+        case SourceRootResolutionV1.Missing: "MISSING"
+        case SourceRootResolutionV1.Ambiguous(_): "AMBIGUOUS"
+
+describe "Stage-2 K1 composition resolver root precedence":
+    it "orders --source composition roots before project_root/src in native_hir_resolver_roots":
+        val rs = file_read("src/compiler_rust/compiler/src/pipeline/native_project/compiler.rs")
+        val fn_pos = rs.index_of("pub(crate) fn native_hir_resolver_roots")
+        expect(fn_pos).to_be_greater_than(-1)
+        val body = rs.substring(fn_pos, fn_pos + 520)
+        val dirs_loop = body.index_of("for dir in source_dirs")
+        val proj_src = body.index_of("project_root.join(\"src\")")
+        expect(dirs_loop).to_be_greater_than(-1)
+        expect(proj_src).to_be_greater_than(dirs_loop)
+        expect(rs).to_contain("let hir_source_root = resolver_roots.first()")
+
+    it "resolves compiler.driver.bootstrap_k1_selected to K1 overlay ahead of src/compiler stub":
+        val roots_cranelift = [
+            "src/compositions/kernel_llvm_cranelift",
+            "src/compiler",
+            "src/app",
+            "src/lib"
+        ]
+        expect(_resolved_or_tag(_driver_resolve_source_root_entry_import_v1(
+            "compiler.driver.bootstrap_k1_selected", roots_cranelift))).to_equal(
+            "src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl")
+        val roots_llvm = [
+            "src/compositions/kernel_llvm",
+            "src/compiler",
+            "src/app",
+            "src/lib"
+        ]
+        expect(_resolved_or_tag(_driver_resolve_source_root_entry_import_v1(
+            "compiler.driver.bootstrap_k1_selected", roots_llvm))).to_equal(
+            "src/compositions/kernel_llvm/compiler/driver/bootstrap_k1_selected.spl")

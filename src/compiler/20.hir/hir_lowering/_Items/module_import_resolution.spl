@@ -943,49 +943,47 @@ impl HirLowering:
                     if frozen_target != "" and self.surface_index_for_name(frozen_target) >= 0:
                         imported_key = frozen_target
                         resolved_module_name = frozen_target
-            if imported_key == "" and imp.items.len() == 1:
+            if imported_key == "" and ((imp.items.len() == 1 and imp.items[0].has_alias and imp.items[0].name == imp.module) or (imp.items.len() == 0 and imp.module.contains("."))):
                 # Single-module embedders omit their own frozen surface, and
-                # library-mode `use std.<pkg>.<item> as <alias>` imports cannot
-                # resolve `std.<pkg>` during unconfigured surface freeze.
-                val item = imp.items[0]
-                if item.has_alias and item.name == imp.module:
-                    val path_parts = imp.module.split(".")
-                    if path_parts.len() > 1:
-                        val member_name = path_parts[path_parts.len() - 1]
-                        var parent_name = ""
-                        var part_index = 0
-                        while part_index < path_parts.len() - 1:
-                            if part_index > 0:
-                                parent_name = parent_name + "."
-                            parent_name = parent_name + path_parts[part_index]
-                            part_index = part_index + 1
-                        var parent_lookup = parent_name
-                        var leading_dots = 0
-                        while leading_dots < imp.module.len() and
-                              imp.module.substring(leading_dots, leading_dots + 1) == ".":
-                            leading_dots = leading_dots + 1
-                        if leading_dots > 0 and leading_dots == parent_name.len() + 1:
-                            parent_lookup = hir_pkg_canonical_module_name(importer_name)
-                            var dot_index = 0
-                            while dot_index < leading_dots:
-                                val package_parts = parent_lookup.split(".")
-                                parent_lookup = if package_parts.len() > 1:
-                                    package_parts[0:package_parts.len() - 1].join(".")
-                                else: ""
-                                dot_index = dot_index + 1
-                        if parent_lookup != "" and member_name != "":
-                            val selected_parent_key = library_mode_import_key_v1(parent_lookup, self.library_mode, importer_owner)
-                            val parent_key = if selected_parent_key != "" and self.surface_index_for_name(selected_parent_key) >= 0:
-                                selected_parent_key
+                # library-mode `use std.<pkg>.<item> [as <alias>]` imports
+                # cannot resolve `std.<pkg>` during unconfigured surface freeze.
+                val path_parts = imp.module.split(".")
+                if path_parts.len() > 1:
+                    val member_name = path_parts[path_parts.len() - 1]
+                    var parent_name = ""
+                    var part_index = 0
+                    while part_index < path_parts.len() - 1:
+                        if part_index > 0:
+                            parent_name = parent_name + "."
+                        parent_name = parent_name + path_parts[part_index]
+                        part_index = part_index + 1
+                    var parent_lookup = parent_name
+                    var leading_dots = 0
+                    while leading_dots < imp.module.len() and
+                          imp.module.substring(leading_dots, leading_dots + 1) == ".":
+                        leading_dots = leading_dots + 1
+                    if leading_dots > 0 and leading_dots == parent_name.len() + 1:
+                        parent_lookup = hir_pkg_canonical_module_name(importer_name)
+                        var dot_index = 0
+                        while dot_index < leading_dots:
+                            val package_parts = parent_lookup.split(".")
+                            parent_lookup = if package_parts.len() > 1:
+                                package_parts[0:package_parts.len() - 1].join(".")
+                            else: ""
+                            dot_index = dot_index + 1
+                    if parent_lookup != "" and member_name != "":
+                        val selected_parent_key = library_mode_import_key_v1(parent_lookup, self.library_mode, importer_owner)
+                        val parent_key = if selected_parent_key != "" and self.surface_index_for_name(selected_parent_key) >= 0:
+                            selected_parent_key
+                        else:
+                            self.resolve_module_key_relative(parent_lookup, importer_name, importer_source_path)
+                        if parent_key != "" and self.surface_index_for_name(parent_key) >= 0:
+                            imported_key = parent_key
+                            resolved_module_name = if self.library_mode != "" and library_mode_generic_import_v1(parent_lookup):
+                                self.module_surfaces.surfaces[self.surface_index_for_name(parent_key)].module_name
                             else:
-                                self.resolve_module_key_relative(parent_lookup, importer_name, importer_source_path)
-                            if parent_key != "" and self.surface_index_for_name(parent_key) >= 0:
-                                imported_key = parent_key
-                                resolved_module_name = if self.library_mode != "" and library_mode_generic_import_v1(parent_lookup):
-                                    self.module_surfaces.surfaces[self.surface_index_for_name(parent_key)].module_name
-                                else:
-                                    parent_key
-                                fallback_item_name = member_name
+                                parent_key
+                            fallback_item_name = member_name
             if imported_key != "":
                 val imported_index = self.surface_index_for_name(imported_key)
                 if imported_index < 0:
@@ -1091,7 +1089,10 @@ impl HirLowering:
                                             module_alias + "." + alias_route_local, imp.span, true)
                             alias_route_index = alias_route_index + 1
                 elif item_start == item_end:
-                    self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span)
+                    if fallback_item_name != "":
+                        self.register_imported_symbol(imported_index, resolved_module_name, fallback_item_name, fallback_item_name, imp.span, true)
+                    else:
+                        self.register_glob_imported_symbols(imported_surface, resolved_module_name, imp.span)
                     # A module-only import also provides a namespace for
                     # qualified calls such as `module.function()`. Its owner
                     # must match the retained surface identity used by the
@@ -1111,7 +1112,7 @@ impl HirLowering:
                     # one aliased item whose source spells the whole path; the
                     # seed's import-time visibility check fires on braced groups
                     # only (`requested_group_import_names`), so mirror that.
-                    val braced_group = not (imp.items.len() == 1 and
+                    val braced_group = imp.items.len() > 0 and not (imp.items.len() == 1 and
                         imp.items[0].has_alias and imp.items[0].name == imp.module)
                     var item_idx = item_start
                     while item_idx < item_end:

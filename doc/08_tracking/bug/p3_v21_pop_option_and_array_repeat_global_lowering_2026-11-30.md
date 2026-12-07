@@ -1,6 +1,6 @@
 # p3-v21 Native Lowering Bugs: `.pop()` `Option<T>` Unwrap & Module-Level `[V; N]` Global Re-Evaluation (2026-11-30)
 
-**Status:** OPEN (P1) — Workarounds staged in `src/lib/` (`work/browser-vulkan-cpu-chrome-perf-20261130`); root compiler fix needed in `p3-v21` / Stage3+ MIR/LLVM lowering.
+**Status:** fix-implemented-verification-pending (P1) — Root compiler lowering fixes implemented in `src/compiler/50.mir/` (`ArrayRepeat` static global single-init in `__simple_init_*` and `.pop()` Option unwrapping at scalar/non-scalar struct field, array index, typed `var` assign, and `Array.push` sinks); reproducer (`test/01_unit/compiler/mir/pop_option_leak_and_global_array_repeat_repro_spec.spl`) and prevention (`test/01_unit/compiler/mir/array_repeat_global_once_and_pop_slot_unwrap_spec.spl`) specs written, pending Stage-3 MIR native-build verification + `vulkan_cpu_chrome_bench_native` runtime check.
 
 ## 1. `.pop()` Returns Raw `_rt_enum_new` `Option<T>` Pointer Into `i32` / Value Bindings
 

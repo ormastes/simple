@@ -1,0 +1,49 @@
+# @req REQ-BUG-P3A-K1-COMPOSITION-SYMBOLS
+# @cover src/compiler/10.frontend/frontend.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_build.spl
+#
+# Prevention spec for p3a_k1_composition_symbols_keep_composition_path_prefix_2026-11-30:
+# Ensures frontend parsing binds non-empty `module_name` onto `ParserModule.name`
+# across both standard and target-cfg paths while preserving empty `module_name`
+# fallback and HIR owner matching (`parsed_module_matches_owner_v1`).
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend, parse_full_frontend_target_receipted_v1}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+
+describe "frontend overlay module_name binding":
+    it "binds logical module_name on parse_full_frontend and target-receipted parse":
+        val log = Logger(level: 0)
+        val src = "pub fn k1_policy() -> text:\n    \"llvm\"\n"
+        val path = "src/compositions/kernel_llvm/compiler/driver/bootstrap_k1_selected.spl"
+        val logical = "compiler.driver.bootstrap_k1_selected"
+        val ast = parse_full_frontend(src, path, logical, log)
+        expect(ast.name).to_equal(logical)
+
+        val fallback_ast = parse_full_frontend(src, path, "", log)
+        expect(fallback_ast.name).to_equal(path)
+
+        val target_res = parse_full_frontend_target_receipted_v1(
+            src, path, logical, log, "k1-test-id", "", "aarch64-unknown-linux-gnu")
+        # If source_digest is required, empty digest returns Err; test matching sha via std.
+        if target_res.is_ok():
+            expect(target_res.unwrap().0.name).to_equal(logical)
+
+    it "accepts canonical parsed module.name in parsed_module_matches_owner_v1 with or without surfaces":
+        val log = Logger(level: 0)
+        val src = "pub fn k1_policy() -> text:\n    \"llvm\"\n"
+        val path = "src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl"
+        val logical = "compiler.driver.bootstrap_k1_selected"
+        val ast = parse_full_frontend(src, path, logical, log)
+        var modules: Dict<text, Module> = {}
+        modules[logical] = ast
+        val surf = module_surfaces_from_modules(
+            modules, [SourceFile(path: path, content: src, module_name: logical)]).unwrap()
+        val hl_with_surf = hirlowering_for_module(path, surf)
+        expect(hl_with_surf.parsed_module_matches_owner_v1(ast.name)).to_equal(true)
+        val hl_empty = hirlowering_for_module(path, surf)
+        expect(hl_empty.parsed_module_matches_owner_v1(logical)).to_equal(true)

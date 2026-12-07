@@ -459,15 +459,15 @@ pub(crate) fn wrap_entry_script_as_main(
 
 pub(crate) fn native_hir_resolver_roots(project_root: &Path, source_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let project_src = safe_canonicalize(&project_root.join("src"));
-    if project_src.is_dir() {
-        roots.push(project_src);
-    }
     for dir in source_dirs {
         let canonical = safe_canonicalize(dir);
         if !roots.iter().any(|existing| existing == &canonical) {
             roots.push(canonical);
         }
+    }
+    let project_src = safe_canonicalize(&project_root.join("src"));
+    if project_src.is_dir() && !roots.iter().any(|existing| existing == &project_src) {
+        roots.push(project_src);
     }
     roots
 }
@@ -820,8 +820,8 @@ pub(crate) fn compile_file_to_object(
     let use_map = build_use_map_from_ast(&ast, &imports.all_mangled, &imports.re_exports);
 
     // HIR
-    let hir_source_root = source_root.to_path_buf();
     let resolver_roots = native_hir_resolver_roots(project_root, source_dirs);
+    let hir_source_root = resolver_roots.first().cloned().unwrap_or_else(|| source_root.to_path_buf());
     let resolver =
         ModuleResolver::new(project_root.to_path_buf(), hir_source_root).with_extra_source_roots(resolver_roots);
     let mut lowerer = Lowerer::with_module_resolver(resolver, file_path.to_path_buf());

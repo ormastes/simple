@@ -2,7 +2,7 @@
 
 - **ID:** stage2_bootstrap_worker_k1_composition_unbound_2026-11-25
 - **Severity:** P1 (blocks every Phase-3 self-build from a fresh stage-2 producer)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending (Rust `native_hir_resolver_roots` tests 2/2 PASS, `native_build_worker` `llvm` policy dispatch + K1 precedence specs PASS; pending fresh Stage-2 seed rebuild + Phase-3 worker native-build verification)
 - **Found:** 2026-11-25, phase-3 warning-count validation lane (p3warn)
 
 ## Symptom

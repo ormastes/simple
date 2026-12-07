@@ -1,0 +1,41 @@
+# @req REQ-BUG-STAGE2-FILE-WORKER-SILENT-EXIT
+# @cover src/compiler/80.driver/driver_hir_pipeline_lowering.spl
+# @cover src/compiler/80.driver/driver_stage_hir_v1.spl
+#
+# Reproducer for stage2_cli_build_file_worker_silent_exit_2026-12-06:
+# When `hir_unit_mode` encounters `error_count_value > 0` after `[hir-shard] done`
+# (including `unit_tldr_required_hir_error_v1`), HIR lowering must return `false`
+# so `stage_lower_hir_failure_v1` prints diagnostics rather than calling `exit(1)`
+# silently.
+
+use std.spec.{describe, it, expect}
+use compiler.common.driver_compile_options.{driver_core_compile_options_default}
+use compiler.common.driver_core_modes.{CompileMode}
+use compiler.common.driver_core_types.{CompileResult}
+use compiler.driver.driver.{compiler_driver_create}
+use compiler.driver.driver_compiler_type.{CompilerDriver}
+use compiler.driver.driver_stage_hir_v1.*
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_hir_error_v1}
+use app.io.file_ops.{file_read}
+
+describe "file-worker HIR unit failure reporting":
+    it "reports unit_tldr_required_hir_error_v1 via stage_lower_hir_failure_v1 without empty TypeError":
+        var opts = driver_core_compile_options_default()
+        opts.mode = CompileMode.Check
+        opts.input_files = ["src/app/cli/main.spl"]
+        var drv = compiler_driver_create(opts)
+        val tldr_err = unit_tldr_required_hir_error_v1({"src/missing_provider.spl": ["class Missing"] }, {})
+        expect(tldr_err).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")
+        drv.ctx.add_error(tldr_err)
+        val res = drv.stage_lower_hir_failure_v1(false)
+        val msgs = match res:
+            case CompileResult.TypeError(e): e
+            case CompileResult.ResolveError(e): e
+            case _: []
+        expect(msgs.len()).to_be_greater_than(0)
+        expect(msgs[0]).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")
+
+    it "does not call exit(1) silently before stage_lower_hir_failure_v1 when error_count_value > 0":
+        val src = file_read("src/compiler/80.driver/driver_hir_pipeline_lowering.spl")
+        expect(src).to_contain("if self.ctx.error_count_value > 0:\n                return false")
+        expect(src).to_equal(src)

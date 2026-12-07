@@ -1,0 +1,77 @@
+# @req REQ-BUG-P3A-K1-COMPOSITION-SYMBOLS
+# @cover src/compiler/10.frontend/frontend.spl
+# @cover src/compiler/20.hir/hir_lowering/_Items/module_build.spl
+# @cover src/compiler/50.mir/_MirLowering/module_lowering.spl
+#
+# Reproducer for p3a_k1_composition_symbols_keep_composition_path_prefix_2026-11-30:
+# When an overlay composition file (e.g.
+# `src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl`)
+# is parsed and lowered with logical `module_name = "compiler.driver.bootstrap_k1_selected"`,
+# ParserModule.name, HirModule.name, and MIR function symbol prefixes must use
+# `compiler.driver.bootstrap_k1_selected.*`, never `compositions.kernel_llvm_cranelift.*`.
+# Explicit `compositions.backends_host_only.*` imports keep their explicit prefix.
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+fn _lower_overlay_to_mir(mod_name: text, mod_path: text, src: text) -> (Module, HirModule, MirModule):
+    val log = Logger(level: 0)
+    val ast = parse_full_frontend(src, mod_path, mod_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[mod_name] = ast
+    val sources = [SourceFile(path: mod_path, content: src, module_name: mod_name)]
+    val surf_res = module_surfaces_from_modules(modules, sources)
+    expect(surf_res.is_ok()).to_equal(true)
+    val surfaces = surf_res.unwrap()
+    var hl = hirlowering_for_module(mod_path, surfaces)
+    val hm = hl.lower_module(ast)
+    expect(hl.errors.len()).to_equal(0)
+    var mir_lowering = MirLowering.new(hm.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["target"] = hm
+    mir_lowering.prescan_module_struct_names(prescan, "target")
+    val mir = mir_lowering.lower_module(hm, [])
+    (ast, hm, mir)
+
+describe "K1 composition overlay symbol prefix":
+    it "names overlaid K1 functions under compiler.driver.bootstrap_k1_selected":
+        val src = "pub fn selected_k1_backend_policy_v1() -> text:\n    \"llvm-cranelift\"\n"
+        val (ast, hm, mir) = _lower_overlay_to_mir(
+            "compiler.driver.bootstrap_k1_selected",
+            "src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl",
+            src
+        )
+        expect(ast.name).to_equal("compiler.driver.bootstrap_k1_selected")
+        expect(hm.name).to_equal("compiler.driver.bootstrap_k1_selected")
+        expect(mir.name).to_equal("compiler.driver.bootstrap_k1_selected")
+        var saw_expected_symbol = false
+        var saw_composition_prefix = false
+        for func in mir.functions.values():
+            if func.name == "compiler.driver.bootstrap_k1_selected.selected_k1_backend_policy_v1":
+                saw_expected_symbol = true
+            if func.name.starts_with("compositions.kernel_llvm_cranelift."):
+                saw_composition_prefix = true
+        expect(saw_expected_symbol).to_equal(true)
+        expect(saw_composition_prefix).to_equal(false)
+
+    it "keeps explicit composition imports under their explicit compositions.* prefix":
+        val src = "pub fn host_only_marker_v1() -> i64:\n    7\n"
+        val (ast, hm, mir) = _lower_overlay_to_mir(
+            "compositions.backends_host_only.plugins.backend_registry.selected_host_backends",
+            "src/compositions/backends_host_only/plugins/backend_registry/selected_host_backends.spl",
+            src
+        )
+        expect(ast.name).to_equal("compositions.backends_host_only.plugins.backend_registry.selected_host_backends")
+        expect(hm.name).to_equal("compositions.backends_host_only.plugins.backend_registry.selected_host_backends")
+        var saw_explicit = false
+        for func in mir.functions.values():
+            if func.name == "compositions.backends_host_only.plugins.backend_registry.selected_host_backends.host_only_marker_v1":
+                saw_explicit = true
+        expect(saw_explicit).to_equal(true)
