@@ -2192,6 +2192,31 @@ pub unsafe extern "C" fn rt_process_run_timeout_tuple(
     process_result_block(rt_process_run_timeout(cmd_ptr, cmd_len, args, timeout_ms))
 }
 
+/// Raw 3-word block (stdout, stderr, untagged status) for `rt_process_run_with_limits`
+/// (C twin: `rt_process_run_with_limits_tuple`).
+#[no_mangle]
+pub unsafe extern "C" fn rt_process_run_with_limits_tuple(
+    cmd_ptr: *const u8,
+    cmd_len: u64,
+    args: RuntimeValue,
+    timeout_ms: i64,
+    memory_bytes: i64,
+    cpu_seconds: i64,
+    max_fds: i64,
+    max_procs: i64,
+) -> *mut i64 {
+    process_result_block(rt_process_run_with_limits(
+        cmd_ptr,
+        cmd_len,
+        args,
+        timeout_ms,
+        memory_bytes,
+        cpu_seconds,
+        max_fds,
+        max_procs,
+    ))
+}
+
 /// Repack a (stdout, stderr, status) result tuple: slots 0/1 keep their
 /// runtime values, slot 2 is untagged (C twin: `rt_process_result_to_tuple`).
 fn process_result_block(tuple: RuntimeValue) -> *mut i64 {

@@ -1430,6 +1430,14 @@ int64_t   rt_process_spawn_session_value(int64_t cmd, SplArray* args);
 int64_t   rt_process_run_timeout(const char* cmd, uint64_t cmd_len, SplArray* args, int64_t timeout_ms);
 SplArray* rt_process_run_bounded(const char* cmd, uint64_t cmd_len, SplArray* args,
                                  int64_t timeout_ms, int64_t max_output_bytes);
+SplArray* rt_process_run_with_limits(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                     int64_t timeout_ms, int64_t memory_bytes,
+                                     int64_t cpu_seconds, int64_t max_fds,
+                                     int64_t max_procs);
+int64_t* rt_process_run_with_limits_tuple(const char* cmd, uint64_t cmd_len, SplArray* args,
+                                          int64_t timeout_ms, int64_t memory_bytes,
+                                          int64_t cpu_seconds, int64_t max_fds,
+                                          int64_t max_procs);
 /* Strict Windows argv, raw prefix byte arrays, registered tuple; timeout -1.
  * Each array contains at most max_output_bytes, with no injected markers. */
 int64_t rt_process_run_bounded_bytes(const char* cmd, uint64_t cmd_len, SplArray* args,

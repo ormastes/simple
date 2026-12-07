@@ -2821,6 +2821,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_process_run_bounded_observed_tuple_v1",
     "rt_process_run_bounded_environment_tuple_v1",
     "rt_process_run_bounded_admitted_tuple_v1",
+    "rt_process_run_with_limits_tuple",
     "rt_process_spawn_async_environment_v1",
     "rt_process_spawn_async_env_v1",
     "rt_pty_close",

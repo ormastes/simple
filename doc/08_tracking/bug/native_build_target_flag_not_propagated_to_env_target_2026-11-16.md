@@ -2,7 +2,7 @@
 
 - id: `native_build_target_flag_not_propagated_to_env_target_2026_11_16`
 - severity: P2
-- status: open
+- status: fix-implemented-verification-pending
 
 ## Symptom
 

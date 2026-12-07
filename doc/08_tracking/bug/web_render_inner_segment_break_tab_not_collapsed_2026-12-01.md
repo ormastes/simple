@@ -1,6 +1,6 @@
 # web render: a newline or tab inside a normal-flow text node is not collapsed (paints a box)
 
-- **Status:** Open
+- **Status:** fixed
 - **Filed:** 2026-12-01
 - **Severity:** P2. Pretty-printed HTML puts source newlines inside text all the time, so every such run shows a box glyph and is too wide.
 - **Area:** HTML text layout / paint, `src/lib/gc_async_mut/gpu/browser_engine/` (the `#text` run `text_value` handed to paint)

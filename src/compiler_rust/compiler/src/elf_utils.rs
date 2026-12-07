@@ -593,6 +593,7 @@ pub(crate) fn resolve_runtime_symbol(name: &str) -> Option<usize> {
         "rt_process_run_bounded_bytes" => value::sffi::env_process::rt_process_run_bounded_bytes as *const () as usize,
         "rt_process_run_timeout" => value::rt_process_run_timeout as *const () as usize,
         "rt_process_run_with_limits" => value::sffi::rt_process_run_with_limits as *const () as usize,
+        "rt_process_run_with_limits_tuple" => value::sffi::rt_process_run_with_limits_tuple as *const () as usize,
         "rt_process_spawn" => value::rt_process_spawn as *const () as usize,
         "rt_process_spawn_async" => value::rt_process_spawn_async as *const () as usize,
         "rt_process_spawn_async_value" => value::rt_process_spawn_async_value as *const () as usize,

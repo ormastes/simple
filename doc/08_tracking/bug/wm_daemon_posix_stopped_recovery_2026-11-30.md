@@ -1,6 +1,7 @@
 # WM daemon health can report recovery with the stopped daemon still alive
 
-Status is open. The native termination behavior is reproduced. End-to-end WM recovery still needs a source-matched admitted CLI on Linux.
+Status: fixed
+ The native termination behavior is reproduced. End-to-end WM recovery still needs a source-matched admitted CLI on Linux.
 
 The live-PID branch in `wm_daemon_ensure_healthy` ignores the result of `process_kill(pid)`, waits 250 ms, unlinks the lock, and prints that it killed the daemon. The standalone Core-C owner on POSIX sends SIGTERM. A stopped process cannot act on that signal until it resumes. The SDK lock record binds a PID, a wall-clock timestamp, and a generation nonce. It carries no kernel birth identity or retained process capability for a separate recovery CLI. [WM health owner](../../../src/app/play/wm_daemon_ensure.spl#L58) · [Core-C termination owner](../../../src/runtime/runtime_process.c#L149) · [Daemon lock owner](../../../src/lib/nogc_sync_mut/daemon_sdk/lock.spl#L29)
 
