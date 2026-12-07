@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+/* Vulkan Wave32 subgroup-ballot lexical candidate classifier (Wave 9).
+ *
+ * Workgroup: 128 invocations = 4 Wave32 subgroups per workgroup, 1 x 32B block
+ * per subgroup. Unused tail lanes (lane >= valid_bytes) are masked to 0 so
+ * file boundaries never leak lexical state.
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceBytesBuf {
+    uint src_words[];
+};
+layout(std430, set = 0, binding = 1) readonly buffer FileStartsBuf {
+    uint file_starts[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer FileLensBuf {
+    uint file_lengths[];
+};
+layout(std430, set = 0, binding = 3) readonly buffer FilePrefixBuf {
+    uint file_block_prefix[];
+};
+layout(std430, set = 0, binding = 4) writeonly buffer OutBlocksBuf {
+    uint out_blocks[];
+};
+
+layout(push_constant) uniform PushConsts {
+    uint file_count;
+    uint total_blocks;
+} pc;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint block_id = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (block_id >= pc.total_blocks || pc.file_count == 0u) {
+        return;
+    }
+
+    uint file_idx = 0u;
+    uint global_byte_base = 0u;
+    uint valid_bytes = 0u;
+
+    if (lane == 0u) {
+        uint lo = 0u;
+        uint hi = pc.file_count;
+        while (lo + 1u < hi) {
+            uint mid = lo + ((hi - lo) >> 1u);
+            if (file_block_prefix[mid] <= block_id) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        file_idx = lo;
+        uint local_block = block_id - file_block_prefix[file_idx];
+        uint rel_offset = local_block << 5u;
+        uint flen = file_lengths[file_idx];
+        global_byte_base = file_starts[file_idx] + rel_offset;
+        uint rem = (rel_offset < flen) ? (flen - rel_offset) : 0u;
+        valid_bytes = (rem >= 32u) ? 32u : rem;
+    }
+
+    file_idx = subgroupBroadcastFirst(file_idx);
+    global_byte_base = subgroupBroadcastFirst(global_byte_base);
+    valid_bytes = subgroupBroadcastFirst(valid_bytes);
+
+    bool active_lane = (lane < valid_bytes);
+    uint b = 0u;
+    if (active_lane) {
+        uint byte_idx = global_byte_base + lane;
+        uint word = src_words[byte_idx >> 2u];
+        b = (word >> ((byte_idx & 3u) << 3u)) & 0xFFu;
+    }
+
+    uint m_single_quote = subgroupBallot(active_lane && b == 0x27u).x;
+    uint m_double_quote = subgroupBallot(active_lane && b == 0x22u).x;
+    uint m_backslash    = subgroupBallot(active_lane && b == 0x5Cu).x;
+    uint m_hash         = subgroupBallot(active_lane && b == 0x23u).x;
+    uint m_newline      = subgroupBallot(active_lane && b == 0x0Au).x;
+    uint m_slash        = subgroupBallot(active_lane && b == 0x2Fu).x;
+    uint m_star         = subgroupBallot(active_lane && b == 0x2Au).x;
+    uint m_braces       = subgroupBallot(active_lane && (b == 0x7Bu || b == 0x7Du)).x;
+    uint m_structural   = subgroupBallot(
+        active_lane && (b == 40u || b == 41u || b == 91u || b == 93u ||
+                        b == 123u || b == 125u || b == 44u || b == 58u)).x;
+
+    if (lane == 0u) {
+        uint base = block_id * 12u;
+        out_blocks[base + 0u]  = valid_bytes;
+        out_blocks[base + 1u]  = m_single_quote;
+        out_blocks[base + 2u]  = m_double_quote;
+        out_blocks[base + 3u]  = m_backslash;
+        out_blocks[base + 4u]  = m_hash;
+        out_blocks[base + 5u]  = m_newline;
+        out_blocks[base + 6u]  = m_slash;
+        out_blocks[base + 7u]  = m_star;
+        out_blocks[base + 8u]  = m_braces;
+        out_blocks[base + 9u]  = m_structural;
+        out_blocks[base + 10u] = uint(bitCount(m_structural));
+        out_blocks[base + 11u] = file_idx;
+    }
+}
