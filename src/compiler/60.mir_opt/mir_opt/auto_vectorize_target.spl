@@ -48,6 +48,42 @@ fn auto_vectorize_avx512_admitted(features: SimdFeatureSet, output_target_is_hos
     metadata and by the `@must(simd)` receipt so both agree with the width."""
     auto_vectorize_x86_level(features, output_target_is_host) == "x86_64-v4"
 
+fn auto_vectorize_level_for_target(target_triple: text, features: SimdFeatureSet, output_target_is_host: bool) -> text:
+    """O(1) pure planning-level resolver for a target triple + feature receipt.
+
+    Handles `riscv64*` (-> `"riscv64-rvv"` / `"riscv64-base"`),
+    `x86_64*` (`linux`/`windows`/`freebsd` -> `"x86_64-v1/v2/v3/v4"`), and
+    `aarch64*` (-> `"aarch64-neon"` / `"aarch64-sve"`) without calling CPUID or
+    slowing host `auto_vectorize_target_level()`.
+    """
+    val triple = target_triple.trim().lower()
+    if triple.starts_with("riscv64") or triple.starts_with("rv64"):
+        if triple.contains("rvv") or triple.contains("gcv") or (output_target_is_host and features.has_v):
+            return "riscv64-rvv"
+        return "riscv64-base"
+    if triple.starts_with("aarch64") or triple.starts_with("arm64"):
+        val is_darwin = triple.contains("darwin") or triple.contains("macos") or features.is_apple_m
+        if not is_darwin and (triple.contains("sve") or (output_target_is_host and features.has_sve)):
+            return "aarch64-sve"
+        return "aarch64-neon"
+    if triple.starts_with("x86_64") or triple.starts_with("x86-64") or triple.starts_with("amd64"):
+        if triple.starts_with("x86_64-v1"):
+            return "x86_64-v1"
+        if triple.starts_with("x86_64-v2"):
+            return "x86_64-v2"
+        if triple.starts_with("x86_64-v3"):
+            return "x86_64-v3"
+        if not output_target_is_host:
+            return AUTO_VECTORIZE_BASELINE_LEVEL
+        if features.has_avx512f and features.has_avx512vl and features.has_avx512bw and features.xcr0_opmask_zmm:
+            return "x86_64-v4"
+        if features.has_avx2 and features.xcr0_xmm_ymm:
+            return "x86_64-v3"
+        if features.has_sse42:
+            return "x86_64-v2"
+        return "x86_64-v1"
+    auto_vectorize_x86_level(features, output_target_is_host)
+
 # ============================================================================
 # Host-resolving wrapper
 # ============================================================================
@@ -75,5 +111,6 @@ fn auto_vectorize_target_level() -> text:
 
 export auto_vectorize_x86_level
 export auto_vectorize_avx512_admitted
+export auto_vectorize_level_for_target
 export auto_vectorize_target_level
 export AUTO_VECTORIZE_BASELINE_LEVEL
