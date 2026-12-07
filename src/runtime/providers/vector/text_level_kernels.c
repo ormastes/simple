@@ -14,12 +14,15 @@
  * compiled with, never by target attributes or CPUID here:
  *   __AVX512BW__ (x86-64-v4)  W=64   __AVX2__ (x86-64-v3) W=32
  *   __SSE2__ (x86-64, -v2)    W=16   aarch64 NEON W=16 (+SVE count/ascii)
- *   otherwise portable C that the compiler vectorizes (RVV).
+ *   __riscv && __riscv_vector RVV 1.0 VLEN-agnostic intrinsics (<riscv_vector.h>)
+ *   otherwise portable C that the compiler vectorizes.
  * Libc-free (the compile lane has no sysroot). No load leaves the span. */
 #include "text_kernel_private.h"
 
 typedef uint64_t mask_t;
+#if !(defined(__riscv) && defined(__riscv_vector))
 static inline unsigned ctzm(mask_t m) { return (unsigned)__builtin_ctzll(m); }
+#endif
 static inline unsigned topm(mask_t m) { return 63u - (unsigned)__builtin_clzll(m); }
 
 #if defined(__AVX512BW__)
@@ -139,6 +142,23 @@ static inline void block_case(const uint8_t *s, uint8_t *d, uint8_t first, int u
 #include <arm_sve.h>
 #define TEXT_SVE_SPAN 1
 #endif
+#elif defined(__riscv) && defined(__riscv_vector)
+#include <riscv_vector.h>
+#define TEXT_RVV_SPAN 1
+#define TEXT_EQ3_CUSTOM 1
+
+/* Store vbool8_t mask (vl <= 1024) into little-endian uint64_t words, masking
+ * tail-agnostic bits >= vl. Covers up to VLEN = 8192 without fixed assumptions. */
+static inline size_t rvv_mask_to_words(vbool8_t m, size_t vl, uint64_t *words) {
+    const size_t nw = (vl + 63u) >> 6;
+    uint8_t raw[128];
+    for (size_t k = 0; k < 8u; k++) raw[(nw - 1u) * 8u + k] = 0;
+    __riscv_vsm_v_b8(raw, m, vl);
+    for (size_t k = 0; k < nw; k++) words[k] = simple_vector_rd64(raw + k * 8u);
+    const unsigned rem = (unsigned)(vl & 63u);
+    if (rem) words[nw - 1u] &= ((uint64_t)1 << rem) - 1u;
+    return nw;
+}
 #else
 /* Portable: fixed-trip loops the vectorizer turns into the level's ISA. */
 #define W 16u
@@ -193,12 +213,25 @@ static int64_t walk_utf8(const uint8_t *d, size_t len, size_t pos, size_t end, s
 
 static int64_t utf8_find_invalid(const uint8_t *d, size_t len) {
     size_t i = 0;
+#if defined(TEXT_RVV_SPAN)
+    while (i < len) {
+        const size_t vl = __riscv_vsetvl_e8m1(len - i);
+        if (!vl) break;
+        const vbool8_t hi = __riscv_vmsgeu_vx_u8m1_b8(__riscv_vle8_v_u8m1(d + i, vl), 0x80, vl);
+        const long first_hi = __riscv_vfirst_m_b8(hi, vl);
+        if (first_hi < 0) { i += vl; continue; }
+        const int64_t bad = walk_utf8(d, len, i + (size_t)first_hi, i + vl, &i);
+        if (bad >= 0) return bad;
+    }
+    return -1;
+#else
     while (len - i >= W) {
         if (block_ascii(d + i)) { i += W; continue; }
         const int64_t bad = walk_utf8(d, len, i, i + W, &i);
         if (bad >= 0) return bad;
     }
     return walk_utf8(d, len, i, len, &i);
+#endif
 }
 
 static int64_t utf8_count(const uint8_t *d, size_t len) {
@@ -209,6 +242,15 @@ static int64_t utf8_count(const uint8_t *d, size_t len) {
         const svbool_t pg = svwhilelt_b8_u64(i, len);
         const svuint8_t hi = svand_n_u8_x(pg, svld1_u8(pg, d + i), 0xC0);
         count += (int64_t)(svcntp_b8(pg, pg) - svcntp_b8(pg, svcmpeq_n_u8(pg, hi, 0x80)));
+    }
+#elif defined(TEXT_RVV_SPAN)
+    while (i < len) {
+        const size_t vl = __riscv_vsetvl_e8m1(len - i);
+        if (!vl) break;
+        const vuint8m1_t hi = __riscv_vand_vx_u8m1(__riscv_vle8_v_u8m1(d + i, vl), 0xC0, vl);
+        const vbool8_t lead = __riscv_vmsne_vx_u8m1_b8(hi, 0x80, vl);
+        count += (int64_t)__riscv_vcpop_m_b8(lead, vl);
+        i += vl;
     }
 #else
     for (; len - i >= W; i += W) count += block_leads(d + i);
@@ -224,6 +266,14 @@ static int ascii_check(const uint8_t *d, size_t len) {
         const svbool_t pg = svwhilelt_b8_u64(i, len);
         if (svptest_any(pg, svcmpge_n_u8(pg, svld1_u8(pg, d + i), 0x80))) return 0;
     }
+#elif defined(TEXT_RVV_SPAN)
+    while (i < len) {
+        const size_t vl = __riscv_vsetvl_e8m1(len - i);
+        if (!vl) break;
+        const vbool8_t hi = __riscv_vmsgeu_vx_u8m1_b8(__riscv_vle8_v_u8m1(d + i, vl), 0x80, vl);
+        if (__riscv_vfirst_m_b8(hi, vl) >= 0) return 0;
+        i += vl;
+    }
 #else
     for (; len - i >= W; i += W) if (!block_ascii(d + i)) return 0;
 #endif
@@ -234,12 +284,24 @@ static int ascii_check(const uint8_t *d, size_t len) {
 static void ascii_case(const uint8_t *s, uint8_t *d, size_t len, int upper) {
     const uint8_t first = upper ? 'a' : 'A';
     size_t i = 0;
+#if defined(TEXT_RVV_SPAN)
+    while (i < len) {
+        const size_t vl = __riscv_vsetvl_e8m1(len - i);
+        if (!vl) break;
+        const vuint8m1_t x = __riscv_vle8_v_u8m1(s + i, vl);
+        const vbool8_t in = __riscv_vmsltu_vx_u8m1_b8(__riscv_vsub_vx_u8m1(x, first, vl), 26, vl);
+        const vuint8m1_t y = __riscv_vxor_vx_u8m1_mu(in, x, x, 0x20, vl);
+        __riscv_vse8_v_u8m1(d + i, y, vl);
+        i += vl;
+    }
+#else
     for (; len - i >= W; i += W) block_case(s + i, d + i, first, upper);
     for (; i < len; i++) {
         const uint8_t c = s[i];
         const uint8_t bit5 = (uint8_t)((uint8_t)(c - first) < 26 ? 0x20 : 0);
         d[i] = upper ? (uint8_t)(c & ~bit5) : (uint8_t)(c | bit5);
     }
+#endif
 }
 
 #define FULL_MASK ((W == 64u) ? ~(mask_t)0 : (((mask_t)1 << W) - 1))
@@ -293,6 +355,111 @@ static size_t pick_mid(const uint8_t *n, size_t nlen, int last, int *has_diff) {
 }
 
 /* O(N) consecutive-run scan when all needle bytes equal `c` (has_diff == 0). */
+#if defined(TEXT_RVV_SPAN)
+static int64_t find_first_same(const uint8_t *h, size_t hlen, uint8_t c, size_t nlen) {
+    size_t run = 0;
+    size_t i = 0;
+    while (i < hlen) {
+        const size_t vl = __riscv_vsetvl_e8m1(hlen - i);
+        if (!vl) break;
+        vbool8_t eq = __riscv_vmseq_vx_u8m1_b8(__riscv_vle8_v_u8m1(h + i, vl), c, vl);
+        if (__riscv_vfirst_m_b8(eq, vl) < 0) {
+            run = 0;
+            i += vl;
+            continue;
+        }
+        vbool8_t neq = __riscv_vmnot_m_b8(eq, vl);
+        const long first_neq = __riscv_vfirst_m_b8(neq, vl);
+        if (first_neq < 0) {
+            run += vl;
+            if (run >= nlen) return (int64_t)(i + vl - run);
+            i += vl;
+            continue;
+        }
+        const size_t lead = (size_t)first_neq;
+        if (run + lead >= nlen) return (int64_t)(i - run);
+        run = 0;
+        const vbool8_t clear_head = __riscv_vmsif_m_b8(neq, vl);
+        eq = __riscv_vmandn_mm_b8(eq, clear_head, vl);
+        neq = __riscv_vmandn_mm_b8(neq, clear_head, vl);
+        long first_eq;
+        while ((first_eq = __riscv_vfirst_m_b8(eq, vl)) >= 0) {
+            const vbool8_t before_eq = __riscv_vmsbf_m_b8(eq, vl);
+            neq = __riscv_vmandn_mm_b8(neq, before_eq, vl);
+            const long next_neq = __riscv_vfirst_m_b8(neq, vl);
+            if (next_neq < 0) {
+                const size_t ones = vl - (size_t)first_eq;
+                if (ones >= nlen) return (int64_t)(i + (size_t)first_eq);
+                run = ones;
+                break;
+            }
+            const size_t ones = (size_t)(next_neq - first_eq);
+            if (ones >= nlen) return (int64_t)(i + (size_t)first_eq);
+            const vbool8_t up_to_neq = __riscv_vmsif_m_b8(neq, vl);
+            eq = __riscv_vmandn_mm_b8(eq, up_to_neq, vl);
+            neq = __riscv_vmandn_mm_b8(neq, up_to_neq, vl);
+        }
+        i += vl;
+    }
+    return -1;
+}
+
+static int64_t find_last_same(const uint8_t *h, size_t hlen, uint8_t c, size_t nlen) {
+    size_t run = 0;
+    size_t e = hlen;
+    while (e > 0) {
+        const size_t req = e > 1024u ? 1024u : e;
+        const size_t vl = __riscv_vsetvl_e8m1(req);
+        if (!vl) break;
+        const size_t b = e - vl;
+        const vbool8_t eq = __riscv_vmseq_vx_u8m1_b8(__riscv_vle8_v_u8m1(h + b, vl), c, vl);
+        if (__riscv_vfirst_m_b8(eq, vl) < 0) {
+            run = 0;
+        } else if (__riscv_vfirst_m_b8(__riscv_vmnot_m_b8(eq, vl), vl) < 0) {
+            run += vl;
+            if (run >= nlen) return (int64_t)(b + run - nlen);
+        } else {
+            uint64_t words[16];
+            const size_t nw = rvv_mask_to_words(eq, vl, words);
+            for (size_t wi = nw; wi-- > 0;) {
+                const unsigned wbits = (wi + 1u == nw && (vl & 63u)) ? (unsigned)(vl & 63u) : 64u;
+                const uint64_t full = (wbits == 64u) ? ~(uint64_t)0 : (((uint64_t)1 << wbits) - 1u);
+                const uint64_t w = words[wi];
+                if (w == full) {
+                    run += wbits;
+                    if (run >= nlen) return (int64_t)(b + wi * 64u + run - nlen);
+                } else if (w == 0) {
+                    run = 0;
+                } else {
+                    const unsigned top_zero = topm((~w) & full);
+                    const unsigned tail_ones = (wbits - 1u) - top_zero;
+                    if (run + tail_ones >= nlen)
+                        return (int64_t)(b + wi * 64u + wbits + run - nlen);
+                    run = 0;
+                    uint64_t m = w & (((uint64_t)1 << top_zero) - 1u);
+                    while (m) {
+                        const unsigned hi = topm(m);
+                        const uint64_t span_mask = (hi == 63u) ? ~(uint64_t)0 : (((uint64_t)1 << (hi + 1u)) - 1u);
+                        const uint64_t inv = (~m) & span_mask;
+                        if (inv == 0) {
+                            const unsigned ones = hi + 1u;
+                            if (ones >= nlen) return (int64_t)(b + wi * 64u + ones - nlen);
+                            run = ones;
+                            break;
+                        }
+                        const unsigned z = topm(inv);
+                        const unsigned ones = hi - z;
+                        if (ones >= nlen) return (int64_t)(b + wi * 64u + hi + 1u - nlen);
+                        m &= ((uint64_t)1 << z) - 1u;
+                    }
+                }
+            }
+        }
+        e = b;
+    }
+    return -1;
+}
+#else
 static int64_t find_first_same(const uint8_t *h, size_t hlen, uint8_t c, size_t nlen) {
     size_t run = 0;
     size_t i = 0;
@@ -377,6 +544,7 @@ static int64_t find_last_same(const uint8_t *h, size_t hlen, uint8_t c, size_t n
     }
     return -1;
 }
+#endif
 
 /* Libc-free Crochemore-Perrin Two-Way O(N) fallback for pathological high-density candidates. */
 static inline uint8_t tw_at(const uint8_t *p, size_t len, size_t i, int rev) {
@@ -457,6 +625,175 @@ static int64_t twoway_find(const uint8_t *h, size_t hlen, const uint8_t *n, size
 /* Three-byte selective SIMD filter (first, last, discriminating interior byte),
  * sparse-byte 4*W fast prefilter with density fallback, O(N) run-scan for
  * uniform needles, and Two-Way fallback for pathological periodic misses. */
+#if defined(TEXT_RVV_SPAN)
+static inline int rvv_eq3_mask(const uint8_t *p, size_t mid, size_t span,
+        uint8_t c0, uint8_t cm, uint8_t c1, size_t vl, vbool8_t *out_m) {
+    vbool8_t m = __riscv_vmseq_vx_u8m1_b8(__riscv_vle8_v_u8m1(p + mid, vl), cm, vl);
+    if (__riscv_vfirst_m_b8(m, vl) < 0) return 0;
+    m = __riscv_vmand_mm_b8(m, __riscv_vmseq_vx_u8m1_b8(__riscv_vle8_v_u8m1(p, vl), c0, vl), vl);
+    if (__riscv_vfirst_m_b8(m, vl) < 0) return 0;
+    m = __riscv_vmand_mm_b8(m, __riscv_vmseq_vx_u8m1_b8(__riscv_vle8_v_u8m1(p + span, vl), c1, vl), vl);
+    if (__riscv_vfirst_m_b8(m, vl) < 0) return 0;
+    *out_m = m;
+    return 1;
+}
+
+static inline int rvv_find_first_chunk(const uint8_t *h, size_t hlen,
+        const uint8_t *n, size_t nlen, size_t span, size_t mid,
+        uint8_t c0, uint8_t cm, uint8_t c1, size_t j, size_t vl,
+        size_t *cmp_misses, int64_t *out_res) {
+    vbool8_t m;
+    if (!rvv_eq3_mask(h + j, mid, span, c0, cm, c1, vl, &m)) return 0;
+    long bit;
+    while ((bit = __riscv_vfirst_m_b8(m, vl)) >= 0) {
+        const size_t pos = j + (size_t)bit;
+        if (nlen <= 2u || bytes_equal(h + pos + 1u, n + 1, nlen - 2u)) {
+            *out_res = (int64_t)pos;
+            return 1;
+        }
+        (*cmp_misses)++;
+        if (nlen > 8u && *cmp_misses >= 64u) {
+            const size_t start = pos + 1u;
+            const int64_t r = twoway_find(h + start, hlen - start, n, nlen, 0);
+            *out_res = r >= 0 ? (int64_t)start + r : -1;
+            return 1;
+        }
+        m = __riscv_vmandn_mm_b8(m, __riscv_vmsif_m_b8(m, vl), vl);
+    }
+    return 0;
+}
+
+static inline int rvv_find_last_chunk(const uint8_t *h,
+        const uint8_t *n, size_t nlen, size_t span, size_t mid,
+        uint8_t c0, uint8_t cm, uint8_t c1, size_t b, size_t vl,
+        size_t *cmp_misses, int64_t *out_res) {
+    vbool8_t m;
+    if (!rvv_eq3_mask(h + b, mid, span, c0, cm, c1, vl, &m)) return 0;
+    const long first_hit = __riscv_vfirst_m_b8(m, vl);
+    if (__riscv_vcpop_m_b8(m, vl) == 1ul) {
+        const size_t pos = b + (size_t)first_hit;
+        if (nlen <= 2u || bytes_equal(h + pos + 1u, n + 1, nlen - 2u)) {
+            *out_res = (int64_t)pos;
+            return 1;
+        }
+        (*cmp_misses)++;
+        if (nlen > 8u && *cmp_misses >= 64u) {
+            *out_res = twoway_find(h, pos + span, n, nlen, 1);
+            return 1;
+        }
+        return 0;
+    }
+    uint64_t words[16];
+    const size_t nw = rvv_mask_to_words(m, vl, words);
+    for (size_t wi = nw; wi-- > 0;) {
+        uint64_t w = words[wi];
+        while (w) {
+            const unsigned bit_in_w = topm(w);
+            const size_t pos = b + wi * 64u + bit_in_w;
+            if (nlen <= 2u || bytes_equal(h + pos + 1u, n + 1, nlen - 2u)) {
+                *out_res = (int64_t)pos;
+                return 1;
+            }
+            (*cmp_misses)++;
+            if (nlen > 8u && *cmp_misses >= 64u) {
+                *out_res = twoway_find(h, pos + span, n, nlen, 1);
+                return 1;
+            }
+            w &= ~((uint64_t)1 << bit_in_w);
+        }
+    }
+    return 0;
+}
+
+static int64_t find_first(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen) {
+    if (nlen == 0) return 0;
+    if (nlen > hlen) return -1;
+    int has_diff = 0;
+    const size_t mid = pick_mid(n, nlen, 0, &has_diff);
+    if (!has_diff) return find_first_same(h, hlen, n[0], nlen);
+    const size_t span = nlen - 1u;
+    const size_t limit = hlen - span;
+    const uint8_t c0 = n[0], c1 = n[span], cm = n[mid];
+    size_t i = 0, blocks = 0, mid_hits = 0, cmp_misses = 0;
+    while (i < limit) {
+        const size_t vl4 = __riscv_vsetvl_e8m4(limit - i);
+        if (!vl4) break;
+        blocks++;
+        const vbool2_t mm = __riscv_vmseq_vx_u8m4_b2(__riscv_vle8_v_u8m4(h + i + mid, vl4), cm, vl4);
+        const long hit_m = __riscv_vfirst_m_b2(mm, vl4);
+        if (hit_m >= 0) {
+            mid_hits++;
+            size_t j = i + (size_t)hit_m;
+            const size_t end4 = i + vl4;
+            while (j < end4) {
+                const size_t vl = __riscv_vsetvl_e8m1(end4 - j);
+                if (!vl) break;
+                int64_t r = 0;
+                if (rvv_find_first_chunk(h, hlen, n, nlen, span, mid, c0, cm, c1, j, vl, &cmp_misses, &r))
+                    return r;
+                j += vl;
+            }
+            if (blocks >= 32u && mid_hits * 4u > blocks) { i += vl4; break; }
+        }
+        i += vl4;
+    }
+    while (i < limit) {
+        const size_t vl = __riscv_vsetvl_e8m1(limit - i);
+        if (!vl) break;
+        int64_t r = 0;
+        if (rvv_find_first_chunk(h, hlen, n, nlen, span, mid, c0, cm, c1, i, vl, &cmp_misses, &r))
+            return r;
+        i += vl;
+    }
+    return -1;
+}
+
+static int64_t find_last(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen) {
+    if (nlen == 0) return (int64_t)hlen;
+    if (nlen > hlen) return -1;
+    int has_diff = 0;
+    const size_t mid = pick_mid(n, nlen, 1, &has_diff);
+    if (!has_diff) return find_last_same(h, hlen, n[0], nlen);
+    const size_t span = nlen - 1u;
+    const uint8_t c0 = n[0], c1 = n[span], cm = n[mid];
+    size_t e = hlen - span; /* candidate starts are [0, e) */
+    size_t blocks = 0, mid_hits = 0, cmp_misses = 0;
+    while (e > 0) {
+        const size_t req4 = e > 4096u ? 4096u : e;
+        const size_t vl4 = __riscv_vsetvl_e8m4(req4);
+        if (!vl4) break;
+        const size_t b4 = e - vl4;
+        blocks++;
+        const vbool2_t mm = __riscv_vmseq_vx_u8m4_b2(__riscv_vle8_v_u8m4(h + b4 + mid, vl4), cm, vl4);
+        if (__riscv_vfirst_m_b2(mm, vl4) >= 0) {
+            mid_hits++;
+            size_t ce = e;
+            while (ce > b4) {
+                const size_t rem = ce - b4;
+                const size_t vl = __riscv_vsetvl_e8m1(rem > 1024u ? 1024u : rem);
+                if (!vl) break;
+                const size_t b = ce - vl;
+                int64_t r = 0;
+                if (rvv_find_last_chunk(h, n, nlen, span, mid, c0, cm, c1, b, vl, &cmp_misses, &r))
+                    return r;
+                ce = b;
+            }
+            if (blocks >= 32u && mid_hits * 4u > blocks) { e = b4; break; }
+        }
+        e = b4;
+    }
+    while (e > 0) {
+        const size_t vl = __riscv_vsetvl_e8m1(e > 1024u ? 1024u : e);
+        if (!vl) break;
+        const size_t b = e - vl;
+        int64_t r = 0;
+        if (rvv_find_last_chunk(h, n, nlen, span, mid, c0, cm, c1, b, vl, &cmp_misses, &r))
+            return r;
+        e = b;
+    }
+    return -1;
+}
+#else
 static int64_t find_first(const uint8_t *h, size_t hlen, const uint8_t *n, size_t nlen) {
     if (nlen == 0) return 0;
     if (nlen > hlen) return -1;
@@ -564,6 +901,7 @@ static int64_t find_last(const uint8_t *h, size_t hlen, const uint8_t *n, size_t
             return (int64_t)e;
     return -1;
 }
+#endif
 
 int simple_text_kernel(uint32_t op, const uint8_t *a, size_t n,
         const uint8_t *b, size_t bn, uint8_t *out, int64_t *result) {
