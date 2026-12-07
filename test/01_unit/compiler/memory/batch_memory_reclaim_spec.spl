@@ -1,0 +1,104 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/80.driver/driver_build/batch_memory_reclaim_v1.spl 0%
+"""
+# Per-batch MIR memory accounting & fail-closed reclamation
+
+**Category:** Compiler / driver
+**Design:** doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md
+
+## Purpose and Audience
+
+Tracks live MIR modules/bytes, reclaimed bytes, and object handoff bytes across
+staged codegen batches, and enforces fail-closed RC claim/release semantics.
+"""
+use std.spec.step
+use std.spec.{describe, it, assert_equal, assert_true, assert_false}
+use compiler.driver.driver_build.batch_memory_reclaim_v1.{
+    BatchMemoryCountersV1, BatchReclaimPortV1,
+    batch_memory_counters_empty_v1, batch_mir_estimate_bytes_v1,
+    batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1,
+    batch_memory_record_batch_flushed_v1,
+    batch_memory_record_object_handoff_v1, batch_memory_release_object_handoff_v1,
+    batch_memory_counters_to_sdn_v1,
+    batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1}
+
+var _claimed_handles: [i64] = []
+var _released_handles: [i64] = []
+
+fn _reset_handles():
+    _claimed_handles = []
+    _released_handles = []
+
+fn _share_ok(h: i64) -> bool:
+    _claimed_handles.push(h)
+    true
+
+fn _share_fail_on_two(h: i64) -> bool:
+    _claimed_handles.push(h)
+    h != 2
+
+fn _release_ok(h: i64) -> bool:
+    _released_handles.push(h)
+    true
+
+describe "BatchMemoryCountersV1 accounting":
+    it "tracks live, peak, retired, reclaimed and skipped MIR bytes":
+        # @req REQ-SSPEC-COMPILER
+        step("record two live modules in batch 1")
+        var c = batch_memory_counters_empty_v1()
+        val est1 = batch_mir_estimate_bytes_v1(4, 2, 0)
+        val est2 = batch_mir_estimate_bytes_v1(6, 1, 32768)
+        assert_equal(est1, 1024 + 4 * 4096 + 2 * 512)
+        assert_equal(est2, 32768)
+
+        c = batch_memory_record_module_live_v1(c, est1, true)
+        c = batch_memory_record_module_live_v1(c, est2, false)
+        assert_equal(c.live_mir_modules, 2)
+        assert_equal(c.peak_live_mir_modules, 2)
+        assert_equal(c.modules_claimed, 1)
+        assert_equal(c.live_mir_bytes_est, est1 + est2)
+        assert_equal(c.peak_live_mir_bytes_est, est1 + est2)
+
+        step("retire claimed vs un-claimed modules and flush batch")
+        c = batch_memory_record_module_retired_v1(c, est1, true)
+        c = batch_memory_record_module_retired_v1(c, est2, false)
+        c = batch_memory_record_batch_flushed_v1(c)
+        assert_equal(c.live_mir_modules, 0)
+        assert_equal(c.live_mir_bytes_est, 0)
+        assert_equal(c.modules_reclaimed, 1)
+        assert_equal(c.modules_release_skipped, 1)
+        assert_equal(c.reclaimed_mir_bytes_est, est1)
+        assert_equal(c.peak_live_mir_modules, 2)
+        assert_equal(c.batches_flushed, 1)
+
+    it "tracks outstanding RAM objects separately from zero-copy hits and spooled objects":
+        # @req REQ-SSPEC-COMPILER
+        step("record RAM object, cache hit, and spooled object")
+        var c = batch_memory_counters_empty_v1()
+        c = batch_memory_record_object_handoff_v1(c, 4096, false, false)
+        c = batch_memory_record_object_handoff_v1(c, 16384, true, false)
+        c = batch_memory_record_object_handoff_v1(c, 65536, false, true)
+        assert_equal(c.outstanding_object_bytes, 4096)
+        assert_equal(c.peak_outstanding_object_bytes, 4096)
+        assert_equal(c.cache_hit_zero_copy_count, 1)
+        assert_equal(c.spooled_object_bytes, 65536)
+
+        c = batch_memory_release_object_handoff_v1(c, 4096)
+        assert_equal(c.outstanding_object_bytes, 0)
+        val sdn = batch_memory_counters_to_sdn_v1(c)
+        assert_true(sdn.contains("batch_memory_counters_v1:"))
+        assert_true(sdn.contains("spooled_object_bytes: 65536"))
+
+describe "Fail-closed batch MIR claim and release":
+    it "refuses release when claim was disabled or failed":
+        # @req REQ-SSPEC-COMPILER
+        _reset_handles()
+        val port = BatchReclaimPortV1(share_fn: _share_fail_on_two, release_fn: _release_ok)
+        assert_false(batch_mir_claim_handle_with_v1(1, false, port))
+        assert_true(batch_mir_claim_handle_with_v1(1, true, port))
+        assert_false(batch_mir_claim_handle_with_v1(2, true, port))
+        assert_true(batch_mir_reclaim_handle_with_v1(1, true, port))
+        assert_false(batch_mir_reclaim_handle_with_v1(2, false, port))
+        assert_equal(_released_handles.len(), 1)
+        assert_equal(_released_handles[0], 1)

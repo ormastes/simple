@@ -1,0 +1,442 @@
+# Per-batch MIR memory accounting & fail-closed reclamation (Carbon Cut 1).
+#
+# Design: doc/05_design/compiler/memory/carbon_compiler_runner_memory_design_v1.md §2, §4
+#
+# Native Simple has no garbage collector (`native_staged_codegen.spl`). Calling
+# `ctx.evict_mir_modules(batch_names)` removes dictionary references, which
+# reclaims 0 heap bytes when objects were promoted to scope 0 (`BuildSession`).
+#
+# Cut 1 adds two mechanisms:
+#   1. `BatchMemoryCountersV1` — tracks live MIR modules/bytes, reclaimed bytes,
+#      skipped releases, outstanding object handoff bytes, and zero-copy hits,
+#      serializable as Carbon SDN (`batch_memory_counters_to_sdn_v1`).
+#   2. Fail-closed per-batch RC claim/reclaim (`batch_mir_claim_module_v1` /
+#      `batch_mir_reclaim_module_v1`) over `rt_rc_share` / `rt_rc_release` and
+#      `rt_heap_graph_bytes` (`std.nogc_sync_mut.sffi.rc_graph`).
+#
+# Why container-root claim/reclaim on `MirModule`:
+#   `runtime_native.c` (`core_rc_node`) tracks heap graph roots (`Dict`,
+#   `Array`, `Enum`, `Closure`, `String`, boxed scalars), not raw structs
+#   (`MirModule` itself). Claiming the 8 per-module owned container fields on
+#   `MirModule` (`functions`, `statics`, `constants`, `types`,
+#   `external_layout_traces`, `collection_plan_explanations`,
+#   `enum_semantic_declarations`, `attr_sites`) lets `rt_rc_release` reclaim
+#   the module-owned container graphs deterministically once `evict_mir_modules`
+#   and all post-emission consumers (codegen, initializer capture, SMF part
+#   capture, shard publish) have detached their compact receipts.
+#
+# Opt-in safety: physical claim/release activates only when
+# `SIMPLE_BATCH_MIR_RECLAIM=1` (parallel to `SIMPLE_BUILD_SESSION_END=1` in
+# `build_session.spl`) until a matched Stage-3 run validates zero cross-module
+# shared aliases inside MIR container slots. Counters always run.
+
+use std.env.{env_get}
+use std.nogc_sync_mut.sffi.rc_graph.{rt_rc_share, rt_rc_release, rt_rc_count, rt_heap_graph_bytes}
+use compiler.mir.mir_instruction_graph.{MirModule}
+
+pub const BATCH_MIR_RECLAIM_ENV_V1: text = "SIMPLE_BATCH_MIR_RECLAIM"
+pub const BATCH_MEM_ACCOUNTING_ENV_V1: text = "SIMPLE_MEM_ACCOUNTING"
+
+# reason: raw MIR/object residual memory counters and batch totals for SDN reporting
+@allow(primitive_api)
+pub struct BatchMemoryCountersV1:
+    batches_flushed: i64
+    modules_claimed: i64
+    modules_reclaimed: i64
+    modules_release_skipped: i64
+    live_mir_modules: i64
+    peak_live_mir_modules: i64
+    live_mir_bytes_est: i64
+    peak_live_mir_bytes_est: i64
+    reclaimed_mir_bytes_est: i64
+    outstanding_object_bytes: i64
+    peak_outstanding_object_bytes: i64
+    spooled_object_bytes: i64
+    cache_hit_zero_copy_count: i64
+
+pub fn batch_memory_counters_empty_v1() -> BatchMemoryCountersV1:
+    BatchMemoryCountersV1(
+        batches_flushed: 0,
+        modules_claimed: 0,
+        modules_reclaimed: 0,
+        modules_release_skipped: 0,
+        live_mir_modules: 0,
+        peak_live_mir_modules: 0,
+        live_mir_bytes_est: 0,
+        peak_live_mir_bytes_est: 0,
+        reclaimed_mir_bytes_est: 0,
+        outstanding_object_bytes: 0,
+        peak_outstanding_object_bytes: 0,
+        spooled_object_bytes: 0,
+        cache_hit_zero_copy_count: 0
+    )
+
+# reason: runtime environment toggle for opt-in batch MIR reclamation
+@allow(primitive_api)
+pub fn batch_mir_reclaim_enabled_v1() -> bool:
+    (env_get(BATCH_MIR_RECLAIM_ENV_V1) ?? "") == "1"
+
+# reason: runtime environment toggle for verbose batch memory phase logging
+@allow(primitive_api)
+pub fn batch_memory_accounting_verbose_v1() -> bool:
+    (env_get(BATCH_MEM_ACCOUNTING_ENV_V1) ?? "") == "1" or (env_get("SIMPLE_PHASE_RSS") ?? "") == "1"
+
+# Use runtime heap graph bytes when positive; fall back to structural estimate
+# when executed under the interpreter or when RC is inactive.
+# reason: raw function count, static count, and measured runtime byte count
+@allow(primitive_api)
+pub fn batch_mir_estimate_bytes_v1(fn_count: i64, static_count: i64, runtime_bytes: i64) -> i64:
+    if runtime_bytes > 0:
+        return runtime_bytes
+    val safe_fns = if fn_count > 0: fn_count else: 0
+    val safe_statics = if static_count > 0: static_count else: 0
+    1024 + safe_fns * 4096 + safe_statics * 512
+
+# reason: byte estimate is a pure scalar measurement
+@allow(primitive_api)
+pub fn batch_memory_record_module_live_v1(counters: BatchMemoryCountersV1,
+        module_bytes_est: i64, claimed: bool) -> BatchMemoryCountersV1:
+    val added_bytes = if module_bytes_est > 0: module_bytes_est else: 0
+    val next_live_mods = counters.live_mir_modules + 1
+    val next_peak_mods = if next_live_mods > counters.peak_live_mir_modules:
+        next_live_mods
+    else:
+        counters.peak_live_mir_modules
+    val next_live_bytes = counters.live_mir_bytes_est + added_bytes
+    val next_peak_bytes = if next_live_bytes > counters.peak_live_mir_bytes_est:
+        next_live_bytes
+    else:
+        counters.peak_live_mir_bytes_est
+    val next_claimed = if claimed: counters.modules_claimed + 1 else: counters.modules_claimed
+    BatchMemoryCountersV1(
+        batches_flushed: counters.batches_flushed,
+        modules_claimed: next_claimed,
+        modules_reclaimed: counters.modules_reclaimed,
+        modules_release_skipped: counters.modules_release_skipped,
+        live_mir_modules: next_live_mods,
+        peak_live_mir_modules: next_peak_mods,
+        live_mir_bytes_est: next_live_bytes,
+        peak_live_mir_bytes_est: next_peak_bytes,
+        reclaimed_mir_bytes_est: counters.reclaimed_mir_bytes_est,
+        outstanding_object_bytes: counters.outstanding_object_bytes,
+        peak_outstanding_object_bytes: counters.peak_outstanding_object_bytes,
+        spooled_object_bytes: counters.spooled_object_bytes,
+        cache_hit_zero_copy_count: counters.cache_hit_zero_copy_count
+    )
+
+# reason: scalar retirement counts + reclaimed byte delta
+@allow(primitive_api)
+pub fn batch_memory_record_module_retired_v1(counters: BatchMemoryCountersV1,
+        module_bytes_est: i64, physically_reclaimed: bool) -> BatchMemoryCountersV1:
+    val dec_bytes = if module_bytes_est > 0: module_bytes_est else: 0
+    val next_live_mods = if counters.live_mir_modules > 0: counters.live_mir_modules - 1 else: 0
+    val next_live_bytes = if counters.live_mir_bytes_est > dec_bytes:
+        counters.live_mir_bytes_est - dec_bytes
+    else:
+        0
+    val next_reclaimed_mods = if physically_reclaimed:
+        counters.modules_reclaimed + 1
+    else:
+        counters.modules_reclaimed
+    val next_skipped = if physically_reclaimed:
+        counters.modules_release_skipped
+    else:
+        counters.modules_release_skipped + 1
+    val next_reclaimed_bytes = if physically_reclaimed:
+        counters.reclaimed_mir_bytes_est + dec_bytes
+    else:
+        counters.reclaimed_mir_bytes_est
+    BatchMemoryCountersV1(
+        batches_flushed: counters.batches_flushed,
+        modules_claimed: counters.modules_claimed,
+        modules_reclaimed: next_reclaimed_mods,
+        modules_release_skipped: next_skipped,
+        live_mir_modules: next_live_mods,
+        peak_live_mir_modules: counters.peak_live_mir_modules,
+        live_mir_bytes_est: next_live_bytes,
+        peak_live_mir_bytes_est: counters.peak_live_mir_bytes_est,
+        reclaimed_mir_bytes_est: next_reclaimed_bytes,
+        outstanding_object_bytes: counters.outstanding_object_bytes,
+        peak_outstanding_object_bytes: counters.peak_outstanding_object_bytes,
+        spooled_object_bytes: counters.spooled_object_bytes,
+        cache_hit_zero_copy_count: counters.cache_hit_zero_copy_count
+    )
+
+pub fn batch_memory_record_batch_flushed_v1(counters: BatchMemoryCountersV1) -> BatchMemoryCountersV1:
+    BatchMemoryCountersV1(
+        batches_flushed: counters.batches_flushed + 1,
+        modules_claimed: counters.modules_claimed,
+        modules_reclaimed: counters.modules_reclaimed,
+        modules_release_skipped: counters.modules_release_skipped,
+        live_mir_modules: counters.live_mir_modules,
+        peak_live_mir_modules: counters.peak_live_mir_modules,
+        live_mir_bytes_est: counters.live_mir_bytes_est,
+        peak_live_mir_bytes_est: counters.peak_live_mir_bytes_est,
+        reclaimed_mir_bytes_est: counters.reclaimed_mir_bytes_est,
+        outstanding_object_bytes: counters.outstanding_object_bytes,
+        peak_outstanding_object_bytes: counters.peak_outstanding_object_bytes,
+        spooled_object_bytes: counters.spooled_object_bytes,
+        cache_hit_zero_copy_count: counters.cache_hit_zero_copy_count
+    )
+
+# reason: scalar object size and boolean route flags
+@allow(primitive_api)
+pub fn batch_memory_record_object_handoff_v1(counters: BatchMemoryCountersV1,
+        bytes: i64, is_cache_hit: bool, is_spooled: bool) -> BatchMemoryCountersV1:
+    val sz = if bytes > 0: bytes else: 0
+    val next_outstanding = if is_cache_hit or is_spooled:
+        counters.outstanding_object_bytes
+    else:
+        counters.outstanding_object_bytes + sz
+    val next_peak = if next_outstanding > counters.peak_outstanding_object_bytes:
+        next_outstanding
+    else:
+        counters.peak_outstanding_object_bytes
+    val next_spooled = if is_spooled:
+        counters.spooled_object_bytes + sz
+    else:
+        counters.spooled_object_bytes
+    val next_hits = if is_cache_hit:
+        counters.cache_hit_zero_copy_count + 1
+    else:
+        counters.cache_hit_zero_copy_count
+    BatchMemoryCountersV1(
+        batches_flushed: counters.batches_flushed,
+        modules_claimed: counters.modules_claimed,
+        modules_reclaimed: counters.modules_reclaimed,
+        modules_release_skipped: counters.modules_release_skipped,
+        live_mir_modules: counters.live_mir_modules,
+        peak_live_mir_modules: counters.peak_live_mir_modules,
+        live_mir_bytes_est: counters.live_mir_bytes_est,
+        peak_live_mir_bytes_est: counters.peak_live_mir_bytes_est,
+        reclaimed_mir_bytes_est: counters.reclaimed_mir_bytes_est,
+        outstanding_object_bytes: next_outstanding,
+        peak_outstanding_object_bytes: next_peak,
+        spooled_object_bytes: next_spooled,
+        cache_hit_zero_copy_count: next_hits
+    )
+
+# reason: released object byte count
+@allow(primitive_api)
+pub fn batch_memory_release_object_handoff_v1(counters: BatchMemoryCountersV1,
+        bytes: i64) -> BatchMemoryCountersV1:
+    val sz = if bytes > 0: bytes else: 0
+    val next_outstanding = if counters.outstanding_object_bytes > sz:
+        counters.outstanding_object_bytes - sz
+    else:
+        0
+    BatchMemoryCountersV1(
+        batches_flushed: counters.batches_flushed,
+        modules_claimed: counters.modules_claimed,
+        modules_reclaimed: counters.modules_reclaimed,
+        modules_release_skipped: counters.modules_release_skipped,
+        live_mir_modules: counters.live_mir_modules,
+        peak_live_mir_modules: counters.peak_live_mir_modules,
+        live_mir_bytes_est: counters.live_mir_bytes_est,
+        peak_live_mir_bytes_est: counters.peak_live_mir_bytes_est,
+        reclaimed_mir_bytes_est: counters.reclaimed_mir_bytes_est,
+        outstanding_object_bytes: next_outstanding,
+        peak_outstanding_object_bytes: counters.peak_outstanding_object_bytes,
+        spooled_object_bytes: counters.spooled_object_bytes,
+        cache_hit_zero_copy_count: counters.cache_hit_zero_copy_count
+    )
+
+pub fn batch_memory_counters_to_sdn_v1(c: BatchMemoryCountersV1) -> text:
+    var lines: [text] = [
+        "batch_memory_counters_v1:",
+        "  batches_flushed: {c.batches_flushed}",
+        "  modules_claimed: {c.modules_claimed}",
+        "  modules_reclaimed: {c.modules_reclaimed}",
+        "  modules_release_skipped: {c.modules_release_skipped}",
+        "  live_mir_modules: {c.live_mir_modules}",
+        "  peak_live_mir_modules: {c.peak_live_mir_modules}",
+        "  live_mir_bytes_est: {c.live_mir_bytes_est}",
+        "  peak_live_mir_bytes_est: {c.peak_live_mir_bytes_est}",
+        "  reclaimed_mir_bytes_est: {c.reclaimed_mir_bytes_est}",
+        "  outstanding_object_bytes: {c.outstanding_object_bytes}",
+        "  peak_outstanding_object_bytes: {c.peak_outstanding_object_bytes}",
+        "  spooled_object_bytes: {c.spooled_object_bytes}",
+        "  cache_hit_zero_copy_count: {c.cache_hit_zero_copy_count}"
+    ]
+    lines.join("\n")
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_rc_share", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sffi_batch_rc_share<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_rc_share(value)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_rc_release", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sffi_batch_rc_release<T>(value: T) -> bool:
+    unsafe(capabilities: [ffi]):
+        rt_rc_release(value)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_rc_count", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sffi_batch_rc_count<T>(value: T) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_rc_count(value)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_batch_heap_graph_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _sffi_batch_heap_graph_bytes<T>(value: T) -> i64:
+    unsafe(capabilities: [ffi]):
+        rt_heap_graph_bytes(value)
+
+# Injectable port so unit specs can exercise fail-closed claim/reclaim contracts
+# even on an interpreter runtime where rt_rc_share refuses heap objects.
+# reason: raw function pointers returning claim/release success booleans for unit tests
+@allow(primitive_api)
+pub struct BatchReclaimPortV1:
+    share_fn: fn(i64) -> bool
+    release_fn: fn(i64) -> bool
+
+# reason: injectable test seam takes handle ID and callback port
+@allow(primitive_api)
+pub fn batch_mir_claim_handle_with_v1(handle: i64, enabled: bool, port: BatchReclaimPortV1) -> bool:
+    if not enabled:
+        return false
+    val share_fn = port.share_fn
+    share_fn(handle)
+
+# reason: injectable test seam takes handle ID, claim guard, and callback port
+@allow(primitive_api)
+pub fn batch_mir_reclaim_handle_with_v1(handle: i64, was_claimed: bool, port: BatchReclaimPortV1) -> bool:
+    if not was_claimed:
+        return false
+    val release_fn = port.release_fn
+    release_fn(handle)
+
+# reason: explicit enabled boolean guard and claim status on the RC boundary
+@allow(primitive_api)
+pub fn batch_mir_claim_value_v1<T>(value: T, enabled: bool) -> bool:
+    if not enabled:
+        return false
+    _sffi_batch_rc_share(value)
+
+# reason: explicit was_claimed guard and release status on the RC boundary
+@allow(primitive_api)
+pub fn batch_mir_reclaim_value_v1<T>(value: T, was_claimed: bool) -> bool:
+    if not was_claimed:
+        return false
+    _sffi_batch_rc_release(value)
+
+# reason: raw runtime RC reference count integer
+@allow(primitive_api)
+pub fn batch_mir_value_rc_count_v1<T>(value: T) -> i64:
+    _sffi_batch_rc_count(value)
+
+# reason: raw runtime heap graph byte count integer
+@allow(primitive_api)
+pub fn batch_mir_value_graph_bytes_v1<T>(value: T) -> i64:
+    _sffi_batch_heap_graph_bytes(value)
+
+# reason: raw summed MirModule container byte count integer
+@allow(primitive_api)
+pub fn batch_mir_module_heap_bytes_v1(module: MirModule) -> i64:
+    var total = 0
+    val fn_b = _sffi_batch_heap_graph_bytes(module.functions)
+    if fn_b > 0: total = total + fn_b
+    val st_b = _sffi_batch_heap_graph_bytes(module.statics)
+    if st_b > 0: total = total + st_b
+    val co_b = _sffi_batch_heap_graph_bytes(module.constants)
+    if co_b > 0: total = total + co_b
+    val ty_b = _sffi_batch_heap_graph_bytes(module.types)
+    if ty_b > 0: total = total + ty_b
+    val ex_b = _sffi_batch_heap_graph_bytes(module.external_layout_traces)
+    if ex_b > 0: total = total + ex_b
+    val cp_b = _sffi_batch_heap_graph_bytes(module.collection_plan_explanations)
+    if cp_b > 0: total = total + cp_b
+    val en_b = _sffi_batch_heap_graph_bytes(module.enum_semantic_declarations)
+    if en_b > 0: total = total + en_b
+    val at_b = _sffi_batch_heap_graph_bytes(module.attr_sites)
+    if at_b > 0: total = total + at_b
+    total
+
+# Fail-closed per-module claim: claims all 8 owned containers on `MirModule`.
+# If any claim fails (interpreter or active scope conflict), rolls back prior
+# claims in this call and returns false so nothing is leaked or half-claimed.
+# reason: explicit enabled boolean guard and fail-closed claim status
+@allow(primitive_api)
+pub fn batch_mir_claim_module_v1(module: MirModule, enabled: bool) -> bool:
+    if not enabled:
+        return false
+    var mask = 0
+    if _sffi_batch_rc_share(module.functions): mask = mask + 1
+    else: return false
+    if _sffi_batch_rc_share(module.statics): mask = mask + 2
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        return false
+    if _sffi_batch_rc_share(module.constants): mask = mask + 4
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        return false
+    if _sffi_batch_rc_share(module.types): mask = mask + 8
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r2 = _sffi_batch_rc_release(module.constants)
+        return false
+    if _sffi_batch_rc_share(module.external_layout_traces): mask = mask + 16
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r2 = _sffi_batch_rc_release(module.constants)
+        val _r3 = _sffi_batch_rc_release(module.types)
+        return false
+    if _sffi_batch_rc_share(module.collection_plan_explanations): mask = mask + 32
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r2 = _sffi_batch_rc_release(module.constants)
+        val _r3 = _sffi_batch_rc_release(module.types)
+        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
+        return false
+    if _sffi_batch_rc_share(module.enum_semantic_declarations): mask = mask + 64
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r2 = _sffi_batch_rc_release(module.constants)
+        val _r3 = _sffi_batch_rc_release(module.types)
+        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
+        val _r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
+        return false
+    if _sffi_batch_rc_share(module.attr_sites): mask = mask + 128
+    else:
+        val _r0 = _sffi_batch_rc_release(module.functions)
+        val _r1 = _sffi_batch_rc_release(module.statics)
+        val _r2 = _sffi_batch_rc_release(module.constants)
+        val _r3 = _sffi_batch_rc_release(module.types)
+        val _r4 = _sffi_batch_rc_release(module.external_layout_traces)
+        val _r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
+        val _r6 = _sffi_batch_rc_release(module.enum_semantic_declarations)
+        return false
+    mask == 255
+
+# Must run ONLY after `evict_mir_modules` has dropped dict/alias references
+# and all post-emission consumers (codegen, initializer capture, SMF part
+# recording, shard publish) have finished reading `module`.
+# reason: explicit was_claimed guard and fail-closed release status
+@allow(primitive_api)
+pub fn batch_mir_reclaim_module_v1(module: MirModule, was_claimed: bool) -> bool:
+    if not was_claimed:
+        return false
+    val r0 = _sffi_batch_rc_release(module.functions)
+    val r1 = _sffi_batch_rc_release(module.statics)
+    val r2 = _sffi_batch_rc_release(module.constants)
+    val r3 = _sffi_batch_rc_release(module.types)
+    val r4 = _sffi_batch_rc_release(module.external_layout_traces)
+    val r5 = _sffi_batch_rc_release(module.collection_plan_explanations)
+    val r6 = _sffi_batch_rc_release(module.enum_semantic_declarations)
+    val r7 = _sffi_batch_rc_release(module.attr_sites)
+    r0 and r1 and r2 and r3 and r4 and r5 and r6 and r7
+
+export BATCH_MIR_RECLAIM_ENV_V1, BATCH_MEM_ACCOUNTING_ENV_V1
+export BatchMemoryCountersV1, BatchReclaimPortV1
+export batch_memory_counters_empty_v1, batch_mir_reclaim_enabled_v1, batch_memory_accounting_verbose_v1
+export batch_mir_estimate_bytes_v1, batch_memory_record_module_live_v1, batch_memory_record_module_retired_v1
+export batch_memory_record_batch_flushed_v1, batch_memory_record_object_handoff_v1, batch_memory_release_object_handoff_v1
+export batch_memory_counters_to_sdn_v1
+export batch_mir_claim_handle_with_v1, batch_mir_reclaim_handle_with_v1
+export batch_mir_claim_value_v1, batch_mir_reclaim_value_v1
+export batch_mir_value_rc_count_v1, batch_mir_value_graph_bytes_v1
+export batch_mir_module_heap_bytes_v1, batch_mir_claim_module_v1, batch_mir_reclaim_module_v1
