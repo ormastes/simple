@@ -1,6 +1,6 @@
 # Seed resolves `use X.*` / `use X.{...}` to `X/__init__.spl` when `X.spl` also exists
 
-**Status:** OPEN — one instance removed (`src/compiler/50.mir/mir/__init__.spl`, 386762657a9); 44 pairs remain
+**Status:** FIXED — `prefer_package_init_for_member_import` removed in `src/compiler_rust/compiler/src/pipeline/module_loader.rs` and `interpreter_module/module_loader.rs` (`bd300427f51`); 0 new ambiguous pairs.
 **Filed:** 2026-10-19
 **Severity:** P1 — silently loads a different module than the self-hosted compiler does; the symptom is a late "unknown static method" / missing impl, never a resolution error
 
@@ -103,3 +103,13 @@ so each removal is its own reviewed change.
    importers currently rely on the `__init__.spl` exports under the seed.
 2. Until then, resolve pairs one at a time, as 386762657a9 did, with a
    zero-consumer proof for the losing file.
+
+
+## Verification & Close (2026-12-07, session `goal-a2-a1-4`)
+- Root cause already landed on `origin/release/1.0.0` (`bd300427f51`).
+- Verified:
+  - `cargo test --manifest-path src/compiler_rust/Cargo.toml -p simple-compiler -j 2 --lib -- file_and_package_pair_resolves_file_first_for_every_import_form`: `ok` (`1 passed; 0 failed`).
+  - `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/module_resolver/file_dir_same_name_spec.spl --mode=interpreter`: `2 total, 2 passed, 0 failed`.
+  - `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/module_resolver/file_dir_glob_import_spec.spl --mode=interpreter`: `1 total, 1 passed, 0 failed` (glob import `use ...fx.*`).
+  - `sh scripts/check/check-module-file-dir-ambiguity.shs`: `PASS — 21125 file(s) checked, 49 grandfathered pair(s), 0 new, 0 stale`.
+- Close evidence: `reproducer=test/01_unit/compiler/module_resolver/file_dir_same_name_spec.spl`, `prevention=test/01_unit/compiler/module_resolver/file_dir_glob_import_spec.spl`.

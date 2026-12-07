@@ -1,0 +1,122 @@
+# Bug phase2_compact_rti_imported_optional_result_2026-10-27
+# Reproducer & prevention spec for nested `Result<GenericStruct<T>?, Err>`
+# match destructuring (`case Ok(Some(completion)):`):
+# `decode_deep_binding_slot_v1` must register `struct_value_syms` and
+# `local_hir_types` for generic structs (`record_args.len() > 0`) as well as
+# non-generic structs so `completion.task_key` (slot 1) does not collapse to slot 0.
+
+use std.spec.{describe, it, expect}
+use std.common.string_core.{char_from_code}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_json.{serialize_mir_function}
+
+val _LB: text = char_from_code(123)
+val _RB: text = char_from_code(125)
+
+fn _lower_ring_closure() -> (text, Dict<text, text>):
+    val ring_src = """
+pub struct RingGeneration:
+    value: u64
+
+pub struct RingToken:
+    slot: u32
+    generation: RingGeneration
+
+pub enum RingTerminalKind:
+    Completed
+    Failed
+
+pub enum SimpleRingError:
+    Empty
+    NotInFlight
+
+pub struct RingCompletion<Cpl>:
+    token: RingToken
+    task_key: u64
+    kind: RingTerminalKind
+    value: Cpl?
+    error: text
+
+pub class FakeRing:
+    dummy: i64
+
+    fn take_completion(key: u64) -> Result<RingCompletion<i64>?, SimpleRingError>:
+        val tok = RingToken(slot: 0u32, generation: RingGeneration(value: 1u64))
+        val cpl = RingCompletion<i64>(
+            token: tok,
+            task_key: key,
+            kind: RingTerminalKind.Completed,
+            value: Some(123),
+            error: ""
+        )
+        Ok(Some(cpl))
+"""
+    val caller_src = "use lib.ring." + _LB + "FakeRing, RingCompletion, SimpleRingError" + _RB + "\n\npub fn check_task_key(r: FakeRing) -> u64:\n    match r.take_completion(1002u64):\n        case Ok(Some(completion)):\n            completion.task_key\n        case _:\n            0u64\n\npub fn check_value(r: FakeRing) -> i64:\n    match r.take_completion(1002u64):\n        case Ok(Some(completion)):\n            match completion.value:\n                case Some(v): v\n                case _: -1\n        case _:\n            -2\n"
+    val log = Logger(level: 0)
+    val ast_ring = parse_full_frontend(ring_src, "lib/ring.spl", "lib.ring", log)
+    val ast_caller = parse_full_frontend(caller_src, "app/caller.spl", "app.caller", log)
+    var modules: Dict<text, Module> = {}
+    modules["lib.ring"] = ast_ring
+    modules["app.caller"] = ast_caller
+    val sources = [
+        SourceFile(path: "lib/ring.spl", content: ring_src, module_name: "lib.ring"),
+        SourceFile(path: "app/caller.spl", content: caller_src, module_name: "app.caller")
+    ]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var hl_ring = hirlowering_for_module("lib/ring.spl", surfaces)
+    val hm_ring = hl_ring.lower_module(ast_ring)
+    var hl_caller = hirlowering_for_module("app/caller.spl", surfaces)
+    val hm_caller = hl_caller.lower_module(ast_caller)
+    var errs: [text] = []
+    for e in hl_ring.errors:
+        errs.push("HIR_RING:" + e.message)
+    for e in hl_caller.errors:
+        errs.push("HIR_CALLER:" + e.message)
+    var mir_lowering = MirLowering.new(hm_caller.symbols)
+    var prescan: Dict<text, HirModule> = {}
+    prescan["dep_0"] = hm_ring
+    mir_lowering.prescan_module_struct_names(prescan, "dep_0")
+    prescan["target"] = hm_caller
+    mir_lowering.prescan_module_struct_names(prescan, "target")
+    val mir = mir_lowering.lower_module(hm_caller, [hm_ring])
+    for e in mir_lowering.errors:
+        if e.fatal:
+            errs.push("MIR_FATAL:" + e.message)
+    var fns: Dict<text, text> = {}
+    for f in mir.functions.values():
+        fns[f.name] = serialize_mir_function(f)
+    (errs.join(" | "), fns)
+
+fn _fn_named(fns: Dict<text, text>, suffix: text) -> text:
+    for name in fns.keys():
+        if name == suffix or name.ends_with("." + suffix):
+            return fns[name]
+    ""
+
+describe "nested Result<Optional<GenericStruct>> match binding lowering":
+    it "lowers imported Result<RingCompletion<i64>?, Err> without E-RTI-004 and preserves task_key field offset":
+        val (errs, fns) = _lower_ring_closure()
+        expect(errs).to_equal("")
+        val key_fn = _fn_named(fns, "check_task_key")
+        expect(key_fn != "").to_equal(true)
+        expect(key_fn).to_contain("\"GetField\":")
+        expect(key_fn).to_contain("\"field\":1")
+        expect(key_fn.contains("\"field\":0")).to_equal(false)
+
+    it "preserves RingCompletion<i64>.value field offset (slot 3) inside Ok(Some(completion))":
+        val (errs, fns) = _lower_ring_closure()
+        expect(errs).to_equal("")
+        val val_fn = _fn_named(fns, "check_value")
+        expect(val_fn != "").to_equal(true)
+        expect(val_fn).to_contain("\"GetField\":")
+        expect(val_fn).to_contain("\"field\":3")

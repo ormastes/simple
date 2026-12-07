@@ -1172,3 +1172,15 @@ b0_e probe, i32-collapses-to-i64 row.
 - **Verified (Windows `--mode=interpreter`):**
   - New regression `test/01_unit/compiler/mir/primitive_trait_identity_mir_spec.spl`: `2/2` pass (`provider.spl` + `main.spl` MIR lowering clean preserving `I32`/`I64`/`I16`, and `generic_rejected.spl` rejected with `"scalar trait method"`).
   - Re-verified after final compiler edit: `test/01_unit/compiler/hir/primitive_method_identity_spec.spl` (`3/3`), `test/02_integration/compiler/primitive_trait_identity_hir_spec.spl` (`1/1`), `test/01_unit/compiler/mir/scalar_trait_visibility_spec.spl` (`2/2`), `test/01_unit/compiler/hir/rti_primitive_trait_method_rows_spec.spl` (`3/3`), `test/01_unit/language/primitive_receiver_trait_impl_dispatch_spec.spl` (`15/15`).
+
+
+## MIR Default-Method `self` Receiver Fix & Verification (2026-12-07, session `goal-a2-a1-4`)
+- **Reproduced on Stage-3 LLVM binary (`bin/simple`):** `test/fixtures/compiler/primitive_trait_identity/main.spl` compiled/linked cleanly (`--backend llvm --source src/lib --source test/fixtures/compiler/primitive_trait_identity`), exited `RC=8` (`"x".inherited() != 1002`). Disassembly of `...provider.text...Marker.inherited` showed `self.mark() + 1` lowered to `Control.mark(self) + 1` (`*(x0) + 5001`).
+- **Root cause:** `trait_impl_lowering.spl:483` retypes `concrete_default.params[0].type_` (`Str` / `Control`), recording `Str` in `local_hir_types`, while `Var(self)` in the cloned `trait_hir.defaults` body retains `expr.has_type_ = true` and `expr.type_ = Named(Marker)` (`SymbolKind.Trait`). `enum_match_expr_type` (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3220`) returned `explicit_type` (`Named(Marker)`) early before checking `symbol_expr_type` / `find_local_hir_type`, causing `scalar_trait_receiver_type_v1` to return `Named(Marker)` instead of `Str` and `method_calls_literals.spl:5866` to dispatch `self.mark()` to `Control`.
+- **Fix:** Updated `enum_match_expr_type` in `src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:3220-3240` to treat `Named(explicit_sym, _)` with `SymbolKind.Trait` on `Var(_)`/`NamedVar(_, _)` as `weak_explicit` so `symbol_expr_type` reads `find_local_hir_type` first.
+- **Verified (interpreter MIR & HIR/semantics specs):**
+  - `test/01_unit/compiler/mir/primitive_trait_identity_mir_spec.spl`: `2 total, 2 passed, 0 failed`.
+  - `test/01_unit/compiler/mir/primitive_trait_default_self_mir_spec.spl`: `2 total, 2 passed, 0 failed` (`text.Marker.inherited` dispatches to `text`, not `Control`; `i64.Tag.bumped` dispatches to `i64`, not `BoxVal`).
+  - `test/01_unit/compiler/hir/primitive_method_identity_spec.spl`: `3 total, 3 passed, 0 failed`.
+  - `test/01_unit/compiler/35.semantics/primitive_receiver_intrinsic_ufcs_precedence_spec.spl`: `6 total, 6 passed, 0 failed`.
+- **Remaining check:** Rebuild Stage-3/Stage-4 `bin/simple` and run `native-build --backend llvm` on `test/fixtures/compiler/primitive_trait_identity/main.spl` (`--source src/lib --source test/fixtures/compiler/primitive_trait_identity`) expecting exit code `0`.
