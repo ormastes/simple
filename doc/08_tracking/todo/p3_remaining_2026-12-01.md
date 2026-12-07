@@ -437,3 +437,24 @@ Open pure-Simple work carried forward:
    `$4==1 $6==0 $7==1` from the newest full-tree TSVs), then the
    `$6>0` tag+wrap classes (batch-4/13b recipe), then the 1614
    untouched at scale.
+   Parallel phase (2026-12-07, four lanes, disjoint file sets from
+   the post-batch-30 full-tree TSV; same note-only recipe and
+   per-lane verification: scoped inventory rc=0 all-targets-
+   evidence_required + per-file seed check A/B IDENTICAL): batch 36
+   (#15127) took 111 windows io externs (19 files, baseline 0 rows);
+   batch 37 (#15134) took 120 nogc_sync_mut io-rest externs (24
+   files, baseline -42); batch 38 (#15131) took 90 src/os externs
+   (23 files, baseline -31); batch 39a (#15123) took 28
+   gpu/engine3d externs (6 files, baseline -12); batch 39b (#15139)
+   took 145 mixed lib/compiler/app/test externs (48 files, baseline
+   -41; 1 documented skip: `rt_fixture_unsafe` in the census
+   fixture uses the keyword `unsafe extern fn` form with no
+   annotation slot — converting it would change what the fixture
+   tests). Parallel-phase total: 494 symbols, baseline 10891 ->
+   10765. THE SINGLE-DECL NOTE-ONLY TAIL IS NOW EXHAUSTED (826
+   mined: 739 landed in batches 31-39b, 85 seed-std excluded to the
+   Rust lane, 1 probe excluded, 1 fixture skip). Next phases: the
+   `$6>0` tag+wrap classes (993 mined from the same TSV: 625
+   tag_and_contract, 227 multi_decl_contract of which most are the
+   batch-3-exhausted owner/Rust items, 141 tag_only_missing), then
+   the 1614 untouched, guided by a fresh full-tree inventory.
