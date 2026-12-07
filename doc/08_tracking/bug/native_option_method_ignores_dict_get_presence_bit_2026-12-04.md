@@ -487,3 +487,84 @@ pure-Simple interpreter and now native print `<Color>`, which drops the
 variant. Whether `{c}` should name the variant in all lanes is a separate
 decision; this change only makes native match the pure-Simple interpreter.
 
+
+## Follow-up 2026-12-07: enums print their variant (owner decision; branch work/enum-interp-variant-name)
+
+**Owner decision 2026-12-07** (answers the owner question above): interpolating
+or `to_text` of an enum value prints the VARIANT in every lane, the seed's text:
+`"{c}"` with `c = Color.Red` -> `Color::Red`; payload variants
+`Shape::Circle(2.0)`, `Fig::Box(3, 4)`, `Fig::Tag(ab)` (text bare),
+`Fig::Wrap(Color::Green)` (nested). Optionals: `{x}` -> `Color::Red` / `nil`,
+`{x:?}` -> `Option::Some(Color::Red)` / `Option::None`. Struct `<Name>` and
+class `<object>` are unchanged (also as an enum payload: `Hold::Pin(<Pt>)`).
+
+**Seed reference, measured on `bin/simple` (Rust seed) this day:**
+
+| lane | `Rect(3, 4)` | `Circle(2.0)` | `Some(Color.Red)` `{o}` | `c.to_text()` |
+|---|---|---|---|---|
+| seed default (JIT) | `Shape::Rect(3, 4)` | `Shape::Circle(576460752303423488)` | `<enum@0x..>` | `Color::Red` |
+| seed `SIMPLE_EXECUTION_MODE=interpreter` | `Shape::Rect((3, 4))` | `Shape::Circle(2.0)` | `Option::Some(Color::Red)` | `Red` |
+
+Named slots print positionally in both (`Shape::Pt(1, 2)`). The adopted text
+is `Enum::Variant(a, b)` (the JIT lane's separators and the owner's float
+example); the seed's `((3, 4))`, raw f64 bits, `<enum@0x..>` and bare `Red`
+are seed defects, recorded in TODO 1007 and not copied.
+
+**Pure-Simple interpreter.** `value_to_string` gains a `Value.Enum` arm
+(`interpreter_calls.spl`): short type name (after the last `.`), `::`,
+variant, and when there is a payload `(slot, slot)` with each slot through
+`value_to_string` (tuple values in order, struct-payload fields in their
+construction order). `.to_text()` / `.to_string()` on an enum with no own
+method (it used to fail "unresolved method call: to_text") now returns the
+same text (`interpreter_control.spl`, after the user-method lookup).
+
+**Native.** No variant name was reachable at runtime: the C runtime has
+`rt_enum_register_name` + `rt_core_format_enum` (seed codegen registers
+`Enum::Variant` at each construction), but no pure-Simple lowering calls it,
+and its payload render is untyped `rt_to_string` (wrong for raw scalar
+words). So the render is built in MIR from static facts instead, with no new
+runtime symbol: `render_enum_interp_text` (`expr_dispatch.spl`) reads
+`rt_enum_discriminant`, branches over the enum's `enum_variant_index(_q)` /
+`enum_variant_discriminants(_q)` (the tables `rt_enum_new` used), and each
+`interp_enum_variant` block emits a constant `Enum::Variant(` segment plus
+its payload slots decoded by DECLARED type exactly like a match binding
+(one slot `rt_enum_payload` + `decode_declared_enum_payload_slot`; 2+ slots
+`rt_tuple_get` + `decode_enum_tuple_payload_slot_v1`), rendered by
+`rt_raw_{i64,u64,f64,f32,bool}_to_string`, text copied, nested enums
+recursively (depth 3, then `<Name>`), struct/class as their label. An
+unknown discriminant falls back to the old `<Enum>`. Wired into the plain
+interpolation arm, the Optional arm (payload kind 6: `rt_unwrap_or_self`
+then the render; it unwraps only an Option-tagged handle), and enum
+`.to_text()` / `.to_string()` (`method_calls_literals.spl`).
+
+Only the key the variant table came from is used for payload types, and a
+contested bare name (`enum_bare_ambiguous`) keeps the `<Name>` label: the
+bare maps are last-wins across modules.
+
+Trap: a unit variant may be registered as an empty TUPLE (`Dot` had kind
+"tuple", 0 types), so "no slot types" is treated as unit.
+
+Specs (red -> green) in `optional_interpolation_render_spec`: 6 native enum
+cases rewritten from `<Color>` to variant renders plus 2 new (payload types:
+f64, `Box(i64, i64)` via 2 `rt_tuple_get`, text, nested `Color`, bool; enum
+`.to_text()`), 1 interpreter case rewritten and 3 new (payload shapes,
+named-slot `Fig.Box(w: 3, h: 4)` -> `Fig::Box(3, 4)`,
+`.to_text()`). Base: 9 red of 75 (+2 red when the `.to_text()` cases were
+added); fix 78/78 on the rebased head (with the uncommitted
+`sffi_env_get` stub: the deployed seed lacks #15089, 60 of 78 fail
+`sffi_env_get not found` without it). `dict_get_f64_option_handle_spec` 26/26,
+`interpreter_backend_spec` 13/13, `wa_src_lane9_riscv64_guards_spec` 7/7,
+`hir_expr_to_mir_coverage_spec` 6/6; same counts as recorded base:
+`mir_lowering_silent_fallback_spec` 8/12, `native_optional_payload_extraction_class_spec` 0/5.
+Evidence is MIR shape + the pure-Simple interpreter on the seed; native e2e
+still awaits a self-hosted binary (P4 row 882).
+
+**Remaining (TODO 1007).** Payload slots of other types render `<?>`:
+arrays, dicts, Optionals, tuples, char, generic type parameters (a `T` slot
+of a generic enum). A variant whose payload types are not retained renders
+its bare name. A bare native `print c` that reaches `rt_to_string` is not
+covered (not measured). Code size: each interpolation site emits one arm
+per variant, multiplied through nested enums (to depth 3); the follow-up is
+one out-of-line render helper per enum. The interpreter prints struct-payload
+slots in construction order (named construction in declaration order is
+pinned). Seed defects above.

@@ -1758,10 +1758,26 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
 - Spec `test/01_unit/compiler/50.mir/dict_get_f64_option_handle_spec.spl` (base 10 red, fix 15/15).
 - Follow-up: F32 takes the same helper (handle holds widened f64 bits, typed `f32?` so `{x}` uses
   `rt_raw_f32_to_string`); spec 26/26.
-- Enum Optionals: `nominal_interp_label` returns `<Name>` for a user enum (symbol kind 3) like a
-  struct, matching the interpreter's `<type_name>`; `Result`/`Option` are not `Named` enums, so no exclusion is needed (pinned).
-  Trap: an enum Optional's MIR type is the `(bool, T)` tuple, so without a label it fell into the
-  tuple render. `rt_is_none` is safe on a user enum handle (only `enum_id` 1 is Option).
+- Enum Optionals branch on `rt_is_none`; `Result`/`Option` are not `Named` enums, so no exclusion
+  is needed (pinned). Trap: an enum Optional's MIR type is the `(bool, T)` tuple, so without the
+  nominal arm it fell into the tuple render. `rt_is_none` is safe on a user enum handle (only
+  `enum_id` 1 is Option).
+- Superseded 2026-12-07 (owner decision, branch work/enum-interp-variant-name): a user enum renders
+  its VARIANT in every lane, `Color::Red` / `Shape::Circle(2.0)` / `Fig::Box(3, 4)`, not `<Color>`.
+  `render_enum_interp_text` (`expr_dispatch.spl`) reads `rt_enum_discriminant`, compares it against
+  the static `enum_variant_index(_q)` / `enum_variant_discriminants(_q)` tables (the ones
+  `rt_enum_new` used), and each `interp_enum_variant` block emits a constant `Enum::Variant(`
+  segment and renders slots by their declared type: one payload via
+  `decode_declared_enum_payload_slot`, 2+ via `rt_tuple_get` + `decode_enum_tuple_payload_slot_v1`
+  (exactly the match-binding decode), then `rt_raw_{i64,u64,f64,f32,bool}_to_string`, text copied,
+  a nested enum recursively (depth 3), struct/class as `<Name>`/`<object>`. The Optional arm (payload
+  kind 6) unwraps with `rt_unwrap_or_self` (Option-tagged only; a bare enum handle passes through).
+  `.to_text()` / `.to_string()` on an enum without its own method takes the same render.
+  Trap: a unit variant may be registered as an empty TUPLE (kind "tuple", 0 types), so "no slot
+  types" means unit, not "unknown payload". Open: other slot types render `<?>` (TODO 1007).
+  The C runtime's `rt_enum_register_name` / `rt_core_format_enum` (seed codegen registers names at
+  construction) stays unwired in pure Simple, so any native path that reaches `rt_to_string` with a
+  user enum (e.g. a bare `print c`, not covered by this change, not measured) gets its opaque fallback.
 
 ## 2026-12-07 — large integers in promoted roots are walked as pointers
 
