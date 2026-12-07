@@ -30,14 +30,34 @@ use std.http_server.error.{HttpServerError}
 
 val DEFAULT_MAX_KEEPALIVE_REQUESTS: i64 = 1000
 
+fn _conn_ascii_eq_ci(a: text, lower_b: text) -> bool:
+    if a == lower_b:
+        return true
+    val n = a.byte_len()
+    if n != lower_b.byte_len():
+        return false
+    var i: i64 = 0
+    while i < n:
+        var b = a.byte_at(i) as i64
+        if b >= 65 and b <= 90:
+            b = b + 32
+        if b != (lower_b.byte_at(i) as i64):
+            return false
+        i = i + 1
+    true
+
 fn _connection_has_token(headers: [(text, text)], token: text) -> bool:
-    val target = token.lower()
     for h in headers:
-        if h.0.lower() == "connection":
-            val parts = h.1.split(",")
-            for part in parts:
-                if part.trim().lower() == target:
+        if h.0 == "Connection" or _conn_ascii_eq_ci(h.0, "connection"):
+            val raw = h.1
+            if raw.index_of(",") < 0:
+                if _conn_ascii_eq_ci(raw.trim(), token):
                     return true
+            else:
+                val parts = raw.split(",")
+                for part in parts:
+                    if _conn_ascii_eq_ci(part.trim(), token):
+                        return true
     false
 
 # ============================================================================
@@ -65,6 +85,9 @@ class Connection:
     max_requests: i64
     created_at: i64
     last_activity: i64
+    parts_scratch: [text] = []
+    cached_ka_timeout_s: i64 = -1
+    cached_ka_header_line: text = ""
 
     static fn new(fd: i64, peer_addr: text, now: i64) -> Connection:
         """Create a new connection after accept.
@@ -88,8 +111,35 @@ class Connection:
             requests_count: 0,
             max_requests: DEFAULT_MAX_KEEPALIVE_REQUESTS,
             created_at: now,
-            last_activity: now
+            last_activity: now,
+            parts_scratch: [],
+            cached_ka_timeout_s: -1,
+            cached_ka_header_line: ""
         )
+
+    me reset_for_reuse(fd: i64, peer_addr: text, now: i64):
+        """Reset a pooled connection + parser for a brand-new accepted socket."""
+        self.parser.buffer = ""
+        self.parser.buf_pos = 0
+        self.parser.rx_chunks.clear()
+        self.parser.rx_pending_bytes = 0
+        self.parser.reset()
+        self.fd = fd
+        self.peer_addr = peer_addr
+        self.state = ConnectionState.ReadingRequest
+        self.request = None
+        self.response_bytes = ""
+        if self.response_bytes_buf.len() > 0:
+            self.response_bytes_buf.clear()
+        self.write_offset = 0
+        self.keepalive = true
+        self.force_close = false
+        self.requests_count = 0
+        self.max_requests = DEFAULT_MAX_KEEPALIVE_REQUESTS
+        self.created_at = now
+        self.last_activity = now
+        if self.parts_scratch.len() > 0:
+            self.parts_scratch.clear()
 
     me set_max_requests(limit: i64):
         """Bound how many keep-alive requests this connection may serve (<= 0 disables limit)."""
@@ -151,7 +201,8 @@ class Connection:
     me set_response(resp: HttpResponseData, keepalive_timeout_s: i64):
         """Prepare a response for sending.
 
-        Serializes the response and updates connection state.
+        Serializes the response directly via per-connection reusable scratch
+        state without intermediate header array clones or lowercase copies.
 
         Args:
             resp: Response to send
@@ -160,9 +211,60 @@ class Connection:
         # Determine keepalive from request and bounded max_requests
         self.keepalive = self.should_keepalive()
 
-        val final_resp = add_keepalive_headers(resp, self.keepalive, keepalive_timeout_s)
-        self.response_bytes = serialize_response(final_resp)
-        self.response_bytes_buf = []
+        self.parts_scratch.clear()
+        if resp.status == 200 and resp.reason == "OK":
+            self.parts_scratch.push("HTTP/1.1 200 OK\r\n")
+        else:
+            self.parts_scratch.push("HTTP/1.1 {resp.status} {resp.reason}\r\n")
+
+        var has_content_length = false
+        for header in resp.headers:
+            val hname = header.0
+            val hval = header.1
+            if (_conn_ascii_eq_ci(hname, "connection") or
+                _conn_ascii_eq_ci(hname, "keep-alive") or
+                _conn_ascii_eq_ci(hname, "proxy-connection")):
+                continue
+            if hname == "Content-Length" or _conn_ascii_eq_ci(hname, "content-length"):
+                has_content_length = true
+            if hname == "Content-Type" and hval == "text/html":
+                self.parts_scratch.push("Content-Type: text/html\r\n")
+            elif hname == "Content-Type" and hval == "text/plain":
+                self.parts_scratch.push("Content-Type: text/plain\r\n")
+            elif hname == "Server" and hval == "SimpleEmbedded":
+                self.parts_scratch.push("Server: SimpleEmbedded\r\n")
+            elif hname == "Server" and hval == "SimpleServer":
+                self.parts_scratch.push("Server: SimpleServer\r\n")
+            else:
+                self.parts_scratch.push("{hname}: {hval}\r\n")
+
+        if self.keepalive:
+            self.parts_scratch.push("Connection: keep-alive\r\n")
+            if keepalive_timeout_s > 0:
+                if self.cached_ka_timeout_s != keepalive_timeout_s:
+                    self.cached_ka_timeout_s = keepalive_timeout_s
+                    self.cached_ka_header_line = "Keep-Alive: timeout={keepalive_timeout_s}\r\n"
+                self.parts_scratch.push(self.cached_ka_header_line)
+        else:
+            self.parts_scratch.push("Connection: close\r\n")
+
+        if not has_content_length and not resp.chunked and resp.status != 204 and resp.status != 304 and (resp.status < 100 or resp.status >= 200):
+            val blen = resp.body.byte_len()
+            if blen == 0:
+                self.parts_scratch.push("Content-Length: 0\r\n")
+            elif blen == 2:
+                self.parts_scratch.push("Content-Length: 2\r\n")
+            else:
+                self.parts_scratch.push("Content-Length: {blen}\r\n")
+
+        self.parts_scratch.push("\r\n")
+        if resp.body.len() > 0:
+            self.parts_scratch.push(resp.body)
+
+        self.response_bytes = self.parts_scratch.join("")
+        self.parts_scratch.clear()
+        if self.response_bytes_buf.len() > 0:
+            self.response_bytes_buf.clear()
         self.write_offset = 0
         self.state = ConnectionState.SendingResponse
 
@@ -295,7 +397,8 @@ class Connection:
         self.parser.reset()
         self.request = nil
         self.response_bytes = ""
-        self.response_bytes_buf = []
+        if self.response_bytes_buf.len() > 0:
+            self.response_bytes_buf.clear()
         self.write_offset = 0
         self.force_close = false
         self.state = ConnectionState.KeepAlive

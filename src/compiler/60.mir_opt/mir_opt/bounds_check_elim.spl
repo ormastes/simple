@@ -11,7 +11,7 @@ use compiler.mir.mir_instruction_kinds.{MirInstKind}
 use compiler.mir.mir_instruction_support.{
     BlockId, MirBinOp, MirCallOrigin, MirOperand, MirOperandKind, MirTerminator
 }
-use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirType, MirTypeKind}
+use compiler.mir.mir_types.{LocalId, LocalKind, MirConstValue, MirLocal, MirSignature, MirType, MirTypeKind}
 use compiler.mir_opt.loop_detect.{LoopDetector, LoopInfo}
 use compiler.mir_opt.loop_licm.{mir_is_structure_preserving_collection_runtime}
 use compiler.mir_opt.perf_facts.{
@@ -68,6 +68,9 @@ fn _bce_is_len_runtime_name(name: text) -> bool:
      name == "rt_i64_array_len" or
      name == "rt_string_len" or
      name == "rt_dict_len")
+
+fn _bce_is_canonical_array_len_name(name: text) -> bool:
+    name == "rt_array_len"
 
 fn _bce_is_length_preserving_runtime_name(name: text) -> bool:
     _bce_is_len_runtime_name(name) or mir_is_structure_preserving_collection_runtime(name)
@@ -146,6 +149,18 @@ fn _bce_extract_bounds_check_args(inst: MirInst) -> [MirOperand]?:
         case _:
             None
 
+fn _bce_len_call_symbol(inst: MirInst) -> text:
+    match inst.kind:
+        case MirInstKind.Call(dest, callee, args):
+            if not dest.? or args.len() != 1:
+                return ""
+            val rt_name = _bce_runtime_call_name(callee)
+            if rt_name == "" or not _bce_is_len_runtime_name(rt_name):
+                return ""
+            rt_name
+        case _:
+            ""
+
 fn _bce_len_call_receiver(inst: MirInst) -> i64:
     match inst.kind:
         case MirInstKind.Call(dest, callee, args):
@@ -157,6 +172,247 @@ fn _bce_len_call_receiver(inst: MirInst) -> i64:
             _bce_operand_local_id(args[0])
         case _:
             -1
+
+fn _bce_checked_byte_proof_key(idx_key: text, arr_id: i64, arr_ver: i64, mem_ver: i64) -> text:
+    "canonbyte:{idx_key}|arr:{arr_id}@{arr_ver}@m{mem_ver}"
+
+fn _bce_extract_checked_byte_call(inst: MirInst) -> (text, LocalId?, [MirOperand])?:
+    match inst.kind:
+        case MirInstKind.Call(dest, callee, args):
+            val rt_name = _bce_runtime_call_name(callee)
+            if (rt_name == "rt_bytes_u8_at" and args.len() == 2) or (rt_name == "rt_bytes_u8_set" and args.len() == 3):
+                return Some((rt_name, dest, args))
+            None
+        case _:
+            None
+
+fn _bce_make_unchecked_byte_read_inst(inst: MirInst, dest: LocalId?, args: [MirOperand]) -> MirInst:
+    val u8_ptr_ty = MirType.ptr(MirType(kind: MirTypeKind.U8), false)
+    val sig = MirSignature(
+        params: [u8_ptr_ty, MirType.i64()],
+        return_type: MirType.i64(),
+        is_variadic: false,
+        params_known: true
+    )
+    val callee = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_typed_bytes_u8_unchecked"),
+            MirType(kind: MirTypeKind.FuncPtr(sig))
+        ),
+        call_origin: MirCallOrigin.Runtime
+    )
+    MirInst(kind: MirInstKind.Call(dest, callee, args), span: inst.span)
+
+fn _bce_make_canon_len_call_inst(dest: LocalId, arr_id: i64) -> MirInst:
+    val u8_ptr_ty = MirType.ptr(MirType(kind: MirTypeKind.U8), false)
+    val sig = MirSignature(
+        params: [u8_ptr_ty],
+        return_type: MirType.i64(),
+        is_variadic: false,
+        params_known: true
+    )
+    val callee = MirOperand(
+        kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_len"),
+            MirType(kind: MirTypeKind.FuncPtr(sig))
+        ),
+        call_origin: MirCallOrigin.Runtime
+    )
+    MirInst(
+        kind: MirInstKind.Call(Some(dest), callee, [MirOperand(kind: MirOperandKind.Copy(LocalId(id: arr_id)))]),
+        span: None
+    )
+
+fn _bce_remap_block_id(bid: BlockId, block_map: Dict<i64, i64>) -> BlockId:
+    if block_map.has(bid.id):
+        BlockId(id: block_map[bid.id])
+    else:
+        bid
+
+fn _bce_remap_terminator(term: MirTerminator, block_map: Dict<i64, i64>) -> MirTerminator:
+    match term:
+        case MirTerminator.Goto(target):
+            MirTerminator.Goto(_bce_remap_block_id(target, block_map))
+        case MirTerminator.If(cond, then_b, else_b):
+            MirTerminator.If(cond, _bce_remap_block_id(then_b, block_map), _bce_remap_block_id(else_b, block_map))
+        case MirTerminator.Switch(value, targets, default_b):
+            var mapped: [(i64, BlockId)] = []
+            for entry in targets:
+                mapped.push((entry.0, _bce_remap_block_id(entry.1, block_map)))
+            MirTerminator.Switch(value, mapped, _bce_remap_block_id(default_b, block_map))
+        case _:
+            term
+
+fn _bce_with_locals_and_blocks(func: MirFunction, new_locals: [MirLocal], new_blocks: [MirBlock]) -> MirFunction:
+    val base = MirFunction.with_blocks(func, new_blocks)
+    MirFunction(
+        symbol: base.symbol,
+        name: base.name,
+        signature: base.signature,
+        locals: new_locals,
+        blocks: base.blocks,
+        entry_block: base.entry_block,
+        span: base.span,
+        generic_params: base.generic_params,
+        is_generic_template: base.is_generic_template,
+        specialization_of: base.specialization_of,
+        type_bindings: base.type_bindings,
+        layout_phase: base.layout_phase,
+        is_kernel: base.is_kernel,
+        gpu_target: base.gpu_target,
+        gpu_backend_order: base.gpu_backend_order,
+        is_export_c: base.is_export_c,
+        export_name: base.export_name,
+        has_fast_math: base.has_fast_math,
+        unroll_factor: base.unroll_factor,
+        pipeline_ii: base.pipeline_ii,
+        memory_banks: base.memory_banks,
+        is_naked: base.is_naked,
+        is_inline: base.is_inline,
+        section: base.section,
+        align: base.align,
+        is_global: base.is_global,
+        is_comdat: base.is_comdat,
+        simd_req_level: base.simd_req_level,
+        simd_req_backend: base.simd_req_backend,
+        simd_disabled: base.simd_disabled,
+        enum_matches: base.enum_matches,
+        nogc_strict: base.nogc_strict,
+        short_call_contracts: base.short_call_contracts,
+        xray_mode: base.xray_mode,
+        cold: base.cold
+    )
+
+fn _bce_block_collect_post_canon_proofs(
+    block: MirBlock,
+    address_taken: Dict<i64, bool>
+) -> [(i64, i64)]:
+    # Returns (idx_id, arr_id) pairs established by a canonical bounds_check
+    # in `block` that survive to the end of `block` with version 0 and zero
+    # intervening length mutations or local redefinitions.
+    var versions: Dict<i64, i64> = {}
+    var len_of_arr: Dict<i64, i64> = {}
+    var len_of_arr_defver: Dict<i64, i64> = {}
+    var len_of_arr_arrver: Dict<i64, i64> = {}
+    var len_of_arr_mem: Dict<i64, i64> = {}
+    var len_is_canon: Dict<i64, bool> = {}
+    var mem_version = 0
+    var active: [(i64, i64, i64)] = []
+
+    for inst in block.instructions:
+        if val args = _bce_extract_bounds_check_args(inst):
+            val idx_id = _bce_operand_local_id(args[0])
+            val len_lid = _bce_operand_local_id(args[1])
+            if (idx_id >= 0 and (versions[idx_id] ?? 0) == 0 and
+                len_lid >= 0 and len_of_arr.has(len_lid) and
+                (len_is_canon[len_lid] ?? false)):
+                val cur_len_ver = versions[len_lid] ?? 0
+                if ((len_of_arr_defver[len_lid] ?? -1) == cur_len_ver and
+                    (len_of_arr_mem[len_lid] ?? -1) == mem_version):
+                    val arr_id = len_of_arr[len_lid]
+                    if (arr_id >= 0 and (versions[arr_id] ?? 0) == 0 and
+                        not address_taken.has(arr_id)):
+                        active.push((idx_id, arr_id, mem_version))
+
+        var copy_src_arr = -1
+        var copy_src_arrver = 0
+        var copy_src_canon = false
+        var ldest_pre = -1
+        var larr_pre = -1
+        var larr_ver_pre = 0
+        var lsym_pre = ""
+        match inst.kind:
+            case MirInstKind.Copy(_, src) | MirInstKind.Move(_, src):
+                val src_ver = versions[src.id] ?? 0
+                if (len_of_arr.has(src.id) and
+                    (len_of_arr_defver[src.id] ?? -1) == src_ver and
+                    (len_of_arr_mem[src.id] ?? -1) == mem_version):
+                    copy_src_arr = len_of_arr[src.id]
+                    copy_src_arrver = len_of_arr_arrver[src.id] ?? 0
+                    copy_src_canon = len_is_canon[src.id] ?? false
+            case _:
+                ldest_pre = _bce_len_call_dest(inst)
+                larr_pre = _bce_len_call_receiver(inst)
+                lsym_pre = _bce_len_call_symbol(inst)
+                if ldest_pre >= 0 and larr_pre >= 0:
+                    larr_ver_pre = versions[larr_pre] ?? 0
+
+        if _bce_inst_may_mutate_collection_len(inst):
+            mem_version = mem_version + 1
+            len_of_arr = {}
+            len_of_arr_defver = {}
+            len_of_arr_arrver = {}
+            len_of_arr_mem = {}
+            len_is_canon = {}
+
+        val access = perf_instruction_access(inst)
+        for def_local in access.defs:
+            versions[def_local.id] = (versions[def_local.id] ?? 0) + 1
+
+        match inst.kind:
+            case MirInstKind.Copy(dest, _) | MirInstKind.Move(dest, _):
+                val dver = versions[dest.id] ?? 0
+                if copy_src_arr >= 0:
+                    len_of_arr[dest.id] = copy_src_arr
+                    len_of_arr_defver[dest.id] = dver
+                    len_of_arr_arrver[dest.id] = copy_src_arrver
+                    len_of_arr_mem[dest.id] = mem_version
+                    len_is_canon[dest.id] = copy_src_canon
+            case _:
+                if ldest_pre >= 0 and larr_pre >= 0:
+                    len_of_arr[ldest_pre] = larr_pre
+                    len_of_arr_defver[ldest_pre] = versions[ldest_pre] ?? 0
+                    len_of_arr_arrver[ldest_pre] = larr_ver_pre
+                    len_of_arr_mem[ldest_pre] = mem_version
+                    len_is_canon[ldest_pre] = _bce_is_canonical_array_len_name(lsym_pre)
+
+    var surviving: [(i64, i64)] = []
+    for entry in active:
+        val idx_id = entry.0
+        val arr_id = entry.1
+        val cap_mem = entry.2
+        if (cap_mem == mem_version and
+            (versions[idx_id] ?? 0) == 0 and
+            (versions[arr_id] ?? 0) == 0):
+            surviving.push((idx_id, arr_id))
+    surviving
+
+fn _bce_path_between_blocks_clean(
+    target_id: i64,
+    dom_id: i64,
+    idx_id: i64,
+    arr_id: i64,
+    facts: PerfFacts,
+    block_mutates: Dict<i64, bool>,
+    block_defs: Dict<i64, Dict<i64, bool>>
+) -> bool:
+    if target_id == dom_id:
+        return false
+    var visited: Dict<i64, bool> = {}
+    var stack: [i64] = []
+    for pred_id in perf_facts_predecessors(facts, BlockId(id: target_id)):
+        stack.push(pred_id)
+    while not stack.is_empty():
+        val cur = stack[stack.len() - 1]
+        stack = stack.slice(0, stack.len() - 1)
+        if cur == dom_id:
+            continue
+        if visited.has(cur):
+            continue
+        visited[cur] = true
+        if block_mutates.has(cur):
+            return false
+        if block_defs.has(cur):
+            val dmap = block_defs[cur]
+            if dmap.has(idx_id) or dmap.has(arr_id):
+                return false
+        val preds = perf_facts_predecessors(facts, BlockId(id: cur))
+        if preds.is_empty():
+            return false
+        for pred_id in preds:
+            if not visited.has(pred_id):
+                stack.push(pred_id)
+    true
 
 fn _bce_len_call_dest(inst: MirInst) -> i64:
     match inst.kind:
@@ -360,6 +616,13 @@ impl BoundsCheckElimination:
         # Build shared CFG + dominator + def-use facts in O(V + E + I).
         val facts = perf_facts_build_requested(func, perf_fact_request_verification())
         var block_proof_seeds: Dict<i64, Dict<text, bool>> = {}
+        var work_locals: [MirLocal] = []
+        for l in func.locals:
+            work_locals.push(l)
+        var work_blocks: [MirBlock] = []
+        for b in func.blocks:
+            work_blocks.push(b)
+        var locals_or_cfg_modified = false
 
         if facts.cfg_complete and facts.dominators_complete and facts.def_use_complete:
             # Identify single-definition integer constants and single-definition
@@ -367,14 +630,20 @@ impl BoundsCheckElimination:
             var single_const_ints: Dict<i64, i64> = {}
             var single_len_of_arr: Dict<i64, i64> = {}
             var single_len_def_block: Dict<i64, BlockId> = {}
+            var single_len_is_canon: Dict<i64, bool> = {}
             var func_has_len_mutation = false
-            for block in func.blocks:
+            var block_mutates: Dict<i64, bool> = {}
+            var block_defs: Dict<i64, Dict<i64, bool>> = {}
+            for block in work_blocks:
+                var dmap: Dict<i64, bool> = {}
                 for inst in block.instructions:
                     if _bce_inst_may_mutate_collection_len(inst):
                         func_has_len_mutation = true
-                        break
-                if func_has_len_mutation:
-                    break
+                        block_mutates[block.id.id] = true
+                    val acc = perf_instruction_access(inst)
+                    for dl in acc.defs:
+                        dmap[dl.id] = true
+                block_defs[block.id.id] = dmap
 
             for local_id in facts.locals:
                 val defs = perf_facts_definitions(facts, local_id)
@@ -391,9 +660,47 @@ impl BoundsCheckElimination:
                                     single_const_ints[local_id.id] = 0
                                 case _:
                                     val arr_id = _bce_len_call_receiver(dinst)
+                                    val lsym = _bce_len_call_symbol(dinst)
                                     if arr_id >= 0:
                                         single_len_of_arr[local_id.id] = arr_id
                                         single_len_def_block[local_id.id] = site.block
+                                        single_len_is_canon[local_id.id] = _bce_is_canonical_array_len_name(lsym)
+
+            # Propagate canonical bounds_check proofs across dominating non-loop blocks
+            # when no intermediate block mutates collection lengths or redefines idx/arr.
+            for dom_block in work_blocks:
+                val surviving = _bce_block_collect_post_canon_proofs(dom_block, address_taken)
+                if surviving.is_empty():
+                    continue
+                for target_block in work_blocks:
+                    if target_block.id.id == dom_block.id.id:
+                        continue
+                    if not perf_facts_dominates(facts, dom_block.id, target_block.id):
+                        continue
+                    for entry in surviving:
+                        val p_idx = entry.0
+                        val p_arr = entry.1
+                        if _bce_path_between_blocks_clean(
+                            target_block.id.id, dom_block.id.id, p_idx, p_arr,
+                            facts, block_mutates, block_defs):
+                            var seeds = if block_proof_seeds.has(target_block.id.id):
+                                block_proof_seeds[target_block.id.id]
+                            else:
+                                {}
+                            seeds[_bce_checked_byte_proof_key("l:{p_idx}@0", p_arr, 0, 0)] = true
+                            seeds["l:{p_idx}@0|arrlen:{p_arr}@0@m0"] = true
+                            block_proof_seeds[target_block.id.id] = seeds
+
+            # Compute next fresh local/block IDs for optional checked-fallback loop versioning.
+            var next_local_id = 0
+            for l in work_locals:
+                if l.id.id >= next_local_id:
+                    next_local_id = l.id.id + 1
+            var next_block_id = 0
+            for b in work_blocks:
+                if b.id.id >= next_block_id:
+                    next_block_id = b.id.id + 1
+            var versioned_headers: Dict<i64, bool> = {}
 
             # Detect natural loops and derive dominance-scoped loop proofs.
             var detector = LoopDetector.new()
@@ -411,6 +718,7 @@ impl BoundsCheckElimination:
                 var guarded_entry_id = -1
                 var expected_ge = false
                 var cond_local_id = -1
+                var loop_exit_id = -1
                 match header.terminator:
                     case MirTerminator.If(cond, then_b, else_b):
                         cond_local_id = _bce_operand_local_id(cond)
@@ -418,9 +726,11 @@ impl BoundsCheckElimination:
                         val else_in = loop_blocks.has(else_b.id) and else_b.id != header.id.id
                         if then_in and not loop_blocks.has(else_b.id):
                             guarded_entry_id = then_b.id
+                            loop_exit_id = else_b.id
                             expected_ge = false
                         elif else_in and not loop_blocks.has(then_b.id):
                             guarded_entry_id = else_b.id
+                            loop_exit_id = then_b.id
                             expected_ge = true
                     case _:
                         pass_do_nothing
@@ -437,15 +747,20 @@ impl BoundsCheckElimination:
                 var idx_id = -1
                 var bound_local_id = -1
                 var bound_const: i64? = None
+                var bound_is_le = false
                 var header_len_of_arr: Dict<i64, i64> = {}
+                var header_len_is_canon: Dict<i64, bool> = {}
                 var cmp_found = false
                 for inst in header.instructions:
                     if _bce_inst_may_mutate_collection_len(inst):
                         header_len_of_arr = {}
+                        header_len_is_canon = {}
                     val ldest = _bce_len_call_dest(inst)
                     val larr = _bce_len_call_receiver(inst)
+                    val lsym = _bce_len_call_symbol(inst)
                     if ldest >= 0 and larr >= 0:
                         header_len_of_arr[ldest] = larr
+                        header_len_is_canon[ldest] = _bce_is_canonical_array_len_name(lsym)
                     match inst.kind:
                         case MirInstKind.BinOp(dest, op, left, right):
                             if dest.id == cond_local_id:
@@ -456,6 +771,9 @@ impl BoundsCheckElimination:
                                 else:
                                     match op:
                                         case MirBinOp.Lt: true
+                                        case MirBinOp.Le:
+                                            bound_is_le = true
+                                            true
                                         case _: false
                                 if op_matches:
                                     idx_id = _bce_operand_local_id(left)
@@ -483,27 +801,32 @@ impl BoundsCheckElimination:
 
                 # Verify bound is loop-invariant (or freshly queried in header with no mutation).
                 var bound_arr_id = -1
+                var bound_arr_is_canon = false
                 var bound_invariant = true
                 if bound_local_id >= 0:
                     val bdefs = perf_facts_definitions(facts, LocalId(id: bound_local_id))
                     for bsite in bdefs:
                         if loop_blocks.has(bsite.block.id):
-                            if bsite.block.id == header.id.id and header_len_of_arr.has(bound_local_id) and not loop_mutates_len:
+                            if bsite.block.id == header.id.id and header_len_of_arr.has(bound_local_id) and not loop_mutates_len and not bound_is_le:
                                 bound_arr_id = header_len_of_arr[bound_local_id]
+                                bound_arr_is_canon = header_len_is_canon[bound_local_id] ?? false
                             else:
                                 bound_invariant = false
                                 break
-                    if bound_invariant and bound_arr_id < 0 and not loop_mutates_len:
+                    if bound_invariant and bound_arr_id < 0 and not loop_mutates_len and not bound_is_le:
                         if header_len_of_arr.has(bound_local_id):
                             bound_arr_id = header_len_of_arr[bound_local_id]
+                            bound_arr_is_canon = header_len_is_canon[bound_local_id] ?? false
                         elif single_len_of_arr.has(bound_local_id) and not func_has_len_mutation:
                             if perf_facts_dominates(facts, single_len_def_block[bound_local_id], header.id):
                                 bound_arr_id = single_len_of_arr[bound_local_id]
+                                bound_arr_is_canon = single_len_is_canon[bound_local_id] ?? false
                     # Verify bound_arr itself is not reassigned inside the loop.
                     if bound_arr_id >= 0:
                         for asite in perf_facts_definitions(facts, LocalId(id: bound_arr_id)):
                             if loop_blocks.has(asite.block.id):
                                 bound_arr_id = -1
+                                bound_arr_is_canon = false
                                 break
                 elif val bc = bound_const:
                     if bc <= 0:
@@ -527,66 +850,249 @@ impl BoundsCheckElimination:
                     if loop_blocks.has(isite.block.id):
                         idx_mod_blocks[isite.block.id] = true
 
-                # Build proof keys for entry of dominated in-loop blocks (version 0).
-                var proof_keys_for_loop: [text] = []
-                if bound_local_id >= 0:
-                    val direct_key = "l:{idx_id}@0|l:{bound_local_id}@0"
-                    proof_keys_for_loop.push(direct_key)
-                    if bound_arr_id >= 0 and not loop_mutates_len:
-                        val arr_key = "l:{idx_id}@0|arrlen:{bound_arr_id}@0@m0"
-                        proof_keys_for_loop.push(arr_key)
-                        self.loop_proofs.push(LoopBoundsProof(
-                            index_var_id: idx_id,
-                            arr_local_id: bound_arr_id,
-                            proof_key: arr_key
-                        ))
-                    else:
-                        self.loop_proofs.push(LoopBoundsProof(
-                            index_var_id: idx_id,
-                            arr_local_id: bound_local_id,
-                            proof_key: direct_key
-                        ))
-                elif val bc = bound_const:
-                    val const_key = "l:{idx_id}@0|c:{bc}"
-                    proof_keys_for_loop.push(const_key)
-                    self.loop_proofs.push(LoopBoundsProof(
-                        index_var_id: idx_id,
-                        arr_local_id: -1,
-                        proof_key: const_key
-                    ))
-                    # Also valid for any fixed-size array with size >= bc.
-                    for aid in fixed_array_sizes.keys():
-                        if fixed_array_sizes[aid] >= bc:
-                            proof_keys_for_loop.push("l:{idx_id}@0|arrlen:{aid}@0@m0")
+                # Preserve strict Lt semantics for unversioned loop proof path (`le-guard` must retain check).
+                if bound_is_le and bound_arr_id >= 0:
+                    continue
 
-                # Seed ONLY in-loop blocks dominated by guarded_entry where idx
-                # has not been redefined on any path from guarded_entry.
-                for bid in lp.body:
-                    if (perf_facts_dominates(facts, BlockId(id: guarded_entry_id), bid) and
-                        _bce_block_reaches_without_idx_def(
-                            bid.id, guarded_entry_id, facts, loop_blocks, idx_mod_blocks)):
-                        var seeds = if block_proof_seeds.has(bid.id):
-                            block_proof_seeds[bid.id]
+                if not bound_is_le:
+                    # Build proof keys for entry of dominated in-loop blocks (version 0).
+                    var proof_keys_for_loop: [text] = []
+                    if bound_local_id >= 0:
+                        val direct_key = "l:{idx_id}@0|l:{bound_local_id}@0"
+                        proof_keys_for_loop.push(direct_key)
+                        if bound_arr_id >= 0 and not loop_mutates_len:
+                            val arr_key = "l:{idx_id}@0|arrlen:{bound_arr_id}@0@m0"
+                            proof_keys_for_loop.push(arr_key)
+                            if bound_arr_is_canon and not address_taken.has(bound_arr_id):
+                                proof_keys_for_loop.push(_bce_checked_byte_proof_key("l:{idx_id}@0", bound_arr_id, 0, 0))
+                            self.loop_proofs.push(LoopBoundsProof(
+                                index_var_id: idx_id,
+                                arr_local_id: bound_arr_id,
+                                proof_key: arr_key
+                            ))
                         else:
-                            {}
-                        for pk in proof_keys_for_loop:
-                            seeds[pk] = true
-                        block_proof_seeds[bid.id] = seeds
+                            self.loop_proofs.push(LoopBoundsProof(
+                                index_var_id: idx_id,
+                                arr_local_id: bound_local_id,
+                                proof_key: direct_key
+                            ))
+                    elif val bc = bound_const:
+                        val const_key = "l:{idx_id}@0|c:{bc}"
+                        proof_keys_for_loop.push(const_key)
+                        self.loop_proofs.push(LoopBoundsProof(
+                            index_var_id: idx_id,
+                            arr_local_id: -1,
+                            proof_key: const_key
+                        ))
+                        # Also valid for any fixed-size array with size >= bc.
+                        for aid in fixed_array_sizes.keys():
+                            if fixed_array_sizes[aid] >= bc:
+                                proof_keys_for_loop.push("l:{idx_id}@0|arrlen:{aid}@0@m0")
+
+                    # Seed ONLY in-loop blocks dominated by guarded_entry where idx
+                    # has not been redefined on any path from guarded_entry.
+                    for bid in lp.body:
+                        if (perf_facts_dominates(facts, BlockId(id: guarded_entry_id), bid) and
+                            _bce_block_reaches_without_idx_def(
+                                bid.id, guarded_entry_id, facts, loop_blocks, idx_mod_blocks)):
+                            var seeds = if block_proof_seeds.has(bid.id):
+                                block_proof_seeds[bid.id]
+                            else:
+                                {}
+                            for pk in proof_keys_for_loop:
+                                seeds[pk] = true
+                            block_proof_seeds[bid.id] = seeds
+
+                # Loop versioning with checked fallback loop on guard failure:
+                # When a counted byte-array loop (`idx < limit` or `idx <= limit`,
+                # `limit` not already `rt_array_len(arr)`) has a single Goto preheader
+                # and checked byte accesses (`rt_bytes_u8_at` / `rt_bytes_u8_set`) on `arr`,
+                # guard `limit <= rt_array_len(arr)` (or `<` for `<=`) in the preheader:
+                # fast clone eliminates dominated guards; guard failure runs the original
+                # checked fallback loop preserving `exit 1` before `exit 70`.
+                if (bound_arr_id < 0 and not loop_mutates_len and
+                    not expected_ge and loop_exit_id >= 0 and
+                    not versioned_headers.has(header.id.id)):
+                    var outside_preds: [i64] = []
+                    for pid in perf_facts_predecessors(facts, header.id):
+                        if not loop_blocks.has(pid):
+                            outside_preds.push(pid)
+                    var pre_is_goto = false
+                    var pre_id = -1
+                    if outside_preds.len() == 1 and block_by_id.has(outside_preds[0]):
+                        pre_id = outside_preds[0]
+                        match block_by_id[pre_id].terminator:
+                            case MirTerminator.Goto(t):
+                                pre_is_goto = t.id == header.id.id
+                            case _:
+                                pre_is_goto = false
+                    if pre_is_goto:
+                        # Find unique checked-byte receiver `arr_id` accessed at `idx_id`
+                        # inside dominated blocks of the loop.
+                        var target_byte_arr = -1
+                        var byte_access_ok = true
+                        for bid in lp.body:
+                            if not block_by_id.has(bid.id):
+                                continue
+                            if not (perf_facts_dominates(facts, BlockId(id: guarded_entry_id), bid) and
+                                    _bce_block_reaches_without_idx_def(
+                                        bid.id, guarded_entry_id, facts, loop_blocks, idx_mod_blocks)):
+                                continue
+                            val bblk = block_by_id[bid.id]
+                            for binst in bblk.instructions:
+                                if val bcall = _bce_extract_checked_byte_call(binst):
+                                    val bargs = bcall.2
+                                    val barr_id = _bce_operand_local_id(bargs[0])
+                                    val bidx_id = _bce_operand_local_id(bargs[1])
+                                    if barr_id >= 0 and bidx_id == idx_id and not address_taken.has(barr_id):
+                                        if target_byte_arr < 0:
+                                            target_byte_arr = barr_id
+                                        elif target_byte_arr != barr_id:
+                                            byte_access_ok = false
+                                    else:
+                                        byte_access_ok = false
+                        if byte_access_ok and target_byte_arr >= 0:
+                            # Ensure `target_byte_arr` is not redefined inside the loop.
+                            var arr_redef_in_loop = false
+                            for asite in perf_facts_definitions(facts, LocalId(id: target_byte_arr)):
+                                if loop_blocks.has(asite.block.id):
+                                    arr_redef_in_loop = true
+                                    break
+                            # Ensure all loop branches stay within loop_blocks or target loop_exit_id.
+                            var cfg_closed = not arr_redef_in_loop
+                            if cfg_closed:
+                                for lb_id in loop_blocks.keys():
+                                    val lblk = block_by_id[lb_id]
+                                    match lblk.terminator:
+                                        case MirTerminator.Goto(t):
+                                            if not loop_blocks.has(t.id) and t.id != loop_exit_id:
+                                                cfg_closed = false
+                                        case MirTerminator.If(_, tb, eb):
+                                            if (not loop_blocks.has(tb.id) and tb.id != loop_exit_id) or
+                                               (not loop_blocks.has(eb.id) and eb.id != loop_exit_id):
+                                                cfg_closed = false
+                                        case _:
+                                            cfg_closed = false
+                            if cfg_closed:
+                                versioned_headers[header.id.id] = true
+                                var block_remap: Dict<i64, i64> = {}
+                                block_remap[header.id.id] = next_block_id
+                                next_block_id = next_block_id + 1
+                                for bid in lp.body:
+                                    if bid.id != header.id.id and not block_remap.has(bid.id):
+                                        block_remap[bid.id] = next_block_id
+                                        next_block_id = next_block_id + 1
+
+                                val fast_header_id = BlockId(id: block_remap[header.id.id])
+                                val guard_len_local = LocalId(id: next_local_id)
+                                val guard_ok_local = LocalId(id: next_local_id + 1)
+                                next_local_id = next_local_id + 2
+                                work_locals.push(MirLocal(
+                                    id: guard_len_local,
+                                    name: Some("bce_byte_guard_len"),
+                                    type_: MirType.i64(),
+                                    kind: LocalKind.Temp,
+                                    is_ghost: false
+                                ))
+                                work_locals.push(MirLocal(
+                                    id: guard_ok_local,
+                                    name: Some("bce_byte_guard_ok"),
+                                    type_: MirType.bool(),
+                                    kind: LocalKind.Temp,
+                                    is_ghost: false
+                                ))
+
+                                val limit_op = if bound_local_id >= 0:
+                                    MirOperand(kind: MirOperandKind.Copy(LocalId(id: bound_local_id)))
+                                else:
+                                    MirOperand(kind: MirOperandKind.Const(
+                                        MirConstValue.Int(bound_const ?? 0),
+                                        MirType.i64()
+                                    ))
+                                val guard_cmp = if bound_is_le: MirBinOp.Lt else: MirBinOp.Le
+
+                                # Patch preheader to branch: guard_ok -> fast_header, else -> checked fallback header.
+                                var updated_work_blocks: [MirBlock] = []
+                                for wb in work_blocks:
+                                    if wb.id.id == pre_id:
+                                        var pre_insts: [MirInst] = []
+                                        for pi in wb.instructions:
+                                            pre_insts.push(pi)
+                                        pre_insts.push(_bce_make_canon_len_call_inst(guard_len_local, target_byte_arr))
+                                        pre_insts.push(MirInst(
+                                            kind: MirInstKind.BinOp(
+                                                guard_ok_local,
+                                                guard_cmp,
+                                                limit_op,
+                                                MirOperand(kind: MirOperandKind.Copy(guard_len_local))
+                                            ),
+                                            span: None
+                                        ))
+                                        updated_work_blocks.push(MirBlock(
+                                            id: wb.id,
+                                            label: wb.label,
+                                            instructions: pre_insts,
+                                            terminator: MirTerminator.If(
+                                                MirOperand(kind: MirOperandKind.Copy(guard_ok_local)),
+                                                fast_header_id,
+                                                header.id
+                                            )
+                                        ))
+                                    else:
+                                        updated_work_blocks.push(wb)
+
+                                # Append cloned fast loop blocks and seed them with canonical byte proofs.
+                                val fast_hdr_blk = MirBlock(
+                                    id: fast_header_id,
+                                    label: Some("bce_fast_header_{header.id.id}"),
+                                    instructions: header.instructions,
+                                    terminator: _bce_remap_terminator(header.terminator, block_remap)
+                                )
+                                updated_work_blocks.push(fast_hdr_blk)
+                                block_by_id[fast_header_id.id] = fast_hdr_blk
+
+                                for bid in lp.body:
+                                    if bid.id == header.id.id or not block_by_id.has(bid.id):
+                                        continue
+                                    val orig_blk = block_by_id[bid.id]
+                                    val cloned_id = BlockId(id: block_remap[bid.id])
+                                    val cloned_blk = MirBlock(
+                                        id: cloned_id,
+                                        label: Some("bce_fast_body_{bid.id}"),
+                                        instructions: orig_blk.instructions,
+                                        terminator: _bce_remap_terminator(orig_blk.terminator, block_remap)
+                                    )
+                                    updated_work_blocks.push(cloned_blk)
+                                    block_by_id[cloned_id.id] = cloned_blk
+                                    if (perf_facts_dominates(facts, BlockId(id: guarded_entry_id), bid) and
+                                        _bce_block_reaches_without_idx_def(
+                                            bid.id, guarded_entry_id, facts, loop_blocks, idx_mod_blocks)):
+                                        var fseeds = if block_proof_seeds.has(cloned_id.id):
+                                            block_proof_seeds[cloned_id.id]
+                                        else:
+                                            {}
+                                        fseeds["l:{idx_id}@0|arrlen:{target_byte_arr}@0@m0"] = true
+                                        fseeds[_bce_checked_byte_proof_key("l:{idx_id}@0", target_byte_arr, 0, 0)] = true
+                                        block_proof_seeds[cloned_id.id] = fseeds
+
+                                work_blocks = updated_work_blocks
+                                locals_or_cfg_modified = true
 
         var optimized_blocks: [MirBlock] = []
-        var modified = false
-        for block in func.blocks:
+        var modified = locals_or_cfg_modified
+        for block in work_blocks:
             val seeds = if block_proof_seeds.has(block.id.id):
                 block_proof_seeds[block.id.id]
             else:
                 {}
-            val optimized = self.eliminate_in_block_scoped(block, seeds, fixed_array_sizes)
-            if optimized.instructions.len() != block.instructions.len():
+            val prev_removed = self.removed_checks
+            val optimized = self.eliminate_in_block_internal(block, seeds, fixed_array_sizes, address_taken)
+            if optimized.instructions.len() != block.instructions.len() or self.removed_checks != prev_removed:
                 modified = true
             optimized_blocks.push(optimized)
 
         if modified:
-            MirFunction.with_blocks(func, optimized_blocks)
+            _bce_with_locals_and_blocks(func, work_locals, optimized_blocks)
         else:
             func
 
@@ -600,6 +1106,15 @@ impl BoundsCheckElimination:
         pre_seen: Dict<text, bool>,
         fixed_array_sizes: Dict<i64, i64>
     ) -> MirBlock:
+        val empty_addr: Dict<i64, bool> = {}
+        self.eliminate_in_block_internal(block, pre_seen, fixed_array_sizes, empty_addr)
+
+    me eliminate_in_block_internal(
+        block: MirBlock,
+        pre_seen: Dict<text, bool>,
+        fixed_array_sizes: Dict<i64, i64>,
+        address_taken: Dict<i64, bool>
+    ) -> MirBlock:
         var seen_checks: Dict<text, bool> = {}
         for k in pre_seen.keys():
             seen_checks[k] = true
@@ -610,6 +1125,7 @@ impl BoundsCheckElimination:
         var len_of_arr_defver: Dict<i64, i64> = {}
         var len_of_arr_arrver: Dict<i64, i64> = {}
         var len_of_arr_mem: Dict<i64, i64> = {}
+        var len_is_canon: Dict<i64, bool> = {}
         var mem_version = 0
         var new_instructions: [MirInst] = []
         var changed = false
@@ -630,14 +1146,17 @@ impl BoundsCheckElimination:
 
                 var arr_len_key = ""
                 var known_arr_id = -1
+                var known_arr_ver = 0
+                var known_arr_canon = false
                 val len_lid = _bce_operand_local_id(len_op)
                 if len_lid >= 0 and len_of_arr.has(len_lid):
                     val cur_len_ver = versions[len_lid] ?? 0
                     if ((len_of_arr_defver[len_lid] ?? -1) == cur_len_ver and
                         (len_of_arr_mem[len_lid] ?? -1) == mem_version):
                         known_arr_id = len_of_arr[len_lid]
-                        val arr_ver = len_of_arr_arrver[len_lid] ?? 0
-                        arr_len_key = "arrlen:{known_arr_id}@{arr_ver}@m{mem_version}"
+                        known_arr_ver = len_of_arr_arrver[len_lid] ?? 0
+                        known_arr_canon = len_is_canon[len_lid] ?? false
+                        arr_len_key = "arrlen:{known_arr_id}@{known_arr_ver}@m{mem_version}"
 
                 var proven_safe = false
 
@@ -672,6 +1191,13 @@ impl BoundsCheckElimination:
                             if idx_c >= 0 and idx_c < fsize:
                                 proven_safe = true
 
+                # Record canonical byte-array bounds proof for dominated rt_bytes_u8_at/set
+                # whenever the bounds check targets canonical `rt_array_len(arr)` on a
+                # non-address-taken array with non-negative/guarded index.
+                if idx_key != "" and known_arr_id >= 0 and known_arr_canon and not address_taken.has(known_arr_id):
+                    val cb_key = _bce_checked_byte_proof_key(idx_key, known_arr_id, known_arr_ver, mem_version)
+                    seen_checks[cb_key] = true
+
                 if proven_safe:
                     self.removed_checks = self.removed_checks + 1
                     changed = true
@@ -681,6 +1207,27 @@ impl BoundsCheckElimination:
                     if idx_key != "" and arr_len_key != "":
                         seen_checks["{idx_key}|{arr_len_key}"] = true
                     new_instructions.push(inst)
+            elif val byte_call = _bce_extract_checked_byte_call(inst):
+                val b_name = byte_call.0
+                val b_dest = byte_call.1
+                val b_args = byte_call.2
+                val b_arr_id = _bce_operand_local_id(b_args[0])
+                val b_idx_key = _bce_operand_version_key(b_args[1], versions)
+                var byte_guard_dominated = false
+                if b_arr_id >= 0 and b_idx_key != "" and not address_taken.has(b_arr_id):
+                    val b_arr_ver = versions[b_arr_id] ?? 0
+                    val cb_key = _bce_checked_byte_proof_key(b_idx_key, b_arr_id, b_arr_ver, mem_version)
+                    if seen_checks.has(cb_key):
+                        byte_guard_dominated = true
+                if byte_guard_dominated and b_name == "rt_bytes_u8_at":
+                    self.observed_checks = self.observed_checks + 1
+                    self.removed_checks = self.removed_checks + 1
+                    changed = true
+                    new_instructions.push(_bce_make_unchecked_byte_read_inst(inst, b_dest, b_args))
+                else:
+                    # Keep rt_bytes_u8_set (preserves F64_PACKED exit 70 after bounds exit 1)
+                    # and keep unguarded standalone rt_bytes_u8_at (lenient 0 on OOB).
+                    new_instructions.push(inst)
             else:
                 new_instructions.push(inst)
 
@@ -689,9 +1236,11 @@ impl BoundsCheckElimination:
             var copy_src_const: i64? = None
             var copy_src_arr = -1
             var copy_src_arrver = 0
+            var copy_src_canon = false
             var ldest_pre = -1
             var larr_pre = -1
             var larr_ver_pre = 0
+            var lsym_pre = ""
             match inst.kind:
                 case MirInstKind.Copy(_, src) | MirInstKind.Move(_, src):
                     val src_ver = versions[src.id] ?? 0
@@ -702,9 +1251,11 @@ impl BoundsCheckElimination:
                         (len_of_arr_mem[src.id] ?? -1) == mem_version):
                         copy_src_arr = len_of_arr[src.id]
                         copy_src_arrver = len_of_arr_arrver[src.id] ?? 0
+                        copy_src_canon = len_is_canon[src.id] ?? false
                 case _:
                     ldest_pre = _bce_len_call_dest(inst)
                     larr_pre = _bce_len_call_receiver(inst)
+                    lsym_pre = _bce_len_call_symbol(inst)
                     if ldest_pre >= 0 and larr_pre >= 0:
                         larr_ver_pre = versions[larr_pre] ?? 0
 
@@ -715,6 +1266,7 @@ impl BoundsCheckElimination:
                 len_of_arr_defver = {}
                 len_of_arr_arrver = {}
                 len_of_arr_mem = {}
+                len_is_canon = {}
 
             val access = perf_instruction_access(inst)
             for def_local in access.defs:
@@ -737,12 +1289,14 @@ impl BoundsCheckElimination:
                         len_of_arr_defver[dest.id] = dver
                         len_of_arr_arrver[dest.id] = copy_src_arrver
                         len_of_arr_mem[dest.id] = mem_version
+                        len_is_canon[dest.id] = copy_src_canon
                 case _:
                     if ldest_pre >= 0 and larr_pre >= 0:
                         len_of_arr[ldest_pre] = larr_pre
                         len_of_arr_defver[ldest_pre] = versions[ldest_pre] ?? 0
                         len_of_arr_arrver[ldest_pre] = larr_ver_pre
                         len_of_arr_mem[ldest_pre] = mem_version
+                        len_is_canon[ldest_pre] = _bce_is_canonical_array_len_name(lsym_pre)
 
         if changed:
             MirBlock(
