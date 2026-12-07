@@ -375,6 +375,7 @@ impl NativeLinker {
             self.add_gnu_pe_flags(&mut cmd, options);
         } else {
             self.add_common_flags(&mut cmd, options);
+            self.add_elf_minimal_strip_flags(&mut cmd, options, target);
         }
 
         // Add object files
@@ -631,6 +632,23 @@ impl NativeLinker {
             message: format!("{} failed", self.name()),
             stderr: stderr.to_string(),
         })
+    }
+
+    fn add_elf_minimal_strip_flags(&self, cmd: &mut Command, options: &LinkOptions, target: Option<&Target>) {
+        let elf_target = target.map_or(cfg!(any(target_os = "linux", target_os = "freebsd")), |t| {
+            matches!(t.os, TargetOS::Linux | TargetOS::FreeBSD)
+        });
+        if options.strip
+            && elf_target
+            && !options.extra_flags.iter().any(|f| f.contains("build-id"))
+        {
+            match self {
+                Self::Mold | Self::Lld | Self::Ld => {
+                    cmd.arg("--build-id=none");
+                }
+                Self::Msvc => {}
+            }
+        }
     }
 
     /// GNU PE uses dynamic-base ASLR, not the ELF -pie option.
@@ -1286,6 +1304,44 @@ int entry(void) { return 37; }
             NativeLinker::extract_multiple_definition(stderr3),
             Some("_bar".to_string())
         );
+    }
+
+    #[test]
+    fn stripped_elf_links_emit_build_id_none_and_guard_icf_on_gnu_ld() {
+        let linux = Target::new(TargetArch::Aarch64, TargetOS::Linux);
+        let stripped = LinkOptions::new().strip_symbols().as_pie();
+
+        for linker in [NativeLinker::Lld, NativeLinker::Mold] {
+            let mut cmd = Command::new(linker.command());
+            linker.add_common_flags(&mut cmd, &stripped);
+            linker.add_elf_minimal_strip_flags(&mut cmd, &stripped, Some(&linux));
+            let args = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert!(args.contains(&"--icf=all".to_string()), "{linker}: {args:?}");
+            assert!(args.contains(&"--build-id=none".to_string()), "{linker}: {args:?}");
+        }
+
+        let mut ld_cmd = Command::new(NativeLinker::Ld.command());
+        NativeLinker::Ld.add_common_flags(&mut ld_cmd, &stripped);
+        NativeLinker::Ld.add_elf_minimal_strip_flags(&mut ld_cmd, &stripped, Some(&linux));
+        let ld_args = ld_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!ld_args.iter().any(|a| a.starts_with("--icf=")), "{ld_args:?}");
+        assert!(ld_args.contains(&"--build-id=none".to_string()), "{ld_args:?}");
+
+        let unstripped = LinkOptions::new().as_pie();
+        let mut unstripped_cmd = Command::new(NativeLinker::Lld.command());
+        NativeLinker::Lld.add_common_flags(&mut unstripped_cmd, &unstripped);
+        NativeLinker::Lld.add_elf_minimal_strip_flags(&mut unstripped_cmd, &unstripped, Some(&linux));
+        let unstripped_args = unstripped_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!unstripped_args.contains(&"--build-id=none".to_string()));
     }
 }
 

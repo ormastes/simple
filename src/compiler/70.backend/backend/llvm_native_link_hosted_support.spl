@@ -112,6 +112,21 @@ fn llvm_native_minimal_as_needed_enabled_v1(options: NativeLinkOptions) -> bool:
     val is_core_c_bundle = effective_bundle != "" and not native_all_allowed_for_runtime_bundle(effective_bundle)
     options.strip_output or is_core_c_bundle
 
+fn _llvm_link_flags_contain(flags: [text], needle: text) -> bool:
+    for flag in flags:
+        if flag.contains(needle):
+            return true
+    false
+
+fn llvm_native_minimal_strip_size_flags_enabled_v1(options: NativeLinkOptions) -> bool:
+    options.strip_output and not options.debug and llvm_native_minimal_as_needed_enabled_v1(options)
+
+fn llvm_native_icf_all_supported_v1(options: NativeLinkOptions) -> bool:
+    val req = requested_linker_override().lower().replace("\\", "/")
+    if req == "ld" or req == "gnu" or req == "bfd" or req.ends_with("/ld") or req.ends_with("/ld.bfd") or req.contains("bfd"):
+        return false
+    hosted_c_target_matches_host(options.target_triple, host_os(), host_arch())
+
 fn llvm_native_prefers_size_linker_v1(options: NativeLinkOptions, user_object_count: i64) -> bool:
     if options.opt_level == 1: return true
     if host_os() != "linux" or options.bare_metal:
@@ -152,6 +167,11 @@ fn llvm_apply_explicit_link_options(config: NativeLinkConfig, options: NativeLin
             result.extra_flags.contains("--as-needed")
         if not has_as_needed:
             result.extra_flags = ["-Wl,--as-needed"] + result.extra_flags
+    if llvm_native_minimal_strip_size_flags_enabled_v1(options):
+        if not _llvm_link_flags_contain(result.extra_flags, "--build-id"):
+            result.extra_flags = result.extra_flags + ["-Wl,--build-id=none"]
+        if not _llvm_link_flags_contain(result.extra_flags, "--icf=") and llvm_native_icf_all_supported_v1(options):
+            result.extra_flags = result.extra_flags + ["-Wl,--icf=all"]
     if options.lto_mode == "thin":
         result.lto_mode = "thin"
         if not result.extra_flags.contains("-flto=thin"):

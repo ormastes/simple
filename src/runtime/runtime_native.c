@@ -223,15 +223,20 @@ static int rt_msvc_clock_gettime(int clock_id, struct timespec* ts) {
 #endif
 #endif
 
-/* Isolate subsystem static storage into dedicated ELF sections so
- * LLVM/Clang's GlobalMerge pass does not co-locate unrelated .bss/.data
- * globals with startup argv state under -fdata-sections --gc-sections. */
+/* Isolate subsystem static storage, read-only tables, and cold helpers into
+ * dedicated ELF sections so LLVM/Clang's GlobalMerge pass does not co-locate
+ * unrelated globals/constants/helpers with startup argv or stdio state under
+ * -ffunction-sections -fdata-sections --gc-sections. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 #define SPL_BSS_SECTION(name) __attribute__((section(".bss." name)))
 #define SPL_DATA_SECTION(name) __attribute__((section(".data." name)))
+#define SPL_RODATA_SECTION(name) __attribute__((section(".rodata." name)))
+#define SPL_TEXT_SECTION(name) __attribute__((section(".text." name)))
 #else
 #define SPL_BSS_SECTION(name)
 #define SPL_DATA_SECTION(name)
+#define SPL_RODATA_SECTION(name)
+#define SPL_TEXT_SECTION(name)
 #endif
 
 /* OS CSPRNG bytes encoded as lowercase hexadecimal.  This is the native
@@ -442,12 +447,12 @@ SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_payload_hashes[
 SPL_BSS_SECTION("spl_host_gpu") static char rt_host_gpu_queue_payload_texts[RT_HOST_GPU_QUEUE_CAPACITY][4096];
 SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_head = 0;
 SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_depth = 0;
-static int64_t rt_host_gpu_queue_in_flight_lane_codes[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_in_flight_backend_handles[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_in_flight_payload_sizes[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_in_flight_payload_hashes[RT_HOST_GPU_QUEUE_CAPACITY];
-static int64_t rt_host_gpu_queue_in_flight_submitted_at_us[RT_HOST_GPU_QUEUE_CAPACITY];
-static char rt_host_gpu_queue_in_flight_payload_texts[RT_HOST_GPU_QUEUE_CAPACITY][4096];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_lane_codes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_backend_handles[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_payload_sizes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_payload_hashes[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static int64_t rt_host_gpu_queue_in_flight_submitted_at_us[RT_HOST_GPU_QUEUE_CAPACITY];
+SPL_BSS_SECTION("spl_host_gpu") static char rt_host_gpu_queue_in_flight_payload_texts[RT_HOST_GPU_QUEUE_CAPACITY][4096];
 
 void rt_host_gpu_queue_reset(void);
 
@@ -1189,8 +1194,8 @@ SPL_CORE_C_WEAK void rt_atomic_bool_free(int64_t handle) {
  * archive, tripping the Stage4 SQLite C-provider "must own <symbol> exactly
  * once" contract. */
 
-static volatile sig_atomic_t rt_core_signal_flags[32];
-static volatile sig_atomic_t rt_core_atexit_flag;
+SPL_BSS_SECTION("spl_signal") static volatile sig_atomic_t rt_core_signal_flags[32];
+SPL_BSS_SECTION("spl_signal") static volatile sig_atomic_t rt_core_atexit_flag;
 
 static void rt_core_signal_handler(int signal_num) {
     if (signal_num >= 0 && signal_num < 32) rt_core_signal_flags[signal_num] = 1;
@@ -1239,6 +1244,7 @@ SPL_CORE_C_WEAK int64_t rt_atexit_check(void) {
  * so core-C binaries export rt_install_crash_handler and install it at startup. */
 #include "runtime_crash_handler_impl.h"
 
+SPL_TEXT_SECTION("spl_crash_handler")
 int64_t rt_install_crash_handler(void) {
     return rt_install_crash_handler_impl();
 }
@@ -1711,12 +1717,12 @@ static inline void core_aux_dict_entries_free(RtCoreDict* d) {
 }
 SPL_BSS_SECTION("spl_short_string_cache") static _Atomic(RtCoreString*) rt_core_short_string_cache[257];
 SPL_BSS_SECTION("spl_short_string_cache") static atomic_flag rt_core_short_string_cache_lock = ATOMIC_FLAG_INIT;
-static _Atomic uint32_t rt_core_transient_array_scope_next_id = 1;
+SPL_DATA_SECTION("spl_transient_scope") static _Atomic uint32_t rt_core_transient_array_scope_next_id = 1;
 static _Thread_local uint32_t rt_core_transient_array_scope_id = 0;
 static _Thread_local int rt_core_transient_array_scope_active = 0;
 static _Thread_local int rt_core_transient_array_scope_paused = 0;
 static _Thread_local uint8_t rt_core_transient_scope_thread_token = 0;
-static _Atomic uintptr_t rt_core_transient_scope_owner = 0;
+SPL_BSS_SECTION("spl_transient_scope") static _Atomic uintptr_t rt_core_transient_scope_owner = 0;
 static _Thread_local void** rt_core_transient_heap_scope_objects = NULL;
 static _Thread_local uint32_t* rt_core_transient_heap_scope_object_scopes = NULL;
 static _Thread_local size_t rt_core_transient_heap_scope_object_len = 0;
@@ -2378,7 +2384,7 @@ typedef struct RtCoreImmortalShard {
     size_t erased_tombs;
 } RtCoreImmortalShard;
 
-static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
+SPL_BSS_SECTION("spl_immortal_shards") static RtCoreImmortalShard rt_core_immortal_shards[RT_CORE_IMMORTAL_SHARDS];
 /* A positive membership check may be reused until the shard removes an
  * address. This stores no table pointer or object lifetime reference. */
 static _Thread_local struct {
@@ -2402,11 +2408,11 @@ static _Thread_local struct {
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
-static unsigned core_immortal_st_recent_next; /* written single-threaded only */
+SPL_BSS_SECTION("spl_immortal_recent") static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
+SPL_BSS_SECTION("spl_immortal_recent") static unsigned core_immortal_st_recent_next; /* written single-threaded only */
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
-static _Atomic uint64_t core_immortal_table_probe_count = 0;
+SPL_BSS_SECTION("spl_immortal_probe") static _Atomic uint64_t core_immortal_table_probe_count = 0;
 #endif
 
 /* p must be nonzero: an empty entry is 0. */
@@ -2474,7 +2480,7 @@ static void core_immortal_shard_release(RtCoreImmortalShard* s) {
 typedef struct {
     _Alignas(128) atomic_long active;
 } RtCoreImmortalReaderStripe;
-static RtCoreImmortalReaderStripe rt_core_immortal_readers[RT_CORE_IMMORTAL_READER_STRIPES];
+SPL_BSS_SECTION("spl_immortal_readers") static RtCoreImmortalReaderStripe rt_core_immortal_readers[RT_CORE_IMMORTAL_READER_STRIPES];
 SPL_BSS_SECTION("spl_core_heap") static atomic_uint rt_core_immortal_reader_next = 0;
 static _Thread_local int rt_core_immortal_reader_slot = -1;
 
@@ -2888,7 +2894,7 @@ _Static_assert(sizeof(RtCoreFloat) == 16, "float slab slot size");
 _Static_assert(RT_CORE_FLOAT_SLAB_MAX_CHUNKS * 2 <= RT_CORE_FLOAT_SLAB_DIR_SLOTS,
     "float slab directory must stay at most half full");
 
-static _Atomic uintptr_t core_float_slab_dir[RT_CORE_FLOAT_SLAB_DIR_SLOTS];
+SPL_BSS_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_dir[RT_CORE_FLOAT_SLAB_DIR_SLOTS];
 SPL_BSS_SECTION("spl_float_slab") static _Atomic size_t core_float_slab_chunk_count = 0;
 /* [lo, hi) covers every published chunk; widened before the chunk is used. */
 SPL_DATA_SECTION("spl_float_slab") static _Atomic uintptr_t core_float_slab_lo = UINTPTR_MAX;
@@ -6206,10 +6212,7 @@ int64_t rt_to_string(int64_t value) {
  * raw (untagged) i64 words -- both are internal storage optimizations for
  * specific typed arrays, not ANY-typed element sequences, so each is
  * rendered as a plain decimal integer per element instead. */
-static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple) {
-    int64_t sb = rt_string_builder_new();
-    if (!sb) return rt_string_new((const uint8_t*)(is_tuple ? "()" : "[]"), 2);
-    rt_string_builder_push(sb, rt_string_new((const uint8_t*)(is_tuple ? "(" : "["), 1));
+static void rt_core_push_array_elements(int64_t sb, RtCoreArray* array) {
     int64_t sep = rt_string_new((const uint8_t*)", ", 2);
     for (int64_t i = 0; i < array->len; i++) {
         if (i > 0) rt_string_builder_push(sb, sep);
@@ -6219,9 +6222,7 @@ static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple) {
             int rl = snprintf(raw_buf, sizeof(raw_buf), "%d", (int)((uint8_t*)array->data)[i]);
             elem_str = rt_string_new((const uint8_t*)raw_buf, rl > 0 ? (uint64_t)rl : 0);
         } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
-            int64_t boxed = rt_value_float(((const double*)array->data)[i]);
-            elem_str = rt_to_string(boxed);
-            spl_core_scratch_float_release(boxed);
+            elem_str = rt_raw_f64_to_string(((const double*)array->data)[i]);
         } else if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
             /* Unsigned, like the interpreter: a word >= 2^63 is not -1. */
             int rl = snprintf(raw_buf, sizeof(raw_buf), "%llu", (unsigned long long)((uint64_t*)array->data)[i]);
@@ -6231,6 +6232,13 @@ static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple) {
         }
         rt_string_builder_push(sb, elem_str);
     }
+}
+
+static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple) {
+    int64_t sb = rt_string_builder_new();
+    if (!sb) return rt_string_new((const uint8_t*)(is_tuple ? "()" : "[]"), 2);
+    rt_string_builder_push(sb, rt_string_new((const uint8_t*)(is_tuple ? "(" : "["), 1));
+    rt_core_push_array_elements(sb, array);
     rt_string_builder_push(sb, rt_string_new((const uint8_t*)(is_tuple ? ")" : "]"), 1));
     return rt_string_builder_finish(sb);
 }
@@ -6292,7 +6300,7 @@ typedef struct RtEnumNameSlot {
     int64_t len;
     int64_t arity;
 } RtEnumNameSlot;
-static RtEnumNameSlot rt_enum_name_slots[RT_ENUM_NAME_SLOTS];
+SPL_BSS_SECTION("spl_enum_names") static RtEnumNameSlot rt_enum_name_slots[RT_ENUM_NAME_SLOTS];
 
 static RtEnumNameSlot* rt_enum_name_find(uint64_t key, int claim) {
     uint64_t h = key * 0x9E3779B97F4A7C15ull;
@@ -6364,13 +6372,9 @@ static int64_t rt_core_format_enum(RtCoreEnum* e) {
     int64_t sb = rt_string_builder_new();
     rt_string_builder_push(sb, name_str);
     rt_string_builder_push(sb, rt_string_new((const uint8_t*)"(", 1));
-    SplArray* items = slot->arity > 1 ? (SplArray*)(uintptr_t)e->payload : NULL;
-    if (items && rt_core_array_ptr(items)) {
-        int64_t n = rt_array_len(items);
-        for (int64_t i = 0; i < n; i++) {
-            if (i > 0) rt_string_builder_push(sb, rt_string_new((const uint8_t*)", ", 2));
-            rt_string_builder_push(sb, rt_to_string(rt_array_get(items, i)));
-        }
+    RtCoreArray* items = slot->arity > 1 ? rt_core_array_ptr((SplArray*)(uintptr_t)e->payload) : NULL;
+    if (items) {
+        rt_core_push_array_elements(sb, items);
     } else {
         rt_string_builder_push(sb, rt_to_string(e->payload));
     }
@@ -9836,33 +9840,39 @@ int64_t rt_string_to_int_lenient(int64_t value) {
     return rt_string_to_int(value);
 }
 
+SPL_TEXT_SECTION("spl_print_str")
 void rt_print_str(const uint8_t* ptr, uint64_t len) {
     rt_core_write_bytes(stdout, ptr, len);
     fflush(stdout);
 }
 
+SPL_TEXT_SECTION("spl_println_str")
 void rt_println_str(const uint8_t* ptr, uint64_t len) {
     rt_print_str(ptr, len);
     fputc('\n', stdout);
     fflush(stdout);
 }
 
+SPL_TEXT_SECTION("spl_eprint_str")
 void rt_eprint_str(const uint8_t* ptr, uint64_t len) {
     rt_core_write_bytes(stderr, ptr, len);
     fflush(stderr);
 }
 
+SPL_TEXT_SECTION("spl_eprintln_str")
 void rt_eprintln_str(const uint8_t* ptr, uint64_t len) {
     rt_eprint_str(ptr, len);
     fputc('\n', stderr);
     fflush(stderr);
 }
 
+SPL_TEXT_SECTION("spl_print_value")
 void rt_print_value(int64_t value) {
     rt_core_print_value_to(stdout, value);
     fflush(stdout);
 }
 
+SPL_TEXT_SECTION("spl_println_value")
 void rt_println_value(int64_t value) {
     rt_core_print_value_to(stdout, value);
     fputc('\n', stdout);
@@ -9873,23 +9883,28 @@ void rt_println_value(int64_t value) {
  * equivalent forwarding aliases can share a COFF section with rt_print/ln;
  * selecting the raw-string C functions then discards that Rust section.
  * Forward to the same tagged owners already selected above, not rt_print. */
+SPL_TEXT_SECTION("spl_value_print")
 void rt_value_print(int64_t value) {
     rt_print_value(value);
 }
 
+SPL_TEXT_SECTION("spl_value_println")
 void rt_value_println(int64_t value) {
     rt_println_value(value);
 }
 
+SPL_TEXT_SECTION("spl_serial_println")
 void serial_println(int64_t value) {
     rt_println_value(value);
 }
 
+SPL_TEXT_SECTION("spl_eprint_value")
 void rt_eprint_value(int64_t value) {
     rt_core_print_value_to(stderr, value);
     fflush(stderr);
 }
 
+SPL_TEXT_SECTION("spl_eprintln_value")
 void rt_eprintln_value(int64_t value) {
     rt_core_print_value_to(stderr, value);
     fputc('\n', stderr);
@@ -9943,16 +9958,19 @@ SPL_BSS_SECTION("spl_startup_args") static int rt_core_argc = 0;
 SPL_BSS_SECTION("spl_startup_args") static char** rt_core_argv = NULL;
 SPL_BSS_SECTION("spl_startup_args") static char** rt_core_filtered_argv = NULL;
 
+SPL_TEXT_SECTION("spl_init_args")
 SPL_WEAK void spl_init_args(int argc, char** argv) {
     rt_core_argc = simple_runtime_filter_startup_args(
         argc, argv, &rt_core_filtered_argv, &rt_core_argv);
     rt_install_crash_handler();
 }
 
+SPL_TEXT_SECTION("spl_arg_count")
 SPL_WEAK int64_t spl_arg_count(void) {
     return (int64_t)rt_core_argc;
 }
 
+SPL_TEXT_SECTION("spl_get_arg")
 SPL_WEAK const char* spl_get_arg(int64_t idx) {
     if (idx < 0 || idx >= rt_core_argc) return "";
     return rt_core_argv && rt_core_argv[idx] ? rt_core_argv[idx] : "";
@@ -10503,7 +10521,7 @@ uint64_t unsafe_addr_of(int64_t value) {
     return (uint64_t)value;
 }
 
-static uint64_t rt_host_cr3;
+SPL_BSS_SECTION("spl_host_cr3") static uint64_t rt_host_cr3;
 
 uint64_t rt_read_cr3(void) {
     return rt_host_cr3;
@@ -10830,7 +10848,7 @@ struct rt_dma_host_slot {
     int      in_use;
 };
 
-static struct rt_dma_host_slot g_rt_dma_host_slots[RT_DMA_HOST_MAX_SLOTS];
+SPL_BSS_SECTION("spl_dma_host") static struct rt_dma_host_slot g_rt_dma_host_slots[RT_DMA_HOST_MAX_SLOTS];
 
 #if !defined(_WIN32)
 /* posix_memalign is in POSIX-2001; declare explicitly so this file
@@ -11637,7 +11655,7 @@ typedef struct RtCoreRcSet {
     size_t tombs;
 } RtCoreRcSet;
 
-static RtCoreRcSet rt_core_rc_table = {0};
+SPL_BSS_SECTION("spl_core_rc") static RtCoreRcSet rt_core_rc_table = {0};
 
 static uint32_t* core_rc_set_find(RtCoreRcSet* set, uintptr_t p) {
     if (set->cap == 0) return NULL;
@@ -12176,7 +12194,7 @@ static uint32_t rt_sha256_rotr(uint32_t value, unsigned shift) {
 }
 
 static void rt_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
-    static const uint32_t k[64] = {
+    SPL_RODATA_SECTION("spl_crypto_sha256") static const uint32_t k[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
         0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
         0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
@@ -12311,7 +12329,7 @@ static uint64_t spl_sha512_rotr(uint64_t value, unsigned shift) {
 }
 
 static void spl_sha512_compress(uint64_t state[8], const uint8_t block[128]) {
-    static const uint64_t k[80] = {
+    SPL_RODATA_SECTION("spl_crypto_sha512") static const uint64_t k[80] = {
         0x428a2f98d728ae22ull, 0x7137449123ef65cdull, 0xb5c0fbcfec4d3b2full, 0xe9b5dba58189dbbcull,
         0x3956c25bf348b538ull, 0x59f111f1b605d019ull, 0x923f82a4af194f9bull, 0xab1c5ed5da6d8118ull,
         0xd807aa98a3030242ull, 0x12835b0145706fbeull, 0x243185be4ee4b28cull, 0x550c7dc3d5ffb4e2ull,
@@ -12429,7 +12447,7 @@ static int64_t spl_sha2_512_family_digest(int64_t data_value, const uint64_t iv[
 }
 
 int64_t rt_sha512_digest(int64_t data_value) {
-    static const uint64_t iv[8] = {
+    SPL_RODATA_SECTION("spl_crypto_sha512") static const uint64_t iv[8] = {
         0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
         0x510e527fade682d1ull, 0x9b05688c2b3e6c1full, 0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull
     };
@@ -12437,7 +12455,7 @@ int64_t rt_sha512_digest(int64_t data_value) {
 }
 
 int64_t rt_sha384_digest(int64_t data_value) {
-    static const uint64_t iv[8] = {
+    SPL_RODATA_SECTION("spl_crypto_sha384") static const uint64_t iv[8] = {
         0xcbbb9d5dc1059ed8ull, 0x629a292a367cd507ull, 0x9159015a3070dd17ull, 0x152fecd8f70e5939ull,
         0x67332667ffc00b31ull, 0x8eb44a8768581511ull, 0xdb0c2e0d64f98fa7ull, 0x47b5481dbefa4fa4ull
     };
@@ -12447,7 +12465,7 @@ int64_t rt_sha384_digest(int64_t data_value) {
 /* Native twin of value/pbkdf2_native.rs. Reuse the SHA-512 compression owner,
  * and keep the iteration loop allocation-free rather than retaining one
  * registered runtime array per intermediate HMAC. */
-static const uint64_t spl_pbkdf512_iv[8] = {
+SPL_RODATA_SECTION("spl_crypto_pbkdf512") static const uint64_t spl_pbkdf512_iv[8] = {
     0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull,
     0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
     0x510e527fade682d1ull, 0x9b05688c2b3e6c1full,
@@ -14153,7 +14171,7 @@ typedef struct RtEnumInternEntry {
     int64_t payload;
     int64_t value;
 } RtEnumInternEntry;
-static RtEnumInternEntry rt_enum_intern_table[RT_ENUM_INTERN_MAX];
+SPL_BSS_SECTION("spl_enum_intern") static RtEnumInternEntry rt_enum_intern_table[RT_ENUM_INTERN_MAX];
 /* Entries reserved so far; an entry is visible only through the index. */
 SPL_BSS_SECTION("spl_enum") static _Atomic int rt_enum_intern_count = 0;
 /* Open-addressing index over the table: entry number + 1, 0 = empty. The
@@ -14166,7 +14184,7 @@ SPL_BSS_SECTION("spl_enum") static _Atomic int rt_enum_intern_count = 0;
 #define RT_ENUM_INTERN_INDEX_SLOTS (RT_ENUM_INTERN_MAX * 2) /* at most half full */
 _Static_assert((RT_ENUM_INTERN_INDEX_SLOTS & (RT_ENUM_INTERN_INDEX_SLOTS - 1)) == 0 &&
     RT_ENUM_INTERN_MAX < 65535, "enum intern index: power-of-two slots, 16-bit entry numbers");
-static _Atomic uint16_t rt_enum_intern_index[RT_ENUM_INTERN_INDEX_SLOTS];
+SPL_BSS_SECTION("spl_enum_intern") static _Atomic uint16_t rt_enum_intern_index[RT_ENUM_INTERN_INDEX_SLOTS];
 
 static inline size_t enum_intern_slot(int32_t enum_id, int32_t discriminant, int64_t payload) {
     uint64_t h = (uint64_t)payload ^ ((uint64_t)(uint32_t)enum_id << 32) ^
@@ -14179,7 +14197,7 @@ static inline size_t enum_intern_slot(int32_t enum_id, int32_t discriminant, int
 
 #if defined(RT_ENUM_INTERN_PROBE_COUNTER)
 /* Selfcheck only: index slots visited by enum_intern_find. */
-static _Atomic uint64_t enum_intern_probe_count = 0;
+SPL_BSS_SECTION("spl_enum_intern") static _Atomic uint64_t enum_intern_probe_count = 0;
 #endif
 
 /* The interned object for the key, or 0. */
@@ -14271,8 +14289,8 @@ typedef struct RtEnumUnitSingleton {
     int64_t value;
     struct RtEnumUnitSingleton* _Atomic next;
 } RtEnumUnitSingleton;
-static RtEnumUnitSingleton* _Atomic rt_enum_unit_singletons = NULL;
-static _Atomic int64_t rt_option_none_singleton = 0;
+SPL_BSS_SECTION("spl_enum_unit") static RtEnumUnitSingleton* _Atomic rt_enum_unit_singletons = NULL;
+SPL_BSS_SECTION("spl_enum_unit") static _Atomic int64_t rt_option_none_singleton = 0;
 
 static int64_t enum_unit_singleton_find(RtEnumUnitSingleton* from, RtEnumUnitSingleton* stop,
                                         int32_t enum_id, int32_t discriminant, int64_t payload) {
@@ -16692,7 +16710,7 @@ int64_t rt_typed_bytes_u8_data_at(int64_t data_ptr, int64_t index) {
 
 /* ---- heap.rs: rt_mem_attr_enabled / rt_mem_attr_set_owner ---------------- */
 
-static int rt_bucket2_mem_attr_gate = -1; /* -1 unresolved, 0 off, 1 on */
+SPL_DATA_SECTION("spl_bucket2") static int rt_bucket2_mem_attr_gate = -1; /* -1 unresolved, 0 off, 1 on */
 int64_t rt_mem_attr_enabled(void) {
     if (rt_bucket2_mem_attr_gate < 0) {
         char* v = rt_env_owned("SIMPLE_MEM_ATTR");
@@ -16729,12 +16747,12 @@ void rt_mem_attr_set_owner(const uint8_t* name_ptr, uint64_t name_len) {
  * (single static level + a bounded linear-scan scope table), matching this
  * lane's general no-locking convention; the Rust twin uses a Mutex<HashMap>.
  * --------------------------------------------------------------------- */
-static int64_t rt_bucket2_log_global_level = 4; /* INFO, matches log_sffi.rs default */
+SPL_DATA_SECTION("spl_bucket2") static int64_t rt_bucket2_log_global_level = 4; /* INFO, matches log_sffi.rs default */
 #define RT_BUCKET2_LOG_SCOPE_MAX 64
 #define RT_BUCKET2_LOG_SCOPE_NAME_MAX 64
 typedef struct { char name[RT_BUCKET2_LOG_SCOPE_NAME_MAX]; size_t name_len; uint8_t level; } RtBucket2LogScope;
-static RtBucket2LogScope rt_bucket2_log_scopes[RT_BUCKET2_LOG_SCOPE_MAX];
-static size_t rt_bucket2_log_scope_count = 0;
+SPL_BSS_SECTION("spl_bucket2") static RtBucket2LogScope rt_bucket2_log_scopes[RT_BUCKET2_LOG_SCOPE_MAX];
+SPL_BSS_SECTION("spl_bucket2") static size_t rt_bucket2_log_scope_count = 0;
 
 void rt_log_set_global_level(int64_t level) {
     if (level < 0) level = 0;
@@ -19351,7 +19369,7 @@ int64_t rt_http_download(int64_t url_value, int64_t output_path_value) {
 }
 
 static void rt_glyph_pattern(uint8_t ch, uint8_t out[7]) {
-    static const uint8_t upper[26][7] = {
+    SPL_RODATA_SECTION("spl_glyph") static const uint8_t upper[26][7] = {
         {14,17,17,31,17,17,17}, {30,17,17,30,17,17,30}, {15,16,16,16,16,16,15},
         {30,17,17,17,17,17,30}, {31,16,16,30,16,16,31}, {31,16,16,30,16,16,16},
         {15,16,16,23,17,17,15}, {17,17,17,31,17,17,17}, {31,4,4,4,4,4,31},
@@ -19362,7 +19380,7 @@ static void rt_glyph_pattern(uint8_t ch, uint8_t out[7]) {
         {17,17,17,17,17,10,4}, {17,17,21,21,21,21,10}, {17,17,10,4,10,17,17},
         {17,17,10,4,4,4,4}, {31,1,2,4,8,16,31},
     };
-    static const uint8_t digits[10][7] = {
+    SPL_RODATA_SECTION("spl_glyph") static const uint8_t digits[10][7] = {
         {14,17,19,21,25,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31},
         {30,1,1,14,1,1,30}, {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
         {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8}, {14,17,17,14,17,17,14},
@@ -22909,7 +22927,7 @@ int64_t rt_file_hash(int64_t path_value) {
  * std.common.crypto.xxh3. Not collision-resistant: used for local cache
  * indexing only (the frontend parse-cache key). The 64x64->128 multiply is
  * built from 32-bit limbs because MSVC has no unsigned __int128. */
-static const uint8_t xxh3c_secret[192] = {
+SPL_RODATA_SECTION("spl_xxh3") static const uint8_t xxh3c_secret[192] = {
     0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
     0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
     0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
@@ -23904,9 +23922,9 @@ int64_t rt_event_loop_deregister(int64_t kqfd, int64_t fd) {
     return ok;
 }
 
-static int64_t poll_results[256];
-static int64_t poll_ready[256];
-static int64_t poll_tokens[256];
+SPL_BSS_SECTION("spl_poll") static int64_t poll_results[256];
+SPL_BSS_SECTION("spl_poll") static int64_t poll_ready[256];
+SPL_BSS_SECTION("spl_poll") static int64_t poll_tokens[256];
 
 int64_t rt_event_loop_poll(int64_t kqfd, int64_t max_events, int64_t timeout_ms) {
     struct kevent events[256];
@@ -24276,7 +24294,7 @@ int64_t rt_io_tcp_read(int64_t fd, int64_t size) {
 
 #if defined(RT_IO_TCP_LINE_SYSCALL_COUNTER)
 /* Selfcheck only: recv/read calls issued by rt_io_tcp_take_line. */
-static _Atomic uint64_t rt_io_tcp_line_syscall_count = 0;
+SPL_BSS_SECTION("spl_tcp") static _Atomic uint64_t rt_io_tcp_line_syscall_count = 0;
 #define RT_IO_TCP_LINE_SYSCALL() \
     atomic_fetch_add_explicit(&rt_io_tcp_line_syscall_count, 1, memory_order_relaxed)
 #else
@@ -24859,8 +24877,8 @@ typedef struct {
     int             closed, in_use;
 } RtChannel;
 
-static RtChannel rt_channels[RT_CHAN_MAX];
-static int rt_chan_init_done = 0;
+SPL_BSS_SECTION("spl_channel") static RtChannel rt_channels[RT_CHAN_MAX];
+SPL_BSS_SECTION("spl_channel") static int rt_chan_init_done = 0;
 
 static int64_t rt_channel_alloc_with_limit(int max_capacity) {
     if (!rt_chan_init_done) { rt_chan_init_done = 1; memset(rt_channels, 0, sizeof(rt_channels)); }
@@ -25170,6 +25188,7 @@ int32_t rt_cuda_sm_version(int32_t device) {
  * Runtime Lifecycle (called by entry point)
  * ================================================================ */
 
+SPL_TEXT_SECTION("spl_runtime_init")
 void __simple_runtime_init(void) {
 }
 
@@ -25225,6 +25244,7 @@ void __simple_runtime_init(void) {
 #define SIMPLE_STARTUP_ASPECT_SEP ':'
 #endif
 
+SPL_TEXT_SECTION("spl_startup_before_main")
 static int simple_startup_load_aspect_pack(const char *path) {
     void *library = NULL;
     /* Casting a data pointer to a function pointer is undefined in C99 but
@@ -25282,6 +25302,7 @@ static int simple_startup_load_aspect_pack(const char *path) {
     return 0;
 }
 
+SPL_TEXT_SECTION("spl_startup_before_main")
 static int simple_startup_load_aspect_spec(const char *spec) {
     size_t start = 0;
     size_t i;
@@ -25335,6 +25356,7 @@ int __simple_check_disabled_startup_extensions_v1(int argc, char **argv) {
 }
 #endif
 
+SPL_TEXT_SECTION("spl_startup_before_main")
 int __simple_startup_before_main(int argc, char **argv) {
     char *spec = NULL;
     if (rt_env_snapshot(SIMPLE_STARTUP_ASPECT_ENV, &spec) != 0) {
@@ -25378,6 +25400,7 @@ int __simple_startup_before_main(int argc, char **argv) {
     return 0;
 }
 
+SPL_TEXT_SECTION("spl_runtime_shutdown")
 void __simple_runtime_shutdown(void) {
     fflush(stdout);
     fflush(stderr);
@@ -25407,6 +25430,7 @@ void __simple_runtime_shutdown(void) {
  *       worse than the real thing (the program still dies).
  */
 
+SPL_TEXT_SECTION("spl_trap_unimplemented")
 void rt_trap_unimplemented(const char *symbol) {
     fprintf(stderr,
             "simple runtime: unimplemented runtime entrypoint `%s` was called.\n"
