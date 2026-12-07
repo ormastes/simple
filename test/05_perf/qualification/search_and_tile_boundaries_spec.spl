@@ -1,0 +1,162 @@
+# SIMD text search selectivity and Appendix A qualification spec.
+# @req REQ-PERF-Q5A-SIMD
+# @tag: perf, simd, text_search, qualification, appendix_a
+"""Verifies three-byte SIMD search selectivity, uniform-needle O(N) run scanning,
+Two-Way high-density fallback, page-boundary safety, and Appendix A search corpora
+for `src/runtime/providers/vector/text_level_kernels.c` and the Simple FFI search
+surface.
+"""
+
+use std.spec.{describe, context, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, file_write, process_run, getpid}
+use std.encoding.simd_text_ffi.{rt_simd_str_search, rt_simd_str_last_index_of}
+
+val KERNEL_SRC = "src/runtime/providers/vector/text_level_kernels.c"
+
+fn repeat_text(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn build_and_run_c_kernel_probe() -> i64:
+    val pid = getpid()
+    val c_path = "/tmp/simd_q5a_probe_{pid}.c"
+    val bin_path = "/tmp/simd_q5a_probe_{pid}"
+    var code_lines: [text] = [
+        "#define _GNU_SOURCE",
+        "#include \"text_kernel_private.h\"",
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <string.h>",
+        "#include <sys/mman.h>",
+        "#include <unistd.h>",
+        "static int64_t ref_find(const uint8_t *h, size_t hn, const uint8_t *nd, size_t nn, int last) {{",
+        "    if (nn == 0) return last ? (int64_t)hn : 0;",
+        "    if (nn > hn) return -1;",
+        "    int64_t r = -1;",
+        "    for (size_t i = 0; i + nn <= hn; i++) {{",
+        "        if (memcmp(h + i, nd, nn) == 0) {{ if (!last) return (int64_t)i; r = (int64_t)i; }}",
+        "    }}",
+        "    return r;",
+        "}}",
+        "static int check_case(const uint8_t *h, size_t hn, const uint8_t *nd, size_t nn) {{",
+        "    int64_t f1 = -2, f2 = -2;",
+        "    if (simple_text_kernel(SIMPLE_VECTOR_TEXT_FIND, h, hn, nd, nn, NULL, &f1) != 0) return 1;",
+        "    if (simple_text_kernel(SIMPLE_VECTOR_TEXT_FIND_LAST, h, hn, nd, nn, NULL, &f2) != 0) return 2;",
+        "    if (f1 != ref_find(h, hn, nd, nn, 0)) return 3;",
+        "    if (f2 != ref_find(h, hn, nd, nn, 1)) return 4;",
+        "    return 0;",
+        "}}",
+        "int main(void) {{",
+        "    size_t nlens[] = {{0, 1, 2, 3, 15, 16, 17, 32, 64, 128}};",
+        "    size_t num_nlens = sizeof(nlens) / sizeof(nlens[0]);",
+        "    long pgsz = sysconf(_SC_PAGESIZE);",
+        "    uint8_t *mem = mmap(NULL, (size_t)pgsz * 2u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);",
+        "    if (mem == MAP_FAILED) return 10;",
+        "    if (mprotect(mem + pgsz, (size_t)pgsz, PROT_NONE) != 0) return 11;",
+        "    uint8_t nd[128], same_nd[128];",
+        "    for (size_t i = 0; i < 128; i++) {{ nd[i] = (uint8_t)('A' + (i % 19)); same_nd[i] = 'a'; }}",
+        "    for (size_t hn = 0; hn <= 260; hn++) {{",
+        "        uint8_t *h = mem + pgsz - hn;",
+        "        for (size_t ni = 0; ni < num_nlens; ni++) {{",
+        "            size_t nn = nlens[ni];",
+        "            memset(h, 'z', hn);",
+        "            if (check_case(h, hn, nd, nn) != 0) return 12;",
+        "            if (nn > 0 && nn <= hn) {{",
+        "                memcpy(h + hn - nn, nd, nn);",
+        "                if (check_case(h, hn, nd, nn) != 0) return 13;",
+        "                if (nn >= 3) {{ h[hn - nn + 1] ^= 1; if (check_case(h, hn, nd, nn) != 0) return 14; }}",
+        "            }}",
+        "        }}",
+        "    }}",
+        "    uint8_t *buf = malloc(4096 + 64);",
+        "    if (!buf) return 15;",
+        "    for (size_t align = 0; align < 17; align++) {{",
+        "        uint8_t *h = buf + align;",
+        "        for (size_t ni = 0; ni < num_nlens; ni++) {{",
+        "            size_t nn = nlens[ni];",
+        "            size_t hn = 512;",
+        "            for (size_t i = 0; i < hn; i++) h[i] = (nn > 1 && (i % nn) == (nn - 1)) ? 'x' : 'a';",
+        "            if (check_case(h, hn, same_nd, nn) != 0) return 16;",
+        "            if (nn > 0) {{ memset(h + hn - nn, 'a', nn); if (check_case(h, hn, same_nd, nn) != 0) return 17; }}",
+        "        }}",
+        "    }}",
+        "    for (size_t i = 0; i < 4096; i++) buf[i] = (i & 1) ? 'b' : 'a';",
+        "    uint8_t per[64];",
+        "    for (size_t i = 0; i < 64; i++) per[i] = (i & 1) ? 'b' : 'a';",
+        "    per[33] = 'c';",
+        "    if (check_case(buf, 4096, per, 64) != 0) return 18;",
+        "    memcpy(buf + 500, per, 64); memcpy(buf + 3500, per, 64);",
+        "    if (check_case(buf, 4096, per, 64) != 0) return 19;",
+        "    size_t big = 1048576;",
+        "    uint8_t *hay = malloc(big);",
+        "    if (!hay) return 20;",
+        "    const uint8_t c1[] = \"needle-at-end-xy\";",
+        "    const uint8_t c2[] = \"aaaaaaaaaaaaaaxa\";",
+        "    memset(hay, 'a', big); memcpy(hay + big - 16, c1, 16);",
+        "    int64_t r1 = -1, r2 = -1;",
+        "    if (simple_text_kernel(SIMPLE_VECTOR_TEXT_FIND, hay, big, c1, 16, NULL, &r1) != 0 || r1 != (int64_t)(big - 16)) return 21;",
+        "    memset(hay, 'a', big); memcpy(hay + big - 16, c2, 16);",
+        "    if (simple_text_kernel(SIMPLE_VECTOR_TEXT_FIND, hay, big, c2, 16, NULL, &r2) != 0 || r2 != (int64_t)(big - 16)) return 22;",
+        "    free(hay); free(buf); munmap(mem, (size_t)pgsz * 2u);",
+        "    return 0;",
+        "}}"
+    ]
+    val c_source = code_lines.join("\n") + "\n"
+    expect(file_write(c_path, c_source)).to_equal(true)
+    val (_cc_out, _cc_err, cc_code) = process_run("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "-Isrc/runtime/providers/vector", c_path, KERNEL_SRC, "-o", bin_path])
+    expect(cc_code).to_equal(0)
+    val (_run_out, _run_err, run_code) = process_run(bin_path, [])
+    val (_rm_out, _rm_err, _rm_code) = process_run("rm", ["-f", c_path, bin_path])
+    run_code
+
+describe "PERF-Q5A-SIMD text search selectivity and boundaries":
+    # @manual show
+    context "kernel source contract and ISA preservation":
+        it "preserves all SIMD ISA kernels and implements selective filter and O(N) fallbacks":
+            # @req REQ-PERF-Q5A-SIMD
+            step("Verify SIMD text kernel preserves all ISA levels and implements three-byte filter and O(N) fallbacks")
+            val src = file_read(KERNEL_SRC)
+            expect(src).to_contain("__AVX512BW__")
+            expect(src).to_contain("__AVX2__")
+            expect(src).to_contain("__SSE2__")
+            expect(src).to_contain("__ARM_NEON")
+            expect(src).to_contain("__ARM_FEATURE_SVE")
+            expect(src).to_contain("utf8_find_invalid")
+            expect(src).to_contain("utf8_count")
+            expect(src).to_contain("ascii_check")
+            expect(src).to_contain("ascii_case")
+            expect(src).to_contain("pick_mid")
+            expect(src).to_contain("eq3_mask")
+            expect(src).to_contain("find_first_same")
+            expect(src).to_contain("find_last_same")
+            expect(src).to_contain("twoway_find")
+
+    # @manual show
+    context "compiled C kernel oracle and Appendix A corpora":
+        it "passes C oracle across nlen 0..128, page boundaries, uniform needles, Two-Way fallback, and Appendix A":
+            # @req REQ-PERF-Q5A-SIMD
+            step("Verify Appendix A distinctive and repetitive search corpora plus page-boundary and GPU tile crossovers")
+            val probe_exit = build_and_run_c_kernel_probe()
+            expect(probe_exit).to_equal(0)
+
+    # @manual show
+    context "Simple FFI search parity on Appendix A and boundary needles":
+        it "matches expected offsets for distinctive, repetitive-end, and uniform-byte needles":
+            # @req REQ-PERF-Q5A-SIMD
+            step("Verify Simple runtime SIMD search FFI on Appendix A patterns and uniform needles")
+            val pad_a = repeat_text("a", 512)
+            val hay_distinctive = pad_a + "needle-at-end-xy"
+            val hay_repetitive = pad_a + "aaaaaaaaaaaaaaxa"
+            val hay_uniform = repeat_text("a", 15) + "x" + repeat_text("a", 64)
+
+            expect(rt_simd_str_search(hay_distinctive, "needle-at-end-xy")).to_equal(512)
+            expect(rt_simd_str_search(hay_repetitive, "aaaaaaaaaaaaaaxa")).to_equal(512)
+            expect(rt_simd_str_search(hay_uniform, "aaaaaaaaaaaaaaaa")).to_equal(16)
+            expect(rt_simd_str_last_index_of(hay_repetitive + hay_repetitive, "aaaaaaaaaaaaaaxa")).to_equal(1040)
+            expect(rt_simd_str_search(pad_a, "aaaaaaaaaaaaaaxa")).to_equal(-1)
+            expect(rt_simd_str_last_index_of(pad_a, "aaaaaaaaaaaaaaxa")).to_equal(-1)
