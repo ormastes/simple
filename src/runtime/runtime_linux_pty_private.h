@@ -1,6 +1,10 @@
 #ifndef SIMPLE_RUNTIME_LINUX_PTY_PRIVATE_H
 #define SIMPLE_RUNTIME_LINUX_PTY_PRIVATE_H
 
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#endif
+
 /* Included by runtime_process.c after the POSIX process and text helpers. */
 enum { LINUX_PTY_SLOTS = 64, LINUX_PTY_GRACE_MS = 1000, LINUX_PTY_KILL_MS = 5000 };
 struct LinuxPty {
@@ -55,6 +59,25 @@ static int linux_pty_above_stdio(int fd) {
     return next;
 }
 
+static char** linux_pty_environ(void) {
+#if defined(__APPLE__)
+    return *_NSGetEnviron();
+#else
+    return environ;
+#endif
+}
+
+static int linux_pty_addchdir(posix_spawn_file_actions_t* actions, const char* cwd) {
+#if defined(__APPLE__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return posix_spawn_file_actions_addchdir_np(actions, cwd);
+#pragma clang diagnostic pop
+#else
+    return posix_spawn_file_actions_addchdir_np(actions, cwd);
+#endif
+}
+
 int32_t rt_pty_open(int32_t rows, int32_t cols) {
     pthread_once(&linux_ptys_once, linux_pty_init);
     for (int i = 0; i < LINUX_PTY_SLOTS; ++i) {
@@ -64,7 +87,16 @@ int32_t rt_pty_open(int32_t rows, int32_t cols) {
             pthread_mutex_unlock(&slot->lock);
             continue;
         }
-        int master = linux_pty_above_stdio(posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK));
+        int raw_master = posix_openpt(O_RDWR | O_NOCTTY);
+        if (raw_master >= 0) {
+            int fl = fcntl(raw_master, F_GETFL, 0);
+            if (fcntl(raw_master, F_SETFD, FD_CLOEXEC) != 0 || fl < 0 ||
+                fcntl(raw_master, F_SETFL, fl | O_NONBLOCK) != 0) {
+                close(raw_master);
+                raw_master = -1;
+            }
+        }
+        int master = linux_pty_above_stdio(raw_master);
         int slave = -1;
         if (master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0 &&
             ptsname_r(master, slot->slave_name, sizeof(slot->slave_name)) == 0) {
@@ -109,16 +141,22 @@ static pid_t linux_pty_spawn_locked(struct LinuxPty* slot, const char* program, 
     /* The child becomes a session leader before opening the slave. Opening it
      * without O_NOCTTY assigns the controlling terminal to that session. */
     pid_t child = -1;
-    if ((!cwd || !*cwd || posix_spawn_file_actions_addchdir_np(&actions, cwd) == 0) &&
+    if ((!cwd || !*cwd || linux_pty_addchdir(&actions, cwd) == 0) &&
         posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, slot->slave_name, O_RDWR, 0) == 0 &&
         posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) == 0 &&
         posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) == 0 &&
         /* A PTY child owns stdio only. Inherited request sockets would keep
          * client connections alive after their owner closes them. */
+#if defined(__APPLE__)
+        posix_spawnattr_setsigmask(&attr, &empty) == 0 &&
+        posix_spawnattr_setsigdefault(&attr, &defaults) == 0 &&
+        posix_spawnattr_setflags(&attr, (short)(POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0) {
+#else
         posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) == 0 &&
         posix_spawnattr_setsigmask(&attr, &empty) == 0 &&
         posix_spawnattr_setsigdefault(&attr, &defaults) == 0 &&
         posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) == 0) {
+#endif
         error = search ? posix_spawnp(&child, program, &actions, &attr, argv, environment)
                        : posix_spawn(&child, program, &actions, &attr, argv, environment);
         if (error) child = -1;
@@ -150,8 +188,9 @@ int64_t rt_pty_spawn(int32_t handle, int64_t program) {
     struct LinuxPty* slot = linux_pty_lock(handle);
     pid_t child = -1;
     if (slot) {
-        child = linux_pty_spawn_locked(slot, command, argv, NULL, environ, true);
-        if (child < 0) child = linux_pty_spawn_locked(slot, "/bin/sh", shell_argv, NULL, environ, false);
+        char** host_env = linux_pty_environ();
+        child = linux_pty_spawn_locked(slot, command, argv, NULL, host_env, true);
+        if (child < 0) child = linux_pty_spawn_locked(slot, "/bin/sh", shell_argv, NULL, host_env, false);
         pthread_mutex_unlock(&slot->lock);
     }
     free(line);
@@ -215,8 +254,9 @@ int64_t rt_pty_spawn_exec_v1(int32_t handle, const char* program, SplArray* args
     }
     size_t n_args = (size_t)rt_array_len(args);
     size_t n_changes = (size_t)rt_array_len(changes);
+    char** host_env = linux_pty_environ();
     size_t used = 0;
-    while (environ[used]) ++used;
+    while (host_env[used]) ++used;
     if (n_args > SIZE_MAX / sizeof(char*) - 2 ||
         n_changes > SIZE_MAX / sizeof(char*) - used - 1) return -1;
     char** argv = calloc(n_args + 2, sizeof(char*));
@@ -224,7 +264,7 @@ int64_t rt_pty_spawn_exec_v1(int32_t handle, const char* program, SplArray* args
     pid_t child = -1;
     if (argv && environment) {
         argv[0] = (char*)program;
-        memcpy(environment, environ, used * sizeof(char*));
+        memcpy(environment, host_env, used * sizeof(char*));
         bool valid = true;
         for (size_t i = 0; i < n_args; ++i) {
             argv[i + 1] = (char*)linux_pty_text(rt_array_get_text(args, (int64_t)i));

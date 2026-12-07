@@ -203,6 +203,31 @@ val INTERP_ATOMIC_HANDLE_BASE: i64 = 2097152
 var interp_mutex_values: [Value] = []
 var interp_mutex_locked: [bool] = []
 val INTERP_MUTEX_HANDLE_BASE: i64 = 3145728
+var interp_bdd_executed_total: i64 = 0
+var interp_bdd_failed_total: i64 = 0
+
+fn interpreter_bdd_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_bdd_executed_total":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_bdd_executed_total takes no arguments", None)))
+        return Some(Ok(Value.Int(interp_bdd_executed_total)))
+    if name == "rt_bdd_failed_total":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_bdd_failed_total takes no arguments", None)))
+        return Some(Ok(Value.Int(interp_bdd_failed_total)))
+    if name == "rt_bdd_record_result":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_bdd_record_result takes one argument", None)))
+        var passed = false
+        match args[0]:
+            case Value.Int(v): passed = v != 0
+            case Value.Bool(b): passed = b
+            case _: return Some(Err(BackendError.type_error("rt_bdd_record_result argument must be integer or bool", None)))
+        interp_bdd_executed_total = interp_bdd_executed_total + 1
+        if not passed:
+            interp_bdd_failed_total = interp_bdd_failed_total + 1
+        return Some(Ok(Value.Unit))
+    None
 
 fn interp_abi_ints(name: text, args: [Value], arity: i64) -> Result<[i64], BackendError>:
     if args.len() != arity:
@@ -963,6 +988,17 @@ fn interpreter_run_abi_typed(name: text, owner: text, external: bool, args: [Val
     if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
     if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
     if name.starts_with("rt_math_"): return interpreter_math_abi(name, args)
+    if name.starts_with("rt_bdd_"):
+        val bdd_res = interpreter_bdd_abi(name, args)
+        if bdd_res.?: return bdd_res
+    if name == "rt_is_interpreter_runtime":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_is_interpreter_runtime takes no arguments", None)))
+        return Some(Ok(Value.Bool(true)))
+    if name == "rt_is_jit_runtime":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_is_jit_runtime takes no arguments", None)))
+        return Some(Ok(Value.Bool(false)))
     # rt_platform_name had no binding here, so the extern's empty body returned
     # nil (unregistered_extern_silent_nil class) and host_path called .lower()
     # on it. Every declarer types it as non-optional text; the name is one
