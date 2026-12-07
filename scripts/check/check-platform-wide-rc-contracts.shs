@@ -77,6 +77,15 @@ check_repo_contracts() {
     fi
   done
 
+  grep -Fq 'caret_devhub' "$_tools_yml" || {
+    echo "FAIL — $_tools_yml missing caret_devhub tool set documentation" >&2
+    return 1
+  }
+  grep -Fq 'CARET_DEVHUB_TOOLS="caret,cs,devhub"' "$_cr_root/scripts/release/cross-compile-platform-tools.shs" || {
+    echo "FAIL — $_cr_root/scripts/release/cross-compile-platform-tools.shs missing CARET_DEVHUB_TOOLS=\"caret,cs,devhub\"" >&2
+    return 1
+  }
+
   if [ "$RUN_SELFTESTS" -eq 1 ]; then
     sh "$_cr_root/scripts/release/cross-compile-platform-rc.shs" --selftest
     sh "$_cr_root/scripts/release/native-platform-rc.shs" --selftest
@@ -116,7 +125,9 @@ run_self_tests() {
   mkdir -p \
     "$_st_tmp/good/.github/workflows" "$_st_tmp/good/scripts/release" \
     "$_st_tmp/bad/.github/workflows" "$_st_tmp/bad/scripts/release" \
-    "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release"
+    "$_st_tmp/badflag/.github/workflows" "$_st_tmp/badflag/scripts/release" \
+    "$_st_tmp/badcdev/.github/workflows" "$_st_tmp/badcdev/scripts/release" \
+    "$_st_tmp/badcdev_shs/.github/workflows" "$_st_tmp/badcdev_shs/scripts/release"
 
   cat > "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" <<'EOF'
 on:
@@ -140,6 +151,8 @@ EOF
 on:
   workflow_dispatch:
     inputs:
+      tools:
+        description: "Tool set: all, core, mcp, caret, devhub, caret_devhub (Wave 1: caret, cs, devhub), or comma-separated tool names"
       file_workers:
         default: 'auto'
       library_units:
@@ -152,9 +165,14 @@ jobs:
           if [ "$LIBRARY_UNITS" = "1" ]; then set -- "$@" --library-units; else set -- "$@" --no-library-units; fi
 EOF
   for _sf in cross-compile-platform-rc.shs native-platform-rc.shs cross-compile-platform-tools.shs; do
-    printf 'LIBRARY_UNITS_FLAG=""\n' > "$_st_tmp/good/scripts/release/$_sf"
+    {
+      printf 'LIBRARY_UNITS_FLAG=""\n'
+      [ "$_sf" = "cross-compile-platform-tools.shs" ] && printf 'CARET_DEVHUB_TOOLS="caret,cs,devhub"\n'
+    } > "$_st_tmp/good/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/bad/scripts/release/$_sf"
     cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badflag/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev/scripts/release/$_sf"
+    cp "$_st_tmp/good/scripts/release/$_sf" "$_st_tmp/badcdev_shs/scripts/release/$_sf"
   done
 
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/bad/.github/workflows/platform-wide-tools-rc.yml"
@@ -163,6 +181,13 @@ EOF
   cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badflag/.github/workflows/platform-wide-rc.yml"
   cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badflag/.github/workflows/platform-wide-tools-rc.yml"
   printf 'LIBRARY_UNITS_FLAG="--no-library-units"\n' > "$_st_tmp/badflag/scripts/release/native-platform-rc.shs"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badcdev/.github/workflows/platform-wide-rc.yml"
+  sed 's/caret_devhub/caret_only/g' "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" > "$_st_tmp/badcdev/.github/workflows/platform-wide-tools-rc.yml"
+
+  cp "$_st_tmp/good/.github/workflows/platform-wide-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-rc.yml"
+  cp "$_st_tmp/good/.github/workflows/platform-wide-tools-rc.yml" "$_st_tmp/badcdev_shs/.github/workflows/platform-wide-tools-rc.yml"
+  printf 'LIBRARY_UNITS_FLAG=""\n' > "$_st_tmp/badcdev_shs/scripts/release/cross-compile-platform-tools.shs"
 
   RUN_SELFTESTS=0
   check_repo_contracts "$_st_tmp/good" >/dev/null || { echo "SELFTEST FAIL: good fixture failed" >&2; exit 1; }
@@ -174,7 +199,15 @@ EOF
     echo "SELFTEST FAIL: badflag fixture with LIBRARY_UNITS_FLAG=\"--no-library-units\" passed unexpectedly" >&2
     exit 1
   fi
-  echo "PASS — check-platform-wide-rc-contracts selftest (3 fixtures)"
+  if check_repo_contracts "$_st_tmp/badcdev" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badcdev fixture missing caret_devhub passed unexpectedly" >&2
+    exit 1
+  fi
+  if check_repo_contracts "$_st_tmp/badcdev_shs" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: badcdev_shs fixture missing CARET_DEVHUB_TOOLS passed unexpectedly" >&2
+    exit 1
+  fi
+  echo "PASS — check-platform-wide-rc-contracts selftest (5 fixtures)"
 }
 
 case "${1:-}" in
