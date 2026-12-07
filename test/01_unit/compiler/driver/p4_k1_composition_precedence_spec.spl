@@ -1,0 +1,72 @@
+use std.spec.{describe, it, expect, step}
+use compiler.driver.driver_source_loading.{_driver_resolve_source_root_entry_import_v1}
+use compiler.common.source_root_resolution.{SourceRootResolutionV1}
+use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1}
+use app.io.file_ops.{path_absolute}
+use std.scv.compile_source_inventory.{compile_source_inventory_plain_checkout_v1}
+use app.cli.bootstrap_focused_native_build.{
+    focused_native_build_effective_sources,
+    focused_native_build_stage4_error
+}
+
+fn p4_resolved_path(result: SourceRootResolutionV1) -> text:
+    match result:
+        case SourceRootResolutionV1.Found(path): path
+        case SourceRootResolutionV1.Missing: "MISSING"
+        case SourceRootResolutionV1.Ambiguous(_): "AMBIGUOUS"
+
+describe "Phase 4 K1 and CUDA composition precedence":
+    it "resolves K1 and CUDA overlays ahead of base compiler and plugins roots in the 8-root P4 order":
+        step("Resolve K1 and CUDA modules across full build-phase3-phase4.shs P4 source roots")
+        val p4_roots = [
+            "src/compositions/kernel_llvm_cranelift",
+            "src/compositions/cuda_disabled",
+            "src/compositions/core_host_slim",
+            "src/compositions/backends_host_only",
+            "src/compiler",
+            "src/app",
+            "src/lib",
+            "src/plugins"
+        ]
+        val k1_path = p4_resolved_path(_driver_resolve_source_root_entry_import_v1(
+            "compiler.driver.bootstrap_k1_selected", p4_roots))
+        expect(k1_path).to_equal(
+            "src/compositions/kernel_llvm_cranelift/compiler/driver/bootstrap_k1_selected.spl")
+        val cuda_path = p4_resolved_path(_driver_resolve_source_root_entry_import_v1(
+            "plugins.backend_registry.selected_cuda_backend", p4_roots))
+        expect(cuda_path).to_equal(
+            "src/compositions/cuda_disabled/plugins/backend_registry/selected_cuda_backend.spl")
+
+    it "preserves all 8 P4 composition roots through coordinator authority and Stage4 capsule routing":
+        step("Keep ordered composition roots without hitting a 6-root cap or Stage4 stripping")
+        val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+        val entry = "src/app/cli/main.spl"
+        val p4_cli_args = [
+            "simple", "native-build",
+            "--target", "aarch64-unknown-linux-gnu",
+            "--backend", "llvm",
+            "--runtime-bundle", "core-c-bootstrap",
+            "--source", "src/compositions/kernel_llvm_cranelift",
+            "--source", "src/compositions/cuda_disabled",
+            "--source", "src/compositions/core_host_slim",
+            "--source", "src/compositions/backends_host_only",
+            "--source", "src/compiler",
+            "--source", "src/app",
+            "--source", "src/lib",
+            "--source", "src/plugins",
+            "--entry-closure",
+            "--entry", entry,
+            "-o", "build/p4-verify/simple"
+        ]
+        val authority_roots = native_build_authority_source_roots_v1(p4_cli_args[2:], root)
+        expect(authority_roots.len()).to_be_greater_than(8)
+        expect(authority_roots[0]).to_equal("src/compositions/kernel_llvm_cranelift")
+        expect(authority_roots[1]).to_equal("src/compositions/cuda_disabled")
+        expect(authority_roots[7]).to_equal("src/plugins")
+
+        expect(focused_native_build_stage4_error(p4_cli_args)).to_equal("")
+        val capsule_sources = focused_native_build_effective_sources(p4_cli_args, true)
+        expect(capsule_sources.len()).to_equal(8)
+        expect(capsule_sources[0]).to_equal("src/compositions/kernel_llvm_cranelift")
+        expect(capsule_sources[1]).to_equal("src/compositions/cuda_disabled")
+        expect(capsule_sources[7]).to_equal("src/plugins")
