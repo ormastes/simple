@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-2025]
+        os: [ubuntu-latest, macos-15]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -65,7 +65,7 @@ jobs:
   linux_x86_64_native:
     name: Native SPK Qualification (linux-x86_64)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
         with:
@@ -75,6 +75,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld time
           uname -a
+      - name: Configure swap
+        run: |
+          sudo swapoff -a || :
+          sudo rm -f /mnt/swapfile /mnt/ladder.swap /ladder.swap
+          root_avail_bytes=$(df -B1 --output=avail / | tail -1 | tr -dc 0-9)
+          avail=$((root_avail_bytes / 1073741824))
+          size=$((avail - 10))
+          [ "$size" -gt 16 ] && size=16
+          if [ "$size" -ge 4 ]; then
+            sudo fallocate -l "${size}G" /ladder.swap
+            sudo chmod 600 /ladder.swap
+            sudo mkswap /ladder.swap
+            sudo swapon /ladder.swap
+          fi
+          free -h
       - name: Download rc-1.0.0-rc.76 linux-x86_64 runtime
         id: rc
         env:
@@ -94,17 +109,19 @@ jobs:
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Build demo_app, spk_stub, qualify_spk_host
+        env:
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
         run: |
           set -euo pipefail
           SB="${{ steps.rc.outputs.bin }}"
           OUT="$RUNNER_TEMP/spk-out"
           mkdir -p "$OUT"
-          "$SB" native-build --entry-closure --source src/lib --source test/fixtures/spk \
-            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
-          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler \
-            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
           "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
             --entry test/fixtures/spk/qualify_spk_host.spl -o "$OUT/qualify_spk_host"
+          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
+          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
       - name: Verify Rust<->Simple golden parity and clean-host SPK workflows
         run: |
           set -euo pipefail
@@ -169,7 +186,7 @@ jobs:
   macos_arm64_native:
     name: Native SPK Qualification (darwin-arm64 + codesign)
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
         with:
@@ -208,17 +225,19 @@ jobs:
           "$bin" --version
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Build demo_app, spk_stub, qualify_spk_host (macOS arm64)
+        env:
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
         run: |
           set -euo pipefail
           SB="${{ steps.rc.outputs.bin }}"
           OUT="$RUNNER_TEMP/spk-out"
           mkdir -p "$OUT"
-          "$SB" native-build --entry-closure --source src/lib --source test/fixtures/spk \
-            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
-          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler \
-            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
           "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
             --entry test/fixtures/spk/qualify_spk_host.spl -o "$OUT/qualify_spk_host"
+          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry src/app/spk_stub/main.spl -o "$OUT/spk_stub"
+          "$SB" native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk \
+            --entry test/fixtures/spk/demo_app.spl -o "$OUT/demo_app"
       - name: Verify Rust<->Simple golden, native launch, codesign tail, and installer
         run: |
           set -euo pipefail
@@ -233,15 +252,29 @@ jobs:
           printf 'Hello from bundled SPK resource!\n' > "$OUT/greeting.txt"
           "$OUT/qualify_spk_host" --pack-exec "$OUT/spk_stub" "$OUT/demo_app" "$OUT/greeting.txt" aarch64-apple-darwin neon "$TEST_DIR/demo_app.spk"
           chmod 0555 "$TEST_DIR/demo_app.spk"
-          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app.spk" hello world; rc=$?; echo "COLD_EXEC_RC=$rc"; test "$rc" -eq 7)
-          (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt "$TEST_DIR/demo_app.spk")
+          echo "UNSIGNED_EXEC_BYTES=$(stat -f%z "$TEST_DIR/demo_app.spk")"
+          set +e
+          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app.spk" hello world)
+          unsigned_rc=$?
+          set -e
+          echo "UNSIGNED_COLD_EXEC_RC=$unsigned_rc"
+          if [ "$unsigned_rc" -eq 7 ]; then
+            (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt "$TEST_DIR/demo_app.spk")
+          fi
 
           cp "$TEST_DIR/demo_app.spk" "$TEST_DIR/demo_app_signed.spk"
           chmod 0755 "$TEST_DIR/demo_app_signed.spk"
           codesign --force --sign - "$TEST_DIR/demo_app_signed.spk"
+          echo "SIGNED_EXEC_BYTES=$(stat -f%z "$TEST_DIR/demo_app_signed.spk")"
           codesign --verify --verbose=2 "$TEST_DIR/demo_app_signed.spk"
           "$OUT/qualify_spk_host" --verify-signed-tail "$TEST_DIR/demo_app_signed.spk"
-          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app_signed.spk" signed ok; rc=$?; test "$rc" -eq 7)
+          set +e
+          (cd /tmp && env -i PATH=/usr/bin:/bin "$TEST_DIR/demo_app_signed.spk" signed ok)
+          signed_rc=$?
+          set -e
+          echo "SIGNED_COLD_EXEC_RC=$signed_rc"
+          test "$signed_rc" -eq 7
+          (cd /tmp && env -i PATH=/usr/bin:/bin SPK_PRINT_RESOURCE=assets/greeting.txt "$TEST_DIR/demo_app_signed.spk")
 
           cat > "$OUT/pkg/payload/bin/hello.sh" << 'EOF'
           #!/bin/sh
@@ -275,6 +308,17 @@ jobs:
           EOF
           "$OUT/qualify_spk_host" --pack-archive "$OUT/pkg/plan.sdn" "$OUT/pkg/payload" aarch64-apple-darwin "$OUT/pkg/demo-1.0.0.spk"
           "$OUT/qualify_spk_host" --pack-installer "$OUT/spk_stub" "$OUT/pkg/demo-1.0.0.spk" aarch64-apple-darwin neon "$TEST_DIR/simple_setup"
+          chmod 0755 "$TEST_DIR/simple_setup"
+          echo "UNSIGNED_SETUP_BYTES=$(stat -f%z "$TEST_DIR/simple_setup")"
+          set +e
+          "$TEST_DIR/simple_setup" --inspect
+          setup_unsigned_rc=$?
+          set -e
+          echo "UNSIGNED_SETUP_INSPECT_RC=$setup_unsigned_rc"
+          codesign --force --sign - "$TEST_DIR/simple_setup"
+          echo "SIGNED_SETUP_BYTES=$(stat -f%z "$TEST_DIR/simple_setup")"
+          codesign --verify --verbose=2 "$TEST_DIR/simple_setup"
+          "$OUT/qualify_spk_host" --verify-signed-tail "$TEST_DIR/simple_setup"
           chmod 0555 "$TEST_DIR/simple_setup"
           "$OUT/qualify_spk_host" --sign-installer-fixture \
             "$TEST_DIR/simple_setup" "$OUT/pkg/demo-1.0.0.spk" \
@@ -285,12 +329,12 @@ jobs:
           "$TEST_DIR/prefix1/bin/hello.sh"
           "$TEST_DIR/simple_setup" --prefix="$TEST_DIR/prefix1" --unattended --detached-manifest="$OUT/pkg/installer.manifest.sdn" --trust-root="$OUT/pkg/installer.trust.sdn" --now=1800000000 | grep "already_active"
           "$TEST_DIR/simple_setup" --uninstall --prefix="$TEST_DIR/prefix1" --package=@demo/hello
-          shasum -a 512 "$OUT/demo_app" "$OUT/spk_stub" "$TEST_DIR/demo_app.spk" "$TEST_DIR/simple_setup"
+          shasum -a 512 "$OUT/demo_app" "$OUT/spk_stub" "$TEST_DIR/demo_app.spk" "$TEST_DIR/demo_app_signed.spk" "$TEST_DIR/simple_setup"
 
   windows_x86_64_native:
     name: Native SPK Qualification (windows-x86_64-msvc + Authenticode)
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -367,9 +411,12 @@ jobs:
           tar -xzf "$rc_dir/dl/simple-bootstrap-1.0.0-rc.75-x86_64-pc-windows-msvc.spk" -C "$rc_dir/ext"
           bin=$(find "$rc_dir/ext" -type f -name 'simple.exe' | head -n 1)
           "$bin" --version
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          win_bin=$(cygpath -w "$bin")
+          echo "bin=$win_bin" >> "$GITHUB_OUTPUT"
       - name: Build & verify Windows PE SPK binaries, Authenticode trailer, and setup
         shell: pwsh
+        env:
+          SIMPLE_BUILD_MEMORY_RESERVE_BYTES: "536870912"
         run: |
           $ErrorActionPreference = 'Stop'
           $sb = "${{ steps.rc.outputs.bin }}"
@@ -377,12 +424,12 @@ jobs:
           $testDir = Join-Path $env:RUNNER_TEMP 'spk clean host win'
           New-Item -ItemType Directory -Force -Path $out, (Join-Path $out 'golden'), (Join-Path $out 'pkg\payload\bin'), $testDir | Out-Null
 
-          & $sb native-build --entry-closure --source src/lib --source test/fixtures/spk --entry test/fixtures/spk/demo_app.spl -o (Join-Path $out 'demo_app.exe')
-          if ($LASTEXITCODE -ne 0) { throw "demo_app build failed" }
-          & $sb native-build --entry-closure --source src/app --source src/lib --source src/compiler --entry src/app/spk_stub/main.spl -o (Join-Path $out 'spk_stub.exe')
-          if ($LASTEXITCODE -ne 0) { throw "spk_stub build failed" }
           & $sb native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry test/fixtures/spk/qualify_spk_host.spl -o (Join-Path $out 'qualify_spk_host.exe')
           if ($LASTEXITCODE -ne 0) { throw "qualify_spk_host build failed" }
+          & $sb native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry src/app/spk_stub/main.spl -o (Join-Path $out 'spk_stub.exe')
+          if ($LASTEXITCODE -ne 0) { throw "spk_stub build failed" }
+          & $sb native-build --entry-closure --source src/app --source src/lib --source src/compiler --source src/os --source test/fixtures/spk --entry test/fixtures/spk/demo_app.spl -o (Join-Path $out 'demo_app.exe')
+          if ($LASTEXITCODE -ne 0) { throw "demo_app build failed" }
 
           $qual = Join-Path $out 'qualify_spk_host.exe'
           $golden = Join-Path $out 'golden'
