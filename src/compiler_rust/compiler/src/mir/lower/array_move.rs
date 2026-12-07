@@ -664,6 +664,10 @@ pub(crate) struct BorrowSummary {
     /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
     /// `contains`: a call that does not lower plain is simply not released.
     fresh_objects: HashMap<String, TypeId>,
+    /// Functions whose untyped (`TypeId::ANY`) parameter at `pos` is proven
+    /// never to escape, so a fresh `BoxFloat` created solely for that argument
+    /// may be released via `rt_float_release_fresh` right after the call.
+    non_escaping_any_params: HashMap<String, Vec<bool>>,
     /// Which borrowed array parameters (`params`) the body only reads
     /// (`compute_read_only_params`). Empty until `set_read_only_params`.
     read_only: HashMap<String, Vec<bool>>,
@@ -722,6 +726,16 @@ impl BorrowSummary {
 
     pub(crate) fn set_read_only_params(&mut self, read_only: HashMap<String, Vec<bool>>) {
         self.read_only = read_only;
+    }
+
+    pub(crate) fn any_param_non_escaping(&self, name: &str, pos: usize, nargs: usize) -> bool {
+        self.non_escaping_any_params
+            .get(name)
+            .is_some_and(|marks| marks.len() == nargs && marks.get(pos).copied().unwrap_or(false))
+    }
+
+    pub(crate) fn set_non_escaping_any_params(&mut self, table: HashMap<String, Vec<bool>>) {
+        self.non_escaping_any_params = table;
     }
 
     pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
@@ -988,6 +1002,383 @@ pub(crate) fn compute_borrow_summary(
     summary.obj_field_dirty =
         super::object_borrow::compute_field_dirty(functions, registry, &summary.obj_params, &class_ok);
     summary
+}
+
+fn is_non_escaping_runtime_call(name: &str) -> bool {
+    matches!(
+        name,
+        "rt_is_some"
+            | "rt_is_none"
+            | "rt_is_present"
+            | "rt_is_none_variant"
+            | "rt_enum_discriminant"
+            | "rt_enum_id"
+            | "rt_enum_check_variant"
+            | "rt_enum_check_discriminant"
+            | "rt_try_is_absent"
+            | "rt_value_as_float"
+            | "rt_value_as_int"
+            | "rt_value_as_bool"
+            | "rt_value_is_float"
+            | "rt_value_is_bool"
+            | "rt_value_is_nil"
+            | "rt_value_truthy"
+            | "rt_to_string"
+            | "rt_value_compare"
+            | "rt_value_eq"
+            | "rt_native_eq"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "rt_print"
+            | "rt_println"
+            | "rt_eprint"
+            | "rt_eprintln"
+    )
+}
+
+fn is_tracked_alias_init(value: &HirExpr, tracked: &HashSet<usize>) -> bool {
+    match &value.kind {
+        HirExprKind::Local(id) => tracked.contains(id),
+        HirExprKind::BuiltinCall { name, args }
+            if matches!(name.as_str(), "rt_unwrap_or_self" | "rt_enum_payload") && args.len() == 1 =>
+        {
+            matches!(&args[0].kind, HirExprKind::Local(id) if tracked.contains(id))
+        }
+        _ => false,
+    }
+}
+
+fn count_writes_in_expr(e: &HirExpr, write_counts: &mut HashMap<usize, usize>) {
+    match &e.kind {
+        HirExprKind::LetIn { local_idx, value, body } => {
+            *write_counts.entry(*local_idx).or_insert(0) += 1;
+            count_writes_in_expr(value, write_counts);
+            count_writes_in_expr(body, write_counts);
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            count_writes_in_stmts(stmts, write_counts);
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for child in children {
+                count_writes_in_expr(child, write_counts);
+            }
+        }
+    }
+}
+
+fn count_writes_in_stmts(stmts: &[HirStmt], write_counts: &mut HashMap<usize, usize>) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Let { local_index, .. } => {
+                *write_counts.entry(*local_index).or_insert(0) += 1;
+            }
+            HirStmt::Assign {
+                target: HirExpr {
+                    kind: HirExprKind::Local(id),
+                    ..
+                },
+                ..
+            } => {
+                *write_counts.entry(*id).or_insert(0) += 1;
+            }
+            HirStmt::For {
+                pattern_local: Some(id),
+                ..
+            } => {
+                *write_counts.entry(*id).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+        for expr in stmt_direct_exprs(stmt) {
+            count_writes_in_expr(expr, write_counts);
+        }
+        for child_list in child_stmt_lists(stmt) {
+            count_writes_in_stmts(child_list, write_counts);
+        }
+    }
+}
+
+fn collect_tracked_aliases_in_expr(
+    e: &HirExpr,
+    write_counts: &HashMap<usize, usize>,
+    tracked: &mut HashSet<usize>,
+    changed: &mut bool,
+) {
+    match &e.kind {
+        HirExprKind::LetIn { local_idx, value, body } => {
+            if write_counts.get(local_idx).copied().unwrap_or(0) == 1
+                && !tracked.contains(local_idx)
+                && is_tracked_alias_init(value, tracked)
+            {
+                tracked.insert(*local_idx);
+                *changed = true;
+            }
+            collect_tracked_aliases_in_expr(value, write_counts, tracked, changed);
+            collect_tracked_aliases_in_expr(body, write_counts, tracked, changed);
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            collect_tracked_aliases_in_stmts(stmts, write_counts, tracked, changed);
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for child in children {
+                collect_tracked_aliases_in_expr(child, write_counts, tracked, changed);
+            }
+        }
+    }
+}
+
+fn collect_tracked_aliases_in_stmts(
+    stmts: &[HirStmt],
+    write_counts: &HashMap<usize, usize>,
+    tracked: &mut HashSet<usize>,
+    changed: &mut bool,
+) {
+    for stmt in stmts {
+        if let HirStmt::Let {
+            local_index,
+            value: Some(value),
+            ..
+        } = stmt
+        {
+            if write_counts.get(local_index).copied().unwrap_or(0) == 1
+                && !tracked.contains(local_index)
+                && is_tracked_alias_init(value, tracked)
+            {
+                tracked.insert(*local_index);
+                *changed = true;
+            }
+        }
+        for expr in stmt_direct_exprs(stmt) {
+            collect_tracked_aliases_in_expr(expr, write_counts, tracked, changed);
+        }
+        for child_list in child_stmt_lists(stmt) {
+            collect_tracked_aliases_in_stmts(child_list, write_counts, tracked, changed);
+        }
+    }
+}
+
+fn expr_uses_tracked_safely(
+    e: &HirExpr,
+    value_escapes: bool,
+    tracked: &HashSet<usize>,
+    table: &HashMap<String, Vec<bool>>,
+    excluded: &dyn Fn(&str) -> bool,
+) -> bool {
+    match &e.kind {
+        HirExprKind::Local(id) => !value_escapes || !tracked.contains(id),
+        HirExprKind::Binary { left, right, .. } => {
+            expr_uses_tracked_safely(left, false, tracked, table, excluded)
+                && expr_uses_tracked_safely(right, false, tracked, table, excluded)
+        }
+        HirExprKind::Unary { operand, .. } => expr_uses_tracked_safely(operand, false, tracked, table, excluded),
+        HirExprKind::Cast { expr, target } => {
+            let inner_escapes = if *target == TypeId::ANY { value_escapes } else { false };
+            expr_uses_tracked_safely(expr, inner_escapes, tracked, table, excluded)
+        }
+        HirExprKind::BuiltinCall { name, args } => {
+            let arg_escapes = !is_non_escaping_runtime_call(name);
+            args.iter()
+                .all(|a| expr_uses_tracked_safely(a, arg_escapes, tracked, table, excluded))
+        }
+        HirExprKind::Call { func, args } => {
+            if let HirExprKind::Global(callee) = &func.kind {
+                if is_non_escaping_runtime_call(callee) {
+                    return args
+                        .iter()
+                        .all(|a| expr_uses_tracked_safely(a, false, tracked, table, excluded));
+                }
+                if !excluded(callee) {
+                    return args.iter().enumerate().all(|(j, a)| {
+                        let borrows_pos = matches!(&a.kind, HirExprKind::Local(id) if tracked.contains(id))
+                            && table
+                                .get(callee)
+                                .is_some_and(|marks| marks.len() == args.len() && marks.get(j).copied().unwrap_or(false));
+                        expr_uses_tracked_safely(a, !borrows_pos, tracked, table, excluded)
+                    });
+                }
+            }
+            expr_uses_tracked_safely(func, true, tracked, table, excluded)
+                && args
+                    .iter()
+                    .all(|a| expr_uses_tracked_safely(a, true, tracked, table, excluded))
+        }
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            expr_uses_tracked_safely(condition, false, tracked, table, excluded)
+                && expr_uses_tracked_safely(then_branch, value_escapes, tracked, table, excluded)
+                && else_branch
+                    .as_ref()
+                    .is_none_or(|b| expr_uses_tracked_safely(b, value_escapes, tracked, table, excluded))
+        }
+        HirExprKind::LetIn { local_idx, value, body } => {
+            let init_escapes = !(tracked.contains(local_idx) && is_tracked_alias_init(value, tracked));
+            expr_uses_tracked_safely(value, init_escapes, tracked, table, excluded)
+                && expr_uses_tracked_safely(body, value_escapes, tracked, table, excluded)
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts_use_tracked_safely(stmts, value_escapes, tracked, table, excluded)
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children
+                .into_iter()
+                .all(|c| expr_uses_tracked_safely(c, true, tracked, table, excluded))
+        }
+    }
+}
+
+fn stmts_use_tracked_safely(
+    stmts: &[HirStmt],
+    list_value_escapes: bool,
+    tracked: &HashSet<usize>,
+    table: &HashMap<String, Vec<bool>>,
+    excluded: &dyn Fn(&str) -> bool,
+) -> bool {
+    for (i, stmt) in stmts.iter().enumerate() {
+        let is_tail = (i + 1 == stmts.len()) && list_value_escapes;
+        let ok = match stmt {
+            HirStmt::Let {
+                local_index,
+                value: Some(value),
+                ..
+            } => {
+                let init_escapes = !(tracked.contains(local_index) && is_tracked_alias_init(value, tracked));
+                expr_uses_tracked_safely(value, init_escapes, tracked, table, excluded)
+            }
+            HirStmt::Let { value: None, .. } => true,
+            HirStmt::Assign { target, value } => {
+                if let HirExprKind::Local(id) = &target.kind {
+                    if tracked.contains(id) {
+                        return false;
+                    }
+                }
+                expr_uses_tracked_safely(target, true, tracked, table, excluded)
+                    && expr_uses_tracked_safely(value, true, tracked, table, excluded)
+            }
+            HirStmt::Return(Some(e)) => expr_uses_tracked_safely(e, true, tracked, table, excluded),
+            HirStmt::Return(None) | HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => true,
+            HirStmt::Expr(e) => expr_uses_tracked_safely(e, is_tail, tracked, table, excluded),
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
+                    && stmts_use_tracked_safely(then_block, is_tail, tracked, table, excluded)
+                    && else_block
+                        .as_ref()
+                        .is_none_or(|b| stmts_use_tracked_safely(b, is_tail, tracked, table, excluded))
+            }
+            HirStmt::While { condition, body, .. } => {
+                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
+                    && stmts_use_tracked_safely(body, false, tracked, table, excluded)
+            }
+            HirStmt::Loop { body, .. } => stmts_use_tracked_safely(body, false, tracked, table, excluded),
+            HirStmt::For { iterable, body, .. } => {
+                expr_uses_tracked_safely(iterable, true, tracked, table, excluded)
+                    && stmts_use_tracked_safely(body, false, tracked, table, excluded)
+            }
+            HirStmt::Assert { condition, .. } | HirStmt::Assume { condition, .. } | HirStmt::Admit { condition, .. } => {
+                expr_uses_tracked_safely(condition, false, tracked, table, excluded)
+            }
+            _ => stmt_direct_exprs(stmt)
+                .into_iter()
+                .all(|e| expr_uses_tracked_safely(e, true, tracked, table, excluded)),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute per-function masks of untyped (`TypeId::ANY`) parameters whose
+/// value never escapes across ANY co-compiled definition of that function.
+pub(super) fn compute_non_escaping_any_params(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+) -> HashMap<String, Vec<bool>> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut table: HashMap<String, Vec<bool>> = HashMap::new();
+    for (name, defs) in &by_name {
+        if excluded(name) {
+            continue;
+        }
+        let Some(first) = defs.first() else {
+            continue;
+        };
+        let arity = first.params.len();
+        if arity == 0 || !defs.iter().all(|f| f.params.len() == arity && borrow_summary_def_ok(f)) {
+            continue;
+        }
+        let marks: Vec<bool> = (0..arity)
+            .map(|pos| defs.iter().all(|f| f.params[pos].ty == TypeId::ANY))
+            .collect();
+        if marks.iter().any(|&m| m) {
+            table.insert((*name).to_string(), marks);
+        }
+    }
+
+    let mut write_counts_by_fn: HashMap<*const HirFunction, HashMap<usize, usize>> = HashMap::new();
+    for defs in by_name.values() {
+        for func in defs {
+            let mut counts = HashMap::new();
+            count_writes_in_stmts(&func.body, &mut counts);
+            write_counts_by_fn.insert(*func as *const HirFunction, counts);
+        }
+    }
+
+    loop {
+        let mut next = table.clone();
+        for (name, marks) in next.iter_mut() {
+            let Some(defs) = by_name.get(name.as_str()) else {
+                continue;
+            };
+            for (pos, mark) in marks.iter_mut().enumerate() {
+                if !*mark {
+                    continue;
+                }
+                let ok = defs.iter().all(|func| {
+                    let counts = &write_counts_by_fn[&(*func as *const HirFunction)];
+                    if counts.get(&pos).copied().unwrap_or(0) > 0 {
+                        return false;
+                    }
+                    let mut tracked = HashSet::from([pos]);
+                    loop {
+                        let mut changed = false;
+                        collect_tracked_aliases_in_stmts(&func.body, counts, &mut tracked, &mut changed);
+                        if !changed {
+                            break;
+                        }
+                    }
+                    let body_escapes = func.return_type != TypeId::VOID && func.return_type != TypeId::NIL;
+                    stmts_use_tracked_safely(&func.body, body_escapes, &tracked, &table, excluded)
+                });
+                if !ok {
+                    *mark = false;
+                }
+            }
+        }
+        if next == table {
+            table.retain(|_, marks| marks.iter().any(|&m| m));
+            return table;
+        }
+        table = next;
+    }
 }
 
 /// Result expressions of a function body: the trailing expression and every

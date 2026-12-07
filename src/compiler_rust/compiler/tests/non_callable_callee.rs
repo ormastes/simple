@@ -43,6 +43,15 @@ fn calling_a_tuple_local_is_a_compile_error() {
 }
 
 #[test]
+fn calling_non_callable_scalar_or_text_local_is_a_compile_error() {
+    assert_not_callable("fn main() -> i64:\n    val n = 5\n    val r = n(4)\n    0\n");
+    assert_not_callable("fn main() -> i64:\n    val n: i64 = 8\n    val r = n(4)\n    0\n");
+    assert_not_callable("fn main() -> i64:\n    val s = \"x\"\n    val r = s(4)\n    0\n");
+    assert_not_callable("fn main() -> i64:\n    val b = true\n    val r = b(4)\n    0\n");
+    assert_not_callable("fn main() -> i64:\n    val f = 1.5\n    val r = f(4)\n    0\n");
+}
+
+#[test]
 fn calling_a_function_value_still_works() {
     let mir_module = lower("fn add1(o: i64) -> i64:\n    o + 1\n\nfn main() -> i64:\n    val f = add1\n    f(4)\n")
         .expect("function value call lowers");

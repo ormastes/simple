@@ -1,0 +1,43 @@
+# Reproducer spec for seed_parser_mixed_generic_close_rejected_on_new_fns_2026-12-06.
+#
+# Verifies `Result<[u8], text>` (`<...>`) parses cleanly in new top-level fns
+# on the seed, while mixed `<...]` (`Result<[u8], text]`) is rejected uniformly
+# regardless of the following body.
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{shell, file_exists}
+
+fn _seed_bin() -> text:
+    for rel in ["bin/local/simple", "/home/yoon/dev/simple/bin/local/simple"]:
+        if file_exists(rel):
+            return rel
+    ""
+
+fn _run_seed_str(runner: text, body: text) -> (i64, text):
+    val cmd = (
+        "d=$(mktemp -d) && cat > $d/case.spl <<'SPL_EOF'\n" + body + "\nSPL_EOF\n" +
+        "SIMPLE_RUST_SEED_WARNING=0 '" + runner + "' run $d/case.spl 2>&1; rc=$?; rm -rf $d; exit $rc"
+    )
+    val res = shell(cmd)
+    (res.exit_code, res.stdout + res.stderr)
+
+describe "Result<[u8], text> vs mixed <...] close":
+    it "parses Result<[u8], text> cleanly on new top-level fns":
+        val runner = _seed_bin()
+        expect(runner != "").to_equal(true)
+        val ok_src = "fn f(path: text) -> Result<[u8], text>:\n    if path.len() == 0:\n        return Err(\"empty\")\n    Ok([1u8])\n\nfn main() -> i32:\n    0\n"
+        val (rc, _out) = _run_seed_str(runner, ok_src)
+        expect(rc).to_equal(0)
+
+    it "rejects mixed <...] generic close uniformly regardless of fn body":
+        val runner = _seed_bin()
+        expect(runner != "").to_equal(true)
+        val rbr = "]"
+        val minimal_mixed = "fn f(path: text) -> Result<[u8], text" + rbr + ":\n    if path.len() == 0:\n        return Err(\"empty\")\n    Ok([1u8])\n\nfn main() -> i32:\n    0\n"
+        val body_mixed = "fn _file_bytes_or_error(path: text) -> Result<[u8], text" + rbr + ":\n    if not file_exists(path):\n        return Err(\"missing: \" + path)\n    val r = unsafe(capabilities: [ffi]):\n        rt_file_read_bytes(path)\n    val raw = match r:\n        Some(value): value\n        nil: return Err(\"fail: \" + path)\n    if raw.len() == 0:\n        return Err(\"empty\")\n    Ok(raw)\n\nfn main() -> i32:\n    0\n"
+        val (rc1, out1) = _run_seed_str(runner, minimal_mixed)
+        val (rc2, out2) = _run_seed_str(runner, body_mixed)
+        expect(rc1 != 0).to_equal(true)
+        expect(rc2 != 0).to_equal(true)
+        expect(out1).to_contain("parse:")
+        expect(out2).to_contain("parse:")

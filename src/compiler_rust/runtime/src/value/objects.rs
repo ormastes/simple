@@ -573,6 +573,31 @@ pub extern "C" fn rt_enum_release_fresh(value: RuntimeValue) -> i64 {
     1
 }
 
+/// Free a freshly heap-boxed float (`HeapFloat`) that the compiler proved the
+/// caller drops after a non-escaping call. Fail-closed: returns 0 for non-heap
+/// values (such as `None` or inline floats), non-`Float` heap objects,
+/// unregistered pointers (double release), or while a transient scope / session
+/// heap is live. Otherwise unregisters, deallocates, and returns 1.
+/// Bug: seed_jit_erased_float_arg_heap_box_per_call_never_released_2026-11-27
+#[no_mangle]
+pub extern "C" fn rt_float_release_fresh(value: RuntimeValue) -> i64 {
+    if !value.is_heap() {
+        return 0;
+    }
+    if super::collections::transient_or_session_heap_live() {
+        return 0;
+    }
+    let ptr = value.as_heap_ptr();
+    if !super::heap::unregister_heap_ptr_checked_typed(ptr, HeapObjectType::Float) {
+        return 0;
+    }
+    unsafe {
+        let layout = std::alloc::Layout::from_size_align(std::mem::size_of::<super::heap::HeapFloat>(), 8).unwrap();
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+    1
+}
+
 /// `rt_enum_new` with the header flags of the enum being copied.
 #[inline]
 pub(crate) fn enum_new_with_flags(enum_id: u32, discriminant: u32, payload: RuntimeValue, flags: u16) -> RuntimeValue {

@@ -2975,6 +2975,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_close_fd",
     "rt_entropy_fill",
     "rt_enum_release_fresh",
+    "rt_float_release_fresh",
     "rt_file_apply_under_root_mode_tagged_v1",
     "rt_file_open_under_root_read_v1",
     "rt_privcred_add_group_v1",

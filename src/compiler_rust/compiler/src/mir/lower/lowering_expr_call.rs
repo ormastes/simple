@@ -134,6 +134,36 @@ impl<'a> MirLowerer<'a> {
         }
     }
 
+    fn non_callable_callee_reason(&self, callee: &HirExpr) -> Option<&'static str> {
+        match &callee.kind {
+            HirExprKind::Tuple(_) => return Some("the callee is a tuple/unit value, not a function"),
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Nil
+            | HirExprKind::Array(_)
+            | HirExprKind::Dict(_) => return Some("the callee is a literal value, not a function"),
+            _ => {}
+        }
+        let registry = self.type_registry?;
+        match registry.get(callee.ty) {
+            Some(HirType::Tuple(_) | HirType::LabeledTuple(_)) => {
+                Some("the callee is a tuple/unit value, not a function")
+            }
+            Some(HirType::String) => Some("the callee has type text, not a function"),
+            Some(HirType::Bool) => Some("the callee has type bool, not a function"),
+            Some(HirType::Char) => Some("the callee has type char, not a function"),
+            Some(HirType::Float { .. }) => Some("the callee has a float type, not a function"),
+            Some(HirType::Int { .. }) => Some("the callee has an integer type, not a function"),
+            Some(HirType::Void | HirType::Nil) => Some("the callee has type nil/void, not a function"),
+            Some(HirType::Array { .. } | HirType::Dict { .. } | HirType::Simd { .. } | HirType::UnitType { .. }) => {
+                Some("the callee is not a function")
+            }
+            _ => None,
+        }
+    }
+
     /// `args` supplies the FALLBACK parameter types when the callee has no
     /// static function type. Recording what the caller actually passes (rather
     /// than a row of `ANY`) is what lets `mir::closure_call_types` check that a
@@ -324,6 +354,16 @@ impl<'a> MirLowerer<'a> {
         self.coerce_args_for_param_slots(&params, args, arg_regs, true)
     }
 
+    pub(super) fn box_args_for_any_params_tracking_floats(
+        &mut self,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<Vec<(usize, VReg)>> {
+        let params = self.callee_param_types(callee);
+        self.coerce_args_for_param_slots_impl(&params, args, arg_regs, true)
+    }
+
     /// A literal that HIR typed `ANY` is still a RAW machine word (it is what
     /// `box_arg_for_any_param` boxes on the way INTO a tagged slot), so it must
     /// never be fed to the tagged->raw decoders.
@@ -365,8 +405,20 @@ impl<'a> MirLowerer<'a> {
         arg_regs: &mut [VReg],
         bool_params_already_decoded: bool,
     ) -> MirLowerResult<()> {
+        self.coerce_args_for_param_slots_impl(params, args, arg_regs, bool_params_already_decoded)?;
+        Ok(())
+    }
+
+    fn coerce_args_for_param_slots_impl(
+        &mut self,
+        params: &[TypeId],
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+        bool_params_already_decoded: bool,
+    ) -> MirLowerResult<Vec<(usize, VReg)>> {
+        let mut boxed_floats = Vec::new();
         if params.is_empty() {
-            return Ok(());
+            return Ok(boxed_floats);
         }
         for (i, arg_reg) in arg_regs.iter_mut().enumerate() {
             let Some(param_ty) = params.get(i).copied() else {
@@ -388,12 +440,19 @@ impl<'a> MirLowerer<'a> {
             // seed_jit_erased_f64_option_some_binds_raw_bits_2026-11-27
             if param_ty == TypeId::ANY && self.is_f64_optional(arg_expr) {
                 *arg_reg = self.f64_option_some_as_tagged_float(*arg_reg)?;
+                boxed_floats.push((i, *arg_reg));
                 continue;
             }
             // `Any?` params are tagged-value slots too -- see
             // `slot_holds_tagged_value`.
             if self.slot_holds_tagged_value(param_ty) {
+                let is_erased_float_arg = param_ty == TypeId::ANY
+                    && (matches!(arg_expr.ty, TypeId::F32 | TypeId::F64)
+                        || (arg_expr.ty == TypeId::ANY && matches!(arg_expr.kind, HirExprKind::Float(_))));
                 *arg_reg = self.box_arg_for_any_param(*arg_reg, arg_expr)?;
+                if is_erased_float_arg {
+                    boxed_floats.push((i, *arg_reg));
+                }
                 continue;
             }
             if !Self::is_raw_scalar_type(param_ty)
@@ -410,7 +469,7 @@ impl<'a> MirLowerer<'a> {
             }
             *arg_reg = self.unbox_scalar_for_raw_slot(param_ty, arg_expr.ty, *arg_reg)?;
         }
-        Ok(())
+        Ok(boxed_floats)
     }
 
     /// Decode a DYNAMIC (`any`-typed) argument bound to a declared `bool`
@@ -1188,9 +1247,10 @@ impl<'a> MirLowerer<'a> {
             // because functions were registered with all params but calls tried to inject again
 
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
-            if self.extern_fn_name_set.contains(name.as_str()) {
+            let fresh_float_args = if self.extern_fn_name_set.contains(name.as_str()) {
                 self.box_args_for_any_params(callee, args, &mut arg_regs)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
+                Vec::new()
             } else {
                 // Before boxing: a struct argument is a heap word either way.
                 // A plain call routed to a struct instantiation of a generic fn
@@ -1203,8 +1263,8 @@ impl<'a> MirLowerer<'a> {
                     self.specialize_named_call(name, args, Some(expr_ty), &[])
                 };
                 self.copy_struct_args_for_erased_params(&copy_callee, args, &mut arg_regs)?;
-                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
-            }
+                self.box_args_for_any_params_tracking_floats(callee, args, &mut arg_regs)?
+            };
 
             // Colliding private helpers were emitted under mangled names (see
             // `private_dup_overloads`): resolve this call site to the variant
@@ -1369,24 +1429,41 @@ impl<'a> MirLowerer<'a> {
                 });
                 dest
             })?;
+            if self.struct_releases
+                && !fresh_float_args.is_empty()
+                && dup_resolved.is_none()
+                && specialized_call_target == call_target_name
+                && !self.extern_fn_name_set.contains(name.as_str())
+            {
+                let release_regs: Vec<VReg> = fresh_float_args
+                    .into_iter()
+                    .filter(|(pos, _)| self.borrow_summary.any_param_non_escaping(name, *pos, args.len()))
+                    .map(|(_, reg)| reg)
+                    .collect();
+                if !release_regs.is_empty() {
+                    self.with_func(|func, current_block| {
+                        let block = func.block_mut(current_block).unwrap();
+                        for reg in release_regs {
+                            block.instructions.push(MirInst::Call {
+                                dest: None,
+                                target: CallTarget::from_name("rt_float_release_fresh"),
+                                args: vec![reg],
+                            });
+                        }
+                    })?;
+                }
+            }
             // Recorded only when the call went to `name` itself (or the
             // `$dupN` definition of it that matches the arguments).
             self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
             Ok(dest)
         } else {
             // Indirect call through closure/function pointer
-            // A tuple (incl. unit `()`) is never callable. Lowering it as an
-            // indirect call jumps through a non-pointer and SIGSEGVs the JIT
-            // (`pass(4)` in expression position parses as `()(4)`).
-            if matches!(callee.kind, HirExprKind::Tuple(_))
-                || matches!(
-                    self.type_registry.and_then(|registry| registry.get(callee.ty)),
-                    Some(HirType::Tuple(_) | HirType::LabeledTuple(_))
-                )
-            {
-                return Err(MirLowerError::Unsupported(
-                    "value is not callable: the callee is a tuple/unit value, not a function".to_string(),
-                ));
+            // Non-callable scalars, text, bool, float, int, and tuple/unit values
+            // cannot produce a valid RuntimeClosure handle and would trap or
+            // SIGSEGV at runtime; reject them in MIR lowering.
+            if let Some(reason) = self.non_callable_callee_reason(callee) {
+                return Err(MirLowerError::Unsupported(format!("value is not callable: {reason}")));
             }
             let callee_reg = self.lower_expr(callee)?;
 

@@ -5386,6 +5386,28 @@ static void spl_core_scratch_float_release(int64_t boxed) {
     }
 }
 
+/* Free a compiler-proven dropped HeapFloat box (slab or malloc'd); refuses (0)
+ * non-float, unregistered, or transient-scoped boxes. Twin of Rust's
+ * rt_float_release_fresh. */
+int64_t rt_float_release_fresh(int64_t value) {
+    if (!rt_core_is_heap(value)) return 0;
+    void* p = (void*)(uintptr_t)(((uint64_t)value) & ~RT_VALUE_TAG_MASK);
+    if (core_float_slab_live(p)) {
+        RtCoreFloat* f = (RtCoreFloat*)p;
+        if (f->transient_scope_id != 0) return 0;
+        if (core_float_slab_release(p)) {
+            atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+            return 1;
+        }
+        return 0;
+    }
+    RtCoreFloat* f = rt_core_as_heap_float(value);
+    if (!f || f->transient_scope_id != 0) return 0;
+    if (!rt_core_unregister_immortal_ptr(f)) return 0;
+    free(f);
+    return 1;
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;

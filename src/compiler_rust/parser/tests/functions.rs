@@ -263,3 +263,23 @@ fn pass_stays_usable_as_method_name_and_statement() {
     parse_ok("fn main():\n    pass\n    pass(\"todo\")\n    print(1)\n");
     parse_ok("fn passthrough(o: i64) -> i64:\n    o\n");
 }
+
+#[test]
+fn result_angle_close_parses_and_mixed_bracket_close_is_uniformly_rejected() {
+    // Proper angle close parses cleanly on new top-level fns.
+    parse_ok("fn f(path: text) -> Result<[u8], text>:\n    if path.len() == 0:\n        return Err(\"empty\")\n    Ok([1u8])\n");
+
+    // Mixed `<...]` generic close must be rejected uniformly with Gt expected,
+    // regardless of body complexity.
+    let minimal_mixed = "fn f(path: text) -> Result<[u8], text]:\n    if path.len() == 0:\n        return Err(\"empty\")\n    Ok([1u8])\n";
+    let body_mixed = "fn _file_bytes_or_error(path: text) -> Result<[u8], text]:\n    if not file_exists(path):\n        return Err(\"missing: {path}\")\n    val r = unsafe(capabilities: [ffi]):\n        rt_file_read_bytes(path)\n    val raw = match r:\n        Some(value): value\n        nil: return Err(\"fail: {path}\")\n    if raw.len() == 0:\n        return Err(\"empty\")\n    Ok(raw)\n";
+    for src in [minimal_mixed, body_mixed] {
+        let mut parser = Parser::new(src);
+        let err = parser.parse().expect_err("mixed <...] generic close must fail");
+        let rendered = format!("{err:?}");
+        assert!(
+            rendered.contains("Gt") && rendered.contains("RBracket"),
+            "expected Gt/RBracket mismatch diagnostic for {src:?}, got {rendered}"
+        );
+    }
+}
