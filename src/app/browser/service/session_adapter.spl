@@ -1,0 +1,156 @@
+# Live BrowserSession adapter bridging real DOM/JS sessions into BrowserServiceBroker.
+# Intentionally excluded from service/mod.spl so fast pure unit specs avoid loading BrowserSession.
+
+use common.types.{Count, Millis}
+use common.ui.access.{
+    WinTextActionRequest,
+    ui_access_canonical_id,
+    ui_access_widget_id_from_canonical
+}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_ui_access.{browser_session_win_text_snapshot}
+use app.browser.service.types.{
+    RECEIPT_REJECTED,
+    BrowserServiceError,
+    BrowserTabState,
+    BrowserActionReceipt,
+    BrowserActionOutcome,
+    browser_service_error
+}
+use app.browser.service.ipc_auth.{BrowserIpcConnection}
+use app.browser.service.broker.{BrowserServiceBroker}
+
+val _LIVE_SESSION_SURFACE_ID: text = "browser:session"
+
+class LiveBrowserSessionAdapter:
+    tab_ids: [text]
+    sessions: [BrowserSession]
+
+impl LiveBrowserSessionAdapter:
+    static fn create() -> LiveBrowserSessionAdapter:
+        LiveBrowserSessionAdapter(tab_ids: [], sessions: [])
+
+    fn _find_session_idx(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.tab_ids.len():
+            if self.tab_ids[i] == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    me open_html_tab(broker: BrowserServiceBroker, profile_id: text, engine_kind: text, attach_mode: text, retention: text, url: text, origin: text, title: text, html: text, viewport_w: Count, viewport_h: Count, now_ms: Millis) -> Result<BrowserTabState, BrowserServiceError>:
+        var session = BrowserSession.new()
+        val open_res = session.open_html(url, html)
+        match open_res:
+            Err(e):
+                return Err(browser_service_error("session_open_failed", "Failed to open HTML in BrowserSession: {e}", false))
+            Ok(_):
+                ()
+        val effective_title = if title != "": title else: session.current_title
+        val tab_res = broker.create_tab(
+            profile_id,
+            engine_kind,
+            attach_mode,
+            retention,
+            url,
+            origin,
+            effective_title,
+            viewport_w,
+            viewport_h
+        )
+        if tab_res.is_err():
+            return Err(tab_res.unwrap_err())
+        val created = tab_res.unwrap()
+        self.tab_ids.push(created.tab_id)
+        self.sessions.push(session)
+        val sync_res = self.sync_tab_from_session(broker, created.tab_id, now_ms)
+        if sync_res.is_err():
+            return Err(sync_res.unwrap_err())
+        val synced_tab = broker.get_tab(created.tab_id)
+        if synced_tab.is_none():
+            return Err(browser_service_error("tab_not_found", "Tab {created.tab_id} missing after session sync", false))
+        Ok(synced_tab.unwrap())
+
+    me sync_tab_from_session(broker: BrowserServiceBroker, tab_id: text, now_ms: Millis) -> Result<Count, BrowserServiceError>:
+        val sidx = self._find_session_idx(tab_id)
+        if sidx < 0:
+            return Err(browser_service_error("session_not_found", "No live BrowserSession registered for tab {tab_id}", false))
+        val tab_opt = broker.get_tab(tab_id)
+        if tab_opt.is_none():
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found in broker", false))
+        val tab = tab_opt.unwrap()
+        val session = self.sessions[sidx]
+        val wts = browser_session_win_text_snapshot(
+            session,
+            tab_id,
+            tab.profile_id,
+            broker.attachment_count(tab_id),
+            now_ms,
+            Millis(value: 60000),
+            now_ms
+        )
+        broker.set_tab_nodes(tab_id, wts.access.nodes, now_ms)
+
+    me apply_action_to_session(broker: BrowserServiceBroker, conn: BrowserIpcConnection, request_id: text, tab_id: text, target_ref: text, action: text, value: text, expected_gen: Count, expected_rev: Count, expected_epoch: Count, now_ms: Millis) -> BrowserActionOutcome:
+        val sidx = self._find_session_idx(tab_id)
+        if sidx < 0:
+            val err = browser_service_error("session_not_found", "No live BrowserSession registered for tab {tab_id}", false)
+            val rec = BrowserActionReceipt(
+                request_id: request_id,
+                tab_id: tab_id,
+                principal_id: conn.principal_id,
+                action: action,
+                target_ref: target_ref,
+                frame_generation: Count(value: 0),
+                status: RECEIPT_REJECTED,
+                observed_revision: Count(value: 0),
+                detail: err.message
+            )
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        val outcome = broker.dispatch_action(
+            conn,
+            request_id,
+            tab_id,
+            target_ref,
+            action,
+            value,
+            expected_gen,
+            expected_rev,
+            expected_epoch,
+            now_ms
+        )
+        if not outcome.ok or outcome.deduplicated:
+            return outcome
+
+        val widget_id = ui_access_widget_id_from_canonical(target_ref)
+        val session_target = ui_access_canonical_id(_LIVE_SESSION_SURFACE_ID, widget_id)
+        var session = self.sessions[sidx]
+        val act_res = session.ui_access_act(WinTextActionRequest(
+            target_id: session_target,
+            action: action,
+            text_value: value,
+            x: 0,
+            y: 0
+        ))
+        self.sessions[sidx] = session
+        if not act_res.ok:
+            return BrowserActionOutcome(
+                ok: false,
+                error: browser_service_error(act_res.code, act_res.message, false),
+                receipt: outcome.receipt,
+                deduplicated: false
+            )
+        val sync_res = self.sync_tab_from_session(broker, tab_id, now_ms)
+        if sync_res.is_err():
+            return BrowserActionOutcome(
+                ok: false,
+                error: sync_res.unwrap_err(),
+                receipt: outcome.receipt,
+                deduplicated: false
+            )
+        outcome
+
+export LiveBrowserSessionAdapter
