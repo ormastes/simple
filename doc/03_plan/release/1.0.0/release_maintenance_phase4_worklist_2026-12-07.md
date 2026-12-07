@@ -1,0 +1,15 @@
+# Release maintenance — phase 4 warning and lint worklist
+
+Source review pinned to `3480252033dd6f1f19ed317bbb90dccac3c9b322`. No runtime qualification is inferred from static source, historical allow counts, or historical PASS receipts. The first actual measurements require an admitted source-matched self-hosted compiler/full CLI.
+
+| Lane | Current disposition | Required acceptance evidence |
+|---|---|---|
+| Warning cleanup plan paths | Documentation repair: canonical system specs moved under `test/03_system/quality/code_quality/`; retain historical PASS as historical | Four exact paths exist; rerun `--deny-all` canaries on admitted CLI |
+| `warning_allow_cleanup_spec_prose_only_parse_error_2026-11-28` | Implemented test repair awaiting verification | Execute both `test/03_system/app/tooling/feature/warning_allow_root_cause_cleanup_spec.spl` and `test/03_system/quality/code_quality/warning_allow_root_cause_cleanup_spec.spl`; positive executed count |
+| `unit_006_warning_lost_on_parse_cache_hit_2026-11-23` | Source fix has known shared-CAS replay limitation; root cause remains | `test/01_unit/compiler/frontend/unit_conflict_parse_cache_replay_spec.spl`; add cold/warm/shared cache evidence preserving diagnostic metadata; no suppression |
+| Any warning ratchet | Current checked-in allowance baseline: 0 written-Any, 3 fallback-use, 0 for-loop-any, 4 method-receiver-any across scoped roster; current measurement pending | `scripts/check/check-any-warn-rules-ratchet.shs` with admitted runtime; `test/01_unit/compiler/lint/frontend_diag/any_warn_rules_acceptance_spec.spl`; fix actual type/receiver owners, never raise baseline |
+| Leak-check duplicate typed parameter suppression | Inspect two unreasoned file-scope allowances in `src/compiler/90.tools/leak_check/growth_runner.spl` and `static_runner.spl`; prefer named typed payloads for paired measurements/fields | Run `test/01_unit/app/leak_check/{numeric_guard,static_violation,result_status}_spec.spl` and owner-import test; preserve semantics and narrow only justified residual suppression |
+
+Public `@allow(bare_bool)` predicates may be intentional. Do not remove them to reduce the count without checking the contract. Historical lint-verdict and primitive-API fixes are not reopened without new evidence. The existing warning-cleanup plan's May PASS and 1,822→1,714 count are not current-release evidence.
+
+Phase-2 related static evidence: at frozen source `f573c2fc472b5310827e624b914d95b649c48c9d`, `bootstrap_focused_native_build.spl` accepts ten ordered source roots (not the historical six) and `bootstrap_focused_native_build_args.spl` retains composition roots on the exact Stage4 capsule. `test/01_unit/app/cli/bootstrap_focused_native_build_spec.spl` covers seven/ten/eleven-root and composition cases. This is partial source evidence for P0 `build_phase3_phase4_p4_commands_bind_no_k1_composition_2026-11-30`; actual P4 composition, native CLI and overlay-selection evidence remain outstanding. Do not close the bug from static inspection or mock-only tests.
