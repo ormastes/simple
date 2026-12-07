@@ -160,8 +160,66 @@ val HIR_CACHE_FAILED_DIAGNOSTIC_MAX_BYTES_V1: i64 = 1048576
 val HIR_CACHE_FAILED_DIAGNOSTIC_METADATA_RESERVE_V1: i64 = 4096
 val HIR_CACHE_FAILED_DIAGNOSTIC_FIELD_MAX_BYTES_V1: i64 = 512
 
+# Scratch-scoped leaves of the per-module key / binding / enabled checks (bug
+# hir_mir_shard_retention_symbol_tables_2026-12-07, "HIR loop scratch").
+# sosix_env_get_nullable admits key and value through byte arrays and
+# sha256_text widens its input to a [u8]; outside a transient scope the no-GC
+# runtime never frees either. The retained HIR loop ran ~13 such reads and 6
+# digests per module unscoped: ~730 heap objects per cache-hit module in a MIR
+# shard child. Each helper opens its own scope, promotes only the result and
+# falls back to the plain call when a scope is already active or refuses.
+# Same value as the plain call in every case.
+fn hir_cache_env_scratch_v1(name: text) -> text:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return sosix_env_get_nullable(name) ?? ""
+    val value = sosix_env_get_nullable(name) ?? ""
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(value)
+    val ended = transient_scope_end()
+    if not paused or not owned or not ended:
+        return sosix_env_get_nullable(name) ?? ""
+    value
+
+# `sosix_env_get_nullable(name) ?? ""` compared with `expected`; nothing survives.
+fn hir_cache_env_is_scratch_v1(name: text, expected: text) -> bool:
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return (sosix_env_get_nullable(name) ?? "") == expected
+    val matched = (sosix_env_get_nullable(name) ?? "") == expected
+    if not transient_scope_end():
+        return (sosix_env_get_nullable(name) ?? "") == expected
+    matched
+
+# sha256_text's pure-Simple fallback fills a process-wide round-constant
+# table on first use (_SHA256_K_CACHE, std.common.crypto.sha256). Filled
+# inside a scratch scope it would be freed at scope end while its ready flag
+# stays set, and every later digest would read freed memory. Every scope in
+# this module that may digest calls this first; it only warms when no scope
+# is active, so the table is persistent.
+var _hir_cache_scratch_sha256_warm: bool = false
+
+fn hir_cache_scratch_sha256_warm_v1() -> bool: _hir_cache_scratch_sha256_warm
+
+fn _hir_cache_scratch_sha256_warm_up_v1():
+    if not _hir_cache_scratch_sha256_warm and transient_array_scope_state_v1() == 0:
+        val _warm = sha256_text("")
+        _hir_cache_scratch_sha256_warm = true
+
+# sha256_text(parts.join("")): the joined pre-image and the digest's byte
+# arrays die with the scope; only the 64-character digest is promoted.
+fn hir_cache_sha256_scratch_v1(parts: [text]) -> text:
+    _hir_cache_scratch_sha256_warm_up_v1()
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return sha256_text(parts.join(""))
+    val digest = sha256_text(parts.join(""))
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(digest)
+    val ended = transient_scope_end()
+    if not paused or not owned or not ended:
+        return sha256_text(parts.join(""))
+    digest
+
 fn hir_cache_enabled() -> bool:
-    if (sosix_env_get_nullable("SIMPLE_HIR_CACHE") ?? "") == "0":
+    if hir_cache_env_is_scratch_v1("SIMPLE_HIR_CACHE", "0"):
         return false
     # Requires the front-end cache scope: that is the compiler identity the
     # header is checked against. No scope, no identity, no cache.
@@ -171,15 +229,20 @@ fn hir_cache_enabled() -> bool:
 # the frontend cache is on; with SIMPLE_FRONTEND_CACHE=0 it falls back to the
 # published SIMPLE_FRONTEND_CACHE_SCOPE so the HIR cache keeps working.
 fn _hir_cache_identity_scope() -> text:
-    hir_cache_identity_scope_v1(frontend_parse_cache_scope(),
-        sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE_SCOPE") ?? "",
-        sosix_env_get_nullable("SIMPLE_FRONTEND_CACHE") ?? "")
+    val frontend_scope = frontend_parse_cache_scope()
+    # hir_cache_identity_scope_v1 returns a non-empty frontend scope as is, so
+    # the two environment reads it would ignore are skipped on that path.
+    if frontend_scope != "":
+        return frontend_scope
+    hir_cache_identity_scope_v1(frontend_scope,
+        hir_cache_env_scratch_v1("SIMPLE_FRONTEND_CACHE_SCOPE"),
+        hir_cache_env_scratch_v1("SIMPLE_FRONTEND_CACHE"))
 
 fn hir_cache_dir() -> text:
-    val root = sosix_env_get_nullable("SIMPLE_HIR_CACHE_DIR") ?? ""
+    val root = hir_cache_env_scratch_v1("SIMPLE_HIR_CACHE_DIR")
     if root != "":
         return root
-    val lane = sosix_env_get_nullable("SIMPLE_CACHE_SCOPE") ?? ""
+    val lane = hir_cache_env_scratch_v1("SIMPLE_CACHE_SCOPE")
     val lane_name = if lane == "": "default" else: lane
     "{machine_cache_root()}/native-build/v1/{lane_name}/hir"
 
@@ -205,7 +268,7 @@ fn hir_cache_surface_neutral_token(content_hash: i64) -> text:
     "D:" + sha256_text(pp_marker_strip_log(content_hash, pp_declared_target()))
 
 fn _hir_cache_cfg_select_on() -> bool:
-    (sosix_env_get_nullable("SIMPLE_HIR_CFG_SELECT") ?? "") == "1"
+    hir_cache_env_is_scratch_v1("SIMPLE_HIR_CFG_SELECT", "1")
 
 # closure digest -> every member surface neutral. Set only by
 # hir_cache_closure_digest_from_rows in the process that built the closure; an
@@ -389,6 +452,20 @@ fn hir_cache_closure_digest(surfaces: ModuleSurfacesByName) -> text:
     digest
 
 fn _hir_cache_env_switches() -> text:
+    # The verifier's cached reader is resolved before the scratch scope so its
+    # memo is never first written inside one.
+    val required_init_mode = required_init_check_mode_v1()
+    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
+        return _hir_cache_env_switches_text_v1(required_init_mode)
+    val switches = _hir_cache_env_switches_text_v1(required_init_mode)
+    val paused = transient_scope_pause()
+    val owned = paused and transient_promote(switches)
+    val ended = transient_scope_end()
+    if not paused or not owned or not ended:
+        return _hir_cache_env_switches_text_v1(required_init_mode)
+    switches
+
+fn _hir_cache_env_switches_text_v1(required_init_mode: text) -> text:
     # Every environment switch module_build.spl / the driver consult when
     # deciding WHAT to lower (bootstrap constants recovery, flat rows, stub
     # HIR). Folding them keeps one directory safe across modes.
@@ -401,7 +478,6 @@ fn _hir_cache_env_switches() -> text:
     # SIMPLE_REQUIRED_INIT_CHECK decides which verifier rows lowering records.
     # Folded through the verifier's own cached reader so key and verdict agree,
     # and only when not off, so default keys do not move.
-    val required_init_mode = required_init_check_mode_v1()
     if required_init_mode != "off":
         out = out + "SIMPLE_REQUIRED_INIT_CHECK=" + required_init_mode + "\n"
     out
@@ -448,6 +524,7 @@ fn _hir_cache_thir_source_digest_unscoped(source_path: text) -> text:
     hir_target_constraints_digest(captured.unwrap())
 
 fn _hir_cache_thir_source_digest(source_path: text) -> text:
+    _hir_cache_scratch_sha256_warm_up_v1()
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         return _hir_cache_thir_source_digest_unscoped(source_path)
     val digest = _hir_cache_thir_source_digest_unscoped(source_path)
@@ -466,7 +543,7 @@ fn _hir_cache_key_target_part(source_path: text, source_digest: text, closure_di
     # Outside a declared marker-mode parse no file can be neutral; skip the
     # per-call source re-read/hash (the answer is always the target fold).
     if not pp_declared_marker_mode():
-        return fold + ";strip-digest=" + sha256_text("")
+        return fold + ";strip-digest=" + hir_cache_sha256_scratch_v1([""])
     var h = hir_source_text_hash_cache[source_digest] ?? 0
     var n = -1
     if h != 0:
@@ -503,10 +580,10 @@ fn hir_cache_key(source_path: text, closure_digest: text, is_entry: bool, librar
     # entries; hir_cache_load_parsed_v1 rebinds HirModule.path on a hit.
     # Logical aliases share the one physical surface lowering; their registry
     # identities already participate in the closure digest above.
-    val source_path_digest = sha256_text(module_source_relative_path(source_path))
-    val legacy = sha256_text("hir-source-key-v2\n" + source_path_digest + "\n" + source_digest + "\n" + closure_digest + "\n" + entry_flag + "\n" + _hir_cache_env_switches() + _hir_cache_key_target_part(source_path, source_digest, closure_digest, native_target, thir_constraints) + "\n" + hir_codec_header() + "\n")
+    val source_path_digest = hir_cache_sha256_scratch_v1([module_source_relative_path(source_path)])
+    val legacy = hir_cache_sha256_scratch_v1(["hir-source-key-v2\n", source_path_digest, "\n", source_digest, "\n", closure_digest, "\n", entry_flag, "\n", _hir_cache_env_switches(), _hir_cache_key_target_part(source_path, source_digest, closure_digest, native_target, thir_constraints), "\n", hir_codec_header(), "\n"])
     if library_mode == "": return legacy
-    sha256_text("hir-library-mode-key-v1\n" + legacy + "\n" + sha256_text(library_mode))
+    hir_cache_sha256_scratch_v1(["hir-library-mode-key-v1\n", legacy, "\n", hir_cache_sha256_scratch_v1([library_mode])])
 
 fn hir_cache_path(key: text, parser_selected: bool = false) -> text:
     hir_cache_dir() + "/" + key + (if parser_selected: ".parser-v4.hir" else: ".hir")
@@ -630,7 +707,7 @@ fn hir_cache_load_parsed_v1(key: text, parser_binding: text, source_path: text =
 
 fn hir_cache_parser_binding_v1(key: text, module_name: text, path: text, source_identity: text, library_mode: text = "") -> text:
     if key.len() != 64 or module_name == "" or path == "" or source_identity.len() != 64: return ""
-    sha256_text("parser-classification-v1\n" + key + "\n" + module_name + "\n" + sha256_text(module_source_relative_path(path)) + "\n" + source_identity + "\n" + hir_cache_header(library_mode))
+    hir_cache_sha256_scratch_v1(["parser-classification-v1\n", key, "\n", module_name, "\n", hir_cache_sha256_scratch_v1([module_source_relative_path(path)]), "\n", source_identity, "\n", hir_cache_header(library_mode)])
 
 # `keep_forwarders` (default true, the fail-closed side): pure-forwarder bodies
 # stay resident in an interface-only load; the MIR shard arm passes false.

@@ -39,7 +39,13 @@ use test.helpers.lowering_harness.{mir_module_text, first_text_difference}
 use app.io.env_ops.{env_get, env_set}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load_parsed_v1,
-    hir_cache_reload_body_v1, hir_cache_last_warnings, hir_cache_parser_binding_v1}
+    hir_cache_reload_body_v1, hir_cache_last_warnings, hir_cache_parser_binding_v1,
+    hir_cache_header, hir_cache_sha256_scratch_v1, hir_cache_env_scratch_v1,
+    hir_cache_env_is_scratch_v1, hir_cache_scratch_sha256_warm_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+
+extern fn rt_heap_registry_count() -> i64
 
 extern fn rt_dir_create_all(path: text) -> bool
 extern fn rt_dir_remove_all(path: text) -> bool
@@ -479,3 +485,84 @@ describe "held module set after the claim loop":
         expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
         expect(cli_src).to_contain("val closure = native_build_closure_selected_count_v1()")
         expect(cli_src).to_contain("if closure > 0 and raw > closure: closure else: raw")
+
+# The retained HIR loop computes a cache key and a parser binding for every
+# module and asks hir_cache_enabled before every load. Their digests and
+# environment reads ran outside any transient scope, so a MIR shard child kept
+# ~730 heap objects of pure scratch per cache-hit module (bug
+# hir_mir_shard_retention_symbol_tables_2026-12-07, "HIR loop scratch").
+describe "HIR loop scratch leaves":
+    it "digests the joined parts exactly as sha256_text does":
+        expect(hir_cache_sha256_scratch_v1(["parser-", "classification", "\n"])).to_equal(sha256_text("parser-classification\n"))
+        expect(hir_cache_sha256_scratch_v1([""])).to_equal(sha256_text(""))
+        expect(hir_cache_sha256_scratch_v1(["src/app/probe/records.spl"])).to_equal(sha256_text("src/app/probe/records.spl"))
+
+    it "reads an environment value exactly as the plain getter does":
+        env_set("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "v1")
+        expect(hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE")).to_equal("v1")
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "v1")).to_equal(true)
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "0")).to_equal(false)
+        # absent reads as "", never as a match for a non-empty value
+        expect(hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT")).to_equal("")
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "")).to_equal(true)
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "0")).to_equal(false)
+
+    it "keeps the parser binding of the unscoped formula":
+        val key = sha256_text("scratch-leaf-key")
+        val identity = sha256_text("scratch-leaf-identity")
+        val expected = sha256_text("parser-classification-v1\n" + key + "\napp.probe.records\n" +
+            sha256_text("src/app/probe/records.spl") + "\n" + identity + "\n" + hir_cache_header(""))
+        expect(hir_cache_parser_binding_v1(key, "app.probe.records", "src/app/probe/records.spl", identity, "")).to_equal(expected)
+        # a library mode still moves the binding
+        expect(hir_cache_parser_binding_v1(key, "app.probe.records", "src/app/probe/records.spl", identity, "static") == expected).to_equal(false)
+
+    it "leaves no scope open and warms the sha256 table before its first scratch scope":
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_cache_sha256_scratch_v1(["warm", "-up"])).to_equal(sha256_text("warm-up"))
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        # the pure-Simple sha256 fallback fills a process-wide table on first
+        # use; it must be filled outside scratch or the scope frees it
+        expect(hir_cache_scratch_sha256_warm_v1()).to_equal(true)
+        expect(hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT")).to_equal("")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "")).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+    it "keeps a caller's open scope: same values, scope still running":
+        env_set("SIMPLE_HIR_SCRATCH_LEAF_NESTED", "n1")
+        # Only scalars are recorded while the scope is open; every assertion
+        # runs after it ended, so the runner allocates nothing inside it.
+        val began = transient_scope_begin()
+        val state_open = transient_array_scope_state_v1()
+        val digest_ok = hir_cache_sha256_scratch_v1(["nested-", "scope"]) == sha256_text("nested-scope")
+        val state_after_digest = transient_array_scope_state_v1()
+        val value_ok = hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_NESTED") == "n1"
+        val state_after_read = transient_array_scope_state_v1()
+        val matched = hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_NESTED", "n1")
+        val state_after_match = transient_array_scope_state_v1()
+        val ended = transient_scope_end()
+        expect(began).to_equal(true)
+        expect(state_open).to_equal(1)
+        expect(state_after_digest).to_equal(1)
+        expect(state_after_read).to_equal(1)
+        expect(state_after_match).to_equal(1)
+        expect(ended).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        expect(digest_ok).to_equal(true)
+        expect(value_ok).to_equal(true)
+        expect(matched).to_equal(true)
+
+    it "retains a bounded number of heap objects over repeated calls":
+        # Where the registry counter is live (native), 200 unscoped digests
+        # keep their byte arrays; the helper keeps the digest and the caller's
+        # parts array. The Rust seed runner reports 0 for both, so there this
+        # holds without discriminating; the native figures are in the bug record.
+        val before = rt_heap_registry_count()
+        var i = 0
+        while i < 200:
+            val digest = hir_cache_sha256_scratch_v1(["bounded-", "growth"])
+            val enabled = hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "0")
+            i = i + 1
+        val grown = rt_heap_registry_count() - before
+        expect(grown <= 200 * 8).to_equal(true)
+        expect(transient_array_scope_state_v1()).to_equal(0)

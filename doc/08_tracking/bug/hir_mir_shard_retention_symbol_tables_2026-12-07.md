@@ -116,6 +116,107 @@ Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
 - arm on: `PASS — 8 process(es) checked, steepest HIR RSS slope 1226 KiB/module`
 - fix binary `7c7efe774490ecec`, no env: `PASS — 8 process(es) checked, steepest HIR RSS slope 1229 KiB/module`. All 229 objects have identical contents; their cache keys differ only by compiler identity. The linked app and 4 libs are byte-identical to base. Wall time 17:55 vs 19:13.
 
+## HIR loop scratch (follow-up, same day)
+
+The retained HIR loop computes a cache key and a parser binding for every
+module and asks `hir_cache_enabled` before every load. Those steps ran outside
+any transient scope, so their scratch was never freed.
+
+Probe build (not committed): `rt_heap_registry_count`,
+`rt_heap_aux_live_bytes` and RSS logged at 10 (base) or 18 (fix) points per
+module. Means over the
+later 130 of 260 modules of MIR shard 1 (every load a cache hit),
+`test_runner_new`:
+
+| per module | base probe `66e6e0538b033f46` | fix probe `3c5854bb67a9777a` |
+|---|---|---|
+| parser binding (`hir_cache_parser_binding_v1`) | 178 objects, 28 KB buffers | 28 objects, 0.4 KB |
+| cache key and loop head | 469 objects, 38 KB | 93 objects, 1.2 KB |
+| cache load (decode scope; the base figure includes the unscoped `hir_cache_enabled`) | 2,568 objects, 162 KB | 2,358 objects, 138 KB |
+| hit branch (`lowering.begin_module` is 92 objects of it) | 95 objects, 20 KB | 103 objects, 20 KB |
+| everything else in the loop | 39 objects, 1.4 KB | 39 objects, 1.4 KB |
+| **total, shard 1** | **3,349 objects, 249 KB** | **2,621 objects, 161 KB** |
+
+Each probe point costs 2 objects itself (10 points in the base probe, 18 in
+the fix probe); net of that the totals are 3,329 and 2,585 objects.
+
+What the unscoped scratch was:
+- `sosix_env_get_nullable` admits key and value through byte arrays. Per
+  module: 2 reads for the header identity in the binding, 3 before every load
+  (`hir_cache_enabled`), 8 in the key (`_hir_cache_env_switches`,
+  `SIMPLE_HIR_CFG_SELECT`).
+- `sha256_text` widens its input to a `[u8]`: 2 digests in the binding, 3-4 in
+  the key, plus the concatenated pre-images.
+
+Fix (`driver_hir_cache.spl`), leaves only, same value in every case:
+- `hir_cache_sha256_scratch_v1(parts)`: join and digest in a scratch scope,
+  promote the 64-character digest. Used by the key, the library-mode key, the
+  strip digest and the parser binding.
+- `sha256_text` is called once outside scratch before the first digesting
+  scope (`_hir_cache_scratch_sha256_warm_up_v1`, also ahead of
+  `_hir_cache_thir_source_digest`). Its pure-Simple fallback fills a
+  process-wide round-constant table on first use; filled inside a scope, the
+  table would be freed while its ready flag stays set. Added after review;
+  the binaries measured below predate it.
+- `hir_cache_env_scratch_v1` / `hir_cache_env_is_scratch_v1`: the read runs in
+  scratch; the second keeps nothing.
+- `_hir_cache_identity_scope` returns a non-empty frontend scope before the
+  two environment reads `hir_cache_identity_scope_v1` would ignore.
+- `_hir_cache_env_switches` builds its text in scratch after resolving
+  `required_init_check_mode_v1` (a memoised reader) outside it.
+- A helper falls back to the plain call when a scope is already active or
+  refuses, so nothing changes inside the decode scope or a HIR shard
+  transaction. The key function as a whole is not scoped: it writes
+  `hir_source_text_hash_cache`.
+
+Measured on `test_runner_new`, same route and env as above, source closure
+pinned at `ef9d37bf43a`, seed `c688899df5f4d1b1`. Both stage2 binaries are
+release `145b636bf83` with PR #15228 reversed, because a stage2 of the plain
+tip never reaches a shard child
+(`scv_incremental_admission_coordinator_rss_12gb_2026-12-07.md`):
+- base `a818fdce54b2e630`;
+- fix `ec272f04173dd488` (same tree plus this change).
+
+| | base | fix |
+|---|---|---|
+| gate slope (later-half fit), shard 0 | 1063 KiB/module | 552 |
+| gate slope, shards 1-7 | 1615-1642 | 709-745 |
+| HIR phase growth, shard 0 / shards 1-7 | 421 / 382-383 MiB | 394 / 270-274 MiB |
+| HIR end, shard 0 / shards 1-7 | 1043 / 967 MiB | 991 / 845-852 MiB |
+| peak at HIR end, shard 0 / shards 1-7 | 1350 / 967 MiB | 1244 / 856-863 MiB |
+| largest single process peak (`time -v`) | 5532 MiB | 5464 MiB |
+| wall time | 17:55 | 17:50 |
+| 229 objects, linked app, 4 libs | reference | byte-identical contents |
+
+Gate, budget unchanged at 1600 KiB/module:
+- base: `FAIL — 8 process(es) checked, steepest HIR RSS slope 1642 KiB/module (260 modules) > budget 1600 KiB/module`
+- fix: `PASS — 8 process(es) checked, steepest HIR RSS slope 745 KiB/module (260 modules) <= budget 1600 KiB/module`
+
+Reading the three numbers together:
+- Retained objects per module (later half, probe builds): shard 0 (cold
+  lowering) 3,863 -> 3,127 with container bytes 281 -> 194 KiB; shard 1
+  (cache hits) 3,349 -> 2,621 with 243 -> 157 KiB. That is 19-22 % fewer
+  objects.
+- HIR phase growth falls 29 % in the cache-hit shards and 6 % in shard 0,
+  where cold lowering dominates.
+- The later-half slope falls 55 %, more than the objects or the growth. Why
+  is not established. One reading: early modules leave freed decode scratch
+  that later survivors now fill, where leaked scratch filled it before.
+- `MALLOC_MMAP_THRESHOLD_=65536` on the base probe left HIR end unchanged
+  (964 vs 964 MiB) and moved the later-half slope from 1636 to 1492
+  KiB/module. So the slope is sensitive to allocator layout at equal growth;
+  read it together with growth and HIR-end RSS.
+
+Not fixed here:
+- **Interface projections: 2,358 objects per module, 90 % of what is left.**
+  This is item 1 below (symbol rows, scopes).
+- `HirLowering.begin_module` allocates about 40 fresh empty containers per
+  module, also on a cache hit that lowers nothing: 92 objects per module.
+- The full CLI was not re-measured with this change.
+- Both binaries above carry PR #15228 reversed and compile the `ef9d37bf43a`
+  closure; nothing was measured on a stage2 of the plain release tip. The
+  committed source differs from `ec272f04173dd488` by one comment.
+
 ## What remains above 6 GB
 
 1. **Interface HIR is still linear.**
