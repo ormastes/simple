@@ -4,7 +4,8 @@ use compiler.common.library_mode_policy_v1.{LibraryModePolicyV1}
 use compiler.common.structural_contracts.environment_variant_policy_collection_v1.{EnvironmentVariantPolicyCollectionV1}
 use std.scv.compile_snapshot.{ScvCompileSnapshotV1, scv_compile_snapshot_open_v1}
 use std.scv.compile_source_inventory.{compile_source_inventory_snapshot_cache_root_v1,
-    compile_source_inventory_read_admitted_digest_v1, CompileSourceInventoryV1, CompileSourceInventoryEntryV1}
+    compile_source_inventory_read_admitted_digest_v1, compile_source_inventory_identity_cmp_v1,
+    CompileSourceInventoryV1, CompileSourceInventoryEntryV1}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded, file_create_exclusive}
 use std.common.crypto.sha256.{sha256_text}
 
@@ -143,7 +144,49 @@ fn native_entry_closure_authenticated_rows_v1(root: text, snapshot: ScvCompileSn
         return Err("entry-closure-snapshot-count-invalid")
     Ok(NativeEntryClosureAuthenticatedRowsV1(opened.inventory!, rows))
 
-fn native_entry_closure_admit_rows_v1(rows: [text], inventory: [CompileSourceInventoryEntryV1],
+# The admitted decoder guarantees strictly ordered, unique inventory identities.
+# Canonical snapshots can therefore be checked with one forward cursor.
+pub(package) fn native_entry_closure_admit_rows_v1(rows: [text], inventory: [CompileSourceInventoryEntryV1],
+        binding: NativeEntryClosureBindingV1,
+        records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
+    var selected_rows: {text: text} = {}
+    for identity in records.identities:
+        selected_rows[identity] = ""
+    var identities: [text] = []
+    var digests: [text] = []
+    var counts: [i64] = []
+    var position = 0
+    var previous_identity = ""
+    var previous_row = ""
+    for row in rows:
+        val fields = row.split("|")
+        if fields.len() != 3: return Err("entry-closure-snapshot-membership-invalid")
+        val identity = fields[0]
+        if previous_row != "":
+            val order = compile_source_inventory_identity_cmp_v1(previous_identity, identity)
+            if order > 0:
+                return native_entry_closure_admit_unordered_rows_v1(rows, inventory, binding, records)
+            if order == 0:
+                if row != previous_row: return Err("entry-closure-snapshot-membership-invalid")
+                continue
+        while position < inventory.len() and compile_source_inventory_identity_cmp_v1(
+                inventory[position].source_identity, identity) < 0:
+            position = position + 1
+        if position >= inventory.len(): return Err("entry-closure-snapshot-membership-invalid")
+        val entry = inventory[position]
+        if identity != entry.source_identity or row != "{identity}|sha256_{entry.content_digest}|{entry.byte_count}":
+            return Err("entry-closure-snapshot-membership-invalid")
+        if selected_rows.has(identity):
+            selected_rows[identity] = row
+            identities.push(identity)
+            digests.push(entry.content_digest)
+            counts.push(entry.byte_count)
+        previous_identity = identity
+        previous_row = row
+        position = position + 1
+    native_entry_closure_finish_membership_v1(selected_rows, binding, records, identities, digests, counts)
+
+fn native_entry_closure_admit_unordered_rows_v1(rows: [text], inventory: [CompileSourceInventoryEntryV1],
         binding: NativeEntryClosureBindingV1,
         records: NativeEntryClosureSelectionV1) -> Result<NativeEntryClosureSelectionV1, text>:
     # The decoder has already established unique inventory identities. Index
@@ -177,6 +220,11 @@ fn native_entry_closure_admit_rows_v1(rows: [text], inventory: [CompileSourceInv
     if matched != snapshot_rows.len():
         return Err("entry-closure-snapshot-membership-invalid")
 
+    native_entry_closure_finish_membership_v1(snapshot_rows, binding, records, identities, digests, counts)
+
+fn native_entry_closure_finish_membership_v1(snapshot_rows: {text: text},
+        binding: NativeEntryClosureBindingV1, records: NativeEntryClosureSelectionV1,
+        identities: [text], digests: [text], counts: [i64]) -> Result<NativeEntryClosureSelectionV1, text>:
     if records.identities.len() != records.digests.len() or
             records.identities.len() != records.byte_counts.len():
         return Err("entry-closure-selected-source-not-in-snapshot")

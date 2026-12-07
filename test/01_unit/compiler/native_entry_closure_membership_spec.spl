@@ -1,0 +1,60 @@
+# @req REQ-SSPEC-COMPILER
+use std.spec.*
+use std.common.crypto.sha256.{sha256_text}
+use std.scv.compile_source_inventory.{CompileSourceInventoryEntryV1}
+use compiler.driver.driver_build.native_entry_closure_receipt.*
+use compiler.driver.driver_build.native_entry_closure_owner.{native_entry_closure_admit_rows_v1}
+
+fn entry(identity: text) -> CompileSourceInventoryEntryV1:
+    val digest = sha256_text(identity)
+    CompileSourceInventoryEntryV1(identity, digest, digest, digest, digest, digest, 1)
+
+fn row(value: CompileSourceInventoryEntryV1) -> text:
+    "{value.source_identity}|sha256_{value.content_digest}|{value.byte_count}"
+
+fn binding() -> NativeEntryClosureBindingV1:
+    NativeEntryClosureBindingV1("revision", "commit", "tree", sha256_text("inventory"),
+        "src/main.spl", ["src"], sha256_text("policy"), sha256_text("producer"))
+
+describe "entry closure ordered and legacy snapshot membership":
+    it "preserves receipt order across gaps, unselected members and identical duplicates":
+        val a = entry("src/a.spl")
+        val gap = entry("src/b.spl")
+        val c = entry("src/c.spl")
+        val main = entry("src/main.spl")
+        val owner = binding()
+        val selection = NativeEntryClosureSelectionV1(native_entry_closure_binding_digest_v1(owner).unwrap(),
+            [main.source_identity, a.source_identity], [main.content_digest, a.content_digest], [1, 1])
+        val inventory = [a, gap, c, main]
+        for rows in [[row(a), row(a), row(c), row(main)], [row(main), row(c), row(a), row(a)]]:
+            val accepted = native_entry_closure_admit_rows_v1(rows, inventory, owner, selection).unwrap()
+            expect(accepted.identities).to_equal(selection.identities)
+            expect(accepted.digests).to_equal(selection.digests)
+            expect(accepted.byte_counts).to_equal(selection.byte_counts)
+
+    it "validates every snapshot member before reporting malformed selection shape":
+        val a = entry("src/a.spl")
+        val main = entry("src/main.spl")
+        val owner = binding()
+        val broken = NativeEntryClosureSelectionV1("", [main.source_identity], [], [])
+        val wrong = "{a.source_identity}|sha256_{a.content_digest}|2"
+        for rows in [[row(a), wrong], [row(main), row(a), wrong], [wrong, row(main)],
+                [row(a), "broken"], [row(a), row(entry("src/z.spl"))]]:
+            expect(native_entry_closure_admit_rows_v1(rows, [a, main], owner, broken).unwrap_err()).to_equal(
+                "entry-closure-snapshot-membership-invalid")
+        for rows in [[row(a), row(main)], [row(main), row(a)]]:
+            expect(native_entry_closure_admit_rows_v1(rows, [a, main], owner, broken).unwrap_err()).to_equal(
+                "entry-closure-selected-source-not-in-snapshot")
+
+    it "rejects a requested identity omitted from the snapshot and duplicate selections":
+        val main = entry("src/main.spl")
+        val a = entry("src/a.spl")
+        val owner = binding()
+        val digest = native_entry_closure_binding_digest_v1(owner).unwrap()
+        val omitted = NativeEntryClosureSelectionV1(digest, [main.source_identity], [main.content_digest], [1])
+        expect(native_entry_closure_admit_rows_v1([row(a)], [a, main], owner, omitted).unwrap_err()).to_equal(
+            "entry-closure-selected-source-not-in-snapshot")
+        val twice = NativeEntryClosureSelectionV1(digest, [main.source_identity, main.source_identity],
+            [main.content_digest, main.content_digest], [1, 1])
+        expect(native_entry_closure_admit_rows_v1([row(main)], [main], owner, twice).unwrap_err()).to_equal(
+            "entry-closure-source-invalid")
