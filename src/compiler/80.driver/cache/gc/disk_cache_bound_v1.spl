@@ -31,6 +31,9 @@ struct DiskCacheAdmitV1:
     reason: text
 
 var _dcb_refusal_noted: bool = false
+var _dcb_eviction_epoch: i64 = 0
+var _dcb_last_idx_scan_epoch: i64 = 0
+var _dcb_reap_scan_count: i64 = 0
 
 fn _dcb_index_path(dir: text, tag: text) -> text:
     "{dir}/.by-source/{tag}.idx"
@@ -58,6 +61,19 @@ fn _dcb_is_flat_entry_name(name: text) -> bool:
         return false
     true
 
+fn _dcb_cleanup_used_markers_with_live(dir: text, live_entries: Dict<text, bool>) -> i64:
+    var removed: i64 = 0
+    val used_dir = dir + "/.used"
+    if dir_exists(used_dir):
+        for marker in dir_list_or_empty(used_dir):
+            if marker == "" or marker == "." or marker == "..":
+                continue
+            val name = _dcb_basename(marker)
+            if name != "" and not live_entries.has(name):
+                if file_delete(used_dir + "/" + name):
+                    removed = removed + 1
+    removed
+
 fn _dcb_cleanup_used_markers(dir: text) -> i64:
     var removed: i64 = 0
     val used_dir = dir + "/.used"
@@ -76,31 +92,69 @@ fn _dcb_cleanup_by_source_indexes(dir: text, live_entries: Dict<text, bool>, now
     if not dir_exists(by_source_dir):
         return 0
     var removed: i64 = 0
-    var lock_candidates: [text] = []
+    var idx_names: [text] = []
+    var lock_names: [text] = []
+    var present_idx: Dict<text, bool> = {}
     for entry in dir_list_or_empty(by_source_dir):
         val name = _dcb_basename(entry)
         if name == "" or name == "." or name == "..":
             continue
-        val path = by_source_dir + "/" + name
         if name.ends_with(".idx") and name.byte_len() > 4:
-            var any_live = false
-            if live_entries.len() > 0:
-                val content = file_read_nullable(path) ?? ""
-                if content != "":
-                    for line in content.split("\n"):
-                        val cached_name = line.trim()
-                        if cached_name != "" and live_entries.has(cached_name):
-                            any_live = true
-                            break
-            if not any_live:
-                if file_delete(path):
-                    removed = removed + 1
+            idx_names.push(name)
+            present_idx[name] = true
         elif name.ends_with(".idx.lock") and name.byte_len() > 9:
-            lock_candidates.push(path)
-    if lock_candidates.len() > 0:
-        for lock_path in lock_candidates:
-            val idx_path = lock_path.substring(0, lock_path.byte_len() - 5)
-            if not file_exists(idx_path):
+            lock_names.push(name)
+
+    # Check already-orphaned .idx.lock markers first (zero .idx file reads).
+    var stale_lock_observed = false
+    var remaining_locks: [text] = []
+    for lock_name in lock_names:
+        val idx_name = lock_name.substring(0, lock_name.byte_len() - 5)
+        if not present_idx.has(idx_name):
+            val lock_path = by_source_dir + "/" + lock_name
+            val lock_mtime = file_modified_time(lock_path)
+            if lock_mtime > 0 and now_secs - lock_mtime >= DISK_BOUND_STALE_TMP_AGE_SECS:
+                stale_lock_observed = true
+                if file_delete(lock_path):
+                    removed = removed + 1
+        else:
+            remaining_locks.push(lock_name)
+
+    # Skip re-reading all live .idx files when no evictions occurred, no stale
+    # lock marker was observed, and index count does not exceed live entries.
+    val need_idx_scan = (_dcb_eviction_epoch != _dcb_last_idx_scan_epoch) or
+        stale_lock_observed or
+        (idx_names.len() > live_entries.len()) or
+        (_dcb_reap_scan_count >= 16)
+    if not need_idx_scan:
+        _dcb_reap_scan_count = _dcb_reap_scan_count + 1
+        return removed
+
+    var newly_deleted_idx: Dict<text, bool> = {}
+    for idx_name in idx_names:
+        val path = by_source_dir + "/" + idx_name
+        var any_live = false
+        if live_entries.len() > 0:
+            val content = file_read_nullable(path) ?? ""
+            if content != "":
+                for line in content.split("\n"):
+                    val cached_name = line.trim()
+                    if cached_name != "" and live_entries.has(cached_name):
+                        any_live = true
+                        break
+        if not any_live:
+            if file_delete(path):
+                removed = removed + 1
+                newly_deleted_idx[idx_name] = true
+
+    _dcb_last_idx_scan_epoch = _dcb_eviction_epoch
+    _dcb_reap_scan_count = 0
+
+    if newly_deleted_idx.len() > 0 and remaining_locks.len() > 0:
+        for lock_name in remaining_locks:
+            val idx_name = lock_name.substring(0, lock_name.byte_len() - 5)
+            if newly_deleted_idx.has(idx_name):
+                val lock_path = by_source_dir + "/" + lock_name
                 val lock_mtime = file_modified_time(lock_path)
                 if lock_mtime > 0 and now_secs - lock_mtime >= DISK_BOUND_STALE_TMP_AGE_SECS:
                     if file_delete(lock_path):
@@ -122,6 +176,7 @@ fn _dcb_maybe_reap_orphan_file(dir: text, path: text, name: text, now_secs: i64)
         return false
     if file_delete(path):
         disk_bound_forget(dir, path)
+        _dcb_eviction_epoch = _dcb_eviction_epoch + 1
         return true
     false
 
@@ -132,6 +187,7 @@ fn _dcb_measure_flat(dir: text, reap: bool) -> i64:
     if not dir_exists(dir):
         return 0
     val now_secs = if reap: time_now_seconds() else: 0
+    var live_entries: Dict<text, bool> = {}
     var total: i64 = 0
     for entry in dir_list_or_empty(dir):
         val name = _dcb_basename(entry)
@@ -142,10 +198,12 @@ fn _dcb_measure_flat(dir: text, reap: bool) -> i64:
             val size = file_size_signed(path)
             if size > 0:
                 total = total + size
+            if reap and size >= 0:
+                live_entries[name] = true
         elif reap:
             val _reaped = _dcb_maybe_reap_orphan_file(dir, path, name, now_secs)
     if reap:
-        val _markers = _dcb_cleanup_used_markers(dir)
+        val _markers = _dcb_cleanup_used_markers_with_live(dir, live_entries)
     total
 
 fn disk_cache_dir_bytes_v1(dir: text) -> i64:
@@ -166,7 +224,7 @@ fn disk_cache_reap_orphans_at_v1(dir: text, now_secs: i64) -> i64:
                 reaped = reaped + 1
         elif not dir_exists(path):
             live_entries[name] = true
-    reaped + _dcb_cleanup_used_markers(dir) + _dcb_cleanup_by_source_indexes(dir, live_entries, now_secs)
+    reaped + _dcb_cleanup_used_markers_with_live(dir, live_entries) + _dcb_cleanup_by_source_indexes(dir, live_entries, now_secs)
 
 class _DcbSweepHeap:
     heap: [i64]
@@ -221,6 +279,7 @@ fn _dcb_sweep_with_total(dir: text, target_bytes: i64) -> (i64, i64):
         return (0, 0)
     val now_secs = time_now_seconds()
     val protect_since_secs = disk_bound_build_epoch_secs()
+    val has_used_dir = dir_exists(dir + "/.used")
     var keys: [i64] = []
     var sizes: [i64] = []
     var paths: [text] = []
@@ -235,7 +294,7 @@ fn _dcb_sweep_with_total(dir: text, target_bytes: i64) -> (i64, i64):
             val size = file_size_signed(path)
             if size >= 0:
                 val used_path = dir + "/.used/" + name
-                val used = if file_exists(used_path): file_modified_time(used_path) else: 0
+                val used = if has_used_dir and file_exists(used_path): file_modified_time(used_path) else: 0
                 val written = file_modified_time(path)
                 val last = if used > written: used else: written
                 val key: i64 = if written <= 0: 9223372036854775807 else: last * 2 + (if used > 0: 1 else: 0)
@@ -261,6 +320,7 @@ fn _dcb_sweep_with_total(dir: text, target_bytes: i64) -> (i64, i64):
             total = total - size
             removed = removed + 1
     if removed > 0:
+        _dcb_eviction_epoch = _dcb_eviction_epoch + 1
         val _markers = _dcb_cleanup_used_markers(dir)
     (removed, total)
 
@@ -334,6 +394,8 @@ fn disk_cache_source_record_v1(dir: text, tag: text, entry: text,
     if existing != new_content:
         val _written = file_atomic_write(index_path, new_content)
     val _unlocked = file_unlock(lock_handle)
+    if removed > 0:
+        _dcb_eviction_epoch = _dcb_eviction_epoch + 1
     removed
 
 # Admission for a write of write_bytes into dir under limits.storage_max_bytes.

@@ -203,6 +203,11 @@ impl SharedExecMapper:
     fn has_retained_owners() -> bool:
         self.retained_owners.len() > 0
 
+    me release_retained_generations():
+        """Release retained generation and owner pins once execution frames have drained."""
+        self.retained_generations = {}
+        self.retained_owners = {}
+
     fn lookup(symbol: text) -> i64?:
         if self.records.has(symbol):
             return Some(self.records[symbol].address)
@@ -316,6 +321,39 @@ impl SharedExecMapper:
                     self.mapped_owner_count = self.mapped_owner_count - 1
                 else:
                     self.owner_ref_counts[owner_id] = remaining
+        removed
+
+    me unmap_symbols(removed_set: Dict<text, bool>) -> i32:
+        # Single-pass O(N) batch unmap across arbitrary symbol keys instead of
+        # O(K*N) per-symbol dict rebuilds. Preserves retained records and failed
+        # frees with exact owner accounting.
+        if removed_set.len() == 0:
+            return 0
+        var kept_records: Dict<text, SharedExecRecord> = {}
+        var kept_owners: Dict<text, i32> = {}
+        var kept_owner_count = 0
+        var removed = 0
+        for symbol in self.records.keys():
+            val rec = self.records[symbol]
+            var freed = false
+            if removed_set.has(symbol) and not self.retained_generations.has(symbol):
+                freed = self._free_mapped_resources(symbol, rec)
+            if freed:
+                self.total_bytes = self.total_bytes - rec.size
+                self.mapped_symbol_count = self.mapped_symbol_count - 1
+                removed = removed + 1
+            else:
+                val cur = self.records[symbol]
+                kept_records[symbol] = cur
+                if kept_owners.has(cur.owner_id):
+                    kept_owners[cur.owner_id] = kept_owners[cur.owner_id] + 1
+                else:
+                    kept_owners[cur.owner_id] = 1
+                    kept_owner_count = kept_owner_count + 1
+        if removed > 0:
+            self.records = kept_records
+            self.owner_ref_counts = kept_owners
+            self.mapped_owner_count = kept_owner_count
         removed
 
     me clear():

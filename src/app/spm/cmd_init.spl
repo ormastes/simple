@@ -1,36 +1,82 @@
-# spm init — Create package.sdn interactively
+# spm init / create — Create package.sdn and profile-tailored project layout
 
 use std.js.types.pair.{Pair}
 use app.spm.config.{SpmConfig}
-use app.spm.manifest.{SpmManifest, write_manifest}
-use std.io_runtime.{cwd, file_exists}
+use app.spm.manifest.{SpmManifest, write_manifest, apply_profile_hints}
+use std.io_runtime.{cwd, file_exists, file_write, dir_create_all}
 
-fn cmd_init(config: SpmConfig, args: [text]):
-    """Create a new package.sdn in the current directory."""
-    val manifest_path = config.manifest_name
+fn _path_basename(path: text) -> text:
+    val clean = path.replace("\\", "/")
+    val parts = clean.split("/")
+    var idx = parts.len() - 1
+    while idx >= 0:
+        if parts[idx] != "":
+            return parts[idx]
+        idx = idx - 1
+    clean
+
+fn _scaffold_main_source(profile: text) -> text:
+    match profile:
+        "exit":
+            "fn main() -> i64:\n    0\n"
+        "hello-args":
+            "use std.io_runtime.{{get_args}}\n\nfn main() -> i64:\n    val args = get_args()\n    print \"args: {{args.len()}}\"\n    0\n"
+        "hello-file":
+            "use std.io_runtime.{{get_args, file_read}}\n\nfn main() -> i64:\n    val args = get_args()\n    if args.len() > 1:\n        val content = file_read(args[1])\n        print \"chars: {{content.len()}}\"\n    0\n"
+        "tui-core":
+            "fn main() -> i64:\n    print \"[tui-core] ready\"\n    0\n"
+        "gui-core":
+            "fn main() -> i64:\n    print \"[gui-core] ready\"\n    0\n"
+        "tui-heavy":
+            "fn main() -> i64:\n    print \"[tui-heavy] ready\"\n    0\n"
+        "gui-heavy":
+            "fn main() -> i64:\n    print \"[gui-heavy] ready\"\n    0\n"
+        "server":
+            "fn main() -> i64:\n    print \"[server] listening\"\n    0\n"
+        "lib":
+            "fn library_version() -> text:\n    \"0.1.0\"\n\nfn main() -> i64:\n    0\n"
+        _:
+            "fn main() -> i64:\n    print \"Hello, world!\"\n    0\n"
+
+fn _scaffold_test_source(pkg_name: text, profile: text) -> text:
+    "use std.spec.{{describe, it, expect}}\n\ndescribe \"{pkg_name}\":\n    it \"uses {profile} profile baseline\":\n        expect(\"{profile}\".len() > 0).to_equal(true)\n"
+
+fn _scaffold_project(config: SpmConfig, target_dir: text, pkg_name: text, profile: text, require_profile: bool) -> i64:
+    val prefix = if target_dir == "" or target_dir == ".": "" else: "{target_dir}/"
+    val manifest_path = "{prefix}{config.manifest_name}"
     if file_exists(manifest_path):
         print "spm: {manifest_path} already exists"
-        return
+        return 1
 
     var manifest = SpmManifest.empty()
+    manifest.name = pkg_name
 
-    # Use directory name as default package name
-    val current_dir = cwd().replace("\\", "/")
-    val parts = current_dir.split("/")
-    var dir_name = current_dir
-    if parts.len() > 0:
-        dir_name = parts[parts.len() - 1]
-    manifest.name = dir_name
+    if profile != "":
+        val applied = apply_profile_hints(manifest, profile)
+        match applied:
+            case Ok(updated):
+                manifest = updated
+            case Err(msg):
+                print "spm: {msg}"
+                return 1
+    elif require_profile:
+        val applied = apply_profile_hints(manifest, "hello")
+        if applied.is_ok():
+            manifest = applied.unwrap()
 
-    # Check for --yes flag (accept defaults)
-    var use_defaults = false
-    var ai = 0
-    while ai < args.len():
-        if args[ai] == "-y" or args[ai] == "--yes":
-            use_defaults = true
-        ai = ai + 1
+    if target_dir != "" and target_dir != ".":
+        val _mk_root = dir_create_all(target_dir)
+    val _mk_src = dir_create_all("{prefix}src")
+    val _mk_test = dir_create_all("{prefix}test")
 
-    # Set default scripts
+    val stub_profile = if manifest.profile != "": manifest.profile else: "hello"
+    val main_path = "{prefix}src/main.spl"
+    if not file_exists(main_path):
+        val _w_main = file_write(main_path, _scaffold_main_source(stub_profile))
+    val spec_path = "{prefix}test/main_spec.spl"
+    if not file_exists(spec_path):
+        val _w_spec = file_write(spec_path, _scaffold_test_source(manifest.name, stub_profile))
+
     manifest.scripts.push(Pair(first: "build", second: "simple build"))
     manifest.scripts.push(Pair(first: "test", second: "simple test"))
     manifest.scripts.push(Pair(first: "start", second: "simple run src/main.spl"))
@@ -41,3 +87,94 @@ fn cmd_init(config: SpmConfig, args: [text]):
     print "  name: {manifest.name}"
     print "  version: {manifest.version}"
     print "  license: {manifest.license}"
+    if manifest.profile != "":
+        print "  profile: {manifest.profile} (strip={manifest.strip}, linker={manifest.linker_policy})"
+    0
+
+fn cmd_init_run(config: SpmConfig, args: [text]) -> i64:
+    """Create a new package.sdn (and optional profile layout) in target dir."""
+    var target_dir = ""
+    var profile = ""
+    var pkg_name = ""
+    var use_defaults = false
+    var ai = 0
+    while ai < args.len():
+        val arg = args[ai]
+        if arg == "--help" or arg == "-h":
+            print "Usage: simple spm init [--profile <kind>] [--dir <path>] [--name <name>] [-y|--yes]"
+            return 0
+        elif arg == "-y" or arg == "--yes":
+            use_defaults = true
+        elif arg == "--profile" and ai + 1 < args.len():
+            ai = ai + 1
+            profile = args[ai]
+        elif arg.starts_with("--profile="):
+            profile = arg.substring(10)
+        elif arg == "--dir" and ai + 1 < args.len():
+            ai = ai + 1
+            target_dir = args[ai]
+        elif arg.starts_with("--dir="):
+            target_dir = arg.substring(6)
+        elif arg == "--name" and ai + 1 < args.len():
+            ai = ai + 1
+            pkg_name = args[ai]
+        elif arg.starts_with("--name="):
+            pkg_name = arg.substring(7)
+        elif arg.starts_with("-"):
+            print "spm init: unknown option '{arg}'"
+            return 1
+        ai = ai + 1
+
+    val resolved_dir = if target_dir != "": target_dir else: cwd().replace("\\", "/")
+    val resolved_name = if pkg_name != "": pkg_name else: _path_basename(resolved_dir)
+    _scaffold_project(config, target_dir, resolved_name, profile, false)
+
+fn cmd_create_run(config: SpmConfig, args: [text]) -> i64:
+    """Create a new project directory with src/, test/, and profile-tailored package.sdn."""
+    var name_arg = ""
+    var profile = ""
+    var base_dir = ""
+    var ai = 0
+    while ai < args.len():
+        val arg = args[ai]
+        if arg == "--help" or arg == "-h":
+            print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>]"
+            return 0
+        elif arg == "-y" or arg == "--yes":
+            pass_dn
+        elif arg == "--profile" and ai + 1 < args.len():
+            ai = ai + 1
+            profile = args[ai]
+        elif arg.starts_with("--profile="):
+            profile = arg.substring(10)
+        elif arg == "--dir" and ai + 1 < args.len():
+            ai = ai + 1
+            base_dir = args[ai]
+        elif arg.starts_with("--dir="):
+            base_dir = arg.substring(6)
+        elif arg.starts_with("-"):
+            print "spm create: unknown option '{arg}'"
+            return 1
+        elif name_arg == "":
+            name_arg = arg
+        else:
+            print "spm create: unexpected argument '{arg}'"
+            return 1
+        ai = ai + 1
+
+    if name_arg == "":
+        print "spm create: missing project name"
+        print "Usage: simple spm create <name> [--profile <kind>] [--dir <parent>]"
+        return 1
+
+    val clean_name = name_arg.replace("\\", "/")
+    val target_dir = if base_dir != "":
+        "{base_dir}/{clean_name}"
+    else:
+        clean_name
+    val pkg_name = _path_basename(clean_name)
+    _scaffold_project(config, target_dir, pkg_name, profile, true)
+
+fn cmd_init(config: SpmConfig, args: [text]):
+    """Create a new package.sdn in the current directory."""
+    val _rc = cmd_init_run(config, args)
