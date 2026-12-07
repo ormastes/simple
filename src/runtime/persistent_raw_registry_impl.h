@@ -14,6 +14,8 @@
  * this header.
  */
 
+#include "rt_ptrmap.h"
+
 #ifndef PERSISTENT_RAW_REGISTRY_HASH
 #error "define PERSISTENT_RAW_REGISTRY_HASH(ptr) before including persistent_raw_registry_impl.h"
 #endif
@@ -189,7 +191,9 @@ static void rt_persistent_raw_unregister(void* ptr) {
     rt_persistent_raw_lock_release();
 }
 
-static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out) {
+/* Size word as registered: the byte size, plus a pointer map when the block
+ * was registered through rt_ptrmap_pack (rt_ptrmap.h). */
+static int rt_persistent_raw_lookup_stored(void* ptr, size_t* bytes_out) {
     uintptr_t raw = (uintptr_t)ptr;
     if (!raw || raw == RT_PERSISTENT_RAW_TOMBSTONE) return 0;
     int found = 0;
@@ -210,4 +214,12 @@ static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out) {
     }
     rt_persistent_raw_read_lock_release();
     return found;
+}
+
+/* Byte size of the block, with any pointer map stripped. */
+static int rt_persistent_raw_lookup_size(void* ptr, size_t* bytes_out) {
+    size_t stored = 0;
+    if (!rt_persistent_raw_lookup_stored(ptr, &stored)) return 0;
+    if (bytes_out) *bytes_out = rt_ptrmap_size(stored);
+    return 1;
 }

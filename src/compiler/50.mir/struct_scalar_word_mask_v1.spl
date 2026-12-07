@@ -1,0 +1,54 @@
+"""Declared-scalar words of a struct/class instance (MirTypeDef.scalar_word_mask).
+
+The pure-Simple LLVM lane builds a struct as a bare rt_alloc block of one word
+per field. The transient promote/adopt walk follows every word of such a block
+that looks like a block pointer, so an integer field whose bits equal a live
+block start is taken for a reference
+(doc/08_tracking/bug/mir_unit_per_module_cost_scales_with_closure_2026-11-28.md).
+The mask lets the backend allocate the block with a pointer map
+(rt_alloc_ptrmap, src/runtime/rt_ptrmap.h) that names the words the walk must
+not follow.
+"""
+
+use compiler.hir.hir_definitions.{HirField}
+use compiler.hir.hir_types.{HirTypeKind}
+
+# Words a runtime pointer map can describe (RT_PTRMAP_MAX_WORDS).
+val MIR_SCALAR_WORD_MASK_MAX_FIELDS_V1 = 30
+
+# reason: the mask is a raw bit set consumed by the backend as an i64 call argument; the layout flag is a plain HIR declaration bit
+@allow(primitive_api)
+pub fn mir_declared_scalar_word_mask_v1(fields: [HirField], has_layout_attr: bool) -> i64:
+    """Bit i set = field i is DECLARED with a primitive scalar type (integer,
+    float, bool, char), so word i of an instance holds a number and never a
+    reference.
+
+    Judged on the HIR type of the declaration, never on lower_type output:
+    lower_type erases unresolved, generic and nominal types to I64, so a MIR
+    I64 field proves nothing. Every other declared type (text, optional,
+    nominal, alias, type parameter, tuple, function, inferred) is a reference
+    word.
+
+    0 = nothing proven; the block stays unmapped and is walked conservatively.
+    Returned for a custom layout, a bit-field, a fixed-address or volatile
+    field, and for more fields than a pointer map holds."""
+    if has_layout_attr or fields.len() > MIR_SCALAR_WORD_MASK_MAX_FIELDS_V1:
+        return 0
+    var mask = 0
+    var index = 0
+    while index < fields.len():
+        val field: HirField = fields[index]
+        if field.has_bits_attr or field.has_fixed_address or field.is_volatile:
+            return 0
+        val scalar = match field.type_.kind:
+            case HirTypeKind.Int(_, _): true
+            case HirTypeKind.Float(_): true
+            case HirTypeKind.Bool: true
+            case HirTypeKind.Char: true
+            case _: false
+        if scalar:
+            mask = mask | (1 << index)
+        index = index + 1
+    mask
+
+export mir_declared_scalar_word_mask_v1

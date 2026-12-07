@@ -1798,6 +1798,16 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   stored as `value << 3`) that equals the start address of a registered raw or
   struct block is followed as that block. The runtime has no type information,
   and the C and Simple twins use the same rule.
+- 2026-12-07, general fix (owner option 2), enforcement OFF by default: a struct
+  allocated by the LLVM lane (opt-in: `SIMPLE_LLVM_STRUCT_PTRMAP=1`) carries a pointer map (`rt_alloc_ptrmap`,
+  `src/runtime/rt_ptrmap.h`) built from `MirTypeDef.scalar_word_mask`, i.e. the
+  DECLARED HIR field types (`mir_declared_scalar_word_mask_v1`), never from
+  `lower_type` output, which erases to `I64`. `SIMPLE_TRANSIENT_PTRMAP=census`
+  reports scalar-typed fields that hold a live reference; `enforce` stops the
+  walk following scalar words. Trap: an `i64` field holding an `rt_alloc`
+  result or an extern handle is a real reference; run the census before
+  enforcing. Status and commands: round 5 of
+  `doc/08_tracking/bug/mir_unit_per_module_cost_scales_with_closure_2026-11-28.md`.
 - Canonical type ids are `1000000000 + 30-bit digest`, so their words fall at
   7.45-15.45 GiB. Once the worker heap covers that band, thousands of ids
   alias live blocks and one promote walks the persistent graph (44-60 s per

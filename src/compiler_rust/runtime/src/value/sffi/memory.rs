@@ -7,6 +7,7 @@ use crate::value::heap::HeapHeader;
 mod c_sffi {
     extern "C" {
         pub(super) fn rt_alloc(size: i64) -> *mut u8;
+        pub(super) fn rt_alloc_ptrmap(size: i64, ptrmap: i64) -> *mut u8;
         pub(super) fn rt_free(ptr: *mut u8);
         pub(super) fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64;
         pub(super) fn rt_ptr_read_u8(addr: i64, offset: i64) -> i64;
@@ -28,6 +29,16 @@ pub fn rt_alloc(size: u64) -> *mut u8 {
         return std::ptr::null_mut();
     }
     unsafe { c_sffi::rt_alloc(size as i64) }
+}
+/// `rt_alloc` for a block of known word layout (src/runtime/rt_ptrmap.h): bit i
+/// of `ptrmap` set = word i may hold a reference; clear = word i is a scalar
+/// that the transient promote/adopt walk must not follow.
+#[inline(always)]
+pub fn rt_alloc_ptrmap(size: u64, ptrmap: u64) -> *mut u8 {
+    if size > i64::MAX as u64 {
+        return std::ptr::null_mut();
+    }
+    unsafe { c_sffi::rt_alloc_ptrmap(size as i64, ptrmap as i64) }
 }
 #[inline(always)]
 pub fn rt_free(ptr: *mut u8) {

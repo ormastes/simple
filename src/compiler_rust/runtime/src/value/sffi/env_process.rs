@@ -2107,9 +2107,13 @@ pub extern "C" fn rt_cpuid_tuple(leaf: i32, subleaf: i32) -> RuntimeValue {
 /// `rt_cpuid_tuple_block`): a transient raw scope reclaims it at scope end, and
 /// a consumer may `rt_free` it. A `Box` here was invisible to both. Null when
 /// the allocator refuses, as in C; consumers already treat 0 as "no result".
-fn raw_result_block(words: &[i64]) -> *mut i64 {
+///
+/// `ptrmap` is the block's pointer map (src/runtime/rt_ptrmap.h): bit i set =
+/// word i may hold a reference, clear = word i is a plain number that the
+/// transient walk must not take for a block pointer. `u64::MAX` = unmapped.
+fn raw_result_block(words: &[i64], ptrmap: u64) -> *mut i64 {
     let bytes = (words.len() * std::mem::size_of::<i64>()) as u64;
-    let block = crate::value::sffi::memory::rt_alloc(bytes) as *mut i64;
+    let block = crate::value::sffi::memory::rt_alloc_ptrmap(bytes, ptrmap) as *mut i64;
     if block.is_null() {
         return std::ptr::null_mut();
     }
@@ -2122,7 +2126,8 @@ fn raw_result_block(words: &[i64]) -> *mut i64 {
 #[no_mangle]
 pub extern "C" fn rt_cpuid_tuple_block(leaf: i32, subleaf: i32) -> *mut i64 {
     let regs = rt_cpuid(leaf, subleaf);
-    raw_result_block(&[regs.a as i64, regs.b as i64, regs.c as i64, regs.d as i64])
+    // Four register values: no word is a reference.
+    raw_result_block(&[regs.a as i64, regs.b as i64, regs.c as i64, regs.d as i64], 0)
 }
 
 /// Raw 3-word block (stdout bytes, stderr bytes, untagged status) for
@@ -2194,7 +2199,7 @@ fn process_result_block(tuple: RuntimeValue) -> *mut i64 {
         rt_tuple_get(tuple, 0).to_raw() as i64,
         rt_tuple_get(tuple, 1).to_raw() as i64,
         rt_tuple_get(tuple, 2).as_int(),
-    ]);
+    ], u64::MAX);
     // The owner tuple is ours: every caller hands over a fresh result and
     // nothing else reads it once the slots are copied out (the two payload
     // slots stay alive through block[0]/block[1]). Free the shallow owner

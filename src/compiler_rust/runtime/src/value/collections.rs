@@ -3805,7 +3805,51 @@ extern "C" {
     fn rt_transient_raw_scope_pause() -> i32;
     fn rt_transient_raw_scope_end() -> i32;
     fn rt_transient_raw_words(value: i64, words: *mut *const usize, canonical_ptr: *mut usize) -> i64;
+    /// `rt_transient_raw_words` plus the block's pointer map (src/runtime/rt_ptrmap.h):
+    /// bit i set = word i is walked; `u64::MAX` for an unmapped block.
+    fn spl_transient_raw_words_ptrmap_v1(
+        value: i64,
+        words: *mut *const usize,
+        canonical_ptr: *mut usize,
+        ptrmap: *mut u64,
+    ) -> i64;
+    fn spl_transient_ptrmap_mode_v1(mode: i32) -> i32;
+    fn spl_transient_ptrmap_recorded_v1(value: i64) -> u64;
+    fn spl_transient_ptrmap_census_note_v1(block: usize, words: u64, map: u64, slot: u64, word: u64);
     fn rt_transient_raw_promote(ptr: usize) -> i32;
+}
+
+/// `SIMPLE_TRANSIENT_PTRMAP=census`: the walk stays conservative and reports
+/// every declared-scalar word that holds a live reference. The C side reports
+/// raw-block targets; this reports runtime heap objects (an array, dict or
+/// text handle kept in an `i64` field), which only this walker can classify.
+fn transient_ptrmap_census_enabled() -> bool {
+    unsafe { spl_transient_ptrmap_mode_v1(-1) == 2 }
+}
+
+fn transient_ptrmap_census_heap_words(block: usize, raw_words: &[usize]) {
+    let recorded = unsafe { spl_transient_ptrmap_recorded_v1(block as i64) };
+    if recorded == u64::MAX {
+        return;
+    }
+    for (index, word) in raw_words.iter().enumerate().take(30) {
+        if (recorded >> index) & 1 == 0 && RuntimeValue(*word as u64).heap_type().is_some() {
+            unsafe {
+                spl_transient_ptrmap_census_note_v1(block, raw_words.len() as u64, recorded, index as u64, *word as u64)
+            };
+        }
+    }
+}
+
+/// Words of a raw block that the promote/adopt walk follows. A word whose
+/// bit is clear in `ptrmap` is a declared scalar: an integer there may equal
+/// a live block start and must not be taken for a reference.
+fn transient_raw_walked_words(raw_words: &[usize], ptrmap: u64) -> impl Iterator<Item = RuntimeValue> + '_ {
+    raw_words
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| ptrmap == u64::MAX || *index >= 30 || (ptrmap >> *index) & 1 == 1)
+        .map(|(_, word)| RuntimeValue(*word as u64))
 }
 
 #[no_mangle]
@@ -4125,6 +4169,7 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
             return false;
         }
 
+        let census = transient_ptrmap_census_enabled();
         let mut pending = vec![value];
         let mut reachable_heap = super::heap::HeapPtrSet::<u64>::default();
         let mut reachable_raw = super::heap::HeapPtrSet::<usize>::default();
@@ -4135,7 +4180,9 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
             let may_skip = !std::mem::replace(&mut is_root, false);
             let mut words = std::ptr::null();
             let mut canonical_ptr = 0usize;
-            let word_count = unsafe { rt_transient_raw_words(current.0 as i64, &mut words, &mut canonical_ptr) };
+            let mut ptrmap = u64::MAX;
+            let word_count =
+                unsafe { spl_transient_raw_words_ptrmap_v1(current.0 as i64, &mut words, &mut canonical_ptr, &mut ptrmap) };
             if word_count >= 0 {
                 if may_skip && transient_promote_share_committed(false, canonical_ptr) {
                     continue;
@@ -4151,7 +4198,10 @@ pub extern "C" fn rt_transient_heap_promote(value: RuntimeValue) -> bool {
                         return false;
                     }
                     let raw_words = unsafe { std::slice::from_raw_parts(words, word_count as usize) };
-                    pending.extend(raw_words.iter().map(|word| RuntimeValue(*word as u64)));
+                    if census {
+                        transient_ptrmap_census_heap_words(canonical_ptr, raw_words);
+                    }
+                    pending.extend(transient_raw_walked_words(raw_words, ptrmap));
                 }
                 continue;
             }
@@ -4530,11 +4580,14 @@ pub extern "C" fn rt_transient_heap_adopt(value: RuntimeValue) -> bool {
         let Some(scope) = slot.as_mut() else {
             return false;
         };
+        let census = transient_ptrmap_census_enabled();
         let mut pending = vec![value];
         while let Some(current) = pending.pop() {
             let mut words = std::ptr::null();
             let mut canonical_ptr = 0usize;
-            let word_count = unsafe { rt_transient_raw_words(current.0 as i64, &mut words, &mut canonical_ptr) };
+            let mut ptrmap = u64::MAX;
+            let word_count =
+                unsafe { spl_transient_raw_words_ptrmap_v1(current.0 as i64, &mut words, &mut canonical_ptr, &mut ptrmap) };
             if word_count >= 0 {
                 visits += 1;
                 if !reachable_raw.insert(canonical_ptr) {
@@ -4545,7 +4598,10 @@ pub extern "C" fn rt_transient_heap_adopt(value: RuntimeValue) -> bool {
                         return false;
                     }
                     let raw_words = unsafe { std::slice::from_raw_parts(words, word_count as usize) };
-                    pending.extend(raw_words.iter().map(|word| RuntimeValue(*word as u64)));
+                    if census {
+                        transient_ptrmap_census_heap_words(canonical_ptr, raw_words);
+                    }
+                    pending.extend(transient_raw_walked_words(raw_words, ptrmap));
                 }
                 continue;
             }
@@ -10582,6 +10638,326 @@ mod string_free_contract_tests {
             assert_eq!(rt_string_free(message), 1);
             assert_eq!(rt_string_free(file), 1);
             rt_array_free(errors);
+        }
+    }
+
+    // ---- per-block pointer maps (src/runtime/rt_ptrmap.h) -----------------
+    // Shape under test, as the pure-Simple LLVM lane builds it: a struct is a
+    // bare rt_alloc block (tag 0); word 0 is a declared i64 whose bits equal
+    // the start of a live scope-owned block ("victim"), word 1 is a real
+    // reference to another scope-owned block ("child").
+
+    unsafe extern "C" {
+        fn rt_alloc_ptrmap(size: i64, ptrmap: i64) -> *mut u8;
+        fn spl_transient_ptrmap_mode_v1(mode: i32) -> i32;
+        fn rt_transient_raw_words(value: i64, words: *mut *const usize, canonical_ptr: *mut usize) -> i64;
+        fn spl_transient_raw_words_ptrmap_v1(
+            value: i64,
+            words: *mut *const usize,
+            canonical_ptr: *mut usize,
+            ptrmap: *mut u64,
+        ) -> i64;
+        fn spl_transient_ptrmap_census_v1(blocks: *mut u64, hits: *mut u64, reset: i32);
+    }
+    const PTRMAP_OFF: i32 = 0;
+    const PTRMAP_ENFORCE: i32 = 1;
+    const PTRMAP_CENSUS: i32 = 2;
+
+    struct PtrmapMode(i32);
+    impl PtrmapMode {
+        fn set(mode: i32) -> Self {
+            PtrmapMode(unsafe { spl_transient_ptrmap_mode_v1(mode) })
+        }
+    }
+    impl Drop for PtrmapMode {
+        fn drop(&mut self) {
+            unsafe { spl_transient_ptrmap_mode_v1(self.0) };
+        }
+    }
+
+    fn raw_block_live(ptr: *mut u64) -> bool {
+        unsafe { rt_transient_raw_words(ptr as i64, std::ptr::null_mut(), std::ptr::null_mut()) >= 0 }
+    }
+
+    /// Promotes a two-word root {i64 == victim address, child reference} and
+    /// ends the scope. Returns (victim still registered, child still registered).
+    fn ptrmap_promote_aliasing_root(mapped: bool) -> (bool, bool) {
+        unsafe extern "C" {
+            fn rt_alloc(size: i64) -> *mut u8;
+            fn rt_free(ptr: *mut u8);
+        }
+        assert!(rt_transient_array_scope_begin());
+        let victim = unsafe { rt_alloc(16) } as *mut u64;
+        let child = unsafe { rt_alloc(16) } as *mut u64;
+        // Bit 1 only: word 1 is the one reference slot.
+        let root = if mapped { unsafe { rt_alloc_ptrmap(16, 0b10) } } else { unsafe { rt_alloc(16) } } as *mut u64;
+        assert!(!victim.is_null() && !child.is_null() && !root.is_null());
+        unsafe {
+            root.write(victim as u64); // an integer that equals a live block start
+            root.add(1).write(child as u64);
+        }
+        assert!(rt_transient_array_scope_pause());
+        assert!(rt_transient_heap_promote(crate::value::RuntimeValue(root as u64)));
+        assert!(rt_transient_array_scope_end());
+        let result = (raw_block_live(victim), raw_block_live(child));
+        assert!(raw_block_live(root), "the promoted root itself must stay registered");
+        unsafe {
+            if result.0 {
+                rt_free(victim as *mut u8);
+            }
+            if result.1 {
+                rt_free(child as *mut u8);
+            }
+            rt_free(root as *mut u8);
+        }
+        result
+    }
+
+    #[test]
+    fn ptrmap_scalar_word_equal_to_live_block_is_not_followed() {
+        let _g = GUARD.lock().unwrap();
+        let _mode = PtrmapMode::set(PTRMAP_ENFORCE);
+        let (victim_live, child_live) = ptrmap_promote_aliasing_root(true);
+        assert!(!victim_live, "an i64 equal to a block start was followed and promoted");
+        assert!(child_live, "a real reference in a pointer slot was dropped");
+    }
+
+    #[test]
+    fn ptrmap_unmapped_block_with_same_bits_is_still_followed() {
+        let _g = GUARD.lock().unwrap();
+        let _mode = PtrmapMode::set(PTRMAP_ENFORCE);
+        let (victim_live, child_live) = ptrmap_promote_aliasing_root(false);
+        assert!(victim_live, "an unmapped block must keep the conservative walk");
+        assert!(child_live);
+    }
+
+    #[test]
+    fn ptrmap_is_recorded_but_not_honoured_unless_enforced() {
+        let _g = GUARD.lock().unwrap();
+        for mode in [PTRMAP_OFF, PTRMAP_CENSUS] {
+            let _mode = PtrmapMode::set(mode);
+            unsafe { spl_transient_ptrmap_census_v1(std::ptr::null_mut(), std::ptr::null_mut(), 1) };
+            let (victim_live, child_live) = ptrmap_promote_aliasing_root(true);
+            assert!(victim_live && child_live, "mode {mode} must walk conservatively");
+            let (mut blocks, mut hits) = (0u64, 0u64);
+            unsafe { spl_transient_ptrmap_census_v1(&mut blocks, &mut hits, 1) };
+            if mode == PTRMAP_CENSUS {
+                assert!(blocks >= 1 && hits >= 1, "census must report the aliasing scalar word");
+            } else {
+                assert_eq!((blocks, hits), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn ptrmap_census_reports_heap_object_kept_in_scalar_word() {
+        unsafe extern "C" {
+            fn rt_free(ptr: *mut u8);
+        }
+        let _g = GUARD.lock().unwrap();
+        let _mode = PtrmapMode::set(PTRMAP_CENSUS);
+        unsafe { spl_transient_ptrmap_census_v1(std::ptr::null_mut(), std::ptr::null_mut(), 1) };
+        assert!(rt_transient_array_scope_begin());
+        // An array handle kept in a field declared i64: a real reference
+        // that enforcement would stop following.
+        let handle = rt_array_new(1);
+        let root = unsafe { rt_alloc_ptrmap(16, 0b10) } as *mut u64;
+        unsafe { root.write(handle.0) };
+        assert!(rt_transient_array_scope_pause());
+        assert!(rt_transient_heap_promote(crate::value::RuntimeValue(root as u64)));
+        assert!(rt_transient_array_scope_end());
+        let (mut blocks, mut hits) = (0u64, 0u64);
+        unsafe { spl_transient_ptrmap_census_v1(&mut blocks, &mut hits, 1) };
+        assert!(hits >= 1, "census missed a heap object held in a declared-scalar word");
+        // Census walks conservatively: the array was promoted and is alive.
+        assert!(rt_array_push(handle, crate::value::RuntimeValue(0)));
+        rt_array_free(handle);
+        unsafe { rt_free(root as *mut u8) };
+    }
+
+    #[test]
+    fn ptrmap_survives_promotion_and_is_dropped_by_realloc_and_free() {
+        unsafe extern "C" {
+            fn rt_alloc(size: i64) -> *mut u8;
+            fn rt_free(ptr: *mut u8);
+            fn rt_realloc(ptr: *mut u8, size: i64) -> *mut u8;
+        }
+        let map_of = |ptr: *mut u64| -> (i64, u64) {
+            let mut map = 0u64;
+            let words = unsafe {
+                spl_transient_raw_words_ptrmap_v1(ptr as i64, std::ptr::null_mut(), std::ptr::null_mut(), &mut map)
+            };
+            (words, map)
+        };
+        let _g = GUARD.lock().unwrap();
+        let _mode = PtrmapMode::set(PTRMAP_ENFORCE);
+
+        // Scope 1: the mapped root is promoted into the persistent registry.
+        assert!(rt_transient_array_scope_begin());
+        let root = unsafe { rt_alloc_ptrmap(24, 0b100) } as *mut u64;
+        assert_eq!(map_of(root), (3, 0b100));
+        assert!(rt_transient_array_scope_pause());
+        assert!(rt_transient_heap_promote(crate::value::RuntimeValue(root as u64)));
+        assert!(rt_transient_array_scope_end());
+        assert_eq!(map_of(root), (3, 0b100), "promotion dropped the pointer map");
+
+        // Scope 2: the persistent root is reached again; its scalar words now
+        // alias a block of this scope, its pointer slot holds a real child.
+        assert!(rt_transient_array_scope_begin());
+        let victim = unsafe { rt_alloc(8) } as *mut u64;
+        let child = unsafe { rt_alloc(8) } as *mut u64;
+        unsafe {
+            root.write(victim as u64);
+            root.add(1).write((victim as u64) | 1);
+            root.add(2).write(child as u64);
+        }
+        assert!(rt_transient_array_scope_pause());
+        assert!(rt_transient_heap_promote(crate::value::RuntimeValue(root as u64)));
+        assert!(rt_transient_array_scope_end());
+        assert!(!raw_block_live(victim), "scalar words of a persistent mapped block were followed");
+        assert!(raw_block_live(child), "pointer slot of a persistent mapped block was dropped");
+
+        // Growing a mapped block while its scope still owns it copies its
+        // words (not the packed size word) and leaves the result unmapped.
+        assert!(rt_transient_array_scope_begin());
+        let scoped = unsafe { rt_alloc_ptrmap(16, 0b10) } as *mut u64;
+        unsafe {
+            scoped.write(0x1111);
+            scoped.add(1).write(0x2222);
+        }
+        let scoped_grown = unsafe { rt_realloc(scoped as *mut u8, 64) } as *mut u64;
+        assert!(!scoped_grown.is_null());
+        assert_eq!(map_of(scoped_grown), (8, u64::MAX), "in-scope rt_realloc must drop the pointer map");
+        unsafe {
+            assert_eq!((scoped_grown.read(), scoped_grown.add(1).read()), (0x1111, 0x2222));
+            assert_eq!(scoped_grown.add(2).read(), 0, "growth bytes must be zero");
+        }
+        assert!(rt_transient_array_scope_end());
+        assert_eq!(map_of(scoped_grown).0, -1, "an unpromoted scope-owned block is reclaimed");
+
+        // A resized block has no map: its words are walked conservatively.
+        let grown = unsafe { rt_realloc(root as *mut u8, 32) } as *mut u64;
+        assert!(!grown.is_null());
+        assert_eq!(map_of(grown), (4, u64::MAX), "rt_realloc must drop the pointer map");
+        // rt_free removes the entry; a plain allocation is never mapped, also
+        // when the allocator hands the same address out again.
+        unsafe { rt_free(grown as *mut u8) };
+        assert_eq!(map_of(grown).0, -1);
+        let mapped = unsafe { rt_alloc_ptrmap(32, 0) } as *mut u64;
+        assert_eq!(map_of(mapped), (4, 0));
+        unsafe { rt_free(mapped as *mut u8) };
+        let reused = unsafe { rt_alloc(32) } as *mut u64;
+        assert_eq!(map_of(reused), (4, u64::MAX), "a stale map leaked onto a new block");
+        unsafe {
+            rt_free(reused as *mut u8);
+            rt_free(child as *mut u8);
+        }
+    }
+
+    #[test]
+    fn ptrmap_ineligible_blocks_are_unmapped() {
+        unsafe extern "C" {
+            fn rt_free(ptr: *mut u8);
+        }
+        let _g = GUARD.lock().unwrap();
+        let _mode = PtrmapMode::set(PTRMAP_ENFORCE);
+        // (size, requested map, expected words, expected map)
+        let cases: [(i64, i64, i64, u64); 5] = [
+            (240, 0, 30, 0),             // 30 words: the largest mapped block
+            (248, 0, 31, u64::MAX),      // 31 words: too large, conservative
+            (12, 0, 1, u64::MAX),        // not a whole number of words
+            (16, 0b11, 2, u64::MAX),     // every word a reference: same as unmapped
+            (16, -1, 2, u64::MAX),       // bits past the block are ignored
+        ];
+        for (size, requested, words, expected) in cases {
+            let block = unsafe { rt_alloc_ptrmap(size, requested) };
+            assert!(!block.is_null());
+            let mut map = 0u64;
+            let got = unsafe {
+                spl_transient_raw_words_ptrmap_v1(block as i64, std::ptr::null_mut(), std::ptr::null_mut(), &mut map)
+            };
+            assert_eq!((got, map), (words, expected), "size={size} requested={requested:#x}");
+            unsafe { rt_free(block) };
+        }
+        assert!(unsafe { rt_alloc_ptrmap(0, 0) }.is_null());
+    }
+
+    /// Before/after numbers: `roots` mapped structs, each with an i64 equal
+    /// to the head of a `chain`-long list of scope-owned blocks.
+    #[test]
+    fn ptrmap_aliasing_integer_walk_cost() {
+        unsafe extern "C" {
+            fn rt_alloc(size: i64) -> *mut u8;
+            fn rt_free(ptr: *mut u8);
+        }
+        let _g = GUARD.lock().unwrap();
+        let (roots, chain) = (256usize, 2048usize);
+        let mut retained_by_mode = Vec::new();
+        for mode in [PTRMAP_OFF, PTRMAP_ENFORCE] {
+            let _mode = PtrmapMode::set(mode);
+            let owner = rt_array_new(roots as u64);
+            assert!(rt_transient_array_scope_begin());
+            let mut nodes: Vec<*mut u64> = Vec::with_capacity(chain);
+            for index in 0..chain {
+                let node = unsafe { rt_alloc(16) } as *mut u64;
+                if let Some(previous) = nodes.last() {
+                    unsafe { previous.write(node as u64) };
+                }
+                unsafe { node.add(1).write(index as u64) };
+                nodes.push(node);
+            }
+            let mut blocks: Vec<*mut u64> = Vec::with_capacity(roots);
+            for _ in 0..roots {
+                let block = unsafe { rt_alloc_ptrmap(16, 0b10) } as *mut u64;
+                unsafe { block.write(nodes[0] as u64) }; // the aliasing integer
+                assert!(rt_array_push(owner, crate::value::RuntimeValue(block as u64)));
+                blocks.push(block);
+            }
+            assert!(rt_transient_array_scope_pause());
+            let started = std::time::Instant::now();
+            assert!(rt_transient_heap_promote(owner));
+            let promote_ns = started.elapsed().as_nanos();
+            assert!(rt_transient_array_scope_end());
+            let retained = nodes.iter().filter(|node| raw_block_live(**node)).count();
+            eprintln!("ptrmap_aliasing mode={mode} roots={roots} chain={chain} retained_chain_blocks={retained} promote_ns={promote_ns}");
+            retained_by_mode.push(retained);
+            for node in nodes.iter().filter(|node| raw_block_live(**node)) {
+                unsafe { rt_free(*node as *mut u8) };
+            }
+            for block in blocks {
+                assert!(raw_block_live(block));
+                unsafe { rt_free(block as *mut u8) };
+            }
+            rt_array_free(owner);
+        }
+        assert_eq!(retained_by_mode, vec![chain, 0]);
+    }
+
+    /// ns per allocation, plain against mapped; run with --ignored --nocapture.
+    #[test]
+    #[ignore = "allocation-cost measurement; run explicitly"]
+    fn ptrmap_allocation_cost_benchmark() {
+        unsafe extern "C" {
+            fn rt_alloc(size: i64) -> *mut u8;
+            fn rt_free(ptr: *mut u8);
+        }
+        let _g = GUARD.lock().unwrap();
+        let count = 2_000_000usize;
+        for round in 0..3 {
+            for mapped in [false, true] {
+                let mut blocks = Vec::with_capacity(count);
+                let started = std::time::Instant::now();
+                for _ in 0..count {
+                    blocks.push(if mapped { unsafe { rt_alloc_ptrmap(48, 0b101010) } } else { unsafe { rt_alloc(48) } });
+                }
+                let alloc_ns = started.elapsed().as_nanos() / count as u128;
+                let started = std::time::Instant::now();
+                for block in blocks {
+                    unsafe { rt_free(block) };
+                }
+                let free_ns = started.elapsed().as_nanos() / count as u128;
+                eprintln!("ptrmap_alloc_cost round={round} mapped={mapped} alloc_ns={alloc_ns} free_ns={free_ns}");
+            }
         }
     }
 

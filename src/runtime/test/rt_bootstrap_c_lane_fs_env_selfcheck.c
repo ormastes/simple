@@ -142,6 +142,11 @@ int64_t rt_transient_raw_words(int64_t value, const uintptr_t** words, uintptr_t
     (void)value; (void)words; (void)canonical_ptr;
     return -1;
 }
+int64_t spl_transient_raw_words_ptrmap_v1(
+    int64_t value, const uintptr_t** words, uintptr_t* canonical_ptr, uint64_t* ptrmap) {
+    (void)value; (void)words; (void)canonical_ptr; (void)ptrmap;
+    return -1;
+}
 int32_t rt_transient_raw_promote(uintptr_t ptr) { (void)ptr; return 0; }
 #endif /* SIMPLE_TEST_CORE_RUNTIME */
 
