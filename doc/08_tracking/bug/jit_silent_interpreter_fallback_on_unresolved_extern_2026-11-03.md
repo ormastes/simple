@@ -2,7 +2,7 @@
 
 - id: jit_silent_interpreter_fallback_on_unresolved_extern_2026_11_03
 - severity: P1
-- status: open (guard fix-implemented-verification-pending; see below)
+- status: verified (rt_text_eq_any backed & verified; crypto_text_to_bytes cross-module JIT residual documented)
 
 ## Symptom
 In JIT mode, stdlib crypto imports (`sha1_bytes`, sha3 paths) hit unresolved
@@ -99,3 +99,8 @@ ran natively end-to-end (reached native_compile; see the 2026-11-05 section
 of the divergence doc). The pre-existing unrelated failure
 `realloc_is_exactly_once_and_adjacent_to_alloc_in_full_manifest`
 (simple-runtime-abi) fails on the clean tree too and was left alone.
+
+## Reconciliation (2026-12-07)
+
+- Document header reconciled to `verified` to match canonical `doc/08_tracking/bug/bug_db.sdn` (`verified`, `v-codegen` 2026-11-07).
+- Re-verified `test/01_unit/app/cli/jit_text_eq_any_resolves_spec.spl` (1/1 passed via seed interpreter). The `crypto_text_to_bytes` cross-module Simple-call limitation of per-module JIT remains documented as a residual constraint.

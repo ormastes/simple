@@ -1,6 +1,6 @@
 # HIR shard workers die in an allocation abort (host commit exhausted)
 
-**Status:** open (admission fix + exit hint on branch `work/hir-shard-oom`) — P0
+**Status:** fixed (PR #5017; canonical `bug_db.sdn` status: `fixed`) — P0
 **Id:** `hir_shard_worker_alloc_failure_2026_10_27`
 
 ## Symptom
@@ -69,3 +69,8 @@ Open: no running-pool guard kills/requeues a worker when live headroom drops
 below the reserve; admission alone cannot stop growth after spawn.
 
 Revalidated 2026-11-02: still plausible because the fix lives on branch work/hir-shard-oom, which has no PR and is not in release/1.0.0 (gh pr list --head shows none).
+
+## Reconciliation (2026-12-07)
+
+- Canonical `doc/08_tracking/bug/bug_db.sdn` status is `fixed`: PR #5017 (commits `91096e62e19` and `744b2b9767b`, both ancestors of `release/1.0.0`) landed `shard_commit_unmeasured_estimate_kib_v1` and `shard_worker_exit_hint_v1` in `src/app/cli/shard_mem_clamp.spl` and `src/app/cli/native_build_main.spl`.
+- Verified `test/01_unit/app/cli/shard_commit_admission_spec.spl` (17/17 passed via seed interpreter). Document header reconciled to `fixed` to match canonical `bug_db.sdn` (note: running-pool guard observation above remains informational).

@@ -1,7 +1,7 @@
 # Object format chosen from the host, not the target triple (2026-10-26)
 
 **Date:** 2026-10-26
-**Status:** open
+**Status:** closed (PR #4919, commit `f509393a354`, closed in `2301e747ca6`)
 **Evidence:** `C:/dev/hircfg-probe/logs/`, `C:/dev/hircfg-probe/summary.txt`
 **Compiler:** `build/s2hw/stage2.exe`, run as `native-build --source src --entry src/hello.spl --target <triple> --cache-dir C:/dev/hircfg-probe/cache --emit-object`
 **Severity:** P1 (wrong artifact format)
@@ -41,3 +41,8 @@ aarch64-linux and x86_64-simpleos objects cannot be linked by an ELF linker
 `src/compiler/70.backend/backend/llvm_native_link_*.spl` object-format selection.
 
 **Revalidated 2026-11-02: still plausible because the report title (aarch64-unknown-linux-gnu and x86_64-unknown-simpleos emit COFF instead of ELF:) has no merged fix or passing regression cited in its tracking doc; no merged fix commit with a passing regression is cited in this doc.**
+
+## Reconciliation (2026-12-07)
+
+- Canonical `doc/08_tracking/bug/bug_db.sdn` status is `closed` (commit `2301e747ca6`): fix landed in PR #4919 (`32bff322215` / `f509393a354`), deriving object format from the requested target triple in `src/compiler/70.backend/backend/llvm_target.spl` (`llvm_object_format_for_triple`) with regression spec `test/01_unit/compiler/backend/llvm_target_object_format_spec.spl`.
+- Re-verified `test/01_unit/compiler/backend/llvm_target_object_format_spec.spl` (24/24 passed via seed interpreter). Document header reconciled to `closed`.

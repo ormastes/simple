@@ -1,6 +1,6 @@
 # Stage3 resume loses authenticated source policy
 
-Status: OPEN. Severity: P1. GitHub: https://github.com/ormastes/simple/issues/3114.
+Status: fix-implemented-verification-pending. Severity: P1. GitHub: https://github.com/ormastes/simple/issues/3114.
 Canonical ID: `BUG-STAGE3-RESUME-SOURCE-POLICY-20261011`.
 
 This inherited defect was independently identified in candidate tree
@@ -72,3 +72,7 @@ Source repair landed in 5990e2b0eb6 (`scripts/bootstrap/lib/stage3-source-policy
 resume-stage3-from-admitted.sh:607). Repro: `python scripts/bootstrap/tests/stage3-source-policy-test.py [deleted 2026-11-26]`
 on Linux (5/6 pass on Windows; `test_all_four_launches...` differs only in tmp/path env fields), then a
 stage3 resume run showing identical `--source` order in digest and worker argv.
+
+## Reconciliation (2026-12-07)
+
+- Document header reconciled from `OPEN` to `fix-implemented-verification-pending` to match canonical `doc/08_tracking/bug/bug_db.sdn` (`fix-implemented-verification-pending`). Source repair `5990e2b0eb6` is merged in `scripts/bootstrap/lib/stage3-source-policy.shs` and `scripts/bootstrap/resume-stage3-from-admitted.sh`; native Stage3 resume qualification remains pending.

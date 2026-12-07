@@ -3,7 +3,7 @@
 - Bug ID: `cold_hir_diagnostic_helper_closure_2026_10_11`
 - GitHub: https://github.com/ormastes/simple/issues/3112
 - Severity: P1
-- Status: OPEN; source/template controls PASS, native compilation and output verification UNRUN.
+- Status: fix-implemented-verification-pending; source/template controls PASS, native compilation and output verification UNRUN.
 - Source-reviewed base tree: `9a95f2ae00ec3080ef9bbfaf9508e8a8d4fc2c56`.
 
 The exact driver mismatch branch now calls `cold_hir_source_mismatch_evidence_v1`, while `scripts/check/lib/check-cold-hir-path-diagnostic.py` extracted only that branch into an isolated source fixture. Its template neither defined nor imported the helper, and its `ProbeHir` carried only `path` although the helper also reads `name`. The expected-output oracle separately retained the older root/source/hir format and omitted empty-source evidence. These are source-composition findings; no native run is claimed for the broken merged fixture.
@@ -18,3 +18,7 @@ Closure requires running `scripts/check/check-cold-hir-path-diagnostic.shs` with
 
 ## 2026-11-03 status: fix-implemented-verification-pending
 Source/template repair is merged; remaining closure is `sh scripts/check/check-cold-hir-path-diagnostic.shs` with an admitted stage3 producer.
+
+## Reconciliation (2026-12-07)
+
+- Document header reconciled from `OPEN` to `fix-implemented-verification-pending` to match canonical `doc/08_tracking/bug/bug_db.sdn` (`fix-implemented-verification-pending`). Closure still awaits `sh scripts/check/check-cold-hir-path-diagnostic.shs` with an admitted Stage3 producer.
