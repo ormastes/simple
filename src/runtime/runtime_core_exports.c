@@ -280,3 +280,9 @@ int64_t rt_shell_output(int64_t cmd_value) {
 #undef RT_CORE_POPEN
 #undef RT_CORE_PCLOSE
 }
+
+#if defined(SIMPLE_STAGE4_CORE_SUPPLEMENT)
+#include "runtime_any_ops.c"
+#include "runtime_string_ffi.c"
+#include "runtime_scv_wasm_ffi.c"
+#endif

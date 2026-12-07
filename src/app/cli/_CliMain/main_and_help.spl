@@ -62,6 +62,8 @@ use app.cli.native_build_main.{run_native_build_worker}
 use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
 use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
+use app.cli.bootstrap_native_output_args.{bootstrap_native_build_output_mode, bootstrap_stage4_backend_shared_output_v1}
+use app.cli.bootstrap_focused_native_build_args.{focused_native_build_arg_value}
 use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
 # Simple Language - Unified CLI (Written in Simple)
 #
@@ -302,6 +304,19 @@ fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
 fn cli_main_with_prepared_args(force_interpreter: bool, prepared_args: [text]) -> i64:
     _cli_main_with_args(force_interpreter, true, prepared_args)
 
+fn _demote_stage4_for_backend_shared_v1(nb_args: [text]) -> (bool, text?):
+    if (env_get("SIMPLE_BOOTSTRAP_STAGE4") ?? "") != "1":
+        return (false, None)
+    if (env_get("SIMPLE_BOOTSTRAP_STAGE3") ?? "") == "1":
+        return (false, None)
+    val mode = bootstrap_native_build_output_mode(nb_args)
+    val entry = focused_native_build_arg_value(nb_args, "--entry")
+    if not bootstrap_stage4_backend_shared_output_v1(mode, entry):
+        return (false, None)
+    val saved = native_build_env_saved_v1("SIMPLE_BOOTSTRAP_STAGE4")
+    env_set("SIMPLE_BOOTSTRAP_STAGE4", "0")
+    (true, saved)
+
 fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepared_args: [text]) -> i64:
     val selected_k1_policy = selected_k1_backend_policy_v1()
     # env_get is total (unset -> ""), so `??` never supplied this default: an
@@ -442,16 +457,24 @@ fn _cli_main_with_args(force_interpreter: bool, has_prepared_args: bool, prepare
 
     # native-build: pass raw args directly (bypass filter_internal_flags)
     if args.len() > 0 and str_eq(args[0], "native-build"):
+        val nb_args = _cli_args_from(args, 1)
+        val (demoted_stage4, saved_stage4) = _demote_stage4_for_backend_shared_v1(nb_args)
+        var nb_result: i64 = 1
         if _ensure_k1_backends_installed(selected_k1_policy) != 0:
-            return 1
-        if native_build_requests_simple_llvm(args):
+            nb_result = 1
+        elif native_build_requests_simple_llvm(args):
             if cli_native_build_uses_coordinator_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "",
                     env_get("SIMPLE_PARSE_SHARD") ?? "", env_get("SIMPLE_HIR_SHARD") ?? "",
                     env_get("SIMPLE_MIR_SHARD") ?? "", env_get("SIMPLE_HIR_SHARDING") ?? "",
                     env_get("SIMPLE_MIR_SHARDING") ?? ""):
-                return run_native_build_coordinator_v1(args)
-            return cli_native_build(args)
-        return run_native_build_bootstrap(args)
+                nb_result = run_native_build_coordinator_v1(args)
+            else:
+                nb_result = cli_native_build(args)
+        else:
+            nb_result = run_native_build_bootstrap(args)
+        if demoted_stage4:
+            native_build_env_restore_v1("SIMPLE_BOOTSTRAP_STAGE4", saved_stage4)
+        return nb_result
 
     apply_jit_env_vars(flags)
 

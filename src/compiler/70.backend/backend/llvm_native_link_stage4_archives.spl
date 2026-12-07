@@ -18,7 +18,7 @@ use compiler.backend.llvm_capability.{find_archive_portable, find_nm_portable, f
 use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
 use compiler.backend.runtime_compiler.{compile_runtime_objects, cleanup_runtime_objects, find_c_compiler, hosted_c_compiler_plan, _get_temp_dir, _obj_ext, _is_windows, _is_mingw, _is_msvc_cc}
 use compiler.backend.linker.linker_wrapper.{link_to_native, NativeLinkConfig, hosted_native_link_arch_supported, hosted_native_link_unsupported_arch_error}
-use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
+use compiler.backend.stage4_symbol_closure.{stage4_compiler_backfill_archive_file, stage4_compiler_backfill_object_format, stage4_derive_compiler_backfill_manifest, stage4_compiler_backfill_localization_symbols, stage4_validate_compiler_backfill_symbol_envelope, stage4_compiler_backfill_symbol_table_fingerprint, stage4_validate_compiler_backfill_provider_disjoint, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_runtime_native_archive_file, stage4_runtime_native_object_format, stage4_runtime_native_localization_symbols, stage4_validate_runtime_native_core_symbol_contract, stage4_runtime_legacy_compat_archive_file, stage4_runtime_legacy_compat_object_format, stage4_runtime_legacy_compat_exports, stage4_provider_symbol, stage4_runtime_legacy_compat_localization_symbols, stage4_validate_runtime_legacy_compat_symbol_contract, stage4_contracts_provider_archive_file, stage4_contracts_provider_object_format, stage4_validate_contracts_provider_symbol_contract, stage4_process_provider_archive_file, stage4_process_provider_object_format, stage4_validate_process_provider_symbol_contract, stage4_dynload_provider_archive_file, stage4_dynload_provider_object_format, stage4_font_provider_archive_file, stage4_font_provider_object_format, stage4_memtrack_provider_archive_file, stage4_memtrack_provider_object_format, stage4_time_provider_archive_file, stage4_time_provider_object_format, stage4_fork_provider_archive_file, stage4_fork_provider_object_format, stage4_windows_c_object_uses_msvc_abi, stage4_runtime_provider_object_matches, stage4_forbidden_archive_sections, stage4_requested_from_nm_output, stage4_resolve_requested_archive_owners, stage4_link_profile_fingerprint_input, stage4_validate_candidate_archive_inputs_for_platform, stage4_validate_dynload_provider_symbol_contract, stage4_validate_sqlite_demand_symbol_contract, stage4_validate_font_provider_symbol_contract, stage4_validate_memtrack_provider_symbol_contract, stage4_validate_time_provider_symbol_contract, stage4_validate_fork_provider_symbol_contract}
 use std.io_runtime.{host_arch, host_os}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use compiler.common.assurance.policy.{strictness_for_profile_name}
@@ -628,3 +628,150 @@ fn llvm_stage4_build_fork_provider_archive(runtime_objects: [text], target_os_na
             return Err(err)
         case Ok(()): ()
     Ok(archive_path)
+
+fn llvm_stage4_build_core_c_supplement_archive(runtime_objects: [text], target_os_name: text, pid_tag: i64, use_msvc_objects: bool, use_msvc_linker: bool) -> Result<text, text>:
+    """Stage all remaining Core-C runtime objects + non-24-export legacy helpers."""
+    val windows_paths = target_os_name == "windows"
+    val object_ext = if windows_paths and use_msvc_objects: ".obj" else: ".o"
+    val object_format = match stage4_runtime_native_object_format(target_os_name, use_msvc_objects):
+        case Ok(format): format
+        case Err(err): return Err(err)
+    val dedicated_stems: [text] = [
+        "runtime_native", "runtime_contracts", "runtime_process", "runtime_dynload",
+        "runtime_font", "runtime_memtrack", "runtime_timestamp", "runtime_fork",
+        "runtime_sqlite_demand"
+    ]
+    var legacy_obj = ""
+    var extra_objects: [text] = []
+    for object in runtime_objects:
+        if stage4_runtime_provider_object_matches(object, "runtime_legacy_core", object_ext, windows_paths):
+            legacy_obj = object
+            continue
+        var is_dedicated = false
+        for stem in dedicated_stems:
+            if stage4_runtime_provider_object_matches(object, stem, object_ext, windows_paths):
+                is_dedicated = true
+                break
+        if not is_dedicated:
+            extra_objects = extra_objects.push(object)
+    if extra_objects.len() == 0 and legacy_obj == "":
+        return Ok("")
+
+    val archiver = find_archive_portable()
+    if archiver == "":
+        return Err("Stage4 Core-C supplement requires llvm-ar or ar")
+    val objcopy = find_objcopy_portable()
+    if objcopy == "":
+        return Err("Stage4 Core-C supplement requires llvm-objcopy or objcopy")
+    val nm = if legacy_obj != "": find_nm_portable() else: ""
+    if legacy_obj != "" and nm == "":
+        return Err("Stage4 Core-C supplement requires llvm-nm or nm")
+
+    val stage_dir = "{_get_temp_dir()}/simple_stage4_core_c_supplement_{pid_tag}"
+    dir_remove_all(stage_dir)
+    if not dir_create_all(stage_dir):
+        return Err("Stage4 Core-C supplement staging directory creation failed")
+
+    val strip_sections: [text] = [
+        "__LLVM,__bitcode", "__LLVM,__cmdline",
+        ".preinit_array", ".preinit_array.*",
+        ".init_array", ".init_array.*", ".ctors", ".ctors.*",
+        ".fini_array", ".fini_array.*", ".dtors", ".dtors.*",
+        "__mod_init_func", "__mod_term_func",
+        "__DATA,__mod_init_func", "__DATA,__mod_term_func",
+        ".CRT$XI", ".CRT$XC", ".CRT$XP", ".CRT$XT", ".CRT$XL",
+        ".CRT$XIA", ".CRT$XIZ", ".CRT$XCA", ".CRT$XCU", ".CRT$XCZ",
+        ".CRT$XPA", ".CRT$XPZ", ".CRT$XTA", ".CRT$XTZ", ".CRT$XLA", ".CRT$XLZ"
+    ]
+    var staged_objects: [text] = []
+    var obj_idx = 0
+    while obj_idx < extra_objects.len():
+        val raw_copy = "{stage_dir}/raw_supp_{obj_idx}{object_ext}"
+        val clean_obj = "{stage_dir}/supp_{obj_idx}{object_ext}"
+        if not file_copy(extra_objects[obj_idx], raw_copy):
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement object copy failed")
+        var strip_args: [text] = []
+        for sec in strip_sections:
+            strip_args = strip_args.push("--remove-section=" + sec)
+        strip_args = strip_args.push(raw_copy)
+        strip_args = strip_args.push(clean_obj)
+        val (_, strip_err, strip_code) = process_run(objcopy, strip_args)
+        if strip_code != 0:
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement section strip failed: " + strip_err.trim())
+        staged_objects = staged_objects.push(clean_obj)
+        obj_idx = obj_idx + 1
+
+    if legacy_obj != "":
+        val raw_legacy = stage_dir + "/raw_legacy_supp" + object_ext
+        val clean_legacy = stage_dir + "/runtime_legacy_supplement" + object_ext
+        val localize_path = stage_dir + "/legacy_supplement_localize.syms"
+        if not file_copy(legacy_obj, raw_legacy):
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement legacy object copy failed")
+        val (leg_nm_out, leg_nm_err, leg_nm_code) = process_run(nm, ["-g", "-p", raw_legacy])
+        if leg_nm_code != 0:
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement legacy symbol scan failed: " + leg_nm_err.trim())
+        var export_set: Dict<text, bool> = {}
+        for sym in stage4_runtime_legacy_compat_exports():
+            export_set[sym] = true
+        var legacy_localize: [text] = []
+        for line in leg_nm_out.split("\n"):
+            val trimmed = line.trim()
+            if trimmed == "":
+                continue
+            var parts: [text] = []
+            for tok in trimmed.split(" "):
+                if tok != "":
+                    parts = parts.push(tok)
+            if parts.len() < 2 or parts.len() > 3:
+                continue
+            val type_code = parts[parts.len() - 2]
+            if type_code == "U" or type_code == "w" or type_code == "v":
+                continue
+            val raw_sym = parts[parts.len() - 1]
+            val canon_sym = stage4_provider_symbol(raw_sym, object_format)
+            if export_set.has(canon_sym):
+                legacy_localize = legacy_localize.push(raw_sym)
+        var loc_text = legacy_localize.join("\n")
+        if loc_text != "":
+            loc_text = loc_text + "\n"
+        if not file_write(localize_path, loc_text):
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement legacy localization write failed")
+        var legacy_args: [text] = []
+        if loc_text != "":
+            legacy_args = legacy_args.push("--localize-symbols=" + localize_path)
+        for sec in strip_sections:
+            legacy_args = legacy_args.push("--remove-section=" + sec)
+        legacy_args = legacy_args.push(raw_legacy)
+        legacy_args = legacy_args.push(clean_legacy)
+        val (_, leg_err, leg_code) = process_run(objcopy, legacy_args)
+        if leg_code != 0:
+            dir_remove_all(stage_dir)
+            return Err("Stage4 Core-C supplement legacy localization failed: " + leg_err.trim())
+        staged_objects = staged_objects.push(clean_legacy)
+
+    val archive_name = if windows_paths and use_msvc_linker: "simple_stage4_core_c_supplement.lib" else: "libsimple_stage4_core_c_supplement.a"
+    val archive_path = "{_get_temp_dir()}/simple_stage4_{pid_tag}_{archive_name}"
+    if file_exists(archive_path):
+        file_delete(archive_path)
+    val (_, archive_err, archive_code) = process_run(archiver, ["rcsD", archive_path] + staged_objects)
+    val cleanup_ok = dir_remove_all(stage_dir)
+    if not cleanup_ok:
+        file_delete(archive_path)
+        return Err("Stage4 Core-C supplement staging cleanup failed")
+    if archive_code != 0:
+        file_delete(archive_path)
+        return Err("Stage4 Core-C supplement archive creation failed: " + archive_err.trim())
+    match llvm_stage4_candidate_archive_inventory(["runtime_core_c_supplement"], [archive_path]):
+        case Ok(scans):
+            if scans.len() != 1 or scans[0].trim() == "":
+                file_delete(archive_path)
+                return Err("Stage4 Core-C supplement archive inventory is empty")
+            Ok(archive_path)
+        case Err(err):
+            file_delete(archive_path)
+            Err(err)

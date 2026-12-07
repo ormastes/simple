@@ -754,6 +754,7 @@ bool rt_fd_close(int64_t fd) {
 #endif
 }
 
+#if !defined(SIMPLE_CORE_C_STANDALONE)
 /* Hosted SDL2 compositor surface. The title is unused while unavailable. */
 SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_sdl2_init(void) { return 0; }
 SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_sdl2_create_window(const char* title,
@@ -776,6 +777,7 @@ SPL_HOSTED_UNAVAILABLE_WEAK bool rt_sdl2_present_rgba(int64_t window_handle,
     (void)window_handle; (void)pixels; (void)width; (void)height;
     return false;
 }
+#endif
 
 /* Host-surface selector. The real implementation is Rust-only
    (src/runtime/hosted/select.rs); a core-C link has no hosted surface at all,
@@ -4882,6 +4884,7 @@ int64_t stdin_read_char(void) {
  * build is affected identically. Only the constructor-registration mechanism
  * below differs per compiler.
  */
+#if !defined(SIMPLE_STAGE4_RUNTIME_NO_CTORS)
 static void rt_win_set_binary_stdio(void) {
     /* Same defect for FILES: every open()/fopen() in this runtime without an
      * explicit _O_BINARY / "b" (rt_file_write_text_at, rt_file_open, the
@@ -4909,6 +4912,7 @@ static void __cdecl rt_win_set_binary_stdio_ctor(void) { rt_win_set_binary_stdio
 __declspec(allocate(".CRT$XCU"))
 void (__cdecl *rt_win_set_binary_stdio_ptr)(void) = rt_win_set_binary_stdio_ctor;
 #endif
+#endif /* !SIMPLE_STAGE4_RUNTIME_NO_CTORS */
 #endif /* _WIN32 */
 
 /* Shared read opens use the Windows long-path helper on Windows and stdio on
