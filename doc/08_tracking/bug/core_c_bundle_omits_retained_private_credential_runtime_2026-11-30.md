@@ -1,7 +1,7 @@
 # The core-C runtime bundle omits `runtime_retained_private_credential_v1.c`
 
 - **Date:** 2026-11-30
-- **Status:** OPEN (P1)
+- **Status:** FIXED — `runtime_retained_private_credential_v1` is included in `runtime_core_c_sources_v1()` and `sources` (`src/compiler/70.backend/backend/runtime_compiler.spl:1315,1655`) and `runtime_source_list_parity_baseline.txt:179`; verified Stage-3 `native-build --runtime-bundle=core-c-bootstrap` link + run of all 6 `rt_retained_private_credential_*_v1` symbols, `test/01_unit/compiler/backend/runtime_source_list_completeness_spec.spl` (11/11 PASS), `test/01_unit/compiler/backend/core_c_runtime_owner_profile_spec.spl` (3/3 PASS), and `test/02_integration/compiler/backend/core_c_retained_private_credential_link_spec.spl` (3/3 PASS).
 - **Area:** native runtime bundle `core-c-bootstrap` (`runtime_core_c_sources_v1`)
 - **Blocks:** linking the full CLI against the core-C runtime alone
 

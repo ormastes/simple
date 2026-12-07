@@ -91,6 +91,19 @@ fn file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> Result<tex
     val bytes = file_read_regular_no_follow_bounded_bytes(path, max_bytes)?
     io_legacy_utf8(bytes)
 
+@representation_boundary(kind: "ffi", reason: "Decode bounded no-follow byte-array return using the last-failure arm code", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn _finish_bounded_no_follow_bytes(content: [u8]?, label: text) -> Result<[u8], text>:
+    if content.?:
+        val value = content.unwrap()
+        if value.len() < 0:
+            if _read_no_follow_failure_code() == 100:
+                return Ok([])
+            return Err("{label} returned nil ({_read_no_follow_failure_name()})")
+        return Ok(value)
+    if _read_no_follow_failure_code() == 100:
+        return Ok([])
+    Err("{label} failed ({_read_no_follow_failure_name()})")
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in file_read_regular_no_follow_bounded_bytes", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn file_read_regular_no_follow_bounded_bytes(path: text, max_bytes: i64) -> Result<[u8], text>:
     if max_bytes < 0:
@@ -98,19 +111,39 @@ fn file_read_regular_no_follow_bounded_bytes(path: text, max_bytes: i64) -> Resu
     var content: [u8]? = None
     unsafe(capabilities: [ffi]):
         content = rt_file_read_regular_no_follow_bounded_bytes(host_path_native(path), max_bytes)
-    if content.?:
-        # Mirror of the text wrapper's nil-arm discipline: distinguish the
-        # present-but-empty answer from a real refusal via the arm code.
-        val value = content.unwrap()
-        if value.len() < 0:
-            if _read_no_follow_failure_code() == 100:
-                return Ok([])
-            return Err("regular no-follow bounded file read returned nil ({_read_no_follow_failure_name()}): {path}")
-        Ok(value)
-    else:
-        if _read_no_follow_failure_code() == 100:
-            return Ok([])
-        Err("regular no-follow bounded file read failed ({_read_no_follow_failure_name()}): {path}")
+    _finish_bounded_no_follow_bytes(content, "regular no-follow bounded file read ({path})")
+
+@unsafe(reason: "tagged-text root-owned no-follow directory authority check; contract: 1 valid, 0 refused", capabilities: [ffi])
+extern fn rt_dir_is_root_owned_no_follow_tagged_v1(path: text) -> i64
+@unsafe(reason: "tagged-text root-owned no-follow bounded file read; returns [u8] or nil on failure", capabilities: [ffi])
+extern fn rt_file_read_root_owned_no_follow_bounded_tagged_v1(path: text, max_bytes: i64) -> [u8]?
+
+@representation_boundary(kind: "ffi", reason: "Root-owned directory authority chain probe", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# @allow(primitive_api) reason: bool predicate over a trusted-authority POSIX path chain
+pub fn dir_is_root_owned_no_follow(path: text) -> bool:
+    if path == "":
+        return false
+    val ok = unsafe(capabilities: [ffi]):
+        rt_dir_is_root_owned_no_follow_tagged_v1(host_path_native(path))
+    ok == 1
+
+@representation_boundary(kind: "ffi", reason: "Root-owned no-follow bounded binary read", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# @allow(primitive_api) reason: explicit byte ceiling on a root-owned POSIX record read
+pub fn file_read_root_owned_no_follow_bounded_bytes(path: text, max_bytes: i64) -> Result<[u8], text>:
+    if max_bytes < 0:
+        return Err("bounded file read requires a non-negative limit")
+    if path == "":
+        return Err("root-owned file read requires a non-empty path")
+    var content: [u8]? = None
+    unsafe(capabilities: [ffi]):
+        content = rt_file_read_root_owned_no_follow_bounded_tagged_v1(host_path_native(path), max_bytes)
+    _finish_bounded_no_follow_bytes(content, "root-owned no-follow bounded file read ({path})")
+
+@representation_boundary(kind: "ffi", reason: "Root-owned no-follow bounded UTF-8 text read", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+# @allow(primitive_api) reason: explicit byte ceiling on a root-owned POSIX record read
+pub fn file_read_root_owned_no_follow_bounded(path: text, max_bytes: i64) -> Result<text, text>:
+    val bytes = file_read_root_owned_no_follow_bounded_bytes(path, max_bytes)?
+    io_legacy_utf8(bytes)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _read_no_follow_failure_code", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @allow(primitive_api)  # Raw failure arm code from rt_file_read_regular_no_follow_last_failure for interpreter ABI forwarding

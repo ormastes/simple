@@ -13,6 +13,7 @@
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const UR_AUTHORITY: i64 = 1;
 pub const UR_BAD_ARGS: i64 = 2;
 pub const UR_OPEN: i64 = 4;
 pub const UR_METADATA: i64 = 5;
@@ -463,6 +464,88 @@ mod plat {
         bounded_read(&mut file, max_bytes)
     }
 
+    fn check_stat_root_owned_safe(st: &libc::stat, want_dir: bool) -> Result<(), i64> {
+        let kind = st.st_mode & libc::S_IFMT;
+        let expected = if want_dir { libc::S_IFDIR } else { libc::S_IFREG };
+        if kind != expected {
+            return Err(UR_NOT_REGULAR);
+        }
+        if st.st_uid != 0 || (st.st_mode & (libc::S_IWGRP | libc::S_IWOTH)) != 0 {
+            return Err(UR_AUTHORITY);
+        }
+        Ok(())
+    }
+
+    fn fstat_fd(fd: libc::c_int) -> Result<libc::stat, i64> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(UR_METADATA);
+        }
+        Ok(st)
+    }
+
+    fn split_abs_root_owned(path: &str) -> Option<Vec<&str>> {
+        if path.is_empty() || path.contains('\0') || !path.starts_with('/') {
+            return None;
+        }
+        if path == "/" {
+            return Some(Vec::new());
+        }
+        if path.ends_with('/') {
+            return None;
+        }
+        segments(&path[1..])
+    }
+
+    fn walk_root_owned_dirs(dirs: &[&str]) -> Result<OwnedFd, i64> {
+        let root_c = cstr("/")?;
+        let mut current = open_dir_at(libc::AT_FDCWD, &root_c)?;
+        check_stat_root_owned_safe(&fstat_fd(current.as_raw_fd())?, true)?;
+        for seg in dirs {
+            let name = cstr(seg)?;
+            let next = open_dir_at(current.as_raw_fd(), &name)?;
+            check_stat_root_owned_safe(&fstat_fd(next.as_raw_fd())?, true)?;
+            current = next;
+        }
+        Ok(current)
+    }
+
+    pub fn dir_is_root_owned_no_follow(path: &str) -> bool {
+        let Some(dirs) = split_abs_root_owned(path) else {
+            return false;
+        };
+        walk_root_owned_dirs(&dirs).is_ok()
+    }
+
+    pub fn read_root_owned_no_follow(path: &str, max_bytes: i64) -> Result<Vec<u8>, i64> {
+        if max_bytes < 0 {
+            return Err(UR_BAD_ARGS);
+        }
+        let segs = split_abs_root_owned(path).ok_or(UR_BAD_ARGS)?;
+        let (leaf, dirs) = segs.split_last().ok_or(UR_BAD_ARGS)?;
+        let parent = walk_root_owned_dirs(dirs)?;
+        let name = cstr(leaf)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return Err(if errno == libc::ELOOP { UR_REPARSE } else { UR_OPEN });
+        }
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let pre = fstat_fd(fd)?;
+        check_stat_root_owned_safe(&pre, false)?;
+        if pre.st_size < 0 || (pre.st_size as u64) > (max_bytes as u64) {
+            return Err(UR_TOO_LARGE);
+        }
+        let raw = bounded_read(&mut file, max_bytes)?;
+        let post = fstat_fd(fd)?;
+        if post.st_dev != pre.st_dev || post.st_ino != pre.st_ino {
+            return Err(UR_AUTHORITY);
+        }
+        check_stat_root_owned_safe(&post, false)?;
+        Ok(raw)
+    }
+
     pub fn apply_mode(root: &str, rel: &str, mode: i64) -> i64 {
         use std::os::fd::IntoRawFd;
         let Some(segs) = segments(rel) else { return 0 };
@@ -514,6 +597,14 @@ mod plat {
     }
 }
 
+#[cfg(windows)]
+mod plat_root_owned {
+    pub fn dir_is_root_owned_no_follow(_path: &str) -> bool { false }
+    pub fn read_root_owned_no_follow(_path: &str, _max_bytes: i64) -> Result<Vec<u8>, i64> {
+        Err(super::UR_AUTHORITY)
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 mod plat {
     use super::*;
@@ -523,6 +614,39 @@ mod plat {
     }
     pub fn write(_root: &str, _rel: &str, _data: &[u8]) -> bool {
         false
+    }
+    pub fn dir_is_root_owned_no_follow(_path: &str) -> bool { false }
+    pub fn read_root_owned_no_follow(_path: &str, _max_bytes: i64) -> Result<Vec<u8>, i64> {
+        Err(UR_AUTHORITY)
+    }
+}
+
+/// True when `path` and every ancestor directory back to `/` opens without
+/// following symlinks, is a directory owned by UID 0, and is not group/world writable.
+pub fn dir_is_root_owned_no_follow(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        return plat_root_owned::dir_is_root_owned_no_follow(path);
+    }
+    #[cfg(not(windows))]
+    {
+        plat::dir_is_root_owned_no_follow(path)
+    }
+}
+
+/// Bounded no-follow read where every ancestor directory back to `/` and the
+/// regular leaf file itself are owned by UID 0 and not group/world writable.
+pub fn read_root_owned_no_follow(path: &str, max_bytes: i64) -> Result<Vec<u8>, i64> {
+    if max_bytes < 0 {
+        return Err(UR_BAD_ARGS);
+    }
+    #[cfg(windows)]
+    {
+        return plat_root_owned::read_root_owned_no_follow(path, max_bytes);
+    }
+    #[cfg(not(windows))]
+    {
+        plat::read_root_owned_no_follow(path, max_bytes)
     }
 }
 
@@ -665,6 +789,33 @@ mod payload_root_tests {
         assert!(open_payload_under_root(root.to_str().unwrap(), "alias/payload").is_err());
         assert!(open_payload_under_root(root.to_str().unwrap(), "leaf").is_err());
         assert!(open_payload_under_root(&format!("{}/alias/", root.display()), "payload").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod root_owned_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_root_owned_etc_hosts_and_rejects_unprivileged_or_writable_paths() {
+        if std::path::Path::new("/etc/hosts").is_file() {
+            assert!(dir_is_root_owned_no_follow("/etc"));
+            let data = read_root_owned_no_follow("/etc/hosts", 65536).unwrap();
+            assert!(!data.is_empty());
+        }
+        assert!(!dir_is_root_owned_no_follow("/tmp"));
+        assert!(!dir_is_root_owned_no_follow("relative/path"));
+        assert!(!dir_is_root_owned_no_follow("/etc/"));
+        assert!(!dir_is_root_owned_no_follow("/etc/../etc"));
+        assert!(read_root_owned_no_follow("/etc", 65536).is_err());
+        assert!(read_root_owned_no_follow("/etc/os-release", 65536).is_err());
+        let root = std::env::temp_dir().join(super::temp_name());
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("plan.wire");
+        std::fs::write(&file, b"ok").unwrap();
+        assert!(!dir_is_root_owned_no_follow(root.to_str().unwrap()));
+        assert!(read_root_owned_no_follow(file.to_str().unwrap(), 64).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,10 +1,6 @@
 # bug-add can replace an existing database that it cannot load (2026-10-27)
 
-**Status:** OPEN — the exclusive create-only writer passed six isolated
-temporary-project CLI cases on the refreshed Phase 1 seed. Canonical
-registration remains blocked because the historical database contains
-malformed rows that the loader used to omit; see
-`sdn_database_load_silently_drops_malformed_rows_2026-10-27.md`.
+**Status:** FIXED — `src/app/bug_add/main.spl` uses `create_database_exclusively` / `db.save_exclusive()` (`atomic_write_exclusive` in `src/lib/nogc_sync_mut/database/core.spl`) so unreadable or pre-existing databases fail closed without modification; verified via `test/02_integration/app/bug_add_database_preservation_spec.spl` (4/4 PASS) and `test/01_unit/app/bug_add/bug_add_unreadable_db_rejection_spec.spl` (2/2 PASS).
 **Severity:** P1 — a failed read of the tracking database is treated as an
 empty database, so a later successful save can erase the existing records.
 **Component:** `src/app/bug_add/main.spl` load/create decision; underlying

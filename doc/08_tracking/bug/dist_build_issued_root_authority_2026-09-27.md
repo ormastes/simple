@@ -1,6 +1,6 @@
 # Issued distributed-build root lacks an installed authority check
 
-Status: OPEN. Priority: P1. Owner: distributed-build admission lane.
+Status: Fix implemented, verification pending (UID 0 ownership, non-group/non-world-writable mode, and O_NOFOLLOW ancestor walk enforced via `rt_dir_is_root_owned_no_follow_tagged_v1` + `rt_file_read_root_owned_no_follow_bounded_tagged_v1` in `runtime_native.c` and Rust `under_root.rs` / `file_ops.rs`, wired through `parent_issued_plan_store.spl` and `parent_issued_graph_store.spl`; verified `cargo test -p simple-runtime root_owned_tests` 1/1, `rt_root_owned_read_selfcheck` 12/12, Stage-3 `native-build` `bug6_native_probe` + `parent_issued_staged_main` + `parent_issued_graph_main`, and rebuilt worktree `simple-driver` running all 5 scheduler specs; awaiting fresh Rust seed `bin/local/simple` + Stage-3 deploy). Priority: P1. Owner: distributed-build admission lane.
 
 The production issued-graph and issued-staged entrypoints select the fixed
 `/etc/simple/dist-build` root, then read a digest-named record. The record

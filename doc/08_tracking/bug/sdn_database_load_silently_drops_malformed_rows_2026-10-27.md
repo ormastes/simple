@@ -1,9 +1,6 @@
 # SDN database loading silently drops malformed rows (2026-10-27)
 
-**Status:** OPEN — the loader is being changed to reject malformed table
-sections. The historical canonical database remains unchanged and cannot be
-registered through the ordinary writer until its malformed rows have an
-owner-reviewed disposition.
+**Status:** FIXED — `SdnTable.parse` and `SdnDatabase.load` in `src/lib/nogc_sync_mut/database/core.spl` reject underwide malformed rows, unclosed quotes, and malformed table headers while preserving overwide legacy rows via `__opaque_tail`; verified via `test/01_unit/lib/database/database_core_spec.spl` (37/37 PASS), `test/02_integration/lib/sdn_malformed_row_preservation_spec.spl` (4/4 PASS), `test/01_unit/lib/database/sdn_overwide_row_roundtrip_spec.spl` (4/4 PASS), and `test/02_integration/lib/database_core_spec.spl` (35/35 PASS).
 **Severity:** P1 — loading and saving this database silently removes existing
 records while producing a valid CRC.
 **Component:** `src/lib/nogc_sync_mut/database/core.spl`

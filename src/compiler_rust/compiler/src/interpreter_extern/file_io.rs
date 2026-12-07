@@ -957,6 +957,34 @@ pub fn rt_file_read_under_root_bytes(args: &[Value]) -> Result<Value, CompileErr
     }
 }
 
+/// `rt_dir_is_root_owned_no_follow_tagged_v1(path) -> i64`
+pub fn rt_dir_is_root_owned_no_follow_tagged_v1(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    Ok(Value::Int(
+        if simple_runtime::value::sffi::file_io::under_root::dir_is_root_owned_no_follow(&path) {
+            1
+        } else {
+            0
+        },
+    ))
+}
+
+/// `rt_file_read_root_owned_no_follow_bounded_tagged_v1(path, max_bytes) -> [u8]?`
+pub fn rt_file_read_root_owned_no_follow_bounded_tagged_v1(args: &[Value]) -> Result<Value, CompileError> {
+    let path = extract_path(args, 0)?;
+    let max_bytes = match args.get(1) {
+        Some(Value::Int(value)) if *value >= 0 => *value,
+        _ => return Ok(interp_read_no_follow_fail(INTERP_READ_NF_BAD_ARGS)),
+    };
+    match simple_runtime::value::sffi::file_io::under_root::read_root_owned_no_follow(&path, max_bytes) {
+        Ok(bytes) => {
+            INTERP_READ_NF_LAST_FAILURE.with(|cell| cell.set(INTERP_READ_NF_OK));
+            Ok(Value::byte_array(bytes))
+        }
+        Err(code) => Ok(interp_read_no_follow_fail(code)),
+    }
+}
+
 /// `rt_file_write_under_root_bytes(root, rel, data) -> bool` (todo 479).
 pub fn rt_file_write_under_root_bytes(args: &[Value]) -> Result<Value, CompileError> {
     let root = extract_path(args, 0)?;
