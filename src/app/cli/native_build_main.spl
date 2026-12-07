@@ -153,6 +153,7 @@ use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_
     NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1, file_worker_module_scoped_selected_v1,
     native_file_worker_serial_low_memory_admitted_v1,
     native_file_worker_single_unit_low_memory_admitted_from_env_v1,
+    native_file_worker_clamp_parallel_v1,
     CompileInvoker, CompileUnitTaskV1, CompileUnitExitV1, CompileUnitStateV1, CompileUnitHandleV1,
     NATIVE_FILE_WORKER_UNIT_ENV_V1,
     NATIVE_FILE_UNIT_TLDR_ROOT_ENV_V1, native_file_unit_spawn_tldr_root_v1}
@@ -168,7 +169,7 @@ use compiler.driver.driver_build.native_file_worker_incremental_v1.{
     FILE_WORKER_INC_DIR_ENV_V1, FILE_WORKER_LINK_PLACED_ENV_V1, FILE_WORKER_INC_PRODUCER_ENV_V1,
     file_worker_inc_receipt_line_v1}
 use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{file_worker_inc_dir_v1, file_worker_inc_producer_v1,
-    file_worker_inc_prepare_v1, file_worker_inc_finish_v1}
+    file_worker_inc_prepare_v1, file_worker_inc_finish_v1, file_worker_inc_commit_v1}
 use compiler.driver.driver_ice_boundary.{
     ice_boundary_begin_run, ice_boundary_claim_run, ice_boundary_release_run,
     ice_boundary_dead_worker_modules, ice_boundary_attribute_dead_worker_with_stderr,
@@ -2663,6 +2664,7 @@ fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout
             case Ok((paths, digests, selected_digest, inventory_digest)):
                 (paths, digests, selected_digest, inventory_digest)
             case Err(_): ([], {}, "", "")
+    parallel = native_file_worker_clamp_parallel_v1(parallel, selected_scope_paths.len())
     val frontend_env = env_get("SIMPLE_FRONTEND_CACHE_DIR") ?? ""
     val frontend = if frontend_env != "": frontend_env else: native_build_frontend_cache_dir_arg(args)
     val frontend_tldr_root = if frontend != "": frontend + "/tldr" else: ""
@@ -3519,6 +3521,19 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # there is not a failure (it marked every successful parse shard FAILED).
     val shard_child_run = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
         (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+    val old_inc_dir = native_build_env_saved_v1(FILE_WORKER_INC_DIR_ENV_V1)
+    val old_inc_producer = native_build_env_saved_v1(FILE_WORKER_INC_PRODUCER_ENV_V1)
+    val old_link_placed = native_build_env_saved_v1(FILE_WORKER_LINK_PLACED_ENV_V1)
+    val file_worker_inc_dir = if not shard_child_run: old_inc_dir ?? "" else: ""
+    val file_worker_inc_producer = if not shard_child_run: old_inc_producer ?? "" else: ""
+    val file_worker_link_placed = if not shard_child_run: (old_link_placed ?? "") == "1" else: false
+    if not shard_child_run:
+        env_unset(FILE_WORKER_INC_DIR_ENV_V1)
+        env_unset(FILE_WORKER_INC_PRODUCER_ENV_V1)
+        env_unset(FILE_WORKER_LINK_PLACED_ENV_V1)
+    val skip_link_worker = not shard_child_run and file_worker_link_placed and
+        file_worker_inc_dir != "" and file_worker_inc_producer != "" and
+        effective_output != "" and file_exists(effective_output) and file_size_raw(effective_output) > 0
     val ice_env_mode = env_get("SIMPLE_ICE_BOUNDARY") ?? ""
     val ice_env_default_or_off = ice_env_mode == "" or ice_env_mode == "off" or ice_env_mode == "0"
     val ice_retries_env = env_get("SIMPLE_ICE_CRASH_RETRIES") ?? ""
@@ -3532,7 +3547,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         (ice_retries_env == "" or ice_retries_env == "0") and
         (env_get("SIMPLE_NO_STUB_FALLBACK") ?? "") != "1" and
         (env_get("SIMPLE_NATIVE_FORCE_SUBPROCESS") ?? "") != "1"
-    val ice_owned = if inproc_eligible: false else: ice_boundary_claim_run(requested_output)
+    val ice_owned = if inproc_eligible or skip_link_worker: false else: ice_boundary_claim_run(requested_output)
     val worker_timeout_ms = native_build_timeout_ms(args)
     var dll_init_attempt: i64 = 0
     val dll_init_max_retries: i64 = 2
@@ -3545,7 +3560,12 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     var code: i64 = 0
     var output_ok = false
     native_build_coordinator_span_end_v1("worker_launch_prepare", worker_launch_prepare_start_ms)
-    if inproc_eligible:
+    if skip_link_worker:
+        val _inc_committed = file_worker_inc_commit_v1(
+            file_worker_inc_dir, file_worker_inc_producer, effective_output, false)
+        code = 0
+        output_ok = true
+    elif inproc_eligible:
         code = _native_build_inprocess_worker_v1(forwarded_args)
         if output_path != "" and not file_exists(output_path) and not output_path.ends_with(".exe") and
                 file_exists(output_path + ".exe"):
@@ -3634,6 +3654,10 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     native_build_coordinator_span_end_v1("warm_receipt_finish", receipt_finish_start_ms)
     native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
     native_build_record_postbuild_v1(code == 0 and output_ok, effective_output)
+    if not skip_link_worker and code == 0 and output_ok and not shard_child_run and
+            file_worker_inc_dir != "" and file_worker_inc_producer != "":
+        val _inc_committed = file_worker_inc_commit_v1(
+            file_worker_inc_dir, file_worker_inc_producer, effective_output, true)
     if native_build_missing_output_is_failure_v1(code, effective_output, output_ok, shard_child_run):
         # Parent-side belt-and-suspenders: never trust a bare exit code 0. If the
         # worker chain died in a way that still reports success (an early-exit

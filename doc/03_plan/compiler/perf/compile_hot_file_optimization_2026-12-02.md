@@ -464,3 +464,42 @@ All four builds exited 0 and produced the same 116,512-byte object, SHA-256 2f99
 The retained value.spl cache entry occupied 410,053 bytes. Its flat-pool payload yielded 126,600 lines, including 17,283 repeat occurrences eligible for interning. A native component compiled by the same retained compiler and diagnostically linked to the captured C runtime compared the production contains-plus-subscript path with a single optional dictionary lookup. Six fresh processes verified every resulting line, line order and the shared-line count. The three production times were 33, 33 and 43 ms. The alternative took 27, 31 and 33 ms. The overlapping ranges and two-millisecond median difference do not explain the cold-store interval.
 
 In the measured revision, registration shares one encoded body between cache and archive publication. The encoded-store path verifies the body and forwards its decode result as already verified, avoiding another normal admission decode. The generic store performs a normal admission decode of newly encoded bytes. Further attribution requires separate intervals for encoding, admission decode, publication and transient scope teardown while preserving the successful default-policy readback above.
+
+## Stage-3 ARM64 Linux per-unit receipt ranking and warm cache diagnosis (2026-12-07)
+
+On `aarch64` Linux using prebuilt `/home/yoon/dev/simple/bin/simple` (`simple-bootstrap 1.0.0-rc.1`, built prior to `a6d7d7489b9`), two Stage-3 `native-build` probes were measured:
+
+1. **Single-unit baseline (`test/fixtures/compiler/jit_loader_acceptance/marker.spl`, `--cache-dir=/tmp/goal-cache-lane-b`)**:
+   - Cold build exited 0 in `1m18.111s` real (`1m32.271s` user, `6.691s` sys; link `13,008 ms`; single worker MIR receipt `hir_start=498871004`, `mir_done=498875582` [`4,578 ms`], `obj_done=498879286` [`3,704 ms`]); `/tmp/goal-b-marker` executed and printed `acceptance-user-body-entered`.
+   - Warm zero-edit build exited 0 in `25.556s` real (`23.871s` user, `2.431s` sys), still logging `[file-worker] workers=14` and `[file-workers] 0 reused / 1 rebuilt / link=relinked`.
+   - Two source-level gaps explained the `25.556s` warm rebuild:
+     1. `run_file_worker_pool_v1` (`src/app/cli/native_build_main.spl`) did not clamp worker fan-out to `selected_scope_paths.len()` (`14` workers spawned for 1 unit, 13 idle workers each decoding ~50,680 SCV rows). Added `native_file_worker_clamp_parallel_v1` in `src/compiler/80.driver/driver_build/native_file_worker_v1.spl` and wired it into `run_file_worker_pool_v1`.
+     2. `file_worker_inc_commit_v1` (`src/compiler/80.driver/driver_build/native_file_worker_incremental_io_v1.spl`) lost its caller when `a6d7d7489b9` retired `src/app/cli/bootstrap_main.spl`, leaving `file-worker-incremental` stuck in `pending` without promoting `manifest`/`output`. Wired `file_worker_inc_commit_v1` and `FILE_WORKER_LINK_PLACED_ENV_V1` skip-link promotion into `run_native_build_worker_inner` (`src/app/cli/native_build_main.spl`).
+2. **Multi-module Stage-3 `mir-queue` receipt ranking (`scripts/perf/rank_native_file_receipts.spl`, `SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_FILE_WORKER_BATCH=1 SIMPLE_KEEP_SHARD_LEDGERS=1`, `--cache-dir=/tmp/goal-cache-lane-b-rank`)**:
+   - All 97 `.receipt` files in `mir-queue-4137743-0` recorded `status=PASS` over `13m52.242s` real (`58m45.661s` user; final link exited 1 because `native_file_worker_v1.spl` was edited mid-run, triggering `error: MIR shard ledger inventory does not match this build's sources`).
+   - Note: prebuilt `bin/simple` receipts emit `module`, `hir_start_ms`, `mir_done_ms`, `obj_done_ms`, `status`, `object` without `source_path=`, so `scripts/perf/rank_native_file_receipts.spl` (`source_path` ranker) could not ingest them directly; direct field attribution shows each top unit's `mir` span (`mir_done_ms - hir_start_ms`) is dominated (~80–120 s) by per-worker `mir_setup:struct_prescan` + `phase2:surface` setup while `obj` (`obj_done_ms - mir_done_ms`) isolates per-module LLVM codegen:
+
+| Rank | Canonical module | Unit wall (`obj_done - hir_start`, ms) | `mir` (`mir_done - hir_start`, ms) | `obj` (`obj_done - mir_done`, ms) |
+|---:|---|---:|---:|---:|
+| 1 | `lib.nogc_sync_mut.io.process_ops` | 174,519 | 132,824 | 41,695 |
+| 2 | `compiler.frontend.core.parser_preprocessor` | 159,733 | 140,837 | 18,896 |
+| 3 | `lib.nogc_sync_mut.io.file_ops` | 158,177 | 151,797 | 6,380 |
+| 4 | `compiler.frontend.core.cfg_platform` | 152,329 | 144,590 | 7,739 |
+| 5 | `compiler.mir.mir_cfg_select` | 142,581 | 135,726 | 6,855 |
+| 6 | `lib.nogc_sync_mut.io.group_process_owner` | 141,567 | 131,878 | 9,689 |
+| 7 | `lib.nogc_async_mut.sosix.host_facade` | 140,096 | 130,872 | 9,224 |
+| 8 | `lib.nogc_sync_mut.io.file_external_compat` | 137,426 | 132,845 | 4,581 |
+| 9 | `lib.nogc_async_mut.sosix.text_boundary` | 136,023 | 130,636 | 5,387 |
+| 10 | `lib.nogc_async_mut.io.env_ops` | 134,604 | 129,621 | 4,983 |
+| 11 | `lib.nogc_async_mut.io_runtime` | 134,505 | 130,913 | 3,592 |
+| 12 | `lib.nogc_async_mut.sosix.stdio` | 134,299 | 130,477 | 3,822 |
+| 13 | `lib.nogc_sync_mut.io.linux_process_owner` | 134,150 | 122,050 | 12,100 |
+| 14 | `lib.nogc_sync_mut.io.windows_redirected_process` | 133,641 | 129,451 | 4,190 |
+| 15 | `lib.nogc_async_mut.io.file_ops` | 132,889 | 129,154 | 3,735 |
+| 16 | `lib.nogc_async_mut.io.process_ops` | 131,600 | 127,935 | 3,665 |
+| 17 | `lib.nogc_async_mut.sosix.environment` | 126,171 | 121,538 | 4,633 |
+| 18 | `lib.io_runtime` | 124,761 | 121,450 | 3,311 |
+| 19 | `lib.common.build_manager.group_process_stream_profile_v3` | 103,511 | 97,916 | 5,595 |
+| 20 | `lib.nogc_async_mut.io.time_ops` | 102,908 | 99,006 | 3,902 |
+
+Full release compiler rebuild (`TODO725`) and before/after rebuilt `native-build` timings remain pending.
