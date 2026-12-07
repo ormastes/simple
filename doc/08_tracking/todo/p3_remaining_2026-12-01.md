@@ -458,3 +458,19 @@ Open pure-Simple work carried forward:
    tag_and_contract, 227 multi_decl_contract of which most are the
    batch-3-exhausted owner/Rust items, 141 tag_only_missing), then
    the 1614 untouched, guided by a fresh full-tree inventory.
+   Tag+wrap wave landed (2026-12-08): batch 43 pilot (#15203,
+   minimal_runtime_ops 19 externs, recipe proof), batch 44 (#15296,
+   35 processing/os externs), batch 45 (#15315, 65 test/tools
+   externs incl. baseline -37), batch 46 (#15312, 48 app/lib/
+   compiler externs, 47 files, baseline -32; 4-commit split to fit
+   the pre-push gate window). Tag+wrap recipe: @unsafe tag with
+   claim-free shape-keyed contract note (reason from the file's own
+   doc comment or owner-module convention) + every call site wrapped
+   in unsafe(capabilities: [ffi]) blocks (val/bare/tail/assign/
+   match forms; block headers wrap their whole indented body). All
+   batches verified with scoped inventory rc=0, straggler sweep 0,
+   per-file seed-check A/B IDENTICAL. Baseline now 10545 -> further
+   prunes by other lanes. Remaining: tag_and_contract tail (~563
+   fully-Simple symbols; wave-4 inputs mined: 2685 untagged decls
+   in /tmp/tc_untagged.tsv), the 1614 untouched, seed-std Rust-lane
+   items, owner rulings.
