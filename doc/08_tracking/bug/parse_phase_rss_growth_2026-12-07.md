@@ -175,3 +175,11 @@ own VmSwap, `swap_kib=<n>`, and both RSS gates (`parse_phase_rss_budget.shs`,
 without the field is still judged, with a NOTE that swap was not checked.
 Checked on `test_runner_new` shard 0 (stage2 `fde1db90f17dd00d`): all 1,126
 phase lines carry `swap_kib=0`, no NOTE, pre-parse growth 113 MiB as before.
+
+Follow-up (same day): every line reads `/proc/self/status` afresh, including
+one logged while a scope is paused (`registry:freeze:done`, the in-phase
+peak, used to repeat the value read before the freeze). A read without a
+scope of its own leaks the status table, so at most 256 are made per
+process; `test_runner_new` shard 0 makes 1 through `parse:returned`. A failed
+or refused read prints `swap_kib=unknown`, and the gates ERROR on that and on
+a process where only some lines carry the field.

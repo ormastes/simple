@@ -42,7 +42,8 @@
 # See doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md.
 # Each line also carries the process's own VmSwap as `swap_kib=<n>`. A
 # swapped-out page is not resident, so RSS undercounts: any non-zero value up
-# to parse:start is an ERROR. A log without the field (written before it
+# to parse:start is an ERROR, and so is `swap_kib=unknown` (a failed read) or
+# the field on some lines of a process and not on others. A log without the field (written before it
 # existed) is still judged, with a NOTE that swap was not checked.
 # Verdict line is last on stdout: PASS exit 0 / FAIL exit 1 / ERROR exit 2.
 
@@ -56,6 +57,8 @@ floors() {
   #   "skip <process> <reason>"                            not judged
   #   "conflict <process> <mark>"                          two different lines for one mark
   #   "swapped <process>"                                  swap_kib above 0 on a line up to parse:start
+  #   "unknown <process>"                                  a line carries swap_kib=unknown (failed read)
+  #   "partial <process>"                                  swap_kib= on some lines up to parse:start, not on all
   #   "noswap <process>"                                   judged or dead, but no line carries swap_kib=
   # Phase lines carry no process id, so the log must come from children that
   # run one at a time. Two children that interleave put two different
@@ -69,13 +72,13 @@ floors() {
   # the same growth: the count is inflated, the verdict value is not.
   tr '\000' '\n' | grep -a 'BOOTSTRAP-PHASE' | awk -v per="$1" -v fixed="$FIXED_KIB" '
     function rss(line) { return match(line, / rss_kib=[0-9]+/) ? substr(line, RSTART + 9, RLENGTH - 9) : "" }
-    function swp(line) { return match(line, / swap_kib=[0-9]+/) ? substr(line, RSTART + 10, RLENGTH - 10) : "" }
+    function swp(line) { return match(line, / swap_kib=(unknown|[0-9]+)/) ? substr(line, RSTART + 10, RLENGTH - 10) : "" }
     { line = $0; sub(/\+[0-9]+ms /, "", line) }
     / phase1:load_sources:start / {
       if (seg > 0 && parse[seg] == "" && line == open) next
       seg++; open = line; start[seg] = rss(line); top[seg] = start[seg]; next }
     seg == 0 { next }
-    parse[seg] == "" { v = swp(line); if (v != "") { sw[seg] = 1; if (v + 0 > 0) swapped[seg] = 1 } }
+    parse[seg] == "" { nl[seg]++; v = swp(line); if (v != "") { sw[seg]++; if (v == "unknown") unk[seg] = 1; else if (v + 0 > 0) swapped[seg] = 1 } }
     / phase1:/ { r = rss(line); if (r != "" && r + 0 > top[seg] + 0) top[seg] = r }
     / phase1:load_sources:done n_sources=[0-9]+/ {
       if (rows[seg] == "") { dline[seg] = line; match(line, /n_sources=[0-9]+/); rows[seg] = substr(line, RSTART + 10, RLENGTH - 10) }
@@ -91,6 +94,8 @@ floors() {
             allowed = fixed + rows[s] * per; if (allowed > most) most = allowed }
           for (s = 1; s <= seg; s++) {
             if (bad[s] != "") { printf "conflict %d %s\n", s, bad[s]; continue }
+            if (unk[s]) { printf "unknown %d\n", s; continue }
+            if (sw[s] > 0 && sw[s] < nl[s]) { printf "partial %d\n", s; continue }
             if (swapped[s]) { printf "swapped %d\n", s; continue }
             if (start[s] == "") { printf "skip %d incomplete\n", s; continue }
             if (parse[s] == "") {
@@ -126,6 +131,16 @@ verdict() {
   low=$(printf '%s\n' "$fits" | awk '$1 == "swapped" { printf "#%s ", $2 }')
   if [ -n "$low" ]; then
     echo "ERROR — nothing was checked (swap_kib above 0 in process ${low}: resident pages were swapped out, so RSS undercounts; rerun without swap pressure)"
+    return 2
+  fi
+  unk=$(printf '%s\n' "$fits" | awk '$1 == "unknown" { printf "#%s ", $2 }')
+  if [ -n "$unk" ]; then
+    echo "ERROR — nothing was checked (swap_kib=unknown in process ${unk}: the process could not read its own VmSwap, so swap was not checked)"
+    return 2
+  fi
+  part=$(printf '%s\n' "$fits" | awk '$1 == "partial" { printf "#%s ", $2 }')
+  if [ -n "$part" ]; then
+    echo "ERROR — nothing was checked (swap_kib= on some lines and not on others in process ${part}: swap was not checked on every line)"
     return 2
   fi
   skipped=$(printf '%s\n' "$fits" | awk '$1 == "skip" { printf "#%s(%s) ", $2, $3 }')
@@ -235,6 +250,13 @@ selftest() {
   verdict "$d/swap" 150 >/dev/null; sw=$?
   verdict "$d/swap0" 150 >/dev/null; s0=$?
   verdict "$d/swapcut" 150 >/dev/null; swd=$?
+  # A failed read prints swap_kib=unknown: not checked is an ERROR. The field
+  # on some lines of a process and not on others is an ERROR too: the logger
+  # writes it on every line or on none.
+  fixture 100000 7271 1 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/; /load_sources:done/s/swap_kib=0\$/swap_kib=unknown/" > "$d/swapunk"
+  fixture 100000 7271 1 | sed "s/ retained_objs=0\$/ retained_objs=0 swap_kib=0/; /load_sources:done/s/ swap_kib=0\$//" > "$d/swappart"
+  unkm=$(verdict "$d/swapunk" 150 | grep -c "^ERROR — nothing was checked (swap_kib=unknown")
+  partm=$(verdict "$d/swappart" 150 | grep -c "^ERROR — nothing was checked (swap_kib= on some lines")
   oldn=$(verdict "$d/pass" 150 | grep -c "^NOTE — no swap_kib= field")
   newn=$(verdict "$d/swap0" 150 | grep -c "^NOTE")
   rm -rf "$d"
@@ -242,8 +264,8 @@ selftest() {
       [ $c -eq 2 ] && [ $t -eq 0 ] && [ $g -eq 1 ] && [ "$lagn" -eq 1 ] && [ $r -eq 2 ] && [ $m -eq 2 ] && [ $b -eq 2 ] && [ $zb -eq 2 ] &&
       [ $dd -eq 1 ] && [ $td -eq 1 ] && [ $it -eq 2 ] && [ $is -eq 2 ] &&
       [ $ed -eq 1 ] && [ $er -eq 1 ] && [ $id -eq 1 ] &&
-      [ $sw -eq 2 ] && [ $s0 -eq 0 ] && [ $swd -eq 2 ] && [ "$oldn" -eq 1 ] && [ "$newn" -eq 0 ]; then
-    echo "selftest PASS — 24 fixture(s)"; return 0
+      [ $sw -eq 2 ] && [ "$unkm" -eq 1 ] && [ "$partm" -eq 1 ] && [ $s0 -eq 0 ] && [ $swd -eq 2 ] && [ "$oldn" -eq 1 ] && [ "$newn" -eq 0 ]; then
+    echo "selftest PASS — 26 fixture(s)"; return 0
   fi
   echo "selftest FAIL — swap=$sw swap0=$s0 swapcut=$swd old=$oldn new=$newn fail=$f pass=$p small=$s cli=$ci trn=$tn mixed=$x nul=$z cut=$c tail=$t lag=$g/$lagn norss=$r missing=$m badbudget=$b zerobudget=$zb dead=$dd taildead=$td inter=$it intersame=$is earlydead=$ed earlyrows=$er interdead=$id"; return 2
 }
