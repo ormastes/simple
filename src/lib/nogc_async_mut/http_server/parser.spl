@@ -25,6 +25,32 @@ use std.common.net.http_core.{
     content_length_from_text, body_decision, decode_chunked_bounded, chunked_body_end_scan
 }
 
+@unsafe(reason: "raw SIMD text search ABI; negative result is not found", capabilities: [ffi])
+extern fn rt_simd_str_search(haystack: text, needle: text) -> i64
+
+val _ASYNC_HTTP_SIMD_MIN_BYTES: i64 = 1024
+
+fn _async_find_crlf(buf: text, pos: i64) -> i64:
+    val blen = buf.byte_len()
+    val rem = blen - pos
+    if rem < _ASYNC_HTTP_SIMD_MIN_BYTES:
+        return buf.index_of("\r\n", pos)
+    if pos == 0:
+        return rt_simd_str_search(buf, "\r\n")
+    val hit = rt_simd_str_search(buf, "\r\n")
+    if hit < 0 or hit >= pos:
+        return hit
+    buf.index_of("\r\n", pos)
+
+fn _async_find_headers_end(buf: text, pos: i64) -> i64:
+    val blen = buf.byte_len()
+    if blen - pos < _ASYNC_HTTP_SIMD_MIN_BYTES:
+        return -1
+    val hit = rt_simd_str_search(buf, "\r\n\r\n")
+    if hit < 0 or hit >= pos:
+        return hit
+    buf.index_of("\r\n\r\n", pos)
+
 # ============================================================================
 # Parse State
 # ============================================================================
@@ -138,10 +164,10 @@ class HttpRequestParser:
                 ParseState.RequestLine:
                     var line_end = -1
                     if self.buf_pos < self.buffer.byte_len():
-                        line_end = self.buffer.index_of("\r\n", self.buf_pos)
+                        line_end = _async_find_crlf(self.buffer, self.buf_pos)
                     if line_end < 0 and self.rx_pending_bytes > 0 and self.rx_has_newline():
                         self.coalesce_rx_into_buffer()
-                        line_end = self.buffer.index_of("\r\n", self.buf_pos)
+                        line_end = _async_find_crlf(self.buffer, self.buf_pos)
                     # `.?` on an i64 is truthiness, so it wrongly rejected 0.
                     if line_end >= 0:
                         val line_len = line_end - self.buf_pos
@@ -165,11 +191,33 @@ class HttpRequestParser:
 
                 ParseState.Headers:
                     var line_end = -1
-                    if self.buf_pos < self.buffer.byte_len():
-                        line_end = self.buffer.index_of("\r\n", self.buf_pos)
+                    val buf_len_hdr = self.buffer.byte_len()
+                    if self.buf_pos < buf_len_hdr:
+                        if buf_len_hdr - self.buf_pos >= _ASYNC_HTTP_SIMD_MIN_BYTES:
+                            val hdr_end = _async_find_headers_end(self.buffer, self.buf_pos)
+                            if hdr_end > self.buf_pos:
+                                val block_res = self.parse_headers_block_fast(hdr_end)
+                                match block_res:
+                                    Ok(block_consumed):
+                                        consumed = consumed + block_consumed
+                                        continue
+                                    Err(e):
+                                        return Err(e)
+                        line_end = _async_find_crlf(self.buffer, self.buf_pos)
                     if line_end < 0 and self.rx_pending_bytes > 0 and self.rx_has_newline():
                         self.coalesce_rx_into_buffer()
-                        line_end = self.buffer.index_of("\r\n", self.buf_pos)
+                        val buf_len_hdr2 = self.buffer.byte_len()
+                        if buf_len_hdr2 - self.buf_pos >= _ASYNC_HTTP_SIMD_MIN_BYTES:
+                            val hdr_end2 = _async_find_headers_end(self.buffer, self.buf_pos)
+                            if hdr_end2 > self.buf_pos:
+                                val block_res2 = self.parse_headers_block_fast(hdr_end2)
+                                match block_res2:
+                                    Ok(block_consumed2):
+                                        consumed = consumed + block_consumed2
+                                        continue
+                                    Err(e):
+                                        return Err(e)
+                        line_end = _async_find_crlf(self.buffer, self.buf_pos)
                     # `.?` on an i64 is truthiness, so it wrongly rejected 0.
                     if line_end >= 0:
                         val line_len = line_end - self.buf_pos
@@ -363,7 +411,11 @@ class HttpRequestParser:
         val count = self.rx_chunks.len()
         while self.rx_scan_idx < count:
             val chunk = self.rx_chunks[self.rx_scan_idx]
-            if chunk.index_of("\n") >= 0:
+            val has_nl = if chunk.byte_len() >= _ASYNC_HTTP_SIMD_MIN_BYTES:
+                rt_simd_str_search(chunk, "\n") >= 0
+            else:
+                chunk.index_of("\n") >= 0
+            if has_nl:
                 return true
             self.rx_scan_idx = self.rx_scan_idx + 1
         false
@@ -554,6 +606,55 @@ class HttpRequestParser:
             self.query = ""
 
         true
+
+    me parse_headers_block_fast(hdr_end: i64) -> Result<i64, HttpServerError>:
+        """Fast path when the full header block (>= 1 KiB) up to \\r\\n\\r\\n is buffered."""
+        # If there are no headers at all (empty line at buf_pos), defer to scalar empty-line arm.
+        if hdr_end == self.buf_pos:
+            return Ok(0)
+        # Note: `hdr_end` is the offset of `\r\n\r\n`, meaning the last header line ends at `hdr_end`
+        # and the terminating empty line's `\r\n` is at `[hdr_end + 2 .. hdr_end + 4)`.
+        # Edge case: if `self.buffer` has `\r\n\r\n` starting AT `self.buf_pos`? Checked above.
+        # Walk lines inside `[self.buf_pos .. hdr_end + 2]` using `index_of` without per-line buffer compaction.
+        var pos = self.buf_pos
+        val block_limit = hdr_end + 2
+        var block_consumed: i64 = 0
+        while pos < block_limit:
+            val line_end = self.buffer.index_of("\r\n", pos)
+            if line_end < 0 or line_end > block_limit:
+                return Err(self.fail("400 Malformed header framing"))
+            val line_len = line_end - pos
+            if line_len == 0:
+                self.buf_pos = line_end + 2
+                block_consumed = block_consumed + 2
+                self.maybe_compact_buffer()
+                if not self.finalize_headers():
+                    return Err(self.finalize_error())
+                if self.content_length > 0 or self.is_chunked_encoding:
+                    self.state = ParseState.Body
+                else:
+                    self.state = ParseState.Complete
+                return Ok(block_consumed)
+            if line_len > self.max_header_line:
+                return Err(self.fail("431 Header line too long: {line_len} bytes"))
+            if self.headers.len() >= self.max_header_count:
+                return Err(self.fail("431 Too many headers"))
+            val line = self.buffer.slice(pos, line_end)
+            pos = line_end + 2
+            block_consumed = block_consumed + line_len + 2
+            if not self.parse_header_line(line):
+                return Err(self.fail(self.error_message))
+        # Consumed up to `hdr_end + 2`; the terminating empty line `\r\n` is at `[hdr_end + 2 .. hdr_end + 4)`.
+        self.buf_pos = hdr_end + 4
+        block_consumed = block_consumed + 2
+        self.maybe_compact_buffer()
+        if not self.finalize_headers():
+            return Err(self.finalize_error())
+        if self.content_length > 0 or self.is_chunked_encoding:
+            self.state = ParseState.Body
+        else:
+            self.state = ParseState.Complete
+        Ok(block_consumed)
 
     me parse_header_line(line: text) -> bool:
         """Parse a single 'Name: Value' header line.

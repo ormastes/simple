@@ -3,6 +3,130 @@
 # Also exports shared index utilities used by dbfs_engine.AttrIndexManager.
 
 use nogc_sync_mut.database.core (SdnTable, SdnRow)
+use nogc_sync_mut.db.accel.{RowBitmap}
+use nogc_sync_mut.db.vector_provider.{
+    RowBitmapVectorSessionV1, row_bitmap_vector_session_open_owned_v1,
+    row_bitmap_and_with_vector_provider_owned_v1,
+    row_bitmap_or_with_vector_provider_owned_v1,
+    row_bitmap_vector_session_close_owned_v1
+}
+use std.nogc_sync_mut.composition.vector_kernel_contract.{
+    SIMPLE_VECTOR_CAP_BITMAP_AND_U32, SIMPLE_VECTOR_CAP_BITMAP_OR_U32
+}
+use os.smf.provider_loader.{ProviderAdmissionRequestV1, PROVIDER_SESSION_OK}
+use std.nogc_sync_mut.ptr.raw.{
+    rt_ptr_read_i64, rt_ptr_write_i64, rt_ptr_read_u8, rt_ptr_write_u8
+}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+
+val _INDEX_BITMAP_RAW_CROSSOVER_WORDS: i64 = 4096
+val _INDEX_BITMAP_BOXED_CROSSOVER_WORDS: i64 = 4194305
+
+var _index_vec_probed: bool = false
+var _index_vec_session: RowBitmapVectorSessionV1? = None
+
+fn _index_bitmap_word_count(row_count: i64) -> i64:
+    if row_count <= 0:
+        0
+    else:
+        (row_count + 31) / 32
+
+fn _index_ensure_vector_session() -> RowBitmapVectorSessionV1?:
+    if _index_vec_probed:
+        return _index_vec_session
+    _index_vec_probed = true
+    var dso_path = env_get("SIMPLE_VECTOR_PROVIDER_PATH")
+    var digest = env_get("SIMPLE_VECTOR_PROVIDER_SHA256")
+    if dso_path == "" or digest == "":
+        dso_path = "build/providers/simple_vector_provider_levelled.so"
+        val sha_path = "build/providers/simple_vector_provider_levelled.so.sha256"
+        if not file_exists(dso_path) or not file_exists(sha_path):
+            return None
+        digest = file_read_text(sha_path).trim()
+    elif not file_exists(dso_path):
+        return None
+    if digest == "":
+        return None
+    val caps = SIMPLE_VECTOR_CAP_BITMAP_AND_U32 | SIMPLE_VECTOR_CAP_BITMAP_OR_U32
+    val opened = row_bitmap_vector_session_open_owned_v1(ProviderAdmissionRequestV1(
+        artifact_path: dso_path, artifact_kind: "native",
+        expected_artifact_digest: digest,
+        granted_capability_bits: caps, required_capability_bits: caps,
+        host_abi: 1, minimum_host_abi: 1, maximum_host_abi: 1,
+        requested_interface_major: 1, requested_interface_minor: 0,
+        provided_interface_major: 1, provided_interface_minor: 0))
+    if opened.status == PROVIDER_SESSION_OK:
+        _index_vec_session = Some(opened.session)
+    _index_vec_session
+
+fn _index_scalar_raw_bitmap_op(left_ptr: i64, right_ptr: i64, output_ptr: i64,
+        word_count: i64, is_union: bool):
+    if word_count <= 0 or left_ptr <= 0 or right_ptr <= 0 or output_ptr <= 0:
+        return
+    val pairs = word_count / 2
+    var i: i64 = 0
+    if is_union:
+        while i < pairs:
+            val off = i * 8
+            val lw = rt_ptr_read_i64(left_ptr, off)
+            val rw = rt_ptr_read_i64(right_ptr, off)
+            rt_ptr_write_i64(output_ptr, off, lw | rw)
+            i = i + 1
+    else:
+        while i < pairs:
+            val off = i * 8
+            val lw = rt_ptr_read_i64(left_ptr, off)
+            val rw = rt_ptr_read_i64(right_ptr, off)
+            rt_ptr_write_i64(output_ptr, off, lw & rw)
+            i = i + 1
+    if (word_count % 2) == 1:
+        val tail_off = pairs * 8
+        var b: i64 = 0
+        while b < 4:
+            val lb = rt_ptr_read_u8(left_ptr, tail_off + b)
+            val rb = rt_ptr_read_u8(right_ptr, tail_off + b)
+            val out_b = if is_union: lb | rb else: lb & rb
+            rt_ptr_write_u8(output_ptr, tail_off + b, out_b)
+            b = b + 1
+
+fn _index_scalar_bitmap_words(lhs: [u32], rhs: [u32], word_count: i64, is_union: bool) -> [u32]:
+    if word_count <= 0:
+        return [0u32; 0]
+    var words: [u32] = [0u32; word_count]
+    val lhs_len = lhs.len().to_i64()
+    val rhs_len = rhs.len().to_i64()
+    if lhs_len >= word_count and rhs_len >= word_count:
+        var i: i64 = 0
+        val fast_end = word_count - 3
+        if is_union:
+            while i < fast_end:
+                words[i as i32] = lhs[i as i32] | rhs[i as i32]
+                words[(i + 1) as i32] = lhs[(i + 1) as i32] | rhs[(i + 1) as i32]
+                words[(i + 2) as i32] = lhs[(i + 2) as i32] | rhs[(i + 2) as i32]
+                words[(i + 3) as i32] = lhs[(i + 3) as i32] | rhs[(i + 3) as i32]
+                i = i + 4
+            while i < word_count:
+                words[i as i32] = lhs[i as i32] | rhs[i as i32]
+                i = i + 1
+            return words
+        while i < fast_end:
+            words[i as i32] = lhs[i as i32] & rhs[i as i32]
+            words[(i + 1) as i32] = lhs[(i + 1) as i32] & rhs[(i + 1) as i32]
+            words[(i + 2) as i32] = lhs[(i + 2) as i32] & rhs[(i + 2) as i32]
+            words[(i + 3) as i32] = lhs[(i + 3) as i32] & rhs[(i + 3) as i32]
+            i = i + 4
+        while i < word_count:
+            words[i as i32] = lhs[i as i32] & rhs[i as i32]
+            i = i + 1
+        return words
+    var i: i64 = 0
+    while i < word_count:
+        val lw = if i < lhs_len: lhs[i as i32] else: 0u32
+        val rw = if i < rhs_len: rhs[i as i32] else: 0u32
+        words[i as i32] = if is_union: lw | rw else: lw & rw
+        i = i + 1
+    words
 
 fn add_to_index(index: Dict<text, [i64]>, key: text, id: i64):
     if index.contains_key(key):
@@ -247,3 +371,75 @@ class IndexManager:
                     pass_do_nothing("non-sorted index")
         self.indexes = rebuilt
         self.sorted_keys = rebuilt_sorted
+
+    static fn bitmap_raw_crossover_words() -> i64:
+        _INDEX_BITMAP_RAW_CROSSOVER_WORDS
+
+    static fn bitmap_boxed_crossover_words() -> i64:
+        _INDEX_BITMAP_BOXED_CROSSOVER_WORDS
+
+    me intersect_bitmap_raw_spans(left_ptr: i64, right_ptr: i64,
+            output_ptr: i64, row_count: i64) -> bool:
+        val word_count = _index_bitmap_word_count(row_count)
+        if word_count <= 0:
+            return false
+        if word_count >= _INDEX_BITMAP_RAW_CROSSOVER_WORDS:
+            if val Some(sess) = _index_ensure_vector_session():
+                val res = sess.and_raw_span_owned_v1(
+                    left_ptr, right_ptr, output_ptr, row_count)
+                _index_vec_session = Some(res.session)
+                if res.provider_used:
+                    return true
+        _index_scalar_raw_bitmap_op(left_ptr, right_ptr, output_ptr, word_count, false)
+        false
+
+    me union_bitmap_raw_spans(left_ptr: i64, right_ptr: i64,
+            output_ptr: i64, row_count: i64) -> bool:
+        val word_count = _index_bitmap_word_count(row_count)
+        if word_count <= 0:
+            return false
+        if word_count >= _INDEX_BITMAP_RAW_CROSSOVER_WORDS:
+            if val Some(sess) = _index_ensure_vector_session():
+                val res = sess.or_raw_span_owned_v1(
+                    left_ptr, right_ptr, output_ptr, row_count)
+                _index_vec_session = Some(res.session)
+                if res.provider_used:
+                    return true
+        _index_scalar_raw_bitmap_op(left_ptr, right_ptr, output_ptr, word_count, true)
+        false
+
+    me intersect_bitmap_words(lhs: [u32], rhs: [u32], row_count: i64) -> [u32]:
+        val word_count = _index_bitmap_word_count(row_count)
+        if word_count <= 0:
+            return [0u32; 0]
+        if word_count >= _INDEX_BITMAP_BOXED_CROSSOVER_WORDS:
+            if val Some(sess) = _index_ensure_vector_session():
+                val res = row_bitmap_and_with_vector_provider_owned_v1(
+                    sess,
+                    RowBitmap(row_count: row_count, words: lhs),
+                    RowBitmap(row_count: row_count, words: rhs))
+                _index_vec_session = Some(res.session)
+                if res.provider_used:
+                    return res.bitmap.words
+        _index_scalar_bitmap_words(lhs, rhs, word_count, false)
+
+    me union_bitmap_words(lhs: [u32], rhs: [u32], row_count: i64) -> [u32]:
+        val word_count = _index_bitmap_word_count(row_count)
+        if word_count <= 0:
+            return [0u32; 0]
+        if word_count >= _INDEX_BITMAP_BOXED_CROSSOVER_WORDS:
+            if val Some(sess) = _index_ensure_vector_session():
+                val res = row_bitmap_or_with_vector_provider_owned_v1(
+                    sess,
+                    RowBitmap(row_count: row_count, words: lhs),
+                    RowBitmap(row_count: row_count, words: rhs))
+                _index_vec_session = Some(res.session)
+                if res.provider_used:
+                    return res.bitmap.words
+        _index_scalar_bitmap_words(lhs, rhs, word_count, true)
+
+    me close_vector_session():
+        if val Some(sess) = _index_vec_session:
+            val _closed = row_bitmap_vector_session_close_owned_v1(sess)
+            _index_vec_session = None
+        _index_vec_probed = false
