@@ -4,6 +4,7 @@
  * The crypto dispatch table (g_simd_crypto) is defined here with scalar stubs.
  */
 #include "runtime_simd_dispatch.h"
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 #include "xray/xray_startup_owned_threads_v1.h"
 #include "runtime.h"
 #include "runtime_value.h"
@@ -43,10 +44,23 @@ int64_t rt_parser_lexical_mask_call_u8x32(int64_t function_address,
 
 #if defined(__linux__) && defined(__riscv)
 #  include <sys/auxv.h>
+#  if defined(__has_include)
+#    if __has_include(<sys/prctl.h>)
+#      include <sys/prctl.h>
+#      define SIMPLE_HAVE_SYS_PRCTL 1
+#    endif
+#  endif
 #endif
 
 #if !defined(_WIN32)
 #  include <dlfcn.h>
+#endif
+#else
+#include <stdatomic.h>
+extern void *memmove(void *dest, const void *src, size_t n);
+#if defined(__linux__) && defined(__riscv)
+extern unsigned long getauxval(unsigned long type);
+#endif
 #endif
 
 #if !defined(SIMPLE_RUNTIME_OPENCL_ONLY)
@@ -54,17 +68,27 @@ int64_t rt_parser_lexical_mask_call_u8x32(int64_t function_address,
 #if SIMD_HAS_SSE2
 #  include <emmintrin.h>
 #endif
-#if SIMD_CAN_AVX2
+#if SIMD_CAN_AVX2 || SIMD_CAN_AVX512
 #  include <immintrin.h>
 #endif
 
-/* GCC/Clang can isolate AVX2 instructions in runtime-dispatched functions.
- * MSVC has no GNU target attribute; its x64 build keeps the same CPUID guard
- * and emits these intrinsic bodies according to the translation-unit flags. */
+/* GCC/Clang can isolate AVX2/AVX-512 instructions in runtime-dispatched functions.
+ * MSVC has no GNU target attribute; its x64 build keeps the same CPUID+XCR0
+ * guard and emits these intrinsic bodies according to the translation-unit flags. */
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #  define SIMPLE_RUNTIME_TARGET_AVX2 __attribute__((target("avx2")))
+#  define SIMPLE_RUNTIME_TARGET_AVX512F __attribute__((target("avx512f")))
+#  define SIMPLE_RUNTIME_TARGET_AVX512BW __attribute__((target("avx512f,avx512bw")))
 #else
 #  define SIMPLE_RUNTIME_TARGET_AVX2
+#  define SIMPLE_RUNTIME_TARGET_AVX512F
+#  define SIMPLE_RUNTIME_TARGET_AVX512BW
+#endif
+
+#if defined(__riscv) && (defined(__GNUC__) || defined(__clang__))
+#  define SIMPLE_RUNTIME_TARGET_RVV __attribute__((target("arch=+v")))
+#else
+#  define SIMPLE_RUNTIME_TARGET_RVV
 #endif
 
 
@@ -161,6 +185,16 @@ bool rt_x86_avx512_os_state_usable(void) {
 #endif
 }
 
+bool rt_simd_has_avx512(void) {
+#if defined(SIMPLE_RUNTIME_FORCE_NO_AVX512) || defined(SIMPLE_RUNTIME_FORCE_NO_X86_XSTATE)
+    return false;
+#elif SIMD_CAN_AVX512
+    return simd_detect_avx512bw() != 0;
+#else
+    return false;
+#endif
+}
+
 bool rt_simd_has_neon(void) {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__ARM_NEON)
     return true;
@@ -171,7 +205,12 @@ bool rt_simd_has_neon(void) {
 
 bool rt_simd_has_rvv(void) {
 #if defined(__linux__) && defined(__riscv)
-    return (getauxval(16) & (1UL << ('V' - 'A'))) != 0;
+    if ((getauxval(16) & (1UL << ('V' - 'A'))) == 0) return false;
+#  if defined(SIMPLE_HAVE_SYS_PRCTL)
+    const int control = prctl(70, 0, 0, 0, 0);
+    if (control >= 0 && (control & 3) == 1) return false;
+#  endif
+    return true;
 #else
     return false;
 #endif
@@ -179,6 +218,7 @@ bool rt_simd_has_rvv(void) {
 
 #endif
 
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 typedef intptr_t rt_opencl_context_property;
 typedef uint64_t rt_opencl_device_type;
 
@@ -708,9 +748,11 @@ bool rt_opencl_release_context(int64_t context) {
     free(wrapped_context);
     return status == RT_OPENCL_SUCCESS;
 }
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
 
 #if !defined(SIMPLE_RUNTIME_OPENCL_ONLY)
 
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 static int engine2d_span_bounds(SplArray* array, int64_t offset, int64_t count,
                                 int64_t* out_offset, int64_t* out_count) {
     if (!array || !out_offset || !out_count) return 0;
@@ -721,6 +763,7 @@ static int engine2d_span_bounds(SplArray* array, int64_t offset, int64_t count,
     *out_count = count;
     return count > 0;
 }
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  include <arm_neon.h>
@@ -762,6 +805,7 @@ int64_t rt_simd_engine2d_neon_reset(void) {
  * arithmetic plus exact canonical reciprocal reduction; scalar code handles
  * only sub-vector stage tails and unsupported backends.
  * ---------------------------------------------------------------------- */
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 
 #if defined(_MSC_VER)
 #define MLKEM_THREAD_LOCAL __declspec(thread)
@@ -1161,6 +1205,8 @@ SplArray* rt_mlkem_ntt_simd_batch(SplArray* coefficients, bool inverse) {
     return result;
 }
 
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
+
 /* MLKEM_SIMD_END */
 
 #if SIMD_HAS_SSE2
@@ -1172,8 +1218,15 @@ SIMPLE_RUNTIME_TARGET_AVX2
 static void engine2d_fill_u32_avx2(int64_t* data, int64_t count, int64_t color);
 #endif
 
-#if defined(__riscv) && defined(__riscv_vector)
+#if SIMD_CAN_AVX512
+SIMPLE_RUNTIME_TARGET_AVX512F
+static void engine2d_fill_u32_avx512(int64_t* data, int64_t count, int64_t color);
+#endif
+
+#if defined(__riscv) && (__riscv_xlen == 64)
+SIMPLE_RUNTIME_TARGET_RVV
 static void engine2d_fill_u32_rvv(int64_t* data, int64_t count, int64_t color);
+SIMPLE_RUNTIME_TARGET_RVV
 static void engine2d_copy_u32_rvv(int64_t* dst, const int64_t* src, int64_t count);
 #endif
 
@@ -1196,19 +1249,29 @@ static void engine2d_fill_into(int64_t* out, int64_t n, int64_t color) {
     for (; i + 2 <= n; i += 2) {
         vst1q_u64((uint64_t*)(void*)(out + i), v);
     }
-#elif SIMD_CAN_AVX2
+#elif SIMD_CAN_AVX512 || SIMD_CAN_AVX2
+#  if SIMD_CAN_AVX512
+    if (n >= 8 && simd_detect_avx512f()) {
+        engine2d_fill_u32_avx512(out, n, color_word);
+        return;
+    }
+#  endif
+#  if SIMD_CAN_AVX2
     if (simd_detect_avx2()) {
         engine2d_fill_u32_avx2(out, n, color_word);
         return;
     }
+#  endif
     engine2d_fill_u32_sse2(out, n, color_word);
     return;
 #elif SIMD_HAS_SSE2
     engine2d_fill_u32_sse2(out, n, color_word);
     return;
-#elif defined(__riscv) && defined(__riscv_vector)
-    engine2d_fill_u32_rvv(out, n, color_word);
-    return;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (rt_simd_has_rvv()) {
+        engine2d_fill_u32_rvv(out, n, color_word);
+        return;
+    }
 #endif
     for (; i < n; i++) {
         out[i] = color_word;
@@ -1226,9 +1289,11 @@ static void engine2d_copy_into(int64_t* out, const int64_t* src, int64_t n) {
 #elif SIMD_CAN_AVX2
     memmove(out, src, (size_t)n * sizeof(int64_t));
     return;
-#elif defined(__riscv) && defined(__riscv_vector)
-    engine2d_copy_u32_rvv(out, src, n);
-    return;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (rt_simd_has_rvv()) {
+        engine2d_copy_u32_rvv(out, src, n);
+        return;
+    }
 #endif
     for (; i < n; i++) {
         out[i] = src[i];
@@ -1549,6 +1614,87 @@ static int64_t engine2d_blend_lanes_avx2(int64_t* out, const int64_t* dst,
 }
 #endif
 
+#if SIMD_CAN_AVX512
+SIMPLE_RUNTIME_TARGET_AVX512BW
+static inline __m512i engine2d_div255r_epu16_avx512(__m512i v) {
+    __m512i t = _mm512_add_epi16(v, _mm512_set1_epi16(128));
+    return _mm512_srli_epi16(_mm512_add_epi16(t, _mm512_srli_epi16(t, 8)), 8);
+}
+
+SIMPLE_RUNTIME_TARGET_AVX512BW
+static inline __m512i engine2d_blend_half_avx512(__m512i s16, __m512i d16, int solid) {
+    __m512i a16 = _mm512_shufflehi_epi16(_mm512_shufflelo_epi16(s16, 0xFF), 0xFF);
+    __m512i inv = _mm512_sub_epi16(_mm512_set1_epi16(255), a16);
+    __m512i src = engine2d_div255r_epu16_avx512(_mm512_mullo_epi16(s16, a16));
+    __m512i dst = solid
+        ? _mm512_srli_epi16(_mm512_mullo_epi16(d16, _mm512_add_epi16(inv, _mm512_set1_epi16(1))), 8)
+        : engine2d_div255r_epu16_avx512(_mm512_mullo_epi16(d16, inv));
+    return _mm512_add_epi16(src, dst);
+}
+
+SIMPLE_RUNTIME_TARGET_AVX512BW
+static inline __m512i engine2d_load16_avx512(const int64_t* p, int shift) {
+    __m512i a = _mm512_loadu_si512((const void*)p);
+    __m512i b = _mm512_loadu_si512((const void*)(p + 8));
+    if (shift) {
+        a = _mm512_srli_epi64(a, 3);
+        b = _mm512_srli_epi64(b, 3);
+    }
+    __m256i lo = _mm512_cvtepi64_epi32(a);
+    __m256i hi = _mm512_cvtepi64_epi32(b);
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+SIMPLE_RUNTIME_TARGET_AVX512BW
+static inline void engine2d_store16_avx512(int64_t* p, __m512i v, int shift) {
+    __m512i a = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(v));
+    __m512i b = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(v, 1));
+    if (shift) {
+        a = _mm512_slli_epi64(a, 3);
+        b = _mm512_slli_epi64(b, 3);
+    }
+    _mm512_storeu_si512((void*)p, a);
+    _mm512_storeu_si512((void*)(p + 8), b);
+}
+
+SIMPLE_RUNTIME_TARGET_AVX512BW
+static int64_t engine2d_blend_span_avx512(int64_t* out, const int64_t* dst,
+                                         const int64_t* src, int64_t n,
+                                         uint32_t const_src, int use_const,
+                                         int solid, int shift, uint32_t dst_or) {
+    int64_t i = 0;
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i ff = _mm512_set1_epi32(255);
+    const __m512i cs = _mm512_set1_epi32((int)const_src);
+    const __m512i dor = _mm512_set1_epi32((int)dst_or);
+    for (; i + 16 <= n; i += 16) {
+        __m512i s = use_const ? cs : engine2d_load16_avx512(src + i, shift);
+        __m512i d = _mm512_or_si512(engine2d_load16_avx512(dst + i, shift), dor);
+        __m512i lo = engine2d_blend_half_avx512(_mm512_unpacklo_epi8(s, z), _mm512_unpacklo_epi8(d, z), solid);
+        __m512i hi = engine2d_blend_half_avx512(_mm512_unpackhi_epi8(s, z), _mm512_unpackhi_epi8(d, z), solid);
+        __m512i r = _mm512_or_si512(_mm512_packus_epi16(lo, hi), _mm512_set1_epi32((int)0xFF000000u));
+        __m512i sa = _mm512_srli_epi32(s, 24);
+        __mmask16 m255 = _mm512_cmpeq_epi32_mask(sa, ff);
+        __mmask16 m0 = _mm512_cmpeq_epi32_mask(sa, z);
+        __mmask16 dop = _mm512_cmpeq_epi32_mask(_mm512_srli_epi32(d, 24), ff);
+        r = _mm512_mask_mov_epi32(r, m255, s);
+        r = _mm512_mask_mov_epi32(r, m0, d);
+        uint16_t odd = (uint16_t)(~(m255 | m0 | dop) & 0xFFFFu);
+        if (odd) {
+            uint32_t sw[16], dw[16], rw[16];
+            _mm512_storeu_si512((void*)sw, s);
+            _mm512_storeu_si512((void*)dw, d);
+            _mm512_storeu_si512((void*)rw, r);
+            for (int k = 0; k < 16; k++)
+                if (odd & (1u << k)) rw[k] = engine2d_blend_u32(sw[k], dw[k], solid);
+            r = _mm512_loadu_si512((const void*)rw);
+        }
+        engine2d_store16_avx512(out + i, r, shift);
+    }
+    return i;
+}
+#endif
+
 #if defined(__riscv) && defined(__riscv_vector)
 static inline vuint32m1_t engine2d_div255r_rvv(vuint32m1_t v, size_t vl) {
     vuint32m1_t t = __riscv_vadd_vx_u32m1(v, 128u, vl);
@@ -1610,6 +1756,19 @@ static int64_t engine2d_blend_lanes_rvv(int64_t* out, const int64_t* dst,
     }
     return i;
 }
+#elif defined(__riscv) && (__riscv_xlen == 64)
+SIMPLE_RUNTIME_TARGET_RVV
+static int64_t engine2d_blend_lanes_rvv(int64_t* out, const int64_t* dst,
+                                        const int64_t* src, int64_t n,
+                                        uint32_t const_src, int use_const,
+                                        int solid, int shift, uint32_t dst_or) {
+    /* Generic rv64gc builds without <riscv_vector.h> keep opaque-fill fast paths
+     * vectorized via engine2d_fill_u32_rvv / engine2d_copy_u32_rvv while
+     * falling back cleanly to the exact scalar blend loop here. */
+    (void)out; (void)dst; (void)src; (void)n;
+    (void)const_src; (void)use_const; (void)solid; (void)shift; (void)dst_or;
+    return 0;
+}
 #endif
 
 /* Blend n lanes: vector body for the widest compiled/detected ISA, then a
@@ -1619,19 +1778,33 @@ static void engine2d_blend_lanes(int64_t* out, const int64_t* dst,
                                  uint32_t const_src, int use_const, int solid,
                                  int shift, uint32_t dst_or) {
     int64_t i = 0;
+#if defined(__riscv) && (__riscv_xlen == 64) && !defined(__riscv_vector)
+    if (n >= 2 && rt_simd_has_rvv()) engine2d_record_simd_row_hit();
+#else
     if (n >= 2) engine2d_record_simd_row_hit();
+#endif
 #if defined(__aarch64__) || defined(_M_ARM64)
     i = shift ? engine2d_blend_lanes_neon(out, dst, src, n, const_src, use_const, solid, 3, dst_or)
               : engine2d_blend_lanes_neon(out, dst, src, n, const_src, use_const, solid, 0, dst_or);
-#elif SIMD_CAN_AVX2
+#elif SIMD_CAN_AVX512 || SIMD_CAN_AVX2
+#  if SIMD_CAN_AVX512
+    if (n >= 16 && simd_detect_avx512bw()) {
+        i = engine2d_blend_span_avx512(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
+        if (i < n && (n - i) >= 8 && simd_detect_avx2())
+            i += engine2d_blend_lanes_avx2(out + i, dst + i, src ? src + i : NULL, n - i, const_src, use_const, solid, shift, dst_or);
+    } else
+#  endif
+#  if SIMD_CAN_AVX2
     if (simd_detect_avx2())
         i = engine2d_blend_lanes_avx2(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
     else
+#  endif
         i = engine2d_blend_lanes_sse2(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
 #elif SIMD_HAS_SSE2
     i = engine2d_blend_lanes_sse2(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
-#elif defined(__riscv) && defined(__riscv_vector)
-    i = engine2d_blend_lanes_rvv(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (rt_simd_has_rvv())
+        i = engine2d_blend_lanes_rvv(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
 #endif
     for (; i < n; i++) {
         uint32_t s = use_const ? const_src : (uint32_t)((uint64_t)src[i] >> shift);
@@ -1645,6 +1818,7 @@ static void engine2d_blend_into(int64_t* out, const int64_t* dst,
     engine2d_blend_lanes(out, dst, src, n, 0u, 0, 0, 0, 0u);
 }
 
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 static SplArray* engine2d_new_pixel_array(int64_t n) {
     if (n < 0) n = 0;
     SplArray* a = rt_array_new_uninit(n);
@@ -1815,6 +1989,7 @@ SplArray* rt_engine2d_simd_blend_row_u32(SplArray* dst, SplArray* src) {
     }
     return SIMPLE_RT_NONNULL("rt_engine2d_simd_blend_row_u32", a);
 }
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
 
 #if SIMD_HAS_SSE2
 static void engine2d_fill_u32_sse2(int64_t* data, int64_t count, int64_t color) {
@@ -1846,7 +2021,31 @@ static void engine2d_fill_u32_avx2(int64_t* data, int64_t count, int64_t color) 
 
 #endif
 
+#if SIMD_CAN_AVX512
+SIMPLE_RUNTIME_TARGET_AVX512F
+static void engine2d_fill_u32_avx512(int64_t* data, int64_t count, int64_t color) {
+    __m512i v = _mm512_set1_epi64(color);
+    int64_t i = 0;
+    if (count >= 8) engine2d_record_simd_row_hit();
+    for (; i + 8 <= count; i += 8) {
+        _mm512_storeu_si512((void*)(data + i), v);
+    }
+    if (i + 4 <= count) {
+        _mm256_storeu_si256((__m256i*)(void*)(data + i), _mm512_castsi512_si256(v));
+        i += 4;
+    }
+    if (i + 2 <= count) {
+        _mm_storeu_si128((__m128i*)(void*)(data + i), _mm512_castsi512_si128(v));
+        i += 2;
+    }
+    for (; i < count; i++) {
+        data[i] = color;
+    }
+}
+#endif
+
 #if defined(__riscv) && defined(__riscv_vector)
+SIMPLE_RUNTIME_TARGET_RVV
 static void engine2d_fill_u32_rvv(int64_t* data, int64_t count, int64_t color) {
     engine2d_record_simd_row_hit();
     int64_t i = 0;
@@ -1858,6 +2057,7 @@ static void engine2d_fill_u32_rvv(int64_t* data, int64_t count, int64_t color) {
     }
 }
 
+SIMPLE_RUNTIME_TARGET_RVV
 static void engine2d_copy_u32_rvv(int64_t* dst, const int64_t* src, int64_t count) {
     engine2d_record_simd_row_hit();
     int64_t i = 0;
@@ -1868,8 +2068,51 @@ static void engine2d_copy_u32_rvv(int64_t* dst, const int64_t* src, int64_t coun
         i += (int64_t)vl;
     }
 }
+#elif defined(__riscv) && (__riscv_xlen == 64)
+SIMPLE_RUNTIME_TARGET_RVV
+static void engine2d_fill_u32_rvv(int64_t* data, int64_t count, int64_t color) {
+    if (count >= 2) engine2d_record_simd_row_hit();
+    int64_t i = 0;
+    while (i < count) {
+        size_t vl;
+        __asm__ volatile(
+            ".option push\n"
+            ".option arch, +v\n"
+            "vsetvli %0, %1, e64, m8, ta, ma\n"
+            "vmv.v.x v8, %2\n"
+            "vse64.v v8, (%3)\n"
+            ".option pop\n"
+            : "=&r"(vl)
+            : "r"((size_t)(count - i)), "r"(color), "r"(data + i)
+            : "memory"
+        );
+        i += (int64_t)vl;
+    }
+}
+
+SIMPLE_RUNTIME_TARGET_RVV
+static void engine2d_copy_u32_rvv(int64_t* dst, const int64_t* src, int64_t count) {
+    if (count >= 2) engine2d_record_simd_row_hit();
+    int64_t i = 0;
+    while (i < count) {
+        size_t vl;
+        __asm__ volatile(
+            ".option push\n"
+            ".option arch, +v\n"
+            "vsetvli %0, %1, e64, m8, ta, ma\n"
+            "vle64.v v8, (%2)\n"
+            "vse64.v v8, (%3)\n"
+            ".option pop\n"
+            : "=&r"(vl)
+            : "r"((size_t)(count - i)), "r"(src + i), "r"(dst + i)
+            : "memory"
+        );
+        i += (int64_t)vl;
+    }
+}
 #endif
 
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 int64_t rt_engine2d_simd_fill_u32(SplArray* dst, int64_t offset, int64_t count, int64_t color) {
     int64_t off = 0;
     int64_t n = 0;
@@ -1879,19 +2122,29 @@ int64_t rt_engine2d_simd_fill_u32(SplArray* dst, int64_t offset, int64_t count, 
     if (!data) return 0;
     int64_t color_word = engine2d_box_pixel((uint32_t)color);
 
-#if SIMD_CAN_AVX2
+#if SIMD_CAN_AVX512 || SIMD_CAN_AVX2
+#  if SIMD_CAN_AVX512
+    if (n >= 8 && simd_detect_avx512f()) {
+        engine2d_fill_u32_avx512(data + off, n, color_word);
+        return n;
+    }
+#  endif
+#  if SIMD_CAN_AVX2
     if (simd_detect_avx2()) {
         engine2d_fill_u32_avx2(data + off, n, color_word);
         return n;
     }
+#  endif
     engine2d_fill_u32_sse2(data + off, n, color_word);
     return n;
 #elif SIMD_HAS_SSE2
     engine2d_fill_u32_sse2(data + off, n, color_word);
     return n;
-#elif defined(__riscv) && defined(__riscv_vector)
-    engine2d_fill_u32_rvv(data + off, n, color_word);
-    return n;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (rt_simd_has_rvv()) {
+        engine2d_fill_u32_rvv(data + off, n, color_word);
+        return n;
+    }
 #elif defined(__aarch64__) || defined(_M_ARM64)
     engine2d_fill_into(data + off, n, color_word);
     return n;
@@ -1934,9 +2187,11 @@ int64_t rt_engine2d_simd_copy_u32(SplArray* dst, int64_t dst_off, SplArray* src,
 #if SIMD_CAN_AVX2
     memmove(dst_start, src_start, (size_t)n * sizeof(int64_t));
     return n;
-#elif defined(__riscv) && defined(__riscv_vector)
-    engine2d_copy_u32_rvv(dst_start, src_start, n);
-    return n;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    if (rt_simd_has_rvv()) {
+        engine2d_copy_u32_rvv(dst_start, src_start, n);
+        return n;
+    }
 #elif defined(__aarch64__) || defined(_M_ARM64)
     engine2d_copy_into(dst_start, src_start, n);
     return n;
@@ -2382,9 +2637,11 @@ void simd_crypto_init(void) {
        separate TUs (runtime_simd_aesni.c, runtime_simd_shani.c, etc.)
        and wired in here when available. */
 }
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
 
 #endif
 
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
 /* ============================================================================
  * Generic rt_simd_<op>_<lanes> family -- scalar C backing for the stdlib
  * vector externs in src/lib/nogc_sync_mut/simd.spl and simd_crypto.spl.
@@ -3058,3 +3315,17 @@ int64_t rt_simd_xor_u64x2(int64_t a, int64_t b) {
     out[1] = (int64_t)(rt_simd_lane_u64(pa, 1) ^ rt_simd_lane_u64(pb, 1));
     return rt_simd_result_vec(out, 2);
 }
+#else /* SIMPLE_SIMD_ENGINE2D_FREESTANDING */
+void simd_freestanding_engine2d_fill(int64_t* out, int64_t n, int64_t color) {
+    engine2d_fill_into(out, n, color);
+}
+void simd_freestanding_engine2d_blend(int64_t* out, const int64_t* dst,
+                                      const int64_t* src, int64_t n,
+                                      uint32_t const_src, int use_const,
+                                      int solid, int shift, uint32_t dst_or) {
+    engine2d_blend_lanes(out, dst, src, n, const_src, use_const, solid, shift, dst_or);
+}
+uint32_t simd_freestanding_engine2d_blend_u32(uint32_t s, uint32_t d, int solid) {
+    return engine2d_blend_u32(s, d, solid);
+}
+#endif /* !SIMPLE_SIMD_ENGINE2D_FREESTANDING */
