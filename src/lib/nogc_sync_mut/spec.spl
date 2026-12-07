@@ -27,6 +27,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 export use std.nogc_sync_mut.spec.evidence_path.{set_test_evidence_path_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
+use std.nogc_sync_mut.sffi.concurrent.{atomic_int_new, atomic_int_load, atomic_int_fetch_add, atomic_int_free}
 use std.io_runtime.{exit, file_append_text, file_exists, file_read, env_set_process, env_remove_process, get_args}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_spec_child, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
@@ -42,6 +43,41 @@ use std.nogc_sync_mut.spec.trace_events.{emit_trace_case_event}
 extern fn rt_bdd_executed_total() -> i64
 extern fn rt_bdd_failed_total() -> i64
 extern fn rt_bdd_record_result(passed: i64)
+
+var _bdd_counter_mode: i64 = 0
+var _bdd_hir_exec_cell: i64 = 0
+var _bdd_hir_fail_cell: i64 = 0
+
+fn _bdd_use_hir_atomic_cells() -> bool:
+    if _bdd_counter_mode == 0:
+        val probe = atomic_int_new(0)
+        if probe >= 2097152 and probe < 3145728:
+            _bdd_hir_exec_cell = probe
+            _bdd_hir_fail_cell = atomic_int_new(0)
+            _bdd_counter_mode = 2
+        else:
+            if probe != 0:
+                atomic_int_free(probe)
+            _bdd_counter_mode = 1
+    _bdd_counter_mode == 2
+
+fn _bdd_record_result(passed: i64):
+    if _bdd_use_hir_atomic_cells():
+        val _ = atomic_int_fetch_add(_bdd_hir_exec_cell, 1)
+        if passed == 0:
+            val _ = atomic_int_fetch_add(_bdd_hir_fail_cell, 1)
+    else:
+        rt_bdd_record_result(passed)
+
+fn _bdd_executed_total() -> i64:
+    if _bdd_use_hir_atomic_cells():
+        return atomic_int_load(_bdd_hir_exec_cell)
+    rt_bdd_executed_total()
+
+fn _bdd_failed_total() -> i64:
+    if _bdd_use_hir_atomic_cells():
+        return atomic_int_load(_bdd_hir_fail_cell)
+    rt_bdd_failed_total()
 
 fn _expect_num_kind(s: text) -> i64:
     # 0 = non-numeric, 1 = i64 integer, 2 = finite f64, 3 = +inf, 4 = -inf, 5 = NaN
@@ -593,7 +629,7 @@ fn _execute_it(name: text, block: fn()) -> text:
     elif current_test_errors.len() == 0:
         passed = passed + 1
         test_passed = passed
-        rt_bdd_record_result(1)
+        _bdd_record_result(1)
         # Persist before any later nested call can restore the caller's global
         # snapshot and stale the local tally under interpreter writeback.
         _write_test_result_evidence(passed, failed)
@@ -607,7 +643,7 @@ fn _execute_it(name: text, block: fn()) -> text:
             test_pending = pending_before
         failed = failed + 1
         test_failed = failed
-        rt_bdd_record_result(0)
+        _bdd_record_result(0)
         # The error formatting below performs nested calls (join/push).  In
         # pure interpreter mode those calls may restore the pre-call global
         # snapshot, so serialize the authoritative local counters first.
@@ -731,7 +767,7 @@ pub fn _active_assurance_profile() -> text:
 # `it(name, block)`) with no enclosing `_execute_it` to fold into.
 pub fn _reject_skip(name: text, message: text):
     test_failed = test_failed + 1
-    rt_bdd_record_result(0)
+    _bdd_record_result(0)
     print "    it {name} ... FAILED (skip rejected under critical: {message})"
     test_errors.push("{current_suite} > {name}: {message}")
     _write_test_result_evidence(test_passed, test_failed)
@@ -919,7 +955,7 @@ pub fn skip_context(reason: text):
         if _aggregate_active():
             _aggregate_errors.push("skip_context rejected outside a case")
         test_failed = test_failed + 1
-        rt_bdd_record_result(0)
+        _bdd_record_result(0)
         print "  context skipped: FAILED (skip rejected under critical: {validation.message})"
         test_errors.push("{current_suite}: {validation.message}")
         _write_test_result_evidence(test_passed, test_failed)
@@ -2300,8 +2336,8 @@ pub fn assert_contains(text_value: text, substring: text):
 # ================================================================
 
 pub fn print_summary():
-    val executed = rt_bdd_executed_total()
-    val failed_total = rt_bdd_failed_total()
+    val executed = _bdd_executed_total()
+    val failed_total = _bdd_failed_total()
     val total = executed + test_pending + test_skipped
     print ""
     print "Test Summary:"
@@ -2322,7 +2358,7 @@ pub fn print_summary():
             idx = idx + 1
 
 pub fn get_exit_code() -> i64:
-    if rt_bdd_failed_total() > 0 or _native_fallback_failures.len() > 0:
+    if _bdd_failed_total() > 0 or _native_fallback_failures.len() > 0:
         return 1
     return 0
 
@@ -2330,7 +2366,7 @@ pub fn get_test_count() -> i64:
     test_passed + test_failed + test_pending + test_skipped
 
 pub fn get_executed_test_count() -> i64:
-    rt_bdd_executed_total()
+    _bdd_executed_total()
 
 pub fn get_expectation_count() -> i64:
     _expectations_evaluated

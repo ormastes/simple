@@ -5360,7 +5360,12 @@ int64_t rt_pty_is_running(int64_t handle) {
     win_pty_release(slot);
     return running;
 }
-#elif !defined(__linux__)
+#elif !defined(__linux__) && !defined(__APPLE__)
+int32_t rt_pty_open(int32_t rows, int32_t cols) { (void)rows; (void)cols; return -1; }
+int64_t rt_pty_spawn(int32_t handle, int64_t program) { (void)handle; (void)program; return -1; }
+int64_t rt_pty_write(int64_t handle, int64_t data) { (void)handle; (void)data; return rt_value_bool(false); }
+int64_t rt_pty_read(int64_t handle, int64_t timeout_ms) { (void)handle; (void)timeout_ms; return rt_string_new((const uint8_t*)"", 0); }
+int64_t rt_pty_close(int64_t handle) { (void)handle; return rt_value_bool(false); }
 int64_t rt_pty_is_running(int64_t handle) {
     if (handle < 0) return false;
     struct pollfd probe;
@@ -5388,7 +5393,7 @@ bool rt_pty_resize(int64_t handle, int32_t rows, int32_t cols) {
     win_pty_release(slot);
     return ok;
 }
-#elif !defined(__linux__)
+#elif !defined(__linux__) && !defined(__APPLE__)
 bool rt_pty_resize(int64_t handle, int32_t rows, int32_t cols) {
     if (handle < 0 || rows < 1 || rows > 65535 || cols < 1 || cols > 65535) return false;
     struct winsize size;
@@ -5400,7 +5405,7 @@ bool rt_pty_resize(int64_t handle, int32_t rows, int32_t cols) {
 }
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include "runtime_linux_pty_private.h"
 #else
 /* C lane of rt_pty_hangup. Same scope as rt_pty_is_running above: the Rust
@@ -5438,7 +5443,7 @@ int64_t rt_pty_exit_code_v1(int64_t handle) {
     return -2;
 }
 
-#endif /* __linux__ */
+#endif /* __linux__ || __APPLE__ */
 
 #include "runtime_piped_byte_endpoint_v1_impl.h"
 int64_t rt_process_validate_byte_endpoint_v1(int64_t generation,const char* binding,int64_t binding_bytes) {
