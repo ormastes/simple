@@ -1,0 +1,464 @@
+# @req REQ-PERF-Q3A-MIR-A16
+# @cover src/compiler/60.mir_opt/mir_opt/bounds_check_elim.spl
+# @cover src/compiler/60.mir_opt/mir_opt/loop_licm.spl
+# @cover src/compiler/70.backend/backend/_MirToLlvm/asm_constraints_helpers.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/method_calls_literals.spl
+# @cover src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl
+"""
+# Dense Array MIR Optimization, Strict FP64 Repeat, and A16 Native Pool ABI
+
+**Feature IDs:** #PERF-Q3A-MIR-A16
+**Category:** Compiler / Performance Qualification
+**Status:** Active
+**Requirements:** N/A
+**Plan:** N/A
+**Design:** N/A
+**Research:** N/A
+
+## Overview
+
+Performance qualification specification for Lane 3 (`PERF-Q3A-MIR-A16`) on top of
+`release/1.0.0`. Exercises four compiler optimization and ABI invariants across
+the pure-Simple MIR optimizer, MIR lowering, and LLVM IR backend:
+
+1. **Dense/Typed BCE & LICM Recognition**: `BoundsCheckElimination` and
+   `LoopInvariantMotion` recognize `rt_typed_f64_at`, `rt_typed_f64_set`,
+   `rt_bytes_u8_at`, `rt_bytes_u8_set`, `rt_typed_words_i64_at`,
+   `rt_typed_words_i64_set`, `rt_typed_words_u32_at`, and
+   `rt_typed_words_u64_at` as length- and structure-preserving while failing
+   closed on foreign callbacks, length-mutating pushes, and unvalidated
+   zero-trip loop bodies.
+2. **LLVM Dense Read/Cold Attributes**: LLVM IR runtime declarations for
+   `@rt_typed_f64_at`, `@rt_bytes_u8_at`, and `@rt_array_len` carry
+   `nounwind willreturn memory(read)` and `@simple.dense.*` `slow:` fallback
+   calls carry `cold`.
+3. **Packed `[f64]` ArrayRepeat & Strict FP64 Order**: `[f64; count]`
+   expressions lower onto `rt_array_new_with_cap_f64` + `rt_typed_f64_push` on
+   hosted targets while keeping baremetal and non-f64 arrays on
+   `rt_array_repeat`, and preserving strict IEEE-754 FP64 ordering
+   (`has_fast_math == false`).
+4. **A16 Native Pool i64 Return ABI Default**: Zero-arity capturing `-> i64`
+   closures emit `rt_core_closure_new_native_i64_0_v1` +
+   `rt_pool_native_i64_0_abi_v1` by default on hosted ELF LLVM targets (unless
+   `SIMPLE_NATIVE_POOL_I64_RETURN_ABI=0`), while non-ELF, baremetal, and
+   Cranelift targets stay on `rt_closure_new`.
+
+## Purpose and Audience
+
+For compiler maintainers owning `60.mir_opt`, `50.mir`, and `70.backend`.
+
+## Examples
+
+```simple
+# Packed f64 repeat + dense BCE/LICM loop
+fn dot_zero(n: i64) -> [f64]:
+    val buf: [f64] = [0.0; n]
+    buf
+
+# Zero-arity capturing i64 closure for native pool A16 ABI
+fn make_worker(k: i64) -> fn() -> i64:
+    \: k + 1
+```
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{env_get_opt}
+use compiler.common.config.{Logger}
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.mir_target_context.{mir_target_context_from}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.mir.mir_data.{MirBuilder}
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir_opt.bounds_check_elim.{create_bounds_check_elim_pass}
+use compiler.mir_opt.loop_licm.{LoopInvariantMotion, mir_is_structure_preserving_collection_runtime}
+use compiler.backend.mir_to_llvm.{MirToLlvm}
+use compiler.backend._MirToLlvm.core_codegen.{llvm_first_duplicate_ssa_def}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+
+fn q3a_rt_callee(name: text, params: [MirType], ret: MirType, origin: MirCallOrigin) -> MirOperand:
+    val sig = MirSignature(params: params, return_type: ret, is_variadic: false, params_known: true)
+    MirOperand(
+        kind: MirOperandKind.Const(MirConstValue.Str(name), MirType(kind: MirTypeKind.FuncPtr(sig))),
+        call_origin: origin
+    )
+
+fn q3a_count_bounds_checks(func: MirFunction) -> i64:
+    var count = 0
+    for block in func.blocks:
+        for inst in block.instructions:
+            match inst.kind:
+                case MirInstKind.Intrinsic(_, name, _):
+                    if name == "bounds_check" or name == "array_bounds_check" or name == "rt_bounds_check" or name == "__simple_bounds_check":
+                        count = count + 1
+                case _: ()
+    count
+
+fn q3a_count_block_calls(block: MirBlock, target: text) -> i64:
+    var count = 0
+    for inst in block.instructions:
+        match inst.kind:
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _):
+                        if name == target:
+                            count = count + 1
+                    case _: ()
+            case _: ()
+    count
+
+fn q3a_build_typed_dense_loop(mode: text) -> MirFunction:
+    # Build a counted loop touching all dense/typed read and write helpers.
+    val i64_ty = MirType.i64()
+    val f64_ty = MirType(kind: MirTypeKind.F64)
+    val i8_ty = MirType(kind: MirTypeKind.I8)
+    val f_arr_ty = MirType(kind: MirTypeKind.Array(f64_ty, 0))
+    val u8_arr_ty = MirType(kind: MirTypeKind.Array(MirType(kind: MirTypeKind.U8), 0))
+    val i_arr_ty = MirType(kind: MirTypeKind.Array(i64_ty, 0))
+    val sig = MirSignature(
+        params: [f_arr_ty, u8_arr_ty, i_arr_ty, i64_ty],
+        return_type: f64_ty,
+        is_variadic: false,
+        params_known: true
+    )
+    var b = MirBuilder.new()
+    b.begin_function(SymbolId(id: 901), "q3a_typed_dense_" + mode, sig, Span.empty())
+    var f_arr = LocalId(id: -1)
+    var b_arr = LocalId(id: -1)
+    var w_arr = LocalId(id: -1)
+    var limit = LocalId(id: -1)
+    for local in b.locals:
+        match local.kind:
+            case LocalKind.Arg(0): f_arr = local.id
+            case LocalKind.Arg(1): b_arr = local.id
+            case LocalKind.Arg(2): w_arr = local.id
+            case LocalKind.Arg(3): limit = local.id
+            case _: ()
+
+    val idx = b.emit_const_int(0)
+    val acc = b.emit_const_float(0.0)
+    val len_fn = q3a_rt_callee("rt_array_len", [f_arr_ty], i64_ty, MirCallOrigin.Runtime)
+
+    val header = b.new_block(Some("header"))
+    val body = b.new_block(Some("body"))
+    val exit = b.new_block(Some("exit"))
+    b.terminate_goto(header)
+
+    b.switch_to_block(header)
+    var bound_local = limit
+    if mode != "unvalidated-body":
+        bound_local = b.emit_call_value(len_fn, [mir_operand_copy(f_arr)], i64_ty)
+    val cond = b.emit_binop(MirBinOp.Lt, mir_operand_copy(idx), mir_operand_copy(bound_local), MirType.bool())
+    b.terminate_if(mir_operand_copy(cond), body, exit)
+
+    b.switch_to_block(body)
+    if mode == "foreign-callback":
+        val cb_fn = q3a_rt_callee("external_callback", [f_arr_ty], i64_ty, MirCallOrigin.Foreign)
+        b.emit_call_value(cb_fn, [mir_operand_copy(f_arr)], i64_ty)
+    if mode == "mutates-push":
+        val push_fn = q3a_rt_callee("rt_typed_f64_push", [f_arr_ty, f64_ty], i8_ty, MirCallOrigin.Runtime)
+        val one_f = b.emit_const_float(1.0)
+        b.emit_call_value(push_fn, [mir_operand_copy(f_arr), mir_operand_copy(one_f)], i8_ty)
+
+    val len_in_body = b.emit_call_value(len_fn, [mir_operand_copy(f_arr)], i64_ty)
+    val no_dest: LocalId? = None
+    b.emit(MirInst(
+        kind: MirInstKind.Intrinsic(no_dest, "bounds_check", [mir_operand_copy(idx), mir_operand_copy(len_in_body)]),
+        span: None
+    ))
+
+    val f_data_fn = q3a_rt_callee("rt_f64_array_data", [f_arr_ty], i64_ty, MirCallOrigin.Runtime)
+    val _dp = b.emit_call_value(f_data_fn, [mir_operand_copy(f_arr)], i64_ty)
+
+    val f_get = q3a_rt_callee("rt_typed_f64_at", [f_arr_ty, i64_ty], f64_ty, MirCallOrigin.Runtime)
+    val fv = b.emit_call_value(f_get, [mir_operand_copy(f_arr), mir_operand_copy(idx)], f64_ty)
+    val f_set = q3a_rt_callee("rt_typed_f64_set", [f_arr_ty, i64_ty, f64_ty], i8_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(f_set, [mir_operand_copy(f_arr), mir_operand_copy(idx), mir_operand_copy(fv)], i8_ty)
+
+    val u8_get = q3a_rt_callee("rt_bytes_u8_at", [u8_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val bv = b.emit_call_value(u8_get, [mir_operand_copy(b_arr), mir_operand_copy(idx)], i64_ty)
+    val u8_set = q3a_rt_callee("rt_bytes_u8_set", [u8_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(u8_set, [mir_operand_copy(b_arr), mir_operand_copy(idx), mir_operand_copy(bv)], i8_ty)
+
+    val i64_get = q3a_rt_callee("rt_typed_words_i64_at", [i_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    val iv = b.emit_call_value(i64_get, [mir_operand_copy(w_arr), mir_operand_copy(idx)], i64_ty)
+    val i64_set = q3a_rt_callee("rt_typed_words_i64_set", [i_arr_ty, i64_ty, i64_ty], i8_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(i64_set, [mir_operand_copy(w_arr), mir_operand_copy(idx), mir_operand_copy(iv)], i8_ty)
+
+    val u32_get = q3a_rt_callee("rt_typed_words_u32_at", [i_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(u32_get, [mir_operand_copy(w_arr), mir_operand_copy(idx)], i64_ty)
+    val u64_get = q3a_rt_callee("rt_typed_words_u64_at", [i_arr_ty, i64_ty], i64_ty, MirCallOrigin.Runtime)
+    b.emit_call_value(u64_get, [mir_operand_copy(w_arr), mir_operand_copy(idx)], i64_ty)
+
+    val next_acc = b.emit_binop(MirBinOp.Add, mir_operand_copy(acc), mir_operand_copy(fv), f64_ty)
+    b.emit_copy(acc, next_acc)
+    val next_idx = b.emit_binop(MirBinOp.Add, mir_operand_copy(idx), mir_operand_const_int(1), i64_ty)
+    b.emit_copy(idx, next_idx)
+    b.terminate_goto(header)
+
+    b.switch_to_block(exit)
+    b.terminate_return(Some(mir_operand_copy(acc)))
+    b.end_function()
+
+fn q3a_make_llvm_dense_ir() -> text:
+    val l_arr = LocalId(id: 0)
+    val l_idx = LocalId(id: 1)
+    val l_val = LocalId(id: 2)
+    val l_len = LocalId(id: 3)
+    val l_got = LocalId(id: 4)
+    val l_set = LocalId(id: 5)
+    val l_u8 = LocalId(id: 6)
+    val l_u64 = LocalId(id: 7)
+    val l_u32 = LocalId(id: 8)
+    val arr_ty = MirType.ptr(MirType.f64(), false)
+    val func = MirFunction(
+        symbol: SymbolId(id: 902),
+        name: "q3a_dense_ir_kernel",
+        signature: MirSignature(params: [arr_ty, MirType.i64(), MirType.f64()], return_type: MirType.f64(), is_variadic: false),
+        locals: [
+            MirLocal(id: l_arr, name: Some("arr"), type_: arr_ty, kind: LocalKind.Arg(0), is_ghost: false),
+            MirLocal(id: l_idx, name: Some("idx"), type_: MirType.i64(), kind: LocalKind.Arg(1), is_ghost: false),
+            MirLocal(id: l_val, name: Some("v"), type_: MirType.f64(), kind: LocalKind.Arg(2), is_ghost: false),
+            MirLocal(id: l_len, name: Some("n"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_got, name: Some("got"), type_: MirType.f64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_set, name: Some("ok"), type_: MirType(kind: MirTypeKind.I8), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u8, name: Some("b"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u64, name: Some("w64"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false),
+            MirLocal(id: l_u32, name: Some("w32"), type_: MirType.i64(), kind: LocalKind.Temp, is_ghost: false)
+        ],
+        blocks: [
+            MirBlock(
+                id: BlockId.entry(),
+                label: Some("entry"),
+                instructions: [
+                    MirInst(kind: MirInstKind.Call(Some(l_len), q3a_rt_callee("rt_array_len", [arr_ty], MirType.i64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_got), q3a_rt_callee("rt_typed_f64_at", [arr_ty, MirType.i64()], MirType.f64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_set), q3a_rt_callee("rt_typed_f64_set", [arr_ty, MirType.i64(), MirType.f64()], MirType(kind: MirTypeKind.I8), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx), mir_operand_copy(l_val)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_u8), q3a_rt_callee("rt_bytes_u8_at", [arr_ty, MirType.i64()], MirType.i64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_u64), q3a_rt_callee("rt_typed_words_u64_at", [arr_ty, MirType.i64()], MirType.i64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]), span: None),
+                    MirInst(kind: MirInstKind.Call(Some(l_u32), q3a_rt_callee("rt_typed_words_u32_at", [arr_ty, MirType.i64()], MirType.i64(), MirCallOrigin.Runtime), [mir_operand_copy(l_arr), mir_operand_copy(l_idx)]), span: None)
+                ],
+                terminator: MirTerminator.Ret(Some(mir_operand_copy(l_got)))
+            )
+        ],
+        entry_block: BlockId.entry(),
+        span: Span.empty(),
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: None,
+        type_bindings: {},
+        layout_phase: None,
+        is_kernel: false,
+        gpu_target: "",
+        gpu_backend_order: "",
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    var functions: Dict<SymbolId, MirFunction> = {}
+    functions[func.symbol] = func
+    val module = MirModule(name: "q3a_dense_ir", functions: functions, statics: {}, constants: {}, types: {})
+    var translator = MirToLlvm.create("q3a_dense_ir", CodegenTarget.X86_64, None)
+    translator.translate_module(module)
+
+struct Q3ALowerAudit:
+    errors: [text]
+    callees: [text]
+    block_labels: [text]
+    has_fast_math_fn: bool
+
+fn q3a_lower_source(source: text, target: text, backend: text, target_fn: text) -> Q3ALowerAudit:
+    val filename = "testdata/q3a_mir_dense_a16.spl"
+    val ast = parse_full_frontend(source, filename, "q3a_mir_dense_a16", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    val tc = mir_target_context_from(target, "x86_64", "linux", backend, -1)
+    var mir_lowering = MirLowering.new_for_target(hir.symbols, tc)
+    val mir = mir_lowering.lower_module(hir)
+    var errors: [text] = []
+    for err in hir_lowering.errors:
+        errors.push("HIR: " + err.message)
+    for err in mir_lowering.errors:
+        errors.push("MIR: " + err.message)
+    var callees: [text] = []
+    var block_labels: [text] = []
+    var has_fast_math_fn = false
+    for function in mir.functions.values():
+        if function.name != target_fn and not function.name.ends_with("." + target_fn):
+            continue
+        if function.has_fast_math:
+            has_fast_math_fn = true
+        for block in function.blocks:
+            if val lbl = block.label:
+                block_labels.push(lbl)
+            for inst in block.instructions:
+                match inst.kind:
+                    case MirInstKind.Call(_, callee, _):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                callees.push(name)
+                            case _: ()
+                    case _: ()
+    Q3ALowerAudit(errors: errors, callees: callees, block_labels: block_labels, has_fast_math_fn: has_fast_math_fn)
+
+fn q3a_count_name(items: [text], target: text) -> i64:
+    var count = 0
+    for item in items:
+        if item == target:
+            count = count + 1
+    count
+
+describe "PERF-Q3A dense MIR optimization, packed f64 repeat, strict FP64, and A16 ABI":
+    # @manual show
+
+    it "eliminates bounds checks and hoists metadata across typed dense runtime calls":
+        step("Verify BCE and LICM recognize all typed f64, u8, i64, u32, and u64 dense runtime accessors")
+        val symbols = [
+            "rt_typed_f64_at", "rt_typed_f64_set",
+            "rt_bytes_u8_at", "rt_bytes_u8_set",
+            "rt_typed_words_i64_at", "rt_typed_words_i64_set",
+            "rt_typed_words_u32_at", "rt_typed_words_u64_at"
+        ]
+        for sym in symbols:
+            expect(mir_is_structure_preserving_collection_runtime(sym)).to_equal(true)
+        expect(mir_is_structure_preserving_collection_runtime("rt_typed_f64_push")).to_equal(false)
+
+        val func = q3a_build_typed_dense_loop("safe")
+        expect(q3a_count_bounds_checks(func)).to_equal(1)
+
+        var bce = create_bounds_check_elim_pass()
+        val bce_opt = bce.run_on_function(func)
+        expect(q3a_count_bounds_checks(bce_opt)).to_equal(0)
+        expect(bce.removed_checks).to_equal(1)
+
+        var licm = LoopInvariantMotion.new()
+        val licm_opt = licm.optimize_function(func)
+        expect(q3a_count_block_calls(licm_opt.blocks[0], "rt_array_len")).to_equal(2)
+        expect(q3a_count_block_calls(licm_opt.blocks[0], "rt_f64_array_data")).to_equal(1)
+        expect(q3a_count_block_calls(licm_opt.blocks[1], "rt_array_len")).to_equal(0)
+        expect(q3a_count_block_calls(licm_opt.blocks[2], "rt_array_len")).to_equal(0)
+        expect(q3a_count_block_calls(licm_opt.blocks[2], "rt_f64_array_data")).to_equal(0)
+
+    it "fails closed on foreign callbacks, length-mutating pushes, and unvalidated zero-trip bodies":
+        step("Retain bounds checks and inhibit unsafe hoisting under callback, push, or unvalidated body")
+        val cb_fn = q3a_build_typed_dense_loop("foreign-callback")
+        var bce_cb = create_bounds_check_elim_pass()
+        val bce_cb_opt = bce_cb.run_on_function(cb_fn)
+        expect(q3a_count_bounds_checks(bce_cb_opt)).to_equal(1)
+        expect(bce_cb.removed_checks).to_equal(0)
+
+        var licm_cb = LoopInvariantMotion.new()
+        val licm_cb_opt = licm_cb.optimize_function(cb_fn)
+        expect(q3a_count_block_calls(licm_cb_opt.blocks[0], "rt_f64_array_data")).to_equal(0)
+
+        val push_fn = q3a_build_typed_dense_loop("mutates-push")
+        var bce_push = create_bounds_check_elim_pass()
+        val bce_push_opt = bce_push.run_on_function(push_fn)
+        expect(q3a_count_bounds_checks(bce_push_opt)).to_equal(1)
+        expect(bce_push.removed_checks).to_equal(0)
+
+        var licm_push = LoopInvariantMotion.new()
+        val licm_push_opt = licm_push.optimize_function(push_fn)
+        expect(q3a_count_block_calls(licm_push_opt.blocks[0], "rt_f64_array_data")).to_equal(0)
+
+        val unvalidated_fn = q3a_build_typed_dense_loop("unvalidated-body")
+        var licm_unval = LoopInvariantMotion.new()
+        val licm_unval_opt = licm_unval.optimize_function(unvalidated_fn)
+        expect(q3a_count_block_calls(licm_unval_opt.blocks[0], "rt_f64_array_data")).to_equal(0)
+        expect(q3a_count_block_calls(licm_unval_opt.blocks[2], "rt_f64_array_data")).to_equal(1)
+
+    it "emits memory(read) on dense read declarations and cold on slow fallback calls":
+        step("Inspect MirToLlvm IR declarations and @simple.dense.* slow fallback calls")
+        val ir = q3a_make_llvm_dense_ir()
+        expect(llvm_first_duplicate_ssa_def(ir)).to_equal("")
+        expect(ir).to_contain("declare i64 @rt_array_len(ptr) nounwind willreturn memory(read)")
+        expect(ir).to_contain("declare i64 @rt_bytes_u8_at(ptr, i64) nounwind willreturn memory(read)")
+        expect(ir).to_contain("declare double @rt_typed_f64_at(ptr, i64) nounwind willreturn memory(read)")
+        expect(ir).to_contain("call double @rt_typed_f64_at(ptr %arr, i64 %idx) cold")
+        expect(ir).to_contain("call i8 @rt_typed_f64_set(ptr %arr, i64 %idx, double %val) cold")
+        expect(ir).to_contain("call i64 @rt_bytes_u8_at(ptr %arr, i64 %idx) cold")
+        expect(ir).to_contain("call i64 @rt_typed_words_u64_at(ptr %arr, i64 %idx) cold")
+        expect(ir).to_contain("call i64 @rt_typed_words_u32_at(ptr %arr, i64 %idx) cold")
+        expect(ir).to_contain("call i64 @rt_array_len(ptr %arr) cold")
+
+    it "lowers f64 ArrayRepeat via packed f64 allocation and preserves strict FP64 order":
+        step("Verify [f64; n] lowers to rt_array_new_with_cap_f64 + rt_typed_f64_push on hosted targets")
+        val f64_repeat_src =
+            "fn probe(n: i64, x: f64) -> f64:\n" +
+            "    val xs: [f64] = [0.0; n]\n" +
+            "    val ys = [x; 4]\n" +
+            "    ys[0] + xs[0]\n"
+        val hosted = q3a_lower_source(f64_repeat_src, "x86_64-unknown-linux-gnu", "llvm", "probe")
+        expect(hosted.errors.join(" | ")).to_equal("")
+        expect(hosted.has_fast_math_fn).to_equal(false)
+        expect(q3a_count_name(hosted.callees, "rt_array_new_with_cap_f64")).to_equal(2)
+        expect(q3a_count_name(hosted.callees, "rt_typed_f64_push")).to_equal(2)
+        expect(q3a_count_name(hosted.callees, "rt_array_repeat")).to_equal(0)
+        expect(q3a_count_name(hosted.callees, "rt_value_float")).to_equal(0)
+        expect(q3a_count_name(hosted.block_labels, "array_repeat_f64_cond")).to_equal(2)
+
+        step("Verify baremetal and non-f64 ArrayRepeat keep rt_array_repeat")
+        val bare = q3a_lower_source(f64_repeat_src, "x86_64-unknown-none", "llvm", "probe")
+        expect(bare.errors.join(" | ")).to_equal("")
+        expect(q3a_count_name(bare.callees, "rt_array_new_with_cap_f64")).to_equal(0)
+        expect(q3a_count_name(bare.callees, "rt_array_repeat")).to_equal(2)
+
+        val i64_repeat_src =
+            "fn probe(n: i64) -> i64:\n" +
+            "    val xs = [0; n]\n" +
+            "    xs[0]\n"
+        val i64_audit = q3a_lower_source(i64_repeat_src, "x86_64-unknown-linux-gnu", "llvm", "probe")
+        expect(i64_audit.errors.join(" | ")).to_equal("")
+        expect(q3a_count_name(i64_audit.callees, "rt_array_repeat")).to_equal(1)
+        expect(q3a_count_name(i64_audit.callees, "rt_array_new_with_cap_f64")).to_equal(0)
+
+        step("Verify strict IEEE-754 FP64 non-associativity is preserved")
+        val big: f64 = 10000000000000000.0
+        val neg_big: f64 = -big
+        val tiny: f64 = 0.5
+        val tiny_lhs: f64 = (big + neg_big) + tiny
+        val tiny_rhs: f64 = big + (neg_big + tiny)
+        expect(tiny_lhs == 0.5).to_equal(true)
+        expect(tiny_rhs == 0.0).to_equal(true)
+
+    it "defaults A16 native pool i64 return ABI on hosted ELF LLVM builds and guards non-ELF/Cranelift":
+        step("Verify zero-arity capturing -> i64 closure lowering across target policies")
+        val closure_src =
+            "fn make_worker(k: i64) -> fn() -> i64:\n" +
+            "    val worker: fn() -> i64 = \\: k + 1\n" +
+            "    worker\n"
+        val env_policy = env_get_opt("SIMPLE_NATIVE_POOL_I64_RETURN_ABI") ?? ""
+        val linux_llvm = q3a_lower_source(closure_src, "x86_64-unknown-linux-gnu", "llvm", "make_worker")
+        expect(linux_llvm.errors.join(" | ")).to_equal("")
+        if env_policy == "0":
+            expect(q3a_count_name(linux_llvm.callees, "rt_closure_new")).to_equal(1)
+            expect(q3a_count_name(linux_llvm.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+            expect(q3a_count_name(linux_llvm.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(0)
+        else:
+            expect(q3a_count_name(linux_llvm.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(1)
+            expect(q3a_count_name(linux_llvm.callees, "rt_pool_native_i64_0_abi_v1")).to_equal(1)
+            expect(q3a_count_name(linux_llvm.callees, "rt_closure_new")).to_equal(0)
+
+        val freebsd_llvm = q3a_lower_source(closure_src, "x86_64-unknown-freebsd", "llvm", "make_worker")
+        expect(freebsd_llvm.errors.join(" | ")).to_equal("")
+        if env_policy == "0":
+            expect(q3a_count_name(freebsd_llvm.callees, "rt_closure_new")).to_equal(1)
+        else:
+            expect(q3a_count_name(freebsd_llvm.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(1)
+
+        if env_policy != "1":
+            for non_elf_target in ["x86_64-apple-darwin", "x86_64-pc-windows-gnu", "x86_64-unknown-none"]:
+                val safe = q3a_lower_source(closure_src, non_elf_target, "llvm", "make_worker")
+                expect(safe.errors.join(" | ")).to_equal("")
+                expect(q3a_count_name(safe.callees, "rt_closure_new")).to_equal(1)
+                expect(q3a_count_name(safe.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)
+
+            val cl_audit = q3a_lower_source(closure_src, "x86_64-unknown-linux-gnu", "cranelift", "make_worker")
+            expect(cl_audit.errors.join(" | ")).to_equal("")
+            expect(q3a_count_name(cl_audit.callees, "rt_closure_new")).to_equal(1)
+            expect(q3a_count_name(cl_audit.callees, "rt_core_closure_new_native_i64_0_v1")).to_equal(0)

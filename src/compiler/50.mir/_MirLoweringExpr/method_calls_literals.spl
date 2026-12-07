@@ -8085,22 +8085,20 @@ impl MirLowering:
         `rt_array_get` (see expr_dispatch `local_is_runtime_array`/Array-type
         branch) rather than an inline aggregate GEP.
         """
-        # Element type from the repeated value (default i64). Redundant nil
-        # re-check guards against lower_type(nil) -- same pattern as lower_array_lit.
+        # Element type from the repeated value (default i64). Guard on has_type_
+        # (authoritative presence bit on HirExpr) before reading type_.
         var elem_type = MirType.i64()
-        val value_type = value.type_
-        if val vt = value_type:
-            if vt != None:
-                match vt.kind:
-                    case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
-                        ()
-                    case _:
-                        elem_type = self.lower_type(vt)
+        if value.has_type_:
+            val vt = value.type_
+            match vt.kind:
+                case HirTypeKind.Unit | HirTypeKind.Any | HirTypeKind.Error | HirTypeKind.Infer(_, _) | HirTypeKind.TypeParam(_, _):
+                    ()
+                case _:
+                    elem_type = self.lower_type(vt)
 
         # Lower and coerce operands to the RuntimeValue array ABI.
         val value_local = self.lower_expr(value)
         val count_local = self.lower_expr(count)
-        val value_i64 = self.box_runtime_value(value_local)
         var cb = self.builder
         val count_i64 = cb.emit_cast(mir_operand_copy(count_local), MirType.i64())
         self.builder = cb
@@ -8111,7 +8109,96 @@ impl MirLowering:
         match count.kind:
             case IntLit(cv, _): static_size = cv
             case _: static_size = 0
+
+        var is_f64_elem = false
+        match elem_type.kind:
+            case MirTypeKind.F64: is_f64_elem = true
+            case _: ()
+        if not is_f64_elem and self.local_is_raw_f64_v1(value_local):
+            elem_type = MirType.f64()
+            is_f64_elem = true
         val array_type = MirType(kind: MirTypeKind.Array(elem_type, static_size))
+        if is_f64_elem and self.packed_f64_lane_target_v1() and self.local_is_raw_f64_v1(value_local):
+            # Lower `[f64; count]` onto the existing packed f64 allocation +
+            # raw push lane so repeat-allocated `[f64]` buffers use unboxed
+            # doubles without introducing new externs in the Rust seed.
+            val new_cap_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_array_new_with_cap_f64"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.i64()],
+                    return_type: array_type,
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_f64 = self.builder
+            val arr_call = b_f64.emit_call(new_cap_fn, [mir_operand_copy(count_i64)], array_type)
+            val arr_local = arr_call ?? b_f64.new_temp(array_type)
+            val counter = b_f64.new_local(None, MirType.i64(), LocalKind.Var)
+            val zero_i64 = b_f64.emit_const_int(0)
+            b_f64.emit_copy(counter, zero_i64)
+            val one_i64 = b_f64.emit_const_int(1)
+            val cond_block = b_f64.new_block(Some("array_repeat_f64_cond"))
+            val body_block = b_f64.new_block(Some("array_repeat_f64_body"))
+            val inc_block = b_f64.new_block(Some("array_repeat_f64_inc"))
+            val exit_block = b_f64.new_block(Some("array_repeat_f64_exit"))
+            b_f64.terminate_goto(cond_block)
+
+            b_f64.switch_to_block(cond_block)
+            val cond_local = b_f64.emit_binop(
+                MirBinOp.Lt,
+                mir_operand_copy(counter),
+                mir_operand_copy(count_i64),
+                MirType.bool()
+            )
+            b_f64.terminate_if(mir_operand_copy(cond_local), body_block, exit_block)
+
+            b_f64.switch_to_block(body_block)
+            val f64_push_fn = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_f64_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.ptr(MirType.f64(), false), MirType.f64()],
+                    return_type: MirType(kind: MirTypeKind.I8),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            val push_ok = b_f64.emit_call(
+                f64_push_fn,
+                [mir_operand_copy(arr_local), mir_operand_copy(value_local)],
+                MirType(kind: MirTypeKind.I8)
+            )
+            if val ok_local = push_ok:
+                val ok_i64 = b_f64.emit_cast(mir_operand_copy(ok_local), MirType.i64())
+                val pushed_ok = b_f64.emit_binop(
+                    MirBinOp.Ne,
+                    mir_operand_copy(ok_i64),
+                    mir_operand_copy(zero_i64),
+                    MirType.bool()
+                )
+                b_f64.terminate_if(mir_operand_copy(pushed_ok), inc_block, exit_block)
+            else:
+                b_f64.terminate_goto(inc_block)
+
+            b_f64.switch_to_block(inc_block)
+            val next_counter = b_f64.emit_binop(
+                MirBinOp.Add,
+                mir_operand_copy(counter),
+                mir_operand_copy(one_i64),
+                MirType.i64()
+            )
+            b_f64.emit_copy(counter, next_counter)
+            b_f64.terminate_goto(cond_block)
+
+            b_f64.switch_to_block(exit_block)
+            self.builder = b_f64
+            self.runtime_array_locals[arr_local.id] = true
+            self.runtime_elem_value_type[arr_local.id] = MirType.f64()
+            self.mark_runtime_value_local(arr_local.id)
+            val elem_hir = if value.has_type_: value.type_ else: HirType(kind: HirTypeKind.Float(64), span: value.span)
+            self.remember_local_hir_type(arr_local.id,
+                HirType(kind: HirTypeKind.Array(elem_hir, None), span: value.span), 0, 0)
+            return arr_local
+
+        val value_i64 = self.box_runtime_value(value_local)
 
         # Bug #149: the FuncPtr's declared `return_type` here is what
         # `translate_operand`/`remember_function_return_type` registers as
