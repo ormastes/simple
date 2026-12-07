@@ -1,0 +1,47 @@
+"""
+## Purpose and audience
+Purpose: Owner-resolved method callees, known-type constructors and per-field
+taint survive the transitive SIF origin graph oo_a -> oo_b -> oo_c (todo 1008).
+Audience: compiler engineers maintaining robust-boundary origins.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_import_summaries, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_owner_field"
+
+fn _origin_of(sums: [OriginModuleSummary], name: text) -> text:
+    for m in sums:
+        for f in m.fns:
+            if f.fn_name == name:
+                return f.return_origin
+    "<absent>"
+
+describe "owner/field origins across a 3-module SIF chain":
+    it "keeps same-named methods of two classes apart in oo_b's summary":
+        step("Summaries for oo_c's imports, two hops deep")
+        val path = FIX_DIR + "/oo_c.spl"
+        val sums = origin_import_summaries(file_read(path), path)
+        expect(_origin_of(sums, "tainted_get")).to_equal("extern_return")
+        expect(_origin_of(sums, "clean_get")).to_equal("")
+
+    it "keeps per-field taint and the non-constructor callee through the chain":
+        step("pair_a foreign, pair_b clean, cap_unknown clean")
+        val path = FIX_DIR + "/oo_c.spl"
+        val sums = origin_import_summaries(file_read(path), path)
+        expect(_origin_of(sums, "pair_a")).to_equal("extern_return")
+        expect(_origin_of(sums, "pair_b")).to_equal("")
+        expect(_origin_of(sums, "cap_unknown")).to_equal("")
+
+    it "the consumer's own functions inherit exactly the foreign origins":
+        step("Summarise oo_c against its transitive imports")
+        val path = FIX_DIR + "/oo_c.spl"
+        val fns = origin_summary_of_source(file_read(path), origin_import_summaries(file_read(path), path))
+        expect(_origin_of([OriginModuleSummary(module: "oo_c", fns: fns)], "c_pair_a")).to_equal("extern_return")
+        expect(_origin_of([OriginModuleSummary(module: "oo_c", fns: fns)], "c_pair_b")).to_equal("")
+        expect(_origin_of([OriginModuleSummary(module: "oo_c", fns: fns)], "c_cap")).to_equal("")

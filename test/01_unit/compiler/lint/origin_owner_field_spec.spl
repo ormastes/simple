@@ -1,0 +1,68 @@
+"""
+## Purpose and audience
+Purpose: Prove origin summaries resolve method callees by owner type, restrict
+constructors to known types, and track taint per field (todo 1008, residue of 951).
+Audience: compiler engineers maintaining robust-boundary origins.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.driver.sif.sif_origin.{FnOriginSummary}
+use compiler.tools.lint.rules.origin_import_graph.{OriginModuleSummary, origin_summary_of_source}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/origin_owner_field"
+
+fn _origin(fns: [FnOriginSummary], name: text) -> text:
+    for f in fns:
+        if f.fn_name == name:
+            return f.return_origin
+    "<absent>"
+
+fn _a_mod() -> OriginModuleSummary:
+    OriginModuleSummary(module: "oo_a", fns: origin_summary_of_source(file_read(FIX_DIR + "/oo_a.spl"), []))
+
+fn _b_fns() -> [FnOriginSummary]:
+    origin_summary_of_source(file_read(FIX_DIR + "/oo_b.spl"), [_a_mod()])
+
+describe "owner-resolved method callees":
+    it "keys method summaries as Owner.method":
+        step("Summarise oo_a")
+        val a = _a_mod()
+        expect(_origin(a.fns, "Tainted.get")).to_equal("extern_return")
+        expect(_origin(a.fns, "Clean.get")).to_equal("")
+
+    it "does not collide two classes sharing a method name (tainted side)":
+        step("tainted_get calls Tainted.get through a typed parameter")
+        expect(_origin(_b_fns(), "tainted_get")).to_equal("extern_return")
+
+    it "does not collide two classes sharing a method name (clean side)":
+        step("clean_get calls Clean.get and must stay clean")
+        expect(_origin(_b_fns(), "clean_get")).to_equal("")
+
+describe "constructor detection":
+    it "does not treat a capitalised unknown callee as a constructor":
+        step("Mystery(rt_read_raw()) is not a known type")
+        expect(_origin(_b_fns(), "cap_unknown")).to_equal("")
+
+    it "still treats an imported type as a constructor":
+        step("Tainted(v: rt_read_raw()).v stays foreign")
+        expect(_origin(_b_fns(), "imported_ctor")).to_equal("extern_return")
+
+describe "per-field taint":
+    it "taints the foreign field":
+        expect(_origin(_b_fns(), "pair_a")).to_equal("extern_return")
+
+    it "does not taint a sibling field built from a literal":
+        step("Pair(a: extern, b: 1).b is clean")
+        expect(_origin(_b_fns(), "pair_b")).to_equal("")
+
+    it "does not taint a sibling of a field assigned later":
+        step("p.b = extern; reading p.a stays clean")
+        expect(_origin(_b_fns(), "pair_set_b_read_a")).to_equal("")
+
+    it "taints the field assigned later":
+        expect(_origin(_b_fns(), "pair_set_b_read_b")).to_equal("extern_return")

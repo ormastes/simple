@@ -62,6 +62,7 @@ class _OgFnWalk:
     copy_of: Dict<i64, i64>
     init_of: Dict<i64, HirExpr>
     field_sets: Dict<i64, [HirExpr]>
+    field_sets_by: Dict<text, [HirExpr]>
     ctor_names: [text]
     calls: [HirExpr]
 
@@ -162,9 +163,14 @@ fn _og_walk_block(w: _OgFnWalk, b: HirBlock):
                 _og_walk_expr(w, e)
             case HirStmtKind.Assign(target, _, value):
                 match target.kind:
-                    case HirExprKind.Field(fbase, _, _):
+                    case HirExprKind.Field(fbase, fname, _):
                         val bs = _og_sym(fbase)
                         if bs >= 0:
+                            var fprior: [HirExpr] = []
+                            if val fp = w.field_sets_by.get("{bs}.{fname}"):
+                                fprior = fp
+                            fprior.push(value)
+                            w.field_sets_by["{bs}.{fname}"] = fprior
                             var prior: [HirExpr] = []
                             if val p = w.field_sets.get(bs):
                                 prior = p
@@ -218,14 +224,104 @@ fn _og_tail(b: HirBlock) -> HirExpr?:
             None
 
 # True when `name` constructs an aggregate: a class/struct declared in this
-# file, or (imported types are not lowered here) a capitalised callee name.
+# file or exported by an imported summary (Owner.#type marker). A capitalised
+# unknown callee is NOT a constructor.
 fn _og_is_ctor(w: _OgFnWalk, name: text) -> bool:
-    if name == "":
-        return false
-    if w.ctor_names.contains(name):
-        return true
-    val c = name.substring(0, 1)
-    c >= "A" and c <= "Z"
+    name != "" and w.ctor_names.contains(name)
+
+# Type name of a HIR type. Imported types are not lowered here, so an
+# unresolved type is read back from the source at its span.
+fn _og_type_name(hir: HirModule, source: text, t: HirType) -> text:
+    match t.kind:
+        case HirTypeKind.Named(symbol, _):
+            if val s = hir.symbols.symbols.get(symbol.id):
+                if s.name != "":
+                    return s.name
+            _og_span_type(source, t)
+        case HirTypeKind.Ref(inner, _):
+            _og_type_name(hir, source, inner)
+        case HirTypeKind.Optional(inner):
+            _og_type_name(hir, source, inner)
+        case _:
+            _og_span_type(source, t)
+
+fn _og_span_type(source: text, t: HirType) -> text:
+    if t.span.start < 0 or t.span.end <= t.span.start or t.span.end > source.byte_len():
+        return ""
+    val n = source.substring(t.span.start, t.span.end).trim()
+    if n == "" or n.contains(" ") or n.contains("<") or n.contains("[") or n.contains("(") or n.contains("."):
+        return ""
+    val c = n.substring(0, 1)
+    if c >= "A" and c <= "Z":
+        return n
+    ""
+
+# An imported parameter type lowers to an Error type with no span, so read
+# `name: Type` back from the function's own source text.
+fn _og_param_type_from_source(source: text, f: HirFunction, pname: text) -> text:
+    if pname == "" or f.span.start < 0 or f.span.end <= f.span.start or f.span.end > source.byte_len():
+        return ""
+    val sig = source.substring(f.span.start, f.span.end)
+    val at = sig.find(pname + ":")
+    if at < 0:
+        return ""
+    var i = at + pname.byte_len() + 1
+    while i < sig.byte_len() and sig.substring(i, i + 1) == " ":
+        i = i + 1
+    var j = i
+    while j < sig.byte_len():
+        val c = sig.substring(j, j + 1)
+        if c == "," or c == ")" or c == " " or c == "<" or c == "?":
+            break
+        j = j + 1
+    val n = sig.substring(i, j)
+    if n == "" or n.contains("."):
+        return ""
+    val c0 = n.substring(0, 1)
+    if c0 >= "A" and c0 <= "Z":
+        return n
+    ""
+
+# Owner type of a method receiver: its own HIR type, else the declared type of
+# the parameter it roots at, else the type its let-initialiser constructs.
+# "" when unknown (the caller then falls back to the bare method name).
+fn _og_owner_of(hir: HirModule, source: text, f: HirFunction, w: _OgFnWalk, recv: HirExpr) -> text:
+    if recv.has_type_:
+        val n = _og_type_name(hir, source, recv.type_)
+        if n != "":
+            return n
+    val sym = _og_sym(recv)
+    if sym < 0:
+        return ""
+    val root = _og_root_sym(w, sym)
+    val pi = _og_param_index(f, root)
+    if pi >= 0:
+        val tn = _og_type_name(hir, source, f.params[pi].type_)
+        if tn != "":
+            return tn
+        return _og_param_type_from_source(source, f, f.params[pi].name)
+    if val init = w.init_of.get(root):
+        match init.kind:
+            case HirExprKind.Call(callee, _, _):
+                val cn = _og_callee_name(hir, source, callee)
+                if _og_is_ctor(w, cn):
+                    return cn
+                ""
+            case HirExprKind.StaticCall(t, _, _, _):
+                _og_type_name(hir, source, t)
+            case _:
+                ""
+    else:
+        ""
+
+# Owner-qualified summary first; the bare name only when the owner is unknown
+# or has no qualified entry.
+fn _og_lookup(known: [FnOriginSummary], owner: text, name: text) -> i64:
+    if owner != "":
+        val q = _og_find(known, owner + "." + name)
+        if q >= 0:
+            return q
+    _og_find(known, name)
 
 fn _og_vals(args: [HirCallArg]) -> [HirExpr]:
     var out: [HirExpr] = []
@@ -235,8 +331,8 @@ fn _og_vals(args: [HirCallArg]) -> [HirExpr]:
 
 # `vals` are the call's values in callee-parameter order; a method call puts
 # its receiver first because the callee's summary counts `self` as param 0.
-fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, name: text, vals: [HirExpr], known: [FnOriginSummary]) -> text:
-    val ci = _og_find(known, name)
+fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, owner: text, name: text, vals: [HirExpr], known: [FnOriginSummary]) -> text:
+    val ci = _og_lookup(known, owner, name)
     if ci < 0:
         if _og_is_ctor(w, name):
             # An aggregate built from a foreign value keeps that origin, so a
@@ -255,21 +351,57 @@ fn _og_call_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFu
             return _og_origin_of_value(hir, source, table, f, w, vals[k], known)
     ""
 
+# Origin of `base.fname`, tracked per field: `x.f` foreign does not make `x.g`
+# foreign. A constructor with named args gives per-field provenance; any other
+# aggregate source falls back to the whole-object origin.
+fn _og_field_origin(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, base: HirExpr, fname: text, known: [FnOriginSummary]) -> text:
+    val sym = _og_sym(base)
+    if sym < 0:
+        return _og_origin_of_value(hir, source, table, f, w, base, known)
+    val root = _og_root_sym(w, sym)
+    if _og_param_index(f, root) >= 0:
+        return _og_origin_of_value(hir, source, table, f, w, base, known)
+    if val sets = w.field_sets_by.get("{root}.{fname}"):
+        for sv in sets:
+            val so = _og_origin_of_value(hir, source, table, f, w, sv, known)
+            if so != "":
+                return so
+    if val init = w.init_of.get(root):
+        match init.kind:
+            case HirExprKind.Call(callee, args, _):
+                val cn = _og_callee_name(hir, source, callee)
+                if _og_find(known, cn) < 0 and _og_is_ctor(w, cn):
+                    var all_named = true
+                    for a in args:
+                        if not a.has_name:
+                            all_named = false
+                        elif a.name == fname:
+                            return _og_origin_of_value(hir, source, table, f, w, a.value, known)
+                    if all_named:
+                        return ""
+            case _:
+                ()
+        return _og_origin_of_value(hir, source, table, f, w, init, known)
+    for row in hir_origin_table_facts(table):
+        if row.symbol_id == sym and row.root_origin == "extern_return":
+            return "extern_return"
+    ""
+
 fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: HirFunction, w: _OgFnWalk, e: HirExpr, known: [FnOriginSummary]) -> text:
     match e.kind:
         case HirExprKind.Cast(inner, _):
             _og_origin_of_value(hir, source, table, f, w, inner, known)
-        case HirExprKind.Field(base, _, _):
-            _og_origin_of_value(hir, source, table, f, w, base, known)
+        case HirExprKind.Field(base, fname, _):
+            _og_field_origin(hir, source, table, f, w, base, fname, known)
         case HirExprKind.Call(callee, args, _):
-            _og_call_origin(hir, source, table, f, w, _og_callee_name(hir, source, callee), _og_vals(args), known)
+            _og_call_origin(hir, source, table, f, w, "", _og_callee_name(hir, source, callee), _og_vals(args), known)
         case HirExprKind.MethodCall(receiver, method, args, _):
             var mvals: [HirExpr] = [receiver]
             for a in args:
                 mvals.push(a.value)
-            _og_call_origin(hir, source, table, f, w, method, mvals, known)
-        case HirExprKind.StaticCall(_, method, args, _):
-            _og_call_origin(hir, source, table, f, w, method, _og_vals(args), known)
+            _og_call_origin(hir, source, table, f, w, _og_owner_of(hir, source, f, w, receiver), method, mvals, known)
+        case HirExprKind.StaticCall(st, method, args, _):
+            _og_call_origin(hir, source, table, f, w, _og_type_name(hir, source, st), method, _og_vals(args), known)
         case _:
             val sym = _og_sym(e)
             if sym < 0:
@@ -292,14 +424,18 @@ fn _og_origin_of_value(hir: HirModule, source: text, table: HirOriginTable, f: H
                     return "extern_return"
             ""
 
-fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text]) -> FnOriginSummary:
-    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, ctor_names: ctor_names, calls: [])
+fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_rets: Dict<text, text>, f: HirFunction, known: [FnOriginSummary], ctor_names: [text], name_is_shared: bool) -> FnOriginSummary:
+    var w = _OgFnWalk(copy_of: {}, init_of: {}, field_sets: {}, field_sets_by: {}, ctor_names: ctor_names, calls: [])
     _og_walk_block(w, f.body)
     var origin = ""
     if not f.unsafe_caps.contains("ffi"):
-        if val hr = hir_fn_rets.get(f.name):
-            if hr == "extern_return":
-                origin = "extern_return"
+        # The HIR table is keyed by bare name; a name shared by several owners
+        # would smear one owner's origin over the others, so those are derived
+        # from the body alone.
+        if not name_is_shared:
+            if val hr = hir_fn_rets.get(f.name):
+                if hr == "extern_return":
+                    origin = "extern_return"
         if origin == "":
             if val tail = _og_tail(f.body):
                 origin = _og_origin_of_value(hir, source, table, f, w, tail, known)
@@ -309,23 +445,26 @@ fn _og_summarise_fn(hir: HirModule, source: text, table: HirOriginTable, hir_fn_
         var hit = false
         for call in w.calls:
             var cname = ""
+            var cowner = ""
             var cvals: [HirExpr] = []
             match call.kind:
                 case HirExprKind.Call(callee, args, _):
                     cname = _og_callee_name(hir, source, callee)
                     cvals = _og_vals(args)
-                case HirExprKind.StaticCall(_, method, args, _):
+                case HirExprKind.StaticCall(st, method, args, _):
                     cname = method
+                    cowner = _og_type_name(hir, source, st)
                     cvals = _og_vals(args)
                 case HirExprKind.MethodCall(receiver, method, args, _):
                     cname = method
+                    cowner = _og_owner_of(hir, source, f, w, receiver)
                     cvals = [receiver]
                     for a in args:
                         cvals.push(a.value)
                 case _:
                     ()
             if cname != "":
-                val ci = _og_find(known, cname)
+                val ci = _og_lookup(known, cowner, cname)
                 if ci >= 0:
                     var ai = 0
                     while ai < cvals.len():
@@ -368,11 +507,42 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             j = j - 1
         i = i + 1
     var ctor_names: [text] = []
+    var owner_of_fn: Dict<i64, text> = {}
+    var owners_of_bare: Dict<text, [text]> = {}
+    var out: [FnOriginSummary] = []
+    # HirClass.methods is not populated by lowering, so a method's owner is the
+    # class whose source span contains it.
     for c in hir.classes.values():
         ctor_names.push(c.name)
+        for mf in fns:
+            if mf.is_method and mf.span.start >= c.span.start and mf.span.start < c.span.end:
+                owner_of_fn[mf.symbol.id] = c.name
+                var prior: [text] = []
+                if val p = owners_of_bare.get(mf.name):
+                    prior = p
+                prior.push(c.name)
+                owners_of_bare[mf.name] = prior
     for st in hir.structs.values():
         ctor_names.push(st.name)
-    var out: [FnOriginSummary] = []
+        for mf in fns:
+            if mf.is_method and mf.span.start >= st.span.start and mf.span.start < st.span.end:
+                owner_of_fn[mf.symbol.id] = st.name
+                var sprior: [text] = []
+                if val sp = owners_of_bare.get(mf.name):
+                    sprior = sp
+                sprior.push(st.name)
+                owners_of_bare[mf.name] = sprior
+    for k in known:
+        val dot = k.fn_name.find(".")
+        if dot > 0:
+            val on = k.fn_name.substring(0, dot)
+            if not ctor_names.contains(on):
+                ctor_names.push(on)
+    # Marker so importers learn this type is a constructor even with no methods.
+    for cn in ctor_names:
+        val mk = cn + ".#type"
+        if _og_find(known, mk) < 0 and _og_find(out, mk) < 0:
+            out.push(FnOriginSummary(fn_name: mk, return_origin: "", boundary_params: []))
     for f in fns:
         if f.is_extern:
             var all: [i64] = []
@@ -384,9 +554,21 @@ pub fn origin_summary_of_source(source: text, imported: [OriginModuleSummary]) -
             known.push(e)
             out.push(e)
         else:
-            val s = _og_summarise_fn(hir, source, table, hir_fn_rets, f, known, ctor_names)
-            known.push(s)
-            out.push(s)
+            var shared = false
+            if val os = owners_of_bare.get(f.name):
+                shared = os.len() > 1
+            val s = _og_summarise_fn(hir, source, table, hir_fn_rets, f, known, ctor_names, shared)
+            if val own = owner_of_fn.get(f.symbol.id):
+                val q = FnOriginSummary(fn_name: own + "." + f.name, return_origin: s.return_origin, boundary_params: s.boundary_params)
+                known.push(q)
+                out.push(q)
+                # Bare name only when no other owner shares it (collision-free).
+                if not shared:
+                    known.push(s)
+                    out.push(s)
+            else:
+                known.push(s)
+                out.push(s)
     out
 
 fn _og_memo_get(memo: OriginGraphMemo, path: text) -> text:
