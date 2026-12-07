@@ -147,7 +147,10 @@ Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
 
 Release `ef9d37bf43a`, seed `c688899df5f4d1b1`, same route and env as above.
 - base stage2 `177170526665e423`;
-- fix stage2 `68e25ab903e4c3f6` (same tree plus this change).
+- fix stage2 `98c8e97cf4578c3b` (same tree plus this change). `parse:returned`
+  was measured on `68e25ab903e4c3f6`, the same patch before two review fixes
+  (digest table warm-up, scratch begin no longer panics); every other number
+  was re-measured on the final binary.
 
 ### Attribution: full CLI (4,278 selected sources, 7,271 rows), MIR shard 0
 
@@ -214,23 +217,27 @@ On `test_runner_new` (8 children): 1 `index miss ... published=true`, then
 
 | | base | fix |
 |---|---|---|
-| `parse:start`, shard 0 / shards 1-7 | 603 / 603 MiB | 463 / 421-423 MiB |
+| `parse:start`, shard 0 / shards 1-7 | 603 / 603 MiB | 461 / 421-423 MiB |
 | `parse:returned`, shard 0 / shards 1-7 | 789 / 752 MiB | 585 / 570 MiB |
 | HIR end, shard 0 / shard 1 | 1133 / 1052 MiB | 997 / 884 MiB |
-| largest single process peak (`time -v`) | 5938 MiB | 5528 MiB |
-| wall time | 17:44 | 17:00 |
+| largest single process peak (`time -v`) | 5938 MiB | 5529 MiB |
+| wall time | 17:44 | 16:50 |
 | 229 objects, linked app, 4 libs | reference | byte-identical contents |
 
 Both builds are cold (fresh cache directories). Warm-cache reuse was not run.
 
 Gates (`test/05_perf/compiler/driver/`):
-- `prehir_floor_rss_budget.shs` (new, 14 selftest fixtures). Budget per
+- `prehir_floor_rss_budget.shs` (new, 21 selftest fixtures). Budget per
   process: 96 MiB + 150 KiB per source row, between `load_sources:start` and
-  `parse:start`.
+  `parse:start`. A process that never reaches `parse:start` FAILs when its
+  phase-1 RSS is already over budget, also when it stops before
+  `load_sources:done`. Phase lines carry no process id, so two
+  different lines for one mark inside a process (interleaved children) are an
+  ERROR.
   - full CLI: base `FAIL — 1 process(es) checked, pre-parse RSS growth 3582 MiB (7271 rows) > budget 1161 MiB`,
-    fix `PASS — ... 934 MiB (7271 rows) <= budget 1161 MiB`;
+    fix `PASS — ... 933 MiB (7271 rows) <= budget 1161 MiB`;
   - `test_runner_new`: base `FAIL — 8 process(es) checked, pre-parse RSS growth 254 MiB (499 rows) > budget 169 MiB`,
-    fix `PASS — ... 115 MiB (499 rows) <= budget 169 MiB`.
+    fix `PASS — ... 112 MiB (499 rows) <= budget 169 MiB`.
 - `preclosed_alias_walk_rss_budget.shs`: default budget tightened from 1024 to
   512 MiB. Full CLI: base `FAIL — ... 589 MiB`, fix `PASS — ... 354 MiB`.
 
@@ -243,7 +250,7 @@ Gates (`test/05_perf/compiler/driver/`):
   | | shard 0 | shards 1-7 | verdict |
   |---|---|---|---|
   | base | 985 | 1219-1248 | PASS |
-  | fix | 1069 | 1606-1645 | FAIL |
+  | fix | 1079 | 1613-1639 | FAIL |
   | fix, `SIMPLE_PRECLOSED_ALIAS_INDEX=0` | 1064 | 1597-1619 | FAIL |
 
   - RSS is lower at every module index. Shard 1 at modules 1 / 130 / 260:
@@ -252,8 +259,22 @@ Gates (`test/05_perf/compiler/driver/`):
     1-7, 340 -> 391 MiB in shard 0.
   - The index-off control rules out the alias replay: every child walks there
     and the slope is the same.
-  - Cause not established. The later half of the HIR phase grows 48 MiB more
-    in shards 1-7 once phase 1 no longer leaves its scratch behind.
+  - **Retention per module did not change.** Probe builds (not committed)
+    printed `rt_heap_registry_count` and `rt_heap_aux_live_bytes` on every
+    phase line (base `46e95604f3e0e5dd`, fix `86c6bf5c51f332cd`):
+
+    | HIR phase | base | fix |
+    |---|---|---|
+    | heap objects added, modules 1 -> 260, shard 0 / shard 1 | 976,600 / 818,897 | 976,600 / 818,897 |
+    | later half, objects per module, shard 0 / shard 1 | 3852 / 3334 | 3852 / 3334 |
+    | later half, container KiB per module, shard 0 / shard 1 | 281 / 243 | 281 / 243 |
+    | heap objects at module 260, shard 0 / shard 1 | 3,628,358 / 3,476,554 | 3,279,010 / 3,005,779 |
+    | container bytes at module 260, shard 0 / shard 1 | 329 / 314 MiB | 241 / 222 MiB |
+
+    The fix holds 349,348 (shard 0) and 470,775 (shard 1) fewer objects at
+    every module and adds exactly as many per module as base. Only the RSS
+    layout moved: the same allocations reach fresh pages later in the phase.
+    The slope gate measures RSS, so it stays red; its budget is unchanged.
 - **Parse grows more on the full CLI**: +2503 MiB on base, +2718 MiB with
   the fix. Sampled once a second, the two curves cross several times and the
   difference appears in steps, not per file. Not attributed. Net at parse end
