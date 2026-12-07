@@ -383,4 +383,15 @@ Open pure-Simple work carried forward:
    evidence_required; the file passes the single-file check outright, exit
    0 both sides). Next frontier files by size: `process_ops` 59 (30 scalar
    + 29 value-bridge), `rapier2d_sffi` 48, `graphics2d_sffi` 48,
-   `audio_sffi` 36, `vulkan_sffi` 34.
+   `audio_sffi` 36, `vulkan_sffi` 34. Batch 22 (2026-12-07, #15048) took
+   `opengl_sffi` 17 (runtime's own rt_opengl_* wrappers — conventions
+   verified against the hosted-stub C, NOT public GL docs: bool
+   false-failed-or-no-backend, create_fbo negative-failed, is_available
+   1/0; baseline -17). Batch 23 (2026-12-07, #15052) took `simple_sdl3`
+   18 (the SDL3 family mirrors batch-9 glfw exactly, verified against
+   runtime_sdl3.c: available 1/0, create 0-failed, destroy WINDOW_STATUS,
+   pop returns event KIND 0-when-none, event-record getters; baseline
+   -18). Frontier remaining: audio_sffi 36, vulkan_sffi 34,
+   graphics2d_sffi 48, rapier2d_sffi 48, process_ops 59, then torch 138 /
+   sffi 121 / nogc_async_mut io 62 / simple_core 46 / engine2d 38 /
+   app-interpreter-ffi 17 and the rest.
