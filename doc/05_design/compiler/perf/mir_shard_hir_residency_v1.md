@@ -1,8 +1,9 @@
 # MIR shard worker HIR residency: bodies only for claimed modules
 
-Status: **helper + specs landed, pipeline wiring opt-in and default OFF**
-(`SIMPLE_MIR_SHARD_INTERFACE_HIR=1`). No RSS claim is made here; the
-measurement command is at the end and needs a native Stage 3 run.
+Status: **default ON in MIR shard workers since 2026-12-07** (`SIMPLE_MIR_SHARD_INTERFACE_HIR=0`
+opts out; the per-file unit arm stays opt-in). Objects were byte-identical with the
+arm on and off, and the HIR slope halved: see
+`doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md`.
 
 Related: `doc/05_design/compiler/incremental_build/mir_shard_export_summaries.md`
 (stage 1 landed, stage 2 "summary-only lowering" designed but not wired — this
