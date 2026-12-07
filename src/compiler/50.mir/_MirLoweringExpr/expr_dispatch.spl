@@ -59,6 +59,8 @@ use compiler.mir.mir_types.{MirType}
 use compiler.mir.mir_types.{LocalId}  # explicit: a glob is not an import-origin for surface projection
 use std.io_runtime.{env_get_opt}
 use compiler.common.value_access.{compiler_value_discriminant, compiler_value_payload, compiler_value_tuple_at}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.mir.mir_target_hir_symbol_writes.{mir_symbol_write_record}
 
 # Scalar-only tracking of the last resolved call local and callee symbol id
 # (module globals so MirLowering retains its exact transient-owner field layout).
@@ -4432,26 +4434,37 @@ impl MirLowering:
             return Some(text_local)
         None
 
-    me render_enum_payload_slot_text(raw: LocalId, slot_type: HirType, tuple_slot: bool, depth: i64) -> LocalId:
+    me render_enum_payload_slot_text(raw: LocalId, slot_type: HirType, tuple_slot: bool) -> LocalId:
         """Fresh tagged text of one enum payload slot, decoded by its DECLARED
         type exactly as a match binding decodes it (a single payload through
         decode_declared_enum_payload_slot, a 2+ slot tuple field through
-        decode_enum_tuple_payload_slot_v1): integers / floats / bool through
-        their rt_raw_*_to_string renderer, text copied, a nested user enum
-        rendered recursively, a struct / class as its `<Name>` / `<object>`
-        label. Any other slot type (arrays, dicts, Optionals, tuples, char,
-        generic type parameters) renders `<?>` (TODO 1007)."""
+        decode_enum_tuple_payload_slot_v1), in the interpreter's
+        value_to_string text (the oracle; payloads never render bare):
+        integers / floats / bool through their rt_raw_*_to_string renderer,
+        text copied, char through rt_char_from_code, an Optional in its
+        `Option::Some(v)` / `Option::None` form, an `[i64]` / `[text]` array
+        through rt_to_string (`[1, 2]`, elements unquoted), a nested user
+        enum through ITS shared render function, a struct / class as its
+        `<Name>` / `<object>` label, a tuple / dict as the interpreter's
+        constant `<tuple>` / `<dict>`. Arrays of any other element type and
+        generic type parameters render `<?>` (TODO 1007)."""
         var supported = false
         match slot_type.kind:
-            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str:
+            case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Optional(_):
                 supported = true
+            case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                match element.kind:
+                    case HirTypeKind.Int(64, true) | HirTypeKind.Str: supported = true
+                    case _: ()
+            case HirTypeKind.Tuple(_):
+                return self.emit_interpolation_segment("<tuple>")
+            case HirTypeKind.Dict(_, _):
+                return self.emit_interpolation_segment("<dict>")
             case HirTypeKind.Named(_, _):
                 val nested_owner = self.interp_enum_owner_id(slot_type)
                 if nested_owner < 0:
                     val label = self.nominal_interp_label(slot_type)
                     return self.emit_interpolation_segment(if label != "": label else: "<?>")
-                if depth >= 3:
-                    return self.emit_interpolation_segment(self.interp_short_name_label(nested_owner))
                 supported = true
             case _: ()
         if not supported:
@@ -4477,6 +4490,8 @@ impl MirLowering:
                 rendered = self.emit_interp_raw_render(as_f64, if bits == 32: "rt_raw_f32_to_string" else: "rt_raw_f64_to_string", MirType.f64())
             case HirTypeKind.Bool:
                 rendered = self.emit_interp_raw_render(value, "rt_raw_bool_to_string", MirType.i64())
+            case HirTypeKind.Char:
+                rendered = self.emit_interp_raw_render(value, "rt_char_from_code", MirType.i64())
             case HirTypeKind.Str:
                 # The stored payload text: copy it into a fresh string so
                 # freeing the render never frees the enum's own payload.
@@ -4484,45 +4499,243 @@ impl MirLowering:
                 val copied = self.emit_interpolation_concat(empty, mir_operand_copy(value))
                 self.emit_text_temp_free(empty.id)
                 rendered = Some(copied)
+            case HirTypeKind.Optional(_):
+                # decode_declared_enum_payload_slot remembered the Optional
+                # HIR type: the `{x:?}` render gives the Option form.
+                if val option_text = self.render_optional_interp_operand(value, true):
+                    match option_text.kind:
+                        case MirOperandKind.Copy(option_local):
+                            rendered = Some(option_local)
+                        case _: ()
+            case HirTypeKind.Array(_, _) | HirTypeKind.Slice(_):
+                # rt_to_string of an array always allocates (never the
+                # argument string itself): the result is a fresh temp.
+                rendered = self.emit_interp_raw_render(value, "rt_to_string", MirType.i64())
             case HirTypeKind.Named(_, _):
-                rendered = self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type), depth + 1)
+                rendered = Some(self.render_enum_interp_text(value, self.interp_enum_owner_id(slot_type)))
             case _: ()
         rendered ?? self.emit_interpolation_segment("<?>")
 
-    me render_enum_interp_text(word: LocalId, owner_id: i64, depth: i64 = 0) -> LocalId:
+    me render_enum_interp_text(word: LocalId, owner_id: i64) -> LocalId:
         """Fresh tagged text of a user-enum handle: its VARIANT, in every lane
         (owner decision 2026-12-07; the seed's text): `Color::Red`, payload
         slots positional in parentheses `Shape::Circle(2.0)` /
-        `Fig::Box(3, 4)`. The discriminant is read at runtime
-        (rt_enum_discriminant) and compared against the enum's static
-        variant table (enum_variant_index / _discriminants, the same tables
-        rt_enum_new's construction used); each variant arm emits its
-        constant `Enum::Variant` text and renders its payload slots by
-        their declared types (render_enum_payload_slot_text). An unknown
-        discriminant keeps the old constant `<Enum>` label."""
+        `Fig::Box(3, 4)`. Every site (plain / Optional / `d.get(k)`
+        interpolation, `.to_text()`, `print`) emits ONE call to the enum's
+        shared render function (enum_render_function_v1, TODO 1007), which
+        holds the per-variant branches once per module. An enum with no
+        variant table keeps the constant `<Enum>` label inline."""
+        val name = self.enum_render_function_v1(owner_id)
+        if name == "":
+            return self.emit_interpolation_segment(self.interp_short_name_label(owner_id))
+        val render_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str(name),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ))
+        var b = self.builder
+        val res = b.emit_call(render_fn, [mir_operand_copy(word)], MirType.i64())
+        self.builder = b
+        if val text_local = res:
+            self.mark_tagged_text_local(text_local.id)
+            self.fresh_text_temps[text_local.id] = true
+            return text_local
+        self.error_fatal("unable to emit enum render call", None)
+        self.emit_interpolation_segment(self.interp_short_name_label(owner_id))
+
+    me enum_render_table_key_v1(owner_id: i64) -> text:
+        """`q|<qualified key>` or `b|<bare name>` of the variant table that
+        renders enum `owner_id`, "" when none. The bare maps are last-wins
+        across modules: a contested bare name has no table."""
         val short_label = self.interp_short_name_label(owner_id)
         val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
-        var key = ""
-        var names: [text] = []
-        var discs: [i64] = []
         val qkey = self.enum_qualified_key(SymbolId(id: owner_id))
         if qkey != "":
             self.ensure_declaration_enum_runtime_v1(qkey)
             if self.enum_variant_index_q.has(qkey) and self.enum_variant_discriminants_q.has(qkey):
-                key = qkey
-                names = self.enum_variant_index_q[qkey]
-                discs = self.enum_variant_discriminants_q[qkey]
-        # The bare maps are last-wins across modules: a contested bare name
-        # keeps the `<Name>` label rather than another enum's variants.
+                val q_names = self.enum_variant_index_q[qkey]
+                val q_discs = self.enum_variant_discriminants_q[qkey]
+                if q_names.len() > 0 and q_names.len() == q_discs.len():
+                    return "q|" + qkey
+                return ""
         val bare_contested = self.enum_bare_ambiguous.has(short) and self.enum_bare_ambiguous[short]
-        if key == "" and short != "" and not bare_contested:
+        if short != "" and not bare_contested:
             self.ensure_declaration_enum_runtime_v1(short)
             if self.enum_variant_index.has(short) and self.enum_variant_discriminants.has(short):
-                key = short
-                names = self.enum_variant_index[short]
-                discs = self.enum_variant_discriminants[short]
-        if key == "" or names.len() == 0 or names.len() != discs.len():
-            return self.emit_interpolation_segment(short_label)
+                val b_names = self.enum_variant_index[short]
+                val b_discs = self.enum_variant_discriminants[short]
+                if b_names.len() > 0 and b_names.len() == b_discs.len():
+                    return "b|" + short
+        ""
+
+    me enum_render_function_v1(owner_id: i64) -> text:
+        """Name of the shared `fn(enum handle) -> text` render function of
+        enum `owner_id` in this module, emitting it on first demand ("" when
+        the enum has no variant table). One function per (module, variant
+        table): the name hashes both, so two modules or two same-named enums
+        never collide at link. It is published through native_trait_thunks
+        (the same list, so lambda lifts copy it in and back and both publish
+        lanes emit it). A placeholder is pushed BEFORE the body is lowered,
+        so a recursive enum (`Tree::Node(l: Tree, r: Tree)`) finds its own
+        name and calls itself instead of recursing at compile time. The
+        body is lowered with a fresh MirBuilder and every per-function
+        LocalId table saved and reset (reset_function_local_tracking), then
+        restored, so the caller's locals are never touched."""
+        val table_key = self.enum_render_table_key_v1(owner_id)
+        if table_key == "":
+            return ""
+        val short_label = self.interp_short_name_label(owner_id)
+        val short = if short_label.byte_len() > 2: short_label.substring(1, short_label.byte_len() - 1) else: ""
+        val name = "__enum_to_text_" + short + "_" + sha256_text(self.current_module_id + "\n" + table_key).substring(0, 16)
+        for existing in self.native_trait_thunks:
+            if existing.name == name: return name
+        val signature = MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false, params_known: true)
+        val symbol = self.symbols.define(name, SymbolKind.Function, None,
+            Span.empty(), Visibility.Private, false, None)
+        self.symbol_write_ledger = mir_symbol_write_record(self.symbol_write_ledger, "trait_thunk_writes", name, symbol.id)
+        var placeholder_builder = MirBuilder.new()
+        placeholder_builder.begin_function(symbol, name, signature, Span.empty())
+        placeholder_builder.set_terminator(MirTerminator.Unreachable)
+        val slot = self.native_trait_thunks.len()
+        self.native_trait_thunks.push(placeholder_builder.end_function())
+        val outer_builder = self.builder
+        val saved_1 = self.local_symbol_ids
+        val saved_2 = self.local_symbol_values
+        val saved_3 = self.local_symbol_index_slots
+        val saved_4 = self.local_hir_type_ids
+        val saved_5 = self.local_hir_type_values
+        val saved_6 = self.local_hir_type_isolation_states
+        val saved_7 = self.local_hir_type_resource_states
+        val saved_8 = self.bitfield_value_syms
+        val saved_9 = self.struct_value_syms
+        val saved_10 = self.optional_record_owners
+        val saved_11 = self.optional_record_literal_owners
+        val saved_12 = self.result_err_record_owners
+        val saved_13 = self.generic_instance_field_types
+        val saved_14 = self.generic_instance_field_struct_names
+        val saved_15 = self.runtime_array_locals
+        val saved_16 = self.runtime_dict_locals
+        val saved_17 = self.runtime_elem_value_type
+        val saved_18 = self.inferred_array_elem_state
+        val saved_19 = self.array_element_struct_syms
+        val saved_20 = self.runtime_value_local_ids
+        val saved_21 = self.tagged_text_locals
+        val saved_22 = self.fresh_text_temps
+        val saved_23 = self.decoded_text_option_locals
+        val saved_24 = self.exists_collection_locals
+        val saved_25 = self.option_none_locals
+        val saved_26 = self.empty_array_lit_locals
+        val saved_27 = self.option_value_locals
+        val saved_28 = self.native_trait_concrete_option_locals
+        val saved_29 = self.nil_locals
+        val saved_30 = self.untyped_result_ctor_locals
+        val saved_31 = self.untyped_ok_ctor_payload_types
+        val saved_32 = self.untyped_err_ctor_payload_types
+        val saved_33 = self.extern_result_locals
+        val saved_34 = self.static_scalar_locals
+        val saved_35 = self.exists_scalar_word_locals
+        val saved_36 = self.presence_word_locals
+        val saved_37 = self.resource_owned_locals
+        val saved_38 = self.consumed_resource_locals
+        val saved_39 = self.last_plain_struct_call_name
+        val saved_40 = self.last_plain_struct_call_local
+        val saved_41 = self.last_plain_method_factory_name
+        val saved_42 = self.last_plain_method_factory_local
+        val saved_43 = self.returned_struct_release_syms
+        val saved_44 = self.returned_struct_bound_locals
+        val saved_45 = self.returned_struct_inner_syms
+        val saved_46 = self.returned_struct_wrapped_syms
+        val saved_47 = self.returned_struct_wrapped_array_syms
+        val saved_48 = self.returned_struct_release_frames
+        val saved_49 = self.literal_struct_release_syms
+        val saved_50 = self.literal_struct_lend_count
+        self.reset_function_local_tracking()
+        var builder = MirBuilder.new()
+        builder.module = outer_builder.module
+        builder.begin_function(symbol, name, signature, Span.empty())
+        var argument = LocalId(id: -1)
+        # begin_function's Arg locals are authoritative; bootstrap mode
+        # omits the return local, so never assume the argument's LocalId.
+        for local in builder.locals:
+            match local.kind:
+                case LocalKind.Arg(0): argument = local.id
+                case _: ()
+        self.builder = builder
+        val rendered = self.emit_enum_render_body_v1(argument, table_key, short)
+        var done = self.builder
+        done.set_terminator(MirTerminator.Ret(Some(mir_operand_copy(rendered))))
+        val function = done.end_function()
+        var outer = outer_builder
+        outer.module = done.module
+        self.builder = outer
+        self.local_symbol_ids = saved_1
+        self.local_symbol_values = saved_2
+        self.local_symbol_index_slots = saved_3
+        self.local_hir_type_ids = saved_4
+        self.local_hir_type_values = saved_5
+        self.local_hir_type_isolation_states = saved_6
+        self.local_hir_type_resource_states = saved_7
+        self.bitfield_value_syms = saved_8
+        self.struct_value_syms = saved_9
+        self.optional_record_owners = saved_10
+        self.optional_record_literal_owners = saved_11
+        self.result_err_record_owners = saved_12
+        self.generic_instance_field_types = saved_13
+        self.generic_instance_field_struct_names = saved_14
+        self.runtime_array_locals = saved_15
+        self.runtime_dict_locals = saved_16
+        self.runtime_elem_value_type = saved_17
+        self.inferred_array_elem_state = saved_18
+        self.array_element_struct_syms = saved_19
+        self.runtime_value_local_ids = saved_20
+        self.tagged_text_locals = saved_21
+        self.fresh_text_temps = saved_22
+        self.decoded_text_option_locals = saved_23
+        self.exists_collection_locals = saved_24
+        self.option_none_locals = saved_25
+        self.empty_array_lit_locals = saved_26
+        self.option_value_locals = saved_27
+        self.native_trait_concrete_option_locals = saved_28
+        self.nil_locals = saved_29
+        self.untyped_result_ctor_locals = saved_30
+        self.untyped_ok_ctor_payload_types = saved_31
+        self.untyped_err_ctor_payload_types = saved_32
+        self.extern_result_locals = saved_33
+        self.static_scalar_locals = saved_34
+        self.exists_scalar_word_locals = saved_35
+        self.presence_word_locals = saved_36
+        self.resource_owned_locals = saved_37
+        self.consumed_resource_locals = saved_38
+        self.last_plain_struct_call_name = saved_39
+        self.last_plain_struct_call_local = saved_40
+        self.last_plain_method_factory_name = saved_41
+        self.last_plain_method_factory_local = saved_42
+        self.returned_struct_release_syms = saved_43
+        self.returned_struct_bound_locals = saved_44
+        self.returned_struct_inner_syms = saved_45
+        self.returned_struct_wrapped_syms = saved_46
+        self.returned_struct_wrapped_array_syms = saved_47
+        self.returned_struct_release_frames = saved_48
+        self.literal_struct_release_syms = saved_49
+        self.literal_struct_lend_count = saved_50
+        var thunks = self.native_trait_thunks
+        thunks[slot] = function
+        self.native_trait_thunks = thunks
+        name
+
+    me emit_enum_render_body_v1(word: LocalId, table_key: text, short: text) -> LocalId:
+        """The body of a shared enum render function (enum_render_function_v1):
+        the discriminant is read at runtime (rt_enum_discriminant) and
+        compared against the enum's static variant table (enum_variant_index
+        / _discriminants, the same tables rt_enum_new's construction used);
+        each variant arm emits its constant `Enum::Variant` text and renders
+        its payload slots by their declared types
+        (render_enum_payload_slot_text). An unknown discriminant renders the
+        constant `<Enum>` label."""
+        val short_label = "<" + short + ">"
+        val is_q = table_key.starts_with("q|")
+        val key = table_key.substring(2, table_key.byte_len())
+        val names: [text] = if is_q: self.enum_variant_index_q[key] else: self.enum_variant_index[key]
+        val discs: [i64] = if is_q: self.enum_variant_discriminants_q[key] else: self.enum_variant_discriminants[key]
         val disc_fn = MirOperand(kind: MirOperandKind.Const(
             MirConstValue.Str("rt_enum_discriminant"),
             MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -4579,7 +4792,7 @@ impl MirLowering:
                         val slot_index = b_slot.emit_const_int(si)
                         slot_raw = b_slot.emit_call(tuple_get_fn, [mir_operand_copy(payload_word), mir_operand_copy(slot_index)], MirType.i64()) ?? payload_word
                         self.builder = b_slot
-                    val slot_text = self.render_enum_payload_slot_text(slot_raw, slot_types[si], slot_types.len() > 1, depth)
+                    val slot_text = self.render_enum_payload_slot_text(slot_raw, slot_types[si], slot_types.len() > 1)
                     val with_slot = self.emit_interpolation_concat(with_sep, mir_operand_copy(slot_text))
                     self.emit_text_temp_free(with_sep.id)
                     self.emit_text_temp_free(slot_text.id)

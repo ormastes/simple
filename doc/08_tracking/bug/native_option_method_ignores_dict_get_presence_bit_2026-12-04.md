@@ -559,12 +559,38 @@ added); fix 78/78 on the rebased head (with the uncommitted
 Evidence is MIR shape + the pure-Simple interpreter on the seed; native e2e
 still awaits a self-hosted binary (P4 row 882).
 
-**Remaining (TODO 1007).** Payload slots of other types render `<?>`:
-arrays, dicts, Optionals, tuples, char, generic type parameters (a `T` slot
-of a generic enum). A variant whose payload types are not retained renders
-its bare name. A bare native `print c` that reaches `rt_to_string` is not
-covered (not measured). Code size: each interpolation site emits one arm
-per variant, multiplied through nested enums (to depth 3); the follow-up is
-one out-of-line render helper per enum. The interpreter prints struct-payload
-slots in construction order (named construction in declaration order is
-pinned). Seed defects above.
+**Shared render function per enum (2026-12-07, branch work/enum-render-shared-fn).**
+The per-site inline branches are gone. `render_enum_interp_text` now emits ONE
+call to `__enum_to_text_<Enum>_<hash16>` (`fn(enum handle) -> text`, the hash
+over `current_module_id` + the variant-table key, so two modules or two
+same-named enums never collide), emitted once per module by
+`enum_render_function_v1` with the old body (`emit_enum_render_body_v1`). It
+is published through `native_trait_thunks` (lambda lifts copy that list in and
+back, both publish lanes emit it). A placeholder is pushed before the body is
+lowered, so a recursive enum (`Tree::Node(l: Tree, r: Tree)`) calls itself:
+the depth-3 cap is gone. The body is lowered on a fresh `MirBuilder` with
+every `reset_function_local_tracking` table saved, reset and restored (LocalIds
+restart at 0; a leaked `fresh_text_temps[n]` would free a caller temp).
+Nested enum slots call the nested enum's function. Payload slots now follow
+the interpreter's `value_to_string` (payloads never render bare): char via
+`rt_char_from_code`, Optional as `Option::Some(v)` / `Option::None` (the
+`{x:?}` render), `[i64]` / `[text]` via `rt_to_string` (`[1, 2]`, unquoted),
+tuple / dict as the interpreter's constant `<tuple>` / `<dict>` (pinned by an
+interpreter spec; the C `rt_to_string` would print `(a, b)` / `{k: v}`, so it
+is deliberately not used). `print c` / `println` / `eprint` of a user enum
+(`lower_bootstrap_print_call`) now calls the same function instead of the
+numeric arm, and frees the text after printing.
+Specs: `optional_interpolation_render_spec` 84/84 (was 78; 13 red before the
+fix: 8 existing enum cases rewritten to inspect the helper, 5 new — one helper
+for 4 sites in 2 functions, recursive enum, lambda lift, `print c`,
+char/Optional/array/tuple/dict slots — plus 1 interpreter pin), seed with the
+uncommitted `sffi_env_get` stub.
+
+**Remaining (TODO 1007).** A generic `T` payload slot still renders `<?>`
+(the function is per enum, not per instantiation; the site's type args are
+not threaded in). Arrays of any element type other than `i64` / `text` render
+`<?>` (`rt_to_string` element text not proven equal to the interpreter's for
+floats / enums / nested arrays). A variant whose payload types are not
+retained renders its bare name. The interpreter prints struct-payload slots
+in construction order (named construction in declaration order is pinned).
+Seed defects above. Native e2e still awaits a self-hosted binary (P4 row 882).
