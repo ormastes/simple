@@ -1703,6 +1703,65 @@ fn set_nested_path(root: &mut Value, steps: &[FieldStep], new: Value) -> bool {
     }
 }
 
+static DEBUG_WBMA: LazyLock<bool> = LazyLock::new(|| std::env::var("SIMPLE_DEBUG_WBMA").is_ok());
+
+fn is_non_writeback_scalar_type(ty: &Type) -> bool {
+    match ty {
+        Type::Simple(name) => matches!(
+            name.as_str(),
+            "i8" | "i16"
+                | "i32"
+                | "i64"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "usize"
+                | "f32"
+                | "f64"
+                | "bool"
+                | "text"
+                | "str"
+                | "char"
+                | "unit"
+                | "void"
+                | "()"
+                | "nil"
+        ),
+        Type::Tuple(elems) => elems.is_empty(),
+        Type::Function { .. } => true,
+        Type::Optional(inner) => is_non_writeback_scalar_type(inner),
+        Type::Capability { capability, inner } => {
+            *capability != simple_parser::ast::ReferenceCapability::Exclusive
+                && is_non_writeback_scalar_type(inner)
+        }
+        _ => false,
+    }
+}
+
+/// Fast O(params) predicate returning true when any non-skipped parameter of
+/// `func` can participate in container, object/struct, `mut`, or `me self`
+/// writeback. Scalar-only non-mut functions short-circuit both parking and
+/// writeback with zero heap allocations.
+fn func_has_writeback_candidates(func: &FunctionDef, self_mode: SelfMode) -> bool {
+    func.params.iter().any(|p| {
+        if self_mode == SelfMode::SkipSelf && p.name == METHOD_SELF {
+            return false;
+        }
+        if p.mutability.is_mutable() {
+            return true;
+        }
+        if p.name == METHOD_SELF && func.is_me_method {
+            return true;
+        }
+        match &p.ty {
+            Some(ty) => !is_non_writeback_scalar_type(ty),
+            None => true,
+        }
+    })
+}
+
 fn park_written_back_arguments(
     func: &FunctionDef,
     args: &[Argument],
@@ -1710,6 +1769,32 @@ fn park_written_back_arguments(
     classes: &HashMap<String, Arc<ClassDef>>,
     self_mode: SelfMode,
 ) -> Vec<ParkedArg> {
+    if args.is_empty() || !func_has_writeback_candidates(func, self_mode) {
+        return Vec::new();
+    }
+    let has_parkable_ident = args.iter().any(|arg| {
+        if let Expr::Identifier(caller) = &arg.value {
+            if caller == METHOD_SELF && self_mode == SelfMode::SkipSelf {
+                return false;
+            }
+            outer_env.is_local(caller.as_str())
+                && matches!(
+                    outer_env.get(caller.as_str()),
+                    Some(
+                        Value::Array(_)
+                            | Value::ByteArray(_)
+                            | Value::Dict(_)
+                            | Value::Tuple(_)
+                            | Value::Object { .. }
+                    )
+                )
+        } else {
+            false
+        }
+    });
+    if !has_parkable_ident {
+        return Vec::new();
+    }
     let Some(bindings) = identifier_arg_bindings(func, args, self_mode) else {
         return Vec::new();
     };
@@ -2195,7 +2280,18 @@ fn write_back_mutable_arguments(
     classes: &HashMap<String, Arc<ClassDef>>,
     self_mode: SelfMode,
 ) {
-    if std::env::var("SIMPLE_DEBUG_WBMA").is_ok() {
+    if args.is_empty() || !func_has_writeback_candidates(func, self_mode) {
+        return;
+    }
+    let has_writeback_arg = args.iter().enumerate().any(|(idx, arg)| match &arg.value {
+        Expr::Identifier(caller) => !(caller == METHOD_SELF && self_mode == SelfMode::SkipSelf),
+        Expr::FieldAccess { .. } => arg.name.is_none(),
+        _ => arg.name.is_none() && arg_places.get(idx).is_some_and(Option::is_some),
+    });
+    if !has_writeback_arg {
+        return;
+    }
+    if *DEBUG_WBMA {
         eprintln!(
             "[wbma-enter] func={} nargs={} outer_env_has_b={}",
             func.name,
@@ -2408,7 +2504,7 @@ fn write_back_mutable_arguments(
                 {
                     continue;
                 }
-                if std::env::var("SIMPLE_DEBUG_WBMA").is_ok() {
+                if *DEBUG_WBMA {
                     eprintln!(
                         "[wbma-ident] func={} caller_name={} param_name={} callee_present={} outer_has={}",
                         func.name,
@@ -3231,5 +3327,44 @@ mod tests {
         });
         MODULE_GLOBALS.with(|cell| cell.borrow_mut().clear());
         CURRENT_EXEC_MODULE.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    fn parse_fn(src: &str) -> FunctionDef {
+        let mut parser = Parser::new(src);
+        let module = parser.parse().expect("parse fn");
+        module
+            .items
+            .into_iter()
+            .find_map(|node| match node {
+                Node::Function(function) => Some(function),
+                _ => None,
+            })
+            .expect("function item")
+    }
+
+    #[test]
+    fn writeback_candidates_short_circuits_scalar_only_functions() {
+        let scalar_fn = parse_fn("fn add(a: i64, b: text, c: bool, d: i64?, e: ()) -> i64:\n    0\n");
+        assert!(!func_has_writeback_candidates(&scalar_fn, SelfMode::IncludeSelf));
+        assert!(!func_has_writeback_candidates(&scalar_fn, SelfMode::SkipSelf));
+
+        let skip_self_fn = parse_fn("fn method_add(self: MyObj, x: i64) -> i64:\n    x\n");
+        assert!(!func_has_writeback_candidates(&skip_self_fn, SelfMode::SkipSelf));
+        assert!(func_has_writeback_candidates(&skip_self_fn, SelfMode::IncludeSelf));
+    }
+
+    #[test]
+    fn writeback_candidates_detects_mut_container_struct_and_untyped_params() {
+        let mut_fn = parse_fn("fn bump(mut x: i64):\n    x = x + 1\n");
+        assert!(func_has_writeback_candidates(&mut_fn, SelfMode::IncludeSelf));
+
+        let arr_fn = parse_fn("fn push_it(xs: [i64], v: i64):\n    0\n");
+        assert!(func_has_writeback_candidates(&arr_fn, SelfMode::IncludeSelf));
+
+        let struct_fn = parse_fn("fn touch(s: MyStruct, v: i64):\n    0\n");
+        assert!(func_has_writeback_candidates(&struct_fn, SelfMode::IncludeSelf));
+
+        let untyped_fn = parse_fn("fn dyn_fn(x):\n    x\n");
+        assert!(func_has_writeback_candidates(&untyped_fn, SelfMode::IncludeSelf));
     }
 }
