@@ -58,3 +58,14 @@ To prevent duplicate caches, parallel manifests, or slim-core closure bloat (`CL
 4. **SPipe Discipline:** Executable `.spl` specs live only under `test/`; `doc/06_spec/` holds Markdown manuals only (`find doc/06_spec -name '*_spec.spl' | wc -l` = `0`). Use built-in matchers only; no `pass_todo`, no `expect(true).to_equal(true)`, no stubs.
 5. **Direct Env/Runtime Guard:** `sh scripts/audit/direct-env-runtime-guard.shs --working` and `--staged` must pass on every lane.
 6. **Honest Measurement & Provenance:** Record exact compiler/runtime SHA-256 and `bun`/`go`/`clang`/`lld` versions; never fabricate numbers; mark absent peers `unavailable`.
+
+## 4. Go-Competitive Native Build Plan Addendum (2026-12-07)
+
+- **Primary plan:** [Making Simple Competitive with Go on Native Builds](making_simple_competitive_with_go_native_builds_2026-12-07.md) (audited at `aa3759c3c31a`).
+- **Carbon integration addendum:** [Making Simple Competitive with Go on Native Builds — Carbon Addendum](making_simple_competitive_with_go_native_builds_carbon_addendum_2026-12-07.md).
+- **Root-cause driver & SCV analysis:** [3 SCV Issues Report](../../../09_report/perf/3_scv_issues.md).
+- **Extended waves integrated into this roadmap:**
+  - `BP-W0B-GO-NATIVE-PLAN` (Wave 0B): Plan preservation + Carbon addendum + agent-task linkage.
+  - `BP-W4B-COMP-LINK-OPT` (Wave 4B): Real `iface_digest` prebuilt sidecars, early warm restore + 1-dirty-file inline path, explicit native no-Git SCV mode, 3-way compiler/linker/runtime packaging orthogonality + `PhaseSpanTrackerV1`, `rt_core` vs `rt_glfw` archive split, link replay manifest + `latency|throughput` mode + cached ELF GC.
+  - `BP-W5-BUN-WEB` (Wave 5, extended): 2x2x2 static/shared factorial sweep, isolated compile-only & link-only replay lanes, and Go/Bun native parity matrix.
+  - `BP-W6-CARBON-VERIFY` (Wave 6, extended): Matched rebuilt Stage 3/4 compiler+linker verification vs Go & Bun + Phase 2 follow-ups (`release/1.0.0` baseline gates and cross-app library proof).
