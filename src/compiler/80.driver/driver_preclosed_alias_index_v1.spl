@@ -11,7 +11,8 @@
 # load, and it grows the process by more than 10 GiB.
 #
 # By default (SIMPLE_PRECLOSED_ALIAS_INDEX!=0/false/off) the first consumer
-# with a HIR queue publishes the alias rows to `<hir_queue>/preclosed_alias.idx`
+# with a queue (the HIR queue, else the MIR shard queue) publishes the alias
+# rows to `<queue>/preclosed_alias.idx`
 # (pid-unique temp file + atomic rename) and every later consumer rebuilds the
 # same rows from it: zero resolutions, one file read. Only a successful walk is
 # published. The header binds the index to a stamp over every input the walk
@@ -25,8 +26,8 @@ use compiler.common.driver_core_types.{SourceFile}
 use compiler.driver.driver_preclosed_source_aliases.{driver_preclosed_source_aliases_v1}
 use compiler.driver.driver_source_loading.{
     driver_entry_resolver_cache_release_v1,
-    driver_entry_sync_resolver_cwd_v1}
-use std.common.crypto.sha256.{sha256_text}
+    driver_entry_sync_resolver_cwd_v1,
+    driver_scratch_sha256_text_v1}
 use std.io_runtime.{file_exists, file_read, file_write, file_rename, file_delete, getpid}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_cwd}
 
@@ -48,6 +49,15 @@ pub fn preclosed_alias_index_enabled_v1(raw: text) -> bool:
 pub fn preclosed_alias_index_path_v1(queue: text) -> text:
     "{queue}/preclosed_alias.idx"
 
+# The directory one selection's consumers share the index through: the HIR
+# queue, else the MIR shard queue. A MIR shard child has no HIR queue, so
+# every child used to repeat the walk (~0.6 GB and ~25 s each on the full
+# CLI); now the first child publishes and its siblings replay.
+# reason: picks one of two raw queue directory paths read from the environment
+@allow(primitive_api)
+pub fn preclosed_alias_index_queue_v1(hir_queue: text, mir_queue: text) -> text:
+    if hir_queue != "": hir_queue else: mir_queue
+
 fn _pai_field_v1(value: text) -> text:
     "{value.byte_len()}:{value}"
 
@@ -57,8 +67,8 @@ pub fn preclosed_alias_index_stamp_v1(sources: [SourceFile], roots: [text], snap
         library_mode: text, ambient: [text]) -> text:
     var parts: [text] = []
     for source in sources:
-        parts.push(sha256_text(_pai_field_v1(source.path) + _pai_field_v1(source.authored_path) +
-            _pai_field_v1(source.module_name) + sha256_text(source.content)))
+        parts.push(driver_scratch_sha256_text_v1(_pai_field_v1(source.path) + _pai_field_v1(source.authored_path) +
+            _pai_field_v1(source.module_name) + driver_scratch_sha256_text_v1(source.content)))
     var settings = _pai_field_v1(snapshot_root) + _pai_field_v1(library_mode)
     settings = settings + "roots={roots.len()};"
     for root in roots:
@@ -66,8 +76,8 @@ pub fn preclosed_alias_index_stamp_v1(sources: [SourceFile], roots: [text], snap
     settings = settings + "ambient={ambient.len()};"
     for value in ambient:
         settings = settings + _pai_field_v1(value)
-    parts.push(sha256_text(settings))
-    sha256_text(parts.join(","))
+    parts.push(driver_scratch_sha256_text_v1(settings))
+    driver_scratch_sha256_text_v1(parts.join(","))
 
 # Inputs the resolver reads that the walk's signature does not show.
 fn _pai_ambient_v1() -> [text]:

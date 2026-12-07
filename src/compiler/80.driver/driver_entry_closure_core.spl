@@ -103,6 +103,21 @@ fn _driver_resolver_scratch_finish_v1():
         ended = rt_transient_array_scope_end()
     if not ended: panic("resolver scratch end failed")
 
+# Whole-text SHA-256 whose byte-array scratch dies with the call. sha256_text
+# widens the text to a [u8] the no-GC runtime never frees outside a scope:
+# measured 2026-12-07 on a full-CLI MIR shard child, ~9.6 retained KiB per
+# source KiB at each whole-inventory digest pass (579 MiB in the phase-1 owner
+# copy alone). Only the 64-byte digest is promoted. A caller's own scope is
+# kept (the digest then lives as long as that scope). Bug:
+# doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md
+# reason: digest of raw source text; the result is the lowercase hex digest
+@allow(primitive_api)
+pub fn driver_scratch_sha256_text_v1(data: text) -> text:
+    val scratch = _driver_resolver_scratch_begin_v1()
+    val digest = sha256_text(data)
+    _driver_resolver_scratch_end_text_v1(scratch, digest)
+    digest
+
 @unsafe(reason: "raw source-path probe; false includes absent, inaccessible, or provider failure", capabilities: [ffi])
 extern fn rt_file_exists(path: text) -> bool
 @unsafe(reason: "raw canonical-path lookup; empty text is the unresolved or provider-failure sentinel", capabilities: [ffi])
@@ -272,10 +287,21 @@ pub fn driver_entry_resolver_cache_release_v1():
     _g_resolved_entry_import_cache = {}
 
 fn _driver_sync_scv_snapshot_cache_v1() -> text:
+    # The SOSIX getter widens the key and the value to byte arrays to admit
+    # them as UTF-8, and the no-GC runtime keeps both: ~31 KiB per call with a
+    # snapshot-root value, 231 MiB over the 7,271 cached physical-key lookups
+    # of the full-CLI phase-1 owner copy (2026-12-07). Read it in scratch and
+    # keep only a changed root. A caller's own scope is kept.
+    val scratch = _driver_resolver_scratch_begin_v1()
     val snap = (sosix_env_get_nullable("SIMPLE_SCV_SNAPSHOT_ROOT") ?? "") + ""
-    if snap != _g_last_scv_snapshot_root:
-        driver_entry_resolver_cache_release_v1()
-        _g_last_scv_snapshot_root = snap
+    if snap == _g_last_scv_snapshot_root:
+        if scratch:
+            _driver_resolver_scratch_pause_v1()
+            _driver_resolver_scratch_finish_v1()
+        return _g_last_scv_snapshot_root
+    _driver_resolver_scratch_end_text_v1(scratch, snap)
+    driver_entry_resolver_cache_release_v1()
+    _g_last_scv_snapshot_root = snap
     snap
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_entry_sync_resolver_cwd_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
@@ -2584,7 +2610,7 @@ pub fn _driver_collect_frozen_compiler_source_v1(
         return Err("frozen-source-unreadable")
     val content = loaded.unwrap()
     if content.byte_len() != expected_bytes or
-            sha256_text(content) != expected_digest:
+            driver_scratch_sha256_text_v1(content) != expected_digest:
         return Err("frozen-source-content-mismatch")
     val sources = _driver_module_aliases_with_closure(
         path, content, _driver_module_name_from_path(path), true)

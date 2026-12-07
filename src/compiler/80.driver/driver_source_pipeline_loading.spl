@@ -48,6 +48,7 @@ use compiler.driver.driver_source_loading.{
     _driver_collect_explicit_compiler_source,
     _driver_collect_frozen_compiler_source_v1,
     _driver_physical_source_key,
+    driver_scratch_sha256_text_v1,
     _driver_physical_source_key_strict_v1,
     _driver_cached_entry_source_scan,
     driver_entry_scan_cache_release,
@@ -57,7 +58,7 @@ use compiler.driver.driver_source_loading.{
     _driver_unique_physical_sources
 }
 use compiler.driver.driver_preclosed_alias_index_v1.{driver_preclosed_source_aliases_indexed_v1,
-    preclosed_alias_index_enabled_v1, PRECLOSED_ALIAS_INDEX_ENV_V1}
+    preclosed_alias_index_enabled_v1, preclosed_alias_index_queue_v1, PRECLOSED_ALIAS_INDEX_ENV_V1}
 use compiler.common.library_mode_policy_v1.{library_mode_closure_digest_v1,
     library_mode_options_error_v1, library_mode_import_key_v1}
 use compiler.driver.driver_library_mode_resolution_v1.{driver_library_mode_selected_v1, driver_library_mode_resolve_v1,
@@ -1438,12 +1439,14 @@ impl CompilerDriver:
         # its entry-source semantics.
         if admitted_preclosed.is_some():
             # One alias walk per frozen selection, not per consumer process:
-            # later unit children replay the first walk's rows from the HIR
-            # queue (driver_preclosed_alias_index_v1.spl).
+            # later unit children replay the first walk's rows from the HIR queue,
+            # later MIR shard children from the MIR shard queue
+            # (driver_preclosed_alias_index_v1.spl).
             match driver_preclosed_source_aliases_indexed_v1(all_sources,
                     closure_source_roots, preclosed_snapshot_root, self.ctx.options.library_mode,
                     preclosed_alias_index_enabled_v1(sosix_env_get_nullable(PRECLOSED_ALIAS_INDEX_ENV_V1) ?? ""),
-                    sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? ""):
+                    preclosed_alias_index_queue_v1(sosix_env_get_nullable("SIMPLE_HIR_SHARD_QUEUE") ?? "",
+                        sosix_env_get_nullable("SIMPLE_MIR_SHARD_QUEUE") ?? "")):
                 case Ok(sources): all_sources = sources
                 case Err(reason):
                     self.ctx.add_error(reason)
@@ -1542,7 +1545,7 @@ impl CompilerDriver:
             if identity_by_physical_path.contains_key(physical_key):
                 owned_identity = identity_by_physical_path[physical_key]
             else:
-                owned_identity = sha256_text(owned_content)
+                owned_identity = driver_scratch_sha256_text_v1(owned_content)
                 identity_by_physical_path[physical_key] = owned_identity
             owned_identities = owned_identities.push(owned_identity)
             owned_module_names = owned_module_names.push(
@@ -1616,6 +1619,7 @@ impl CompilerDriver:
                 evidence = driver_visibility_evidence_copy_v1(observations)
             visibility_evidence.push(evidence)
             all_sources[source_row] = source_file_with_manifest_evidence_v1(all_sources[source_row], evidence)
+        log_phase("phase1:load_sources:visibility_evidence:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         self.ctx.source_manifest_evidence_owner_v1 = visibility_evidence
         self.ctx.sources = all_sources
         # Capture compact public facets from the actual admitted source list,
@@ -1647,6 +1651,7 @@ impl CompilerDriver:
                 case Err(reason):
                     self.ctx.add_error("native source interface index refused: " + reason)
                     return (self.ctx, false)
+        log_phase("phase1:load_sources:interface_index:done", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
         self.ctx.native_module_input_fact_snapshots_v1 = {}
         # Canonical phase-1 owners now retain the source bodies. Drop the
         # duplicate scan payloads before parsing/lowering grows compiler RSS.

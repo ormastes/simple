@@ -12,6 +12,9 @@ use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_regi
 use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
+    transient_scope_end, transient_promote}
 
 struct NativeSourceInterfaceFactV1:
     path: text
@@ -32,6 +35,30 @@ fn native_source_interface_fact_ok_v1(
     val decls = native_interface_decls_v1(content)
     NativeSourceInterfaceFactV1(path, source_digest,
         native_interface_whole_digest_v1(decls), decls, true, true, "ok")
+
+# One source's fact, sliced in its own transient scratch scope. The slicer
+# splits the whole body into lines, trims and re-joins them and digests every
+# declaration; unscoped, all of that stayed for the life of the process:
+# measured 2026-12-07 on a full-CLI MIR shard child, the whole-inventory index
+# (4,278 bodies) grew RSS by 1,075 MiB in 9.5 s between `owner_copy:done` and
+# `fingerprint:start`. Only the fact (its declarations' names, tokens and
+# digests) is promoted. `path` and `source_digest` belong to the caller. A
+# caller's own scope is kept. Bug:
+# doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md
+fn native_source_interface_fact_scratch_v1(
+    path: text, source_digest: text, content: text
+) -> NativeSourceInterfaceFactV1:
+    val scoped = transient_array_scope_state_v1() == 0 and transient_scope_begin()
+    val fact = native_source_interface_fact_ok_v1(path, source_digest, content)
+    if not scoped:
+        return fact
+    if not transient_scope_pause(): panic("native source interface scratch pause failed")
+    val owned = transient_promote(fact)
+    if not transient_scope_end(): panic("native source interface scratch end failed")
+    if owned:
+        return fact
+    # The fact was released with the scope; slice again unscoped.
+    native_source_interface_fact_ok_v1(path, source_digest, content)
 
 # Surfaces address a dependency by its ABSOLUTE canonical path, while the
 # admitted sources keep the path they were loaded under (usually relative).
@@ -148,14 +175,14 @@ fn native_source_interface_index_build_v1(
             else:
                 val resolved_content = sources[resolved_index].content
                 val source_digest = if captured_digests.has(path): captured_digests[path] else: sha256_text(resolved_content)
-                facts[path] = native_source_interface_fact_ok_v1(path,
+                facts[path] = native_source_interface_fact_scratch_v1(path,
                     source_digest, resolved_content)
                 digest_count = digest_count + 1
         else:
             # The supplied digest map is a projection of the existing phase1
             # source owner, not a caller-provided metadata admission shortcut.
             val source_digest = if captured_digests.has(path): captured_digests[path] else: sha256_text(content)
-            facts[path] = native_source_interface_fact_ok_v1(path,
+            facts[path] = native_source_interface_fact_scratch_v1(path,
                 source_digest, content)
             digest_count = digest_count + 1
     NativeSourceInterfaceIndexV1(native_source_interface_canonical_keys_v1(facts, paths),

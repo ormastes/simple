@@ -3,7 +3,8 @@
 Status: PARTLY FIXED. Interface-only HIR residency is now the default in every
 MIR shard worker. The per-module HIR slope roughly halves. It is still linear
 in module count, so the 6 GB build-tree target is NOT reached; see
-"What remains".
+"What remains". The frontend floor before HIR fell from 6.4 GB to 4.0 GB at
+parse end on the full CLI; see "Pre-HIR floor".
 
 ## Symptom
 
@@ -131,13 +132,139 @@ Gate: `test/05_perf/compiler/hir/hir_rss_slope_budget.shs --phase-log <log>`
    - The claim-time reload (`hir_cache_reload_body_v1`) promotes the full
      module and is never freed: ~1/8 of the closure per shard.
    - Next step: release it after that module's MIR is produced.
-3. **Frontend floor is ~6.5 GB before HIR** on the full CLI.
-   - owner copy: +1.0 GB;
-   - `owner_copy:done -> fingerprint:start`: +1.2 GB, unattributed;
-   - parse: +2.6 GB.
-   - This alone exceeds 6 GB, independent of HIR.
+3. **Frontend floor before HIR** on the full CLI: 6.4 GB at parse end, now
+   4.0 GB (see "Pre-HIR floor" below).
+   - parse: +2.7 GB, 19 min. This is now the largest single step and is not
+     attributed.
+   - phase 1: +0.9 GB, of which the alias walk in shard 0 is 354 MiB.
 4. **MIR phase peak.** On the 260-module closure, one shard child peaks at
-   5.8 GB during MIR while its HIR end is 1.1 GB. That is not yet attributed.
-5. **Repeated alias walk per MIR shard child** (unchanged): ~0.6 GB and 25 s
-   each, because the shared alias index is published only when a HIR queue
-   exists.
+   5.5 GB during MIR while its HIR end is 0.9-1.0 GB. That is not yet
+   attributed.
+5. **Alias walk in the first MIR shard child**: 354 MiB and 25 s. Shards 1-7
+   now replay the first child's index (see below).
+
+## Pre-HIR floor (follow-up, same day)
+
+Release `ef9d37bf43a`, seed `c688899df5f4d1b1`, same route and env as above.
+- base stage2 `177170526665e423`;
+- fix stage2 `68e25ab903e4c3f6` (same tree plus this change).
+
+### Attribution: full CLI (4,278 selected sources, 7,271 rows), MIR shard 0
+
+RSS in MiB at each phase mark. The marks `visibility_evidence:done` and
+`interface_index:done` are new; the base columns for them come from a base
+build with only the marks added (`aad6f638c937af6e`).
+
+| mark | base | fix | step, base -> fix |
+|---|---|---|---|
+| `load_sources:start` | 360 | 360 | |
+| `seeded` (frozen read + digest check) | 1133 | 585 | +773 -> +225 |
+| `bulk:done` (alias walk) | 1723 | 939 | +590 -> +354 |
+| `owner_copy:done` | 2739 | 1036 | +1016 -> +97 |
+| `visibility_evidence:done` | 2859 | 1118 | +119 -> +82 |
+| `interface_index:done` | 3934 | 1285 | +1075 -> +167 |
+| `parse:start` | 3943 | 1294 | +9 -> +9 |
+| `parse:returned` | 6446 | 4012 | +2503 -> +2718 |
+
+So the "+1.2 GB, unattributed" was the whole-inventory source interface index
+(1,075 MiB) plus manifest evidence (119 MiB). Total source text is ~96 MiB over
+the 7,271 rows, so none of these steps is source text held twice. They are
+scratch that the no-GC runtime never frees outside a transient scope:
+
+1. **Interface index, 1,075 MiB.** `native_interface_decls_v1` splits each body
+   into lines, trims and re-joins them and digests every declaration. Fix: one
+   scratch scope per source; only the fact (names, tokens, digests) is
+   promoted.
+2. **Whole-body SHA-256, ~580 MiB per pass.** `sha256_text` widens the text to
+   a `[u8]` (about 9.6 retained KiB per source KiB). It ran once per source in
+   the frozen-source check (`seeded`), again in the owner copy, and once more
+   per declaration block in the index. Fix: `driver_scratch_sha256_text_v1`
+   digests in scratch and promotes the 64-byte digest. The alias index stamp
+   uses it too.
+3. **SCV snapshot env read, 231 MiB in the owner copy.**
+   `_driver_physical_source_key` re-reads `SIMPLE_SCV_SNAPSHOT_ROOT` on every
+   call, also on a cache hit. `sosix_env_get_nullable` admits the key and the
+   value as UTF-8 through byte arrays: ~31 KiB retained per call with this
+   ~190-byte value, 7,271 calls. Fix: the read runs in scratch and keeps the
+   text only when the root changed. The alias walk makes the same lookups,
+   which is why it fell from 590 to 354 MiB.
+
+The owner copy's own duplicate (owner texts beside the `SourceFile` bodies,
+which are blanked later but never freed) is what remains of that step: under
+100 MiB.
+
+Probe evidence (probe builds, not committed): per-row RSS deltas inside the
+owner copy summed to 579 MiB for the digest and 231 MiB for the physical key.
+Every one of the 4,278 scoped facts was compared field by field against an
+unscoped recomputation after the whole index was built
+(`[tmp-fact-check] ok checked=4278`, probe stage2 `9ec06e46b885838b`).
+
+### Alias walk shared between MIR shard children
+
+`preclosed_alias_index_queue_v1` picks the HIR queue and falls back to
+`SIMPLE_MIR_SHARD_QUEUE`. The first shard child publishes
+`<mir-queue>/preclosed_alias.idx`; the others replay it. The coordinator does
+not run phase 1, so it has no walk to hand over: shard 0 still walks.
+
+On `test_runner_new` (8 children): 1 `index miss ... published=true`, then
+7 `index hit ... resolutions=0`. `seeded -> bulk:done` in shards 1-7 fell from
+34 MiB and 1.1-1.3 s to 2 MiB and about 50 ms.
+
+### `src/app/test_runner_new/main.spl` (499 rows, 8 shard children), full build
+
+| | base | fix |
+|---|---|---|
+| `parse:start`, shard 0 / shards 1-7 | 603 / 603 MiB | 463 / 421-423 MiB |
+| `parse:returned`, shard 0 / shards 1-7 | 789 / 752 MiB | 585 / 570 MiB |
+| HIR end, shard 0 / shard 1 | 1133 / 1052 MiB | 997 / 884 MiB |
+| largest single process peak (`time -v`) | 5938 MiB | 5528 MiB |
+| wall time | 17:44 | 17:00 |
+| 229 objects, linked app, 4 libs | reference | byte-identical contents |
+
+Both builds are cold (fresh cache directories). Warm-cache reuse was not run.
+
+Gates (`test/05_perf/compiler/driver/`):
+- `prehir_floor_rss_budget.shs` (new, 14 selftest fixtures). Budget per
+  process: 96 MiB + 150 KiB per source row, between `load_sources:start` and
+  `parse:start`.
+  - full CLI: base `FAIL — 1 process(es) checked, pre-parse RSS growth 3582 MiB (7271 rows) > budget 1161 MiB`,
+    fix `PASS — ... 934 MiB (7271 rows) <= budget 1161 MiB`;
+  - `test_runner_new`: base `FAIL — 8 process(es) checked, pre-parse RSS growth 254 MiB (499 rows) > budget 169 MiB`,
+    fix `PASS — ... 115 MiB (499 rows) <= budget 169 MiB`.
+- `preclosed_alias_walk_rss_budget.shs`: default budget tightened from 1024 to
+  512 MiB. Full CLI: base `FAIL — ... 589 MiB`, fix `PASS — ... 354 MiB`.
+
+### Known side effects
+
+- **The HIR slope gate now FAILs on the 260-module closure.**
+  `hir_rss_slope_budget.shs --phase-log` (later-half fit, budget 1600
+  KiB/module, unchanged):
+
+  | | shard 0 | shards 1-7 | verdict |
+  |---|---|---|---|
+  | base | 985 | 1219-1248 | PASS |
+  | fix | 1069 | 1606-1645 | FAIL |
+  | fix, `SIMPLE_PRECLOSED_ALIAS_INDEX=0` | 1064 | 1597-1619 | FAIL |
+
+  - RSS is lower at every module index. Shard 1 at modules 1 / 130 / 260:
+    757 / 941 / 1052 MiB on base, 575 / 724 / 884 MiB with the fix.
+  - The HIR phase as a whole grows a little more: 295 -> 309 MiB in shards
+    1-7, 340 -> 391 MiB in shard 0.
+  - The index-off control rules out the alias replay: every child walks there
+    and the slope is the same.
+  - Cause not established. The later half of the HIR phase grows 48 MiB more
+    in shards 1-7 once phase 1 no longer leaves its scratch behind.
+- **Parse grows more on the full CLI**: +2503 MiB on base, +2718 MiB with
+  the fix. Sampled once a second, the two curves cross several times and the
+  difference appears in steps, not per file. Not attributed. Net at parse end
+  is still -2434 MiB.
+- Both parse runs add about 1 GB in their last ~100 s. That step is a lead
+  for the parse floor.
+
+### Leads, not fixed here
+
+- `sosix_env_get_nullable` retains tens of KiB per call everywhere, not only
+  in the physical-key lookup. A scratch scope inside the getter would cover
+  every caller; it changes `src/lib`, which every tool reads as source.
+- `sha256_text` has the same shape for every other caller.
+- Manifest evidence: 82 MiB for 7,271 rows.

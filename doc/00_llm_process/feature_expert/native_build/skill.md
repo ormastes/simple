@@ -423,6 +423,17 @@ Each per-file unit is a fresh process (`NativeFileUnitProcessInvokerV1.run_unit`
 - To time one unit child alone: capture a live child's `/proc/<pid>/environ` and `cmdline`, drop `SIMPLE_NATIVE_WORKER_CHILD_PARENT_PID`, and re-run it under a memory-capped scope with `SIMPLE_COMPILER_PHASE_PROFILE=1 SIMPLE_PHASE_RSS=1`.
 - `pgrep -f '...--hir-shard'` matches the shell running it; write `[-]-hir-shard`.
 - Still per unit: ~14 s request admission, the ~30 s surface release sweep, and the walk itself for the first consumer. See `doc/08_tracking/bug/unit_child_replays_preclosed_alias_walk_2026-11-28.md`.
+- MIR shard children have no HIR queue. Since 2026-12-07 they share the index through `SIMPLE_MIR_SHARD_QUEUE` (`preclosed_alias_index_queue_v1`): shard 0 walks and publishes, shards 1-7 replay.
+
+## Pre-HIR floor: scratch that never dies (2026-12-07)
+
+The no-GC runtime frees nothing outside a transient scope, so a whole-inventory pass keeps all of its scratch. On a full-CLI MIR shard child the phase-1 floor at `parse:start` was 3.9 GB for ~96 MiB of source text.
+- `sha256_text` widens the text to a `[u8]`: ~9.6 retained KiB per source KiB. Use `driver_scratch_sha256_text_v1` for whole bodies.
+- `sosix_env_get_nullable` admits key and value through byte arrays: ~31 KiB per call with a long value. Never call it per row; `_driver_sync_scv_snapshot_cache_v1` now reads in scratch.
+- The source interface index slices each body in its own scratch scope (`native_source_interface_fact_scratch_v1`) and promotes only the fact.
+- Pattern: `transient_scope_begin` only when `transient_array_scope_state_v1() == 0`, compute, pause, `rt_transient_heap_promote` on the concrete answer, end; no writes to process containers inside the scope.
+- Measure with `SIMPLE_PHASE_RSS=1`; gate: `test/05_perf/compiler/driver/prehir_floor_rss_budget.shs` (96 MiB + 150 KiB per source row). Result: `parse:start` 3943 -> 1294 MiB, `parse:returned` 6446 -> 4012 MiB.
+- Record: `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md` ("Pre-HIR floor").
 
 ## Per-file unit order index (2026-11-15, default OFF)
 
