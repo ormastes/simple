@@ -152,6 +152,12 @@ Fix (`driver_hir_cache.spl`), leaves only, same value in every case:
 - `hir_cache_sha256_scratch_v1(parts)`: join and digest in a scratch scope,
   promote the 64-character digest. Used by the key, the library-mode key, the
   strip digest and the parser binding.
+- `sha256_text` is called once outside scratch before the first digesting
+  scope (`_hir_cache_scratch_sha256_warm_up_v1`, also ahead of
+  `_hir_cache_thir_source_digest`). Its pure-Simple fallback fills a
+  process-wide round-constant table on first use; filled inside a scope, the
+  table would be freed while its ready flag stays set. Added after review;
+  the binaries measured below predate it.
 - `hir_cache_env_scratch_v1` / `hir_cache_env_is_scratch_v1`: the read runs in
   scratch; the second keeps nothing.
 - `_hir_cache_identity_scope` returns a non-empty frontend scope before the

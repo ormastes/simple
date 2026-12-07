@@ -189,9 +189,25 @@ fn hir_cache_env_is_scratch_v1(name: text, expected: text) -> bool:
         return (sosix_env_get_nullable(name) ?? "") == expected
     matched
 
+# sha256_text's pure-Simple fallback fills a process-wide round-constant
+# table on first use (_SHA256_K_CACHE, std.common.crypto.sha256). Filled
+# inside a scratch scope it would be freed at scope end while its ready flag
+# stays set, and every later digest would read freed memory. Every scope in
+# this module that may digest calls this first; it only warms when no scope
+# is active, so the table is persistent.
+var _hir_cache_scratch_sha256_warm: bool = false
+
+fn hir_cache_scratch_sha256_warm_v1() -> bool: _hir_cache_scratch_sha256_warm
+
+fn _hir_cache_scratch_sha256_warm_up_v1():
+    if not _hir_cache_scratch_sha256_warm and transient_array_scope_state_v1() == 0:
+        val _warm = sha256_text("")
+        _hir_cache_scratch_sha256_warm = true
+
 # sha256_text(parts.join("")): the joined pre-image and the digest's byte
 # arrays die with the scope; only the 64-character digest is promoted.
 fn hir_cache_sha256_scratch_v1(parts: [text]) -> text:
+    _hir_cache_scratch_sha256_warm_up_v1()
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         return sha256_text(parts.join(""))
     val digest = sha256_text(parts.join(""))
@@ -508,6 +524,7 @@ fn _hir_cache_thir_source_digest_unscoped(source_path: text) -> text:
     hir_target_constraints_digest(captured.unwrap())
 
 fn _hir_cache_thir_source_digest(source_path: text) -> text:
+    _hir_cache_scratch_sha256_warm_up_v1()
     if transient_array_scope_state_v1() != 0 or not transient_scope_begin():
         return _hir_cache_thir_source_digest_unscoped(source_path)
     val digest = _hir_cache_thir_source_digest_unscoped(source_path)
