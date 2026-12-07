@@ -1,0 +1,79 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcWords {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer BlockDesc {
+    uint block_desc[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer OutWords {
+    uint out_words[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint total_blocks;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.total_blocks) {
+        return;
+    }
+
+    uint desc_base = gid * 4u;
+    uint byte_off = block_desc[desc_base + 0u];
+    uint valid_bytes = block_desc[desc_base + 1u];
+    uint file_idx = block_desc[desc_base + 2u];
+    if (valid_bytes > 32u) {
+        valid_bytes = 32u;
+    }
+
+    uint m_sq = 0u;
+    uint m_dq = 0u;
+    uint m_bs = 0u;
+    uint m_hash = 0u;
+    uint m_nl = 0u;
+    uint m_slash = 0u;
+    uint m_star = 0u;
+    uint m_braces = 0u;
+    uint m_struct = 0u;
+
+    for (uint i = 0u; i < valid_bytes; i++) {
+        uint pos = byte_off + i;
+        uint word = src_words[pos >> 2u];
+        uint b = (word >> ((pos & 3u) << 3u)) & 0xFFu;
+        uint bit = 1u << i;
+
+        if (b == 0x27u) m_sq |= bit;
+        else if (b == 0x22u) m_dq |= bit;
+        else if (b == 0x5Cu) m_bs |= bit;
+        else if (b == 0x23u) m_hash |= bit;
+        else if (b == 0x0Au) m_nl |= bit;
+        else if (b == 0x2Fu) m_slash |= bit;
+        else if (b == 0x2Au) m_star |= bit;
+        else if (b == 0x7Bu || b == 0x7Du) {
+            m_braces |= bit;
+            m_struct |= bit;
+        } else if (b == 40u || b == 41u || b == 91u || b == 93u || b == 44u || b == 58u) {
+            m_struct |= bit;
+        }
+    }
+
+    uint out_base = gid * 12u;
+    out_words[out_base + 0u] = valid_bytes;
+    out_words[out_base + 1u] = m_sq;
+    out_words[out_base + 2u] = m_dq;
+    out_words[out_base + 3u] = m_bs;
+    out_words[out_base + 4u] = m_hash;
+    out_words[out_base + 5u] = m_nl;
+    out_words[out_base + 6u] = m_slash;
+    out_words[out_base + 7u] = m_star;
+    out_words[out_base + 8u] = m_braces;
+    out_words[out_base + 9u] = m_struct;
+    out_words[out_base + 10u] = uint(bitCount(m_struct));
+    out_words[out_base + 11u] = file_idx;
+}
