@@ -11,6 +11,11 @@ use std.spec.step
 use test.helpers.compiler_native_link_source.{compiler_native_link_source}
 # codex-system-test
 use compiler.backend.stage4_symbol_closure.{stage4_expand_argv_provider_roots, stage4_projection_localization_symbols, stage4_validate_projection_symbol_contract, stage4_requested_from_nm_output}
+use compiler.backend.runtime_compiler.{find_c_compiler, _get_temp_dir}
+use compiler.backend.llvm_capability.{find_nm_portable, find_objcopy_portable}
+use std.io_runtime.{host_os}
+use std.nogc_sync_mut.io_runtime.{process_run, file_write, dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.spec.{describe, it, expect}
 
 extern fn rt_file_read_text(path: text) -> text?
@@ -126,3 +131,43 @@ describe "Stage4 selected archive projection":
         expect(source).to_contain("allow_duplicate_definitions: not allocation_observer and llvm_hosted_allow_duplicate_definitions(hosted_os, hosted_target, stage4_requested)")  # 2b57215ae2d
         expect(source).to_contain("allow_cc_fallback: not allocation_observer and not stage4_requested")
         expect(source).to_not_contain("Stage4 strict archive projection is unavailable")
+
+    it "materializes miniaudio atomic lock out of Mach-O COMMON so localization strips it":
+        # @req REQ-SSPEC-COMPILER
+        step("materializes miniaudio atomic lock out of Mach-O COMMON so localization strips it")
+        val audio_src = rt_file_read_text("src/runtime/runtime_audio.c") ?? ""
+        val include_pos = audio_src.find("#include \"miniaudio.h\"")
+        val lock_pos = audio_src.find("ma_atomic_spinlock ma_atomic_global_lock = 0;")
+        expect(include_pos).to_be_greater_than(-1)
+        expect(lock_pos).to_be_greater_than(include_pos)
+        val os = host_os()
+        if os == "macos" or os == "linux":
+            val cc = find_c_compiler()
+            val nm = find_nm_portable()
+            val objcopy = find_objcopy_portable()
+            expect(cc != "").to_be(true)
+            expect(nm != "").to_be(true)
+            expect(objcopy != "").to_be(true)
+            val stage_dir = "{_get_temp_dir()}/stage4_audio_common_spec_{getpid()}"
+            dir_remove_all(stage_dir)
+            expect(dir_create_all(stage_dir)).to_be(true)
+            val raw_obj = stage_dir + "/runtime_audio.o"
+            val loc_obj = stage_dir + "/runtime_audio_local.o"
+            val loc_syms_path = stage_dir + "/localize.syms"
+            val (_, cc_err, cc_code) = process_run(cc, ["-c", "-fPIC", "-O2", "-std=gnu11", "-I", "src/runtime", "-o", raw_obj, "src/runtime/runtime_audio.c"])
+            expect(cc_code).to_equal(0)
+            expect(cc_err.contains("error:")).to_be(false)
+            val (nm_out, _, nm_code) = process_run(nm, ["-g", "-p", raw_obj])
+            expect(nm_code).to_equal(0)
+            expect(nm_out.contains(" C ma_atomic_global_lock")).to_be(false)
+            expect(nm_out.contains(" C _ma_atomic_global_lock")).to_be(false)
+            val obj_fmt = if os == "macos": "macho" else: "elf"
+            val loc_syms = stage4_projection_localization_symbols(nm_out, obj_fmt, ["rt_audio_init"]).unwrap()
+            expect(file_write(loc_syms_path, loc_syms.join("\n") + "\n")).to_be(true)
+            val (_, objcopy_err, objcopy_code) = process_run(objcopy, ["--localize-symbols=" + loc_syms_path, raw_obj, loc_obj])
+            expect(objcopy_code).to_equal(0)
+            expect(objcopy_err.trim()).to_equal("")
+            val (loc_nm_out, _, loc_nm_code) = process_run(nm, ["-g", "-p", loc_obj])
+            expect(loc_nm_code).to_equal(0)
+            expect(stage4_validate_projection_symbol_contract(loc_nm_out, obj_fmt, ["rt_audio_init"]).is_ok()).to_be(true)
+            dir_remove_all(stage_dir)
