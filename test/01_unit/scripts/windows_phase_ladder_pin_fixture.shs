@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Exercise the workflow-owned commands against a pinned checkout lacking some
+# or all helper capabilities. The fixture compiler only records its invocation.
+set -eu -o pipefail
+repo=$(pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+workflow_command() {
+    awk -v step="      - name: $1" '
+        $0 == step { selected=1; next }
+        selected && !body && $0 == "        run: |" { body=1; next }
+        body && /^          / { print substr($0, 11); next }
+        body && /^$/ {print; next}
+        body { exit }
+    ' "$repo/.github/workflows/phase-ladder-rung.yml" |
+    sed -e 's/${{ matrix.platform }}/windows-x86_64/g' \
+        -e 's/${{ steps.build_jobs.outputs.count }}/1/g' \
+        -e 's/${{ steps.windows_tools.outputs.supported }}/false/g' \
+        -e 's/${{ steps.early_projection.outputs.state }}//g'
+}
+
+cd "$work"
+git init -q
+git -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm pinned
+export GITHUB_OUTPUT="$work/github-output"
+mkdir -p scripts/{setup,bootstrap,resource,check} build/ladder/cache/runtime-objects-v1 bin
+: > scripts/setup/windows-gitbash-bootstrap-env.shs
+printf '#!/bin/sh\necho fixture-tool\n' > bin/clang
+cp bin/clang bin/ld.lld
+chmod +x bin/*
+export PATH="$work/bin:$PATH"
+cat > scripts/bootstrap/phase-ladder-step.shs <<'FIXTURE'
+test -z "${SIMPLE_RT_OBJ_CACHE_DIR+x}" || exit 1
+printf 'pinned compiler invoked\n'
+FIXTURE
+workflow_command 'Detect pinned Windows rung capabilities' > detect.sh
+workflow_command 'Climb one phase' > climb.sh
+workflow_command 'Prepare incremental build cache for save' > prepare.sh
+for kind in absent older; do
+    if [ "$kind" = older ]; then
+        cp "$repo/scripts/resource/measure-windows-phase-rung.shs" scripts/resource/
+        printf 'raise AssertionError("old projection must not be invoked")\n' > scripts/check/retain-portable-runtime-cache.py
+    fi
+    : > "$GITHUB_OUTPUT"
+    bash -e detect.sh
+    grep -Fxq 'supported=false' "$GITHUB_OUTPUT"
+    grep -Fxq "source_revision: $(git rev-parse HEAD)" build/ladder/evidence/windows-rung-metrics.sdn
+    grep -Fxq 'status: unavailable' build/ladder/evidence/windows-rung-metrics.sdn
+    SIMPLE_RT_OBJ_CACHE_DIR=unexpected bash -e climb.sh
+    grep -Fxq 'pinned compiler invoked' build/ladder/evidence/step.log
+    bash -e prepare.sh
+    grep -Fxq 'ready=false' "$GITHUB_OUTPUT"
+done
+cp "$repo/scripts/check/retain-portable-runtime-cache.py" scripts/check/
+: > "$GITHUB_OUTPUT"
+bash -e detect.sh
+grep -Fxq 'supported=true' "$GITHUB_OUTPUT"
+echo 'Pinned Windows ladder compatibility fixture passed'

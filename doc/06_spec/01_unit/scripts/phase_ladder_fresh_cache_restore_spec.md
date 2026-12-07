@@ -35,3 +35,11 @@ projection until after diagnostic retention. An early projection failure
 blocks cache publication. The projection receipt records retained regular
 file paths and logical bytes. Before and removed bytes use the supervised
 endpoint only when the climb selected the exact workflow-owned runtime root.
+
+Historical Windows source pins may predate either helper. The workflow
+probes the pinned checkout before restoring its cache. Missing measurement
+schema v2 or early projection support selects the plain ladder entry and the
+compiler's default runtime cache. The receipt records unavailable telemetry
+and the actual source SHA. A restored portable runtime subtree is excluded
+from diagnostic upload and prevents incremental cache publication on this
+path. Legacy caches without this subtree retain their ordinary save policy.
