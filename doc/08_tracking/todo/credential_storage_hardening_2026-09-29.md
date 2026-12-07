@@ -36,3 +36,24 @@ Acceptance: independent review plus native Windows/macOS/Linux/FreeBSD tests;
 headless locked/unavailable-store cases; wrong-key, modified-IV/ciphertext/tag,
 truncation, cross-account substitution, migration interruption, rotation and
 permission checks. Other BSDs require their own evidence, not FreeBSD inference.
+
+## Update 2026-12-07 (Goal Lane B / TODO #965)
+
+- **Implemented in `src/lib/nogc_sync_mut/terminal/credential/store.spl` (and facade re-exports in `nogc_async_mut`, `gc_async_mut`, `gc_sync_mut`)**:
+  - Added versioned authenticated encryption (`encrypted:v3:<24-hex-nonce><hex-ct><32-hex-tag>`) backed by the in-tree reviewed `std.common.crypto.chacha20_poly1305` (`chacha20_poly1305_seal`/`open`) with explicit domain+context AAD (`simple-credential-store/chacha20-poly1305/v3|<aad_context>`) via `credential_encrypt_v3`, `credential_decrypt_for`, `credential_resolve_for`, `credential_needs_aead_upgrade`, and `credential_upgrade_record_v3`.
+  - Added volatile zeroization of transient key/plaintext `[u8]` buffers via `secure_zero_u8_slots`.
+  - Added no-follow regular-file enforcement (`file_is_regular_no_follow`) in `credential_load_key` and `credential_key_generate` so symlinked key targets are refused.
+  - Fixed stale docstrings in `store.spl` and `__init__.spl` (key file is hex `v2:<hex_salt>:<hex_key>`, not base64).
+  - Fixed `_tmp_dir()` in `test/01_unit/lib/terminal/credential_config_upgrade_on_write_spec.spl` (use `get_temp_dir()` instead of `env_get("TEMP") ?? ...` which returned `""` on Linux).
+- **Verified (seed interpreter, ARM64 Linux)**:
+  - `test/01_unit/lib/terminal/credential_store_aead_v3_spec.spl`: 4/4 PASS (v3 round-trip + random nonce, cross-account/server AAD substitution rejection, wrong-key/truncation/tamper rejection, v1/v2 -> v3 upgrade, symlink refusal).
+  - `test/01_unit/lib/terminal/credential_store_cbc_migration_spec.spl`: 8/8 PASS.
+  - `test/01_unit/lib/terminal/credential_upgrade_persist_spec.spl`: 13/13 PASS.
+  - `test/01_unit/lib/terminal/credential_config_upgrade_on_write_spec.spl`: 5/5 PASS.
+  - `test/01_unit/lib/terminal/credential_key_file_format_spec.spl`: 12/12 PASS.
+  - `test/01_unit/lib/terminal/credential_key_full_width_spec.spl`: 1/1 PASS.
+  - `test/01_unit/lib/security/credential_store_apply_derive_spec.spl`: 4/4 PASS.
+  - `test/01_unit/lib/security/phase1_vault_provider_broker_spec.spl`: 5/5 PASS.
+  - `test/01_unit/lib/security/phase4_bsd_simpleos_policy_caret_spec.spl`: 3/3 PASS.
+- **Remaining for full cross-platform closure (keeps TODO #965 open)**:
+  - Live OS native keystore provider dispatch (Windows DPAPI/Credential Manager, macOS Keychain, Linux/FreeBSD/OpenBSD/NetBSD Secret Service / native IPC) wiring into `terminal/credential` and native multi-OS host test receipts (`Windows`, `macOS`, `FreeBSD` live guests/runners).
