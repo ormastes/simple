@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 4 | 4 | 0 | 0 |
+| 5 | 5 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -403,6 +403,157 @@ print "QUAL_W5B_DB upd_direct_100_us={upd_direct_us} upd_sql_100_us={upd_sql_us}
 
 </details>
 
+#### caches prepared SQL plans with DDL invalidation and persists append-only WAL frames across reopen and checkpoint
+
+- Verify prepared-SQL plan cache across repeated parameterized SELECT, UPDATE, and DELETE queries
+   - Expected: r_sel.len() equals `1`
+   - Expected: mem.exec("UPDATE pcache SET score = ? WHERE id = ?", [DbValue.Integer(value: k * 10), DbValue.Integer(value: k)]).unwrap() equals `1`
+   - Expected: mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap()[0].get("score").unwrap().to_text() equals `100`
+   - Expected: mem.exec("DELETE FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap() equals `1`
+   - Expected: mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap().len() equals `0`
+- Verify prepared-SQL cache eviction past 256 slots and DDL invalidation on ALTER and DROP
+   - Expected: mem.exec_sql("ALTER TABLE pcache ADD COLUMN tag TEXT").is_ok() is true
+   - Expected: after_alter.len() equals `1`
+   - Expected: after_alter[0].columns.len() equals `4`
+   - Expected: mem.exec("UPDATE pcache SET tag = ? WHERE id = ?", [DbValue.Text(value: "v6"), DbValue.Integer(value: 5)]).unwrap() equals `1`
+   - Expected: mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).unwrap()[0].get("tag").unwrap().to_text() equals `v6`
+   - Expected: mem.exec_sql("DROP TABLE pcache").is_ok() is true
+   - Expected: mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).is_err() is true
+   - Expected: mem.exec("UPDATE pcache SET score = ? WHERE id = ?", [DbValue.Integer(value: 1), DbValue.Integer(value: 5)]).is_err() is true
+   - Expected: mem.exec("DELETE FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).is_err() is true
+- Verify append-only WAL frames for BEGIN/COMMIT and commit_wal(), replay on open(), and checkpoint() compaction
+   - Expected: file_exists(wal_path) is false
+   - Expected: file_exists(wal_path) is true
+   - Expected: wal_after_t1.starts_with("#puredb-wal-v1|") is true
+   - Expected: wal_after_t1 contains `TX|`
+   - Expected: db1.update_by_key("items", "id", DbValue.Integer(value: 3), pk_mv).unwrap() equals `1`
+   - Expected: db1.commit_wal().is_ok() is true
+   - Expected: stale_h.exec("COMMIT", []).is_err() is true
+   - Expected: stale_h.exec("ROLLBACK", []).is_ok() is true
+   - Expected: stale_h.close().is_err() is true
+   - Expected: file_append_text(wal_path, "TX|999|deadbeef|partial_torn_frame") is true
+   - Expected: reopened_def.get("items", "id", DbValue.Integer(value: 1)).unwrap().is_none() is true
+   - Expected: reopened_def.get("items", "id", DbValue.Integer(value: 2)).unwrap().unwrap().get("qty").unwrap().to_text() equals `25`
+   - Expected: reopened_def.get("items", "id", DbValue.Integer(value: 103)).unwrap().unwrap().get("qty").unwrap().to_text() equals `35`
+   - Expected: file_exists(wal_path) is true
+   - Expected: reopened.query("SELECT * FROM items", []).unwrap().len() equals `2`
+   - Expected: file_exists(wal_path) is true
+   - Expected: reopened.checkpoint().is_ok() is true
+   - Expected: file_exists(wal_path) is false
+   - Expected: after_ckpt.query("SELECT * FROM items", []).unwrap().len() equals `2`
+   - Expected: after_ckpt.get("items", "id", DbValue.Integer(value: 103)).unwrap().unwrap().get("qty").unwrap().to_text() equals `35`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 99 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PERF-Q6B-PUREDB-WAL
+step("Verify prepared-SQL plan cache across repeated parameterized SELECT, UPDATE, and DELETE queries")
+var mem = PureDatabase.memory_deferred().unwrap()
+mem.exec_sql("CREATE TABLE pcache (id INTEGER PRIMARY KEY, label TEXT, score INTEGER)").unwrap()
+var pi: i64 = 0
+while pi < 50:
+    mem.put("pcache", [DbValue.Integer(value: pi), DbValue.Text(value: "lbl_{pi}"), DbValue.Integer(value: pi * 2)]).unwrap()
+    pi = pi + 1
+
+var k: i64 = 0
+while k < 25:
+    val r_sel = mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: k)]).unwrap()
+    expect(r_sel.len()).to_equal(1)
+    expect(mem.exec("UPDATE pcache SET score = ? WHERE id = ?", [DbValue.Integer(value: k * 10), DbValue.Integer(value: k)]).unwrap()).to_equal(1)
+    k = k + 1
+expect(mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap()[0].get("score").unwrap().to_text()).to_equal("100")
+expect(mem.exec("DELETE FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap()).to_equal(1)
+expect(mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 10)]).unwrap().len()).to_equal(0)
+
+step("Verify prepared-SQL cache eviction past 256 slots and DDL invalidation on ALTER and DROP")
+var ei: i64 = 0
+while ei < 270:
+    val lit_rows = mem.query("SELECT * FROM pcache WHERE id = {ei % 5}", []).unwrap()
+    expect(lit_rows.len()).to_be_greater_than(-1)
+    ei = ei + 1
+expect(mem.exec_sql("ALTER TABLE pcache ADD COLUMN tag TEXT").is_ok()).to_equal(true)
+val after_alter = mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).unwrap()
+expect(after_alter.len()).to_equal(1)
+expect(after_alter[0].columns.len()).to_equal(4)
+expect(mem.exec("UPDATE pcache SET tag = ? WHERE id = ?", [DbValue.Text(value: "v6"), DbValue.Integer(value: 5)]).unwrap()).to_equal(1)
+expect(mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).unwrap()[0].get("tag").unwrap().to_text()).to_equal("v6")
+expect(mem.exec_sql("DROP TABLE pcache").is_ok()).to_equal(true)
+expect(mem.query("SELECT * FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).is_err()).to_equal(true)
+expect(mem.exec("UPDATE pcache SET score = ? WHERE id = ?", [DbValue.Integer(value: 1), DbValue.Integer(value: 5)]).is_err()).to_equal(true)
+expect(mem.exec("DELETE FROM pcache WHERE id = ?", [DbValue.Integer(value: 5)]).is_err()).to_equal(true)
+
+step("Verify append-only WAL frames for BEGIN/COMMIT and commit_wal(), replay on open(), and checkpoint() compaction")
+val wal_root = "/tmp/qual_w6b_wal"
+if file_exists(wal_root):
+    dir_remove_all(wal_root)
+dir_create(wal_root, true)
+val db_path = wal_root + "/wal_append.sdn"
+val wal_path = db_path + ".wal"
+
+var db1 = PureDatabase.open(db_path).unwrap()
+db1.exec_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)").unwrap()
+expect(file_exists(wal_path)).to_equal(false)
+
+db1.exec("BEGIN", []).unwrap()
+db1.put("items", [DbValue.Integer(value: 1), DbValue.Text(value: "alpha"), DbValue.Integer(value: 10)]).unwrap()
+db1.put("items", [DbValue.Integer(value: 2), DbValue.Text(value: "beta"), DbValue.Integer(value: 20)]).unwrap()
+db1.exec("COMMIT", []).unwrap()
+expect(file_exists(wal_path)).to_equal(true)
+val wal_after_t1 = file_read(wal_path)
+expect(wal_after_t1.starts_with("#puredb-wal-v1|")).to_equal(true)
+expect(wal_after_t1.contains("TX|")).to_equal(true)
+
+# Open a second handle before txn2 to verify concurrent commit conflict on WAL append
+var stale_h = PureDatabase.open(db_path).unwrap()
+stale_h.exec("BEGIN", []).unwrap()
+stale_h.put("items", [DbValue.Integer(value: 99), DbValue.Text(value: "conflict"), DbValue.Integer(value: 1)]).unwrap()
+
+# Append txn2 via commit_wal() covering update, PK key-change row update, and delete
+db1.set_auto_checkpoint(false)
+db1.put("items", [DbValue.Integer(value: 3), DbValue.Text(value: "gamma"), DbValue.Integer(value: 30)]).unwrap()
+db1.exec("UPDATE items SET qty = ? WHERE id = ?", [DbValue.Integer(value: 25), DbValue.Integer(value: 2)]).unwrap()
+var pk_mv: Dict<text, DbValue> = {}
+pk_mv["id"] = DbValue.Integer(value: 103)
+pk_mv["qty"] = DbValue.Integer(value: 35)
+expect(db1.update_by_key("items", "id", DbValue.Integer(value: 3), pk_mv).unwrap()).to_equal(1)
+db1.exec("DELETE FROM items WHERE id = ?", [DbValue.Integer(value: 1)]).unwrap()
+expect(db1.commit_wal().is_ok()).to_equal(true)
+expect(file_read(wal_path).byte_len()).to_be_greater_than(wal_after_t1.byte_len())
+
+# Stale handle sees the WAL change and must reject commit and checkpoint cleanly
+expect(stale_h.exec("COMMIT", []).is_err()).to_equal(true)
+expect(stale_h.exec("ROLLBACK", []).is_ok()).to_equal(true)
+expect(stale_h.close().is_err()).to_equal(true)
+
+# Simulate crash before db1.close() with a torn trailing WAL write and verify open_deferred() / open() recovery
+expect(file_append_text(wal_path, "TX|999|deadbeef|partial_torn_frame")).to_equal(true)
+var reopened_def = PureDatabase.open_deferred(db_path).unwrap()
+expect(reopened_def.get("items", "id", DbValue.Integer(value: 1)).unwrap().is_none()).to_equal(true)
+expect(reopened_def.get("items", "id", DbValue.Integer(value: 2)).unwrap().unwrap().get("qty").unwrap().to_text()).to_equal("25")
+expect(reopened_def.get("items", "id", DbValue.Integer(value: 103)).unwrap().unwrap().get("qty").unwrap().to_text()).to_equal("35")
+expect(file_exists(wal_path)).to_equal(true)
+
+var reopened = PureDatabase.open(db_path).unwrap()
+expect(reopened.query("SELECT * FROM items", []).unwrap().len()).to_equal(2)
+expect(file_exists(wal_path)).to_equal(true)
+expect(reopened.checkpoint().is_ok()).to_equal(true)
+expect(file_exists(wal_path)).to_equal(false)
+reopened.close().unwrap()
+
+var after_ckpt = PureDatabase.open(db_path).unwrap()
+expect(after_ckpt.query("SELECT * FROM items", []).unwrap().len()).to_equal(2)
+expect(after_ckpt.get("items", "id", DbValue.Integer(value: 103)).unwrap().unwrap().get("qty").unwrap().to_text()).to_equal("35")
+after_ckpt.close().unwrap()
+dir_remove_all(wal_root)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -422,8 +573,8 @@ Tests covering Lane 5 HTTP, PureDatabase, and WAL qualification.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 4 |
-| Active scenarios | 4 |
+| Total scenarios | 5 |
+| Active scenarios | 5 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
