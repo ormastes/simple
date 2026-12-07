@@ -1276,6 +1276,7 @@ impl MirLowering:
             self.canonical_type_reverse_scan_rows = self.canonical_type_reverse_scan_rows + 1
             if self.canonical_type_symbols[canonical_key] == symbol_id:
                 self.canonical_type_symbol_names[symbol_id] = canonical_key
+                self.canonical_type_symbols_touch_v1()
                 return canonical_key
             cki = cki + 1
         ""
@@ -1319,6 +1320,45 @@ impl MirLowering:
         val seeded = canonical_type_symbol_table_sorted_v1(keys)
         self.canonical_type_symbols = seeded.id_by_key
         self.canonical_type_symbol_names = seeded.key_by_id
+        self.canonical_type_symbols_touch_v1()
+
+    me canonical_type_symbols_touch_v1():
+        """Count one change of the canonical id dicts: an inserted row (mint,
+        legacy reverse fill) or a replacement (preseed, nested adoption). An
+        explicit counter, like rti.mutation_epoch, so the promotion guard does
+        not depend on Dict.len()."""
+        self.canonical_type_symbols_epoch = self.canonical_type_symbols_epoch + 1
+
+    fn canonical_type_symbols_need_promotion_v1() -> bool:
+        """True when the canonical id dicts changed since the owner promotion
+        last retained them. Unchanged dicts hold no key the current transient
+        scope allocated."""
+        self.canonical_type_symbols_epoch != self.canonical_type_symbols_promoted_epoch
+
+    me canonical_type_symbols_mark_promoted_v1():
+        self.canonical_type_symbols_promoted_epoch = self.canonical_type_symbols_epoch
+
+    me canonical_type_symbols_lend_v1() -> i64:
+        """Hand the id dicts to a nested lowering. Returns the epoch the
+        nested lowering starts from and counts a change up front: a nested
+        lowering that exits without adoption may have inserted through shared
+        handles, so only a clean adoption takes the change back."""
+        val lent = self.canonical_type_symbols_epoch
+        self.canonical_type_symbols_touch_v1()
+        lent
+
+    me adopt_canonical_type_symbols_v1(symbols: Dict<text, i64>, names: Dict<i64, text>, nested_epoch: i64):
+        """Take a nested lowering's id dicts back. When neither lowering
+        changed them since the lend, keep the already retained dicts and undo
+        the lend's count; otherwise take the nested dicts as a change."""
+        if nested_epoch + 1 == self.canonical_type_symbols_epoch:
+            self.canonical_type_symbols_epoch = nested_epoch
+            return
+        self.canonical_type_symbols = symbols
+        self.canonical_type_symbol_names = names
+        if nested_epoch > self.canonical_type_symbols_epoch:
+            self.canonical_type_symbols_epoch = nested_epoch
+        self.canonical_type_symbols_touch_v1()
 
     me canonical_mir_type_symbol_for_key_v1(key: text) -> SymbolId:
         # Keep key normalization at the original callers and mint in their
@@ -1328,6 +1368,7 @@ impl MirLowering:
         val id = canonical_type_symbol_id_v1(key, self.canonical_type_symbol_names)
         self.canonical_type_symbols[key] = id
         self.canonical_type_symbol_names[id] = key
+        self.canonical_type_symbols_touch_v1()
         SymbolId(id: id)
 
     me canonical_mir_type_symbol(symbol: SymbolId) -> SymbolId:

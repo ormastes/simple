@@ -2,7 +2,10 @@
 
 - **Found:** 2026-11-28, manual full-CLI build with the admitted Stage 2 compiler
   (`c7c151462a20…`, source `38cb1016a31`, aarch64 Linux, llvm backend, `--mode dynload`).
-- **Status:** open (performance). No source workaround applied.
+- **Status:** root cause confirmed 2026-12-07; the dominant term is fixed on
+  branch `work/mir-per-module-closure-cost-20261207` (pending review, needs a
+  Stage 2 rebuild to take effect). The underlying runtime defect stays open:
+  see "2026-12-07 (round 3)" at the end.
 
 ## Symptom
 
@@ -186,3 +189,196 @@ about 0.05 ms of gdb overhead per call.
   (owner-field-inventory-drift; reverse-abort-helper-invalid;
   unpaired-error-returns=9) on release/1.0.0 `0647bcb53ef`. It is an advisory
   push row.
+
+## 2026-12-07 (round 3): root cause on the real Stage 3 lane, and the fix
+
+This section supersedes the "Root cause (mechanism)" and "Fix options" above
+for the closure-1649 lane. Those describe the closure-513 run, whose heap was
+too small to show the effect below.
+
+### Repro and binary identity
+
+- Compiler: the admitted Stage 2 binary of the Stage 3 lane,
+  `…/pinned-e816c36e78f5/.simple/storage/build/bootstrap/stage3/aarch64-unknown-linux-gnu/stage2-admitted/simple`
+  (sha256 `43ec763a4daa1ad4…`, 128,776,264 bytes, mtime 2026-12-05 11:23:48).
+  It links the Rust runtime.
+- Source: detached `e816c36e78f5`. Direct replay of MIR shard worker 0/9 with
+  the transcript argv and environment, closure 1649 modules, under
+  `systemd-run --user --scope -p MemoryMax=40G`, private cache scope, no write
+  into the Stage 3 storage.
+- Instrument: gdb breakpoints on `MirLowering.promote_transient_owner`,
+  `promote_and_release_transient_owner_roots` and `rt_transient_heap_promote`.
+  Memory is read and patched from gdb; the binary is unchanged.
+
+### Root cause
+
+1. `canonical_type_symbols: Dict<text, i64>` and its inverse
+   `canonical_type_symbol_names: Dict<i64, text>` hold 36,136 canonical type
+   ids. An id is `1000000000 + (digest & 0x3FFFFFFF)`
+   (`src/compiler/50.mir/canonical_type_symbol_id_v1.spl:16`), and the runtime
+   stores an integer as the tag-0 word `id << 3`. All 36,136 value words are
+   tag 0 and lie in `0x1dcd7b8a0..0x3dcd61ba8`, that is 7.45 to 15.45 GiB.
+2. The promote walk asks `rt_transient_raw_words` about every child word
+   (`src/compiler_rust/runtime/src/value/collections.rs:4138`). That function
+   accepts tag 0 and tag 1, masks the tag, and answers "raw block" when the
+   address is the exact start of a block in the transient table, the
+   persistent raw registry or the struct allocation registry
+   (`src/runtime/runtime_memory.c:189-224`). It cannot tell an integer from a
+   pointer. The C twin (`runtime_native.c` `rt_core_transient_classify`) and
+   the Simple twin (`core_memory.spl` `transient_classify`) have the same rule.
+3. The worker's brk heap covers that band (`[heap]` = `0x05f89000..0x2cd311000`
+   after setup, `..0x3c1d37000` after the first module). So a share of the ids
+   equals a live block address, and the walk follows each one into the
+   persistent graph. The walk has no write barrier and by design does not stop
+   at persistent nodes, so one false edge is enough to walk a large graph.
+
+| when | heap end | ids that resolve as a raw block | words in those blocks | root 139 (`canonical_type_symbols`) |
+|---|---|---|---|---|
+| setup (invocation 3) | 11.2 GiB | 772 of 36,136 | 3,747 | 64.5 ms |
+| after module 1 | 15.0 GiB | 2,557 | 17,772 | 58,994 ms |
+| after module 2 | 15.0 GiB | 2,905 | 20,046 | (patched, below) |
+| after module 3 | 15.0 GiB | 3,474 | 23,107 | (patched, below) |
+
+The dict itself did not change: same handle (`0x2b612d951`), same length
+(36,136), no mint in the first three modules. Only the heap around it grew.
+This also explains the closure scaling in the original report: the false-edge
+count depends on how much of the 7.45-15.45 GiB band the heap occupies. The
+closure-513 worker (6-11 GiB RSS, heap end not recorded) can reach little of
+it and its s3 is 272 ms, which is consistent; the
+closure-478 unit child with a 17.5 GB brk heap pays 12-17 s; the closure-1649
+worker pays 44-60 s.
+
+### Causal check (same process, values rewritten in gdb)
+
+Rewriting only the integer words to a non-walkable tag (`word | 2`) just
+before the promote call, and restoring them right after, moves the cost with
+the integers:
+
+| invocation | change | root 139 | root 140 (`canonical_type_symbol_names`) |
+|---|---|---|---|
+| 4 | none | 58,994 ms | 0.3 ms (already committed in the share window) |
+| 5 | colliding values of root 139 rewritten | 65.7 ms | 60,288 ms |
+| 6 | values of 139 and keys of 140 rewritten | 38.3 ms | 28.0 ms |
+
+A second run without the per-slot scan gives clean totals for the whole
+`promote_transient_owner` call (365 or 362 roots):
+
+| invocation | integers | total |
+|---|---|---|
+| setup 1-3 | as is | 0.9 / 0.9 / 1.1 s |
+| 4 (module 1) | as is | 44.4 s |
+| 5-8 | rewritten in both dicts | 1.08 s / 0.03 s / 0.98 s / 0.97 s |
+
+No other root takes the cost over. Worker RSS is unchanged: `rss_kib` at the
+first three `s3_promote_owner` marks is 23,167,728 / 19,324,676 / 18,838,072
+in the unmodified run and 23,557,024 / 19,644,012 / 19,177,072 in this one
+(module 1 is unmodified in both).
+
+Raw data and the gdb scripts: `/home/yoon/dev/mirprof-20261207/round3/`
+(`inspect4.txt` = collision scan and causal check, `inspect5.txt` = clean
+totals, `hits_inv3.txt` / `hits_inv4.txt` = the colliding words).
+
+### Fix (branch `work/mir-per-module-closure-cost-20261207`)
+
+The runtime cannot make this walk precise without type information, so the
+fix is on the Simple side, where the types are known. It follows the existing
+`rti` precedent (`module_lowering.spl`, `rti_promote_spare_v1`).
+
+- `MirLowering` counts every change of the two dicts in
+  `canonical_type_symbols_epoch` (`canonical_type_symbols_touch_v1`, called at
+  the mint, the legacy reverse fill and the preseed) and records the count at
+  which the owner promotion last retained them
+  (`canonical_type_symbols_promoted_epoch`, -1 = never).
+  `promote_transient_owner` walks the two dicts only when the counts differ.
+  Unchanged dicts hold no key the current scope allocated, so skipping them
+  promotes the same set. Any change keeps today's full walk. The counter is
+  explicit, like `rti.mutation_epoch`: a first version compared `Dict.len()`,
+  and a wrong native length on a struct-field receiver
+  (`doc/07_guide/language/dict_native_pitfalls.md`) would have skipped every
+  later walk.
+- A nested lowering shares the dicts and used to assign them back
+  unconditionally (`switch_operators_calls.spl:10764`). It now gets them
+  through `canonical_type_symbols_lend_v1`, which counts a change up front,
+  and returns them through `adopt_canonical_type_symbols_v1`. Only an adoption
+  where neither side changed anything undoes that count and keeps the retained
+  dicts. A nested lowering that exits early, or that inserted through shared
+  handles, therefore forces the next walk; and in a lane where a dict
+  assignment copies (the seed interpreter does) a same-content copy never
+  replaces the retained dict.
+- `check-mir-transient-scope-boundary.shs` accepts exactly this second guarded
+  group, requires the record after every root was retained, and pins the
+  counter helpers and the five count sites. It rejects a missing record,
+  another root inside the group, any other guard, a missing count site and a
+  missing counter (6 new fixtures, 41 total).
+
+Why not the runtime: making `rt_transient_raw_words` ignore tag-0 words would
+remove every false edge, but it is only sound if no raw struct pointer is ever
+stored untagged in a walked slot. The one carrier element inspected
+(`self.builder`) is tagged 1 and the Rust tests model struct references as
+`ptr | 1`, but the function deliberately accepts tag 0, the C lane stores
+untagged text data pointers in struct fields, and a missed real edge is a
+use-after-free in the bootstrap. That change needs a census of tag-0 words
+that resolve as raw blocks across a whole run, and an owner decision.
+
+### Verification
+
+- Seed used for specs: `/home/yoon/dev/simple/bin/local/simple`
+  (sha256 `1d9d1ae141b9cf557782…`, 54,601,824 bytes, mtime 2026-12-04 11:43:01).
+- `test/01_unit/compiler/mir/transient_owner_canonical_symbols_witness_spec.spl`:
+  0 passing before the fix, 13 of 13 after.
+- `transient_owner_promotes_every_field_spec`: 10 of 10 (on a base that
+  contains `01232b46796`).
+- `check-mir-transient-scope-boundary.shs --selftest`: PASS, 41 fixtures. The
+  tree scan reports only the two failures of the base
+  (`reverse-abort-helper-invalid`, `unpaired-error-returns=9`), no inventory
+  drift.
+- Related specs, all passing: `rti_mutation_epoch_spec` 6/6,
+  `mir_setup_inventory_phase_scope_spec` 3/3,
+  `bootstrap_fixed_closure_scoped_lowering_spec` 6/6,
+  `canonical_type_symbol_id_spec` 6/6; and with the local `sffi_env_get`
+  wrapper (not committed, see "Other observations"):
+  `generic_tail_unwrap_record_spec` 9/9,
+  `lambda_lift_if_enum_capture_scan_spec` 9/9,
+  `generic_then_lambda_slot_coalesce_spec` 2/2,
+  `mir_extern_fn_symbols_site_spec` 3/3,
+  `function_inventory_scope_retirement_spec` 1/1.
+- Failing the same way without the fix: `mir_lowering_new_spec` 30/32,
+  `mir_canonical_type_reverse_lookup_spec` 2/6 (it still expects sequential
+  ids).
+- The runtime is unchanged, so no runtime test was run.
+- No fixed binary exists for the real lane: the change is compiled into
+  Stage 2. The "after" numbers above are the gdb emulation, which still walks
+  the two dicts (about 55 ms); the fix skips them.
+
+### Risks of the fix
+
+- **It removes an accidental safety net.** The old walk reached the
+  persistent graph on every module and so promoted every scope-owned object
+  reachable from it. A root that is missing from the owner list was kept alive
+  by that; it would now dangle. At the first base of this branch
+  (`7ee2bddc547`) 43 `MirLowering` fields were such roots; `01232b46796` on
+  release/1.0.0 added them. **A Stage 2 for this fix must be built from a tree
+  that contains both.** If Stage 3 still crashes inside MIR after picking this
+  up, look for another unpromoted root first.
+- **The guard has only run under the seed, in specs.** No native binary
+  contains it yet.
+
+### What is still open
+
+- **The runtime defect is general.** Any promoted graph that holds an integer
+  word equal to a live block address pays the same walk. In the emulated run
+  one module of five (`compiler.backend.linker.elf.elf_static_link`) paid
+  49.3 s in s2 (`transient_heap_promote_v1(lowered)`, the MIR module itself)
+  instead of s3. Over the eight modules profiled in both runs that is one
+  occurrence, so the expected residue is of the order of 6 s per module
+  against 44 s; the sample is small.
+- **A module that mints a new canonical key** still walks both dicts once.
+  None of the first three modules did.
+- `s4b_scope_end_only` (2-30 s per module) and `s1` are separate costs and are
+  not touched here.
+
+### Picking the fix up
+
+The fix is Simple source only: no runtime, seed or ABI change. The Stage 3 lane
+needs a Stage 2 rebuilt from a tree that contains it (the seed does not need
+a redeploy), then a Stage 3 restart from that Stage 2.
