@@ -206,6 +206,8 @@ fn cs_help_text() -> text:
         "/key <name>      press enter|esc|tab|space|up|down|left|right|ctrl-c in its pane",
         "/kill <n|id>     kill an agent's pane",
         "/agents          list agents",
+        "/browser <show|use-tab|take-control|return-control|detach-view> <target>  coordinate shared browser tab/control",
+        "/caret continue <target>  continue work in Caret for target session/tab",
         "/a2ui [json|html|draft|select|refresh|compose|hotswap|auth]  interact with A2UI host",
         "/capabilities    show Caret workbench capability probes",
         "/help            this text",
@@ -429,6 +431,45 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         val target_id = if idx >= 0: d.agents[idx].agent_id else: key
         val pane_id = if idx >= 0: d.agents[idx].pane_id else: ""
         return (d, "session:close " + target_id + (if pane_id != "": " " + pane_id else: ""))
+
+    if cmd == "/browser":
+        val b_words = cs_shell_words(trimmed)
+        if b_words.len() <= 1:
+            return (d, "usage: /browser <show|use-tab|take-control|return-control|detach-view> <target>")
+        val sub = b_words[1]
+        val action_op = match sub:
+            case "show": "show"
+            case "use-tab": "use_tab"
+            case "take-control": "take_control"
+            case "return-control": "return_control"
+            case "detach-view": "detach_view"
+            case _: ""
+        if action_op == "":
+            return (d, "unknown /browser subcommand '" + sub + "': usage: /browser <show|use-tab|take-control|return-control|detach-view> <target>")
+        var target_tail = ""
+        var bi = 2
+        while bi < b_words.len():
+            target_tail = target_tail + (if target_tail == "": "" else: " ") + cs_quote_word_if_needed(b_words[bi])
+            bi = bi + 1
+        if target_tail == "":
+            return (d, "usage: /browser " + sub + " <target>")
+        return (d, "browser:" + action_op + " " + target_tail)
+
+    if cmd == "/caret":
+        val c_words = cs_shell_words(trimmed)
+        if c_words.len() <= 1:
+            return (d, "usage: /caret continue <target>")
+        val sub = c_words[1]
+        if sub != "continue":
+            return (d, "unknown /caret subcommand '" + sub + "': usage: /caret continue <target>")
+        var target_tail = ""
+        var ci = 2
+        while ci < c_words.len():
+            target_tail = target_tail + (if target_tail == "": "" else: " ") + cs_quote_word_if_needed(c_words[ci])
+            ci = ci + 1
+        if target_tail == "":
+            return (d, "usage: /caret continue <target>")
+        return (d, "caret:continue " + target_tail)
 
     if cmd == "/orchestrator" or cmd == "/orch":
         var orch_tail = ""
@@ -1437,6 +1478,52 @@ fn cs_apply_action_with_subscriptions(
         val _spool = file_remove(cs_stderr_path(d.session, rec_agent_id))
         val detached = if _resolve(d, rec_agent_id) >= 0: _detach(d, rec_agent_id) else: d
         return (cs_refresh(detached), if note != "": note else: "closed " + target_id)
+    if head.starts_with("browser:"):
+        val op = head.substring(8, head.byte_len())
+        var target_parts: [text] = []
+        var bwi: i64 = 1
+        while bwi < words.len():
+            target_parts.push(words[bwi])
+            bwi = bwi + 1
+        val target = target_parts.join(" ").trim()
+        if target == "":
+            return (d, "usage: browser:" + op + " <target>")
+        val idx = _resolve(d, target)
+        val next_selected = if idx >= 0: idx else: d.selected
+        val next_mru = if idx >= 0: _bump_mru(d.mru, d.agents[idx].agent_id) else: d.mru
+        val status_msg = match op:
+            case "show": "browser: showing " + target
+            case "use_tab": "browser: active tab " + target
+            case "take_control": "browser: visual control " + target
+            case "return_control": "caret: returned control from " + target
+            case "detach_view": "caret: detached view " + target
+            case _: "browser: " + op + " " + target
+        val log_entry = "browser " + op + " " + target
+        val next_d = _with_roster(
+            _dash(d, status_msg, d.agents, next_selected, _logged(d, log_entry)),
+            d.pins,
+            next_mru
+        )
+        return (next_d, status_msg)
+    if head == "caret:continue":
+        var c_parts: [text] = []
+        var cwi: i64 = 1
+        while cwi < words.len():
+            c_parts.push(words[cwi])
+            cwi = cwi + 1
+        val target = c_parts.join(" ").trim()
+        if target == "":
+            return (d, "usage: caret:continue <target>")
+        val idx = _resolve(d, target)
+        val next_selected = if idx >= 0: idx else: d.selected
+        val next_mru = if idx >= 0: _bump_mru(d.mru, d.agents[idx].agent_id) else: d.mru
+        val status_msg = "caret: continuing " + target
+        val next_d = _with_roster(
+            _dash(d, status_msg, d.agents, next_selected, _logged(d, "caret continue " + target)),
+            d.pins,
+            next_mru
+        )
+        return (next_d, status_msg)
     if head.starts_with("orchestrator:"):
         val orch_line = action.substring(13, action.byte_len())
         val orch_words = cs_shell_words(orch_line)
