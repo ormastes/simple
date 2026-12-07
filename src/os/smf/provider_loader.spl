@@ -32,6 +32,7 @@ use std.nogc_sync_mut.composition.provider_contract.{
 use std.nogc_sync_mut.composition.cli_command_wire.{CliCommandResultViewV1}
 
 extern fn rt_file_exists(path: text) -> bool
+@unsafe(reason: "Process-callable admission for the stable SimpleProviderQueryV1 entry point.; contract: the result array, empty when the operation failed", capabilities: [ffi])
 extern fn rt_file_read_bytes(path: text) -> [u8]?
 extern fn rt_dir_create(path: text, recursive: bool) -> bool
 extern fn rt_env_get(key: text) -> text?
@@ -329,7 +330,9 @@ fn provider_stage_artifact_snapshot_v1(request: ProviderAdmissionRequestV1,
         val denied = _provider_admission_policy_v1(request, false, "")
         return _provider_snapshot_refusal_v1(denied.status, denied.artifact_digest, denied.reason)
     val exists = rt_file_exists(request.artifact_path)
-    val first_read = if exists: rt_file_read_bytes(request.artifact_path) else: nil
+    var first_read: [u8]? = None
+    unsafe(capabilities: [ffi]):
+        first_read = if exists: rt_file_read_bytes(request.artifact_path) else: nil
     # An unreadable artifact has no digest ("" never matches a pin); it must not
     # be hashed as if it were an empty file.
     val digest = if first_read == nil: "" else: provider_artifact_digest_v1(first_read ?? [])
@@ -344,11 +347,15 @@ fn provider_stage_artifact_snapshot_v1(request: ProviderAdmissionRequestV1,
     rt_dir_create(snapshot_dir, true)
     # A pre-existing snapshot is reused only when its bytes match its name; a
     # planted or corrupted one is atomically replaced by the hashed buffer.
-    val existing = rt_file_read_bytes(snapshot_path)
+    var existing: [u8]? = None
+    unsafe(capabilities: [ffi]):
+        existing = rt_file_read_bytes(snapshot_path)
     val reuse = existing != nil and provider_snapshot_content_id_v1(existing ?? []) == content_id
     if not reuse and not file_atomic_write_bytes_tagged_native(snapshot_path, bytes):
         return _provider_snapshot_refusal_v1(PROVIDER_ADMISSION_DIGEST_UNSTABLE, digest, "snapshot-write-failed")
-    val staged = rt_file_read_bytes(snapshot_path)
+    var staged: [u8]? = None
+    unsafe(capabilities: [ffi]):
+        staged = rt_file_read_bytes(snapshot_path)
     if staged == nil or provider_snapshot_content_id_v1(staged ?? []) != content_id:
         return _provider_snapshot_refusal_v1(PROVIDER_ADMISSION_DIGEST_UNSTABLE, digest, "snapshot-digest-unstable")
     ProviderArtifactSnapshotV1(status: PROVIDER_ADMISSION_OK, artifact_digest: digest,
