@@ -1,0 +1,124 @@
+# @req REQ-SPK-001 REQ-SPK-002 REQ-SPK-005 REQ-SPK-006
+# @manual_section SPK1 binary trailer, bounds, manifest, and signed tail discovery
+
+use std.spec.*
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.spk.format.{
+    SPK_MAGIC, SPK_VERSION_V1, SPK_TRAILER_SIZE,
+    SPK_FLAG_HAS_RESOURCES, SPK_FLAG_HAS_MANIFEST, SPK_FLAG_COMPRESSED_RESOURCES,
+    SpkLimits, default_spk_limits, SpkTrailer, SpkSimdTier, SpkRuntimeVariant,
+    SpkManifestSection,
+    encode_spk_trailer, decode_spk_trailer_at, validate_spk_section_bounds,
+    locate_spk_trailer, encode_manifest_section, decode_manifest_section,
+    project_unified_manifest
+}
+
+describe "SPK1 trailer, bounds, manifest, and signed tail locator":
+    it "roundtrips an 80-byte little-endian SPK1 trailer":
+        val trailer = SpkTrailer(
+            stub_offset: 0,
+            stub_size: 4096,
+            settlement_offset: 4096,
+            settlement_size: 248,
+            resources_offset: 4344,
+            resources_size: 512,
+            manifest_offset: 4856,
+            manifest_size: 64,
+            settlement_checksum: 0x11223344u32,
+            resources_checksum: 0xAABBCCDDu32,
+            flags: SPK_FLAG_HAS_RESOURCES | SPK_FLAG_HAS_MANIFEST | SPK_FLAG_COMPRESSED_RESOURCES,
+            version: SPK_VERSION_V1,
+            magic: SPK_MAGIC
+        )
+        val raw = encode_spk_trailer(trailer).unwrap()
+        expect(raw.len() as i64).to_equal(SPK_TRAILER_SIZE)
+        val decoded = decode_spk_trailer_at(raw, 0).unwrap()
+        expect(decoded.stub_size).to_equal(4096)
+        expect(decoded.settlement_offset).to_equal(4096)
+        expect(decoded.resources_size).to_equal(512)
+        expect(decoded.manifest_size).to_equal(64)
+        expect(decoded.version).to_equal(1)
+        expect(decoded.magic).to_equal("SPK1")
+
+    it "rejects bad magic, unsupported version, unknown flags, and overlapping sections":
+        val limits = default_spk_limits()
+        val bad_magic = encode_spk_trailer(SpkTrailer(
+            stub_offset: 0, stub_size: 0, settlement_offset: 0, settlement_size: 248,
+            resources_offset: 248, resources_size: 0, manifest_offset: 248, manifest_size: 0,
+            settlement_checksum: 0u32, resources_checksum: 0u32,
+            flags: 0, version: 1, magic: "SPK1"
+        )).unwrap()
+        var mutated = bad_magic
+        mutated[79] = 0x32u8
+        expect(decode_spk_trailer_at(mutated, 0).is_err()).to_equal(true)
+
+        var bad_ver = bad_magic
+        bad_ver[74] = 2u8
+        expect(decode_spk_trailer_at(bad_ver, 0).is_err()).to_equal(true)
+
+        var bad_flag = bad_magic
+        bad_flag[73] = 0x80u8
+        expect(decode_spk_trailer_at(bad_flag, 0).is_err()).to_equal(true)
+
+        val overlap = SpkTrailer(
+            stub_offset: 0, stub_size: 100, settlement_offset: 50, settlement_size: 200,
+            resources_offset: 250, resources_size: 0, manifest_offset: 250, manifest_size: 0,
+            settlement_checksum: 0u32, resources_checksum: 0u32,
+            flags: 0, version: 1, magic: "SPK1"
+        )
+        expect(validate_spk_section_bounds(overlap, 300, limits).is_err()).to_equal(true)
+
+    it "discovers SPK1 trailer before appended OS code-signing signature bytes":
+        val limits = default_spk_limits()
+        val trailer = SpkTrailer(
+            stub_offset: 0, stub_size: 64, settlement_offset: 64, settlement_size: 248,
+            resources_offset: 312, resources_size: 0, manifest_offset: 312, manifest_size: 0,
+            settlement_checksum: 0u32, resources_checksum: 0u32,
+            flags: 0, version: 1, magic: "SPK1"
+        )
+        val t_bytes = encode_spk_trailer(trailer).unwrap()
+        var image: [u8] = [0x90u8; 312]
+        for b in t_bytes:
+            image.push(b)
+        # Simulate Authenticode/Mach-O trailing certificate block (512 bytes)
+        var i = 0
+        while i < 512:
+            image.push(0xAAu8)
+            i = i + 1
+        val located = locate_spk_trailer(image, limits).unwrap()
+        expect(located.trailer_offset).to_equal(312)
+        expect(located.trailing_signature_bytes).to_equal(512)
+        expect(located.trailer.stub_size).to_equal(64)
+
+    it "decodes backward-compatible ManifestSection and rejects trailing garbage":
+        val m = SpkManifestSection(
+            manifest_toml: "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+            lock_toml: None,
+            target_triple: Some("aarch64-unknown-linux-gnu"),
+            simd_tier: SpkSimdTier.Aarch64Neon,
+            runtime_variants: [
+                SpkRuntimeVariant(
+                    target_triple: "aarch64-unknown-linux-gnu",
+                    simd_tier: SpkSimdTier.Aarch64Neon,
+                    resource_path: "runtime/lib_neon.so"
+                )
+            ]
+        )
+        val encoded = encode_manifest_section(m).unwrap()
+        val decoded = decode_manifest_section(encoded).unwrap()
+        expect(decoded.target_triple ?? "").to_equal("aarch64-unknown-linux-gnu")
+        expect(decoded.runtime_variants.len() as i64).to_equal(1)
+
+        var with_garbage = encoded
+        with_garbage.push(0x01u8)
+        expect(decode_manifest_section(with_garbage).is_err()).to_equal(true)
+
+    it "projects unified manifest from TOML + SDN and rejects inconsistent identity/role":
+        val toml_str = "[package]\nname = \"@alice/demo\"\nversion = \"1.2.3\"\nkind = \"app\"\nrole = \"executable\"\nentry_point = \"bin/demo\"\n"
+        val good_sdn = text_to_bytes_linear("package:\n  name: \"@alice/demo\"\n  version: \"1.2.3\"\n  kind: app\n  role: executable\n  entry_point: \"bin/demo\"\n")
+        val unified = project_unified_manifest(toml_str, Some(good_sdn)).unwrap()
+        expect(unified.name).to_equal("@alice/demo")
+        expect(unified.role).to_equal("executable")
+
+        val bad_sdn = text_to_bytes_linear("package:\n  name: \"@alice/other\"\n  version: \"1.2.3\"\n  kind: app\n  role: executable\n")
+        expect(project_unified_manifest(toml_str, Some(bad_sdn)).is_err()).to_equal(true)

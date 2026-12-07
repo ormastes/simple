@@ -1,0 +1,394 @@
+# Native SPK1 Application Launch & WP6 Self-Installer Stub
+#
+# Uses ONLY std/app facades (zero direct rt_env_get/rt_process_run* decls)
+# so it complies with direct-env-runtime-guard and one_app_host_interface_rule.
+#
+# Modes:
+#   - spk-executable/1: validates container/bounds/CRC32/host, lazily extracts
+#     selected resources, preserves argv/cwd/exit status, writes ZERO install
+#     receipts, and runs bundled application entry payload.
+#   - spk-installer/1: supports --inspect, --prefix=DIR, --yes/--unattended,
+#     --trust-root=FILE, --detached-manifest=FILE, --rollback, --uninstall, and
+#     invokes the exact same pkg install/lifecycle transaction as `simple pkg`.
+
+use std.common.base_encoding.utilities.{base_encoding_bytes_to_text, text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.common.spk.format.{SpkLimits, SpkSimdTier, default_spk_limits, spk_simd_tier_as_str}
+use std.common.spk.reader.{
+    SpkInspection, inspect_spk_bytes, read_spk_resource_bytes, spk_validate_host_variant
+}
+use std.nogc_sync_mut.io.env_ops.{cwd, env_get, host_arch, host_os}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists, file_read_regular_no_follow_bounded_bytes, secure_temp_dir}
+use std.nogc_sync_mut.spk.file_io.{spk_chmod_executable}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
+use std.nogc_sync_mut.sffi.system.{args_get}
+use std.log.{error}
+use app.pkg.archive_lifecycle.{rollback_package_generation, uninstall_package_generation}
+use app.pkg.registry_bundle_provider.{BundleInstallRequest, install_from_installer_bundle}
+use app.pkg.registry_trust_v2.{
+    RegistryTrustFloorV2, SpkReleaseMetadataV2, SpkTrustKeysV2, default_v2_trust_floor
+}
+use std.common.crypto.purpose.{TaggedDigest, tagged_digest_parse}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+
+fn _host_triple_guess() -> text:
+    val os = host_os()
+    val arch = host_arch()
+    if os == "linux":
+        return "{arch}-unknown-linux-gnu"
+    if os == "macos" or os == "darwin":
+        return "{arch}-apple-darwin"
+    if os == "windows":
+        return "{arch}-pc-windows-msvc"
+    if os == "freebsd":
+        return "{arch}-unknown-freebsd"
+    if os == "simpleos":
+        return "{arch}-unknown-simpleos"
+    "{arch}-unknown-{os}"
+
+fn _host_simd_tier_baseline() -> SpkSimdTier:
+    val arch = host_arch()
+    if arch == "aarch64" or arch == "arm64":
+        return SpkSimdTier.Aarch64Neon
+    if arch == "x86_64" or arch == "amd64":
+        return SpkSimdTier.X86_64Sse2
+    SpkSimdTier.Scalar
+
+fn _resolve_self_executable(argv0: text) -> text:
+    val override_path = env_get("SPK_SELF_EXE") ?? ""
+    if override_path != "" and file_exists(override_path):
+        return override_path
+    if argv0 != "" and file_exists(argv0):
+        return argv0
+    if file_exists("/proc/self/exe"):
+        val rl = process_run("readlink", ["-f", "/proc/self/exe"])
+        if rl.2 == 0:
+            val resolved = rl.0.trim()
+            if resolved != "" and file_exists(resolved):
+                return resolved
+    argv0
+
+fn _decode_hex_bytes(hex_str: text) -> [u8]:
+    val raw = hex_to_bytes(hex_str)
+    var out: [u8] = []
+    for v in raw:
+        out.push((v & 0xFF).to_u8())
+    out
+
+fn _sdn_str(d: Dict<text, SdnValue>, key: text) -> text:
+    if not d.contains_key(key):
+        return ""
+    match d[key]:
+        case SdnValue.String(s): s
+        case _: ""
+
+fn _sdn_int(d: Dict<text, SdnValue>, key: text) -> i64:
+    if not d.contains_key(key):
+        return 0
+    match d[key]:
+        case SdnValue.Int(v): v
+        case _: 0
+
+fn _load_v2_meta_and_keys(
+    manifest_path: text,
+    trust_root_path: text
+) -> Result<(SpkReleaseMetadataV2, SpkTrustKeysV2, [u8], [u8], [text]), text>:
+    val m_bytes = file_read_regular_no_follow_bounded_bytes(manifest_path, 1048576)?
+    val k_bytes = file_read_regular_no_follow_bounded_bytes(trust_root_path, 262144)?
+    val lim = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 6, max_nodes: 4096,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val m_doc = match sdn_parse_strict_bytes_v1(m_bytes, lim):
+        case Ok(d): d.value
+        case Err(issue): return Err("Invalid detached manifest SDN: {issue.message}")
+    val k_doc = match sdn_parse_strict_bytes_v1(k_bytes, lim):
+        case Ok(d): d.value
+        case Err(issue): return Err("Invalid trust root SDN: {issue.message}")
+    val md = match m_doc:
+        case SdnValue.Dict(d): d
+        case _: return Err("Detached manifest must be SDN dict")
+    val kd = match k_doc:
+        case SdnValue.Dict(d): d
+        case _: return Err("Trust root must be SDN dict")
+
+    val outer_td = tagged_digest_parse(_sdn_str(md, "outer_digest"))?
+    val inner_td = tagged_digest_parse(_sdn_str(md, "inner_digest"))?
+    var closure: [TaggedDigest] = []
+    if md.contains_key("closure_digests"):
+        match md["closure_digests"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(s): closure.push(tagged_digest_parse(s)?)
+                        case _: ()
+            case _: ()
+    var revoked: [text] = []
+    if kd.contains_key("revoked_key_ids"):
+        match kd["revoked_key_ids"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(s): revoked.push(s)
+                        case _: ()
+            case _: ()
+    var entrypoints: [text] = []
+    if md.contains_key("entrypoints"):
+        match md["entrypoints"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(s): entrypoints.push(s)
+                        case _: ()
+            case _: ()
+    val alias_str = _sdn_str(md, "inner_sha256_alias")
+    val alias_opt: text? = if alias_str == "": None else: Some(alias_str)
+
+    val meta = SpkReleaseMetadataV2(
+        schema_version: _sdn_int(md, "schema_version"),
+        registry: _sdn_str(md, "registry"),
+        package_name: _sdn_str(md, "package"),
+        version: _sdn_str(md, "version"),
+        kind: _sdn_str(md, "kind"),
+        role: _sdn_str(md, "role"),
+        entry_point: _sdn_str(md, "entry_point"),
+        target: _sdn_str(md, "target"),
+        profile: _sdn_str(md, "profile"),
+        expires_unix_seconds: _sdn_int(md, "expires_unix_seconds"),
+        snapshot_generation: _sdn_int(md, "snapshot_generation"),
+        rollback_epoch: _sdn_int(md, "rollback_epoch"),
+        outer_digest: outer_td,
+        outer_length: _sdn_int(md, "outer_length"),
+        inner_digest: inner_td,
+        inner_length: _sdn_int(md, "inner_length"),
+        inner_sha256_alias: alias_opt,
+        closure_digests: closure,
+        signer_role: _sdn_str(md, "signer_role"),
+        sig_algo: _sdn_str(md, "sig_algo"),
+        key_id: _sdn_str(md, "key_id"),
+        revoked_key_ids: revoked
+    )
+    val keys = SpkTrustKeysV2(
+        expected_key_id: _sdn_str(kd, "key_id"),
+        ed25519_pk: _decode_hex_bytes(_sdn_str(kd, "ed25519_pk_hex")),
+        ml_dsa_87_pk: _decode_hex_bytes(_sdn_str(kd, "ml_dsa_87_pk_hex"))
+    )
+    val ed_sig = _decode_hex_bytes(_sdn_str(md, "ed25519_sig_hex"))
+    val mldsa_sig = _decode_hex_bytes(_sdn_str(md, "ml_dsa_87_sig_hex"))
+    Ok((meta, keys, ed_sig, mldsa_sig, entrypoints))
+
+fn _run_executable_mode(
+    self_path: text,
+    bytes: [u8],
+    inspection: SpkInspection,
+    app_args: [text],
+    limits: SpkLimits
+) -> i64:
+    # Validate host compatibility if manifest pins target/SIMD
+    if val m = inspection.manifest:
+        match spk_validate_host_variant(m, _host_triple_guess(), _host_simd_tier_baseline()):
+            case Err(reason):
+                error("spk_stub", reason)
+                return 126
+            case Ok(_): ()
+
+    # Lazy single-resource read support: check optional SPK_PRINT_RESOURCE or app/entry.sh
+    val res_query = env_get("SPK_PRINT_RESOURCE") ?? ""
+    if res_query != "":
+        match read_spk_resource_bytes(bytes, inspection, res_query, limits):
+            case Ok(res_bytes):
+                print base_encoding_bytes_to_text(res_bytes)
+                return 0
+            case Err(reason):
+                error("spk_stub", reason)
+                return 1
+
+    # Check if bundled app/payload binary or app/entry.sdn config exists
+    for entry in inspection.resource_index:
+        if entry.path == "app/program":
+            val prog_bytes = match read_spk_resource_bytes(bytes, inspection, "app/program", limits):
+                case Ok(b): b
+                case Err(reason):
+                    error("spk_stub", reason)
+                    return 126
+            val env_tmp = env_get("TMPDIR") ?? ""
+            val run_dir = if env_tmp != "": env_tmp else: "/tmp"
+            val scratch = match secure_temp_dir(run_dir, ".spk-run-"):
+                case Ok(dir): dir
+                case Err(reason):
+                    error("spk_stub", "Failed creating secure runtime scratch dir: {reason}")
+                    return 126
+            val tmp_bin = "{scratch}/program"
+            if not file_atomic_write_bytes_tagged_native(tmp_bin, prog_bytes):
+                val _rm = dir_remove(scratch, false)
+                error("spk_stub", "Failed extracting bundled executable payload")
+                return 126
+            val _chmod = spk_chmod_executable(tmp_bin)
+            val res = process_run(tmp_bin, app_args)
+            val _del = file_delete(tmp_bin)
+            val _rm_dir = dir_remove(scratch, false)
+            if res.0 != "":
+                print res.0
+            if res.1 != "":
+                error("spk_stub", res.1)
+            return res.2
+    0
+
+fn _run_installer_mode(
+    self_path: text,
+    bytes: [u8],
+    inspection: SpkInspection,
+    cli_args: [text],
+    limits: SpkLimits
+) -> i64:
+    var inspect_only = false
+    var unattended = false
+    var prefix = ""
+    var detached_manifest = ""
+    var trust_root = ""
+    var rollback_gen = ""
+    var pkg_name = ""
+    var do_uninstall = false
+    var now_unix: i64 = 1800000000
+
+    for arg in cli_args:
+        if arg == "--inspect":
+            inspect_only = true
+        elif arg == "--yes" or arg == "--unattended":
+            unattended = true
+        elif arg == "--uninstall":
+            do_uninstall = true
+        elif arg.starts_with("--prefix="):
+            prefix = arg.substring(9)
+        elif arg.starts_with("--detached-manifest="):
+            detached_manifest = arg.substring(20)
+        elif arg.starts_with("--trust-root="):
+            trust_root = arg.substring(13)
+        elif arg.starts_with("--rollback="):
+            rollback_gen = arg.substring(11)
+        elif arg.starts_with("--package="):
+            pkg_name = arg.substring(10)
+        elif arg.starts_with("--now="):
+            now_unix = arg.substring(6).to_int() ?? now_unix
+        else:
+            error("spk_stub", "Unknown installer option: {arg}")
+            return 2
+
+    if inspect_only:
+        var res_names: [SdnValue] = []
+        for r in inspection.resource_index:
+            res_names.push(SdnValue.String(r.path))
+        print sdn_encode_canonical(SdnValue.Dict({
+            "status": SdnValue.String("inspected"),
+            "container": SdnValue.String(inspection.container),
+            "version": SdnValue.Int(inspection.version),
+            "trailing_signature_bytes": SdnValue.Int(inspection.trailing_signature_bytes),
+            "resources": SdnValue.Array(res_names)
+        }))
+        return 0
+
+    if prefix == "":
+        error("spk_stub", "Specify --prefix=DIR")
+        return 2
+
+    val floor = default_v2_trust_floor(1, 1)
+    if rollback_gen != "":
+        if pkg_name == "":
+            error("spk_stub", "--rollback requires --package=@scope/name")
+            return 2
+        match rollback_package_generation(prefix, pkg_name, rollback_gen, floor):
+            case Ok(out):
+                print "rolled_back {out.package_name} -> {out.active_generation}"
+                return 0
+            case Err(reason):
+                error("spk_stub", reason)
+                return 1
+
+    if do_uninstall:
+        if pkg_name == "":
+            error("spk_stub", "--uninstall requires --package=@scope/name")
+            return 2
+        match uninstall_package_generation(prefix, pkg_name, [], []):
+            case Ok(out):
+                print "uninstalled {out.package_name} ({out.active_generation})"
+                return 0
+            case Err(reason):
+                error("spk_stub", reason)
+                return 1
+
+    if not unattended:
+        error("spk_stub", "Interactive confirmation required; pass --yes or --unattended for unattended setup")
+        return 2
+    if detached_manifest == "" or trust_root == "":
+        error("spk_stub", "Trusted offline setup requires --detached-manifest=FILE and --trust-root=FILE")
+        return 2
+
+    val loaded = match _load_v2_meta_and_keys(detached_manifest, trust_root):
+        case Ok(v): v
+        case Err(reason):
+            error("spk_stub", reason)
+            return 1
+    val meta = loaded.0
+    val keys = loaded.1
+    val ed_sig = loaded.2
+    val mldsa_sig = loaded.3
+    val entrypoints = loaded.4
+
+    val req = BundleInstallRequest(
+        installer_path: self_path,
+        prefix_dir: prefix,
+        expected_registry: meta.registry,
+        expected_package: meta.package_name,
+        expected_role: meta.role,
+        expected_target: meta.target,
+        now_unix_seconds: now_unix,
+        floor: floor,
+        keys: keys,
+        meta: meta,
+        ed_sig: ed_sig,
+        mldsa_sig: mldsa_sig,
+        declared_entrypoints: entrypoints
+    )
+    match install_from_installer_bundle(req):
+        case Ok(receipt):
+            print sdn_encode_canonical(SdnValue.Dict({
+                "status": SdnValue.String(receipt.status),
+                "package": SdnValue.String(receipt.package_name),
+                "version": SdnValue.String(receipt.version),
+                "generation": SdnValue.String(receipt.generation),
+                "wrapper_sha512": SdnValue.String(receipt.wrapper_sha512),
+                "inner_archive_sha512": SdnValue.String(receipt.inner_archive_sha512),
+                "member_integrity": SdnValue.String(receipt.member_integrity)
+            }))
+            0
+        case Err(reason):
+            error("spk_stub", reason)
+            1
+
+fn main() -> i64:
+    val all_args = args_get()
+    val argv0 = if all_args.len() > 0: all_args[0] else: ""
+    val cli_args = if all_args.len() > 1: all_args[1:] else: []
+    val self_path = _resolve_self_executable(argv0)
+    if self_path == "":
+        error("spk_stub", "Unable to resolve SPK executable path")
+        return 126
+
+    val limits = default_spk_limits()
+    val bytes = match file_read_regular_no_follow_bounded_bytes(self_path, limits.max_file_bytes):
+        case Ok(b): b
+        case Err(reason):
+            error("spk_stub", reason)
+            return 126
+    val inspection = match inspect_spk_bytes(bytes, limits):
+        case Ok(info): info
+        case Err(reason):
+            error("spk_stub", reason)
+            return 126
+
+    if inspection.container == "spk-installer/1":
+        return _run_installer_mode(self_path, bytes, inspection, cli_args, limits)
+    _run_executable_mode(self_path, bytes, inspection, cli_args, limits)

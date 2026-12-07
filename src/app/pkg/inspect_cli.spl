@@ -1,9 +1,15 @@
-# Local read-only archive inspection. The result describes syntax and members.
+# Local read-only archive & SPK1 container inspection without launching.
+# Auto-detects simple-spk-archive/1 (gzip/tar) vs spk-executable/1,
+# spk-library/1, and spk-installer/1 from bounded format parsing.
+
 use app.pkg.archive.{PackageArchiveLimits, inspect_package_archive, package_buffered_archive_limits}
+use app.pkg.digest_contract.{package_bytes_sha512}
 use std.common.archive.ustar.{UstarFile}
 use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
+use std.common.spk.format.{default_spk_limits, spk_simd_tier_as_str}
+use std.common.spk.reader.{SpkInspection, inspect_spk_bytes, read_spk_resource_bytes}
 use std.log.{error}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 
@@ -14,7 +20,9 @@ fn run_inspect_command(arguments: [text], as_json: bool) -> i64:
             error("pkg", "pkg inspect: {reason}")
             return 1
     val limits = package_buffered_archive_limits()
-    val bytes = match file_read_regular_no_follow_bounded_bytes(path, limits.compressed_bytes):
+    val spk_limits = default_spk_limits()
+    val max_read = if spk_limits.max_file_bytes > limits.compressed_bytes: spk_limits.max_file_bytes else: limits.compressed_bytes
+    val bytes = match file_read_regular_no_follow_bounded_bytes(path, max_read):
         case Ok(value): value
         case Err(reason):
             error("pkg", "pkg inspect: {reason}")
@@ -40,7 +48,74 @@ fn parse_inspect_archive_argument(args: [text]) -> Result<text, text>:
                 return Ok(path)
     Err("Specify one archive using --archive <file.spk>")
 
+fn _is_gzip_header(data: [u8]) -> bool:
+    (data.len() as i64) >= 2 and (data[0] as i64) == 0x1F and (data[1] as i64) == 0x8B
+
+fn _render_spk_inspection(data: [u8], spk: SpkInspection, as_json: bool) -> Result<text, text>:
+    val spk_limits = default_spk_limits()
+    val outer_sha512 = package_bytes_sha512(data)?
+    val target = match spk.manifest:
+        case Some(m): m.target_triple ?? ""
+        case None: ""
+    val tier = match spk.manifest:
+        case Some(m): spk_simd_tier_as_str(m.simd_tier)
+        case None: "scalar"
+    var inner_sha512 = ""
+    if spk.container == "spk-installer/1":
+        val inner_bytes = read_spk_resource_bytes(data, spk, "installer/package.spk", spk_limits)?
+        inner_sha512 = package_bytes_sha512(inner_bytes)?
+
+    if as_json:
+        var entries: [JsonValue] = []
+        for r in spk.resource_index:
+            entries.push(json_value_object_from([
+                ("path", JsonValue.Str(r.path)),
+                ("stored_len", JsonValue.Int(r.stored_len)),
+                ("size", JsonValue.Int(r.uncompressed_size)),
+                ("compressed", JsonValue.Bool(r.compressed))
+            ]))
+        return Ok(json_value_serialize(json_value_object_from([
+            ("status", JsonValue.Str("inspected")),
+            ("trust", JsonValue.Str("unchecked")),
+            ("container", JsonValue.Str(spk.container)),
+            ("version", JsonValue.Int(spk.version)),
+            ("target", JsonValue.Str(target)),
+            ("simd_tier", JsonValue.Str(tier)),
+            ("sha512", JsonValue.Str(outer_sha512)),
+            ("inner_archive_sha512", JsonValue.Str(inner_sha512)),
+            ("trailing_signature_bytes", JsonValue.Int(spk.trailing_signature_bytes)),
+            ("resources", JsonValue.Array(entries))
+        ])))
+
+    var entries: [SdnValue] = []
+    for r in spk.resource_index:
+        entries.push(SdnValue.Dict({
+            "path": SdnValue.String(r.path),
+            "stored_len": SdnValue.Int(r.stored_len),
+            "size": SdnValue.Int(r.uncompressed_size),
+            "compressed": SdnValue.Bool(r.compressed)
+        }))
+    Ok(sdn_encode_canonical(SdnValue.Dict({
+        "status": SdnValue.String("inspected"),
+        "trust": SdnValue.String("unchecked"),
+        "container": SdnValue.String(spk.container),
+        "version": SdnValue.Int(spk.version),
+        "target": SdnValue.String(target),
+        "simd_tier": SdnValue.String(tier),
+        "sha512": SdnValue.String(outer_sha512),
+        "inner_archive_sha512": SdnValue.String(inner_sha512),
+        "trailing_signature_bytes": SdnValue.Int(spk.trailing_signature_bytes),
+        "resources": SdnValue.Array(entries)
+    })))
+
 fn render_package_archive_inspection(data: [u8], limits: PackageArchiveLimits, as_json: bool) -> Result<text, text>:
+    if not _is_gzip_header(data):
+        val spk_limits = default_spk_limits()
+        match inspect_spk_bytes(data, spk_limits):
+            case Ok(spk):
+                return _render_spk_inspection(data, spk, as_json)
+            case Err(_): ()
+
     val members = inspect_package_archive(data, limits)?
     if as_json:
         return Ok(_inspection_json(members))

@@ -1,0 +1,122 @@
+# Pure-Simple SPK1 RLE Resource Codec
+#
+# Wire format:
+#   - Empty input -> empty output ([])
+#   - [0xFF, run_len, byte] for equal-byte runs >= 4 (max run 255)
+#   - [lit_count, ...literals] for literal spans (max 253 = 0xFD to avoid 0xFE collision)
+#   - [0xFE, u32 LE uncompressed_size, ...raw_bytes] when RLE did not shrink output
+
+use std.common.spk.format.{spk_read_u32_le, spk_push_u32_le, spk_append_bytes}
+
+pub val SPK_RLE_MAX_RUN: i64 = 255
+pub val SPK_RLE_MAX_LITERAL: i64 = 253
+pub val SPK_RLE_MARKER_RUN: i64 = 255
+pub val SPK_RLE_MARKER_RAW: i64 = 254
+
+pub fn spk_rle_compress(data: [u8]) -> [u8]:
+    val total = data.len() as i64
+    if total == 0:
+        return []
+    var out: [u8] = []
+    var i: i64 = 0
+    while i < total:
+        val current = data[i]
+        var run_len: i64 = 1
+        while (i + run_len) < total and run_len < SPK_RLE_MAX_RUN and data[i + run_len] == current:
+            run_len = run_len + 1
+        if run_len >= 4:
+            out.push(0xFFu8)
+            out.push(run_len.to_u8())
+            out.push(current)
+            i = i + run_len
+        else:
+            val lit_start = i
+            var lit_count: i64 = 0
+            while i < total and lit_count < SPK_RLE_MAX_LITERAL:
+                var next_run: i64 = 1
+                while (i + next_run) < total and next_run < 4 and data[i + next_run] == data[i]:
+                    next_run = next_run + 1
+                if next_run >= 4:
+                    break
+                lit_count = lit_count + 1
+                i = i + 1
+            out.push(lit_count.to_u8())
+            var k: i64 = 0
+            while k < lit_count:
+                out.push(data[lit_start + k])
+                k = k + 1
+
+    if (out.len() as i64) >= total:
+        var raw_out: [u8] = [0xFEu8]
+        raw_out = match spk_push_u32_le(raw_out, total):
+            case Ok(buf): buf
+            case Err(_): return out
+        return spk_append_bytes(raw_out, data)
+    out
+
+@allow(primitive_api)
+pub fn spk_rle_decompress_bounded(data: [u8], expected_size: i64, max_expanded: i64) -> Result<[u8], text>:
+    if expected_size < 0 or max_expanded < 0:
+        return Err("Negative RLE size bound")
+    if expected_size > max_expanded:
+        return Err("RLE expected_size {expected_size} exceeds max_expanded {max_expanded}")
+    val total = data.len() as i64
+    if total == 0:
+        if expected_size != 0:
+            return Err("Empty RLE stream with non-zero expected_size {expected_size}")
+        return Ok([])
+
+    val first = data[0].to_i64() & 0xFF
+    if first == SPK_RLE_MARKER_RAW:
+        if total < 5:
+            return Err("Truncated SPK RLE raw header")
+        val declared = spk_read_u32_le(data, 1)?
+        if declared != expected_size:
+            return Err("SPK RLE raw declared size {declared} != expected {expected_size}")
+        if total != 5 + declared:
+            return Err("SPK RLE raw frame length mismatch")
+        var raw_res: [u8] = []
+        var j: i64 = 0
+        while j < declared:
+            raw_res.push(data[5 + j])
+            j = j + 1
+        return Ok(raw_res)
+
+    var result: [u8] = []
+    var i: i64 = 0
+    while i < total:
+        val marker = data[i].to_i64() & 0xFF
+        i = i + 1
+        if marker == SPK_RLE_MARKER_RUN:
+            if i + 2 > total:
+                return Err("Truncated SPK RLE run token")
+            val count = data[i].to_i64() & 0xFF
+            val byte_val = data[i + 1]
+            i = i + 2
+            if count == 0:
+                return Err("Zero-length SPK RLE run token")
+            if (result.len() as i64) + count > expected_size:
+                return Err("SPK RLE run exceeds expected_size")
+            var k: i64 = 0
+            while k < count:
+                result.push(byte_val)
+                k = k + 1
+        elif marker == SPK_RLE_MARKER_RAW:
+            return Err("Unexpected 0xFE marker inside RLE token stream")
+        else:
+            val count = marker
+            if count == 0:
+                return Err("Zero-length SPK RLE literal token")
+            if i + count > total:
+                return Err("Truncated SPK RLE literal token")
+            if (result.len() as i64) + count > expected_size:
+                return Err("SPK RLE literal exceeds expected_size")
+            var k: i64 = 0
+            while k < count:
+                result.push(data[i + k])
+                k = k + 1
+            i = i + count
+
+    if (result.len() as i64) != expected_size:
+        return Err("SPK RLE output size mismatch: got {result.len()} expected {expected_size}")
+    Ok(result)

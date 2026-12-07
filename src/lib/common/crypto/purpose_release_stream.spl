@@ -1,0 +1,443 @@
+# Release Digest, Streaming Verification, and Signing Helpers for Purpose Facade
+#
+# Reuses pure-Simple sha512, ed25519, and ml_dsa modules. Supports bounded
+# streaming SHA-512 verification (without buffering full release images in RAM),
+# tagged digest formatting/parsing, and Ed25519 / ML-DSA-87 / dual signing.
+
+use std.common.crypto.sha512.{Sha512Hasher, sha512_hasher_new, sha512_bytes}
+use std.common.crypto.types.{crypto_text_to_bytes, bytes_to_hex}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.crypto.ed25519.{pure_ed25519_sign, pure_ed25519_verify}
+use std.common.crypto.ml_dsa.{
+    ml_dsa_sign_external_87, ml_dsa_verify_external_65, ml_dsa_verify_external_87
+}
+
+pub struct TaggedDigest:
+    algo: text
+    hex: text
+
+fn _is_lower_hex_str(s: text, expected_len: i64) -> bool:
+    if (s.byte_len() as i64) != expected_len:
+        return false
+    var i: i64 = 0
+    while i < expected_len:
+        val b = s.byte_at(i)
+        if not ((b >= 48 and b <= 57) or (b >= 97 and b <= 102)):
+            return false
+        i = i + 1
+    true
+
+pub fn tagged_digest_valid(d: TaggedDigest) -> bool:
+    if d.algo == "sha256":
+        return _is_lower_hex_str(d.hex, 64)
+    if d.algo == "sha512" or d.algo == "sha3-512":
+        return _is_lower_hex_str(d.hex, 128)
+    false
+
+pub fn tagged_digest_format(d: TaggedDigest) -> Result<text, text>:
+    if not tagged_digest_valid(d):
+        return Err("Invalid tagged digest ({d.algo})")
+    Ok("{d.algo}:{d.hex}")
+
+pub fn tagged_digest_parse(encoded: text) -> Result<TaggedDigest, text>:
+    val colon = encoded.index_of(":")
+    if colon < 1 or colon + 1 >= (encoded.byte_len() as i64):
+        return Err("Tagged digest requires <algo>:<hex>")
+    val algo = encoded.substring(0, colon)
+    val hex = encoded.substring(colon + 1)
+    val parsed = TaggedDigest(algo: algo, hex: hex)
+    if not tagged_digest_valid(parsed):
+        return Err("Unsupported algorithm or invalid digest length in {algo}")
+    Ok(parsed)
+
+pub struct ReleaseDigest512:
+    algo: text
+    digest: [u8]
+    hex: text
+
+pub fn release_digest_sha512(bytes: [u8]) -> ReleaseDigest512:
+    val d = sha512_bytes(bytes)
+    ReleaseDigest512(
+        algo: "sha512",
+        digest: d,
+        hex: bytes_to_hex(d)
+    )
+
+pub struct StreamingReleaseDigest512:
+    hasher: Sha512Hasher
+    byte_count: i64
+
+    me update(chunk: [u8]):
+        self.hasher.update(chunk)
+        self.byte_count = self.byte_count + (chunk.len() as i64)
+
+    fn total_bytes() -> i64:
+        self.byte_count
+
+    fn finalize() -> ReleaseDigest512:
+        val d = self.hasher.finalize()
+        ReleaseDigest512(
+            algo: "sha512",
+            digest: d,
+            hex: bytes_to_hex(d)
+        )
+
+pub fn streaming_release_digest_new() -> StreamingReleaseDigest512:
+    StreamingReleaseDigest512(
+        hasher: sha512_hasher_new(),
+        byte_count: 0
+    )
+
+pub struct ReleaseManifestV1:
+    schema_version: i64
+    product: text
+    release_version: text
+    rollback_epoch: i64
+    digest_algo: text
+    digest_hex: text
+    byte_length: i64
+    signer_role: text
+    sig_algo: text
+    key_id: text
+
+pub struct VerifiedRelease:
+    product: text
+    release_version: text
+    rollback_epoch: i64
+    digest_hex: text
+    key_id: text
+    sig_algo: text
+
+pub enum VerifyReleaseResult:
+    Ok(release: VerifiedRelease)
+    Err(reason: text)
+
+pub struct DualReleaseSignature:
+    ed25519_sig: [u8]
+    ml_dsa_87_sig: [u8]
+
+fn _push_u32_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _push_u64_be(dst: [u8], value: i64) -> [u8]:
+    var out = dst
+    out.push(((value >> 56) & 0xFF).to_u8())
+    out.push(((value >> 48) & 0xFF).to_u8())
+    out.push(((value >> 40) & 0xFF).to_u8())
+    out.push(((value >> 32) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push((value & 0xFF).to_u8())
+    out
+
+fn _push_lp_text(dst: [u8], value: text) -> [u8]:
+    val payload = crypto_text_to_bytes(value)
+    val n = payload.len() as i64
+    var out = _push_u32_be(dst, n)
+    var i: i64 = 0
+    while i < n:
+        out.push(payload[i])
+        i = i + 1
+    out
+
+fn _u8_to_octet_list(data: [u8]) -> list:
+    var out = []
+    val n = data.len() as i64
+    var i: i64 = 0
+    while i < n:
+        out.push(data[i].to_i64() & 0xFF)
+        i = i + 1
+    out
+
+fn _octet_list_to_u8(data: list) -> [u8]:
+    var out: [u8] = []
+    var i: i64 = 0
+    val n = data.len() as i64
+    while i < n:
+        out.push((data[i] & 0xFF).to_u8())
+        i = i + 1
+    out
+
+pub fn release_manifest_canonical_bytes(m: ReleaseManifestV1) -> [u8]:
+    var out: [u8] = []
+    out = _push_lp_text(out, "simple-release-manifest-v1")
+    out = _push_u64_be(out, m.schema_version)
+    out = _push_lp_text(out, m.product)
+    out = _push_lp_text(out, m.release_version)
+    out = _push_u64_be(out, m.rollback_epoch)
+    out = _push_lp_text(out, m.digest_algo)
+    out = _push_lp_text(out, m.digest_hex)
+    out = _push_u64_be(out, m.byte_length)
+    out = _push_lp_text(out, m.signer_role)
+    out = _push_lp_text(out, m.sig_algo)
+    out = _push_lp_text(out, m.key_id)
+    out
+
+fn _validate_release_manifest_length(
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    expected_sig_algo: text,
+    actual_length: i64
+) -> text:
+    if manifest.schema_version != 1 and manifest.schema_version != 2:
+        return "unsupported manifest schema_version"
+    if expected_key_id == "" or manifest.key_id != expected_key_id:
+        return "untrusted or mismatched key_id"
+    if manifest.rollback_epoch < min_rollback_epoch:
+        return "rollback_epoch below minimum trusted floor"
+    if manifest.digest_algo != "sha512":
+        return "release verification requires sha512 digest_algo"
+    if manifest.sig_algo != expected_sig_algo:
+        return "sig_algo mismatch for " + expected_sig_algo + " verifier"
+    if manifest.byte_length < 0 or actual_length != manifest.byte_length:
+        return "image byte_length mismatch"
+    ""
+
+fn _check_digest_and_ok(manifest: ReleaseManifestV1, actual: ReleaseDigest512) -> VerifyReleaseResult:
+    if actual.algo != "sha512":
+        return VerifyReleaseResult.Err(reason: "expected sha512 digest")
+    if not constant_time_compare(manifest.digest_hex, actual.hex):
+        return VerifyReleaseResult.Err(reason: "image sha512 digest mismatch")
+    VerifyReleaseResult.Ok(
+        release: VerifiedRelease(
+            product: manifest.product,
+            release_version: manifest.release_version,
+            rollback_epoch: manifest.rollback_epoch,
+            digest_hex: actual.hex,
+            key_id: manifest.key_id,
+            sig_algo: manifest.sig_algo
+        )
+    )
+
+pub fn verify_release_manifest_ed25519_digest(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    actual_digest: ReleaseDigest512,
+    actual_length: i64
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_length(expected_key_id, min_rollback_epoch, manifest, "ed25519", actual_length)
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if (trusted_pk.len() as i64) != 32:
+        return VerifyReleaseResult.Err(reason: "trusted_pk must be 32 bytes")
+    if (signature.len() as i64) != 64:
+        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+    val canonical = release_manifest_canonical_bytes(manifest)
+    if not pure_ed25519_verify(trusted_pk, canonical, signature):
+        return VerifyReleaseResult.Err(reason: "manifest signature verification failed")
+    _check_digest_and_ok(manifest, actual_digest)
+
+pub fn verify_release_manifest_ed25519(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val digest = release_digest_sha512(image_bytes)
+    verify_release_manifest_ed25519_digest(
+        trusted_pk, expected_key_id, min_rollback_epoch, manifest, signature,
+        digest, image_bytes.len() as i64
+    )
+
+fn _verify_release_manifest_ml_dsa_digest(
+    algo: text,
+    expected_pk_len: i64,
+    expected_sig_len: i64,
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    actual_digest: ReleaseDigest512,
+    actual_length: i64
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_length(expected_key_id, min_rollback_epoch, manifest, algo, actual_length)
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if (trusted_pk.len() as i64) != expected_pk_len:
+        return VerifyReleaseResult.Err(reason: "trusted_pk length mismatch for " + algo)
+    if (signature.len() as i64) != expected_sig_len:
+        return VerifyReleaseResult.Err(reason: "signature length mismatch for " + algo)
+
+    val canonical = _u8_to_octet_list(release_manifest_canonical_bytes(manifest))
+    val ctx = _u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val pk_list = _u8_to_octet_list(trusted_pk)
+    val sig_list = _u8_to_octet_list(signature)
+
+    val sig_ok = if algo == "ml-dsa-87":
+        ml_dsa_verify_external_87(pk_list, canonical, ctx, sig_list)
+    else:
+        ml_dsa_verify_external_65(pk_list, canonical, ctx, sig_list)
+
+    if not sig_ok:
+        return VerifyReleaseResult.Err(reason: algo + " manifest signature verification failed")
+    _check_digest_and_ok(manifest, actual_digest)
+
+pub fn verify_release_manifest_ml_dsa_87_digest(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    actual_digest: ReleaseDigest512,
+    actual_length: i64
+) -> VerifyReleaseResult:
+    _verify_release_manifest_ml_dsa_digest(
+        "ml-dsa-87", 2592, 4627, trusted_pk, expected_key_id, min_rollback_epoch,
+        manifest, signature, actual_digest, actual_length
+    )
+
+pub fn verify_release_manifest_ml_dsa_87(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val digest = release_digest_sha512(image_bytes)
+    verify_release_manifest_ml_dsa_87_digest(
+        trusted_pk, expected_key_id, min_rollback_epoch, manifest, signature,
+        digest, image_bytes.len() as i64
+    )
+
+pub fn verify_release_manifest_ml_dsa_65(
+    trusted_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    signature: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val digest = release_digest_sha512(image_bytes)
+    _verify_release_manifest_ml_dsa_digest(
+        "ml-dsa-65", 1952, 3309, trusted_pk, expected_key_id, min_rollback_epoch,
+        manifest, signature, digest, image_bytes.len() as i64
+    )
+
+pub fn verify_release_manifest_dual_ed25519_mldsa87_digest(
+    ed_pk: [u8],
+    mldsa_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    ed_sig: [u8],
+    mldsa_sig: [u8],
+    actual_digest: ReleaseDigest512,
+    actual_length: i64
+) -> VerifyReleaseResult:
+    val err = _validate_release_manifest_length(
+        expected_key_id, min_rollback_epoch, manifest, "ed25519+ml-dsa-87", actual_length
+    )
+    if err != "":
+        return VerifyReleaseResult.Err(reason: err)
+    if (ed_pk.len() as i64) != 32:
+        return VerifyReleaseResult.Err(reason: "ed25519 trusted_pk must be 32 bytes")
+    if (ed_sig.len() as i64) != 64:
+        return VerifyReleaseResult.Err(reason: "ed25519 signature must be 64 bytes")
+    if (mldsa_pk.len() as i64) != 2592:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 trusted_pk must be 2592 bytes")
+    if (mldsa_sig.len() as i64) != 4627:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 signature must be 4627 bytes")
+
+    val canonical = release_manifest_canonical_bytes(manifest)
+    if not pure_ed25519_verify(ed_pk, canonical, ed_sig):
+        return VerifyReleaseResult.Err(reason: "ed25519 manifest signature verification failed")
+
+    val ctx = _u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val mldsa_ok = ml_dsa_verify_external_87(
+        _u8_to_octet_list(mldsa_pk),
+        _u8_to_octet_list(canonical),
+        ctx,
+        _u8_to_octet_list(mldsa_sig)
+    )
+    if not mldsa_ok:
+        return VerifyReleaseResult.Err(reason: "ml-dsa-87 manifest signature verification failed")
+
+    _check_digest_and_ok(manifest, actual_digest)
+
+pub fn verify_release_manifest_dual_ed25519_mldsa87(
+    ed_pk: [u8],
+    mldsa_pk: [u8],
+    expected_key_id: text,
+    min_rollback_epoch: i64,
+    manifest: ReleaseManifestV1,
+    ed_sig: [u8],
+    mldsa_sig: [u8],
+    image_bytes: [u8]
+) -> VerifyReleaseResult:
+    val digest = release_digest_sha512(image_bytes)
+    verify_release_manifest_dual_ed25519_mldsa87_digest(
+        ed_pk, mldsa_pk, expected_key_id, min_rollback_epoch, manifest, ed_sig, mldsa_sig,
+        digest, image_bytes.len() as i64
+    )
+
+pub fn sign_release_manifest_ed25519(
+    ed_seed: [u8],
+    ed_pk: [u8],
+    manifest: ReleaseManifestV1
+) -> Result<[u8], text>:
+    if (ed_seed.len() as i64) != 32 or (ed_pk.len() as i64) != 32:
+        return Err("ed25519 signing requires 32-byte seed and public key")
+    if manifest.sig_algo != "ed25519":
+        return Err("manifest sig_algo must be ed25519")
+    val canonical = release_manifest_canonical_bytes(manifest)
+    Ok(pure_ed25519_sign(ed_seed, ed_pk, canonical))
+
+pub fn sign_release_manifest_ml_dsa_87(
+    mldsa_sk: [u8],
+    manifest: ReleaseManifestV1,
+    rnd: [u8]
+) -> Result<[u8], text>:
+    if (mldsa_sk.len() as i64) != 4896:
+        return Err("ml-dsa-87 secret key must be 4896 bytes")
+    if (rnd.len() as i64) != 32:
+        return Err("ml-dsa-87 signing requires 32-byte randomness")
+    if manifest.sig_algo != "ml-dsa-87":
+        return Err("manifest sig_algo must be ml-dsa-87")
+    val canonical = _u8_to_octet_list(release_manifest_canonical_bytes(manifest))
+    val ctx = _u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val sig_list = ml_dsa_sign_external_87(_u8_to_octet_list(mldsa_sk), canonical, ctx, _u8_to_octet_list(rnd))
+    val sig = _octet_list_to_u8(sig_list)
+    if (sig.len() as i64) != 4627:
+        return Err("ml-dsa-87 signing failed")
+    Ok(sig)
+
+pub fn sign_release_manifest_dual_ed25519_mldsa87(
+    ed_seed: [u8],
+    ed_pk: [u8],
+    mldsa_sk: [u8],
+    manifest: ReleaseManifestV1,
+    rnd: [u8]
+) -> Result<DualReleaseSignature, text>:
+    if (ed_seed.len() as i64) != 32 or (ed_pk.len() as i64) != 32:
+        return Err("ed25519 signing requires 32-byte seed and public key")
+    if (mldsa_sk.len() as i64) != 4896 or (rnd.len() as i64) != 32:
+        return Err("ml-dsa-87 signing requires 4896-byte sk and 32-byte rnd")
+    if manifest.sig_algo != "ed25519+ml-dsa-87":
+        return Err("manifest sig_algo must be ed25519+ml-dsa-87")
+    val canonical = release_manifest_canonical_bytes(manifest)
+    val ed_sig = pure_ed25519_sign(ed_seed, ed_pk, canonical)
+    val ctx = _u8_to_octet_list(crypto_text_to_bytes("simple-release-v1"))
+    val sig_list = ml_dsa_sign_external_87(
+        _u8_to_octet_list(mldsa_sk),
+        _u8_to_octet_list(canonical),
+        ctx,
+        _u8_to_octet_list(rnd)
+    )
+    val mldsa_sig = _octet_list_to_u8(sig_list)
+    if (mldsa_sig.len() as i64) != 4627:
+        return Err("ml-dsa-87 dual signing failed")
+    Ok(DualReleaseSignature(ed25519_sig: ed_sig, ml_dsa_87_sig: mldsa_sig))

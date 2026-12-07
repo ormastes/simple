@@ -1,0 +1,99 @@
+# Versioned Package Digest Contract (v1 SHA-256 + v2 Algorithm-Tagged SHA-512)
+#
+# Preserves exact v1 objects/sha256/<hex> paths while adding v2 objects/<algo>/<hex>
+# namespaced paths and single-pass bounded streaming SHA-256 + SHA-512 hashing.
+
+use std.common.crypto.sha256.{Sha256StreamV1, sha256_stream_v1_new}
+use std.common.crypto.sha512.{Sha512Hasher, sha512_hasher_new, sha512_bytes}
+use std.common.crypto.types.{bytes_to_hex}
+use std.common.crypto.purpose.{TaggedDigest, tagged_digest_valid}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
+use std.nogc_sync_mut.io.file_ops.{file_size}
+
+pub val PACKAGE_STREAM_CHUNK_BYTES: i64 = 65536
+
+pub struct PackageDigestRef:
+    algo: text
+    hex: text
+
+pub struct DualPackageDigestV2:
+    sha256_hex: text
+    sha512_hex: text
+    byte_length: i64
+
+pub fn package_digest_ref(algo: text, hex: text) -> Result<PackageDigestRef, text>:
+    val td = TaggedDigest(algo: algo, hex: hex)
+    if not tagged_digest_valid(td):
+        return Err("Invalid package digest ({algo})")
+    Ok(PackageDigestRef(algo: algo, hex: hex))
+
+pub fn package_bytes_sha512(data: [u8]) -> Result<text, text>:
+    val raw = sha512_bytes(data)
+    val hex = bytes_to_hex(raw)
+    if not tagged_digest_valid(TaggedDigest(algo: "sha512", hex: hex)):
+        return Err("Failed finalizing package SHA-512")
+    Ok(hex)
+
+pub fn package_object_path_v2(digest: PackageDigestRef, suffix: text) -> Result<text, text>:
+    val td = TaggedDigest(algo: digest.algo, hex: digest.hex)
+    if not tagged_digest_valid(td):
+        return Err("Invalid digest in package object locator")
+    if suffix == "" or suffix.contains("/") or suffix.contains(".."):
+        return Err("Invalid package object suffix: {suffix}")
+    Ok("objects/{digest.algo}/{digest.hex}{suffix}")
+
+pub struct DualArchiveHasherV2:
+    h256: Sha256StreamV1
+    h512: Sha512Hasher
+    total_bytes: i64
+
+    me update(chunk: [u8]) -> Result<(), text>:
+        if not self.h256.update(chunk):
+            return Err("Failed updating SHA-256 stream")
+        self.h512.update(chunk)
+        self.total_bytes = self.total_bytes + (chunk.len() as i64)
+        Ok(())
+
+    fn finalize() -> Result<DualPackageDigestV2, text>:
+        var copy256 = self.h256
+        val hex256 = match copy256.finish_hex():
+            case Some(h): h
+            case None: return Err("Failed finalizing SHA-256 stream")
+        if not sha256_lower_hex_valid(hex256):
+            return Err("Invalid SHA-256 stream output")
+        val hex512 = bytes_to_hex(self.h512.finalize())
+        if not tagged_digest_valid(TaggedDigest(algo: "sha512", hex: hex512)):
+            return Err("Invalid SHA-512 stream output")
+        Ok(DualPackageDigestV2(
+            sha256_hex: hex256,
+            sha512_hex: hex512,
+            byte_length: self.total_bytes
+        ))
+
+pub fn dual_archive_hasher_v2_new() -> DualArchiveHasherV2:
+    DualArchiveHasherV2(
+        h256: sha256_stream_v1_new(),
+        h512: sha512_hasher_new(),
+        total_bytes: 0
+    )
+
+pub fn package_file_dual_digest_streaming(path: text, max_bytes: i64) -> Result<DualPackageDigestV2, text>:
+    if max_bytes < 0:
+        return Err("max_bytes must be non-negative")
+    val size = file_size(path)
+    if size < 0 or size > max_bytes:
+        return Err("Package file unreadable or exceeds streaming bound: {path}")
+    var hasher = dual_archive_hasher_v2_new()
+    var offset: i64 = 0
+    while offset < size:
+        val remaining = size - offset
+        val req = if remaining > PACKAGE_STREAM_CHUNK_BYTES: PACKAGE_STREAM_CHUNK_BYTES else: remaining
+        val chunk = match external_file_read_bytes_at(path, offset, req):
+            case Ok(b): b
+            case Err(_): return Err("Failed streaming read at offset {offset} of {path}")
+        if (chunk.len() as i64) == 0:
+            return Err("Unexpected EOF streaming {path}")
+        hasher.update(chunk)?
+        offset = offset + (chunk.len() as i64)
+    hasher.finalize()

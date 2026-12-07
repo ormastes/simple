@@ -802,6 +802,9 @@ is the completion ledger. WP0 authority/defects precedes WP1 pure foundations, W
 store/install, WP3 native transport, WP4 solver, WP5 governance, WP6 releases, WP7
 performance and optional WP8 providers. Parallel modules share one schema/import,
 root/cache/version and publish authority; consumer conformance precedes merging.
+The companion 2026-12-07 [executable and self-installing SPK implementation proposal](../../03_plan/release/1.0.0/complete_executable_and_self_installing_spk_2026-12-07.md)
+details the `spk-executable/1` runtime/loader path, WP6 self-installer adapter,
+and v2 SHA-512/ML-DSA-87 trust migration under the same WP0–WP8 ledger.
 
 Rollout gates: real local fixture install; limited official tools with denial
 tests; GitHub registration preview; public registry after trust/expiry/recovery/

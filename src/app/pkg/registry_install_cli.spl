@@ -28,6 +28,13 @@ use std.nogc_sync_mut.sffi.io.{path_parent}
 use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
 use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_sample_monotonic_nanos_or_failure}
+use app.pkg.archive_lifecycle.{rollback_package_generation, uninstall_package_generation}
+use app.pkg.registry_bundle_provider.{install_verified_canonical_archive_v2}
+use app.pkg.registry_trust_v2.{default_v2_trust_floor, SpkReleaseMetadataV2, SpkTrustKeysV2}
+use std.common.crypto.purpose.{TaggedDigest, tagged_digest_parse}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 
 struct RegistryInstallOptions:
     binding_path: text
@@ -43,7 +50,7 @@ struct RegistryInstallOptions:
 
 pub fn is_registry_install_request(args: [text]) -> bool:
     for arg in args:
-        if arg.starts_with("@") or arg.starts_with("--registry"):
+        if arg.starts_with("@") or arg.starts_with("--registry") or arg.starts_with("--archive"):
             return true
     false
 
@@ -135,12 +142,231 @@ fn parse_registry_install_arguments(args: [text]) -> Result<RegistryInstallOptio
         request: request, snapshot_directory: snapshot_directory, lock_path: lock_path, preference_lock_path: preference_lock_path, frozen: frozen, observe_stages: observe_stages, observe_work: observe_work))
 
 pub fn run_registry_install_command(args: [text], as_json: bool) -> i64:
+    for arg in args:
+        if arg == "--archive" or arg.starts_with("--archive="):
+            return _run_archive_install_command(args, as_json)
     match _install_registry_release(args):
         case Ok(result):
             print registry_install_summary_with_work(result.status, result.digest, as_json, result.observe_stages, result.stages, result.work)
             0
         case Err(reason):
             error("pkg", "pkg install: {reason}")
+            1
+
+fn _decode_hex_u8_cli(hex_str: text) -> [u8]:
+    val raw = hex_to_bytes(hex_str)
+    var out: [u8] = []
+    for v in raw:
+        out.push((v & 0xFF).to_u8())
+    out
+
+fn _sdn_str_cli(d: Dict<text, SdnValue>, key: text) -> text:
+    if not d.contains_key(key):
+        return ""
+    match d[key]:
+        case SdnValue.String(s): s
+        case _: ""
+
+fn _sdn_int_cli(d: Dict<text, SdnValue>, key: text) -> i64:
+    if not d.contains_key(key):
+        return 0
+    match d[key]:
+        case SdnValue.Int(v): v
+        case _: 0
+
+fn _run_archive_install_command(args: [text], as_json: bool) -> i64:
+    var archive_path = ""
+    var detached_manifest = ""
+    var trust_root = ""
+    var prefix = ""
+    var now_unix: i64 = 1800000000
+    var idx = 0
+    while idx < args.len():
+        val arg = args[idx]
+        if arg == "--archive" and idx + 1 < args.len():
+            archive_path = args[idx + 1]
+            idx = idx + 2
+            continue
+        elif arg.starts_with("--archive="):
+            archive_path = arg.substring(10)
+        elif arg.starts_with("--detached-manifest="):
+            detached_manifest = arg.substring(20)
+        elif arg.starts_with("--trust-root="):
+            trust_root = arg.substring(13)
+        elif arg.starts_with("--prefix="):
+            prefix = arg.substring(9)
+        elif arg.starts_with("--now="):
+            now_unix = arg.substring(6).to_int() ?? now_unix
+        idx = idx + 1
+
+    if archive_path == "":
+        error("pkg", "pkg install: specify --archive=FILE")
+        return 1
+    if detached_manifest == "" or trust_root == "":
+        val refusal = sdn_encode_canonical(SdnValue.Dict({
+            "status": SdnValue.String("rejected"),
+            "reason": SdnValue.String("unauthenticated_loose_archive"),
+            "archive": SdnValue.String(archive_path)
+        }))
+        print refusal
+        return 1
+    if prefix == "":
+        error("pkg", "pkg install: --archive requires --prefix=DIR")
+        return 1
+
+    val m_bytes = match file_read_regular_no_follow_bounded_bytes(detached_manifest, 1048576):
+        case Ok(b): b
+        case Err(r):
+            error("pkg", "pkg install: {r}")
+            return 1
+    val k_bytes = match file_read_regular_no_follow_bounded_bytes(trust_root, 262144):
+        case Ok(b): b
+        case Err(r):
+            error("pkg", "pkg install: {r}")
+            return 1
+    val lim = SdnStrictLimitsV1(max_source_bytes: 1048576, max_depth: 6, max_nodes: 4096,
+        max_rows: 0, max_cells: 0, max_columns: 0)
+    val md = match sdn_parse_strict_bytes_v1(m_bytes, lim):
+        case Ok(doc):
+            match doc.value:
+                case SdnValue.Dict(d): d
+                case _:
+                    error("pkg", "pkg install: detached manifest must be SDN dict")
+                    return 1
+        case Err(issue):
+            error("pkg", "pkg install: invalid detached manifest: {issue.message}")
+            return 1
+    val kd = match sdn_parse_strict_bytes_v1(k_bytes, lim):
+        case Ok(doc):
+            match doc.value:
+                case SdnValue.Dict(d): d
+                case _:
+                    error("pkg", "pkg install: trust root must be SDN dict")
+                    return 1
+        case Err(issue):
+            error("pkg", "pkg install: invalid trust root: {issue.message}")
+            return 1
+
+    val outer_td = match tagged_digest_parse(_sdn_str_cli(md, "outer_digest")):
+        case Ok(t): t
+        case Err(r):
+            error("pkg", "pkg install: {r}")
+            return 1
+    val inner_td = match tagged_digest_parse(_sdn_str_cli(md, "inner_digest")):
+        case Ok(t): t
+        case Err(r):
+            error("pkg", "pkg install: {r}")
+            return 1
+    var entrypoints: [text] = []
+    if md.contains_key("entrypoints"):
+        match md["entrypoints"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(s): entrypoints.push(s)
+                        case _: ()
+            case _: ()
+    val alias_str = _sdn_str_cli(md, "inner_sha256_alias")
+    val alias_opt: text? = if alias_str == "": None else: Some(alias_str)
+
+    val meta = SpkReleaseMetadataV2(
+        schema_version: _sdn_int_cli(md, "schema_version"),
+        registry: _sdn_str_cli(md, "registry"),
+        package_name: _sdn_str_cli(md, "package"),
+        version: _sdn_str_cli(md, "version"),
+        kind: _sdn_str_cli(md, "kind"),
+        role: _sdn_str_cli(md, "role"),
+        entry_point: _sdn_str_cli(md, "entry_point"),
+        target: _sdn_str_cli(md, "target"),
+        profile: _sdn_str_cli(md, "profile"),
+        expires_unix_seconds: _sdn_int_cli(md, "expires_unix_seconds"),
+        snapshot_generation: _sdn_int_cli(md, "snapshot_generation"),
+        rollback_epoch: _sdn_int_cli(md, "rollback_epoch"),
+        outer_digest: outer_td,
+        outer_length: _sdn_int_cli(md, "outer_length"),
+        inner_digest: inner_td,
+        inner_length: _sdn_int_cli(md, "inner_length"),
+        inner_sha256_alias: alias_opt,
+        closure_digests: [],
+        signer_role: _sdn_str_cli(md, "signer_role"),
+        sig_algo: _sdn_str_cli(md, "sig_algo"),
+        key_id: _sdn_str_cli(md, "key_id"),
+        revoked_key_ids: []
+    )
+    val keys = SpkTrustKeysV2(
+        expected_key_id: _sdn_str_cli(kd, "key_id"),
+        ed25519_pk: _decode_hex_u8_cli(_sdn_str_cli(kd, "ed25519_pk_hex")),
+        ml_dsa_87_pk: _decode_hex_u8_cli(_sdn_str_cli(kd, "ml_dsa_87_pk_hex"))
+    )
+    val ed_sig = _decode_hex_u8_cli(_sdn_str_cli(md, "ed25519_sig_hex"))
+    val mldsa_sig = _decode_hex_u8_cli(_sdn_str_cli(md, "ml_dsa_87_sig_hex"))
+    val floor = default_v2_trust_floor(1, 1)
+
+    match install_verified_canonical_archive_v2(
+        archive_path, prefix, meta.registry, meta.package_name, meta.role, meta.target,
+        now_unix, floor, keys, meta, ed_sig, mldsa_sig, entrypoints
+    ):
+        case Ok(receipt):
+            print sdn_encode_canonical(SdnValue.Dict({
+                "status": SdnValue.String(receipt.status),
+                "package": SdnValue.String(receipt.package_name),
+                "version": SdnValue.String(receipt.version),
+                "generation": SdnValue.String(receipt.generation),
+                "inner_archive_sha512": SdnValue.String(receipt.inner_archive_sha512),
+                "member_integrity": SdnValue.String(receipt.member_integrity)
+            }))
+            0
+        case Err(reason):
+            error("pkg", "pkg install: {reason}")
+            1
+
+pub fn run_registry_rollback_command(args: [text]) -> i64:
+    var prefix = ""
+    var pkg_name = ""
+    var gen = ""
+    for arg in args:
+        if arg.starts_with("--prefix="):
+            prefix = arg.substring(9)
+        elif arg.starts_with("--package="):
+            pkg_name = arg.substring(10)
+        elif arg.starts_with("--generation="):
+            gen = arg.substring(13)
+    if prefix == "" or pkg_name == "" or gen == "":
+        error("pkg", "pkg rollback requires --prefix=DIR --package=@scope/name --generation=ID")
+        return 1
+    match rollback_package_generation(prefix, pkg_name, gen, default_v2_trust_floor(1, 1)):
+        case Ok(out):
+            print sdn_encode_canonical(SdnValue.Dict({
+                "status": SdnValue.String(out.status),
+                "package": SdnValue.String(out.package_name),
+                "active_generation": SdnValue.String(out.active_generation)
+            }))
+            0
+        case Err(reason):
+            error("pkg", "pkg rollback: {reason}")
+            1
+
+pub fn run_registry_uninstall_command(args: [text]) -> i64:
+    var prefix = ""
+    var pkg_name = ""
+    for arg in args:
+        if arg.starts_with("--prefix="):
+            prefix = arg.substring(9)
+        elif arg.starts_with("--package="):
+            pkg_name = arg.substring(10)
+    if prefix == "" or pkg_name == "":
+        error("pkg", "pkg uninstall requires --prefix=DIR --package=@scope/name")
+        return 1
+    match uninstall_package_generation(prefix, pkg_name, [], []):
+        case Ok(out):
+            print sdn_encode_canonical(SdnValue.Dict({
+                "status": SdnValue.String(out.status),
+                "package": SdnValue.String(out.package_name),
+                "removed_generation": SdnValue.String(out.active_generation)
+            }))
+            0
+        case Err(reason):
+            error("pkg", "pkg uninstall: {reason}")
             1
 
 struct RegistryInstallCommandResult:

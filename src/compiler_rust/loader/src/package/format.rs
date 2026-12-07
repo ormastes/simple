@@ -284,6 +284,10 @@ impl ManifestSection {
             return None;
         };
 
+        if offset != bytes.len() {
+            return None;
+        }
+
         Some(Self {
             manifest_toml,
             lock_toml,

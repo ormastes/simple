@@ -344,7 +344,7 @@ impl PackageWriter {
                 let literal_start = i;
                 let mut literal_count = 0;
 
-                while i < data.len() && literal_count < 254 {
+                while i < data.len() && literal_count < 253 {
                     // Check if next position starts a good run
                     let mut next_run = 1;
                     while i + next_run < data.len() && data[i + next_run] == data[i] && next_run < 255 {

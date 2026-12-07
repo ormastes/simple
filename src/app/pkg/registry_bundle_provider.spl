@@ -1,0 +1,334 @@
+# Retained Local Bundle Provider (WP3/WP6 Self-Installer Adapter)
+#
+# Exposes embedded uncompressed canonical .spk archive(s) and signed v2 metadata
+# inside an spk-installer/1 wrapper through the exact same validation, selection,
+# staging, member verification, generation receipt, and activation transaction
+# used by `simple pkg install`. Records separate wrapper and inner archive
+# identities and refuses missing offline closure dependencies before activation.
+
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.path_pure.{path_dirname}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.value.{SdnValue}
+use std.common.spk.format.{SpkLimits, default_spk_limits}
+use std.common.spk.reader.{
+    SpkInspection, inspect_spk_bytes, read_spk_resource_bytes
+}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{
+    file_read_regular_no_follow_bounded_bytes, file_exists, directory_fsync
+}
+use std.nogc_sync_mut.sffi.file_bytes.{file_atomic_write_bytes_tagged_native}
+use std.nogc_sync_mut.spk.file_io.{spk_chmod_executable}
+use app.pkg.archive.{
+    PackageArchiveLimits, decode_verified_package_archive, package_online_archive_limits
+}
+use app.pkg.archive_files.{publish_package_bytes_noreplace}
+use app.pkg.archive_integrity.{package_bytes_sha256, verified_package_payload_digests}
+use app.pkg.digest_contract.{
+    DualPackageDigestV2, dual_archive_hasher_v2_new, package_bytes_sha512
+}
+use app.pkg.registry_trust_v2.{
+    PACKAGE_GENERATION_MEMBER_INTEGRITY_V2,
+    RegistryTrustFloorV2, SpkReleaseMetadataV2, SpkTrustKeysV2,
+    verify_spk_release_v2_from_digest
+}
+use app.pkg.archive_lifecycle.{
+    link_active_generation_entrypoints
+}
+
+pub val SPK_INSTALLER_ARCHIVE_RESOURCE: text = "installer/package.spk"
+pub val SPK_INSTALLER_CLOSURE_PREFIX: text = "installer/closure/"
+
+pub struct BundleInstallRequest:
+    installer_path: text
+    prefix_dir: text
+    expected_registry: text
+    expected_package: text
+    expected_role: text
+    expected_target: text
+    now_unix_seconds: i64
+    floor: RegistryTrustFloorV2
+    keys: SpkTrustKeysV2
+    meta: SpkReleaseMetadataV2
+    ed_sig: [u8]
+    mldsa_sig: [u8]
+    declared_entrypoints: [text]
+
+pub struct BundleInstallReceipt:
+    status: text
+    registry: text
+    package_name: text
+    version: text
+    generation: text
+    prefix_dir: text
+    wrapper_sha512: text
+    wrapper_sha256: text
+    inner_archive_sha512: text
+    inner_archive_sha256: text
+    member_integrity: text
+    member_count: i64
+    linked_entrypoints: [text]
+    receipt_path: text
+    active_pointer_path: text
+
+fn _compute_dual_digest(bytes: [u8]) -> Result<DualPackageDigestV2, text>:
+    var hasher = dual_archive_hasher_v2_new()
+    hasher.update(bytes)?
+    hasher.finalize()
+
+fn _verify_embedded_closure(
+    installer_bytes: [u8],
+    inspection: SpkInspection,
+    meta: SpkReleaseMetadataV2,
+    limits: SpkLimits
+) -> Result<[text], text>:
+    var missing: [text] = []
+    var verified_closure: [text] = []
+    for dep_digest in meta.closure_digests:
+        val rel_path = "{SPK_INSTALLER_CLOSURE_PREFIX}{dep_digest.hex}.spk"
+        var found = false
+        for entry in inspection.resource_index:
+            if entry.path == rel_path:
+                found = true
+                break
+        if not found:
+            missing.push("sha512:{dep_digest.hex}")
+            continue
+        val dep_bytes = read_spk_resource_bytes(installer_bytes, inspection, rel_path, limits)?
+        val actual_sha512 = package_bytes_sha512(dep_bytes)?
+        if not constant_time_compare(actual_sha512, dep_digest.hex):
+            return Err("Offline closure dependency digest mismatch: {rel_path}")
+        verified_closure.push(actual_sha512)
+    if missing.len() > 0:
+        val joined = missing.join(", ")
+        return Err("Missing offline dependency closure before activation: {joined}")
+    Ok(verified_closure)
+
+fn _stage_and_activate_archive_members(
+    prefix_dir: text,
+    archive_bytes: [u8],
+    inner_dual: DualPackageDigestV2,
+    wrapper_dual: DualPackageDigestV2,
+    req: BundleInstallRequest
+) -> Result<BundleInstallReceipt, text>:
+    val limits = package_online_archive_limits()
+    val members = decode_verified_package_archive(archive_bytes, inner_dual.sha256_hex, limits)?
+    val _digests = verified_package_payload_digests(members)?
+
+    val pkg_slug = req.expected_package.replace("@", "").replace("/", "_")
+    val slot_dir = "{prefix_dir}/store/{pkg_slug}"
+    val generation_id = "gen-{req.meta.version}-{inner_dual.sha512_hex.substring(0, 16)}"
+    val payload_root = "{slot_dir}/{generation_id}"
+    val receipt_path = "{slot_dir}/{generation_id}.sdn"
+    val active_path = "{slot_dir}/active.sdn"
+
+    # Check warm no-op if already active for same inner digest under valid policy
+    if file_exists(active_path) and file_exists(receipt_path):
+        val existing_active = file_read_regular_no_follow_bounded_bytes(active_path, 16384)?
+        val sdn_lim = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4, max_nodes: 256,
+            max_rows: 0, max_cells: 0, max_columns: 0)
+        match sdn_parse_strict_bytes_v1(existing_active, sdn_lim):
+            case Ok(doc):
+                match doc.value:
+                    case SdnValue.Dict(d):
+                        var cur_inner = ""
+                        if d.contains_key("inner_archive_sha512"):
+                            match d["inner_archive_sha512"]:
+                                case SdnValue.String(s): cur_inner = s
+                                case _: ()
+                        if cur_inner == inner_dual.sha512_hex:
+                            val linked = link_active_generation_entrypoints(
+                                prefix_dir, payload_root, pkg_slug, req.declared_entrypoints
+                            )?
+                            return Ok(BundleInstallReceipt(
+                                status: "already_active",
+                                registry: req.expected_registry,
+                                package_name: req.expected_package,
+                                version: req.meta.version,
+                                generation: generation_id,
+                                prefix_dir: prefix_dir,
+                                wrapper_sha512: wrapper_dual.sha512_hex,
+                                wrapper_sha256: wrapper_dual.sha256_hex,
+                                inner_archive_sha512: inner_dual.sha512_hex,
+                                inner_archive_sha256: inner_dual.sha256_hex,
+                                member_integrity: PACKAGE_GENERATION_MEMBER_INTEGRITY_V2,
+                                member_count: (members.len() as i64),
+                                linked_entrypoints: linked,
+                                receipt_path: receipt_path,
+                                active_pointer_path: active_path
+                            ))
+                    case _: ()
+            case Err(_): ()
+
+    dir_create_all(slot_dir)
+    val stage_dir = "{slot_dir}/.stage-{generation_id}"
+    dir_create_all(stage_dir)
+
+    var member_records: [SdnValue] = []
+    for member in members:
+        val dest_path = "{payload_root}/{member.path}"
+        val stage_file_path = "{stage_dir}/{member.path}"
+        val stage_parent = path_dirname(stage_file_path)
+        if stage_parent != "":
+            dir_create_all(stage_parent)
+        val dest_parent = path_dirname(dest_path)
+        if dest_parent != "":
+            dir_create_all(dest_parent)
+        if not file_atomic_write_bytes_tagged_native(stage_file_path, member.data):
+            return Err("Failed staging member {member.path}")
+        if not file_atomic_write_bytes_tagged_native(dest_path, member.data):
+            return Err("Failed committing member {member.path}")
+        if (member.mode & 73) != 0:
+            val _m_rc = spk_chmod_executable(dest_path)
+        val m_sha512 = package_bytes_sha512(member.data)?
+        val m_sha256 = package_bytes_sha256(member.data)?
+        member_records.push(SdnValue.Dict({
+            "path": SdnValue.String(member.path),
+            "bytes": SdnValue.Int(member.data.len() as i64),
+            "mode": SdnValue.Int(member.mode),
+            "sha512": SdnValue.String(m_sha512),
+            "sha256": SdnValue.String(m_sha256)
+        }))
+
+    val receipt_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-generation/2"),
+        "generation": SdnValue.String(generation_id),
+        "registry": SdnValue.String(req.expected_registry),
+        "package": SdnValue.String(req.expected_package),
+        "version": SdnValue.String(req.meta.version),
+        "target": SdnValue.String(req.expected_target),
+        "wrapper_sha512": SdnValue.String(wrapper_dual.sha512_hex),
+        "wrapper_sha256": SdnValue.String(wrapper_dual.sha256_hex),
+        "inner_archive_sha512": SdnValue.String(inner_dual.sha512_hex),
+        "inner_archive_sha256": SdnValue.String(inner_dual.sha256_hex),
+        "snapshot_generation": SdnValue.Int(req.meta.snapshot_generation),
+        "rollback_epoch": SdnValue.Int(req.meta.rollback_epoch),
+        "member_integrity": SdnValue.String(PACKAGE_GENERATION_MEMBER_INTEGRITY_V2),
+        "members": SdnValue.Array(member_records)
+    }))
+    val receipt_bytes = text_to_bytes_linear(receipt_sdn)
+    val receipt_sha512 = package_bytes_sha512(receipt_bytes)?
+    if not file_atomic_write_bytes_tagged_native(receipt_path, receipt_bytes):
+        return Err("Failed writing v2 generation receipt")
+
+    val linked = link_active_generation_entrypoints(
+        prefix_dir, payload_root, pkg_slug, req.declared_entrypoints
+    )?
+
+    val active_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-active/2"),
+        "registry": SdnValue.String(req.expected_registry),
+        "package": SdnValue.String(req.expected_package),
+        "version": SdnValue.String(req.meta.version),
+        "generation": SdnValue.String(generation_id),
+        "payload_root": SdnValue.String(payload_root),
+        "wrapper_sha512": SdnValue.String(wrapper_dual.sha512_hex),
+        "inner_archive_sha512": SdnValue.String(inner_dual.sha512_hex),
+        "inner_archive_sha256": SdnValue.String(inner_dual.sha256_hex),
+        "receipt_sha512": SdnValue.String(receipt_sha512),
+        "snapshot_generation": SdnValue.Int(req.meta.snapshot_generation),
+        "rollback_epoch": SdnValue.Int(req.meta.rollback_epoch),
+        "entrypoints": SdnValue.Array(linked.map(\p: SdnValue.String(p)))
+    }))
+    val active_bytes = text_to_bytes_linear(active_sdn)
+    if not file_atomic_write_bytes_tagged_native(active_path, active_bytes):
+        return Err("Failed publishing active.sdn")
+    val _synced = directory_fsync(slot_dir)
+
+    Ok(BundleInstallReceipt(
+        status: "installed",
+        registry: req.expected_registry,
+        package_name: req.expected_package,
+        version: req.meta.version,
+        generation: generation_id,
+        prefix_dir: prefix_dir,
+        wrapper_sha512: wrapper_dual.sha512_hex,
+        wrapper_sha256: wrapper_dual.sha256_hex,
+        inner_archive_sha512: inner_dual.sha512_hex,
+        inner_archive_sha256: inner_dual.sha256_hex,
+        member_integrity: PACKAGE_GENERATION_MEMBER_INTEGRITY_V2,
+        member_count: (members.len() as i64),
+        linked_entrypoints: linked,
+        receipt_path: receipt_path,
+        active_pointer_path: active_path
+    ))
+
+pub fn install_from_installer_bundle(req: BundleInstallRequest) -> Result<BundleInstallReceipt, text>:
+    val spk_limits = default_spk_limits()
+    val installer_bytes = file_read_regular_no_follow_bounded_bytes(req.installer_path, spk_limits.max_file_bytes)?
+    val wrapper_dual = _compute_dual_digest(installer_bytes)?
+
+    # Authenticate outer wrapper under pinned v2 trust floor BEFORE extraction
+    val _verified_outer = verify_spk_release_v2_from_digest(
+        req.meta, req.floor, req.keys,
+        req.expected_registry, req.expected_package, req.expected_role, req.expected_target,
+        req.now_unix_seconds, req.ed_sig, req.mldsa_sig, wrapper_dual
+    )?
+
+    val inspection = inspect_spk_bytes(installer_bytes, spk_limits)?
+    if inspection.container != "spk-installer/1":
+        return Err("Expected spk-installer/1 container, found {inspection.container}")
+
+    # Ensure offline closure is complete before touching target store
+    val _closure = _verify_embedded_closure(installer_bytes, inspection, req.meta, spk_limits)?
+
+    # Extract exact canonical .spk payload and verify against signed inner_digest
+    val archive_bytes = read_spk_resource_bytes(
+        installer_bytes, inspection, SPK_INSTALLER_ARCHIVE_RESOURCE, spk_limits
+    )?
+    val inner_dual = _compute_dual_digest(archive_bytes)?
+    if not constant_time_compare(inner_dual.sha512_hex, req.meta.inner_digest.hex):
+        return Err("Embedded inner archive SHA-512 mismatch against signed release metadata")
+    if inner_dual.byte_length != req.meta.inner_length:
+        return Err("Embedded inner archive length mismatch")
+    if val alias = req.meta.inner_sha256_alias:
+        if not constant_time_compare(alias, inner_dual.sha256_hex):
+            return Err("policy_sha256_alias_mismatch")
+
+    _stage_and_activate_archive_members(req.prefix_dir, archive_bytes, inner_dual, wrapper_dual, req)
+
+pub fn install_verified_canonical_archive_v2(
+    archive_path: text,
+    prefix_dir: text,
+    expected_registry: text,
+    expected_package: text,
+    expected_role: text,
+    expected_target: text,
+    now_unix_seconds: i64,
+    floor: RegistryTrustFloorV2,
+    keys: SpkTrustKeysV2,
+    meta: SpkReleaseMetadataV2,
+    ed_sig: [u8],
+    mldsa_sig: [u8],
+    declared_entrypoints: [text]
+) -> Result<BundleInstallReceipt, text>:
+    val limits = package_online_archive_limits()
+    val archive_bytes = file_read_regular_no_follow_bounded_bytes(archive_path, limits.compressed_bytes)?
+    val inner_dual = _compute_dual_digest(archive_bytes)?
+    val _verified = verify_spk_release_v2_from_digest(
+        meta, floor, keys,
+        expected_registry, expected_package, expected_role, expected_target,
+        now_unix_seconds, ed_sig, mldsa_sig, inner_dual
+    )?
+    if not constant_time_compare(inner_dual.sha512_hex, meta.inner_digest.hex):
+        return Err("Canonical archive SHA-512 mismatch against signed release metadata")
+    val req = BundleInstallRequest(
+        installer_path: archive_path,
+        prefix_dir: prefix_dir,
+        expected_registry: expected_registry,
+        expected_package: expected_package,
+        expected_role: expected_role,
+        expected_target: expected_target,
+        now_unix_seconds: now_unix_seconds,
+        floor: floor,
+        keys: keys,
+        meta: meta,
+        ed_sig: ed_sig,
+        mldsa_sig: mldsa_sig,
+        declared_entrypoints: declared_entrypoints
+    )
+    _stage_and_activate_archive_members(prefix_dir, archive_bytes, inner_dual, inner_dual, req)
