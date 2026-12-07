@@ -21,6 +21,10 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.value.{JsonValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_lock, file_read_regular_no_follow_bounded_bytes, file_unlock}
+use std.nogc_sync_mut.io.path_identity.{path_entry_present}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 
 @allow(primitive_api) # reason: protected scope pins protocol generation/revision and explicit UTC freshness bounds
 pub struct PackageReleaseAdmissionScopeV1:
@@ -311,3 +315,73 @@ pub fn plan_release_admission_transition_v1(input: PackageReleaseAdmissionInputV
         return Err("admission_replay_catalog_changed")
     Ok(PackageReleaseAdmissionTransitionV1(prepared: prepared, base_catalog_sha256: input.scope.existing_catalog_sha256,
         next_catalog_sha256: next_digest, next_catalog_bytes: next_bytes, next_catalog: next_catalog))
+
+pub struct PackageReleaseAdmissionCatalogCommitV1:
+    committed: bool
+    transition: PackageReleaseAdmissionTransitionV1
+    catalog_path: text
+    persisted_sha256: text
+
+fn _admission_parent_dir(path: text) -> Result<text, text>:
+    if not is_absolute_path(path) or path.contains("\0") or path.len() > 4096:
+        return Err("admission_catalog_path_invalid")
+    val normalized = path.replace("\\", "/")
+    if normalized.ends_with("/") or normalized.contains("//"):
+        return Err("admission_catalog_path_invalid")
+    for part in normalized.split("/"):
+        if part == "." or part == "..":
+            return Err("admission_catalog_path_invalid")
+    val sep = normalized.rfind("/")
+    if sep < 0:
+        return Err("admission_catalog_path_invalid")
+    val parent = if sep == 0: "/" else: normalized[0:sep]
+    val leaf = normalized[sep + 1:normalized.len()]
+    if leaf == "" or parent == "/" or (parent.len() == 3 and parent[1:3] == ":/"):
+        return Err("admission_catalog_path_invalid")
+    if not dir_is_real_no_follow(parent):
+        return Err("admission_catalog_parent_not_real_directory")
+    Ok(parent)
+
+fn _commit_release_admission_catalog_locked(catalog_path: text, input: PackageReleaseAdmissionInputV1) -> Result<PackageReleaseAdmissionCatalogCommitV1, text>:
+    val present = path_entry_present(catalog_path)?
+    if not present:
+        if input.existing.len() != 0:
+            return Err("admission_catalog_base_missing_on_disk")
+        val empty_sha = release_admission_catalog_sha256_v1([])?
+        if input.scope.existing_catalog_sha256 != empty_sha:
+            return Err("admission_catalog_base_mismatch")
+    else:
+        val on_disk = file_read_regular_no_follow_bounded_bytes(catalog_path, 16777216)?
+        val disk_sha = package_bytes_sha256(on_disk)?
+        if disk_sha != input.scope.existing_catalog_sha256:
+            return Err("admission_catalog_disk_base_mismatch")
+        val expected_bytes = release_admission_catalog_bytes_v1(input.existing)?
+        if on_disk != expected_bytes:
+            return Err("admission_catalog_disk_bytes_mismatch")
+    val transition = plan_release_admission_transition_v1(input)?
+    if present and transition.prepared.disposition == PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes:
+        return Ok(PackageReleaseAdmissionCatalogCommitV1(committed: false, transition: transition,
+            catalog_path: catalog_path, persisted_sha256: transition.next_catalog_sha256))
+    if not file_atomic_write_bytes_durable(catalog_path, transition.next_catalog_bytes):
+        return Err("admission_catalog_write_failed")
+    val verified = file_read_regular_no_follow_bounded_bytes(catalog_path, 16777216)?
+    if verified != transition.next_catalog_bytes or package_bytes_sha256(verified)? != transition.next_catalog_sha256:
+        return Err("admission_catalog_readback_mismatch")
+    Ok(PackageReleaseAdmissionCatalogCommitV1(committed: true, transition: transition,
+        catalog_path: catalog_path, persisted_sha256: transition.next_catalog_sha256))
+
+# Protected source-ledger conditional commit under an exclusive writer lock.
+# Verifies on-disk bytes match the independently bound base catalog SHA-256
+# before durable replacement, and treats exact-byte replays as a zero-write no-op.
+pub fn commit_release_admission_catalog_cas_v1(catalog_path: text, lock_path: text,
+        input: PackageReleaseAdmissionInputV1) -> Result<PackageReleaseAdmissionCatalogCommitV1, text>:
+    _admission_parent_dir(catalog_path)?
+    _admission_parent_dir(lock_path)?
+    if catalog_path.replace("\\", "/") == lock_path.replace("\\", "/"):
+        return Err("admission_catalog_lock_conflict")
+    val handle = file_lock(lock_path, 10)
+    if handle < 0:
+        return Err("admission_catalog_lock_busy")
+    val result = _commit_release_admission_catalog_locked(catalog_path, input)
+    file_unlock(handle)
+    result

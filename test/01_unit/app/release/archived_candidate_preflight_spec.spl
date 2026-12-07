@@ -25,12 +25,12 @@ use std.spec.*
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair}
+use app.release.archived_candidate_preflight.{ArchivedCandidateIdentity, ArchivedCandidateAcquisition, check_archived_candidate_identity, check_archived_candidate_qualification, check_archived_candidate_provider_metadata, plan_archived_candidate_provider_reads, plan_archived_candidate_metadata_targets, check_archived_candidate_provider_archive, check_archived_candidate_attempt_summary, check_archived_candidate_attempt_archive, ArchivedCandidateMetadataAuthority, ArchivedCandidateMetadataResponse, plan_archived_candidate_scoped_metadata, check_archived_candidate_scoped_metadata_target, check_archived_candidate_scoped_metadata_pair, spool_archived_candidate_artifact_v1}
 use app.release.policy.{CandidateManifest, ReleaseAdmission, candidate_identity}
 use app.release.support_policy.{parse_support_policy, required_support_json}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
-use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove, file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove, dir_remove_all, dir_list}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open}
 
 val WINDOWS = "x86_64-pc-windows-msvc"
@@ -97,13 +97,13 @@ fn _provider_run() -> text:
         "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"path\":\".github/workflows/windows-candidate.yml\"," +
         "\"status\":\"completed\",\"conclusion\":\"success\",\"event\":\"push\"," +
         "\"repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}," +
-        "\"head_repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}}"
+        "\"head_repository\":{\"id\":10,\"full_name\":\"ormastes/simple\"}" + "}"
 
 fn _provider_artifact() -> text:
     "{\"id\":7,\"name\":\"candidate-1.0.0-rc.1-a002-" + COMMIT +
         "\",\"size_in_bytes\":120,\"digest\":\"sha256:" + ARCHIVE +
         "\",\"expired\":false,\"workflow_run\":{\"id\":42,\"head_sha\":\"" + COMMIT +
-        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"repository_id\":10,\"head_repository_id\":10}}"
+        "\",\"head_branch\":\"candidate/v1.0.0-rc.1/a002\",\"repository_id\":10,\"head_repository_id\":10}" + "}"
 
 # Independently hashed synthetic bytes matching the reviewed candidate.yml summary.
 val FIXTURE_SUMMARY_SHA = "50ac3a2cf19f4a9a1ed3829d7b78d132c144dea1484937c41d6928899fe16819"
@@ -350,3 +350,34 @@ describe "Archived Windows candidate preflight":
         expect(changed_file.close()).to_equal(true)
         expect(file_remove(path)).to_equal(true)
         expect(dir_remove(root, false)).to_equal(true)
+
+    it "spools exact verified archive bytes into a fresh private directory and cleans up mismatches":
+        step("Prepare matching framed responses, attempt summary and real ZIP bytes")
+        val bytes = _fixture_zip()
+        var pins = _pins("7")
+        pins.archive_sha256 = FIXTURE_ARCHIVE_SHA
+        val candidate = _candidate()
+        val authority = _metadata_authority()
+        val targets = plan_archived_candidate_scoped_metadata(candidate, pins, authority, "fixture-reader").unwrap()
+        val attempt = _metadata_response(targets.attempt, _provider_run())
+        val artifact = _metadata_response(targets.artifact, _provider_artifact().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA))
+        val summary = _attempt_summary().replace(ARCHIVE, FIXTURE_ARCHIVE_SHA)
+        val summary_bytes = text_to_bytes_linear(summary)
+        val parent = secure_temp_dir("/tmp", "archived-spool-parent-").unwrap()
+
+        step("Spool exact verified archive bytes into the private spool root")
+        val spooled = spool_archived_candidate_artifact_v1(candidate, pins, authority, attempt, artifact,
+            FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, bytes, parent).unwrap()
+        expect(spooled.archive_sha256).to_equal(FIXTURE_ARCHIVE_SHA)
+        expect(spooled.archive_bytes).to_equal(120u64)
+        expect(file_read_regular_no_follow_bounded_bytes(spooled.archive_path, 120).unwrap()).to_equal(bytes)
+        expect(dir_remove_all(spooled.spool_root)).to_equal(true)
+        expect(dir_list(parent).len()).to_equal(0)
+
+        step("Refuse a same-length tampered archive and leave no partial spool directory behind")
+        var tampered = bytes
+        tampered[35] = 103u8
+        expect(spool_archived_candidate_artifact_v1(candidate, pins, authority, attempt, artifact,
+            FIXTURE_ZIP_SUMMARY_SHA, summary_bytes, tampered, parent).is_err()).to_equal(true)
+        expect(dir_list(parent).len()).to_equal(0)
+        expect(dir_remove_all(parent)).to_equal(true)

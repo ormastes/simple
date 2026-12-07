@@ -3,13 +3,16 @@ use std.sdn.{parse, SdnValue}
 use app.pkg.register.{validate_registration_package, validate_registration_repository,
     registration_request_content, registration_request_id, registration_record,
     register_local_submission, read_registration_submission}
+use app.pkg.github_registration.{github_registration_identity_v1}
+use std.common.json.value.{JsonValue, json_value_object_from}
 use app.io.mod.{env_get, dir_create_all, file_write, file_read, file_delete, dir_remove_all}
 
 extern fn rt_getpid() -> i64
 
 fn registration_fixture_root() -> text:
     # Only this test-owned directory is mutated; no default registry is inferred.
-    val temporary = env_get("TEMP") ?? "/tmp"
+    val raw_temp = env_get("TEMP") ?? ""
+    val temporary = if raw_temp != "": raw_temp else: "/tmp"
     "{temporary}/simple-registration-unit-{rt_getpid()}"
 
 describe "untrusted local development registration":
@@ -72,3 +75,38 @@ describe "untrusted local development registration":
         expect(file_write("{root}/registry.sdn", "registry:\n    id: manual.fixture\n    protocol: 1\n    status: production\n")).to_equal(true)
         expect(register_local_submission(root, "@alice/editor", "https://github.com/alice/editor").is_err()).to_equal(true)
         expect(dir_remove_all(root)).to_equal(true)
+
+    it "verifies authenticated GitHub user ownership, public repo, admin access and namespace match":
+        val actor = json_value_object_from([("id", JsonValue.Int(42))])
+        val repo = json_value_object_from([
+            ("id", JsonValue.Int(99)),
+            ("html_url", JsonValue.Str("https://github.com/alice/editor")),
+            ("visibility", JsonValue.Str("public")),
+            ("owner", json_value_object_from([("id", JsonValue.Int(42)), ("login", JsonValue.Str("Alice")), ("type", JsonValue.Str("User"))])),
+            ("permissions", json_value_object_from([("admin", JsonValue.Bool(true))]))
+        ])
+        val verified = github_registration_identity_v1(actor, repo, "https://github.com/alice/editor", "@alice/editor").unwrap()
+        expect(verified.owner_id).to_equal(42)
+        expect(verified.repository_id).to_equal(99)
+
+        val wrong_actor = json_value_object_from([("id", JsonValue.Int(43))])
+        expect(github_registration_identity_v1(wrong_actor, repo, "https://github.com/alice/editor", "@alice/editor").is_err()).to_equal(true)
+        expect(github_registration_identity_v1(actor, repo, "https://github.com/alice/editor", "@bob/editor").is_err()).to_equal(true)
+
+        val non_admin = json_value_object_from([
+            ("id", JsonValue.Int(99)),
+            ("html_url", JsonValue.Str("https://github.com/alice/editor")),
+            ("visibility", JsonValue.Str("public")),
+            ("owner", json_value_object_from([("id", JsonValue.Int(42)), ("login", JsonValue.Str("Alice")), ("type", JsonValue.Str("User"))])),
+            ("permissions", json_value_object_from([("admin", JsonValue.Bool(false))]))
+        ])
+        expect(github_registration_identity_v1(actor, non_admin, "https://github.com/alice/editor", "@alice/editor").is_err()).to_equal(true)
+
+        val private_repo = json_value_object_from([
+            ("id", JsonValue.Int(99)),
+            ("html_url", JsonValue.Str("https://github.com/alice/editor")),
+            ("visibility", JsonValue.Str("private")),
+            ("owner", json_value_object_from([("id", JsonValue.Int(42)), ("login", JsonValue.Str("Alice")), ("type", JsonValue.Str("User"))])),
+            ("permissions", json_value_object_from([("admin", JsonValue.Bool(true))]))
+        ])
+        expect(github_registration_identity_v1(actor, private_repo, "https://github.com/alice/editor", "@alice/editor").is_err()).to_equal(true)

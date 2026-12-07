@@ -13,7 +13,7 @@ canonical USTAR reader is unchanged; this inspection never stages a file.
 **Research:** N/A
 """
 use std.spec.{describe, it, expect, step}
-use std.common.archive.pax_local.{pax_local_metadata_v1}
+use std.common.archive.pax_local.{pax_local_metadata_v1, pax_local_metadata_utf8_v1}
 
 fn _wire(value: text) -> [u8]:
     var bytes: [u8] = []
@@ -52,3 +52,20 @@ describe "Bounded local PAX metadata inspection":
         step("Refuse empty metadata and invalid inspection budget")
         expect(pax_local_metadata_v1([], 64, 123).is_err()).to_be(true)
         expect(pax_local_metadata_v1(_wire("9 size=0\n"), 4097, 123).is_err()).to_be(true)
+
+    it "validates UTF-8 PAX path bytes in the opt-in profile while preserving strict ASCII default":
+        step("Build a PAX path record containing valid 2-byte UTF-8 (é = 0xC3 0xA9) and invalid UTF-8")
+        # "share/café/tool" -> 16 bytes + "25 path=" (8 bytes) + "\n" (1 byte) = 25 bytes total -> "25 path=share/café/tool\n"
+        var valid_utf8 = _wire("25 path=share/caf")
+        valid_utf8.push(0xc3u8)
+        valid_utf8.push(0xa9u8)
+        for b in _wire("/tool\n"): valid_utf8.push(b)
+        expect(pax_local_metadata_v1(valid_utf8, 64, 123).is_err()).to_be(true)
+        val decoded = pax_local_metadata_utf8_v1(valid_utf8, 64, 123).unwrap()
+        expect(decoded.path.is_some()).to_be(true)
+        expect(decoded.path.unwrap().byte_len()).to_equal(16)
+
+        var bad_utf8 = _wire("16 path=share/")
+        bad_utf8.push(0xffu8)
+        bad_utf8.push(10u8)
+        expect(pax_local_metadata_utf8_v1(bad_utf8, 64, 123).is_err()).to_be(true)

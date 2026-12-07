@@ -12,8 +12,10 @@ use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_valu
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{BoundedHttpReadV1}
 use std.nogc_sync_mut.http_client.github_artifact_endpoint_v1.{github_public_provider_address_v1}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
-use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes, secure_temp_dir}
+use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open, retained_file_open_under_root_v1, retained_file_read_exact_at, retained_file_identity_unchanged, retained_file_sync}
+use std.nogc_sync_mut.io.sffi_common.{is_absolute_path}
 
 val REQUIRED_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
 val ARCHIVE_MAX_BYTES = 17179869184u64
@@ -377,6 +379,65 @@ pub fn check_archived_candidate_attempt_archive(candidate: CandidateManifest, ap
         file: RetainedFile) -> Result<(), text>:
     check_archived_candidate_attempt_summary(candidate, approved, approved_summary_sha256, summary)?
     check_archived_candidate_provider_archive(candidate, approved, run_record, artifact_record, file)
+
+pub struct ArchivedCandidateSpooledArtifactV1:
+    spool_root: text
+    archive_path: text
+    archive_sha256: text
+    @allow(primitive_api) # reason: exact immutable provider archive byte count
+    archive_bytes: u64
+
+fn _write_candidate_spool_chunks(spool_root: text, approved: ArchivedCandidateIdentity, archive_bytes: [u8]) -> Result<(), text>:
+    var writer = retained_file_open(spool_root + "/candidate.zip", approved.archive_bytes, true)?
+    var offset = 0
+    while offset < archive_bytes.len():
+        val remaining = archive_bytes.len() - offset
+        val count = if remaining < 65536: remaining else: 65536
+        var chunk: [u8] = []
+        for idx in 0..count:
+            chunk.push(archive_bytes[offset + idx])
+        match writer.write(chunk):
+            case Ok(true): ()
+            case Ok(false):
+                val _closed = writer.close()
+                return Err("Cannot write candidate archive into private spool")
+            case Err(reason):
+                val _closed = writer.close()
+                return Err(reason)
+        offset = offset + count
+    if not retained_file_sync(writer):
+        val _closed = writer.close()
+        return Err("Cannot sync candidate archive in private spool")
+    if not writer.close():
+        return Err("Cannot close candidate archive spool writer")
+    var reader = retained_file_open_under_root_v1(spool_root, "candidate.zip", ARCHIVE_MAX_BYTES)?
+    val verified = _check_archive_bytes(reader, approved)
+    if not reader.close():
+        return Err("Cannot close candidate archive spool reader")
+    verified
+
+# Private spool owner for a candidate archive: validates framed metadata,
+# pinned attempt summary, and archive bounds before creating a fresh private
+# directory, streams bytes via RetainedFile, verifies exact digest/size on a
+# rooted read-only handle, and removes the spool directory on any failure.
+pub fn spool_archived_candidate_artifact_v1(candidate: CandidateManifest, approved: ArchivedCandidateIdentity,
+        authority: ArchivedCandidateMetadataAuthority, attempt: ArchivedCandidateMetadataResponse,
+        artifact: ArchivedCandidateMetadataResponse, approved_summary_sha256: text, summary: [u8],
+        archive_bytes: [u8], owned_parent: text) -> Result<ArchivedCandidateSpooledArtifactV1, text>:
+    check_archived_candidate_scoped_metadata_pair(candidate, approved, authority, attempt, artifact)?
+    check_archived_candidate_attempt_summary(candidate, approved, approved_summary_sha256, summary)?
+    if (archive_bytes.len() as u64) != approved.archive_bytes or approved.archive_bytes < 22u64 or approved.archive_bytes > ARCHIVE_MAX_BYTES:
+        return Err("Candidate archive spool length differs from approved pins")
+    if not is_absolute_path(owned_parent) or not dir_is_real_no_follow(owned_parent):
+        return Err("Candidate spool requires an existing absolute real parent directory")
+    val spool_root = secure_temp_dir(owned_parent, ".simple-candidate-spool-")?
+    match _write_candidate_spool_chunks(spool_root, approved, archive_bytes):
+        case Ok(_):
+            Ok(ArchivedCandidateSpooledArtifactV1(spool_root: spool_root, archive_path: spool_root + "/candidate.zip",
+                archive_sha256: approved.archive_sha256, archive_bytes: approved.archive_bytes))
+        case Err(reason):
+            val _cleaned = dir_remove_all(spool_root)
+            Err(reason)
 
 fn _read_archived_candidate_status(root: text, version: text, attempt: i64, state_digest: text) -> Result<CandidateStatus, text>:
     val promotion = plan_persisted_candidate_promotion(root, version, attempt, state_digest)
