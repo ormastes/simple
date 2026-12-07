@@ -1,0 +1,42 @@
+#!/bin/sh
+# Exercise the report tool with an explicit log in a fresh checkout.
+set -eu
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/parse-summary-test.XXXXXX")
+trap 'rm -rf -- "$work_dir"' EXIT HUP INT TERM
+mkdir -p "$work_dir/scripts/tool"
+cp "$repo_root/scripts/tool/summarize-os-parse-errors.shs" "$work_dir/scripts/tool/"
+summary="$work_dir/scripts/tool/summarize-os-parse-errors.shs"
+cat > "$work_dir/supplied.txt" <<'LOG'
+parse: in "src/io.spl": unexpected token
+parse: in "src/io.spl": unexpected token
+parse: in "src/math.spl": expected expression
+LOG
+sh "$summary" supplied.txt > "$work_dir/report.log"
+report="$work_dir/build/os/entstore/parse_offenders.txt"
+[ -f "$report" ]
+[ "$(wc -l < "$report" | tr -d ' ')" = 2 ]
+grep -F 'src/io.spl' "$report" >/dev/null
+grep -F 'src/math.spl' "$report" >/dev/null
+# A non-directory at the output parent must produce a nonzero result.
+mv "$work_dir/build/os/entstore" "$work_dir/saved-report"
+: > "$work_dir/build/os/entstore"
+if sh "$summary" supplied.txt > "$work_dir/blocked.log" 2>&1; then
+    echo 'expected output-parent failure' >&2
+    exit 1
+fi
+# An existing directory at the output file path must not be reported as success.
+rm -- "$work_dir/build/os/entstore"
+mv "$work_dir/saved-report" "$work_dir/build/os/entstore"
+mv "$report" "$work_dir/previous-report.txt"
+mkdir "$report"
+if sh "$summary" supplied.txt > "$work_dir/write-failure.log" 2>&1; then
+    echo 'expected report-write failure' >&2
+    exit 1
+fi
+# A missing explicit input must also fail.
+if sh "$summary" missing.txt > "$work_dir/missing.log" 2>&1; then
+    echo 'expected missing-input failure' >&2
+    exit 1
+fi
+printf '%s\n' 'parse summary fixture: PASS'
