@@ -51,7 +51,7 @@ use compiler.core.ast.{DECL_VAL, DECL_VAR, DECL_ENUM, DECL_LAZY_VAL}
 use compiler.core.ast.{DECL_CE, decl_ce_block}
 use compiler.core.ast.{decl_fn, decl_extern_fn, decl_struct_def}
 use compiler.core.ast.{decl_set_is_value_type, decl_set_type_params, decl_set_type_param_constraints}
-use compiler.core.ast.{decl_set_param_defaults}
+use compiler.core.ast.{decl_set_param_defaults, decl_encode_assoc_type_entry, decl_set_assoc_types}
 use compiler.core.ast.{decl_val_binding, decl_lazy_val_binding, decl_var_binding}
 use compiler.core.ast.{decl_use_import, decl_export_names, decl_enum_def, decl_set_lazy}
 use compiler.core.ast.{decl_impl_block, decl_set_trait, decl_set_impl_with_trait}
@@ -1078,6 +1078,7 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     var field_bits: [i64] = []
     var field_array_sizes: [i64] = []
     var class_method_ids: [i64] = []
+    var assoc_type_entries: [text] = []
     # C1 (@layer_field): one slot per FIELD, in declaration order -- "" means
     # "infer by same name", otherwise the `@layer_field(NAME)` target. Published
     # to layer_eq_registry as this function returns; the `@layer_eq` decorator
@@ -1192,7 +1193,7 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
         if par_kind_get() != TOK_KW_PUB and not (par_kind_get() == TOK_IDENT and par_text_get() == "pri"):
             if par_kind_get() == TOK_KW_VAL: lock_level_reject_non_function(-1)
             else: lock_level_reject_non_function(par_kind_get())
-        # Associated types: type Item = T (skip for now, just parse and ignore).
+        # Associated types: `type Item`, `type Output: Bound1 + Bound2`, `type Item = T`.
         # `type: T` is instead a keyword-named field, as in the canonical Rust
         # parser's parse_field/expect_identifier path.
         if par_kind_get() == 35 and not parser_class_member_followed_by_colon():
@@ -1201,12 +1202,23 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
                 parser_error("@collection_algorithm requires a field")
                 collection_algorithm_next = ""
             parser_advance()
-            # Skip: 'type IDENT' or 'type IDENT = Type'
+            var at_name = ""
             if par_kind_get() == 6:
+                at_name = par_text_get()
                 parser_advance()
+            var at_bounds: [i64] = []
+            if par_kind_get() == TOK_COLON:
+                parser_advance()
+                at_bounds.push(parser_parse_type())
+                while par_kind_get() == TOK_PLUS:
+                    parser_advance()
+                    at_bounds.push(parser_parse_type())
+            var at_default: i64 = -1
             if par_kind_get() == 100:
                 parser_advance()
-                parser_parse_type()
+                at_default = parser_parse_type()
+            if at_name != "":
+                assoc_type_entries.push(decl_encode_assoc_type_entry(at_name, at_bounds, at_default))
             parser_skip_newlines_and_semicolons()
             continue
 
@@ -1396,6 +1408,8 @@ fn parse_struct_or_trait_decl(is_class: bool, is_trait: bool) -> i64:
     # that called us reads a list parallel to exactly these `field_names`.
     layer_field_pending_set(layer_field_renames, layer_field_saw_any)
     val struct_d = decl_struct_def(struct_name, field_names, field_types, field_defaults, field_bits, 0)
+    if assoc_type_entries.len() > 0:
+        decl_set_assoc_types(struct_d, assoc_type_entries)
     decl_set_field_visibility(struct_d, field_visibilities)
     decl_set_field_array_sizes(struct_d, field_array_sizes)
     if is_class:

@@ -133,6 +133,13 @@ impl Codegen {
         self.backend.set_tag_runtime_pool_join_result(value);
     }
 
+    pub fn set_vtable_trait_redirects(
+        &mut self,
+        redirects: std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    ) {
+        self.backend.set_vtable_trait_redirects(redirects);
+    }
+
     /// Get a reference to the inner backend for accessing mangling and resolution state.
     pub fn backend(&self) -> &CodegenBackend<ObjectModule> {
         &self.backend

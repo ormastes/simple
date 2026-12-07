@@ -637,6 +637,9 @@ fn create_outlined_function(
             &func.name,
         );
     } else {
+        if kind == BodyKind::Future {
+            outlined.params.clear();
+        }
         outlined.params.push(MirLocal {
             name: "ctx".to_string(),
             ty: crate::hir::TypeId::I64,

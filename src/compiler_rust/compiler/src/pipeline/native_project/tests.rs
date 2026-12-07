@@ -1024,6 +1024,7 @@ fn native_project_extra_provider_resolves_symbol_and_suppresses_stub() {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7345,6 +7346,7 @@ int main(void) { app_call(); return 0; }
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7463,6 +7465,7 @@ void __module_init_security_registry(void) {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7773,6 +7776,7 @@ int main(int argc, char** argv) {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7914,6 +7918,7 @@ int main(void) {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -7990,6 +7995,7 @@ int main(void) {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8060,6 +8066,7 @@ int main(void) { return (int)run_check(); }
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -8847,6 +8854,7 @@ fn test_freestanding_weak_boot_alias_uses_strong_simple_suffix_match() {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -9770,6 +9778,7 @@ fn empty_import_map_result() -> imports::ImportMapResult {
         trait_method_names: std::collections::HashSet::new(),
         vtable_type_owners: std::collections::HashSet::new(),
         vtable_symbols: std::collections::HashMap::new(),
+        vtable_trait_redirects: std::collections::BTreeMap::new(),
         struct_defs: std::collections::HashMap::new(),
         unique_struct_owners: std::collections::HashMap::new(),
         struct_module_owners: std::collections::HashMap::new(),
@@ -10037,6 +10046,7 @@ fn test_linker_fails_closed_on_undefined_runtime_symbol() {
         trait_method_names: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_type_owners: std::sync::Arc::new(std::collections::HashSet::new()),
         vtable_symbols: std::sync::Arc::new(std::collections::HashMap::new()),
+        vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
         struct_defs: std::sync::Arc::new(std::collections::HashMap::new()),
         unique_struct_owners: std::sync::Arc::new(std::collections::HashMap::new()),
         struct_module_owners: std::sync::Arc::new(std::collections::HashMap::new()),
@@ -11346,4 +11356,128 @@ fn jit_inline_f64_option_word_outlives_the_scope_of_its_first_escaping_read() {
     let mut jit = crate::codegen::JitCompiler::new_static().expect("static JIT");
     jit.compile_module(&mir).expect("JIT compilation");
     assert_eq!(unsafe { jit.call_i64_void("main").expect("JIT execution") }, 0);
+}
+
+#[test]
+fn test_cross_module_vtable_trait_redirect_fingerprint_sensitivity() {
+    let mut a = empty_import_map_result();
+    a.vtable_trait_redirects.insert(
+        "SecondTrait".to_string(),
+        vec![(
+            "__vtable__traits__Widget__for__FirstTrait".to_string(),
+            "__vtable__traits__Widget__for__SecondTrait".to_string(),
+        )],
+    );
+    let mut b = empty_import_map_result();
+    b.vtable_trait_redirects.insert(
+        "SecondTrait".to_string(),
+        vec![(
+            "__vtable__traits__Widget__for__FirstTrait".to_string(),
+            "__vtable__traits__Widget__for__SecondTrait".to_string(),
+        )],
+    );
+    assert_eq!(
+        cross_module_layout_fingerprint(&a),
+        cross_module_layout_fingerprint(&b),
+        "identical cross-module vtable redirects must fingerprint identically"
+    );
+
+    b.vtable_trait_redirects
+        .get_mut("SecondTrait")
+        .unwrap()
+        .push((
+            "__vtable__traits__Other__for__FirstTrait".to_string(),
+            "__vtable__traits__Other__for__SecondTrait".to_string(),
+        ));
+    assert_ne!(
+        cross_module_layout_fingerprint(&a),
+        cross_module_layout_fingerprint(&b),
+        "changing cross-module vtable redirects must invalidate dependent objects"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_split_unit_second_trait_vtable_redirect_dispatches_correctly() {
+    let _guard = runtime_bundle_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("traits.spl"),
+        concat!(
+            "pub trait FirstTrait:\n    fn alpha() -> i64\n",
+            "pub trait SecondTrait:\n    fn beta() -> i64\n",
+            "pub struct Widget:\n    v: i64\n",
+            "impl FirstTrait for Widget:\n    fn alpha() -> i64:\n        self.v + 1\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        src.join("second_impl.spl"),
+        concat!(
+            "use traits.{Widget, SecondTrait}\n",
+            "impl SecondTrait for Widget:\n    fn beta() -> i64:\n        self.v + 2\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        src.join("caller.spl"),
+        concat!(
+            "use traits.{Widget, FirstTrait, SecondTrait}\n",
+            "fn call_first(f: FirstTrait) -> i64:\n    f.alpha()\n",
+            "fn call_second(s: SecondTrait) -> i64:\n    s.beta()\n",
+            "fn run_probe() -> i64:\n    val w = Widget(v: 40)\n    call_first(w) * 100 + call_second(w)\n",
+        ),
+    )
+    .unwrap();
+
+    let archive = temp.path().join("probe.a");
+    let result = NativeProjectBuilder::new(temp.path().to_path_buf(), archive.clone())
+        .source_dir(src)
+        .config(NativeBuildConfig {
+            emit_archive: true,
+            backend: "cranelift".to_string(),
+            num_threads: Some(1),
+            ..Default::default()
+        })
+        .build()
+        .expect("split-unit second-trait native-project compilation");
+    assert_eq!(result.failed, 0);
+
+    let runtime = build_core_c_runtime_library(temp.path()).expect("real core-C runtime");
+    let runner = temp.path().join("runner.c");
+    fs::write(
+        &runner,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t caller__run_probe(void);
+int main(void) {
+    int64_t got = caller__run_probe();
+    printf("got=%lld\n", (long long)got);
+    return got == 4142 ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+    let executable = temp.path().join("probe");
+    let link = std::process::Command::new(find_c_compiler())
+        .arg("-I")
+        .arg(repo_root_for_native_project_tests().join("src/runtime"))
+        .arg(runner)
+        .arg(archive)
+        .arg(runtime)
+        .args(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+    let output = std::process::Command::new(executable).output().unwrap();
+    assert!(
+        output.status.success(),
+        "split-unit second-trait dispatch failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

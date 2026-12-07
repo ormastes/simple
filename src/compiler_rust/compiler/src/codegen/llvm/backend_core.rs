@@ -76,6 +76,14 @@ pub struct LlvmBackend {
     /// function so the linker's init-caller aggregator can discover it. Mirrors
     /// the cranelift backend's `module_prefix` (common_backend.rs).
     pub(super) module_prefix: Option<String>,
+    /// Trait-qualified vtable redirects: trait name -> [(header_sym, trait_sym)]
+    /// populated by `emit_vtables` from same-module `vtable_impls` plus
+    /// project-wide `global_vtable_trait_redirects`.
+    pub(super) vtable_trait_redirects: RefCell<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    /// Project-wide trait-qualified vtable redirects supplied by `native_project`
+    /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
+    pub(super) global_vtable_trait_redirects:
+        std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
 }
 
 // M4 (LLVM mem-infra lane): `SIMPLE_MEM_ASAN=1` gate for AddressSanitizer
@@ -366,6 +374,8 @@ impl LlvmBackend {
                 function_return_types: RefCell::new(std::collections::HashMap::new()),
                 system_abi_rets: RefCell::new(std::collections::HashMap::new()),
                 module_prefix: None,
+                vtable_trait_redirects: RefCell::new(std::collections::BTreeMap::new()),
+                global_vtable_trait_redirects: std::sync::Arc::new(std::collections::BTreeMap::new()),
             })
         }
     }
@@ -394,6 +404,14 @@ impl LlvmBackend {
     /// initializer discoverable by the linker's init-caller aggregator.
     pub fn set_module_prefix(&mut self, prefix: String) {
         self.module_prefix = Some(prefix);
+    }
+
+    /// Set project-wide trait-qualified vtable redirects for cross-unit dispatch.
+    pub fn set_vtable_trait_redirects(
+        &mut self,
+        redirects: std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    ) {
+        self.global_vtable_trait_redirects = redirects;
     }
 
     /// Enable coverage instrumentation
@@ -722,7 +740,9 @@ impl LlvmBackend {
         let module = module_ref.as_ref().unwrap();
         let ptr_type = self.context_ref().ptr_type(inkwell::AddressSpace::default());
 
-        for (_, _, symbol, methods, export) in &module_ir.vtable_impls {
+        let mut first_vtable_by_struct: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut per_trait_tables: Vec<(String, String, String)> = Vec::new();
+        for (_, struct_name, symbol, methods, export) in &module_ir.vtable_impls {
             let entries: Vec<_> = methods
                 .iter()
                 .map(|method| {
@@ -755,6 +775,34 @@ impl LlvmBackend {
             } else {
                 inkwell::module::Linkage::Internal
             });
+            first_vtable_by_struct
+                .entry(struct_name.clone())
+                .or_insert_with(|| symbol.clone());
+            if let Some((_, trait_name)) = symbol.rsplit_once("__for__") {
+                per_trait_tables.push((struct_name.clone(), trait_name.to_string(), symbol.clone()));
+            }
+        }
+        let mut redirects = self.vtable_trait_redirects.borrow_mut();
+        redirects.clear();
+        for (trait_name, pairs) in self.global_vtable_trait_redirects.as_ref() {
+            let entry = redirects.entry(trait_name.clone()).or_default();
+            for pair in pairs {
+                if !entry.contains(pair) {
+                    entry.push(pair.clone());
+                }
+            }
+        }
+        for (struct_name, trait_name, trait_sym) in per_trait_tables {
+            let Some(header_sym) = first_vtable_by_struct.get(&struct_name) else {
+                continue;
+            };
+            if header_sym != &trait_sym {
+                let entry = redirects.entry(trait_name).or_default();
+                let pair = (header_sym.clone(), trait_sym);
+                if !entry.contains(&pair) {
+                    entry.push(pair);
+                }
+            }
         }
     }
 

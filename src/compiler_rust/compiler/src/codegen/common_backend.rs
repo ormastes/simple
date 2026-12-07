@@ -973,6 +973,10 @@ pub struct CodegenBackend<M: Module> {
     /// trait's table)] for every struct whose header (FIRST impl) table is not
     /// its table for that trait. Read by compile_method_call_virtual.
     pub vtable_trait_redirects: std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
+    /// Project-wide trait-qualified vtable redirects supplied by `native_project`
+    /// for split-unit builds (`impl Trait2 for S` in another compilation unit).
+    pub global_vtable_trait_redirects:
+        std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
     /// Worker threads for Cranelift codegen in `compile_all_functions` (0/1 =
     /// serial). MIR->CLIF translation stays on the calling thread (it needs
     /// `&mut module`); each translated `Context` is compiled on a worker and
@@ -1878,6 +1882,7 @@ impl<M: Module> CodegenBackend<M> {
             vtable_data_ids: BTreeMap::new(),
             vtable_type_ids: BTreeMap::new(),
             vtable_trait_redirects: BTreeMap::new(),
+            global_vtable_trait_redirects: std::sync::Arc::new(BTreeMap::new()),
             codegen_workers: 0,
             jit_runtime_errors: false,
             codegen_isa: None,
@@ -1947,6 +1952,13 @@ impl<M: Module> CodegenBackend<M> {
 
     pub fn set_tag_runtime_pool_join_result(&mut self, value: bool) {
         self.tag_runtime_pool_join_result = value;
+    }
+
+    pub fn set_vtable_trait_redirects(
+        &mut self,
+        redirects: std::sync::Arc<std::collections::BTreeMap<String, Vec<(String, String)>>>,
+    ) {
+        self.global_vtable_trait_redirects = redirects;
     }
 
     /// Mangle a function name with the module prefix (if set).
@@ -2954,6 +2966,8 @@ impl<M: Module> CodegenBackend<M> {
         vtable_impls: &[(crate::hir::TypeId, String, String, Vec<Option<String>>, bool)],
         selfless_slots: &std::collections::HashSet<String>,
     ) -> BackendResult<()> {
+        self.vtable_trait_redirects.clear();
+        let mut sym_to_data_id: HashMap<String, cranelift_module::DataId> = HashMap::new();
         let mut per_trait_tables: Vec<(String, String, cranelift_module::DataId)> = Vec::new();
         for (struct_type_id, struct_name, vtable_sym, method_fns, export_symbol) in vtable_impls {
             // `method_fns` is INDEXED BY CANONICAL TRAIT VTABLE SLOT (index i ==
@@ -3065,6 +3079,7 @@ impl<M: Module> CodegenBackend<M> {
             // Symptom B.
             self.vtable_data_ids.entry(struct_name.clone()).or_insert(data_id);
             self.vtable_type_ids.entry(*struct_type_id).or_insert(data_id);
+            sym_to_data_id.insert(vtable_sym.clone(), data_id);
             if let Some((_, trait_name)) = vtable_sym.rsplit_once("__for__") {
                 per_trait_tables.push((struct_name.clone(), trait_name.to_string(), data_id));
             }
@@ -3077,7 +3092,42 @@ impl<M: Module> CodegenBackend<M> {
         for (struct_name, trait_name, table) in per_trait_tables {
             let Some(&header) = self.vtable_data_ids.get(&struct_name) else { continue };
             if header != table {
-                self.vtable_trait_redirects.entry(trait_name).or_default().push((header, table));
+                let entry = self.vtable_trait_redirects.entry(trait_name).or_default();
+                if !entry.contains(&(header, table)) {
+                    entry.push((header, table));
+                }
+            }
+        }
+        // Merge cross-unit redirects for per-unit native builds where a struct's
+        // trait impls are split across compilation units (todo #591).
+        for (trait_name, pairs) in self.global_vtable_trait_redirects.as_ref() {
+            for (header_sym, trait_sym) in pairs {
+                let header_id = if let Some(&id) = sym_to_data_id.get(header_sym) {
+                    id
+                } else {
+                    let id = self
+                        .module
+                        .declare_data(header_sym, Linkage::Import, false, false)
+                        .map_err(|e| BackendError::ModuleError(e.to_string()))?;
+                    sym_to_data_id.insert(header_sym.clone(), id);
+                    id
+                };
+                let trait_id = if let Some(&id) = sym_to_data_id.get(trait_sym) {
+                    id
+                } else {
+                    let id = self
+                        .module
+                        .declare_data(trait_sym, Linkage::Import, false, false)
+                        .map_err(|e| BackendError::ModuleError(e.to_string()))?;
+                    sym_to_data_id.insert(trait_sym.clone(), id);
+                    id
+                };
+                if header_id != trait_id {
+                    let entry = self.vtable_trait_redirects.entry(trait_name.clone()).or_default();
+                    if !entry.contains(&(header_id, trait_id)) {
+                        entry.push((header_id, trait_id));
+                    }
+                }
             }
         }
         Ok(())

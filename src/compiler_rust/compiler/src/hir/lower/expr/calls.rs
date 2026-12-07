@@ -1582,9 +1582,19 @@ impl Lowerer {
                     ));
                 }
                 let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
+                let payload_ty = match &body_hir.kind {
+                    HirExprKind::Lambda { params, body, .. } => {
+                        let param_types = params.iter().map(|(_, ty)| *ty).collect();
+                        self.module.types.register(HirType::Function {
+                            params: param_types,
+                            ret: body.ty,
+                        })
+                    }
+                    _ => body_hir.ty,
+                };
                 Ok(Some(HirExpr {
                     kind: HirExprKind::FutureCreate { body: body_hir },
-                    ty: TypeId::I64,
+                    ty: payload_ty,
                 }))
             }
             "await" => {
@@ -1594,9 +1604,10 @@ impl Lowerer {
                     ));
                 }
                 let future_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
+                let result_ty = future_hir.ty;
                 Ok(Some(HirExpr {
                     kind: HirExprKind::Await(future_hir),
-                    ty: TypeId::I64,
+                    ty: result_ty,
                 }))
             }
             _ => Ok(None),

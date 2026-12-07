@@ -1,18 +1,129 @@
-# @tag:in-development
-# TODO #435 - fail-fast placeholder spec, intentionally RED until implemented (no implementation exists).
+# @tag:unit
+# @tag:compiler
+# @tag:hir
+# Regression spec (#435): flat-AST bridge preserves @repr/@align/@packed, bitfield flags, trait type_params, and trait/impl assoc_types.
 # Plan/bug doc: doc/08_tracking/todo/coverage_wave2_found_bugs_2026-11-02.md
 use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.*
+use compiler.hir.hir.*
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_layout.{TypeLayoutKind}
 
-describe "flat-AST bridge drops declaration attributes and trait type params":
+fn lower_bridge_hir(src: text, name: text) -> HirModule:
+    val pm = parse_full_frontend(src, name + ".spl", name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(name + ".spl")
+    lowering.lower_module(pm)
+
+describe "flat-AST bridge preserves declaration attributes, trait type params, and associated types":
     context "attributes":
         it "carries @repr from a source struct to the HIR struct":
-            fail("TODO #435: carries @repr from a source struct to the HIR struct is not implemented")
+            val src = "@repr(C)\nstruct CLayout:\n    x: i64\n"
+            val pm = parse_full_frontend(src, "repr_c.spl", "repr_c", Logger(level: 0))
+            val ps = pm.structs["CLayout"]
+            expect(ps.attributes.len()).to_equal(1)
+            expect(ps.attributes[0].name).to_equal("repr")
+            val hir = lower_bridge_hir(src, "repr_c_hir")
+            var found = false
+            for _, hs in hir.structs:
+                if hs.name == "CLayout":
+                    found = true
+                    expect(hs.has_layout_attr).to_equal(true)
+                    expect(hs.layout_attr.layout_kind == TypeLayoutKind.C).to_equal(true)
+            expect(found).to_equal(true)
+
         it "carries @align and @packed from source declarations to HIR":
-            fail("TODO #435: carries @align and @packed from source declarations to HIR is not implemented")
+            val src = "@align(16)\nstruct AlignedBox:\n    x: i64\n\n@packed\nclass PackedClass:\n    x: i64\n"
+            val pm = parse_full_frontend(src, "align_packed.spl", "align_packed", Logger(level: 0))
+            val ps_align = pm.structs["AlignedBox"]
+            val pc_packed = pm.classes["PackedClass"]
+            expect(ps_align.attributes.len()).to_equal(1)
+            expect(ps_align.attributes[0].name).to_equal("align")
+            expect(pc_packed.attributes.len()).to_equal(1)
+            expect(pc_packed.attributes[0].name).to_equal("packed")
+            val hir = lower_bridge_hir(src, "align_packed_hir")
+            var found_align = false
+            for _, hs in hir.structs:
+                if hs.name == "AlignedBox":
+                    found_align = true
+                    expect(hs.has_layout_attr).to_equal(true)
+                    expect(hs.layout_attr.has_explicit_align).to_equal(true)
+                    expect(hs.layout_attr.explicit_align).to_equal(16)
+            expect(found_align).to_equal(true)
+            var found_packed = false
+            for _, hc in hir.classes:
+                if hc.name == "PackedClass":
+                    found_packed = true
+                    expect(hc.has_layout_attr).to_equal(true)
+                    expect(hc.layout_attr.is_packed).to_equal(true)
+            expect(found_packed).to_equal(true)
+
         it "does not mark every bitfield field has_bits or attach @preserve_order unconditionally":
-            fail("TODO #435: does not mark every bitfield field has_bits or attach @preserve_order unconditionally is not implemented")
+            val src = "struct PlainStruct:\n    x: i64\n\nbitfield RegBits(u32):\n    flag: bool\n    count: u4\n    _: u27\n"
+            val pm = parse_full_frontend(src, "bf_plain.spl", "bf_plain", Logger(level: 0))
+            val plain = pm.structs["PlainStruct"]
+            expect(plain.attributes.len()).to_equal(0)
+            expect(plain.fields[0].has_bits).to_equal(false)
+            val bf = pm.bitfields["RegBits"]
+            expect(bf.fields.len()).to_equal(3)
+            expect(bf.fields[0].has_bits).to_equal(true)
+            expect(bf.fields[0].bits).to_equal(1)
+            expect(bf.fields[1].has_bits).to_equal(true)
+            expect(bf.fields[1].bits).to_equal(4)
+            val hir = lower_bridge_hir(src, "bf_plain_hir")
+            var found_plain = false
+            for _, hs in hir.structs:
+                if hs.name == "PlainStruct":
+                    found_plain = true
+                    expect(hs.layout_attr.is_preserve_order).to_equal(false)
+            expect(found_plain).to_equal(true)
+
     context "traits":
         it "carries trait type parameters through module assembly":
-            fail("TODO #435: carries trait type parameters through module assembly is not implemented")
-        it "carries trait associated types through module assembly":
-            fail("TODO #435: carries trait associated types through module assembly is not implemented")
+            val src = "trait Container<T>:\n    fn get(self) -> T\n"
+            val pm = parse_full_frontend(src, "trait_tp.spl", "trait_tp", Logger(level: 0))
+            val pt = pm.traits["Container"]
+            expect(pt.type_params.len()).to_equal(1)
+            expect(pt.type_params[0].name).to_equal("T")
+            val hir = lower_bridge_hir(src, "trait_tp_hir")
+            var found = false
+            for _, ht in hir.traits:
+                if ht.name == "Container":
+                    found = true
+                    expect(ht.type_params.len()).to_equal(1)
+                    expect(ht.type_params[0].name).to_equal("T")
+            expect(found).to_equal(true)
+
+        it "carries trait and impl associated types through module assembly":
+            val src = "trait Display:\n    fn show(self) -> text\n\ntrait Iter:\n    type Item: Display = i64\n    fn next(self) -> i64\n\nstruct Range:\n    cur: i64\n\nimpl Iter for Range:\n    type Item = i64\n    fn next(self) -> i64:\n        self.cur\n"
+            val pm = parse_full_frontend(src, "trait_assoc.spl", "trait_assoc", Logger(level: 0))
+            val pt = pm.traits["Iter"]
+            expect(pt.assoc_types.len()).to_equal(1)
+            expect(pt.assoc_types[0].name).to_equal("Item")
+            expect(pt.assoc_types[0].bounds.len()).to_equal(1)
+            expect(pt.assoc_types[0].has_default).to_equal(true)
+            var found_impl_assoc = false
+            for im in pm.impls:
+                if im.has_trait_ and im.assoc_types.len() == 1:
+                    found_impl_assoc = true
+                    expect(im.assoc_types[0].name).to_equal("Item")
+                    expect(im.assoc_types[0].has_default).to_equal(true)
+            expect(found_impl_assoc).to_equal(true)
+            val hir = lower_bridge_hir(src, "trait_assoc_hir")
+            var found_hir_trait = false
+            for _, ht in hir.traits:
+                if ht.name == "Iter":
+                    found_hir_trait = true
+                    expect(ht.assoc_types.len()).to_equal(1)
+                    expect(ht.assoc_types[0].name).to_equal("Item")
+                    expect(ht.assoc_types[0].bounds.len()).to_equal(1)
+                    expect(ht.assoc_types[0].has_default).to_equal(true)
+            expect(found_hir_trait).to_equal(true)
+            var found_hir_impl = false
+            for hi in hir.impls:
+                if hi.has_trait_ and hi.assoc_type_impls.len() == 1:
+                    found_hir_impl = true
+                    expect(hi.assoc_type_impls[0].name).to_equal("Item")
+            expect(found_hir_impl).to_equal(true)

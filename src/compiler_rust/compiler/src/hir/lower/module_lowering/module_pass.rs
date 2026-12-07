@@ -2619,6 +2619,7 @@ impl Lowerer {
                                     trait_name,
                                     &type_name,
                                     &impl_method_names,
+                                    &impl_block.methods,
                                 )
                                 .unwrap_or(&selected_trait);
                                 for default_method in &trait_def.methods {
@@ -3491,6 +3492,7 @@ impl Lowerer {
                         trait_name,
                         type_name,
                         &impl_method_names,
+                        &impl_block.methods,
                     )?;
                     let switched_to_local = !std::ptr::eq(conforming_trait, &selected_trait);
                     let trait_def = conforming_trait.clone();

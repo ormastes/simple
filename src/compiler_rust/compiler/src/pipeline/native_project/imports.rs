@@ -32,6 +32,9 @@ pub(crate) struct ImportMapResult {
     /// First source-order trait implementation wins, matching object
     /// construction's existing primary-vtable rule.
     pub vtable_symbols: std::collections::HashMap<String, String>,
+    /// Trait-qualified vtable redirects: trait_name -> [(header_sym, trait_sym)]
+    /// for every owner whose primary vtable differs from its table for `trait_name`.
+    pub vtable_trait_redirects: std::collections::BTreeMap<String, Vec<(String, String)>>,
     /// Canonical struct definitions: `module_prefix__Type` -> field names (in
     /// order).  This is the source of truth for cross-module layouts: a bare
     /// type name is not a nominal identity.
@@ -405,6 +408,8 @@ pub(crate) fn build_import_map(
     let mut trait_impls: HashMap<String, Vec<String>> = HashMap::new();
     let mut vtable_type_owners: HashSet<String> = HashSet::new();
     let mut vtable_symbols: HashMap<String, String> = HashMap::new();
+    let mut vtable_trait_redirects: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
     let mut pending_vtable_impls: Vec<(String, String, String)> = Vec::new();
     let mut trait_def_names: HashSet<String> = HashSet::new();
     // `class Name with Trait:` candidates, resolved once every trait and mixin
@@ -1438,6 +1443,7 @@ pub(crate) fn build_import_map(
     // Resolve trait-impl target ownership after every class/struct definition
     // has been scanned. Split `impl Trait for Type` files are common, so the
     // impl file's module prefix is not necessarily the concrete type owner.
+    let mut resolved_vtable_entries: Vec<(String, String, String)> = Vec::new();
     for (impl_prefix, type_name, trait_name) in pending_vtable_impls {
         // MIR lowering only records a vtable_impls entry when the trait has a
         // trait_infos definition, so an `impl Trait for Type` whose trait is
@@ -1469,10 +1475,24 @@ pub(crate) fn build_import_map(
             // ambiguous imported construction remains fail-closed later.
             local_candidate
         };
+        let table_sym = sanitize_mangled(format!("__vtable__{owner}__for__{trait_name}"));
         vtable_type_owners.insert(owner.clone());
         vtable_symbols
             .entry(owner.clone())
-            .or_insert_with(|| sanitize_mangled(format!("__vtable__{owner}__for__{trait_name}")));
+            .or_insert_with(|| table_sym.clone());
+        resolved_vtable_entries.push((owner, trait_name, table_sym));
+    }
+    for (owner, trait_name, table_sym) in resolved_vtable_entries {
+        let Some(header_sym) = vtable_symbols.get(&owner) else {
+            continue;
+        };
+        if header_sym != &table_sym {
+            let entry = vtable_trait_redirects.entry(trait_name).or_default();
+            let pair = (header_sym.clone(), table_sym);
+            if !entry.contains(&pair) {
+                entry.push(pair);
+            }
+        }
     }
 
     // Hardcode critical logging symbols
@@ -1543,6 +1563,7 @@ pub(crate) fn build_import_map(
         trait_method_names,
         vtable_type_owners,
         vtable_symbols,
+        vtable_trait_redirects,
         struct_defs,
         struct_field_defaults,
         unique_struct_owners,
