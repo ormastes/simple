@@ -427,6 +427,61 @@ lowering now expects the handle render (62/62). Related 50.mir and dict specs
 give the same verdicts as base (`float_text_option_lowering_spec` fails the
 same 2 cases on base).
 
-Still open: `d.get(k)` over **f32** decodes the hit and loses the miss in the
-same way (this fix is F64 only). All evidence is MIR shape on the seed; there
-is no native run on a self-hosted binary.
+~~Still open: `d.get(k)` over **f32** decodes the hit and loses the miss in the
+same way (this fix is F64 only).~~ Closed by the follow-up below. All evidence
+is MIR shape on the seed; there is no native run on a self-hosted binary.
+
+## Follow-up 2026-12-07: f32 `d.get(k)` and enum Optionals (branch work/889-f32-dget-enum)
+
+**f32.** `lower_dict_runtime_read` now sends `as_option` + F32 as well as F64
+to `dict_get_f64_option_handle`. The hit edge decodes the F32 and
+`emit_option_handle_with_disc` widens it before the bitcast, so the handle
+holds f64 bits like every `f32?` handle (#14619 / #15028 convention). The
+result is typed `f32?` (from the declared value type, or `Float(32)` from the
+MIR type when none reached here), so `{x}` takes the `is_f32` arm and renders
+through `rt_raw_f32_to_string` (payload kind 5), never the f64 renderer.
+
+**Enum payloads.** Probed before the fix (MIR shape on the seed, and the
+pure-Simple HIR interpreter executed):
+
+| case | native before | interpreter |
+|---|---|---|
+| `c: Color?`, `{c}` / `{c:?}` | `(bool, T)` tuple render: `(`, `, `, `)` + `rt_raw_bool_to_string` over the Option word, no presence branch | `<Color>` / `nil`, `Option::Some(<Color>)` / `Option::None` |
+| `s: Shape?` (payload variant) | same tuple render | `<Shape>`, `Option::Some(<Shape>)` |
+| `{d.get(k)}` over `Dict<_, Color>` | `rt_raw_i64_to_string` over the raw word (the pointer, or 3 on a miss) | label / `nil` |
+| plain `p: Color`, `{p}` | raw handle into `rt_strcat_tagged` (empty) | `<Color>` |
+
+The interpreter's `value_to_string` renders `Value.Enum(t, ..)` as
+`<{type_name}>` = `<Color>` for every variant, the same shape as `<Pt>` for a
+struct. So this is the struct/class lowering gap, and it takes the same fix:
+`nominal_interp_label` returns `<ShortName>` for a user enum (symbol kind 3),
+and the existing nominal arm branches on `rt_is_none` without reading the
+payload. `rt_is_none` is safe on an enum handle: it is true only for the nil
+word or an Option-tagged (`enum_id` 1) handle, so a user enum handle is
+present and the `d.get(k)` miss word 3 is absent. Unit-only enums are
+`rt_enum_new` handles too (probe: `Some(Color.Green)` emits two
+`rt_enum_new`), so no fieldless variant is a flat word that could equal 3.
+Built-in `Result` / `Option` are excluded by name (the interpreter prints
+`<result>` / the Option form); a plain `{r}` over `Result<i64, text>` keeps its
+previous callee sequence (pinned).
+
+Specs (red -> green):
+- `dict_get_f64_option_handle_spec`: 11 new f32 cases, base 10 red (the
+  `d[k]` guard was green), fix 26/26. Includes `same_as_param_control`
+  against an `f32?` parameter for `x + 1.0`, `== 1.5`, `?? 0.0` and
+  reassignment.
+- `optional_interpolation_render_spec`: 7 new native enum cases (6 red on
+  base; the Result guard green) and 2 interpreter cases pinning
+  `<Color> <Color> nil Option::Some(<Color>) Option::None <Shape> Option::Some(<Shape>)`
+  and the f32 `d.get` text `0.1 nil Option::Some(0.1) Option::None`; fix 71/71.
+- Unchanged verdicts vs base: `mir_lowering_silent_fallback_spec` (8/12),
+  `native_optional_payload_extraction_class_spec` (0/5),
+  `jit_erased_option_text_form_spec` (0/4) fail identically on base;
+  `infer_type_lowering_diagnostic_spec`, `hir_expr_to_mir_coverage_spec` green.
+
+**Owner question (not blocking).** The Rust seed prints a plain enum as
+`Color::Red` (variant name kept) and a `Some(enum)` as `<enum@0x..>`; the
+pure-Simple interpreter and now native print `<Color>`, which drops the
+variant. Whether `{c}` should name the variant in all lanes is a separate
+decision; this change only makes native match the pure-Simple interpreter.
+
