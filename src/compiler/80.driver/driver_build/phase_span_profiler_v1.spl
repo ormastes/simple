@@ -1,0 +1,343 @@
+# Correlated Per-Stage Phase Span Profiler (Wave 3, Build Performance).
+#
+# Tracks monotonic begin/end spans correlated by `trace_id` across all 10 build
+# stages:
+#   startup, resolution, parse, type_borrow_effect, macro_aop_tldr,
+#   hir, mir, codegen, object_write, link
+# Computes exact merged-interval wall coverage and verifies unattributed wall
+# time stays within budget (default <= 5%, i.e. <= 500 basis points).
+use std.io_runtime.{time_now_unix_micros}
+use compiler.driver.driver_build.native_file_worker_v1.{NativeFileWorkerReceiptV1}
+
+pub const PHASE_STAGE_STARTUP_V1: text = "startup"
+pub const PHASE_STAGE_RESOLUTION_V1: text = "resolution"
+pub const PHASE_STAGE_PARSE_V1: text = "parse"
+pub const PHASE_STAGE_TYPE_BORROW_EFFECT_V1: text = "type_borrow_effect"
+pub const PHASE_STAGE_MACRO_AOP_TLDR_V1: text = "macro_aop_tldr"
+pub const PHASE_STAGE_HIR_V1: text = "hir"
+pub const PHASE_STAGE_MIR_V1: text = "mir"
+pub const PHASE_STAGE_CODEGEN_V1: text = "codegen"
+pub const PHASE_STAGE_OBJECT_WRITE_V1: text = "object_write"
+pub const PHASE_STAGE_LINK_V1: text = "link"
+
+pub const PHASE_SPAN_DEFAULT_MAX_UNATTRIBUTED_BPS_V1: i64 = 500  # 5.00%
+
+pub fn phase_span_all_stages_v1() -> [text]:
+    [
+        PHASE_STAGE_STARTUP_V1,
+        PHASE_STAGE_RESOLUTION_V1,
+        PHASE_STAGE_PARSE_V1,
+        PHASE_STAGE_TYPE_BORROW_EFFECT_V1,
+        PHASE_STAGE_MACRO_AOP_TLDR_V1,
+        PHASE_STAGE_HIR_V1,
+        PHASE_STAGE_MIR_V1,
+        PHASE_STAGE_CODEGEN_V1,
+        PHASE_STAGE_OBJECT_WRITE_V1,
+        PHASE_STAGE_LINK_V1
+    ]
+
+@allow(primitive_api) # reason: stage-name validator returns boolean membership over the 10 canonical compiler stages
+pub fn phase_span_stage_valid_v1(stage: text) -> bool:
+    for s in phase_span_all_stages_v1():
+        if s == stage:
+            return true
+    false
+
+@allow(primitive_api) # reason: monotonic phase span record stores integer span IDs and microsecond timestamps
+pub struct PhaseSpanV1:
+    trace_id: text
+    span_id: i64
+    parent_span_id: i64
+    stage: text
+    unit_id: text
+    worker_id: text
+    begin_us: i64
+    end_us: i64
+    duration_us: i64
+    cache_outcome: text
+
+@allow(primitive_api) # reason: phase attribution summary reports microsecond totals, basis-point unattributed ratio, and budget boolean
+pub struct PhaseSpanSummaryV1:
+    trace_id: text
+    total_wall_us: i64
+    attributed_us: i64
+    unattributed_us: i64
+    unattributed_bps: i64
+    max_unattributed_bps: i64
+    within_budget: bool
+    span_count: i64
+    invalid_spans: i64
+    stage_totals_us: Dict<text, i64>
+    observed_stages: [text]
+    missing_stages: [text]
+
+fn _phase_sort_intervals_v1(starts: [i64], ends: [i64]) -> ([i64], [i64]):
+    var s = starts
+    var e = ends
+    val n = s.len()
+    var i = 1
+    while i < n:
+        val ks = s[i]
+        val ke = e[i]
+        var j = i - 1
+        while j >= 0 and (s[j] > ks or (s[j] == ks and e[j] > ke)):
+            s[j + 1] = s[j]
+            e[j + 1] = e[j]
+            j = j - 1
+        s[j + 1] = ks
+        e[j + 1] = ke
+        i = i + 1
+    (s, e)
+
+@allow(primitive_api) # reason: span summarization takes monotonic microsecond build bounds and basis-point unattributed budget
+pub fn phase_span_summarize_v1(
+    trace_id: text,
+    build_begin_us: i64,
+    build_end_us: i64,
+    spans: [PhaseSpanV1],
+    max_unattributed_bps: i64 = PHASE_SPAN_DEFAULT_MAX_UNATTRIBUTED_BPS_V1
+) -> PhaseSpanSummaryV1:
+    val total_wall_us = if build_end_us > build_begin_us: build_end_us - build_begin_us else: 0
+    var stage_totals: Dict<text, i64> = {}
+    var seen_stage: Dict<text, bool> = {}
+    var clipped_starts: [i64] = []
+    var clipped_ends: [i64] = []
+    var invalid_spans: i64 = 0
+    for sp in spans:
+        if sp.trace_id != trace_id or not phase_span_stage_valid_v1(sp.stage) or
+                sp.begin_us < 0 or sp.end_us < sp.begin_us:
+            invalid_spans = invalid_spans + 1
+            continue
+        val dur = sp.end_us - sp.begin_us
+        stage_totals[sp.stage] = (stage_totals[sp.stage] ?? 0) + dur
+        seen_stage[sp.stage] = true
+        val cs = if sp.begin_us < build_begin_us: build_begin_us else: sp.begin_us
+        val ce = if sp.end_us > build_end_us: build_end_us else: sp.end_us
+        if ce > cs:
+            clipped_starts.push(cs)
+            clipped_ends.push(ce)
+    var attributed_us: i64 = 0
+    if clipped_starts.len() > 0:
+        val (ss, se) = _phase_sort_intervals_v1(clipped_starts, clipped_ends)
+        var cur_s = ss[0]
+        var cur_e = se[0]
+        var idx = 1
+        while idx < ss.len():
+            if ss[idx] <= cur_e:
+                if se[idx] > cur_e:
+                    cur_e = se[idx]
+            else:
+                attributed_us = attributed_us + (cur_e - cur_s)
+                cur_s = ss[idx]
+                cur_e = se[idx]
+            idx = idx + 1
+        attributed_us = attributed_us + (cur_e - cur_s)
+    if attributed_us > total_wall_us:
+        attributed_us = total_wall_us
+    val unattributed_us = total_wall_us - attributed_us
+    val unattributed_bps = if total_wall_us > 0:
+        (unattributed_us * 10000) / total_wall_us
+    else:
+        0
+    var observed: [text] = []
+    var missing: [text] = []
+    for st in phase_span_all_stages_v1():
+        if seen_stage.has(st):
+            observed.push(st)
+        else:
+            missing.push(st)
+    val within = invalid_spans == 0 and unattributed_bps <= max_unattributed_bps
+    PhaseSpanSummaryV1(
+        trace_id: trace_id,
+        total_wall_us: total_wall_us,
+        attributed_us: attributed_us,
+        unattributed_us: unattributed_us,
+        unattributed_bps: unattributed_bps,
+        max_unattributed_bps: max_unattributed_bps,
+        within_budget: within,
+        span_count: spans.len(),
+        invalid_spans: invalid_spans,
+        stage_totals_us: stage_totals,
+        observed_stages: observed,
+        missing_stages: missing
+    )
+
+@allow(primitive_api) # reason: correlated phase span tracker records monotonic microsecond begin/end timestamps and integer span IDs
+pub class PhaseSpanTrackerV1:
+    trace_id: text
+    build_begin_us: i64
+    build_end_us: i64
+    next_span_id: i64
+    open_spans: Dict<i64, PhaseSpanV1>
+    completed: [PhaseSpanV1]
+    invalid_count: i64
+
+    static fn start(trace_id: text, now_us: i64 = -1) -> PhaseSpanTrackerV1:
+        val t0 = if now_us >= 0: now_us else: time_now_unix_micros()
+        PhaseSpanTrackerV1(
+            trace_id: trace_id,
+            build_begin_us: t0,
+            build_end_us: t0,
+            next_span_id: 1,
+            open_spans: {},
+            completed: [],
+            invalid_count: 0
+        )
+
+    me begin_span(
+        stage: text,
+        unit_id: text,
+        worker_id: text,
+        parent_span_id: i64 = -1,
+        now_us: i64 = -1
+    ) -> i64:
+        val t = if now_us >= 0: now_us else: time_now_unix_micros()
+        val sid = self.next_span_id
+        self.next_span_id = self.next_span_id + 1
+        self.open_spans[sid] = PhaseSpanV1(
+            trace_id: self.trace_id,
+            span_id: sid,
+            parent_span_id: parent_span_id,
+            stage: stage,
+            unit_id: unit_id,
+            worker_id: worker_id,
+            begin_us: t,
+            end_us: t,
+            duration_us: 0,
+            cache_outcome: ""
+        )
+        sid
+
+    me end_span(span_id: i64, cache_outcome: text = "", now_us: i64 = -1) -> bool:
+        if not self.open_spans.contains_key(span_id):
+            self.invalid_count = self.invalid_count + 1
+            return false
+        val open_sp = self.open_spans[span_id]
+        self.open_spans.remove(span_id)
+        val t = if now_us >= 0: now_us else: time_now_unix_micros()
+        if t < open_sp.begin_us or not phase_span_stage_valid_v1(open_sp.stage):
+            self.invalid_count = self.invalid_count + 1
+            return false
+        self.completed.push(PhaseSpanV1(
+            trace_id: open_sp.trace_id,
+            span_id: open_sp.span_id,
+            parent_span_id: open_sp.parent_span_id,
+            stage: open_sp.stage,
+            unit_id: open_sp.unit_id,
+            worker_id: open_sp.worker_id,
+            begin_us: open_sp.begin_us,
+            end_us: t,
+            duration_us: t - open_sp.begin_us,
+            cache_outcome: cache_outcome
+        ))
+        true
+
+    me record_span(
+        stage: text,
+        unit_id: text,
+        worker_id: text,
+        parent_span_id: i64,
+        begin_us: i64,
+        end_us: i64,
+        cache_outcome: text = ""
+    ) -> bool:
+        if not phase_span_stage_valid_v1(stage) or begin_us < 0 or end_us < begin_us:
+            self.invalid_count = self.invalid_count + 1
+            return false
+        val sid = self.next_span_id
+        self.next_span_id = self.next_span_id + 1
+        self.completed.push(PhaseSpanV1(
+            trace_id: self.trace_id,
+            span_id: sid,
+            parent_span_id: parent_span_id,
+            stage: stage,
+            unit_id: unit_id,
+            worker_id: worker_id,
+            begin_us: begin_us,
+            end_us: end_us,
+            duration_us: end_us - begin_us,
+            cache_outcome: cache_outcome
+        ))
+        true
+
+    me finish(
+        now_us: i64 = -1,
+        max_unattributed_bps: i64 = PHASE_SPAN_DEFAULT_MAX_UNATTRIBUTED_BPS_V1
+    ) -> PhaseSpanSummaryV1:
+        val t_end = if now_us >= 0: now_us else: time_now_unix_micros()
+        self.build_end_us = if t_end >= self.build_begin_us: t_end else: self.build_begin_us
+        var summary = phase_span_summarize_v1(
+            self.trace_id, self.build_begin_us, self.build_end_us,
+            self.completed, max_unattributed_bps)
+        if self.invalid_count > 0 or self.open_spans.len() > 0:
+            summary.invalid_spans = summary.invalid_spans + self.invalid_count + self.open_spans.len()
+            summary.within_budget = false
+        summary
+
+@allow(primitive_api) # reason: worker-receipt span adapter accepts starting integer span_id
+pub fn phase_spans_from_worker_receipts_v1(
+    trace_id: text,
+    receipts: [NativeFileWorkerReceiptV1],
+    start_span_id: i64 = 1000
+) -> [PhaseSpanV1]:
+    var out: [PhaseSpanV1] = []
+    var sid = start_span_id
+    for r in receipts:
+        val worker = if r.worker_pid >= 0: "worker-{r.worker_pid}" else: "worker"
+        val hs = if r.hir_start_ms >= 0: r.hir_start_ms * 1000 else: -1
+        val hd = if r.hir_done_ms >= 0: r.hir_done_ms * 1000 else: -1
+        val md = if r.mir_done_ms >= 0: r.mir_done_ms * 1000 else: -1
+        val od = if r.obj_done_ms >= 0: r.obj_done_ms * 1000 else: -1
+        if hs >= 0 and hd >= hs:
+            out.push(PhaseSpanV1(
+                trace_id: trace_id, span_id: sid, parent_span_id: -1,
+                stage: PHASE_STAGE_HIR_V1, unit_id: r.module, worker_id: worker,
+                begin_us: hs, end_us: hd, duration_us: hd - hs,
+                cache_outcome: r.cache_result))
+            sid = sid + 1
+        val mir_begin = if hd >= 0: hd else: hs
+        if mir_begin >= 0 and md >= mir_begin:
+            out.push(PhaseSpanV1(
+                trace_id: trace_id, span_id: sid, parent_span_id: -1,
+                stage: PHASE_STAGE_MIR_V1, unit_id: r.module, worker_id: worker,
+                begin_us: mir_begin, end_us: md, duration_us: md - mir_begin,
+                cache_outcome: r.cache_result))
+            sid = sid + 1
+        val codegen_begin = if md >= 0: md else: mir_begin
+        if codegen_begin >= 0 and od >= codegen_begin:
+            out.push(PhaseSpanV1(
+                trace_id: trace_id, span_id: sid, parent_span_id: -1,
+                stage: PHASE_STAGE_CODEGEN_V1, unit_id: r.module, worker_id: worker,
+                begin_us: codegen_begin, end_us: od, duration_us: od - codegen_begin,
+                cache_outcome: r.cache_result))
+            sid = sid + 1
+    out
+
+pub fn phase_span_summary_to_sdn_v1(summary: PhaseSpanSummaryV1) -> text:
+    var lines: [text] = [
+        "phase_span_summary_v1:",
+        "  trace_id: \"{summary.trace_id}\"",
+        "  total_wall_us: {summary.total_wall_us}",
+        "  attributed_us: {summary.attributed_us}",
+        "  unattributed_us: {summary.unattributed_us}",
+        "  unattributed_bps: {summary.unattributed_bps}",
+        "  max_unattributed_bps: {summary.max_unattributed_bps}",
+        "  within_budget: {summary.within_budget}",
+        "  span_count: {summary.span_count}",
+        "  invalid_spans: {summary.invalid_spans}",
+        "  stages_us:"
+    ]
+    for st in phase_span_all_stages_v1():
+        val dur = summary.stage_totals_us[st] ?? 0
+        lines.push("    {st}: {dur}")
+    lines.join("\n") + "\n"
+
+export PHASE_STAGE_STARTUP_V1, PHASE_STAGE_RESOLUTION_V1, PHASE_STAGE_PARSE_V1
+export PHASE_STAGE_TYPE_BORROW_EFFECT_V1, PHASE_STAGE_MACRO_AOP_TLDR_V1
+export PHASE_STAGE_HIR_V1, PHASE_STAGE_MIR_V1, PHASE_STAGE_CODEGEN_V1
+export PHASE_STAGE_OBJECT_WRITE_V1, PHASE_STAGE_LINK_V1
+export PHASE_SPAN_DEFAULT_MAX_UNATTRIBUTED_BPS_V1
+export PhaseSpanV1, PhaseSpanSummaryV1, PhaseSpanTrackerV1
+export phase_span_all_stages_v1, phase_span_stage_valid_v1
+export phase_span_summarize_v1, phase_spans_from_worker_receipts_v1
+export phase_span_summary_to_sdn_v1

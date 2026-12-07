@@ -1,0 +1,439 @@
+# Direct Fast Path Auto-Routing & Normal Build Coordination (Wave 3).
+#
+# After incremental cache lookup, auto-routes:
+#   - exact cache hits (0 dirty modules, cached output valid) -> 0 worker launch
+#   - small closures (<= crossover threshold) -> direct in-process execution
+#   - larger closures or explicit pool overrides (SIMPLE_FILE_WORKERS=1, --threads>1,
+#     SIMPLE_DIRECT_FAST_PATH=0) -> per-file worker pool
+# while guaranteeing canonical compiler flag & output parity across routes.
+use std.io_runtime.{file_exists, file_copy, time_now_unix_micros}
+use std.nogc_sync_mut.io_runtime.{env_get_nullable}
+use compiler.driver.driver_build.native_file_worker_v1.{
+    CompileInvoker, CompileUnitTaskV1, CompileUnitExitV1,
+    NATIVE_FILE_WORKERS_ENV_V1, NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1,
+    NATIVE_FILE_WORKER_FLAG_V1}
+use compiler.driver.driver_build.native_file_worker_incremental_io_v1.{
+    FileWorkerIncPrepareResultV1}
+use compiler.driver.driver_build.retained_variant_registry_v1.{
+    VariantControlModeV1, VariantSelectionInputV1, VariantDecisionV1,
+    RetainedVariantRegistryV1, retained_variant_default_registry_v1}
+use compiler.driver.driver_build.phase_span_profiler_v1.{
+    PhaseSpanTrackerV1, PhaseSpanSummaryV1,
+    PHASE_STAGE_STARTUP_V1, PHASE_STAGE_RESOLUTION_V1, PHASE_STAGE_PARSE_V1,
+    PHASE_STAGE_TYPE_BORROW_EFFECT_V1, PHASE_STAGE_MACRO_AOP_TLDR_V1,
+    PHASE_STAGE_HIR_V1, PHASE_STAGE_MIR_V1, PHASE_STAGE_CODEGEN_V1,
+    PHASE_STAGE_OBJECT_WRITE_V1, PHASE_STAGE_LINK_V1}
+use compiler.driver.cache.package_tldr_metadata.{
+    ConfigVariantKeyV1, PackageTldrHeaderV1}
+use compiler.driver.cache.package_scc_scheduler.{
+    PackageCompileScheduleV1, PackageSccWorkMetricsV1,
+    package_scc_schedule_with_metrics_v1}
+
+pub const DIRECT_FAST_PATH_ENV_V1: text = "SIMPLE_DIRECT_FAST_PATH"
+pub const DIRECT_FAST_PATH_MAX_MODULES_ENV_V1: text = "SIMPLE_DIRECT_FAST_PATH_MAX_MODULES"
+
+pub const DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1: text = "direct-cache-hit"
+pub const DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1: text = "direct-in-process"
+pub const DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1: text = "worker-pool"
+pub const DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1: text = "whole-program"
+
+pub const DIRECT_FAST_PATH_DEFAULT_MAX_MODULES_V1: i64 = 4
+pub const DIRECT_FAST_PATH_DEFAULT_MAX_BYTES_V1: i64 = 262144
+
+@allow(primitive_api) # reason: fast-path crossover policy uses bounded module/byte integer thresholds and enablement toggles
+pub struct DirectFastPathPolicyV1:
+    small_closure_max_modules: i64
+    small_closure_max_bytes: i64
+    allow_exact_cache_hit_skip: bool
+    allow_small_closure_in_process: bool
+
+pub fn direct_fast_path_default_policy_v1() -> DirectFastPathPolicyV1:
+    DirectFastPathPolicyV1(
+        small_closure_max_modules: DIRECT_FAST_PATH_DEFAULT_MAX_MODULES_V1,
+        small_closure_max_bytes: DIRECT_FAST_PATH_DEFAULT_MAX_BYTES_V1,
+        allow_exact_cache_hit_skip: true,
+        allow_small_closure_in_process: true
+    )
+
+pub fn direct_fast_path_policy_from_env_v1() -> DirectFastPathPolicyV1:
+    var pol = direct_fast_path_default_policy_v1()
+    val max_raw = (env_get_nullable(DIRECT_FAST_PATH_MAX_MODULES_ENV_V1) ?? "").trim()
+    if max_raw != "":
+        val parsed = max_raw.to_i64() ?? -1
+        if parsed >= 0:
+            pol.small_closure_max_modules = parsed
+    pol
+
+@allow(primitive_api) # reason: fast-path routing request carries module counts, byte size, thread count, and boolean cache state
+pub struct DirectFastPathRequestV1:
+    total_modules: i64
+    reused_modules: i64
+    dirty_modules: i64
+    dirty_bytes: i64
+    cached_output_present: bool
+    explicit_file_workers_env: text
+    whole_program_env: text
+    requested_threads: i64
+    direct_fast_path_env: text
+    base_args: [text]
+    output_path: text
+    target: text = ""
+    profile: text = "debug"
+    was_direct_active: bool = false
+
+@allow(primitive_api) # reason: fast-path routing decision records worker launch count and boolean pool/skip-compile switches
+pub struct DirectFastPathDecisionV1:
+    route: text
+    launch_workers: i64
+    use_worker_pool: bool
+    skip_compile: bool
+    reason_code: text
+    forwarded_args: [text]
+    output_path: text
+    variant_decisions: [VariantDecisionV1]
+
+@allow(primitive_api) # reason: fast-path dispatch receipt tracks module counts, worker launches, relink flag, and process exit code
+pub struct DirectFastPathDispatchResultV1:
+    decision: DirectFastPathDecisionV1
+    executed_in_process: bool
+    worker_launches: i64
+    reused_count: i64
+    rebuilt_count: i64
+    relinked: bool
+    output_path: text
+    exit_code: i64
+    phase_summary: PhaseSpanSummaryV1
+
+# Strip worker-internal role flags while keeping every user compiler, target,
+# optimization, and output flag intact so direct and pool routes see identical
+# semantic arguments.
+pub fn direct_fast_path_canonical_flags_v1(args: [text]) -> [text]:
+    var out: [text] = []
+    for arg in args:
+        if (arg.starts_with(NATIVE_FILE_WORKER_FLAG_V1) or
+                arg.starts_with("--hir-shard=") or
+                arg.starts_with("--mir-shard=") or
+                arg.starts_with("--parse-shard=")):
+            continue
+        out.push(arg)
+    out
+
+@allow(primitive_api) # reason: CLI --threads parser returns requested thread count as i64
+pub fn direct_fast_path_requested_threads_from_args_v1(args: [text]) -> i64:
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a.starts_with("--threads="):
+            return a.substring(10).to_i64() ?? 0
+        if a == "--threads" and i + 1 < args.len():
+            return args[i + 1].to_i64() ?? 0
+        i = i + 1
+    0
+
+@allow(primitive_api) # reason: exact-cache-hit predicate returns boolean eligibility
+pub fn direct_fast_path_exact_hit_v1(req: DirectFastPathRequestV1) -> bool:
+    req.total_modules > 0 and req.dirty_modules == 0 and
+        req.reused_modules == req.total_modules and req.cached_output_present
+
+pub fn direct_fast_path_decide_v1(
+    req: DirectFastPathRequestV1,
+    policy: DirectFastPathPolicyV1
+) -> DirectFastPathDecisionV1:
+    val canonical_args = direct_fast_path_canonical_flags_v1(req.base_args)
+    val registry = retained_variant_default_registry_v1()
+    var metrics: Dict<text, i64> = {}
+    metrics["module_count"] = req.total_modules
+    metrics["dirty_count"] = req.dirty_modules
+    metrics["object_count"] = req.total_modules
+    var prev_active: Dict<text, bool> = {}
+    prev_active["bp.direct_fast_path.v1"] = req.was_direct_active
+    var overrides: Dict<text, VariantControlModeV1> = {}
+    if req.direct_fast_path_env == "0":
+        overrides["bp.direct_fast_path.v1"] = VariantControlModeV1.Off
+    elif req.direct_fast_path_env == "1":
+        overrides["bp.direct_fast_path.v1"] = VariantControlModeV1.On
+    val variant_input = VariantSelectionInputV1(
+        target: req.target,
+        profile: req.profile,
+        metrics: metrics,
+        previous_active: prev_active,
+        mode_overrides: overrides
+    )
+    val decisions = registry.evaluate_all(variant_input)
+
+    if req.whole_program_env == "1":
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1,
+            launch_workers: 0,
+            use_worker_pool: false,
+            skip_compile: false,
+            reason_code: "whole-program-override",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    if req.explicit_file_workers_env == "1":
+        val w = if req.requested_threads > 0: req.requested_threads else: 2
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+            launch_workers: w,
+            use_worker_pool: true,
+            skip_compile: false,
+            reason_code: "explicit-file-workers-override",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    if req.explicit_file_workers_env == "0":
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+            launch_workers: 0,
+            use_worker_pool: false,
+            skip_compile: direct_fast_path_exact_hit_v1(req) and policy.allow_exact_cache_hit_skip,
+            reason_code: "explicit-file-workers-opt-out",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    if req.requested_threads > 1:
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+            launch_workers: req.requested_threads,
+            use_worker_pool: true,
+            skip_compile: false,
+            reason_code: "explicit-threads-override",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    if req.direct_fast_path_env == "0":
+        val w = if req.requested_threads > 0: req.requested_threads else: 2
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+            launch_workers: w,
+            use_worker_pool: true,
+            skip_compile: false,
+            reason_code: "direct-fast-path-disabled",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    if policy.allow_exact_cache_hit_skip and direct_fast_path_exact_hit_v1(req):
+        return DirectFastPathDecisionV1(
+            route: DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1,
+            launch_workers: 0,
+            use_worker_pool: false,
+            skip_compile: true,
+            reason_code: "exact-cache-hit",
+            forwarded_args: canonical_args,
+            output_path: req.output_path,
+            variant_decisions: decisions
+        )
+
+    val direct_dec = registry.evaluate_one("bp.direct_fast_path.v1", variant_input)
+    val within_modules = req.dirty_modules >= 0 and
+        req.dirty_modules <= policy.small_closure_max_modules
+    val within_bytes = policy.small_closure_max_bytes <= 0 or
+        req.dirty_bytes <= policy.small_closure_max_bytes
+    if policy.allow_small_closure_in_process and (direct_dec.active or (within_modules and within_bytes)):
+        if within_bytes:
+            return DirectFastPathDecisionV1(
+                route: DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1,
+                launch_workers: 0,
+                use_worker_pool: false,
+                skip_compile: false,
+                reason_code: if direct_dec.active: "small-closure-in-process" else: "small-closure-policy",
+                forwarded_args: canonical_args,
+                output_path: req.output_path,
+                variant_decisions: decisions
+            )
+
+    val pool_workers = if req.requested_threads > 0: req.requested_threads else: 2
+    DirectFastPathDecisionV1(
+        route: DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1,
+        launch_workers: pool_workers,
+        use_worker_pool: true,
+        skip_compile: false,
+        reason_code: "closure-above-threshold",
+        forwarded_args: canonical_args,
+        output_path: req.output_path,
+        variant_decisions: decisions
+    )
+
+@allow(primitive_api) # reason: prepare-to-fast-path bridge accepts module count, byte size, and cached-output boolean from driver_build
+pub fn direct_fast_path_from_prepare_v1(
+    prepare: FileWorkerIncPrepareResultV1,
+    total_modules: i64,
+    dirty_bytes: i64,
+    cached_output_present: bool,
+    base_args: [text],
+    output_path: text,
+    policy: DirectFastPathPolicyV1
+) -> DirectFastPathDecisionV1:
+    val dirty_modules = if total_modules > prepare.reused: total_modules - prepare.reused else: 0
+    val explicit_workers = env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? ""
+    val whole_program = env_get_nullable(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? ""
+    val direct_env = env_get_nullable(DIRECT_FAST_PATH_ENV_V1) ?? ""
+    val req = DirectFastPathRequestV1(
+        total_modules: total_modules,
+        reused_modules: prepare.reused,
+        dirty_modules: dirty_modules,
+        dirty_bytes: dirty_bytes,
+        cached_output_present: cached_output_present,
+        explicit_file_workers_env: explicit_workers,
+        whole_program_env: whole_program,
+        requested_threads: direct_fast_path_requested_threads_from_args_v1(base_args),
+        direct_fast_path_env: direct_env,
+        base_args: base_args,
+        output_path: output_path
+    )
+    direct_fast_path_decide_v1(req, policy)
+
+# Execute the routed build path with correlated per-stage phase spans.
+# Both direct-in-process and worker-pool routes receive identical canonicalized
+# `forwarded_args` and `output_path`.
+pub fn direct_fast_path_execute_v1(
+    trace_id: text,
+    req: DirectFastPathRequestV1,
+    policy: DirectFastPathPolicyV1,
+    cached_output_path: text,
+    run_in_process: fn([text], text) -> i64,
+    run_worker_pool: fn([text], text, i64) -> (i64, i64)
+) -> DirectFastPathDispatchResultV1:
+    var tracker = PhaseSpanTrackerV1.start(trace_id)
+    val s_start = tracker.begin_span(PHASE_STAGE_STARTUP_V1, "driver", "coordinator")
+    val decision = direct_fast_path_decide_v1(req, policy)
+    val _e_start = tracker.end_span(s_start, "ok")
+
+    if decision.route == DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1:
+        val s_res = tracker.begin_span(PHASE_STAGE_RESOLUTION_V1, "cache", "coordinator")
+        var ok = true
+        if cached_output_path != "" and req.output_path != "" and cached_output_path != req.output_path:
+            ok = file_exists(cached_output_path) and file_copy(cached_output_path, req.output_path)
+        val _e_res = tracker.end_span(s_res, if ok: "hit" else: "miss")
+        val summary = tracker.finish()
+        return DirectFastPathDispatchResultV1(
+            decision: decision,
+            executed_in_process: true,
+            worker_launches: 0,
+            reused_count: req.reused_modules,
+            rebuilt_count: 0,
+            relinked: false,
+            output_path: req.output_path,
+            exit_code: if ok: 0 else: 1,
+            phase_summary: summary
+        )
+
+    if not decision.use_worker_pool:
+        val s_comp = tracker.begin_span(PHASE_STAGE_HIR_V1, "in-process-closure", "in-process")
+        val code = run_in_process(decision.forwarded_args, decision.output_path)
+        val _e_comp = tracker.end_span(s_comp, if code == 0: "miss" else: "error")
+        val summary = tracker.finish()
+        return DirectFastPathDispatchResultV1(
+            decision: decision,
+            executed_in_process: true,
+            worker_launches: 0,
+            reused_count: req.reused_modules,
+            rebuilt_count: req.dirty_modules,
+            relinked: code == 0,
+            output_path: decision.output_path,
+            exit_code: code,
+            phase_summary: summary
+        )
+
+    val s_pool = tracker.begin_span(PHASE_STAGE_CODEGEN_V1, "worker-pool", "pool")
+    val (code, launches) = run_worker_pool(
+        decision.forwarded_args, decision.output_path, decision.launch_workers)
+    val _e_pool = tracker.end_span(s_pool, if code == 0: "miss" else: "error")
+    val summary = tracker.finish()
+    DirectFastPathDispatchResultV1(
+        decision: decision,
+        executed_in_process: false,
+        worker_launches: launches,
+        reused_count: req.reused_modules,
+        rebuilt_count: req.dirty_modules,
+        relinked: code == 0,
+        output_path: decision.output_path,
+        exit_code: code,
+        phase_summary: summary
+    )
+
+# Normal build path coordinator integrating:
+#   1. O(V+E) indexed Tarjan SCC wave scheduling over PackageTldrHeaderV1
+#   2. Direct Fast Path vs Worker Pool auto-routing
+#   3. Correlated phase span tracking across the build
+pub struct NormalBuildSscPlanV1:
+    schedule: PackageCompileScheduleV1
+    scc_metrics: PackageSccWorkMetricsV1
+    fast_path: DirectFastPathDecisionV1
+    phase_summary: PhaseSpanSummaryV1
+
+@allow(primitive_api) # reason: normal-build planner accepts cached_output_present boolean matching driver incremental state
+pub fn normal_build_plan_with_scc_and_fast_path_v1(
+    trace_id: text,
+    headers: [PackageTldrHeaderV1],
+    variant: ConfigVariantKeyV1,
+    dirty_roots: [text],
+    cached_output_present: bool,
+    base_args: [text],
+    output_path: text,
+    explicit_file_workers_env: text = "",
+    whole_program_env: text = "",
+    direct_fast_path_env: text = ""
+) -> NormalBuildSscPlanV1:
+    var tracker = PhaseSpanTrackerV1.start(trace_id)
+    val s_res = tracker.begin_span(PHASE_STAGE_RESOLUTION_V1, "scc-schedule", "coordinator")
+    val (schedule, metrics) = package_scc_schedule_with_metrics_v1(headers, variant, dirty_roots)
+    val _e_res = tracker.end_span(s_res, if schedule.valid: "ok" else: "error")
+
+    var dirty_pkg_set: Dict<text, bool> = {}
+    for dp in schedule.dirty_packages:
+        dirty_pkg_set[dp] = true
+    var dirty_modules_count: i64 = 0
+    for h in headers:
+        if dirty_pkg_set.has(h.package_identity):
+            dirty_modules_count = dirty_modules_count + 1
+    val total = headers.len()
+    val reused = if total > dirty_modules_count: total - dirty_modules_count else: 0
+
+    val s_route = tracker.begin_span(PHASE_STAGE_STARTUP_V1, "fast-path-route", "coordinator")
+    val fp_req = DirectFastPathRequestV1(
+        total_modules: total,
+        reused_modules: reused,
+        dirty_modules: dirty_modules_count,
+        dirty_bytes: dirty_modules_count * 1024,
+        cached_output_present: cached_output_present,
+        explicit_file_workers_env: explicit_file_workers_env,
+        whole_program_env: whole_program_env,
+        requested_threads: direct_fast_path_requested_threads_from_args_v1(base_args),
+        direct_fast_path_env: direct_fast_path_env,
+        base_args: base_args,
+        output_path: output_path
+    )
+    val decision = direct_fast_path_decide_v1(fp_req, direct_fast_path_default_policy_v1())
+    val _e_route = tracker.end_span(s_route, decision.route)
+    val summary = tracker.finish()
+    NormalBuildSscPlanV1(
+        schedule: schedule,
+        scc_metrics: metrics,
+        fast_path: decision,
+        phase_summary: summary
+    )
+
+export DIRECT_FAST_PATH_ENV_V1, DIRECT_FAST_PATH_MAX_MODULES_ENV_V1
+export DIRECT_FAST_PATH_ROUTE_CACHE_HIT_V1, DIRECT_FAST_PATH_ROUTE_IN_PROCESS_V1
+export DIRECT_FAST_PATH_ROUTE_WORKER_POOL_V1, DIRECT_FAST_PATH_ROUTE_WHOLE_PROGRAM_V1
+export DIRECT_FAST_PATH_DEFAULT_MAX_MODULES_V1, DIRECT_FAST_PATH_DEFAULT_MAX_BYTES_V1
+export DirectFastPathPolicyV1, DirectFastPathRequestV1
+export DirectFastPathDecisionV1, DirectFastPathDispatchResultV1
+export NormalBuildSscPlanV1
+export direct_fast_path_default_policy_v1, direct_fast_path_policy_from_env_v1
+export direct_fast_path_canonical_flags_v1, direct_fast_path_requested_threads_from_args_v1
+export direct_fast_path_exact_hit_v1, direct_fast_path_decide_v1
+export direct_fast_path_from_prepare_v1, direct_fast_path_execute_v1
+export normal_build_plan_with_scc_and_fast_path_v1

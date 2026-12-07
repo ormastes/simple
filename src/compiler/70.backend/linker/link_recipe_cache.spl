@@ -1,0 +1,310 @@
+# Link-Recipe Cache + Archive Index & Section-GC Reuse (Wave 3).
+#
+# Caches resolved link recipes (selected engine, linker binary digest, target,
+# flags, GC policy, resolved library paths, CRT files, retained symbols, and
+# archive digests) plus content-addressed archive symbol indices and sound
+# section-GC live-section masks across linkers:
+#   - "simple-internal" (elf_static_link / section_gc / archive_closure)
+#   - "lld"             (ld.lld / lld-link)
+#   - "mold"            (mold)
+#   - "native"          (cc / ld / msvc link.exe)
+use std.common.crypto.sha256.{sha256_text, sha256_u8_fast_hex}
+use std.io_runtime.{file_exists, file_read}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+
+pub const LINKER_KIND_SIMPLE_INTERNAL_V1: text = "simple-internal"
+pub const LINKER_KIND_LLD_V1: text = "lld"
+pub const LINKER_KIND_MOLD_V1: text = "mold"
+pub const LINKER_KIND_NATIVE_V1: text = "native"
+
+@allow(primitive_api) # reason: linker recipe cache key preserves boolean pie and gc_sections flags from LinkExecutionPolicyV1
+pub struct LinkRecipeKeyInputV1:
+    linker_kind: text
+    linker_path: text
+    linker_digest: text
+    target_triple: text
+    linker_abi: text
+    output_format: text
+    pie: bool
+    gc_sections: bool
+    libraries: [text]
+    library_paths: [text]
+    crt_files: [text]
+    retained_symbols: [text]
+    extra_flags: [text]
+    archive_digests: [text]     # "<archive_path>=<digest>"
+    input_graph_digest: text
+
+@allow(primitive_api) # reason: serialized linker recipe schema uses integer schema_version and boolean pie/gc_sections flags
+pub struct LinkRecipeV1:
+    schema_version: i64
+    recipe_key: text
+    linker_kind: text
+    linker_path: text
+    linker_digest: text
+    target_triple: text
+    linker_abi: text
+    output_format: text
+    pie: bool
+    gc_sections: bool
+    resolved_args: [text]
+    gc_flags: [text]
+    resolved_library_paths: [text]
+    crt_files: [text]
+    retained_symbols: [text]
+    archive_digests: [text]
+    archive_index_digest: text
+    section_gc_digest: text
+
+@allow(primitive_api) # reason: archive index entry stores integer member_count alongside symbol-to-slot dictionary
+pub struct LinkArchiveIndexCacheEntryV1:
+    archive_digest: text
+    wraps_digest: text
+    member_count: i64
+    symbols_to_slots: {text: [i64]}
+
+pub struct LinkSectionGcCacheEntryV1:
+    graph_digest: text
+    entry: text
+    retained_digest: text
+    live: [[bool]]
+    common_live: {text: bool}
+
+@allow(primitive_api) # reason: linker recipe lookup result reports boolean cache hit alongside reason and optional recipe
+pub struct LinkRecipeLookupResultV1:
+    hit: bool
+    reason: text
+    recipe: LinkRecipeV1?
+
+fn _link_recipe_frame_v1(value: text) -> text:
+    "{value.byte_len()}:{value}"
+
+fn _link_recipe_list_frame_v1(items: [text]) -> text:
+    var parts: [text] = ["{items.len()};"]
+    for item in items:
+        parts.push(_link_recipe_frame_v1(item))
+    parts.join("")
+
+@allow(primitive_api) # reason: per-linker GC flag selection switches on boolean gc_sections enablement
+pub fn link_recipe_gc_flags_for_linker_v1(
+    linker_kind: text,
+    target_triple: text,
+    gc_sections: bool
+) -> [text]:
+    if not gc_sections:
+        return []
+    val t = target_triple.trim().lower()
+    if t.contains("apple") or t.contains("darwin") or t.contains("macho"):
+        return ["-dead_strip"]
+    if t.contains("windows-msvc") or t.contains("pc-windows-msvc"):
+        return ["/OPT:REF"]
+    if linker_kind == LINKER_KIND_SIMPLE_INTERNAL_V1 or
+            linker_kind == LINKER_KIND_LLD_V1 or
+            linker_kind == LINKER_KIND_MOLD_V1 or
+            linker_kind == LINKER_KIND_NATIVE_V1:
+        return ["--gc-sections"]
+    ["--gc-sections"]
+
+pub fn link_recipe_compute_key_v1(input: LinkRecipeKeyInputV1) -> text:
+    var parts: [text] = [
+        "simple/link-recipe/v1",
+        _link_recipe_frame_v1(input.linker_kind),
+        _link_recipe_frame_v1(input.linker_path),
+        _link_recipe_frame_v1(input.linker_digest),
+        _link_recipe_frame_v1(input.target_triple),
+        _link_recipe_frame_v1(input.linker_abi),
+        _link_recipe_frame_v1(input.output_format),
+        _link_recipe_frame_v1(if input.pie: "1" else: "0"),
+        _link_recipe_frame_v1(if input.gc_sections: "1" else: "0"),
+        _link_recipe_list_frame_v1(input.libraries),
+        _link_recipe_list_frame_v1(input.library_paths),
+        _link_recipe_list_frame_v1(input.crt_files),
+        _link_recipe_list_frame_v1(input.retained_symbols),
+        _link_recipe_list_frame_v1(input.extra_flags),
+        _link_recipe_list_frame_v1(input.archive_digests),
+        _link_recipe_frame_v1(input.input_graph_digest)
+    ]
+    sha256_text(parts.join(""))
+
+# Stable structural key (without linker_digest / archive_digests) so we can
+# report an explicit invalidation reason when only the linker binary or an
+# archive changed.
+pub fn link_recipe_slot_key_v1(input: LinkRecipeKeyInputV1) -> text:
+    var parts: [text] = [
+        "simple/link-recipe-slot/v1",
+        _link_recipe_frame_v1(input.linker_kind),
+        _link_recipe_frame_v1(input.target_triple),
+        _link_recipe_frame_v1(input.linker_abi),
+        _link_recipe_frame_v1(input.output_format),
+        _link_recipe_frame_v1(if input.pie: "1" else: "0"),
+        _link_recipe_frame_v1(if input.gc_sections: "1" else: "0"),
+        _link_recipe_list_frame_v1(input.libraries),
+        _link_recipe_list_frame_v1(input.library_paths),
+        _link_recipe_list_frame_v1(input.extra_flags)
+    ]
+    sha256_text(parts.join(""))
+
+pub fn link_recipe_build_v1(
+    input: LinkRecipeKeyInputV1,
+    resolved_args: [text],
+    archive_index_digest: text = "",
+    section_gc_digest: text = ""
+) -> LinkRecipeV1:
+    val gc_flags = link_recipe_gc_flags_for_linker_v1(
+        input.linker_kind, input.target_triple, input.gc_sections)
+    var full_args: [text] = []
+    for a in resolved_args:
+        full_args.push(a)
+    for gf in gc_flags:
+        if not full_args.contains(gf):
+            full_args.push(gf)
+    LinkRecipeV1(
+        schema_version: 1,
+        recipe_key: link_recipe_compute_key_v1(input),
+        linker_kind: input.linker_kind,
+        linker_path: input.linker_path,
+        linker_digest: input.linker_digest,
+        target_triple: input.target_triple,
+        linker_abi: input.linker_abi,
+        output_format: input.output_format,
+        pie: input.pie,
+        gc_sections: input.gc_sections,
+        resolved_args: full_args,
+        gc_flags: gc_flags,
+        resolved_library_paths: input.library_paths,
+        crt_files: input.crt_files,
+        retained_symbols: input.retained_symbols,
+        archive_digests: input.archive_digests,
+        archive_index_digest: archive_index_digest,
+        section_gc_digest: section_gc_digest
+    )
+
+pub fn link_recipe_archive_bytes_digest_v1(bytes: [u8]) -> text:
+    sha256_u8_fast_hex(bytes)
+
+pub fn link_recipe_wraps_digest_v1(wraps: [text]) -> text:
+    sha256_text(_link_recipe_list_frame_v1(wraps))
+
+@allow(primitive_api) # reason: in-memory link recipe cache tracks integer hit/miss telemetry counters
+pub class LinkRecipeCacheStoreV1:
+    recipes_by_key: {text: LinkRecipeV1}
+    recipes_by_slot: {text: LinkRecipeV1}
+    archive_indices: {text: LinkArchiveIndexCacheEntryV1}
+    section_gc_entries: {text: LinkSectionGcCacheEntryV1}
+    recipe_hits: i64
+    recipe_misses: i64
+    archive_index_hits: i64
+    archive_index_misses: i64
+    section_gc_hits: i64
+    section_gc_misses: i64
+
+    static fn new() -> LinkRecipeCacheStoreV1:
+        LinkRecipeCacheStoreV1(
+            recipes_by_key: {},
+            recipes_by_slot: {},
+            archive_indices: {},
+            section_gc_entries: {},
+            recipe_hits: 0,
+            recipe_misses: 0,
+            archive_index_hits: 0,
+            archive_index_misses: 0,
+            section_gc_hits: 0,
+            section_gc_misses: 0
+        )
+
+    me store_recipe(input: LinkRecipeKeyInputV1, recipe: LinkRecipeV1):
+        val key = link_recipe_compute_key_v1(input)
+        val slot = link_recipe_slot_key_v1(input)
+        self.recipes_by_key[key] = recipe
+        self.recipes_by_slot[slot] = recipe
+
+    me lookup_recipe(input: LinkRecipeKeyInputV1) -> LinkRecipeLookupResultV1:
+        val key = link_recipe_compute_key_v1(input)
+        if self.recipes_by_key.has(key):
+            val found = self.recipes_by_key[key]
+            if found.linker_digest == input.linker_digest and
+                    found.archive_digests == input.archive_digests and
+                    found.gc_sections == input.gc_sections:
+                self.recipe_hits = self.recipe_hits + 1
+                return LinkRecipeLookupResultV1(hit: true, reason: "hit", recipe: Some(found))
+        self.recipe_misses = self.recipe_misses + 1
+        val slot = link_recipe_slot_key_v1(input)
+        if self.recipes_by_slot.has(slot):
+            val prev = self.recipes_by_slot[slot]
+            if prev.linker_digest != input.linker_digest or prev.linker_path != input.linker_path:
+                return LinkRecipeLookupResultV1(hit: false, reason: "linker-digest-changed", recipe: None)
+            if prev.archive_digests != input.archive_digests:
+                return LinkRecipeLookupResultV1(hit: false, reason: "archive-digest-changed", recipe: None)
+            if prev.crt_files != input.crt_files:
+                return LinkRecipeLookupResultV1(hit: false, reason: "crt-files-changed", recipe: None)
+            if prev.retained_symbols != input.retained_symbols:
+                return LinkRecipeLookupResultV1(hit: false, reason: "retained-symbols-changed", recipe: None)
+            return LinkRecipeLookupResultV1(hit: false, reason: "graph-or-input-changed", recipe: None)
+        LinkRecipeLookupResultV1(hit: false, reason: "miss", recipe: None)
+
+    me store_archive_index(entry: LinkArchiveIndexCacheEntryV1):
+        val key = "{entry.archive_digest}|{entry.wraps_digest}"
+        self.archive_indices[key] = entry
+
+    me lookup_archive_index(archive_digest: text, wraps_digest: text) -> LinkArchiveIndexCacheEntryV1?:
+        val key = "{archive_digest}|{wraps_digest}"
+        if self.archive_indices.has(key):
+            self.archive_index_hits = self.archive_index_hits + 1
+            return Some(self.archive_indices[key])
+        self.archive_index_misses = self.archive_index_misses + 1
+        None
+
+    me store_section_gc(entry: LinkSectionGcCacheEntryV1):
+        val key = "{entry.graph_digest}|{entry.entry}|{entry.retained_digest}"
+        self.section_gc_entries[key] = entry
+
+    me lookup_section_gc(graph_digest: text, entry: text, retained_digest: text) -> LinkSectionGcCacheEntryV1?:
+        val key = "{graph_digest}|{entry}|{retained_digest}"
+        if self.section_gc_entries.has(key):
+            self.section_gc_hits = self.section_gc_hits + 1
+            return Some(self.section_gc_entries[key])
+        self.section_gc_misses = self.section_gc_misses + 1
+        None
+
+pub fn link_recipe_to_sdn_v1(recipe: LinkRecipeV1) -> text:
+    var lines: [text] = [
+        "link_recipe_v1:",
+        "  schema_version: {recipe.schema_version}",
+        "  recipe_key: \"{recipe.recipe_key}\"",
+        "  linker_kind: \"{recipe.linker_kind}\"",
+        "  linker_path: \"{recipe.linker_path}\"",
+        "  linker_digest: \"{recipe.linker_digest}\"",
+        "  target_triple: \"{recipe.target_triple}\"",
+        "  linker_abi: \"{recipe.linker_abi}\"",
+        "  output_format: \"{recipe.output_format}\"",
+        "  pie: {recipe.pie}",
+        "  gc_sections: {recipe.gc_sections}",
+        "  archive_index_digest: \"{recipe.archive_index_digest}\"",
+        "  section_gc_digest: \"{recipe.section_gc_digest}\"",
+        "  gc_flags: [" + recipe.gc_flags.join(", ") + "]",
+        "  resolved_args_count: {recipe.resolved_args.len()}"
+    ]
+    lines.join("\n") + "\n"
+
+@allow(primitive_api) # reason: SDN write helper returns boolean success matching file_atomic_write
+pub fn link_recipe_write_sdn_v1(path: text, recipe: LinkRecipeV1) -> bool:
+    if path == "":
+        return false
+    file_atomic_write(path, link_recipe_to_sdn_v1(recipe))
+
+@allow(primitive_api) # reason: SDN key match predicate returns boolean validity
+pub fn link_recipe_matches_sdn_v1(path: text, expected_key: text) -> bool:
+    if path == "" or expected_key == "" or not file_exists(path):
+        return false
+    val content = file_read(path)
+    content.contains("recipe_key: \"{expected_key}\"")
+
+export LINKER_KIND_SIMPLE_INTERNAL_V1, LINKER_KIND_LLD_V1
+export LINKER_KIND_MOLD_V1, LINKER_KIND_NATIVE_V1
+export LinkRecipeKeyInputV1, LinkRecipeV1
+export LinkArchiveIndexCacheEntryV1, LinkSectionGcCacheEntryV1
+export LinkRecipeLookupResultV1, LinkRecipeCacheStoreV1
+export link_recipe_gc_flags_for_linker_v1
+export link_recipe_compute_key_v1, link_recipe_slot_key_v1, link_recipe_build_v1
+export link_recipe_archive_bytes_digest_v1, link_recipe_wraps_digest_v1
+export link_recipe_to_sdn_v1, link_recipe_write_sdn_v1, link_recipe_matches_sdn_v1

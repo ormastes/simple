@@ -17,6 +17,10 @@ use compiler.backend.linker.archive_parser.{
     ar_parse, ar_member_data, ar_parse_symbol_index, ArReader
 }
 use compiler.backend.linker.elf.symbol_wrap.{elf_wrap_object}
+use compiler.backend.linker.link_recipe_cache.{
+    LinkRecipeCacheStoreV1, LinkArchiveIndexCacheEntryV1,
+    link_recipe_archive_bytes_digest_v1, link_recipe_wraps_digest_v1
+}
 
 val SHN_COMMON: i64 = 0xfff2
 val _AR_HDR_BYTES: i64 = 60
@@ -314,6 +318,57 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
 
     Ok(ElfClosureResult(members: selected, passes: passes))
 
+fn elf_archive_closure_with_cache(
+    roots: [ElfObject],
+    archives: [[u8]],
+    retained_symbols: [text],
+    wraps: [text],
+    cache: LinkRecipeCacheStoreV1
+) -> Result<(ElfClosureResult, i64, i64), text>:
+    """Archive closure that caches/reuses parsed archive symbol indices by content digest."""
+    val wraps_digest = link_recipe_wraps_digest_v1(wraps)
+    var hits: i64 = 0
+    var misses: i64 = 0
+    var ai: i64 = 0
+    while ai < archives.len():
+        val ar_bytes = archives[ai]
+        val ar_digest = link_recipe_archive_bytes_digest_v1(ar_bytes)
+        val cached = cache.lookup_archive_index(ar_digest, wraps_digest)
+        if cached.is_some():
+            hits = hits + 1
+        else:
+            misses = misses + 1
+            val reader = ar_parse(ar_bytes)?
+            var offset_to_slot: {i64: i64} = {}
+            var slot_count: i64 = 0
+            var li: i64 = 0
+            while li < reader.members.len():
+                val m = reader.members[li]
+                if m.name != "" and not m.name.starts_with("/"):
+                    offset_to_slot[m.data_offset - _AR_HDR_BYTES] = slot_count
+                    slot_count = slot_count + 1
+                li = li + 1
+            var sym_map: {text: [i64]} = {}
+            match ar_parse_symbol_index(reader):
+                case Some(sym_index):
+                    for entry in sym_index.symbols:
+                        if entry.name != "" and offset_to_slot.has(entry.member_offset):
+                            val cmi = offset_to_slot[entry.member_offset]
+                            var lst = sym_map[entry.name] ?? []
+                            lst.push(cmi)
+                            sym_map[entry.name] = lst
+                case None:
+                    pass_do_nothing
+            cache.store_archive_index(LinkArchiveIndexCacheEntryV1(
+                archive_digest: ar_digest,
+                wraps_digest: wraps_digest,
+                member_count: slot_count,
+                symbols_to_slots: sym_map
+            ))
+        ai = ai + 1
+    val res = elf_archive_closure_retained_wrapped(roots, archives, retained_symbols, wraps)?
+    Ok((res, hits, misses))
+
 # ============================================================================
 # Exports
 # ============================================================================
@@ -321,3 +376,4 @@ fn elf_archive_closure_retained_wrapped(roots: [ElfObject], archives: [[u8]],
 export ElfArchiveMember, ElfClosureResult
 export elf_archive_closure, elf_archive_closure_retained
 export elf_archive_closure_retained_wrapped, elf_archive_members
+export elf_archive_closure_with_cache

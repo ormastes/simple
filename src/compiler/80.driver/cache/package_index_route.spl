@@ -15,7 +15,8 @@ use compiler.driver.cache.package_index_semantic_transition.{
     package_index_transition_read_v1
 }
 use compiler.driver.cache.package_scc_scheduler.{
-    package_scc_consume_index_schedule_v1
+    package_scc_consume_index_schedule_v1,
+    package_scc_schedule_from_index_with_variant_digest_v1
 }
 use compiler.driver.cache.package_archive_cache.{
     PackageArchiveAuthorityV1, PackageArchiveLoadV1,
@@ -252,9 +253,27 @@ fn _package_index_route_current_v1(
     if generation.inventory_digest != expected_inventory:
         return PackageIndexRouteV1(false, "scv-inventory-mismatch", [], [], [], [])
 
+    var module_index_by_id: Dict<text, i64> = {}
+    var source_to_module: Dict<text, text> = {}
+    var scc_to_packages: Dict<text, [text]> = {}
+    var scc_pkg_seen: Dict<text, bool> = {}
+    var gen_i = 0
+    while gen_i < generation.entries.len():
+        val ge = generation.entries[gen_i]
+        module_index_by_id[ge.module_identity] = gen_i
+        if ge.source_identity != "" and not source_to_module.has(ge.source_identity):
+            source_to_module[ge.source_identity] = ge.module_identity
+        val scc_pkg_key = "{ge.scc_identity}\u0000{ge.package_identity}"
+        if not scc_pkg_seen.has(scc_pkg_key):
+            scc_pkg_seen[scc_pkg_key] = true
+            var plist = scc_to_packages[ge.scc_identity] ?? []
+            plist.push(ge.package_identity)
+            scc_to_packages[ge.scc_identity] = plist
+        gen_i = gen_i + 1
+
     var selected_modules: [text] = []
     if entry_path != "":
-        val root_module = package_index_route_entry_module_v1(generation, entry_path)
+        val root_module = source_to_module[entry_path] ?? ""
         if root_module == "":
             return PackageIndexRouteV1(false, "entry-not-indexed", [], [], [], [])
         selected_modules = package_index_route_closure_v1(generation, root_module)
@@ -298,15 +317,29 @@ fn _package_index_route_current_v1(
         else:
             package_module_index_invalidate_v1(generation, changed_modules, public_interface_changed)
         if not invalidation.valid:
-            return PackageIndexRouteV1(
-                false, "invalidation-{invalidation.reason}", [], [], [], [])
-        val consumed = package_scc_consume_index_schedule_v1(
-            generation, invalidation.package_schedule)
-        if not consumed.valid:
-            return PackageIndexRouteV1(
-                false, "schedule-{consumed.reason}", [], [], [], [])
-        schedule = consumed.package_order
-        dirty_packages = invalidation.dirty_packages
+            if invalidation.reason == "package-cycle-requires-scc-authority" and
+                    invalidation.dirty_modules.len() > 0:
+                val scc_res = package_scc_schedule_from_index_with_variant_digest_v1(
+                    generation, invalidation.dirty_modules, expected_variant_digest)
+                if not scc_res.0.valid:
+                    return PackageIndexRouteV1(
+                        false, "schedule-{scc_res.0.reason}", [], [], [], [])
+                for wave in scc_res.0.waves:
+                    for grp in wave.groups:
+                        for member in grp.members:
+                            schedule.push(member)
+                dirty_packages = scc_res.0.dirty_packages
+            else:
+                return PackageIndexRouteV1(
+                    false, "invalidation-{invalidation.reason}", [], [], [], [])
+        else:
+            val consumed = package_scc_consume_index_schedule_v1(
+                generation, invalidation.package_schedule)
+            if not consumed.valid:
+                return PackageIndexRouteV1(
+                    false, "schedule-{consumed.reason}", [], [], [], [])
+            schedule = consumed.package_order
+            dirty_packages = invalidation.dirty_packages
         if dirty_packages.len() == 0:
             return PackageIndexRouteV1(
                 false, "invalidation-package-sources-missing", [], [], [], [])
@@ -320,35 +353,38 @@ fn _package_index_route_current_v1(
         generation.scv_tree_id, generation.inventory_digest)
     # Missing archives dirty only their SCC. Corrupt or mismatched archives
     # fail closed and are never replaced by a global source scan.
+    var dirty_pkg_set: Dict<text, bool> = {}
+    for dp in dirty_packages:
+        dirty_pkg_set[dp] = true
     var ordered_packages: [text] = []
     var ordered_package_seen: Dict<text, bool> = {}
     var validated_loads: [PackageArchiveLoadV1] = []
     var validated_load_indices: Dict<text, i64> = {}
     for module_identity in ordered_modules:
-        val module_entry = package_module_index_find_v1(generation, module_identity)
-        if module_entry.is_none():
+        if not module_index_by_id.has(module_identity):
             return PackageIndexRouteV1(false, "indexed-module-missing", [], [], [], [])
-        if not ordered_package_seen.has(module_entry!.package_identity):
-            ordered_packages.push(module_entry!.package_identity)
-            ordered_package_seen[module_entry!.package_identity] = true
+        val module_entry = generation.entries[module_index_by_id[module_identity]]
+        if not ordered_package_seen.has(module_entry.package_identity):
+            ordered_packages.push(module_entry.package_identity)
+            ordered_package_seen[module_entry.package_identity] = true
     for package_identity in ordered_packages:
-        if dirty_packages.contains(package_identity):
+        if dirty_pkg_set.has(package_identity):
             continue
         var package_entries: [PackageModuleIndexEntryV1] = []
         var dependency_digests: [text] = []
+        var dep_digest_seen: Dict<text, bool> = {}
         var candidate_index = package_heads[package_identity] ?? -1
         while candidate_index >= 0:
             val candidate = generation.entries[candidate_index]
             package_entries.push(candidate)
             for imported in candidate.direct_imports:
-                val dependency = package_module_index_find_v1(
-                    generation, imported)
-                if dependency.is_none():
+                if not module_index_by_id.has(imported):
                     return PackageIndexRouteV1(
                         false, "archive-dependency-missing", [], [], [], [])
-                if not dependency_digests.contains(
-                        dependency!.smf_metadata_digest):
-                    dependency_digests.push(dependency!.smf_metadata_digest)
+                val dependency = generation.entries[module_index_by_id[imported]]
+                if not dep_digest_seen.has(dependency.smf_metadata_digest):
+                    dep_digest_seen[dependency.smf_metadata_digest] = true
+                    dependency_digests.push(dependency.smf_metadata_digest)
             candidate_index = package_next[candidate_index]
         val aggregate = package_archive_aggregate_entry_v1(package_entries)
         if aggregate.is_none():
@@ -360,10 +396,11 @@ fn _package_index_route_current_v1(
             if not archive.source_required:
                 return PackageIndexRouteV1(
                     false, archive.reason, [], [], [], [])
-            for candidate in generation.entries:
-                if candidate.scc_identity == aggregate!.scc_identity and
-                        not dirty_packages.contains(candidate.package_identity):
-                    dirty_packages = dirty_packages.push(candidate.package_identity)
+            val scc_pkgs = scc_to_packages[aggregate!.scc_identity] ?? []
+            for scc_pkg in scc_pkgs:
+                if not dirty_pkg_set.has(scc_pkg):
+                    dirty_pkg_set[scc_pkg] = true
+                    dirty_packages = dirty_packages.push(scc_pkg)
             dirty_packages = package_index_route_sorted_unique_v1(dirty_packages)
         else:
             validated_load_indices[package_identity] = validated_loads.len()
@@ -372,16 +409,19 @@ fn _package_index_route_current_v1(
     var source_paths: [text] = []
     var dirty_modules: [DirtyModuleRecordV1] = []
     var archive_admissions: [PackageArchiveAdmissionV1] = []
+    var admitted_pkg_set: Dict<text, bool> = {}
     var routed_module_count = 0
     for module_identity in ordered_modules:
-        val entry = package_module_index_find_v1(generation, module_identity)
-        if entry.is_none() or entry!.source_identity == "":
+        if not module_index_by_id.has(module_identity):
             return PackageIndexRouteV1(false, "indexed-source-missing", [], [], [], [])
-        if dirty_packages.contains(entry!.package_identity):
+        val entry = generation.entries[module_index_by_id[module_identity]]
+        if entry.source_identity == "":
+            return PackageIndexRouteV1(false, "indexed-source-missing", [], [], [], [])
+        if dirty_pkg_set.has(entry.package_identity):
             # Published HIR seeds carry logical inventory paths. Project only
             # validated relative identities into the already-admitted snapshot;
             # the dirty owner then performs canonical/no-follow source checks.
-            var source_entry = entry!
+            var source_entry = entry
             if compile_source_inventory_path_valid_v1(source_entry.source_identity):
                 source_entry.source_identity = "{snapshot_root}/{source_entry.source_identity}"
             val dirty = dirty_module_record_admit_v1(
@@ -395,16 +435,12 @@ fn _package_index_route_current_v1(
             source_paths = source_paths.push(dirty_modules[dirty_modules.len() - 1].source_identity)
             routed_module_count = routed_module_count + 1
             continue
-        var already_routed = false
-        for admitted in archive_admissions:
-            if admitted.package_identity == entry!.package_identity:
-                already_routed = true
-                break
-        if already_routed:
+        if admitted_pkg_set.has(entry.package_identity):
             continue
+        admitted_pkg_set[entry.package_identity] = true
         var package_entries: [PackageModuleIndexEntryV1] = []
         var module_identities: [text] = []
-        var candidate_index = package_heads[entry!.package_identity] ?? -1
+        var candidate_index = package_heads[entry.package_identity] ?? -1
         while candidate_index >= 0:
             val candidate = generation.entries[candidate_index]
             package_entries.push(candidate)
@@ -413,12 +449,12 @@ fn _package_index_route_current_v1(
         # Generation and selected package links are immutable for this request.
         # Later SCC dirtiness can discard a hit, but cannot change its aggregate.
         # Reuse the first validated receipt instead of hashing the archive twice.
-        val load_index = validated_load_indices[entry!.package_identity] ?? -1
+        val load_index = validated_load_indices[entry.package_identity] ?? -1
         if load_index < 0 or load_index >= validated_loads.len():
             return PackageIndexRouteV1(false, "archive-admission-missing", [], [], [], [])
         val archive = validated_loads[load_index]
         archive_admissions = archive_admissions.push(PackageArchiveAdmissionV1(
-            entry!.package_identity,
+            entry.package_identity,
             canonical_identity_sort_texts(module_identities), package_entries,
             archive.archive_path, archive))
         routed_module_count = routed_module_count + module_identities.len()
