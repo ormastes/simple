@@ -15,14 +15,20 @@ use compiler.driver.driver_source_loading.{
 use compiler.driver.driver_entry_closure_attribution_v1.{driver_closure_attribution_ledger_active_v1}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
+use compiler.frontend.core.cfg_platform.{cfg_eval_key_value}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause,
-    transient_scope_end, transient_promote}
+    transient_scope_end}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
 
 # Import resolutions this process ran inside the alias walk (cost
 # observability: a shared-index hit must add none, see
 # driver_preclosed_alias_index_v1.spl).
 var _g_preclosed_alias_resolutions: i64 = 0
+# Set once the process caches the scoped miss branch can fill are warm.
+var _g_preclosed_alias_caches_warm: bool = false
+
+@unsafe(reason: "retain one alias answer past its scratch scope", capabilities: [ffi])
+extern fn rt_transient_heap_promote<T>(value: T) -> bool
 
 # reason: process-wide resolution counter read by specs and cost probes
 @allow(primitive_api)
@@ -137,28 +143,37 @@ pub const PRECLOSED_ALIAS_MISS_ERROR_V1: text = "error"
 # Runs unscoped when a scope is already open, when SIMPLE_HIR_CFG_SELECT=1
 # (the preprocessor memo then stores scope-owned text in a process dict),
 # or while the closure attribution ledger records resolutions.
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in driver_preclosed_alias_resolve_miss_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 pub fn driver_preclosed_alias_resolve_miss_v1(spec: text, source_roots: [text],
         importer_dir: text, library_mode: text, module_name: text, source_path: text,
         sources: [SourceFile], physical_rows: Dict<text, i64>) -> [text]:
-    # This platform cache survives the scope; initialise it before scratch.
-    val _platform = host_is_windows_host()
+    # These process caches survive the scope; fill them before scratch so a
+    # first use inside it cannot leave them holding released text.
+    # Only outside a scope: a fill inside a caller's scope would be released.
+    if not _g_preclosed_alias_caches_warm and transient_array_scope_state_v1() == 0:
+        val _platform = host_is_windows_host()
+        val _arch = cfg_eval_key_value("arch", "x86_64")
+        _g_preclosed_alias_caches_warm = true
     val scoped = transient_array_scope_state_v1() == 0 and
         (sosix_env_get_nullable("SIMPLE_HIR_CFG_SELECT") ?? "") != "1" and
         not driver_closure_attribution_ledger_active_v1() and
         transient_scope_begin()
-    var answer = _driver_preclosed_alias_resolve_miss_body_v1(spec, source_roots,
+    val answer = _driver_preclosed_alias_resolve_miss_body_v1(spec, source_roots,
         importer_dir, library_mode, module_name, source_path, sources, physical_rows)
-    if scoped:
-        val paused = transient_scope_pause()
-        val owned = paused and transient_promote(answer)
-        val ended = transient_scope_end()
-        if not paused or not owned or not ended:
-            # A failed promotion leaves the answer unusable; recompute it
-            # unscoped instead of reading released text.
-            eprint("[preclosed-alias] WARNING scratch promotion failed (paused={paused} owned={owned} ended={ended}); resolving UNSCOPED: {spec}")
-            answer = _driver_preclosed_alias_resolve_miss_body_v1(spec, source_roots,
-                importer_dir, library_mode, module_name, source_path, sources, physical_rows)
-    answer
+    if not scoped:
+        return answer
+    if not transient_scope_pause(): panic("preclosed alias scratch pause failed")
+    var owned = false
+    unsafe(capabilities: [ffi]):
+        owned = rt_transient_heap_promote(answer)
+    if not transient_scope_end(): panic("preclosed alias scratch end failed")
+    if owned:
+        return answer
+    # The scope is closed and the answer was released with it; recompute it
+    # unscoped instead of reading released text.
+    eprint("[preclosed-alias] WARNING scratch promotion failed; resolving UNSCOPED: {spec}")
+    _driver_preclosed_alias_resolve_miss_body_v1(spec, source_roots,
+        importer_dir, library_mode, module_name, source_path, sources, physical_rows)
 
 fn _driver_preclosed_alias_resolve_miss_body_v1(spec: text, source_roots: [text],
         importer_dir: text, library_mode: text, module_name: text, source_path: text,
