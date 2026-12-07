@@ -1403,43 +1403,34 @@ fn _msri_resolve_const_refs_type(registry: ModuleSurfacesByName, surf: ModuleSur
         idx = idx + 1
     common
 
-# During this fixed point only has_inferred_type_ can change, from false
-# to true. Preserve the original surface/constant order and commit boundary.
-pub(package) fn module_surface_pending_const_indices(
-    surfaces: [ModuleSurface]) -> [(i64, [i64])]:
-    var pending: [(i64, [i64])] = []
-    var positions: [i64] = []
+fn _msri_propagate_inferred_const_types(registry: ModuleSurfacesByName):
+    """Propagate inferred types across imported unannotated ModuleSurfaceConst chains."""
+    var has_pending = false
     var s_idx = 0
-    while s_idx < surfaces.len():
-        val surf = surfaces[s_idx]
+    while s_idx < registry.surfaces.len() and not has_pending:
+        val surf = registry.surfaces[s_idx]
         var c_idx = 0
         while c_idx < surf.constant_values.len():
             val c = surf.constant_values[c_idx]
             if not c.has_type_ and not c.has_inferred_type_ and c.inferred_ref_names.len() > 0:
-                positions = positions.push(c_idx)
+                has_pending = true
+                break
             c_idx = c_idx + 1
-        if positions.len() > 0:
-            pending = pending.push((s_idx, positions))
-            positions = []
         s_idx = s_idx + 1
-    pending
-
-fn _msri_propagate_inferred_const_types(registry: ModuleSurfacesByName):
-    """Propagate inferred types across imported unannotated ModuleSurfaceConst chains."""
-    val pending = module_surface_pending_const_indices(registry.surfaces)
-    if pending.len() == 0:
+    if not has_pending:
         return
     var pass_idx = 0
     var changed = true
     while changed and pass_idx < 16:
         changed = false
-        for group in pending:
-            val s_idx = group.0
+        s_idx = 0
+        while s_idx < registry.surfaces.len():
             var surf = registry.surfaces[s_idx]
             var surf_dirty = false
-            for c_idx in group.1:
+            var c_idx = 0
+            while c_idx < surf.constant_values.len():
                 var c = surf.constant_values[c_idx]
-                if not c.has_inferred_type_:
+                if not c.has_type_ and not c.has_inferred_type_ and c.inferred_ref_names.len() > 0:
                     if val resolved = _msri_resolve_const_refs_type(registry, surf, c):
                         if _msri_surface_can_name_all_deps(registry, surf, resolved):
                             var wrapped = resolved
@@ -1454,7 +1445,9 @@ fn _msri_propagate_inferred_const_types(registry: ModuleSurfacesByName):
                                 surf.constants[c.name] = c
                             surf_dirty = true
                             changed = true
+                c_idx = c_idx + 1
             if surf_dirty:
                 registry.surfaces[s_idx] = surf
+            s_idx = s_idx + 1
         pass_idx = pass_idx + 1
 use compiler.hir.hir_lowering.module_surface_manifest_evidence_v1.{module_surface_manifest_digest_v1}

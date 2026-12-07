@@ -1,7 +1,7 @@
 """Regression specs for cold HIR public constant & interface type inference."""
 
 use std.io.{file_read}
-use std.spec.{describe, it, step, expect}
+use std.spec.{describe, it, expect}
 use std.common.crypto.sha256.{sha256_text}
 use std.scv.compile_source_inventory_core.{CompileSourceInventoryEntryV1,
     CompileSourceInventoryV1, compile_source_inventory_digest_v1}
@@ -12,9 +12,6 @@ use compiler.frontend.parser_types.{ParserModule}
 use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
-use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner, module_surface_from_owner}
-use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_pending_const_indices}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
 use compiler.hir.abi_interface.{hir_abi_interface_encoded_v1}
 use compiler.hir.hir_codec.{hir_codec_abi_interface_encoded_v1}
 use compiler.hir.hir_types.{HirTypeKind, HirModule}
@@ -111,47 +108,6 @@ describe "cold HIR public constant and declaration inference":
              "compiler.common.cache_contract.virtual_source_store_v1"],
             [file_read(pe), file_read(ps), file_read(pv)], 2)
         expect(encode_both(hir_vss)).to_equal("OK")
-
-    it "visits only initially unresolved references on each propagation pass":
-        step("Build consumer-first constant surfaces with 32 already typed declarations")
-        val leaf = """
-use pkg.middle.{MID}
-pub const RESULT = MID
-"""
-        val middle = """
-use pkg.provider.{BASE}
-pub const MID = BASE
-"""
-        var provider = "pub const BASE = 42\n"
-        for i in 0..32:
-            provider = provider + "pub const READY_{i}: i64 = {i}\n"
-        val names = ["pkg.leaf", "pkg.middle", "pkg.provider"]
-        val paths = ["/repo/pkg/leaf.spl", "/repo/pkg/middle.spl", "/repo/pkg/provider.spl"]
-        val sources = [leaf, middle, provider]
-        var surfaces: [ModuleSurface] = []
-        for i in 0..3:
-            val source = SourceFile(path: paths[i], content: sources[i], module_name: names[i])
-            val parsed = parse_full_frontend(sources[i], paths[i], names[i], Logger(level: 0))
-            val owner = ModuleSurfaceParserOwner.new(parsed)
-            surfaces = surfaces.push(module_surface_from_owner(owner, source, i).unwrap())
-        step("Count the production pass positions and check their original traversal order")
-        expect(surfaces[2].constant_values.len()).to_equal(33)
-        val pending = module_surface_pending_const_indices(surfaces)
-        expect(pending.len()).to_equal(2)
-        expect(pending[0].0).to_equal(0)
-        expect(pending[1].0).to_equal(1)
-        expect(pending[0].1).to_equal([0])
-        expect(pending[1].1).to_equal([0])
-        step("Resolve the reverse-ordered chain and compare the exported ABI with an explicit annotation")
-        val inferred = lower_with_surfaces(paths, names, sources, 0)
-        val annotated_leaf = """
-use pkg.middle.{MID}
-pub const RESULT: i64 = MID
-"""
-        val annotated = lower_with_surfaces(paths, names, [annotated_leaf, middle, provider], 0)
-        expect(const_type_tag(inferred, "RESULT")).to_equal("i64")
-        expect(hir_codec_abi_interface_encoded_v1(inferred).unwrap()).to_equal(
-            hir_codec_abi_interface_encoded_v1(annotated).unwrap())
 
     it "infers imported constants across single-hop, multi-hop, alias, and facade re-export chains":
         val mod_a = """
