@@ -88,7 +88,15 @@ On the 260-module closure:
 `mir_shard_interface_hir_flag_v1`: in a MIR shard worker, an unset
 `SIMPLE_MIR_SHARD_INTERFACE_HIR` now means on, and `=0` opts out.
 - Non-shard processes decide only when the flag is set explicitly.
-- The per-file unit arm still reads the raw value, so it stays opt-in.
+- The per-file `SIMPLE_FILE_WORKER_INTERFACE_HIR` arm is opt-in, but
+  TLDR-import units already default on (`unit_tldr_imports_enabled_v1(true)`).
+- Set-but-empty counts as unset, so it arms:
+  `scripts/bootstrap/resume-stage3-from-admitted.sh` forwards
+  `SIMPLE_MIR_SHARD_INTERFACE_HIR="${SIMPLE_MIR_SHARD_INTERFACE_HIR:-}"`, and its
+  shard children arm unless the caller sets `=0`.
+- Follow-up (Fable review): the arm also refuses `hir-cache-off` and
+  `shard-queue-missing`, and the cold path drops bodies only after its cache
+  store succeeded (else it keeps the full module and notes kind `full`).
 - The weave-violation message now says `=0` instead of "unset".
 
 Why it is safe to default:

@@ -749,9 +749,12 @@ impl CompilerDriver:
                 hir_module.representation_declarations = rep_decls
                 miss_rep_receipt = Some(collect_module_representation_receipt_v1(
                     source.module_name, hir_module, self.ctx.assurance_policy.strictness))
-                val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, not mir_shard_hir_residency_armed_v1())
-                hir_module = projected_hir
-                miss_dropped_bodies = dropped_count
+                # Drop bodies only once the cache holds them: the claim loop's
+                # reload (hir_cache_reload_body_v1) has no re-lower fallback.
+                if miss_cache_stored:
+                    val (projected_hir, dropped_count) = hir_module_interface_only_v1(hir_module, not mir_shard_hir_residency_armed_v1())
+                    hir_module = projected_hir
+                    miss_dropped_bodies = dropped_count
                 miss_interface_applied = true
         # Keep the scope active through the complete lowering. The reparsed AST
         # and all lowering scratch graphs are transient; only the canonical HIR,
@@ -1208,7 +1211,8 @@ impl CompilerDriver:
                 env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE") == "1",
                 self.ctx.options.mode == CompileMode.Aot,
                 hir_residency_any_nogc_strict_v1(surfaces.surfaces),
-                aspect_registry_claim_keys().len() > 0)
+                aspect_registry_claim_keys().len() > 0,
+                hir_cache_enabled(), native_mir_shard_queue_v1())
             if mir_shard_hir_residency_arm_v1(hir_residency_refusal):
                 log_compiler_message_v1("[mir-shard] hir-residency armed: non-entry HIR cache loads are interface-only; a claimed module's body reloads from the cache", self.ctx.options.diagnostics_to_stderr)
             else:
@@ -1597,6 +1601,7 @@ impl CompilerDriver:
             var hir_module: HirModule = nil
             var hir_cache_stored: bool = hir_stream_cached.is_some()
             var miss_prebound_receipt: HirTypecheckReceiptV1? = None
+            var hir_stream_body_dropped = false
             if hir_stream_cached.is_some():
                 self.capture_native_parsed_objectless_v1(hir_cache_last_parser_objectless(), source)
                 # A cached HIR root is already persistent; preserve the reset
@@ -1744,6 +1749,7 @@ impl CompilerDriver:
                 val miss_interface_applied = _streaming_miss_interface_applied_v1
                 val miss_cache_stored = _streaming_miss_cache_stored_v1
                 val miss_dropped_bodies = _streaming_miss_dropped_bodies_v1
+                hir_stream_body_dropped = miss_interface_applied and miss_cache_stored
                 miss_prebound_receipt = _streaming_miss_rep_receipt_v1
                 _streaming_miss_residency_reset_v1()
                 if miss_interface_applied:
@@ -1794,7 +1800,7 @@ impl CompilerDriver:
             if hir_residency_any_armed_v1() and not hir_stream_cached.is_some():
                 mir_shard_hir_residency_note_v1(source.path, source.module_name, hir_stream_key,
                     hir_stream_binding, self.ctx.options.library_mode,
-                    if hir_stream_interface_only: "interface" else: "full")
+                    if hir_stream_body_dropped: "interface" else: "full")
             driver_log_typed_hir_abi_interface_v1(hir_module, source.path, self.ctx.options.diagnostics_to_stderr)
             lowered_by_surface[surface_index] = hir_module
             progress_hir_done = progress_hir_done + 1

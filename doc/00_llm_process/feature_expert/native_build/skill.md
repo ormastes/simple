@@ -382,8 +382,12 @@ Design: `doc/05_design/compiler/perf/hir_import_replica_residency_v1.md`.
 
 Every MIR shard child re-runs the frontend and holds the HIR of every
 closure module. Interface-only residency is now on by default in a shard
-worker. `SIMPLE_MIR_SHARD_INTERFACE_HIR=0` opts out. Non-shard processes and
-the per-file unit arm still need the explicit flag.
+worker. `SIMPLE_MIR_SHARD_INTERFACE_HIR=0` opts out. Non-shard processes still need the
+explicit flag. The shard arm also refuses `hir-cache-off` and
+`shard-queue-missing`: a claimed body reloads from the HIR cache with no
+re-lower fallback, so a cold module drops its bodies only after its cache
+store succeeded. The per-file `SIMPLE_FILE_WORKER_INTERFACE_HIR` arm is
+opt-in, but TLDR-import units already default on.
 
 Measured on the sharded route, 260 modules (`test_runner_new`):
 - **Output:** the 229 objects and the linked binary are byte-identical, arm on
