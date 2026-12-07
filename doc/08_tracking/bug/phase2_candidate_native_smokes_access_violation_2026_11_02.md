@@ -1,6 +1,6 @@
 # Phase 2 candidate native smokes fail with access violations
 
-Status: OPEN (P1) — this candidate failed both native smoke invocations before execution; cause is unknown.
+Status: fix-implemented-verification-pending (waiting_verify: Stage-2 candidate rebuild from tip; Linux ARM64 Stage-3 LLVM smokes and SSpecs verified 2026-12-07).
 
 ## Candidate and build
 
@@ -190,3 +190,14 @@ Also seen in the same log, NOT the rc=1 cause, recorded for the owners: an early
 before lowering (same class as the E-RTI-006 / #6921 reports), and
 `workarounds: refresh failed: …/src/lib/common/serialization/__init__.spl:407: workaround must
 immediately precede the affected block`.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/common/module_path_naming_scv_root_snapshot_spec.spl`: `7/7 PASS`
+  - `test/01_unit/compiler/backend/llvm_const_value_total_match_guard_spec.spl`: `4/4 PASS`
+  - `test/01_unit/compiler/backend/llvm_pointer_integer_constant_contract_spec.spl`: `8/8 PASS`
+- **Stage-3 LLVM native smokes (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `test/05_perf/fixtures/interpreter_startup/hello.spl`: `BUILD_RC=0`, `RUN_RC=0` (`Hello World`)
+  - `p3_variable` (`val msg = "variable smoke ok"; val n: i64 = 42`): `BUILD_RC=0`, `RUN_RC=0` (`variable smoke ok:42`)
+- **Disposition:** `waiting_verify` — remaining verification requires `"Phase 2 stage2 candidate built from current tip passes native hello and variable smokes with private SIMPLE_HIR_CACHE_DIR"`.

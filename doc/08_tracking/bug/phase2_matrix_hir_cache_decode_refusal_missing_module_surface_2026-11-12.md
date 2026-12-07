@@ -114,3 +114,11 @@ source_closure; the same command with the default warm cache parses fine
   specific).
 - Selfcheck capture probe on the diagnostics.spl closure running
   (2026-11-13).
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/driver/a174_enum_wire_boundary_spec.spl`: `2/2 PASS`
+  - `test/01_unit/compiler/driver/a174_enum_wire_boundary_prevention_spec.spl`: `3/3 PASS`
+  - `test/01_unit/lib/nogc_sync_mut/sffi/enum_wire_restore_nil_spec.spl`: `2/3 PASS`, `1 FAIL` (`@tag:in-development`)
+- **Disposition:** `waiting_verify` — remaining verification requires `"Stage-2 matrix rerun via scripts/check/verify-stage2-compiler-tests.shs (compiler_cli_build and test_runner_build rows) with cold HIR cache"`.

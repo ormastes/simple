@@ -217,3 +217,17 @@ under `src/`, which is what the `lb_byte_len` workaround relies on.
   correct (101) on the unfixed LLVM seed, so the seed fix does not touch it.
 - A full `--full-bootstrap --stop-after-stage2` run is still needed to prove the
   Stage 2 gate passes.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Rust compiler unit tests (`cargo test -j 2 -p simple-compiler --lib`):**
+  - `closure_wide_free_fn_never_captures_text_builtin_method_calls`: `1 passed; 0 failed`
+  - `bare_text_only_builtin_method_needs_an_in_scope_user_definition`: `1 passed; 0 failed`
+  - `flattened_out_of_scope_free_byte_len_leaves_text_builtin_on_untyped_receiver`: `1 passed; 0 failed`
+  - `use_map_bare_scan_never_imports_text_only_builtin_names`: `1 passed; 0 failed`
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/80.driver/inventory_refusal_reason_spec.spl`: `5/5 PASS`
+  - `test/01_unit/compiler/text_byte_len_out_of_scope_free_fn_spec.spl`: `4/4 PASS` (`SIMPLE_BIN=/home/yoon/dev/simple/bin/local/simple`)
+- **Rust seed Cranelift native probe (`SIMPLE_NATIVE_BUILD_RUST=1 bin/local/simple native-build --backend cranelift`):**
+  - `test/fixtures/seed_byte_len_scope/main.spl`: `RC=0` (`typed=5`, `loop=5`, `untyped=9`, `count=3`, `entry=4`, `free=154`)
+- **Disposition:** `waiting_verify` — remaining verification requires `"Full Stage-2 bootstrap (--full-bootstrap --stop-after-stage2) confirming cold SCV init passes and retiring lb_byte_len workaround in src/os/kernel/loader/byte_utils.spl:49"`.

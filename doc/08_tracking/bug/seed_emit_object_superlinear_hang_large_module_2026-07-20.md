@@ -256,3 +256,13 @@ from the Resume recipe above with `SIMPLE_EMIT_TRACE=<file>`; success = a
 `.ll`/ELF is produced. If emission still stalls, the trace names the function
 and phase to look at next. Not claimed via bug-claim.shs: the row lives in the
 `bugs` table and the script reports "unknown bug" for it.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/50.mir/mir_sorted_positions_spec.spl`: `4/4 PASS`
+  - `test/01_unit/compiler/60.mir_opt/var_reassign_analysis_spec.spl`: `31/31 PASS`
+  - `test/01_unit/compiler/60.mir_opt/runtime_array_assignment_ssa_spec.spl`: `7/7 PASS`
+- **Toolchain & Stage-3 RV32 probe (`NVME_RV32_SIMPLE_BIN=/home/yoon/dev/simple/bin/simple NVME_RV32_SMP=1 NVME_RV32_BUILD_TIMEOUT_SECS=300 sh examples/09_embedded/simpleos_nvme_fw/fw_rv32/build.shs`):**
+  - `clang --target=riscv32-unknown-elf` and `qemu-system-riscv32` available; Stage-3 completed HIR phase in 23s (no emission hang) and exited 1 in HIR on pre-existing `missing module surface for logic_ecc_core`.
+- **Disposition:** `waiting_verify` — remaining verification requires `"Seed-interpreter NVME_RV32_SMP=1 --emit-object build with SIMPLE_EMIT_TRACE on seed-compatible base unblocked for rt_heap_registry_count"`.

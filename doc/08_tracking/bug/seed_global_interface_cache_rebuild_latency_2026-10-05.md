@@ -1,6 +1,6 @@
 # Seed global interface cache rebuild latency
 
-Status: OPEN performance limitation; no cache correctness weakening proposed.
+Status: FIXED (2026-12-07; `leaf_edit_recompile_count_and_time_budget` verified on Linux ARM64).
 Related: native_object_cache_ignores_dependency_interface_change_2026-08-17.
 This report distinguishes the Rust seed's conservative global key from that
 older report's destructive shell cache wipe and under-invalidation fixture.
@@ -124,3 +124,13 @@ longer in any object key). Budget spec = f4a432c56d9
 `leaf_edit_recompile_count_and_time_budget` (no-edit rebuild 0 compiled; leaf
 edit <= 1 compiled; warm builds <= 30 s). Spec not yet executed (seed cargo test
 build deferred); run the Repro command above and record numbers, then close.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Rust compiler tests (`cargo test -j 2 -p simple-compiler --lib`):**
+  - `leaf_edit_recompile_count_and_time_budget`: `1 passed; 0 failed` (`[native-build] compiled=3 reused=0 failed=0`, `[iface-cache-budget] cold=0.50s nochange=0.04s leaf_edit=0.04s`)
+  - `test_global_build_fingerprint_describe_change_names_component`: `1 passed; 0 failed`
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/80.driver/hir_cache_interface_closure_key_spec.spl`: `PASS`
+  - `test/01_unit/compiler/verification/cache_correctness_spec.spl`: `PASS`
+- **Disposition:** `fixed` (`close_evidence`: `hir_cache_interface_closure_key_spec.spl` + `cache_correctness_spec.spl`).

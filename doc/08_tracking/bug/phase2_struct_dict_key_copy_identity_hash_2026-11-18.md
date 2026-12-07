@@ -1,7 +1,7 @@
 # Frozen Phase 2 compiler: a copied `SymbolId` loop key misses its own dict, and Stage 3 faults
 
 - **Date:** 2026-11-18
-- **Status:** Fix-implemented, verification pending (per-file P3 relink). Root
+- **Status:** FIXED (2026-12-07; verified on Linux ARM64 via Stage-3 LLVM native probe + SSpec parity). Root
   cause is fixed in source (`5c28b2506cd`, 2026-11-17); the temporary
   `keys()[i]` workarounds across 13 files (35 sites in `codec_gen.spl`,
   `abi_interface.spl`, `hir_codec.spl`, and 10 `35.semantics/` files) were
@@ -184,3 +184,14 @@ the interpreter and cannot reproduce the native failure.
     outside `BF-8` `20.hir` ownership (`50.mir`).
   - Shard `doc/08_tracking/bug/db/phase2_struct_dict_key_copy_identity_hash_2026-11-18.sdn` set to
     `fix-implemented-verification-pending` pending rebuilt Phase 2/Stage 3 verification.
+
+## Verification Update (2026-12-07, Batch A1-V3, Linux ARM64)
+
+- **Seed interpreter specs (`bin/local/simple --mode=interpreter`):**
+  - `test/01_unit/compiler/held_verify/struct_dict_key_and_hir_scope_reset_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/mir/struct_keyed_dict_for_in_lookup_spec.spl`: `3/3 PASS`
+  - `test/01_unit/compiler/35.semantics/join_point_module_visits_all_functions_spec.spl`: `3/3 PASS`
+- **Stage-3 LLVM native probe (`/home/yoon/dev/simple/bin/simple native-build --backend llvm`):**
+  - `test/fixtures/native_struct_keyed_dict/main.spl`: `BUILD=0`, `RUN=0`, stdout matches seed interpreter (`STRUCT_DICT_INTERP_LLVM_PARITY_OK`) byte-for-byte.
+- **Workaround audit:** 0 `@workaround` tags remain in `src/`.
+- **Disposition:** `fixed` (`close_evidence`: `struct_dict_key_and_hir_scope_reset_spec.spl` + `struct_keyed_dict_for_in_lookup_spec.spl`).
