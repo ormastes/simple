@@ -570,3 +570,11 @@ main per the 2026-08-17 evidence section, and what remains blocked is
 a genuine Stage 3 bootstrap admission cycle, which this lane cannot
 run (no self-hosted binary, shared/loaded host, budget). Leaving OPEN,
 no new bootstrap attempt made.
+
+## Verification Update (2026-12-07, Batch A1-V2, Linux ARM64)
+
+- `test/01_unit/compiler/frontend/flat_ast_if_else_bridge_spec.spl` (seed `--mode=interpreter`): 25/25 PASS.
+- Stage-3 `/home/yoon/dev/simple/bin/simple` (`simple-bootstrap 1.0.0-rc.1`) `native-build --backend llvm` on `test/02_integration/compiler/stage3_context_tuple_return_native_probe.spl`: Artifact published, ran cleanly (`stage3_context_tuple_return_direct_count=1`, `stage3_context_tuple_return_getter_count=1`, `stage3_context_tuple_return_status=pass`).
+- Stage-3 `/home/yoon/dev/simple/bin/simple` `native-build --backend llvm` on `test/02_integration/compiler/stage3_context_tuple_return_adjacent_native_probe.spl`: Artifact published, ran cleanly (`stage3_context_tuple_return_adjacent_status=pass`).
+- Stage-3 `--backend cranelift` hit `spl_cranelift_new_aot_module_config_v2` trap stub on the LLVM-only ARM64 producer.
+- Pending (`waiting_verify`): full Stage-3 canonical receipt-bound bootstrap transaction plus Cranelift/LLVM native probes on Linux x86_64, Windows, and macOS.

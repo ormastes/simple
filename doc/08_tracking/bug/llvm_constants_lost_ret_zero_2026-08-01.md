@@ -179,3 +179,13 @@ on a boxed `i64?` collapsed `Some(0)` to falsy and dropped the rename+Store for 
 The x86 Stage-4 revalidation (rebuild pure-Simple Stage 3, repeat the failed shard) needs an
 admitted pure-Simple producer; none exists in this lane — BLOCKED-needs-grant, same gate as
 the canonical Stage-3 transactions of the sibling rows.
+
+## 2026-12-07 (Batch A1-V2, Linux ARM64) — Verification Update
+
+- Seed SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_store_retention_native_check.spl`: 4/4 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_value_return_slotting_spec.spl`: 6/6 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_borrow_spec.spl`: 3/3 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_terminator_use_coverage_spec.spl`: 7/7 PASS
+  - `test/01_unit/compiler/mir_opt/ssa_alloca_inline_asm_spec.spl`: 3/3 PASS
+- Pending (`waiting_verify`): rebuild x86_64 Stage-3/Stage-4 pure-Simple compiler and repeat the failing flat-bootstrap shard.

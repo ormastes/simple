@@ -2494,3 +2494,23 @@ fn ufcs_free_function_on_result_is_not_rejected() {
     let src = "fn mk(ok: bool) -> Result<i64, text>:\n    if ok:\n        Ok(42)\n    else:\n        Err(\"nope\")\n\nfn describe(r: Result<i64, text>) -> text:\n    \"result\"\n\nfn use_it() -> text:\n    val r = mk(true)\n    return r.describe()\n";
     parse_and_lower(src).unwrap_or_else(|e| panic!("UFCS free function on a Result must lower: {e}"));
 }
+
+#[test]
+fn arrow_update_lowers_to_assign_in_stmt_and_block_in_value_position() {
+    let src = "class Acc:\n    v: i64\n\nimpl Acc:\n    fn mma(self, a: i64, b: i64) -> Acc:\n        Acc(v: self.v + a * b)\n\nstruct SAcc:\n    v: i64\n\nimpl SAcc:\n    fn mma(self, a: i64, b: i64) -> SAcc:\n        SAcc(v: self.v + a * b)\n\nfn probe() -> i64:\n    var acc = Acc(v: 0)\n    acc->mma(2, 3)\n    var sacc = SAcc(v: 0)\n    val y = sacc->mma(2, 3)\n    acc.v + y.v\n";
+    let module = parse_and_lower(src).expect("arrow update must lower");
+    let func = module.functions.iter().find(|f| f.name == "probe").unwrap();
+    assert!(
+        matches!(func.body[1], HirStmt::Assign { .. }),
+        "statement arrow update must lower to Assign, got {:?}",
+        func.body[1]
+    );
+    let HirStmt::Let { value: Some(val_expr), .. } = &func.body[3] else {
+        panic!("expected Let for value-position arrow update");
+    };
+    assert!(
+        matches!(&val_expr.kind, HirExprKind::Block(stmts) if stmts.len() == 2 && matches!(stmts[0], HirStmt::Assign { .. })),
+        "value-position arrow update must lower to Block([Assign, target]), got {:?}",
+        val_expr.kind
+    );
+}

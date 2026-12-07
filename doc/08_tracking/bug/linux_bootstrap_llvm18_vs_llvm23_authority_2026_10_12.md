@@ -1,6 +1,6 @@
 # Linux native bootstrap CI provisions LLVM18 against LLVM23.1 contracts
 
-Status: OPEN; source and focused fixtures qualified, real installation/bootstrap pending.
+Status: fix-implemented-verification-pending; source and focused fixtures qualified, real installation/bootstrap pending.
 
 Actual Linux diagnostic38162989607 stopped at runnerfixture preflight. Independent source mismatch: native workflow installs LLVM18+Polly18 while compiler Cargo.toml requires llvm23-1-force-static on non-Windows. Local primary apt metadata only offers23.1.2; the generic major23 installer cannot provision exact23.1.1 and is not used by this candidate. Official LLVM release metadata provides LinuxX64 archive2014958380bytes SHA256832aeb58d105de1cabc7b982dd2c65de0610f7377df48ae8fc2dd8e97420a15c. Exact tag resolves signedreleasecommit6dfe1677ab8dffbc6ec13d53a1e0215d75147689.
 
@@ -65,3 +65,10 @@ A local `--features llvm` check was not run: local LLVM is 23.1.0, not the pinne
   `install-linux-phase23-llvm23.shs` and native bootstrap on the `ubuntu-24.04`
   `llvm` CI lane of `.github/workflows/rust-bootstrap-multiplatform.yml`. Status
   kept `fix-implemented-verification-pending`.
+
+## Linux aarch64 Verification (2026-12-07, Batch A1-V2)
+
+- `sh test/01_unit/scripts/linux_phase23_llvm23_toolchain_test.shs`: PASS
+- `sh test/01_unit/scripts/linux_phase23_llvm23_workflow_test.shs`: PASS
+- `sh test/01_unit/scripts/linux_phase23_llvm23_archive_test.shs`: PASS
+- Pending (`waiting_verify`): real LLVM 23.1.1 archive download/installation via `install-linux-phase23-llvm23.shs` and native bootstrap on the Linux x86_64 `ubuntu-24.04` CI lane.

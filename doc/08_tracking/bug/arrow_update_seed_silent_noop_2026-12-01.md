@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-12-01
 - **Severity:** P1 / high (silent wrong result, no diagnostic)
-- **Status:** verification-pending (fix landed on release/1.0.0, 2026-12-03; awaiting native verification)
+- **Status:** FIXED (2026-12-07; seed interpreter + Rust seed HIR/JIT + pure-Simple HIR verified on Linux ARM64)
 - **Found by:** Fable review of `doc/03_plan/compiler/tile_dsl/tile_dsl_parser_parity_inventory_2026-11-30.md`
 - **Related design:** `doc/05_design/language/robust_types/robustness_effects_arrow_pin_design_2026-11-17.md`
   section 2 (contract: `x->m(a, b)` is exactly `x = x.m(a, b)`; section 2.1 already
@@ -100,3 +100,15 @@ Two gaps against the seed fix (#14125), now closed in HIR lowering:
   literal flat node `0` as its block tail; the tail is now the place.
 Spec: `test/01_unit/compiler/20.hir/arrow_update_lowering_spec.spl` (8 examples, incl. `val y = x->m()?`;
 2 of the original 5 failed before the fix). Status stays verification-pending.
+
+## Verification & Rust Seed HIR Fix (2026-12-07, Batch A1-V2)
+
+- Re-verified all four SSpec suites on the Rust seed (`bin/local/simple test --mode=interpreter`, `build-commit: f900ca27a82fe7ca37cef599929993d332a80319`):
+  - `test/01_unit/compiler/10.frontend/arrow_update_value_method_spec.spl`: 2/2 PASS
+  - `test/01_unit/compiler/10.frontend/arrow_update_field_and_loop_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/10.frontend/arrow_update_struct_method_spec.spl`: 3/3 PASS (covers `arrow_update_seed_struct_variant_2026-12-03`)
+  - `test/01_unit/compiler/20.hir/arrow_update_lowering_spec.spl`: 8/8 PASS
+  - `test/01_unit/compiler/type_infer/arrow_update_type_mismatch_spec.spl`: 6/6 PASS
+- Running the `Acc` / `SAcc` arrow-update repro under Rust seed JIT (`simple run`) revealed `src/compiler_rust/compiler/src/hir/lower/expr/mod.rs` (`lower_expr`) still hit `_ => Ok(HirExprKind::Nil)` for `Expr::FunctionalUpdate` under `lenient_types`. Fixed in `src/compiler_rust/compiler/src/hir/lower/expr/mod.rs` (`lower_functional_update_parts`, `lower_method_call_on_hir_receiver`, and `Expr::FunctionalUpdate` arm) and `src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs` (`Node::Expression` arm).
+- Verified `cargo test -p simple-compiler --lib hir::lower::tests::expression_tests` (88/88 PASS, including `arrow_update_lowers_to_assign_in_stmt_and_block_in_value_position`) and rebuilt Rust seed `target/debug/simple` on both class `Acc` and struct `SAcc` arrow updates (`q=6 h=7 lp=6 s=6`, `ARROW_PROBE_PASS`).
+- Both `arrow_update_seed_silent_noop_2026-12-01` and `arrow_update_seed_struct_variant_2026-12-03` shards are now separated and sealed, and both are marked `fixed`.

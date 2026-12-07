@@ -208,7 +208,7 @@ pub(crate) fn is_known_asm_clobber(name: &str) -> bool {
 /// that is not a variable (a call result). The top-level target itself is
 /// never treated as a value to hoist: a zero-argument `MethodCall` target is a
 /// property the backend writes back through its receiver.
-fn hir_place_index_has_effects(expr: &HirExpr) -> bool {
+pub(in crate::hir::lower) fn hir_place_index_has_effects(expr: &HirExpr) -> bool {
     hir_place_effects_at(expr, true)
 }
 
@@ -244,7 +244,7 @@ fn hir_expr_is_stable_operand(expr: &HirExpr) -> bool {
 /// Rebuild the place with every effectful index (and a non-variable root
 /// under a field/index) bound to a temporary, receiver first so outer
 /// indexes are evaluated before inner ones.
-fn freeze_hir_place_indices(expr: HirExpr, ctx: &mut FunctionContext, prelude: &mut Vec<HirStmt>) -> HirExpr {
+pub(in crate::hir::lower) fn freeze_hir_place_indices(expr: HirExpr, ctx: &mut FunctionContext, prelude: &mut Vec<HirStmt>) -> HirExpr {
     freeze_hir_place_at(expr, true, ctx, prelude)
 }
 
@@ -1815,6 +1815,12 @@ impl Lowerer {
                 // Intercept BDD/SPipe calls at statement level so we can emit
                 // start/body/end sequences (describe, it, expect, etc.)
                 if let Some(stmts) = self.try_lower_bdd_statement(expr, ctx)? {
+                    return Ok(stmts);
+                }
+                // Functional update `x->m(args)` is `x = x.m(args)` (or `x.m(args)`
+                // alone when `m` returns unit/nil or mutates an array via push/append).
+                if let Expr::FunctionalUpdate { target, method, args } = expr {
+                    let (stmts, _) = self.lower_functional_update_parts(target, method, args, ctx)?;
                     return Ok(stmts);
                 }
                 // A match in statement position fails closed when no arm

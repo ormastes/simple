@@ -1,6 +1,6 @@
 # LayoutAttr scalar producers prevent HIR cache publication
 
-Status: OPEN (P1) — source fix merged; producer requalification pending. Live Phase3 source was not changed.
+Status: FIXED (2026-12-07) — codec regressions and Stage-3 ARM64 cold/warm HIR cache store/hit verified.
 
 ## Observed evidence
 
@@ -146,3 +146,14 @@ or use-after-free claim is made. See
 
 ## 2026-11-05 compiler-defects sweep (winboot-rel100 lane)
 Ancestor check: repair 8aafa6cf8544e4e2f126540a11cdd5c7139341dc is an ancestor of tip 816655ee5cb. Narrow-path host check: test/01_unit/compiler/hir/layout_attr_scalar_codec_spec.spl 5/5 PASS (seed interpreter) — parser + all three factories emit explicit has_explicit_align/explicit_align pairs and malformed nil presence/value fields are rejected by the generated codec. Producer requalification (provenance-bound build + cache/build re-run) remains pending.
+
+## Verification (2026-12-07, Batch A1-V2, Linux ARM64)
+- Seed SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/hir/layout_attr_scalar_codec_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/hir/hir_codec_scalar_nil_collision_spec.spl`: 14/14 PASS
+  - `test/01_unit/compiler/hir/hir_codec_nil_scalar_optional_spec.spl`: 4/4 PASS
+  - `test/01_unit/compiler/types/platform_layout_attribute_spec.spl`: 11/11 PASS
+- Stage-3 pure-Simple bootstrap binary (`/home/yoon/dev/simple/bin/simple`, `simple-bootstrap 1.0.0-rc.1`, built 2026-12-05) `native-build --backend llvm` on `stage3_context_tuple_return_native_probe.spl`:
+  - Cold HIR cache (`/tmp/goal-cache-lane-a-fresh`): `[hir-cache] hits=1 misses=1 stores=1 refused=0 io_failed=0 rejected=absent:1,header:0,checksum:0,framing:0,decode:0,rebase:0`
+  - Warm HIR cache: `[hir-cache] hits=2 misses=0 stores=0 refused=0 io_failed=0`
+- Zero `nil_in_non_optional_scalar:LayoutAttr.has_explicit_align` decode refusals; status updated to `fixed`.

@@ -622,6 +622,16 @@ impl Lowerer {
             Expr::UnwrapOrReturn { expr, default } => self.lower_unwrap_or_return(expr, default, ctx),
             // Range expression: start..end or start..=end
             Expr::Range { start, end, bound } => self.lower_range(start.as_deref(), end.as_deref(), *bound, ctx),
+            // Functional update expression: target->method(args)
+            Expr::FunctionalUpdate { target, method, args } => {
+                let (mut stmts, target_hir) = self.lower_functional_update_parts(target, method, args, ctx)?;
+                let result_ty = target_hir.ty;
+                stmts.push(HirStmt::Expr(target_hir));
+                Ok(HirExpr {
+                    kind: HirExprKind::Block(stmts),
+                    ty: result_ty,
+                })
+            }
             _ => {
                 if self.lenient_types {
                     match expr {
@@ -1740,6 +1750,57 @@ impl Lowerer {
             }
         }
 
+        self.lower_method_call_on_hir_receiver(receiver_hir, method, args, generic_args, inherited_target_type, ctx)
+    }
+
+    pub(in crate::hir::lower) fn lower_functional_update_parts(
+        &mut self,
+        target: &Expr,
+        method: &str,
+        args: &[ast::Argument],
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<(Vec<HirStmt>, HirExpr)> {
+        let target_hir = self.lower_expr(target, ctx)?;
+        let mut stmts = Vec::new();
+        let frozen_target = if crate::hir::lower::stmt_lowering::hir_place_index_has_effects(&target_hir) {
+            crate::hir::lower::stmt_lowering::freeze_hir_place_indices(target_hir, ctx, &mut stmts)
+        } else {
+            target_hir
+        };
+        let call_hir = self.lower_method_call_on_hir_receiver(
+            frozen_target.clone(),
+            method,
+            args,
+            &[],
+            None,
+            ctx,
+        )?;
+        let is_array = matches!(self.module.types.get(frozen_target.ty), Some(HirType::Array { .. }));
+        let is_unit_mutator = call_hir.ty == TypeId::VOID
+            || call_hir.ty == TypeId::NIL
+            || (is_array && matches!(method, "push" | "append"));
+        if is_unit_mutator {
+            stmts.push(HirStmt::Expr(call_hir));
+        } else {
+            self.check_self_mutation_in_fn_method(&frozen_target, ctx)?;
+            self.reject_float_join_for_int_slot(frozen_target.ty, &call_hir, "the assignment target")?;
+            stmts.push(HirStmt::Assign {
+                target: frozen_target.clone(),
+                value: call_hir,
+            });
+        }
+        Ok((stmts, frozen_target))
+    }
+
+    fn lower_method_call_on_hir_receiver(
+        &mut self,
+        receiver_hir: HirExpr,
+        method: &str,
+        args: &[ast::Argument],
+        generic_args: &[ast::Type],
+        inherited_target_type: Option<TypeId>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<HirExpr> {
         // Stage 1 census hook: placed immediately after the receiver is
         // lowered, BEFORE the builtin/string-method dispatch below
         // early-returns, so no watched primitive escapes the count.
