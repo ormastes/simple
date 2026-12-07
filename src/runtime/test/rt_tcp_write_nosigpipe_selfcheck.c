@@ -104,6 +104,56 @@ static void controls(int which) {
     free(prefix); free(large); drop_value(which, value);
     assert(rt_io_tcp_close(pair[0])); assert(close(pair[1]) == 0);
 }
+static int64_t payload_tagged(const uint8_t *bytes, size_t len) {
+    SplArray *a = rt_array_new((int64_t)len);
+    assert(a);
+    for (size_t i = 0; i < len; ++i) {
+        assert(rt_array_push(a, rt_value_int((int64_t)bytes[i])) != 0);
+    }
+    return (int64_t)(uintptr_t)a;
+}
+
+static void tagged_slot_packing_controls(void) {
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    const uint8_t http_bytes[] = {'P', 'O', 'S', 'T', ' ', '/', 0x00, 0x80, 0xff};
+    int64_t tagged = payload_tagged(http_bytes, sizeof(http_bytes));
+    uint8_t received[sizeof(http_bytes)];
+
+    /* rt_io_tcp_write must unpack flags==0 tagged slots instead of writing 8*N slot words. */
+    assert(rt_io_tcp_write(pair[0], tagged) == (int64_t)sizeof(http_bytes));
+    assert(read(pair[1], received, sizeof(received)) == (ssize_t)sizeof(http_bytes));
+    assert(memcmp(received, http_bytes, sizeof(http_bytes)) == 0);
+
+    /* rt_io_socket_send_nosigpipe must untag flags==0 tagged slots too. */
+    assert(rt_io_socket_send_nosigpipe(pair[0], tagged) == (int64_t)sizeof(http_bytes));
+    memset(received, 0, sizeof(received));
+    assert(read(pair[1], received, sizeof(received)) == (ssize_t)sizeof(http_bytes));
+    assert(memcmp(received, http_bytes, sizeof(http_bytes)) == 0);
+
+    /* rt_io_udp_send over a connected DGRAM socketpair must unpack tagged slots too. */
+    int dgram[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, dgram) == 0);
+    assert(rt_io_udp_send(dgram[0], tagged) == (int64_t)sizeof(http_bytes));
+    memset(received, 0, sizeof(received));
+    assert(read(dgram[1], received, sizeof(received)) == (ssize_t)sizeof(http_bytes));
+    assert(memcmp(received, http_bytes, sizeof(http_bytes)) == 0);
+    assert(close(dgram[0]) == 0);
+    assert(close(dgram[1]) == 0);
+
+    /* Out-of-range tagged ints must fail closed rather than truncating. */
+    SplArray *bad = rt_array_new(1);
+    assert(bad);
+    assert(rt_array_push(bad, rt_value_int(256)) != 0);
+    assert(rt_io_tcp_write(pair[0], (int64_t)(uintptr_t)bad) == -1);
+    assert(rt_io_socket_send_nosigpipe(pair[0], (int64_t)(uintptr_t)bad) == -1);
+    rt_array_free(bad);
+
+    rt_array_free((SplArray *)(uintptr_t)tagged);
+    assert(rt_io_tcp_close(pair[0]));
+    assert(close(pair[1]) == 0);
+}
+
 int main(void) {
     int failed = 0;
     for (int which = 0; which < 3; ++which) {
@@ -119,6 +169,7 @@ int main(void) {
         }
         controls(which);
     }
+    tagged_slot_packing_controls();
     if (failed) return 1;
     puts("PASS tcp write/write_text/write_bytes: default-SIGPIPE child survives EPIPE; pending signal preserved; exact/partial bytes, EAGAIN, EBADF, empty and close controls");
     return 0;

@@ -97,22 +97,67 @@ pub fn handle_lock(args: &[String]) -> i32 {
     }
 }
 
+fn parse_run_args(args: &[String]) -> Result<(Option<String>, String, Vec<String>), i32> {
+    let mut explicit_mode: Option<String> = None;
+    let mut requested_file: Option<String> = None;
+    let mut pass_args: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            pass_args.push(arg.clone());
+        } else if arg == "--" {
+            after_double_dash = true;
+            if requested_file.is_some() {
+                pass_args.push(arg.clone());
+            }
+        } else if arg == "--mode" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --mode requires a value");
+                return Err(2);
+            }
+            explicit_mode = Some(args[i + 1].clone());
+            i += 1;
+        } else if let Some(mode) = arg.strip_prefix("--mode=") {
+            explicit_mode = Some(mode.to_string());
+        } else if requested_file.is_none() && !arg.starts_with('-') {
+            requested_file = Some(arg.clone());
+        } else {
+            pass_args.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    let Some(file_arg) = requested_file else {
+        eprintln!("error: run requires a file");
+        return Err(1);
+    };
+    if let Some(mode) = explicit_mode.as_deref() {
+        if let Err(msg) = crate::exec_core::ExecutionMode::parse_str_checked(mode) {
+            eprintln!("error: {msg}");
+            return Err(2);
+        }
+    }
+    let mut file_args = vec![file_arg.clone()];
+    file_args.extend(pass_args);
+    Ok((explicit_mode, file_arg, file_args))
+}
+
 /// Handle 'run' command - explicit run command for compatibility
 pub fn handle_run(args: &[String], gc_log: bool, gc_off: bool) -> i32 {
-    if args.len() < 2 {
-        eprintln!("error: run requires a file");
-        return 1;
-    }
-    let requested_path = PathBuf::from(&args[1]);
+    let (explicit_mode, file_arg, file_args) = match parse_run_args(args) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let requested_path = PathBuf::from(&file_arg);
     let path = match crate::cli::basic::resolve_existing_input_path(&requested_path) {
         Some(path) => path,
         None => requested_path,
     };
-    let mut file_args = vec![args[1].clone()];
-    if args.len() > 2 {
-        file_args.extend(args[2..].iter().cloned());
-    }
-    crate::cli::basic::run_file_with_args(&path, gc_log, gc_off, file_args)
+    crate::cli::basic::with_execution_mode_override(explicit_mode.as_deref(), || {
+        crate::cli::basic::run_file_with_args(&path, gc_log, gc_off, file_args)
+    })
 }
 
 /// Handle 'build' command - build system (bootstrap, lint, fmt, check, etc.)
@@ -1432,5 +1477,43 @@ mod bootstrap_timeout_tests {
     fn invalid_or_zero_falls_back() {
         assert_eq!(parse_bootstrap_timeout(Some("0")), 180);
         assert_eq!(parse_bootstrap_timeout(Some("abc")), 180);
+    }
+}
+
+#[cfg(test)]
+mod run_mode_tests {
+    use super::parse_run_args;
+
+    #[test]
+    fn explicit_mode_after_file_is_extracted() {
+        let args = ["run", "probe.spl", "--mode=jit", "--arg"].map(str::to_string);
+        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        assert_eq!(mode.as_deref(), Some("jit"));
+        assert_eq!(file, "probe.spl");
+        assert_eq!(file_args, vec!["probe.spl", "--arg"]);
+    }
+
+    #[test]
+    fn explicit_mode_before_file_is_extracted() {
+        let args = ["run", "--mode", "interpreter", "probe.spl"].map(str::to_string);
+        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        assert_eq!(mode.as_deref(), Some("interpreter"));
+        assert_eq!(file, "probe.spl");
+        assert_eq!(file_args, vec!["probe.spl"]);
+    }
+
+    #[test]
+    fn mode_after_double_dash_stays_program_arg() {
+        let args = ["run", "probe.spl", "--", "--mode=jit"].map(str::to_string);
+        let (mode, file, file_args) = parse_run_args(&args).unwrap();
+        assert_eq!(mode, None);
+        assert_eq!(file, "probe.spl");
+        assert_eq!(file_args, vec!["probe.spl", "--", "--mode=jit"]);
+    }
+
+    #[test]
+    fn invalid_mode_fails_closed() {
+        let args = ["run", "probe.spl", "--mode=bogus"].map(str::to_string);
+        assert_eq!(parse_run_args(&args), Err(2));
     }
 }

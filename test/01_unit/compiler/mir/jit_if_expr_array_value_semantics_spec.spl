@@ -1,0 +1,66 @@
+# Regression guard for jit_if_expression_array_aliases_source_2026-12-01:
+# An array bound through an `if` expression (`var m: [i64] = if c: xs else: ys`)
+# must preserve value semantics on both the interpreter and JIT lanes rather than
+# aliasing the source array's heap handle.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get, process_run_timeout, file_write, dir_create_all, getpid, time_now_unix_micros}
+
+struct IfBox:
+    items: [i64]
+
+fn _via_param_if(b: IfBox) -> i64:
+    var m: [i64] = if b.items.len() > 0: b.items else: []
+    m.push(9)
+    m.len()
+
+fn _jit_probe_bin() -> text:
+    val from_env = env_get("SIMPLE_BINARY") ?? ""
+    if from_env != "":
+        return from_env
+    "bin/local/simple"
+
+fn _write_jit_if_probe() -> text:
+    val dir = "build/test/jit_if_array_{getpid()}_{time_now_unix_micros()}"
+    val _ = dir_create_all(dir)
+    val path = dir + "/probe.spl"
+    val _ = file_write(path,
+        "struct IfBox:\n" +
+        "    items: [i64]\n" +
+        "fn via_param_if(b: IfBox) -> i64:\n" +
+        "    var m: [i64] = if b.items.len() > 0: b.items else: []\n" +
+        "    m.push(9)\n" +
+        "    m.len()\n" +
+        "fn main():\n" +
+        "    val b = IfBox(items: [1, 2])\n" +
+        "    val n = via_param_if(b)\n" +
+        "    var xs: [i64] = [1, 2]\n" +
+        "    var zs: [i64] = [5]\n" +
+        "    var m: [i64] = if xs.len() > 0: xs else: zs\n" +
+        "    m.push(9)\n" +
+        "    print \"IF_ARRAY field={{b.items.len()}} copy={{n}} xs={{xs.len()}} m={{m.len()}}\"\n")
+    path
+
+describe "if-expression array value semantics":
+    it "copies rather than aliases source arrays in the interpreter":
+        val b = IfBox(items: [1, 2])
+        val n = _via_param_if(b)
+        expect(b.items.len()).to_equal(2)
+        expect(n).to_equal(3)
+        var xs: [i64] = [1, 2]
+        var zs: [i64] = [5]
+        var m: [i64] = if xs.len() > 0: xs else: zs
+        m.push(9)
+        expect(xs.len()).to_equal(2)
+        expect(m.len()).to_equal(3)
+
+    it "launches child JIT run with explicit --mode=jit without inherited pins":
+        val probe = _write_jit_if_probe()
+        val (out, err, rc) = process_run_timeout(_jit_probe_bin(), ["run", probe, "--mode=jit"], 120000)
+        if rc != 0 or not out.contains("IF_ARRAY field=2 copy=3 xs=2 m=3"):
+            print "jit probe FAILED rc={rc} out={out} err={err}"
+        expect(rc).to_equal(0)
+        expect(out).to_contain("IF_ARRAY field=2 copy=3 xs=2 m=3")

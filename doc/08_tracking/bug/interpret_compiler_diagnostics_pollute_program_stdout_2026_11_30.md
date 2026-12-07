@@ -2,7 +2,7 @@
 
 - Date: 2026-11-30
 - Severity: P1
-- Status: fixing; actual rebuilt-producer qualification pending
+- Status: Fix implemented, verification pending (source routing in `driver_api_interpret.spl` / `driver_log_helpers.spl` and `interpret_output_policy_spec.spl` 1/1 PASS re-verified on ARM64; awaiting Stage-4 full CLI rebuild + `simple -c "print 6 * 7"` exact stdout qualification).
 - Claim: codex-interpret-output-20261130
 - Source: src/compiler/80.driver/driver_log_helpers.spl
 

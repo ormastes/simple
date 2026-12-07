@@ -1,8 +1,7 @@
 # `run` fails on `u = u + k`: desugar emits `.merge`, and the HIR interpreter has no `merge` arm
 
 - **Date:** 2026-12-01
-- **Status:** OPEN (P1). The cause is a source bug (measured three ways; mechanism
-  located by grep), not a P3a miscompile.
+- **Status:** FIXED (`collection_desugar.spl` leaves `x = x + y` as binary `+`; `eval_binop_dunder` in `interpreter_binop.spl` + `interpreter_expr.spl` dispatches `__add__`/`__sub__`/`__mul__`/`__div__`/`__mod__` for `Value.Object`/`Value.Struct`; verified via `interpreter_backend_desugared_merge_spec.spl` 14/14 and `interpreter_binop_dunder_add_spec.spl` 3/3).
 - **Area:** `collection_desugar` Pattern B, and the HIR interpreter backend
 - **Seen in:** the hand-linked diagnostic P4 (`p4-lane-20261130/handlink/final2/rel/simple`,
   sha256 `0a54f2dc…`), built by P3a from frozen `be698e8279c`

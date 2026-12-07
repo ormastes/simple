@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** test runner / seed driver, seed `f43f68c218e`
 - **Priority:** P1 (specs that claim to guard a JIT defect do not exercise the JIT)
-- **Status:** open
+- **Status:** Fix implemented, verification pending (`io_runtime.spl` and `process_ops.spl` now scrub `SIMPLE_EXECUTION_MODE`/`SIMPLE_RUNTIME_MODE`/`SIMPLE_TEST_CHILD_ENV_SCRUB` for example children, and `misc_commands.rs` `handle_run` + pure-Simple CLI honor explicit `--mode` over inherited env; `test_runner_child_jit_mode_spec.spl` 2/2 PASS on seed and rebuilt `target/debug/simple`, `run_mode_tests` 4/4 PASS; awaiting fresh seed deploy for `--mode=jit` override in `bin/local/simple`).
 
 ## Symptom
 

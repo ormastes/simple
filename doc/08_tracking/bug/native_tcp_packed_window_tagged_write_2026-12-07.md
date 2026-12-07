@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-07
 - **Severity:** P1 (breaks native TCP clients using `TcpStream.write`, including `bounded_http_post_v1` / `scv-gateway`)
-- **Status:** Open (workaround landed for `bounded_transport_v1` via `TcpStream.write_text_partial`)
+- **Status:** FIXED (`rt_io_pack_byte_array` in `src/runtime/runtime_native.c` unpacks `flags == 0` tagged-int slots for `rt_io_tcp_write`, `rt_io_socket_send_nosigpipe`, `rt_io_udp_send_to`, and `rt_io_udp_send`; verified via `check-tcp-write-nosigpipe.shs` + `tcp_packed_window_byte_write_spec.spl` + `udp_tagged_byte_array_send_spec.spl`)
 
 ## Symptom
 
