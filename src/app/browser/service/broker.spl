@@ -1,0 +1,959 @@
+# Live browser service broker managing profile partitions, tabs, scoped grants,
+# view attachments, single-writer control leases, observation caching, delta
+# subscriptions, and request-ID action receipts.
+
+use common.types.{Count, Millis}
+use common.ui.access_types.{
+    UI_ACCESS_PROTOCOL_VERSION,
+    UiAccessProp,
+    UiAccessNode,
+    UiAccessSnapshot
+}
+use common.ui.access_query.{ui_access_find_node}
+use common.ui.access_browser.{
+    UiBrowserTabMeta,
+    UiCompactRenderOptions,
+    UiCompactRenderResult,
+    ui_access_cache_partition_key,
+    ui_access_redact_snapshot,
+    win_text_browser_snapshot,
+    ui_access_render_compact_tree
+}
+use common.ui.access_semantic_diff.{UiSemanticDiffResult, ui_access_diff_snapshots}
+use app.browser.service.types.{
+    BROWSER_ATTACH_ISOLATED,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_ATTACH_SHARED_LIVE_TAB,
+    BROWSER_RETENTION_USER_OWNED,
+    BROWSER_RETENTION_EPHEMERAL_TASK,
+    RECEIPT_APPLIED,
+    RECEIPT_REJECTED,
+    RECEIPT_UNCERTAIN,
+    BrowserServiceError,
+    BrowserProfilePartition,
+    BrowserTabState,
+    BrowserGrant,
+    BrowserControlLease,
+    BrowserViewAttachment,
+    BrowserActionReceipt,
+    BrowserObservationCacheEntry,
+    BrowserSubscription,
+    BrowserObserveResult,
+    BrowserDiffResult,
+    BrowserActionOutcome,
+    browser_service_no_error,
+    browser_service_error,
+    browser_engine_kind_is_valid,
+    browser_attach_mode_is_valid,
+    browser_retention_is_valid
+}
+use app.browser.service.ipc_auth.{
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection,
+    browser_ipc_admit_connection
+}
+
+struct _TabBaselineSnapshot:
+    tab_id: text
+    snapshot: UiAccessSnapshot
+
+fn _empty_snapshot() -> UiAccessSnapshot:
+    UiAccessSnapshot(
+        protocol_version: UI_ACCESS_PROTOCOL_VERSION,
+        snapshot_revision: 0,
+        mode: "browser",
+        active_surface: "",
+        surfaces: [],
+        nodes: [],
+        recent_events: []
+    )
+
+fn _empty_compact_result() -> UiCompactRenderResult:
+    UiCompactRenderResult(
+        lines: [],
+        returned_nodes: Count(value: 0),
+        total_nodes: Count(value: 0),
+        truncated: false,
+        unsupported_count: Count(value: 0)
+    )
+
+fn _empty_diff_result(reason: text) -> UiSemanticDiffResult:
+    UiSemanticDiffResult(
+        from_revision: Count(value: 0),
+        to_revision: Count(value: 0),
+        full_refresh_required: true,
+        reason: reason,
+        events: [],
+        total_changes: Count(value: 0),
+        truncated: false
+    )
+
+fn _empty_receipt(request_id: text, tab_id: text, principal_id: text, action: text, target_ref: text, status: text, detail: text) -> BrowserActionReceipt:
+    BrowserActionReceipt(
+        request_id: request_id,
+        tab_id: tab_id,
+        principal_id: principal_id,
+        action: action,
+        target_ref: target_ref,
+        frame_generation: Count(value: 0),
+        status: status,
+        observed_revision: Count(value: 0),
+        detail: detail
+    )
+
+fn _prop_val(node: UiAccessNode, key: text) -> text:
+    for prop in node.props:
+        if prop.key == key:
+            return prop.value
+    ""
+
+fn _set_prop_val(props: [UiAccessProp], key: text, value: text) -> [UiAccessProp]:
+    var out: [UiAccessProp] = []
+    var replaced = false
+    for prop in props:
+        if prop.key == key:
+            out.push(UiAccessProp(key: key, value: value))
+            replaced = true
+        else:
+            out.push(prop)
+    if not replaced:
+        out.push(UiAccessProp(key: key, value: value))
+    out
+
+fn _origin_allowed(grant: BrowserGrant, origin: text) -> bool:
+    for allowed in grant.allowed_origins:
+        if allowed == "*" or allowed == origin:
+            return true
+    false
+
+fn _op_allowed(grant: BrowserGrant, op: text) -> bool:
+    for allowed in grant.allowed_ops:
+        if allowed == "*" or allowed == op:
+            return true
+    false
+
+class BrowserServiceBroker:
+    policy: BrowserIpcEndpointPolicy
+    service_generation: Count
+    next_tab_seq: i64
+    next_grant_seq: i64
+    next_attachment_seq: i64
+    next_sub_seq: i64
+    profiles: [BrowserProfilePartition]
+    tabs: [BrowserTabState]
+    raw_nodes_by_tab: [[UiAccessNode]]
+    prev_snapshots: [_TabBaselineSnapshot]
+    grants: [BrowserGrant]
+    leases: [BrowserControlLease]
+    attachments: [BrowserViewAttachment]
+    receipts: [BrowserActionReceipt]
+    cache_entries: [BrowserObservationCacheEntry]
+    subscriptions: [BrowserSubscription]
+
+impl BrowserServiceBroker:
+    static fn create(policy: BrowserIpcEndpointPolicy) -> BrowserServiceBroker:
+        BrowserServiceBroker(
+            policy: policy,
+            service_generation: Count(value: 1),
+            next_tab_seq: 0,
+            next_grant_seq: 0,
+            next_attachment_seq: 0,
+            next_sub_seq: 0,
+            profiles: [],
+            tabs: [],
+            raw_nodes_by_tab: [],
+            prev_snapshots: [],
+            grants: [],
+            leases: [],
+            attachments: [],
+            receipts: [],
+            cache_entries: [],
+            subscriptions: []
+        )
+
+    fn _find_profile_idx(profile_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].profile_id == profile_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_tab_idx(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.tabs.len():
+            if self.tabs[i].tab_id == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_lease_idx(tab_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.leases.len():
+            if self.leases[i].tab_id == tab_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_grant_idx(grant_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.grants.len():
+            if self.grants[i].grant_id == grant_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_attachment_idx(attachment_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.attachments.len():
+            if self.attachments[i].attachment_id == attachment_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _count_tab_attachments(tab_id: text) -> i64:
+        var count: i64 = 0
+        for att in self.attachments:
+            if att.tab_id == tab_id and att.active:
+                count = count + 1
+        count
+
+    fn _build_tab_snapshot(tab: BrowserTabState, raw_nodes: [UiAccessNode], now_ms: Millis) -> UiAccessSnapshot:
+        val meta = UiBrowserTabMeta(
+            tab_id: tab.tab_id,
+            profile_id: tab.profile_id,
+            title: tab.title,
+            url: tab.url,
+            origin: tab.origin,
+            active: not tab.closed,
+            document_generation: tab.document_generation,
+            viewport_width: tab.viewport_width,
+            viewport_height: tab.viewport_height,
+            attachment_count: Count(value: self._count_tab_attachments(tab.tab_id)),
+            capabilities: ["snapshot", "find", "describe", "act", "diff"]
+        )
+        win_text_browser_snapshot(
+            meta: meta,
+            nodes: raw_nodes,
+            revision: tab.observation_revision,
+            captured_at_ms: now_ms,
+            max_age_ms: Millis(value: 60000),
+            now_ms: now_ms
+        ).access
+
+    me _set_prev_snapshot(tab_id: text, snapshot: UiAccessSnapshot):
+        var i: i64 = 0
+        while i < self.prev_snapshots.len():
+            if self.prev_snapshots[i].tab_id == tab_id:
+                self.prev_snapshots[i] = _TabBaselineSnapshot(tab_id: tab_id, snapshot: snapshot)
+                return
+            i = i + 1
+        self.prev_snapshots.push(_TabBaselineSnapshot(tab_id: tab_id, snapshot: snapshot))
+
+    fn _get_prev_snapshot(tab_id: text) -> UiAccessSnapshot?:
+        for entry in self.prev_snapshots:
+            if entry.tab_id == tab_id:
+                return Some(entry.snapshot)
+        None
+
+    fn _validate_grant_for_tab(conn: BrowserIpcConnection, tab: BrowserTabState, required_op: text, now_ms: Millis) -> Result<BrowserGrant, BrowserServiceError>:
+        val adm = browser_ipc_admit_connection(self.policy, conn)
+        if adm.is_err():
+            return Err(adm.unwrap_err())
+        val gidx = self._find_grant_idx(conn.grant_id)
+        if gidx < 0:
+            return Err(browser_service_error("grant_not_found", "Grant {conn.grant_id} does not exist", false))
+        val grant = self.grants[gidx]
+        if grant.revoked:
+            return Err(browser_service_error("grant_revoked", "Grant {grant.grant_id} has been revoked", false))
+        if grant.principal_id != conn.principal_id:
+            return Err(browser_service_error("grant_principal_mismatch", "Grant principal does not match connection", false))
+        if grant.profile_id != tab.profile_id:
+            return Err(browser_service_error("profile_isolation_denied", "Grant belongs to profile {grant.profile_id}, not {tab.profile_id}", false))
+        if grant.tab_id != "" and grant.tab_id != tab.tab_id:
+            return Err(browser_service_error("grant_tab_denied", "Grant does not authorize tab {tab.tab_id}", false))
+        if grant.expires_at_ms.value > 0 and now_ms.value > grant.expires_at_ms.value:
+            return Err(browser_service_error("grant_expired", "Grant {grant.grant_id} expired", false))
+        if not _origin_allowed(grant, tab.origin):
+            return Err(browser_service_error("grant_origin_denied", "Origin {tab.origin} is outside grant scope", false))
+        if required_op != "" and not _op_allowed(grant, required_op):
+            return Err(browser_service_error("grant_op_denied", "Operation {required_op} is outside grant scope", false))
+        Ok(grant)
+
+    me _purge_cache_for_grant(grant_id: text):
+        var kept: [BrowserObservationCacheEntry] = []
+        for entry in self.cache_entries:
+            if entry.grant_id != grant_id:
+                kept.push(entry)
+        self.cache_entries = kept
+
+    me _purge_cache_for_tab(tab_id: text):
+        var kept: [BrowserObservationCacheEntry] = []
+        for entry in self.cache_entries:
+            if entry.tab_id != tab_id:
+                kept.push(entry)
+        self.cache_entries = kept
+
+    me _purge_subscriptions_for_grant(grant_id: text):
+        var kept: [BrowserSubscription] = []
+        for sub in self.subscriptions:
+            if sub.grant_id != grant_id:
+                kept.push(sub)
+        self.subscriptions = kept
+
+    me _purge_subscriptions_for_tab(tab_id: text):
+        var kept: [BrowserSubscription] = []
+        for sub in self.subscriptions:
+            if sub.tab_id != tab_id:
+                kept.push(sub)
+        self.subscriptions = kept
+
+    me _store_cache_entry(entry: BrowserObservationCacheEntry):
+        var i: i64 = 0
+        while i < self.cache_entries.len():
+            if self.cache_entries[i].cache_key == entry.cache_key:
+                self.cache_entries[i] = entry
+                return
+            i = i + 1
+        self.cache_entries.push(entry)
+
+    fn _find_receipt(tab_id: text, request_id: text, principal_id: text) -> BrowserActionReceipt?:
+        for receipt in self.receipts:
+            if receipt.tab_id == tab_id and receipt.request_id == request_id and (principal_id == "" or receipt.principal_id == principal_id):
+                return Some(receipt)
+        None
+
+    @allow(primitive_api)  # Profile partition private_mode flag
+    me create_profile(profile_id: text, label: text, storage_partition: text, private_mode: bool) -> Result<BrowserProfilePartition, BrowserServiceError>:
+        if profile_id == "":
+            return Err(browser_service_error("invalid_profile", "profile_id must not be empty", false))
+        if self._find_profile_idx(profile_id) >= 0:
+            return Err(browser_service_error("duplicate_profile", "Profile {profile_id} already exists", false))
+        val part = BrowserProfilePartition(
+            profile_id: profile_id,
+            label: label,
+            storage_partition: storage_partition,
+            private_mode: private_mode
+        )
+        self.profiles.push(part)
+        Ok(part)
+
+    me create_tab(profile_id: text, engine_kind: text, attach_mode: text, retention: text, url: text, origin: text, title: text, viewport_w: Count, viewport_h: Count) -> Result<BrowserTabState, BrowserServiceError>:
+        if self._find_profile_idx(profile_id) < 0:
+            return Err(browser_service_error("profile_not_found", "Profile {profile_id} not found", false))
+        if not browser_engine_kind_is_valid(engine_kind):
+            return Err(browser_service_error("invalid_engine", "Invalid engine kind: {engine_kind}", false))
+        val effective_mode = if attach_mode != "": attach_mode else: BROWSER_ATTACH_PROFILE_TASK_TAB
+        if not browser_attach_mode_is_valid(effective_mode):
+            return Err(browser_service_error("invalid_attach_mode", "Invalid attach mode: {effective_mode}", false))
+        val effective_ret = if retention != "": retention else: BROWSER_RETENTION_USER_OWNED
+        if not browser_retention_is_valid(effective_ret):
+            return Err(browser_service_error("invalid_retention", "Invalid retention policy: {effective_ret}", false))
+
+        self.next_tab_seq = self.next_tab_seq + 1
+        val tab_id = "tab-{self.next_tab_seq}"
+        val w = if viewport_w.value > 0: viewport_w else: Count(value: 1280)
+        val h = if viewport_h.value > 0: viewport_h else: Count(value: 800)
+        var tab = BrowserTabState(
+            tab_id: tab_id,
+            profile_id: profile_id,
+            engine_kind: engine_kind,
+            attach_mode: effective_mode,
+            retention: effective_ret,
+            url: url,
+            origin: origin,
+            title: title,
+            document_generation: Count(value: 1),
+            service_generation: self.service_generation,
+            observation_revision: Count(value: 1),
+            viewport_width: w,
+            viewport_height: h,
+            draft_text: "",
+            js_counter: Count(value: 0),
+            scroll_y: Count(value: 0),
+            closed: false,
+            snapshot: _empty_snapshot()
+        )
+        tab.snapshot = self._build_tab_snapshot(tab, [], Millis(value: 0))
+        self.tabs.push(tab)
+        self.raw_nodes_by_tab.push([])
+        self._set_prev_snapshot(tab_id, tab.snapshot)
+        self.leases.push(BrowserControlLease(
+            tab_id: tab_id,
+            writer_principal: "",
+            control_epoch: Count(value: 1),
+            paused_for_private_auth: false,
+            queued_request_ids: []
+        ))
+        Ok(tab)
+
+    me set_tab_nodes(tab_id: text, nodes: [UiAccessNode], now_ms: Millis) -> Result<Count, BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        self._set_prev_snapshot(tab_id, tab.snapshot)
+        tab.observation_revision = Count(value: tab.observation_revision.value + 1)
+        self.raw_nodes_by_tab[tidx] = nodes
+        tab.snapshot = self._build_tab_snapshot(tab, nodes, now_ms)
+        self.tabs[tidx] = tab
+        Ok(tab.observation_revision)
+
+    me navigate_tab(tab_id: text, url: text, origin: text, title: text, nodes: [UiAccessNode], now_ms: Millis) -> Result<Count, BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        self._set_prev_snapshot(tab_id, tab.snapshot)
+        tab.url = url
+        tab.origin = origin
+        tab.title = title
+        tab.document_generation = Count(value: tab.document_generation.value + 1)
+        tab.observation_revision = Count(value: tab.observation_revision.value + 1)
+        self.raw_nodes_by_tab[tidx] = nodes
+        tab.snapshot = self._build_tab_snapshot(tab, nodes, now_ms)
+        self.tabs[tidx] = tab
+        Ok(tab.document_generation)
+
+    me update_live_state(tab_id: text, draft_text: text, js_counter: Count, scroll_y: Count) -> Result<(), BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        tab.draft_text = draft_text
+        tab.js_counter = js_counter
+        tab.scroll_y = scroll_y
+        self.tabs[tidx] = tab
+        Ok(())
+
+    me issue_grant(principal_id: text, profile_id: text, tab_id: text, allowed_origins: [text], observation_modes: [text], allowed_ops: [text], model_destination: text, expires_at_ms: Millis) -> Result<BrowserGrant, BrowserServiceError>:
+        if principal_id == "":
+            return Err(browser_service_error("invalid_principal", "principal_id must not be empty", false))
+        if self._find_profile_idx(profile_id) < 0:
+            return Err(browser_service_error("profile_not_found", "Profile {profile_id} not found", false))
+        if tab_id != "":
+            val tidx = self._find_tab_idx(tab_id)
+            if tidx < 0:
+                return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+            val tab = self.tabs[tidx]
+            if tab.profile_id != profile_id:
+                return Err(browser_service_error("profile_mismatch", "Tab {tab_id} belongs to profile {tab.profile_id}", false))
+            if tab.closed:
+                return Err(browser_service_error("tab_closed", "Cannot issue grant on closed tab {tab_id}", false))
+        self.next_grant_seq = self.next_grant_seq + 1
+        val grant_id = "grant-{self.next_grant_seq}"
+        val dest = if model_destination != "": model_destination else: "local"
+        val digest = "gd-{self.next_grant_seq}-{principal_id}-{profile_id}"
+        val grant = BrowserGrant(
+            grant_id: grant_id,
+            principal_id: principal_id,
+            profile_id: profile_id,
+            tab_id: tab_id,
+            allowed_origins: allowed_origins,
+            observation_modes: observation_modes,
+            allowed_ops: allowed_ops,
+            model_destination: dest,
+            grant_digest: digest,
+            expires_at_ms: expires_at_ms,
+            revoked: false
+        )
+        self.grants.push(grant)
+        Ok(grant)
+
+    me revoke_grant(grant_id: text) -> Result<(), BrowserServiceError>:
+        val gidx = self._find_grant_idx(grant_id)
+        if gidx < 0:
+            return Err(browser_service_error("grant_not_found", "Grant {grant_id} not found", false))
+        var grant = self.grants[gidx]
+        grant.revoked = true
+        self.grants[gidx] = grant
+        self._purge_cache_for_grant(grant_id)
+        self._purge_subscriptions_for_grant(grant_id)
+        if grant.tab_id != "":
+            val lidx = self._find_lease_idx(grant.tab_id)
+            if lidx >= 0:
+                var lease = self.leases[lidx]
+                lease.queued_request_ids = []
+                lease.control_epoch = Count(value: lease.control_epoch.value + 1)
+                self.leases[lidx] = lease
+        Ok(())
+
+    @allow(primitive_api)  # Visual controller ownership flag on view attach
+    me attach_view(conn: BrowserIpcConnection, tab_id: text, host_kind: text, pane_id: text, is_visual_controller: bool, mirror_w: Count, mirror_h: Count, now_ms: Millis) -> Result<BrowserViewAttachment, BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "attach", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        if is_visual_controller:
+            var ai: i64 = 0
+            while ai < self.attachments.len():
+                if self.attachments[ai].tab_id == tab_id and self.attachments[ai].is_visual_controller:
+                    var prev_att = self.attachments[ai]
+                    prev_att.is_visual_controller = false
+                    self.attachments[ai] = prev_att
+                ai = ai + 1
+        self.next_attachment_seq = self.next_attachment_seq + 1
+        val att = BrowserViewAttachment(
+            attachment_id: "att-{self.next_attachment_seq}",
+            principal_id: conn.principal_id,
+            tab_id: tab_id,
+            host_kind: host_kind,
+            pane_id: pane_id,
+            is_visual_controller: is_visual_controller,
+            mirror_width: mirror_w,
+            mirror_height: mirror_h,
+            last_seen_revision: tab.observation_revision,
+            active: true
+        )
+        self.attachments.push(att)
+        Ok(att)
+
+    me detach_view(attachment_id: text) -> Result<(), BrowserServiceError>:
+        val aidx = self._find_attachment_idx(attachment_id)
+        if aidx < 0:
+            return Err(browser_service_error("attachment_not_found", "Attachment {attachment_id} not found", false))
+        var kept: [BrowserViewAttachment] = []
+        var i: i64 = 0
+        while i < self.attachments.len():
+            if i != aidx:
+                kept.push(self.attachments[i])
+            i = i + 1
+        self.attachments = kept
+        Ok(())
+
+    me resize_view(attachment_id: text, width: Count, height: Count) -> Result<(), BrowserServiceError>:
+        val aidx = self._find_attachment_idx(attachment_id)
+        if aidx < 0:
+            return Err(browser_service_error("attachment_not_found", "Attachment {attachment_id} not found", false))
+        var att = self.attachments[aidx]
+        att.mirror_width = width
+        att.mirror_height = height
+        self.attachments[aidx] = att
+        if att.is_visual_controller:
+            val tidx = self._find_tab_idx(att.tab_id)
+            if tidx >= 0 and not self.tabs[tidx].closed:
+                var tab = self.tabs[tidx]
+                tab.viewport_width = width
+                tab.viewport_height = height
+                self.tabs[tidx] = tab
+        Ok(())
+
+    me kill_presenter(attachment_id: text) -> Result<(), BrowserServiceError>:
+        self.detach_view(attachment_id)
+
+    me close_tab(tab_id: text) -> Result<(), BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var tab = self.tabs[tidx]
+        tab.closed = true
+        self.tabs[tidx] = tab
+
+        var gi: i64 = 0
+        while gi < self.grants.len():
+            if self.grants[gi].tab_id == tab_id:
+                var grant = self.grants[gi]
+                grant.revoked = true
+                self.grants[gi] = grant
+            gi = gi + 1
+        self._purge_cache_for_tab(tab_id)
+        self._purge_subscriptions_for_tab(tab_id)
+
+        var kept_atts: [BrowserViewAttachment] = []
+        for att in self.attachments:
+            if att.tab_id != tab_id:
+                kept_atts.push(att)
+        self.attachments = kept_atts
+
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx >= 0:
+            var lease = self.leases[lidx]
+            lease.queued_request_ids = []
+            lease.control_epoch = Count(value: lease.control_epoch.value + 1)
+            self.leases[lidx] = lease
+        Ok(())
+
+    me simulate_renderer_crash(tab_id: text, now_ms: Millis) -> Result<Count, BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        self.service_generation = Count(value: self.service_generation.value + 1)
+        self._set_prev_snapshot(tab_id, tab.snapshot)
+        tab.service_generation = self.service_generation
+        tab.document_generation = Count(value: tab.document_generation.value + 1)
+        tab.observation_revision = Count(value: tab.observation_revision.value + 1)
+        tab.draft_text = ""
+        tab.js_counter = Count(value: 0)
+        tab.scroll_y = Count(value: 0)
+        self.raw_nodes_by_tab[tidx] = []
+        tab.snapshot = self._build_tab_snapshot(tab, [], now_ms)
+        self.tabs[tidx] = tab
+        Ok(self.service_generation)
+
+    me queue_input(tab_id: text, request_id: text) -> Result<(), BrowserServiceError>:
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var lease = self.leases[lidx]
+        lease.queued_request_ids.push(request_id)
+        self.leases[lidx] = lease
+        Ok(())
+
+    me take_control(tab_id: text, user_principal: text) -> Result<Count, BrowserServiceError>:
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var lease = self.leases[lidx]
+        lease.writer_principal = user_principal
+        lease.control_epoch = Count(value: lease.control_epoch.value + 1)
+        lease.queued_request_ids = []
+        self.leases[lidx] = lease
+        Ok(lease.control_epoch)
+
+    me pause_for_private_auth(tab_id: text, user_principal: text) -> Result<Count, BrowserServiceError>:
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var lease = self.leases[lidx]
+        lease.writer_principal = user_principal
+        lease.paused_for_private_auth = true
+        lease.control_epoch = Count(value: lease.control_epoch.value + 1)
+        lease.queued_request_ids = []
+        self.leases[lidx] = lease
+        Ok(lease.control_epoch)
+
+    me return_control(tab_id: text, next_writer: text) -> Result<Count, BrowserServiceError>:
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        var lease = self.leases[lidx]
+        lease.paused_for_private_auth = false
+        lease.writer_principal = next_writer
+        lease.control_epoch = Count(value: lease.control_epoch.value + 1)
+        self.leases[lidx] = lease
+        Ok(lease.control_epoch)
+
+    me subscribe_deltas(conn: BrowserIpcConnection, tab_id: text, now_ms: Millis) -> Result<BrowserSubscription, BrowserServiceError>:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "act", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "observe", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        val grant = grant_res.unwrap()
+        self.next_sub_seq = self.next_sub_seq + 1
+        val sub = BrowserSubscription(
+            subscription_id: "sub-{self.next_sub_seq}",
+            principal_id: conn.principal_id,
+            grant_id: grant.grant_id,
+            tab_id: tab_id,
+            last_revision: tab.observation_revision,
+            active: true
+        )
+        self.subscriptions.push(sub)
+        Ok(sub)
+
+    me unsubscribe_deltas(subscription_id: text) -> Result<(), BrowserServiceError>:
+        var kept: [BrowserSubscription] = []
+        var removed = false
+        for sub in self.subscriptions:
+            if sub.subscription_id == subscription_id:
+                removed = true
+            else:
+                kept.push(sub)
+        self.subscriptions = kept
+        if not removed:
+            return Err(browser_service_error("subscription_not_found", "Subscription {subscription_id} not found", false))
+        Ok(())
+
+    me observe_tab(conn: BrowserIpcConnection, tab_id: text, options: UiCompactRenderOptions, now_ms: Millis) -> BrowserObserveResult:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            val err = browser_service_error("tab_not_found", "Tab {tab_id} not found", false)
+            return BrowserObserveResult(ok: false, error: err, revision: Count(value: 0), cache_key: "", compact: _empty_compact_result(), snapshot: _empty_snapshot())
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            val err = browser_service_error("tab_closed", "Tab {tab_id} is closed", false)
+            return BrowserObserveResult(ok: false, error: err, revision: tab.observation_revision, cache_key: "", compact: _empty_compact_result(), snapshot: _empty_snapshot())
+        val grant_res = self._validate_grant_for_tab(conn, tab, "observe", now_ms)
+        if grant_res.is_err():
+            return BrowserObserveResult(ok: false, error: grant_res.unwrap_err(), revision: tab.observation_revision, cache_key: "", compact: _empty_compact_result(), snapshot: _empty_snapshot())
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx >= 0 and self.leases[lidx].paused_for_private_auth:
+            val err = browser_service_error("private_auth_paused", "Observation paused during user private authentication", true)
+            return BrowserObserveResult(ok: false, error: err, revision: tab.observation_revision, cache_key: "", compact: _empty_compact_result(), snapshot: _empty_snapshot())
+
+        val grant = grant_res.unwrap()
+        val redacted = ui_access_redact_snapshot(tab.snapshot, tab.origin)
+        val compact = ui_access_render_compact_tree(redacted, options)
+        val cache_key = ui_access_cache_partition_key(grant.principal_id, grant.profile_id, grant.grant_digest, grant.model_destination)
+        self._store_cache_entry(BrowserObservationCacheEntry(
+            cache_key: cache_key,
+            tab_id: tab_id,
+            grant_id: grant.grant_id,
+            revision: tab.observation_revision,
+            payload_lines: compact.lines
+        ))
+        BrowserObserveResult(
+            ok: true,
+            error: browser_service_no_error(),
+            revision: tab.observation_revision,
+            cache_key: cache_key,
+            compact: compact,
+            snapshot: redacted
+        )
+
+    me diff_tab(conn: BrowserIpcConnection, tab_id: text, max_events: Count, now_ms: Millis) -> BrowserDiffResult:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return BrowserDiffResult(ok: false, error: browser_service_error("tab_not_found", "Tab {tab_id} not found", false), diff: _empty_diff_result("tab_not_found"))
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            return BrowserDiffResult(ok: false, error: browser_service_error("tab_closed", "Tab {tab_id} is closed", false), diff: _empty_diff_result("tab_closed"))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "observe", now_ms)
+        if grant_res.is_err():
+            val err = grant_res.unwrap_err()
+            return BrowserDiffResult(ok: false, error: err, diff: _empty_diff_result(err.code))
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx >= 0 and self.leases[lidx].paused_for_private_auth:
+            return BrowserDiffResult(ok: false, error: browser_service_error("private_auth_paused", "Delta feed paused during private authentication", true), diff: _empty_diff_result("private_auth_paused"))
+
+        val prev_opt = self._get_prev_snapshot(tab_id)
+        val prev_clean = if prev_opt.is_some(): ui_access_redact_snapshot(prev_opt!, tab.origin) else: ui_access_redact_snapshot(tab.snapshot, tab.origin)
+        val next_clean = ui_access_redact_snapshot(tab.snapshot, tab.origin)
+        val diff = ui_access_diff_snapshots(prev_clean, next_clean, max_events)
+        BrowserDiffResult(ok: true, error: browser_service_no_error(), diff: diff)
+
+    me dispatch_action(conn: BrowserIpcConnection, request_id: text, tab_id: text, target_ref: text, action: text, value: text, expected_generation: Count, expected_revision: Count, expected_epoch: Count, now_ms: Millis) -> BrowserActionOutcome:
+        val adm = browser_ipc_admit_connection(self.policy, conn)
+        if adm.is_err():
+            val err = adm.unwrap_err()
+            val rec = _empty_receipt(request_id, tab_id, conn.principal_id, action, target_ref, RECEIPT_REJECTED, err.message)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            val err = browser_service_error("tab_not_found", "Tab {tab_id} not found", false)
+            val rec = _empty_receipt(request_id, tab_id, conn.principal_id, action, target_ref, RECEIPT_REJECTED, err.message)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        var tab = self.tabs[tidx]
+        if tab.closed:
+            val err = browser_service_error("tab_closed", "Tab {tab_id} is closed", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        val grant_res = self._validate_grant_for_tab(conn, tab, "act", now_ms)
+        if grant_res.is_err():
+            val err = grant_res.unwrap_err()
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if request_id != "":
+            val prior_opt = self._find_receipt(tab_id, request_id, conn.principal_id)
+            if prior_opt.is_some():
+                val prior = prior_opt!
+                val ok = prior.status == RECEIPT_APPLIED
+                val err = if ok: browser_service_no_error() else: browser_service_error(prior.status, prior.detail, prior.status == RECEIPT_UNCERTAIN)
+                return BrowserActionOutcome(ok: ok, error: err, receipt: prior, deduplicated: true)
+
+        val lidx = self._find_lease_idx(tab_id)
+        val lease = self.leases[lidx]
+        if lease.paused_for_private_auth:
+            val err = browser_service_error("private_auth_paused", "Action rejected: tab is paused for private authentication", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if expected_generation.value > 0 and expected_generation.value != tab.document_generation.value:
+            val err = browser_service_error("stale_document_generation", "Expected generation {expected_generation.value}, actual {tab.document_generation.value}", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if expected_epoch.value > 0 and expected_epoch.value != lease.control_epoch.value:
+            val err = browser_service_error("control_epoch_changed", "Expected control epoch {expected_epoch.value}, actual {lease.control_epoch.value}", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if expected_revision.value > 0 and expected_revision.value != tab.observation_revision.value:
+            val err = browser_service_error("stale_observation_revision", "Expected revision {expected_revision.value}, actual {tab.observation_revision.value}", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        val node_opt = ui_access_find_node(tab.snapshot, target_ref)
+        if not node_opt.is_some():
+            val err = browser_service_error("target_not_found", "Node {target_ref} not found at generation {tab.document_generation.value}", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        val node = node_opt!
+        val unsupported = _prop_val(node, "unsupported_reason")
+        if unsupported != "":
+            val err = browser_service_error("unsupported_semantic_target", "Semantic target unsupported ({unsupported}); coordinate retry disabled", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if not node.enabled:
+            val err = browser_service_error("target_disabled", "Target {target_ref} is disabled", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        if not node.action_names.contains(action):
+            val err = browser_service_error("unsupported_action", "Target {target_ref} does not support action {action}", false)
+            val rec = BrowserActionReceipt(request_id: request_id, tab_id: tab_id, principal_id: conn.principal_id, action: action, target_ref: target_ref, frame_generation: tab.document_generation, status: RECEIPT_REJECTED, observed_revision: tab.observation_revision, detail: err.message)
+            self.receipts.push(rec)
+            return BrowserActionOutcome(ok: false, error: err, receipt: rec, deduplicated: false)
+
+        self._set_prev_snapshot(tab_id, tab.snapshot)
+        var raw_nodes = self.raw_nodes_by_tab[tidx]
+        if action == "type" or action == "set_value":
+            tab.draft_text = value
+            var ni: i64 = 0
+            while ni < raw_nodes.len():
+                if raw_nodes[ni].canonical_id == target_ref:
+                    var updated = raw_nodes[ni]
+                    updated.text_value = value
+                    updated.props = _set_prop_val(updated.props, "value", value)
+                    raw_nodes[ni] = updated
+                ni = ni + 1
+            self.raw_nodes_by_tab[tidx] = raw_nodes
+        elif action == "click" or action == "press" or action == "submit":
+            tab.js_counter = Count(value: tab.js_counter.value + 1)
+
+        tab.observation_revision = Count(value: tab.observation_revision.value + 1)
+        tab.snapshot = self._build_tab_snapshot(tab, raw_nodes, now_ms)
+        self.tabs[tidx] = tab
+
+        val rec = BrowserActionReceipt(
+            request_id: request_id,
+            tab_id: tab_id,
+            principal_id: conn.principal_id,
+            action: action,
+            target_ref: target_ref,
+            frame_generation: tab.document_generation,
+            status: RECEIPT_APPLIED,
+            observed_revision: tab.observation_revision,
+            detail: "applied:{action}"
+        )
+        self.receipts.push(rec)
+        BrowserActionOutcome(ok: true, error: browser_service_no_error(), receipt: rec, deduplicated: false)
+
+    me record_uncertain_disconnect(conn: BrowserIpcConnection, request_id: text, tab_id: text, target_ref: text, action: text, now_ms: Millis) -> Result<BrowserActionReceipt, BrowserServiceError>:
+        val adm = browser_ipc_admit_connection(self.policy, conn)
+        if adm.is_err():
+            return Err(adm.unwrap_err())
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "act", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        val rec = BrowserActionReceipt(
+            request_id: request_id,
+            tab_id: tab_id,
+            principal_id: conn.principal_id,
+            action: action,
+            target_ref: target_ref,
+            frame_generation: tab.document_generation,
+            status: RECEIPT_UNCERTAIN,
+            observed_revision: tab.observation_revision,
+            detail: "transport_disconnected_before_confirmation"
+        )
+        self.receipts.push(rec)
+        Ok(rec)
+
+    fn list_tabs_for_conn(conn: BrowserIpcConnection, now_ms: Millis) -> Result<[BrowserTabState], BrowserServiceError>:
+        val adm = browser_ipc_admit_connection(self.policy, conn)
+        if adm.is_err():
+            return Err(adm.unwrap_err())
+        var visible: [BrowserTabState] = []
+        for tab in self.tabs:
+            if not tab.closed:
+                val check = self._validate_grant_for_tab(conn, tab, "", now_ms)
+                if check.is_ok():
+                    visible.push(tab)
+        Ok(visible)
+
+    fn get_tab(tab_id: text) -> BrowserTabState?:
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return None
+        Some(self.tabs[tidx])
+
+    fn get_lease(tab_id: text) -> BrowserControlLease?:
+        val lidx = self._find_lease_idx(tab_id)
+        if lidx < 0:
+            return None
+        Some(self.leases[lidx])
+
+    fn get_receipt(tab_id: text, request_id: text) -> BrowserActionReceipt?:
+        self._find_receipt(tab_id, request_id, "")
+
+    fn list_receipts(tab_id: text) -> [BrowserActionReceipt]:
+        var out: [BrowserActionReceipt] = []
+        for rec in self.receipts:
+            if rec.tab_id == tab_id:
+                out.push(rec)
+        out
+
+    fn list_receipts_for_conn(conn: BrowserIpcConnection, tab_id: text, now_ms: Millis) -> Result<[BrowserActionReceipt], BrowserServiceError>:
+        val adm = browser_ipc_admit_connection(self.policy, conn)
+        if adm.is_err():
+            return Err(adm.unwrap_err())
+        val tidx = self._find_tab_idx(tab_id)
+        if tidx < 0:
+            return Err(browser_service_error("tab_not_found", "Tab {tab_id} not found", false))
+        val tab = self.tabs[tidx]
+        if tab.closed:
+            return Err(browser_service_error("tab_closed", "Tab {tab_id} is closed", false))
+        val grant_res = self._validate_grant_for_tab(conn, tab, "act", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        val grant_res = self._validate_grant_for_tab(conn, tab, "observe", now_ms)
+        if grant_res.is_err():
+            return Err(grant_res.unwrap_err())
+        Ok(self.list_receipts(tab_id))
+
+    fn attachment_count(tab_id: text) -> Count:
+        Count(value: self._count_tab_attachments(tab_id))
+
+    fn subscription_count() -> Count:
+        Count(value: self.subscriptions.len().to_i64())
+
+    fn cache_entry_count() -> Count:
+        Count(value: self.cache_entries.len().to_i64())
+
+export BrowserServiceBroker

@@ -1,0 +1,247 @@
+# Shared CLI access adapter for browser tabs using common.ui.access_cli_grammar.
+# Implements: tabs, tab show, find, node describe, act, history in human and --json modes.
+
+use common.text_advanced.{escape_json}
+use common.types.{Count, Millis}
+use common.ui.access_cli_grammar.{
+    ACCESS_OPERATION_LIST,
+    ACCESS_OPERATION_SNAPSHOT,
+    ACCESS_OPERATION_FIND,
+    ACCESS_OPERATION_ACT,
+    ACCESS_OPERATION_HISTORY,
+    AccessSafety,
+    AccessCommandDescriptor,
+    AccessError,
+    AccessResult,
+    access_render_human,
+    access_render_json
+}
+use common.ui.access_browser.{
+    UiCompactRenderOptions,
+    ui_access_find_semantic,
+    ui_access_describe_node
+}
+use app.browser.service.types.{RECEIPT_APPLIED, BrowserActionReceipt}
+use app.browser.service.ipc_auth.{BrowserIpcConnection}
+use app.browser.service.broker.{BrowserServiceBroker}
+
+pub fn browser_cli_descriptors() -> [AccessCommandDescriptor]:
+    [
+        AccessCommandDescriptor.create("tabs", "", "browser.tabs", ACCESS_OPERATION_LIST, "browser tabs [--json]", "browser tabs --json", 0, "List authorized browser tabs", [], AccessSafety.read(5000)),
+        AccessCommandDescriptor.create("tab", "show", "browser.tab.show", ACCESS_OPERATION_SNAPSHOT, "browser tab show <tab_id> [--format semantic] [--depth N] [--max-nodes N] [--frame F] [--json]", "browser tab show tab-1 --depth 2", 1, "Show compact semantic tree for a browser tab", [], AccessSafety.read(5000)),
+        AccessCommandDescriptor.create("find", "", "browser.find", ACCESS_OPERATION_FIND, "browser find --tab <tab_id> [--role R] [--name N] [--frame F] [--state S] [--limit N] [--json]", "browser find --tab tab-1 --role button", 0, "Find semantic nodes matching role, name, frame, or state", [], AccessSafety.read(5000)),
+        AccessCommandDescriptor.create("node", "describe", "browser.node.describe", ACCESS_OPERATION_SNAPSHOT, "browser node describe <tab_id> <canonical_id> [--json]", "browser node describe tab-1 browser:tab-1#submit", 2, "Inspect node metadata, actions, and state", [], AccessSafety.read(5000)),
+        AccessCommandDescriptor.create("act", "", "browser.act", ACCESS_OPERATION_ACT, "browser act --tab <tab_id> --ref <canonical_id> --action <act> [--value V] [--request REQ] [--gen G] [--rev R] [--epoch E] [--json]", "browser act --tab tab-1 --ref browser:tab-1#btn --action click --request r1", 0, "Dispatch semantic action on an authorized target node", [], AccessSafety.action(10000, false, false, false)),
+        AccessCommandDescriptor.create("history", "", "browser.history", ACCESS_OPERATION_HISTORY, "browser history --tab <tab_id> [--request REQ] [--json]", "browser history --tab tab-1 --json", 0, "Show recorded browser action receipts", [], AccessSafety.read(5000))
+    ]
+
+fn _cli_has_flag(args: [text], flag: text) -> bool:
+    for arg in args:
+        if arg == flag:
+            return true
+    false
+
+fn _cli_flag_value(args: [text], flag: text, default_val: text) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        if args[i] == flag and i + 1 < args.len():
+            return args[i + 1]
+        if args[i].starts_with(flag + "="):
+            return args[i].substring(flag.byte_len() + 1, args[i].byte_len())
+        i = i + 1
+    default_val
+
+fn _cli_positionals(args: [text]) -> [text]:
+    var out: [text] = []
+    var i: i64 = 0
+    while i < args.len():
+        val arg = args[i]
+        if arg == "--json":
+            i = i + 1
+            continue
+        if arg.starts_with("--"):
+            if not arg.contains("=") and i + 1 < args.len():
+                i = i + 2
+            else:
+                i = i + 1
+            continue
+        out.push(arg)
+        i = i + 1
+    out
+
+fn _cli_flag_i64(args: [text], flag: text, default_val: i64) -> i64:
+    val raw = _cli_flag_value(args, flag, "")
+    if raw == "":
+        return default_val
+    raw.to_i64() ?? default_val
+
+fn _render_cli_output(result: AccessResult, json_mode: bool) -> text:
+    if json_mode:
+        return access_render_json(result)
+    access_render_human(result)
+
+fn _receipt_to_json(rec: BrowserActionReceipt) -> text:
+    val f_req = "\"request_id\":\"" + escape_json(rec.request_id) + "\""
+    val f_tab = "\"tab_id\":\"" + escape_json(rec.tab_id) + "\""
+    val f_act = "\"action\":\"" + escape_json(rec.action) + "\""
+    val f_ref = "\"target_ref\":\"" + escape_json(rec.target_ref) + "\""
+    val f_gen = "\"frame_generation\":" + "{rec.frame_generation.value}"
+    val f_stat = "\"status\":\"" + escape_json(rec.status) + "\""
+    val f_rev = "\"observed_revision\":" + "{rec.observed_revision.value}"
+    val f_det = "\"detail\":\"" + escape_json(rec.detail) + "\""
+    "{" + [f_req, f_tab, f_act, f_ref, f_gen, f_stat, f_rev, f_det].join(",") + "}"
+
+pub fn browser_cli_execute(broker: BrowserServiceBroker, conn: BrowserIpcConnection, args: [text], now_ms: Millis) -> Result<text, AccessError>:
+    val json_mode = _cli_has_flag(args, "--json")
+    val pos = _cli_positionals(args)
+    if pos.len() == 0:
+        return Err(AccessError.create("invalid_argument", "Missing browser CLI subcommand (expected: tabs, tab, find, node, act, history)"))
+
+    val cmd = pos[0]
+    if cmd == "tabs":
+        val tabs_res = broker.list_tabs_for_conn(conn, now_ms)
+        if tabs_res.is_err():
+            val e = tabs_res.unwrap_err()
+            return Err(AccessError.create(e.code, e.message))
+        val tabs = tabs_res.unwrap()
+        var rows: [[text]] = [["tab_id", "profile", "engine", "title", "url", "attachments"]]
+        var json_items: [text] = []
+        for tab in tabs:
+            val att_c = broker.attachment_count(tab.tab_id)
+            rows.push([tab.tab_id, tab.profile_id, tab.engine_kind, tab.title, tab.url, "{att_c.value}"])
+            json_items.push("{\"tab_id\":\"" + escape_json(tab.tab_id) + "\",\"profile_id\":\"" + escape_json(tab.profile_id) + "\",\"engine\":\"" + escape_json(tab.engine_kind) + "\",\"title\":\"" + escape_json(tab.title) + "\",\"url\":\"" + escape_json(tab.url) + "\",\"attachments\":" + "{att_c.value}" + "}")
+        var res = AccessResult.table("Browser Tabs", rows)
+        res.set_context(ACCESS_OPERATION_LIST, "browser", conn.principal_id, 0, "", "[" + json_items.join(",") + "]", false)
+        return Ok(_render_cli_output(res, json_mode))
+
+    if cmd == "tab" and pos.len() >= 3 and pos[1] == "show":
+        val tab_id = pos[2]
+        val depth = _cli_flag_i64(args, "--depth", 4)
+        val max_nodes = _cli_flag_i64(args, "--max-nodes", 64)
+        val frame_id = _cli_flag_value(args, "--frame", "")
+        val obs = broker.observe_tab(conn, tab_id, UiCompactRenderOptions(
+            surface_id: "browser:{tab_id}",
+            root_id: "",
+            frame_id: frame_id,
+            max_depth: Count(value: depth),
+            max_nodes: Count(value: max_nodes),
+            include_unsupported: true
+        ), now_ms)
+        if not obs.ok:
+            return Err(AccessError.create(obs.error.code, obs.error.message))
+        val body = obs.compact.lines.join("\n")
+        val payload = "{\"tab_id\":\"" + escape_json(tab_id) + "\",\"revision\":" + "{obs.revision.value}" + ",\"returned_nodes\":" + "{obs.compact.returned_nodes.value}" + ",\"truncated\":" + (if obs.compact.truncated: "true" else: "false") + ",\"tree\":\"" + escape_json(body) + "\"}"
+        var res = AccessResult.document(ACCESS_OPERATION_SNAPSHOT, "browser", tab_id, obs.revision.value, payload, obs.compact.returned_nodes.value, obs.compact.truncated)
+        res.raw_output = body
+        return Ok(_render_cli_output(res, json_mode))
+
+    if cmd == "find":
+        val tab_id = _cli_flag_value(args, "--tab", "")
+        if tab_id == "":
+            return Err(AccessError.create("invalid_argument", "find requires --tab <tab_id>"))
+        val role = _cli_flag_value(args, "--role", "")
+        val name_q = _cli_flag_value(args, "--name", "")
+        val frame_id = _cli_flag_value(args, "--frame", "")
+        val req_state = _cli_flag_value(args, "--state", "")
+        val limit = _cli_flag_i64(args, "--limit", 16)
+        val obs = broker.observe_tab(conn, tab_id, UiCompactRenderOptions(
+            surface_id: "browser:{tab_id}",
+            root_id: "",
+            frame_id: "",
+            max_depth: Count(value: -1),
+            max_nodes: Count(value: 0),
+            include_unsupported: true
+        ), now_ms)
+        if not obs.ok:
+            return Err(AccessError.create(obs.error.code, obs.error.message))
+        val found = ui_access_find_semantic(obs.snapshot, "", role, name_q, frame_id, req_state, Count(value: limit))
+        var rows: [[text]] = [["canonical_id", "kind", "text"]]
+        var json_nodes: [text] = []
+        for n in found.nodes:
+            rows.push([n.canonical_id, n.kind, n.text_value])
+            json_nodes.push("{\"canonical_id\":\"" + escape_json(n.canonical_id) + "\",\"kind\":\"" + escape_json(n.kind) + "\",\"text\":\"" + escape_json(n.text_value) + "\"}")
+        val payload = "{\"match_count\":" + "{found.match_count.value}" + ",\"ambiguous\":" + (if found.ambiguous: "true" else: "false") + ",\"hint\":\"" + escape_json(found.hint) + "\",\"nodes\":[" + json_nodes.join(",") + "]}"
+        var res = AccessResult.table("Find Matches ({found.match_count.value})" + (if found.ambiguous: " [ambiguous]" else: ""), rows)
+        res.set_context(ACCESS_OPERATION_FIND, "browser", tab_id, obs.revision.value, "", payload, found.truncated)
+        return Ok(_render_cli_output(res, json_mode))
+
+    if cmd == "node" and pos.len() >= 4 and pos[1] == "describe":
+        val tab_id = pos[2]
+        val canonical_id = pos[3]
+        val obs = broker.observe_tab(conn, tab_id, UiCompactRenderOptions(
+            surface_id: "browser:{tab_id}",
+            root_id: "",
+            frame_id: "",
+            max_depth: Count(value: -1),
+            max_nodes: Count(value: 0),
+            include_unsupported: true
+        ), now_ms)
+        if not obs.ok:
+            return Err(AccessError.create(obs.error.code, obs.error.message))
+        val desc = ui_access_describe_node(obs.snapshot, canonical_id)
+        if desc.starts_with("not_found:"):
+            return Err(AccessError.create("target_not_found", desc))
+        val payload = "{\"canonical_id\":\"" + escape_json(canonical_id) + "\",\"description\":\"" + escape_json(desc) + "\"}"
+        var res = AccessResult.document(ACCESS_OPERATION_SNAPSHOT, "browser", tab_id, obs.revision.value, payload, 1, false)
+        res.raw_output = desc
+        return Ok(_render_cli_output(res, json_mode))
+
+    if cmd == "act":
+        val tab_id = _cli_flag_value(args, "--tab", "")
+        val target_ref = _cli_flag_value(args, "--ref", "")
+        val action = _cli_flag_value(args, "--action", "")
+        if tab_id == "" or target_ref == "" or action == "":
+            return Err(AccessError.create("invalid_argument", "act requires --tab, --ref, and --action"))
+        val value = _cli_flag_value(args, "--value", "")
+        val request_id = _cli_flag_value(args, "--request", "cli-req")
+        val exp_gen = _cli_flag_i64(args, "--gen", 0)
+        val exp_rev = _cli_flag_i64(args, "--rev", 0)
+        val exp_epoch = _cli_flag_i64(args, "--epoch", 0)
+        val out = broker.dispatch_action(
+            conn,
+            request_id,
+            tab_id,
+            target_ref,
+            action,
+            value,
+            Count(value: exp_gen),
+            Count(value: exp_rev),
+            Count(value: exp_epoch),
+            now_ms
+        )
+        if not out.ok:
+            return Err(AccessError.create(out.error.code, out.error.message))
+        val payload = "{\"deduplicated\":" + (if out.deduplicated: "true" else: "false") + ",\"receipt\":" + _receipt_to_json(out.receipt) + "}"
+        var res = AccessResult.kv("Action Receipt", [
+            ["request_id", out.receipt.request_id],
+            ["status", out.receipt.status],
+            ["target_ref", out.receipt.target_ref],
+            ["revision", "{out.receipt.observed_revision.value}"],
+            ["deduplicated", if out.deduplicated: "true" else: "false"]
+        ])
+        res.set_context(ACCESS_OPERATION_ACT, "browser", tab_id, out.receipt.observed_revision.value, out.receipt.request_id, payload, false)
+        return Ok(_render_cli_output(res, json_mode))
+
+    if cmd == "history":
+        val tab_id = _cli_flag_value(args, "--tab", "")
+        if tab_id == "":
+            return Err(AccessError.create("invalid_argument", "history requires --tab <tab_id>"))
+        val filter_req = _cli_flag_value(args, "--request", "")
+        val recs_res = broker.list_receipts_for_conn(conn, tab_id, now_ms)
+        if recs_res.is_err():
+            val e = recs_res.unwrap_err()
+            return Err(AccessError.create(e.code, e.message))
+        val all_recs = recs_res.unwrap()
+        var rows: [[text]] = [["request_id", "status", "action", "target_ref", "revision", "detail"]]
+        var json_recs: [text] = []
+        for rec in all_recs:
+            if filter_req == "" or rec.request_id == filter_req:
+                rows.push([rec.request_id, rec.status, rec.action, rec.target_ref, "{rec.observed_revision.value}", rec.detail])
+                json_recs.push(_receipt_to_json(rec))
+        var res = AccessResult.table("Action History", rows)
+        res.set_context(ACCESS_OPERATION_HISTORY, "browser", tab_id, 0, filter_req, "[" + json_recs.join(",") + "]", false)
+        return Ok(_render_cli_output(res, json_mode))
+
+    Err(AccessError.create("invalid_argument", "Unknown browser CLI subcommand: {cmd}"))
+
+export browser_cli_descriptors, browser_cli_execute

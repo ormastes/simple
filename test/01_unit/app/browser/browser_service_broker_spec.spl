@@ -1,0 +1,426 @@
+# Phase 2 Live Browser Service Broker, IPC Auth, Grants, Attachments, Control Lease,
+# Receipts, and CLI Grammar Specification.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count, Millis}
+use common.ui.access_types.{UiAccessProp, UiAccessNode}
+use common.ui.access_browser.{UiCompactRenderOptions}
+use app.browser.service.mod.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ENGINE_CHROMIUM_COMPAT,
+    BROWSER_ATTACH_PROFILE_TASK_TAB,
+    BROWSER_ATTACH_SHARED_LIVE_TAB,
+    BROWSER_RETENTION_USER_OWNED,
+    RECEIPT_APPLIED,
+    RECEIPT_REJECTED,
+    RECEIPT_UNCERTAIN,
+    IPC_TRANSPORT_POSIX_SOCKET,
+    IPC_TRANSPORT_WINDOWS_PIPE,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection,
+    BrowserServiceBroker,
+    browser_ipc_validate_endpoint,
+    browser_ipc_admit_connection,
+    browser_cli_descriptors,
+    browser_cli_execute
+}
+
+fn _posix_policy() -> BrowserIpcEndpointPolicy:
+    BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: "/run/user/1000/simple-browser/ipc.sock",
+        owner_uid_or_sid: "uid:1000",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    )
+
+fn _conn(principal: text, grant_id: text) -> BrowserIpcConnection:
+    BrowserIpcConnection(
+        connection_id: "conn-{principal}",
+        principal_id: principal,
+        grant_id: grant_id,
+        peer_uid_or_sid: "uid:1000",
+        peer_pid: Count(value: 4242),
+        authenticated: true
+    )
+
+fn _sample_nodes(tab_id: text) -> [UiAccessNode]:
+    val surf = "browser:{tab_id}"
+    [
+        UiAccessNode(
+            canonical_id: "{surf}#submit-btn",
+            surface_id: surf,
+            widget_id: "submit-btn",
+            kind: "button",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "Submit",
+            props: [
+                UiAccessProp(key: "role", value: "button"),
+                UiAccessProp(key: "accessible_name", value: "Submit Order"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "1"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["click", "press"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#cancel-btn",
+            surface_id: surf,
+            widget_id: "cancel-btn",
+            kind: "button",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "Cancel",
+            props: [
+                UiAccessProp(key: "role", value: "button"),
+                UiAccessProp(key: "accessible_name", value: "Cancel Order"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "2"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["click"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#note-input",
+            surface_id: surf,
+            widget_id: "note-input",
+            kind: "textfield",
+            visible: true,
+            focused: true,
+            enabled: true,
+            selected: false,
+            text_value: "initial draft",
+            props: [
+                UiAccessProp(key: "role", value: "textbox"),
+                UiAccessProp(key: "accessible_name", value: "Order Note"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "3"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["type", "set_value"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#pw-input",
+            surface_id: surf,
+            widget_id: "pw-input",
+            kind: "textfield",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "top-secret-password",
+            props: [
+                UiAccessProp(key: "role", value: "textbox"),
+                UiAccessProp(key: "accessible_name", value: "Password"),
+                UiAccessProp(key: "input_type", value: "password"),
+                UiAccessProp(key: "sensitive", value: "true"),
+                UiAccessProp(key: "value", value: "top-secret-password"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "4"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: ["type"]
+        ),
+        UiAccessNode(
+            canonical_id: "{surf}#map-canvas",
+            surface_id: surf,
+            widget_id: "map-canvas",
+            kind: "canvas",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "",
+            props: [
+                UiAccessProp(key: "role", value: "canvas"),
+                UiAccessProp(key: "unsupported_reason", value: "canvas_no_semantic_subtree"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "5"),
+                UiAccessProp(key: "frame_id", value: "main")
+            ],
+            child_ids: [],
+            action_names: []
+        )
+    ]
+
+describe "Phase 2 Live Browser Service Broker":
+
+    it "1. enforces OS-authenticated IPC and scoped grants (no authority from ID alone)":
+        val bad_posix = BrowserIpcEndpointPolicy(
+            transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+            socket_or_pipe_path: "/tmp/shared.sock",
+            owner_uid_or_sid: "uid:1000",
+            dir_mode_octal: "0755",
+            restrictive_acl: false
+        )
+        expect(browser_ipc_validate_endpoint(bad_posix).is_err()).to_be(true)
+
+        val win_pipe_ok = BrowserIpcEndpointPolicy(
+            transport_kind: IPC_TRANSPORT_WINDOWS_PIPE,
+            socket_or_pipe_path: "\\\\.\\pipe\\simple-browser-1000",
+            owner_uid_or_sid: "S-1-5-21-1000",
+            dir_mode_octal: "",
+            restrictive_acl: true
+        )
+        expect(browser_ipc_validate_endpoint(win_pipe_ok).is_ok()).to_be(true)
+
+        val policy = _posix_policy()
+        val unauth = BrowserIpcConnection(
+            connection_id: "c-bad",
+            principal_id: "agent-a",
+            grant_id: "grant-1",
+            peer_uid_or_sid: "uid:1000",
+            peer_pid: Count(value: 99),
+            authenticated: false
+        )
+        expect(browser_ipc_admit_connection(policy, unauth).is_err()).to_be(true)
+
+        val wrong_uid = BrowserIpcConnection(
+            connection_id: "c-uid",
+            principal_id: "agent-a",
+            grant_id: "grant-1",
+            peer_uid_or_sid: "uid:2000",
+            peer_pid: Count(value: 99),
+            authenticated: true
+        )
+        expect(browser_ipc_admit_connection(policy, wrong_uid).is_err()).to_be(true)
+
+        val no_grant_conn = _conn("agent-a", "")
+        expect(browser_ipc_admit_connection(policy, no_grant_conn).is_err()).to_be(true)
+
+    it "2. deduplicates attachments over 1,000 attach/detach cycles and keeps 1 live tab":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-a", "Work", "part-work", false)
+        val tab = broker.create_tab("prof-a", BROWSER_ENGINE_CHROMIUM_COMPAT, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/order", "https://app.example.com", "Order Page", Count(value: 1280), Count(value: 800)).unwrap()
+        broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 1000))
+        broker.update_live_state(tab.tab_id, "unsaved user form", Count(value: 7), Count(value: 240))
+
+        val grant = broker.issue_grant("caret-task-1", "prof-a", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach", "observe", "act"], "local", Millis(value: 90000)).unwrap()
+        val conn = _conn("caret-task-1", grant.grant_id)
+
+        var cycle: i64 = 0
+        while cycle < 1000:
+            val att = broker.attach_view(conn, tab.tab_id, "smux", "pane-1", false, Count(value: 100), Count(value: 30), Millis(value: 1000)).unwrap()
+            val sub = broker.subscribe_deltas(conn, tab.tab_id, Millis(value: 1000)).unwrap()
+            expect(broker.attachment_count(tab.tab_id).value).to_equal(1)
+            expect(broker.subscription_count().value).to_equal(1)
+            broker.unsubscribe_deltas(sub.subscription_id)
+            broker.detach_view(att.attachment_id)
+            cycle = cycle + 1
+
+        expect(broker.attachment_count(tab.tab_id).value).to_equal(0)
+        expect(broker.subscription_count().value).to_equal(0)
+        val live = broker.get_tab(tab.tab_id).unwrap()
+        expect(live.draft_text).to_equal("unsaved user form")
+        expect(live.js_counter.value).to_equal(7)
+        expect(live.engine_kind).to_equal(BROWSER_ENGINE_CHROMIUM_COMPAT)
+
+    it "3. keeps two distinct tabs with identical URL/title/profile separate":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-a", "Work", "part-work", false)
+        val t1 = broker.create_tab("prof-a", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/form", "https://app.example.com", "Form", Count(value: 1024), Count(value: 768)).unwrap()
+        val t2 = broker.create_tab("prof-a", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/form", "https://app.example.com", "Form", Count(value: 1024), Count(value: 768)).unwrap()
+        expect(t1.tab_id != t2.tab_id).to_be(true)
+
+    it "4. isolates two accounts on the same origin and purges caches/subscriptions on revoke":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("acct-a", "Account A", "part-a", false)
+        broker.create_profile("acct-b", "Account B", "part-b", false)
+        val tab_a = broker.create_tab("acct-a", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/inbox", "https://app.example.com", "Inbox A", Count(value: 1200), Count(value: 800)).unwrap()
+        val tab_b = broker.create_tab("acct-b", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/inbox", "https://app.example.com", "Inbox B", Count(value: 1200), Count(value: 800)).unwrap()
+        broker.set_tab_nodes(tab_a.tab_id, _sample_nodes(tab_a.tab_id), Millis(value: 100))
+        broker.set_tab_nodes(tab_b.tab_id, _sample_nodes(tab_b.tab_id), Millis(value: 100))
+
+        val g_a = broker.issue_grant("agent-a", "acct-a", tab_a.tab_id, ["https://app.example.com"], ["semantic"], ["observe", "act"], "local", Millis(value: 50000)).unwrap()
+        val g_b = broker.issue_grant("agent-b", "acct-b", tab_b.tab_id, ["https://app.example.com"], ["semantic"], ["observe", "act"], "remote-model", Millis(value: 50000)).unwrap()
+        val conn_a = _conn("agent-a", g_a.grant_id)
+        val conn_b = _conn("agent-b", g_b.grant_id)
+
+        val obs_a = broker.observe_tab(conn_a, tab_a.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 200))
+        val obs_b = broker.observe_tab(conn_b, tab_b.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 200))
+        expect(obs_a.ok).to_be(true)
+        expect(obs_b.ok).to_be(true)
+        expect(obs_a.cache_key != obs_b.cache_key).to_be(true)
+        expect(broker.cache_entry_count().value).to_equal(2)
+
+        val cross_obs = broker.observe_tab(conn_a, tab_b.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 200))
+        expect(cross_obs.ok).to_be(false)
+        expect(cross_obs.error.code).to_equal("profile_isolation_denied")
+
+        broker.subscribe_deltas(conn_a, tab_a.tab_id, Millis(value: 200))
+        broker.subscribe_deltas(conn_b, tab_b.tab_id, Millis(value: 200))
+        expect(broker.subscription_count().value).to_equal(2)
+
+        broker.revoke_grant(g_a.grant_id)
+        expect(broker.cache_entry_count().value).to_equal(1)
+        expect(broker.subscription_count().value).to_equal(1)
+        val post_revoke = broker.observe_tab(conn_a, tab_a.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 250))
+        expect(post_revoke.ok).to_be(false)
+        expect(post_revoke.error.code).to_equal("grant_revoked")
+
+    it "5. pauses observation/diffs and cancels queued input during private login handoff":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://bank.example.com/login", "https://bank.example.com", "Login", Count(value: 1280), Count(value: 800)).unwrap()
+        val rev1 = broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 100)).unwrap()
+        val grant = broker.issue_grant("agent-1", "prof-1", tab.tab_id, ["https://bank.example.com"], ["semantic"], ["observe", "act"], "local", Millis(value: 50000)).unwrap()
+        val conn = _conn("agent-1", grant.grant_id)
+
+        broker.queue_input(tab.tab_id, "queued-1")
+        val epoch2 = broker.pause_for_private_auth(tab.tab_id, "human-user").unwrap()
+        expect(epoch2.value).to_equal(2)
+        expect(broker.get_lease(tab.tab_id).unwrap().queued_request_ids.len()).to_equal(0)
+
+        val blocked_obs = broker.observe_tab(conn, tab.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 200))
+        expect(blocked_obs.ok).to_be(false)
+        expect(blocked_obs.error.code).to_equal("private_auth_paused")
+
+        val blocked_diff = broker.diff_tab(conn, tab.tab_id, Count(value: 16), Millis(value: 200))
+        expect(blocked_diff.ok).to_be(false)
+        expect(blocked_diff.error.code).to_equal("private_auth_paused")
+
+        val stale_act = broker.dispatch_action(conn, "req-auth", tab.tab_id, "browser:{tab.tab_id}#submit-btn", "click", "", Count(value: 1), rev1, Count(value: 1), Millis(value: 200))
+        expect(stale_act.ok).to_be(false)
+        expect(stale_act.error.code).to_equal("private_auth_paused")
+
+        val epoch3 = broker.return_control(tab.tab_id, "agent-1").unwrap()
+        expect(epoch3.value).to_equal(3)
+        val ok_obs = broker.observe_tab(conn, tab.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 300))
+        expect(ok_obs.ok).to_be(true)
+
+    it "6. decouples terminal mirror resizes from canonical page CSS viewport":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_CHROMIUM_COMPAT, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "App", Count(value: 1440), Count(value: 900)).unwrap()
+        val g = broker.issue_grant("agent-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach"], "local", Millis(value: 50000)).unwrap()
+        val conn = _conn("agent-1", g.grant_id)
+
+        val gui_att = broker.attach_view(conn, tab.tab_id, "browser_window", "win-1", true, Count(value: 1440), Count(value: 900), Millis(value: 100)).unwrap()
+        val term_att = broker.attach_view(conn, tab.tab_id, "smux", "pane-9", false, Count(value: 80), Count(value: 24), Millis(value: 100)).unwrap()
+
+        broker.resize_view(term_att.attachment_id, Count(value: 60), Count(value: 18))
+        val after_term = broker.get_tab(tab.tab_id).unwrap()
+        expect(after_term.viewport_width.value).to_equal(1440)
+        expect(after_term.viewport_height.value).to_equal(900)
+
+        broker.resize_view(gui_att.attachment_id, Count(value: 1600), Count(value: 1000))
+        val after_gui = broker.get_tab(tab.tab_id).unwrap()
+        expect(after_gui.viewport_width.value).to_equal(1600)
+        expect(after_gui.viewport_height.value).to_equal(1000)
+
+    it "7. distinguishes presenter kill, renderer crash, and tab close honestly":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "Doc", Count(value: 1280), Count(value: 800)).unwrap()
+        broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 100))
+        broker.update_live_state(tab.tab_id, "kept draft", Count(value: 4), Count(value: 50))
+        val g = broker.issue_grant("agent-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach", "observe", "act"], "local", Millis(value: 50000)).unwrap()
+        val conn = _conn("agent-1", g.grant_id)
+
+        val gui_att = broker.attach_view(conn, tab.tab_id, "browser_window", "win-1", true, Count(value: 1280), Count(value: 800), Millis(value: 100)).unwrap()
+        broker.kill_presenter(gui_att.attachment_id)
+        val after_kill = broker.get_tab(tab.tab_id).unwrap()
+        expect(after_kill.closed).to_be(false)
+        expect(after_kill.draft_text).to_equal("kept draft")
+        expect(after_kill.js_counter.value).to_equal(4)
+
+        val new_svc_gen = broker.simulate_renderer_crash(tab.tab_id, Millis(value: 200)).unwrap()
+        expect(new_svc_gen.value).to_equal(2)
+        val after_crash = broker.get_tab(tab.tab_id).unwrap()
+        expect(after_crash.service_generation.value).to_equal(2)
+        expect(after_crash.document_generation.value).to_equal(2)
+        expect(after_crash.draft_text).to_equal("")
+        expect(after_crash.js_counter.value).to_equal(0)
+
+        val stale_click = broker.dispatch_action(conn, "r-crash", tab.tab_id, "browser:{tab.tab_id}#submit-btn", "click", "", Count(value: 1), Count(value: 1), Count(value: 1), Millis(value: 210))
+        expect(stale_click.ok).to_be(false)
+        expect(stale_click.error.code).to_equal("stale_document_generation")
+
+        broker.close_tab(tab.tab_id)
+        expect(broker.get_tab(tab.tab_id).unwrap().closed).to_be(true)
+        val after_close = broker.observe_tab(conn, tab.tab_id, UiCompactRenderOptions(surface_id: "", root_id: "", frame_id: "", max_depth: Count(value: 3), max_nodes: Count(value: 32), include_unsupported: true), Millis(value: 300))
+        expect(after_close.ok).to_be(false)
+        expect(after_close.error.code).to_equal("tab_closed")
+
+    it "8. rejects unsupported canvas actions and deduplicates reconnects/uncertain receipts":
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "Canvas App", Count(value: 1280), Count(value: 800)).unwrap()
+        val rev = broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 100)).unwrap()
+        val g = broker.issue_grant("agent-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["observe", "act"], "local", Millis(value: 50000)).unwrap()
+        val conn = _conn("agent-1", g.grant_id)
+
+        val canvas_act = broker.dispatch_action(conn, "req-canvas", tab.tab_id, "browser:{tab.tab_id}#map-canvas", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 120))
+        expect(canvas_act.ok).to_be(false)
+        expect(canvas_act.error.code).to_equal("unsupported_semantic_target")
+        expect(canvas_act.receipt.status).to_equal(RECEIPT_REJECTED)
+        expect(canvas_act.receipt.detail).to_contain("canvas_no_semantic_subtree")
+
+        val first = broker.dispatch_action(conn, "req-submit-1", tab.tab_id, "browser:{tab.tab_id}#submit-btn", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 130))
+        expect(first.ok).to_be(true)
+        expect(first.deduplicated).to_be(false)
+        expect(broker.get_tab(tab.tab_id).unwrap().js_counter.value).to_equal(1)
+
+        val retry = broker.dispatch_action(conn, "req-submit-1", tab.tab_id, "browser:{tab.tab_id}#submit-btn", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 140))
+        expect(retry.ok).to_be(true)
+        expect(retry.deduplicated).to_be(true)
+        expect(broker.get_tab(tab.tab_id).unwrap().js_counter.value).to_equal(1)
+
+        val unc = broker.record_uncertain_disconnect(conn, "req-lost-1", tab.tab_id, "browser:{tab.tab_id}#cancel-btn", "click", Millis(value: 150)).unwrap()
+        expect(unc.status).to_equal(RECEIPT_UNCERTAIN)
+        val recheck = broker.dispatch_action(conn, "req-lost-1", tab.tab_id, "browser:{tab.tab_id}#cancel-btn", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 160))
+        expect(recheck.ok).to_be(false)
+        expect(recheck.deduplicated).to_be(true)
+        expect(recheck.receipt.status).to_equal(RECEIPT_UNCERTAIN)
+
+        broker.revoke_grant(g.grant_id)
+        val revoked_replay = broker.dispatch_action(conn, "req-submit-1", tab.tab_id, "browser:{tab.tab_id}#submit-btn", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 170))
+        expect(revoked_replay.ok).to_be(false)
+        expect(revoked_replay.deduplicated).to_be(false)
+        expect(revoked_replay.error.code).to_equal("grant_revoked")
+        val revoked_unc = broker.record_uncertain_disconnect(conn, "req-lost-2", tab.tab_id, "browser:{tab.tab_id}#cancel-btn", "click", Millis(value: 180))
+        expect(revoked_unc.is_err()).to_be(true)
+
+    it "9. serves shared CLI grammar commands with redaction and ambiguity hints":
+        val descs = browser_cli_descriptors()
+        expect(descs.len()).to_equal(6)
+
+        var broker = BrowserServiceBroker.create(_posix_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_PROFILE_TASK_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "CLI App", Count(value: 1280), Count(value: 800)).unwrap()
+        broker.set_tab_nodes(tab.tab_id, _sample_nodes(tab.tab_id), Millis(value: 100))
+        val g = broker.issue_grant("cli-agent", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["observe", "act"], "local", Millis(value: 50000)).unwrap()
+        val conn = _conn("cli-agent", g.grant_id)
+
+        val tabs_json = browser_cli_execute(broker, conn, ["tabs", "--json"], Millis(value: 200)).unwrap()
+        expect(tabs_json).to_contain("\"schema\":\"simple.access/v1\"")
+        expect(tabs_json).to_contain(tab.tab_id)
+
+        val tree_txt = browser_cli_execute(broker, conn, ["tab", "show", tab.tab_id, "--depth", "3"], Millis(value: 200)).unwrap()
+        expect(tree_txt).to_contain("Submit Order")
+        expect(tree_txt).to_contain("[unsupported:canvas] reason=canvas_no_semantic_subtree")
+
+        val find_json = browser_cli_execute(broker, conn, ["find", "--tab", tab.tab_id, "--role", "button", "--json"], Millis(value: 200)).unwrap()
+        expect(find_json).to_contain("\"ambiguous\":true")
+        expect(find_json).to_contain("Submit")
+        expect(find_json).to_contain("Cancel")
+
+        val pw_desc = browser_cli_execute(broker, conn, ["node", "describe", tab.tab_id, "browser:{tab.tab_id}#pw-input"], Millis(value: 200)).unwrap()
+        expect(pw_desc).to_contain("<redacted>")
+        expect(pw_desc.contains("top-secret-password")).to_be(false)
+
+        val act_out = browser_cli_execute(broker, conn, ["act", "--tab", tab.tab_id, "--ref", "browser:{tab.tab_id}#note-input", "--action", "type", "--value", "updated from cli", "--request", "cli-type-1", "--json"], Millis(value: 210)).unwrap()
+        expect(act_out).to_contain(RECEIPT_APPLIED)
+        expect(broker.get_tab(tab.tab_id).unwrap().draft_text).to_equal("updated from cli")
+
+        val hist_out = browser_cli_execute(broker, conn, ["history", "--tab", tab.tab_id, "--json"], Millis(value: 220)).unwrap()
+        expect(hist_out).to_contain("cli-type-1")
