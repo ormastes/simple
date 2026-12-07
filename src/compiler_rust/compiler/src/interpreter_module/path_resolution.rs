@@ -713,7 +713,59 @@ pub fn resolve_module_path(parts: &[String], base_dir: &Path) -> Result<PathBuf,
     result
 }
 
+/// Resolve `parts` as imported by the file `importer`: an import never names
+/// the file it appears in.
+///
+/// The preferred-family fast path ([`preferred_stdlib_variant`]) maps
+/// `std.<x>` imported from a file under `src/lib/<family>/` to
+/// `src/lib/<family>/<x>`. For a same-named family facade — e.g.
+/// `src/lib/nogc_sync_mut/sffi/system_env_core.spl`, which is
+/// `export use std.sffi.system_env_core.{...}` over the neutral leaf
+/// `src/lib/sffi/system_env_core.spl` — that candidate is the importer
+/// itself. The load then took the circular-import path, the facade exported
+/// nothing, and every ALIASED re-export through it (`system.spl`'s
+/// `{env_get_nilable as sffi_env_get}`) bound nothing: `sffi_env_get not
+/// found`. Unaliased names hid the defect because they still resolve by
+/// bare global-function name.
+///
+/// When the shared answer is the importer, resolve again without the family
+/// preference, which reaches the neutral leaf the same way the HIR/JIT
+/// resolver and the pure-Simple loader (no family preference) do. The shared
+/// cache keeps the family answer: sibling importers in that directory
+/// legitimately resolve to the facade. A genuine self-import (no other
+/// candidate) still resolves to the importer and is reported circular.
+pub fn resolve_module_path_for_importer(
+    parts: &[String],
+    base_dir: &Path,
+    importer: Option<&Path>,
+) -> Result<PathBuf, CompileError> {
+    let resolved = resolve_module_path(parts, base_dir)?;
+    let Some(importer) = importer else {
+        return Ok(resolved);
+    };
+    let normalized_base_dir = normalize_base_dir(base_dir);
+    if !is_stdlib_import(parts) || preferred_stdlib_variant(&normalized_base_dir).is_none() {
+        return Ok(resolved);
+    }
+    let key = |p: &Path| super::module_cache::normalize_path_key(p);
+    if key(&resolved) != key(importer) {
+        return Ok(resolved);
+    }
+    match resolve_module_path_uncached_with(parts, &normalized_base_dir, false) {
+        Ok(other) if key(&other) != key(importer) => Ok(other),
+        _ => Ok(resolved),
+    }
+}
+
 fn resolve_module_path_uncached(parts: &[String], base_dir: &Path) -> Result<PathBuf, CompileError> {
+    resolve_module_path_uncached_with(parts, base_dir, true)
+}
+
+fn resolve_module_path_uncached_with(
+    parts: &[String],
+    base_dir: &Path,
+    prefer_importer_family: bool,
+) -> Result<PathBuf, CompileError> {
     // `unit.*` well-known namespace (see .sstack/unit-system-consolidation).
     // The full unit-tree lives under `src/unit/simple-lang/...` and is resolved
     // by the self-hosted compiler. The Rust seed only needs to accept the
@@ -888,7 +940,7 @@ fn resolve_module_path_uncached(parts: &[String], base_dir: &Path) -> Result<Pat
         for _ in 0..10 {
             // Only search stdlib paths if this looks like a stdlib import
             if is_stdlib && !stdlib_parts.is_empty() {
-                if let Some(variant) = preferred_stdlib_variant(base_dir) {
+                if let Some(variant) = preferred_stdlib_variant(base_dir).filter(|_| prefer_importer_family) {
                     if let Some(path) = try_variant_stdlib_root(&current, variant, stdlib_parts) {
                         return Ok(path);
                     }
@@ -1178,7 +1230,7 @@ fn resolve_module_path_uncached(parts: &[String], base_dir: &Path) -> Result<Pat
 mod tests {
     use super::{
         compute_cache_key, find_numbered_dir, find_workspace_boundary, normalize_base_dir, preferred_stdlib_variant,
-        resolve_module_path,
+        resolve_module_path, resolve_module_path_for_importer,
     };
     use simple_simd::{host_cpu_config, reset_host_cpu_config_cache_for_tests, HostCpuConfig, SimdTier};
     use std::fs;
@@ -1760,5 +1812,51 @@ mod tests {
     fn stdlib_family_preference_preserves_posix_backslash_filename_bytes() {
         assert_eq!(preferred_stdlib_variant(Path::new(r"/repo/src/lib\nogc_sync_mut/module")), None);
         assert_eq!(preferred_stdlib_variant(Path::new(r"/repo\src\lib\nogc_sync_mut/module")), None);
+    }
+
+    /// A same-named family facade (`src/lib/nogc_sync_mut/x/m.spl` doing
+    /// `export use std.x.m.{..}`) must reach the neutral leaf
+    /// `src/lib/x/m.spl`, not itself, while a sibling importer in that family
+    /// still resolves `std.x.m` to the facade. Live shape:
+    /// `nogc_sync_mut/sffi/system_env_core.spl` -> `sffi/system_env_core.spl`.
+    #[test]
+    fn family_facade_import_of_same_named_leaf_never_resolves_to_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src/lib/zzfam")).unwrap();
+        fs::create_dir_all(root.join("src/lib/nogc_sync_mut/zzfam")).unwrap();
+        let leaf = root.join("src/lib/zzfam/m.spl");
+        let facade = root.join("src/lib/nogc_sync_mut/zzfam/m.spl");
+        let sibling = root.join("src/lib/nogc_sync_mut/zzfam/other.spl");
+        fs::write(&leaf, "fn f_leaf() -> i64:\n    42\nexport f_leaf\n").unwrap();
+        fs::write(&facade, "export use std.zzfam.m.{f_leaf}\n").unwrap();
+        fs::write(&sibling, "use std.zzfam.m.{f_leaf}\n").unwrap();
+        let canon = |p: &Path| fs::canonicalize(p).unwrap();
+        let parts = vec!["std".to_string(), "zzfam".to_string(), "m".to_string()];
+        let fam_dir = root.join("src/lib/nogc_sync_mut/zzfam");
+
+        let from_facade = resolve_module_path_for_importer(&parts, &fam_dir, Some(&facade)).unwrap();
+        assert_eq!(canon(&from_facade), canon(&leaf), "facade must reach the leaf, got {from_facade:?}");
+
+        let from_sibling = resolve_module_path_for_importer(&parts, &fam_dir, Some(&sibling)).unwrap();
+        assert_eq!(canon(&from_sibling), canon(&facade), "a sibling keeps the family facade");
+        assert_eq!(canon(&resolve_module_path(&parts, &fam_dir).unwrap()), canon(&facade), "shared cache untouched");
+    }
+
+    /// A genuine self-import (no other candidate) still resolves to the
+    /// importer so the loader reports it as circular.
+    #[test]
+    fn family_self_import_without_leaf_still_resolves_to_importer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src/lib/nogc_sync_mut/zzself")).unwrap();
+        let only = root.join("src/lib/nogc_sync_mut/zzself/m.spl");
+        fs::write(&only, "export use std.zzself.m.{f}\n").unwrap();
+        let parts = vec!["std".to_string(), "zzself".to_string(), "m".to_string()];
+        let resolved =
+            resolve_module_path_for_importer(&parts, &root.join("src/lib/nogc_sync_mut/zzself"), Some(&only)).unwrap();
+        assert_eq!(fs::canonicalize(&resolved).unwrap(), fs::canonicalize(&only).unwrap());
     }
 }
