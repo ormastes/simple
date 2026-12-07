@@ -1,0 +1,249 @@
+# @cover src/lib/common/spec/evidence/format/peer_receipt.spl 85%
+"""
+# Statistical and Storage Qualification Gates Spec
+
+**Feature IDs:** #PERF-Q2-HARNESS
+**Category:** Performance / Qualification Harness
+**Difficulty:** 4/5
+**Status:** Active
+**Requirements:** doc/03_plan/compiler/perf/simple_performance_and_resource_qualification_plan_2026-12-07.md
+**Design:** doc/05_design/compiler/perf/simple_performance_and_resource_qualification_carbon_architecture_v1.md
+**Plan:** doc/03_plan/agent_tasks/simple_performance_and_resource_qualification_carbon.md
+**Research:** N/A
+
+## Purpose and audience
+
+Verifies the fail-closed 4-axis qualification gates (`peer-qualification-v2`),
+30-block paired confidence interval adjudication, storage/startup closure
+invariants, tier-fallback/checksum invalidation, and machine-counted coverage
+counters emitted by `scripts/perf/run-carbon-96-matrix.shs`.
+Category: Testing. Audience: compiler/runtime perf maintainers and release gates.
+
+## Overview
+
+A release qualification claim requires all four axes (Performance, Memory,
+Storage, Startup) to pass without hiding losing mandatory rows behind geometric
+averages, without coercing null/unsupported OS/hardware counters to `0`, without
+accepting fewer than `30` paired blocks for a statistical win/match, and without
+admitting silent tier fallbacks or wrong checksums.
+
+### Four-Axis Qualification Rules
+
+| Axis | Primary Counters | Fail-Closed Rule |
+|------|------------------|------------------|
+| Performance | `p50_us`, `p95_us` | Both p50 and p95 within match band (`<= 1050` per-mille) and `samples >= 30` |
+| Memory | `peak_rss_kib`, `private_kib`, `post_drain_kib` | Null counters require non-empty `unavailable_reason` and stay `missing`, never `0` |
+| Storage | `binary_bytes`, `closure_bytes` | Both executable and full runtime closure checked independently (`<= 1050` per-mille) |
+| Startup | `startup_p50_us`, `startup_p95_us` | Launch median and p95 tail gated independently with `samples >= 30` |
+
+### Invalidation & Aggregation Precedence
+
+1. `invalid`: wrong checksum, `checksum_ok == false`, `requested_tier != actual_tier`, non-`"none"` `fallback_reason`, or null counter without `unavailable_reason`.
+2. `loss`: any mandatory row exceeds its axis budget; never masked by winning rows.
+3. `missing`: any mandatory counter is `null` (with valid `unavailable_reason`) or peer row is unavailable.
+4. `inconclusive`: `samples < 30` or 95% paired confidence interval straddles the equivalence threshold.
+5. `match`: all mandatory counters within equivalence band (`950..1050` per-mille).
+6. `win`: all mandatory counters strictly below `win_below_permille` (`< 950` per-mille) and 95% CI upper bound `< 1000`.
+
+### Carbon-96 Machine-Counted Coverage Counters
+
+`scripts/perf/run-carbon-96-matrix.shs` reports six distinct counters in both
+SDN and JSON receipts without inflating counts across duplicate producers or
+retries:
+
+- `catalog_defined`: fixed catalog denominator (`96`).
+- `executable_cases`: unique `item_id` entries wired and emitted in the run.
+- `run_cases`: unique `item_id` entries where at least one producer executed.
+- `correct_cases`: unique `item_id` entries with passing checksum and zero failures.
+- `peer_comparable_cases`: unique `item_id` entries with both Simple and peer passing rows.
+- `current_release_cases`: unique `item_id` entries passing on `simple-selfhost-native` only.
+
+## Examples
+
+### Fail-Closed 4-Axis Adjudication
+```simple
+val receipt = parse_peer_qualification_v2(receipt_text)
+val verdict = adjudicate_four_axes_v2(receipt, "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+expect(verdict.passed).to_equal(true)
+```
+
+### Paired-Block 95% Confidence Gate (Minimum 30 Blocks)
+```simple
+val stats = compute_paired_block_stats_v2(simple_us, peer_us, 30, 950, 1050)
+expect(stats.verdict).to_equal("win")
+```
+
+### Carbon-96 Machine Coverage Inspection
+```simple
+val receipt = file_read(GATE_SMOKE_OUT)
+expect(receipt).to_contain("catalog_defined: 96")
+expect(receipt).to_contain("current_release_cases:")
+```
+
+## Compatibility and limitations
+
+- Pure-Simple integer fixed-point per-mille arithmetic (`i64`) avoids floating-point drift across hosts.
+- Execution of the Carbon-96 `--axis libs --smoke` test launches a real shell sub-process and deletes its temporary receipt afterward.
+
+## Verification guidance and troubleshooting
+
+- `tier-fallback:` — verify the requested tier (`llvm-aot`, `cranelift-jit`) matches `actual_tier`.
+- `missing-unavailable-reason:` — every `null` counter must carry a non-empty `unavailable_reason`.
+- `insufficient-paired-blocks:` — ensure at least 30 paired blocks are collected before claiming parity or a win.
+
+## Operator workflow
+1. Run the unit receipt contract:
+   `SIMPLE_LIB=$PWD/src bin/local/simple test test/01_unit/lib/perf/peer_receipt_spec.spl --mode=interpreter`
+2. Run this qualification spec:
+   `SIMPLE_LIB=$PWD/src bin/local/simple test test/05_perf/qualification/statistical_and_storage_gates_spec.spl --mode=interpreter`
+3. Generate the SPipe manual:
+   `SIMPLE_LIB=$PWD/src bin/local/simple spipe-docgen test/05_perf/qualification/statistical_and_storage_gates_spec.spl --output doc/06_spec --no-index`
+"""
+# @manual_section: Statistical and storage qualification gates
+# @tag: perf, qualification, peer-qualification-v2, carbon-96
+
+use std.spec.*
+use std.io_runtime.{process_run, file_exists, file_read, file_delete}
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerQualificationReceiptV2, FourAxisVerdictV2, PairedBlockStatsV2,
+    default_qualification_policy_v2, parse_peer_qualification_v2,
+    adjudicate_four_axes_v2, compute_paired_block_stats_v2,
+    peer_receipt_parse, peer_receipt_header, peer_parse_i64
+}
+
+val HARNESS = "scripts/perf/run-carbon-96-matrix.shs"
+val GATE_SMOKE_OUT = "build/test-artifacts/05_perf/carbon_96_matrix/qual_gate_libs.sdn"
+
+fn make_paired_samples(count: i64, base: i64, spread: i64) -> [i64]:
+    var out: [i64] = []
+    var i: i64 = 0
+    while i < count:
+        val delta = (i % 5) * spread - (2 * spread)
+        out.push(base + delta)
+        i = i + 1
+    out
+
+fn make_v2_header() -> text:
+    "schema: \"peer-qualification-v2\"\nproducer: \"simple-selfhost-native\"\nproducer_sha256: \"deadbeef\"\nadmission: \"admitted\"\nhost_os: \"linux\"\nhost_arch: \"aarch64\"\n\nqualification |workload, producer, peer, boundary, status, requested_tier, actual_tier, fallback_reason, checksum, checksum_ok, mandatory, samples, p50_us, p95_us, peak_rss_kib, private_kib, post_drain_kib, binary_bytes, closure_bytes, startup_p50_us, startup_p95_us, unavailable_reason|\n"
+
+describe "Statistical and Storage Qualification Gates (peer-qualification-v2)":
+    context "Four-axis fail-closed aggregation and null-reason preservation":
+        it "preserves individual mandatory losses and null-reason counters during aggregation":
+            step("Verify four-axis aggregation preserves individual losses and null-reason counters")
+            val loss_receipt = make_v2_header() +
+                "    a01_recurrence, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"a01=1\", true, true, 30, 800, 840, 1200, 900, 0, 22000, 22000, 1000, 1100, \"none\"\n" +
+                "    a01_recurrence, c-gcc-o3, self, fresh-process, complete, native, native, none, \"a01=1\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1100, \"none\"\n" +
+                "    a03_sieve, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"a03=78498\", true, true, 30, 3200, 3400, 1800, 1500, 0, 24000, 24000, 1000, 1100, \"none\"\n" +
+                "    a03_sieve, c-gcc-o3, self, fresh-process, complete, native, native, none, \"a03=78498\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1100, \"none\"\n" +
+                "    a15_fib32, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"a15=2178309\", true, true, 30, 850, 880, 1200, null, 0, 22000, 22000, 1000, 1100, \"smaps-rollup-denied\"\n" +
+                "    a15_fib32, c-gcc-o3, self, fresh-process, complete, native, native, none, \"a15=2178309\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1100, \"none\"\n"
+            val parsed = parse_peer_qualification_v2(loss_receipt)
+            expect(parsed.error).to_equal("")
+            expect(parsed.rows[4].private_kib.is_none()).to_equal(true)
+            expect(parsed.rows[4].post_drain_kib.is_some()).to_equal(true)
+            expect(parsed.rows[4].post_drain_kib!).to_equal(0)
+
+            val verdict = adjudicate_four_axes_v2(parsed, "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+            expect(verdict.passed).to_equal(false)
+            expect(verdict.overall_status).to_equal("loss")
+            expect(verdict.performance.status).to_equal("loss")
+            expect(verdict.performance.mandatory_wins).to_equal(2)
+            expect(verdict.performance.mandatory_losses).to_equal(1)
+            expect(verdict.performance.worst_workload).to_equal("a03_sieve")
+            expect(verdict.performance.losing_rows.len()).to_equal(1)
+            expect(verdict.memory.status).to_equal("loss")
+            expect(verdict.memory.missing_rows.len()).to_equal(1)
+            expect(verdict.memory.missing_rows[0]).to_contain("smaps-rollup-denied")
+
+        it "rejects missing unavailable_reason when any counter is null":
+            val bad_null = make_v2_header() +
+                "    a01, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"ok=1\", true, true, 30, 900, 950, 1200, null, 0, 24000, 24000, 1000, 1100, \"none\"\n" +
+                "    a01, c-gcc-o3, self, fresh-process, complete, native, native, none, \"ok=1\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1100, \"none\"\n"
+            val verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(bad_null), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+            expect(verdict.passed).to_equal(false)
+            expect(verdict.overall_status).to_equal("invalid")
+            expect(verdict.performance.reason).to_contain("missing-unavailable-reason")
+
+    context "30-block paired statistical confidence gate":
+        it "requires at least 30 paired blocks before declaring win or match":
+            step("Enforce minimum 30 paired blocks for statistical adjudication")
+            val s12 = make_paired_samples(12, 850, 5)
+            val p12 = make_paired_samples(12, 1000, 5)
+            val under_min = compute_paired_block_stats_v2(s12, p12, 30, 950, 1050)
+            expect(under_min.count).to_equal(12)
+            expect(under_min.verdict).to_equal("inconclusive")
+            expect(under_min.reason).to_contain("insufficient-paired-blocks")
+
+        it "adjudicates paired win, equivalence match, straddling inconclusive, and loss at >=30 blocks":
+            val p30 = make_paired_samples(30, 1000, 5)
+            val win_s30 = make_paired_samples(30, 900, 5)
+            val win_res = compute_paired_block_stats_v2(win_s30, p30, 30, 950, 1050)
+            expect(win_res.verdict).to_equal("win")
+            expect(win_res.ci_high_permille).to_be_less_than(1000)
+
+            val match_s30 = make_paired_samples(30, 1000, 5)
+            val match_res = compute_paired_block_stats_v2(match_s30, p30, 30, 950, 1050)
+            expect(match_res.verdict).to_equal("match")
+            expect(match_res.ci_low_permille).to_be_greater_than(949)
+            expect(match_res.ci_high_permille).to_be_less_than(1051)
+
+            val noisy_s30 = make_paired_samples(30, 1040, 60)
+            val noisy_res = compute_paired_block_stats_v2(noisy_s30, p30, 30, 950, 1050)
+            expect(noisy_res.verdict).to_equal("inconclusive")
+            expect(noisy_res.reason).to_equal("ci-straddles-threshold")
+
+            val slow_s30 = make_paired_samples(30, 1200, 5)
+            val slow_res = compute_paired_block_stats_v2(slow_s30, p30, 30, 950, 1050)
+            expect(slow_res.verdict).to_equal("loss")
+
+    context "Storage closure, startup tail, and tier fallback gates":
+        it "fails storage when closure_bytes exceeds budget even if binary_bytes matches":
+            step("Verify binary_bytes and closure_bytes are gated independently")
+            val bloat = make_v2_header() +
+                "    hello, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"hello=1\", true, true, 30, 900, 950, 1200, 900, 0, 23000, 48000000, 950, 1000, \"none\"\n" +
+                "    hello, c-gcc-o3, self, fresh-process, complete, native, native, none, \"hello=1\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1050, \"none\"\n"
+            val verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(bloat), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+            expect(verdict.passed).to_equal(false)
+            expect(verdict.storage.status).to_equal("loss")
+            expect(verdict.storage.reason).to_contain("closure_bytes")
+
+        it "fails startup when p95 tail exceeds budget even if p50 wins":
+            step("Verify startup p50 and p95 tail are gated independently")
+            val tail = make_v2_header() +
+                "    hello, simple-selfhost-native, c-gcc-o3, fresh-process, complete, llvm-aot, llvm-aot, none, \"hello=1\", true, true, 30, 900, 950, 1200, 900, 0, 23000, 23000, 800, 3200, \"none\"\n" +
+                "    hello, c-gcc-o3, self, fresh-process, complete, native, native, none, \"hello=1\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1050, \"none\"\n"
+            val verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(tail), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+            expect(verdict.passed).to_equal(false)
+            expect(verdict.startup.status).to_equal("loss")
+            expect(verdict.startup.reason).to_contain("startup_p95_us")
+
+        it "invalidates fast timings when tier fallback or checksum mismatch occurs":
+            val fallback = make_v2_header() +
+                "    a16, simple-selfhost-native, c-gcc-o3, fresh-process, complete, cranelift-jit, execir-interp, jitted-guard-failed, \"ok=1\", true, true, 30, 500, 520, 1000, 800, 0, 20000, 20000, 900, 950, \"none\"\n" +
+                "    a16, c-gcc-o3, self, fresh-process, complete, native, native, none, \"ok=1\", true, true, 30, 1000, 1050, 1200, 900, 0, 24000, 24000, 1000, 1050, \"none\"\n"
+            val verdict = adjudicate_four_axes_v2(parse_peer_qualification_v2(fallback), "simple-selfhost-native", "c-gcc-o3", default_qualification_policy_v2())
+            expect(verdict.passed).to_equal(false)
+            expect(verdict.overall_status).to_equal("invalid")
+            expect(verdict.performance.reason).to_contain("tier-fallback")
+
+    context "Carbon-96 harness coverage counters and fixed oracles":
+        it "emits machine-counted coverage fields and uses fib(28) and VERSION-matched CMP-LDR-19":
+            step("Verify Carbon-96 harness script oracle fixes and machine-counted receipt fields")
+            val script_src = file_read(HARNESS)
+            expect(script_src).to_contain("fib28=317811")
+            expect(script_src).to_contain("Simple v")
+            expect(script_src).to_contain("catalog_defined")
+
+            val (stdout, stderr, code) = process_run("sh", [
+                HARNESS, "--axis", "libs", "--smoke", "--runs", "1", "--warmups", "0", "--out", GATE_SMOKE_OUT
+            ])
+            expect(code).to_equal(0)
+            expect(file_exists(GATE_SMOKE_OUT)).to_equal(true)
+            val receipt = file_read(GATE_SMOKE_OUT)
+            expect(receipt).to_contain("catalog_defined: 96")
+            expect(receipt).to_contain("executable_cases: 2")
+            expect(receipt).to_contain("run_cases: 2")
+            expect(receipt).to_contain("correct_cases: 2")
+            expect(receipt).to_contain("peer_comparable_cases: 2")
+            expect(receipt).to_contain("current_release_cases:")
+            val _ = file_delete(GATE_SMOKE_OUT)

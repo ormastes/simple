@@ -214,3 +214,680 @@ pub fn peer_best_ratio(r: PeerReceipt, workload: text, lang: text, peers: [text]
         if ratio.error == "" and (best.error != "" or ratio.peer_value < best.peer_value):
             best = ratio
     best
+
+# ---------------------------------------------------------------------------
+# peer-qualification-v2: 4-axis fail-closed qualification & paired-block gates
+# ---------------------------------------------------------------------------
+
+@allow(primitive_api)  # 4-axis qualification row; None counters preserve unavailable state (never coerced to 0)
+pub struct PeerQualificationRowV2:
+    workload: text
+    producer: text
+    peer: text
+    boundary: text
+    status: text
+    requested_tier: text
+    actual_tier: text
+    fallback_reason: text
+    checksum: text
+    checksum_ok: bool
+    mandatory: bool
+    samples: i64
+    p50_us: i64?
+    p95_us: i64?
+    peak_rss_kib: i64?
+    private_kib: i64?
+    post_drain_kib: i64?
+    binary_bytes: i64?
+    closure_bytes: i64?
+    startup_p50_us: i64?
+    startup_p95_us: i64?
+    unavailable_reason: text
+
+pub struct PeerQualificationReceiptV2:
+    schema: text
+    error: text
+    headers: [PeerHeader]
+    rows: [PeerQualificationRowV2]
+
+@allow(primitive_api)  # per-workload x per-axis verdict; permille is -1 when missing or invalid
+pub struct RowAxisVerdictV2:
+    workload: text
+    boundary: text
+    axis: text
+    mandatory: bool
+    status: text
+    permille: i64
+    reason: text
+
+@allow(primitive_api)  # per-axis aggregated fail-closed verdict; worst_permille is -1 when missing or invalid
+pub struct AxisVerdictV2:
+    axis: text
+    status: text
+    passed: bool
+    mandatory_checked: i64
+    mandatory_wins: i64
+    mandatory_matches: i64
+    mandatory_losses: i64
+    mandatory_inconclusive: i64
+    mandatory_missing: i64
+    mandatory_invalid: i64
+    worst_workload: text
+    worst_permille: i64
+    reason: text
+    losing_rows: [text]
+    invalid_rows: [text]
+    missing_rows: [text]
+
+@allow(primitive_api)
+pub struct FourAxisVerdictV2:
+    overall_status: text
+    passed: bool
+    performance: AxisVerdictV2
+    memory: AxisVerdictV2
+    storage: AxisVerdictV2
+    startup: AxisVerdictV2
+    row_verdicts: [RowAxisVerdictV2]
+    reason: text
+
+@allow(primitive_api)
+pub struct QualificationPolicyV2:
+    min_samples: i64
+    perf_match_permille: i64
+    mem_match_permille: i64
+    storage_match_permille: i64
+    startup_match_permille: i64
+    win_below_permille: i64
+    require_all_memory_counters: bool
+
+@allow(primitive_api)
+pub struct PairedBlockStatsV2:
+    count: i64
+    mean_permille: i64
+    stddev_permille: i64
+    ci_low_permille: i64
+    ci_high_permille: i64
+    verdict: text
+    reason: text
+
+pub fn default_qualification_policy_v2() -> QualificationPolicyV2:
+    QualificationPolicyV2(
+        min_samples: 30,
+        perf_match_permille: 1050,
+        mem_match_permille: 1100,
+        storage_match_permille: 1050,
+        startup_match_permille: 1050,
+        win_below_permille: 950,
+        require_all_memory_counters: true
+    )
+
+fn parse_nullable_nonneg_v2(raw: text) -> Result<i64?, text>:
+    val t = raw.trim()
+    if t == "" or t == "null" or t == "unavailable" or t == "-":
+        return Ok(None)
+    val parsed = peer_parse_i64(t)
+    if parsed < 0:
+        return Err("invalid-numeric-counter:" + t)
+    Ok(Some(parsed))
+
+fn parse_bool_v2(raw: text) -> Result<bool, text>:
+    val t = raw.trim()
+    if t == "true":
+        return Ok(true)
+    if t == "false":
+        return Ok(false)
+    Err("invalid-bool:" + t)
+
+fn row_has_null_counter_v2(row: PeerQualificationRowV2) -> bool:
+    if row.p50_us.is_none() or row.p95_us.is_none():
+        return true
+    if row.peak_rss_kib.is_none() or row.private_kib.is_none() or row.post_drain_kib.is_none():
+        return true
+    if row.binary_bytes.is_none() or row.closure_bytes.is_none():
+        return true
+    if row.startup_p50_us.is_none() or row.startup_p95_us.is_none():
+        return true
+    false
+
+pub fn parse_peer_qualification_v2(content: text) -> PeerQualificationReceiptV2:
+    var headers: [PeerHeader] = []
+    var schema = ""
+    for raw in content.split("\n"):
+        if raw.starts_with(" ") or raw.starts_with("#"):
+            continue
+        val line = raw.trim()
+        val colon = line.index_of(":")
+        if colon <= 0 or line.ends_with("|"):
+            continue
+        val key = line[0:colon].trim()
+        val value = peer_unquote(line[colon + 1:])
+        if key == "schema":
+            schema = value
+        headers.push(PeerHeader(key: key, value: value))
+    var rows: [PeerQualificationRowV2] = []
+    if schema == "":
+        return PeerQualificationReceiptV2(schema: "", error: "missing-schema", headers: headers, rows: rows)
+    if schema != "peer-qualification-v2":
+        return PeerQualificationReceiptV2(schema: schema, error: "unknown-schema:" + schema, headers: headers, rows: rows)
+    for f in peer_table_rows(content, "qualification"):
+        if f.len() < 22:
+            return PeerQualificationReceiptV2(schema: schema, error: "short-row:" + f.len().to_string(), headers: headers, rows: rows)
+        val chk_ok = match parse_bool_v2(f[9]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val mand = match parse_bool_v2(f[10]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val samples = peer_parse_i64(f[11])
+        if samples < 0:
+            return PeerQualificationReceiptV2(schema: schema, error: "invalid-samples:" + f[11], headers: headers, rows: rows)
+        val p50 = match parse_nullable_nonneg_v2(f[12]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val p95 = match parse_nullable_nonneg_v2(f[13]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val rss = match parse_nullable_nonneg_v2(f[14]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val priv_kib = match parse_nullable_nonneg_v2(f[15]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val drain = match parse_nullable_nonneg_v2(f[16]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val bin_b = match parse_nullable_nonneg_v2(f[17]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val cls_b = match parse_nullable_nonneg_v2(f[18]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val st_p50 = match parse_nullable_nonneg_v2(f[19]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val st_p95 = match parse_nullable_nonneg_v2(f[20]):
+            case Ok(v): v
+            case Err(e): return PeerQualificationReceiptV2(schema: schema, error: e, headers: headers, rows: rows)
+        val row = PeerQualificationRowV2(
+            workload: f[0],
+            producer: f[1],
+            peer: f[2],
+            boundary: f[3],
+            status: f[4],
+            requested_tier: f[5],
+            actual_tier: f[6],
+            fallback_reason: f[7],
+            checksum: f[8],
+            checksum_ok: chk_ok,
+            mandatory: mand,
+            samples: samples,
+            p50_us: p50,
+            p95_us: p95,
+            peak_rss_kib: rss,
+            private_kib: priv_kib,
+            post_drain_kib: drain,
+            binary_bytes: bin_b,
+            closure_bytes: cls_b,
+            startup_p50_us: st_p50,
+            startup_p95_us: st_p95,
+            unavailable_reason: f[21]
+        )
+        rows.push(row)
+    if rows.len() == 0:
+        return PeerQualificationReceiptV2(schema: schema, error: "no-qualification-rows", headers: headers, rows: rows)
+    PeerQualificationReceiptV2(schema: schema, error: "", headers: headers, rows: rows)
+
+fn row_validity_error_v2(row: PeerQualificationRowV2, check_tier: bool) -> text:
+    if row.workload == "":
+        return "empty-workload"
+    if row.producer == "":
+        return "empty-producer"
+    if row_has_null_counter_v2(row) or row.status == "unavailable" or row.status == "missing":
+        if row.unavailable_reason == "" or row.unavailable_reason == "none":
+            return "missing-unavailable-reason:" + row.workload + "/" + row.producer
+    if row.status == "unavailable" or row.status == "missing":
+        return ""
+    if row.status != "complete":
+        return "row-not-complete:" + row.workload + "/" + row.producer + "=" + row.status
+    if not row.checksum_ok or row.checksum == "" or row.checksum == "none":
+        return "checksum-mismatch:" + row.workload + "/" + row.producer
+    if check_tier:
+        if row.requested_tier != "" and row.actual_tier != row.requested_tier:
+            return "tier-fallback:" + row.workload + ":" + row.requested_tier + "->" + row.actual_tier
+        if row.fallback_reason != "" and row.fallback_reason != "none":
+            return "tier-fallback:" + row.workload + ":" + row.fallback_reason
+    ""
+
+fn find_peer_row_v2(rows: [PeerQualificationRowV2], workload: text, peer_producer: text, boundary: text) -> PeerQualificationRowV2?:
+    for row in rows:
+        if row.workload == workload and row.producer == peer_producer:
+            if boundary == "" or row.boundary == boundary:
+                return Some(row)
+    None
+
+fn status_rank_v2(status: text) -> i64:
+    # Higher rank wins when combining sub-metrics on the same axis:
+    # invalid (5) > loss (4) > missing (3) > inconclusive (2) > match (1) > win (0)
+    if status == "invalid":
+        return 5
+    if status == "loss":
+        return 4
+    if status == "missing":
+        return 3
+    if status == "inconclusive":
+        return 2
+    if status == "match":
+        return 1
+    0
+
+fn combine_subverdict_v2(cur_status: text, cur_pm: i64, cur_reason: text, next_status: text, next_pm: i64, next_reason: text) -> (text, i64, text):
+    val r_cur = status_rank_v2(cur_status)
+    val r_nxt = status_rank_v2(next_status)
+    var best_pm = cur_pm
+    if next_pm > best_pm:
+        best_pm = next_pm
+    if r_nxt > r_cur:
+        return (next_status, best_pm, next_reason)
+    if r_nxt == r_cur and next_pm > cur_pm:
+        return (cur_status, best_pm, next_reason)
+    (cur_status, best_pm, cur_reason)
+
+fn eval_counter_ratio_v2(
+    metric_name: text,
+    s_opt: i64?,
+    p_opt: i64?,
+    s_reason: text,
+    p_reason: text,
+    match_permille: i64,
+    win_permille: i64,
+    allow_zero_equal: bool
+) -> (text, i64, text):
+    if s_opt.is_none():
+        if s_reason == "" or s_reason == "none":
+            return ("invalid", -1, "missing-unavailable-reason:" + metric_name)
+        return ("missing", -1, "missing-" + metric_name + ":" + s_reason)
+    if p_opt.is_none():
+        if p_reason == "" or p_reason == "none":
+            return ("invalid", -1, "missing-peer-unavailable-reason:" + metric_name)
+        return ("missing", -1, "missing-peer-" + metric_name + ":" + p_reason)
+    val sv = s_opt!
+    val pv = p_opt!
+    if pv == 0:
+        if allow_zero_equal and sv == 0:
+            return ("match", 1000, "zero-residual-parity")
+        if allow_zero_equal and sv > 0:
+            return ("loss", match_permille + 1000, metric_name + ":nonzero-vs-zero=" + sv.to_string())
+        return ("invalid", -1, "non-positive-peer-sample:" + metric_name)
+    if pv < 0 or sv < 0:
+        return ("invalid", -1, "negative-sample:" + metric_name)
+    val pm = (sv * 1000) / pv
+    if pm > match_permille:
+        return ("loss", pm, metric_name + ":" + pm.to_string() + ">" + match_permille.to_string())
+    if pm < win_permille:
+        return ("win", pm, "ok")
+    ("match", pm, "ok")
+
+fn eval_row_axis_v2(
+    s_row: PeerQualificationRowV2,
+    p_opt: PeerQualificationRowV2?,
+    axis: text,
+    policy: QualificationPolicyV2
+) -> RowAxisVerdictV2:
+    val s_err = row_validity_error_v2(s_row, true)
+    if s_err != "":
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "invalid", permille: -1, reason: s_err
+        )
+    if s_row.status == "unavailable" or s_row.status == "missing":
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "missing", permille: -1,
+            reason: "producer-unavailable:" + s_row.unavailable_reason
+        )
+    if p_opt.is_none():
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "missing", permille: -1,
+            reason: "missing-peer-row:" + s_row.workload
+        )
+    val p_row = p_opt!
+    val p_err = row_validity_error_v2(p_row, false)
+    if p_err != "":
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "invalid", permille: -1, reason: p_err
+        )
+    if p_row.status == "unavailable" or p_row.status == "missing":
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "missing", permille: -1,
+            reason: "peer-unavailable:" + p_row.unavailable_reason
+        )
+    if s_row.checksum != p_row.checksum:
+        return RowAxisVerdictV2(
+            workload: s_row.workload, boundary: s_row.boundary, axis: axis,
+            mandatory: s_row.mandatory, status: "invalid", permille: -1,
+            reason: "checksum-mismatch:" + s_row.workload + "/" + p_row.producer
+        )
+
+    var cur_status = "win"
+    var cur_pm: i64 = -1
+    var cur_reason = "ok"
+
+    if axis == "performance":
+        val (s1, pm1, r1) = eval_counter_ratio_v2("p50_us", s_row.p50_us, p_row.p50_us, s_row.unavailable_reason, p_row.unavailable_reason, policy.perf_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s1, pm1, r1)
+        val (s2, pm2, r2) = eval_counter_ratio_v2("p95_us", s_row.p95_us, p_row.p95_us, s_row.unavailable_reason, p_row.unavailable_reason, policy.perf_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s2, pm2, r2)
+        if status_rank_v2(cur_status) < 3 and (s_row.samples < policy.min_samples or p_row.samples < policy.min_samples):
+            cur_status = "inconclusive"
+            cur_reason = "insufficient-samples:" + s_row.samples.to_string() + "<" + policy.min_samples.to_string()
+    elif axis == "memory":
+        val (s1, pm1, r1) = eval_counter_ratio_v2("peak_rss_kib", s_row.peak_rss_kib, p_row.peak_rss_kib, s_row.unavailable_reason, p_row.unavailable_reason, policy.mem_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s1, pm1, r1)
+        if policy.require_all_memory_counters or (s_row.private_kib.is_some() and p_row.private_kib.is_some()):
+            val (s2, pm2, r2) = eval_counter_ratio_v2("private_kib", s_row.private_kib, p_row.private_kib, s_row.unavailable_reason, p_row.unavailable_reason, policy.mem_match_permille, policy.win_below_permille, false)
+            (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s2, pm2, r2)
+        if policy.require_all_memory_counters or (s_row.post_drain_kib.is_some() and p_row.post_drain_kib.is_some()):
+            val (s3, pm3, r3) = eval_counter_ratio_v2("post_drain_kib", s_row.post_drain_kib, p_row.post_drain_kib, s_row.unavailable_reason, p_row.unavailable_reason, policy.mem_match_permille, policy.win_below_permille, true)
+            (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s3, pm3, r3)
+    elif axis == "storage":
+        val (s1, pm1, r1) = eval_counter_ratio_v2("binary_bytes", s_row.binary_bytes, p_row.binary_bytes, s_row.unavailable_reason, p_row.unavailable_reason, policy.storage_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s1, pm1, r1)
+        val (s2, pm2, r2) = eval_counter_ratio_v2("closure_bytes", s_row.closure_bytes, p_row.closure_bytes, s_row.unavailable_reason, p_row.unavailable_reason, policy.storage_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s2, pm2, r2)
+    else:
+        val (s1, pm1, r1) = eval_counter_ratio_v2("startup_p50_us", s_row.startup_p50_us, p_row.startup_p50_us, s_row.unavailable_reason, p_row.unavailable_reason, policy.startup_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s1, pm1, r1)
+        val (s2, pm2, r2) = eval_counter_ratio_v2("startup_p95_us", s_row.startup_p95_us, p_row.startup_p95_us, s_row.unavailable_reason, p_row.unavailable_reason, policy.startup_match_permille, policy.win_below_permille, false)
+        (cur_status, cur_pm, cur_reason) = combine_subverdict_v2(cur_status, cur_pm, cur_reason, s2, pm2, r2)
+        if status_rank_v2(cur_status) < 3 and (s_row.samples < policy.min_samples or p_row.samples < policy.min_samples):
+            cur_status = "inconclusive"
+            cur_reason = "insufficient-samples:" + s_row.samples.to_string() + "<" + policy.min_samples.to_string()
+
+    RowAxisVerdictV2(
+        workload: s_row.workload,
+        boundary: s_row.boundary,
+        axis: axis,
+        mandatory: s_row.mandatory,
+        status: cur_status,
+        permille: cur_pm,
+        reason: cur_reason
+    )
+
+fn aggregate_axis_v2(axis: text, verdicts: [RowAxisVerdictV2]) -> AxisVerdictV2:
+    var checked = 0
+    var wins = 0
+    var matches = 0
+    var losses = 0
+    var inconc = 0
+    var missing = 0
+    var invalid = 0
+    var worst_wk = ""
+    var worst_pm: i64 = -1
+    var worst_rank = -1
+    var worst_reason = "ok"
+    var losing_rows: [text] = []
+    var invalid_rows: [text] = []
+    var missing_rows: [text] = []
+
+    for v in verdicts:
+        if v.axis != axis:
+            continue
+        val label = v.workload + "(" + v.boundary + "):" + v.reason
+        if v.status == "loss":
+            losing_rows.push(label)
+        elif v.status == "invalid":
+            invalid_rows.push(label)
+        elif v.status == "missing":
+            missing_rows.push(label)
+        if not v.mandatory:
+            # Optional diagnostic row cannot hide invalidation if wrong checksum or fallback occurred,
+            # while losses/missing remain recorded in diagnostics without failing mandatory gates.
+            if v.status == "invalid" and (v.reason.starts_with("checksum-mismatch") or v.reason.starts_with("tier-fallback")):
+                invalid = invalid + 1
+                if status_rank_v2("invalid") > worst_rank:
+                    worst_rank = status_rank_v2("invalid")
+                    worst_wk = v.workload
+                    worst_pm = v.permille
+                    worst_reason = v.reason
+            continue
+        checked = checked + 1
+        if v.status == "win":
+            wins = wins + 1
+        elif v.status == "match":
+            matches = matches + 1
+        elif v.status == "loss":
+            losses = losses + 1
+        elif v.status == "inconclusive":
+            inconc = inconc + 1
+        elif v.status == "missing":
+            missing = missing + 1
+        else:
+            invalid = invalid + 1
+        val rk = status_rank_v2(v.status)
+        if rk > worst_rank or (rk == worst_rank and v.permille > worst_pm):
+            worst_rank = rk
+            worst_wk = v.workload
+            worst_pm = v.permille
+            worst_reason = v.reason
+
+    if checked == 0 and invalid == 0:
+        return AxisVerdictV2(
+            axis: axis, status: "missing", passed: false,
+            mandatory_checked: 0, mandatory_wins: 0, mandatory_matches: 0,
+            mandatory_losses: 0, mandatory_inconclusive: 0, mandatory_missing: 0, mandatory_invalid: 0,
+            worst_workload: "", worst_permille: -1, reason: "no-mandatory-rows",
+            losing_rows: losing_rows, invalid_rows: invalid_rows, missing_rows: missing_rows
+        )
+
+    var agg_status = "win"
+    if invalid > 0:
+        agg_status = "invalid"
+    elif losses > 0:
+        agg_status = "loss"
+    elif missing > 0:
+        agg_status = "missing"
+    elif inconc > 0:
+        agg_status = "inconclusive"
+    elif matches > 0:
+        agg_status = "match"
+
+    val ok = (agg_status == "win" or agg_status == "match")
+    AxisVerdictV2(
+        axis: axis,
+        status: agg_status,
+        passed: ok,
+        mandatory_checked: checked,
+        mandatory_wins: wins,
+        mandatory_matches: matches,
+        mandatory_losses: losses,
+        mandatory_inconclusive: inconc,
+        mandatory_missing: missing,
+        mandatory_invalid: invalid,
+        worst_workload: worst_wk,
+        worst_permille: worst_pm,
+        reason: worst_reason,
+        losing_rows: losing_rows,
+        invalid_rows: invalid_rows,
+        missing_rows: missing_rows
+    )
+
+fn empty_axis_invalid_v2(axis: text, reason: text) -> AxisVerdictV2:
+    AxisVerdictV2(
+        axis: axis, status: "invalid", passed: false,
+        mandatory_checked: 0, mandatory_wins: 0, mandatory_matches: 0,
+        mandatory_losses: 0, mandatory_inconclusive: 0, mandatory_missing: 0, mandatory_invalid: 1,
+        worst_workload: "", worst_permille: -1, reason: reason,
+        losing_rows: [], invalid_rows: [reason], missing_rows: []
+    )
+
+pub fn adjudicate_four_axes_v2(
+    receipt: PeerQualificationReceiptV2,
+    simple_producer: text,
+    peer_producer: text,
+    policy: QualificationPolicyV2
+) -> FourAxisVerdictV2:
+    if receipt.error != "":
+        val err = "bad-receipt:" + receipt.error
+        return FourAxisVerdictV2(
+            overall_status: "invalid", passed: false,
+            performance: empty_axis_invalid_v2("performance", err),
+            memory: empty_axis_invalid_v2("memory", err),
+            storage: empty_axis_invalid_v2("storage", err),
+            startup: empty_axis_invalid_v2("startup", err),
+            row_verdicts: [], reason: err
+        )
+
+    var all_verdicts: [RowAxisVerdictV2] = []
+    var simple_count = 0
+    for s_row in receipt.rows:
+        if s_row.producer != simple_producer:
+            continue
+        simple_count = simple_count + 1
+        val p_opt = find_peer_row_v2(receipt.rows, s_row.workload, peer_producer, s_row.boundary)
+        for ax in ["performance", "memory", "storage", "startup"]:
+            all_verdicts.push(eval_row_axis_v2(s_row, p_opt, ax, policy))
+
+    if simple_count == 0:
+        val err = "missing-producer-rows:" + simple_producer
+        return FourAxisVerdictV2(
+            overall_status: "missing", passed: false,
+            performance: aggregate_axis_v2("performance", all_verdicts),
+            memory: aggregate_axis_v2("memory", all_verdicts),
+            storage: aggregate_axis_v2("storage", all_verdicts),
+            startup: aggregate_axis_v2("startup", all_verdicts),
+            row_verdicts: all_verdicts, reason: err
+        )
+
+    val perf_v = aggregate_axis_v2("performance", all_verdicts)
+    val mem_v = aggregate_axis_v2("memory", all_verdicts)
+    val stor_v = aggregate_axis_v2("storage", all_verdicts)
+    val start_v = aggregate_axis_v2("startup", all_verdicts)
+
+    var overall = "win"
+    var overall_reason = "ok"
+    var worst_rank = -1
+    for av in [perf_v, mem_v, stor_v, start_v]:
+        val rk = status_rank_v2(av.status)
+        if rk > worst_rank:
+            worst_rank = rk
+            overall = av.status
+            overall_reason = av.axis + ":" + av.reason
+
+    val all_passed = perf_v.passed and mem_v.passed and stor_v.passed and start_v.passed
+    FourAxisVerdictV2(
+        overall_status: overall,
+        passed: all_passed,
+        performance: perf_v,
+        memory: mem_v,
+        storage: stor_v,
+        startup: start_v,
+        row_verdicts: all_verdicts,
+        reason: overall_reason
+    )
+
+fn isqrt_i64_v2(n: i64) -> i64:
+    if n <= 0:
+        return 0
+    var x = n
+    var y = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + n / x) / 2
+    x
+
+fn t95_permille_v2(n: i64) -> i64:
+    if n >= 200:
+        return 1960
+    if n >= 100:
+        return 1984
+    if n >= 60:
+        return 2000
+    if n >= 40:
+        return 2021
+    if n >= 30:
+        return 2045
+    if n >= 20:
+        return 2093
+    if n >= 10:
+        return 2262
+    if n >= 5:
+        return 2776
+    4303
+
+@allow(primitive_api)
+pub fn compute_paired_block_stats_v2(
+    simple_samples: [i64],
+    peer_samples: [i64],
+    min_blocks: i64,
+    match_low_permille: i64,
+    match_high_permille: i64
+) -> PairedBlockStatsV2:
+    val n = simple_samples.len()
+    if n == 0 or n != peer_samples.len():
+        return PairedBlockStatsV2(
+            count: n, mean_permille: -1, stddev_permille: -1,
+            ci_low_permille: -1, ci_high_permille: -1,
+            verdict: "invalid", reason: "mismatched-or-empty-paired-samples"
+        )
+    var ratios_pm: [i64] = []
+    var sum_pm: i64 = 0
+    var i = 0
+    while i < n:
+        val sv = simple_samples[i]
+        val pv = peer_samples[i]
+        if pv <= 0 or sv < 0:
+            return PairedBlockStatsV2(
+                count: n, mean_permille: -1, stddev_permille: -1,
+                ci_low_permille: -1, ci_high_permille: -1,
+                verdict: "invalid", reason: "invalid-paired-sample-at:" + i.to_string()
+            )
+        val r = (sv * 1000) / pv
+        ratios_pm.push(r)
+        sum_pm = sum_pm + r
+        i = i + 1
+    val mean_pm = sum_pm / n
+    var sq_diff_sum: i64 = 0
+    for r in ratios_pm:
+        val d = r - mean_pm
+        sq_diff_sum = sq_diff_sum + d * d
+    var sd_pm: i64 = 0
+    var se_pm: i64 = 0
+    if n >= 2:
+        val var_pm = sq_diff_sum / (n - 1)
+        sd_pm = isqrt_i64_v2(var_pm)
+        se_pm = isqrt_i64_v2(var_pm / n)
+    val margin = (t95_permille_v2(n) * se_pm) / 1000
+    val ci_low = mean_pm - margin
+    val ci_high = mean_pm + margin
+    if n < min_blocks:
+        return PairedBlockStatsV2(
+            count: n, mean_permille: mean_pm, stddev_permille: sd_pm,
+            ci_low_permille: ci_low, ci_high_permille: ci_high,
+            verdict: "inconclusive", reason: "insufficient-paired-blocks:" + n.to_string() + "<" + min_blocks.to_string()
+        )
+    if ci_high < 1000:
+        return PairedBlockStatsV2(
+            count: n, mean_permille: mean_pm, stddev_permille: sd_pm,
+            ci_low_permille: ci_low, ci_high_permille: ci_high,
+            verdict: "win", reason: "ci-upper-below-1000"
+        )
+    if ci_low >= match_low_permille and ci_high <= match_high_permille:
+        return PairedBlockStatsV2(
+            count: n, mean_permille: mean_pm, stddev_permille: sd_pm,
+            ci_low_permille: ci_low, ci_high_permille: ci_high,
+            verdict: "match", reason: "ci-within-equivalence-band"
+        )
+    if mean_pm > match_high_permille or ci_low > match_high_permille:
+        return PairedBlockStatsV2(
+            count: n, mean_permille: mean_pm, stddev_permille: sd_pm,
+            ci_low_permille: ci_low, ci_high_permille: ci_high,
+            verdict: "loss", reason: "above-match-band:" + mean_pm.to_string()
+        )
+    PairedBlockStatsV2(
+        count: n, mean_permille: mean_pm, stddev_permille: sd_pm,
+        ci_low_permille: ci_low, ci_high_permille: ci_high,
+        verdict: "inconclusive", reason: "ci-straddles-threshold"
+    )

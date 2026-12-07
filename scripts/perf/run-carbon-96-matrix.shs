@@ -601,6 +601,16 @@ measure_fresh() {
                 fi
                 _actual="nonempty-version"
                 ;;
+            __PREFIX__:*)
+                _mf_pfx=${_mf_exp#__PREFIX__:}
+                case "$_actual" in
+                    "$_mf_pfx"*) ;;
+                    *)
+                        record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "$_actual" "false" "version_prefix_mismatch"
+                        return 0
+                        ;;
+                esac
+                ;;
             *)
                 if [ "$_actual" != "$_mf_exp" ]; then
                     record_metric "$_mf_id" "$_mf_wk" "$_mf_ax" "$_mf_pr" "fresh-process" "failed" "0" "unavailable" "unavailable" "unavailable" "$_mf_lbl" "$_actual" "false" "checksum_mismatch"
@@ -858,33 +868,33 @@ EOF
         record_unavailable "CMP-INT-03" "interp_int_loop" "interp" "java21-warm" "in-process-warm" "$_lcg_chk" "$REASON_java21_warm"
     fi
 
-    # Full-mode extra: CMP-INT-04 recursive fib(24)
+    # Full-mode extra: CMP-INT-04 recursive fib(28)
     if [ "$SMOKE" -eq 0 ]; then
-        _fib_spl="$SCRATCH/src/fib24.spl"
-        _fib_py="$SCRATCH/src/fib24.py"
-        _fib_js="$SCRATCH/src/fib24.js"
+        _fib_spl="$SCRATCH/src/fib28.spl"
+        _fib_py="$SCRATCH/src/fib28.py"
+        _fib_js="$SCRATCH/src/fib28.js"
         cat >"$_fib_spl" <<'EOF'
 fn fib(n: i64) -> i64:
     if n <= 1:
         return n
     fib(n - 1) + fib(n - 2)
 fn main():
-    print "fib24={fib(24)}"
+    print "fib28={fib(28)}"
 EOF
         cat >"$_fib_py" <<'EOF'
 def fib(n):
     return n if n <= 1 else fib(n - 1) + fib(n - 2)
-print(f"fib24={fib(24)}")
+print(f"fib28={fib(28)}")
 EOF
         cat >"$_fib_js" <<'EOF'
 function fib(n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
-console.log(`fib24=${fib(24)}`);
+console.log(`fib28=${fib(28)}`);
 EOF
-        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "simple-seed-interp" "fib24=46368" "fib24=46368" -- \
+        measure_fresh "CMP-INT-04" "interp_fib28" "interp" "simple-seed-interp" "fib28=317811" "fib28=317811" -- \
             env "SIMPLE_LIB=$ROOT/src" "$SIMPLE_SEED_BIN" run "$_fib_spl"
-        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "python3" "fib24=46368" "fib24=46368" -- \
+        measure_fresh "CMP-INT-04" "interp_fib28" "interp" "python3" "fib28=317811" "fib28=317811" -- \
             "$PYTHON_BIN" "$_fib_py"
-        measure_fresh "CMP-INT-04" "interp_fib24" "interp" "bun" "fib24=46368" "fib24=46368" -- \
+        measure_fresh "CMP-INT-04" "interp_fib28" "interp" "bun" "fib28=317811" "fib28=317811" -- \
             "$BUN_BIN" run "$_fib_js"
     fi
 }
@@ -1257,10 +1267,15 @@ run_axis_loader() {
     # CMP-LDR-19: CLI --version startup latency & peak RSS across producers
     _ver_c="$SCRATCH/src/ver_c.c"
     printf '#include <stdio.h>\nint main(void){puts("c-peer 1.0");return 0;}\n' >"$_ver_c"
+    _canon_ver=""
+    if [ -f "$ROOT/VERSION" ]; then
+        _canon_ver=$(tr -d ' \t\r\n' <"$ROOT/VERSION")
+    fi
+    [ -n "$_canon_ver" ] || _canon_ver="MISSING_VERSION_FILE"
 
-    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-selfhost-native" "__NONEMPTY__" "nonempty-version" -- \
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-selfhost-native" "__PREFIX__:Simple v${_canon_ver}" "Simple v${_canon_ver}" -- \
         "$SIMPLE_SELFHOST_BIN" --version
-    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-seed-interp" "__NONEMPTY__" "nonempty-version" -- \
+    measure_fresh "CMP-LDR-19" "loader_cli_version" "loader" "simple-seed-interp" "__PREFIX__:Simple Language v${_canon_ver}" "Simple Language v${_canon_ver}" -- \
         "$SIMPLE_SEED_BIN" --version
     if [ "$AVAIL_c_gcc_o3" = "1" ]; then
         _vbin=$(compile_c_cached "ver_c" "$_ver_c" 0)
@@ -1553,13 +1568,60 @@ MEASURED_COUNT=$(awk -F '\t' '$6=="complete"{n++} END{printf "%d", n+0}' "$METRI
 UNAVAIL_COUNT=$(awk -F '\t' '$6=="unavailable"{n++} END{printf "%d", n+0}' "$METRICS_TSV")
 FAILED_COUNT=$(awk -F '\t' '$6=="failed"{n++} END{printf "%d", n+0}' "$METRICS_TSV")
 
+CATALOG_DEFINED=96
+_cov_counts=$(awk -F '\t' '
+{
+    id = $1; prod = $4; st = $6; ok = $13
+    seen[id] = 1
+    if (st == "complete" || st == "failed") {
+        ran[id] = 1
+    }
+    if (st == "failed" || (st == "complete" && ok != "true")) {
+        bad[id] = 1
+    }
+    if (st == "complete" && ok == "true") {
+        good[id] = 1
+        if (prod == "simple-selfhost-native") {
+            rel_good[id] = 1
+        }
+        if (prod == "simple-c-rt" || prod == "simple-selfhost-native" || prod == "simple-seed-interp") {
+            has_simple[id] = 1
+        } else {
+            has_peer[id] = 1
+        }
+    }
+}
+END {
+    exec_n = 0; run_n = 0; corr_n = 0; cmp_n = 0; rel_n = 0
+    for (id in seen) {
+        exec_n++
+        if (id in ran) run_n++
+        if ((id in good) && !(id in bad)) corr_n++
+        if ((id in has_simple) && (id in has_peer) && !(id in bad)) cmp_n++
+        if ((id in rel_good) && !(id in bad)) rel_n++
+    }
+    printf "%d\t%d\t%d\t%d\t%d\n", exec_n, run_n, corr_n, cmp_n, rel_n
+}
+' "$METRICS_TSV")
+EXECUTABLE_CASES=$(printf '%s\n' "$_cov_counts" | awk -F '\t' '{print $1}')
+RUN_CASES=$(printf '%s\n' "$_cov_counts" | awk -F '\t' '{print $2}')
+CORRECT_CASES=$(printf '%s\n' "$_cov_counts" | awk -F '\t' '{print $3}')
+PEER_COMPARABLE_CASES=$(printf '%s\n' "$_cov_counts" | awk -F '\t' '{print $4}')
+CURRENT_RELEASE_CASES=$(printf '%s\n' "$_cov_counts" | awk -F '\t' '{print $5}')
+
 # ── Emit Receipt (SDN default, JSON on explicit --format json) ────────────────
 if [ "$FORMAT" = "sdn" ]; then
     {
         echo "# Carbon 96-Item Cross-Domain Benchmark Matrix Receipt (SDN)"
         echo "schema: \"carbon-96-matrix-v1\""
         echo "format: \"sdn\""
-        echo "catalog_items: 96"
+        echo "catalog_items: $CATALOG_DEFINED"
+        echo "catalog_defined: $CATALOG_DEFINED"
+        echo "executable_cases: $EXECUTABLE_CASES"
+        echo "run_cases: $RUN_CASES"
+        echo "correct_cases: $CORRECT_CASES"
+        echo "peer_comparable_cases: $PEER_COMPARABLE_CASES"
+        echo "current_release_cases: $CURRENT_RELEASE_CASES"
         echo "axis: \"$AXIS\""
         echo "mode: \"$MODE_LABEL\""
         echo "runs: $RUNS"
@@ -1582,6 +1644,12 @@ if [ "$FORMAT" = "sdn" ]; then
     } >"$OUT_PATH"
 else
     awk -F '\t' \
+        -v catalog_defined="$CATALOG_DEFINED" \
+        -v executable_cases="$EXECUTABLE_CASES" \
+        -v run_cases="$RUN_CASES" \
+        -v correct_cases="$CORRECT_CASES" \
+        -v peer_comparable_cases="$PEER_COMPARABLE_CASES" \
+        -v current_release_cases="$CURRENT_RELEASE_CASES" \
         -v axis="$AXIS" \
         -v mode="$MODE_LABEL" \
         -v runs="$RUNS" \
@@ -1611,7 +1679,13 @@ else
         printf "{\n"
         printf "  \"schema\": \"carbon-96-matrix-v1\",\n"
         printf "  \"format\": \"json\",\n"
-        printf "  \"catalog_items\": 96,\n"
+        printf "  \"catalog_items\": %d,\n", catalog_defined + 0
+        printf "  \"catalog_defined\": %d,\n", catalog_defined + 0
+        printf "  \"executable_cases\": %d,\n", executable_cases + 0
+        printf "  \"run_cases\": %d,\n", run_cases + 0
+        printf "  \"correct_cases\": %d,\n", correct_cases + 0
+        printf "  \"peer_comparable_cases\": %d,\n", peer_comparable_cases + 0
+        printf "  \"current_release_cases\": %d,\n", current_release_cases + 0
         printf "  \"axis\": %s,\n", jesc(axis)
         printf "  \"mode\": %s,\n", jesc(mode)
         printf "  \"runs\": %d,\n", runs + 0
