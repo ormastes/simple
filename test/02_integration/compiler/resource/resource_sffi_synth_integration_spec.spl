@@ -1,0 +1,71 @@
+# @req REQ-COMPILER-RESOURCE-001
+"""
+## Purpose and audience
+
+Purpose: integration of the real pure-Simple parser (`@sffi(...) resource Name`
+-> inert marker) with the resource registry's synthesized `.open()` /
+`.close()` symbols (todo 923 slice 1). Audience: compiler engineers.
+
+## Operator workflow
+
+1. Run `bin/simple test test/02_integration/compiler/resource/resource_sffi_synth_integration_spec.spl`.
+
+## Compatibility and limitations
+
+Source strings are fed to `parse_module_body()` because the seed parser reads a
+spec file's own syntax (see resource_decl_spec.spl). MIR Drop wiring is covered
+by test/01_unit/compiler/resource/resource_sffi_synth_spec.spl.
+"""
+
+use std.spec
+use std.spec.step
+use compiler.core.ast.{ast_reset, module_get_decls, decl_get_body}
+use compiler.core.ast.{expr_get_tag, expr_get_args, expr_get_str, EXPR_CALL}
+use compiler.core.parser.{parser_init_with_path, parser_has_errors}
+use compiler.core.parser_decls.{parse_module_body}
+use compiler.frontend.resource_registry.*
+
+fn declare_from_source(source: text) -> i64:
+    ast_reset()
+    parser_init_with_path(source, "resource_sffi_synth_integration_spec.spl")
+    parse_module_body()
+    if parser_has_errors():
+        panic("resource source must parse")
+    resource_registry_reset()
+    var declared = 0
+    for d in module_get_decls():
+        val body = decl_get_body(d)
+        if body.len() == 0:
+            continue
+        val call = body[0]
+        if expr_get_tag(call) != EXPR_CALL:
+            continue
+        val args = expr_get_args(call)
+        if args.len() < 2:
+            continue
+        resource_registry_declare(expr_get_str(args[0]), expr_get_str(args[1]))
+        declared = declared + 1
+    declared
+
+describe "parsed @sffi resource decl drives synthesized symbols":
+    it "synthesizes open/close from a prefix-only declaration":
+        step("Verify: File gets rt_io_file_open / rt_io_file_close")
+        val n = declare_from_source("@sffi(prefix: \"rt_io_file\", invalid: -1)\nresource File\n")
+        expect(n).to_equal(1)
+        expect(resource_open_symbol("File")).to_equal("rt_io_file_open")
+        expect(resource_release_symbol("File")).to_equal("rt_io_file_close")
+        expect(resource_synth_methods("File")).to_equal(["open", "close"])
+
+    it "honours an explicit release hook from the parsed attribute":
+        step("Verify: parsed release: overrides the prefix convention")
+        val n = declare_from_source("@sffi(prefix: \"rt_cuda_primary_ctx\", retain: rt_cuda_primary_ctx_retain, release: rt_cuda_primary_ctx_release, sharing: foreign)\nresource CudaPrimaryContext\n")
+        expect(n).to_equal(1)
+        expect(resource_release_symbol("CudaPrimaryContext")).to_equal("rt_cuda_primary_ctx_release")
+        expect(resource_method_symbol("CudaPrimaryContext", "open")).to_equal("rt_cuda_primary_ctx_open")
+
+    it "keeps two declarations independent":
+        step("Verify: per-resource symbols do not leak")
+        val n = declare_from_source("@sffi(prefix: \"rt_image\", invalid: 0)\nresource Image\n@sffi(prefix: \"rt_atomic_int\", sharing: wrapper)\nresource AtomicCounter\n")
+        expect(n).to_equal(2)
+        expect(resource_release_symbol("Image")).to_equal("rt_image_close")
+        expect(resource_release_symbol("AtomicCounter")).to_equal("rt_atomic_int_close")

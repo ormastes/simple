@@ -36,7 +36,7 @@ use compiler.mir.mir_lowering_types.{MirLowering, MirError, marker_map_without, 
 use compiler.mir.call_argument_slots_v1.{mir_call_argument_slots_v1}
 use compiler.mir._MirLowering.declaration_providers_v1.*
 use compiler.mir._MirLowering.resident_default_global_owner.*
-use compiler.frontend.resource_registry.{resource_is_declared}
+use compiler.frontend.resource_registry.{resource_is_declared, resource_release_symbol}
 use compiler.mir.mir_types.{LocalId, LocalKind, MirLocal, mir_type_probe_text}  # explicit: a glob is not an import-origin for surface projection
 use std.common.mcdc.model.{McdcSyntheticDecisionKeyV1, mcdc_authored_path_v1, mcdc_runtime_decision_id_v1, mcdc_synthetic_runtime_decision_id_v1, mcdc_path_in_instrumentation_scope}
 use compiler.semantics.rt_hal_tag.{rt_hal_compilation_requires_finalize}
@@ -791,6 +791,38 @@ impl MirLowering:
             case None:
                 false
 
+    fn resource_release_symbol_for_local(local_id: i64) -> text:
+        """todo 923 slice 1: the `@sffi(release: ...)` / `prefix + _close`
+        extern to run for a resource-owned local's Drop, or "" (fail closed)
+        when the local's type is not a declared resource or has no hook."""
+        val found = self.find_local_hir_type(local_id)
+        match found:
+            case Some(ht):
+                match ht.kind:
+                    case HirTypeKind.Isolated(inner):
+                        match inner.kind:
+                            case HirTypeKind.Named(sym, _):
+                                val sym_info = self.symbols.get_symbol_raw(sym.id)
+                                if sym_info.?:
+                                    resource_release_symbol(sym_info.name)
+                                else:
+                                    ""
+                            case _: ""
+                    case _: ""
+            case None: ""
+
+    me emit_resource_drop_with_release(local: LocalId):
+        """MirInstKind.Drop for a resource-owned local, followed by a call to
+        its release hook so the Drop edge actually frees the foreign handle."""
+        var b = self.builder
+        b.emit_drop(local)
+        self.builder = b
+        val release = self.resource_release_symbol_for_local(local.id)
+        if release != "":
+            var b_rel = self.builder
+            b_rel.emit_void_call(release, [local])
+            self.builder = b_rel
+
     me emit_pending_resource_drops(returned_local: LocalId?):
         """WP-E: emit a Drop (MirInstKind.Drop, mir_instruction_kinds.spl)
         for every resource-owned local registered in `self.
@@ -829,9 +861,7 @@ impl MirLowering:
                 case Some(r): r.id == local.id
                 case None: false
             if not already_consumed and not is_returned:
-                var b = self.builder
-                b.emit_drop(local)
-                self.builder = b
+                self.emit_resource_drop_with_release(local)
             i = i + 1
 
     me local_mir_type_of(local: LocalId) -> MirType?:
