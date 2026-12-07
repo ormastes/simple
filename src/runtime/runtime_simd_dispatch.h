@@ -24,7 +24,9 @@ int64_t rt_parser_lexical_mask_call_u8x32(int64_t function_address,
                                           int64_t source_address,
                                           int64_t needle);
 #include <stdbool.h>
-#include <string.h>
+#if !defined(SIMPLE_SIMD_ENGINE2D_FREESTANDING)
+#  include <string.h>
+#endif
 
 /* ================================================================
  * ML-KEM native SIMD NTT — kernel entry points
@@ -98,6 +100,16 @@ int64_t   rt_mlkem_modq_avx2_selfcheck(void);
 #  define SIMD_CAN_AVX2 0
 #endif
 
+/* x86_64 AVX-512 — runtime-detected via cpuid + XCR0 (0xE6) */
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    !(defined(__clang__) && defined(_MSC_VER)) && \
+    !defined(SIMPLE_RUNTIME_DISABLE_AVX2) && \
+    !defined(SIMPLE_RUNTIME_DISABLE_AVX512)
+#  define SIMD_CAN_AVX512 1
+#else
+#  define SIMD_CAN_AVX512 0
+#endif
+
 /* ARM NEON — compile-time on aarch64, runtime on armv7 */
 #if defined(__aarch64__) || defined(_M_ARM64)
 #  define SIMD_HAS_NEON 1
@@ -121,6 +133,22 @@ static inline bool simd_x86_avx512_os_state_usable_from_raw(
     const uint64_t xmm_ymm_opmask_zmm = UINT64_C(0xE6);
     return (cpuid_leaf1_ecx & xsave_osxsave) == xsave_osxsave &&
            (xcr0 & xmm_ymm_opmask_zmm) == xmm_ymm_opmask_zmm;
+}
+
+/* Stateless AVX-512 feature bits: bit 0 = AVX-512F, bit 1 = AVX-512BW,
+ * bit 2 = AVX-512DQ+CD+VL. Kept separate from simd_x86_features_from_raw
+ * so existing 3-bit query contracts stay unchanged. */
+static inline unsigned simd_x86_avx512_features_from_raw(
+        uint32_t max_leaf, uint32_t leaf1_ecx, uint32_t leaf7_ebx, uint64_t xcr0) {
+    if (max_leaf < 7) return 0;
+    if ((leaf1_ecx & (1U << 28)) == 0) return 0; /* AVX */
+    if (!simd_x86_avx512_os_state_usable_from_raw(leaf1_ecx, xcr0)) return 0;
+    if ((leaf7_ebx & (1U << 16)) == 0) return 0; /* AVX512F */
+    unsigned features = 1U;
+    if ((leaf7_ebx & (1U << 30)) != 0) features |= 2U; /* AVX512BW */
+    const uint32_t dq_cd_vl = (1U << 17) | (1U << 28) | (1U << 31);
+    if ((leaf7_ebx & dq_cd_vl) == dq_cd_vl) features |= 4U;
+    return features;
 }
 
 #if SIMD_HAS_X86 || defined(__i386__)
@@ -180,6 +208,22 @@ static inline unsigned simd_gnu_x86_usable_features(void) {
         leaf7_ebx = ebx;
     return simd_x86_features_from_raw(max_leaf, leaf1_ecx, leaf1_edx, leaf7_ebx, xcr0);
 }
+
+static inline unsigned simd_gnu_x86_avx512_features(void) {
+    const unsigned max_leaf = __get_cpuid_max(0, NULL);
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (max_leaf < 7 || !__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    const unsigned leaf1_ecx = ecx;
+    const unsigned avx_state = (1U << 26) | (1U << 27) | (1U << 28);
+    if ((leaf1_ecx & avx_state) != avx_state) return 0;
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    const uint64_t xcr0 = ((uint64_t)hi << 32) | lo;
+    unsigned leaf7_ebx = 0;
+    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+        leaf7_ebx = ebx;
+    return simd_x86_avx512_features_from_raw(max_leaf, leaf1_ecx, leaf7_ebx, xcr0);
+}
 #endif
 
 static inline int simd_detect_avx2(void) {
@@ -201,6 +245,40 @@ static inline int simd_detect_avx2(void) {
 #else
     return 0;
 #endif
+}
+
+static inline unsigned simd_detect_avx512_bits(void) {
+#if defined(SIMPLE_RUNTIME_FORCE_NO_AVX512) || defined(SIMPLE_RUNTIME_FORCE_NO_X86_XSTATE)
+    return 0;
+#elif SIMD_CAN_AVX512
+#  if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+    return simd_gnu_x86_avx512_features();
+#  elif defined(_MSC_VER)
+    int info[4];
+    __cpuid(info, 0);
+    const uint32_t max_leaf = (uint32_t)info[0];
+    if (max_leaf < 7) return 0;
+    __cpuid(info, 1);
+    const uint32_t leaf1_ecx = (uint32_t)info[2];
+    const uint32_t avx_state = (1U << 26) | (1U << 27) | (1U << 28);
+    if ((leaf1_ecx & avx_state) != avx_state) return 0;
+    const uint64_t xcr0 = (uint64_t)_xgetbv(0);
+    __cpuidex(info, 7, 0);
+    return simd_x86_avx512_features_from_raw(max_leaf, leaf1_ecx, (uint32_t)info[1], xcr0);
+#  else
+    return 0;
+#  endif
+#else
+    return 0;
+#endif
+}
+
+static inline int simd_detect_avx512f(void) {
+    return (simd_detect_avx512_bits() & 1U) != 0;
+}
+
+static inline int simd_detect_avx512bw(void) {
+    return (simd_detect_avx512_bits() & 3U) == 3U;
 }
 
 static inline int simd_detect_neon(void) {
