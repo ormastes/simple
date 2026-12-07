@@ -21,23 +21,29 @@ set -eu
 #   --warmups N                     unrecorded warmup rounds (default: 1)
 #   --compile-runs N                compile benchmark rounds (default: 1)
 #   --quick                         preset: --runs 3 --warmups 1 --compile-runs 1
-#   --out PATH                      output SDN receipt path
+#   --format sdn|json               output receipt format (default: sdn; json is explicit export only)
+#   --lane all|core|factorial|replay|bun-web   matrix lane selector (default: all)
+#   --out PATH                      output receipt path
+#   --only-exec LIST                comma-separated exec workloads to run
 #   --simple-native-compiler PATH   pure-Simple native compiler binary
+#   --simple-static-compiler PATH   static-packaged Simple native compiler binary
+#   --simple-shared-compiler PATH   shared-packaged Simple native compiler binary
 #   --simple-interp PATH            Simple interpreter binary (provenance labeled)
 #   --simple-seed PATH              Rust seed for the bootstrap-seed `compile --native`
 #                                   profile row (default: --simple-interp when it is a seed)
+#   --link-replay-manifest PATH     pre-captured SIMPLE_LINK_REPLAY_MANIFEST_OUT SDN manifest
 #   --help                          show this help
 # Set SIMPLE_COMPILER_PROVENANCE for the native compiler and SIMPLE_INTERP_PROVENANCE
 # for the interpreter CLI. Adjacent .provenance.env receipts are also discovered.
 #
 # Besides `metrics`, the receipt carries a hello-build profile per Simple
-# compiler: `compile_profile` (cold and warm wall/RSS on one cache dir),
-# `phases` (from the `[build] phase=` trace) and `children` (execve census via
-# `strace -ff`; `children_status: unavailable` when strace is absent, never 0).
-# Each compile profile log has a resource receipt with explicitly scoped CPU time.
+# compiler: `compile_profile`, `phases`, `children`, plus W5 extensions:
+# `factorial_matrix` (2x2x2 packaging sweep), `compile_only_replay`,
+# `link_only_replay` (consuming SIMPLE_LINK_REPLAY_MANIFEST_OUT), and
+# `bun_web_matrix` (Bun 1.4.5 + Go 1.27.4 comparators + minimal web app).
 
 usage() {
-    sed -n '16,36p' "$0"
+    sed -n '16,43p' "$0"
     printf '%s\n' '  --go-action-profile OUT_DIR SEED.go HELLO.go   capture a tracked Go Hello diagnostic'
 }
 
@@ -60,11 +66,16 @@ fi
 RUNS=5
 WARMUPS=1
 COMPILE_RUNS=1
+FORMAT="sdn"
+LANE="all"
 OUT_PATH=""
 ONLY_EXEC=""
 SIMPLE_NATIVE_COMPILER="${SIMPLE_NATIVE_COMPILER:-}"
+SIMPLE_STATIC_COMPILER="${SIMPLE_STATIC_COMPILER:-}"
+SIMPLE_SHARED_COMPILER="${SIMPLE_SHARED_COMPILER:-}"
 SIMPLE_INTERP_BIN="${SIMPLE_INTERP_BIN:-}"
 SIMPLE_SEED_BIN="${SIMPLE_SEED_BIN:-}"
+LINK_REPLAY_MANIFEST="${SIMPLE_LINK_REPLAY_MANIFEST_OUT:-}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -72,20 +83,37 @@ while [ "$#" -gt 0 ]; do
         --warmups) WARMUPS=${2:?missing warmups}; shift 2 ;;
         --compile-runs) COMPILE_RUNS=${2:?missing compile-runs}; shift 2 ;;
         --quick) RUNS=3; WARMUPS=1; COMPILE_RUNS=1; shift ;;
+        --format) FORMAT=${2:?missing format}; shift 2 ;;
+        --lane) LANE=${2:?missing lane}; shift 2 ;;
         --out) OUT_PATH=${2:?missing out path}; shift 2 ;;
         --only-exec) ONLY_EXEC=${2:?missing workload list}; shift 2 ;;
         --simple-native-compiler) SIMPLE_NATIVE_COMPILER=${2:?missing compiler}; shift 2 ;;
+        --simple-static-compiler) SIMPLE_STATIC_COMPILER=${2:?missing static compiler}; shift 2 ;;
+        --simple-shared-compiler) SIMPLE_SHARED_COMPILER=${2:?missing shared compiler}; shift 2 ;;
         --simple-interp) SIMPLE_INTERP_BIN=${2:?missing interp}; shift 2 ;;
         --simple-seed) SIMPLE_SEED_BIN=${2:?missing seed}; shift 2 ;;
+        --link-replay-manifest) LINK_REPLAY_MANIFEST=${2:?missing replay manifest}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
+case "$FORMAT" in
+    sdn|json) ;;
+    *) echo "error=invalid_format value=$FORMAT expected=sdn|json" >&2; exit 2 ;;
+esac
+case "$LANE" in
+    all|core|factorial|replay|bun-web) ;;
+    *) echo "error=invalid_lane value=$LANE expected=all|core|factorial|replay|bun-web" >&2; exit 2 ;;
+esac
 case "$RUNS:$WARMUPS:$COMPILE_RUNS" in
     *[!0-9:]*|:*|*:) echo "error=invalid_count" >&2; exit 2 ;;
 esac
-[ "$RUNS" -ge 3 ] || { echo "error=runs_must_be_at_least_3" >&2; exit 2; }
+if [ "$LANE" = all ] || [ "$LANE" = core ]; then
+    [ "$RUNS" -ge 3 ] || { echo "error=runs_must_be_at_least_3" >&2; exit 2; }
+else
+    [ "$RUNS" -ge 1 ] || { echo "error=runs_must_be_at_least_1" >&2; exit 2; }
+fi
 [ "$COMPILE_RUNS" -ge 1 ] || { echo "error=compile_runs_must_be_at_least_1" >&2; exit 2; }
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
@@ -95,7 +123,7 @@ cd "$ROOT"
 ARTIFACT_DIR="${FULL_MATRIX_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_language_full_matrix}"
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
-[ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
+[ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.$FORMAT"
 SCRATCH="$ARTIFACT_DIR/scratch"
 RT_CACHE_DIR="$ARTIFACT_DIR/rt_cache"
 rm -rf "$SCRATCH"
@@ -516,8 +544,9 @@ record_metric() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$@" >>"$METRICS_TSV"
 }
 
-# ── Generate Workloads ───────────────────────────────────────────────────────
+# ── Generate Workloads (core/all lanes only) ─────────────────────────────────
 SRC_DIR="$SCRATCH/src"
+if [ "$LANE" = all ] || [ "$LANE" = core ]; then
 
 # 1) startup_noop
 printf 'fn main():\n    pass\n' >"$SRC_DIR/noop.spl"
@@ -1020,16 +1049,18 @@ public class Parallel {
 }
 EOF
 
-# Reference oracle outputs (computed dynamically by python if available, else hardcoded verified values)
-ORACLE_HELLO="hello"
-ORACLE_MED=$($PYTHON_BIN "$SRC_DIR/medium.py" | tr -d '\r')
-ORACLE_INT=$($PYTHON_BIN "$SRC_DIR/int_loop.py" | tr -d '\r')
-ORACLE_FIB="fib30=832040"
-ORACLE_ARR=$($PYTHON_BIN "$SRC_DIR/array_sum.py" | tr -d '\r')
-ORACLE_STR="str_len=20000"
-ORACLE_PAR=$($PYTHON_BIN "$SRC_DIR/parallel.py" | tr -d '\r')
+    ORACLE_HELLO="hello"
+    ORACLE_MED=$($PYTHON_BIN "$SRC_DIR/medium.py" | tr -d '\r')
+    ORACLE_INT=$($PYTHON_BIN "$SRC_DIR/int_loop.py" | tr -d '\r')
+    ORACLE_FIB="fib30=832040"
+    ORACLE_ARR=$($PYTHON_BIN "$SRC_DIR/array_sum.py" | tr -d '\r')
+    ORACLE_STR="str_len=20000"
+    ORACLE_PAR=$($PYTHON_BIN "$SRC_DIR/parallel.py" | tr -d '\r')
 
-echo "oracles: med=$ORACLE_MED int=$ORACLE_INT fib=$ORACLE_FIB arr=$ORACLE_ARR str=$ORACLE_STR par=$ORACLE_PAR"
+    echo "oracles: med=$ORACLE_MED int=$ORACLE_INT fib=$ORACLE_FIB arr=$ORACLE_ARR str=$ORACLE_STR par=$ORACLE_PAR"
+else
+    ORACLE_HELLO="hello"
+fi
 
 # Helper to build Simple native binary and measure compile speed + RAM + storage
 compile_simple_native() {
@@ -1146,6 +1177,7 @@ build_simple_native_exec() {
 EXT=""
 [ "$IS_WINDOWS" = 1 ] && EXT=".exe"
 
+if [ "$LANE" = all ] || [ "$LANE" = core ]; then
 if [ -z "$ONLY_EXEC" ]; then
 for _pair in "tiny:hello" "medium:medium"; do
     _w="${_pair%%:*}"; _base="${_pair#*:}"
@@ -1256,6 +1288,7 @@ EOF
         record_metric "$_wk" "java" "compile" "unavailable" 0 0 0 0 0 0 0 "none" "$(tool_reason java)"
     fi
 done
+fi
 fi
 
 # Hello-build profile: cold + warm (same cache dir) wall/RSS, phase trace, and
@@ -1423,7 +1456,9 @@ EOF
 }
 
 HELLO_PROFILE_STATUS=available
-if [ -n "$ONLY_EXEC" ]; then
+if [ "$LANE" != all ] && [ "$LANE" != core ]; then
+    HELLO_PROFILE_STATUS=skipped-lane-filter
+elif [ -n "$ONLY_EXEC" ]; then
     HELLO_PROFILE_STATUS=skipped-exec-only
 elif [ "$IS_WINDOWS" = 1 ] &&
     { [ "$HOST_ARCH" != x86_64 ] || [ "${PROCESSOR_ARCHITEW6432:-}" = ARM64 ]; }; then
@@ -1620,19 +1655,116 @@ EOF
     fi
 }
 
-measure_exec_workload "startup_noop" "noop" "Noop" "__ANY__" "startup"
-measure_exec_workload "startup_hello" "hello" "Hello" "$ORACLE_HELLO" "startup"
-measure_exec_workload "run_int_loop" "int_loop" "IntLoop" "$ORACLE_INT" "run"
-measure_exec_workload "run_fib" "fib" "Fib" "$ORACLE_FIB" "run"
-measure_exec_workload "run_array_sum" "array_sum" "ArraySum" "$ORACLE_ARR" "run"
-measure_exec_workload "run_string_build" "str_build" "StrBuild" "$ORACLE_STR" "run"
-measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
+if [ "$LANE" = all ] || [ "$LANE" = core ]; then
+    measure_exec_workload "startup_noop" "noop" "Noop" "__ANY__" "startup"
+    measure_exec_workload "startup_hello" "hello" "Hello" "$ORACLE_HELLO" "startup"
+    measure_exec_workload "run_int_loop" "int_loop" "IntLoop" "$ORACLE_INT" "run"
+    measure_exec_workload "run_fib" "fib" "Fib" "$ORACLE_FIB" "run"
+    measure_exec_workload "run_array_sum" "array_sum" "ArraySum" "$ORACLE_ARR" "run"
+    measure_exec_workload "run_string_build" "str_build" "StrBuild" "$ORACLE_STR" "run"
+    measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
+fi
+
+# W5 lanes: 2x2x2 static/shared factorial sweep, isolated compile-only / link-only replay,
+# and Bun 1.4.5 + Go 1.27.4 comparators + minimal web app fixture.
+FACTORIAL_TSV="$SCRATCH/factorial_matrix.tsv"
+COMPILE_REPLAY_TSV="$SCRATCH/compile_only_replay.tsv"
+LINK_REPLAY_TSV="$SCRATCH/link_only_replay.tsv"
+BUN_WEB_TSV="$SCRATCH/bun_web_matrix.tsv"
+: >"$FACTORIAL_TSV"; : >"$COMPILE_REPLAY_TSV"; : >"$LINK_REPLAY_TSV"; : >"$BUN_WEB_TSV"
+FACTORIAL_STATUS=unavailable
+REPLAY_STATUS=unavailable
+BUN_WEB_STATUS=unavailable
+
+if [ "$LANE" = core ]; then
+    FACTORIAL_STATUS=skipped-lane-filter
+    REPLAY_STATUS=skipped-lane-filter
+    BUN_WEB_STATUS=skipped-lane-filter
+elif [ -n "$ONLY_EXEC" ]; then
+    FACTORIAL_STATUS=skipped-exec-only
+    REPLAY_STATUS=skipped-exec-only
+    BUN_WEB_STATUS=skipped-exec-only
+elif [ -z "$PYTHON_BIN" ]; then
+    FACTORIAL_STATUS=unavailable-python
+    REPLAY_STATUS=unavailable-python
+    BUN_WEB_STATUS=unavailable-python
+else
+    _w5_lane_arg="$LANE"
+    set -- "$PYTHON_BIN" "$(native_path "$ROOT/scripts/check/lib/cross_language_hello_build.py")" \
+        --mode w5-matrix --w5-lane "$_w5_lane_arg" \
+        --root "$(native_path "$ROOT")" --scratch "$(native_path "$SCRATCH")" --evidence "$(native_path "$ARTIFACT_DIR")" \
+        --runs "$RUNS" --warmups "$WARMUPS" --simple-backend "${SIMPLE_BACKEND:-llvm}" \
+        --shared-linker "${SIMPLE_SHARED_LINKER:-lld}" \
+        --runtime-c-profile "${SIMPLE_RUNTIME_C_PROFILE:-core}" \
+        --factorial-tsv "$(native_path "$FACTORIAL_TSV")" \
+        --compile-replay-tsv "$(native_path "$COMPILE_REPLAY_TSV")" \
+        --link-replay-tsv "$(native_path "$LINK_REPLAY_TSV")" \
+        --bun-web-tsv "$(native_path "$BUN_WEB_TSV")"
+    if [ "$IS_WINDOWS" = 1 ]; then
+        set -- "$@" --simple-target x86_64-pc-windows-gnu
+    fi
+    if is_avail simple_native; then
+        set -- "$@" --simple "$(native_path "$SIMPLE_NATIVE_COMPILER")"
+    fi
+    if [ -n "$SIMPLE_STATIC_COMPILER" ] && [ -x "$SIMPLE_STATIC_COMPILER" ]; then
+        set -- "$@" --simple-static-compiler "$(native_path "$SIMPLE_STATIC_COMPILER")"
+    fi
+    if [ -n "$SIMPLE_SHARED_COMPILER" ] && [ -x "$SIMPLE_SHARED_COMPILER" ]; then
+        set -- "$@" --simple-shared-compiler "$(native_path "$SIMPLE_SHARED_COMPILER")"
+    fi
+    if [ -n "$LINK_REPLAY_MANIFEST" ] && [ -f "$LINK_REPLAY_MANIFEST" ]; then
+        set -- "$@" --link-replay-manifest "$(native_path "$LINK_REPLAY_MANIFEST")"
+    fi
+    if is_avail bun; then
+        set -- "$@" --bun "$(native_path "$BUN_BIN")"
+    fi
+    if is_avail go; then
+        set -- "$@" --go "$(native_path "$GO_BIN")"
+    fi
+    "$@"
+    case "$LANE" in
+        all)
+            [ -s "$FACTORIAL_TSV" ] && FACTORIAL_STATUS=available
+            if [ -s "$COMPILE_REPLAY_TSV" ] || [ -s "$LINK_REPLAY_TSV" ]; then REPLAY_STATUS=available; fi
+            [ -s "$BUN_WEB_TSV" ] && BUN_WEB_STATUS=available
+            ;;
+        factorial)
+            [ -s "$FACTORIAL_TSV" ] && FACTORIAL_STATUS=available
+            REPLAY_STATUS=skipped-lane-filter
+            BUN_WEB_STATUS=skipped-lane-filter
+            ;;
+        replay)
+            FACTORIAL_STATUS=skipped-lane-filter
+            if [ -s "$COMPILE_REPLAY_TSV" ] || [ -s "$LINK_REPLAY_TSV" ]; then REPLAY_STATUS=available; fi
+            BUN_WEB_STATUS=skipped-lane-filter
+            ;;
+        bun-web)
+            FACTORIAL_STATUS=skipped-lane-filter
+            REPLAY_STATUS=skipped-lane-filter
+            [ -s "$BUN_WEB_TSV" ] && BUN_WEB_STATUS=available
+            ;;
+    esac
+fi
+
+if [ "$FORMAT" = json ] && [ -z "$PYTHON_BIN" ]; then
+    echo "error=json_export_requires_python" >&2
+    exit 2
+fi
+
+SDN_OUT_PATH="$OUT_PATH"
+if [ "$FORMAT" = json ]; then
+    SDN_OUT_PATH="$SCRATCH/receipt.sdn"
+fi
 
 # Emit canonical SDN receipt
 {
     echo "# Cross-language compiler, runtime, memory, storage & interpreter perf receipt (SDN)"
     echo '# Throughput codegen: Simple --opt-level=2, C -O2, rustc -C opt-level=2.'
     echo "schema: cross-language-full-matrix-v1"
+    echo "format: \"$FORMAT\""
+    echo "lane: \"$LANE\""
+    echo "bun_target_version: \"1.4.5\""
+    echo "go_target_version: \"1.27.4\""
     echo "host_os: \"$HOST_OS\""
     echo "host_arch: \"$HOST_ARCH\""
     echo "runs: $RUNS"
@@ -1649,6 +1781,9 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     echo "simple_seed_sha256: \"$( [ -n "$SIMPLE_SEED_BIN" ] && sha256_of "$SIMPLE_SEED_BIN")\""
     if [ ! -s "$CHILDREN_TSV" ]; then CHILDREN_STATUS=unavailable; fi
     echo "children_status: $CHILDREN_STATUS"
+    echo "factorial_status: $FACTORIAL_STATUS"
+    echo "replay_status: $REPLAY_STATUS"
+    echo "bun_web_status: $BUN_WEB_STATUS"
     echo ""
     echo "toolchains |lang, status, binary_path, sha256, version, admission, runtime_bytes|"
     tab=$(printf '\t')
@@ -1692,8 +1827,41 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     while IFS="$tab" read -r _wk _l _x _c; do
         echo "    $_wk, $_l, \"$_x\", $_c"
     done <"$CHILDREN_TSV"
-} >"$OUT_PATH"
+    echo ""
+    echo "factorial_matrix |cell_id, compiler_packaging, linker_invocation, target_runtime_linkage, simple_linker, simple_link_strategy, simple_runtime_c_profile, simple_runtime_shared, requested_mode, effective_mode, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, reason|"
+    while IFS="$tab" read -r _fcid _fcp _fli _ftr _fsl _fsls _frcp _frs _frm _fem _fst _fn _fc _fp50 _fp95 _frss _fab _frsn; do
+        _frsn=${_frsn%"$(printf '\r')"}
+        echo "    $_fcid, $_fcp, $_fli, $_ftr, $_fsl, $_fsls, $_frcp, $_frs, \"$_frm\", \"$_fem\", $_fst, $_fn, $_fc, $_fp50, $_fp95, $_frss, $_fab, \"$_frsn\""
+    done <"$FACTORIAL_TSV"
+    echo ""
+    echo "compile_only_replay |lang, action_kind, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, input_count, input_bytes, manifest_sha256, reason|"
+    while IFS="$tab" read -r _cl _cak _cst _cn _cc _cp50 _cp95 _crss _cab _cic _cib _csha _crsn; do
+        _crsn=${_crsn%"$(printf '\r')"}
+        echo "    $_cl, $_cak, $_cst, $_cn, $_cc, $_cp50, $_cp95, $_crss, $_cab, $_cic, $_cib, \"$_csha\", \"$_crsn\""
+    done <"$COMPILE_REPLAY_TSV"
+    echo ""
+    echo "link_only_replay |lang, linker_engine, link_strategy, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, input_count, input_bytes, manifest_sha256, reason|"
+    while IFS="$tab" read -r _ll _lle _lls _lst _ln _lc _lp50 _lp95 _lrss _lab _lic _lib _lsha _lrsn; do
+        _lrsn=${_lrsn%"$(printf '\r')"}
+        echo "    $_ll, $_lle, $_lls, $_lst, $_ln, $_lc, $_lp50, $_lp95, $_lrss, $_lab, $_lic, $_lib, \"$_lsha\", \"$_lrsn\""
+    done <"$LINK_REPLAY_TSV"
+    echo ""
+    echo "bun_web_matrix |workload, peer, phase, peer_version, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|"
+    while IFS="$tab" read -r _bwk _bpr _bph _bver _bst _bn _bc _bp50 _bp95 _brss _bab _bchk _brsn; do
+        _brsn=${_brsn%"$(printf '\r')"}
+        echo "    $_bwk, $_bpr, $_bph, \"$_bver\", $_bst, $_bn, $_bc, $_bp50, $_bp95, $_brss, $_bab, \"$_bchk\", \"$_brsn\""
+    done <"$BUN_WEB_TSV"
+} >"$SDN_OUT_PATH"
+
+if [ "$FORMAT" = json ]; then
+    "$PYTHON_BIN" "$(native_path "$ROOT/scripts/check/lib/cross_language_hello_build.py")" \
+        --mode sdn-to-json --sdn-in "$(native_path "$SDN_OUT_PATH")" --json-out "$(native_path "$OUT_PATH")"
+fi
 
 echo "receipt=$OUT_PATH"
+echo "format=$FORMAT"
+echo "lane=$LANE"
 echo "toolchains_count=$(wc -l <"$TOOL_TSV" | tr -d ' ')"
 echo "metrics_count=$(wc -l <"$METRICS_TSV" | tr -d ' ')"
+echo "factorial_count=$(wc -l <"$FACTORIAL_TSV" | tr -d ' ')"
+echo "bun_web_count=$(wc -l <"$BUN_WEB_TSV" | tr -d ' ')"
