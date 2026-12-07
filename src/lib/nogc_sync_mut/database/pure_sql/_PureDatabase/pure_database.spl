@@ -354,10 +354,7 @@ class PureDatabase:
         var avi: i32 = 0
         while avi < self._tbl_all_visible.len() as i32:
             self._tbl_all_visible[avi] = self._table_all_tuples_visible(avi)
-            if avi < self._tbl_pk_dirty.len() as i32:
-                self._tbl_pk_dirty[avi] = true
             avi = avi + 1
-        self._pk_flat = {}
         var msi: i32 = 0
         while msi < self._tbl_mvcc_stale.len() as i32:
             self._tbl_mvcc_stale[msi] = false
@@ -388,6 +385,30 @@ class PureDatabase:
             self.checkpoint()?
         Ok(())
 
+    me _resolve_table_idx(table: text) -> i32:
+        if self._tbl_name_idx.has(table):
+            return self._tbl_name_idx[table]
+        _find_idx(self._tbl_names, table)
+
+    me _resolve_col_idx(ti: i32, col: text) -> i32:
+        if ti < self._tbl_col_idx.len() as i32:
+            val cm = self._tbl_col_idx[ti]
+            if cm.has(col):
+                return cm[col]
+        _find_idx(self._tbl_cols[ti], col)
+
+    me _pk_set_entry(ti: i32, pk_txt: text, row_idx: i32):
+        if ti < self._tbl_pk_dirty.len() as i32 and not self._tbl_pk_dirty[ti]:
+            var pkm = self._tbl_pk_map[ti]
+            pkm[pk_txt] = row_idx
+            self._tbl_pk_map[ti] = pkm
+
+    me _pk_remove_entry(ti: i32, pk_txt: text):
+        if ti < self._tbl_pk_dirty.len() as i32 and not self._tbl_pk_dirty[ti]:
+            var pkm = self._tbl_pk_map[ti]
+            pkm.remove(pk_txt)
+            self._tbl_pk_map[ti] = pkm
+
     me _ensure_pk_map(ti: i32):
         if ti < 0 or ti >= self._tbl_pk_dirty.len() as i32:
             return
@@ -402,15 +423,6 @@ class PureDatabase:
         val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
         val tbl = self._tbl_data[ti]
         val snap = self._txn.snapshot()
-        val prefix = "{ti}:"
-        if not all_vis:
-            var di: i32 = 0
-            while di < typed.len() as i32:
-                if di < tbl.tuples.len() as i32 and not mvcc_is_visible(tbl.tuples[di], snap):
-                    val dead_row = typed[di]
-                    if pk_ci < dead_row.len() as i32:
-                        self._pk_flat.remove(prefix + dead_row[pk_ci].to_text())
-                di = di + 1
         var ri: i32 = 0
         while ri < typed.len() as i32:
             var row_visible = true
@@ -419,9 +431,7 @@ class PureDatabase:
             if row_visible:
                 val row = typed[ri]
                 if pk_ci < row.len() as i32:
-                    val pk_txt = row[pk_ci].to_text()
-                    pkm[pk_txt] = ri
-                    self._pk_flat[prefix + pk_txt] = ri
+                    pkm[row[pk_ci].to_text()] = ri
             ri = ri + 1
         self._tbl_pk_map[ti] = pkm
         self._tbl_pk_dirty[ti] = false
@@ -439,7 +449,7 @@ class PureDatabase:
             val tid = handle.txn_id
             var ri: i32 = start
             while ri < end:
-                tbl.insert(tid, _serialize_row(self._tbl_typed[ti][ri]))
+                tbl.insert(tid, "{ri}")
                 ri = ri + 1
             self._txn.commit(tid)
             self._tbl_data[ti] = tbl
@@ -477,21 +487,11 @@ class PureDatabase:
         DbRow(columns: cols_copy, values: self._copy_values(row_vals))
 
     me _query_key_direct(table: text, key_col: text, key_val: DbValue) -> Result<[DbRow], DbError>:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "QUERY", message: "no such table: {table}"))
         val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "QUERY", message: "no such column: {key_col}"))
         val key_txt = key_val.to_text()
@@ -509,7 +509,11 @@ class PureDatabase:
                 elif tidx >= 0 and tidx < tbl.tuples.len() as i32:
                     val snap = self._txn.snapshot()
                     if mvcc_is_visible(tbl.tuples[tidx], snap):
-                        rows.push(DbRow(columns: col_names, values: _deserialize_row(tbl.tuples[tidx].data)))
+                        val use_typed = typed.len() == tbl.tuples.len()
+                        if use_typed:
+                            rows.push(DbRow(columns: col_names, values: typed[tidx]))
+                        else:
+                            rows.push(DbRow(columns: col_names, values: _deserialize_row(tbl.tuples[tidx].data)))
             return Ok(rows)
         val snap = self._txn.snapshot()
         val visible = tbl.scan(snap)
@@ -523,34 +527,17 @@ class PureDatabase:
         Ok(rows)
 
     me count_by_key(table: text, key_col: text, key_val: DbValue) -> Result<DbValue, DbError>:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "COUNT_BY_KEY", message: "no such table: {table}"))
-        val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "COUNT_BY_KEY", message: "no such column: {key_col}"))
         val key_txt = key_val.to_text()
         self._ensure_mvcc_sync(ti)
-        val pk_clean = ti >= self._tbl_pk_dirty.len() as i32 or not self._tbl_pk_dirty[ti]
-        if pk_clean and kci == self._tbl_pk_col[ti]:
-            val flat_key = "{ti}:" + key_txt
-            if self._pk_flat.has(flat_key):
-                return Ok(DbValue.Integer(value: 1))
         self._ensure_pk_map(ti)
         if kci == self._tbl_pk_col[ti]:
-            val pkm = self._tbl_pk_map[ti]
-            if pkm.has(key_txt):
+            if self._tbl_pk_map[ti].has(key_txt):
                 return Ok(DbValue.Integer(value: 1))
             return Ok(DbValue.Integer(value: 0))
         val typed = self._tbl_typed[ti]
@@ -568,30 +555,14 @@ class PureDatabase:
         Ok(DbValue.Integer(value: count))
 
     me count_by_key_text(table: text, key_col: text, key_val: DbValue) -> text:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return "0"
-        val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return "0"
         val key_txt = key_val.to_text()
         self._ensure_mvcc_sync(ti)
-        val pk_clean = ti >= self._tbl_pk_dirty.len() as i32 or not self._tbl_pk_dirty[ti]
-        if pk_clean and kci == self._tbl_pk_col[ti]:
-            val flat_key = "{ti}:" + key_txt
-            if self._pk_flat.has(flat_key):
-                return "1"
         self._ensure_pk_map(ti)
         if kci == self._tbl_pk_col[ti]:
             if self._tbl_pk_map[ti].has(key_txt):
@@ -614,32 +585,23 @@ class PureDatabase:
     me get(table: text, key_col: text, key_val: DbValue) -> Result<DbRow?, DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "GET", message: "no such table: {table}"))
         val all_vis_fast = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
         val pk_match = ti < self._tbl_pk_name.len() as i32 and self._tbl_pk_name[ti] == key_col
         if all_vis_fast and pk_match:
-            val key_txt = key_val.to_text()
             if self._tbl_pk_dirty[ti]:
                 self._ensure_pk_map(ti)
-            val flat_key = "{ti}:" + key_txt
-            if self._pk_flat.has(flat_key):
-                val tidx = self._pk_flat[flat_key]
+            val pkm_fast = self._tbl_pk_map[ti]
+            val key_txt_fast = key_val.to_text()
+            if pkm_fast.has(key_txt_fast):
+                val tidx = pkm_fast[key_txt_fast]
                 if tidx >= 0 and tidx < self._tbl_typed[ti].len() as i32:
                     return Ok(Some(DbRow(columns: self._tbl_cols[ti], values: self._tbl_typed[ti][tidx])))
+            return Ok(None)
         val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "GET", message: "no such column: {key_col}"))
         val key_txt = key_val.to_text()
@@ -657,7 +619,7 @@ class PureDatabase:
                 if use_typed and tidx >= 0 and tidx < tbl.tuples.len() as i32:
                     val snap = self._txn.snapshot()
                     if mvcc_is_visible(tbl.tuples[tidx], snap):
-                        return Ok(Some(DbRow(columns: col_names, values: _deserialize_row(tbl.tuples[tidx].data))))
+                        return Ok(Some(DbRow(columns: col_names, values: typed[tidx])))
             return Ok(nil)
         if all_vis_fast:
             val n_typed = typed.len() as i32
@@ -769,11 +731,7 @@ class PureDatabase:
     me put(table: text, values: [DbValue]) -> Result<i64, DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "PUT", message: "no such table: {table}"))
         if values.len() != self._tbl_cols[ti].len():
@@ -788,126 +746,158 @@ class PureDatabase:
             typed_put.push(self._copy_values(values))
             self._tbl_typed[ti] = typed_put
             val pk_ci = self._tbl_pk_col[ti]
-            if pk_ci >= 0:
-                if pk_ci < values.len() as i32:
-                    val pk_txt = values[pk_ci].to_text()
-                    self._pk_flat["{ti}:" + pk_txt] = new_ri
-                    if ti < self._tbl_pk_dirty.len() as i32 and not self._tbl_pk_dirty[ti]:
-                        var pkm = self._tbl_pk_map[ti]
-                        pkm[pk_txt] = new_ri
-                        self._tbl_pk_map[ti] = pkm
+            if pk_ci >= 0 and pk_ci < values.len() as i32:
+                self._pk_set_entry(ti, values[pk_ci].to_text(), new_ri)
             self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
             self._last_rowid = self._tbl_rowids[ti]
             self._last_changes = 1
             if ti < self._tbl_mvcc_stale.len() as i32:
                 self._tbl_mvcc_stale[ti] = true
-            if ti < self._scan_cache_key.len() as i32:
+            if ti < self._scan_cache_key.len() as i32 and self._scan_cache_key[ti] != "":
                 self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
+            if ti < self._sel_cache_key.len() as i32 and self._sel_cache_key[ti] != "":
                 self._sel_cache_key[ti] = ""
-            self._mark_dirty()?
+            if not self._auto_checkpoint or self._in_transaction:
+                self._dirty = true
+            else:
+                self._mark_dirty()?
             return Ok(1)
         val handle = self._txn.begin()
         val tid = handle.txn_id
         var tbl = self._tbl_data[ti]
         val row_idx = tbl.tuples.len() as i32
-        tbl.insert(tid, _serialize_row(values))
+        tbl.insert(tid, "{row_idx}")
         self._tbl_data[ti] = tbl
         var typed_put = self._tbl_typed[ti]
         typed_put.push(self._copy_values(values))
         self._tbl_typed[ti] = typed_put
         val pk_ci = self._tbl_pk_col[ti]
-        if pk_ci >= 0:
-            if pk_ci < values.len() as i32:
-                val pk_txt = values[pk_ci].to_text()
-                self._pk_flat["{ti}:" + pk_txt] = row_idx
-                if ti < self._tbl_pk_dirty.len() as i32 and not self._tbl_pk_dirty[ti]:
-                    var pkm = self._tbl_pk_map[ti]
-                    pkm[pk_txt] = row_idx
-                    self._tbl_pk_map[ti] = pkm
+        if pk_ci >= 0 and pk_ci < values.len() as i32:
+            self._pk_set_entry(ti, values[pk_ci].to_text(), row_idx)
         self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
         self._last_rowid = self._tbl_rowids[ti]
         self._txn.commit(tid)
         self._last_changes = 1
-        if ti < self._scan_cache_key.len() as i32:
+        if ti < self._scan_cache_key.len() as i32 and self._scan_cache_key[ti] != "":
             self._scan_cache_key[ti] = ""
-        if ti < self._sel_cache_key.len() as i32:
+        if ti < self._sel_cache_key.len() as i32 and self._sel_cache_key[ti] != "":
             self._sel_cache_key[ti] = ""
         if ti < self._tbl_vis_xmax.len() as i32:
             self._tbl_vis_xmax[ti] = -1
         if ti < self._tbl_all_visible.len() as i32:
             self._tbl_all_visible[ti] = false
-        self._mark_dirty()?
+        if not self._auto_checkpoint or self._in_transaction:
+            self._dirty = true
+        else:
+            self._mark_dirty()?
         Ok(1)
+
+    me _delete_pk_row_at(ti: i32, tidx: i32, key_txt: text, all_vis: bool):
+        val pk_ci = self._tbl_pk_col[ti]
+        if all_vis:
+            var typed_fast = self._tbl_typed[ti]
+            val last_idx_fast = typed_fast.len() as i32 - 1
+            var tbl_fast = self._tbl_data[ti]
+            if tbl_fast.tuples.len() > 0:
+                if ti < self._tbl_mvcc_stale.len() as i32 and self._tbl_mvcc_stale[ti]:
+                    self._ensure_mvcc_sync(ti)
+                    tbl_fast = self._tbl_data[ti]
+                if tidx < tbl_fast.tuples.len() as i32:
+                    val last_tbl_idx = tbl_fast.tuples.len() as i32 - 1
+                    if tidx != last_tbl_idx:
+                        tbl_fast.tuples[tidx] = tbl_fast.tuples[last_tbl_idx]
+                    tbl_fast.tuples.pop()
+                    self._tbl_data[ti] = tbl_fast
+            self._pk_remove_entry(ti, key_txt)
+            if tidx != last_idx_fast:
+                val moved_row = typed_fast[last_idx_fast]
+                typed_fast[tidx] = moved_row
+                if pk_ci >= 0 and pk_ci < moved_row.len() as i32:
+                    self._pk_set_entry(ti, moved_row[pk_ci].to_text(), tidx)
+            typed_fast.pop()
+            self._tbl_typed[ti] = typed_fast
+        else:
+            val handle = self._txn.begin()
+            val tid = handle.txn_id
+            var tbl = self._tbl_data[ti]
+            var tdel = tbl.tuples[tidx]
+            tdel.header.xmax = tid
+            tbl.tuples[tidx] = tdel
+            self._tbl_data[ti] = tbl
+            self._txn.commit(tid)
+            self._pk_remove_entry(ti, key_txt)
+        self._invalidate_fts(ti)
+
+    me _apply_row_update_at(ti: i32, tidx: i32, old_vals: [DbValue], new_vals: [DbValue], all_vis: bool):
+        val pk_ci = self._tbl_pk_col[ti]
+        if all_vis:
+            var typed2 = self._tbl_typed[ti]
+            typed2[tidx] = new_vals
+            self._tbl_typed[ti] = typed2
+            if pk_ci >= 0 and pk_ci < new_vals.len() as i32 and pk_ci < old_vals.len() as i32:
+                val old_pk = old_vals[pk_ci].to_text()
+                val new_pk = new_vals[pk_ci].to_text()
+                if old_pk != new_pk:
+                    self._pk_remove_entry(ti, old_pk)
+                    self._pk_set_entry(ti, new_pk, tidx)
+        else:
+            val handle = self._txn.begin()
+            val tid = handle.txn_id
+            var tbl = self._tbl_data[ti]
+            var tdel = tbl.tuples[tidx]
+            tdel.header.xmax = tid
+            tbl.tuples[tidx] = tdel
+            val new_pos = tbl.tuples.len() as i32
+            tbl.insert(tid, "{new_pos}")
+            self._tbl_data[ti] = tbl
+            var typed2 = self._tbl_typed[ti]
+            typed2.push(new_vals)
+            self._tbl_typed[ti] = typed2
+            self._txn.commit(tid)
+            if pk_ci >= 0 and pk_ci < new_vals.len() as i32:
+                if pk_ci < old_vals.len() as i32:
+                    val old_pk = old_vals[pk_ci].to_text()
+                    val new_pk = new_vals[pk_ci].to_text()
+                    if old_pk != new_pk:
+                        self._pk_remove_entry(ti, old_pk)
+                    self._pk_set_entry(ti, new_pk, new_pos)
+                else:
+                    self._pk_set_entry(ti, new_vals[pk_ci].to_text(), new_pos)
+        self._invalidate_fts(ti)
 
     me delete_by_key(table: text, key_col: text, key_val: DbValue) -> Result<i64, DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "DELETE_BY_KEY", message: "no such table: {table}"))
-        val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "DELETE_BY_KEY", message: "no such column: {key_col}"))
         val all_vis_fast = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
-        val key_txt_fast = key_val.to_text()
-        if all_vis_fast and kci == self._tbl_pk_col[ti]:
-            val flat_key = "{ti}:" + key_txt_fast
-            var tidx_fast: i32 = -1
-            if self._pk_flat.has(flat_key):
-                tidx_fast = self._pk_flat[flat_key]
-            else:
-                self._ensure_pk_map(ti)
-                val pkm_fast = self._tbl_pk_map[ti]
-                if pkm_fast.has(key_txt_fast):
-                    tidx_fast = pkm_fast[key_txt_fast]
-            var typed_fast = self._tbl_typed[ti]
-            if tidx_fast >= 0 and tidx_fast < typed_fast.len() as i32:
-                val last_idx_fast = typed_fast.len() as i32 - 1
-                val pk_ci_fast = self._tbl_pk_col[ti]
+        val key_txt = key_val.to_text()
+        val pk_ci = self._tbl_pk_col[ti]
+        if pk_ci >= 0 and kci == pk_ci:
+            if not all_vis_fast:
                 self._ensure_mvcc_sync(ti)
-                var tbl_fast = self._tbl_data[ti]
-                if tidx_fast < tbl_fast.tuples.len() as i32:
-                    val last_tbl_idx = tbl_fast.tuples.len() as i32 - 1
-                    if tidx_fast != last_tbl_idx:
-                        tbl_fast.tuples[tidx_fast] = tbl_fast.tuples[last_tbl_idx]
-                    tbl_fast.tuples.pop()
-                    self._tbl_data[ti] = tbl_fast
-                self._pk_flat.remove(flat_key)
-                var pkm_new = self._tbl_pk_map[ti]
-                pkm_new.remove(key_txt_fast)
-                if tidx_fast != last_idx_fast:
-                    val moved_row = typed_fast[last_idx_fast]
-                    typed_fast[tidx_fast] = moved_row
-                    if pk_ci_fast >= 0 and pk_ci_fast < moved_row.len() as i32:
-                        val moved_pk = moved_row[pk_ci_fast].to_text()
-                        pkm_new[moved_pk] = tidx_fast
-                        self._pk_flat["{ti}:" + moved_pk] = tidx_fast
-                typed_fast.pop()
-                self._pk_flat.remove(flat_key)
-                self._tbl_pk_map[ti] = pkm_new
-                self._tbl_typed[ti] = typed_fast
-                self._invalidate_fts(ti)
-                if ti < self._scan_cache_key.len() as i32:
-                    self._scan_cache_key[ti] = ""
-                if ti < self._sel_cache_key.len() as i32:
-                    self._sel_cache_key[ti] = ""
-                if ti < self._tbl_vis_xmax.len() as i32:
-                    self._tbl_vis_xmax[ti] = -1
-                self._last_changes = 1
-                self._mark_dirty()?
-                return Ok(1)
+            self._ensure_pk_map(ti)
+            val pkm = self._tbl_pk_map[ti]
+            if pkm.has(key_txt):
+                val tidx = pkm[key_txt]
+                if all_vis_fast:
+                    if tidx >= 0 and tidx < self._tbl_typed[ti].len() as i32:
+                        self._delete_pk_row_at(ti, tidx, key_txt, true)
+                        self._last_changes = 1
+                        self._mark_dirty()?
+                        return Ok(1)
+                else:
+                    val tbl_d = self._tbl_data[ti]
+                    val snap_d = self._txn.snapshot()
+                    if tidx >= 0 and tidx < tbl_d.tuples.len() as i32 and mvcc_is_visible(tbl_d.tuples[tidx], snap_d):
+                        self._delete_pk_row_at(ti, tidx, key_txt, false)
+                        self._last_changes = 1
+                        self._mark_dirty()?
+                        return Ok(1)
             self._last_changes = 0
             return Ok(0)
         self._ensure_mvcc_sync(ti)
@@ -917,27 +907,19 @@ class PureDatabase:
         var tbl = self._tbl_data[ti]
         val typed = self._tbl_typed[ti]
         val use_typed = typed.len() == tbl.tuples.len()
-        val key_txt = key_val.to_text()
         var deleted: i64 = 0
         self._ensure_pk_map(ti)
-        if use_typed and kci == self._tbl_pk_col[ti]:
-            val pkm = self._tbl_pk_map[ti]
-            if pkm.has(key_txt):
-                val tidx = pkm[key_txt]
-                if tidx >= 0 and tidx < tbl.tuples.len() as i32:
-                    if mvcc_is_visible(tbl.tuples[tidx], snap):
-                        var tdel = tbl.tuples[tidx]
-                        tdel.header.xmax = tid
-                        tbl.tuples[tidx] = tdel
-                        deleted = 1
-        elif use_typed:
+        if use_typed:
             var dki: i32 = 0
             while dki < tbl.tuples.len() as i32:
                 if mvcc_is_visible(tbl.tuples[dki], snap):
                     val rv = typed[dki]
                     if kci < rv.len() as i32 and rv[kci].to_text() == key_txt:
-                        val del_data_dki = tbl.tuples[dki].data
-                        tbl.delete_matching(tid, del_data_dki)
+                        var tdel = tbl.tuples[dki]
+                        tdel.header.xmax = tid
+                        tbl.tuples[dki] = tdel
+                        if pk_ci >= 0 and pk_ci < rv.len() as i32:
+                            self._pk_remove_entry(ti, rv[pk_ci].to_text())
                         deleted = deleted + 1
                 dki = dki + 1
         else:
@@ -953,59 +935,36 @@ class PureDatabase:
         self._txn.commit(tid)
         if deleted > 0:
             self._invalidate_fts(ti)
-            if kci == self._tbl_pk_col[ti]:
-                self._pk_flat.remove("{ti}:" + key_txt)
-                var pkm2 = self._tbl_pk_map[ti]
-                pkm2.remove(key_txt)
-                self._tbl_pk_map[ti] = pkm2
-            self._tbl_pk_dirty[ti] = true
-            if ti < self._scan_cache_key.len() as i32:
-                self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
-                self._sel_cache_key[ti] = ""
-            if ti < self._tbl_vis_xmax.len() as i32:
-                self._tbl_vis_xmax[ti] = -1
+            if not use_typed:
+                self._tbl_pk_dirty[ti] = true
+            if ti < self._tbl_all_visible.len() as i32:
+                self._tbl_all_visible[ti] = false
         self._last_changes = deleted
-        if deleted > 0 and ti < self._tbl_all_visible.len() as i32:
-            self._tbl_all_visible[ti] = false
         self._mark_dirty()?
         Ok(deleted)
 
     me update_by_key(table: text, key_col: text, key_val: DbValue, col_updates: Dict<text, DbValue>) -> Result<i64, DbError>:
         if not self.is_open:
             return Err(DbError.Closed)
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_BY_KEY", message: "no such table: {table}"))
         val col_names = self._tbl_cols[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci < 0:
-            kci = _find_idx(col_names, key_col)
+        val kci = self._resolve_col_idx(ti, key_col)
         if kci < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_BY_KEY", message: "no such column: {key_col}"))
         val key_txt = key_val.to_text()
         val pk_ci = self._tbl_pk_col[ti]
-        self._ensure_mvcc_sync(ti)
         val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
+        if not all_vis:
+            self._ensure_mvcc_sync(ti)
         self._ensure_pk_map(ti)
+        var found_tidx: i32 = -1
         if all_vis:
-            var found_tidx: i32 = -1
-            if kci == pk_ci:
-                val flat_key_u = "{ti}:" + key_txt
-                if self._pk_flat.has(flat_key_u):
-                    found_tidx = self._pk_flat[flat_key_u]
-                else:
-                    val pkm_fb = self._tbl_pk_map[ti]
-                    if pkm_fb.has(key_txt):
-                        found_tidx = pkm_fb[key_txt]
+            if pk_ci >= 0 and kci == pk_ci:
+                val pkm_fb = self._tbl_pk_map[ti]
+                if pkm_fb.has(key_txt):
+                    found_tidx = pkm_fb[key_txt]
             else:
                 val typed_s = self._tbl_typed[ti]
                 var si: i32 = 0
@@ -1014,75 +973,29 @@ class PureDatabase:
                     if kci < rv.len() as i32 and rv[kci].to_text() == key_txt:
                         found_tidx = si
                     si = si + 1
-            if found_tidx < 0:
-                self._last_changes = 0
-                return Ok(0)
-            var typed2 = self._tbl_typed[ti]
-            val row_vals = typed2[found_tidx]
-            var new_vals: [DbValue] = []
-            var ci: i32 = 0
-            while ci < col_names.len() as i32:
-                val col = col_names[ci]
-                if col_updates.has(col):
-                    new_vals.push(col_updates[col])
-                else:
-                    new_vals.push(row_vals[ci])
-                ci = ci + 1
-            typed2[found_tidx] = new_vals
-            self._tbl_typed[ti] = typed2
-            var tbl_u = self._tbl_data[ti]
-            if found_tidx < tbl_u.tuples.len() as i32:
-                var tup_u = tbl_u.tuples[found_tidx]
-                tup_u.data = _serialize_row(new_vals)
-                tbl_u.tuples[found_tidx] = tup_u
-                self._tbl_data[ti] = tbl_u
-            if pk_ci >= 0 and pk_ci < new_vals.len() as i32:
-                val old_pk = row_vals[pk_ci].to_text()
-                val new_pk = new_vals[pk_ci].to_text()
-                if old_pk != new_pk:
-                    self._pk_flat.remove("{ti}:" + old_pk)
-                    self._pk_flat["{ti}:" + new_pk] = found_tidx
-                    var pkm2 = self._tbl_pk_map[ti]
-                    pkm2.remove(old_pk)
-                    pkm2[new_pk] = found_tidx
-                    self._tbl_pk_map[ti] = pkm2
-            self._invalidate_fts(ti)
-            if ti < self._scan_cache_key.len() as i32:
-                self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
-                self._sel_cache_key[ti] = ""
-            if ti < self._tbl_vis_xmax.len() as i32:
-                self._tbl_vis_xmax[ti] = -1
-            self._last_changes = 1
-            self._mark_dirty()?
-            return Ok(1)
-        val handle = self._txn.begin()
-        val tid = handle.txn_id
-        val snap = self._txn.snapshot()
-        var tbl = self._tbl_data[ti]
-        val typed = self._tbl_typed[ti]
-        val use_typed = typed.len() == tbl.tuples.len()
-        var found_tidx: i32 = -1
-        if use_typed and kci == pk_ci:
-            val pkm = self._tbl_pk_map[ti]
-            if pkm.has(key_txt):
-                val tidx = pkm[key_txt]
-                if tidx >= 0 and tidx < tbl.tuples.len() as i32:
-                    if mvcc_is_visible(tbl.tuples[tidx], snap):
+        else:
+            val snap = self._txn.snapshot()
+            val tbl = self._tbl_data[ti]
+            val typed = self._tbl_typed[ti]
+            val use_typed = typed.len() == tbl.tuples.len()
+            if use_typed and pk_ci >= 0 and kci == pk_ci:
+                val pkm = self._tbl_pk_map[ti]
+                if pkm.has(key_txt):
+                    val tidx = pkm[key_txt]
+                    if tidx >= 0 and tidx < tbl.tuples.len() as i32 and mvcc_is_visible(tbl.tuples[tidx], snap):
                         found_tidx = tidx
-        elif use_typed:
-            var si: i32 = 0
-            while si < tbl.tuples.len() as i32:
-                if mvcc_is_visible(tbl.tuples[si], snap):
-                    val rv = typed[si]
-                    if kci < rv.len() as i32 and rv[kci].to_text() == key_txt:
-                        found_tidx = si
-                si = si + 1
+            elif use_typed:
+                var si: i32 = 0
+                while si < tbl.tuples.len() as i32:
+                    if mvcc_is_visible(tbl.tuples[si], snap):
+                        val rv = typed[si]
+                        if kci < rv.len() as i32 and rv[kci].to_text() == key_txt:
+                            found_tidx = si
+                    si = si + 1
         if found_tidx < 0:
-            self._txn.commit(tid)
             self._last_changes = 0
             return Ok(0)
-        val row_vals = typed[found_tidx]
+        val row_vals = self._tbl_typed[ti][found_tidx]
         var new_vals: [DbValue] = []
         var ci: i32 = 0
         while ci < col_names.len() as i32:
@@ -1092,109 +1005,81 @@ class PureDatabase:
             else:
                 new_vals.push(row_vals[ci])
             ci = ci + 1
-        val old_data = tbl.tuples[found_tidx].data
-        tbl.delete_matching(tid, old_data)
-        val new_ser = _serialize_row(new_vals)
-        tbl.insert(tid, new_ser)
-        val new_pos = tbl.tuples.len() as i32 - 1
-        self._tbl_data[ti] = tbl
-        if use_typed:
-            var typed2 = self._tbl_typed[ti]
-            typed2.push(new_vals)
-            self._tbl_typed[ti] = typed2
-        if pk_ci >= 0 and pk_ci < new_vals.len() as i32:
-            var pkm2 = self._tbl_pk_map[ti]
-            if pk_ci < row_vals.len() as i32:
-                val old_pk = row_vals[pk_ci].to_text()
-                self._pk_flat.remove("{ti}:" + old_pk)
-                pkm2.remove(old_pk)
-            val new_pk = new_vals[pk_ci].to_text()
-            self._pk_flat["{ti}:" + new_pk] = new_pos
-            pkm2[new_pk] = new_pos
-            self._tbl_pk_map[ti] = pkm2
-            if ti < self._tbl_pk_dirty.len() as i32:
-                self._tbl_pk_dirty[ti] = true
-        self._txn.commit(tid)
-        self._invalidate_fts(ti)
-        if ti < self._tbl_all_visible.len() as i32:
-            self._tbl_all_visible[ti] = false
-        if ti < self._scan_cache_key.len() as i32:
-            self._scan_cache_key[ti] = ""
-        if ti < self._sel_cache_key.len() as i32:
-            self._sel_cache_key[ti] = ""
-        if ti < self._tbl_vis_xmax.len() as i32:
-            self._tbl_vis_xmax[ti] = -1
+        self._apply_row_update_at(ti, found_tidx, row_vals, new_vals, all_vis)
         self._last_changes = 1
         self._mark_dirty()?
         Ok(1)
 
     me update_value_by_key(table: text, key_col: text, key_val: DbValue, col: text, value: DbValue) -> Result<i64, DbError>:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(table):
-            ti = self._tbl_name_idx[table]
-        else:
-            ti = _find_idx(self._tbl_names, table)
+        if not self.is_open:
+            return Err(DbError.Closed)
+        val ti = self._resolve_table_idx(table)
         if ti < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_VALUE_BY_KEY", message: "no such table: {table}"))
-        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
-        if not all_vis:
-            var updates: Dict<text, DbValue> = {}
-            updates[col] = value
-            return self.update_by_key(table, key_col, key_val, updates)
-        val key_txt = key_val.to_text()
+        val kci = self._resolve_col_idx(ti, key_col)
+        if kci < 0:
+            return Err(DbError.QueryFailed(sql: "UPDATE_VALUE_BY_KEY", message: "no such column: {key_col}"))
         val pk_ci = self._tbl_pk_col[ti]
-        var kci: i32 = -1
-        if ti < self._tbl_col_idx.len() as i32:
-            val cm = self._tbl_col_idx[ti]
-            if cm.has(key_col):
-                kci = cm[key_col]
-        if kci != pk_ci:
+        if pk_ci < 0 or kci != pk_ci:
             var updates2: Dict<text, DbValue> = {}
             updates2[col] = value
             return self.update_by_key(table, key_col, key_val, updates2)
-        val ci = _find_idx(self._tbl_cols[ti], col)
+        val ci = self._resolve_col_idx(ti, col)
         if ci < 0:
             return Err(DbError.QueryFailed(sql: "UPDATE_VALUE_BY_KEY", message: "no such column: {col}"))
         if ci == pk_ci:
             var updates_pk: Dict<text, DbValue> = {}
             updates_pk[col] = value
             return self.update_by_key(table, key_col, key_val, updates_pk)
-        val flat_key = "{ti}:" + key_txt
-        var tidx: i32 = -1
-        if self._pk_flat.has(flat_key):
-            tidx = self._pk_flat[flat_key]
-        else:
+        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
+        if not all_vis:
+            self._ensure_mvcc_sync(ti)
+        if self._tbl_pk_dirty[ti]:
             self._ensure_pk_map(ti)
-            val pkm = self._tbl_pk_map[ti]
-            if pkm.has(key_txt):
-                tidx = pkm[key_txt]
+        val key_txt = key_val.to_text()
+        val pkm = self._tbl_pk_map[ti]
+        if not pkm.has(key_txt):
+            self._last_changes = 0
+            return Ok(0)
+        val tidx = pkm[key_txt]
         var typed = self._tbl_typed[ti]
         if tidx < 0 or tidx >= typed.len() as i32:
             self._last_changes = 0
             return Ok(0)
-        self._ensure_mvcc_sync(ti)
-        var row = typed[tidx]
-        if ci < row.len() as i32:
-            row[ci] = value
-            typed[tidx] = row
-            self._tbl_typed[ti] = typed
-            var tbl_uv = self._tbl_data[ti]
-            if tidx < tbl_uv.tuples.len() as i32:
-                var tup_uv = tbl_uv.tuples[tidx]
-                tup_uv.data = _serialize_row(row)
-                tbl_uv.tuples[tidx] = tup_uv
-                self._tbl_data[ti] = tbl_uv
-            self._invalidate_fts(ti)
-            if ti < self._scan_cache_key.len() as i32:
-                self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
-                self._sel_cache_key[ti] = ""
-            if ti < self._tbl_vis_xmax.len() as i32:
-                self._tbl_vis_xmax[ti] = -1
-            self._last_changes = 1
+        if all_vis:
+            var row = typed[tidx]
+            if ci < row.len() as i32:
+                row[ci] = value
+                typed[tidx] = row
+                self._tbl_typed[ti] = typed
+                self._invalidate_fts(ti)
+                self._last_changes = 1
+                if not self._auto_checkpoint or self._in_transaction:
+                    self._dirty = true
+                else:
+                    self._mark_dirty()?
+                return Ok(1)
+            return Ok(0)
+        val tbl_uv = self._tbl_data[ti]
+        if typed.len() != tbl_uv.tuples.len():
+            var updates_fb: Dict<text, DbValue> = {}
+            updates_fb[col] = value
+            return self.update_by_key(table, key_col, key_val, updates_fb)
+        val snap_uv = self._txn.snapshot()
+        if not mvcc_is_visible(tbl_uv.tuples[tidx], snap_uv):
+            self._last_changes = 0
+            return Ok(0)
+        val old_row = typed[tidx]
+        var new_row = self._copy_values(old_row)
+        if ci < new_row.len() as i32:
+            new_row[ci] = value
+        self._apply_row_update_at(ti, tidx, old_row, new_row, false)
+        self._last_changes = 1
+        if not self._auto_checkpoint or self._in_transaction:
+            self._dirty = true
+        else:
             self._mark_dirty()?
-            return Ok(1)
-        Ok(0)
+        Ok(1)
 
     me scan_all(table: text) -> Result<[DbRow], DbError>:
         if not self.is_open:
@@ -1394,24 +1279,27 @@ class PureDatabase:
             var tbl = self._tbl_data[ti]
             val typed = self._tbl_typed[ti]
             val use_typed = typed.len() == tbl.tuples.len()
+            val all_vis_ser = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
+            val row_prefix = "row|" + encoded_table_owner + "|"
+            val expected_cols = self._tbl_cols[ti].len()
             if use_typed:
                 var si: i32 = 0
-                while si < tbl.tuples.len() as i32:
-                    if mvcc_is_visible(tbl.tuples[si], snap):
-                        if typed[si].len() != self._tbl_cols[ti].len():
+                val n_tup = tbl.tuples.len() as i32
+                while si < n_tup:
+                    if all_vis_ser or mvcc_is_visible(tbl.tuples[si], snap):
+                        val row_ser = typed[si]
+                        if row_ser.len() != expected_cols:
                             return Err(DbError.Other(message: "PureDatabase row arity does not match table schema"))
-                        lines.push("row|" + encoded_table_owner + "|" +
-                            _pdb_v2_escape(_serialize_row_v2(typed[si])))
+                        lines.push(row_prefix + _pdb_v2_escape(_serialize_row_v2(row_ser)))
                     si = si + 1
             else:
                 val visible = tbl.scan(snap)
                 var ri: i32 = 0
                 while ri < visible.len() as i32:
                     val legacy_values = _deserialize_row(visible[ri])
-                    if legacy_values.len() != self._tbl_cols[ti].len():
+                    if legacy_values.len() != expected_cols:
                         return Err(DbError.Other(message: "PureDatabase row arity does not match table schema"))
-                    lines.push("row|" + encoded_table_owner + "|" +
-                        _pdb_v2_escape(_serialize_row_v2(legacy_values)))
+                    lines.push(row_prefix + _pdb_v2_escape(_serialize_row_v2(legacy_values)))
                     ri = ri + 1
             self._tbl_data[ti] = tbl
             ti = ti + 1
@@ -1777,29 +1665,36 @@ class PureDatabase:
         if not self.is_open:
             return Err(DbError.Closed)
         # Handle transaction control before parsing
-        if sql == "BEGIN":
-            return self._do_begin()
-        if sql == "COMMIT":
-            return self._do_commit()
-        if sql == "ROLLBACK":
-            return self._do_rollback()
-        val txn_cmd = _parse_txn_command(sql)
-        if txn_cmd == "BEGIN":
-            return self._do_begin()
-        if txn_cmd == "COMMIT":
-            return self._do_commit()
-        if txn_cmd == "ROLLBACK":
-            return self._do_rollback()
-        if params.len() == 1 and sql.starts_with("UPDATE ") and sql.ends_with(" WHERE id = ?"):
-            val parts = sql.split(" ")
-            if parts.len() == 10 and parts[2] == "SET" and parts[4] == "=" and parts[6] == "WHERE" and parts[7] == "id" and parts[8] == "=":
-                var updates: Dict<text, DbValue> = {}
-                updates[parts[3]] = _parse_literal(parts[5])
-                return self.update_by_key(parts[1], "id", params[0], updates)
-        if params.len() == 1 and sql.starts_with("DELETE FROM ") and sql.ends_with(" WHERE id = ?"):
-            val parts2 = sql.split(" ")
-            if parts2.len() == 7 and parts2[0] == "DELETE" and parts2[1] == "FROM" and parts2[3] == "WHERE" and parts2[4] == "id" and parts2[5] == "=":
-                return self.delete_by_key(parts2[2], "id", params[0])
+        if params.len() == 0:
+            if sql == "BEGIN":
+                return self._do_begin()
+            if sql == "COMMIT":
+                return self._do_commit()
+            if sql == "ROLLBACK":
+                return self._do_rollback()
+            val txn_cmd = _parse_txn_command(sql)
+            if txn_cmd == "BEGIN":
+                return self._do_begin()
+            if txn_cmd == "COMMIT":
+                return self._do_commit()
+            if txn_cmd == "ROLLBACK":
+                return self._do_rollback()
+        elif params.len() == 2 and sql.starts_with("UPDATE ") and sql.ends_with(" = ? WHERE id = ?"):
+            val set_pos = sql.index_of(" SET ")
+            if set_pos > 7:
+                val tbl_upd = sql.slice(7, set_pos)
+                val col_upd = sql.slice(set_pos + 5, sql.len() - 17)
+                if not tbl_upd.contains(" ") and not col_upd.contains(" "):
+                    return self.update_value_by_key(tbl_upd, "id", params[1], col_upd, params[0])
+        elif params.len() == 1:
+            if sql.starts_with("DELETE FROM ") and sql.ends_with(" WHERE id = ?"):
+                val tbl_del = sql.slice(12, sql.len() - 13)
+                if not tbl_del.contains(" "):
+                    return self.delete_by_key(tbl_del, "id", params[0])
+            elif sql.starts_with("UPDATE ") and sql.ends_with(" WHERE id = ?"):
+                val parts = sql.split(" ")
+                if parts.len() == 10 and parts[2] == "SET" and parts[4] == "=" and parts[6] == "WHERE" and parts[7] == "id" and parts[8] == "=":
+                    return self.update_value_by_key(parts[1], "id", params[0], parts[3], _parse_literal(parts[5]))
         # Handle ALTER TABLE before parsing
         val alter_parts = _parse_alter_table(sql)
         if alter_parts.len() == 3:
@@ -3100,17 +2995,20 @@ class PureDatabase:
         candidate
 
     me _do_insert(ins: SqlInsert, params: [DbValue]) -> Result<i64, DbError>:
-        val ti = _find_idx(self._tbl_names, ins.table)
+        val ti = self._resolve_table_idx(ins.table)
         if ti < 0:
             return Err(DbError.QueryFailed(
                 sql: "INSERT",
                 message: "no such table: {ins.table}"
             ))
+        val was_all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
         self._ensure_mvcc_sync(ti)
+        self._ensure_pk_map(ti)
         val col_names = self._tbl_cols[ti]
         var ins_cols = ins.columns
         if ins_cols.len() == 0:
             ins_cols = col_names
+        val pk_ci = self._tbl_pk_col[ti]
         val handle = self._txn.begin()
         val tid = handle.txn_id
         var inserted: i64 = 0
@@ -3131,11 +3029,10 @@ class PureDatabase:
             # next free rowid. Until 2026-10-20 the column stayed NULL while
             # `last_insert_rowid` advanced, so every autoincrement consumer
             # (enterprise_store ordered reads, UiAccessStore) read NULL ids.
-            val auto_pk_ci = self._tbl_pk_col[ti]
-            if auto_pk_ci >= 0 and auto_pk_ci < row_vals.len() as i32 and row_vals[auto_pk_ci].is_null():
-                if self._pk_col_is_integer(ti, auto_pk_ci):
+            if pk_ci >= 0 and pk_ci < row_vals.len() as i32 and row_vals[pk_ci].is_null():
+                if self._pk_col_is_integer(ti, pk_ci):
                     val auto_id = self._next_free_rowid(ti)
-                    row_vals[auto_pk_ci] = DbValue.Integer(value: auto_id)
+                    row_vals[pk_ci] = DbValue.Integer(value: auto_id)
                     # The counter below advances by one, so `_last_rowid`
                     # equals the id actually stored.
                     self._tbl_rowids[ti] = auto_id - 1
@@ -3152,14 +3049,8 @@ class PureDatabase:
             var typed = self._tbl_typed[ti]
             typed.push(row_vals)
             self._tbl_typed[ti] = typed
-            val pk_ci = self._tbl_pk_col[ti]
             if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
-                self._ensure_pk_map(ti)
-                var pkm = self._tbl_pk_map[ti]
-                val pk_txt_ins = row_vals[pk_ci].to_text()
-                pkm[pk_txt_ins] = tuple_pos
-                self._tbl_pk_map[ti] = pkm
-                self._pk_flat["{ti}:" + pk_txt_ins] = tuple_pos
+                self._pk_set_entry(ti, row_vals[pk_ci].to_text(), tuple_pos)
             self._tbl_rowids[ti] = self._tbl_rowids[ti] + 1
             self._last_rowid = self._tbl_rowids[ti]
             # Incremental FTS: add document if FTS index is built
@@ -3186,7 +3077,7 @@ class PureDatabase:
             vi = vi + 1
         self._txn.commit(tid)
         self._last_changes = inserted
-        if inserted > 0 and ti >= 0 and ti < self._tbl_all_visible.len() as i32:
+        if inserted > 0 and not was_all_vis and ti < self._tbl_all_visible.len() as i32:
             self._tbl_all_visible[ti] = false
         if inserted > 0:
             # Drop the per-table parameter-free SELECT/scan result slots. They
@@ -3196,10 +3087,10 @@ class PureDatabase:
             # the `?`-bound form (which never consults the slot) already saw
             # the row. The FTS index is maintained incrementally above and is
             # deliberately not invalidated here.
-            if ti < self._sel_cache_key.len() as i32:
+            if ti < self._sel_cache_key.len() as i32 and self._sel_cache_key[ti] != "":
                 self._sel_cache_key[ti] = ""
                 self._sel_cache_res[ti] = []
-            if ti < self._scan_cache_key.len() as i32:
+            if ti < self._scan_cache_key.len() as i32 and self._scan_cache_key[ti] != "":
                 self._scan_cache_key[ti] = ""
                 self._scan_cache_res[ti] = []
         self._mark_dirty()?
@@ -3263,10 +3154,15 @@ class PureDatabase:
                     ri = ri + 1
             self._tbl_data[ti] = tbl
             if found_tidx >= 0:
-                # Replace: delete old tuple, insert serialized new one
+                # Replace: mark old tuple deleted, insert new placeholder tuple
                 var tbl2 = self._tbl_data[ti]
-                val old_data = tbl2.tuples[found_tidx].data
-                tbl2.delete_matching(tid, old_data)
+                if use_typed_upsert:
+                    var tdel = tbl2.tuples[found_tidx]
+                    tdel.header.xmax = tid
+                    tbl2.tuples[found_tidx] = tdel
+                else:
+                    val old_data = tbl2.tuples[found_tidx].data
+                    tbl2.delete_matching(tid, old_data)
                 val new_tuple_pos = tbl2.tuples.len() as i32
                 tbl2.insert(tid, "{new_tuple_pos}")
                 self._tbl_data[ti] = tbl2
@@ -3274,6 +3170,8 @@ class PureDatabase:
                 var typed3 = self._tbl_typed[ti]
                 typed3.push(row_vals)
                 self._tbl_typed[ti] = typed3
+                if ti < self._tbl_pk_dirty.len() as i32 and self._tbl_pk_col[ti] >= 0:
+                    self._tbl_pk_dirty[ti] = true
             else:
                 # Insert new row using typed fast path
                 var tbl3 = self._tbl_data[ti]
@@ -3830,30 +3728,33 @@ class PureDatabase:
     # ── Internal: UPDATE ─────────────────────────────────────────────────
 
     me _do_update(upd: SqlUpdate, params: [DbValue]) -> Result<i64, DbError>:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(upd.table):
-            ti = self._tbl_name_idx[upd.table]
-        else:
-            ti = _find_idx(self._tbl_names, upd.table)
+        val ti = self._resolve_table_idx(upd.table)
         if ti < 0:
             return Err(DbError.QueryFailed(
                 sql: "UPDATE",
                 message: "no such table: {upd.table}"
             ))
-        self._ensure_mvcc_sync(ti)
         val col_names = self._tbl_cols[ti]
         val pk_ci = self._tbl_pk_col[ti]
+        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
         if pk_ci >= 0:
             val pk_eq = _extract_pk_eq_params(upd.where_expr, col_names, pk_ci, params)
             if pk_eq != "":
+                if not all_vis:
+                    self._ensure_mvcc_sync(ti)
                 self._ensure_pk_map(ti)
                 val pkm = self._tbl_pk_map[ti]
                 if pkm.has(pk_eq):
                     val tidx = pkm[pk_eq]
                     val typed_rows = self._tbl_typed[ti]
-                    var tbl_f = self._tbl_data[ti]
-                    val snap_f = self._txn.snapshot()
-                    if tidx >= 0 and tidx < typed_rows.len() as i32 and tidx < tbl_f.tuples.len() as i32 and mvcc_is_visible(tbl_f.tuples[tidx], snap_f):
+                    var can_update = false
+                    if all_vis:
+                        can_update = tidx >= 0 and tidx < typed_rows.len() as i32
+                    else:
+                        val tbl_f = self._tbl_data[ti]
+                        val snap_f = self._txn.snapshot()
+                        can_update = tidx >= 0 and tidx < typed_rows.len() as i32 and tidx < tbl_f.tuples.len() as i32 and mvcc_is_visible(tbl_f.tuples[tidx], snap_f)
+                    if can_update:
                         val row_vals = typed_rows[tidx]
                         var new_vals: [DbValue] = []
                         var ci: i32 = 0
@@ -3865,40 +3766,13 @@ class PureDatabase:
                             else:
                                 new_vals.push(row_vals[ci])
                             ci = ci + 1
-                        val handle_f = self._txn.begin()
-                        val tid_f = handle_f.txn_id
-                        val old_data = tbl_f.tuples[tidx].data
-                        tbl_f.delete_matching(tid_f, old_data)
-                        tbl_f.insert(tid_f, _serialize_row(new_vals))
-                        val new_pos = tbl_f.tuples.len() as i32 - 1
-                        self._tbl_data[ti] = tbl_f
-                        var typed2 = self._tbl_typed[ti]
-                        typed2.push(new_vals)
-                        self._tbl_typed[ti] = typed2
-                        self._txn.commit(tid_f)
-                        self._invalidate_fts(ti)
-                        self._pk_flat.remove("{ti}:" + pk_eq)
-                        var pkm_upd = self._tbl_pk_map[ti]
-                        pkm_upd.remove(pk_eq)
-                        if pk_ci < new_vals.len() as i32:
-                            val new_pk = new_vals[pk_ci].to_text()
-                            self._pk_flat["{ti}:" + new_pk] = new_pos
-                            pkm_upd[new_pk] = new_pos
-                        self._tbl_pk_map[ti] = pkm_upd
-                        if ti < self._tbl_all_visible.len() as i32:
-                            self._tbl_all_visible[ti] = false
-                        self._tbl_pk_dirty[ti] = true
-                        if ti < self._scan_cache_key.len() as i32:
-                            self._scan_cache_key[ti] = ""
-                        if ti < self._sel_cache_key.len() as i32:
-                            self._sel_cache_key[ti] = ""
-                        if ti < self._tbl_vis_xmax.len() as i32:
-                            self._tbl_vis_xmax[ti] = -1
+                        self._apply_row_update_at(ti, tidx, row_vals, new_vals, all_vis)
                         self._last_changes = 1
                         self._mark_dirty()?
                         return Ok(1)
                 self._last_changes = 0
                 return Ok(0)
+        self._ensure_mvcc_sync(ti)
         val handle = self._txn.begin()
         val tid = handle.txn_id
         val snap = self._txn.snapshot()
@@ -3908,6 +3782,7 @@ class PureDatabase:
         var updated: i64 = 0
         val orig_len_u = tbl.tuples.len() as i32
         if use_typed:
+            self._ensure_pk_map(ti)
             var ui: i32 = 0
             while ui < orig_len_u:
                 if mvcc_is_visible(tbl.tuples[ui], snap):
@@ -3923,14 +3798,23 @@ class PureDatabase:
                             else:
                                 new_vals.push(row_vals[ci])
                             ci = ci + 1
-                        val old_data = tbl.tuples[ui].data
-                        tbl.delete_matching(tid, old_data)
-                        tbl.insert(tid, _serialize_row(new_vals))
+                        var tdel = tbl.tuples[ui]
+                        tdel.header.xmax = tid
+                        tbl.tuples[ui] = tdel
+                        val new_pos = tbl.tuples.len() as i32
+                        tbl.insert(tid, "{new_pos}")
                         var typed2 = self._tbl_typed[ti]
                         typed2.push(new_vals)
                         self._tbl_typed[ti] = typed2
-                        if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
-                            self._pk_flat.remove("{ti}:" + row_vals[pk_ci].to_text())
+                        if pk_ci >= 0 and pk_ci < new_vals.len() as i32:
+                            if pk_ci < row_vals.len() as i32:
+                                val old_pk = row_vals[pk_ci].to_text()
+                                val new_pk = new_vals[pk_ci].to_text()
+                                if old_pk != new_pk:
+                                    self._pk_remove_entry(ti, old_pk)
+                                self._pk_set_entry(ti, new_pk, new_pos)
+                            else:
+                                self._pk_set_entry(ti, new_vals[pk_ci].to_text(), new_pos)
                         updated = updated + 1
                 ui = ui + 1
         else:
@@ -3952,24 +3836,17 @@ class PureDatabase:
                         ci = ci + 1
                     tbl.delete_matching(tid, old_data)
                     tbl.insert(tid, _serialize_row(new_vals))
-                    if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
-                        self._pk_flat.remove("{ti}:" + row_vals[pk_ci].to_text())
                     updated = updated + 1
                 ri = ri + 1
         self._tbl_data[ti] = tbl
         self._txn.commit(tid)
         if updated > 0:
             self._invalidate_fts(ti)
-            if ti >= 0 and ti < self._tbl_all_visible.len() as i32:
+            if ti < self._tbl_all_visible.len() as i32:
                 self._tbl_all_visible[ti] = false
-            self._tbl_pk_map[ti] = {}
-            self._tbl_pk_dirty[ti] = true
-            if ti < self._scan_cache_key.len() as i32:
-                self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
-                self._sel_cache_key[ti] = ""
-            if ti < self._tbl_vis_xmax.len() as i32:
-                self._tbl_vis_xmax[ti] = -1
+            if not use_typed:
+                self._tbl_pk_map[ti] = {}
+                self._tbl_pk_dirty[ti] = true
         self._last_changes = updated
         self._mark_dirty()?
         Ok(updated)
@@ -3977,56 +3854,41 @@ class PureDatabase:
     # ── Internal: DELETE ─────────────────────────────────────────────────
 
     me _do_delete(del: SqlDelete, params: [DbValue]) -> Result<i64, DbError>:
-        var ti: i32 = -1
-        if self._tbl_name_idx.has(del.table):
-            ti = self._tbl_name_idx[del.table]
-        else:
-            ti = _find_idx(self._tbl_names, del.table)
+        val ti = self._resolve_table_idx(del.table)
         if ti < 0:
             return Err(DbError.QueryFailed(
                 sql: "DELETE",
                 message: "no such table: {del.table}"
             ))
-        self._ensure_mvcc_sync(ti)
         val col_names = self._tbl_cols[ti]
         val pk_ci = self._tbl_pk_col[ti]
+        val all_vis = ti < self._tbl_all_visible.len() as i32 and self._tbl_all_visible[ti]
         if pk_ci >= 0:
             val pk_eq = _extract_pk_eq_params(del.where_expr, col_names, pk_ci, params)
             if pk_eq != "":
+                if not all_vis:
+                    self._ensure_mvcc_sync(ti)
                 self._ensure_pk_map(ti)
                 val pkm = self._tbl_pk_map[ti]
                 if pkm.has(pk_eq):
                     val tidx = pkm[pk_eq]
-                    var tbl_f = self._tbl_data[ti]
-                    if tidx >= 0 and tidx < tbl_f.tuples.len() as i32:
-                        val handle_f = self._txn.begin()
-                        val tid_f = handle_f.txn_id
-                        val snap_f = self._txn.snapshot()
-                        if mvcc_is_visible(tbl_f.tuples[tidx], snap_f):
-                            val del_data_f = tbl_f.tuples[tidx].data
-                            tbl_f.delete_matching(tid_f, del_data_f)
-                            self._tbl_data[ti] = tbl_f
-                            self._txn.commit(tid_f)
-                            self._invalidate_fts(ti)
-                            self._pk_flat.remove("{ti}:" + pk_eq)
-                            var pkm_del = self._tbl_pk_map[ti]
-                            pkm_del.remove(pk_eq)
-                            self._tbl_pk_map[ti] = pkm_del
-                            if ti < self._tbl_all_visible.len() as i32:
-                                self._tbl_all_visible[ti] = false
-                            self._tbl_pk_dirty[ti] = true
-                            if ti < self._scan_cache_key.len() as i32:
-                                self._scan_cache_key[ti] = ""
-                            if ti < self._sel_cache_key.len() as i32:
-                                self._sel_cache_key[ti] = ""
-                            if ti < self._tbl_vis_xmax.len() as i32:
-                                self._tbl_vis_xmax[ti] = -1
+                    if all_vis:
+                        if tidx >= 0 and tidx < self._tbl_typed[ti].len() as i32:
+                            self._delete_pk_row_at(ti, tidx, pk_eq, true)
                             self._last_changes = 1
                             self._mark_dirty()?
                             return Ok(1)
-                        self._txn.commit(tid_f)
+                    else:
+                        val tbl_f = self._tbl_data[ti]
+                        val snap_f = self._txn.snapshot()
+                        if tidx >= 0 and tidx < tbl_f.tuples.len() as i32 and mvcc_is_visible(tbl_f.tuples[tidx], snap_f):
+                            self._delete_pk_row_at(ti, tidx, pk_eq, false)
+                            self._last_changes = 1
+                            self._mark_dirty()?
+                            return Ok(1)
                 self._last_changes = 0
                 return Ok(0)
+        self._ensure_mvcc_sync(ti)
         val handle = self._txn.begin()
         val tid = handle.txn_id
         val snap = self._txn.snapshot()
@@ -4036,15 +3898,17 @@ class PureDatabase:
         var deleted: i64 = 0
         val orig_len_d = tbl.tuples.len() as i32
         if use_typed:
+            self._ensure_pk_map(ti)
             var di: i32 = 0
             while di < orig_len_d:
                 if mvcc_is_visible(tbl.tuples[di], snap):
                     val row_vals = typed[di]
                     if _check_where(del.where_expr, col_names, row_vals, params):
-                        val del_data_di = tbl.tuples[di].data
-                        tbl.delete_matching(tid, del_data_di)
+                        var tdel = tbl.tuples[di]
+                        tdel.header.xmax = tid
+                        tbl.tuples[di] = tdel
                         if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
-                            self._pk_flat.remove("{ti}:" + row_vals[pk_ci].to_text())
+                            self._pk_remove_entry(ti, row_vals[pk_ci].to_text())
                         deleted = deleted + 1
                 di = di + 1
         else:
@@ -4055,23 +3919,16 @@ class PureDatabase:
                 val row_vals = _deserialize_row(row_data)
                 if _check_where(del.where_expr, col_names, row_vals, params):
                     tbl.delete_matching(tid, row_data)
-                    if pk_ci >= 0 and pk_ci < row_vals.len() as i32:
-                        self._pk_flat.remove("{ti}:" + row_vals[pk_ci].to_text())
                     deleted = deleted + 1
                 ri = ri + 1
         self._tbl_data[ti] = tbl
         self._txn.commit(tid)
         if deleted > 0:
             self._invalidate_fts(ti)
-            if ti >= 0 and ti < self._tbl_all_visible.len() as i32:
+            if ti < self._tbl_all_visible.len() as i32:
                 self._tbl_all_visible[ti] = false
-            self._tbl_pk_dirty[ti] = true
-            if ti < self._scan_cache_key.len() as i32:
-                self._scan_cache_key[ti] = ""
-            if ti < self._sel_cache_key.len() as i32:
-                self._sel_cache_key[ti] = ""
-            if ti < self._tbl_vis_xmax.len() as i32:
-                self._tbl_vis_xmax[ti] = -1
+            if not use_typed:
+                self._tbl_pk_dirty[ti] = true
         self._last_changes = deleted
         self._mark_dirty()?
         Ok(deleted)

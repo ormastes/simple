@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -305,6 +305,104 @@ print "QUAL_WAL seg_commit_read_30_us={seg_us}"
 
 </details>
 
+#### maintains PureDatabase PK index in place across UPDATE/DELETE and persists durable checkpoints in one fsync
+
+- Seed 100-row table and verify in-place PK update via direct API and SQL
+   - Expected: row50.get("score").unwrap().to_text() equals `600`
+- Verify PK key-change update, in-place SQL/direct delete, and durable checkpoint reopen
+   - Expected: db.update_by_key("bench", "id", DbValue.Integer(value: 50), pk_upd).unwrap() equals `1`
+   - Expected: db.get("bench", "id", DbValue.Integer(value: 50)).unwrap().is_none() is true
+   - Expected: moved.get("score").unwrap().to_text() equals `9999`
+   - Expected: db.delete_by_key("bench", "id", DbValue.Integer(value: i)).unwrap() equals `1`
+   - Expected: db.exec("DELETE FROM bench WHERE id = ?", [DbValue.Integer(value: i)]).unwrap() equals `1`
+   - Expected: db.get("bench", "id", DbValue.Integer(value: 10)).unwrap().is_none() is true
+   - Expected: db.get("bench", "id", DbValue.Integer(value: 40)).unwrap().is_none() is true
+   - Expected: db.query("SELECT * FROM bench WHERE id = ?", [DbValue.Integer(value: 40)]).unwrap().len() equals `0`
+   - Expected: db.query("SELECT * FROM bench WHERE id = ?", [DbValue.Integer(value: 75)]).unwrap().len() equals `1`
+   - Expected: reopened.get("bench", "id", DbValue.Integer(value: 10)).unwrap().is_none() is true
+   - Expected: reopened.get("bench", "id", DbValue.Integer(value: 1050)).unwrap().unwrap().get("score").unwrap().to_text() equals `9999`
+   - Expected: reopened.query("SELECT * FROM bench", []).unwrap().len() equals `50`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 68 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PERF-Q5D-HTTP-DB
+step("Seed 100-row table and verify in-place PK update via direct API and SQL")
+val db_root = "/tmp/qual_w5b_puredb"
+if file_exists(db_root):
+    dir_remove_all(db_root)
+dir_create(db_root, true)
+val db_path = db_root + "/w5b.sdn"
+var db = PureDatabase.open_deferred(db_path).unwrap()
+db.exec_sql("CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)").unwrap()
+var i: i64 = 0
+while i < 100:
+    db.put("bench", [DbValue.Integer(value: i), DbValue.Text(value: "name_{i}"), DbValue.Integer(value: i * 10)]).unwrap()
+    i = i + 1
+db.checkpoint().unwrap()
+
+val t0_upd = time_now_unix_micros()
+i = 0
+while i < 100:
+    db.update_value_by_key("bench", "id", DbValue.Integer(value: i), "score", DbValue.Integer(value: i * 11)).unwrap()
+    i = i + 1
+val upd_direct_us = time_now_unix_micros() - t0_upd
+
+val t0_sql_upd = time_now_unix_micros()
+i = 0
+while i < 100:
+    db.exec("UPDATE bench SET score = ? WHERE id = ?", [DbValue.Integer(value: i * 12), DbValue.Integer(value: i)]).unwrap()
+    i = i + 1
+val upd_sql_us = time_now_unix_micros() - t0_sql_upd
+
+val row50 = db.get("bench", "id", DbValue.Integer(value: 50)).unwrap().unwrap()
+expect(row50.get("score").unwrap().to_text()).to_equal("600")
+
+step("Verify PK key-change update, in-place SQL/direct delete, and durable checkpoint reopen")
+var pk_upd: Dict<text, DbValue> = {}
+pk_upd["id"] = DbValue.Integer(value: 1050)
+pk_upd["score"] = DbValue.Integer(value: 9999)
+expect(db.update_by_key("bench", "id", DbValue.Integer(value: 50), pk_upd).unwrap()).to_equal(1)
+expect(db.get("bench", "id", DbValue.Integer(value: 50)).unwrap().is_none()).to_equal(true)
+val moved = db.get("bench", "id", DbValue.Integer(value: 1050)).unwrap().unwrap()
+expect(moved.get("score").unwrap().to_text()).to_equal("9999")
+
+val t0_del = time_now_unix_micros()
+i = 0
+while i < 25:
+    expect(db.delete_by_key("bench", "id", DbValue.Integer(value: i)).unwrap()).to_equal(1)
+    i = i + 1
+while i < 50:
+    expect(db.exec("DELETE FROM bench WHERE id = ?", [DbValue.Integer(value: i)]).unwrap()).to_equal(1)
+    i = i + 1
+val del_50_us = time_now_unix_micros() - t0_del
+
+expect(db.get("bench", "id", DbValue.Integer(value: 10)).unwrap().is_none()).to_equal(true)
+expect(db.get("bench", "id", DbValue.Integer(value: 40)).unwrap().is_none()).to_equal(true)
+expect(db.query("SELECT * FROM bench WHERE id = ?", [DbValue.Integer(value: 40)]).unwrap().len()).to_equal(0)
+expect(db.query("SELECT * FROM bench WHERE id = ?", [DbValue.Integer(value: 75)]).unwrap().len()).to_equal(1)
+
+val t0_ckpt = time_now_unix_micros()
+db.checkpoint().unwrap()
+val ckpt_us = time_now_unix_micros() - t0_ckpt
+db.close().unwrap()
+
+var reopened = PureDatabase.open(db_path).unwrap()
+expect(reopened.get("bench", "id", DbValue.Integer(value: 10)).unwrap().is_none()).to_equal(true)
+expect(reopened.get("bench", "id", DbValue.Integer(value: 1050)).unwrap().unwrap().get("score").unwrap().to_text()).to_equal("9999")
+expect(reopened.query("SELECT * FROM bench", []).unwrap().len()).to_equal(50)
+reopened.close().unwrap()
+dir_remove_all(db_root)
+print "QUAL_W5B_DB upd_direct_100_us={upd_direct_us} upd_sql_100_us={upd_sql_us} del_50_us={del_50_us} ckpt_us={ckpt_us}"
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -324,8 +422,8 @@ Tests covering Lane 5 HTTP, PureDatabase, and WAL qualification.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
