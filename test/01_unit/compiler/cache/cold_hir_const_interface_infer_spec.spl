@@ -14,7 +14,7 @@ use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner, module_surface_from_owner}
 use compiler.hir.hir_lowering.module_surface_registry_index.{module_surface_pending_const_indices}
-use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface}
+use compiler.hir.hir_lowering.module_surface_types.{ModuleSurface, ModuleSurfacesByName, module_surface_parser_types_equal}
 use compiler.hir.abi_interface.{hir_abi_interface_encoded_v1}
 use compiler.hir.hir_codec.{hir_codec_abi_interface_encoded_v1}
 use compiler.hir.hir_types.{HirTypeKind, HirModule}
@@ -40,6 +40,17 @@ fn lower_with_surfaces(paths: [text], mod_names: [text], sources: [text], target
     val surfaces = module_surfaces_from_modules(modules, source_files).unwrap()
     var hl = hirlowering_for_module(paths[target_idx], surfaces)
     hl.lower_module(modules[mod_names[target_idx]])
+
+fn freeze_const_fixture(names: [text], bodies: [text]) -> ModuleSurfacesByName:
+    val logger = Logger(level: 0)
+    var modules: Dict<text, ParserModule> = {}
+    var files: [SourceFile] = []
+    for i in 0..names.len():
+        val name = names[i]
+        val path = "/repo/" + name.replace(".", "/") + ".spl"
+        modules[name] = parse_full_frontend(bodies[i], path, name, logger)
+        files = files.push(SourceFile(path: path, content: bodies[i], module_name: name))
+    module_surfaces_from_modules(modules, files).unwrap()
 
 fn encode_both(hir: HirModule) -> text:
     val a1 = hir_abi_interface_encoded_v1(hir)
@@ -152,6 +163,76 @@ pub const RESULT: i64 = MID
         expect(const_type_tag(inferred, "RESULT")).to_equal("i64")
         expect(hir_codec_abi_interface_encoded_v1(inferred).unwrap()).to_equal(
             hir_codec_abi_interface_encoded_v1(annotated).unwrap())
+
+    it "freezes declared and locally inferred constants with no pending references":
+        step("Freeze a surface containing a declaration and a settled scalar literal")
+        val body = """
+pub const DECLARED: i64 = 4
+pub const LOCAL = 5
+"""
+        val registry = freeze_const_fixture(["pkg.settled"], [body])
+        val surface = registry.surfaces[0]
+        val declared = surface.constants["DECLARED"]
+        val local_value = surface.constants["LOCAL"]
+        expect(declared.has_type_).to_equal(true)
+        expect(local_value.has_inferred_type_).to_equal(true)
+        expect(declared.inferred_ref_names.len()).to_equal(0)
+        expect(local_value.inferred_ref_names.len()).to_equal(0)
+        expect(module_surface_pending_const_indices(registry.surfaces).len()).to_equal(0)
+
+    it "resolves exactly sixteen edges of a consumer-first seventeen-edge chain":
+        step("Register the consumers in increasing order before their typed provider")
+        val edge = """
+use pkg.capNEXT.{VALUE_NEXT}
+pub const VALUE_HERE = VALUE_NEXT
+"""
+        var names: [text] = []
+        var bodies: [text] = []
+        for i in 0..17:
+            val following = i + 1
+            names = names.push("pkg.cap{i}")
+            bodies = bodies.push(edge.replace("NEXT", "{following}").replace("HERE", "{i}"))
+        names = names.push("pkg.cap17")
+        bodies = bodies.push("pub const VALUE_17: i64 = 17\n")
+        val registry = freeze_const_fixture(names, bodies)
+        step("Read every final constant row directly from the frozen registry")
+        val seed = registry.surfaces[17].constants["VALUE_17"]
+        expect(seed.has_type_).to_equal(true)
+        for i in 1..17:
+            val row = registry.surfaces[i].constants["VALUE_{i}"]
+            expect(row.has_type_).to_equal(false)
+            expect(row.has_inferred_type_).to_equal(true)
+            expect(module_surface_parser_types_equal(row.inferred_type_, seed.type_)).to_equal(true)
+        val last_pending = registry.surfaces[0].constants["VALUE_0"]
+        expect(last_pending.has_type_).to_equal(false)
+        expect(last_pending.has_inferred_type_).to_equal(false)
+        expect(last_pending.inferred_ref_names).to_equal(["VALUE_1"])
+        val pending = module_surface_pending_const_indices(registry.surfaces)
+        expect(pending.len()).to_equal(1)
+        expect(pending[0].0).to_equal(0)
+        expect(pending[0].1).to_equal([0])
+
+    it "leaves both imported constants in an unseeded cycle unresolved":
+        step("Freeze two surfaces whose constants refer to one another")
+        val left_body = """
+use pkg.cycle_right.{RIGHT}
+pub const LEFT = RIGHT
+"""
+        val right_body = """
+use pkg.cycle_left.{LEFT}
+pub const RIGHT = LEFT
+"""
+        val registry = freeze_const_fixture(
+            ["pkg.cycle_left", "pkg.cycle_right"], [left_body, right_body])
+        val left = registry.surfaces[0].constants["LEFT"]
+        val right = registry.surfaces[1].constants["RIGHT"]
+        expect(left.inferred_ref_names).to_equal(["RIGHT"])
+        expect(right.inferred_ref_names).to_equal(["LEFT"])
+        expect(left.has_type_).to_equal(false)
+        expect(right.has_type_).to_equal(false)
+        expect(left.has_inferred_type_).to_equal(false)
+        expect(right.has_inferred_type_).to_equal(false)
+        expect(module_surface_pending_const_indices(registry.surfaces).len()).to_equal(2)
 
     it "infers imported constants across single-hop, multi-hop, alias, and facade re-export chains":
         val mod_a = """
