@@ -141,7 +141,8 @@ use compiler.driver.cache.native_build_environment_identity.{native_build_module
 use compiler.core.cfg_platform.{cfg_guard_context_identity_v1}
 use compiler.driver.driver_build.native_file_worker_v1.{NATIVE_FILE_WORKERS_ENV_V1, NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, native_file_worker_pool_request_v1,
     NATIVE_FILE_WORKER_QUEUE_ENV_V1, NATIVE_FILE_WORKER_HIR_QUEUE_ENV_V1, NATIVE_FILE_WORKER_OWNER_ENV_V1,
-    NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_file_worker_spec_from_args_v1,
+    NativeFileWorkerReceiptV1, native_bootstrap_stage3_per_file_selected_v1, native_unit_pool_pricing_selected_v1,
+    native_file_worker_spec_from_args_v1,
     native_file_worker_spec_valid_v1, native_file_worker_child_args_v1, native_file_worker_batch_from_env_v1,
     NATIVE_FILE_WORKER_BATCH_ENV_V1, native_file_worker_plan_batch_v1, native_file_worker_plan_batch_for_host_v1,
     native_file_worker_mir_count_v1, native_file_worker_receipt_publish_v1, native_file_worker_receipts_in_v1,
@@ -2132,12 +2133,16 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
 fn native_build_mir_worker_budget_kb_v1() -> i64:
     file_worker_pool_mir_budget_kb_v1(native_build_closure_selected_count_v1(), false)
 
+# True only while run_file_worker_pool_v1 runs in this process (set around its
+# one call site). Outside it the coordinator runs the two-pass shard pools even
+# when SIMPLE_FILE_WORKERS=1, and must price and label workers as such.
+var native_build_unit_pool_entered_v1: bool = false
+
 fn native_build_unit_pool_selected_v1() -> bool:
-    val whole = env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? ""
-    native_bootstrap_stage3_per_file_selected_v1(
-        env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1, whole) and
-        (env_get("SIMPLE_MIR_SHARDING") ?? "") != "0" and
-        file_worker_module_scoped_selected_v1(whole, true)
+    native_unit_pool_pricing_selected_v1(native_build_unit_pool_entered_v1,
+        env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
+        env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "",
+        env_get("SIMPLE_MIR_SHARDING") ?? "")
 
 fn native_build_pool_mir_worker_budget_kb_v1() -> i64:
     val modules = native_build_closure_selected_count_v1()
@@ -2443,7 +2448,9 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
     if allow_mir and native_bootstrap_stage3_per_file_selected_v1(env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
             env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? "") and
             (env_get("SIMPLE_MIR_SHARDING") ?? "") != "0":
+        native_build_unit_pool_entered_v1 = true
         val file_result = run_file_worker_pool_v1(base, args, simple_bin, timeout_ms)
+        native_build_unit_pool_entered_v1 = false
         native_build_env_restore_v1("SIMPLE_MEM_SNAPSHOT_FILE", old_mem_snapshot)
         native_build_env_restore_v1("SIMPLE_COMPILER_PHASE_PROFILE_FILE", old_phase_file)
         native_build_env_restore_v1("SIMPLE_BUILD_PROGRESS_EVENTS", old_progress_events)
