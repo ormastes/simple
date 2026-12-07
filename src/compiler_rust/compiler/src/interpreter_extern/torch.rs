@@ -928,6 +928,52 @@ pub fn rt_ps_torch_tensor_zeros(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Int(torch_tensor_impl(&zeros, &dims, 1, 0) as i64))
 }
 
+// todo 1090: facade handle->handle ops registered in the interpreter lane.
+macro_rules! torch_unary_handle_op {
+    ($name:ident) => {
+        pub fn $name(args: &[Value]) -> Result<Value, CompileError> {
+            if args.len() != 1 {
+                return Err(CompileError::runtime(concat!(stringify!($name), " requires 1 argument")));
+            }
+            Ok(Value::Int(unsafe { torch_call_i64_i64(stringify!($name), args[0].as_int()?) }))
+        }
+    };
+}
+macro_rules! torch_binary_handle_op {
+    ($name:ident) => {
+        pub fn $name(args: &[Value]) -> Result<Value, CompileError> {
+            if args.len() != 2 {
+                return Err(CompileError::runtime(concat!(stringify!($name), " requires 2 arguments")));
+            }
+            Ok(Value::Int(unsafe {
+                torch_call_i64_i64_i64(stringify!($name), args[0].as_int()?, args[1].as_int()?)
+            }))
+        }
+    };
+}
+torch_unary_handle_op!(rt_torch_torchtensor_abs);
+torch_unary_handle_op!(rt_torch_torchtensor_acos);
+torch_unary_handle_op!(rt_torch_torchtensor_asin);
+torch_unary_handle_op!(rt_torch_torchtensor_clone);
+torch_unary_handle_op!(rt_torch_torchtensor_contiguous);
+torch_unary_handle_op!(rt_torch_torchtensor_cos);
+torch_unary_handle_op!(rt_torch_torchtensor_exp);
+torch_unary_handle_op!(rt_torch_torchtensor_gelu);
+torch_unary_handle_op!(rt_torch_torchtensor_inverse);
+torch_unary_handle_op!(rt_torch_torchtensor_log);
+torch_unary_handle_op!(rt_torch_torchtensor_neg);
+torch_unary_handle_op!(rt_torch_torchtensor_relu);
+torch_unary_handle_op!(rt_torch_torchtensor_sigmoid);
+torch_unary_handle_op!(rt_torch_torchtensor_sin);
+torch_unary_handle_op!(rt_torch_torchtensor_sqrt);
+torch_unary_handle_op!(rt_torch_torchtensor_tan);
+torch_unary_handle_op!(rt_torch_torchtensor_tanh);
+torch_binary_handle_op!(rt_torch_torchtensor_atan2);
+torch_binary_handle_op!(rt_torch_torchtensor_div);
+torch_binary_handle_op!(rt_torch_torchtensor_dot);
+torch_binary_handle_op!(rt_torch_torchtensor_matmul);
+torch_binary_handle_op!(rt_torch_torchtensor_linalg_solve);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,5 +1043,39 @@ mod tests {
         .unwrap();
         assert_eq!(err_status, Value::Int(-2));
         assert_eq!(*borrow.inner(), Value::Float(-3.25));
+    }
+
+    // todo 1090: facade handle->handle ops reject wrong arity instead of
+    // dereferencing missing arguments, and are reachable through the
+    // interpreter dispatch table.
+    const TODO_1090_UNARY: [&str; 17] = [
+        "rt_torch_torchtensor_abs", "rt_torch_torchtensor_acos", "rt_torch_torchtensor_asin",
+        "rt_torch_torchtensor_clone", "rt_torch_torchtensor_contiguous", "rt_torch_torchtensor_cos",
+        "rt_torch_torchtensor_exp", "rt_torch_torchtensor_gelu", "rt_torch_torchtensor_inverse",
+        "rt_torch_torchtensor_log", "rt_torch_torchtensor_neg", "rt_torch_torchtensor_relu",
+        "rt_torch_torchtensor_sigmoid", "rt_torch_torchtensor_sin", "rt_torch_torchtensor_sqrt",
+        "rt_torch_torchtensor_tan", "rt_torch_torchtensor_tanh",
+    ];
+    const TODO_1090_BINARY: [&str; 5] = [
+        "rt_torch_torchtensor_atan2", "rt_torch_torchtensor_div", "rt_torch_torchtensor_dot",
+        "rt_torch_torchtensor_matmul", "rt_torch_torchtensor_linalg_solve",
+    ];
+
+    #[test]
+    fn todo_1090_handle_ops_reject_wrong_arity() {
+        assert!(rt_torch_torchtensor_abs(&[]).is_err());
+        assert!(rt_torch_torchtensor_tanh(&[Value::Int(1), Value::Int(2)]).is_err());
+        assert!(rt_torch_torchtensor_matmul(&[Value::Int(1)]).is_err());
+        assert!(rt_torch_torchtensor_linalg_solve(&[]).is_err());
+    }
+
+    #[test]
+    fn todo_1090_handle_ops_registered_in_interpreter_dispatch() {
+        for name in TODO_1090_UNARY.iter().chain(TODO_1090_BINARY.iter()) {
+            assert!(
+                super::super::EXTERN_DISPATCH.contains_key(name),
+                "{name} missing from interpreter EXTERN_DISPATCH"
+            );
+        }
     }
 }

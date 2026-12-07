@@ -2924,6 +2924,28 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_torch_torchtensor_numel", torch::rt_torch_torchtensor_numel);
     insert_simple!("rt_torch_torchtensor_shape", torch::rt_torch_torchtensor_shape);
     insert_simple!("rt_torch_torchtensor_sub", torch::rt_torch_torchtensor_sub);
+    insert_simple!("rt_torch_torchtensor_abs", torch::rt_torch_torchtensor_abs);
+    insert_simple!("rt_torch_torchtensor_acos", torch::rt_torch_torchtensor_acos);
+    insert_simple!("rt_torch_torchtensor_asin", torch::rt_torch_torchtensor_asin);
+    insert_simple!("rt_torch_torchtensor_clone", torch::rt_torch_torchtensor_clone);
+    insert_simple!("rt_torch_torchtensor_contiguous", torch::rt_torch_torchtensor_contiguous);
+    insert_simple!("rt_torch_torchtensor_cos", torch::rt_torch_torchtensor_cos);
+    insert_simple!("rt_torch_torchtensor_exp", torch::rt_torch_torchtensor_exp);
+    insert_simple!("rt_torch_torchtensor_gelu", torch::rt_torch_torchtensor_gelu);
+    insert_simple!("rt_torch_torchtensor_inverse", torch::rt_torch_torchtensor_inverse);
+    insert_simple!("rt_torch_torchtensor_log", torch::rt_torch_torchtensor_log);
+    insert_simple!("rt_torch_torchtensor_neg", torch::rt_torch_torchtensor_neg);
+    insert_simple!("rt_torch_torchtensor_relu", torch::rt_torch_torchtensor_relu);
+    insert_simple!("rt_torch_torchtensor_sigmoid", torch::rt_torch_torchtensor_sigmoid);
+    insert_simple!("rt_torch_torchtensor_sin", torch::rt_torch_torchtensor_sin);
+    insert_simple!("rt_torch_torchtensor_sqrt", torch::rt_torch_torchtensor_sqrt);
+    insert_simple!("rt_torch_torchtensor_tan", torch::rt_torch_torchtensor_tan);
+    insert_simple!("rt_torch_torchtensor_tanh", torch::rt_torch_torchtensor_tanh);
+    insert_simple!("rt_torch_torchtensor_atan2", torch::rt_torch_torchtensor_atan2);
+    insert_simple!("rt_torch_torchtensor_div", torch::rt_torch_torchtensor_div);
+    insert_simple!("rt_torch_torchtensor_dot", torch::rt_torch_torchtensor_dot);
+    insert_simple!("rt_torch_torchtensor_matmul", torch::rt_torch_torchtensor_matmul);
+    insert_simple!("rt_torch_torchtensor_linalg_solve", torch::rt_torch_torchtensor_linalg_solve);
     insert_simple!("rt_torch_torchtensor_sum", torch::rt_torch_torchtensor_sum);
     insert_simple!(
         "rt_torch_torchtensor_sum_checked",
