@@ -2,7 +2,7 @@
 
 - **Date:** 2026-11-07
 - **Severity:** P1 (blocks the sanctioned bootstrap; Stage 2 `compiler_cli_build`)
-- **Status:** fix-implemented
+- **Status:** fix-implemented-verification-pending
 - **Found by:** bootstrap run 13 (`5fdf9fa`), shards 2-7, 293 of 500 MIR errors
   in the "unresolved method call" / native-trait-object cluster.
 
@@ -109,3 +109,9 @@ Remaining in engine.spl:
   in 8a87db7d9eb but `VulkanBackend.submit_batch_for_present` never landed in this
   tree. Owner decision: implement the presenter-read receipt or delete the wrapper
   (only `engine_branch_coverage_spec` calls it).
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- Dec-5 seed specs (`--mode=interpreter`): `optional_class_receiver_method_spec.spl` (`11/11`), `backend_cuda_renderbackend_spec.spl` (`31/31`)
+- Stage-3 LLVM `native-build` combined probe (`p_combined.spl` covering optional class receiver method): `BUILD_RC=0`, `PASS combined_a1_v4` (`RUN_RC=0`).
+- Remaining (`wait-verify`): full Stage-2 `compiler_cli_build` bootstrap run confirming the 293-error class is eliminated across the full CLI closure (and resolving `VulkanBackend.submit_batch_for_present` owner decision if still open).

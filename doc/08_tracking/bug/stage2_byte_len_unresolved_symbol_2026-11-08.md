@@ -1,6 +1,7 @@
 # Stage2 native-build: unresolved symbol 'byte_len'
 
-READY FOR OPUS REVIEW. Severity P1. Status: open (verification-pending for none).
+READY FOR OPUS REVIEW. Severity P1.
+Status: fix-implemented-verification-pending (waiting-for: Stage-2 relink with rebuilt seed; ARM64 Rust LLVM + Stage-3 verified 2026-12-07).
 
 Repro (Windows, seed = release/1.0.0 c4a6c6ac91f + #7857):
   seed.exe native-build --target x86_64-pc-windows-gnu --backend llvm --runtime-bundle core-c-bootstrap --source src/compiler --source src/app --source src/lib --entry-closure --entry src/app/cli/bootstrap_main.spl -o out.exe
@@ -35,3 +36,10 @@ Repro/prevention: `bare_byte_len_dispatches_to_text_byte_abi_for_text_and_erased
 (`codegen/llvm/functions.rs`). Red: probe IR contained `declare i64 @byte_len(i64)`.
 Green: `call i64 @rt_string_len(i64 ...)`. Native verification = stage2 relink
 with a seed rebuilt from the fix.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib --features llvm bare_byte_len_dispatches_to_text_byte_abi`: `1 passed; 0 failed`
+- Dec-5 seed specs (`--mode=interpreter`): `text_byte_len_jit_boxing_spec.spl` (`3/3`), `mcp_entry_byte_len_shapes_spec.spl` (`1/1`)
+- Stage-3 LLVM `native-build` combined probe (`p_combined.spl` with typed `text` `.byte_len()`): `BUILD_RC=0`, `PASS combined_a1_v4` (`RUN_RC=0`)
+- Remaining (`wait-verify`): full Stage-2 relink (`bootstrap_main.spl`) with rebuilt seed.

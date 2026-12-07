@@ -91,3 +91,16 @@ Source inspection and targeted interpreter specs (`SIMPLE_LIB=C:\dev\wt\bf-5-app
   - `test/01_unit/app/t32_lsp_mcp/t32_lsp_mcp_symlink_alias_spec.spl`: `2 total, 2 passed, 0 failed`
 - Sharded `stage2_compiler_mcp_entry_native_build_blocked_2026_11_11` to `doc/08_tracking/bug/db/stage2_compiler_mcp_entry_native_build_blocked_2026_11_11.sdn` with status `fix-implemented-verification-pending` (`waiting-for: full Stage 2/3 MCP native-build verification`; heavy `native-build` runs intentionally deferred on this Windows host).
 
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- Dec-5 seed specs (`--mode=interpreter`):
+  - `cold_hir_unit_subset_capture_spec.spl`: `10/10 PASS`
+  - `source_open_contract_spec.spl`: `13/13 PASS`
+  - `mcp_entry_byte_len_shapes_spec.spl`: `1/1 PASS`
+  - `mcp_startup_closure_isolation_prevention_spec.spl`: `4/4 PASS`
+  - `mcp_json_framing_spec.spl`: `15/15 PASS`
+  - `lsp_non_ascii_paths_spec.spl`: `8/8 PASS`
+  - `t32_lsp_mcp_symlink_alias_spec.spl`: `2/2 PASS`
+  - `mcp_stdio_integration_spec.spl`: `4/16 passed, 12 failed` (`bin/simple_mcp_server` native binary is not built in this worktree)
+- Remaining (`wait-verify`): full Stage-2/3 `native-build` verification of MCP entry closures (`src/app/mcp/main.spl`, `src/app/simple_lsp_mcp/main.spl`, `src/app/t32_lsp_mcp/main.spl`).
+

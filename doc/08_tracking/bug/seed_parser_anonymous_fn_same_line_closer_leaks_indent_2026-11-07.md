@@ -14,3 +14,9 @@ Actual focused evidence, retained without replay:
 - Final PR workflow audit: Required42365683677/job128383123564 SUCCESS; Component42365683749 plan SUCCESS and matrix SKIPPED; RTL42365683732 SUCCESS. The skipped matrix is not a compiler/test pass.
 
 WAIT_VERIFY: new constructor generation, original GDB native-role rediscovery/protocol, HIR/runtime and deployment remain UNRUN. Component AST success and this metadata registration do not qualify those scopes. Original failing artifacts, raw qualified fixtures, LF projections and the continuous campaign ledger remain retained in the review packet. Do not replay prior green criteria merely to update tracking.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-parser --test anonymous_fn_closer_boundaries -- --nocapture`: `6 passed; 0 failed`
+- `SIMPLE_RUST_SEED_WARNING=0 /home/yoon/dev/simple/bin/local/simple test test/01_unit/compiler/parser/parser_anonymous_fn_block_call_arg_spec.spl --mode=interpreter`: `6 total, 6 passed, 0 failed`
+- Remaining (`wait-verify`): new constructor generation, original GDB native-role rediscovery/protocol, HIR/runtime and deployment checks on rebuilt seed.

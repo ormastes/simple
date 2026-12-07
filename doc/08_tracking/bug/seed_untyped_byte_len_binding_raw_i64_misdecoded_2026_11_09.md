@@ -1,6 +1,8 @@
 # Seed: untyped `val n = s.byte_len()` holds a raw i64 misdecoded as a tagged value
 
-Severity: P1 (silent wrong values; non-terminating loops). Status: resolved & workarounds retired (2026-11-25; seed fix `9a80b3cb557` + PR `#11458` MIR numeric proof). Reverted `val line: text = row` in `inventory_events.spl` and retired the `@workaround` tag in `module_path_naming.spl`.
+Severity: P1 (silent wrong values; non-terminating loops).
+Status: FIXED (2026-12-07; verified on Linux ARM64; workarounds retired).
+Prior note: resolved & workarounds retired (2026-11-25; seed fix `9a80b3cb557` + PR `#11458` MIR numeric proof). Reverted `val line: text = row` in `inventory_events.spl` and retired the `@workaround` tag in `module_path_naming.spl`.
 
 Found via PR #7883, which papered over it in `src/compiler/00.common/module_path_naming.spl`
 (`# @workaround bug=hir_unit_specs_hang_over_300s_2026-11-06`): an untyped
@@ -72,3 +74,10 @@ Rebuild and redeploy the seed, then run the #7174 spec
 the deployed binary; then remove the `@workaround` in
 `src/compiler/00.common/module_path_naming.spl` (PR #7883) and mirror in
 `src/compiler/bootstrap_admission/stage2_module_path_naming.spl`.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib byte_len_and_raw_i64_text_builtins_infer_i64`: `1 passed; 0 failed`
+- `cargo test -p simple-compiler --lib --features llvm bare_byte_len_dispatches_to_text_byte_abi`: `1 passed; 0 failed`
+- Dec-5 seed JIT (`SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_STRICT_ALL=1`): `a=20 b=1 a-b=19 pos=1 el=8` (`RC=0`; note `compile_and_run.rs` has `#![cfg(target_arch = "x86_64")]` on ARM64)
+- Dec-5 seed specs (`--mode=interpreter`): `text_byte_len_jit_boxing_spec.spl` (`3/3`, updated expected `text.len()` from `10` to `7` per ADR-005 item 5), `mcp_entry_byte_len_shapes_spec.spl` (`1/1`), `byte_at_untyped_call_to_i64_spec.spl` (`11/11`), `inventory_split_line_byte_len_spec.spl` (`2/2`).

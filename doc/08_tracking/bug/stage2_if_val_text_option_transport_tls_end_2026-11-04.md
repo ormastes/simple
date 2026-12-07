@@ -22,3 +22,11 @@ if stable_owner != "":
 
 - Pinned by `test/01_unit/compiler/50.mir/wa_src_lane5_workaround_audit_spec.spl` (verifies `Dict<i64, text>.get(k)` and `text?` `if val` interpolation lower cleanly without `rt_value_as_int_wide` / `rt_raw_i64_to_string` while retaining the Stage 2 guard in `expr_dispatch.spl:1590`).
 - Retirement condition: supersede the frozen Stage 2 seed with a build containing the current `50.mir` `if val` / `Option<text>` transport fix and verify Stage 3 MIR lowering passes without the `?? ""` guard.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib stage2_text_optional_unwrap_keeps_string_type_for_byte_at`: `1 passed; 0 failed`
+- Dec-5 seed interpreter & JIT on `test/04_smoke/native_text_optional_unwrap_byte_at.spl`: `PASS text_optional_unwrap_byte_at` (`RC=0`)
+- Stage-3 LLVM `native-build` on `test/04_smoke/native_text_optional_unwrap_byte_at.spl`: `BUILD_RC=0`, `PASS text_optional_unwrap_byte_at` (`RUN_RC=0`), plus combined probe `p_combined.spl` (`BUILD_RC=0`, `PASS combined_a1_v4`, `RUN_RC=0`)
+- Dec-5 seed spec `wa_src_lane5_workaround_audit_spec.spl`: `8/8 PASS`
+- Remaining (`wait-verify`): Stage-2/3 bootstrap rebuild superseding frozen Stage-2 seed and verifying MIR lowering without the `?? ""` guard in `expr_dispatch.spl:1590`.

@@ -125,3 +125,10 @@ The Simple native fixture remains **NOT_RUN**. Rebuilding the constructor,
 producing a descendant compiler, executing numeric/Hello witnesses and
 qualifying the full CLI/test runner remain separate work. This component PASS
 does not close the canonical P1 bug or qualify those descendants.
+
+## Verification Update (2026-12-07, Batch A1-V4, Linux ARM64)
+
+- `cargo test -p simple-compiler --lib --features llvm codegen::llvm::functions::casts`: `5 passed; 0 failed`
+- Dec-5 seed interpreter & JIT on `test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl`: `SEED_NUMERIC_INTEGER_F64_CAST_PASS` (`RC=0`)
+- Stage-3 `/home/yoon/dev/simple/bin/simple native-build --backend llvm --threads 2 test/fixtures/compiler/seed_numeric_integer_f64_cast/main.spl`: `BUILD_RC=0`, `SEED_NUMERIC_INTEGER_F64_CAST_PASS` (`RUN_RC=0`)
+- Remaining (`wait-verify`): full constructor rebuild, descendant compiler qualification, and full CLI/test-runner qualification.
