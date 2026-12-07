@@ -1,6 +1,6 @@
 # If-chain match: "no arm matched" is silent
 
-Status: OPEN. Severity: P2. Found 2026-10-10 while fixing dropped guards
+Status: FIXED (P2) — fixed `HirLowering.build_if_chain` in `src/compiler/20.hir/hir_lowering/_Expressions/match_desugaring.spl` (`build_match_exhausted_block` emits `panic("match exhausted without matching any pattern (no arm matched)")` when final refutable/guarded arm fails); `if_chain_match_no_arm_panic_spec.spl` (3/3 PASS), `tuple_match_enum_subpattern_spec.spl` (6/6 PASS), and `if_chain_match_exhaustion_prevention_spec.spl` (2/2 PASS, seed interpreter). Found 2026-10-10 while fixing dropped guards
 (robustness item 3a). Not a guard defect; recorded so it is not mistaken for
 one.
 

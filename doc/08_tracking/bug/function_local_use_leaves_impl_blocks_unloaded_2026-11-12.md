@@ -1,6 +1,6 @@
 # Function-local lazy `use` leaves impl blocks unloaded (`method parse_outline not found`) (2026-11-12)
 
-- **Status:** OPEN — tagged workaround landed (PR #8435/#8443); loader fix pending
+- **Status:** FIXED (P2) — verified `GLOBAL_IMPL_METHODS` fallback (`a166dd4efd1`) and `TreeSitter` impl organization; removed stale `# @tag:in-development` from `function_local_use_leaves_impl_unloaded_spec.spl` (1/1 PASS) and `module_level_use_loads_impl_prevention_spec.spl` (2/2 PASS, seed interpreter)
 - **Severity:** P2 (every structural MCP `source_open` failed on the real server path)
 - **Area:** seed interpreter module loader (function-local `use` of a type whose
   methods live in an `impl` block); `src/compiler/10.frontend/treesitter.spl`,

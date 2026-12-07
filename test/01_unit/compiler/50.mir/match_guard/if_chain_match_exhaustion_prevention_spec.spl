@@ -1,0 +1,64 @@
+# @req REQ-SSPEC-COMPILER
+# Prevention spec for doc/08_tracking/bug/if_chain_match_no_arm_matched_is_silent_2026-10-10.md:
+# Ensures irrefutable last arms in build_if_chain do not emit panic traps, and
+# matching arms in refutable/guarded if-chain matches still return exact values.
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.expressions.*
+use compiler.mir.mir.*
+use compiler.interp.mir_interpreter.{MirInterpreter}
+use compiler.common.driver_core_types.{driver_core_compile_options_default}
+use compiler.driver.driver_mir_target.{driver_mir_target_context}
+
+fn _lower_mir_prev(src: text) -> MirModule:
+    val parsed = parse_full_frontend(src, "testdata/if_chain_prev.spl", "if_chain_prev", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("testdata/if_chain_prev.spl")
+    val hir = hir_lowering.lower_module(parsed)
+    val target_context = driver_mir_target_context(driver_core_compile_options_default())
+    var lowering = MirLowering.new_for_target(hir.symbols, target_context)
+    lowering.lower_module(hir)
+
+fn _exec_mir_prev(mir: MirModule, name: text) -> i64:
+    var table: {text: MirFunction} = {}
+    var target: MirFunction? = None
+    for function in mir.functions.values():
+        table[function.name] = function
+        if function.name == name or function.name.ends_with("." + name):
+            target = Some(function)
+    var interp = MirInterpreter.create()
+    interp.set_function_table(table)
+    val res = interp.execute_function(target.unwrap())
+    res.0 ?? -999
+
+describe "if-chain match exhaustion prevention":
+    it "keeps irrefutable unguarded final arms unconditional without a panic branch":
+        val sp = Span.default()
+        var hl = HirLowering.with_filename("testdata/if_chain_irref.spl")
+        val s_sym = hl.symbols.define("__s", SymbolKind.Variable, nil, sp, Visibility.Private, false, nil)
+        val x_sym = hl.symbols.define("x", SymbolKind.Variable, nil, sp, Visibility.Private, false, nil)
+        val scrut = HirExpr(kind: HirExprKind.Var(s_sym), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val val_expr = HirExpr(kind: HirExprKind.IntLit(42, nil), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val body = HirBlock(stmts: [], has: true, value: val_expr, span: sp)
+        val bind_pat = HirPattern(kind: HirPatternKind.Binding(x_sym, false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: sp), span: sp)
+        val arm = HirMatchArm(pattern: bind_pat, has_guard: false, guard: nil, body: body, span: sp)
+        val built = hl.build_if_chain(scrut, [arm], 0, sp)
+        var is_block = false
+        match built.kind:
+            case HirExprKind.Block(_):
+                is_block = true
+            case _:
+                ()
+        expect(is_block).to_equal(true)
+
+    it "evaluates matching arms accurately across tuple and guarded matches":
+        val src = "fn case1() -> i64:\n    val a = 1\n    val b = 8\n    match (a, b):\n        case (1, y) if y > 5: 100 + y\n        case (1, y): 10 + y\n        case (2, y): 200 + y\n\nfn case2() -> i64:\n    val a = 1\n    val b = 2\n    match (a, b):\n        case (1, y) if y > 5: 100 + y\n        case (1, y): 10 + y\n        case (2, y): 200 + y\n\nfn case3() -> i64:\n    val a = 2\n    val b = 7\n    match (a, b):\n        case (1, y) if y > 5: 100 + y\n        case (1, y): 10 + y\n        case (2, y): 200 + y\n"
+        val mir = _lower_mir_prev(src)
+        expect(_exec_mir_prev(mir, "case1")).to_equal(108)
+        expect(_exec_mir_prev(mir, "case2")).to_equal(12)
+        expect(_exec_mir_prev(mir, "case3")).to_equal(207)

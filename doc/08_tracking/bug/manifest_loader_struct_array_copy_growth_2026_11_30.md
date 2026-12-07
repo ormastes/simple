@@ -1,6 +1,6 @@
 # Manifest loader repeatedly copies struct array fields
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2) — verified local accumulators in `test_manifest.spl`; `manifest_loader_disk_spec.spl` (4/4 PASS) and `test_manifest_spec.spl` (29/29 PASS, seed interpreter)
 
 `manifest_load` appended each parsed root, spec entry and source-documentation entry directly through a `TestManifest` array field. The scanner already documents this interpreter value-semantics hazard and uses local accumulators assigned once. The loader now follows that same pattern. Parsing, schema, ordering, duplicate handling, defaults, optional duration fields and complete-root coverage remain unchanged.
 

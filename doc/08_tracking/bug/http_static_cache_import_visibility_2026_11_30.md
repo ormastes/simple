@@ -1,6 +1,6 @@
 # Static cache example cannot load existing HTTP imports
 
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2) — verified six `pub fn` exports in response/compression/zlib; `static_cache_owner_example_spec.spl` (1/1 PASS), `static_compression_cache_spec.spl` (8/8 PASS), and `static_cache_import_visibility_prevention_spec.spl` (2/2 PASS, seed interpreter)
 
 The frozen Windows whole-test campaign reported zero passing examples and one failure for `src/lib/nogc_async_mut/http_server/static_file.spl`. The original cache example failed while importing private `build_file_response` from `std.http_server.response`, before its cache lookup could run.
 

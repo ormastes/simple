@@ -439,6 +439,34 @@ impl HirLowering:
                 self.error("E-NARROW-001: type pattern `case " + tt_type + " " + tt_binder + ":` on non-union type; a type pattern narrows a union member and has no meaning here", pat.span)
                 Some(HirExpr(kind: HirExprKind.BoolLit(false), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span))
 
+    me build_match_exhausted_block(span: Span) -> HirBlock:
+        """Build a diverging `panic(...)` tail block when no arm in an if-chain match matched."""
+        val existing_panic = self.symbols.lookup("panic")
+        val panic_sym = if val found = existing_panic:
+            found
+        else:
+            self.symbols.define("panic", SymbolKind.Function, nil, span, Visibility.Private, false, nil)
+        val panic_callee = HirExpr(
+            kind: HirExprKind.NamedVar(panic_sym, "panic"),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: span),
+            span: span
+        )
+        val panic_msg = HirExpr(
+            kind: HirExprKind.StringLit("match exhausted without matching any pattern (no arm matched)", None),
+            has_type_: true,
+            type_: HirType(kind: HirTypeKind.Str, span: span),
+            span: span
+        )
+        val panic_arg = HirCallArg(has_name: false, name: "", value: panic_msg, span: span)
+        val panic_call = HirExpr(
+            kind: HirExprKind.Call(panic_callee, [panic_arg], []),
+            has_type_: false,
+            type_: HirType(kind: HirTypeKind.Unit, span: span),
+            span: span
+        )
+        HirBlock(stmts: [], has: true, value: panic_call, span: span)
+
     me build_if_chain(scrut_var: HirExpr, hir_arms: [HirMatchArm], idx: i64, span: Span) -> HirExpr:
         val arm: HirMatchArm = hir_arms[idx]
         val cond = self.pattern_test_condition(scrut_var, arm.pattern, span)
@@ -471,12 +499,9 @@ impl HirLowering:
             self.match_guards_desugared = self.match_guards_desugared + 1
         val is_last = idx == hir_arms.len() - 1
         if is_last:
-            if arm.has_guard:
-                # A guarded final arm still tests its guard; with no later
-                # arm there is nothing to fall to.
-                if val last_test = test:
-                    val no_else: HirBlock? = None
-                    return HirExpr(kind: HirExprKind.If(last_test, arm_block, no_else), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+            if val last_test = test:
+                val panic_else = self.build_match_exhausted_block(span)
+                return HirExpr(kind: HirExprKind.If(last_test, arm_block, Some(panic_else)), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
             return HirExpr(kind: HirExprKind.Block(arm_block), has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
         if val c = test:
             val rest = self.build_if_chain(scrut_var, hir_arms, idx + 1, span)

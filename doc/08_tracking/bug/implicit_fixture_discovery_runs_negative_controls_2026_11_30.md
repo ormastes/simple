@@ -1,10 +1,10 @@
 # Directory discovery runs deliberately failing fixture controls as suite tests
 
 - **ID:** `implicit_fixture_discovery_runs_negative_controls_2026_11_30`
-- **Status:** OPEN (P2) — fixing
+- **Status:** FIXED (P2) — verified implicit fixture exclusion in std/app discovery; `test_runner_fixture_discovery_spec.spl` (2/2 PASS) and `fixture_discovery_spec.spl` (9/9 PASS, seed interpreter)
 - **Severity:** P2
 - **Filed:** 2026-11-30
-- **Updated:** 2026-11-30
+- **Updated:** 2026-12-07
 - **Location:** `src/lib/nogc_sync_mut/test_runner/test_runner_files.spl:132`
 - **Reproducer:** `test/02_integration/app/test_runner_fixture_discovery_spec.spl`
 
