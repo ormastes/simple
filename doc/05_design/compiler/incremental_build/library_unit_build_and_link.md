@@ -2,6 +2,7 @@
 
 **Status:** implemented + wired as Phase 3 (`--mode dynload`) `dyn-lib` default (`library_unit_dynlib_v1.spl`). Updated 2026-11-22.
 **User request:** "each lib build than link to binaries (not yet done)".
+**See also:** `doc/05_design/lib/stdlib/semantic_library_units.md` — dividing `simple-std` into 54 semantic units (2026-12-07).
 
 Today `native-build` compiles an entry's whole closure as ONE program: one
 HIR/MIR pipeline over all ~1650–3134 modules, one object per module, one link.

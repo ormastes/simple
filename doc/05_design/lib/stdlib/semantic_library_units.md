@@ -1,0 +1,544 @@
+# Semantic Library Units for `src/lib`
+
+**Status:** design proposal (analysis only; no manifest or code is changed here). 2026-12-07.
+**Owner directive (2026-12-07):** "lib should semantically divided, not only just 6gb".
+**Measured at:** release/1.0.0 `7b94b2a478b`.
+**Builds on:** `doc/05_design/compiler/incremental_build/library_unit_build_and_link.md`
+(unit model, `iface.sdn`, link set). This file lives under `doc/05_design/lib/stdlib/`
+because `compiler/incremental_build/` already holds 12 files (limit 10).
+
+Today `src/lib/simple.sdn` declares all of `src/lib` as ONE `type: library` unit,
+`simple-std`: 10,362 `.spl` files. This design divides it into **54 semantic units**
+(by domain meaning, not by memory tier), each with its own manifest and declared
+dependencies, so each can be built separately (archive or dynlib). Fitting the
+6 GB whole-build budget is a consequence of the split plus two compiler changes
+(§5); the split alone does not deliver it.
+
+## 1. What was measured
+
+Import graph of `src/lib`, from every `use` / `import` / `export use` / `pub use`
+line (27,597 lines), resolved to files with the rules of
+`99.loader/module_resolver/resolution.spl`: `std.` / `lib.` prefix stripped,
+`src/lib/<path>` first, then the tiers; longest file match
+(`X.spl`, `X/__init__.spl`, `X/mod.spl`); relative and sibling imports resolved
+against the importer. Tools: `grep` + `awk` only.
+
+| Fact | Value |
+|---|---|
+| `.spl` files | 10,362 |
+| resolved file-to-file import edges | 26,957 |
+| unresolved import lines (docstring text, stale names) | 133 (0.5%) |
+| imports of `app.*` / `compiler.*` from inside `src/lib` (upward) | 347 lines in 181 files |
+| pure re-export facade files (only `use` / `export use` lines) | 2,732 (26%) |
+| tier-less `std.X` imports that exist under 2+ tiers | 3,088 (11%) |
+| file-level import cycles (SCCs) | 50, covering 146 files; largest 17 (`scv/store` group), 11 (`nogc_sync_mut/js/engine/interpreter*`) |
+
+Three findings shape the partition:
+
+1. **The file graph is almost acyclic.** 50 small cycles, 146 files. A DAG of
+   units is reachable; every large cycle below is an artifact of grouping.
+2. **Tiers are not layers.** `nogc_async_mut -> nogc_sync_mut` has 1,649 file
+   edges and the reverse direction 494; `common -> nogc_sync_mut` has 43;
+   `gc_sync_mut` is 859 facades over `gc_async_mut`. Grouping by tier x domain
+   gives 687 candidates with one 178-candidate cycle. Splitting the proposed
+   units by tier again (237 unit x tier pieces) still leaves one 126-piece
+   cycle. So a unit is a **domain across tiers**, not a tier slice.
+3. **The tier search order is not one order.** `TIER_PRECEDENCE`
+   (`resolution.spl:716`: common, noalloc, sync, async, gc_async),
+   `driver_entry_closure_core.spl:1949`, `module_surface_registry_index.spl:387`
+   and the seed's `path_resolution.rs:1798` list the tiers in different
+   orders. Resolving with the first or the second of these changes the target
+   FILE of 1,989 edges, but the unit-pair, cross-unit-edge and back-edge
+   counts of §3 are identical, because same-named modules of different tiers
+   land in the same domain unit.
+
+## 2. The partition
+
+54 units, named `std-<unit>`. Columns: **L** = level (longest dependency path;
+units of one level build concurrently); **files** = `.spl` count; **code** =
+files that are not pure facades; **ext** = distinct modules of other units
+imported directly (a lower bound on the interfaces a unit compile must read:
+a facade pulls its backing module, and signature types pull more); **closure** =
+modules in the unit's transitive import closure inside `src/lib` (what a unit
+compile holds today, without interface-only reading); **back** = import edges
+that point against the order (§3). The last column lists the largest source
+domains with file counts; a domain name means that directory under every tier
+that has it (`common/`, `nogc_sync_mut/`, `nogc_async_mut/`, `gc_async_mut/`,
+`gc_sync_mut/`, ...).
+
+| L | unit | files | code | ext | closure | back | main domains (files) |
+|---|---|---|---|---|---|---|---|
+| 0 | `std-core` | 329 | 229 | 47 | 514 | 63 | <tier>/*.spl 91, ptr 28, buffer 19, <root>/*.spl 18, math 16, persistent_map 16, persistent_sorted_map 12, persistent_vec 12, +28 more |
+| 1 | `std-encoding` | 134 | 123 | 16 | 229 | 14 | encoding 35, structural/parse 25, sdn 17, json 13, <tier>/*.spl 9, markdown 8, cbor 6, yaml 5, +7 more |
+| 2 | `std-rt-base` | 301 | 232 | 42 | 436 | 41 | sffi 103, <tier>/*.spl 80, simd 41, ffi 24, unsafe 17, rt_hal 15, sffi/ (root) 7, memory 4, +4 more |
+| 3 | `std-crypto` | 102 | 93 | 19 | 145 | 7 | crypto 64, jwt 9, crypto/ (root) 9, aes 8, bcrypt 7, crypto_accel 3, cert 2 |
+| 4 | `std-structural` | 176 | 148 | 37 | 305 | 33 | structural 107, composition 50, mdsocpp/ (root) 6, svmg 5, compiler_artifact_service/ (root) 3, compiler/ (root) 3, hir 1, spm 1 |
+| 4 | `std-traceability` | 89 | 85 | 9 | 103 | 0 | traceability 89 |
+| 5 | `std-orch-contracts` | 226 | 224 | 24 | 273 | 15 | contracts/container 80, contracts/orchestration 63, contracts/mux 21, contracts/execution 18, build_manager 17, contracts/* 11, contracts/provider_cli 5, contracts/security 5, +2 more |
+| 6 | `std-async` | 142 | 117 | 29 | 281 | 12 | <tier>/*.spl 27, async 26, kernel_plugin 23, concurrent 23, async_host 22, actor 5, async_ring 5, actor_snapshot 4, +4 more |
+| 7 | `std-net` | 177 | 86 | 30 | 318 | 23 | tls 43, net 37, tcp 37, websocket 26, dns 16, quic 4, bgp 4, dtls 4, +2 more |
+| 8 | `std-io-sffi` | 398 | 287 | 99 | 648 | 66 | io 390, <tier>/*.spl 8 |
+| 9 | `std-io-fs` | 279 | 218 | 78 | 434 | 24 | <tier>/*.spl 49, fs_driver 48, platform 34, fs 28, env 22, file_system 21, shell 17, process 13, +15 more |
+| 10 | `std-spec` | 186 | 159 | 58 | 377 | 25 | spec 94, mcdc 14, testing 12, test 12, examples 11, spipe 10, <tier>/*.spl 9, mission_critical 6, +7 more |
+| 9 | `std-compress` | 139 | 91 | 20 | 241 | 8 | compression 78, compress 49, archive 8, <tier>/*.spl 4 |
+| 11 | `std-ml` | 168 | 133 | 8 | 284 | 0 | pure 56, torch 39, linalg 19, science_math 18, scipy/ (root) 17, ndarray 9, pure/ (root) 6, ml 4 |
+| 10 | `std-sosix` | 88 | 82 | 86 | 747 | 26 | sosix 75, contracts/sosix 12, posix 1 |
+| 9 | `std-messaging` | 121 | 77 | 7 | 139 | 0 | kafka 28, mqtt 28, smtp 27, stomp 24, redis 9, imap 5 |
+| 10 | `std-security` | 124 | 79 | 37 | 300 | 2 | security 110, privilege 9, sbom 2, provenance 1, redaction 1, trust 1 |
+| 12 | `std-database-store` | 282 | 147 | 47 | 458 | 9 | db 118, storage 57, search 33, cache 21, storage_roots 15, simple_db_if 12, df 12, web_db_offload 8, +1 more |
+| 13 | `std-database-sql` | 187 | 122 | 66 | 427 | 5 | database 187 |
+| 14 | `std-host-adapters` | 160 | 156 | 124 | 576 | 26 | io (host adapters) 160 |
+| 11 | `std-debug` | 304 | 277 | 36 | 454 | 28 | debug 303, <tier>/*.spl 1 |
+| 12 | `std-baremetal` | 166 | 148 | 19 | 279 | 5 | baremetal 125, driver 20, qemu 15, hal 6 |
+| 15 | `std-exec` | 80 | 69 | 27 | 208 | 4 | jit 35, runtime 10, exec_contract 7, execution 7, linker 5, plugin 5, link_working_set 5, script_cache 4, +2 more |
+| 13 | `std-hardware-rtl` | 250 | 232 | 10 | 349 | 0 | hardware/ (root) 204, hardware 44, isa 2 |
+| 16 | `std-diagnostics` | 275 | 203 | 62 | 480 | 1 | sanitizer 72, trace 48, dap 38, benchmark 33, <tier>/*.spl 19, failsafe 16, diagnostics 13, mem_tracker 13, +6 more |
+| 17 | `std-container` | 194 | 187 | 191 | 764 | 3 | container 179, container_policy 8, oci 5, container_session 2 |
+| 11 | `std-ui-model` | 208 | 200 | 35 | 272 | 12 | ui 208 |
+| 12 | `std-tooling` | 108 | 93 | 30 | 240 | 0 | cli 38, tooling 18, lint_kernel 11, cli_output 11, tooling_kernel/ (root) 10, app_interface 5, build_progress 4, lint/ (root) 4, +4 more |
+| 17 | `std-appfw` | 266 | 83 | 38 | 408 | 0 | src 266 |
+| 10 | `std-media` | 38 | 33 | 17 | 99 | 1 | image 15, media 10, audio 6, video 3, animation 2, imaging 2 |
+| 17 | `std-ui-toolkit` | 246 | 147 | 141 | 821 | 47 | ui 45, tui 40, web_ui 40, common/engine 27, ui_test 26, text_layout 18, drawing 14, render_scene 13, +5 more |
+| 18 | `std-ui-shell` | 158 | 106 | 30 | 300 | 0 | terminal 60, tiny 31, compositor 27, desktop 24, tmux 5, wm 5, window_protocol 4, display_protocol 2 |
+| 15 | `std-package` | 162 | 125 | 45 | 373 | 0 | package 126, task_runner 24, dependency_tracker 12 |
+| 15 | `std-http` | 316 | 224 | 114 | 924 | 1 | http 120, http_server 73, web_framework 58, http_client 32, <tier>/*.spl 26, hpack 7 |
+| 16 | `std-auth` | 46 | 36 | 15 | 187 | 0 | oauth 28, oidc 8, saml 5, ldap 5 |
+| 14 | `std-scv` | 187 | 187 | 49 | 366 | 0 | scv/ (root) 187 |
+| 17 | `std-test-runner` | 284 | 103 | 101 | 648 | 4 | test_runner 284 |
+| 18 | `std-test-replay` | 272 | 90 | 24 | 397 | 0 | replay 208, play 64 |
+| 18 | `std-gpu` | 273 | 217 | 111 | 802 | 15 | gpu 96, slang 80, renderdoc 23, compute 16, gpu_lane 14, cuda 12, gpu_driver 12, <tier>/*.spl 11, +2 more |
+| 19 | `std-render2d` | 245 | 188 | 94 | 673 | 10 | gpu/engine2d 245 |
+| 20 | `std-processing` | 131 | 131 | 49 | 403 | 0 | processing 131 |
+| 21 | `std-web` | 382 | 334 | 136 | 903 | 1 | gpu/browser_engine 219, js 109, web 38, js/ (root) 10, script_host 3, browser 1, lua 1, web/ (root) 1 |
+| 22 | `std-skia` | 190 | 171 | 52 | 621 | 0 | skia/ (root) 117, blink/ (root) 42, viz/ (root) 12, cc/ (root) 9, gui/ (root) 8, content/ (root) 2 |
+| 18 | `std-engine-physics` | 152 | 77 | 7 | 160 | 0 | engine/physics 152 |
+| 20 | `std-engine-render` | 156 | 77 | 22 | 291 | 4 | engine/render 99, engine/animation 21, engine/scene 21, engine/sprite 15 |
+| 21 | `std-engine-core` | 208 | 87 | 35 | 416 | 1 | engine/audio 38, engine/core 33, engine/component 29, engine/resource 23, engine/llm 21, engine/net 15, engine/input 12, engine/build 9, +5 more |
+| 21 | `std-render3d` | 129 | 55 | 11 | 282 | 0 | gpu/engine3d 129 |
+| 22 | `std-game` | 173 | 108 | 42 | 576 | 0 | game2d 97, game_net 28, ecs 18, game3d 10, game 8, sfm 7, steam 5 |
+| 19 | `std-mcp` | 326 | 211 | 85 | 1011 | 2 | mcp 148, mcp_sdk 67, llm 38, hooks 32, daemon_sdk 24, llm_diagnostics 17 |
+| 20 | `std-orchestration` | 147 | 131 | 189 | 809 | 0 | orchestration 115, service 28, workspace_policy 4 |
+| 23 | `std-editor` | 172 | 165 | 50 | 662 | 0 | editor/ (root) 136, editor 36 |
+| 24 | `std-lsp` | 117 | 96 | 55 | 296 | 0 | lsp 102, notebook 15 |
+| 16 | `std-enterprise` | 106 | 64 | 9 | 258 | 0 | payment 26, enterprise_store 6, enterprise_sale 5, enterprise_session 4, enterprise_finance 4, enterprise_booking 3, enterprise_channel 3, enterprise_hcm 3, +24 more |
+| 18 | `std-wine` | 87 | 87 | 6 | 99 | 0 | <tier>/*.spl 87 |
+
+Totals: 10,362 files, 7,630 non-facade. Longest chain: 25 levels (L0-L24).
+Rows are in dependency order; an import from a unit to a unit in a later row
+is a **back edge**. The complete assignment of files to units is Appendix A.
+
+Grouping notes:
+
+- `std-core` holds the tier-root value/collection modules (`text`, `option`,
+  `result`, `array`, `math`, persistent collections, `ptr`, `buffer`).
+  Tier-root files were assigned by name (`mimalloc*`, `allocator`, `gc`, `rc`,
+  `atomic`, `simd*`, `intrinsics` -> `rt-base`; `async*`, `actor_*`, `gen_*`,
+  `thread_*`, `mailbox*` -> `async`; `wine_*`, `proton*` -> `wine`; ...). That
+  name rule is a heuristic and must be reviewed file by file in stage 1.
+- `nogc_sync_mut/io/` is two things: the host SFFI surface (`std-io-sffi`) and
+  ~160 container/orchestration host adapters (`linux_*`, `windows_*`,
+  `darwin_*`, `host_*`, `group_*`, `machine_*`, `retained_*`, ...), which import
+  `contracts/container`, `build_manager` and `sosix`. The adapters are
+  `std-host-adapters`; leaving them in io puts io above orchestration.
+- `gc_async_mut/gpu/` is split: `engine2d` -> `render2d`, `engine3d` ->
+  `render3d`, `browser_engine` -> `web`, the rest -> `gpu`.
+- `common/contracts/*` is `std-orch-contracts` (with `build_manager`), except
+  `contracts/sosix` -> `sosix`. `common/engine` (geometry, colour, interaction)
+  goes to `ui-toolkit`; `structural/parse` goes to `encoding` (SDN uses it).
+- First-pass units `test`, `engine`, `io`, `ui`, `debug`, `devtools`,
+  `database`, `structural`, `hardware`, `http` were 362-742 files and were
+  split along existing sub-domains. `browser_engine` and `js` were tried as
+  two units and merged back: 45 edges one way, 55 the other.
+
+### Size against the 6 GB budget
+
+The MIR admission price is `clamp(16,015 kB x closure modules, 9.0 GB, 26.4 GB)`
+(`src/app/cli/shard_mem_clamp.spl`); the coordinator peak was 557 MB. At
+16,015 kB per module, 6 GB admits about **339 modules** in one worker; 300 is
+the soft cap used here.
+
+- Over 300 files: `io-sffi` 398 (287 code), `web` 382 (334), `core` 329 (229),
+  `mcp` 326 (211), `http` 316 (224), `debug` 304 (277), `rt-base` 301 (232).
+  Only `web` exceeds 300 non-facade modules; it stays one unit because the JS
+  engine, the DOM/layout engine and the web API glue import each other in both
+  directions. `io-sffi` is over because each tier re-exports the same SFFI
+  surface (111 facades).
+- Whether a facade costs the same as a code module is not measured; the price
+  formula does not distinguish them. Stage acceptance measures RSS, it does
+  not rely on the price.
+- **Without interface-only reading**, a unit compile holds its closure:
+  99 (`wine`, `media`) to 1,011 (`mcp`) modules, against 4,275 for the full
+  CLI. 24 of the 54 units have a closure of 339 modules or less.
+- **With interface-only reading**, a unit compile holds its own modules plus
+  at least the interfaces of its `ext` modules (6 to 191).
+
+## 3. Cycles, and the edges that break them
+
+Units must form a DAG (`library_unit_plan_v1` returns `Err` on a cycle).
+With the order of §2:
+
+| Measure | Value |
+|---|---|
+| unit pairs with at least one import | 611 |
+| cross-unit file edges | 9,929 |
+| edges against the order (**back edges**) | 538 import lines (5.4%), 525 distinct file pairs, in 128 unit pairs |
+| files holding a back edge / files targeted | 332 / 315 |
+| file-level cycles that span two units | 3 (2, 4 and 7 files, all `io-sffi` / `io-fs` / `host-adapters` / `rt-base`) |
+
+Without those 538 edges the 54 units are a DAG. With them, 51 of the 54
+sit in one cycle. Re-homing single files (move a file to the unit of its
+importers or imports when that removes back edges) gives the cost of fixing it:
+
+| Files re-homed | Back edges (of 525 file pairs) left to cut by hand |
+|---|---|
+| 50 (each removes 3 or more) | 304 |
+| 110 (each removes 2 or more) | 196 |
+| 294 (each removes 1 or more) | 46 |
+
+Worst unit pairs (back edges / edges in the allowed direction), with one site:
+
+| Pair (importer -> imported) | back / fwd | Example |
+|---|---|---|
+| `io-sffi -> io-fs` | 29 / 105 | `nogc_sync_mut/io/process_input_control_v1.spl:4` -> `common/process/input_control_v1` |
+| `sosix -> host-adapters` | 21 / 21 | `nogc_sync_mut/sosix/windows_memory_v1.spl:2` -> `nogc_sync_mut/io/windows_process_owner` |
+| `ui-toolkit -> render2d` | 18 / 37 | `gc_async_mut/ui/android_vulkan_host.spl:44` -> `gpu/engine2d/android_vulkan_surface` |
+| `net -> io-sffi` | 16 / 21 | `gc_async_mut/net/tcp.spl:34` -> `nogc_sync_mut/io/tcp` |
+| `io-sffi -> host-adapters` | 16 / 118 | `nogc_sync_mut/io/dir_entry_ops.spl:20` -> `io/linux_helper_root_v1` |
+| `core -> encoding` | 16 / 14 | `gc_async_mut/buffer/utilities.spl:4` -> `common/encoding/utf8` |
+| `ui-toolkit -> web` | 14 / 61 | `gc_async_mut/ui/web_render_engine2d_surface.spl:19` -> `gpu/browser_engine/simple_web_renderer` |
+| `structural -> gpu` | 13 / 25 | `common/structural/execution/profile_codec.spl:37` -> `common/compute/placement_contracts/semantic` |
+| `rt-base -> io-sffi` | 12 / 63 | `nogc_sync_mut/mem/dump.spl:12` -> `nogc_sync_mut/io_runtime` |
+| `orch-contracts -> debug` | 12 / 0 | `common/contracts/mux/wire_budget_03_v1.spl:4` -> `common/debug/capability` |
+| `core -> crypto` | 12 / 13 | `src/lib/crypto.spl:12` -> `crypto/types` |
+| `structural -> async` | 11 / 12 | `nogc_sync_mut/composition/environment_variants/native_callable_owner_v1.spl:8` -> `concurrent/mutex` |
+| `debug -> exec` | 11 / 18 | `nogc_sync_mut/debug/remote/exec/adapter_ch32v307.spl:15` -> `jit/jit_util` |
+| `debug -> diagnostics` | 11 / 33 | `nogc_sync_mut/debug/formats/test/lldb_dap_spec.spl:10` -> `dap/adapter/lldb_dap` |
+| `core -> rt-base` | 11 / 31 | `src/lib/std_archive_root.spl:15` -> `io_runtime` |
+| `rt-base -> async` | 10 / 8 | `gc_async_mut/mimalloc_tls.spl:12` -> `nogc_async_mut/thread_sffi` |
+
+Several pairs are close to balanced (`sosix`/`host-adapters` 21/21,
+`core`/`encoding` 16/14, `core`/`crypto` 12/13, `rt-base`/`async` 10/8): there
+the direction is a choice, and the fix is to move the shared files, not to
+flip the order.
+
+Files that many back edges point at — moving one of these down removes several
+edges at once:
+
+| Target file (current unit) | back edges in | Importing units |
+|---|---|---|
+| `nogc_sync_mut/fs/host_path` (`io-fs`) | 15 | `io-sffi`, `rt-base` |
+| `common/debug/capability` (`debug`) | 12 | `orch-contracts` (`contracts/mux`) |
+| `src/lib/io_runtime.spl` (`rt-base`) | 8 | `core`, `encoding` |
+| `common/media/core` (`media`) | 7 | `compress` |
+| `nogc_sync_mut/runtime/thread_local` (`exec`) | 7 | `rt-base`, `io-sffi`, `spec` |
+| `nogc_sync_mut/io/tcp` (`io-sffi`) | 6 | `net` |
+| `nogc_sync_mut/io/windows_process_owner_abi` (`host-adapters`) | 6 | `sosix`, `io-sffi`, `rt-base` |
+| `common/compute/placement_contracts/semantic` (`gpu`) | 6 | `structural` |
+| `nogc_sync_mut/jit/jit_util` (`exec`) | 6 | `debug` |
+| `common/crypto/sha256` (`crypto`) | 6 | `rt-base`, `core`, `encoding` |
+
+The full list (538 rows of `importer.spl:line -> imported`) is attached to the
+pull request that adds this document, and is reproducible from §1 and
+Appendix A; stage 0 commits it as a baseline file next to its checker.
+
+### Upward imports: `src/lib` importing `app` and `compiler`
+
+`simple-app` and `simple-compiler` depend on `simple-std`. 347 import lines in
+181 lib files name `app.*` or `compiler.*`. Six of them are
+`use compiler.mir_opt.*` inside `src/lib/compiler/mir_opt/` and may resolve
+inside lib; the rest go upward. A unit holding such a file cannot be built
+below the compiler or the app.
+
+| Unit | Lines | Example |
+|---|---|---|
+| `debug` | 114 | `nogc_sync_mut/debug/remote/backend_generic.spl:7` `use app.debug.remote.target.target_info` |
+| `scv` | 79 | `scv/commit_policy.spl:9` `use app.io.mod`; `scv/hir_fingerprint.spl:26` `use compiler.common.api_surface_contract` |
+| `lsp` | 52 | `gc_async_mut/lsp/server.spl:4` `use compiler.treesitter` |
+| `diagnostics` | 23 | `nogc_sync_mut/dap/server.spl:9` `use app.dap.hooks` |
+| `test-runner` | 22 | `nogc_sync_mut/test_runner/test_runner_args.spl:28` `use compiler.common.assurance.policy_names` |
+| `gpu` | 13 | `gc_async_mut/gpu_lane/cuda_jit_lane_executor.spl:39` `use compiler.common.config` |
+| `structural` | 7 | 6 are the `src/lib/compiler/mir_opt/` lines above |
+| `mcp` | 6 | `nogc_async_mut/mcp/debug_log_tools.spl:12` `use compiler.frontend.core.aop_debug_log` |
+| `tooling` | 5 | `nogc_sync_mut/cli_output/log_writer.spl:6` `use app.io.file_ops` |
+| 10 other units | 26 | `security` 4, `database-store` 4 (`common/search`), `editor` 4, `spec` 3, six units with 1-2 |
+
+The units either move out of `src/lib` to sit beside their app, or the imported
+pieces move down into a std unit. That is an owner decision (§7).
+
+## 4. Declared dependencies
+
+Direct dependencies of each unit after the back edges are removed. These are
+the `project.dependencies` of each manifest.
+
+| unit | depends on (`std-` omitted) |
+|---|---|
+| `std-core` | - |
+| `std-encoding` | core |
+| `std-rt-base` | core, encoding |
+| `std-crypto` | core, encoding, rt-base |
+| `std-structural` | core, crypto, encoding, rt-base |
+| `std-traceability` | core, crypto, encoding |
+| `std-orch-contracts` | core, crypto, encoding, structural |
+| `std-async` | core, crypto, orch-contracts, rt-base, structural |
+| `std-net` | async, core, crypto, encoding, rt-base |
+| `std-io-sffi` | async, core, crypto, encoding, net, orch-contracts, rt-base, structural |
+| `std-io-fs` | async, core, crypto, encoding, io-sffi, orch-contracts, rt-base, structural |
+| `std-spec` | async, core, crypto, encoding, io-fs, io-sffi, rt-base, traceability |
+| `std-compress` | core, crypto, encoding, io-sffi, rt-base |
+| `std-ml` | core, io-fs, io-sffi, rt-base, spec |
+| `std-sosix` | async, core, crypto, encoding, io-fs, io-sffi, orch-contracts, rt-base |
+| `std-messaging` | core, crypto, encoding, io-sffi |
+| `std-security` | core, crypto, encoding, io-fs, io-sffi, messaging, net, orch-contracts, rt-base |
+| `std-database-store` | async, core, crypto, encoding, io-fs, io-sffi, ml, orch-contracts, rt-base, sosix, spec, structural |
+| `std-database-sql` | async, compress, core, crypto, database-store, encoding, io-fs, io-sffi, rt-base, sosix, traceability |
+| `std-host-adapters` | async, core, crypto, database-sql, database-store, encoding, io-fs, io-sffi, orch-contracts, rt-base, sosix |
+| `std-debug` | core, crypto, encoding, io-fs, io-sffi, net, rt-base, spec, structural |
+| `std-baremetal` | core, debug, io-fs, io-sffi, rt-base, spec |
+| `std-exec` | async, baremetal, compress, core, crypto, debug, encoding, host-adapters, io-sffi, rt-base, spec |
+| `std-hardware-rtl` | baremetal, core, crypto, debug, io-sffi, rt-base, spec |
+| `std-diagnostics` | core, crypto, database-sql, debug, encoding, exec, hardware-rtl, io-fs, io-sffi, rt-base, security, spec |
+| `std-container` | core, crypto, database-sql, database-store, diagnostics, encoding, host-adapters, io-fs, io-sffi, net, orch-contracts, rt-base, sosix, structural |
+| `std-ui-model` | core, crypto, encoding, io-fs, security |
+| `std-tooling` | async, core, crypto, encoding, io-fs, io-sffi, rt-base, ui-model |
+| `std-appfw` | core, diagnostics, encoding, io-fs, io-sffi, rt-base, spec, tooling |
+| `std-media` | compress, core, io-fs, rt-base |
+| `std-ui-toolkit` | async, core, crypto, database-sql, diagnostics, encoding, io-fs, io-sffi, media, net, rt-base, spec, ui-model |
+| `std-ui-shell` | core, crypto, debug, encoding, io-fs, io-sffi, net, rt-base, sosix, ui-model, ui-toolkit |
+| `std-package` | async, core, crypto, database-sql, encoding, host-adapters, io-fs, io-sffi, orch-contracts, rt-base, ui-model |
+| `std-http` | async, compress, core, crypto, database-sql, database-store, encoding, host-adapters, io-fs, io-sffi, media, messaging, net, orch-contracts, rt-base, security, structural |
+| `std-auth` | core, crypto, http, io-sffi, net, rt-base |
+| `std-scv` | compress, core, crypto, database-sql, database-store, encoding, io-fs, io-sffi, rt-base, sosix, spec |
+| `std-test-runner` | core, crypto, database-sql, debug, diagnostics, encoding, exec, host-adapters, io-fs, io-sffi, orch-contracts, package, rt-base, scv, sosix, spec, structural, traceability |
+| `std-test-replay` | baremetal, core, debug, encoding, io-fs, io-sffi, net, rt-base, sosix, ui-toolkit |
+| `std-gpu` | appfw, async, baremetal, core, crypto, debug, encoding, http, io-fs, io-sffi, media, ml, rt-base, sosix, structural, test-runner, ui-model |
+| `std-render2d` | core, crypto, diagnostics, encoding, gpu, io-fs, io-sffi, orch-contracts, rt-base, sosix, spec, structural, ui-model, ui-shell, ui-toolkit |
+| `std-processing` | async, core, crypto, encoding, gpu, io-fs, io-sffi, render2d, rt-base, sosix, structural |
+| `std-web` | compress, core, crypto, encoding, exec, gpu, http, io-fs, io-sffi, media, net, processing, render2d, rt-base, sosix, structural, ui-model, ui-toolkit |
+| `std-skia` | core, crypto, encoding, gpu, io-fs, io-sffi, render2d, rt-base, ui-model, ui-toolkit, web |
+| `std-engine-physics` | core, rt-base, ui-toolkit |
+| `std-engine-render` | core, engine-physics, gpu, io-fs, io-sffi, render2d, ui-model, ui-shell, ui-toolkit |
+| `std-engine-core` | core, engine-physics, engine-render, gpu, io-sffi, rt-base, ui-toolkit |
+| `std-render3d` | crypto, engine-render, gpu, io-fs, io-sffi, rt-base, ui-toolkit |
+| `std-game` | appfw, core, crypto, encoding, engine-core, engine-physics, engine-render, io-fs, io-sffi, media, net, package, render2d, render3d, rt-base, ui-model, ui-toolkit |
+| `std-mcp` | appfw, container, core, crypto, database-sql, diagnostics, encoding, host-adapters, io-fs, io-sffi, orch-contracts, package, rt-base, security, sosix, tooling, ui-shell |
+| `std-orchestration` | container, core, crypto, database-store, encoding, host-adapters, io-fs, io-sffi, mcp, orch-contracts, package, rt-base, sosix |
+| `std-editor` | async, core, crypto, diagnostics, encoding, game, io-fs, io-sffi, mcp, render2d, rt-base, tooling, ui-model, ui-toolkit |
+| `std-lsp` | core, crypto, debug, diagnostics, editor, encoding, exec, gpu, io-fs, io-sffi, rt-base, skia, structural, test-runner, tooling |
+| `std-enterprise` | core, encoding, http, io-fs, io-sffi, rt-base, spec |
+| `std-wine` | container, core, rt-base, ui-model, ui-toolkit |
+
+## 5. What the compiler must provide
+
+The partition pays off only with these, in order. Items 1-3 block any memory
+gain; 4-6 block correctness of a split build.
+
+1. **Interface-only dependency reading** — prerequisite 1 of
+   `doc/08_tracking/bug/library_unit_build_slice5_prerequisites_2026-11-13.md`
+   (status: verification-pending; no spec lowers a unit without provider HIR).
+   `lower_to_mir_with_target_context` lowers a module against the HIR of the
+   whole closure. A unit build must lower its own modules against its
+   dependencies' `iface.sdn` plus the body-free carrier
+   (`driver_mir_shard_export_v1`). Until then a unit compile holds its whole
+   import closure (§2), and a "unit build" is the whole-closure build with its
+   objects filed per unit.
+2. **One process per unit, sized by the unit.** The frontend must select the
+   unit's own modules, not the entry closure (`selected=4275` today), and the
+   process must exit when the unit's archive and receipt are written, so no
+   HIR outlives its unit.
+3. **Admission price from the unit, and no 9.0 GB floor.** The clamp in
+   `shard_mem_clamp.spl` refuses every MIR worker under `MemoryMax=6G`
+   whatever the unit size, because its floor is 9.0 GB. The price must be
+   `own modules x measured per-module cost + interface cost`, with the floor
+   re-derived from measured unit builds
+   (`bootstrap_full_cli_does_not_fit_6gb_library_units_no_help_2026-12-07.md`).
+4. **A unit source set that is not one directory.** `library_unit_decl_parse_v1`
+   takes the manifest directory as the unit, and
+   `library_unit_source_files_v1` walks every `.spl` under it, nested manifests
+   included. A domain unit spans up to 84 `<tier>/<domain>` locations (`core`),
+   so either the manifest gains an explicit source list, or the files move so
+   that each unit is one directory (§7, decision 1). In both cases a nested
+   manifest's files must be subtracted from its parent.
+5. **Unit-aware module resolution.** 3,088 tier-less imports resolve by a tier
+   search order that is written four ways (§1). Per-unit builds need one
+   order, and an import that resolves outside the importer's declared
+   dependencies must be an error, not a silent pick.
+6. **Family selection inside a unit.** 41 of the 54 units hold both `gc_*` and
+   `nogc_*` modules. No-GC target presets (for example the wasm32-wasi preset,
+   `target_presets.spl:166`) set `allowed_families` to
+   `nogc_async_mut_noalloc`, `nogc_sync_mut`, `nogc_async_mut`, `common`, and
+   unit archives are linked whole (receipt object lists or `--whole-archive`).
+   The link set must select a unit's objects by family, or each unit must
+   publish one archive per family.
+
+Already in place and reused unchanged: the plan and cycle check
+(`library_unit_plan_v1`), `iface.sdn` (`library_unit_iface_v1`), archive and
+receipt (`library_unit_archive_v1`), link-set derivation
+(`library_unit_link_v1`), dynlib units (`library_unit_dynlib_v1`), and the
+order-independent type-symbol and MC/DC ids (row 22, verification-pending).
+
+## 6. Staged migration
+
+Each stage lands alone and has an acceptance check run inside
+`systemd-run --user -p MemoryMax=6G -p MemorySwapMax=0`, `--jobs=1`.
+
+**Stage 0 — graph gate (no manifest change).** Commit the unit map and the
+back-edge baseline (538 rows) with a checker that recomputes the graph and
+fails on a new back edge or a new upward import. Acceptance: checker passes on
+the base, fails on a fixture that adds one back edge; its own run stays under
+6 GB (the analysis here peaked far below that; it is `grep` + `awk`).
+
+**Stage 1 — manifests.** Decide the source-set form (§7, decision 1). Remove
+back edges until the baseline is empty: re-home files first (50 files remove
+221 edges), then invert or move the rest. Add one `simple.sdn` per unit with
+`type: library` and the dependencies of §4; `simple-std` becomes an umbrella
+that depends on all 54. Acceptance: `library_unit_plan_v1` over all manifests
+returns `Ok` with 54 std units and no cycle; existing `library_unit_*_spec`
+stay green; a native build of one leaf unit whose closure is under 339 modules
+(`std-crypto`, 145) finishes inside the 6 GB cgroup with
+`SIMPLE_MIR_SHARD_WORKER_KB` set from its measured RSS. This stage claims no
+memory win for the full CLI.
+
+**Stage 2 — interface reading.** Implement §5 items 1-3. Acceptance: each of
+the 54 units builds in its own process inside the 6 GB cgroup, peak RSS
+recorded per unit in its `receipt.sdn`; the same unit lowered in two processes
+with different sibling sets yields byte-identical objects (the stated check of
+prerequisite 1); a body-only edit in `std-core` rebuilds `std-core` only.
+
+**Stage 3 — bootstrap per unit.** `bootstrap-from-scratch.sh` Stage 2/3 builds
+std units in level order, then the compiler and app units, then links from
+unit archives or dynlibs. Acceptance: the `compiler_cli_build` row and the
+Stage 3 full-CLI build each finish inside `MemoryMax=6G` with `--jobs=1` (the
+"done when" of the 6 GB bug record), and the linked binary passes the existing
+Stage 3 fixpoint check.
+
+The compiler (`src/compiler`, 2,968 files) and the app (`src/app`, 4,062
+files) need the same treatment before Stage 3 can pass; their numbered layers
+and sub-apps are the natural units. That partition is not part of this design.
+
+## 7. Open owner decisions
+
+1. **Source-set form.** (a) manifest lists source directories and files, tiers
+   stay as they are; or (b) files move to `src/lib/<unit>/<tier>/...` so a unit
+   is one directory. (a) is a compiler change and no file moves; (b) rewrites
+   import paths across the tree.
+2. **Upward imports.** Do `debug`, `scv`, `lsp`, `dap`, `test_runner`, `mcp`, `gpu_lane`
+   and the smaller cases of §3 leave `src/lib` to live with their apps, or do the 347
+   imported app/compiler pieces move down into std units?
+3. **Family inside a unit** (§5 item 6): per-family object selection at link,
+   or one archive per family per unit.
+4. **Facade tiers.** `gc_sync_mut` is 859 facades of 869 files. Keep the
+   facades inside each domain unit (as proposed), or drop the tier and have
+   importers name the backing module.
+5. **Oversize units.** Accept `std-web` at 334 code modules, or require the
+   JS engine and the browser engine to be decoupled first (100 edges).
+6. **Granularity.** 54 units and 25 levels as proposed, or the 37-unit first
+   pass (largest unit 742 files), which is simpler but does not fit 6 GB per
+   unit without further compiler work.
+7. **`release/*` scope.** Whether stage 1's file re-homing may land on
+   `release/1.0.0` or waits for the next line.
+
+## 8. Limits of this analysis
+
+- Imports are read from source text. Imports inside multi-line strings are
+  counted when they resolve; implicit prelude imports are not counted.
+- Tier-root files and the `nogc_sync_mut/io` split were assigned by file-name
+  rule, not by reading each file.
+- The order of §2 was found by local search (move one unit at a time to the
+  position with the fewest back edges); it is not a proven minimum.
+- 16,015 kB per module is an admission price, not a measured RSS; per-unit RSS
+  is first measured in stage 1.
+- Closure sizes count `src/lib` only. Units with upward imports (§3) also pull
+  compiler or app modules.
+
+## Appendix A. Complete unit map
+
+This is the definition the numbers above were computed from. Rules apply in
+this order; the first match wins. `<tier>` is any of `common`,
+`nogc_sync_mut`, `nogc_async_mut`, `nogc_async_mut_noalloc`, `gc_async_mut`,
+`gc_sync_mut` and the four `*_immut` tiers; a **domain** is the directory
+directly under a tier, or a non-tier directory directly under `src/lib`.
+
+1. Files directly in `src/lib/`: `io_runtime.spl` -> `rt-base`; `zzdd_*` -> `core`;
+   the rest by the file-name rule (rule 2).
+2. Files directly in a tier directory, by file-name prefix: `wine_`, `proton` ->
+   `wine`; `mimalloc`, `allocator`, `gc`, `rc`, `atomic`, `memory_leveling`,
+   `intrinsics`, `runtime_`, `simd`, `lazy_val`, `package_ffi`, `package_sffi`,
+   `target`, `pe_coff` -> `rt-base`; `async`, `actor_`, `gen_`, `mailbox`,
+   `supervisor`, `thread_`, `coroutine`, `generator`, `concurrent`, `effects`,
+   `monitor`, `parent_commit` -> `async`; `gpu` -> `gpu`; `io_runtime` ->
+   `io-sffi`; `io` (exact name) -> `io-sffi`; other `io*`, `path`, `glob`, `binary_io`, `process`, `platform`,
+   `host_limits`, `log`, `resource_tracker`, `timing`, `conf`, `config_parser`,
+   `db_atomic`, `message_transfer` -> `io-fs`; `net`, `udp_`, `ftp_`, `amqp_`,
+   `http_`, `oauth`, `aws_sig` -> `http`; `gzip_` -> `compress`; `json_`,
+   `html_parser`, `markdown` -> `encoding`; `debug`, `diag`, `fault_`, `perf`,
+   `coverage`, `mcdc`, `fuzz`, `aop_debug` -> `diagnostics` (`debug.spl` itself -> `debug`); `spec`, `spipe`,
+   `test_` -> `spec`; anything else -> `core`.
+3. `enterprise_*` domains -> `enterprise`. `contracts/sosix` -> `sosix`.
+   `structural/parse` -> `encoding`. `common/engine` -> `ui-toolkit`.
+4. Files directly in `nogc_sync_mut/io/` whose name starts with `linux_`,
+   `windows_`, `darwin_`, `host_`, `group_`, `machine_`, `retained_`,
+   `freebsd_`, `illumos_`, `local_`, `held_`, `privdrop_`, `anchored_`,
+   `descriptor_`, `journal_`, `snapshot_`, `self_`, `kernel_`, `profiled_`,
+   `shared_` -> `host-adapters`. Every other `io` domain file -> `io-sffi`.
+5. `<tier>/gpu/engine2d` -> `render2d`; `<tier>/gpu/engine3d` -> `render3d`;
+   `<tier>/gpu/browser_engine` -> `web`.
+6. `<tier>/engine/physics` -> `engine-physics`; `engine/{render,sprite,scene,
+   animation}` -> `engine-render`; other `engine/*` -> `engine-core`.
+7. `common/ui` -> `ui-model`; the `ui` domain of every other tier -> `ui-toolkit`.
+8. Every other domain, as listed below (`name n` = domain and its file count
+   in that unit; `x/ (root)` = the non-tier directory `src/lib/x`).
+
+- `std-core`: <tier>/*.spl 91, ptr 28, buffer 19, <root>/*.spl 18, math 16, persistent_map 16, persistent_sorted_map 12, persistent_vec 12, hash 9, atom 8, combinators 8, persistent_trie 8, bytes 7, config_core 7, collections 7, complex 6, date 6, math/ (root) 6, parser 4, persistent_list 4, persistent_set 4, ref 4, versioned 4, iterator 3, text 3, units 3, i18n 3, tag_query 3, sort 2, string 2, core 1, regex_engine 1, term 1, types 1, unicode 1, core/ (root) 1
+- `std-encoding`: encoding 35, structural/parse 25, sdn 17, json 13, <tier>/*.spl 9, markdown 8, cbor 6, yaml 5, css 4, base_encoding 3, diagram 3, html 2, sdn/ (root) 2, serialization 1, encoding/ (root) 1
+- `std-rt-base`: sffi 103, <tier>/*.spl 80, simd 41, ffi 24, unsafe 17, rt_hal 15, sffi/ (root) 7, memory 4, cpu_tier 3, mem 3, mem_infra 2, <root>/*.spl 2
+- `std-crypto`: crypto 64, jwt 9, crypto/ (root) 9, aes 8, bcrypt 7, crypto_accel 3, cert 2
+- `std-structural`: structural 107, composition 50, mdsocpp/ (root) 6, svmg 5, compiler_artifact_service/ (root) 3, compiler/ (root) 3, hir 1, spm 1
+- `std-traceability`: traceability 89
+- `std-orch-contracts`: contracts/container 80, contracts/orchestration 63, contracts/mux 21, contracts/execution 18, build_manager 17, contracts/* 11, contracts/provider_cli 5, contracts/security 5, contracts/os 3, contracts/storage 3
+- `std-async`: <tier>/*.spl 27, async 26, kernel_plugin 23, concurrent 23, async_host 22, actor 5, async_ring 5, actor_snapshot 4, lifecycle_persistence 2, fiber 2, channel 2, esync 1
+- `std-net`: tls 43, net 37, tcp 37, websocket 26, dns 16, quic 4, bgp 4, dtls 4, ipsec 4, net_server 2
+- `std-io-sffi`: io 390, <tier>/*.spl 8
+- `std-io-fs`: <tier>/*.spl 49, fs_driver 48, platform 34, fs 28, env 22, file_system 21, shell 17, process 13, source 7, <root>/*.spl 5, log 5, process_set 5, sys/ (root) 5, env_access 4, win_fs 3, host_io 3, source_change 2, log/ (root) 2, path 2, command 1, env/ (root) 1, fsync 1, dual_fs 1
+- `std-spec`: spec 94, mcdc 14, testing 12, test 12, examples 11, spipe 10, <tier>/*.spl 9, mission_critical 6, verification 5, spipe_process_harness 5, doctest 3, experiment 2, critical 1, spipe_knowledge 1, spy 1
+- `std-compress`: compression 78, compress 49, archive 8, <tier>/*.spl 4
+- `std-ml`: pure 56, torch 39, linalg 19, science_math 18, scipy/ (root) 17, ndarray 9, pure/ (root) 6, ml 4
+- `std-sosix`: sosix 75, contracts/sosix 12, posix 1
+- `std-messaging`: kafka 28, mqtt 28, smtp 27, stomp 24, redis 9, imap 5
+- `std-security`: security 110, privilege 9, sbom 2, provenance 1, redaction 1, trust 1
+- `std-database-store`: db 118, storage 57, search 33, cache 21, storage_roots 15, simple_db_if 12, df 12, web_db_offload 8, spostgre_if 6
+- `std-database-sql`: database 187
+- `std-host-adapters`: io (host adapters) 160
+- `std-debug`: debug 303, <tier>/*.spl 1
+- `std-baremetal`: baremetal 125, driver 20, qemu 15, hal 6
+- `std-exec`: jit 35, runtime 10, exec_contract 7, execution 7, linker 5, plugin 5, link_working_set 5, script_cache 4, elf 1, pe 1
+- `std-hardware-rtl`: hardware/ (root) 204, hardware 44, isa 2
+- `std-diagnostics`: sanitizer 72, trace 48, dap 38, benchmark 33, <tier>/*.spl 19, failsafe 16, diagnostics 13, mem_tracker 13, incident 10, perf 8, crash 2, monitoring 1, report 1, debug_doctor 1
+- `std-container`: container 179, container_policy 8, oci 5, container_session 2
+- `std-ui-model`: ui 208
+- `std-tooling`: cli 38, tooling 18, lint_kernel 11, cli_output 11, tooling_kernel/ (root) 10, app_interface 5, build_progress 4, lint/ (root) 4, ponytail 3, bug 2, feature 1, tooling/ (root) 1
+- `std-appfw`: src 266
+- `std-media`: image 15, media 10, audio 6, video 3, animation 2, imaging 2
+- `std-ui-toolkit`: ui 45, tui 40, web_ui 40, common/engine 27, ui_test 26, text_layout 18, drawing 14, render_scene 13, color 8, layout 6, office 4, rich_text 3, tile 2
+- `std-ui-shell`: terminal 60, tiny 31, compositor 27, desktop 24, tmux 5, wm 5, window_protocol 4, display_protocol 2
+- `std-package`: package 126, task_runner 24, dependency_tracker 12
+- `std-http`: http 120, http_server 73, web_framework 58, http_client 32, <tier>/*.spl 26, hpack 7
+- `std-auth`: oauth 28, oidc 8, saml 5, ldap 5
+- `std-scv`: scv/ (root) 187
+- `std-test-runner`: test_runner 284
+- `std-test-replay`: replay 208, play 64
+- `std-gpu`: gpu 96, slang 80, renderdoc 23, compute 16, gpu_lane 14, cuda 12, gpu_driver 12, <tier>/*.spl 11, gpu_runtime 8, gpu_profile 1
+- `std-render2d`: gpu/engine2d 245
+- `std-processing`: processing 131
+- `std-web`: gpu/browser_engine 219, js 109, web 38, js/ (root) 10, script_host 3, browser 1, lua 1, web/ (root) 1
+- `std-skia`: skia/ (root) 117, blink/ (root) 42, viz/ (root) 12, cc/ (root) 9, gui/ (root) 8, content/ (root) 2
+- `std-engine-physics`: engine/physics 152
+- `std-engine-render`: engine/render 99, engine/animation 21, engine/scene 21, engine/sprite 15
+- `std-engine-core`: engine/audio 38, engine/core 33, engine/component 29, engine/resource 23, engine/llm 21, engine/net 15, engine/input 12, engine/build 9, engine/scripting 9, engine/ui 9, engine/ai 6, engine/__init__ 2, engine/mod 2
+- `std-render3d`: gpu/engine3d 129
+- `std-game`: game2d 97, game_net 28, ecs 18, game3d 10, game 8, sfm 7, steam 5
+- `std-mcp`: mcp 148, mcp_sdk 67, llm 38, hooks 32, daemon_sdk 24, llm_diagnostics 17
+- `std-orchestration`: orchestration 115, service 28, workspace_policy 4
+- `std-editor`: editor/ (root) 136, editor 36
+- `std-lsp`: lsp 102, notebook 15
+- `std-enterprise`: payment 26, enterprise_store 6, enterprise_sale 5, enterprise_session 4, enterprise_finance 4, enterprise_booking 3, enterprise_channel 3, enterprise_hcm 3, enterprise_outbox 3, enterprise_payment 3, enterprise_procurement 3, enterprise_restaurant 3, enterprise_assets 2, enterprise_crm 2, enterprise_expense 2, enterprise_fulfillment 2, enterprise_fx 2, enterprise_gl 2, enterprise_inventory 2, enterprise_loyalty 2, enterprise_manufacturing 2, enterprise_notifications 2, enterprise_pricing 2, enterprise_project 2, enterprise_quality 2, enterprise_returns 2, enterprise_storefront 2, enterprise_subscription 2, enterprise_support 2, enterprise_tax 2, enterprise_transfer 2, enterprise_warehouse 2
+- `std-wine`: <tier>/*.spl 87
