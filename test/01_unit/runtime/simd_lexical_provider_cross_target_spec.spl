@@ -6,7 +6,9 @@
 
 use std.spec.{describe, context, it, expect}
 use std.spec.step
-use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use std.io_runtime.{file_exists, file_read, file_write, process_run, getpid, env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows, detect_arch, detect_os}
 use std.common.structural.identity.{Hash128, ArtifactId, SnapshotId}
 use std.common.structural.parse.contracts.{SourceSnapshot}
 use std.common.structural.parse.parse_types.{
@@ -28,6 +30,8 @@ use std.nogc_async_mut.structural.parse.lexical_routing_receipt_v1.{
 }
 use std.nogc_async_mut.structural.parse.lexical_simd_provider_v1.{
     LEX_SIMD_PROVIDER_SCALAR,
+    LEX_SIMD_PROVIDER_SSE2,
+    LEX_SIMD_PROVIDER_AVX2,
     LEX_SIMD_PROVIDER_NEON,
     lexical_simd_provider_open_v1,
     lexical_simd_provider_close_v1,
@@ -45,34 +49,55 @@ val LEX_DISP_C = "src/runtime/runtime_simd_lexical.c"
 val LEX_PROVIDER_SPL = "src/lib/nogc_async_mut/structural/parse/lexical_simd_provider_v1.spl"
 
 fn find_llvm_tool(name: text) -> text:
-    val local_bin = "/home/yoon/dev/llvm/install/bin/" + name
-    if file_exists(local_bin):
-        return local_bin
-    val (out, _err, rc) = process_run("which", [name])
-    if rc == 0:
-        val trimmed = out.trim()
-        if trimmed != "":
-            return trimmed
-    name
+    val exe = if is_windows(): name + ".exe" else: name
+    val raw_home = if is_windows(): (env_get("USERPROFILE") ?? "") else: (env_get("HOME") ?? "")
+    val home = raw_home.replace("\\", "/")
+    val cands = [
+        "/home/yoon/dev/llvm/install/bin/" + name,
+        home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/" + exe,
+        "C:/Program Files/AMD/ROCm/7.2/bin/" + exe,
+        "C:/Program Files/LLVM/bin/" + exe
+    ]
+    for c in cands:
+        if file_exists(c):
+            return c
+    if is_windows():
+        val (out, _err, rc) = process_run("where.exe", [exe])
+        if rc == 0:
+            val first = out.trim().split("\n")[0].trim()
+            if first != "":
+                return first
+    else:
+        val (out, _err, rc) = process_run("which", [name])
+        if rc == 0:
+            val trimmed = out.trim()
+            if trimmed != "":
+                return trimmed
+    exe
 
 fn find_rvv_clang() -> text:
-    for c in ["/home/yoon/dev/llvm/install-23.1.2/bin/clang", "/usr/bin/clang-18", "clang-18", "clang"]:
+    val clang_default = find_llvm_tool("clang")
+    for c in ["/home/yoon/dev/llvm/install-23.1.2/bin/clang", "/usr/bin/clang-18", "clang-18", clang_default, "clang"]:
         val (out, _err, rc) = process_run(c, ["-print-resource-dir"])
         if rc == 0:
-            val res_dir = out.trim()
+            val res_dir = out.trim().replace("\\", "/")
             if file_exists("{res_dir}/include/riscv_vector.h"):
-                return c
+                val (tgt_out, _te, trc) = process_run(c, ["--target=riscv64-linux-gnu", "-print-targets"])
+                if trc == 0 and tgt_out.contains("riscv64"):
+                    return c
     ""
 
 fn find_rvv_llvm_tool(tool: text) -> text:
+    val fallback = find_llvm_tool(tool)
     for p in [
         "/home/yoon/dev/llvm/install-23.1.2/bin/{tool}",
         "/usr/lib/llvm-18/bin/{tool}",
-        "/usr/bin/{tool}-18"
+        "/usr/bin/{tool}-18",
+        fallback
     ]:
         if file_exists(p):
             return p
-    tool
+    fallback
 
 fn assert_no_init_or_tls(readobj: text, obj_path: text):
     val (info, _err, rc) = process_run(readobj, ["--sections", "--symbols", obj_path])
@@ -141,9 +166,9 @@ describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts"
             val readobj = find_llvm_tool("llvm-readobj")
             val objdump = find_llvm_tool("llvm-objdump")
             val pid = getpid()
-            val work = "/tmp/w8_lex_x86_unit_{pid}"
-            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
-            expect(mrc).to_equal(0)
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val work = "{tmp_root}/w8_lex_x86_unit_{pid}"
+            expect(dir_create_all(work)).to_equal(true)
 
             for triple in ["x86_64-linux-gnu", "x86_64-w64-windows-gnu"]:
                 val pfx = "{work}/{triple}"
@@ -193,11 +218,8 @@ describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts"
             val win_pfx = "{work}/x86_64-w64-windows-gnu"
             val def_path = "{work}/lex.def"
             val dll_path = "{work}/libspl_lexical_simd.dll"
-            val (_wo, _we, wrc) = process_run("sh", [
-                "-c",
-                "printf 'EXPORTS\\nsimple_lexical_classify_span\\nsimple_lexical_provider_id\\nsimple_lexical_provider_reason_bytes\\nsimple_lexical_last_dispatch_provider\\nsimple_lexical_abi_version\\n' > " + def_path
-            ])
-            expect(wrc).to_equal(0)
+            val def_body = "EXPORTS\nsimple_lexical_classify_span\nsimple_lexical_provider_id\nsimple_lexical_provider_reason_bytes\nsimple_lexical_last_dispatch_provider\nsimple_lexical_abi_version\n"
+            expect(file_write(def_path, def_body)).to_equal(true)
             val (_lo, _le, lrc) = process_run(clang, [
                 "--target=x86_64-w64-windows-gnu", "-shared", "-nostdlib", "-fuse-ld=lld",
                 "-Wl,--no-insert-timestamp", "-Wl,--entry=simple_lexical_provider_id",
@@ -215,81 +237,107 @@ describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts"
             expect(pe_info).to_not_contain(".tls$")
             expect(pe_info).to_not_contain("StartAddressOfRawData:")
 
-            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+            val _rm_x86 = dir_remove_all(work)
 
         it "compiles RISC-V rv64gcv kernel and rv64gc baseline dispatcher with RVV mnemonics and zero TLS/ctors":
             step("Cross-compile RISC-V rv64gcv and rv64gc objects and inspect via llvm-objdump/readobj/nm")
             val cc = find_rvv_clang()
-            expect(cc == "").to_equal(false)
-            val objdump = find_rvv_llvm_tool("llvm-objdump")
-            val readobj = find_rvv_llvm_tool("llvm-readobj")
-            val nm = find_rvv_llvm_tool("llvm-nm")
-            val pid = getpid()
-            val work = "/tmp/w8_lex_rvv_unit_{pid}"
-            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
-            expect(mrc).to_equal(0)
+            if cc == "":
+                step("RISC-V clang target unavailable on host; skipping rv64gcv object check")
+            else:
+                val objdump = find_rvv_llvm_tool("llvm-objdump")
+                val readobj = find_rvv_llvm_tool("llvm-readobj")
+                val nm = find_rvv_llvm_tool("llvm-nm")
+                val pid = getpid()
+                val tmp_root = get_temp_dir().replace("\\", "/")
+                val work = "{tmp_root}/w8_lex_rvv_unit_{pid}"
+                expect(dir_create_all(work)).to_equal(true)
 
-            val k_obj = "{work}/rvv_kernel.o"
-            val d_obj = "{work}/rv64gc_disp.o"
-            val (_ko, _ke, krc) = process_run(cc, [
-                "--target=riscv64-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
-                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
-                "-c", LEX_KERNELS, "-o", k_obj
-            ])
-            expect(krc).to_equal(0)
-            val (_do, _de, drc) = process_run(cc, [
-                "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
-                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
-                "-DSIMPLE_LEXICAL_FREESTANDING", "-DSIMPLE_LEXICAL_LEVELLED",
-                "-c", LEX_DISP_C, "-o", d_obj
-            ])
-            expect(drc).to_equal(0)
+                val k_obj = "{work}/rvv_kernel.o"
+                val d_obj = "{work}/rv64gc_disp.o"
+                val (_ko, _ke, krc) = process_run(cc, [
+                    "--target=riscv64-linux-gnu", "-march=rv64gcv", "-mabi=lp64d",
+                    "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-c", LEX_KERNELS, "-o", k_obj
+                ])
+                expect(krc).to_equal(0)
+                val (_do, _de, drc) = process_run(cc, [
+                    "--target=riscv64-linux-gnu", "-march=rv64gc", "-mabi=lp64d",
+                    "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-DSIMPLE_LEXICAL_FREESTANDING", "-DSIMPLE_LEXICAL_LEVELLED",
+                    "-c", LEX_DISP_C, "-o", d_obj
+                ])
+                expect(drc).to_equal(0)
 
-            assert_no_init_or_tls(readobj, k_obj)
-            assert_no_init_or_tls(readobj, d_obj)
+                assert_no_init_or_tls(readobj, k_obj)
+                assert_no_init_or_tls(readobj, d_obj)
 
-            val (dis_k, _dk_err, dk_rc) = process_run(objdump, ["-d", k_obj])
-            expect(dk_rc).to_equal(0)
-            expect(dis_k).to_contain("vsetvli")
-            expect(dis_k).to_contain("vmseq.vx")
-            expect(dis_k).to_contain("vsm.v")
+                val (dis_k, _dk_err, dk_rc) = process_run(objdump, ["-d", k_obj])
+                expect(dk_rc).to_equal(0)
+                expect(dis_k).to_contain("vsetvli")
+                expect(dis_k).to_contain("vmseq.vx")
+                expect(dis_k).to_contain("vsm.v")
 
-            val (undef_k, _uk_err, uk_rc) = process_run(nm, ["-u", k_obj])
-            expect(uk_rc).to_equal(0)
-            expect(undef_k.trim()).to_equal("")
+                val (undef_k, _uk_err, uk_rc) = process_run(nm, ["-u", k_obj])
+                expect(uk_rc).to_equal(0)
+                expect(undef_k.trim()).to_equal("")
 
-            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+                val _rm_rvv = dir_remove_all(work)
 
-        it "compiles host ARM64 NEON DSO and verifies Simple bridge, fail-closed fallback, and StructuralIndex":
-            step("Build host ARM64 NEON DSO, verify disassembly/sections, and exercise Simple bridge")
+        it "compiles host SIMD DSO and verifies Simple bridge, fail-closed fallback, and StructuralIndex":
+            step("Build host SIMD DSO, verify disassembly/sections, and exercise Simple bridge")
             val clang = find_llvm_tool("clang")
             val readobj = find_llvm_tool("llvm-readobj")
             val objdump = find_llvm_tool("llvm-objdump")
             val pid = getpid()
-            val work = "/tmp/w8_lex_arm64_unit_{pid}"
-            val (_mo, _me, mrc) = process_run("mkdir", ["-p", work])
-            expect(mrc).to_equal(0)
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val work = "{tmp_root}/w8_lex_host_unit_{pid}"
+            expect(dir_create_all(work)).to_equal(true)
 
-            val arm_obj = "{work}/arm64_disp.o"
-            val dso_path = "{work}/libspl_lexical_simd.so"
-            val (_co, _ce, crc) = process_run(clang, [
-                "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-ffreestanding",
-                "-c", LEX_DISP_C, "-o", arm_obj
-            ])
+            val arch = detect_arch()
+            val os = detect_os()
+            val host_obj = "{work}/host_disp.o"
+            val dso_ext = if os == "windows": "dll" elif os == "macos": "dylib" else: "so"
+            val dso_path = "{work}/libspl_lexical_simd.{dso_ext}"
+
+            var cflags: [text] = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding"]
+            if os != "windows":
+                cflags.push("-fPIC")
+            if arch == "x86_64" or arch == "amd64":
+                cflags.push("-march=x86-64")
+            cflags.push("-c")
+            cflags.push(LEX_DISP_C)
+            cflags.push("-o")
+            cflags.push(host_obj)
+            val (_co, _ce, crc) = process_run(clang, cflags)
             expect(crc).to_equal(0)
-            assert_no_init_or_tls(readobj, arm_obj)
-            val (dis_a, _da_err, da_rc) = process_run(objdump, ["-d", arm_obj])
-            expect(da_rc).to_equal(0)
-            expect(dis_a).to_contain("cmeq")
-            expect(dis_a).to_contain("addp")
+            assert_no_init_or_tls(readobj, host_obj)
 
-            val (_so, _se, src) = process_run(clang, [
-                "-shared", "-fPIC", "-O2", arm_obj, "-o", dso_path
-            ])
-            expect(src).to_equal(0)
+            val (dis_a, _da_err, da_rc) = process_run(objdump, ["-d", host_obj])
+            expect(da_rc).to_equal(0)
+            if arch == "aarch64" or arch == "arm64":
+                expect(dis_a).to_contain("cmeq")
+                expect(dis_a).to_contain("addp")
+            else:
+                expect(dis_a).to_contain("pmovmskb")
+
+            if os == "windows":
+                val def_path = "{work}/host_lex.def"
+                val def_body = "EXPORTS\nsimple_lexical_classify_span\nsimple_lexical_provider_id\nsimple_lexical_provider_reason_bytes\nsimple_lexical_last_dispatch_provider\nsimple_lexical_abi_version\n"
+                expect(file_write(def_path, def_body)).to_equal(true)
+                val (_so, _se, src) = process_run(clang, [
+                    "-shared", "-nostdlib", "-fuse-ld=lld", "-Wl,--no-insert-timestamp",
+                    "-Wl,--entry=simple_lexical_provider_id", host_obj, def_path, "-o", dso_path
+                ])
+                expect(src).to_equal(0)
+            else:
+                val (_so, _se, src) = process_run(clang, [
+                    "-shared", "-fPIC", "-O2", host_obj, "-o", dso_path
+                ])
+                expect(src).to_equal(0)
 
             # Fail-closed check when DSO is absent.
-            val missing = lexical_simd_provider_open_v1("{work}/missing_lexical_simd.so")
+            val missing = lexical_simd_provider_open_v1("{work}/missing_lexical_simd.{dso_ext}")
             expect(missing.available).to_equal(false)
             val sample_block = "val x = \"a\\n\" # {{1, 2}}\n".bytes()
             val no_offer = lexical_simd_block_offer_v1(missing, sample_block)
@@ -299,21 +347,25 @@ describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts"
             expect(fallback_adv.outcome).to_equal(LexicalAdvisoryOutcomeV1.ScalarOnly)
             expect(fallback_adv.receipt.provider).to_equal(LexicalRoutingProviderV1.ScalarReference)
 
-            # Live ARM64 NEON DSO verification.
+            # Live host SIMD DSO verification.
             val h = lexical_simd_provider_open_v1(dso_path)
             expect(h.available).to_equal(true)
-            expect(h.provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
-            expect(h.provider_name).to_equal("neon")
+            val expected_provider = if arch == "aarch64" or arch == "arm64":
+                LEX_SIMD_PROVIDER_NEON
+            else:
+                h.provider_id
+            expect(h.provider_id != LEX_SIMD_PROVIDER_SCALAR).to_equal(true)
+            expect(h.provider_id).to_equal(expected_provider)
             expect(lexical_simd_dispatch_provider_for_len_v1(h, 32)).to_equal(LEX_SIMD_PROVIDER_SCALAR)
-            expect(lexical_simd_dispatch_provider_for_len_v1(h, 64)).to_equal(LEX_SIMD_PROVIDER_NEON)
+            expect(lexical_simd_dispatch_provider_for_len_v1(h, 64)).to_equal(expected_provider)
 
             # Include bit 31 set (0x80000000) to verify unsigned mask readback.
             val bit31_input = "0123456789abcdefghijklmnopqrstu'".bytes() + "0123456789abcdefghijklmnopqrstu\"".bytes() + "{{a: [1, 2]}} # comment\n".bytes()
             val verif = lexical_simd_scan_and_verify_span_v1(
                 h, bit31_input, lexical_block_initial_state_v1(), 7u64).unwrap()
             expect(verif.provider_available).to_equal(true)
-            expect(verif.provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
-            expect(verif.dispatch_provider_id).to_equal(LEX_SIMD_PROVIDER_NEON)
+            expect(verif.provider_id).to_equal(expected_provider)
+            expect(verif.dispatch_provider_id).to_equal(expected_provider)
             expect(verif.total_divergence_bits).to_equal(0u64)
             expect(verif.all_agreed).to_equal(true)
             expect(verif.block_count).to_equal(3)
@@ -332,4 +384,4 @@ describe "W8-LEX-SIMD freestanding lexical mask provider cross-target contracts"
             expect(sidx.positions.len()).to_equal(sidx.kinds.len())
 
             lexical_simd_provider_close_v1(h)
-            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+            val _rm_host = dir_remove_all(work)

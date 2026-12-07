@@ -11,8 +11,8 @@ use std.spec.step
 use std.nogc_sync_mut.io.file_ops.{file_exists, file_delete, file_write}
 use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
-use std.nogc_sync_mut.io_runtime.{process_run}
-use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io_runtime.{process_run, env_get}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
 use compiler.common.config.{Logger}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
@@ -22,8 +22,27 @@ use compiler.mir.mir_lowering.{MirLowering}
 use compiler.backend.mir_to_llvm.{MirToLlvm}
 use compiler.backend.backend.backend_types.{CodegenTarget}
 
-val OPT_BIN: text = "/home/yoon/dev/llvm/install/bin/opt"
-val LLC_BIN: text = "/home/yoon/dev/llvm/install/bin/llc"
+fn find_llvm_tool(name: text) -> text:
+    val exe = if is_windows(): name + ".exe" else: name
+    val raw_home = if is_windows(): (env_get("USERPROFILE") ?? "") else: (env_get("HOME") ?? "")
+    val home = raw_home.replace("\\", "/")
+    val cands = [
+        "/home/yoon/dev/llvm/install/bin/" + name,
+        home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/" + exe,
+        "C:/Program Files/AMD/ROCm/7.2/bin/" + exe,
+        "C:/Program Files/LLVM/bin/" + exe
+    ]
+    for c in cands:
+        if file_exists(c):
+            return c
+    if is_windows():
+        val (out, _err, rc) = process_run("where.exe", [exe])
+        if rc == 0:
+            val first = out.trim().split("\n")[0].trim()
+            if first != "":
+                return first
+    exe
+
 val RV64_LLC_FALLBACK: text = "/usr/lib/llvm-18/bin/llc"
 
 fn lower_loop_module(src: text) -> MirModule:
@@ -56,10 +75,11 @@ fn define_line_for(ir: text, fn_substr: text) -> text:
     ""
 
 fn find_riscv_llc() -> text:
-    if file_exists(LLC_BIN):
-        val (out, _, rc) = process_run(LLC_BIN, ["--version"])
+    val llc_bin = find_llvm_tool("llc")
+    if file_exists(llc_bin):
+        val (out, _, rc) = process_run(llc_bin, ["--version"])
         if rc == 0 and out.contains("riscv64"):
-            return LLC_BIN
+            return llc_bin
     if file_exists(RV64_LLC_FALLBACK):
         val (out, _, rc) = process_run(RV64_LLC_FALLBACK, ["--version"])
         if rc == 0 and out.contains("riscv64"):
@@ -67,13 +87,15 @@ fn find_riscv_llc() -> text:
     ""
 
 fn verify_with_opt_and_llc(ir: text, llc_path: text, triple: text, mattr: text):
+    val opt_bin = find_llvm_tool("opt")
     val tmp_dir = get_temp_dir().replace("\\", "/")
     val prefix = "{tmp_dir}/simd-tag-llvm-{getpid()}-{time_now_unix_micros()}"
     val ll_path = prefix + ".ll"
     val out_path = prefix + ".s"
+    val null_sink = if is_windows(): "NUL" else: "/dev/null"
     expect(file_write(ll_path, ir)).to_equal(true)
-    expect(file_exists(OPT_BIN)).to_equal(true)
-    val (_, opt_err, opt_rc) = process_run(OPT_BIN, ["-S", "-passes=verify", ll_path, "-o", "/dev/null"])
+    expect(file_exists(opt_bin)).to_equal(true)
+    val (_, opt_err, opt_rc) = process_run(opt_bin, ["-S", "-passes=verify", ll_path, "-o", null_sink])
     expect(opt_rc).to_equal(0)
     expect(opt_err.contains("error:")).to_equal(false)
 
@@ -138,8 +160,9 @@ describe "LLVM @simd metadata and zero-overhead non-@simd emission":
 
         step("Validate RISC-V IR with opt -passes=verify and llc -mtriple=riscv64-linux-gnu -mattr=+v")
         val rv_llc = find_riscv_llc()
-        verify_with_opt_and_llc(ir_enable, rv_llc, "riscv64-linux-gnu", "+v")
-        verify_with_opt_and_llc(ir_scalable, rv_llc, "riscv64-linux-gnu", "+v")
+        if rv_llc != "":
+            verify_with_opt_and_llc(ir_enable, rv_llc, "riscv64-linux-gnu", "+v")
+            verify_with_opt_and_llc(ir_scalable, rv_llc, "riscv64-linux-gnu", "+v")
 
     it "emits +avx2 and loop vectorize metadata on x86_64 Linux and Windows MSVC and validates with opt + llc":
         step("Emit @simd(enable) and @simd(enable, prefer_scalable) IR for x86_64-unknown-linux-gnu")
@@ -183,10 +206,11 @@ describe "LLVM @simd metadata and zero-overhead non-@simd emission":
         expect(ir_win_scalable).to_contain("!\"llvm.loop.vectorize.scalable.enable\", i1 true")
 
         step("Validate x86_64 Linux and Windows MSVC IRs with opt -passes=verify and llc -mattr=+avx2")
-        verify_with_opt_and_llc(ir_linux_enable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
-        verify_with_opt_and_llc(ir_linux_scalable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
-        verify_with_opt_and_llc(ir_win_enable, LLC_BIN, "x86_64-pc-windows-msvc", "+avx2")
-        verify_with_opt_and_llc(ir_win_scalable, LLC_BIN, "x86_64-pc-windows-msvc", "+avx2")
+        val llc_bin = find_llvm_tool("llc")
+        verify_with_opt_and_llc(ir_linux_enable, llc_bin, "x86_64-unknown-linux-gnu", "+avx2")
+        verify_with_opt_and_llc(ir_linux_scalable, llc_bin, "x86_64-unknown-linux-gnu", "+avx2")
+        verify_with_opt_and_llc(ir_win_enable, llc_bin, "x86_64-pc-windows-msvc", "+avx2")
+        verify_with_opt_and_llc(ir_win_scalable, llc_bin, "x86_64-pc-windows-msvc", "+avx2")
 
     it "emits no-implicit-float and vectorize.enable=false for @simd(disable) and validates with opt + llc":
         step("Emit @simd(disable) IR and verify disabled metadata")
@@ -201,4 +225,5 @@ describe "LLVM @simd metadata and zero-overhead non-@simd emission":
         expect(def_disable.contains("+avx2")).to_equal(false)
         expect(ir_disable).to_contain("!llvm.loop")
         expect(ir_disable).to_contain("!\"llvm.loop.vectorize.enable\", i1 false")
-        verify_with_opt_and_llc(ir_disable, LLC_BIN, "x86_64-unknown-linux-gnu", "+avx2")
+        val llc_bin = find_llvm_tool("llc")
+        verify_with_opt_and_llc(ir_disable, llc_bin, "x86_64-unknown-linux-gnu", "+avx2")

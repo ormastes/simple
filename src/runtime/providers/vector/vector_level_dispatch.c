@@ -13,7 +13,9 @@
 #include "vector_level_private.h"
 #include <stdatomic.h>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+#include <intrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #endif
 
@@ -54,25 +56,50 @@ enum { A64_ASIMD = 1, A64_SVE, A64_SVE2, RV_V };
 enum { OS_OSXSAVE_OFF = 1, OS_DARWIN_AVX512_OFF, OS_SVE_UNPROBED, OS_NO_HWCAP,
     OS_RVV_OFF, OS_UNSUPPORTED_ARCH };
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 /* cpu-missing detail = (register tag << 8) | bit; named by feature_name(). */
 enum { X86_C1 = 1, X86_B7 = 2, X86_CE = 3 };
 #define X86_FEATURE(reg, bit) ((unsigned long long)(reg) << 8 | (bit))
 static int x86_missing(unsigned int have, unsigned int need, int reg, unsigned long long *detail) {
     const unsigned int gap = need & ~have;
     if (!gap) return 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, gap);
+    *detail = X86_FEATURE(reg, (unsigned)idx);
+#else
     *detail = X86_FEATURE(reg, (unsigned)__builtin_ctz(gap));
+#endif
     return 1;
 }
 #endif
 
 static int probe_level(unsigned long long *reason) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && ((defined(__GNUC__) || defined(__clang__)) || defined(_MSC_VER))
     unsigned int a = 0, b = 0, c1 = 0, d = 0, b7 = 0, c7 = 0, ce = 0;
     unsigned long long gap = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const unsigned int max_leaf = (unsigned int)regs[0];
+    if (max_leaf < 1) DENY(0, SIMPLE_VECTOR_REASON_CPU_MISSING, 0);
+    __cpuid(regs, 1);
+    a = (unsigned int)regs[0]; b = (unsigned int)regs[1];
+    c1 = (unsigned int)regs[2]; d = (unsigned int)regs[3];
+    if (max_leaf >= 7) {
+        __cpuidex(regs, 7, 0);
+        b7 = (unsigned int)regs[1]; c7 = (unsigned int)regs[2];
+    }
+    __cpuid(regs, (int)0x80000000u);
+    if ((unsigned int)regs[0] >= 0x80000001u) {
+        __cpuid(regs, (int)0x80000001u);
+        ce = (unsigned int)regs[2];
+    }
+#else
     if (!__get_cpuid(1, &a, &b, &c1, &d)) DENY(0, SIMPLE_VECTOR_REASON_CPU_MISSING, 0);
     if (__get_cpuid_max(0, 0) >= 7) __cpuid_count(7, 0, a, b7, c7, d);
     if (__get_cpuid_max(0x80000000u, 0) >= 0x80000001u) __cpuid(0x80000001u, a, b, ce, d);
+#endif
     /* Level 1: SSE2 is architectural on x86-64. */
     const unsigned int v2_c1 = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23);
     if (x86_missing(c1, v2_c1, X86_C1, &gap) || x86_missing(ce, 1u, X86_CE, &gap))
@@ -85,9 +112,13 @@ static int probe_level(unsigned long long *reason) {
     if (x86_missing(c1, v3_c1, X86_C1, &gap) || x86_missing(b7, v3_b7, X86_B7, &gap) ||
             x86_missing(ce, 1u << 5, X86_CE, &gap))
         DENY(2, SIMPLE_VECTOR_REASON_CPU_MISSING, gap);
+#if defined(_MSC_VER) && !defined(__clang__)
+    const unsigned long long xcr0 = (unsigned long long)_xgetbv(0);
+#else
     unsigned int xlo = 0, xhi = 0;
     __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
     const unsigned long long xcr0 = ((unsigned long long)xhi << 32) | xlo;
+#endif
     if ((xcr0 & 0x6u) != 0x6u) DENY(2, SIMPLE_VECTOR_REASON_XCR0, 0x6u & ~xcr0); /* XMM+YMM */
     const unsigned int v4_b7 = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
     if (x86_missing(b7, v4_b7, X86_B7, &gap)) DENY(3, SIMPLE_VECTOR_REASON_CPU_MISSING, gap);
@@ -136,7 +167,7 @@ int simple_vector_selected_level(void) {
     if (level >= 0) return level;
     unsigned long long reason = 0;
     level = probe_level(&reason);
-#if defined(SIMPLE_VECTOR_FORCE_NO_AVX512) && defined(__x86_64__)
+#if defined(SIMPLE_VECTOR_FORCE_NO_AVX512) && (defined(__x86_64__) || defined(_M_X64))
     if (level > 3) { level = 3; reason = SIMPLE_VECTOR_REASON_BUILD; }
 #endif
     if (level > SIMPLE_VECTOR_MAX_LEVEL) {
@@ -164,7 +195,7 @@ static void put_num(struct reason_text *t, unsigned long long v, unsigned base) 
 
 static const char *feature_name(unsigned long long detail) {
     switch (detail) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     case 0: return "cpuid";
     case X86_FEATURE(X86_C1, 0): return "sse3";
     case X86_FEATURE(X86_C1, 9): return "ssse3";
@@ -228,7 +259,7 @@ int simple_vector_level_reason(char *buf, size_t size) {
 
 /* Only levels <= SIMPLE_VECTOR_MAX_LEVEL are referenced, so a capped DSO links
  * (and carries) no kernel object above its cap. */
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #define ARCH_LEVELS 4
 #elif defined(__aarch64__)
 #define ARCH_LEVELS 3

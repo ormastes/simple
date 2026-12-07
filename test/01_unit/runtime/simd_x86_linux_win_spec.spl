@@ -5,18 +5,36 @@
 
 use std.spec.{describe, context, it, expect}
 use std.spec.step
-use std.io_runtime.{file_exists, file_read, process_run, getpid}
+use std.io_runtime.{file_exists, file_read, file_write, process_run, getpid, env_get}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir, is_windows}
 
 fn find_llvm_tool(name: text) -> text:
-    val local_bin = "/home/yoon/dev/llvm/install/bin/" + name
-    if file_exists(local_bin):
-        return local_bin
-    val (out, _err, rc) = process_run("which", [name])
-    if rc == 0:
-        val trimmed = out.trim()
-        if trimmed != "":
-            return trimmed
-    name
+    val exe = if is_windows(): name + ".exe" else: name
+    val raw_home = if is_windows(): (env_get("USERPROFILE") ?? "") else: (env_get("HOME") ?? "")
+    val home = raw_home.replace("\\", "/")
+    val cands = [
+        "/home/yoon/dev/llvm/install/bin/" + name,
+        home + "/.simple/toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/" + exe,
+        "C:/Program Files/AMD/ROCm/7.2/bin/" + exe,
+        "C:/Program Files/LLVM/bin/" + exe
+    ]
+    for c in cands:
+        if file_exists(c):
+            return c
+    if is_windows():
+        val (out, _err, rc) = process_run("where.exe", [exe])
+        if rc == 0:
+            val first = out.trim().split("\n")[0].trim()
+            if first != "":
+                return first
+    else:
+        val (out, _err, rc) = process_run("which", [name])
+        if rc == 0:
+            val trimmed = out.trim()
+            if trimmed != "":
+                return trimmed
+    exe
 
 describe "x86-64 Linux & Windows SIMD kernels and dispatch":
     context "kernel source contracts and zero-cost dispatch hooks":
@@ -88,9 +106,10 @@ describe "x86-64 Linux & Windows SIMD kernels and dispatch":
             val readobj = find_llvm_tool("llvm-readobj")
             val objdump = find_llvm_tool("llvm-objdump")
             val pid = getpid()
-            val work = "/tmp/w7_unit_spec_{pid}"
-            val (_mk_o, _mk_e, mk_rc) = process_run("mkdir", ["-p", work])
-            expect(mk_rc).to_equal(0)
+            val tmp_root = get_temp_dir().replace("\\", "/")
+            val work = "{tmp_root}/w7_unit_spec_{pid}"
+            val mk_ok = dir_create_all(work)
+            expect(mk_ok).to_equal(true)
 
             val src = "src/runtime/providers/vector"
             val rt = "src/runtime"
@@ -210,7 +229,7 @@ describe "x86-64 Linux & Windows SIMD kernels and dispatch":
             val def_path = "{work}/vec.def"
             val dll_path = "{work}/vec.dll"
             val def_body = "EXPORTS\nsimple_bitmap_kernel\nsimple_http_kernel\nsimple_text_kernel\nsimple_vector_selected_level\nsimple_vector_level_reason\n"
-            val (_wdo, _wde, _wdrc) = process_run("sh", ["-c", "printf 'EXPORTS\\nsimple_bitmap_kernel\\nsimple_http_kernel\\nsimple_text_kernel\\nsimple_vector_selected_level\\nsimple_vector_level_reason\\n' > " + def_path])
+            expect(file_write(def_path, def_body)).to_equal(true)
             val (_llo, _lle, llrc) = process_run(clang, [
                 "--target=x86_64-w64-windows-gnu", "-shared", "-nostdlib", "-fuse-ld=lld",
                 "-Wl,--no-insert-timestamp", "-Wl,--entry=simple_vector_selected_level",
@@ -232,5 +251,5 @@ describe "x86-64 Linux & Windows SIMD kernels and dispatch":
             expect(pe_info).to_not_contain(".tls$")
             expect(pe_info).to_not_contain("StartAddressOfRawData:")
 
-            val (_rmo, _rme, _rmrc) = process_run("rm", ["-rf", work])
+            val _rm_ok = dir_remove_all(work)
             expect(all_ok).to_equal(true)

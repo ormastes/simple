@@ -2,10 +2,17 @@
  * without global -mavx512 flags; the baseline dispatcher checks CPU and OS
  * state before calling this target-attributed function. */
 #include "bitmap_kernel_private.h"
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)) || \
+     (defined(_M_X64) && defined(_MSC_VER) && (!defined(__clang__) || defined(__AVX512F__))))
 #include <immintrin.h>
 
-__attribute__((target("avx512f")))
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#  define SIMPLE_VECTOR_TARGET_AVX512F __attribute__((target("avx512f")))
+#else
+#  define SIMPLE_VECTOR_TARGET_AVX512F
+#endif
+
+SIMPLE_VECTOR_TARGET_AVX512F
 uint64_t simple_bitmap_kernel(uint32_t op, const uint32_t *left,
         const uint32_t *right, uint32_t *output, size_t words) {
     if (op != SIMPLE_VECTOR_BITMAP_AND_U32 &&
@@ -32,7 +39,7 @@ uint64_t simple_bitmap_kernel(uint32_t op, const uint32_t *left,
 }
 
 #elif defined(SIMPLE_VECTOR_LEVELLED)
-#error "bitmap_avx512.c requires an x86_64 GCC/Clang target"
+#error "bitmap_avx512.c requires an x86_64 GCC/Clang or MSVC target"
 #else /* Non-x86_64 syntax-check stub: the build compiles this TU only for x86_64. */
 typedef int simple_bitmap_avx512_unused_tu_anchor;
 #endif
