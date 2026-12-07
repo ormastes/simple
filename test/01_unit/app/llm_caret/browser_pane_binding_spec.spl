@@ -1,0 +1,155 @@
+# Phase 3 Caret <-> Browser workspace switch and smux pane binding specification.
+
+use std.spec.{describe, it, expect}
+use common.types.{Count, Millis}
+use common.ui.access_types.{UiAccessProp, UiAccessNode}
+use app.browser.service.mod.{
+    BROWSER_ENGINE_PURE_SIMPLE,
+    BROWSER_ATTACH_SHARED_LIVE_TAB,
+    BROWSER_RETENTION_USER_OWNED,
+    IPC_TRANSPORT_POSIX_SOCKET,
+    BrowserIpcEndpointPolicy,
+    BrowserIpcConnection,
+    BrowserServiceBroker
+}
+use app.llm_caret.workbench.browser_pane_binding.{CaretBrowserCoordinator}
+
+fn _policy() -> BrowserIpcEndpointPolicy:
+    BrowserIpcEndpointPolicy(
+        transport_kind: IPC_TRANSPORT_POSIX_SOCKET,
+        socket_or_pipe_path: "/run/user/1000/simple-browser/ipc.sock",
+        owner_uid_or_sid: "uid:1000",
+        dir_mode_octal: "0700",
+        restrictive_acl: true
+    )
+
+fn _conn(principal: text, grant_id: text) -> BrowserIpcConnection:
+    BrowserIpcConnection(
+        connection_id: "conn-{principal}",
+        principal_id: principal,
+        grant_id: grant_id,
+        peer_uid_or_sid: "uid:1000",
+        peer_pid: Count(value: 700),
+        authenticated: true
+    )
+
+fn _form_nodes(tab_id: text) -> [UiAccessNode]:
+    val surf = "browser:{tab_id}"
+    [
+        UiAccessNode(
+            canonical_id: "{surf}#submit",
+            surface_id: surf,
+            widget_id: "submit",
+            kind: "button",
+            visible: true,
+            focused: false,
+            enabled: true,
+            selected: false,
+            text_value: "Place Order",
+            props: [
+                UiAccessProp(key: "role", value: "button"),
+                UiAccessProp(key: "parent_id", value: "{surf}#root"),
+                UiAccessProp(key: "order", value: "1")
+            ],
+            child_ids: [],
+            action_names: ["click"]
+        )
+    ]
+
+describe "Phase 3 Caret <-> Browser & smux pane coordination":
+
+    it "1. round-trips Caret -> Show in Browser -> Continue in Caret with 1 agent, 1 tab, and live state intact":
+        var broker = BrowserServiceBroker.create(_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com/cart", "https://app.example.com", "Cart", Count(value: 1440), Count(value: 900)).unwrap()
+        val rev = broker.set_tab_nodes(tab.tab_id, _form_nodes(tab.tab_id), Millis(value: 100)).unwrap()
+        broker.update_live_state(tab.tab_id, "deliver after 18:00", Count(value: 5), Count(value: 320))
+        val grant = broker.issue_grant("task-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach", "observe", "act"], "local", Millis(value: 90000)).unwrap()
+        val conn = _conn("task-1", grant.grant_id)
+
+        var coord = CaretBrowserCoordinator.new()
+        coord.bind_task("task-1", tab.tab_id, "caret")
+        coord.append_transcript("task-1", "user: inspect cart before submit")
+        coord.add_pending_approval("task-1", "approval-submit-1")
+
+        # Initial Caret smux attach
+        val caret_b = coord.continue_in_caret(broker, conn, "task-1", "smux-main", "win-1", "pane-caret", Count(value: 100), Count(value: 30), Millis(value: 110)).unwrap()
+        expect(caret_b.tab_id).to_equal(tab.tab_id)
+
+        # Show in Browser attaches visual presenter to the SAME tab & preserves state
+        val browser_b = coord.show_in_browser(broker, conn, "task-1", "gui-main", "win-browser", "pane-browser", Count(value: 1440), Count(value: 900), Millis(value: 120)).unwrap()
+        expect(browser_b.is_visual_controller).to_be(true)
+        expect(coord.get_task("task-1").unwrap().active_workspace).to_equal("browser")
+
+        # Submit once from attached state
+        val act_res = broker.dispatch_action(conn, "submit-req-1", tab.tab_id, "browser:{tab.tab_id}#submit", "click", "", Count(value: 1), rev, Count(value: 1), Millis(value: 130))
+        expect(act_res.ok).to_be(true)
+        coord.resolve_pending_approval("task-1", "approval-submit-1")
+        coord.add_pending_approval("task-1", "approval-followup-2")
+
+        # Continue in Caret returns workspace focus to Caret preserving draft, js_counter, scroll_y, transcript, and approvals
+        val back_b = coord.continue_in_caret(broker, conn, "task-1", "smux-main", "win-1", "pane-caret", Count(value: 100), Count(value: 30), Millis(value: 140)).unwrap()
+        expect(back_b.tab_id).to_equal(tab.tab_id)
+        val task_after = coord.get_task("task-1").unwrap()
+        expect(task_after.agent_count.value).to_equal(1)
+        expect(task_after.transcript_entries.len()).to_equal(1)
+        expect(task_after.pending_approvals).to_equal(["approval-followup-2"])
+        val tab_after = broker.get_tab(tab.tab_id).unwrap()
+        expect(tab_after.draft_text).to_equal("deliver after 18:00")
+        expect(tab_after.scroll_y.value).to_equal(320)
+        expect(tab_after.js_counter.value).to_equal(6)
+        expect(broker.list_receipts(tab.tab_id).len()).to_equal(1)
+
+    it "2. deduplicates concurrent same-ID smux + browser opens and decouples terminal resize":
+        var broker = BrowserServiceBroker.create(_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "Shared", Count(value: 1280), Count(value: 800)).unwrap()
+        val grant = broker.issue_grant("task-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach"], "local", Millis(value: 90000)).unwrap()
+        val conn = _conn("task-1", grant.grant_id)
+
+        var coord = CaretBrowserCoordinator.new()
+        coord.bind_task("task-1", tab.tab_id, "caret")
+
+        val b1 = coord.continue_in_caret(broker, conn, "task-1", "smux-1", "w1", "p1", Count(value: 80), Count(value: 24), Millis(value: 100)).unwrap()
+        val b2 = coord.continue_in_caret(broker, conn, "task-1", "smux-1", "w1", "p2", Count(value: 60), Count(value: 18), Millis(value: 100)).unwrap()
+        val b3 = coord.show_in_browser(broker, conn, "task-1", "gui-1", "w2", "win-main", Count(value: 1280), Count(value: 800), Millis(value: 100)).unwrap()
+
+        expect(b1.attachment_id != b2.attachment_id).to_be(true)
+        expect(b2.attachment_id != b3.attachment_id).to_be(true)
+        expect(coord.binding_count_for_tab(tab.tab_id).value).to_equal(3)
+        expect(broker.attachment_count(tab.tab_id).value).to_equal(3)
+
+        # Resizing smallest smux pane never resizes canonical CSS viewport
+        broker.resize_view(b2.attachment_id, Count(value: 40), Count(value: 12))
+        val live = broker.get_tab(tab.tab_id).unwrap()
+        expect(live.viewport_width.value).to_equal(1280)
+        expect(live.viewport_height.value).to_equal(800)
+
+    it "3. cleanly detaches views in both close orders without closing live tab":
+        var broker = BrowserServiceBroker.create(_policy())
+        broker.create_profile("prof-1", "User", "part-1", false)
+        val tab = broker.create_tab("prof-1", BROWSER_ENGINE_PURE_SIMPLE, BROWSER_ATTACH_SHARED_LIVE_TAB, BROWSER_RETENTION_USER_OWNED, "https://app.example.com", "https://app.example.com", "Order", Count(value: 1280), Count(value: 800)).unwrap()
+        broker.update_live_state(tab.tab_id, "keep draft alive", Count(value: 2), Count(value: 10))
+        val grant = broker.issue_grant("task-1", "prof-1", tab.tab_id, ["https://app.example.com"], ["semantic"], ["attach"], "local", Millis(value: 90000)).unwrap()
+        val conn = _conn("task-1", grant.grant_id)
+
+        var coord = CaretBrowserCoordinator.new()
+        coord.bind_task("task-1", tab.tab_id, "browser")
+
+        # Order A: close browser first, then smux
+        coord.show_in_browser(broker, conn, "task-1", "gui-1", "w1", "win", Count(value: 1280), Count(value: 800), Millis(value: 100)).unwrap()
+        coord.continue_in_caret(broker, conn, "task-1", "smux-1", "w1", "pane", Count(value: 80), Count(value: 24), Millis(value: 100)).unwrap()
+        expect(coord.detach_pane(broker, "gui-1", "w1", "win").is_ok()).to_be(true)
+        expect(coord.detach_pane(broker, "smux-1", "w1", "pane").is_ok()).to_be(true)
+        expect(broker.attachment_count(tab.tab_id).value).to_equal(0)
+        expect(broker.get_tab(tab.tab_id).unwrap().closed).to_be(false)
+        expect(broker.get_tab(tab.tab_id).unwrap().draft_text).to_equal("keep draft alive")
+
+        # Order B: re-attach, close smux first, then browser
+        coord.show_in_browser(broker, conn, "task-1", "gui-1", "w1", "win", Count(value: 1280), Count(value: 800), Millis(value: 200)).unwrap()
+        coord.continue_in_caret(broker, conn, "task-1", "smux-1", "w1", "pane", Count(value: 80), Count(value: 24), Millis(value: 200)).unwrap()
+        expect(coord.detach_pane(broker, "smux-1", "w1", "pane").is_ok()).to_be(true)
+        expect(coord.detach_pane(broker, "gui-1", "w1", "win").is_ok()).to_be(true)
+        expect(coord.binding_count_for_tab(tab.tab_id).value).to_equal(0)
+        expect(broker.attachment_count(tab.tab_id).value).to_equal(0)
+        expect(broker.get_tab(tab.tab_id).unwrap().closed).to_be(false)
