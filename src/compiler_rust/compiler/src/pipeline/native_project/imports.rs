@@ -96,21 +96,6 @@ pub(crate) struct ImportMapResult {
     pub interface_param_defaults: std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
 }
 
-fn record_method_defaults(
-    defaults: &mut std::collections::HashMap<String, Vec<Option<simple_parser::ast::Expr>>>,
-    mangled: &str,
-    method: &simple_parser::ast::FunctionDef,
-) {
-    let params = if method.params.first().is_some_and(|p| p.name == "self") {
-        &method.params[1..]
-    } else {
-        &method.params[..]
-    };
-    if params.iter().any(|p| p.default.is_some()) {
-        defaults.insert(mangled.to_string(), params.iter().map(|p| p.default.clone()).collect());
-    }
-}
-
 /// Sanitize a mangled symbol name for the host platform.
 fn sanitize_mangled(name: String) -> String {
     if name.contains('.') {

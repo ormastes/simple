@@ -102,3 +102,23 @@ arguments can be dropped once no pre-fix seed is in use.
 
 A default naming a const the callee's module IMPORTS (rather than declares) is
 still rejected for imported functions and methods on this lane, as before.
+
+## Follow-up (review of PR #15261)
+
+- `native_import_map_method_const_default_is_callee_literal`
+  (`pipeline/native_project/tests.rs`) pins the `build_import_map` /
+  `global_method_param_defaults` source, which had no unit spec: instance and
+  static methods carry the literal, a merely-imported const stays the bare name.
+- Method negatives added: the caller's own same-named const does not leak in,
+  a same-named function shadows the const, a const the callee only imports
+  stays rejected; a static method is filled.
+- Fail closed on a first-wins ambiguity: `fn_param_defaults` is keyed
+  `Owner.method`, so two imported files declaring the same `Owner` with
+  different `= CONST` values used to fill every omitting call with the first
+  registration's literal. `record_imported_method_default_row` now puts the bare
+  const name back in a slot the two owners resolve differently, so the call is
+  rejected ("not a call-site constant"). Spec:
+  `same_named_imported_types_with_different_const_defaults_fail_closed` (red
+  before: the call lowered with the first owner's value). Differing LITERAL
+  defaults (`= 1` vs `= 2`) on same-named types are still first-wins; that
+  predates this bug and is not changed here.

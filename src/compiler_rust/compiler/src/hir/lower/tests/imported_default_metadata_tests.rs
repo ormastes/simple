@@ -537,3 +537,94 @@ fn imported_method_non_literal_or_shadowed_const_default_still_errors() {
         assert!(err.contains("whose default is not a call-site constant"), "{call}: {err}");
     }
 }
+
+fn const_default_project(files: &[(&str, &str)], caller: &str) -> Result<crate::hir::HirModule, String> {
+    let dir = create_test_project();
+    let src = dir.path().join("src");
+    for (name, source) in files {
+        Parser::new(source).parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        fs::write(src.join(name), source).unwrap();
+    }
+    let ast = Parser::new(caller).parse().expect("parse caller");
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+    Lowerer::with_module_resolver(resolver, src.join("main.spl")).lower_module(&ast).map_err(|e| format!("{e}"))
+}
+
+/// Arguments of the first call statement of `name`, method or direct.
+fn any_call_args<'a>(module: &'a crate::hir::HirModule, name: &str) -> &'a [crate::hir::HirExpr] {
+    let function = module.functions.iter().find(|f| f.name == name).expect(name);
+    let expr = function.body.iter().find_map(|stmt| match stmt {
+        HirStmt::Expr(expr) | HirStmt::Return(Some(expr)) => Some(expr),
+        _ => None,
+    }).expect("call statement");
+    match &expr.kind {
+        HirExprKind::MethodCall { args, .. } | HirExprKind::Call { args, .. } => args,
+        other => panic!("expected a call: {other:?}"),
+    }
+}
+
+fn tracker_owner(bps: i64) -> String {
+    format!("const DEFAULT_BPS: i64 = {bps}\n\nclass Tracker:\n    total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    static fn make(total: i64 = DEFAULT_BPS) -> i64:\n        total\n")
+}
+
+#[test]
+fn imported_method_const_default_takes_callee_literal_not_callers_const() {
+    // The caller's own `DEFAULT_BPS` must not leak into the callee's default.
+    let owner = tracker_owner(500);
+    let module = const_default_project(
+        &[("owner.spl", &owner)],
+        "use owner.{Tracker}\nconst DEFAULT_BPS: i64 = 7\nfn caller() -> i64:\n    Tracker(total: 1).finish()\n",
+    )
+    .unwrap();
+    let args = method_call_args(&module, "caller");
+    assert_eq!(args.len(), 2, "{args:?}");
+    assert_eq!(int_of(&args[1]), 500);
+}
+
+#[test]
+fn imported_static_method_const_default_fills_callee_literal() {
+    let owner = tracker_owner(500);
+    let module = const_default_project(
+        &[("owner.spl", &owner)],
+        "use owner.{Tracker}\nfn caller() -> i64:\n    Tracker.make()\n",
+    )
+    .unwrap();
+    let args = any_call_args(&module, "caller");
+    assert_eq!(int_of(args.last().expect("filled default")), 500, "{args:?}");
+}
+
+#[test]
+fn imported_method_default_shadowed_by_function_or_naming_imported_const_still_errors() {
+    // A function of the const's name shadows it; a const the callee merely
+    // imports is not resolved on this lane. Neither may be filled.
+    let shadowed = "const LIMIT: i64 = 5\n\nfn LIMIT() -> i64:\n    9\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = LIMIT) -> i64:\n        x\n";
+    let imported = "use consts.{DEFAULT_BPS}\n\nclass Tracker:\n    total: i64\n\n    fn capped(x: i64 = DEFAULT_BPS) -> i64:\n        x\n";
+    for (label, files) in [
+        ("function shadows const", vec![("owner.spl", shadowed)]),
+        ("callee imports const", vec![("consts.spl", "const DEFAULT_BPS: i64 = 500\n"), ("owner.spl", imported)]),
+    ] {
+        let err = const_default_project(&files, "use owner.{Tracker}\nfn caller() -> i64:\n    Tracker(total: 1).capped()\n")
+            .expect_err(label);
+        assert!(err.contains("whose default is not a call-site constant"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn same_named_imported_types_with_different_const_defaults_fail_closed() {
+    // Two files declare `Tracker.finish(.., max_bps = DEFAULT_BPS)` with
+    // different consts. The row is keyed `Tracker.finish`, so there is no
+    // single literal: an omitting call must be rejected, never filled with
+    // whichever owner registered first.
+    let (a, b, same) = (tracker_owner(500), tracker_owner(900), tracker_owner(500));
+    let caller = "use a.{Tracker}\nuse b.{Tracker}\nfn caller() -> i64:\n    Tracker(total: 1).finish()\n";
+    let err = const_default_project(&[("a.spl", &a), ("b.spl", &b)], caller).expect_err("ambiguous default");
+    assert!(err.contains("`Tracker.finish` omits argument 2 whose default is not a call-site constant"), "{err}");
+    // Explicit arguments are unaffected, and agreeing owners still fill.
+    const_default_project(
+        &[("a.spl", &a), ("b.spl", &b)],
+        "use a.{Tracker}\nuse b.{Tracker}\nfn caller() -> i64:\n    Tracker(total: 1).finish(1, 2)\n",
+    )
+    .unwrap();
+    let module = const_default_project(&[("a.spl", &a), ("b.spl", &same)], caller).unwrap();
+    assert_eq!(int_of(&method_call_args(&module, "caller")[1]), 500);
+}

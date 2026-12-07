@@ -123,6 +123,41 @@ impl Lowerer {
         self.imported_fn_param_defaults.entry(caller.to_path_buf()).or_default().extend(selected);
     }
 
+    /// One `Owner.method` default row. First registration wins (a declaration
+    /// in the importing module always does). When a same-named `owner` was
+    /// already imported from ANOTHER file and the two declarations resolve a
+    /// `= CONST` slot to different values, there is no single literal to fill:
+    /// the slot gets the bare const name back, so an omitting call is rejected
+    /// ("not a call-site constant") instead of taking the first owner's value.
+    fn record_imported_method_default_row(
+        &mut self,
+        owner: &str,
+        method: &str,
+        user_params: &[simple_parser::ast::Parameter],
+        items: &[Node],
+        own_consts: &super::module_lowering::ConstLiteralCensus,
+    ) {
+        let resolved = super::module_lowering::imported_call_site_defaults(items, own_consts, user_params);
+        let here = self.current_file.as_deref().map(crate::interpreter::normalize_path_key);
+        let other_owner = self
+            .imported_type_owners
+            .get(owner)
+            .is_some_and(|owners| owners.iter().any(|path| Some(path) != here.as_ref()));
+        match self.fn_param_defaults.entry(format!("{owner}.{method}")) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(resolved);
+            }
+            std::collections::hash_map::Entry::Occupied(mut row) if other_owner => {
+                for (slot, (param, new)) in row.get_mut().iter_mut().zip(user_params.iter().zip(resolved)) {
+                    if matches!(param.default, Some(Expr::Identifier(_))) && *slot != new {
+                        *slot = param.default.clone();
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
+
     /// Record an imported type's method parameter defaults under the same
     /// `Owner.method` key `collect_fn_param_defaults` uses for local types, so
     /// a cross-module method call with omitted trailing arguments is filled
@@ -143,9 +178,7 @@ impl Lowerer {
             };
             self.record_method_param_type_names(owner, &method.name, user_params, method.is_static);
             if user_params.iter().any(|p| p.default.is_some()) {
-                self.fn_param_defaults
-                    .entry(format!("{}.{}", owner, method.name))
-                    .or_insert_with(|| super::module_lowering::imported_call_site_defaults(items, own_consts, user_params));
+                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts);
             }
         }
     }
@@ -167,9 +200,7 @@ impl Lowerer {
             };
             self.record_method_param_names(owner, &method.name, user_params);
             if user_params.iter().any(|p| p.default.is_some()) {
-                self.fn_param_defaults
-                    .entry(format!("{}.{}", owner, method.name))
-                    .or_insert_with(|| super::module_lowering::imported_call_site_defaults(items, own_consts, user_params));
+                self.record_imported_method_default_row(owner, &method.name, user_params, items, own_consts);
             }
         }
     }
