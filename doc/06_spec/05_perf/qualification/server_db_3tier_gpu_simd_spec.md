@@ -111,13 +111,31 @@ expect(body_res.unwrap()).to_equal("ok")
    - Expected: strict.receipt.mismatch_count equals `0`
    - Expected: strict.row_ids.len() equals `80`
    - Expected: strict.device_time_us equals `strict.upload_us + strict.kernel_us + strict.readback_us`
+- Reuse staged resident raw u32 column with zero re-upload and bulk raw readback
+   - Expected: resident.valid is true
+   - Expected: res_strict.completed is true
+   - Expected: res_strict.input_stage_us equals `0`
+   - Expected: res_strict.upload_us equals `0`
+   - Expected: res_strict.scan_upload_bytes equals `0u64`
+   - Expected: res_strict.row_ids.len() equals `80`
+   - Expected: res_raw.completed is true
+   - Expected: res_raw.input_stage_us equals `0`
+   - Expected: res_raw.upload_us equals `0`
+   - Expected: res_raw.oracle_us equals `0`
+   - Expected: res_raw.match_count equals `4096`
+   - Expected: raw_read_i32(res_raw.raw_row_ids_ptr, 0) equals `256i32`
+   - Expected: res_bit.completed is true
+   - Expected: res_bit.bitmask_words equals `256`
+   - Expected: raw_read_i32(res_bit.raw_bitmask_ptr, 0).to_u32() equals `0u32`
+   - Expected: raw_read_i32(res_bit.raw_bitmask_ptr, 32).to_u32() equals `0xffffffffu32`
+   - Expected: executor.release_resident_column(resident) is true
    - Expected: executor.shutdown() is true
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 37 lines folded for reproduction.
+Runnable source: 60 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
@@ -157,6 +175,29 @@ expect(strict.completed).to_equal(true)
 expect(strict.receipt.mismatch_count).to_equal(0)
 expect(strict.row_ids.len()).to_equal(80)
 expect(strict.device_time_us).to_equal(strict.upload_us + strict.kernel_us + strict.readback_us)
+
+step("Reuse staged resident raw u32 column with zero re-upload and bulk raw readback")
+val resident = executor.stage_resident_column(values).unwrap()
+expect(resident.valid).to_equal(true)
+val res_strict = executor.execute_resident_strict_rows(resident, 0u32, 9u32)
+expect(res_strict.completed).to_equal(true)
+expect(res_strict.input_stage_us).to_equal(0)
+expect(res_strict.upload_us).to_equal(0)
+expect(res_strict.scan_upload_bytes).to_equal(0u64)
+expect(res_strict.row_ids.len()).to_equal(80)
+val res_raw = executor.execute_resident_raw_rows(resident, 256u32, 767u32)
+expect(res_raw.completed).to_equal(true)
+expect(res_raw.input_stage_us).to_equal(0)
+expect(res_raw.upload_us).to_equal(0)
+expect(res_raw.oracle_us).to_equal(0)
+expect(res_raw.match_count).to_equal(4096)
+expect(raw_read_i32(res_raw.raw_row_ids_ptr, 0)).to_equal(256i32)
+val res_bit = executor.execute_resident_raw_bitmask(resident, 256u32, 767u32)
+expect(res_bit.completed).to_equal(true)
+expect(res_bit.bitmask_words).to_equal(256)
+expect(raw_read_i32(res_bit.raw_bitmask_ptr, 0).to_u32()).to_equal(0u32)
+expect(raw_read_i32(res_bit.raw_bitmask_ptr, 32).to_u32()).to_equal(0xffffffffu32)
+expect(executor.release_resident_column(resident)).to_equal(true)
 expect(executor.shutdown()).to_equal(true)
 ```
 

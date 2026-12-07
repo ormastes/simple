@@ -45,6 +45,7 @@ use std.gc_async_mut.processing.cuda_db_filter_u32.{
 use std.database.sql.types.{DbValue}
 use nogc_sync_mut.database.pure_sql.database.{PureDatabase}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_size, file_fsync}
+use std.nogc_sync_mut.ptr.raw.{raw_read_i32}
 
 fn _sample_u32_column(count: i64) -> [u32]:
     var values: [u32] = []
@@ -114,6 +115,29 @@ describe "Web Server & DB Server 3-Tier Qualification":
         expect(strict.receipt.mismatch_count).to_equal(0)
         expect(strict.row_ids.len()).to_equal(80)
         expect(strict.device_time_us).to_equal(strict.upload_us + strict.kernel_us + strict.readback_us)
+
+        step("Reuse staged resident raw u32 column with zero re-upload and bulk raw readback")
+        val resident = executor.stage_resident_column(values).unwrap()
+        expect(resident.valid).to_equal(true)
+        val res_strict = executor.execute_resident_strict_rows(resident, 0u32, 9u32)
+        expect(res_strict.completed).to_equal(true)
+        expect(res_strict.input_stage_us).to_equal(0)
+        expect(res_strict.upload_us).to_equal(0)
+        expect(res_strict.scan_upload_bytes).to_equal(0u64)
+        expect(res_strict.row_ids.len()).to_equal(80)
+        val res_raw = executor.execute_resident_raw_rows(resident, 256u32, 767u32)
+        expect(res_raw.completed).to_equal(true)
+        expect(res_raw.input_stage_us).to_equal(0)
+        expect(res_raw.upload_us).to_equal(0)
+        expect(res_raw.oracle_us).to_equal(0)
+        expect(res_raw.match_count).to_equal(4096)
+        expect(raw_read_i32(res_raw.raw_row_ids_ptr, 0)).to_equal(256i32)
+        val res_bit = executor.execute_resident_raw_bitmask(resident, 256u32, 767u32)
+        expect(res_bit.completed).to_equal(true)
+        expect(res_bit.bitmask_words).to_equal(256)
+        expect(raw_read_i32(res_bit.raw_bitmask_ptr, 0).to_u32()).to_equal(0u32)
+        expect(raw_read_i32(res_bit.raw_bitmask_ptr, 32).to_u32()).to_equal(0xffffffffu32)
+        expect(executor.release_resident_column(resident)).to_equal(true)
         expect(executor.shutdown()).to_equal(true)
 
     it "verifies PureDatabase OLTP CRUD and durable checkpoint fsync persistence":

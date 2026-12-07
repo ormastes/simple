@@ -23,6 +23,14 @@ class PureDatabaseBitmapReducerOpenOwnedV1:
     status: i32
     reason: text
 
+class PureDatabaseBitmapRawReduceOwnedV1:
+    reducer: PureDatabaseVectorBitmapReducerV1
+    word_count: i64
+    status: i32
+    attempted: bool
+    provider_used: bool
+    reason: text
+
 class PureDatabaseVectorBitmapReducerV1 with PureDatabaseBitmapReducerV1:
     session: RowBitmapVectorSessionV1
     attempts: i64
@@ -58,9 +66,28 @@ class PureDatabaseVectorBitmapReducerV1 with PureDatabaseBitmapReducerV1:
         val next = PureDatabaseVectorBitmapReducerV1(
             session: called.session,
             attempts: self.attempts + (if attempted: 1 else: 0))
-        val provider_ok = called.status == PROVIDER_SESSION_OK and called.provider_used
+        val provider_ok = called.status == PROVIDER_SESSION_OK and
+            (called.provider_used or called.reason == "scalar-below-boxed-crossover" or
+             called.reason == "empty-bitmap")
         PureDatabaseBitmapReduceOwnedV1(
             reducer: next, words: called.bitmap.words,
+            status: if provider_ok: 0 else: called.status,
+            attempted: attempted, provider_used: called.provider_used,
+            reason: called.reason)
+
+    fn reduce_and_raw_span_owned_v1(left_ptr: i64, right_ptr: i64,
+            output_ptr: i64, row_count: i64) -> PureDatabaseBitmapRawReduceOwnedV1:
+        """Direct raw-span bitmap AND via admitted vector provider with zero staging copy."""
+        val called = self.session.and_raw_span_owned_v1(
+            left_ptr, right_ptr, output_ptr, row_count)
+        val attempted = called.provider_used or
+            called.status == PROVIDER_SESSION_VECTOR_CALL_FAILED
+        val next = PureDatabaseVectorBitmapReducerV1(
+            session: called.session,
+            attempts: self.attempts + (if attempted: 1 else: 0))
+        val provider_ok = called.status == PROVIDER_SESSION_OK and called.provider_used
+        PureDatabaseBitmapRawReduceOwnedV1(
+            reducer: next, word_count: called.word_count,
             status: if provider_ok: 0 else: called.status,
             attempted: attempted, provider_used: called.provider_used,
             reason: called.reason)
