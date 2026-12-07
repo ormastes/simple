@@ -5,7 +5,7 @@
 - **Status:** root cause confirmed 2026-12-07; the dominant term is fixed on
   branch `work/mir-per-module-closure-cost-20261207` (pending review, needs a
   Stage 2 rebuild to take effect). The underlying runtime defect stays open:
-  see "2026-12-07 (round 3)" at the end.
+  see "2026-12-07 (round 3)" and the tag census in "(round 4)" at the end.
 
 ## Symptom
 
@@ -398,7 +398,7 @@ the LLVM lane, not an exception.
 
 | lane | struct value word | evidence |
 |---|---|---|
-| pure-Simple LLVM (AOT; builds Stage 2/3) | bare `rt_alloc` pointer, tag 0 | `70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl:208-221` (`call ptr @rt_alloc`, verbatim field stores, no `or 1` anywhere in `_MirToLlvm`) |
+| pure-Simple LLVM (AOT; the bootstrap default backend for Stage 2-4) | bare `rt_alloc` pointer, tag 0 | `70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl:208-221` (`call ptr @rt_alloc`, verbatim field stores, no `or 1` anywhere in `_MirToLlvm`) |
 | pure-Simple Cranelift adapter | `ptr \| 1` | `70.backend/backend/cranelift_codegen_adapter.spl:1215-1216` |
 | Rust seed (Cranelift and LLVM) | `ptr \| 1` at `StructInit` | `codegen/instr/closures_structs.rs:840-841`; untagged exceptions: global struct literals (`common_backend.rs:3980,3989`), extern direct records (`instr/mod.rs:610-615`), raw tuple result blocks (`sffi/env_process.rs:2110`) |
 
@@ -412,9 +412,9 @@ what lands in the slot.
 |---|---|---|
 | array element | tag 0 | `n << 3` |
 | dict value | tag 0 | `n << 3` |
-| enum / Option single payload | tag 0 | raw, unshifted (`switch_operators_calls.spl:7114-7118`) |
+| enum / Option single payload | tag 0 (`Some` of a struct not traced separately) | raw, unshifted (`switch_operators_calls.spl:7114-7118`) |
 | closure capture | tag 0 | raw, unshifted (`:10889-10891`) |
-| tuple element | tag 0 | shifted only when provably signed int (`:9661-9663`) |
+| tuple element | tag 0 (LLVM aggregate path; runtime `Object` fields not traced) | shifted only when provably signed int (`:9661-9663`) |
 | struct field (raw block word) | tag 0 | raw, unshifted |
 | generic `T` extern argument (the promote root) | tag 0 | `n << 3` |
 
@@ -430,29 +430,41 @@ So in every walked slot a struct pointer and an integer can be the same bits.
 Consequences:
 
 - **Ignoring tag-0 words is unsound.** It drops real edges in LLVM-built
-  binaries, which is a use-after-free in the bootstrap. (The round-3 note
-  that `self.builder` was tagged 1 was one element and does not generalise.)
+  binaries, which is a use-after-free in the bootstrap.
+- **Both forms coexist in one binary.** Round 3 read the `[self.builder]`
+  carrier element of the real Stage 2 as `0x2c02be721`, tag 1
+  (`round3/inspect4.txt`), although the bootstrap default backend is LLVM and
+  no `or 1` was found in `_MirToLlvm` or in MIR record boxing. Where that tag
+  comes from was **not traced** (candidates: a class-instance path, or the
+  seed-built Stage 1 runtime helpers). It does not change the verdict: a
+  mixed population is enough to make a tag rule unsound.
 - **Requiring tag 1 does not remove aliasing either.** Enum payloads, closure
   captures and struct fields hold raw unshifted integers; any `n` with
   `n & 7 <= 1` whose masked value is a block start still aliases. Canonical
-  type ids kept in MIR struct fields (1.0-2.07 GiB as addresses, inside the
+  type ids kept in MIR struct fields (0.93-1.93 GiB as addresses, inside the
   brk heap) are a likely source of the `elf_static_link` s2 residue; not
   measured.
 - **No stricter provenance test exists at the bit level.** An aliased block is
   a live, registered block with a valid start address, exactly like a real
   target.
-- **The existing behaviour is conservative, not unsafe.** A false edge only
-  over-retains and over-walks; it never frees a live object.
+- **A false edge over-retains; no free of a live object was found.** It
+  promotes scope-owned blocks that should have been reclaimed at scope end
+  (`rt_transient_raw_promote`, `release_reachable`, session adopt), i.e. a
+  leak plus the walk cost. Those three paths were read for this claim only
+  as far as the promote function itself (`collections.rs:4168-4193`).
 
-### Options (all need a codegen or ABI change)
+### Options (each needs a codegen change; none is runtime-only)
 
 1. **Typed leaf containers (smallest).** A dict/array created with a
    statically scalar value type gets a "no pointers in values" header flag
    that the walk honours, like the existing byte/u64-packed array skip. New
    additive runtime entry points, one flag bit in `RuntimeDict` and
-   `RtCoreDict`, emission in the LLVM lane, the Cranelift adapter and the
-   seed. Covers `Dict<text,i64>`, `Dict<i64,text>` keys, `[i64]`. Does not
-   cover integers in struct fields, enum payloads or captures.
+   `RtCoreDict`. Opt-in: an unflagged container walks as today, so the
+   lanes can adopt it one at a time. Covers `Dict<text,i64>`,
+   `Dict<i64,text>` keys, `[i64]`. Does not cover integers in struct
+   fields, enum payloads or captures. Open soundness question: a statically
+   `Dict<text,i64>` must never receive a pointer word through an erased or
+   `any` path; not checked.
 2. **Per-block pointer maps.** `rt_alloc` for a struct/tuple carries a layout
    bitmap (or a layout id) so raw block words are walked by type. Covers
    struct fields; with option 1 it makes the walk precise. Changes the
@@ -463,3 +475,21 @@ Consequences:
 
 Until one is chosen, the Simple-side pattern of round 3 (epoch-guard a table
 whose values are known integers) is the only safe mitigation, per table.
+
+### Recommendation and next step
+
+Do not change the runtime walk now. The dict case is already covered on the
+Simple side (#15121), and which option pays off depends on one fact that is
+not known: the slot kind of the aliasing words in the `elf_static_link` s2
+residue. Measure it once the heavy slot is free: replay that module under
+gdb as in round 3 and classify each tag-0/1 word that resolves as a raw
+block by its parent (dict/array slot, enum payload, capture, raw block
+word).
+
+- Mostly dict/array slots of scalar type: do option 1.
+- Mostly raw block words (the expected outcome, from canonical type ids in
+  MIR struct fields): option 1 does not help; do option 2, starting with a
+  layout id on struct allocation in the LLVM lane only (opt-in per block,
+  unmapped blocks walk as today).
+- Option 3 is not recommended: it rewrites the array ABI contract and every
+  field access for the same result as 1 + 2.
