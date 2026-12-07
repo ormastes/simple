@@ -153,6 +153,7 @@ struct GlobalFlags:
     jit_threshold: i64
     mem_infra_requested: [text]
     mem_infra_strict: bool
+    explicit_mode: text = ""
 
 struct CoreFlags:
     gc_log: bool
@@ -290,6 +291,17 @@ fn parse_limit_flags(args: [text]) -> LimitFlags:
         timeout_secs: timeout_secs, execution_limit: execution_limit,
         stack_overflow_detection: stack_overflow_detection)
 
+fn _cli_mode_from_flag(mode_val: text, cur_force: bool, cur_interp_mode: text, cur_backend: text) -> (bool, text, text):
+    if mode_val == "interpret" or mode_val == "interpreter":
+        return (true, cur_interp_mode, cur_backend)
+    if mode_val == "interpret-optimized":
+        return (true, "optimized", cur_backend)
+    if mode_val == "jit":
+        return (false, cur_interp_mode, "auto")
+    if mode_val == "cranelift" or mode_val == "llvm" or mode_val == "vhdl":
+        return (false, cur_interp_mode, mode_val)
+    (cur_force, cur_interp_mode, cur_backend)
+
 fn parse_global_flags(args: [text]) -> GlobalFlags:
     var gc_log = false
     var gc_off = false
@@ -306,6 +318,7 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
     var stack_overflow_detection = false
     var mem_infra_requested: [text] = []
     var mem_infra_strict = false
+    var explicit_mode = ""
 
     # Single-pass scan over argv covering core, backend, limit, and mem-infra flags.
     var i: i64 = 0
@@ -344,6 +357,19 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
         elif arg == "--backend" and i + 1 < args.len():
             i = i + 1
             backend = args[i]
+        elif arg.starts_with("--mode="):
+            explicit_mode = arg[7:]
+            val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
+            force_interpret = mode_res.0
+            interpreter_mode = mode_res.1
+            backend = mode_res.2
+        elif arg == "--mode" and i + 1 < args.len():
+            i = i + 1
+            explicit_mode = args[i]
+            val mode_res = _cli_mode_from_flag(explicit_mode, force_interpret, interpreter_mode, backend)
+            force_interpret = mode_res.0
+            interpreter_mode = mode_res.1
+            backend = mode_res.2
         elif arg == "--fixed-be":
             backend = "llvm"
         elif arg.starts_with("--fixed-be="):
@@ -391,7 +417,7 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
     # Rust seed accepts) produced JIT results while the caller believed they had
     # pinned the interpreter. Accept both spellings and warn on anything else.
     # See doc/07_guide/runtime/execution_engine_selection.md
-    if not force_interpret and backend == "auto":
+    if explicit_mode == "" and not force_interpret and backend == "auto":
         val env_mode = env_get("SIMPLE_EXECUTION_MODE")
         if env_mode == "interpret" or env_mode == "interpreter":
             force_interpret = true
@@ -415,7 +441,7 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
     # but it only ever reached the interpreter's JIT threshold — it never selected
     # the engine, so A/B runs done with it silently compared JIT against JIT.
     # Treat it as a real request for the interpreter.
-    if not force_interpret and backend == "auto":
+    if explicit_mode == "" and not force_interpret and backend == "auto":
         if no_jit or env_get("SIMPLE_NO_JIT") == "1":
             force_interpret = true
 
@@ -441,7 +467,8 @@ fn parse_global_flags(args: [text]) -> GlobalFlags:
         interpreter_mode: interpreter_mode, run_config: run_config,
         no_jit: no_jit, jit_threshold: jit_threshold,
         mem_infra_requested: mem_infra_requested,
-        mem_infra_strict: mem_infra_strict)
+        mem_infra_strict: mem_infra_strict,
+        explicit_mode: explicit_mode)
 
 fn apply_fault_detection(flags: GlobalFlags):
     if flags.max_recursion_depth > 0:

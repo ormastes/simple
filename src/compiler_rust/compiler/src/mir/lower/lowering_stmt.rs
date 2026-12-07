@@ -193,24 +193,35 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
-    /// True when a HIR expression is a PLACE read -- it evaluates to the SAME
-    /// memory an existing binding already owns (a plain local/global variable
-    /// read, a field projection, an index projection) rather than a
-    /// freshly-constructed value (an array/struct literal, a call result,
-    /// ...). Mirrors `mir_expr_kind_is_place` in the pure-Simple compiler's
-    /// `src/compiler/50.mir/mir_lowering_stmts.spl` (bug #177/#186); used
-    /// here by the array-local-alias COW fix (bug
-    /// seed_array_local_alias_cow_bypass_2026-07-17) to decide when
-    /// `var c = arr` needs a private `rt_array_copy` instead of aliasing the
-    /// source array's heap handle straight into the new local.
+    /// True when a HIR expression may evaluate to an existing PLACE -- either a
+    /// direct place read (local/global/field/index) or a control-flow / block
+    /// wrapper whose value branches/tail can return one (`if`, `let-in` /
+    /// `match`, block tail). Used by the array-local-alias and value-struct
+    /// copy guards so `var m = if cond: xs else: ys` gets a private
+    /// `rt_array_copy` instead of aliasing `xs` or `ys`.
     fn hir_expr_is_place(kind: &HirExprKind) -> bool {
-        matches!(
-            kind,
+        match kind {
             HirExprKind::Local(_)
-                | HirExprKind::Global(_)
-                | HirExprKind::FieldAccess { .. }
-                | HirExprKind::Index { .. }
-        )
+            | HirExprKind::Global(_)
+            | HirExprKind::FieldAccess { .. }
+            | HirExprKind::Index { .. } => true,
+            HirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::hir_expr_is_place(&then_branch.kind)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|else_expr| Self::hir_expr_is_place(&else_expr.kind))
+            }
+            HirExprKind::LetIn { body, .. } => Self::hir_expr_is_place(&body.kind),
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => stmts
+                .last()
+                .is_some_and(|stmt| matches!(stmt, HirStmt::Expr(expr) if Self::hir_expr_is_place(&expr.kind))),
+            HirExprKind::ContractOld(inner) => Self::hir_expr_is_place(&inner.kind),
+            _ => false,
+        }
     }
 
     fn emit_runtime_pool_safepoint(&mut self) -> MirLowerResult<()> {

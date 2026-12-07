@@ -6,6 +6,7 @@ use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
 use compiler.backend.backend_types.{BackendError, Value}
+use compiler.backend.env.{EvalContext}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     interp_hir_expr_unsigned,
@@ -41,7 +42,25 @@ fn interp_repeat_text(s: text, count: i64) -> text:
     parts.join("")
 
 impl InterpreterBackendImpl:
-    fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, span: Span) -> Result<Value, BackendError>:
+    fn eval_binop_dunder(op: HirBinOp, left: Value, right: Value, ctx: EvalContext) -> Result<Value, BackendError>?:
+        var owner = ""
+        match left:
+            case Value.Object(ov): owner = ctx.env.store.class_name_of(ov.handle)
+            case Value.Struct(stype, _): owner = stype
+            case _: return None
+        if owner == "":
+            return None
+        val dunder = match op:
+            case HirBinOp.Add: "__add__"
+            case HirBinOp.Sub: "__sub__"
+            case HirBinOp.Mul: "__mul__"
+            case HirBinOp.Div: "__div__"
+            case HirBinOp.Mod: "__mod__"
+            case _: return None
+        val dunder_args: [Value] = [left, right]
+        self.call_method_by_key("{owner}::{dunder}", dunder_args, ctx)
+
+    fn eval_binop_expr(op: HirBinOp, left: Value, right: Value, left_expr: HirExpr, right_expr: HirExpr, ctx: EvalContext, span: Span) -> Result<Value, BackendError>:
         val tracing = interp_trace_enabled()
         if tracing:
             itrace("[EBO] eval_binop enter")
@@ -147,6 +166,9 @@ impl InterpreterBackendImpl:
                             case _: pass
                     case _:
                         pass
+            case Value.Object(_) | Value.Struct(_, _):
+                if val dunder_res = self.eval_binop_dunder(op_t, left, right, ctx):
+                    return dunder_res
             case _:
                 pass
         val left_unsigned = if left.is_int(): interp_hir_expr_unsigned(left_expr) else: false

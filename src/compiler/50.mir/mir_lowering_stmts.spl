@@ -600,6 +600,42 @@ fn mir_stmt_caller_probe(tag: text, stmt: HirStmt):
         val hits_let = if disc == ref_let_disc: "yes" else: "no"
         eprint("[mir-stmt-caller] " + tag + " disc=" + disc.to_text() + " ref_expr=" + ref_expr_disc.to_text() + " ref_let=" + ref_let_disc.to_text() + " hits_expr=" + hits_expr + " hits_let=" + hits_let + " file=" + stmt.span.file + " line=" + stmt.span.line.to_text() + " col=" + stmt.span.col.to_text())
 
+fn mir_block_tail_may_alias_place(b: HirBlock) -> bool:
+    if b.has:
+        return mir_expr_kind_may_alias_place(b.value.kind)
+    false
+
+fn mir_expr_kind_may_alias_place(k: HirExprKind) -> bool:
+    """True when `k` may evaluate to an existing PLACE -- either a direct place
+    read or an `if`/`elif`/`match`/`??` wrapper whose value arms can return
+    one. Used by array/struct local-copy guards so `var m = if c: xs else: ys`
+    copies instead of aliasing `xs` or `ys`."""
+    if mir_expr_kind_is_place(k):
+        return true
+    match k:
+        case If(_, then_, else_):
+            if mir_block_tail_may_alias_place(then_):
+                return true
+            if val eb = else_:
+                return mir_block_tail_may_alias_place(eb)
+            false
+        case IfChain(arms, else_):
+            for arm in arms:
+                if mir_block_tail_may_alias_place(arm.then_):
+                    return true
+            if val eb = else_:
+                return mir_block_tail_may_alias_place(eb)
+            false
+        case MatchCase(_, arms):
+            for arm in arms:
+                if mir_block_tail_may_alias_place(arm.body):
+                    return true
+            false
+        case NullCoalesce(left, right):
+            mir_expr_kind_may_alias_place(left.kind) or mir_expr_kind_may_alias_place(right.kind)
+        case _:
+            false
+
 fn mir_expr_kind_is_place(k: HirExprKind) -> bool:
     """True when a HIR expression is a PLACE read -- it evaluates to the
     SAME memory an existing binding already owns (a plain variable read,
@@ -2045,7 +2081,7 @@ impl MirLowering:
                         # Not only a syntactic place read: any initializer whose
                         # result IS an existing binding's local (e.g. a `do:` block
                         # whose tail is `a`) must be copied, never aliased.
-                        val alias_reads_existing_record = struct_sym != None and (mir_expr_kind_is_place(let_init.kind) or self.local_is_symbol_bound(init_local))
+                        val alias_reads_existing_record = struct_sym != None and (mir_expr_kind_may_alias_place(let_init.kind) or self.local_is_symbol_bound(init_local))
                         val struct_copy = if struct_is_place_iso or initializer_is_short:
                             None
                         else:
@@ -2090,7 +2126,7 @@ impl MirLowering:
                             # A place read proven owned and dead afterwards
                             # (mir_array_move.spl, Site A) takes that same
                             # path: the handle moves instead of being copied.
-                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, mir_expr_kind_is_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init))
+                            val array_copy = self.maybe_copy_array_value(init_local, effective_type, mir_expr_kind_may_alias_place(let_init.kind) and not initializer_is_short and not initializer_moves and not self.array_move_let_skips_copy(symbol_value_id, let_init) and not self.nested_pattern_slot_let(let_init))
                             if val array_copy_local = array_copy:
                                 self.bind_local(symbol_value_id, array_copy_local)
                             else:
@@ -2403,7 +2439,7 @@ impl MirLowering:
                             if self.builder.current_block_has_explicit_terminator():
                                 return
                             has_init = true
-                            init_is_place = mir_expr_kind_is_place(init_expr.kind)
+                            init_is_place = mir_expr_kind_may_alias_place(init_expr.kind)
 
                         # Bitfield construction (`val inst = BitfieldType(raw)`)
                         # is a bit-identical identity pass-through: alias the

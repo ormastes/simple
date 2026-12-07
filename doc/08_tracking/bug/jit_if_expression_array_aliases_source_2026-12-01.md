@@ -3,7 +3,7 @@
 - **Filed-on:** 2026-12-01
 - **Area:** compiler / seed JIT (`simple run`), seed `f43f68c218e`
 - **Priority:** P1
-- **Status:** open
+- **Status:** Fix implemented, verification pending (Rust `lowering_stmt.rs` `hir_expr_is_place` + pure-Simple `mir_lowering_stmts.spl` `mir_expr_kind_may_alias_place` fixed; `cargo test -p simple-compiler array_move_tests` 29/29 PASS and rebuilt `target/debug/simple` `jit_if_expr_array_value_semantics_spec.spl` 2/2 PASS; awaiting fresh seed deploy in `bin/local/simple`).
 
 ## Symptom
 

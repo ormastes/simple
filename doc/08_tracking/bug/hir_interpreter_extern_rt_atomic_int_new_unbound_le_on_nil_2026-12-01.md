@@ -1,11 +1,7 @@
 # P4 `test` dies with `invalid operands for <=`: the HIR interpreter has no binding for `rt_atomic_int_new`
 
 - **Date:** 2026-12-01
-- **Status:** PARTLY FIXED. #13194 binds `rt_atomic_int_*` and `rt_mutex_*`.
-  The 2026-12-01 follow-up adds Option receiver methods and binds
-  `rt_thread_local_*` and `rt_atomic_bool_*`. Still OPEN: the general
-  unbound-extern fallthrough (see "Fail-closed evaluation" below). The site is
-  located by reducer (measured); the mechanism is located by source reading.
+- **Status:** FIXED (`rt_atomic_int_*`, `rt_mutex_*`, `rt_thread_local_*`, and `rt_atomic_bool_*` bound in `interpreter_run_abi.spl`; unbound externs fail closed in `interpreter_calls.spl:654`; `driver.spl:149` includes `at {file}:{line}:{col}` span; verified via `interpreter_extern_atomic_mutex_spec.spl` 5/5, `interpreter_unbound_extern_error_spec.spl` 5/5, `interpreter_option_methods_tls_spec.spl` 7/7).
 - **Area:** HIR interpreter extern dispatch (`unregistered_extern_silent_nil` class)
 - **Seen in:** the hand-linked diagnostic P4 (`p4-lane-20261130/handlink/final2/rel/simple`,
   sha256 `0a54f2dc…`), built by P3a from frozen `be698e8279c`

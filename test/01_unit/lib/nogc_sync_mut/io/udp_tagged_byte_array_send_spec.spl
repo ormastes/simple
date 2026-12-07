@@ -1,0 +1,50 @@
+# Prevention guard for native_tcp_packed_window_tagged_write_2026-12-07:
+# UdpSocket.send and UdpSocket.send_to must transmit raw bytes for both
+# text.bytes() and pushed [u8] arrays on loopback without corruption.
+#
+# @cover src/lib/nogc_sync_mut/io/udp.spl
+# @cover src/runtime/runtime_native.c
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
+
+describe "UdpSocket tagged byte array send":
+    it "sends and receives exact bytes from text.bytes() via send_to":
+        val receiver = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val addr = receiver.local_addr().unwrap()
+        val sender = UdpSocket.bind("127.0.0.1:0").unwrap()
+
+        val payload: [u8] = "POST /udp".bytes()
+        val sent = sender.send_to(payload, addr).unwrap()
+        expect(sent).to_equal(9)
+
+        val (got, _) = receiver.recv_from(64).unwrap()
+        expect(got.len()).to_equal(9)
+        expect(got[0]).to_equal(80 as u8)
+        expect(got[1]).to_equal(79 as u8)
+        expect(got[5]).to_equal(47 as u8)
+
+        val _ = sender.close()
+        val _ = receiver.close()
+
+    it "sends and receives exact high and zero bytes via connected send":
+        val receiver = UdpSocket.bind("127.0.0.1:0").unwrap()
+        val addr = receiver.local_addr().unwrap()
+        val sender = UdpSocket.bind("127.0.0.1:0").unwrap()
+        sender.connect(addr).unwrap()
+
+        var payload: [u8] = []
+        payload.push(0 as u8)
+        payload.push(80 as u8)
+        payload.push(255 as u8)
+        val sent = sender.send(payload).unwrap()
+        expect(sent).to_equal(3)
+
+        val got = receiver.recv(16).unwrap()
+        expect(got.len()).to_equal(3)
+        expect(got[0]).to_equal(0 as u8)
+        expect(got[1]).to_equal(80 as u8)
+        expect(got[2]).to_equal(255 as u8)
+
+        val _ = sender.close()
+        val _ = receiver.close()

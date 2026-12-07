@@ -24399,47 +24399,113 @@ static ssize_t rt_io_tcp_send_no_sigpipe(int fd, const void* data, size_t len) {
 #endif
 }
 
+/* Unpack a Simple [u8] array (either RT_CORE_ARRAY_FLAG_BYTES raw bytes or a
+ * flags==0 array of tagged RuntimeValue integers in 0..255) into a contiguous
+ * byte payload. Returns 1 when payload is ready (*out_len > 0), 0 when empty,
+ * -1 on invalid input or allocation failure (setting errno = EINVAL/ENOMEM). */
+static int rt_io_pack_byte_array(int64_t data_val, int64_t max_len,
+                                 uint8_t* stack_buf, size_t stack_cap,
+                                 const void** out_payload, size_t* out_len,
+                                 uint8_t** out_heap) {
+    *out_payload = NULL;
+    *out_len = 0;
+    *out_heap = NULL;
+    RtCoreArray* ca = rt_core_array_ptr((SplArray*)(uintptr_t)data_val);
+    if (!ca || ca->len < 0 || (max_len >= 0 && ca->len > max_len) ||
+        (ca->flags != 0 && ca->flags != RT_CORE_ARRAY_FLAG_BYTES)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (ca->len == 0) return 0;
+    if (!ca->data) {
+        errno = EINVAL;
+        return -1;
+    }
+    *out_len = (size_t)ca->len;
+    if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        *out_payload = ca->data;
+        return 1;
+    }
+    uint8_t* packed = NULL;
+    if ((size_t)ca->len <= stack_cap && stack_buf != NULL) {
+        packed = stack_buf;
+    } else {
+        packed = (uint8_t*)malloc((size_t)ca->len);
+        if (!packed) return -1;
+        *out_heap = packed;
+    }
+    const int64_t* slots = (const int64_t*)ca->data;
+    for (int64_t i = 0; i < ca->len; i++) {
+        if (!rt_core_is_int(slots[i])) {
+            free(*out_heap);
+            *out_heap = NULL;
+            errno = EINVAL;
+            return -1;
+        }
+        int64_t b = rt_core_as_int(slots[i]);
+        if (b < 0 || b > 255) {
+            free(*out_heap);
+            *out_heap = NULL;
+            errno = EINVAL;
+            return -1;
+        }
+        packed[i] = (uint8_t)b;
+    }
+    *out_payload = packed;
+    return 1;
+}
+
 int64_t rt_io_tcp_write(int64_t fd, int64_t data_val) {
     RtCoreArray* ca = rt_core_array_ptr((SplArray*)(uintptr_t)data_val);
-    if (!ca || !ca->data || ca->len <= 0) return 0;
-    return (int64_t)rt_io_tcp_send_no_sigpipe((int)fd, ca->data, (size_t)ca->len);
+    if (!ca || ca->len == 0) return 0;
+    uint8_t stack_buf[4096];
+    const void* payload = NULL;
+    size_t len = 0;
+    uint8_t* heap_buf = NULL;
+    int rc = rt_io_pack_byte_array(data_val, -1, stack_buf, sizeof(stack_buf),
+                                   &payload, &len, &heap_buf);
+    if (rc == 0) return 0;
+    if (rc < 0) return -1;
+    int64_t written = (int64_t)rt_io_tcp_send_no_sigpipe((int)fd, payload, len);
+    if (heap_buf) {
+        int saved = errno;
+        free(heap_buf);
+        errno = saved;
+    }
+    return written;
 }
 
 /* Byte write for a connected socket. Simple [u8] values may be packed byte
- * arrays or ordinary arrays with one raw byte per 64-bit slot (text.bytes()).
- * Validate and pack the latter before sending. Unlike write(2), a dead peer
- * cannot terminate the verifier process with SIGPIPE. */
+ * arrays or ordinary arrays with one tagged RuntimeValue integer (n << 3) per
+ * 64-bit slot (text.bytes() or dynamic [u8] push). Validate and untag/pack the
+ * latter before sending. Unlike write(2), a dead peer cannot terminate the
+ * verifier process with SIGPIPE. */
 int64_t rt_io_socket_send_nosigpipe(int64_t fd, int64_t data_val) {
-    RtCoreArray* ca = rt_core_array_ptr((SplArray*)(uintptr_t)data_val);
-    if (fd < 0 || !ca || ca->len < 0 || ca->len > 1048576 ||
-        (ca->flags != 0 && ca->flags != RT_CORE_ARRAY_FLAG_BYTES)) return -1;
-    if (ca->len == 0) return 0;
-    if (!ca->data) return -1;
-    const void* payload = ca->data;
-    uint8_t* packed = NULL;
-    if (ca->flags == 0) {
-        packed = (uint8_t*)malloc((size_t)ca->len);
-        if (!packed) return -1;
-        const int64_t* slots = (const int64_t*)ca->data;
-        for (int64_t i = 0; i < ca->len; i++) {
-            if (slots[i] < 0 || slots[i] > 255) {
-                free(packed);
-                return -1;
-            }
-            packed[i] = (uint8_t)slots[i];
-        }
-        payload = packed;
-    }
+    if (fd < 0) return -1;
+    uint8_t stack_buf[4096];
+    const void* payload = NULL;
+    size_t len = 0;
+    uint8_t* heap_buf = NULL;
+    int rc = rt_io_pack_byte_array(data_val, 1048576, stack_buf, sizeof(stack_buf),
+                                   &payload, &len, &heap_buf);
+    if (rc == 0) return 0;
+    if (rc < 0) return -1;
     int64_t written = -1;
 #if defined(MSG_NOSIGNAL)
-    written = (int64_t)send((int)fd, payload, (size_t)ca->len, MSG_NOSIGNAL);
+    written = (int64_t)send((int)fd, payload, len, MSG_NOSIGNAL);
 #elif defined(SO_NOSIGPIPE)
     int enabled = 1;
     if (setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
                    sizeof(enabled)) == 0)
-        written = (int64_t)send((int)fd, payload, (size_t)ca->len, 0);
+        written = (int64_t)send((int)fd, payload, len, 0);
+#else
+    written = (int64_t)rt_io_tcp_send_no_sigpipe((int)fd, payload, len);
 #endif
-    free(packed);
+    if (heap_buf) {
+        int saved = errno;
+        free(heap_buf);
+        errno = saved;
+    }
     return written;
 }
 
@@ -24568,17 +24634,38 @@ int64_t rt_io_udp_bind(int64_t addr_val) {
 int64_t rt_io_udp_send_to(int64_t fd, int64_t data_val, int64_t addr_val) {
     struct sockaddr_in sa;
     if (rt_io_addr_arg(addr_val, &sa) < 0) return -1;
-    RtCoreArray* ca = rt_core_array_ptr((SplArray*)(uintptr_t)data_val);
-    if (!ca || !(ca->flags & RT_CORE_ARRAY_FLAG_BYTES) || ca->len < 0 ||
-        ca->len > 65535 || (ca->len > 0 && !ca->data)) return -1;
-    return (int64_t)sendto((int)fd, ca->data, (size_t)ca->len, 0, (struct sockaddr*)&sa, sizeof(sa));
+    uint8_t stack_buf[4096];
+    const void* payload = NULL;
+    size_t len = 0;
+    uint8_t* heap_buf = NULL;
+    int rc = rt_io_pack_byte_array(data_val, 65535, stack_buf, sizeof(stack_buf),
+                                   &payload, &len, &heap_buf);
+    if (rc < 0) return -1;
+    int64_t sent = (int64_t)sendto((int)fd, len == 0 ? "" : payload, len, 0,
+                                   (struct sockaddr*)&sa, sizeof(sa));
+    if (heap_buf) {
+        int saved = errno;
+        free(heap_buf);
+        errno = saved;
+    }
+    return sent;
 }
 
 int64_t rt_io_udp_send(int64_t fd, int64_t data_val) {
-    RtCoreArray* ca = rt_core_array_ptr((SplArray*)(uintptr_t)data_val);
-    if (!ca || !(ca->flags & RT_CORE_ARRAY_FLAG_BYTES) || ca->len < 0 ||
-        ca->len > 65535 || (ca->len > 0 && !ca->data)) return -1;
-    return (int64_t)send((int)fd, ca->data, (size_t)ca->len, 0);
+    uint8_t stack_buf[4096];
+    const void* payload = NULL;
+    size_t len = 0;
+    uint8_t* heap_buf = NULL;
+    int rc = rt_io_pack_byte_array(data_val, 65535, stack_buf, sizeof(stack_buf),
+                                   &payload, &len, &heap_buf);
+    if (rc < 0) return -1;
+    int64_t sent = (int64_t)send((int)fd, len == 0 ? "" : payload, len, 0);
+    if (heap_buf) {
+        int saved = errno;
+        free(heap_buf);
+        errno = saved;
+    }
+    return sent;
 }
 
 int64_t rt_io_udp_recv(int64_t fd, int64_t size) {

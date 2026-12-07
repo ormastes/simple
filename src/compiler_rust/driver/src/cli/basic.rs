@@ -426,6 +426,16 @@ impl Drop for EnvVarGuard {
     }
 }
 
+/// Run a closure with `SIMPLE_EXECUTION_MODE` temporarily overridden to `mode`.
+pub fn with_execution_mode_override<T>(mode: Option<&str>, run: impl FnOnce() -> T) -> T {
+    if let Some(value) = mode {
+        let _guard = EnvVarGuard::set("SIMPLE_EXECUTION_MODE", value);
+        run()
+    } else {
+        run()
+    }
+}
+
 /// Run a closure with strict runtime-family import errors when target policy requires it.
 pub fn with_strict_runtime_family_imports<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
     if enabled {

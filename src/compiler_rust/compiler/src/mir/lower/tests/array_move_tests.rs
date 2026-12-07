@@ -504,3 +504,32 @@ fn one_live_struct_literal_use_demotes_every_use() {
 ",
     );
 }
+
+#[test]
+fn if_expr_array_binding_copies_source_places() {
+    let local_if = "fn f(cond: bool) -> i64:
+    var xs: [i64] = [1, 2]
+    var zs: [i64] = [5]
+    var m: [i64] = if cond: xs else: zs
+    m.push(9)
+    xs.len() + m.len()
+";
+    assert_eq!(copies_in(local_if, "f"), 1);
+
+    let field_if = "struct Box:
+    items: [i64]
+
+fn g(b: Box) -> i64:
+    var m: [i64] = if b.items.len() > 0: b.items else: []
+    m.push(9)
+    m.len()
+";
+    assert_eq!(copies_in(field_if, "g"), 1);
+
+    let fresh_if = "fn h(cond: bool) -> i64:
+    var m: [i64] = if cond: [1, 2] else: [3, 4]
+    m.push(9)
+    m.len()
+";
+    assert_eq!(copies_in(fresh_if, "h"), 0);
+}
