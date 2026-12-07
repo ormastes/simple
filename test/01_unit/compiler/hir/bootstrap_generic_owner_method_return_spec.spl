@@ -9,20 +9,33 @@ use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.*
 use compiler.hir.return_type_interface_v1.*
 
-extern fn rt_env_get(key: text) -> text?
-extern fn rt_env_set(key: text, value: text) -> bool
-extern fn rt_env_remove(key: text) -> bool
+use std.env.variables.{env_get, env_has, env_set, env_unset}
+
+fn _restore_env(name: text, had: bool, value: text):
+    if had:
+        val _ = env_set(name, value)
+    else:
+        val _ = env_unset(name)
 
 fn owner_method_hir(source: text) -> (HirModule, i64):
-    val prior = rt_env_get("SIMPLE_BOOTSTRAP")
-    rt_env_set("SIMPLE_BOOTSTRAP", "1")
-    val parsed = parse_full_frontend(source, "owner_method.spl", "owner_method", Logger(level: 0))
-    var lowering = HirLowering.with_filename("owner_method.spl")
+    val path = "owner_method.spl"
+    val had_bootstrap = env_has("SIMPLE_BOOTSTRAP")
+    val prior_bootstrap = env_get("SIMPLE_BOOTSTRAP")
+    val had_entry = env_has("SIMPLE_NATIVE_BUILD_ENTRY")
+    val prior_entry = env_get("SIMPLE_NATIVE_BUILD_ENTRY")
+    val had_closure = env_has("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    val prior_closure = env_get("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE")
+    val _b = env_set("SIMPLE_BOOTSTRAP", "1")
+    val _e = env_set("SIMPLE_NATIVE_BUILD_ENTRY", path)
+    # Bootstrap single-entry mode intentionally omits class/impl lowering;
+    # entry-closure mode lowers owned impl methods just like native-build.
+    val _c = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+    val parsed = parse_full_frontend(source, path, "owner_method", Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
     val hir = lowering.lower_module(parsed)
-    if val value = prior:
-        rt_env_set("SIMPLE_BOOTSTRAP", value)
-    else:
-        rt_env_remove("SIMPLE_BOOTSTRAP")
+    _restore_env("SIMPLE_BOOTSTRAP", had_bootstrap, prior_bootstrap)
+    _restore_env("SIMPLE_NATIVE_BUILD_ENTRY", had_entry, prior_entry)
+    _restore_env("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", had_closure, prior_closure)
     (hir, lowering.errors.len())
 
 describe "bootstrap generic-owner semantic method returns":
@@ -32,7 +45,7 @@ describe "bootstrap generic-owner semantic method returns":
         val rows = rti_rows_from_hir_v1(hir).unwrap().rows
         var found = false
         for row in rows:
-            if row.decl.display == "Store.get":
+            if row.decl.display == "class:Store::get":
                 found = true
                 expect(row.owner_type_param_count).to_equal(1)
                 expect(rti_row_canonical_text_v1(row).contains("result(p0,b:text)")).to_equal(true)
@@ -51,11 +64,11 @@ describe "bootstrap generic-owner semantic method returns":
         val rows = rti_rows_from_hir_v1(hir).unwrap().rows
         var seen = 0
         for row in rows:
-            if row.decl.display == "Plain.get":
+            if row.decl.display == "class:Plain::get":
                 expect(row.owner_type_param_count).to_equal(0)
                 expect(rti_row_canonical_text_v1(row).contains("decided|b:i64")).to_equal(true)
                 seen = seen + 1
-            if row.decl.display == "Plain.lift":
+            if row.decl.display == "class:Plain::lift":
                 expect(row.owner_type_param_count).to_equal(0)
                 expect(row.type_param_count).to_equal(1)
                 expect(rti_row_canonical_text_v1(row).contains("result(p0,b:text)")).to_equal(true)
@@ -63,5 +76,8 @@ describe "bootstrap generic-owner semantic method returns":
         expect(seen).to_equal(2)
 
     it "rejects a return parameter absent from the actual impl scope":
-        val (_, errors) = owner_method_hir("class Store<T>:\n    value: T\nimpl Store<T>:\n    fn get() -> Result<U, text>:\n        Err(\"unbound\")\n")
+        # Bare single-letter uppercase names (e.g. `U`) are erased to Any by
+        # seed-parity in types.spl; multi-letter unbound names are rejected.
+        val (_, errors) = owner_method_hir("class Store<T>:\n    value: T\nimpl Store<T>:\n    fn get() -> Result<Unbound, text>:\n        Err(\"unbound\")\n")
         expect(errors).to_be_greater_than(0)
+        expect(rti_param_term("U", ["T"]).is_err()).to_equal(true)

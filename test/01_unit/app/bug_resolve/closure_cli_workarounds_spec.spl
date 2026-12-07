@@ -1,0 +1,101 @@
+# Unit spec for bug_resolve/closure_cli workaround index refresh and staleness reporting (TODO #872).
+# @cover src/app/bug_resolve/closure_cli.spl
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.env_ops.{cwd}
+use app.bug.closure_gate.{BugIdV1, SnapshotDigestV1, ClosureRationaleV1, BugClosureDispositionV1}
+use app.bug_resolve.closure_cli.{BugDbPathV1, BugClosureRequestV1, bug_closure_bug_state_v1,
+    bug_closure_cli_evaluate, bug_closure_render_v1}
+use nogc_sync_mut.database.bug.{Bug, BugDatabase, BugSeverity, BugStatus, create_bug_database}
+
+extern fn rt_getpid() -> i64
+extern fn rt_dir_create_all(path: text) -> bool
+extern fn rt_file_write_text(path: text, content: text) -> bool
+
+fn _seed_bug_db(root: text, bug_id: text) -> text:
+    val db_dir = "{root}/doc/08_tracking/bug"
+    val _ = rt_dir_create_all(db_dir)
+    val db_path = "{db_dir}/bug_db.sdn"
+    var db = create_bug_database(db_path)
+    db.add_bug(Bug(
+        id: bug_id,
+        severity: BugSeverity.P2,
+        status: BugStatus.Open,
+        title: "Stale workaround index test",
+        description: ["Test"],
+        file: "src/app/bug_resolve/closure_cli.spl",
+        line: 155,
+        reproducible_by: "test",
+        fix_strategy: [],
+        investigation_log: [],
+        created_at: "2026-12-07",
+        updated_at: "2026-12-07",
+        valid: true
+    ))
+    val _saved = db.save()
+    db_path
+
+describe "bug closure workaround index freshness":
+    it "reports staleness when loaded workaround index revision differs from explicit source head":
+        step("Create a temporary bug DB and stale .simple/workarounds.sdn")
+        val root = "build/closure_cli_stale_spec_{rt_getpid()}"
+        val _db_path = _seed_bug_db(root, "wr_stale_001")
+        val stale_rev = "1111111111111111111111111111111111111111"
+        val head_rev = "2222222222222222222222222222222222222222"
+        val _ = rt_dir_create_all("{root}/.simple")
+        val _w = rt_file_write_text("{root}/.simple/workarounds.sdn",
+            "workaround_index |schema, revision, complete|\n    1, \"{stale_rev}\", true\nworkarounds |bug_id, path, line, recover, reason|\n")
+        val orig_cwd = cwd()
+
+        val probe_path = "{root}/probe.spl"
+        val _pw = rt_file_write_text(probe_path,
+            "use app.bug_resolve.closure_cli.{{BugDbPathV1, BugClosureRequestV1, bug_closure_bug_state_v1, bug_closure_cli_evaluate, bug_closure_render_v1}}\n" +
+            "use app.bug.closure_gate.{{BugIdV1, SnapshotDigestV1, ClosureRationaleV1, BugClosureDispositionV1}}\n" +
+            "fn main() -> i64:\n" +
+            "    val dbp = BugDbPathV1(value: \"doc/08_tracking/bug/bug_db.sdn\")\n" +
+            "    val st = bug_closure_bug_state_v1(dbp, BugIdV1(value: \"wr_stale_001\")).unwrap()\n" +
+            "    val req = BugClosureRequestV1(bug: BugIdV1(value: \"wr_stale_001\"), disposition: BugClosureDispositionV1.Fixed, reproducer: None, prevention: None, rationale: ClosureRationaleV1(value: \"\"), source_head: Some(SnapshotDigestV1(value: \"{head_rev}\")), bug_state: st)\n" +
+            "    val ev = bug_closure_cli_evaluate(req, dbp).unwrap()\n" +
+            "    for line in bug_closure_render_v1(ev):\n" +
+            "        print line\n" +
+            "    0\n")
+        val simple_bin = if file_exists("/home/yoon/dev/simple/bin/local/simple"): "/home/yoon/dev/simple/bin/local/simple" else: "{orig_cwd}/bin/simple"
+        val run_res = shell("cd '{root}' && SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB='{orig_cwd}/src' '{simple_bin}' probe.spl")
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout).to_contain("workaround index is stale")
+        expect(run_res.stdout).to_contain("E-BUG-RACE-006")
+        val _ = shell("rm -rf '{root}'")
+
+    it "auto-refreshes a stale or missing workaround index on a live git checkout":
+        step("Create a temporary git repo with a stale workaround index and evaluate without --source-head")
+        val root = "build/closure_cli_refresh_spec_{rt_getpid()}"
+        val _db_path = _seed_bug_db(root, "wr_refresh_001")
+        val orig_cwd = cwd()
+        val stale_rev = "1111111111111111111111111111111111111111"
+        val _ = rt_dir_create_all("{root}/.simple")
+        val _w = rt_file_write_text("{root}/.simple/workarounds.sdn",
+            "workaround_index |schema, revision, complete|\n    1, \"{stale_rev}\", true\nworkarounds |bug_id, path, line, recover, reason|\n")
+        val _sw = rt_file_write_text("{root}/sample.spl", "fn main() -> i64:\n    0\n")
+        val init_res = shell("cd '{root}' && git init -q && git config user.email 'test@example.com' && git config user.name 'Test' && git add sample.spl doc/08_tracking/bug/bug_db.sdn && git commit -q -m 'init'")
+        expect(init_res.exit_code).to_equal(0)
+
+        val probe_path = "{root}/probe_refresh.spl"
+        val _pw = rt_file_write_text(probe_path,
+            "use app.bug_resolve.closure_cli.{{BugDbPathV1, BugClosureRequestV1, bug_closure_bug_state_v1, bug_closure_cli_evaluate, bug_closure_render_v1}}\n" +
+            "use app.bug.closure_gate.{{BugIdV1, SnapshotDigestV1, ClosureRationaleV1, BugClosureDispositionV1}}\n" +
+            "fn main() -> i64:\n" +
+            "    val dbp = BugDbPathV1(value: \"doc/08_tracking/bug/bug_db.sdn\")\n" +
+            "    val st = bug_closure_bug_state_v1(dbp, BugIdV1(value: \"wr_refresh_001\")).unwrap()\n" +
+            "    val req = BugClosureRequestV1(bug: BugIdV1(value: \"wr_refresh_001\"), disposition: BugClosureDispositionV1.Fixed, reproducer: None, prevention: None, rationale: ClosureRationaleV1(value: \"\"), source_head: None, bug_state: st)\n" +
+            "    val ev = bug_closure_cli_evaluate(req, dbp).unwrap()\n" +
+            "    for line in bug_closure_render_v1(ev):\n" +
+            "        print line\n" +
+            "    0\n")
+        val simple_bin = if file_exists("/home/yoon/dev/simple/bin/local/simple"): "/home/yoon/dev/simple/bin/local/simple" else: "{orig_cwd}/bin/simple"
+        val run_res = shell("cd '{root}' && SIMPLE_RUST_SEED_WARNING=0 SIMPLE_LIB='{orig_cwd}/src' '{simple_bin}' probe_refresh.spl")
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout.contains("E-BUG-RACE-006")).to_equal(false)
+        expect(run_res.stdout.contains("workaround index is stale")).to_equal(false)
+        val _ = shell("rm -rf '{root}'")

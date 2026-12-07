@@ -1,0 +1,53 @@
+# Regression test for large SIMD framebuffer fill facade (TODO #906).
+# @cover src/lib/nogc_sync_mut/gpu/engine2d/simd_native_rows.spl
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_read}
+use std.nogc_sync_mut.gpu.engine2d.simd_native_rows.{
+    engine2d_simd_fill_row_u32,
+    engine2d_simd_fill_rows_u32,
+    engine2d_simd_fill_span_u32
+}
+
+describe "engine2d large SIMD fill owner facade":
+    it "fills a 4K-width row and multi-row framebuffer with exact pixel values":
+        step("Fill a 3840-pixel row via engine2d_simd_fill_row_u32")
+        val row = engine2d_simd_fill_row_u32(3840, 0xFF112233u32)
+        expect(row.len()).to_equal(3840)
+        expect(row[0]).to_equal(0xFF112233u32)
+        expect(row[1919]).to_equal(0xFF112233u32)
+        expect(row[3839]).to_equal(0xFF112233u32)
+
+        step("Fill a multi-row framebuffer via engine2d_simd_fill_rows_u32")
+        val fb = engine2d_simd_fill_rows_u32(1920, 256, 0xFF445566u32, 4)
+        expect(fb.len()).to_equal(491520)
+        expect(fb[0]).to_equal(0xFF445566u32)
+        expect(fb[245760]).to_equal(0xFF445566u32)
+        expect(fb[491519]).to_equal(0xFF445566u32)
+
+    it "fills bounded spans and rejects zero/negative dimensions safely":
+        step("Check zero/negative dimension guards")
+        expect(engine2d_simd_fill_rows_u32(0, 100, 0xFFFFFFFFu32, 1).len()).to_equal(0)
+        expect(engine2d_simd_fill_rows_u32(100, -1, 0xFFFFFFFFu32, 1).len()).to_equal(0)
+
+        step("Check span fill bounds without touching adjacent pixels")
+        var buf: [u32] = [0x01020304u32; 16]
+        buf = engine2d_simd_fill_span_u32(buf, 4, 8, 0xFFAABBCCu32)
+        expect(buf[3]).to_equal(0x01020304u32)
+        expect(buf[4]).to_equal(0xFFAABBCCu32)
+        expect(buf[11]).to_equal(0xFFAABBCCu32)
+        expect(buf[12]).to_equal(0x01020304u32)
+
+    it "keeps browser layout paint primitives on the safe owner facade without rt_engine2d_simd_fill_u32":
+        step("Inspect browser layout paint primitives and simd_native_rows sources")
+        val primitives = file_read("src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl")
+        val native_rows = file_read("src/lib/nogc_sync_mut/gpu/engine2d/simd_native_rows.spl")
+        expect(primitives).to_contain("fn browser_layout_framebuffer_filled")
+        expect(primitives).to_contain("engine2d_simd_fill_rows_u32")
+        expect(primitives.contains("rt_engine2d_simd_fill_u32")).to_equal(false)
+        expect(primitives.contains("rt_u32_alloc_filled")).to_equal(false)
+        expect(native_rows).to_contain("rt_engine2d_simd_fill_row_u32")
+        expect(native_rows).to_contain("rt_engine2d_simd_fill_rows_u32")
+        expect(native_rows).to_contain("rt_engine2d_simd_fill_span_u32")
+        expect(native_rows.contains("rt_engine2d_simd_fill_u32")).to_equal(false)

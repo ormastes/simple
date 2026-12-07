@@ -20,8 +20,8 @@ use app.bug.closure_gate.{BugIdV1, SnapshotDigestV1, TestCaseIdV1, ReviewerIdV1,
     bug_closure_kind_text_v1, bug_closure_run_evidence_text_v1}
 use app.bug.closure_testdb.{bug_closure_load_testdb_runs_from_path_v1}
 use app.bug_resolve.close_gate.{bug_close_gate}
-use app.bug.workaround_index.{WorkaroundIndex, empty_workaround_index}
-use app.bug.workaround_store.{load_workarounds, workaround_git}
+use app.bug.workaround_index.{WorkaroundIndex, WorkaroundCompleteness, empty_workaround_index}
+use app.bug.workaround_store.{load_workarounds, refresh_workarounds, workaround_git, WorkaroundScanV1}
 use app.test_runner_new.test_query_cli.{TestDbFilePath}
 use std.common.traceability.test_query.{TestRunId}
 use nogc_sync_mut.database.bug.{Bug, BugStatus, load_bug_database}
@@ -147,16 +147,63 @@ pub fn bug_closure_argument_problem_v1(request: BugClosureRequestV1) -> text:
     bug_close_gate(reproducer, prevention,
         reproducer != "" and file_exists(reproducer), prevention != "" and file_exists(prevention))
 
+fn _workaround_staleness_note(index: WorkaroundIndex, head: SnapshotDigestV1) -> text:
+    if index.revision != head.value:
+        return "workaround index is stale (index revision {index.revision} != head {head.value}); run simple check-dbs --fullscan bugs"
+    if index.complete != WorkaroundCompleteness.Complete:
+        return "workaround index is incomplete; run simple check-dbs --fullscan bugs"
+    ""
+
+fn _load_workarounds_for_closure(head: SnapshotDigestV1, allow_refresh: bool, verified_fix: bool) -> (WorkaroundIndex, [text]):
+    var notes: [text] = []
+    var loaded_opt: WorkaroundIndex? = None
+    var initial_err = ""
+    match load_workarounds():
+        case Ok(loaded):
+            loaded_opt = Some(loaded)
+        case Err(reason):
+            initial_err = reason
+    val needs_refresh = match loaded_opt:
+        case Some(loaded):
+            loaded.revision != head.value or loaded.complete != WorkaroundCompleteness.Complete
+        case None:
+            true
+    if verified_fix and allow_refresh and needs_refresh:
+        match refresh_workarounds(WorkaroundScanV1.Full, []):
+            case Ok(refreshed):
+                val stale_note = _workaround_staleness_note(refreshed, head)
+                if stale_note != "":
+                    notes.push(stale_note)
+                return (refreshed, notes)
+            case Err(refresh_err):
+                match loaded_opt:
+                    case Some(loaded):
+                        val stale_note = _workaround_staleness_note(loaded, head)
+                        if stale_note != "":
+                            notes.push("{stale_note} (auto-refresh failed: {refresh_err})")
+                        return (loaded, notes)
+                    case None:
+                        notes.push("workaround index unavailable: {initial_err} (auto-refresh failed: {refresh_err})")
+                        return (empty_workaround_index(head.value), notes)
+    match loaded_opt:
+        case Some(loaded):
+            val stale_note = _workaround_staleness_note(loaded, head)
+            if stale_note != "":
+                notes.push(stale_note)
+            (loaded, notes)
+        case None:
+            notes.push("workaround index unavailable: {initial_err}")
+            (empty_workaround_index(head.value), notes)
+
 pub fn bug_closure_cli_evaluate(request: BugClosureRequestV1, db_path: BugDbPathV1) -> Result<BugClosureEvaluationV1, text>:
     """Read-only evaluation of one closure attempt; Err means the environment could not be read."""
     val fresh_state = bug_closure_bug_state_v1(db_path, request.bug)?
     val head = _source_head(request)?
-    var notes: [text] = []
-    val index: WorkaroundIndex = match load_workarounds():
-        case Ok(loaded): loaded
-        case Err(reason):
-            notes.push("workaround index unavailable: {reason}")
-            empty_workaround_index(head.value)
+    val verified_fix = bug_closure_disposition_kind_v1(request.disposition) == BugClosureKindV1.VerifiedFix
+    val allow_refresh = request.source_head.is_none()
+    val loaded_workarounds = _load_workarounds_for_closure(head, allow_refresh, verified_fix)
+    val index: WorkaroundIndex = loaded_workarounds.0
+    var notes: [text] = loaded_workarounds.1
     val observed_requested = request.pre_fix_run.? or request.post_fix_run.? or request.required_backends.len() > 0
     var run_evidence = BugRunEvidenceV1.NotObserved
     var runs: [BugTestRunV1] = []
