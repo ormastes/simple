@@ -408,3 +408,118 @@ main = main()
     interpreter::set_current_file(None);
     assert_eq!(bits.expect("source must run"), 1 + 2);
 }
+
+/// todo 899: a module that declares its own `class W` and imports ONLY
+/// `Maybe2` from module `a` (which also declares a different `class W`) must
+/// construct ITS OWN `W(..)`, never `a`'s. The class visible in the caller's
+/// module scope (own declarations + explicit imports) beats a global by-name
+/// pick.
+#[test]
+fn same_name_class_constructs_the_callers_own_not_an_unimported_modules() {
+    use std::collections::HashSet;
+    use simple_compiler::pipeline::module_loader::load_module_with_imports;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("a.spl"),
+        "class Maybe2:
+    has: bool
+    fn is_some() -> bool:
+        self.has
+
+class W:
+    taga: i64
+
+fn a_w() -> W:
+    W(taga: 7)
+",
+    )
+    .expect("write a.spl");
+    let main_path = dir.path().join("main.spl");
+    std::fs::write(
+        &main_path,
+        "use a.{a_w, Maybe2}
+
+class W:
+    tagb: i64
+
+fn main() -> i64:
+    val m = Maybe2(has: true)
+    val w = W(tagb: 2)
+    val aw = a_w()
+    var bits = 0
+    if w.tagb == 2: bits = bits + 1
+    if aw.taga == 7: bits = bits + 2
+    if m.is_some(): bits = bits + 4
+    bits
+main = main()
+",
+    )
+    .expect("write main.spl");
+
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = load_module_with_imports(&main_path, &mut HashSet::new()).expect("modules load");
+    interpreter::set_current_file(Some(main_path.clone()));
+    let bits = interpreter::evaluate_module(&module.items);
+    interpreter::set_current_file(None);
+    assert_eq!(bits.expect("source must run"), 1 + 2 + 4);
+}
+
+/// Run `main_src` as the entry module with sibling modules `a.spl` / `b.spl`
+/// loaded through the module loader; returns the value of `main`.
+fn run_with_modules(a_src: &str, b_src: &str, main_src: &str) -> i32 {
+    use simple_compiler::pipeline::module_loader::load_module_with_imports;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.spl"), a_src).expect("write a.spl");
+    std::fs::write(dir.path().join("b.spl"), b_src).expect("write b.spl");
+    let main_path = dir.path().join("main.spl");
+    std::fs::write(&main_path, main_src).expect("write main.spl");
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    let module = load_module_with_imports(&main_path, &mut HashSet::new()).expect("modules load");
+    interpreter::set_current_file(Some(main_path.clone()));
+    let result = interpreter::evaluate_module(&module.items);
+    interpreter::set_current_file(None);
+    result.expect("source must run")
+}
+
+const SAME_NAME_MAIN: &str = "use a.{a_w}
+use b.{make_b}
+
+fn main() -> i64:
+    val aw = a_w()
+    val bw = make_b()
+    val bc = bw.copy_plus()
+    var bits = 0
+    if aw.taga == 7: bits = bits + 1
+    if bw.tagb == 5: bits = bits + 2
+    if bc.tagb == 6: bits = bits + 4
+    bits
+main = main()
+";
+
+/// todo 925: a METHOD of module b's `W` calling `W(..)` (reached from main via
+/// an instance) constructs b's own `W`, not module a's same-named `W`.
+#[test]
+fn method_of_second_modules_class_constructs_its_own_same_name_class() {
+    let bits = run_with_modules(
+        "class W:\n    taga: i64\n\nfn a_w() -> W:\n    W(taga: 7)\n",
+        "class W:\n    tagb: i64\n    fn copy_plus() -> W:\n        W(tagb: self.tagb + 1)\n\nfn make_b() -> W:\n    W(tagb: 5)\n",
+        SAME_NAME_MAIN,
+    );
+    assert_eq!(bits, 1 + 2 + 4);
+}
+
+/// Prevention: the same shape with `struct` instead of `class`.
+#[test]
+fn method_of_second_modules_struct_constructs_its_own_same_name_struct() {
+    let bits = run_with_modules(
+        "struct W:\n    taga: i64\n\nfn a_w() -> W:\n    W(taga: 7)\n",
+        "struct W:\n    tagb: i64\n    fn copy_plus() -> W:\n        W(tagb: self.tagb + 1)\n\nfn make_b() -> W:\n    W(tagb: 5)\n",
+        SAME_NAME_MAIN,
+    );
+    assert_eq!(bits, 1 + 2 + 4);
+}
