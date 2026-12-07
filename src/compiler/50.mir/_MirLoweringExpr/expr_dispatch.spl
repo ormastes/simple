@@ -3693,6 +3693,63 @@ impl MirLowering:
             self.presence_word_locals[result.id] = present_bit
         result
 
+    me dict_get_f64_option_handle(base: HirExpr, raw: LocalId, value_type: MirType, value_hir_type: HirType?) -> LocalId:
+        """`d.get(k)` over `Dict<_, f64>`: the canonical `f64?` Option handle.
+
+        The decoded double has no spare bits, so a miss used to read back as
+        a float and `== nil`, `??`, `if val`, `.is_some()` and `{x}` ran
+        rt_is_none / rt_is_some / rt_unwrap_or_self on the double. Owner
+        decision 2026-12-07 (TODO 889): build a REAL tagged handle, no
+        presence-bit side channel and no NaN sentinel.
+
+        - miss (`raw == RT_NIL`): the bare nil word 3, no allocation. Every
+          presence predicate reads it as None, as for an `f64?` param.
+        - hit: decode the float on this edge only, then
+          emit_option_handle_with_disc(.., 0), the Some handle over the bits:
+          one small allocation per hit (accepted by the owner). Ownership is
+          that of every other Option handle (ensure_option_handle, Some(x)).
+
+        The result is an i64 handle typed `f64?`, so every consumer takes
+        its `f64?` handle lowering unchanged."""
+        var inner_hir = HirType(kind: HirTypeKind.Float(64), span: base.span)
+        if val declared_inner = value_hir_type:
+            inner_hir = declared_inner
+        val option_hir = HirType(kind: HirTypeKind.Optional(inner_hir), span: base.span)
+        var b = self.builder
+        val nil_key = b.emit_const_int(3)
+        val is_nil = b.emit_binop(MirBinOp.Eq, mir_operand_copy(raw), mir_operand_copy(nil_key), MirType.bool())
+        val none_block = b.new_block(Some("dict_get_f64_none"))
+        val some_block = b.new_block(Some("dict_get_f64_some"))
+        val merge_block = b.new_block(Some("dict_get_f64_merge"))
+        val result = b.new_temp(MirType.i64())
+        b.terminate_if(mir_operand_copy(is_nil), none_block, some_block)
+        self.builder = b
+
+        var b_none = self.builder
+        b_none.switch_to_block(none_block)
+        val nil_word = b_none.emit_const_int(3)
+        b_none.emit_copy(result, nil_word)
+        b_none.terminate_goto(merge_block)
+        self.builder = b_none
+
+        var b_some = self.builder
+        b_some.switch_to_block(some_block)
+        self.builder = b_some
+        val payload = self.decode_runtime_value(raw, value_type)
+        val handle = self.emit_option_handle_with_disc(payload, option_hir, 0)
+        b_some = self.builder
+        b_some.emit_copy(result, handle)
+        b_some.terminate_goto(merge_block)
+        self.builder = b_some
+
+        var b_merge = self.builder
+        b_merge.switch_to_block(merge_block)
+        self.builder = b_merge
+        self.option_value_locals[result.id] = true
+        self.mark_runtime_value_local(result.id)
+        self.remember_local_hir_type(result.id, option_hir, 2, 0)
+        result
+
     me runtime_option_scalar_payload(base: HirExpr, base_local: LocalId, result_type: MirType) -> LocalId:
         """Present-edge payload of `.?` over a runtime-value word (`xs[k]` via
         rt_array_get) whose declared type is a scalar `T?`.
@@ -3930,15 +3987,23 @@ impl MirLowering:
                     bool_value_type = bool_value_hir
                 self.remember_local_hir_type(get_local.id, HirType(kind: HirTypeKind.Optional(bool_value_type), span: base.span), 0, 0)
                 return get_local
+            var value_is_f64 = false
+            match dict_result_type.kind:
+                case MirTypeKind.F64: value_is_f64 = true
+                case _: ()
+            if as_option and value_is_f64:
+                # A float has no spare bits for absence, so the decoded double
+                # cannot carry the miss: return the real `f64?` Option handle
+                # instead (owner decision 2026-12-07, TODO 889).
+                return self.dict_get_f64_option_handle(base, get_local, dict_result_type, dict_value_hir_type)
             var decoded = self.decode_runtime_value(get_local, dict_result_type)
             # Only the decode arms that TRANSFORM the raw word destroy the miss
             # sentinel, and only those may be guarded: the struct / enum /
             # array / dict arms already pass `3` through untouched (so nil
             # already survives), and re-casting the sentinel into one of their
-            # aggregate representations would be nonsense. f64 is deliberately
-            # excluded too -- `rt_value_as_float` cannot round-trip a sentinel,
-            # and an `Option<f64>` has no room for one in the flat ABI either
-            # (tracked with the bool case in the bug doc).
+            # aggregate representations would be nonsense. `d.get(k)` over f64
+            # never reaches here: it returned its Option handle above
+            # (dict_get_f64_option_handle).
             val guardable_value_type = self.mir_type_is_integer(dict_result_type) or self.mir_type_is_str(dict_result_type)
             if as_option and guardable_value_type:
                 decoded = self.dict_get_preserve_flat_nil(get_local, decoded, dict_result_type)
@@ -4140,9 +4205,9 @@ impl MirLowering:
           renderer;
         - a struct / class Optional: branch on rt_is_none, render the
           interpreter's constant `<Name>` / `<object>` label;
-        - any other payload type (a decoded `d.get(k)` F64 word, whose miss
-          is already lost at the decode; enums) keeps the old lowering
-          (recorded as open, TODO 889).
+        - any other payload type (enums) keeps the old lowering. A
+          `d.get(k)` over f64 is an `f64?` handle
+          (dict_get_f64_option_handle) and takes the handle arm.
         A payload-typed `if val` binder is not Optional-typed and is skipped.
         doc/08_tracking/bug/native_option_method_ignores_dict_get_presence_bit_2026-12-04.md"""
         var inner_kind = 0
@@ -4194,12 +4259,12 @@ impl MirLowering:
             # proven scalar unwrap (bitcast for floats). Only handles are
             # taken (a built Option value, or a declared `T?` param/binding
             # that is not a flat runtime word -- the ensure_option_handle
-            # rule): a `d.get(k)` word over bool/f64 is not a handle and keeps
-            # its old lowering (open gap, TODO 889).
+            # rule): a `d.get(k)` word over bool is not a handle and takes
+            # the flat-bool arm below; over f64 it is a handle.
             if self.presence_word_bit(local.id) >= 0:
                 return None
-            # An already-decoded scalar word (a `d.get(k)` over f64 is an F64
-            # local) is not a handle; its absence is gone (open, TODO 889).
+            # An already-decoded scalar word (a plain f64 / f32 / bool local)
+            # is not an Optional handle.
             if val word_ty = self.local_mir_type_of(local):
                 match word_ty.kind:
                     case MirTypeKind.Bool | MirTypeKind.F32 | MirTypeKind.F64: return None

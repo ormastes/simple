@@ -1745,3 +1745,14 @@ iteration cannot see a wrong free at list end; hold the alias in an outer
   `codegen/llvm/backend_core.rs`); cranelift had it since #14486.
 - Spec `test/01_unit/compiler/50.mir/boxed_text_push_copy_free_spec.spl` (MIR level, red 0 frees on the
   base, green 1 and 2 frees; `rt_text_to_bytes` keeps its copy).
+
+## 2026-12-07 — `d.get(k)` over f64 is a real `f64?` Option handle (TODO 889)
+
+- Owner decision: no presence-bit side channel, no NaN sentinel. `lower_dict_runtime_read` sends
+  `as_option` + F64 value type to `dict_get_f64_option_handle` (`expr_dispatch.spl`): miss = bare nil
+  word 3 (no allocation), hit = decode on that edge + `emit_option_handle_with_disc(.., 0)`.
+- The result is registered like any `f64?` handle (`option_value_locals`, runtime value, HIR `f64?`),
+  so consumers need no change: after the handle the callee sequence equals the `f64?` parameter control.
+- Trap: a decoded F64 word typed `f64?` silently routes `rt_is_none`/`rt_is_some` onto the double; the
+  int/text/bool presence tricks do not transfer to floats. `f32` dict values still have this gap.
+- Spec `test/01_unit/compiler/50.mir/dict_get_f64_option_handle_spec.spl` (base 10 red, fix 15/15).

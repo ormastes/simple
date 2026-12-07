@@ -378,3 +378,55 @@ Results:
 
 All checks are MIR shapes on the seed (DIAGNOSTIC). There is no native run of
 a stored-3 loop yet.
+
+## Follow-up (2026-12-07): `d.get(k)` over f64 returns a real Option handle
+
+Owner decision 2026-12-07 (TODO 889 leftover). A `d.get(k)` over
+`Dict<_, f64>` decoded the hit with `rt_value_as_float` and handed every
+consumer the double. A float has no spare bits for absence, so the miss was
+lost at the decode. `== nil`, `??`, `if val`, `.is_some()` and `{x}` then
+called `rt_is_none` / `rt_is_some` / `rt_unwrap_or_self` on the double, and a
+returned `d.get(k)` was the bare double. The owner ruled out a presence-bit
+side channel and a NaN sentinel.
+
+Fix: `dict_get_f64_option_handle` (`expr_dispatch.spl`), taken by
+`lower_dict_runtime_read` for `as_option` with an F64 value type.
+- Miss (`raw == RT_NIL`): the bare nil word 3. No allocation.
+- Hit: decode the float on that edge only, then
+  `emit_option_handle_with_disc(.., 0)` (`rt_enum_new(1, Some, bits)`, bitcast
+  payload). One small allocation per hit, accepted by the owner.
+- The merged i64 result is registered like any `f64?` handle
+  (`option_value_locals`, runtime value, HIR `f64?`), so every consumer takes
+  its existing `f64?` handle lowering.
+
+Ownership: no emitted MIR releases a scalar Option handle. `Some(x)` and
+`ensure_option_handle` handles are not released either
+(`emit_wrapped_release_v1` covers fresh wrapped struct/array call results
+only). So nothing can release this handle twice, and the hit handle is
+unreleased, exactly like every other `f64?` Some. That cost is tracked by
+`seed_typed_f64_option_some_heap_allocates_per_some_never_released_2026-11-27`.
+
+Spec: `test/01_unit/compiler/50.mir/dict_get_f64_option_handle_spec.spl`
+(15 cases). Base: 10 red, 5 green. Fix: 15/15.
+- Handle built on the hit edge only, decode on that edge, none on the miss
+  edge. Consumers read the handle: `== nil`, `?? 0.0`, `if val`,
+  `.is_some()`, a returned `d.get(k)`, `{x}` (bare: the float or `nil`) and
+  `{x:?}` (`Option::Some(..)` / `Option::None`).
+- After the handle, the callee sequence equals the same code over an `f64?`
+  parameter for a narrowed `x + 1.0`, `d.get(k) == 1.5` and
+  `var x = d.get(k); x = 2.0`.
+- Guards: `d[k]` over f64 and `d.get(k)` over i64 / text / bool / struct
+  build no handle.
+- Probed on the side, all identical to the `f64?` parameter control:
+  `.unwrap()`, `.unwrap_or()`, `match`, an `f64?` argument, a narrowed `f64`
+  argument and return, `val y: f64 = x`, `xs.push(d.get(k))` and
+  `for v in d.get(k)`.
+
+`optional_interpolation_render_spec`: the case that pinned the old f64
+lowering now expects the handle render (62/62). Related 50.mir and dict specs
+give the same verdicts as base (`float_text_option_lowering_spec` fails the
+same 2 cases on base).
+
+Still open: `d.get(k)` over **f32** decodes the hit and loses the miss in the
+same way (this fix is F64 only). All evidence is MIR shape on the seed; there
+is no native run on a self-hosted binary.
