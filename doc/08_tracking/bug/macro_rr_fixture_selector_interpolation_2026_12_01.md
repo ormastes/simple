@@ -1,6 +1,6 @@
 # Macro RR generated selector interpolation
 
-Status: OPEN; six-string fixture repair prepared; macro RR acceptance remains unresolved and in development.
+Status: FIXED (P2) — verified all 6 generated selective-import fixture strings use `{{...}}`; `macro_rr_invalidation_edit_rebuild_spec.spl` (10/10 PASS) and `macro_rr_fixture_selector_prevention_spec.spl` (1/1 PASS, seed interpreter).
 
 The original Frozen8c child31 reported 0 passed / 10 failed: ordinary fixture strings interpolated selective-import names in the outer test scope before reaching inventory. Exactly six generated selectors now use doubled literal braces. Original imports, APIs, tags, case bodies and assertions remain unchanged; production code is unchanged.
 

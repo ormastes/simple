@@ -4,7 +4,7 @@
 - **Severity:** P2. A library function named `spawn`, imported by name, is
   silently replaced by the language-level spawn builtin. The caller gets an
   `i64` handle instead of the function's declared return type.
-- **Status:** open. Worked around in
+- **Status:** fix-implemented-verification-pending (P2) — fixed exports in `src/lib/nogc_async_mut/actor/spawn.spl` and guarded `BUILTIN_SPAWN`/`BUILTIN_JOIN`/`BUILTIN_REPLY` with `!has_user_binding` in `src/compiler_rust/compiler/src/hir/lower/expr/calls.rs`. Rust unit tests (`cargo test -p simple-compiler --lib callable_assert`: 4 passed) and SSpec specs (`imported_spawn_visibility_spec.spl` 1/1 PASS, `imported_spawn_run_prevention_spec.spl` 2/2 PASS, seed interpreter) pass; awaiting rebuilt seed/Stage-4 binary to re-verify compiled `simple run`. Previously worked around in
   `src/lib/nogc_async_mut/process_set/manager.spl`, which calls
   `spawn_on(get_scheduler(), handlers)` instead of `spawn(handlers)`.
 - **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple run`, on

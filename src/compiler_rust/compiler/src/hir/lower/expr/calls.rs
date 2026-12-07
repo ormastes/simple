@@ -304,8 +304,22 @@ impl Lowerer {
                 return Ok(result);
             }
 
+            // Check for spawn/join/reply language builtins, unless shadowed by a
+            // local, declared, imported, or aliased callable of the same name.
+            // Bug: imported_spawn_binds_language_builtin_in_run_2026-12-01.
+            let has_user_binding = ctx.lookup(name).is_some()
+                || self.declared_function_returns.contains_key(name)
+                || self.imported_function_names.contains(name)
+                || self
+                    .resolve_import_alias(name)
+                    .is_some_and(|resolved| {
+                        self.declared_function_returns.contains_key(resolved)
+                            || self.imported_function_names.contains(resolved)
+                    })
+                || self.flatten_call_site_candidates(name).is_some();
+
             // Check for spawn
-            if name == BUILTIN_SPAWN && args.len() == 1 {
+            if name == BUILTIN_SPAWN && args.len() == 1 && !has_user_binding {
                 let body_hir = Box::new(self.lower_expr(&args[0].value, ctx)?);
                 return Ok(HirExpr {
                     kind: HirExprKind::ActorSpawn { body: body_hir },
@@ -314,7 +328,7 @@ impl Lowerer {
             }
 
             // Check for join
-            if name == BUILTIN_JOIN && args.len() == 1 {
+            if name == BUILTIN_JOIN && args.len() == 1 && !has_user_binding {
                 let actor_hir = self.lower_expr(&args[0].value, ctx)?;
                 return Ok(HirExpr {
                     kind: HirExprKind::BuiltinCall {
@@ -326,7 +340,7 @@ impl Lowerer {
             }
 
             // Check for reply
-            if name == BUILTIN_REPLY && args.len() == 1 {
+            if name == BUILTIN_REPLY && args.len() == 1 && !has_user_binding {
                 let message_hir = self.lower_expr(&args[0].value, ctx)?;
                 return Ok(HirExpr {
                     kind: HirExprKind::BuiltinCall {
