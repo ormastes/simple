@@ -435,6 +435,17 @@ The no-GC runtime frees nothing outside a transient scope, so a whole-inventory 
 - Measure with `SIMPLE_PHASE_RSS=1`; gate: `test/05_perf/compiler/driver/prehir_floor_rss_budget.shs` (96 MiB + 150 KiB per source row). Result: `parse:start` 3943 -> 1294 MiB, `parse:returned` 6446 -> 4012 MiB.
 - Record: `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md` ("Pre-HIR floor").
 
+## HIR loop scratch leaves (2026-12-07)
+
+The retained HIR loop computes a cache key and a parser binding per module and calls `hir_cache_enabled` before every load. Their digests and env reads ran unscoped: ~730 heap objects of pure scratch per cache-hit module in a MIR shard child.
+- In `driver_hir_cache.spl` use `hir_cache_sha256_scratch_v1(parts)` and `hir_cache_env_scratch_v1` / `hir_cache_env_is_scratch_v1` for anything called once per module. They fall back to the plain call inside an active scope.
+- Scope leaves only. `hir_cache_key` as a whole writes `hir_source_text_hash_cache`; a memoised reader (`required_init_check_mode_v1`, `frontend_parse_cache_scope`) must be resolved before the scope opens.
+- `MALLOC_MMAP_THRESHOLD_=65536` left HIR-end RSS unchanged but moved the later-half slope 1636 -> 1492 KiB/module, so the slope depends on allocator layout at equal growth. Count with `rt_heap_registry_count` / `rt_heap_aux_live_bytes` at loop points (probe build, not committed); each probe line costs 2 objects.
+- The gate's later-half slope moves more than total growth (1642 -> 745 KiB/module against 382 -> 273 MiB on `test_runner_new`). Report HIR-end RSS and growth with it.
+- What is left is the interface projection itself: ~2,360 objects per module (symbol rows, scopes), and 92 per module from `HirLowering.begin_module`.
+- A stage2 of release `145b636bf83` never reaches a shard child on this row (`doc/08_tracking/bug/scv_incremental_admission_coordinator_rss_12gb_2026-12-07.md`); measure with PR #15228 reversed until that is fixed.
+- Record: `doc/08_tracking/bug/hir_mir_shard_retention_symbol_tables_2026-12-07.md` ("HIR loop scratch").
+
 ## Per-file unit order index (2026-11-15, default OFF)
 
 Each unit child used to run `worker_admitted_edges_v1` over the whole inventory, one import resolution per source, just to get the deps-first pick order. That order is the same for every unit of a build. With `SIMPLE_UNIT_ORDER_INDEX=1`, the first unit publishes the graph to `<hir_queue>/unit_order.idx` (pid temp file, then atomic rename). Its header records the inventory count and the sha256 of the path list. Later units decode the index, so they do zero resolutions. A missing, stale or garbled index falls back to the full walk. When the switch is off, behaviour is the same as before. Code: `src/compiler/80.driver/driver_unit_order_index_v1.spl`. Cost probe: `worker_admitted_sources_scanned_v1`. Spec: `test/01_unit/compiler/driver/unit_order_index_spec.spl`. Still O(closure), and not addressed yet:

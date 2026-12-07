@@ -39,7 +39,9 @@ use test.helpers.lowering_harness.{mir_module_text, first_text_difference}
 use app.io.env_ops.{env_get, env_set}
 use std.common.crypto.sha256.{sha256_text}
 use compiler.driver.driver_hir_cache.{hir_cache_store, hir_cache_load_parsed_v1,
-    hir_cache_reload_body_v1, hir_cache_last_warnings, hir_cache_parser_binding_v1}
+    hir_cache_reload_body_v1, hir_cache_last_warnings, hir_cache_parser_binding_v1,
+    hir_cache_header, hir_cache_sha256_scratch_v1, hir_cache_env_scratch_v1,
+    hir_cache_env_is_scratch_v1}
 
 extern fn rt_dir_create_all(path: text) -> bool
 extern fn rt_dir_remove_all(path: text) -> bool
@@ -479,3 +481,44 @@ describe "held module set after the claim loop":
         expect(build_src).to_contain("(hir_module_env_get(\"SIMPLE_BOOTSTRAP_WHOLE_PROGRAM\") ?? \"\") != \"1\"")
         expect(cli_src).to_contain("val closure = native_build_closure_selected_count_v1()")
         expect(cli_src).to_contain("if closure > 0 and raw > closure: closure else: raw")
+
+# The retained HIR loop computes a cache key and a parser binding for every
+# module and asks hir_cache_enabled before every load. Their digests and
+# environment reads ran outside any transient scope, so a MIR shard child kept
+# ~650 heap objects of pure scratch per cache-hit module (bug
+# hir_mir_shard_retention_symbol_tables_2026-12-07, "HIR loop scratch").
+describe "HIR loop scratch leaves":
+    it "digests the joined parts exactly as sha256_text does":
+        expect(hir_cache_sha256_scratch_v1(["parser-", "classification", "\n"])).to_equal(sha256_text("parser-classification\n"))
+        expect(hir_cache_sha256_scratch_v1([""])).to_equal(sha256_text(""))
+        expect(hir_cache_sha256_scratch_v1(["src/app/probe/records.spl"])).to_equal(sha256_text("src/app/probe/records.spl"))
+
+    it "reads an environment value exactly as the plain getter does":
+        env_set("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "v1")
+        expect(hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE")).to_equal("v1")
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "v1")).to_equal(true)
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_PROBE", "0")).to_equal(false)
+        # absent reads as "", never as a match for a non-empty value
+        expect(hir_cache_env_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT")).to_equal("")
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "")).to_equal(true)
+        expect(hir_cache_env_is_scratch_v1("SIMPLE_HIR_SCRATCH_LEAF_ABSENT", "0")).to_equal(false)
+
+    it "keeps the parser binding of the unscoped formula":
+        val key = sha256_text("scratch-leaf-key")
+        val identity = sha256_text("scratch-leaf-identity")
+        val expected = sha256_text("parser-classification-v1\n" + key + "\napp.probe.records\n" +
+            sha256_text("src/app/probe/records.spl") + "\n" + identity + "\n" + hir_cache_header(""))
+        expect(hir_cache_parser_binding_v1(key, "app.probe.records", "src/app/probe/records.spl", identity, "")).to_equal(expected)
+        # a library mode still moves the binding
+        expect(hir_cache_parser_binding_v1(key, "app.probe.records", "src/app/probe/records.spl", identity, "static") == expected).to_equal(false)
+
+    it "routes the per-module key, binding and enabled checks through the scratch leaves":
+        val src = file_read("src/compiler/80.driver/driver_hir_cache.spl")
+        expect(src).to_contain("    val source_path_digest = hir_cache_sha256_scratch_v1([module_source_relative_path(source_path)])")
+        expect(src).to_contain("    val legacy = hir_cache_sha256_scratch_v1([\"hir-source-key-v2\\n\", source_path_digest, ")
+        expect(src).to_contain("    hir_cache_sha256_scratch_v1([\"parser-classification-v1\\n\", key, ")
+        expect(src).to_contain("    if hir_cache_env_is_scratch_v1(\"SIMPLE_HIR_CACHE\", \"0\"):")
+        # a non-empty frontend scope is the identity: no environment read at all
+        expect(src).to_contain("    if frontend_scope != \"\":\n        return frontend_scope\n    hir_cache_identity_scope_v1(frontend_scope,")
+        # the env-switch fold resolves the verifier memo before its scratch scope
+        expect(src).to_contain("    val required_init_mode = required_init_check_mode_v1()\n    if transient_array_scope_state_v1() != 0 or not transient_scope_begin():\n        return _hir_cache_env_switches_text_v1(required_init_mode)")
