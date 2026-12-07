@@ -54,8 +54,12 @@ result containers stays in the caller. The helper runs unscoped in three cases:
 - `SIMPLE_HIR_CFG_SELECT=1` (the preprocessor memo would keep scope-owned text);
 - the closure attribution ledger is recording.
 
+Before the first scoped call the helper warms two process caches: `host_is_windows_host` and the cfg host-arch cache. On a non-Linux host without a target triple, a first fill inside the scope would hold released text. A failed pause or end panics. A failed promotion recomputes the answer unscoped.
+
+Cost: while the scope is open, the resolver and scan caches are not published. The walk recomputes lookups that the old code cached, and later phases no longer inherit a cache the walk warmed. Measured on the rebased tree (alternating order, load ~13), the walk is still faster: base 48.3 / 44.9 s, fix 26.2 / 35.5 s.
+
 The alias rows are identical: sha256 over (path, module_name, authored_path)
-of all 7,265 rows is `ad56e874…` on both binaries.
+of all 7,265 rows is `ad56e874…` on both binaries at `75e9eec3053`, and `72ecbd2a…` on both after rebasing onto `fe44842ece2`.
 
 Gate: `test/05_perf/compiler/driver/preclosed_alias_walk_rss_budget.shs`
 (budget 1024 MiB). Base: `FAIL — growth 6940 MiB`. Fix: `PASS — 583 MiB`.
