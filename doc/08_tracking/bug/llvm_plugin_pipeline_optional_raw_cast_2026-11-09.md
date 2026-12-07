@@ -30,3 +30,11 @@ new regression is not reported as executed under those older producers.
 Before evidence: `D:/dev/wt/lint-audit-evidence-20261109/release-build-nov9.log`
 lines1723 and3438. Successful validation requires the current Rust HIR test and
 the previously failing plugin file to compile in the actual Stage2 boundary.
+
+## Verification Update (2026-12-07, Batch A1-V2, Linux ARM64)
+
+- Rust HIR test `cargo test -p simple-compiler --lib llvm_pipeline_optional_destination_keeps_narrow_unsafe_boundary`: 1/1 PASS (compiled and passed against `src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl`).
+- Seed SSpec under `SIMPLE_JIT_STRICT=1 --mode=interpreter`:
+  - `test/01_unit/compiler/backend/call_origin_plugins_spec.spl`: 9/9 PASS
+  - `test/01_unit/compiler/backend/llvm_lib_ssa_phi_nary_join_spec.spl`: 2/2 PASS
+- Pending (`waiting_verify`): compile `src/plugins/backend_llvm_lib/llvm_lib_translate_expr.spl` inside the full Stage-2/Stage-3 plugin build boundary under `SIMPLE_JIT_STRICT=1`.

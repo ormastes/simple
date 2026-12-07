@@ -1,6 +1,6 @@
 # LLVM suffix-match fallback binds an untyped receiver to any same-name user method (2026-11-08)
 
-**Status:** fix-implemented-verification-pending, P1 (see Fix 2026-11-13). Root hazard behind `stage2_new3_native_build_worker_av_c01_2026-11-07`.
+**Status:** FIXED (2026-12-07; Rust LLVM unit tests + SSpec regressions verified on Linux ARM64; seed rebuilt 2026-12-05). Root hazard behind `stage2_new3_native_build_worker_av_c01_2026-11-07`.
 
 ## Problem
 When MIR leaves a name-dispatched method call whose receiver type is ANY (owner unknown), the LLVM
@@ -43,3 +43,13 @@ emits a direct call to the class method (SEGV / 0xC0000005).
   and `functions.rs` does not owner-check a sole candidate against a known non-primitive class
   receiver. Making those fail closed needs a seed build and native-lane run to prove no lane relies
   on the guess.
+
+## Verification (2026-12-07, Batch A1-V2, Linux ARM64)
+- Rust `cargo test -p simple-compiler --features llvm --lib`:
+  - `codegen::llvm::functions::tests::erased_receiver_bare_leaf_is_not_bound_to_sole_user_method`: PASS
+  - `codegen::llvm::functions::tests::primitive_receiver_bare_leaf_is_not_bound_to_user_method`: PASS
+  - `codegen::llvm::functions::tests::owner_qualified_name_still_binds_the_user_method`: PASS
+- Seed SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/semantics/ufcs_untyped_receiver_fail_closed_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/50.mir/byte_at_untyped_call_to_i64_spec.spl`: 11/11 PASS
+- Status updated to `fixed` (residual Stage-2 `c01` native run remains tracked under `stage2_new3_native_build_worker_av_c01_2026-11-07`).

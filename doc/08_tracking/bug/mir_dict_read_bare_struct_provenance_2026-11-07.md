@@ -55,3 +55,8 @@ same-named struct declares is rejected against the exact layout).
 
 The run-13 Stage 2 binary embeds the unfixed compiler, so it cannot verify
 the source fix; the next bootstrap Stage 2 build closes this row.
+
+## Verification Update (2026-12-07, Batch A1-V2, Linux ARM64)
+
+- `test/01_unit/compiler/50.mir/dict_read_struct_owner_provenance_spec.spl` (seed `--mode=interpreter`): 8/8 PASS.
+- Pending (`waiting_verify`): Stage-2/Stage-3 `compiler_cli_build` covering `src/os/smf/smf_dynlib.spl` and `src/compiler/99.loader/loader/module_loader.spl` with 0 ambiguous struct/class field owner errors.

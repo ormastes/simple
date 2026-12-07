@@ -3,8 +3,7 @@
 Bug: `mir_enum_payload_inline_none_lowered_as_nil_2026-11-10` (P1).
 Investigation: 2026-11-10, `01a1c3cc/p1_enum_opt`.
 
-Status: open. The separately alleged `HirTypeKind.Array` and `HirExprKind.IntLit`
-sites have not been resolved by this investigation.
+Status: fix-implemented-verification-pending. The separately alleged `HirTypeKind.Array` and `HirExprKind.IntLit` sites have not been resolved by this investigation.
 
 The retained string-builder failure does **not** demonstrate that the native compiler converted
 `None` into `NilLit`. Its actual frozen input contains a bare `nil` at the exact
@@ -101,3 +100,10 @@ source containing `None`, its identity, and the failing compiler boundary.
 The supplied retained string-builder failure cannot support that transformation
 claim. The other alleged sites and current full-graph verification remain open;
 this forensic correction must not close the broader bug record.
+
+## Verification Update (2026-12-07, Batch A1-V2, Linux ARM64)
+
+- Seed SSpec (`--mode=interpreter`):
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_imported_optional_struct_spec.spl`: 5/5 PASS
+  - `test/01_unit/compiler/50.mir/enum_payload_inline_none_contexts_spec.spl`: 5/5 PASS
+- Pending (`waiting_verify`): full-graph Stage-2/Stage-3 native bootstrap (including `string_builder_opt.spl` and `HirTypeKind.Array` / `HirExprKind.IntLit` sites) with 0 inline-`None` `NilLit` rejections.
