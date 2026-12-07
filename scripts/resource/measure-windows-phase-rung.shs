@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Measure one Windows phase-ladder invocation. The existing native Job Object
+# supervisor follows descendants through MSYS exec and compiler worker forks.
+set -u -o pipefail
+root=$1
+shift
+evidence=$root/evidence
+mkdir -p "$evidence" || exit 1
+scratch=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$scratch"' EXIT
+owner=$scratch/owner.env
+
+# Logical regular-file bytes, counting each path. Walk each tree only at
+# the two endpoints and keep the walk outside the measured interval.
+regular_file_bytes() {
+    local dir=$1
+    if [[ ! -e $dir ]]; then
+        echo 0
+    elif [[ -d $dir && ! -L $dir ]]; then
+        find "$dir" -type f -printf '%s\n' | awk '{ n += $1 } END { printf "%.0f\n", n }' || return 1
+    else
+        return 1
+    fi
+}
+clock_ms() {
+    perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f\n", 1000 * clock_gettime(CLOCK_MONOTONIC)'
+}
+
+cache_before=$(regular_file_bytes "$root/cache") || cache_before=unavailable
+out_before=$(regular_file_bytes "$root/out") || out_before=unavailable
+start=$(clock_ms) || start=
+perl scripts/resource/process-tree-rss-watchdog.pl \
+    --rss-cap-mode=monitor --interval-ms=100 "--receipt=$owner" -- "$@"
+rc=$?
+end=$(clock_ms) || end=
+elapsed=unavailable
+if [[ $start =~ ^[0-9]+$ && $end =~ ^[0-9]+$ && $end -ge $start ]]; then
+    elapsed=$((end - start))
+fi
+
+peak=unavailable
+samples=unavailable
+if [[ -f $owner ]]; then
+    cp -T -- "$owner" "$evidence/windows-rung-rss.env" || exit 1
+    if grep -Fxq 'status=complete' "$owner" &&
+       grep -Fxq 'observer_backend=win32-job-object' "$owner" &&
+       grep -Fxq "exit_status=$rc" "$owner" && grep -Fxq 'quiescent=1' "$owner"; then
+        measured=$(sed -n 's/^peak_rss_kib=//p' "$owner")
+        count=$(sed -n 's/^samples=//p' "$owner")
+        if [[ $measured =~ ^[1-9][0-9]*$ && $count =~ ^[1-9][0-9]*$ ]]; then
+            peak=$measured
+            samples=$count
+        fi
+    fi
+else
+    # Replace any earlier invocation's raw receipt on a resumed output root.
+    printf 'status=unavailable\n' > "$evidence/windows-rung-rss.env" || exit 1
+fi
+cache_after=$(regular_file_bytes "$root/cache") || cache_after=unavailable
+out_after=$(regular_file_bytes "$root/out") || out_after=unavailable
+summary=$(mktemp "$evidence/.windows-rung-metrics.XXXXXX") || exit 1
+{
+    echo 'schema: windows-phase-ladder-metrics-v1'
+    echo "supervised_exit_status: $rc"
+    echo "supervised_elapsed_ms: $elapsed"
+    echo "sampled_job_peak_rss_kib: $peak"
+    echo "rss_samples: $samples"
+    echo "cache_regular_file_bytes_before: $cache_before"
+    echo "cache_regular_file_bytes_after: $cache_after"
+    echo "handoff_regular_file_bytes_before: $out_before"
+    echo "handoff_regular_file_bytes_after: $out_after"
+} > "$summary" || exit 1
+mv -T -- "$summary" "$evidence/windows-rung-metrics.sdn" || exit 1
+exit "$rc"
