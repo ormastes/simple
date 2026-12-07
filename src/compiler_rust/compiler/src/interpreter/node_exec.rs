@@ -4678,6 +4678,16 @@ mod declared_signed_binding_tests {
         let param = "fn echo32(x: i32) -> i64:\n    x / 1000\nmain = echo32(3000000000)\n";
         assert_eq!(run(param), -1294967);
     }
+
+    #[test]
+    fn untyped_sum_does_not_wrap_with_310_i32_bindings_in_frame() {
+        let mut src = String::from("fn probe() -> i64:\n");
+        for i in 0..310 {
+            src.push_str(&format!("    val a{i}: i32 = {i}\n"));
+        }
+        src.push_str("    var sum = 0\n    sum = sum + 2500000000\n    sum = sum + 2500000000\n    (sum + a0 + a309 - 309) / 1000000\nmain = probe()\n");
+        assert_eq!(run(&src), 5000);
+    }
 }
 
 #[cfg(test)]
