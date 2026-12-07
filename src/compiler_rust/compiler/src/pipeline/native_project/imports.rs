@@ -527,14 +527,21 @@ pub(crate) fn build_import_map(
         export_metadata: Option<ExportMetadata>,
     }
 
-    fn extract_callable_defaults(f: &simple_parser::ast::FunctionDef) -> Option<Vec<Option<simple_parser::ast::Expr>>> {
+    /// Method defaults as an omitting call site may lower them: a bare name of
+    /// a scalar-literal `const` of the method's own file becomes that literal
+    /// (`imported_call_site_defaults`), as imported free functions already do.
+    fn extract_callable_defaults(
+        f: &simple_parser::ast::FunctionDef,
+        items: &[simple_parser::ast::Node],
+        own_consts: &crate::hir::lower::module_lowering::ConstLiteralCensus,
+    ) -> Option<Vec<Option<simple_parser::ast::Expr>>> {
         let user_params = if f.params.first().is_some_and(|p| p.name == "self") {
             &f.params[1..]
         } else {
             &f.params[..]
         };
         if user_params.iter().any(|p| p.default.is_some()) {
-            Some(user_params.iter().map(|p| p.default.clone()).collect())
+            Some(crate::hir::lower::module_lowering::imported_call_site_defaults(items, own_consts, user_params))
         } else {
             None
         }
@@ -579,6 +586,7 @@ pub(crate) fn build_import_map(
                 };
             };
 
+            let own_consts = crate::hir::lower::module_lowering::const_literal_census(&ast.items);
             let mut items = Vec::new();
             let mut item_metadata = ExportMetadata {
                 path: canonical_path.clone(),
@@ -670,7 +678,7 @@ pub(crate) fn build_import_map(
                                 bare: m.name.clone(),
                                 mangled: sanitize_mangled(format!("{}__{}.{}", prefix, c.name, m.name)),
                                 arity: method_arity(m),
-                                defaults: extract_callable_defaults(m),
+                                defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
                             })
                             .collect();
@@ -752,7 +760,7 @@ pub(crate) fn build_import_map(
                                 bare: m.name.clone(),
                                 mangled: sanitize_mangled(format!("{}__{}.{}", prefix, s.name, m.name)),
                                 arity: method_arity(m),
-                                defaults: extract_callable_defaults(m),
+                                defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
                             })
                             .collect();
@@ -793,7 +801,7 @@ pub(crate) fn build_import_map(
                                 bare: m.name.clone(),
                                 mangled: sanitize_mangled(format!("{}__{}.{}", prefix, e.name, m.name)),
                                 arity: method_arity(m),
-                                defaults: extract_callable_defaults(m),
+                                defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: None,
                             })
                             .collect();
@@ -839,7 +847,7 @@ pub(crate) fn build_import_map(
                                 bare: m.name.clone(),
                                 mangled: sanitize_mangled(format!("{}__{}.{}", prefix, t.name, m.name)),
                                 arity: method_arity(m),
-                                defaults: extract_callable_defaults(m),
+                                defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: None,
                             })
                             .collect();
@@ -861,7 +869,7 @@ pub(crate) fn build_import_map(
                                     bare: m.name.clone(),
                                     mangled: sanitize_mangled(format!("{}__{}.{}", prefix, type_name, m.name)),
                                     arity: method_arity(m),
-                                    defaults: extract_callable_defaults(m),
+                                    defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                     return_type: extract_callable_return_type(m),
                                 })
                                 .collect();
@@ -882,7 +890,7 @@ pub(crate) fn build_import_map(
                                 bare: m.name.clone(),
                                 mangled: sanitize_mangled(format!("{}__{}.{}", prefix, ext.target_type, m.name)),
                                 arity: method_arity(m),
-                                defaults: extract_callable_defaults(m),
+                                defaults: extract_callable_defaults(m, &ast.items, &own_consts),
                                 return_type: extract_callable_return_type(m),
                             })
                             .collect();

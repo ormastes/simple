@@ -152,6 +152,32 @@ pub(crate) fn const_literal_census(items: &[Node]) -> ConstLiteralCensus {
     census
 }
 
+/// Defaults of an IMPORTED callable's `params` (free function, or a method's
+/// user parameters) as an omitting call site may lower them. A default that is
+/// a bare name of a scalar-literal `const` declared by the callable's own file
+/// (`own_consts`, the census of `items`) is replaced by that literal, so the
+/// slot takes the value the CALLEE's scope gives the name. A sibling parameter
+/// or a function of that name shadows the const; a non-literal or duplicated
+/// const, and a const the file merely imports, are kept verbatim and stay
+/// subject to `is_fillable_default` (rejected).
+pub(crate) fn imported_call_site_defaults(
+    items: &[Node],
+    own_consts: &ConstLiteralCensus,
+    params: &[simple_parser::ast::Parameter],
+) -> Vec<Option<Expr>> {
+    params
+        .iter()
+        .map(|param| match &param.default {
+            Some(Expr::Identifier(name))
+                if !params.iter().any(|other| other.name == *name)
+                    && !items.iter().any(|item| matches!(item, Node::Function(f) if f.name == *name)) =>
+            {
+                own_consts.get(&(None, name.clone())).cloned().flatten().or_else(|| param.default.clone())
+            }
+            default => default.clone(),
+        })
+        .collect()
+}
 /// Rename every colliding flattened global to its owner-exact symbol.
 ///
 /// Returns `None` when no global name is declared by two distinct owners.

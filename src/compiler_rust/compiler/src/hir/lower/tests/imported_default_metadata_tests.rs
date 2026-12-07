@@ -494,3 +494,46 @@ fn flattened_jit_constructor_default_isolates_colliding_and_rejects_shadowed_cto
         assert!(format!("{err}").contains("omits argument 2"), "{err}");
     }
 }
+
+// seed_imported_method_const_default_rejected_2026-12-07: an imported METHOD
+// whose default is a bare name of a scalar-literal `const` of its own module
+// (`me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS)`) was rejected at
+// every omitting call site, while the same default on an imported free
+// function was filled with the literal. Both now take the callee's literal.
+const METHOD_CONST_OWNER: &str = "const DEFAULT_BPS: i64 = 500\nconst COMPUTED: i64 = 1 + 2\n\nfn summarize(total: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n    total + max_bps\n\nclass Tracker:\n    total: i64\n\n    me finish(now_us: i64 = -1, max_bps: i64 = DEFAULT_BPS) -> i64:\n        self.total + now_us + max_bps\n\n    fn computed(x: i64 = COMPUTED) -> i64:\n        x\n\n    fn shadowed(DEFAULT_BPS: i64 = 1, y: i64 = DEFAULT_BPS) -> i64:\n        y\n\nimpl Tracker:\n    fn from_impl(x: i64, max_bps: i64 = DEFAULT_BPS) -> i64:\n        max_bps\n";
+
+fn method_const_project(caller: &str) -> Result<crate::hir::HirModule, String> {
+    let dir = create_test_project();
+    let src = dir.path().join("src");
+    fs::write(src.join("owner.spl"), METHOD_CONST_OWNER).unwrap();
+    let ast = Parser::new(caller).parse().expect("parse caller");
+    let resolver = ModuleResolver::new(dir.path().to_path_buf(), src.clone());
+    Lowerer::with_module_resolver(resolver, src.join("main.spl")).lower_module(&ast).map_err(|e| format!("{e}"))
+}
+
+#[test]
+fn imported_method_const_default_fills_callee_literal() {
+    let module = method_const_project(
+        "use owner.{Tracker, summarize}\nfn from_fn() -> i64:\n    summarize(1)\nfn from_class() -> i64:\n    Tracker(total: 1).finish()\nfn from_impl() -> i64:\n    Tracker(total: 1).from_impl(1)\nfn explicit() -> i64:\n    Tracker(total: 1).finish(7, 9)\n",
+    )
+    .unwrap();
+    // The free-function lane already did this; it pins the expected value.
+    assert_eq!(int_of(&call_args(&module, "from_fn")[1]), 500);
+    let finish = method_call_args(&module, "from_class");
+    assert_eq!(finish.len(), 2, "{finish:?}");
+    assert_eq!(int_of(&finish[1]), 500);
+    let from_impl = method_call_args(&module, "from_impl");
+    assert_eq!(from_impl.len(), 2, "{from_impl:?}");
+    assert_eq!(int_of(&from_impl[1]), 500);
+    let explicit = method_call_args(&module, "explicit");
+    assert_eq!((int_of(&explicit[0]), int_of(&explicit[1])), (7, 9));
+}
+
+#[test]
+fn imported_method_non_literal_or_shadowed_const_default_still_errors() {
+    for call in ["Tracker(total: 1).computed()", "Tracker(total: 1).shadowed(1)"] {
+        let err = method_const_project(&format!("use owner.{{Tracker}}\nfn caller() -> i64:\n    {call}\n"))
+            .expect_err(call);
+        assert!(err.contains("whose default is not a call-site constant"), "{call}: {err}");
+    }
+}
