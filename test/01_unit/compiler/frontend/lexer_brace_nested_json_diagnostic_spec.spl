@@ -1,0 +1,63 @@
+# Pure-Simple lexer/bridge diagnostic parity for nested JSON brace literals
+# Bug: doc/08_tracking/bug/string_literal_nested_json_drops_closing_brace_silently_2026-11-12.md
+# Ensures `{` followed by `\` or a quote in CoreLexer emits W-STR-BRACE-001
+# instead of silently dropping braces without a diagnostic, while preserving
+# zero-warning explicit `{{`/`}}` escapes and `CLOSE` concatenation.
+
+use std.spec.*
+use std.spec.step
+use std.common.json.value.{json_parse_value_strict}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.core.string_interpolation_expand.{
+    interp_brace_warnings_reset,
+    interp_brace_warning_count,
+    interp_brace_warning_at
+}
+use compiler.frontend.parser_types_expr.{ExprKind}
+use compiler.frontend.parser_types.{StmtKind}
+
+fn bridged_probe_str(literal_src: text) -> text:
+    val source = "fn probe() -> text:\n    " + literal_src + "\n"
+    val parsed = parse_and_build_module(source, "nested_json_diag_probe.spl")
+    val function = parsed.functions["probe"] ?? panic("missing probe")
+    for statement in function.body.stmts:
+        match statement.kind:
+            case StmtKind.Expr(expression):
+                match expression.kind:
+                    case ExprKind.StringLit(decoded, _): return decoded
+                    case _: panic("expected string literal")
+            case _: ()
+    panic("missing string expression")
+
+describe "pure-Simple CoreLexer nested JSON brace diagnostics":
+    it "emits W-STR-BRACE-001 when unescaped JSON braces precede escaped quotes":
+        step("parse a nested JSON literal with unescaped { followed by \\\" in pure-Simple")
+        val warm = parse_and_build_module("fn warm_diag() -> i64:\n    1\n", "warm_diag.spl")
+        expect(warm.functions.contains("warm_diag")).to_equal(true)
+        interp_brace_warnings_reset()
+        val Q = "\""
+        val BS = "\\"
+        val LB = "{"
+        val RB = "}"
+        # Source literal: "{\"p\":{\"x\":1}}"
+        val src = Q + LB + BS + Q + "p" + BS + Q + ":" + LB + BS + Q + "x" + BS + Q + ":1" + RB + RB + Q
+        val decoded = bridged_probe_str(src)
+        expect(decoded).to_equal(LB + Q + "p" + Q + ":" + LB + Q + "x" + Q + ":1" + RB)
+        expect(interp_brace_warning_count()).to_equal(2)
+        expect(interp_brace_warning_at(0).contains("W-STR-BRACE-001")).to_equal(true)
+        expect(interp_brace_warning_at(1).contains("W-STR-BRACE-001")).to_equal(true)
+
+    it "emits no warning for properly doubled braces and parses strictly":
+        step("parse a nested JSON literal with explicit {{ and }} escapes")
+        interp_brace_warnings_reset()
+        val Q = "\""
+        val BS = "\\"
+        val LB = "{"
+        val RB = "}"
+        val LL = LB + LB
+        val RR = RB + RB
+        # Source literal: "{{\"p\":{{\"x\":1}}}}"
+        val src = Q + LL + BS + Q + "p" + BS + Q + ":" + LL + BS + Q + "x" + BS + Q + ":1" + RR + RR + Q
+        val decoded = bridged_probe_str(src)
+        expect(interp_brace_warning_count()).to_equal(0)
+        expect(json_parse_value_strict(decoded).is_ok()).to_equal(true)

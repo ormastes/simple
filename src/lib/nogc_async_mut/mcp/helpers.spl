@@ -107,14 +107,14 @@ fn extract_json_string_v2(json: text, key: text) -> text:
     if idx == -1:
         return ""
 
-    val after_colon = json.substring(idx + pattern.len())
+    val after_colon = json.substring(idx + pattern.byte_len())
+    val alen = after_colon.byte_len()
     var start = -1
     var i = 0
 
-    # Skip whitespace
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch == '"':
+    # Skip until opening quote
+    while i < alen:
+        if after_colon.byte_at(i) == 34:
             start = i + 1
             break
         i = i + 1
@@ -122,11 +122,16 @@ fn extract_json_string_v2(json: text, key: text) -> text:
     if start == -1:
         return ""
 
-    # Find closing quote
+    # Find unescaped closing quote
     i = start
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch == '"':
+    var escaped = false
+    while i < alen:
+        val b = after_colon.byte_at(i)
+        if escaped:
+            escaped = false
+        elif b == 92:
+            escaped = true
+        elif b == 34:
             return after_colon.substring(start, i)
         i = i + 1
 
@@ -142,14 +147,15 @@ fn extract_json_value(json: text, key: text) -> text:
     if idx == -1:
         return "null"
 
-    val after_colon = json.substring(idx + pattern.len())
+    val after_colon = json.substring(idx + pattern.byte_len())
+    val alen = after_colon.byte_len()
     var start = -1
     var i = 0
 
     # Skip whitespace
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch != ' ' and ch != '\t' and ch != '\n':
+    while i < alen:
+        val b = after_colon.byte_at(i)
+        if b != 32 and b != 9 and b != 10 and b != 13:
             start = i
             break
         i = i + 1
@@ -159,15 +165,13 @@ fn extract_json_value(json: text, key: text) -> text:
 
     # Extract until comma or brace
     i = start
-    var value = ""
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch == ',' or ch == '}' or ch == '\n':
+    while i < alen:
+        val b = after_colon.byte_at(i)
+        if b == 44 or b == 125 or b == 10:
             break
-        value = value + ch.to_string()
         i = i + 1
 
-    value.trim()
+    after_colon.substring(start, i).trim()
 
 # Extract nested string: params.key
 fn extract_nested_string(json: text, parent: text, key: text) -> text:
@@ -176,7 +180,7 @@ fn extract_nested_string(json: text, parent: text, key: text) -> text:
     if idx == -1:
         return ""
 
-    val after_parent = json.substring(idx + parent_pattern.len())
+    val after_parent = json.substring(idx + parent_pattern.byte_len())
     extract_json_string_v2(json: after_parent, key: key)
 
 # Extract arguments dict from tools/call
@@ -186,14 +190,14 @@ fn extract_arguments_dict(json: text) -> text:
     if idx == -1:
         return "{}"
 
-    val after_colon = json.substring(idx + pattern.len())
+    val after_colon = json.substring(idx + pattern.byte_len())
+    val alen = after_colon.byte_len()
     var start = -1
     var i = 0
 
     # Skip whitespace, find opening brace
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch == '{':
+    while i < alen:
+        if after_colon.byte_at(i) == 123:
             start = i
             break
         i = i + 1
@@ -201,17 +205,29 @@ fn extract_arguments_dict(json: text) -> text:
     if start == -1:
         return "{}"
 
-    # Find matching closing brace
+    # Find matching closing brace (string/escape-aware)
     var depth = 1
+    var in_str = false
+    var escaped = false
     i = start + 1
-    while i < after_colon.len():
-        val ch = after_colon[i]
-        if ch == '{':
-            depth = depth + 1
-        elif ch == '}':
-            depth = depth - 1
-            if depth == 0:
-                return after_colon.substring(start, i + 1)
+    while i < alen:
+        val b = after_colon.byte_at(i)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                depth = depth + 1
+            elif b == 125:
+                depth = depth - 1
+                if depth == 0:
+                    return after_colon.substring(start, i + 1)
         i = i + 1
 
     "{}"
@@ -223,7 +239,7 @@ fn extract_arg(body: text, key: text) -> text:
     val idx = body.index_of(search)
     if idx == -1:
         return ""
-    val start = idx + search.len()
+    val start = idx + search.byte_len()
     val rest = body.substring(start).trim()
     if not rest.starts_with(Q()):
         return ""

@@ -1,0 +1,64 @@
+# Regression spec for doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Covers std.common.text (trim, contains), mcp_sdk.core.json, and mcp_sdk.server.app
+# on multi-byte UTF-8 inputs (2-byte é, 3-byte € / 雪, 4-byte 😀).
+
+use std.spec.*
+use std.spec.step
+use std.common.text.{trim, contains}
+use std.nogc_sync_mut.mcp_sdk.core.json.{
+    Q, LB, RB,
+    extract_field, extract_field_raw,
+    extract_json_string, extract_json_value, extract_arguments_dict
+}
+use std.nogc_sync_mut.mcp_sdk.server.app.{
+    mcp_server_init, mcp_server_tool, mcp_server_handle, mcp_server_reset
+}
+
+describe "non-ASCII UTF-8 safety in text and mcp_sdk JSON scanners":
+    it "trim preserves trailing multibyte UTF-8 characters and strips outer whitespace":
+        step("trim preserves non-ASCII edges and strips surrounding spaces")
+        expect(trim("caf\u{e9}")).to_equal("caf\u{e9}")
+        expect(trim("  caf\u{e9} \u{20ac}5 \u{96ea}\u{1f600}  ")).to_equal("caf\u{e9} \u{20ac}5 \u{96ea}\u{1f600}")
+        expect(trim("\t\n\u{1f600}\r\n")).to_equal("\u{1f600}")
+        expect(contains("a\u{20ac}b", "\u{20ac}")).to_equal(true)
+
+    it "mcp_sdk.core.json extracts fields preceded by and containing multibyte UTF-8":
+        step("extract fields from JSON containing multibyte keys and earlier values")
+        val q = Q()
+        val lb = LB()
+        val rb = RB()
+        val payload = lb +
+            q + "prefix" + q + ":" + q + "caf\u{e9} \u{96ea}\u{1f600}" + q + "," +
+            q + "name" + q + ":" + q + "hi \\\" \u{20ac}\u{1f600}" + q + "," +
+            q + "count" + q + ":42," +
+            q + "params" + q + ":" + lb + q + "arguments" + q + ":" + lb + q + "msg" + q + ":" + q + "\u{e9}\u{96ea}\u{1f600}" + q + rb + rb +
+            rb
+        expect(extract_field(payload, "prefix")).to_equal("caf\u{e9} \u{96ea}\u{1f600}")
+        expect(extract_field(payload, "name")).to_equal("hi \" \u{20ac}\u{1f600}")
+        expect(extract_field_raw(payload, "count")).to_equal("42")
+        expect(extract_json_string(payload, "prefix")).to_equal("caf\u{e9} \u{96ea}\u{1f600}")
+        expect(extract_json_value(payload, "count")).to_equal("42")
+        val args_dict = extract_arguments_dict(payload)
+        expect(args_dict).to_contain("\u{e9}\u{96ea}\u{1f600}")
+
+    it "mcp_sdk.server.app dispatches tools/call with non-ASCII arguments without truncation":
+        step("register echo tool and call it with multibyte UTF-8 arguments")
+        mcp_server_reset()
+        mcp_server_init("nonascii-test", "1.0")
+        mcp_server_tool("echo_utf8", "echo", fn() -> text: LB() + RB(), fn(args: text) -> text: args)
+        val q = Q()
+        val lb = LB()
+        val rb = RB()
+        val req = lb +
+            q + "jsonrpc" + q + ":" + q + "2.0" + q + "," +
+            q + "id" + q + ":7," +
+            q + "method" + q + ":" + q + "tools/call" + q + "," +
+            q + "params" + q + ":" + lb +
+                q + "name" + q + ":" + q + "echo_utf8" + q + "," +
+                q + "arguments" + q + ":" + lb + q + "note" + q + ":" + q + "caf\u{e9} \u{20ac}5 \u{96ea}\u{1f600}" + q + rb +
+            rb +
+            rb
+        val resp = mcp_server_handle(req) ?? ""
+        expect(resp).to_contain("caf\u{e9} \u{20ac}5 \u{96ea}\u{1f600}")
+        expect(resp).to_contain("\"id\":7")
+        mcp_server_reset()

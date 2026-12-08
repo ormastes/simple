@@ -1,0 +1,61 @@
+# Regression spec for doc/08_tracking/bug/len_bounded_byte_scanners_non_ascii_2026_11_14.md
+# Covers mcp.main_lazy_json, mcp.resource_utils, and llm_caret.session on multibyte UTF-8.
+
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.mcp.main_lazy_json.{extract_field_raw, summarize_json_shape}
+use std.nogc_async_mut.mcp.resource_utils.{extract_json_string, extract_json_array}
+use app.llm_caret.session.{parse_messages_array, session_from_json}
+
+describe "non-ASCII UTF-8 safety in mcp lazy/resource and llm_caret session scanners":
+    it "main_lazy_json extract_field_raw and summarize_json_shape handle non-ASCII values":
+        step("extract raw non-ASCII field and summarize non-ASCII JSON array")
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val json = lb + q + "k\u{e9}" + q + ":" + q + "caf\u{e9} \u{20ac} \u{1f600}" + q + rb
+        expect(extract_field_raw(json, "k\u{e9}")).to_equal(q + "caf\u{e9} \u{20ac} \u{1f600}" + q)
+        val arr = "[" + q + "caf\u{e9} \u{1f600}" + q + "]"
+        expect(summarize_json_shape(arr, 1)).to_equal("array<string>")
+
+    it "resource_utils extracts strings and arrays preceded by non-ASCII text":
+        step("extract string and array fields preceded by multibyte UTF-8")
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val json = lb +
+            q + "lead" + q + ":" + q + "\u{e9}\u{96ea}\u{1f600}" + q + "," +
+            q + "title" + q + ":" + q + "r\u{e9}sum\u{e9} \u{20ac}" + q + "," +
+            q + "tags" + q + ":[" + q + "a\u{e9}" + q + "," + q + "b\u{1f600}" + q + "]" +
+            rb
+        expect(extract_json_string(json, "title")).to_equal("r\u{e9}sum\u{e9} \u{20ac}")
+        val tags = extract_json_array(json, "tags")
+        expect(tags.len()).to_equal(2)
+        expect(tags[0]).to_equal("a\u{e9}")
+        expect(tags[1]).to_equal("b\u{1f600}")
+
+    it "llm_caret session parses messages containing multibyte UTF-8 without index drift":
+        step("parse multi-message array where first message holds multibyte UTF-8")
+        val q = "\""
+        val lb = "{"
+        val rb = "}"
+        val sess_json = lb +
+            q + "id" + q + ":" + q + "s1" + q + "," +
+            q + "provider" + q + ":" + q + "claude" + q + "," +
+            q + "model" + q + ":" + q + "sonnet" + q + "," +
+            q + "provider_session_id" + q + ":" + q + "p1" + q + "," +
+            q + "updated_at_ms" + q + ":1234," +
+            q + "messages" + q + ":[" +
+                lb + q + "role" + q + ":" + q + "user" + q + "," + q + "content" + q + ":" + q + "caf\u{e9} \u{96ea}\u{1f600}" + q + rb + "," +
+                lb + q + "role" + q + ":" + q + "assistant" + q + "," + q + "content" + q + ":" + q + "ok \u{20ac}" + q + rb +
+            "]" +
+            rb
+        val msgs = parse_messages_array(sess_json)
+        expect(msgs.len()).to_equal(2)
+        expect(msgs[0].role).to_equal("user")
+        expect(msgs[0].content).to_equal("caf\u{e9} \u{96ea}\u{1f600}")
+        expect(msgs[1].role).to_equal("assistant")
+        expect(msgs[1].content).to_equal("ok \u{20ac}")
+        val sess = session_from_json(sess_json)
+        expect(sess.messages.len()).to_equal(2)
+        expect(sess.updated_at_ms).to_equal(1234)
