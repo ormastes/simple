@@ -10,6 +10,7 @@ use std.io_runtime.{cwd}
 var fixture_root: text = ""
 var lookups: i64 = 0
 var wrong_mount: bool = false
+var malformed_mount: bool = false
 
 fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
         operation: DevHubProjectOperationV1) -> ExecutionPermitV1:
@@ -18,16 +19,16 @@ fn permit_for(session: AuthenticatedSessionV1, scope: DevHubProjectScopeV1,
         session_generation: session.session_generation, policy_revision: scope.policy_revision, expires_at_ms: 500,
         durability: AuditDurabilityObligation.Buffered)
 
-fn lookup(key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
+fn lookup(scope: DevHubProjectScopeV1, key: KnowledgeScopeKeyV1) -> Result<KnowledgeScopeMountV1, KnowledgeScopeMountErrorV1>:
     lookups = lookups + 1
-    val path = if key.id == "left": fixture_root + "/left" else: if key.id == "right": fixture_root + "/right" else: ""
+    val path = if scope.realm.value == "team" and key.id == "left": fixture_root + "/left" else: if scope.realm.value == "team" and key.id == "right": fixture_root + "/right" else: if scope.realm.value == "other" and key.id == "left": fixture_root + "/other-left" else: ""
     if path == "": return Err(KnowledgeScopeMountErrorV1.Missing)
     val result = file_read_regular_no_follow_bounded(path, 64)
     if result.is_err(): return Err(KnowledgeScopeMountErrorV1.Unavailable)
-    val expected = if key.id == "left": "left-revision" else: "right-revision"
+    val expected = if scope.realm.value == "other": "other-left-revision" else: if key.id == "left": "left-revision" else: "right-revision"
     if result.unwrap() != expected: return Err(KnowledgeScopeMountErrorV1.Invalid)
     val returned = if wrong_mount: KnowledgeScopeKeyV1(kind: KnowledgeScopeKindV1.Project, id: "wrong") else: key
-    Ok(KnowledgeScopeMountV1(key: returned, owner_id: "fixture-team", revision: expected, wiki_root: path))
+    Ok(KnowledgeScopeMountV1(key: returned, owner_id: if malformed_mount: " invalid " else: scope.realm.value, revision: expected, wiki_root: path))
 
 fn main() -> i64:
     val private_dir = secure_temp_dir(cwd(), "wiki-project-policy-")
@@ -35,6 +36,7 @@ fn main() -> i64:
     fixture_root = private_dir.unwrap()
     if not file_create_exclusive(fixture_root + "/left", "left-revision"): return 11
     if not file_create_exclusive(fixture_root + "/right", "right-revision"): return 12
+    if not file_create_exclusive(fixture_root + "/other-left", "other-left-revision"): return 28
     var store = AuthorityStoreV1.new("team")
     store.register_principal("alice")
     store.register_principal("bob")
@@ -64,12 +66,25 @@ fn main() -> i64:
     val edit = permit_for(alice, left, DevHubProjectOperationV1.Edit)
     if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, edit, 200, lookup).is_ok(): return 22
     if lookups != 2: return 23
+    var other_store = AuthorityStoreV1.new("other")
+    other_store.register_principal("alice")
+    val other_alice = other_store.create_session("alice", "alice-device", "fixture", 100, 1000).unwrap()
+    val other_revision = KnowledgeScopePolicyRevisionV1(value: other_store.policy_revision)
+    val other_left = DevHubProjectScopeV1(realm: RealmId(value: "other"), project_id: "left", policy_revision: other_revision.value)
+    val other_permit = permit_for(other_alice, other_left, DevHubProjectOperationV1.Read)
+    val other_mount = devhub_wiki_project_scope_lookup_v1(other_store, other_alice, other_left, left_key, other_revision, other_permit, 200, lookup)
+    if other_mount.is_err() or lookups != 3: return 29
+    if other_mount.unwrap().revision != "other-left-revision" or other_mount.unwrap().owner_id != "other": return 30
+    if devhub_wiki_project_scope_lookup_v1(other_store, alice, other_left, left_key, other_revision, other_permit, 200, lookup).is_ok() or lookups != 3: return 31
     wrong_mount = true
-    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 3: return 24
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 4: return 24
     wrong_mount = false
+    malformed_mount = true
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 5: return 32
+    malformed_mount = false
     if not store.revoke_session(alice.session_id.value): return 25
-    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 3: return 26
+    if devhub_wiki_project_scope_lookup_v1(store, alice, left, left_key, revision, use_left, 200, lookup).is_ok() or lookups != 5: return 26
     store.policy_revision = store.policy_revision + 1
-    if devhub_wiki_project_scope_lookup_v1(store, bob, right, right_key, revision, use_right, 200, lookup).is_ok() or lookups != 3: return 27
-    print "PASS exact current project read authority before private index lookup; stale, denied and revoked never invoke lookup"
+    if devhub_wiki_project_scope_lookup_v1(store, bob, right, right_key, revision, use_right, 200, lookup).is_ok() or lookups != 5: return 27
+    print "PASS realm-qualified current project read authority before private index lookup; stale, denied and revoked never invoke lookup"
     0
